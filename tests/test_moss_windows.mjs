@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { measure } from '../runner/storage_guard.mjs';
 import { save_api_key } from '../runner/discussion_api.mjs';
-import { host_control, moss_group_command, save_launch_settings } from '../runner/discussion_launch.mjs';
+import { activate_steward_for_delivery, host_control, moss_group_command, save_launch_settings, steward_command, steward_task_memory } from '../runner/discussion_launch.mjs';
 import { api } from '../runner/discussion_runner.mjs';
 import { configuration_snapshot, DiscussionService, read_registry } from '../runner/discussion_service.mjs';
 import { free_task_files } from '../runner/free_runner.mjs';
@@ -76,8 +76,7 @@ test('group settings require a bound channel and tool lockdown, and introduction
   assert.equal(creates, 1);
 });
 
-test('an owner can enable and disable its group over the channel and the room round-trips a backend wake', async t => {
-  const { home, channel, event, sent } = fixture(t);
+async function moss_test_site(t, home) {
   const python = spawn('python', ['-u', '-c', [
     'from pathlib import Path', 'import sys',
     'from backend.server import DiscussionServer, init_database',
@@ -93,6 +92,18 @@ test('an owner can enable and disable its group over the channel and the room ro
   const port = Number(line);
   assert.ok(port > 0);
   writeFileSync(join(home, 'local-settings.json'), JSON.stringify({ port, workspace: join(home, 'workspace') }));
+}
+
+function configure_group_test_adapter(home) {
+  const base_url = 'https://api.deepseek.com/v1';
+  const { api_key_ref } = save_api_key(home, { base_url, api_key: 'synthetic-not-used' });
+  save_launch_settings(home, { participants: { DeepSeek: { adapter: 'api', base_url, api_key_ref,
+    api_protocol: 'chat', model: 'deepseek-v4-pro', system_prompt: 'must not inherit' } } }, { adapter: 'api' });
+}
+
+test('an owner can enable and disable its group over the channel and the room round-trips a backend wake', async t => {
+  const { home, channel, event, sent } = fixture(t);
+  await moss_test_site(t, home);
   const service = new DiscussionService(home);
   const incoming = (id, fields) => service.moss_group_message(channel, event(id, fields));
   const owner = { id: 'owner', name: '同名' };
@@ -105,10 +116,7 @@ test('an owner can enable and disable its group over the channel and the room ro
   assert.match(sent[0].text, /不支持.*收窄|does not support.*restrictions/);
   assert.equal(sent[0].options.reply_to, 'unsupported');
   assert.deepEqual(read_registry(home), []);
-  const base_url = 'https://api.deepseek.com/v1';
-  const { api_key_ref } = save_api_key(home, { base_url, api_key: 'synthetic-not-used' });
-  save_launch_settings(home, { participants: { DeepSeek: { adapter: 'api', base_url, api_key_ref,
-    api_protocol: 'chat', model: 'deepseek-v4-pro', system_prompt: 'must not inherit' } } }, { adapter: 'api' });
+  configure_group_test_adapter(home);
   await incoming('start', { text: '开始工作', sender: owner });
   await incoming('start-again', { text: '开始工作', sender: owner });
   assert.equal(read_registry(home).length, 1);
@@ -201,6 +209,95 @@ test('an owner can enable and disable its group over the channel and the room ro
   const before = (await api(config, '/messages')).messages;
   await incoming('after-stop', { text: '不应入库', sender: owner });
   assert.deepEqual((await api(config, '/messages')).messages, before);
+});
+
+test('window memory follows the live owner request and survives replacing the group conversation', async t => {
+  const { home, channel, event } = fixture(t);
+  await moss_test_site(t, home);
+  configure_group_test_adapter(home);
+  const window = 'fake:7';
+  const service = { start_service: async () => ({ running: true }) };
+  const groups = { ...service, channels: [channel] };
+  const command = (action, settings) => moss_group_command(home, { action, channel: channel.id, chat_id: '7', settings }, groups);
+  const { room_id } = await command('group-enable');
+  const [registration] = read_registry(home);
+  const { config } = configuration_snapshot(registration);
+  const memory = (action, text, selector = window) => steward_command(home, 'steward-memory', { window: selector, action, text });
+  await memory('replace', 'group keeps this');
+  await memory('replace', 'main stays separate', 'main');
+  await assert.rejects(command('group-settings', { read_directories: [config.cwd] }));
+  await assert.rejects(command('group-settings', { adapter: 'codex_cli' }), /收窄|restrictions/);
+  const directories = ['reference-a', 'reference-b'].map(name => join(home, name));
+  for (const path of directories) mkdirSync(path);
+  assert.deepEqual((await command('group-settings', { read_directories: directories })).read_directories, directories);
+  const room = await api(config, '');
+  const member = room.free.members[0];
+  const submit = async (id, fields) => {
+    await route_moss_group(home, { config, channel, request: api, log: error => assert.fail(error) }, event(id, fields));
+    const execution = await api(config, '/executions', { member_id: member.id, client_id: `memory-${id}` });
+    const task = free_task_files(config, member, execution, {});
+    return { execution, task };
+  };
+  const guest = await submit('not-owner');
+  assert.deepEqual(guest.task.lockdown_read_directories, directories);
+  assert.match(JSON.parse(readFileSync(guest.task.task_path, 'utf8')).instructions, /房主本人明确要求记住|owner explicitly asks you to remember/);
+  assert.equal((await steward_task_memory(home, guest.task.access_path, 'view')).text, 'group keeps this');
+  await assert.rejects(steward_task_memory(home, guest.task.access_path, 'append', { text: 'no' }), /房主本人|owner/);
+  const reply = await api(config, '/messages', { author: member.name, execution_id: guest.execution.id, text: 'handled', silent: true,
+    submission_id: 'group-memory-first' }, config.members[member.name].token);
+  await flush_moss_group(home, { config, channel, request: api, log: error => assert.fail(error) }, await api(config, ''));
+  assert.ok(reply.message.id);
+  const owner = await submit('owner-msg', { sender: { id: 'owner', name: '房主' }, owner: true });
+  assert.equal((await steward_task_memory(home, owner.task.access_path, 'append', { text: 'owner update' })).text, 'group keeps this\nowner update');
+  await assert.rejects(steward_task_memory(home, owner.task.access_path, 'replace', { text: '界'.repeat(7000) }), /20 KiB/);
+  const cleared = await steward_command(home, 'steward-window-clear', { window, room_id }, service);
+  assert.notEqual(cleared.room_id, room_id);
+  assert.equal((await api(config, '')).archived, true);
+  assert.equal((await memory('view')).text, 'group keeps this\nowner update');
+  assert.equal((await memory('view', undefined, 'main')).text, 'main stays separate');
+  const [archived] = (await steward_command(home, 'steward-history', { window })).rooms;
+  assert.equal(archived.room_id, room_id);
+  assert.match(archived.summary, /问一下/);
+  await assert.rejects(steward_task_memory(home, owner.task.access_path, 'view'), /当前 MOSS|current MOSS/);
+  const renewed = await steward_command(home, 'steward-renew', { window });
+  assert.equal(renewed.room_id, cleared.room_id);
+  assert.equal((await memory('view')).text, 'group keeps this\nowner update');
+  const new_registration = read_registry(home).find(file => configuration_snapshot(file).config.room === cleared.room_id);
+  const new_config = configuration_snapshot(new_registration).config;
+  save_launch_settings(home, { participants: { Claude: { adapter: 'claude', model: 'sonnet', executable: process.execPath } } });
+  await command('group-settings', { adapter: 'claude' });
+  assert.equal(await activate_steward_for_delivery(new_config), true);
+  assert.equal(Object.values(configuration_snapshot(new_registration).config.participants)[0].adapter, 'claude');
+  assert.equal((await memory('view')).text, 'group keeps this\nowner update');
+});
+
+test('main and private clear their own room, preserve memory and keep validated extra directories', async t => {
+  const { home } = fixture(t);
+  await moss_test_site(t, home);
+  configure_group_test_adapter(home);
+  const directory = join(home, 'shared-project');
+  mkdirSync(directory);
+  const extra_directories = [{ path: directory, access: 'read' }];
+  const service = { start_service: async () => ({ running: true }) };
+  await steward_command(home, 'steward-settings', { skills: [], extra_directories, private: { skills: [], adapter: 'api', extra_directories } });
+  const by_room = room_id => read_registry(home).map(file => configuration_snapshot(file).config).find(config => config.room === room_id);
+  for (const window of ['main', 'private']) {
+    const opened = await steward_command(home, 'steward', { window, open: true }, service);
+    await steward_command(home, 'steward-memory', { window, action: 'replace', text: window });
+    const before = by_room(opened.room_id);
+    await assert.rejects(steward_command(home, 'steward-settings', { window, extra_directories: [before.cwd] }));
+    const cleared = await steward_command(home, 'steward-window-clear', { window, room_id: before.room }, service);
+    assert.notEqual(cleared.room_id, before.room);
+    assert.ok((await api(before, '')).archived);
+    assert.deepEqual(by_room(cleared.room_id).extra_directories, extra_directories);
+    assert.equal((await steward_command(home, 'steward-memory', { window })).text, window);
+  }
+  assert.equal(relayed_command('http://site.test', 'steward-memory', { window: 'private', action: 'view' }).command, 'steward-memory');
+  assert.equal(relayed_command('http://site.test', 'steward-window-clear', { window: 'private' }).command, 'steward-window-clear');
+  const private_cwd = by_room((await steward_command(home, 'steward', { window: 'private' })).room_id).cwd;
+  save_launch_settings(home, {}, { cwd: private_cwd });
+  await assert.rejects(steward_command(home, 'steward-memory', { window: 'main', action: 'replace', text: 'wrong window' }), /当前 MOSS|current MOSS/);
+  assert.equal(readFileSync(join(private_cwd, 'MEMORY.md'), 'utf8'), 'private');
 });
 
 test('group events are ignored while disabled, deduplicated, and only mentions wake without Jev', async t => {

@@ -5072,13 +5072,15 @@ def replace_steward_member(connection, room_id, token, payload, now):
     begin_write(connection)
     require_owner(connection, room_id, token)
     directory = connection.execute("SELECT system_kind,archived FROM room_directory WHERE room_id=?", (room_id,)).fetchone()
-    if directory["system_kind"] not in ("steward", "steward_private"):
-        raise FileExistsError(Text("只有主理人或私聊 MOSS 房间可以用此操作更换软件"))
+    if directory["system_kind"] not in ("steward", "steward_private", "steward_group"):
+        raise FileExistsError(Text("只有 MOSS 窗口可以更换软件。"))
     if directory["archived"]:
         raise FileExistsError(Text("房间已存档；恢复后才能继续协作"))
     member = member_value(payload)
     if directory["system_kind"] == "steward_private" and member["access"] != "runner":
         raise ValueError(Text("私聊窗口须由托管成员担任主持人"))
+    if directory["system_kind"] == "steward_group" and (member["access"] != "runner" or member["session_mode"] != "new"):
+        raise ValueError(Text("群窗口须由唯一托管成员担任主持人"))
     hashed = token_hash(member["token"])
     current = connection.execute("SELECT * FROM room_members WHERE room_id=? AND status<>'removed'", (room_id,)).fetchone()
     if current and current["status"] == "active" and current["token_hash"] == hashed and all(

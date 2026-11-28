@@ -2,9 +2,16 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.49 (2026-11-28 15:13)
+
+- New: Each MOSS window can "Clear conversation", moving the old history to "Past conversations"; settings add "Memory", where you can view and edit what MOSS keeps long term. Clearing the conversation or changing software keeps it.
+- New: When a parent room hands work to a child room, the result updates the parent room's send card and notifies its host; if no result arrives, a reminder is sent once.
+- Changed: "Quick create" now adds the AI ranked first in the "Official" row as host; reorder that row with "Manage".
+- Changed: While the host is busy, `/discuss` and `/goal` commands wait in the queue and are sent once the host is free.
+
 ## 0.5.48 (2026-11-28 09:58)
 
-- New: The cloud space can use your own S3-compatible storage, so large uploads from the web page no longer depend on someone else's bucket settings.
+- New: The cloud space supports S3-compatible object storage (such as self-hosted Garage), so large files uploaded from the web page can go straight to your own bucket.
 - New: Workflows open in a flow canvas, and new or imported workflows can be saved globally or to this project.
 - Changed: New folder, rename and delete confirmations now use one dialog; the cloud space "Recycle bin" is a labeled button.
 - Changed: Deleted project files no longer go to a recycle area; you confirm first, and deletion is permanent.

@@ -273,6 +273,27 @@ async function download_current_file() {
   } catch (error) { bridge.notify("error", error.message); }
 }
 
+// "存到云空间" in the head, for a message's attachment, when the account has a cloud space (user 2026-11-28, #16463): the
+// button stays in place for every file, greyed out with the reason (a project file, one already there, a copy under
+// way). The copy's state lives in web/app.js, so it is read again every second while the window is open.
+const CLOUD_STATE_MS = 1000;
+const cloud_tick = ref(0);
+let cloud_timer = 0;
+watch(open, (value) => {
+  clearInterval(cloud_timer);
+  if (value) cloud_timer = setInterval(() => { cloud_tick.value++; }, CLOUD_STATE_MS);
+}, { immediate: true });
+onBeforeUnmount(() => clearInterval(cloud_timer));
+const cloud_block = computed(() => {
+  cloud_tick.value;
+  return bridge.attachment_cloud_block(tab.value?.attachment || null);
+});
+function save_current_to_cloud() {
+  if (cloud_block.value || !tab.value?.attachment) return;
+  bridge.save_attachment_to_cloud(tab.value.attachment);
+  cloud_tick.value++;
+}
+
 /** Phones fold the file's actions into the head's "..." menu; font steps keep it open so taps can repeat. */
 const file_menu = computed(() => {
   const keep_open = (action) => (event) => { event.preventDefault(); action(); };
@@ -284,7 +305,8 @@ const file_menu = computed(() => {
   ]);
   const rest = [];
   if (tab.value?.media?.preview) rest.push({ label: t("查看原图"), icon: tab.value.loading_original ? "i-lucide-loader-circle" : "i-lucide-image", disabled: tab.value.loading_original, onSelect: show_original });
-  if (document_kind.value === "zip") rest.push({ label: t("下载"), icon: "i-lucide-download", onSelect: download_current_file });
+  if (tab.value) rest.push({ label: t("下载"), icon: "i-lucide-download", onSelect: download_current_file });
+  if (cloud_block.value !== null) rest.push({ label: t("存到云空间"), icon: "i-lucide-cloud-upload", disabled: Boolean(cloud_block.value), onSelect: save_current_to_cloud });
   if (showing_source.value) rest.push({ label: wrap.value ? t('关闭自动换行') : t('自动换行'), icon: "i-lucide-wrap-text", onSelect: () => { wrap.value = !wrap.value; } });
   if (can_edit.value) rest.push({ label: t('编辑'), icon: "i-lucide-pencil", disabled: tab.value.starting_edit, onSelect: () => start_edit() });
   if (can_read.value) rest.push(reader.state.reading ? { label: t('停止朗读'), icon: "i-lucide-square", onSelect: () => reader.stop() } : { label: t('朗读'), icon: "i-lucide-volume-2", onSelect: () => read_file() });
@@ -1223,7 +1245,8 @@ onMounted(() => {
   file_preview.open_visual = open_visual;
   window.addEventListener("message", frame_selection);
   bridge.set_text_preview(open_attachment);
-  bridge.set_image_viewer((files, index) => open_image_viewer(files, index, (file) => bridge.attachment_url(file), (file) => bridge.attachment_thumbnail_url(file)));
+  bridge.set_image_viewer((files, index) => open_image_viewer(files, index, (file) => bridge.attachment_url(file), (file) => bridge.attachment_thumbnail_url(file),
+    { block: (file) => bridge.attachment_cloud_block(file), save: (file) => bridge.save_attachment_to_cloud(file) }));
   place_float();
   measure_dock();
   window.addEventListener("resize", measure_dock);
@@ -1292,9 +1315,14 @@ onBeforeUnmount(() => {
             <button type="button" class="project-editor-font-value" :title="t('恢复默认字号')" :aria-label="t('恢复默认字号')" :disabled="!can_scale" @click="change_font_scale(0)">{{ Math.round(font_scale * 100) }}%</button>
             <button type="button" :title="t('放大字号')" :aria-label="t('放大字号')" :disabled="!can_scale || font_scale >= FONT_SCALE_MAX" @click="change_font_scale(1)"><UIcon name="i-lucide-a-arrow-up" /></button>
           </div>
-          <span class="project-editor-tool" :title="tab?.media?.preview || document_kind === 'zip' ? undefined : t('当前预览方式不支持此操作')">
-            <UButton v-if="document_kind === 'zip'" icon="i-lucide-download" color="neutral" variant="ghost" size="sm" :title="t('下载')" :aria-label="t('下载')" @click="download_current_file" />
-            <UButton v-else icon="i-lucide-image" color="neutral" variant="ghost" size="sm" :title="t('查看原图')" :aria-label="t('查看原图')" :loading="tab?.loading_original" :disabled="!tab?.media?.preview || tab.loading_original" @click="show_original" />
+          <span class="project-editor-tool" :title="tab?.media?.preview ? undefined : t('当前预览方式不支持此操作')">
+            <UButton icon="i-lucide-image" color="neutral" variant="ghost" size="sm" :title="t('查看原图')" :aria-label="t('查看原图')" :loading="tab?.loading_original" :disabled="!tab?.media?.preview || tab.loading_original" @click="show_original" />
+          </span>
+          <span class="project-editor-tool">
+            <UButton icon="i-lucide-download" color="neutral" variant="ghost" size="sm" :title="t('下载')" :aria-label="t('下载')" :disabled="!tab" @click="download_current_file" />
+          </span>
+          <span v-if="cloud_block !== null" class="project-editor-tool" :title="cloud_block || undefined">
+            <UButton icon="i-lucide-cloud-upload" color="neutral" variant="ghost" size="sm" :title="cloud_block ? undefined : t('存到云空间')" :aria-label="t('存到云空间')" :disabled="Boolean(cloud_block)" @click="save_current_to_cloud" />
           </span>
           <span class="project-editor-tool" :title="can_edit ? undefined : t('当前预览方式不支持此操作')">
             <UButton icon="i-lucide-pencil" color="neutral" variant="ghost" size="sm" :title="t('编辑')" :aria-label="t('编辑此文件')" :loading="tab?.starting_edit" :disabled="!can_edit || tab?.starting_edit" @click="start_edit" />

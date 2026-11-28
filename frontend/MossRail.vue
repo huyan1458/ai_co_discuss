@@ -36,12 +36,11 @@ const kind = computed(() => view.value.room?.system_kind);
 const settings_window = computed(() => kind.value === "steward_private" ? "private" : kind.value === "steward_group" ? moss_window_key(view.value.room) : "");
 const settings_title = computed(() => kind.value === "steward_private" ? t("私聊设置")
   : kind.value === "steward_group" ? t("「{name}」的设置", { name: view.value.room?.title || "" }) : t("MOSS 配置"));
-// 换个新脑子 and 更换软件 are rare and weighty, so they wait in the row's menu. Both act on 主理人's session and
-// software, so in another window they stay in the menu, greyed, saying where to do it.
-const elsewhere = computed(() => kind.value !== "steward");
+// 换个新脑子 and 更换软件 are rare and weighty, so they wait in the row's menu; each acts on this window's own session
+// and software, the same in all three windows (#16489).
 const more_items = computed(() => [[
-  { label: t("换个新脑子"), icon: "i-lucide-brain", disabled: elsewhere.value || !software.value || renewing.value, description: elsewhere.value ? t("在主理人窗口里操作") : undefined, onSelect: () => { renew_confirm.value = true; } },
-  { label: t("更换软件"), icon: "i-lucide-arrow-left-right", disabled: elsewhere.value, description: elsewhere.value ? t("在主理人窗口里操作") : undefined, onSelect: () => open_settings(true) },
+  { label: t("换个新脑子"), icon: "i-lucide-brain", disabled: !software.value || renewing.value, onSelect: () => { renew_confirm.value = true; } },
+  { label: t("更换软件"), icon: "i-lucide-arrow-left-right", onSelect: () => open_settings(true) },
 ]]);
 
 async function load() {
@@ -50,8 +49,18 @@ async function load() {
 }
 onMounted(load);
 
-const software = computed(() => {
+// This window's software: the private chat's own, a group's own or else 主理人's, 主理人's.
+const window_software = computed(() => {
   const value = settings.value;
+  if (kind.value === "steward_private") return value?.private || {};
+  if (kind.value === "steward_group") {
+    const own = value?.windows?.[settings_window.value] || {};
+    return own.adapter ? own : { ...own, adapter: value?.adapter || "" };
+  }
+  return value || {};
+});
+const software = computed(() => {
+  const value = window_software.value;
   if (!value?.adapter) return null;
   const profile = adapter_profile(value.adapter);
   const platform = profile?.platform || bridge.platform_of(value.adapter);
@@ -75,7 +84,7 @@ async function renew() {
   if (renewing.value) return;
   renewing.value = true;
   try {
-    const status = await bridge.local_request("steward-renew", {});
+    const status = await bridge.local_request("steward-renew", settings_window.value ? { window: settings_window.value } : {});
     if (status?.busy) bridge.notify("warning", t("MOSS 正在工作，空闲后再换"));
     else bridge.notify("info", t("MOSS 已开始新会话"));
   } catch (error) { bridge.notify("error", error.message); }

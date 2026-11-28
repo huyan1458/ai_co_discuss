@@ -14,7 +14,7 @@ async function check_execution(access, event_id) {
   const response = await site_fetch(`${access.site}/api/rooms/${access.room}/executions/${event_id}`, {
     method: 'GET', redirect: 'error', signal: AbortSignal.timeout(10000),
     headers: { 'Content-Type': 'application/json', 'X-Discussion-Token': access.token },
-  }, { key_file: access.entry_key_file });
+  }, { key_file: access.entry_key_file, key_port: access.entry_port });
   const event = await response.json();
   if (!response.ok || event.status !== 'dispatched') throw new Error('请求已撤销或状态不明，未调用软件');
   if (event.lease_until <= Math.floor(Date.now() / 1000)) throw new Error('执行租约已到期，未调用软件');

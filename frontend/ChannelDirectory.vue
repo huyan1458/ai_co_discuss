@@ -515,10 +515,18 @@ function select_room(event, room) {
   emit("select", room.id);
 }
 
+/** The room and every room under it in the directory, nested sub-rooms included. */
+function with_descendants(room) {
+  return [room, ...(children.value.get(room.id) || []).flatMap(with_descendants)];
+}
+
 /** Keep actions targeted to the clicked channel without changing the open draft. */
 function actions(room) {
   const state = row_attention(room)?.kind;
+  const unread_tree = children.value.has(room.id)
+    ? with_descendants(room).filter(item => ["new", "failed"].includes(row_attention(item)?.kind)) : [];
   return [[
+    ...(unread_tree.length ? [{ label: t("标为已读（含子房间）"), icon: "i-lucide-check-check", onSelect: () => unread_tree.forEach(item => mark_read(bridge, item, true)) }] : []),
     ...(state === "new" || state === "failed" ? [{ label: t("标为已读"), icon: "i-lucide-check-check", onSelect: () => mark_read(bridge, room, true) }] : []),
     // Kept apart from 标为已读 so a real wait is not cleared in passing (Fable #16215).
     ...(state === "awaiting" ? [{ label: t("不用等我"), icon: "i-lucide-hourglass", onSelect: () => end_wait(bridge, room) }] : []),

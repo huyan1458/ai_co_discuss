@@ -1,4 +1,6 @@
 {
+  "站点版本 {site} 低于电脑 {computer}，请按部署文档更新站点": "This site runs version {site}, older than {computer} on your computer. Update the site as described in the deployment guide.",
+  "电脑上的共议 {computer} 低于站点 {site}，请更新电脑上的共议": "CoDiscuss {computer} on your computer is older than this site ({site}). Update CoDiscuss on your computer.",
   "查看原图": "View original",
   "缩小图": "Reduced preview",
   "自动封面": "Automatic cover",
@@ -605,7 +607,6 @@
   "「{name}」还在清理，可在房间目录“…”里的“销毁记录”查看进度或重试。": "“{name}” is still being cleaned up; follow it or retry under “Destruction records” in the room list's “…” menu.",
   "部署为网站": "Deploy as website",
   "把 {value1} 部署为网站": "Deploy {value1} as a website",
-  "在新标签页打开 {value1}": "Open {value1} in a new tab",
   "正在读取 {value1}…": "Reading {value1}…",
   "已上线 · {time} 前有效": "Live · until {time}",
   "已过期": "Expired",
@@ -824,5 +825,9 @@
   "这里已有名为“{name}”的项目": "There is already an item named “{name}” here",
   "删除“{name}”": "Delete “{name}”",
   "删除后无法恢复。": "Once deleted, it cannot be recovered.",
-  "房间已建好，但自动存档没有设置成功：{value1}": "The room was created, but auto-archive could not be set: {value1}"
+  "房间已建好，但自动存档没有设置成功：{value1}": "The room was created, but auto-archive could not be set: {value1}",
+  "{name} 的更多操作": "More actions for {name}",
+  "只有消息里的附件可以从这里存到云空间": "Only a message's attachments can be saved to the cloud space from here",
+  "已在云空间": "Already in the cloud space",
+  "发送完成后才能存到云空间": "It can be saved to the cloud space once it has been sent"
 }

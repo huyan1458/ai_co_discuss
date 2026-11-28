@@ -4622,6 +4622,24 @@ class ModeCommandTests(HostRoomTests):
         self.assertIsNone(self.request(f"{self.path}/discussion")[1]["session"])
         self.assertEqual(FreeRoomTests.say(self, "/discuss stop")[0], 409)
 
+    def test_a_mode_start_queues_for_the_busy_host_and_subcommands_act_at_once(self):
+        """2026-11-28 #16666: `/goal` wakes the host, so it waits for the host as `@主持人` would; members at work do not hold it."""
+        queued = lambda: [item["text"] for item in self.request(self.path)[1]["free"]["queued_messages"]["items"]]
+        FreeRoomTests.say(self, "先看看")
+        execution = self.reserve_for("Claude")[1]
+        self.assertTrue(FreeRoomTests.say(self, "/goal 修完登录页", queue=True)[1].get("queued"))
+        self.assertNotIn(("Claude", "goal_start", "pending"), self.requests())
+        self.request(f"{self.path}/messages", {"author": "Claude", "text": "派活", "source": "cli", "to": ["Codex"],
+                                               "submission_id": uuid.uuid4().hex, "execution_id": execution["id"]}, self.tokens["Claude"])
+        self.assertEqual(queued(), [], "the host is free while Codex still works")
+        self.assertIn(("Claude", "goal_start", "pending"), self.requests())
+        self.reserve_for("Claude")
+        self.request(f"{self.path}/goal", {"action": "start", "request_id": self.host_request("goal_start")["id"], "objective": "修完登录页"},
+                     self.tokens["Claude"])
+        status, paused = FreeRoomTests.say(self, "/goal pause", queue=True)
+        self.assertEqual((status, "queued" in paused), (201, False), paused)
+        self.assertEqual(self.request(f"{self.path}/goal")[1]["goal"]["status"], "paused")
+
     def test_mode_view_and_done_follow_the_open_mode(self):
         """`mode` reports the open mode with its completion revision; done is the host's and needs that revision."""
         self.assertEqual(self.request(f"{self.path}/mode")[1]["mode"], None)

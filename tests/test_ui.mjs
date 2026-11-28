@@ -14,6 +14,9 @@ import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import { slash_insertion } from "../runner/slash_names.mjs";
 import { format_duration, replay_follow_window, snapshot_at, step_follow_window, timeline_axis, timeline_rows, timeline_segments, timeline_summary } from "../frontend/timeline-model.js";
 import { t } from "../frontend/i18n.js";
+import { compare_versions, version_mismatch_notice } from "../frontend/version-notice.js";
+import { member_protection } from "../frontend/external-guests.js";
+import { profile_quota, quota_peak, quota_text, quota_title } from "../frontend/quota.js";
 import { build_default_share_copy, encode_cover, resolve_share_copy, share_card_diagnostic } from "../frontend/share-card.js";
 import { VISUAL_RESULT_LIMIT, inline_visual_collapsed, inline_visual_document, inline_visual_height, remember_visual_height, remembered_visual_height, send_visual_theme, start_visual_tab, visual_result } from "../frontend/inline-visual.js";
 import { excerpts_markdown, file_preview, put_visual_result } from "../frontend/file-preview.js";
@@ -77,7 +80,7 @@ function send_scroll_fixture() {
     view, sent_position: { id: "send" }, CSS: { escape: String }, rising_id: 7,
     send_y: { get: () => 24 }, reading_top: () => 80, READING_OFFSET: 20,
     close_preview() {}, toggle_hold: null, reader: { state: {} }, follow_tail: {},
-    jump_target: {}, pending_jump: null, awaiting_jump: null, send_clipped: {},
+    jump_target: {}, pending_jump: null, awaiting_jump: null, send_clipped: {}, is_share: { value: false }, peek_origin: {}, gesture_window: {}, prepend_anchor: null, jump_align_token: 0,
     follow_messages() { element.scrollTop = context.follow_destination(element); },
   });
   for (const name of ["follow_destination", "return_to_latest"]) {
@@ -191,6 +194,8 @@ function mention_fixture() {
   const editor = { value: "", selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; } };
   const context = vm.createContext({ computed, ref, watch, nextTick, text, room, free, free_members, ENTER_SENDS: true, slash_insertion,
     view: ref({ tab: "messages" }), prompt: ref({ textareaRef: editor }), bridge: controller.context.window.discuss_view,
+    // Drag listeners in the same stretch of the component register on mount; there is no mount here.
+    onMounted() {}, onBeforeUnmount() {},
     // No browser editing command here: replacing a draft falls back to writing the text directly.
     document: { execCommand: () => false } });
   const start = discussion_source.indexOf("const mention_context =");
@@ -391,7 +396,7 @@ function attachment_fixture() {
   let identifier = 0, fail = true;
   const context = vm.createContext({ state, element, room_timing_mark() {}, SEND_RETRY_MS: [2000, 5000, 10000], setTimeout: (callback) => callback(), MAX_MESSAGE_LENGTH: 30000, MAX_SUMMARY_LENGTH: 1000,
     CustomEvent, document: { getElementById: () => null, dispatchEvent: event => diagnostics.push(event.detail) },
-    MAX_MESSAGE_ATTACHMENTS: 10, URLSearchParams,
+    MAX_MESSAGE_ATTACHMENTS: 10, URLSearchParams, message_history_key: (room_id, query = "") => `${room_id}?${query}`,
     new_submission_id: () => String(++identifier), escape_html: text => text, relay_files: new Map(), prefetched: new Map(),
     URL: { createObjectURL: () => "blob:test", revokeObjectURL: url => revoked.push(url) },
     localStorage: { getItem: () => null }, admin_headers: () => ({}), publish_view() {}, show_toast() {}, cancel_reply() {},
@@ -598,7 +603,7 @@ test("saving host permissions keeps the settings rows, member model and expanded
   const room = { id: "one" };
   const saved = { room_id: room.id, registered: true, participants: { Codex: { model: "m1" } }, host_permissions: { items: [], room_limit: 8 } };
   const state = { room, launch: { available: true, room_models: saved } };
-  const context = vm.createContext({ state, preloaded_room_models: new Map(), members_seen: null,
+  const context = vm.createContext({ state, preloaded_room_models: new Map(), members_seen: null, SHARE: null,
     localStorage: { getItem: () => "" }, publish_view() {}, shallowReactive: reactive,
     local_launch_request: async (action, payload) => action === "room-workflow"
       ? { host_permissions: payload.permissions, host_workflows: true } : read.promise });
@@ -639,7 +644,7 @@ test("a concurrent push lets the receipt read replace the member card before rea
   const message = { id: 8, created_at: new Date().toISOString() };
   const room_read = Promise.withResolvers(), started = Promise.withResolvers();
   Object.assign(context, { ROOM_TIMING_ENABLED: false, display_name: name => name, room_views: new Map(),
-    message_history_key: room_id => room_id,
+    message_history_key: room_id => room_id, member_protection, guest_state: { value: null },
     patch_directory_room() {}, cache_room_entry() {}, merge_room_folder: room => room, render_room() {}, load_room_models() {},
     request_json: async (_url, payload) => {
       if (payload) return { message };
@@ -907,30 +912,25 @@ test("a download the cloud space cannot take falls back to the plain download an
   assert.deepEqual(notified.at(-1), ["warning", "云空间暂时用不了（云空间已用满），改用普通下载"]);
 });
 
-test("a cloud space video card offers a preview; a file no viewer shows offers only download and landing", () => {
-  const context = vm.createContext({ escape_html: text => String(text), ATTACHMENT_ACTION_ICONS: { preview: "", download: "", land: "" } });
-  vm.runInContext(source.slice(source.indexOf("// What a cloud space file can be looked at as"), source.indexOf("/** A cloud space file's content route")), context);
-  const start = source.indexOf("function object_attachment_actions(");
-  vm.runInContext(source.slice(start, source.indexOf("\n}\n", start) + 3), context);
-  const actions = (content_type) => [...context.object_attachment_actions({ id: "a", room_id: "one", file_name: "片子", content_type, size: 1 }, 'href="#"', "下载")
-    .matchAll(/data-attachment-action="([\w-]+)"/g)].map(match => match[1]);
-  assert.deepEqual(actions("video/mp4"), ["cloud-preview", "cloud-land"]);
-  assert.deepEqual(actions("application/pdf"), ["cloud-preview", "cloud-land"]);
-  assert.deepEqual(actions("application/zip"), ["cloud-land"], "a type outside the list is downloaded, not previewed");
-});
-
-test("attachment cards offer saving to the cloud space only for a sent local file with the cloud space set up", () => {
+test("attachment cards carry one menu button whose menu offers saving to the cloud space only where it can be done", () => {
   const state = { object_storage: true };
-  const context = vm.createContext({ state, SHARE: null, escape_html: text => String(text), cloud_copies: new Map() });
+  const cloud_copies = new Map();
+  const context = vm.createContext({ state, SHARE: null, escape_html: text => String(text), cloud_copies,
+    cloud_previewable: file => /^(image|video|audio)\/|^application\/pdf$/.test(file.content_type || "") });
   vm.runInContext(source.slice(source.indexOf("const ATTACHMENT_ACTION_ICONS"), source.indexOf("// Attachments being copied to the cloud space")), context);
-  const file = { id: "a".repeat(32), room_id: "one", file_name: "报告.pdf" };
-  const actions = (item, options) => [...context.attachment_actions(item, options).matchAll(/data-attachment-action="(\w+)"/g)].map(match => match[1]);
-  assert.deepEqual(actions(file, { preview: true }), ["preview", "download", "cloud"]);
-  assert.deepEqual(actions({ ...file, storage: "object" }), ["download"], "a file already in the cloud space is not copied again");
-  assert.deepEqual(actions({ ...file, cleared_at: "2026-11-27" }), ["download"]);
-  assert.match(context.attachment_actions(file, { overlay: true }), /^<span class="attachment-actions is-overlay"><span role="button"/, "icons over an image are not buttons inside its button");
+  const file = { id: "a".repeat(32), room_id: "one", file_name: "报告.pdf", content_type: "application/pdf" };
+  const card = context.attachment_actions(file);
+  assert.equal([...card.matchAll(/<button/g)].length, 1, "one button on the card, nothing else");
+  assert.match(card, /data-attachment-more/);
+  const items = (item) => [...context.attachment_menu_items(item)].map(([action]) => action);
+  assert.deepEqual(items(file), ["download", "cloud"]);
+  assert.deepEqual(items({ ...file, cleared_at: "2026-11-27" }), ["download"]);
+  assert.deepEqual(items({ ...file, storage: "object" }), ["cloud-preview", "object-download", "cloud-land"], "a cloud space file previews, downloads and lands");
+  assert.deepEqual(items({ ...file, storage: "object", content_type: "application/zip" }), ["object-download", "cloud-land"]);
+  cloud_copies.set(file.id, 40);
+  assert.match(context.attachment_menu_items(file)[1][1], /40%/, "a copy under way says how far it has come");
   state.object_storage = false;
-  assert.deepEqual(actions(file), ["download"], "without the cloud space there is nothing to save to");
+  assert.deepEqual(items(file), ["download"], "without the cloud space there is nothing to save to");
 });
 
 test("the file page shows the cloud space only when it is set up, and only to the account's administrator", async () => {
@@ -948,7 +948,7 @@ test("saving an attachment to the cloud space follows the site's task until it i
   const context = vm.createContext({ notify: (level, message) => notified.push([level, message]), CSS: { escape: String },
     document: { querySelectorAll: () => [], dispatchEvent() {} }, CustomEvent, setTimeout: callback => callback(),
     request_json: async (url, payload) => { requests.push([url, payload === undefined ? "GET" : "POST"]); return answers.shift(); } });
-  vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/** Act on one attachment icon")), context);
+  vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/**\n * Act on an attachment's")), context);
   const route = "/api/rooms/one/attachments/a/cloud-copy";
   await context.copy_attachment_to_cloud("one", "a", "录像.mp4");
   assert.deepEqual(requests, [[route, "POST"], [route, "GET"], [route, "GET"]], "one start, then reads of the same task");
@@ -966,7 +966,7 @@ test("an attachment's copy to the cloud space joins the file page's transfer lis
   const context = vm.createContext({ notify: (level, message) => notified.push([level, message]), CSS: { escape: String }, CustomEvent,
     document: { querySelectorAll: () => [], dispatchEvent: (event) => take_transfer(event) }, setTimeout: callback => callback(),
     request_json: async () => ({ kind: "cloud_file", id: "c" }) });
-  vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/** Act on one attachment icon")), context);
+  vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/**\n * Act on an attachment's")), context);
   await context.copy_attachment_to_cloud("one", "a", "录像.mp4");
   await new Promise(resolve => setTimeout(resolve, 0));
   const row = transfers.rows.find(item => item.name === "录像.mp4");
@@ -991,7 +991,7 @@ test("an attachment's copy remembers the site's task, and a reload follows it at
   const context = vm.createContext({ notify() {}, CSS: { escape: String }, CustomEvent, setTimeout: callback => callback(),
     document: { querySelectorAll: () => [], dispatchEvent: (event) => { event.detail.accepted = true; context.handed = event.detail; } },
     request_json: async (url, payload) => payload ? { task_id: "t9", status: "running", progress: 0 } : { status: "completed" } });
-  vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/** Act on one attachment icon")), context);
+  vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/**\n * Act on an attachment's")), context);
   await context.copy_attachment_to_cloud("one", "a", "录像.mp4");
   await context.handed.run({ progress() {}, task: (task_id, where) => remembered.push([task_id, where]) });
   assert.deepEqual(JSON.parse(JSON.stringify(remembered)), [["t9", { room_id: "one", attachment_id: "a" }]]);
@@ -1148,9 +1148,9 @@ function expert_card_fixture(initial_preset = null) {
     load_launch_models: name => reads.push(name),
     write_launch: (name, field, value) => { view.value.launch.profiles[name][field] = value; },
     restore_launch_profile: (name, profile) => { view.value.launch.profiles[name] = profile; },
-    description_draft: () => "", platform_of: name => name.split('-')[0], default_name: name => name };
-  const context = vm.createContext({ computed, ref, nextTick, defineProps: () => props, defineEmits: () => () => {}, access_label, access_options,
-    defineModel: () => preset, adapter_profile, EXPERT_PROMPT_PRESETS,
+    description_draft: () => "", platform_of: name => name.split('-')[0], default_name: name => name, preset_origin_info: () => null };
+  const context = vm.createContext({ computed, ref, nextTick, defineProps: () => props, defineEmits: () => () => {}, access_label, access_source: access_label, access_options,
+    defineModel: () => preset, adapter_profile, EXPERT_PROMPT_PRESETS, profile_quota, quota_peak, quota_text, quota_title,
     inject: () => ({ view, bridge }), useSpring: () => angle, useReducedMotion: () => reduced, document,
     watch: (...args) => { const stop = watch(...args); cleanups.push(stop); return stop; },
     onBeforeUnmount: (callback) => cleanups.push(callback) });
@@ -1216,7 +1216,7 @@ function create_form_fixture() {
     write_create_discussion: value => { view.value.create_discussion = Boolean(value); if (value) view.value.create_goal = null; },
     write_create_goal: patch => { view.value.create_goal = patch === null ? null : { objective: '', max_continues: 0, max_minutes: 0, ...(view.value.create_goal || {}), ...patch }; if (patch) view.value.create_discussion = false; },
     write_expert: (id, name, mode) => { if (mode) view.value.experts[id][name] = mode; else delete view.value.experts[id][name]; },
-    clear_card_drafts: () => {},
+    clear_card_drafts: () => {}, clear_project_presets: () => {}, load_project_presets: async () => {},
     add_instance: (id, name, mode) => {
       let number = 2;
       while (view.value.experts[id][`${name}-${number}`]) number++;
@@ -1225,7 +1225,7 @@ function create_form_fixture() {
   const context = vm.createContext({ computed, ref, nextTick, defineProps: () => ({}), defineEmits: () => event => submissions.push(event),
     invite_after_creation: ref(null),
     inject: () => ({ view, bridge, is_running: name => pending.value === name, act: () => {} }), onMounted: callback => callback(), onBeforeUnmount: () => {},
-    window: { setInterval: () => 0, clearInterval: () => {} }, document: { hidden: false },
+    window: { setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {} }, document: { hidden: false },
     watch: (...args) => { const stop = watch(...args); cleanups.push(stop); return stop; } });
   const component = readFileSync(new URL("../frontend/CreateDiscussion.vue", import.meta.url), "utf8");
   vm.runInContext(component.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*;$/gm, ""), context);
@@ -1445,7 +1445,8 @@ function theme_fixture(saved_theme = null, shared_storage = null) {
     getElementById: (id) => nodes.get(id), querySelectorAll: () => buttons,
     createElement: () => ({}), head: { append(node) { nodes.set(node.id, node); loaded.push(node); } },
   };
-  const context = vm.createContext({ window: {}, document, crypto: globalThis.crypto, URL, URLSearchParams, AbortSignal, setTimeout: () => 0, clearTimeout: () => {}, localStorage: {
+  // The page reads its address at load; tests that care about it set their own.
+  const context = vm.createContext({ window: {}, document, location: new URL('https://discussion.example/'), crypto: globalThis.crypto, URL, URLSearchParams, AbortSignal, setTimeout: () => 0, clearTimeout: () => {}, localStorage: {
     getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value),
     removeItem: key => storage.delete(key), key: index => [...storage.keys()][index], get length() { return storage.size; },
   } });
@@ -1755,9 +1756,11 @@ test('online connection removes its URL secret, survives reload and sends privat
   const reloaded = connection_fixture(null, fixture.storage);
   await reloaded.context.load_launch_settings();
   await reloaded.context.local_launch_request('launch', { token: 'room-credential', room: { title: '新讨论' } });
-  assert.equal(reloaded.requests.length, 2);
-  assert.equal(reloaded.requests[1].url, `${connection.endpoint}/api/local/launch`);
-  assert.equal(JSON.parse(reloaded.requests[1].options.body).room.title, '新讨论');
+  // Settings are followed by the storage read; every private request still goes only to the loopback endpoint.
+  assert.ok(reloaded.requests.every(request => request.url.startsWith(`${connection.endpoint}/api/local/`)));
+  const launch = reloaded.requests.at(-1);
+  assert.equal(launch.url, `${connection.endpoint}/api/local/launch`);
+  assert.equal(JSON.parse(launch.options.body).room.title, '新讨论');
 });
 
 test('browser rejects connection links for another site, remote endpoints, URL credentials or malformed tokens', async () => {
@@ -2098,7 +2101,9 @@ function participant_connection_fixture(props = {}) {
     if (controls.on_action) return controls.on_action(name, payload);
     return true;
   };
+  // No external user in these rooms: the guest store stays empty.
   const dialog = vm.createContext({ computed, ref, watch, onBeforeUnmount() {}, defineProps: () => props, defineModel: () => ref(false),
+    use_guest_state: () => ({ state: ref(null), operations: ref({}) }),
     inject: () => ({ view, bridge: { launch_clients: {}, platform_of: (name) => name.split("-")[0],
       unique_instance: (base, taken) => { let name = base; for (let number = 2; taken.has(name); number++) name = `${base}-${number}`; return name; } }, pending, act }) });
   const invite_dialog = readFileSync(new URL("../frontend/InviteDialog.vue", import.meta.url), "utf8");
@@ -2214,7 +2219,8 @@ function free_card_fixture({ messages = [], members = [], executions = [], reque
   const context = vm.createContext({ computed, stable_computed: computed, ref, watch, view,  room: computed(() => view.value.room), Date: TestDate,
     routing_messages: ref(routing_messages), scheduler_decisions: ref(scheduler_decisions),
     setInterval: callback => { timers.set(++timer_id, callback); return timer_id; }, clearInterval: id => timers.delete(id),
-    bridge: { request: async () => ({ notes: [] }) }, line_marks: () => ({ badges: [], edge: "" }) });
+    bridge: { request: async () => ({ notes: [] }) }, line_marks: () => ({ badges: [], edge: "" }),
+    is_moss: ref(false), proactive_requests: ref(new Set()), member_protection, guest_state: ref(null) });
   const busy_start = discussion_source.indexOf("const free = computed(");
   const busy_end = discussion_source.indexOf("/** Late text is owner-only", busy_start);
   vm.runInContext(`${discussion_source.slice(busy_start, busy_end)}\nglobalThis.cards = { busy: free_busy, working: free_working, now: free_now };`, context);
@@ -2432,7 +2438,7 @@ test("launch readback shows project access, per-AI overrides and never saves wri
 /** Run the actual history controller with an isolated cursor API and no browser. */
 function history_fixture(records) {
   const requests = [];
-  const context = vm.createContext({ URLSearchParams, window: {}, document: { getElementById: () => ({ value: "Codex" }) } });
+  const context = vm.createContext({ URLSearchParams, location: new URL("https://discussion.example/"), window: {}, document: { getElementById: () => ({ value: "Codex" }) } });
   vm.runInContext(`${source}\nglobalThis.test_state = state;`, context);
   const state = context.test_state;
   state.room = { id: "scale50" };
@@ -2492,7 +2498,7 @@ function folder_fixture() {
   const frames = [];
   const draft = { value: "保留当前草稿" };
   const storage = new Map();
-  const context = vm.createContext({ URLSearchParams, window: {}, localStorage: {
+  const context = vm.createContext({ URLSearchParams, location: new URL("https://discussion.example/"), window: {}, localStorage: {
     getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
     removeItem: key => storage.delete(key), key: index => [...storage.keys()][index], get length() { return storage.size; },
   }, document: { getElementById: () => draft } });
@@ -3919,4 +3925,33 @@ test("working card shows private-chat entry when progress is reported and hides 
   assert.equal(shows_progress(degraded), false, "when the session could not be read before delivery, progress=false hides the private chat button");
   assert.equal(discussion_source.match(/can_manage && shows_progress\(message\) && message\.execution_id/g)?.length, 2,
     "both touch corner and hover toolbar private-chat buttons on the working card follow shows_progress(message)");
+});
+
+test("self-hosted site version reminder compares versions part by part", () => {
+  assert.ok(compare_versions("0.5.10", "0.5.9") > 0, "0.5.10 is newer than 0.5.9");
+  assert.equal(compare_versions("0.5.48", "0.5.48"), 0);
+  assert.match(version_mismatch_notice("0.5.9", "0.5.10"), /0\.5\.9.*0\.5\.10.*更新站点/, "an older site asks to update the site");
+  assert.match(version_mismatch_notice("0.5.10", "0.5.9"), /0\.5\.9.*0\.5\.10.*更新电脑/, "an older computer asks to update the computer");
+  assert.equal(version_mismatch_notice("0.5.48", "0.5.48"), "", "matching versions show nothing");
+  assert.equal(version_mismatch_notice("0.5.48", ""), "", "an unknown computer version shows nothing");
+});
+
+test("a self-hosted site opened through an SSH tunnel on 127.0.0.1 still compares versions with the computer", async () => {
+  const read = async ({ local, computer_rooms = false }) => {
+    const fixture = theme_fixture();
+    const connection = { site: "http://127.0.0.1:8875", endpoint: "http://127.0.0.1:8765", token: "b".repeat(64) };
+    const location = new URL(`${connection.site}/#codiscuss-connect=${encodeURIComponent(JSON.stringify(connection))}`);
+    Object.assign(fixture.context, { location, render_launch_settings() {}, history: { replaceState() { location.hash = ""; } },
+      fetch: async () => {
+        const body = { participants: {}, version: "0.5.49" };
+        return { ok: true, json: async () => body, text: async () => JSON.stringify(body) };
+      } });
+    Object.assign(fixture.context.test_state.admin, { local, computer_rooms });
+    await fixture.context.load_launch_settings();
+    assert.equal(fixture.context.test_state.launch.error, "");
+    return fixture.context.test_state.launch.computer_version;
+  };
+  assert.equal(await read({ local: false }), "0.5.49", "the host name alone does not make it the local site");
+  assert.equal(await read({ local: true }), "", "the server reporting itself as the local site shows nothing");
+  assert.equal(await read({ local: false, computer_rooms: true }), "", "the Cloudflare online site shows nothing");
 });

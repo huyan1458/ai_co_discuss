@@ -1,8 +1,8 @@
-"""Track MOSS child delegations by their send cards and keep replies on the exact task chain."""
+"""Track child-room delegations by their send cards and keep replies on the exact task chain."""
 
 import time
 
-from .free_room import insert_request
+from .free_room import ANSWERED_CHAIN, insert_request
 from .runtime import begin_write
 from .texts import Text, save_text
 
@@ -60,11 +60,11 @@ def migrate_delegations(connection):
 
 
 def is_child_delegation(connection, parent, child):
-    """Track replies to delegated work in the active MOSS's own linked child rooms."""
+    """Track work sent from an active parent to its linked child, with the MOSS group scope intact."""
     return connection.execute("""SELECT 1 FROM room_links l
         JOIN room_directory d ON d.room_id=l.other_room_id
         WHERE l.room_id=? AND l.other_room_id=? AND l.relation='parent'
-        AND d.archived=0 AND (d.system_kind IN ('steward','steward_private') OR
+        AND d.archived=0 AND (d.system_kind IN ('','steward','steward_private') OR
           (d.system_kind='steward_group' AND EXISTS (SELECT 1 FROM moss_task_rooms t
             WHERE t.room_id=l.room_id AND t.source_window_id=l.other_room_id)))""", (child, parent)).fetchone() is not None
 
@@ -150,6 +150,23 @@ def bind_user_decisions(connection, child, root, questions):
         """SELECT json_extract(payload,'$.message_id') FROM queued_messages WHERE room_id=? AND failure=''""", (child,)))
 
 
+def host_waits(connection, child, root):
+    """Find wait markers whose host answer belongs to this delegated chain."""
+    return connection.execute(f"""SELECT DISTINCT w.message_id,w.ended_at,w.end_message_id,w.member_id
+        FROM member_requests r JOIN room_waits w ON w.message_id=r.answer_id AND w.member_id=r.member_id
+        JOIN room_members m ON m.id=w.member_id WHERE r.room_id=? AND r.chain_id=? AND m.role='host'
+        AND (SELECT {ANSWERED_CHAIN} FROM member_requests WHERE answer_id=w.message_id AND member_id=w.member_id)=r.chain_id
+        ORDER BY w.message_id DESC""", (child, root)).fetchall()
+
+
+def bind_wait_replies(connection, child, root, waits):
+    """Resume the same chain only on the host request created by the message that ended its wait."""
+    replies = [(root, child, wait["member_id"], wait["end_message_id"]) for wait in waits if wait["end_message_id"]]
+    if replies:
+        connection.executemany("""UPDATE member_requests SET chain_id=? WHERE room_id=? AND member_id=? AND message_id=?
+            AND status='pending' AND chain_id=message_id AND created_by='user' AND purpose IN ('ask','route','group')""", replies)
+
+
 def final_answer(connection, row):
     """Choose a host answer in this settled chain, excluding dispatch and reminder text."""
     child, root = row["child"], row["root"]
@@ -159,7 +176,9 @@ def final_answer(connection, row):
         LEFT JOIN free_host_wakes wake ON wake.room_id=r.room_id AND wake.message_id=r.message_id
         WHERE r.room_id=? AND r.chain_id=? AND r.status='completed' AND m.role='host'
         AND (r.purpose IN ('ask','handoff','keep_working') OR a.reply_to=? OR wake.key LIKE 'handoff:%'
-             OR wake.key LIKE 'continue:%' OR wake.key LIKE 'retried:%')
+             OR wake.key LIKE 'continue:%' OR wake.key LIKE 'retried:%'
+             OR EXISTS(SELECT 1 FROM room_waits w WHERE w.room_id=r.room_id AND w.member_id=r.member_id
+                       AND w.end_message_id=r.message_id AND w.end_reason='user'))
         AND NOT EXISTS(SELECT 1 FROM message_withdrawals w WHERE w.message_id=a.id)
         AND NOT EXISTS(SELECT 1 FROM free_batches b WHERE b.room_id=r.room_id AND b.batch_id=a.id)
         AND NOT EXISTS(SELECT 1 FROM room_waits w WHERE w.message_id=a.id)
@@ -181,7 +200,11 @@ def current_host(connection, room):
 def remind_child(connection, row, host):
     """Ask for the missing report once, tied to the same child chain."""
     child, root = row["child"], row["root"]
-    notice = Text("MOSS 委派 #{request} 尚未收到结果。已有结果时请用 room-post 回复原委派；还不能交付时说明原因。", request=root)
+    parent = connection.execute("SELECT system_kind FROM room_directory WHERE room_id=?", (row["parent"],)).fetchone()
+    if parent and parent["system_kind"]:
+        notice = Text("MOSS 委派 #{request} 尚未收到结果。已有结果时请用 room-post 回复原委派；还不能交付时说明原因。", request=root)
+    else:
+        notice = Text("父房间委派 #{request} 尚未收到结果。已有结果时请用 room-post 回复原委派；还不能交付时说明原因。", request=root)
     identifier = connection.execute("""INSERT INTO messages (room_id,author,text,source,submission_id,created_at)
         VALUES (?, '系统', ?, 'notice', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))""",
                                     (child, str(notice), f"moss-report-reminder-{row['message_id']}")).lastrowid
@@ -193,7 +216,7 @@ def remind_child(connection, row, host):
 
 
 def report(connection, row, outcome, message_id=None, summary=""):
-    """Update the existing sender card and attach at most one MOSS review request to it."""
+    """Update the existing sender card and attach at most one parent notice to it."""
     review = row["review_message_id"]
     if outcome in TERMINAL_STATES and not review:
         host = current_host(connection, row["parent"])
@@ -229,16 +252,25 @@ def evaluate(connection, row):
     now = int(time.time())
     if question := next((q for q in questions if q["status"] == "waiting_user" and (not q["expires_at"] or q["expires_at"] > now)), None):
         return report(connection, row, "waiting_user", question["message_id"])
+    waits = host_waits(connection, child, root)
+    if wait := next((w for w in waits if not w["ended_at"]), None):
+        return report(connection, row, "waiting_user", wait["message_id"])
+    if hold := connection.execute("""SELECT h.message_id FROM free_chain_holds h JOIN free_chains c USING(room_id,chain_id)
+        WHERE h.room_id=? AND h.chain_id=? AND h.message_id>0 AND c.reason='budget'""", (child, root)).fetchone():
+        return report(connection, row, "waiting_user", hold["message_id"])
     if decision := decision_pending(connection, row):
         return report(connection, row, "waiting", decision["child_message_id"], decision["text"])
     if row["state"] in ("waiting", "waiting_user"):
         report(connection, row, "")
     if bind_user_decisions(connection, child, root, questions):
         return
+    bind_wait_replies(connection, child, root, waits)
     requests = connection.execute("""SELECT r.status,r.message_id,e.result FROM member_requests r
         LEFT JOIN member_executions e ON e.id=r.execution_id WHERE r.room_id=? AND r.chain_id=? ORDER BY r.id DESC""",
                                   (child, root)).fetchall()
     if any(request["status"] in ("pending", "delivering") for request in requests):
+        return
+    if connection.execute("SELECT 1 FROM free_host_continues WHERE room_id=? AND chain_id=?", (child, root)).fetchone():
         return
     if answer := final_answer(connection, row):
         return report(connection, row, "completed", answer["id"], answer["summary"])

@@ -46,10 +46,12 @@ import { transfer_workflow, bound_workflow, room_workflow_store, trust_workflow,
 import { assert_shared_home, CONNECTION_FIELDS, configuration_snapshot, read_registry, registered_identity, register_room, service_home, service_pid, start_service } from './discussion_service.mjs';
 import { site_fetch } from './entry_client.mjs';
 import { t } from './i18n.mjs';
-import { post_steward_request, require_steward_skill, require_steward_software, steward_defaults, steward_private_defaults, steward_private_patch, steward_profile, steward_room_permissions, steward_settings_patch, steward_site, steward_software, steward_status, sync_steward_platform_skills } from './steward.mjs';
+import { edit_steward_memory, move_steward_memory, post_steward_request, require_steward_skill, require_steward_software, steward_defaults, steward_private_defaults, steward_private_patch, steward_profile, steward_room_permissions, steward_settings_patch, steward_site, steward_software, steward_status, sync_steward_platform_skills } from './steward.mjs';
 import { proactive_settings, revise_proactive_list, steward_proactive_tick } from './steward_proactive.mjs';
 import { host_room_limit, without_host_item } from './host_permissions.mjs';
 import { guest_protection, guest_state_of, guest_withheld, HOST_ACTION_ITEMS, HOST_ITEMS, HOST_LEGACY_ITEMS, host_allowed, host_permission_fields, host_permissions, host_refusal, normalize_host_permissions } from './host_permissions.mjs';
+
+const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 // A platform is a type; `Claude-review` is another Claude instance with its own session, model and effort. An ID is
 // English letters, digits and underscores only; a Chinese name is a display label.
@@ -994,6 +996,8 @@ const CREATE_PREFERENCE_RANGES = { max_rounds: [0, 100], max_minutes: [0, 1440],
 const CREATE_PREFERENCE_FLAGS = ['named_followup', 'host_workflows', 'advanced_open'];
 const MAX_PREFERENCE_MODEL_LENGTH = 200;
 const SETTINGS_LOCK_WAIT_MS = 5000;
+// The official row's saved order (user 2026-11-29, #16674); names only, unknown ones are ignored by the page.
+const MAX_PLATFORM_ORDER = 100;
 
 /** Validate only reusable form choices; room text, members, paths and credentials are never preferences. */
 function validate_create_preferences(input) {
@@ -1006,6 +1010,7 @@ function validate_create_preferences(input) {
       valid = Number.isInteger(value) && value >= minimum && value <= maximum;
     } else if (field === 'drive') valid = ['free', 'discussion', 'goal'].includes(value);
     else if (field === 'host_project_access') valid = ['read', 'write', 'auto', 'full'].includes(value);
+    else if (field === 'platform_order') valid = Array.isArray(value) && value.length <= MAX_PLATFORM_ORDER && new Set(value).size === value.length && value.every(name => typeof name === 'string' && name.length <= MAX_PREFERENCE_MODEL_LENGTH);
     else if (field === 'members') valid = Array.isArray(value) && new Set(value).size === value.length && value.every(name => platform_of(name) && clients_of(name));
     else if (field === 'host') valid = value === '' || Boolean(platform_of(value) && clients_of(value));
     else if (field === 'workflow_id') valid = typeof value === 'string' && (!value || WORKFLOW_ID_PATTERN.test(value));
@@ -2293,7 +2298,7 @@ async function prepare_launch(home, input, directory, options = {}) {
   if (options.browser_request && previous && token !== previous.token && !room_id) throw new Error('尚未确认原房间，不能替换本次控制凭据');
   const room = room_id ? await site_request(input.site, `/api/rooms/${room_id}`, token) : input.room;
   const config = previous?.request_signature ? { ...structuredClone(saved), token }
-    : launch_config(home, input, room, directory, { token, defaults: saved?.participants, members: saved?.members });
+    : launch_config(home, input, room, directory, { ...options, token, defaults: saved?.participants, members: saved?.members });
   config.draft_directory = service_drafts(home, config.directory);
   if (previous?.request_signature && !previous.finished) validate_config(config, directory);
   const minutes = previous?.minutes ?? launch_minutes(input, room);
@@ -2339,15 +2344,7 @@ async function perform_launch(home, context, options) {
   const progress = { stage: 'unconfirmed' };
   try {
     let room = context.room;
-    if (!input.room_id) room = await site_request(input.site, '/api/rooms', config.token, {
-      ...input.room,
-      ...(record.inherited_folder ? { folder_id: record.inherited_folder } : {}),
-      members: card_order(input.room.members, [...Object.keys(config.participants).map(name => ({ name, adapter: config.participants[name].adapter,
-        token: config.members[name].token, access: 'runner', session_mode: config.participants[name].session_id ? 'borrowed' : 'new' })),
-      // Manual members keep the credentials the browser generated; nothing local is configured for them.
-      ...(input.room.members || []).filter(member => record.discussion ? member?.access === 'manual' : !woken_member(member))
-        .map(({ name, token, access }) => ({ name, token, access, adapter: '', session_mode: 'new' }))]),
-    }, options.group_work?.headers);
+    if (!input.room_id) room = await create_launch_room(input, config, record, options);
     config.room = room.id;
     if (options.group_work) {
       if (room.source_window_id !== input.room.source_window_id || room.source_message_id !== input.room.source_message_id ||
@@ -2376,6 +2373,22 @@ async function perform_launch(home, context, options) {
     persist();
     return launch_receipt(config, record, config_path);
   } catch (error) { error.launch = progress; throw error; }
+}
+
+function create_launch_room(input, config, record, options) {
+  const payload = {
+      ...input.room,
+      ...(record.inherited_folder ? { folder_id: record.inherited_folder } : {}),
+      members: card_order(input.room.members, [...Object.keys(config.participants).map(name => ({ name, adapter: config.participants[name].adapter,
+        token: config.members[name].token, access: 'runner', session_mode: config.participants[name].session_id ? 'borrowed' : 'new' })),
+      // Manual members keep the credentials the browser generated; nothing local is configured for them.
+      ...(input.room.members || []).filter(member => record.discussion ? member?.access === 'manual' : !woken_member(member))
+        .map(({ name, token, access }) => ({ name, token, access, adapter: '', session_mode: 'new' }))]),
+  };
+  const before = options.replace_window;
+  if (before) return site_request(input.site, `/api/rooms/${before.room}/window-clear`, before.token,
+    { submission_id: payload.submission_id, members: payload.members }, { 'X-Discussion-New-Token': config.token });
+  return site_request(input.site, '/api/rooms', config.token, payload, options.group_work?.headers);
 }
 
 /** Resolve project roots from a registered room, saved project or the local creation form. */
@@ -3552,7 +3565,7 @@ async function host_create_room(ctx, o) {
     cwd: child.cwd || null, ...(first ? { message_id: first.message_id, ...(first.record_error ? { record_error: first.record_error } : {}) } : {}) };
 }
 
-function apply_group_work_directory(config, submission, { root, cwd, read_directory }) {
+function apply_group_work_directory(config, submission, { root, cwd, read_directories }) {
   const work = join(root, 'work', submission);
   const directory = cwd ? resolve(cwd) : work;
   if (!inside_room({ cwd: work }, directory)) throw new Error(t('群委托房间只能使用该房间的专用目录。'));
@@ -3562,7 +3575,7 @@ function apply_group_work_directory(config, submission, { root, cwd, read_direct
   mkdirSync(directory, { recursive: true });
   if (!inside_room({ cwd: realpathSync(work) }, realpathSync(directory))) throw new Error(t('群委托房间只能使用该房间的专用目录。'));
   config.cwd = realpathSync(directory);
-  config.extra_directories = read_directory ? [{ path: read_directory, access: 'read' }] : [];
+  config.extra_directories = read_directories.map(path => ({ path, access: 'read' }));
   check_extra_directories(config.cwd, config.extra_directories);
   for (const profile of Object.values(config.participants)) profile.cwd = config.cwd;
 }
@@ -3612,7 +3625,7 @@ async function create_group_task_room(ctx, o) {
     without_saved_tools: true, host_permissions: { items: [] }, project_access: 'write', room: { title: o.title, mode: 'free', host: host_name,
       preset: 'task', submission_id, source_window_id: config.room, source_message_id: source.message_id, execution_id,
       project_access: 'write', ...(o.cwd ? { cwd: o.cwd } : {}), members: [host_name] } }, { ...ctx.launch_options,
-    group_work: { root: config.cwd, read_directory: preferences.read_directory,
+    group_work: { root: config.cwd, read_directories: preferences.read_directories,
       headers: { ...ctx.headers, 'X-Discussion-Window-Token': config.token } } });
   const room_id = result.room.id;
   const tracked = { room: room_id, submission_id };
@@ -3930,7 +3943,7 @@ async function create_steward(home, view, prepared, options, private_window = fa
   const pending = join(home, private_window ? 'steward-private-launch.json' : 'steward-launch.json');
   const saved = existsSync(pending) ? JSON.parse(readFileSync(pending, 'utf8')) : null;
   const raw = saved?.room?.host === platform && saved.site === steward_site(home) ? saved : {
-    entry: 'web', site: steward_site(home), cwd: view.cwd, project_access: profile.project_access,
+    entry: 'web', site: steward_site(home), cwd: view.cwd, project_access: profile.project_access, extra_directories: view.extra_directories,
     without_saved_tools: true, participants: { [platform]: profile }, steward_skills: view.skills,
     steward_overview_lang: options.lang || 'zh-CN',
     room: { title: private_window ? t('MOSS 私聊') : 'MOSS', mode: 'free', host: platform,
@@ -3950,10 +3963,10 @@ async function create_steward(home, view, prepared, options, private_window = fa
 }
 
 function moss_group_profile(home, settings, channel, chat_id, preferences) {
-  const { adapter } = settings.steward || {};
+  const adapter = preferences.adapter || settings.steward?.adapter;
   const [platform, saved] = steward_software(settings, adapter);
   if (!saved || !lockdown_support(adapter, { project_access: 'read' }).supported) throw new Error(t('当前 MOSS 软件不支持群窗口所需的工具收窄。'));
-  const cwd = join(account_space(home).workspace, 'steward-windows', createHash('sha256').update(moss_window_key(channel, chat_id)).digest('hex'));
+  const cwd = moss_group_cwd(home, moss_window_key(channel, chat_id));
   const { executable, ipc_directory, base_url, api_protocol, api_key_ref } = saved;
   const provider = API_PROVIDERS[platform];
   const light_model = provider?.base_url && provider.base_url === base_url
@@ -3962,6 +3975,98 @@ function moss_group_profile(home, settings, channel, chat_id, preferences) {
   const profile = { adapter, executable, ipc_directory, base_url, api_protocol, api_key_ref,
     model: preferences.model || defaults.model, effort: preferences.effort || defaults.effort, cwd, project_access: 'read' };
   return { platform, cwd, defaults, profile: Object.fromEntries(Object.entries(profile).filter(([, value]) => value !== undefined)) };
+}
+
+function moss_group_cwd(home, key) {
+  return join(account_space(home).workspace, 'steward-windows', createHash('sha256').update(key).digest('hex'));
+}
+
+function steward_window(home, window = 'main') {
+  const settings = launch_settings(home);
+  if (window === 'main' || window === 'steward') return { kind: 'steward', cwd: steward_defaults(home, settings).cwd, room_id: settings.steward?.room_id };
+  if (window === 'private') return { kind: 'steward_private', cwd: steward_private_defaults(home, settings).cwd, room_id: settings.steward?.private?.room_id };
+  const [channel, chat_id] = String(window).split(':');
+  if (moss_window_key(channel, chat_id) !== window) throw new Error(t('MOSS 窗口无效。'));
+  const saved = moss_windows(home)[window];
+  if (!saved) throw new Error(t('MOSS 窗口无效。'));
+  return { kind: 'steward_group', key: window, channel, chat_id, cwd: moss_group_cwd(home, window), room_id: saved.room, enabled: saved.enabled };
+}
+
+const canonical_memory_directory = path => existsSync(path) ? realpathSync(path) : resolve(path);
+
+function window_memory_directory(home, window) {
+  const settings = launch_settings(home);
+  const other = Object.keys(moss_windows(home)).filter(key => key !== window.key).map(key => moss_group_cwd(home, key));
+  if (window.kind !== 'steward') other.push(steward_defaults(home, settings).cwd);
+  if (window.kind !== 'steward_private') other.push(steward_private_defaults(home, settings).cwd);
+  const directory = canonical_memory_directory(window.cwd);
+  if (other.some(path => relative(directory, canonical_memory_directory(path)) === '')) throw new Error(t('只能访问当前 MOSS 窗口的记忆。'));
+  return directory;
+}
+
+function edit_window_memory(home, window, action, text) {
+  return edit_steward_memory(window_memory_directory(home, window), action, text);
+}
+
+/** Resolve task memory using the originally bound credential and the live room execution. */
+export async function steward_task_memory(home, access_file, action, { text, body_file } = {}) {
+  const bound = process.env.DISCUSS_ACCESS_FILE || access_file;
+  const refuse = () => { throw new Error(t('只能访问当前 MOSS 窗口的记忆。')); };
+  if (!bound || (access_file && realpathSync(access_file) !== realpathSync(bound))) refuse();
+  const access = JSON.parse(readFileSync(bound, 'utf8').replace(/^\uFEFF/, ''));
+  if (access.site !== steward_site(home) || !Number.isSafeInteger(access.execution_id)) refuse();
+  const { config } = registered_room_config(home, access.site, access.room);
+  const window = config.steward ? 'main' : config.steward_private ? 'private' : config.moss_window && moss_window_key(config.moss_window.channel, config.moss_window.chat_id);
+  if (!window || !access.token || config.members?.[access.member]?.token !== access.token) refuse();
+  if (action !== 'view') await require_steward_memory_author(config, access);
+  if (body_file) {
+    const path = realpathSync(body_file);
+    if (text !== undefined || !inside_room({ cwd: realpathSync(member_drafts(config, access.member)) }, path) || statSync(path).size > 20 * 1024) refuse();
+    text = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
+  }
+  const release = window === 'main' ? acquire_lock(join(home, 'steward-command')) : null;
+  try {
+    const active = steward_window(home, window);
+    if (active.room_id !== config.room || (config.moss_window && !active.enabled) || !config.cwd) refuse();
+    return edit_window_memory(home, active, action, text);
+  } finally { release?.(); }
+}
+
+async function require_steward_memory_author(config, access) {
+  const room = await api(config, '');
+  const live = room.free?.members?.find(member => member.name === access.member)?.execution;
+  const requests = room.free?.requests?.filter(request => request.execution_id === access.execution_id && request.status === 'delivering') || [];
+  if (room.archived || !live || live.id !== access.execution_id || !['dispatched', 'started'].includes(live.status) || !requests.length)
+    throw new Error(t('只能在当前 MOSS 执行中修改记忆。'));
+  if (!config.moss_window) return;
+  const sources = await Promise.all(requests.map(request => api(config, `/messages/${request.message_id}`)));
+  if (!sources.every(message => message.external?.owner === true)) throw new Error(t('群窗口只有处理房主本人发来的请求时才能修改记忆。'));
+}
+
+async function clear_steward_window(home, input, options) {
+  const window = steward_window(home, input.window);
+  if (!window.room_id) throw new Error(t('请先打开 MOSS 对话，再开始新会话'));
+  const release = acquire_lock(join(home, window.key ? 'moss-group-settings' : 'steward-command'));
+  try {
+    if (steward_window(home, input.window).room_id !== window.room_id || (input.room_id && input.room_id !== window.room_id))
+      throw new Error(t('MOSS 窗口已改变，请刷新后重试。'));
+    const { config } = registered_room_config(home, steward_site(home), window.room_id);
+    const old = await api(config, '');
+    if (old.system_kind !== window.kind) throw new Error(t('MOSS 窗口无效。'));
+    const [name, { session_id, source_thread_id, ...profile }] = Object.entries(config.participants)[0];
+    const room = { title: old.title, mode: 'free', host: name, members: [name], system_kind: window.kind,
+      ...(window.key ? { window: { channel: window.channel, chat_id: window.chat_id } } : {}), submission_id: `moss-clear-${window.room_id}` };
+    const result = await launch_discussion(home, { site: config.site, entry: 'web', cwd: config.cwd, project_access: profile.project_access,
+      extra_directories: config.extra_directories, participants: { [name]: profile }, steward_skills: config.steward_skills, without_saved_tools: true, room },
+    { ...options, replace_window: config, steward_private: window.kind === 'steward_private',
+      group_channel_label: config.moss_window?.channel_label || window.channel, group_default_model: config.moss_window?.default_model,
+      group_default_effort: config.moss_window?.default_effort });
+    const room_id = result.room.id;
+    if (window.key) change_moss_window(home, window.key, saved => ({ ...saved, room: room_id,
+      pending: {}, pending_owner: null, delegated: {}, sent_answers: [], question_notice: null }));
+    else save_launch_settings(home, {}, window.kind === 'steward_private' ? { private: { room_id } } : { room_id });
+    return { room_id, previous_room_id: window.room_id };
+  } finally { release(); }
 }
 
 async function create_moss_group(home, channel, chat, preferences, options) {
@@ -3989,8 +4094,9 @@ export async function moss_group_command(home, input, options = {}) {
       groups: groups.map(group => {
         const key = moss_window_key(channel_id, group.id);
         const window = windows[key] || {};
+        const preferences = moss_window_preferences(settings?.windows?.[key]);
         return { ...group, enabled: window.enabled === true, room: window.room || null, tasks_used_today: moss_group_task_usage(window).submissions.length,
-          ...moss_window_preferences(settings?.windows?.[key]), used_today: moss_window_usage(window).used,
+          ...preferences, adapter: preferences.adapter || settings?.adapter || '', used_today: moss_window_usage(window).used,
           silent_count: window.silent_count || 0, last_failure: window.last_failure || null, pending_owner: Boolean(window.pending_owner) };
       }) };
   }
@@ -4016,7 +4122,11 @@ export async function moss_group_command(home, input, options = {}) {
     }
     const all = launch_settings(home).steward?.windows || {};
     const saved = all[key];
-    const preferences = moss_windows_patch({ [key]: moss_window_preferences({ ...saved, ...input.settings }) })[key];
+    const merged = { ...saved, ...input.settings };
+    if (Object.hasOwn(input.settings || {}, 'read_directory') && !Object.hasOwn(input.settings, 'read_directories')) delete merged.read_directories;
+    const preferences = moss_windows_patch({ [key]: moss_window_preferences(merged) })[key];
+    check_extra_directories(moss_group_cwd(home, key), preferences.read_directories);
+    if (preferences.adapter) moss_group_profile(home, launch_settings(home), channel_id, chat_id, preferences);
     if (action === 'group-settings') {
       if (!current) throw new Error(t('请先开启此 MOSS 群窗口。'));
       save_launch_settings(home, {}, { windows: { ...all, [key]: preferences } });
@@ -4092,6 +4202,18 @@ async function save_steward_settings(home, input) {
     }
   }
   let settings = launch_settings(home);
+  const view_for_patch = steward_defaults(home, { ...settings, steward: { ...settings.steward, ...patch } });
+  check_extra_directories(view_for_patch.cwd, patch.extra_directories ?? settings.steward?.extra_directories ?? []);
+  const previous_cwd = steward_defaults(home, settings).cwd;
+  const moving = relative(previous_cwd, view_for_patch.cwd) !== '';
+  const main = { kind: 'steward', cwd: view_for_patch.cwd };
+  if (moving) window_memory_directory(home, main);
+  if (patch.private?.extra_directories !== undefined) check_extra_directories(steward_private_defaults(home, settings).cwd, patch.private.extra_directories);
+  for (const [key, saved] of Object.entries(patch.windows || {})) {
+    const [channel, chat_id] = key.split(':');
+    check_extra_directories(moss_group_cwd(home, key), saved.read_directories || []);
+    if (saved.adapter) moss_group_profile(home, settings, channel, chat_id, saved);
+  }
   const current = await registered_steward(home, settings.steward?.room_id);
   settings = record_steward_software(home, settings, current);
   if (patch.proactive) patch.proactive = { ...proactive_settings(settings.steward?.proactive), ...patch.proactive };
@@ -4104,8 +4226,11 @@ async function save_steward_settings(home, input) {
       ({ busy } = await configure_steward(current, view, prepared));
     }
   }
-  const result = save_launch_settings(home, roster ? { create_preferences: roster } : {}, patch);
-  return { ...steward_status(home, result, current?.config.room), ...(roster ? { create_preferences: roster } : {}), ...(busy ? { busy: true } : {}) };
+  const save = () => save_launch_settings(home, roster ? { create_preferences: roster } : {}, patch);
+  const { settings: result, memory_move } = moving ? move_steward_memory(
+    window_memory_directory(home, { ...main, cwd: previous_cwd }), window_memory_directory(home, main), save) : { settings: save() };
+  return { ...steward_status(home, result, current?.config.room), ...(memory_move ? { memory_move } : {}),
+    ...(roster ? { create_preferences: roster } : {}), ...(busy ? { busy: true } : {}) };
 }
 
 /** Write a duty or feedback record without allowing the caller to replace the settings object. */
@@ -4151,6 +4276,7 @@ function steward_software_changed(config, view, settings) {
 function steward_delivery_changed(config, view, settings) {
   const profile = Object.values(config.participants)[0];
   return steward_software_changed(config, view, settings) || profile?.project_access !== view.project_access ||
+    JSON.stringify(config.extra_directories || []) !== JSON.stringify(view.extra_directories || []) ||
     (config.steward_private && (profile?.model !== view.model || (profile?.effort || '') !== view.effort));
 }
 
@@ -4172,7 +4298,9 @@ async function configure_steward(current, view, prepared, renew = false) {
   const { path, config } = current;
   const { platform, profile } = prepared;
   const [name, previous] = Object.entries(config.participants)[0];
-  const patch = { cwd: view.cwd, project_access: profile.project_access, steward_skills: view.skills };
+  const patch = { cwd: view.cwd, project_access: profile.project_access, steward_skills: view.skills, extra_directories: view.extra_directories || [] };
+  if (config.moss_window && view.group_defaults) patch.moss_window = { ...config.moss_window,
+    default_model: view.group_defaults.model, default_effort: view.group_defaults.effort };
   const switched = platform_of(name) !== platform || previous.adapter !== profile.adapter;
   const replacement = switched || renew ? prepare_steward_member(path, prepared, renew) : null;
   const member = replacement?.member;
@@ -4192,7 +4320,7 @@ async function configure_steward(current, view, prepared, renew = false) {
 async function renew_steward(current) {
   const [name, previous] = Object.entries(current.config.participants)[0];
   const { session_id, source_thread_id, ...profile } = previous;
-  const view = { cwd: current.config.cwd, skills: current.config.steward_skills };
+  const view = { cwd: current.config.cwd, skills: current.config.steward_skills, extra_directories: current.config.extra_directories };
   return configure_steward(current, view, { platform: platform_of(name), profile }, true);
 }
 
@@ -4200,6 +4328,7 @@ async function renew_steward(current) {
 export async function activate_steward_for_delivery(config, queued = true) {
   const home = config.api_home;
   if (!home) return false;
+  if (config.moss_window) return activate_group_software(home, config, queued);
   const settings = launch_settings(home);
   const is_private = Boolean(config.steward_private);
   const saved = input => is_private ? input.steward?.private : input.steward;
@@ -4223,15 +4352,41 @@ export async function activate_steward_for_delivery(config, queued = true) {
   } finally { release(); }
 }
 
+async function activate_group_software(home, config, queued) {
+  const { channel, chat_id } = config.moss_window;
+  const key = moss_window_key(channel, chat_id);
+  if (moss_windows(home)[key]?.room !== config.room) return false;
+  const settings = launch_settings(home);
+  const preferences = moss_window_preferences(settings.steward?.windows?.[key]);
+  const [profile] = Object.values(config.participants);
+  const path = registered_room_path(home, config.site, config.room);
+  if (!path || (!existsSync(steward_renew_path(path)) && (!queued || !preferences.adapter || preferences.adapter === profile.adapter))) return false;
+  const release = acquire_lock(join(home, 'moss-group-settings'));
+  try {
+    const current = { path, config: configuration_snapshot(path).config, room: await api(config, '') };
+    if (existsSync(steward_renew_path(path))) return !(await renew_steward(current)).busy;
+    const prepared = moss_group_profile(home, settings, channel, chat_id, preferences);
+    return !(await configure_steward(current, { cwd: prepared.cwd, group_defaults: prepared.defaults }, prepared)).busy;
+  } finally { release(); }
+}
+
 /** Open or use the owner's private MOSS window without falling back to the main steward. */
 async function private_steward_command(home, action, input, options) {
   const release = acquire_lock(join(home, 'steward-command'));
   try {
     let settings = launch_settings(home);
-    if (action === 'steward-settings') settings = save_launch_settings(home, {}, { private: steward_private_patch(input) });
+    if (action === 'steward-settings') {
+      const patch = steward_private_patch(input);
+      if (patch.extra_directories !== undefined) check_extra_directories(steward_private_defaults(home, settings).cwd, patch.extra_directories);
+      settings = save_launch_settings(home, {}, { private: patch });
+    }
     const view = steward_private_defaults(home, settings);
     let current = await registered_steward(home, settings.steward?.private?.room_id, true);
     const status = () => ({ configured: Boolean(view.adapter), room_id: current?.config.room ?? null, settings: view });
+    if (action === 'steward-renew') {
+      if (!current) throw new Error(t('请先打开 MOSS 对话，再开始新会话'));
+      return { ...status(), busy: (await renew_steward(current)).busy };
+    }
     if (action === 'steward-request') require_steward_skill(settings, input.skill, undefined, 'private');
     else if (action !== 'steward' || input.open !== true) return status();
     require_steward_software(view);
@@ -4244,25 +4399,35 @@ async function private_steward_command(home, action, input, options) {
 }
 
 /** List only archived steward rooms and read their single member's software from the website. */
-async function steward_history(home) {
+async function steward_history(home, selector) {
   const site = steward_site(home);
+  const window = steward_window(home, selector);
   const { rooms } = await site_request(site, '/api/rooms');
-  const history = await Promise.all(rooms.filter(room => room.system_kind === 'steward' && room.archived).map(async summary => {
+  const history = await Promise.all(rooms.filter(room => room.system_kind === window.kind && room.archived).map(async summary => {
     const room = await site_request(site, `/api/rooms/${summary.id}`).catch(error => { if (error.status !== 404) throw error; return null; });
-    if (!room?.archived || room.system_kind !== 'steward') return null;
+    if (!room?.archived || !matches_steward_window(window, room)) return null;
     const members = room.free?.members || room.members || [];
     const member = members.find(item => item.name === room.host) || members[0];
-    return { room_id: room.id, archived_at: room.archived_at ?? summary.archived_at ?? null, adapter: member?.adapter ?? '' };
+    const transcript = await site_request(site, `/api/rooms/${room.id}/messages?before=0&limit=1`)
+      .catch(error => { if (error.status !== 404) throw error; return null; });
+    if (!transcript) return null;
+    const excerpt = Array.from((transcript.messages?.[0]?.text ?? '').trim().replace(/\s+/g, ' ')).slice(0, 60).join('');
+    return { room_id: room.id, archived_at: room.archived_at ?? summary.archived_at ?? null, adapter: member?.adapter ?? '', summary: excerpt };
   }));
   return { rooms: history.filter(Boolean).sort((left, right) => String(right.archived_at ?? '').localeCompare(String(left.archived_at ?? ''))) };
 }
 
+function matches_steward_window(window, room) {
+  return room.system_kind === window.kind && (!window.key ||
+    (room.window?.channel === window.channel && room.window?.chat_id === window.chat_id));
+}
+
 /** Verify the target and request a guarded single-room destruction on this account's own site. */
-async function delete_steward_history(home, room_id) {
+async function delete_steward_history(home, room_id, selector) {
   if (typeof room_id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(room_id)) throw new Error(t('房间编号无效'));
   const site = steward_site(home), path = `/api/rooms/${room_id}`;
   const room = await site_request(site, path);
-  if (room.system_kind !== 'steward' || !room.archived) throw new Error(t('只能删除已存档的 MOSS 房间'));
+  if (!room.archived || !matches_steward_window(steward_window(home, selector), room)) throw new Error(t('只能删除已存档的 MOSS 房间'));
   await site_request(site, `${path}/delete`, undefined, { actor: '用户', archived_steward_only: true });
   return { room_id, deleted: true };
 }
@@ -4277,10 +4442,25 @@ export async function steward_command(home, action, input = {}, options = {}) {
     throw new Error(t('MOSS 设置和请求只能由用户发起'));
   }
   const private_window = input.window === 'private' || (action === 'steward-request' && input.room_id && input.room_id === launch_settings(home).steward?.private?.room_id);
-  if (private_window && ['steward', 'steward-settings', 'steward-request'].includes(action))
+  if (action === 'steward-window-clear') return clear_steward_window(home, input, options);
+  if (action === 'steward-memory') {
+    const release = [undefined, 'main', 'steward'].includes(input.window) ? acquire_lock(join(home, 'steward-command')) : null;
+    try { return edit_window_memory(home, steward_window(home, input.window), input.action, input.text); }
+    finally { release?.(); }
+  }
+  if (private_window && ['steward', 'steward-settings', 'steward-request', 'steward-renew'].includes(action))
     return private_steward_command(home, action, input, options);
-  if (action === 'steward-history') return steward_history(home);
-  if (action === 'steward-delete') return delete_steward_history(home, input.room_id);
+  if (action === 'steward-history') return steward_history(home, input.window);
+  if (action === 'steward-delete') return delete_steward_history(home, input.room_id, input.window);
+  if (action === 'steward-renew' && input.window && !['main', 'steward'].includes(input.window)) {
+    const window = steward_window(home, input.window);
+    const release = acquire_lock(join(home, 'moss-group-settings'));
+    try {
+      const current = registered_room_config(home, steward_site(home), window.room_id);
+      const busy = (await renew_steward({ ...current, room: await api(current.config, '') })).busy;
+      return { room_id: window.room_id, busy };
+    } finally { release(); }
+  }
   const writing = ['steward-settings', 'steward-request', 'steward-duty', 'steward-mute', 'steward-renew'].includes(action) || input.open === true;
   const initial = launch_settings(home).steward;
   const release = writing || (initial?.room_id && !initial.adapter) ? acquire_lock(join(home, 'steward-command')) : null;
@@ -4460,8 +4640,11 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   if (positionals[0] === 'settings') result = { ...(input ? save_launch_settings(home, input) : launch_settings(home)), api_providers: API_PROVIDERS,
     scheduler_providers: SCHEDULER_PROVIDERS, api_keys: saved_api_keys(home), managed_api_keys: restricted ? managed_api_keys(home) : [], projects: launch_projects(home).projects, projects_restricted: restricted, full_access_only: ADAPTER_IDS.filter(id => adapter_capabilities(id).no_sandbox), workspace: space.workspace, user_home: restricted ? homedir() : '', ...expert_presets(home), ...workflow_library(home) };
   // The online site an invitation would use, so an external expert's card says before the room exists whether a link can be made.
-  if (positionals[0] === 'settings') result.invite_site = await (await import('./external_gateway.mjs')).invite_site_state(home);
-  else if (['steward', 'steward-settings', 'steward-request', 'steward-history', 'steward-delete', 'steward-duty', 'steward-mute', 'steward-renew'].includes(positionals[0])) result = await steward_command(home, positionals[0], input || {});
+  if (positionals[0] === 'settings') {
+    result.version = PACKAGE_VERSION;
+    result.invite_site = await (await import('./external_gateway.mjs')).invite_site_state(home);
+  }
+  else if (['steward', 'steward-settings', 'steward-request', 'steward-history', 'steward-delete', 'steward-duty', 'steward-mute', 'steward-renew', 'steward-window-clear', 'steward-memory'].includes(positionals[0])) result = await steward_command(home, positionals[0], input || {});
   else if (positionals[0] === 'projects') result = input ? save_launch_projects(home, input) : launch_projects(home);
   else if (positionals[0] === 'presets') result = presets_command(home, input || {}, values.remote || restricted);
   else if (['expert-export', 'expert-import'].includes(positionals[0]) && values.scope === 'project') {

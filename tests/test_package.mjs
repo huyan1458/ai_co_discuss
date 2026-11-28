@@ -19,6 +19,7 @@ const NPM = process.env.npm_execpath || join(dirname(process.execPath), process.
 /** Start the installed package, including Python backend and built assets, outside the checkout. */
 async function verify_installed_website(package_path, execute, env) {
   const cli = join(package_path, 'runner/codiscuss.mjs');
+  const { version } = JSON.parse(readFileSync(join(package_path, 'package.json'), 'utf8'));
   const settings = JSON.parse(readFileSync(join(env.DISCUSS_SERVICE_HOME, 'local-settings.json'), 'utf8'));
   const port = spawnSync(settings.python, ['-c',
     'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'], { encoding: 'utf8' });
@@ -33,8 +34,8 @@ async function verify_installed_website(package_path, execute, env) {
     assert.equal(result.command.status, 'ready');
     assert.equal(result.ai_verified, false);
     const website = spawnSync(settings.python, ['-c',
-      'import json,sys,urllib.request; base=sys.argv[1]; assert json.load(urllib.request.urlopen(base+"/api/health"))["ok"]; assert urllib.request.urlopen(base).status==200; assert len(urllib.request.urlopen(base+"/modern.js").read())>100',
-      result.local.url], { encoding: 'utf8' });
+      'import json,sys,urllib.request; base,version=sys.argv[1:]; assert json.load(urllib.request.urlopen(base+"/api/health"))=={"ok": True, "version": version}; assert urllib.request.urlopen(base).status==200; assert len(urllib.request.urlopen(base+"/modern.js").read())>100',
+      result.local.url, version], { encoding: 'utf8' });
     assert.equal(website.status, 0, website.stderr);
     const linked = installed_command(execute, cli, ['local', 'connect', 'https://discussion.example', '--no-open']);
     const connection = JSON.parse(new URLSearchParams(new URL(linked.url).hash.slice(1)).get('codiscuss-connect'));
@@ -43,6 +44,7 @@ async function verify_installed_website(package_path, execute, env) {
     } });
     assert.equal(connected_settings.status, 200);
     assert.equal(connected_settings.headers.get('Access-Control-Allow-Origin'), connection.site);
+    assert.equal((await connected_settings.json()).version, version);
     installed_command(execute, cli, ['local', 'disconnect', connection.site]);
     await verify_installed_launches(package_path, execute, env, result.local.url);
   } finally {
@@ -169,6 +171,7 @@ test('npm tarball installs outside the checkout and launches both entries with p
     const tarball = JSON.parse(packed.stdout)[0];
     const files = tarball.files.map(item => item.path);
     for (const required of ['server.py', 'backend/server.py', 'backend/runtime.py', 'backend/schema.sql', 'backend/migrations/drop_legacy_discussion.sql', 'web/modern.js',
+      'package.json', 'deploy/Dockerfile', 'deploy/Dockerfile.dockerignore', 'backend/attachment_policy.json', 'LICENSE', 'docs/THIRD_PARTY_NOTICES.md',
       'runner/discuss.py', 'runner/discussion_setup.mjs', 'runner/i18n.mjs', 'runner/i18n_en.mjs', '.agents/skills/discuss-host/references/manual.md',
       '.agents/skills/discuss-host/references/launch.md', '.agents/steward-skills/codiscuss-draft-cleanup/scan.py',
       '.agents/steward-skills/discuss-report/assets/Discussion_Report_Template.md']) assert(files.includes(required), required);

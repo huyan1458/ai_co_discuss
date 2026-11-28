@@ -2890,7 +2890,19 @@ class DiscussionTests(unittest.TestCase):
         with self.assertRaises(OSError):
             with DiscussionServer(self.server.server_address, self.database):
                 pass
-        self.assertEqual(self.request("/api/health"), (200, {"ok": True}))
+        status, health = self.request("/api/health")
+        self.assertEqual(status, 200)
+        self.assertIs(health["ok"], True)
+
+    def test_python_health_reports_package_version(self):
+        """Expose the product version without requiring a manifest to serve health checks."""
+        if self.external:
+            self.skipTest("The Worker does not report a product version here")
+        root = Path(__file__).resolve().parent.parent
+        version = json.loads((root / "package.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(self.request("/api/health"), (200, {"ok": True, "version": version}))
+        with tempfile.TemporaryDirectory() as directory, patch("backend.server.ROOT", Path(directory)):
+            self.assertEqual(self.request("/api/health"), (200, {"ok": True, "version": ""}))
 
     def test_discussion_session_is_explicit_and_survives_schema_reinitialization(self):
         """Session controls update only the active session and survive repeated schema application."""

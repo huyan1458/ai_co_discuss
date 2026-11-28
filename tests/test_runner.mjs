@@ -25,7 +25,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { listen_local } from './local_port.mjs';
 import { DiscussionStore, load_config, service_drafts, validate_config } from '../runner/discussion_runner.mjs';
 import { slash_insertion } from '../runner/slash_names.mjs';
-import { cwd_key, edited_changes, expert_prompt_delivery, free_task_files, FreeRoomRunner, process_started, named_workflows, request_attachments, member_drafts, member_extra_directories, member_folders, review_capability_version, room_goal, workspace_snapshot } from '../runner/free_runner.mjs';
+import { cwd_key, edited_changes, expert_prompt_delivery, free_task_files, FreeRoomRunner, process_started, named_workflows, request_attachments, member_drafts, member_extra_directories, member_folders, review_capability_version, room_goal, user_request_texts, workspace_snapshot } from '../runner/free_runner.mjs';
 import { host_skill_digest } from '../runner/discussion_skills.mjs';
 import { SessionDriver } from '../runner/session_driver.mjs';
 import { capture_base } from '../runner/file_diff.mjs';
@@ -38,6 +38,24 @@ import { DiscussionService, migrate_platform_ids, migrate_service_home, persiste
 import { host_control, restore_room, room_profiles, save_launch_settings } from '../runner/discussion_launch.mjs';
 import { adapter_of, capabilities_of, deliver_task, execution_details } from '../runner/adapters/index.mjs';
 import { inherited_access, NO_DESKTOP_VARIABLE } from '../runner/adapters/profiles.mjs';
+
+test('an ordinary host notice carries the child room and its delegated result', async t => {
+  const server = createServer((_request, response) => response.end(JSON.stringify({
+    id: 42, source: 'room_relay_sent', text: '处理任务', relay_sent_room: 'child', relay_sent_title: '子房间',
+    relay_report_state: 'completed', relay_report_summary: '结果摘要', relay_report_message_id: 56, relay_review_message_id: 42,
+  })));
+  await listen_local(server);
+  t.after(() => server.close());
+  const site = `http://127.0.0.1:${server.address().port}`;
+  const notice = { purpose: 'notice', message_id: 42 };
+  const ask = { purpose: 'ask', message_id: 42 };
+  await user_request_texts({ site, room: 'parent', token: 'test' }, { requests: [notice, ask] });
+  const { note, ...report } = notice.delegation_report;
+  assert.ok(note);
+  assert.deepEqual(report, { source_message_id: 42, text: '处理任务', room_id: 'child', title: '子房间',
+    url: `${site}/?room=child`, summary: '结果摘要', state: 'completed', result_message_id: 56 });
+  assert.equal(ask.delegation_report, undefined);
+});
 
 test('a new host takes over the previous host access only as far as its own software offers, and never loses any', () => {
   const take = (adapter, project_access, from_adapter, from_access) =>

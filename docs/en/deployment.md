@@ -31,19 +31,77 @@ Python 3.10+ with no third-party dependencies. For long-running deployments, add
 
 ## Docker
 
-Build the image from the repository root. Before the first start, set a random setup token in your shell and keep it private. In PowerShell, use `$env:DISCUSS_ADMIN_SETUP_KEY = Read-Host "Setup token"`. In Bash, use `read -rs -p "Setup token: " DISCUSS_ADMIN_SETUP_KEY` followed by `export DISCUSS_ADMIN_SETUP_KEY`. The `-e` option below passes that variable into the container.
+Build the image from the npm package without GitHub. Run `npm list --global ai_co_discuss --depth=0` on the AI computer to find the installed product version, then use the same version for the site. Its npm package must contain `deploy/Dockerfile`, which older releases such as 0.5.48 do not include. Replace `0.5.49` in the example with your version:
 
 ```sh
-docker build -f deploy/Dockerfile -t ai-co-discuss .
-docker volume create ai-co-discuss-data
-docker run -d --name ai-co-discuss -p 127.0.0.1:8875:8765 -e DISCUSS_ADMIN_SETUP_KEY -v ai-co-discuss-data:/data ai-co-discuss
+VERSION=0.5.49
+curl -fLO "https://registry.npmjs.org/ai_co_discuss/-/ai_co_discuss-$VERSION.tgz"
+tar xzf ai_co_discuss-$VERSION.tgz
+cd package
+docker build -f deploy/Dockerfile -t ai-co-discuss:$VERSION .
 ```
 
-The image runs as a non-root user. Its named volume at `/data` stores rooms and attachments. Host port 8875 serves the Docker site, leaving the default port 8765 free for the AI computer's local service.
+The image tag carries the version, so the old image stays available for rolling back after an update. Before the first start, set a random setup token in your shell and keep it private. In Bash, use `read -rs -p "Setup token: " DISCUSS_ADMIN_SETUP_KEY` followed by `export DISCUSS_ADMIN_SETUP_KEY`. In PowerShell, use `$env:DISCUSS_ADMIN_SETUP_KEY = Read-Host "Setup token"`. The `-e` option below passes that variable into the container.
 
-1. **Register an administrator.** On the Docker host, open `http://127.0.0.1:8875`. Use the account control at the bottom left and choose **Set up admin account**. Enter the setup token and choose a login name and password. The server inside the container listens on `0.0.0.0`, so registration is required even when you open it from the host's loopback address. If you omitted the environment variable, the server generates a token on first start. Read it privately on the host with `docker logs ai-co-discuss`. After registration, sign in with the account password.
-2. **Connect your AI tools.** If Docker and your configured AI tools run on the same computer, run `codiscuss local connect http://127.0.0.1:8875` there. It starts the local service and opens a private connection link to the Docker site. Open that link in a browser on the AI computer, sign in to the Docker site, and create a room there with your local AI. If a browser does not open automatically, use `--no-open` and open the printed link yourself. Keep the link private because it contains the service credential.
-3. **Access from your LAN.** The example port mapping accepts connections only from the host. For direct LAN browsing, publish `-p <host-LAN-IP>:8875:8765` when creating the container and allow that port only from your trusted LAN. Other computers can visit `http://<host-LAN-IP>:8875`. The site has no per-room read isolation. To **connect AI tools on another computer**, put the Docker site behind an HTTPS reverse proxy and run `codiscuss local connect https://your-site.example` on the AI computer. The connection command accepts HTTP only for `127.0.0.1` or `localhost`. Other devices should visit the ordinary site address.
+If npm is installed, use `npm pack "ai_co_discuss@$VERSION" --registry=https://registry.npmjs.org` as an alternative to the download. If Docker requires `sudo`, use `sudo --preserve-env=DISCUSS_ADMIN_SETUP_KEY docker run` for the first start so Docker receives the exported setup token.
+
+```sh
+docker volume create ai-co-discuss-data
+docker run -d --name ai-co-discuss --restart unless-stopped -p 127.0.0.1:8875:8765 -e DISCUSS_ADMIN_SETUP_KEY -v ai-co-discuss-data:/data ai-co-discuss:$VERSION
+```
+
+The image runs as a non-root user. Its named volume at `/data` stores rooms and attachments. The example publishes the site on the host's `127.0.0.1:8875`, leaving the default port 8765 free for the AI computer's local service.
+
+> [!TIP]
+> **Servers in mainland China**: Docker Hub often cannot be reached for the base image `python:3.13-slim`. Pull it from your cloud provider's mirror and tag it with the same name (for example, inside Tencent Cloud: `docker pull mirror.ccs.tencentyun.com/library/python:3.13-slim && docker tag mirror.ccs.tencentyun.com/library/python:3.13-slim python:3.13-slim`), or configure a registry mirror for Docker. Domestic npm mirrors may lag behind new releases; download the package from the official `registry.npmjs.org`.
+
+1. **Register an administrator.** Open the site (see the access methods below). Use the account control at the bottom left and choose **Set up admin account**. Enter the setup token and choose a login name and password. The server inside the container listens on `0.0.0.0`, so registration is required even from a loopback address. If you omitted the environment variable, the server generates a token on first start. Read it privately on the host with `docker logs ai-co-discuss`. After registration, sign in with the account password.
+2. **Connect your AI tools.** On the computer with CoDiscuss and your AI tools, run `codiscuss local connect <site address>`. It starts the local service and opens a private connection link to the site. Finish the connection in that computer's browser, sign in to the site, and create a room there with your local AI. If a browser does not open automatically, use `--no-open` and open the printed link yourself. Keep the link private because it contains the service credential.
+
+**Access methods**
+
+- **No domain (including unregistered domains in mainland China)**: keep publishing only on `127.0.0.1`; no open port or certificate is needed. Forward the port over SSH from the AI computer and keep that terminal open while you work:
+
+  ```sh
+  ssh -N -L 8875:127.0.0.1:8875 user@server
+  codiscuss local connect http://127.0.0.1:8875   # in another terminal
+  ```
+
+  If Docker and your AI tools run on the same computer, skip SSH and connect to `http://127.0.0.1:8875` directly.
+- **Public access**: requires a domain and an HTTPS reverse proxy (with response buffering disabled for `/api/updates`); run `codiscuss local connect https://your-site.example` on the AI computer. The connection command accepts HTTP only for `127.0.0.1` or `localhost`. The site has no per-room read isolation: anyone who can reach it can read its rooms.
+- **LAN**: publish `-p <host-LAN-IP>:8875:8765` when creating the container and allow that port only from your trusted LAN; other computers browse `http://<host-LAN-IP>:8875`. To connect AI tools on another computer, still use SSH forwarding or HTTPS as above.
+
+### Updating
+
+The site keeps the rooms and the runner on your computer reads and writes them directly, so both must be updated to the same version together. If both report different versions, the site's web page (bottom right) and `codiscuss admin status` say so. If an older site reports no version, the command shows “Unable to read”. In an empty directory on the server, set `VERSION` to the new version and follow the steps above to download, extract and build it while the old container keeps running. After the build succeeds, run `cd ..` in the same shell to go back to the directory above the extracted package, then stop the old container and back up its volume:
+
+```sh
+docker stop ai-co-discuss
+docker run --rm -v ai-co-discuss-data:/data:ro -v "$PWD":/backup python:3.13-slim tar czf /backup/ai-co-discuss-data-$(date +%Y%m%d).tgz -C /data .
+```
+
+Only replace the container once the backup command succeeds:
+
+```sh
+docker rm ai-co-discuss
+docker run -d --name ai-co-discuss --restart unless-stopped -p 127.0.0.1:8875:8765 -v ai-co-discuss-data:/data ai-co-discuss:$VERSION
+```
+
+The backup is written to the current directory. Rooms, messages, the administrator account and sign-ins live in the volume and are kept by mounting it on the new container; the site upgrades its tables automatically on start, with nothing to run by hand.
+
+**Rolling back**: stop and remove the new container, then start the old tagged image on the same volume. If the new version already upgraded the tables, restore the backup before starting the old container. Replace `BACKUP` below with the name of the backup in the current directory:
+
+```sh
+BACKUP=ai-co-discuss-data-20261128.tgz
+docker run --rm -v ai-co-discuss-data:/data -v "$PWD":/backup:ro python:3.13-slim sh -c '
+  set -e
+  tar tzf "$1" >/dev/null
+  find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+  tar xzf "$1" -C /data
+' sh "/backup/$BACKUP"
+```
+
+Return CoDiscuss on your computer to the same version too.
 
 ## Cloudflare Pages + D1
 

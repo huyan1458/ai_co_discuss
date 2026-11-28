@@ -209,6 +209,16 @@ CREATE TABLE IF NOT EXISTS moss_windows (
     chat_id TEXT NOT NULL,
     UNIQUE(channel,chat_id)
 );
+-- Clearing a window retires a conversation, not its settings or the group it belonged to.
+CREATE TABLE IF NOT EXISTS moss_window_clears (
+    previous_room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
+    room_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
+    submission_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    channel TEXT,
+    chat_id TEXT,
+    archived_at TEXT NOT NULL
+);
 -- Platform message identity and sender metadata for messages received through an external MOSS window.
 CREATE TABLE IF NOT EXISTS external_message_sources (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,

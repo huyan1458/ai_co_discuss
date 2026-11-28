@@ -231,6 +231,8 @@ async function supervise(home) {
   const settings = local_settings(home);
   const url = `http://127.0.0.1:${settings.port || 8765}`;
   const status = { pid: process.pid, ready: false, url, version: VERSION, protected: apply_owner_protection(home, settings) };
+  if (status.protected) process.env.DISCUSS_ENTRY_PORT = String(settings.port || 8765);
+  else delete process.env.DISCUSS_ENTRY_PORT;
   if (existsSync(stop_path)) unlinkSync(stop_path);
   atomic_json(status_path, status);
   let website, owned_service, stopped = false;

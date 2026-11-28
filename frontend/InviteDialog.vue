@@ -75,7 +75,17 @@ const launch_lead = computed(() => {
 });
 // Board errors from earlier actions stay out of the dialog until this invite is submitted.
 const invite_tried = ref(false);
-const invite_choices = computed(() => Object.keys(bridge.launch_clients));
+// Same official order as the new-room panel (user 2026-11-29, #16674).
+const invite_choices = computed(() => {
+  const order = view.value.launch.create_preferences?.platform_order || [];
+  const rank = (name) => { const index = order.indexOf(name); return index < 0 ? Infinity : index; };
+  return Object.keys(bridge.launch_clients).sort((first, second) => rank(first) - rank(second));
+});
+/** Save a dragged official order, keeping platforms this row did not show after it. */
+function reorder_choices(order) {
+  const saved = view.value.launch.create_preferences?.platform_order || [];
+  bridge.write_create_preferences({ platform_order: [...order, ...saved.filter((name) => !order.includes(name))] });
+}
 const invite_presets = computed(() => view.value && bridge.expert_presets());
 const project_presets = computed(() => {
   const models = view.value.launch.room_models;
@@ -152,7 +162,7 @@ function configure_platform(value) {
     : value.startsWith(PRESET_PREFIX) ? value.slice(PRESET_PREFIX.length) : value;
   if (name) configuring.value = bridge.platform_of(name);
 }
-const library_items = computed(() => [...invite_choices.value.map((name) => ({ value: name, name: bridge.default_name(name), ...bridge.identities[name],
+const library_items = computed(() => [...invite_choices.value.map((name) => ({ value: name, name: bridge.default_name(name), ...bridge.identities[name], sortable: true,
   title: invite_count(name) ? t("已在场 {count} 位 · 将添加新实例", { count: invite_count(name) }) : "", aria_label: t("添加 {name} 实例", { name }), ...unconfigured_chip(name) })),
   ...invite_presets.value.map((preset, index) => ({ value: PRESET_PREFIX + preset.name, name: preset.label || preset.name, ...bridge.identities[bridge.platform_of(preset.name)],
     separated: index === 0, title: preset.description || t("专家预设"), aria_label: t("添加预设 {name}", { name: preset.label || preset.name }), removable: true, ...unconfigured_chip(preset.name) })),
@@ -378,7 +388,7 @@ async function refresh_after(invited_any) {
         <!-- A workflow invitation only confirms the workflow's own cards; the platform and preset rows belong to ordinary invitations. -->
         <template v-if="!invite_workflow">
           <PlatformConfigDialog v-model="configuring" />
-          <RosterAdd :label="t('选择 AI（可多选）')" :items="library_items" @add="add_library_item" @configure="configure_platform" @remove="remove_library_preset" />
+          <RosterAdd :label="t('选择 AI（可多选）')" :primary-label="t('官方')" :items="library_items" @add="add_library_item" @configure="configure_platform" @remove="remove_library_preset" @reorder="reorder_choices" />
         </template>
         <p v-for="member in invite_workflow?.existing || []" :key="member.card" class="fine-print">{{ bridge.display_name(member.name) }}{{ t('：') }}{{ record(member.name)?.status === 'away' ? t('确认后请回，保留原会话') : t('已在场，沿用原成员') }}</p>
         <div v-if="invite_picks.length || (external_drafts.length || guest_card) && !invite_workflow" class="pb-invite-cards">

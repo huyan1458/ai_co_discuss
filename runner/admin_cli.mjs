@@ -45,7 +45,7 @@ export const HELP = t(`用法：codiscuss admin <命令> [参数]（与管理面
   update [check]                           检查更新；不带 check 时安装最新版（面板未运行时先启动）并等待每一步结果
 
 本机
-  status [--full]                          概览：服务、中转状态、版本、开机自启、登录入口、托管账号；--full 输出面板的完整状态
+  status [--full]                          概览：服务、中转状态、自托管站点版本比对、开机自启、登录入口、托管账号；--full 输出面板的完整状态
   service start|stop|restart               只启停共议服务（网站与讨论服务）
   autostart on|off                         登录 Windows 时自动启动
 
@@ -400,6 +400,15 @@ async function setup_tunnel(call, host, name) {
   return { ...(await call('tunnel/setup')), note: t('仍在进行，用 entry tunnel status 查看进度') };
 }
 
+/** Localize the direct site version results for the short admin status. */
+function site_version_summary(row) {
+  const comparisons = { unreadable: t('无法读取'), site_older: t('站点较旧'), computer_older: t('电脑较旧'), equal: t('一致') };
+  return { ...row, site_version: row.site_version || comparisons.unreadable, comparison: comparisons[row.comparison],
+    ...(row.comparison === 'site_older' ? {
+      hint: t('请按部署文档 Docker 部分的“更新”一节更新站点：https://github.com/huyan1458/ai_co_discuss/blob/main/docs/deployment.md#docker'),
+    } : {}) };
+}
+
 /** The overview at a glance: what runs, where users sign in, and each account in one line. */
 function summary(state) {
   const { entry, service } = state;
@@ -407,6 +416,7 @@ function summary(state) {
   return { hosting: state.hosting, version: state.version, autostart: state.autostart,
     service: { running: service.running, url: service.url, version: service.version, error: service.error || undefined },
     online_site: state.online_site || undefined, relay_health: state.relay_health || undefined,
+    self_hosted_sites: state.self_hosted_sites.map(site_version_summary),
     ...(state.hosting ? {
       entry: entry && { running: entry.running, relay_enabled: entry.relay_enabled, tunnel_enabled: entry.tunnel_enabled, address: entry.address || undefined, tunnel, problem: entry.relay?.problem || undefined },
       runtime: state.clis,
@@ -583,6 +593,7 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     },
     status: async () => {
       const { login_methods: _methods, providers: _providers, ...state } = await call('state');
+      state.self_hosted_sites = await call('state/self-hosted-sites');
       if (state.online_site) {
         const { label, detail } = relay_health_text(state.online_site, state.relay_health, t);
         state.relay_health = { state: 'unknown', ...state.relay_health, label, detail };

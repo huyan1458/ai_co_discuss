@@ -1,15 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { account_space } from './account_space.mjs';
-import { adapter_profile } from './adapters/profiles.mjs';
+import { adapter_profile, lockdown_support } from './adapters/profiles.mjs';
 import { moss_queue_receipts } from './channels.mjs';
 import { moss_habits_patch, moss_windows_patch } from './moss_windows.mjs';
-import { api } from './discussion_runner.mjs';
+import { acquire_lock, api, check_extra_directories } from './discussion_runner.mjs';
 import { local_settings } from './discussion_setup.mjs';
 import { access_levels, PROJECT_ACCESS } from './expert_prompts.mjs';
 import { proactive_patch, proactive_settings } from './steward_proactive.mjs';
@@ -18,6 +18,8 @@ import { parse_markdown } from './workflows.mjs';
 
 const PROJECT = dirname(dirname(fileURLToPath(import.meta.url)));
 const PARTICIPANT_SKILL = 'discuss-participant';
+const MEMORY_MAX_BYTES = 20 * 1024;
+const MEMORY_NAME = 'MEMORY.md';
 const CONFIRMATION_SKILLS = ['local-stt-setup', 'local-tts-setup', 'notify-setup', 'cloudflare-deploy'];
 const SKILLS = ['rooms-overview', 'codiscuss-help', 'dispatch-analysis', 'share-card', 'discuss-report', 'codiscuss-draft-cleanup', ...CONFIRMATION_SKILLS];
 const platform_skill = id => CONFIRMATION_SKILLS.includes(id.toLowerCase());
@@ -59,6 +61,7 @@ export function steward_defaults(home, settings, project = PROJECT) {
   return {
     adapter, model: saved.model ?? profile.model ?? '', effort: saved.effort ?? profile.effort ?? '',
     project_access: steward_access(adapter), cwd: saved.cwd || join(account_space(home).workspace, 'steward'),
+    extra_directories: saved.extra_directories || [],
     skills: saved.skills ?? available, create_rooms: saved.create_rooms !== false, proactive: proactive_settings(saved.proactive),
     habits: saved.habits || { private: '', group: '' },
     windows: saved.windows || {},
@@ -71,6 +74,8 @@ export function steward_status(home, settings, room_id) {
   return { configured: Boolean(view.adapter), room_id: room_id || null, settings: { ...view, private: {
       ...steward_private_defaults(home, settings), room_id: settings.steward?.private?.room_id || null } },
     channel_queue_receipts: moss_queue_receipts(home), group_skills: steward_group_skill_choices(),
+    group_adapters: [...new Set(Object.values(settings.participants || {}).map(profile => profile.adapter)
+      .filter(adapter => lockdown_support(adapter, { project_access: 'read' }).supported))],
     skills: SKILLS.map(id => ({ id, available: Boolean(steward_skill(id)), allowed: view.skills.includes(id), platform: platform_skill(id) })) };
 }
 
@@ -124,16 +129,17 @@ export function steward_settings_patch(input) {
   if (Object.hasOwn(input, 'habits')) patch.habits = moss_habits_patch(input.habits);
   if (Object.hasOwn(input, 'windows')) patch.windows = moss_windows_patch(input.windows);
   if (Object.hasOwn(input, 'private')) patch.private = steward_private_patch(input.private);
+  if (Object.hasOwn(input, 'extra_directories')) patch.extra_directories = input.extra_directories;
   return patch;
 }
 
 /** Private preferences never inherit the main member or expose its platform skills. */
 export function steward_private_patch(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error(t('MOSS 设置无效'));
-  const { adapter, model, effort, skills, project_access } = input;
+  const { adapter, model, effort, skills, project_access, extra_directories } = input;
   if (project_access !== undefined && !['read', 'auto'].includes(project_access) ||
       Array.isArray(skills) && skills.some(id => CONFIRMATION_SKILLS.includes(id))) throw new Error(t('MOSS 设置无效'));
-  const patch = steward_settings_patch(Object.fromEntries(Object.entries({ adapter, model, effort, skills }).filter(([, value]) => value !== undefined)));
+  const patch = steward_settings_patch(Object.fromEntries(Object.entries({ adapter, model, effort, skills, extra_directories }).filter(([, value]) => value !== undefined)));
   return { ...patch, ...(project_access !== undefined ? { project_access } : {}) };
 }
 
@@ -141,7 +147,70 @@ export function steward_private_defaults(home, settings) {
   const saved = settings.steward?.private || {};
   const view = steward_defaults(home, { ...settings, steward: saved });
   return { adapter: view.adapter, model: view.model, effort: view.effort, project_access: saved.project_access || 'read',
-    cwd: join(account_space(home).workspace, 'steward-private'), skills: view.skills.filter(id => !CONFIRMATION_SKILLS.includes(id)) };
+    cwd: join(account_space(home).workspace, 'steward-private'), extra_directories: view.extra_directories,
+    skills: view.skills.filter(id => !CONFIRMATION_SKILLS.includes(id)) };
+}
+
+/** Return the single memory file in this registered window's workspace. */
+export function steward_memory_path(cwd) {
+  return join(cwd, MEMORY_NAME);
+}
+
+function read_steward_memory(path) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return '';
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error(t('MOSS 记忆必须是窗口目录内的普通文件。'));
+  if (stat.size > MEMORY_MAX_BYTES) throw new Error(t('MOSS 记忆最多 20 KiB。'));
+  return readFileSync(path, 'utf8');
+}
+
+/** The caller has already resolved and authenticated the window, never from a supplied file path. */
+export function edit_steward_memory(cwd, action = 'view', text) {
+  const path = steward_memory_path(cwd);
+  const result = body => ({ path, text: body, bytes: Buffer.byteLength(body), limit: MEMORY_MAX_BYTES });
+  if (action === 'view') return result(read_steward_memory(path));
+  if (!['append', 'replace'].includes(action) || typeof text !== 'string') throw new Error(t('MOSS 记忆操作无效。'));
+  mkdirSync(cwd, { recursive: true, mode: 0o700 });
+  const release = acquire_lock(join(cwd, '.memory-write'));
+  try {
+    const current = read_steward_memory(path);
+    const body = action === 'append' && current && text ? `${current}${current.endsWith('\n') ? '' : '\n'}${text}`
+      : action === 'append' && !text ? current : text;
+    if (Buffer.byteLength(body) > MEMORY_MAX_BYTES) throw new Error(t('MOSS 记忆最多 20 KiB。'));
+    const temporary = `${path}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, body, { flag: 'wx', mode: 0o600 });
+      renameSync(temporary, path);
+    } finally { rmSync(temporary, { force: true }); }
+    return result(body);
+  } finally { release(); }
+}
+
+/** Save the new window settings with a no-overwrite move, keeping the old file if saving fails. */
+export function move_steward_memory(from, to, save) {
+  const source = steward_memory_path(from), target = steward_memory_path(to);
+  if (relative(from, to) === '' || !lstatSync(source, { throwIfNoEntry: false })) return { settings: save() };
+  const release_source = acquire_lock(join(from, '.memory-write'));
+  try {
+    if (!lstatSync(source, { throwIfNoEntry: false })) return { settings: save() };
+    if (lstatSync(target, { throwIfNoEntry: false })) return { settings: save(), memory_move: 'target_exists' };
+    read_steward_memory(source);
+    mkdirSync(to, { recursive: true, mode: 0o700 });
+    const release_target = acquire_lock(join(to, '.memory-write'));
+    try {
+      try { copyFileSync(source, target, constants.COPYFILE_EXCL); }
+      catch (error) {
+        if (error.code === 'EEXIST') return { settings: save(), memory_move: 'target_exists' };
+        throw error;
+      }
+      let settings;
+      try { settings = save(); }
+      catch (error) { unlinkSync(target); throw error; }
+      try { unlinkSync(source); }
+      catch { return { settings, memory_move: 'source_retained' }; }
+      return { settings, memory_move: 'moved' };
+    } finally { release_target(); }
+  } finally { release_source(); }
 }
 
 /** Refresh only package-owned folders in the main workspace. */
@@ -222,7 +291,8 @@ export function steward_profile(home, settings, view, resolve_profile) {
   } else if (!settings.steward?.cwd) mkdirSync(view.cwd, { recursive: true });
   const { cwd, session_id, source_thread_id, project_name, project_id, allowed_tools, ...base } = saved;
   const profile = { ...base, adapter: view.adapter, cwd: view.cwd, model: view.model, effort: view.effort, project_access: access };
-  return { platform, profile: resolve_profile(platform, {}, { participants: { [platform]: profile }, cwd: view.cwd, entry: 'web' }, false) };
+  const extra_directories = check_extra_directories(view.cwd, view.extra_directories || []);
+  return { platform, profile: resolve_profile(platform, {}, { participants: { [platform]: profile }, cwd: view.cwd, extra_directories, entry: 'web' }, false) };
 }
 
 /** Submit once as the user. Retries with the same submission ID use the server's ordinary deduplication. */
@@ -249,12 +319,13 @@ export async function steward_cli(args, dispatch) {
     cwd: { type: 'string' }, skills: { type: 'string' }, room: { type: 'string' },
     note: { type: 'string' }, confirm: { type: 'boolean' }, 'create-rooms': { type: 'string' },
     proactive: { type: 'string' }, 'active-hours': { type: 'string' }, 'digest-at': { type: 'string' },
-    text: { type: 'string' }, id: { type: 'string' }, reason: { type: 'string' }, private: { type: 'boolean' }, 'project-access': { type: 'string' },
+    text: { type: 'string' }, id: { type: 'string' }, reason: { type: 'string' }, private: { type: 'boolean' }, window: { type: 'string' }, 'project-access': { type: 'string' },
   } });
   const [command, target, ...extra] = positionals;
   if (!command || command === 'help' || values.help) {
     help();
     process.stdout.write(t('开始新会话：codiscuss steward renew') + '\n');
+    process.stdout.write(t('清空窗口对话：codiscuss steward clear --window main|private|CHANNEL:CHAT --confirm') + '\n');
     process.stdout.write(t('私聊设置：codiscuss steward settings --private [--adapter ID --model MODEL --effort LEVEL --project-access read|auto --skills SKILL,...]') + '\n');
     return process.stdout.write(t('主动汇报：settings --proactive on|off --active-hours 09:00-22:00 --digest-at 21:00；duty add --text 正文 | duty remove --id ID | duty list；mute MESSAGE_ID --reason 原因') + '\n');
   }
@@ -263,14 +334,18 @@ export async function steward_cli(args, dispatch) {
   }
   if (command === 'mute' && target && !extra.length) return dispatch('steward-mute', { message_id: Number(target), reason: values.reason });
   if (extra.length || (target && !['ask', 'delete'].includes(command))) throw new Error(t('MOSS 命令参数无效'));
-  const window = values.private ? { window: 'private' } : {};
+  const window = values.window ? { window: values.window } : values.private ? { window: 'private' } : {};
   if (command === 'status') return dispatch('steward', window);
-  if (command === 'renew') return dispatch('steward-renew', {});
-  if (command === 'history') return dispatch('steward-history', {});
+  if (command === 'renew') return dispatch('steward-renew', window);
+  if (command === 'history') return dispatch('steward-history', window);
+  if (command === 'clear') {
+    if (!values.confirm) throw new Error(t('清空 MOSS 对话前须用 --confirm 确认'));
+    return dispatch('steward-window-clear', window);
+  }
   if (command === 'delete') {
     if (!target) throw new Error(t('MOSS 命令参数无效'));
     if (!values.confirm) throw new Error(t('删除旧 MOSS 对话前须用 --confirm 确认'));
-    return dispatch('steward-delete', { room_id: target });
+    return dispatch('steward-delete', { ...window, room_id: target });
   }
   if (command === 'settings') {
     const { adapter, model, effort, cwd, skills } = values;

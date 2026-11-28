@@ -10,7 +10,7 @@ There are three ways to start:
 
 - **From the sidebar:** Select “Start discussion” in the room’s right sidebar.
 - **When creating a room:** Under “How to work (optional)”, choose “Start discussion” under “After creation”, enter the objective and limits, then select “Create and start discussion”.
-- **From the composer:** Send `/discuss <discussion goal>`. If you send only `/discuss`, the host derives a goal from recent conversation. If it cannot, it will explain what is missing and will not start.
+- **From the composer:** Send `/discuss <discussion goal>`. If you send only `/discuss`, the host derives a goal from recent conversation. If it cannot, it will explain what is missing and will not start. While the host is busy, this command queues like a message that @mentions the host and goes out once the host is free; the other commands, such as `/discuss pause`, take effect at once.
 
 When starting from the sidebar, fill in these fields in the dialog and select “Start discussion”. The slash command uses the room’s default limits.
 

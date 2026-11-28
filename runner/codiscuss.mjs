@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 
 import { admin_main } from './admin_account.mjs';
 import { main as service_main, read_registry, run_service, service_home, service_pid } from './discussion_service.mjs';
-import { launch_main } from './discussion_launch.mjs';
+import { launch_main, steward_task_memory } from './discussion_launch.mjs';
 import { local_settings, setup_main } from './discussion_setup.mjs';
 import { local_main } from './discussion_local.mjs';
 import { t } from './i18n.mjs';
@@ -192,7 +192,7 @@ async function moss_window_guard(args) {
   if (service_read || private_skill || ['help', '--help', '-h', 'status', 'list'].includes(command) ||
       (command === 'steward' && (['help', '--help', '-h', 'status'].includes(sub) || (sub === 'settings' && args.length === 2))) ||
       (command === 'launch' && (status || room_control || ['help', '--help', '-h'].includes(sub))) ||
-      ['room', 'message', 'attachment', 'question', 'turn', 'search'].includes(command)) return;
+      ['room', 'message', 'attachment', 'question', 'turn', 'search', 'memory'].includes(command)) return;
   throw new Error(t('此窗口不能通过命令行更改本机平台。'));
 }
 
@@ -208,6 +208,14 @@ async function main(args = process.argv.slice(2)) {
     (await import('./external_client.mjs')).lockdown_launch_guard(args.slice(1));
   }
   if (command === 'launch') return launch_main(args.slice(1));
+  if (command === 'memory') {
+    const { values, positionals } = parseArgs({ args: args.slice(1), allowPositionals: true, options: {
+      text: { type: 'string' }, 'body-file': { type: 'string' }, 'access-file': { type: 'string' }, help: { type: 'boolean', short: 'h' },
+    } });
+    if (values.help || positionals.length !== 1) return process.stdout.write(t('用法：codiscuss memory view | append | replace [--text TEXT | --body-file FILE]') + '\n');
+    const result = await steward_task_memory(service_home(), values['access-file'], positionals[0], { text: values.text, body_file: values['body-file'] });
+    return process.stdout.write(JSON.stringify(result) + '\n');
+  }
   if (['install', 'setup'].includes(command)) return setup_main(command, args.slice(1));
   if (command === 'local') return local_main(args.slice(1));
   if (command === 'analytics') return (await import('./analytics.mjs')).analytics_cli(args.slice(1));

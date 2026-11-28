@@ -52,7 +52,7 @@ To stop MOSS, turn off the group in its website settings, or @mention MOSS from 
 
 If a configured scheduler request fails, MOSS still handles direct mentions and messages from the owner. Existing limits and permissions apply, and MOSS decides whether to reply. Other messages are recorded without waking MOSS. The group settings show the latest failure.
 
-Use the group settings to change the daily limits, model and effort, description, and speaking style. Group access stays read-only, with one optional read-only folder and your choice of skills. No project folder is attached by default. Check the software note for its file-access limits. Group members cannot grant more access or ask MOSS to read private chats. MOSS asks the owner ordinary questions in the group and takes sensitive matters to private chat. Open the group window on the MOSS page to read messages and see their senders, including messages MOSS did not answer. You cannot post to the group from the website.
+Use the group settings to change the daily limits, model and effort, description, and speaking style. You can add read-only folders and choose which skills are available. No project folder is attached by default. Check the software note for its file-access limits. Group members cannot grant more access or ask MOSS to read private chats. MOSS asks the owner ordinary questions in the group and takes sensitive matters to private chat. Open the group window on the MOSS page to read messages and see their senders, including messages MOSS did not answer. You cannot post to the group from the website.
 
 When MOSS is waiting for your answer in a group, quote its question or @mention MOSS. With smart routing enabled, a plain message also counts if the decision model recognizes it as your reply. Only the linked owner account can answer. To dismiss the question, open “Settings” → “Chat windows,” expand the group, and select “Clear.” Clearing ends the wait without granting approval.
 
@@ -69,15 +69,22 @@ In “MOSS configuration,” open “Proactive reports,” turn on “Let MOSS r
 - To mute similar reminders, select “Don't tell me about this” on a report card and add a short reason. Remove the entry under “Muted reminders” to allow those reminders again.
 - If nothing remains to report after MOSS checks your duties, muted reminders, and what still needs your attention, it ends without a reply or report card. The wake-up still uses subscription quota.
 
+## Manage the current window
+
+Manage the Steward, Private chat, and group windows separately. Open the window you want to change, then use the software card or open “Settings” in the right sidebar.
+
+- **Clear the conversation**: choose “Clear conversation” in Settings and confirm. The current conversation is archived, and the window opens a new conversation and AI session. Settings, folders, and memory are kept. Use “Past conversations” to read the archived history or confirm permanent deletion.
+- **Memory**: open “Memory” in Settings to read or edit this window's `MEMORY.md`. The limit is 20 KB. It is separate from the AI session, and MOSS reads it as needed. Clearing the conversation, changing software, or selecting “Fresh start” does not clear memory. In a group, MOSS saves only what the linked owner account explicitly asks it to remember. It does not automatically save the owner's other messages. Other members can still ask questions, but cannot save instructions to this file for MOSS to read in later tasks.
+- **Folders**: use the same folder controls as in ordinary rooms. The Steward and Private chat windows follow their own project access settings. Folders added to a group are always read-only. When you change the Steward’s working folder, its memory moves with it. If the new folder already has a `MEMORY.md`, both files stay where they are.
+- **Software, model, and effort**: change them on the current window's software card. Groups only offer software that supports restricted mode. Changing software starts a new AI session but keeps the conversation history and link. To reset just the context without switching software, select “Fresh start” and confirm. Both actions affect only the current window. A divider appears when the new session starts.
+
 ## Things to know
 
 - Hover over the MOSS avatar to see “MOSS is idle,” “MOSS is working,” or “MOSS is waiting for your reply.” The room directory shows statuses such as “Needs input,” “Run failed,” and “In progress.” Reopening the site still takes you to the last room you had open.
 - MOSS can read room status on the same site. Installation, deployment, cleanup, and deletion each require confirmation.
-- Select “Settings” in the right sidebar to change the model, effort, “Working directory,” and “Allowed skills.” On a phone, open the sidebar from the header. After saving your skill list, select any new skills you want to use after an upgrade.
+- On a phone, open the sidebar from the header. After saving your skill list, select any new skills you want to use after an upgrade.
 - The Steward window handles platform tasks such as speech installation, notification setup, and deployment. Those actions still require confirmation each time. From the command line, use `codiscuss steward ask SKILL --confirm`. Only direct messages from the linked owner account are accepted. Group messages can wake that group's window, not the Steward or Private chat windows.
-- Select “Change software” on the app card to switch apps in the same conversation. The messages and conversation link stay the same. If a task is still in progress, it continues and you see “MOSS is working. The software change takes effect once it is idle.” The new app starts a fresh AI session and uses “MOSS” as its display name. “Past conversations” lets you view previously archived conversations or confirm permanent deletion. In the terminal, use `codiscuss steward history` or `codiscuss steward delete ROOM --confirm`.
-- See the current session's context usage next to “Fresh start” in the right sidebar. To clear that context, select “Fresh start” and confirm, or run `codiscuss steward renew`. The app, model, conversation history, duties, and settings stay the same. If MOSS is working, it finishes the task before starting the new session.
-- Both “Change software” and “Fresh start” add a divider to the conversation when the switch takes effect. The divider names the app used for the new session.
+- See the current session's context usage next to “Fresh start” in the right sidebar. Changing software or starting a new session waits for any current task to finish.
 - On the online site or a paired phone or tablet, requests still run on the paired computer. Its local service must be running.
 - The “MOSS” section in “Analytics” shows task and project rooms created, work sent to existing rooms, rework, missing reports, work brought back to the main conversation, and run counts and durations. It also shows how often notification channels sent a queued-message acknowledgment.
 - For terminal use, see [Command Line](cli.md#platform-steward).

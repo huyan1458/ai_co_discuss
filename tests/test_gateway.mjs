@@ -410,9 +410,10 @@ test('a protected service reaches its own website only through the handshake, an
   const port = await protected_site(t, root, key);
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10 }));
   const { site_fetch } = await import('../runner/entry_client.mjs');
-  const previous = process.env.DISCUSS_ENTRY_KEY_FILE;
-  process.env.DISCUSS_ENTRY_KEY_FILE = join(root, 'entry-key.json');
-  t.after(() => { if (previous === undefined) delete process.env.DISCUSS_ENTRY_KEY_FILE; else process.env.DISCUSS_ENTRY_KEY_FILE = previous; });
+  const key_file = join(root, 'entry-key.json');
+  process.env.DISCUSS_ENTRY_KEY_FILE = key_file;
+  process.env.DISCUSS_ENTRY_PORT = String(port);
+  t.after(() => { delete process.env.DISCUSS_ENTRY_KEY_FILE; delete process.env.DISCUSS_ENTRY_PORT; });
   const site = `http://127.0.0.1:${port}`;
   assert.equal((await fetch(`${site}/api/rooms`)).status, 403, 'a plain request is refused');
   const listed = await site_fetch(`${site}/api/rooms`);
@@ -427,9 +428,35 @@ test('a protected service reaches its own website only through the handshake, an
   const first = await stream.body.getReader().read();
   assert.match(Buffer.from(first.value).toString(), /event: ready/);
   controller.abort();
+  const paths = [];
+  const forwarded = http.createServer((request, response) => {
+    paths.push(request.url);
+    assert.equal(request.headers['x-codiscuss-entry'], undefined);
+    response.end('Docker site');
+  });
+  const forwarded_port = await listen(forwarded);
+  t.after(() => forwarded.close());
+  const forwarded_url = `http://127.0.0.1:${forwarded_port}/api/rooms`;
+  assert.equal(await (await site_fetch(forwarded_url)).text(), 'Docker site');
+  assert.equal(await (await site_fetch(forwarded_url, {}, { key_file, key_port: port })).text(), 'Docker site');
+  assert.equal((await site_fetch(`${site}/api/rooms`, {}, { key_file, key_port: port })).status, 200);
   // Protection configured but the key file broken: the request is not sent at all.
-  writeFileSync(join(root, 'entry-key.json'), '{broken');
+  writeFileSync(key_file, '{broken');
   await assert.rejects(site_fetch(`${site}/api/rooms`), /读不到它的密钥/);
+  assert.equal(await (await site_fetch(forwarded_url)).text(), 'Docker site');
+  // A terminal without inherited variables derives the same binding from the local settings.
+  writeFileSync(key_file, JSON.stringify({ key }));
+  delete process.env.DISCUSS_ENTRY_KEY_FILE;
+  delete process.env.DISCUSS_ENTRY_PORT;
+  const previous_home = process.env.DISCUSS_SERVICE_HOME;
+  process.env.DISCUSS_SERVICE_HOME = root;
+  t.after(() => { if (previous_home === undefined) delete process.env.DISCUSS_SERVICE_HOME; else process.env.DISCUSS_SERVICE_HOME = previous_home; });
+  mkdirSync(join(root, 'local'), { recursive: true });
+  writeFileSync(join(root, 'local', 'site-key.json'), JSON.stringify({ key }));
+  writeFileSync(join(root, 'local-settings.json'), JSON.stringify({ port }));
+  assert.equal((await site_fetch(`${site}/api/rooms`)).status, 200);
+  assert.equal(await (await site_fetch(forwarded_url)).text(), 'Docker site');
+  assert.deepEqual(paths, ['/api/rooms', '/api/rooms', '/api/rooms', '/api/rooms']);
 });
 
 test('room reads, uploads and an API member\'s room tools go through the handshake by default, and a stop applies while it waits', async t => {
@@ -444,6 +471,8 @@ test('room reads, uploads and an API member\'s room tools go through the handsha
   const seen = [];
   const impostor = net.createServer(socket => socket.on('data', chunk => { seen.push(String(chunk)); socket.end('HTTP/1.1 204 No Content\r\nX-CoDiscuss-Proof: 00\r\n\r\n'); }));
   const port = await listen(impostor);
+  process.env.DISCUSS_ENTRY_PORT = String(port);
+  t.after(() => { delete process.env.DISCUSS_ENTRY_PORT; });
   t.after(() => impostor.close());
   const home = join(root, 'service');
   mkdirSync(home, { recursive: true });
@@ -474,7 +503,8 @@ test('room reads, uploads and an API member\'s room tools go through the handsha
   t.after(() => silent.close());
   const { site_fetch } = await import('../runner/entry_client.mjs');
   const started = Date.now();
-  await assert.rejects(site_fetch(`http://127.0.0.1:${silent_port}/api/rooms`, { signal: AbortSignal.timeout(50) }));
+  await assert.rejects(site_fetch(`http://127.0.0.1:${silent_port}/api/rooms`, { signal: AbortSignal.timeout(50) },
+    { key_file, key_port: silent_port }));
   assert.ok(Date.now() - started < 2000, `stopped after ${Date.now() - started} ms`);
 });
 
@@ -488,7 +518,9 @@ test('a paired device reads, writes and uploads to a protected instance through 
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10 }));
   const previous = process.env.DISCUSS_ENTRY_KEY_FILE;
   process.env.DISCUSS_ENTRY_KEY_FILE = join(root, 'entry-key.json');
+  process.env.DISCUSS_ENTRY_PORT = String(port);
   t.after(() => { if (previous === undefined) delete process.env.DISCUSS_ENTRY_KEY_FILE; else process.env.DISCUSS_ENTRY_KEY_FILE = previous; });
+  t.after(() => { delete process.env.DISCUSS_ENTRY_PORT; });
   writeFileSync(join(home, 'local-settings.json'), JSON.stringify({ port }));
   const { save_machine_links } = await import('../runner/remote_launch.mjs');
   const { room_api, room_upload } = await import('../runner/relay_channel.mjs');

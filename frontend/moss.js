@@ -12,10 +12,14 @@ export const is_moss_room = (room) => MOSS_KINDS.includes(room?.system_kind);
 /** The key a group window's settings are kept under (`steward.windows`), from its room's `window`. */
 export const moss_window_key = (room) => room?.window ? `${room.window.channel}:${room.window.chat_id}` : "";
 /** A group window's settings when the owner has not set them (the computer's own defaults, `group-settings`). */
-export const WINDOW_DEFAULTS = { habit: "", about: "", work_policy: "small", daily_limit: 30, daily_tasks: 5, model: "", effort: "", read_directory: "", skills: [] };
+// `adapter` empty: the group runs on 主理人's software. `read_directories`: the folders it may read (#16489; an older
+// computer keeps one in `read_directory`, see `read_directories_of`).
+export const WINDOW_DEFAULTS = { habit: "", about: "", work_policy: "small", daily_limit: 30, daily_tasks: 5, adapter: "", model: "", effort: "", read_directories: [], skills: [] };
+/** A group's readable folders, from the list or an older single `read_directory`. */
+export const read_directories_of = (value = {}) => Array.isArray(value.read_directories) ? value.read_directories : value.read_directory ? [value.read_directory] : [];
 /** The fields of one group's draft that differ from what is saved, defaults filled in: what `group-settings` is sent. */
 export function window_changes(draft = {}, saved = {}) {
-  const value = (source, field) => source[field] ?? WINDOW_DEFAULTS[field];
+  const value = (source, field) => field === "read_directories" ? read_directories_of(source) : source[field] ?? WINDOW_DEFAULTS[field];
   return Object.fromEntries(Object.keys(WINDOW_DEFAULTS).filter((field) => JSON.stringify(value(draft, field)) !== JSON.stringify(value(saved, field)))
     .map((field) => [field, value(draft, field)]));
 }

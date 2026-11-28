@@ -10,7 +10,7 @@ You can start Goal in three ways:
 
 - **From the right panel:** Click “Start Goal” in the room’s right panel, enter the objective, and confirm.
 - **When creating a room:** Under “How to work (optional)”, choose “Start Goal” in “After creation,” enter the objective, then click “Create and start Goal.”
-- **With a command:** Send /goal objective in the composer. The host uses the text as written. If you send only /goal, the host derives an objective from recent messages. If it cannot, it tells you what is missing. Type / at the start of the composer to find Goal commands under “Modes.”
+- **With a command:** Send /goal objective in the composer. The host uses the text as written. If you send only /goal, the host derives an objective from recent messages. If it cannot, it tells you what is missing. Type / at the start of the composer to find Goal commands under “Modes.” While the host is busy, this command queues like a message that @mentions the host and goes out once the host is free; the other commands, such as /goal pause, take effect at once.
 
 ### 2. Set budgets and the idle delay
 

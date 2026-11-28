@@ -120,6 +120,9 @@ function role_tools(context) {
   if (context.window_skill_catalog?.length) tools.push(tool('read_window_skill',
     `读取房主为本窗口选择的技能：${context.window_skill_catalog.map(({ id, description }) => `${id}: ${description}`).join(' / ')}`,
     { id: TEXT }, ['id']));
+  if (context.moss_window_access) tools.push(tool('view_memory', t('读取本窗口的 MEMORY.md。')),
+    tool('append_memory', t('追加本窗口记忆。群里只有房主本人的请求才能修改。'), { text: TEXT }, ['text']),
+    tool('replace_memory', t('替换本窗口记忆。群里只有房主本人的请求才能修改。'), { text: TEXT }, ['text']));
   const answer = { text: { ...TEXT, maxLength: 32000 }, summary: { ...TEXT, maxLength: 1000 }, reply_to: NUMBER,
     ...(context.silent_answer ? { silent: { type: 'boolean', description: '不向渠道发言。text 写给房主看的简短理由。' } } : {}),
     also_request_ids: { type: 'array', items: NUMBER, maxItems: 20, description: '执行中又排队给你、这条回答已一并交付的普通请求编号（read_execution 的 queued_requests），同时关闭；不相关的不要填' },
@@ -434,6 +437,11 @@ async function run_tool(context, call) {
   try { args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments || {}; }
   catch { return { result: { error: '工具参数必须为 JSON 对象' } }; }
   if (!args || typeof args !== 'object' || Array.isArray(args)) return { result: { error: '工具参数必须为 JSON 对象' } };
+  if (context.moss_window_access && ['view_memory', 'append_memory', 'replace_memory'].includes(call.name)) {
+    const { steward_task_memory } = await import('../discussion_launch.mjs');
+    try { return { result: await steward_task_memory(context.home, context.moss_window_access, call.name.split('_')[0], { text: args.text }) }; }
+    catch (error) { return { result: { error: error.message } }; }
+  }
   if (call.name === 'read_window_skill') {
     const skill = context.window_skill_catalog?.find(item => item.id === args.id);
     if (!skill) return { result: { error: 'This skill is not enabled for this window.' } };

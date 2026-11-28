@@ -25,8 +25,8 @@ import { t } from './i18n.js';
  * The per-room grant of what the AI host may do by itself, shared by the new-room form and the room settings page:
  * one box for everything, and the items behind it to tick one by one. Emits the whole `{ items, room_limit }`.
  */
-import { computed } from "vue";
-import { HOST_ITEMS, MAX_HOST_ROOM_LIMIT, normalize_host_permissions } from "../runner/host_permissions.mjs";
+import { computed, ref, watch } from "vue";
+import { HOST_ITEMS, UNLIMITED_HOST_ROOM_LIMIT, normalize_host_permissions } from "../runner/host_permissions.mjs";
 
 const props = defineProps({
   /** The older single switch, read when the room has no itemised permissions yet. */
@@ -49,6 +49,12 @@ const ITEM_TEXTS = {
   create_rooms: [t('新建子房间'), t('从本房间新建房间并在其中分派工作；新房间不能再新建房间')],
 };
 const current = computed(() => edits.get(props.roomId)?.value ?? normalize_host_permissions(props.permissions, props.modelValue));
+// The limit offered when "unlimited" is first unticked.
+const DEFAULT_FINITE_ROOM_LIMIT = 10;
+const unlimited = computed(() => current.value.room_limit === UNLIMITED_HOST_ROOM_LIMIT);
+// The finite limit shown while "unlimited" is ticked and restored when it is unticked.
+const finite_limit = ref(DEFAULT_FINITE_ROOM_LIMIT);
+watch(() => current.value.room_limit, (value) => { if (value !== UNLIMITED_HOST_ROOM_LIMIT) finite_limit.value = value; }, { immediate: true });
 const all = computed(() => current.value.items.length === HOST_ITEMS.length ? true : current.value.items.length ? "indeterminate" : false);
 
 function send(items, room_limit = current.value.room_limit) {
@@ -66,10 +72,10 @@ function toggle(item, checked) {
   send(checked ? [...current.value.items, item] : current.value.items.filter((entry) => entry !== item));
 }
 
-/** The limit is saved once it is a whole number in range; anything else waits for the user to finish typing. */
+/** The limit is saved once it is a whole number of at least 1; anything else waits for the user to finish typing. */
 function write_limit(value) {
   const limit = Number(value);
-  if (Number.isInteger(limit) && limit >= 1 && limit <= MAX_HOST_ROOM_LIMIT) send(current.value.items, limit);
+  if (Number.isInteger(limit) && limit >= 1) send(current.value.items, limit);
 }
 </script>
 
@@ -83,9 +89,10 @@ function write_limit(value) {
       <summary>{{ t('具体权限（已选 {count} / {total}）', { count: current.items.length, total: HOST_ITEMS.length }) }}<UIcon name="i-lucide-chevron-down" /></summary>
       <div v-for="item in HOST_ITEMS" :key="item" class="host-permission-item">
         <UCheckbox :model-value="current.items.includes(item)" :disabled="disabled" :label="ITEM_TEXTS[item][0]" :description="ITEM_TEXTS[item][1]" @update:model-value="toggle(item, $event === true)" />
-        <label v-if="item === 'create_rooms' && current.items.includes(item)" class="host-room-limit"><span>{{ t('最多新建') }}</span>
-          <UInput type="number" size="xs" :min="1" :max="MAX_HOST_ROOM_LIMIT" :model-value="current.room_limit" :disabled="disabled" :aria-label="t('主持人最多新建的房间数')" @update:model-value="write_limit" /><span>{{ t('个房间') }}</span>
-        </label>
+        <div v-if="item === 'create_rooms' && current.items.includes(item)" class="host-room-limit"><span>{{ t('最多新建') }}</span>
+          <UInput type="number" size="xs" :min="1" :model-value="unlimited ? finite_limit : current.room_limit" :disabled="disabled || unlimited" :aria-label="t('主持人最多新建的房间数')" @update:model-value="write_limit" /><span>{{ t('个房间') }}</span>
+          <UCheckbox :model-value="unlimited" :disabled="disabled" :label="t('不限')" :aria-label="t('主持人新建房间数不限')" :ui="{ root: 'items-center' }" @update:model-value="send(current.items, $event ? UNLIMITED_HOST_ROOM_LIMIT : finite_limit)" />
+        </div>
       </div>
     </details>
   </div>

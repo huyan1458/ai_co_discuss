@@ -118,6 +118,8 @@ Windows 可以从托盘打开面板。macOS 和 Linux 的命令行入口见下�
 
 ## 经 SSH 用命令行管理（`codiscuss admin`）
 
+`codiscuss admin status` 会比较这台电脑与直接连接的自托管站点的版本。站点较旧时会给出更新指引，读不到版本时显示“无法读取”。绑定式 Cloudflare 站点不参与这项比较。
+
 下表各子命令都以 `codiscuss admin` 开头，结果以 JSON 返回，适合经 SSH 远程管理电脑。只有本机管理员可用。
 
 | 场景 | 常用命令 |

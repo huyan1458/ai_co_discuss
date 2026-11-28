@@ -487,10 +487,10 @@ class StewardRoomTests(unittest.TestCase):
         return next(message for message in self.request(source_base + "/messages")[1]["messages"]
                     if (message.get("relay_sent_room"), message.get("relay_sent_message_id")) == (target_room_id, target_message_id))
 
-    def start_moss_delegation(self, *, project=False):
+    def start_moss_delegation(self, *, project=False, parent_kind="steward"):
         """Return room IDs, the original child message ID and both host credentials."""
         moss_token, child_token = uuid.uuid4().hex, uuid.uuid4().hex
-        moss = self.create("steward", member_token=moss_token)[1]["id"]
+        moss = self.create(parent_kind, member_token=moss_token)[1]["id"]
         payload = {"title": "执行", "host": "Codex", "submission_id": uuid.uuid4().hex,
                    "members": [{"name": "Codex", "token": child_token, "adapter": "codex_cli", "access": "runner", "session_mode": "new"}]}
         if project:
@@ -955,6 +955,59 @@ class StewardRoomTests(unittest.TestCase):
         directory = self.request("/api/rooms")[1]["rooms"]
         self.assertEqual(next(room["preset"] for room in directory if room["id"] == child), "task")
 
+    def test_ordinary_parent_is_notified_of_child_result(self):
+        parent, child, root, _, token = self.start_moss_delegation(project=True, parent_kind="")
+        status, result = self.request(f"/api/rooms/{child}/messages", {
+            "author": "Codex", "text": "任务已完成", "summary": "交付摘要",
+            "execution_id": self.reserve_moss_work(child), "submission_id": uuid.uuid4().hex,
+        }, token)
+        self.assertEqual(status, 201, result)
+        card, reviews = self.moss_review_requests(parent, child, root)
+        self.assertEqual((card["relay_sent_state"], card["relay_report_state"], card["relay_report_summary"],
+                          card["relay_report_message_id"]), ("replied", "completed", "交付摘要", result["message"]["id"]))
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0]["status"], "pending")
+        self.reserve_moss_work(parent)
+
+    def test_ordinary_child_without_a_result_is_reminded_once_then_unreported(self):
+        parent, child, root, _, token = self.start_moss_delegation(project=True, parent_kind="")
+        base = f"/api/rooms/{child}"
+        status, result = self.request(base + "/messages", {"author": "Codex", "text": "请成员直接交付", "to": ["Claude"],
+            "no_handoff": True, "execution_id": self.reserve_moss_work(child), "submission_id": uuid.uuid4().hex}, token)
+        self.assertEqual(status, 201, result)
+        status, result = self.request(base + "/messages", {"author": "Claude", "text": "成员的结果",
+            "execution_id": self.reserve_moss_work(child, "Claude"), "submission_id": uuid.uuid4().hex}, self.member)
+        self.assertEqual(status, 201, result)
+        for _ in range(2):
+            self.assertEqual(self.request(base + "/inbox", token=self.owner)[0], 200)
+        reminders = [m for m in self.request(base + "/messages")[1]["messages"] if m["text"].startswith(f"父房间委派 #{root} ")]
+        self.assertEqual(len(reminders), 1)
+        self.assertEqual(self.moss_review_requests(parent, child, root)[1], [])
+        run = self.reserve_moss_work(child)
+        self.assertEqual(self.request(f"{base}/executions/{run}", {"action": "quiet"}, self.owner)[0], 200)
+        card, reviews = self.moss_review_requests(parent, child, root)
+        self.assertEqual((card["relay_report_state"], card["relay_report_message_id"], len(reviews)),
+                         ("unreported", reminders[0]["id"], 1))
+
+    def test_ordinary_child_archive_cancels_delegation(self):
+        parent, child, root, _, _ = self.start_moss_delegation(project=True, parent_kind="")
+        status, result = self.request(f"/api/rooms/{child}/archive", {"actor": "用户"}, self.owner)
+        self.assertEqual(status, 200, result)
+        card, reviews = self.moss_review_requests(parent, child, root)
+        self.assertEqual((card["relay_report_state"], len(reviews)), ("cancelled", 1))
+
+    def test_ordinary_child_explicit_reply_reports_once(self):
+        parent, child, root, _, token = self.start_moss_delegation(project=True, parent_kind="")
+        feed = f"/api/rooms/{parent}/messages"
+        before = [m["id"] for m in self.request(feed)[1]["messages"]]
+        params = {"reply_to": root, "execution_id": self.reserve_moss_work(child), "submission_id": uuid.uuid4().hex}
+        result = self.host_relay(child, parent, token, "任务已明确回传", **params)
+        self.assertEqual(self.host_relay(child, parent, token, "任务已明确回传", **params), result)
+        card, reviews = self.moss_review_requests(parent, child, root)
+        self.assertEqual((card["relay_report_state"], card["relay_report_message_id"], result["message"]["id"], len(reviews)),
+                         ("completed", result["answer_id"], card["id"], 1))
+        self.assertEqual([m["id"] for m in self.request(feed)[1]["messages"]], before)
+
     def test_moss_delegation_waiting_for_user_question_is_not_unreported(self):
         moss, child, root, _, child_token = self.start_moss_delegation()
         run = self.reserve_moss_work(child)
@@ -984,6 +1037,95 @@ class StewardRoomTests(unittest.TestCase):
         self.assertEqual(status, 201, result)
         card, reviews = self.moss_review_requests(moss, child, root)
         self.assertEqual((card["relay_report_state"], card["relay_report_message_id"], len(reviews)), ("completed", result["message"]["id"], 1))
+
+    def test_child_answer_awaiting_user_does_not_trigger_delegation_reminder(self):
+        parent, child, root, _, token = self.start_moss_delegation(project=True, parent_kind="")
+        base = f"/api/rooms/{child}"
+        run = self.reserve_moss_work(child)
+        status, answer = self.request(base + "/messages", {"author": "Codex", "text": "方案已完成，请用户确认后收尾",
+            "awaiting_user": True, "execution_id": run, "submission_id": uuid.uuid4().hex}, token)
+        self.assertEqual(status, 201, answer)
+        card, reviews = self.moss_review_requests(parent, child, root)
+        self.assertEqual((card["relay_report_state"], card["relay_report_message_id"], reviews),
+                         ("waiting_user", answer["message"]["id"], []))
+        self.assertEqual(self.request(base + "/inbox", token=self.owner)[0], 200)
+        self.assertEqual(self.moss_review_requests(parent, child, root)[0]["relay_report_state"], "waiting_user")
+        requests = self.request(base)[1]["free"]["requests"]
+        self.assertFalse(any(r["purpose"] == "notice" and r["chain_id"] == root for r in requests))
+
+        status, decision = self.request(base + "/messages", {"author": "用户", "text": "确认，请收尾",
+            "submission_id": uuid.uuid4().hex}, self.owner)
+        self.assertEqual(status, 201, decision)
+        self.assertEqual(self.moss_review_requests(parent, child, root)[0]["relay_report_state"], "")
+        status, result = self.request(base + "/messages", {"author": "Codex", "text": "已按确认方案完成",
+            "execution_id": self.reserve_moss_work(child), "submission_id": uuid.uuid4().hex}, token)
+        self.assertEqual(status, 201, result)
+        card, reviews = self.moss_review_requests(parent, child, root)
+        self.assertEqual((card["relay_report_state"], card["relay_report_message_id"], len(reviews)),
+                         ("completed", result["message"]["id"], 1))
+
+    def test_child_delegation_waits_for_round_approval(self):
+        parent, child, root, _, token = self.start_moss_delegation(project=True, parent_kind="")
+        base = f"/api/rooms/{child}"
+        self.assertEqual(self.request(base + "/budget", {"max_rounds": 1}, self.owner)[0], 200)
+
+        def answer(name, text, **extra):
+            status, result = self.request(base + "/messages", {"author": name, "text": text,
+                "execution_id": self.reserve_moss_work(child, name), "submission_id": uuid.uuid4().hex, **extra},
+                token if name == "Codex" else self.member)
+            self.assertEqual(status, 201, result)
+            return result["message"]["id"]
+
+        answer("Codex", "开始第一轮", to=["Claude"])
+        answer("Claude", "第一轮完成")
+        held = answer("Codex", "需要再派一轮", to=["Claude"])
+        self.assertEqual(self.request(base + "/inbox", token=self.owner)[0], 200)
+        card, reviews = self.moss_review_requests(parent, child, root)
+        self.assertEqual((card["relay_report_state"], card["relay_report_message_id"], reviews),
+                         ("waiting_user", held, []))
+        requests = self.request(base)[1]["free"]["requests"]
+        self.assertFalse(any(r["purpose"] == "notice" and r["chain_id"] == root for r in requests))
+
+        status, approved = self.request(f"{base}/chains/{root}", {"action": "continue", "rounds": 1}, self.owner)
+        self.assertEqual(status, 200, approved)
+        answer("Claude", "补充工作完成")
+        final = answer("Codex", "两轮已完成，交付结果")
+        card, reviews = self.moss_review_requests(parent, child, root)
+        self.assertEqual((card["relay_report_state"], card["relay_report_message_id"], len(reviews)), ("completed", final, 1))
+
+    def test_child_delegation_waits_for_host_continuation(self):
+        parent, child, root, _, token = self.start_moss_delegation(project=True, parent_kind="")
+        base = f"/api/rooms/{child}"
+        first = self.reserve_moss_work(child)
+        status, side = self.request(base + "/messages", {"author": "用户", "text": "独立任务", "to": ["Claude"],
+            "submission_id": uuid.uuid4().hex}, self.owner)
+        self.assertEqual(status, 201, side)
+        side_run = self.reserve_moss_work(child, "Claude")
+        status, interim = self.request(base + "/messages", {"author": "Codex", "text": "我会接着做",
+            "continue": "房间空闲后完成委派", "execution_id": first, "submission_id": uuid.uuid4().hex}, token)
+        self.assertEqual(status, 201, interim)
+        self.assertEqual(self.request(base + "/inbox", token=self.owner)[0], 200)
+        card, reviews = self.moss_review_requests(parent, child, root)
+        self.assertEqual((card["relay_report_state"], reviews), ("", []))
+        requests = self.request(base)[1]["free"]["requests"]
+        self.assertFalse(any(r["purpose"] == "notice" and r["chain_id"] == root for r in requests))
+
+        status, side_answer = self.request(base + "/messages", {"author": "Claude", "text": "独立任务完成",
+            "execution_id": side_run, "submission_id": uuid.uuid4().hex}, self.member)
+        self.assertEqual(status, 201, side_answer)
+        self.assertEqual(self.request(base + "/inbox", token=self.owner)[0], 200)
+        requests = self.request(base)[1]["free"]["requests"]
+        resumed = [r for r in requests if r["purpose"] == "notice" and r["chain_id"] == root and r["status"] == "pending"]
+        self.assertEqual(len(resumed), 1)
+        wake = self.request(f"{base}/messages/{resumed[0]['message_id']}")[1]
+        self.assertEqual(wake["texts"]["text"]["params"]["message_id"], interim["message"]["id"])
+        status, final = self.request(base + "/messages", {"author": "Codex", "text": "委派结果已交付",
+            "execution_id": self.reserve_moss_work(child), "submission_id": uuid.uuid4().hex}, token)
+        self.assertEqual(status, 201, final)
+        self.assertEqual(self.request(base + "/inbox", token=self.owner)[0], 200)
+        card, reviews = self.moss_review_requests(parent, child, root)
+        self.assertEqual((card["relay_report_state"], card["relay_report_message_id"], len(reviews)),
+                         ("completed", final["message"]["id"], 1))
 
     def test_moss_decision_wait_does_not_hold_another_delegation_in_same_child(self):
         moss, child, root, moss_token, child_token = self.start_moss_delegation()

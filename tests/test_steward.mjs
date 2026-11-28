@@ -121,7 +121,7 @@ test('steward defaults are read-only until launch and settings may only change e
   const defaults = steward_defaults(home, settings, home);
   assert.deepEqual(defaults, { adapter: '', model: '', effort: '', project_access: 'full',
     cwd: join(`${home}-workspace`, 'steward'), skills: ['dispatch-analysis', 'share-card'], create_rooms: true, proactive: proactive_settings(),
-    habits: { private: '', group: '' }, windows: {} });
+    habits: { private: '', group: '' }, windows: {}, extra_directories: [] });
   assert.equal(steward_defaults(home, { ...settings, steward: { adapter: 'claude' } }, home).model, 'opus');
   assert.equal(existsSync(defaults.cwd), false);
   assert.deepEqual(steward_settings_patch({ room_id: 'wrong', skills: ['share-card', 'share-card'], effort: '' }), { skills: ['share-card'], effort: '' });
@@ -307,6 +307,8 @@ async function steward_fixture(t, { replacement_blocked = false, selected = true
         rooms.delete(id);
         result = { deleted: true };
       }
+    } else if (room && tail === 'messages?before=0&limit=1' && request.method === 'GET') {
+      result = { messages: room.transcript?.slice(-1) || [] };
     } else if (room && tail === 'messages') {
       requests.push(payload);
       result = { message: { id: requests.length } };
@@ -436,11 +438,13 @@ test('history lists only archived steward rooms and paired devices can delete on
   process.env.DISCUSS_SERVICE_HOME = home;
   t.after(() => { if (previous === undefined) delete process.env.DISCUSS_SERVICE_HOME; else process.env.DISCUSS_SERVICE_HOME = previous; });
   const archived_at = '2026-11-27T12:00:00Z';
-  rooms.set('old', { id: 'old', system_kind: 'steward', archived: true, archived_at, free: { members: [{ adapter: 'claude' }] } });
+  const summary = `最后一句 ${'🧠'.repeat(55)}`;
+  rooms.set('old', { id: 'old', system_kind: 'steward', archived: true, archived_at, free: { members: [{ adapter: 'claude' }] },
+    transcript: [{ text: '旧消息' }, { text: `最后一句\n${'🧠'.repeat(55)}余下不展示` }] });
   rooms.set('current', { id: 'current', system_kind: 'steward', archived: false });
   rooms.set('ordinary', { id: 'ordinary', system_kind: '', archived: true });
   const relay = (action, input) => run_launch_command(relayed_command('https://relay.test', action, input));
-  assert.deepEqual(await relay('steward-history'), { status: 200, body: { rooms: [{ room_id: 'old', archived_at, adapter: 'claude' }] } });
+  assert.deepEqual(await relay('steward-history'), { status: 200, body: { rooms: [{ room_id: 'old', archived_at, adapter: 'claude', summary }] } });
   for (const room_id of ['current', 'ordinary']) {
     await assert.rejects(steward_command(home, 'steward-delete', { room_id }), /已存档|archived/i);
     assert.ok(rooms.has(room_id));
@@ -449,6 +453,25 @@ test('history lists only archived steward rooms and paired devices can delete on
   assert.deepEqual(await relay('steward-delete', { room_id: 'old' }), { status: 200, body: { room_id: 'old', deleted: true } });
   assert.deepEqual(deletes, [{ id: 'old', payload: { actor: '用户', archived_steward_only: true } }]);
   assert.deepEqual((await relay('steward-history')).body, { rooms: [] });
+});
+
+test('changing the main MOSS directory moves its memory without overwriting another file', async t => {
+  const { home } = await steward_fixture(t);
+  const command = (action, input) => steward_command(home, action, input);
+  const original = await command('steward-memory', { action: 'replace', text: '主理人记忆' });
+  const next = join(home, 'next'), occupied = join(home, 'occupied');
+  mkdirSync(next);
+  mkdirSync(occupied);
+  const occupied_file = join(occupied, 'MEMORY.md');
+  writeFileSync(occupied_file, '已有记忆');
+  assert.equal((await command('steward-settings', { cwd: next })).memory_move, 'moved');
+  assert.equal(existsSync(original.path), false);
+  assert.equal((await command('steward-memory', { action: 'view' })).text, '主理人记忆');
+  const conflict = await command('steward-settings', { cwd: occupied });
+  assert.equal(conflict.settings.cwd, occupied);
+  assert.equal(conflict.memory_move, 'target_exists');
+  assert.equal(readFileSync(join(next, 'MEMORY.md'), 'utf8'), '主理人记忆');
+  assert.equal(readFileSync(occupied_file, 'utf8'), '已有记忆');
 });
 
 test('nothing opens or posts until the user chooses software, even with a configured participant', async t => {

@@ -78,7 +78,7 @@ html[data-theme="channel-light"] .markdown-body {
    narrow (portrait) images pack next to each other instead of each starting its own half column. */
 .attachment-reference-end { display: inline-block; white-space: nowrap; }
 .attachment-inline-grid { --inline-image-max-height: 280px; --inline-image-gap: 10px; --inline-image-cap: calc((100% - var(--inline-image-gap)) / 2);
-  display: flex; flex-wrap: wrap; gap: var(--inline-image-gap); align-items: flex-start; margin: .55em 0 .85em; max-width: 100%; }
+  display: flex; flex-wrap: wrap; gap: var(--inline-image-gap); align-items: center; margin: .55em 0 .85em; max-width: 100%; }
 .markdown-body > .attachment-inline-grid:last-child, .markdown-body li > .attachment-inline-grid:last-child, .markdown-body blockquote > .attachment-inline-grid:last-child { margin-bottom: 0; }
 .attachment-image { position: relative; display: block; max-width: 100%; padding: 0; border: 0; border-radius: 8px; overflow: hidden; background: none; cursor: zoom-in; }
 /* --image-width / --image-ratio (web/app.js `attachment_image_style`): the size the site measured, within the limits
@@ -152,16 +152,18 @@ html[data-theme="channel-light"] .markdown-body {
 .attachment-download { display: grid; padding: 0; background: none; border: 0; cursor: pointer; place-items: center; flex-shrink: 0; width: 32px; height: 32px; border-radius: 5px; color: #707b8c; text-decoration: none; }
 .attachment-download svg { width: 18px; height: 18px; }
 .attachment-download:hover { color: #3868d9; background: #edf2fc; }
-/* The same row of icons on every attachment card: on a file card at its right, under a player beside the name, and over
-   an image at its top right, shown while the pointer is on the image (always on touch screens) so it never hides it. */
+/* At most one control on an attachment card (user 2026-11-28, #16463): a "⋯" at the right of a file card and of the name
+   under a player, opening .attachment-menu; an image card has none (its viewer's toolbar has download and the cloud). */
 .attachment-actions { display: flex; flex-shrink: 0; gap: 2px; align-items: center; }
 .attachment-media-bar { display: flex; gap: 8px; align-items: center; justify-content: space-between; min-width: 0; }
 .attachment-media-bar .attachment-download { width: 28px; height: 28px; }
-.attachment-actions.is-overlay { position: absolute; top: 6px; right: 6px; z-index: 1; padding: 2px; border-radius: 7px; background: rgba(15, 17, 23, .62); opacity: 0; transition: opacity .15s; }
-.attachment-actions.is-overlay .attachment-download { width: 28px; height: 28px; color: #f3f5f8; }
-.attachment-actions.is-overlay .attachment-download:hover { color: #fff; background: rgba(255, 255, 255, .16); }
-.attachment-image:hover .attachment-actions.is-overlay, .attachment-image:focus-visible .attachment-actions.is-overlay { opacity: 1; }
-@media (hover: none) { .attachment-actions.is-overlay { opacity: 1; } }
+/* The "⋯" menu (web/app.js open_attachment_menu), over the page beside its button; the channel theme gives it the look of
+   the page's other menus (.channel-menu). */
+.attachment-menu { position: fixed; z-index: 1100; display: grid; min-width: 150px; padding: 4px; border: 1px solid #dfe3ea; border-radius: 10px; background: #fff; box-shadow: 0 8px 28px #0000001c; }
+.attachment-menu button { display: block; width: 100%; padding: 7px 10px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; font-size: 13px; text-align: left; cursor: pointer; white-space: nowrap; }
+.attachment-menu button:hover, .attachment-menu button:focus-visible { background: #edf2fc; outline: none; }
+.attachment-menu button[aria-disabled="true"] { opacity: .55; cursor: progress; }
+html[data-theme^="channel"] .attachment-menu button:hover, html[data-theme^="channel"] .attachment-menu button:focus-visible { background: var(--channel-ghost-hover, #ffffff14); }
 .channel-sending-message .attachment-actions { display: none; }
 /* A cloud space file played (or shown) over the page from a link the site signs when it is opened (web/app.js
    `open_cloud_player`): the media fills what the window leaves below the title bar; a click outside it or Esc closes. */

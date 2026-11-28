@@ -2,6 +2,7 @@ FROM python:3.13-slim
 
 WORKDIR /app
 COPY server.py ./server.py
+COPY package.json ./package.json
 COPY backend ./backend
 COPY LICENSE docs/THIRD_PARTY_NOTICES.md ./
 COPY web ./web

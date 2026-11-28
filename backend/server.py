@@ -138,8 +138,11 @@ MACHINE_COMMAND_POLL_SECONDS = 0.5
 DIRECTORY_OPERATIONS = ("move", "folder", "detach")
 # Local entry commands for external members: the owner's invites (room credential) and this computer's invited records.
 INVITE_COMMANDS = ("guest-invite", "room-invite", "room-invites", "room-invite-revoke")
-STEWARD_COMMANDS = ("steward", "steward-settings", "steward-request", "steward-history", "steward-delete", "steward-duty", "steward-mute", "steward-renew")
+STEWARD_COMMANDS = ("steward", "steward-settings", "steward-request", "steward-history", "steward-delete", "steward-duty",
+                    "steward-mute", "steward-renew", "steward-window-clear", "steward-memory")
 STEWARD_PROACTIVE_TEMPLATE = "steward_proactive"
+MOSS_WINDOW_KINDS = ("steward", "steward_private", moss_window_messages.GROUP_KIND)
+NEW_WINDOW_TOKEN_HEADER = "X-Discussion-New-Token"
 STEWARD_MEMBER_LIMIT = Text("平台主理人房间只能有一名成员，不能新增或邀请成员")
 INVITED_COMMANDS = ("invited-list", "invited-join", "invited-trust", "invited-ai", "invited-pause", "invited-approve", "invited-refuse",
                     "invited-lend", "invited-leave", "invited-remove", "invited-room")
@@ -526,6 +529,16 @@ def _hide_question(request, boundary, reader):
     request.setdefault("field_notes", {})["source_question"] = boundary_note(boundary)
 
 
+def product_version():
+    """Read the optional product version from the package beside the server."""
+    try:
+        manifest = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    version = manifest.get("version") if isinstance(manifest, dict) else None
+    return version if isinstance(version, str) else ""
+
+
 def utc_now():
     """Return the current UTC timestamp in ISO format."""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -788,6 +801,9 @@ PARENT_ROOM = """SELECT p.id FROM room_links l JOIN rooms p ON p.id=l.other_room
 
 def steward_archived_at(connection, room_id):
     """Read when the current archive period began, or null if no archive event was recorded."""
+    cleared = connection.execute("SELECT archived_at FROM moss_window_clears WHERE previous_room_id=?", (room_id,)).fetchone()
+    if cleared:
+        return cleared[0]
     row = connection.execute("""SELECT strftime('%Y-%m-%dT%H:%M:%fZ',at/1000.0,'unixepoch') FROM room_events
         WHERE room_id=:room_id AND kind='api.write' AND json_extract(data,'$.path')='/archive'
           AND id>COALESCE((SELECT MAX(id) FROM room_events WHERE room_id=:room_id
@@ -814,13 +830,14 @@ def require_room(connection, room_id):
     room["archived"], room["detached"], room["pinned"] = bool(directory[0]), bool(directory[1]), bool(directory[2])
     room["system_kind"] = directory["system_kind"]
     if room["system_kind"] == moss_window_messages.GROUP_KIND:
-        window = connection.execute("SELECT channel,chat_id FROM moss_windows WHERE room_id=?", (room_id,)).fetchone()
+        window = connection.execute("""SELECT channel,chat_id FROM moss_windows WHERE room_id=:room
+            UNION ALL SELECT channel,chat_id FROM moss_window_clears WHERE previous_room_id=:room""", {"room": room_id}).fetchone()
         room["window"] = dict(window) if window else None
     task = connection.execute("SELECT source_window_id,source_message_id FROM moss_task_rooms WHERE room_id=?", (room_id,)).fetchone()
     room["preset"] = "task" if task else ""
     if task and task["source_window_id"]:
         room.update(dict(task))
-    if room["system_kind"] in ("steward", "steward_private") and room["archived"]:
+    if room["system_kind"] in MOSS_WINDOW_KINDS and room["archived"]:
         room["archived_at"] = steward_archived_at(connection, room_id)
     room["folder_id"] = connection.execute("SELECT folder_id FROM room_folder_assignments WHERE room_id=?", (room_id,)).fetchone()[0]
     # The number the next sent file takes, so the composer shows `[图片 #n]` as it will be saved. Queued messages post
@@ -1239,8 +1256,10 @@ def list_rooms(connection, params=None, *, include_group_windows=False, exclude_
         LEFT JOIN room_owner_reads reads ON reads.room_id=rooms.id {where}
         GROUP BY rooms.id ORDER BY rooms.created_at, rooms.id""", {"now": int(time.time()), "submission_id": identifier})
     directory = {row["room_id"]: dict(row) for row in connection.execute("SELECT * FROM room_directory")}
-    windows = {row["room_id"]: {"channel": row["channel"], "chat_id": row["chat_id"]}
-               for row in connection.execute("SELECT room_id,channel,chat_id FROM moss_windows")} if include_group_windows else {}
+    windows = ({row["room_id"]: {"channel": row["channel"], "chat_id": row["chat_id"]}
+                for row in connection.execute("""SELECT room_id,channel,chat_id FROM moss_windows
+                   UNION ALL SELECT previous_room_id,channel,chat_id FROM moss_window_clears WHERE channel IS NOT NULL""")}
+               if include_group_windows else {})
     assignments = {row["room_id"]: row["folder_id"] for row in connection.execute("SELECT room_id,folder_id FROM room_folder_assignments")}
     # Only the public part of a share link, expired ones too (the share site keeps them renewable until the operator
     # purges them); the manage token stays behind the owner-only share-link read.
@@ -1844,6 +1863,18 @@ def move_folder(connection, folder_id, payload):
     return {"folders": ordered, "uncategorized_position": uncategorized_position}
 
 
+def archive_room_work(connection, room_id):
+    """Stop delivery and pause the active discussion before setting the archive flag."""
+    session = current_session(connection, room_id, active_only=True)
+    if session and session["status"] == "active":
+        from .session_room import cancel_session_work
+        cancel_session_work(connection, session["id"], "房间已归档")
+        connection.execute("UPDATE discussion_sessions SET status='paused' WHERE id=?", (session["id"],))
+        connection.execute("UPDATE session_pauses SET paused_at=? WHERE session_id=?", (int(time.time()), session["id"]))
+        connection.execute("UPDATE session_state SET revision=revision+1 WHERE session_id=?", (session["id"],))
+    stop_room_work(connection, room_id, "房间已归档", "archived")
+
+
 def manage_room(connection, room_id, action, payload, *, automatic_archive=False):
     """Manage one room; a watcher archive takes effect only if its idle deadline still applies."""
     begin_write(connection)
@@ -1900,20 +1931,14 @@ def manage_room(connection, room_id, action, payload, *, automatic_archive=False
             raise ValueError(Text('title 内容为空或超过 80 字'))
         connection.execute("UPDATE rooms SET title=? WHERE id=?", (title, room_id))
     elif action in ("archive", "restore"):
+        if action == "restore" and connection.execute("SELECT 1 FROM moss_window_clears WHERE previous_room_id=?", (room_id,)).fetchone():
+            raise FileExistsError(Text("清空后的旧对话不能恢复为当前窗口"))
         if action == "restore" and room["archived"] and room["system_kind"] == "steward":
             require_no_active_steward(connection)
         if action == "restore" and room["archived"] and room["system_kind"] == "steward_private":
             require_no_active_steward_private(connection)
         if action == "archive":
-            session = current_session(connection, room_id, active_only=True)
-            if session and session["status"] == "active":
-                from .session_room import cancel_session_work
-                cancel_session_work(connection, session["id"], "房间已归档")
-                connection.execute("UPDATE discussion_sessions SET status='paused' WHERE id=?", (session["id"],))
-                connection.execute("UPDATE session_pauses SET paused_at=? WHERE session_id=?", (int(time.time()), session["id"]))
-                connection.execute("UPDATE session_state SET revision=revision+1 WHERE session_id=?", (session["id"],))
-            # An archived room is read-only: nothing it still owes may be delivered or answered later.
-            stop_room_work(connection, room_id, "房间已归档", "archived")
+            archive_room_work(connection, room_id)
         connection.execute("UPDATE room_directory SET archived=?,archive_after_days=0,archive_set_at='' WHERE room_id=?",
                            (int(action == "archive"), room_id))
     elif action == "auto-destroy":
@@ -1928,8 +1953,8 @@ def manage_room(connection, room_id, action, payload, *, automatic_archive=False
             raise ValueError(Text('自动存档只能设为 {choices} 天（0 为不自动存档）', choices="/".join(map(str, AUTO_ARCHIVE_DAYS))))
         connection.execute("UPDATE room_directory SET archive_after_days=?,archive_set_at=? WHERE room_id=?", (days, utc_now(), room_id))
     elif action == "delete":
-        if payload.get("archived_steward_only") is True and (room["system_kind"] != "steward" or not room["archived"]):
-            raise FileExistsError(Text('只能删除已存档的平台主理人房间'))
+        if payload.get("archived_steward_only") is True and (room["system_kind"] not in MOSS_WINDOW_KINDS or not room["archived"]):
+            raise FileExistsError(Text("只能删除已存档的 MOSS 房间"))
         # The page confirms in its own dialog; a caller that names the title must name it right.
         if "confirm_title" in payload and payload.get("confirm_title") != room["title"]:
             raise ValueError(Text('请输入完整房间名称确认删除'))
@@ -2524,6 +2549,67 @@ def create_room(connection, payload, control_token="", *, delegation=None):
     save_room_access(connection, room_id, control_token, members, {"host": settings["host"], "created_at": utc_now()})
     sync_participants(connection, room_id)
     return {**require_room(connection, room_id), "duplicate": False, "submission_id": identifier}
+
+
+def checked_window_clear(connection, room_id, payload, new_token):
+    """Validate and fingerprint the new conversation's credentials for safe retries."""
+    submission = submission_value(payload.get("submission_id"))
+    members = member_values(payload.get("members"))
+    if len(members) != 1 or members[0]["access"] != "runner" or members[0]["session_mode"] != "new":
+        raise ValueError(Text("清空窗口须提供一位使用新会话的托管成员"))
+    control = token_hash(new_token)
+    member = members[0]
+    member_hash = token_hash(member["token"])
+    old_hashes = {row[0] for row in connection.execute("""SELECT control_hash FROM room_modes WHERE room_id=?
+        UNION ALL SELECT token_hash FROM room_members WHERE room_id=?""", (room_id, room_id))}
+    if not control or control == member_hash or control in old_hashes or member_hash in old_hashes:
+        raise ValueError(Text("清空窗口须使用与旧房不同的新房控制凭据和成员凭据"))
+    signature = json.dumps([submission, control, member_hash, member["name"], member["adapter"]], ensure_ascii=False)
+    return submission, member, hashlib.sha256(signature.encode()).hexdigest()
+
+
+def clear_moss_window(connection, room_id, payload, new_token):
+    """Archive a conversation and replace its current window in one write transaction."""
+    begin_write(connection)
+    old = connection.execute("""SELECT r.title,r.goal,d.archived,d.pinned,d.system_kind,t.background,t.boundaries
+        FROM rooms r JOIN room_directory d ON d.room_id=r.id LEFT JOIN topic_settings t ON t.room_id=r.id WHERE r.id=?""",
+                             (room_id,)).fetchone()
+    if not old or old["system_kind"] not in MOSS_WINDOW_KINDS:
+        raise ValueError(Text("只有 MOSS 窗口可以清空对话"))
+    submission, member, request_hash = checked_window_clear(connection, room_id, payload, new_token)
+    prior = connection.execute("SELECT * FROM moss_window_clears WHERE previous_room_id=?", (room_id,)).fetchone()
+    receipt = {"previous_room_id": room_id, "submission_id": submission}
+    if prior:
+        if prior["request_hash"] != request_hash or not prior["room_id"]:
+            raise FileExistsError(Text("这个窗口已清空，请打开当前窗口再试"))
+        return {**require_room(connection, prior["room_id"]), **receipt, "duplicate": True}
+    if old["archived"]:
+        raise FileExistsError(Text("只能清空当前的 MOSS 窗口"))
+    if old["pinned"]:
+        raise FileExistsError(Text('已固定的房间不能存档或销毁，请先取消固定'))
+    if connection.execute("SELECT 1 FROM room_creations WHERE submission_id=?", (submission,)).fetchone():
+        raise FileExistsError(Text('该建房提交编号已被其他内容使用'))
+    window = connection.execute("SELECT channel,chat_id FROM moss_windows WHERE room_id=?", (room_id,)).fetchone()
+    if old["system_kind"] == moss_window_messages.GROUP_KIND and not window:
+        raise FileExistsError(Text("只能清空当前的 MOSS 窗口"))
+    create = {key: old[key] or "" for key in ("title", "goal", "background", "boundaries", "system_kind")}
+    create.update(host=member["name"], members=[member], submission_id=submission)
+    limits = connection.execute("SELECT max_rounds,max_minutes,execution_minutes FROM discussion_limits WHERE room_id=?",
+                                (room_id,)).fetchone()
+    if limits:
+        create["limits"] = dict(limits)
+    if window:
+        create["window"] = dict(window)
+        connection.execute("DELETE FROM moss_windows WHERE room_id=?", (room_id,))
+    archive_room_work(connection, room_id)
+    connection.execute("UPDATE room_directory SET archived=1,archive_after_days=0,archive_set_at='' WHERE room_id=?", (room_id,))
+    room = create_room(connection, create, new_token)
+    channel, chat_id = tuple(window) if window else (None, None)
+    connection.execute("""INSERT INTO moss_window_clears(previous_room_id,room_id,submission_id,request_hash,channel,chat_id,archived_at)
+        VALUES(?,?,?,?,?,?,?)""", (room_id, room["id"], submission, request_hash, channel, chat_id, utc_now()))
+    moss_results.reconcile_delegations(connection, room_id)
+    connection.moss_updates.add(room["id"])
+    return {**room, **receipt}
 
 
 def message_values(payload):
@@ -3795,9 +3881,10 @@ def append_free_message(connection, room, payload, actor):
         check_relay(connection, room_id, payload["relay"])
     check_message_references(connection, room_id, expected)
     check_message_attachments(connection, room_id, submitted_by, identifiers)
-    # `/goal` and `/discuss` are commands: checked before saving, never queued, and not routed to members.
+    # `/goal` and `/discuss` are commands: checked before saving and not routed to members. A start wakes the host, so it
+    # queues as a message to the host would (user 2026-11-28, #16666); the other subcommands act at once and never queue.
     mode_command = check_mode_command(connection, room_id, payload) if actor == "用户" and not payload.get("relay") else None
-    waiting = queue_split(connection, room_id, payload) if actor == "用户" and not mode_command else None
+    waiting = queue_split(connection, room_id, payload) if actor == "用户" and (not mode_command or mode_command[1] == "start") else None
     if waiting == "all":
         return {**enqueue(connection, room_id, payload), "queue": queue_view(connection, room_id)}
     if waiting:
@@ -4048,7 +4135,7 @@ def relay_submission_key(target, submission):
 
 
 def send_new_host_relay(connection, host, room, payload, execution_id):
-    """Track new MOSS delegations and their decision relays without altering ordinary room messages."""
+    """Track new parent-to-child delegations and their decision relays."""
     source, target = host["room_id"], room["id"]
     expects_reply = payload["relay"].get("expect", "reply") == "reply"
     if expects_reply and moss_results.is_child_delegation(connection, source, target):
@@ -4065,14 +4152,15 @@ def send_moss_delegation(connection, host, room, payload, execution_id):
     result = append_room_message(connection, room, payload, "用户")
     receipt = save_relay_receipt(connection, host["room_id"], dict(target_room_id=target, host=incoming["host"],
         member=host["name"], text=payload["text"], submission_id=relay_submission_key(target, submission),
-        target_submission_id=submission, target_message_id=(result.get("message") or {}).get("id"), queued_id=result.get("queued")))
+        target_submission_id=submission, target_message_id=(result.get("message") or {}).get("id"),
+        queued_id=result.get("queued"), interrupted=result.get("interrupted", False)))
     if connection.execute("INSERT OR IGNORE INTO moss_delegations(message_id) VALUES(?)", (receipt["message_id"],)).rowcount:
         moss_results.register_rework(connection, receipt["message_id"], host["id"], target, execution_id)
     return result
 
 
 def post_moss_report(connection, host, payload, execution_id, delegation):
-    """Treat an explicit child reply as a bound child answer, not a second owner message in MOSS."""
+    """Treat an explicit child reply as a bound child answer, not a second owner message in the parent."""
     child = delegation["child"]
     key = relay_submission_key(delegation["parent"], payload["submission_id"])
     answer = {"execution_id": execution_id, "text": payload["text"], "reply_to": delegation["root"],
@@ -6579,7 +6667,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             limit = attachment_limit_mib(self.server.database)
             return self.respond({"limit_mib": limit, **object_storage_limits(connection, self.server.database, limit)})
         if parts == ["api", "health"] and method == "GET":
-            return self.respond({"ok": True})
+            return self.respond({"ok": True, "version": product_version()})
         if parts[:2] == ["api", "admin"]:
             return self.handle_admin_api(connection, parts, method)
         if parts in (["api", "analytics"], ["api", "analytics", "moss"]) and method == "GET":
@@ -6718,6 +6806,14 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             connection.commit()
             return self.respond(result)
         self.refuse_read_only(parts, method)
+        if parts[3:] == ["window-clear"] and method == "POST":
+            if self.headers.get(ACTING_MEMBER_HEADER):
+                raise PermissionError(Text("需要本房间的控制凭据"))
+            self.admin_as_owner(connection, room_id)
+            require_owner(connection, room_id, self.headers.get("X-Discussion-Token", ""))
+            result = clear_moss_window(connection, room_id, self.read_payload(), self.headers.get(NEW_WINDOW_TOKEN_HEADER, ""))
+            connection.commit()
+            return self.respond(result, 200 if result["duplicate"] else 201)
         if parts[3:] == ["search"] and method == "GET":
             return self.respond(self.search_rooms(connection, params, room_id))
         if parts[3:] == ["window-wake"] and method == "POST":

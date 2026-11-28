@@ -123,6 +123,16 @@ watch([lookup_key, nearby], async ([key, visible], _, on_cleanup) => {
 const deployable = (file) => /\.html?$/i.test(file.name);
 const deploy_file = (file) => open_deploy(bridge, { room_id: props.roomId, message_id: props.message.id, execution_id: props.message.execution_id || 0, member: props.message.author, file });
 const open_file = (file) => file_preview.open?.(file.path, directories.value[file.root] || "", file.root, file);
+/**
+ * The card's "⋯" menu, as on a message attachment's card (user 2026-11-28, #16463, #16487): preview, download, and for a
+ * page a new tab. Publishing a page keeps its own button beside the "⋯".
+ */
+const file_menu = (file) => [[
+  { label: t("预览"), icon: "i-lucide-eye", onSelect: () => open_file(file) },
+  { label: t("下载"), icon: "i-lucide-download", onSelect: () => download_file(file) },
+  ...(/\.html?$/i.test(file.name) ? [{ label: t("在新标签页打开"), icon: "i-lucide-square-arrow-out-up-right", onSelect: () => open_tab(file) }] : []),
+]];
+
 /** Save the file to this device as the file page does (away from the computer, a large one through the cloud space). */
 async function download_file(file) {
   try { await bridge.download_project_entry(props.roomId, file); }
@@ -180,15 +190,12 @@ onBeforeUnmount(() => observer?.disconnect());
           <small>{{ t('项目文件 · {path}', { path: file.path }) }}</small>
         </span>
       </button>
-      <!-- One row of same-sized icon buttons: look (preview, new tab), then, set apart, publish (user 2026-11-26, #12393). -->
+      <!-- Publishing a page keeps its own button; everything else is in the "⋯", at the right as on an attachment card. -->
       <div class="answer-file-actions">
-        <UTooltip :text="t('预览')"><button type="button" class="attachment-download" :aria-label="t('在文件预览中打开 {value1}', { value1: file.path })" @click="open_file(file)"><UIcon name="i-lucide-eye" /></button></UTooltip>
-        <UTooltip :text="t('下载')"><button type="button" class="attachment-download" :aria-label="t('下载 {name}', { name: file.name })" @click="download_file(file)"><UIcon name="i-lucide-download" /></button></UTooltip>
-        <UTooltip v-if="/\.html?$/i.test(file.name)" :text="t('在新标签页打开')"><button type="button" class="attachment-download" :aria-label="t('在新标签页打开 {value1}', { value1: file.name })" @click="open_tab(file)"><UIcon name="i-lucide-square-arrow-out-up-right" /></button></UTooltip>
-        <template v-if="deployable(file)">
-          <span class="answer-file-divider" aria-hidden="true"></span>
-          <UTooltip :text="t('部署为网站')"><button type="button" class="attachment-download answer-file-deploy" :aria-label="t('把 {value1} 部署为网站', { value1: file.name })" @click="deploy_file(file)"><UIcon name="i-lucide-rocket" /></button></UTooltip>
-        </template>
+        <UTooltip v-if="deployable(file)" :text="t('部署为网站')"><button type="button" class="attachment-download answer-file-deploy" :aria-label="t('把 {value1} 部署为网站', { value1: file.name })" @click="deploy_file(file)"><UIcon name="i-lucide-rocket" /></button></UTooltip>
+        <UDropdownMenu :items="file_menu(file)" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
+          <button type="button" class="attachment-download attachment-more" aria-haspopup="menu" :aria-label="t('{name} 的更多操作', { name: file.name })" :title="t('{name} 的更多操作', { name: file.name })"><UIcon name="i-lucide-ellipsis" /></button>
+        </UDropdownMenu>
       </div>
     </div>
   </div>
@@ -205,9 +212,9 @@ onBeforeUnmount(() => observer?.disconnect());
 .answer-file:hover { background: color-mix(in srgb, currentColor 4%, transparent); }
 .answer-file .attachment-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .answer-file-actions { display: flex; flex: none; align-items: center; gap: 2px; }
-.answer-file .attachment-download { width: 30px; height: 30px; border-radius: 7px; font-size: 17px; transition: color .12s, background-color .12s; }
+/* The same size as an attachment card's "⋯" (markdown.css .attachment-download), so both sit at the same place. */
+.answer-file .attachment-download { font-size: 18px; transition: color .12s, background-color .12s; }
 .answer-file .attachment-download:focus-visible { outline: 2px solid #5865f2; outline-offset: 1px; }
-.answer-file-divider { width: 1px; height: 16px; margin: 0 4px; background: color-mix(in srgb, currentColor 16%, transparent); }
 /* Deploying publishes the page, so its button takes the deploy card's accent when pointed at. */
 .answer-file .answer-file-deploy:hover { color: #6366f1; background: color-mix(in srgb, #6366f1 12%, transparent); }
 </style>

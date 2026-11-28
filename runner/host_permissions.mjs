@@ -6,8 +6,9 @@
 export const HOST_LEGACY_ITEMS = ['execution', 'member_config', 'project_access', 'roster', 'pacing', 'workflows'];
 /** Every item; `create_rooms` is newer than the single switch, so an old room never has it until the owner ticks it. */
 export const HOST_ITEMS = [...HOST_LEGACY_ITEMS, 'create_rooms'];
-export const DEFAULT_HOST_ROOM_LIMIT = 3;
-export const MAX_HOST_ROOM_LIMIT = 20;
+/** `room_limit: 0` lets the host create any number of rooms; it is also the default. */
+export const UNLIMITED_HOST_ROOM_LIMIT = 0;
+export const DEFAULT_HOST_ROOM_LIMIT = UNLIMITED_HOST_ROOM_LIMIT;
 
 /** The item each `host-control` action needs; actions not listed only read and are always allowed. */
 export const HOST_ACTION_ITEMS = {
@@ -25,7 +26,7 @@ const ITEM_LABELS = { execution: '处理执行问题', member_config: '调整成
   pacing: '推进方式', workflows: '工作流', create_rooms: '新建房间' };
 
 /**
- * The permissions a stored value means, with unknown items dropped and the limit kept in range.
+ * The permissions a stored value means, with unknown items dropped and the limit at least 1 (0 stays: no limit).
  * @param {object} [value] A stored `host_permissions`.
  * @param {boolean} [legacy_flag] The older `host_workflows`, used only when `value` is absent.
  * @returns {{ items: string[], room_limit: number }}
@@ -33,7 +34,8 @@ const ITEM_LABELS = { execution: '处理执行问题', member_config: '调整成
 export function normalize_host_permissions(value, legacy_flag = false) {
   const listed = Array.isArray(value?.items) ? value.items : legacy_flag ? HOST_LEGACY_ITEMS : [];
   const limit = Number.isInteger(value?.room_limit) ? value.room_limit : DEFAULT_HOST_ROOM_LIMIT;
-  return { items: HOST_ITEMS.filter(item => listed.includes(item)), room_limit: Math.max(1, Math.min(limit, MAX_HOST_ROOM_LIMIT)) };
+  const room_limit = limit === UNLIMITED_HOST_ROOM_LIMIT ? limit : Math.max(1, limit);
+  return { items: HOST_ITEMS.filter(item => listed.includes(item)), room_limit };
 }
 
 /** A room configuration's host permissions. */
@@ -42,8 +44,8 @@ export const host_permissions = config => normalize_host_permissions(config?.hos
 /** Whether the owner lets this room's host do what `item` covers. */
 export const host_allowed = (config, item) => host_permissions(config).items.includes(item);
 
-/** How many rooms this room's host may create from it. */
-export const host_room_limit = config => host_permissions(config).room_limit;
+/** How many rooms this room's host may create from it; Infinity when the owner set no limit. */
+export const host_room_limit = config => host_permissions(config).room_limit || Infinity;
 
 /** The same permissions without one item, e.g. a room the host created cannot create rooms itself. */
 export const without_host_item = (permissions, item) => ({ ...permissions, items: permissions.items.filter(entry => entry !== item) });

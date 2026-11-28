@@ -4833,7 +4833,6 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       <UButton icon="i-lucide-arrow-down" color="neutral" variant="outline" :aria-label="t('回到最新消息')" :title="follow_tail && !send_clipped ? t('已在最新消息') : t('回到最新消息')" :disabled="follow_tail && !send_clipped" class="channel-latest-button" @click="return_to_latest" />
     </div>
     <div ref="composer_dock" class="channel-composer-dock"><div v-if="view.share || is_group_window || view.destroying.includes(view.room?.id)" class="channel-composer-column channel-share-composer" :class="{ 'is-group-window': is_group_window }">
-      <div v-if="is_group_window" class="channel-quota-alert"><AccountQuotas pill /></div>
       <UChatPrompt model-value="" disabled :autofocus="false" :rows="1" :placeholder="view.share ? t('这是只读分享，不能在这里发消息') : is_group_window ? t('这个窗口的消息来自群聊，不能在这里发消息') : t('房间正在销毁，不能再发消息')" :aria-label="t('留言正文')" variant="outline" color="neutral" class="channel-composer" :ui="{ base: 'channel-editor', footer: 'channel-composer-footer' }">
         <template #footer>
           <template v-if="view.share">
@@ -4893,9 +4892,6 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       </UPopover>
       <WeixinFailureNotice :room="room" />
       <QuestionCard v-if="room.free?.questions?.length" :questions="room.free.questions" />
-      <!-- Phones hide the note line under the box; there the same entry sits in one fixed line above it, the same height
-           whether or not an account runs low, its details in a popover (#15829, layout stability). -->
-      <div class="channel-quota-alert"><AccountQuotas pill /></div>
       <!-- The queue tray stays tucked behind the box's top edge, not in the float above: detached, it read as a
            second box over the messages (user #15911). -->
       <QueuedMessages v-if="room.free?.queued_messages" :queue="room.free.queued_messages" :room-id="room.id" />
@@ -4963,6 +4959,8 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
           </template>
           <template v-else>
             <label class="channel-attach-button"><UIcon name="i-lucide-paperclip" class="size-4" aria-hidden="true" /><input type="file" multiple class="channel-attach-input" :aria-label="t('添加附件')" :title="t('图片、PDF 或其他文件 · 每个最多 {limit} MiB', { limit: view.attachment_limit_mib })" @click="open_attachment_picker" @change="pick_attachments"></label>
+            <!-- Phones only (the note line under the box carries it on wider screens): the account rings beside the clip (#16430, #16432). -->
+            <span class="channel-quota-ring"><AccountQuotas ring /></span>
             <UTooltip v-if="speech_ready" :text="broadcast.on.value ? t('关闭语音播报') : t('语音播报：新回复自动朗读摘要')"><UButton type="button" icon="i-lucide-radio" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-broadcast-button" :class="{ 'is-on': broadcast.on.value }" :aria-pressed="broadcast.on.value" :aria-label="broadcast.on.value ? t('关闭语音播报') : t('开启语音播报')" @click="broadcast.toggle()" /></UTooltip>
             <UTooltip :text="ENTER_SENDS ? t('语音输入 · 也可按住空格说话') : t('按住说话，或轻点开始')"><UButton type="button" icon="i-lucide-mic" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-voice-mic" :aria-label="t('语音输入')" @pointerdown="voice_press.pointerdown" @click="voice_press.click" @contextmenu.prevent /></UTooltip>
             <UButton type="button" icon="i-lucide-arrow-up" color="neutral" size="sm" class="channel-primary-button channel-round-button channel-send" :aria-label="t('发送')" :title="ENTER_SENDS ? t('发送 Enter · 换行 Shift + Enter') : t('发送')" :disabled="!has_draft" @click="send" />
@@ -4984,6 +4982,15 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
    than the window's (2026-11-28: at the far right it looked stray); it stays put whatever the pills beside it show. */
 .channel-latest-anchor { grid-area: 2 / 2 / 3 / 3; align-self: end; justify-self: center; z-index: 4; display: flex; justify-content: flex-end; width: 100%; max-width: var(--channel-reading-width); padding: 0 max(16px, calc(var(--message-inset-end, 16px) - var(--message-action-gap, 0px) - var(--message-action-width, 0px) / 2 - 16px)) 12px 16px; pointer-events: none; }
 .channel-latest-anchor > * { pointer-events: auto; }
+/* A bright arrow so the key does not read as disabled, lifted clear of the quota line above the composer. */
+.channel-latest-anchor { padding-bottom: 16px; }
+.channel-latest-anchor :deep(.channel-latest-button) { color: var(--ui-text-highlighted); }
+/* Phones: a fingertip-sized key. */
+@media (max-width: 700px) {
+  .channel-latest-anchor { padding-bottom: 20px; }
+  .channel-latest-anchor :deep(.channel-latest-button) { width: 40px; height: 40px; }
+  .channel-latest-anchor :deep(.channel-latest-button > [data-slot="leadingIcon"]) { width: 20px; height: 20px; }
+}
 .channel-filter-summary { gap: 8px; }
 .channel-filter-description { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; block-size: 2lh; }
 .channel-filter-count { display: grid; flex: none; inline-size: 13ch; white-space: nowrap; font-variant-numeric: tabular-nums; }

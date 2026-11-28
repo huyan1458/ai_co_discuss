@@ -1,10 +1,11 @@
 <script setup>
-import { computed, onBeforeUnmount, provide, ref } from "vue";
+import { computed, onBeforeUnmount, provide, ref, watch } from "vue";
 import { MotionConfig } from "motion-v";
 import { useToast } from "@nuxt/ui/composables";
 import { en, zh_cn } from "@nuxt/ui/locale";
 import { locale, t } from "./i18n.js";
 import { use_discussion } from "./use-discussion.js";
+import { version_mismatch_notice } from "./version-notice.js";
 import ChannelWorkspace from "./ChannelWorkspace.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 
@@ -15,6 +16,8 @@ const NOTICE_LEVELS = {
   warning: { color: "warning", icon: "i-lucide-triangle-alert", duration: 6000 },
   info: { color: "info", icon: "i-lucide-info", duration: 4000 },
 };
+// The version reminder asks for an action outside this page, so it stays longer than an ordinary warning.
+const VERSION_NOTICE_DURATION_MS = 15000;
 
 // The one switch for motion, whatever the system's reduced-motion preference says: it drives motion-v here and, through
 // html[data-motion], every CSS animation and transition (channel.css). Hand-rolled springs (effort slider, limit wheel)
@@ -75,6 +78,13 @@ function show_notice({ detail: { level, message, duration, actions, id } }) {
 }
 document.addEventListener("discuss:notice", show_notice);
 onBeforeUnmount(() => document.removeEventListener("discuss:notice", show_notice));
+
+// A self-hosted site and the connected computer on different versions: a rare state, so it is a warning notice when the
+// computer's settings arrive rather than a line kept on screen. It only reminds; nothing is blocked.
+watch(() => discussion.view.value.launch?.computer_version || "", (computer_version) => {
+  const message = version_mismatch_notice(__APP_VERSION__, computer_version);
+  if (message) show_notice({ detail: { level: "warning", message, duration: VERSION_NOTICE_DURATION_MS } });
+}, { immediate: true });
 
 // Undo notices use the same toaster as every other notice (2026-11-16 user request: one notice bar to learn).
 // Closing one by its countdown, its ×, or "查看" lets the action go ahead; "撤销" takes it back. A newer notice for the

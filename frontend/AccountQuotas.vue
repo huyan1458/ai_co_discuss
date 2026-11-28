@@ -12,7 +12,9 @@ import { computed, inject, ref } from "vue";
 import { t } from "./i18n.js";
 import { cell_text, line_age, ordered_lines, PINNED_LINES, quota_lines, reset_time } from "./quota.js";
 
-const props = defineProps({ pill: Boolean, account: { type: String, default: "" } });
+// `ring` (phones, #16430, #16432): a button in the message box's tool row, two coloured rings for the first account in
+// the owner's order (outer 7d, inner 5h), a dot when another account runs low; the same table opens on a tap.
+const props = defineProps({ pill: Boolean, ring: Boolean, account: { type: String, default: "" } });
 const { view, bridge } = inject("discussion");
 const lines = computed(() => quota_lines(view.value).filter((line) => !props.account || line.account === props.account));
 const ordered = computed(() => props.account ? lines.value : ordered_lines(view.value, lines.value));
@@ -25,6 +27,14 @@ const line_name = (line) => line.group ? short_group(line.group) : line.name;
 const line_text = (line) => line.balance ? `${line_name(line)} ${line.balance.amount} ${line.balance.currency}`.trim()
   : `${line_name(line)} 5h ${cell_text(line.five)}，7d ${cell_text(line.seven)}`;
 const label = computed(() => t("账号额度：{value1}", { value1: pinned.value.map(line_text).join("，") }));
+const RING = { outer: 7, inner: 4.2 };
+const arc = (radius, window) => {
+  const length = 2 * Math.PI * radius;
+  return `${length * Math.min(Number.isFinite(window?.used) ? window.used : 0, 1)} ${length}`;
+};
+const first = computed(() => ordered.value[0] || null);
+const others_low = computed(() => ordered.value.slice(1).reduce((worst, line) => (worst === "error" || line.level === "error") ? "error" : worst || line.level, ""));
+const ring_label = computed(() => first.value ? t("账号额度：{value1}", { value1: line_text(first.value) }) : t("账号额度"));
 const level_of = (window) => (window?.used >= 1 ? "error" : window?.used >= 0.8 ? "warn" : "");
 const reset_title = (window) => (window?.resets_at ? t("{time} 重置", { time: reset_time(window.resets_at) }) : undefined);
 const reset_short = (window) => (window?.resets_at ? reset_time(window.resets_at) : "");
@@ -64,8 +74,18 @@ function move_by_key(line, step) {
 </script>
 
 <template>
-  <UPopover v-if="pill && lines.length" :content="{ side: 'top', align: 'end', sideOffset: 6 }">
-    <button type="button" class="account-quota-pill" :aria-label="label">
+  <UPopover v-if="(pill || ring) && lines.length" :content="{ side: 'top', align: ring ? 'start' : 'end', sideOffset: 6 }">
+    <button v-if="ring" type="button" class="account-quota-ring" :aria-label="ring_label">
+      <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
+        <template v-for="(window, place) in { outer: first?.seven, inner: first?.five }" :key="place">
+          <circle class="account-quota-ring-track" cx="9" cy="9" :r="RING[place]" :class="{ 'is-open': window?.open }" />
+          <circle v-if="Number.isFinite(window?.used)" class="account-quota-ring-fill" :class="level_of(window) && `is-${level_of(window)}`" cx="9" cy="9" :r="RING[place]"
+            :stroke-dasharray="arc(RING[place], window)" transform="rotate(-90 9 9)" />
+        </template>
+      </svg>
+      <i v-if="others_low" class="context-meter-dot" :class="`is-${others_low}`" aria-hidden="true" />
+    </button>
+    <button v-else type="button" class="account-quota-pill" :aria-label="label">
       <UIcon name="i-lucide-gauge" aria-hidden="true" />
       <!-- Both windows, fixed (user #15954); their labels once, as a table's header would (#15913). -->
       <span v-if="pinned.some((line) => !line.balance)" class="account-quota-legend">5h / 7d</span>
@@ -142,6 +162,16 @@ function move_by_key(line, step) {
 .account-quota-pill b.is-warn, .account-quota-table .is-warn { color: var(--ui-warning); }
 .account-quota-pill b.is-error, .account-quota-table .is-error { color: var(--ui-error); }
 @media (pointer: coarse) { .account-quota-pill { min-height: 32px; } }
+/* The phone's button: outer ring 7d, inner 5h, green while there is room, amber from 80%, red when used up; a dashed
+   track where there is no such limit. 32px to tap, like the icons beside it. */
+.account-quota-ring { position: relative; display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: none; cursor: pointer; }
+.account-quota-ring:hover, .account-quota-ring[aria-expanded="true"] { background: var(--ui-bg-elevated); }
+.account-quota-ring-track { fill: none; stroke: var(--ui-border-accented); stroke-width: 2px; }
+.account-quota-ring-track.is-open { stroke-dasharray: 1.5 2; }
+.account-quota-ring-fill { fill: none; stroke: var(--ui-success); stroke-width: 2px; stroke-linecap: round; }
+.account-quota-ring-fill.is-warn { stroke: var(--ui-warning); }
+.account-quota-ring-fill.is-error { stroke: var(--ui-error); }
+.account-quota-ring > .context-meter-dot { position: absolute; top: 6px; right: 5px; }
 /* The panel: one table, one line per account (#16200). */
 .account-quota-panel { width: min(380px, 100vw - 24px); padding: 10px 12px; font-size: 12px; line-height: 18px; color: var(--ui-text-muted); }
 .account-quota-panel-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin-bottom: 6px; }

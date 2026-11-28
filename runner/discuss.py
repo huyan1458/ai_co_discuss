@@ -1664,31 +1664,33 @@ def connection_refused(error):
 
 
 ENTRY_KEY_VARIABLE = "DISCUSS_ENTRY_KEY_FILE"
+ENTRY_PORT_VARIABLE = "DISCUSS_ENTRY_PORT"
 ENTRY_KEY_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 ENTRY_NONCE_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
-def owner_key_file(url):
-    """The owner's own site key file for a request to the owner's port, when that site runs protected (hosting on).
-
-    Used only when the environment names no key file: the owner's command line in a terminal (runner/entry_client.mjs).
-    """
-    home = Path(os.getenv("DISCUSS_SERVICE_HOME") or Path.home() / ".codiscuss")
-    path = home / "local" / "site-key.json"
-    if not path.is_file():
-        return ""
+def local_entry_port(home):
+    """Return the port of the protected instance, falling back to its service settings."""
+    value = os.getenv(ENTRY_PORT_VARIABLE, "")
+    if value.isascii() and value.isdecimal() and 0 < int(value) <= 65535:
+        return int(value)
     try:
-        port = int(json.loads((home / "local-settings.json").read_text(encoding="utf-8")).get("port") or 8765)
+        return int(json.loads((home / "local-settings.json").read_text(encoding="utf-8")).get("port") or 8765)
     except (OSError, ValueError, TypeError, AttributeError):
-        port = 8765
-    return str(path) if (urlsplit(url).port or 80) == port else ""
+        return 8765
 
 
-def entry_key(url=""):
-    """This instance's key when entry protection is configured, '' when it is not; an unusable key stops the request."""
-    path = os.getenv(ENTRY_KEY_VARIABLE) or (owner_key_file(url) if url else "")
-    if not path:
+def entry_key(url):
+    """Load the key only for its protected loopback port. An unusable configured key stops the request."""
+    home = Path(os.getenv("DISCUSS_SERVICE_HOME") or Path.home() / ".codiscuss")
+    target = urlsplit(url)
+    port = target.port or (443 if target.scheme == "https" else 80)
+    if target.hostname not in LOOPBACK_HOSTS:
+        return ""
+    fallback = home / "local" / "site-key.json"
+    path = os.getenv(ENTRY_KEY_VARIABLE) or (fallback if fallback.is_file() else "")
+    if not path or port != local_entry_port(home):
         return ""
     try:
         key = json.loads(Path(path).read_text(encoding="utf-8")).get("key")
@@ -1711,7 +1713,7 @@ def open_protected(url, method, data, headers, timeout, key):
     drops after it, ends the attempt instead of sending the request on a new, unverified connection.
     """
     parts = urlsplit(url)
-    connection = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
+    connection = http.client.HTTPConnection(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80), timeout=timeout)
     connection.auto_open = 0
     connection.connect()
     nonce = secrets.token_hex(16)
@@ -1780,7 +1782,7 @@ def send_request(plan, url, timeout, headers=None):
               "User-Agent": f"AI-CoDiscuss-CLI/{VERSION}", **(headers or {})}
     request = Request(url, data=data, method=plan.method, headers=fields)
     # A protected instance on this computer is reached only through the handshake; nothing falls back to a plain request.
-    key = entry_key(url) if urlsplit(url).hostname in LOOPBACK_HOSTS else ""
+    key = entry_key(url)
     deadline = time.monotonic() + REFUSED_RETRY_SECONDS
     while True:
         try:
@@ -2222,10 +2224,13 @@ def run(args, registry):
     try:
         prepare_creation_access(args, site, plan)
         # A member started outside the service's environment learns its instance's key file from the task's access file.
-        key_file = load_access(args).get("entry_key_file")
+        access = load_access(args)
+        key_file = access.get("entry_key_file")
         if isinstance(key_file, str) and key_file and not os.getenv(ENTRY_KEY_VARIABLE):
             os.environ[ENTRY_KEY_VARIABLE] = key_file
-        access = load_access(args)
+            port = access.get("entry_port")
+            if type(port) is int and 0 < port <= 65535:
+                os.environ[ENTRY_PORT_VARIABLE] = str(port)
         if access.get("transport") == "external":
             # The member-scope routes answer in their own shape (子Task1 CONTRACT §3); it is passed on as is.
             result = external_send(plan, access, timeout)

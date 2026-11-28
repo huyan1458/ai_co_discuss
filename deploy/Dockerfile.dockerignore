@@ -1,10 +1,10 @@
 *
 !server.py
+!package.json
 !backend/
 backend/**
-!backend/__init__.py
-!backend/server.py
-!backend/runtime.py
+!backend/*.py
+!backend/attachment_policy.json
 !backend/schema.sql
 !backend/migrations/
 !backend/migrations/*.sql

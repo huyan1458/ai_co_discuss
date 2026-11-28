@@ -25,7 +25,17 @@ import { t } from "./i18n.js";
 const emit = defineEmits(["submit", "cancel"]);
 const { view, bridge, is_running, act } = inject("discussion");
 const EXPERT_CONTAINER = "new-expert-modes";
-const experts = Object.keys(bridge.identities).filter((name) => name !== "用户");
+const platforms = Object.keys(bridge.identities).filter((name) => name !== "用户");
+// The official row's order is the user's (user 2026-11-29, #16674): it orders the chips and decides quick creation's host.
+const experts_order = computed(() => view.value.launch.create_preferences?.platform_order || []);
+const experts = computed(() => {
+  const rank = (name) => { const index = experts_order.value.indexOf(name); return index < 0 ? Infinity : index; };
+  return [...platforms].sort((first, second) => rank(first) - rank(second));
+});
+/** Save a dragged official order, keeping platforms the row did not show in their place after it. */
+function reorder_experts(order) {
+  bridge.write_create_preferences({ platform_order: [...order, ...experts.value.filter((name) => !order.includes(name))] });
+}
 const field_id = (key) => `new-room-${key}`;
 const value = (key) => view.value.fields[field_id(key)] ?? "";
 const write = (key, next) => bridge.write_field(field_id(key), next);
@@ -296,7 +306,7 @@ function configure_platform(value) {
   }
   configuring.value = bridge.platform_of(value.startsWith(PRESET_PREFIX) ? value.slice(PRESET_PREFIX.length) : value);
 }
-const library_items = computed(() => [...experts.map((name) => ({ value: name, name: bridge.default_name(name), ...bridge.identities[name],
+const library_items = computed(() => [...experts.value.map((name) => ({ value: name, name: bridge.default_name(name), ...bridge.identities[name], sortable: true,
   disabled: !bridge.launch_clients[name], title: library_description(name), aria_label: t("添加 {name} 实例", { name }), ...unconfigured_chip(name) })),
   ...view.value && bridge.expert_presets().map((preset, index) => ({ value: PRESET_PREFIX + preset.name, name: preset.label || preset.name, ...bridge.identities[bridge.platform_of(preset.name)],
     separated: index === 0, title: preset.description || t("专家预设"), aria_label: t("添加预设 {name}", { name: preset.label || preset.name }), removable: true, ...unconfigured_chip(preset.name) })),
@@ -401,7 +411,7 @@ async function quick_create() {
   let added = "";
   if (!selected_names.value.length) {
     // The same readiness the create button checks, so the chosen expert can actually start (also through a paired computer).
-    added = experts.find((item) => bridge.launch_clients[item] && (bridge.default_launch_entry(item), bridge.launch_ready(item))) || "";
+    added = experts.value.find((item) => bridge.launch_clients[item] && (bridge.default_launch_entry(item), bridge.launch_ready(item))) || "";
     if (!added) return bridge.notify("error", t("还没有可直接唤醒的 AI：请先配置本机 AI 的接入"));
     add_expert(added);
     await nextTick();
@@ -451,7 +461,7 @@ const summary = computed(() => {
       <section class="create-section">
         <h3><span>2</span>{{ t("谁来参与") }}</h3>
         <PlatformConfigDialog v-model="configuring" />
-        <RosterAdd ref="library" :label="t('添加 AI')" :items="library_items" @add="add_expert" @configure="configure_platform" @remove="remove_preset" />
+        <RosterAdd ref="library" :label="t('添加 AI')" :primary-label="t('官方')" :items="library_items" @add="add_expert" @configure="configure_platform" @remove="remove_preset" @reorder="reorder_experts" />
         <div class="create-expert-io">
           <UDropdownMenu :items="expert_items" :ui="{ content: 'channel-menu' }"><UButton :label="t('导入导出专家')" icon="i-lucide-arrow-down-up" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
           <input :ref="expert_inputs.md" type="file" accept=".md,text/markdown" hidden @change="read_expert('md', $event)" />
@@ -516,7 +526,7 @@ const summary = computed(() => {
       <div class="create-footer-row">
         <span class="create-summary" :class="{ 'is-blocked': blocker }" :title="blocker || summary" role="status"><UIcon v-if="blocker" name="i-lucide-circle-alert" />{{ blocker ? t("还差：{reason}", { reason: blocker }) : selected_names.length || driven ? summary : "" }}</span>
         <UButton class="create-cancel" :label="t('取消')" color="neutral" variant="ghost" @click="emit('cancel')" />
-        <UButton icon="i-lucide-zap" :label="t('快速创建')" color="neutral" variant="soft" :title="t('自动填房间名、加入第一位官方专家并直接创建；房间 1 天没有新消息就自动存档')" :disabled="is_running('create')" @click="quick_create" />
+        <UButton class="channel-primary-button" icon="i-lucide-zap" :label="t('快速创建')" :title="t('自动填房间名、加入第一位官方专家并直接创建；房间 1 天没有新消息就自动存档')" :disabled="is_running('create')" @click="quick_create" />
         <UButton type="submit" form="create-discussion-form" class="channel-primary-button" :icon="launching ? 'i-lucide-play' : 'i-lucide-plus'" :label="discussing ? t('创建并开启讨论') : goal ? t('创建并开启 Goal') : automatic ? t('创建并连接') : t('创建协作房间')" :disabled="submit_disabled" :loading="is_running('create')" />
       </div>
     </footer>

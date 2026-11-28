@@ -3,8 +3,9 @@ import { computed, inject, onMounted, reactive, ref } from "vue";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import HelpTip from "./HelpTip.vue";
-import ModelEffortPicker from "./ModelEffortPicker.vue";
+import ExtraDirectoriesField from "./ExtraDirectoriesField.vue";
 import MossGroupFields from "./MossGroupFields.vue";
+import MossSoftwareCard from "./MossSoftwareCard.vue";
 import MossWindowSettings from "./MossWindowSettings.vue";
 import ProjectDirectoryField from "./ProjectDirectoryField.vue";
 import RosterAdd from "./RosterAdd.vue";
@@ -51,20 +52,14 @@ function set_soft(patch) {
   if (window_mode.value === "private") draft.value = { ...draft.value, private: { ...(draft.value.private || {}), ...patch } };
   else draft.value = { ...draft.value, ...patch };
 }
-const candidates = computed(() => [...adapters.value.values()].map(item => ({ ...item, selected: item.value === soft.value.adapter })));
-const card_platform = computed(() => adapters.value.get(soft.value.adapter)?.platform || adapter_profile(soft.value.adapter)?.platform);
-// Choosing MOSS's software is one pick, not adding members (#15658): a single-choice row in the new-room chips' look, then a
-// card with the software and its model; model and effort stay at the software's defaults unless 高级 is opened.
-const chosen = computed(() => adapters.value.get(soft.value.adapter) || null);
-// The profile the model list is read with: this computer's software settings for the platform, with MOSS's own choice
-// over them, as the expert card reads a preset's (choosing other software clears model and strength back to its defaults).
-const moss_profile = computed(() => ({ ...(view.value.launch.profiles?.[card_platform.value] || {}), adapter: soft.value.adapter, model: soft.value.model || "", effort: soft.value.effort || "" }));
+// 主理人's platform: the model list the groups' rows read, and whether a software change starts a new session.
+const card_platform = computed(() => adapters.value.get(draft.value.adapter)?.platform || adapter_profile(draft.value.adapter)?.platform);
 // 主理人's own fields go to `steward-settings` as they are; the private chat's go there as `private` with only what changed
 // (its `cwd` and `room_id` are the computer's); each group's go one by one through `group-settings` (#16072).
 const OWN_FIELDS = new Set(["private", "windows"]);
 const changed = computed(() => saved.value ? Object.fromEntries(Object.entries(draft.value)
   .filter(([key, value]) => !OWN_FIELDS.has(key) && JSON.stringify(value) !== JSON.stringify(saved.value[key]))) : {});
-const PRIVATE_FIELDS = ["adapter", "model", "effort", "project_access", "skills"];
+const PRIVATE_FIELDS = ["adapter", "model", "effort", "project_access", "skills", "extra_directories"];
 const private_changes = computed(() => {
   const now = draft.value.private || {}, before = saved.value?.private || {};
   return Object.fromEntries(PRIVATE_FIELDS.filter((field) => JSON.stringify(now[field] ?? "") !== JSON.stringify(before[field] ?? "")).map((field) => [field, now[field] ?? ""]));
@@ -118,7 +113,7 @@ function set_hours(edge, value) { if (value) set_proactive({ active_hours: { ...
 const shown_duties = computed(() => duties.value.filter((item) => !dropped_duties.has(item.id)));
 const shown_mutes = computed(() => mutes.value.filter((item) => !dropped_mutes.has(item.id)));
 
-const dirty = computed(() => Object.keys(changed.value).length > 0 || Object.keys(private_changes.value).length > 0 || window_patches.value.length > 0
+const dirty = computed(() => Object.keys(changed.value).length > 0 || Object.keys(private_changes.value).length > 0 || window_patches.value.length > 0 || memory_changed.value
   || spawn_changed.value || dropped_duties.size > 0 || dropped_mutes.size > 0);
 // The private chat's project access: read-only by default, 自动 when the owner raises it; separate from 主理人's (§12.1).
 const PRIVATE_ACCESS = [{ value: "read", label: t("只读") }, { value: "auto", label: t("自动") }];
@@ -155,7 +150,8 @@ async function load_group_today() {
 async function load_history() {
   const reading = ++history_read;
   try {
-    const { rooms } = await bridge.local_request("steward-history", {});
+    // Each window lists only what was cleared out of it (`window` as for its memory, #16590).
+    const { rooms } = await bridge.local_request("steward-history", window_param.value);
     if (reading === history_read) history.value = rooms.filter(room => !deleted_history.has(room.room_id));
   } catch (error) { if (reading === history_read) bridge.notify("error", error.message); }
 }
@@ -163,8 +159,15 @@ async function load_history() {
 function history_label(room) {
   const adapter = adapter_profile(room.adapter);
   const date = room.archived_at ? new Date(room.archived_at).toLocaleString(locale) : "";
-  return [adapter ? t(adapter.label) : room.adapter, date, room.room_id].filter(Boolean).join(" · ");
+  // The software, when it was put away and its last words (`summary`, #16648); the room number is in the tooltip.
+  return [adapter ? t(adapter.label) : room.adapter, date, room.summary].filter(Boolean).join(" · ");
 }
+// What became of 主理人's MEMORY.md when its working directory changed (`memory_move`, #16648); only a move that did not
+// finish is worth a word.
+const MEMORY_MOVE_NOTICES = {
+  target_exists: () => t("工作目录已换，新目录里原本就有 MEMORY.md，两份都保留，旧目录的记忆没有搬过去。"),
+  source_retained: () => t("记忆已复制到新的工作目录，但旧目录里的 MEMORY.md 没能删除。"),
+};
 
 async function open_history_room(room_id) {
   try { await bridge.show_steward_room(room_id); emit("done"); }
@@ -177,7 +180,7 @@ async function delete_history_room() {
   if (!room_id || deleting_history.has(room_id)) return;
   deleting_history.add(room_id);
   try {
-    await bridge.local_request("steward-delete", { room_id });
+    await bridge.local_request("steward-delete", { room_id, ...window_param.value });
     deleted_history.add(room_id);
     history.value = history.value?.filter(room => room.room_id !== room_id) ?? null;
   } catch (error) { bridge.notify("error", error.message); }
@@ -194,21 +197,41 @@ async function load() {
     group_skills.value = status.group_skills || [];
   } catch (error) { bridge.notify("error", error.message); }
 }
+// Each window's MEMORY.md (#16489): read when the dialog opens, written with 保存, at most `limit` bytes (20 KB).
+const MEMORY_LIMIT = 20 * 1024;
+const memory = ref(null);
+const window_param = computed(() => props.window ? { window: props.window } : {});
+async function load_memory() {
+  try {
+    const result = await bridge.local_request("steward-memory", { action: "view", ...window_param.value });
+    memory.value = { text: result.text || "", saved: result.text || "", limit: result.limit || MEMORY_LIMIT, error: "" };
+  } catch (error) { memory.value = { text: "", saved: "", limit: MEMORY_LIMIT, error: error.message }; }
+}
+const memory_bytes = computed(() => new TextEncoder().encode(memory.value?.text || "").length);
+const memory_changed = computed(() => Boolean(memory.value && !memory.value.error && memory.value.text !== memory.value.saved));
+const memory_over = computed(() => Boolean(memory.value && memory_bytes.value > memory.value.limit));
+const kilobytes = (bytes) => (bytes / 1024).toFixed(bytes < 10240 ? 1 : 0);
+// 清空对话: this window's conversation goes to 旧对话 and MOSS starts a new session; settings, folders and memory stay.
+const clear_confirm = ref(false);
+async function clear_window() {
+  try {
+    const result = await bridge.local_request("steward-window-clear", window_param.value);
+    emit("done");
+    if (result?.room_id) await bridge.show_steward_room(result.room_id);
+    bridge.notify("info", t("已开始新对话，原来的对话在“旧对话”里"));
+  } catch (error) { bridge.notify("error", error.message); }
+}
 // The skills a group may be given (`steward.group_skills`, `[{id, platform}]`); a group's own choice is in its `skills`.
 const group_skills = ref([]);
 const form = ref(null);
 onMounted(async () => {
   if (window_mode.value === "group") load_group_today();
-  if (!props.choosing && !window_mode.value) load_history();
+  if (!props.choosing) load_history();
+  if (!props.choosing) load_memory();
   await load();
   // Opened from the window list's "+": straight to the group list.
   if (props.focus === "windows") requestAnimationFrame(() => form.value?.querySelector(".moss-windows-settings")?.scrollIntoView({ block: "start" }));
 });
-
-function choose_adapter(adapter) {
-  if (adapter === soft.value.adapter) return;
-  set_soft({ adapter, model: "", effort: "" });
-}
 
 /** A group's name for messages: its window's room title (an open group has one), else its number. */
 function group_title(key, chat_id) {
@@ -272,10 +295,16 @@ async function save() {
       saved.value = { ...settings, windows: saved.value.windows };
       skills.value = status.skills;
       busy = Boolean(status.busy);
+      if (MEMORY_MOVE_NOTICES[status.memory_move]) bridge.notify("warning", MEMORY_MOVE_NOTICES[status.memory_move]());
       if (Object.hasOwn(patch, "skills")) document.dispatchEvent(new Event("discuss:steward-skills-changed"));
     }
     // A group that was not saved keeps the dialog open with its edits; everything else is already saved.
     if (!await save_windows()) return;
+    if (memory_changed.value) {
+      const text = memory.value.text;
+      try { await bridge.local_request("steward-memory", { action: "replace", text, ...window_param.value }); memory.value = { ...memory.value, saved: text }; }
+      catch (error) { bridge.notify("error", t("记忆没有保存：{error}", { error: error.message })); return; }
+    }
     if (roster) {
       bridge.write_create_preferences(roster, { persisted: true });
       if (spawn.value === proposed) spawn.value = null;
@@ -297,25 +326,10 @@ async function save() {
   <section class="steward-settings">
     <div class="steward-settings-body" :class="{ 'is-choosing': choosing }">
     <form v-if="saved" ref="form" class="steward-settings-form" @submit.prevent="submit">
-      <!-- 主理人's and the private chat's software: the same choice row and card for both (#16079). -->
+      <!-- 主理人's and the private chat's software: the same card as a group's (#16079, #16489). -->
       <section v-if="window_mode !== 'group'" class="steward-group">
         <h4 v-if="!choosing">{{ t("软件") }}</h4>
-        <div v-if="(choosing || changing_software || (window_mode === 'private' && !soft.adapter)) && candidates.length" class="steward-software-choices" role="radiogroup" :aria-label="t('选择 MOSS 软件')">
-          <button v-for="item in candidates" :key="item.value" type="button" role="radio" :aria-checked="item.selected" :class="{ 'is-selected': item.selected }" @click="choose_adapter(item.value)">
-            <UAvatar :src="item.icon" :text="item.initials" size="2xs" class="channel-avatar" :class="item.style" /><span>{{ item.name }}</span>
-          </button>
-        </div>
-        <p v-else-if="choosing && view.launch.available" class="fine-print">{{ t("这台电脑还没有配置可用的 AI 软件。") }}</p>
-        <div v-if="chosen" class="steward-software-card">
-          <div class="steward-software-name"><UAvatar :src="chosen.icon" :text="chosen.initials" size="sm" class="channel-avatar" :class="chosen.style" /><strong>{{ chosen.name }}</strong></div>
-          <!-- The expert card's own model list, refresh and strength (#15717): one way to choose a model across the site. -->
-          <ModelEffortPicker v-if="card_platform" :key="soft.adapter" :name="card_platform" :profile="moss_profile" portable
-            @model="set_soft({ model: $event === '__default__' ? '' : String($event || '').trim(), effort: '' })"
-            @effort="set_soft({ effort: $event })" @reset="set_soft({ model: '', effort: '' })" />
-        </div>
-        <!-- Before a pick, the card's slot holds the hint at the card's size, so 开始对话 does not move (#15841). -->
-        <div v-if="choosing && candidates.length && !draft.adapter" class="steward-software-card is-empty"><p class="steward-software-hint">{{ t("先选一个软件") }}</p></div>
-        <UButton v-if="!choosing && !changing_software && chosen" class="justify-self-start" icon="i-lucide-arrow-left-right" :label="t('更换软件')" size="xs" color="neutral" variant="soft" @click="changing_software = true" />
+        <MossSoftwareCard v-model:changing="changing_software" :value="soft" :choosing="choosing" @update="set_soft" />
       </section>
       <!-- The private chat's own settings (§12.1, §12.3): how it talks and which skills it gets; platform skills stay with 主理人. -->
       <template v-if="window_mode === 'private'">
@@ -325,6 +339,10 @@ async function save() {
             <button v-for="item in PRIVATE_ACCESS" :key="item.value" type="button" role="radio" :aria-checked="(soft.project_access || 'read') === item.value"
               :class="{ 'is-selected': (soft.project_access || 'read') === item.value }" @click="set_soft({ project_access: item.value })">{{ item.label }}</button>
           </div>
+        </section>
+        <section class="steward-group">
+          <h4>{{ t("其他目录") }}<HelpTip :text="t('私聊里的 MOSS 按上面的项目权限读写这些目录。')" /></h4>
+          <ExtraDirectoriesField :model-value="soft.extra_directories || []" @update:model-value="set_soft({ extra_directories: $event })" />
         </section>
         <section class="steward-group">
           <h4>{{ t("说话方式") }}</h4>
@@ -339,12 +357,14 @@ async function save() {
         </section>
       </template>
       <!-- A group's own settings, the same fields as its row in 聊天窗口. -->
-      <MossGroupFields v-else-if="window_mode === 'group'" :value="group_draft" :used-today="group_today.used_today" :tasks-today="group_today.tasks_used_today"
+      <MossGroupFields v-else-if="window_mode === 'group'" v-model:changing-software="changing_software" :value="group_draft" :used-today="group_today.used_today" :tasks-today="group_today.tasks_used_today"
         :adapter="draft.adapter" :platform="card_platform || ''" :skills="group_skills" @update="set_group" />
       <template v-if="!choosing && !window_mode">
         <section class="steward-group">
           <h4>{{ t("工作目录") }}</h4>
           <ProjectDirectoryField v-model="draft.cwd" compact />
+          <!-- Other folders, the room settings' own rows (#16489); MOSS works in them at its project access. -->
+          <ExtraDirectoriesField :model-value="draft.extra_directories || []" @update:model-value="draft = { ...draft, extra_directories: $event }" />
         </section>
         <section class="steward-group">
           <h4>{{ t("新建房间") }}<HelpTip :text="t('关闭后 MOSS 不能建房，也不能给其他房间传话。')" /></h4>
@@ -401,8 +421,24 @@ async function save() {
             :model-value="draft.skills?.includes(skill.id)" @update:model-value="allow_skill(skill.id, $event)" />
         </section>
       </template>
+      <!-- Every window's own memory and a fresh start, the same in all three (#16489). -->
+      <template v-if="!choosing">
+        <section class="steward-group">
+          <h4>{{ t("记忆") }}<HelpTip :text="window_mode === 'group' ? t('这个窗口的 MEMORY.md：MOSS 需要时读取，换脑、清空、换软件都不影响它。群里只有你本人的消息能让它写入，以免别人留下长期有效的话。') : t('这个窗口的 MEMORY.md：MOSS 需要时读取，换脑、清空、换软件都不影响它。')" /></h4>
+          <!-- While it is read, the same box and size line stand empty, so nothing below moves when it arrives. -->
+          <template v-if="!memory?.error">
+            <UTextarea :model-value="memory?.text ?? ''" :disabled="!memory" :rows="4" autoresize :maxrows="14" class="w-full steward-memory" :placeholder="memory ? t('还没有记忆。MOSS 会把需要长期记住的事写在这里，你也可以直接写。') : t('读取中…')" :aria-label="t('记忆')" @update:model-value="memory = { ...memory, text: $event }" />
+            <small class="steward-memory-size" :class="{ 'is-over': memory_over }">{{ memory_over ? t("{used} KB，超过上限 {limit} KB，删减后才能保存", { used: kilobytes(memory_bytes), limit: kilobytes(memory.limit) }) : t("{used} / {limit} KB", { used: kilobytes(memory_bytes), limit: kilobytes(memory?.limit ?? MEMORY_LIMIT) }) }}</small>
+          </template>
+          <p v-else class="fine-print">{{ t("读不到记忆：{error}", { error: memory.error }) }}</p>
+        </section>
+        <section class="steward-group">
+          <h4>{{ t("清空对话") }}</h4>
+          <UButton class="justify-self-start" icon="i-lucide-eraser" :label="t('清空对话')" size="xs" color="neutral" variant="soft" @click="clear_confirm = true" />
+        </section>
+      </template>
       <div class="steward-settings-actions">
-        <UButton type="submit" :label="choosing ? t('开始对话') : t('保存')" :loading="saving" :disabled="!draft.adapter || (!choosing && !dirty)" />
+        <UButton type="submit" :label="choosing ? t('开始对话') : t('保存')" :loading="saving" :disabled="!draft.adapter || (!choosing && !dirty) || memory_over" />
         <UButton v-if="!choosing" color="neutral" variant="ghost" :label="t('取消')" :disabled="saving" @click="emit('done')" />
       </div>
     </form>
@@ -418,17 +454,18 @@ async function save() {
       <USkeleton class="h-8 w-24" :class="{ 'justify-self-center': choosing }" />
     </div>
     </div>
-    <section v-if="!choosing && !window_mode" class="steward-group steward-history">
+    <section v-if="!choosing" class="steward-group steward-history">
       <h4>{{ t("旧对话") }}</h4>
       <p v-if="visible_history && !visible_history.length" class="fine-print">{{ t("没有存档的 MOSS 对话") }}</p>
       <ul v-else-if="visible_history" class="grid gap-2">
         <li v-for="room in visible_history" :key="room.room_id" class="flex flex-wrap items-center gap-2">
-          <span class="grow">{{ history_label(room) }}</span>
+          <span class="grow steward-history-label" :title="room.room_id">{{ history_label(room) }}</span>
           <UButton :label="t('打开')" color="neutral" variant="soft" size="xs" @click="open_history_room(room.room_id)" />
           <UButton :label="t('删除')" color="error" variant="ghost" size="xs" @click="history_target = room" />
         </li>
       </ul>
     </section>
+    <ConfirmDialog v-model:open="clear_confirm" :title="t('清空对话')" :description="t('这个窗口的对话会移入“旧对话”，MOSS 换一个新会话重新开始；设置、目录和记忆都保留。旧对话可以在“旧对话”里打开或彻底删除。')" :confirm-label="t('清空')" @confirm="clear_window" />
     <ConfirmDialog v-model:open="switch_confirm" :title="t('更换软件')" :description="t('更换 MOSS 软件会开始新的 AI 会话，原有对话记录会保留。')" @confirm="save" />
     <ConfirmDialog :open="Boolean(history_target)" :title="t('删除 MOSS 旧对话')" :description="t('这会永久删除该对话的历史记录，不能撤销。')"
       :confirm-label="t('删除')" danger @update:open="!$event && (history_target = null)" @confirm="delete_history_room" />
@@ -440,10 +477,11 @@ async function save() {
 /* The first choice shows whole: no box of its own to scroll, the page scrolls if the window is short (#15841). */
 .steward-settings-body.is-choosing { block-size: auto; overflow: visible; scrollbar-gutter: auto; }
 .is-choosing .steward-settings-form { gap: 14px; }
-.is-choosing .steward-software-card { min-block-size: 168px; }
+.is-choosing :deep(.steward-software-card) { min-block-size: 168px; }
 .steward-settings-form { display: grid; gap: 18px; padding-top: 4px; }
 .steward-group { display: grid; gap: 8px; min-width: 0; }
 .steward-group > h4 { margin: 0; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }
+.steward-history-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .steward-history { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--ui-border-muted); }
 .steward-settings-actions { display: flex; gap: 8px; }
 /* One pick among the configured software: the new-room chips' pill look, the chosen one filled (#15658). */
@@ -472,6 +510,9 @@ async function save() {
 .steward-software-card :deep(.expert-card-defaults:hover:not(:disabled)) { color: var(--channel-accent); }
 .steward-software-card :deep(.expert-card-defaults:disabled) { opacity: .4; }
 .steward-software-hint { margin: 0; color: var(--ui-text-muted); font-size: 13px; }
+.steward-memory :deep(textarea) { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; }
+.steward-memory-size { justify-self: end; color: var(--ui-text-dimmed); font-size: 12px; font-variant-numeric: tabular-nums; }
+.steward-memory-size.is-over { color: var(--ui-error); }
 .steward-spawn-members { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .steward-spawn-members li { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 2px 4px 2px 6px; border-radius: 8px; background: color-mix(in srgb, var(--ui-text) 4%, transparent); font-size: 13px; }
 .steward-spawn-members li > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -60,6 +60,8 @@ const NPM_PACKAGE = 'ai_co_discuss';
 const LATEST_URL = `https://registry.npmjs.org/${NPM_PACKAGE}/latest`;
 const LATEST_TTL_MS = 60 * 60 * 1000;
 const OUTSIDE_TIMEOUT_MS = 8000, OUTSIDE_ATTEMPTS = 2;
+const SITE_VERSION_TIMEOUT_MS = 3000;
+const PRODUCT_VERSION = /^\d+\.\d+\.\d+$/;
 // Node 24 (OpenSSL 3.5) offers a post-quantum key share first, which makes its TLS greeting span several packets; behind
 // a Clash (Mihomo) TUN such connections were reset more than half the time, while curl and browsers got through (seen
 // 2026-11-14). What the panel fetches outside is public (the latest version, a site's entry address, the relay's state),
@@ -753,7 +755,8 @@ async function panel_object_files(local, key_file, action, body) {
 }
 
 async function panel_cloud_request(local, key_file, suffix, init) {
-  const response = await site_fetch(new URL(`api/rooms/cloud-attachments${suffix}`, local).href, init, key_file ? { key_file } : undefined);
+  const url = new URL(`api/rooms/cloud-attachments${suffix}`, local);
+  const response = await site_fetch(url, init, key_file ? { key_file, key_port: Number(url.port || 80) } : undefined);
   const result = await response.json();
   if (!response.ok) throw Object.assign(new Error(result.error || t('接口不存在')), { status: response.status, error_text: result.error_text });
   return result;
@@ -898,6 +901,9 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     if (path === '/api/storage/repair' && method === 'POST') return panel_repair(data, site_url(data), body);
     if (path === '/api/storage/attachments' && method === 'POST') return panel_room_attachments(site_url(data), body);
     if (path === '/api/storage/attachments/clear' && method === 'POST') return panel_clear_attachments(site_url(data), body);
+    if (method === 'GET' && section === 'state' && name === 'self-hosted-sites') {
+      return self_hosted_sites(data, op.service_overview(data).version || VERSION);
+    }
     if (method === 'GET' && section === 'state') {
       const windows = process.platform === 'win32';
       const service = op.service_overview(data), bound = bound_site(data);
@@ -1203,6 +1209,32 @@ function keep_tunnel(data) {
 function bound_site(data) {
   const [site, link] = Object.entries(machine_links(data).sites || {}).find(([, item]) => item?.id && item?.private_key) || [];
   return site ? { site, machine: link.id, region: RELAY_REGIONS.includes(link.relay_region) ? link.relay_region : 'apac' } : null;
+}
+
+/** Read and compare the public version only, without sending any local credentials. */
+async function self_hosted_site_version(site, local_version) {
+  let site_version = '';
+  try {
+    const response = await fetch(`${site}/api/health`, { redirect: 'error', signal: AbortSignal.timeout(SITE_VERSION_TIMEOUT_MS) });
+    if (response.ok) {
+      const health = await response.json();
+      if (health?.ok === true && typeof health.version === 'string' && PRODUCT_VERSION.test(health.version)) site_version = health.version;
+    }
+  } catch { /* An unreachable site must not prevent the remaining status from being shown. */ }
+  const comparison = !site_version ? 'unreadable' : newer_version(local_version, site_version) ? 'site_older'
+    : newer_version(site_version, local_version) ? 'computer_older' : 'equal';
+  return { site, site_version, local_version, comparison };
+}
+
+/** Probe direct browser connections, excluding every site bound through a relay. */
+async function self_hosted_sites(data, local_version) {
+  const path = join(data, 'site-connections.json');
+  if (!existsSync(path)) return [];
+  const connections = JSON.parse(readFileSync(path, 'utf8'));
+  const links = machine_links(data).sites || {};
+  const sites = Object.entries(connections.sites || {}).filter(([site, connection]) =>
+    connection?.token_hash && !connection.bridge_hash && site !== connections.relay_site && !links[site]?.private_key);
+  return Promise.all(sites.map(([site]) => self_hosted_site_version(site, local_version)));
 }
 
 /** Ask the relay's entry Worker whether it is one and whether this computer is connected to it. */
@@ -1743,7 +1775,7 @@ async function panel_quota_usage(data, { weeks } = {}) {
   if (weeks !== undefined) url.searchParams.set('weeks', weeks);
   const key_file = owner_key_file(data);
   const response = await site_fetch(url.href, { redirect: 'error', signal: AbortSignal.timeout(10_000),
-    headers: { 'X-CoDiscuss-Local': '1' } }, existsSync(key_file) ? { key_file } : undefined);
+    headers: { 'X-CoDiscuss-Local': '1' } }, existsSync(key_file) ? { key_file, key_port: Number(url.port || 80) } : undefined);
   const result = await response.json();
   if (!response.ok) throw Object.assign(new Error(result.error), { status: response.status, error_text: result.error_text });
   return result;
@@ -1751,14 +1783,14 @@ async function panel_quota_usage(data, { weeks } = {}) {
 
 /** Request a storage inventory without deletion via this panel owner's local website. */
 async function panel_storage_steward(data) {
-  const { href } = new URL('api/local/steward-request', site_url(data));
+  const { href, port } = new URL('api/local/steward-request', site_url(data));
   const key_file = owner_key_file(data);
   const response = await site_fetch(href, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(STORAGE_STEWARD_TIMEOUT_MS),
     headers: { 'Content-Type': 'application/json', 'X-CoDiscuss-Local': '1' },
     body: JSON.stringify({ skill: 'codiscuss-draft-cleanup', lang: resolve_locale(),
       context: t('请盘点共议占用并报告结果，不要删除任何文件。') }),
-  }, existsSync(key_file) ? { key_file } : undefined);
+  }, existsSync(key_file) ? { key_file, key_port: Number(port || 80) } : undefined);
   const result = await response.json();
   if (!response.ok) throw Object.assign(new Error(result.error), { status: response.status, error_text: result.error_text, code: result.code });
   return { room_id: result.room_id, message_id: result.message_id };
@@ -1766,11 +1798,11 @@ async function panel_storage_steward(data) {
 
 async function panel_moss_groups(data, input) {
   if (!['groups', 'group-enable', 'group-disable', 'group-clear-pending'].includes(input?.action)) throw panel_error('接口不存在');
-  const { href } = new URL('api/local/notify', site_url(data));
+  const { href, port } = new URL('api/local/notify', site_url(data));
   const key_file = owner_key_file(data);
   const response = await site_fetch(href, { method: 'POST', redirect: 'error',
     headers: { 'Content-Type': 'application/json', 'X-CoDiscuss-Local': '1' }, body: JSON.stringify(input) },
-  existsSync(key_file) ? { key_file } : undefined);
+  existsSync(key_file) ? { key_file, key_port: Number(port || 80) } : undefined);
   const result = await response.json();
   if (!response.ok) throw Object.assign(new Error(result.error), { status: response.status, error_text: result.error_text });
   return result;

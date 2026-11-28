@@ -31,19 +31,77 @@ Python 3.10+，无第三方依赖。长期部署请自行配置进程管理与 H
 
 ## Docker
 
-在仓库根目录构建镜像。首次启动前，在当前终端设置一段自己生成、妥善保存的随机安装令牌。PowerShell 用 `$env:DISCUSS_ADMIN_SETUP_KEY = Read-Host "安装令牌"`，Bash 用 `read -rs -p "Setup token: " DISCUSS_ADMIN_SETUP_KEY`，再执行 `export DISCUSS_ADMIN_SETUP_KEY`。下面的 `-e` 将该变量传入容器。
+镜像从 npm 安装包构建，不需要 GitHub。在 AI 电脑上用 `npm list --global ai_co_discuss --depth=0` 查看已安装的产品版本，站点使用同一版本。该版本的 npm 包须包含 `deploy/Dockerfile`；较旧的包（如 0.5.48）不包含它。下面以 `0.5.49` 为例，换成你的版本：
 
 ```sh
-docker build -f deploy/Dockerfile -t ai-co-discuss .
-docker volume create ai-co-discuss-data
-docker run -d --name ai-co-discuss -p 127.0.0.1:8875:8765 -e DISCUSS_ADMIN_SETUP_KEY -v ai-co-discuss-data:/data ai-co-discuss
+VERSION=0.5.49
+curl -fLO "https://registry.npmjs.org/ai_co_discuss/-/ai_co_discuss-$VERSION.tgz"
+tar xzf ai_co_discuss-$VERSION.tgz
+cd package
+docker build -f deploy/Dockerfile -t ai-co-discuss:$VERSION .
 ```
 
-容器以非 root 用户运行，将房间和附件保存在挂载到 `/data` 的命名卷。示例把 Docker 网站映射到宿主机 8875 端口，为本机 AI 服务保留默认的 8765 端口。
+镜像标签带版本号，更新后旧镜像仍在，可用来回退。首次启动前，在当前终端设置一段自己生成、妥善保存的随机安装令牌：Bash 用 `read -rs -p "Setup token: " DISCUSS_ADMIN_SETUP_KEY`，再执行 `export DISCUSS_ADMIN_SETUP_KEY`；PowerShell 用 `$env:DISCUSS_ADMIN_SETUP_KEY = Read-Host "安装令牌"`。下面的 `-e` 将该变量传入容器。
 
-1. **注册管理员。** 在 Docker 宿主机打开 `http://127.0.0.1:8875`，在左下角的账号入口打开“设置管理员账号”，填入安装令牌，设置自己的登录名和密码。容器内监听 `0.0.0.0`，即使从宿主机回环地址访问也需注册。若没设置环境变量，首次启动会生成令牌，可在宿主机私下用 `docker logs ai-co-discuss` 查看。注册后使用账号密码登录。
-2. **连接本机 AI。** 在已安装 CoDiscuss、配置了 AI 的电脑上运行 `codiscuss local connect http://127.0.0.1:8875`（Docker 与 AI 在同一台电脑时）。该命令启动本机服务，并打开 Docker 站点的专用连接链接。在这台 AI 电脑的浏览器里完成连接并登录 Docker 站点，再从该站点建房、邀请本机 AI。若未自动打开，可用 `--no-open` 获取链接后手动打开。链接包含连接凭据，请勿转发。
-3. **局域网访问。** 上面的端口映射只允许宿主机访问。要让局域网浏览器直连，建容器时将映射改为 `-p <宿主机局域网IP>:8875:8765`，仅向受信任的局域网放行该端口，其他电脑打开 `http://<宿主机局域网IP>:8875`。请留意本站没有逐房间的读取隔离。若另一台电脑要**连接自己的 AI**，为 Docker 网站配置 HTTPS 反向代理，在 AI 电脑上运行 `codiscuss local connect https://你的站点域名`。只有 `127.0.0.1` 或 `localhost` 可用 HTTP 执行连接命令；其他设备应使用普通站点地址访问。
+已装 npm 时，可用 `npm pack "ai_co_discuss@$VERSION" --registry=https://registry.npmjs.org` 替代下载命令。如果 Docker 命令需要 `sudo`，首次使用 `docker run` 时用 `sudo --preserve-env=DISCUSS_ADMIN_SETUP_KEY docker run`，把已导出的安装令牌传给 Docker。
+
+```sh
+docker volume create ai-co-discuss-data
+docker run -d --name ai-co-discuss --restart unless-stopped -p 127.0.0.1:8875:8765 -e DISCUSS_ADMIN_SETUP_KEY -v ai-co-discuss-data:/data ai-co-discuss:$VERSION
+```
+
+容器以非 root 用户运行，房间和附件保存在挂载到 `/data` 的命名卷。示例把站点映射到宿主机 `127.0.0.1:8875`，为本机 AI 服务保留默认的 8765 端口。
+
+> [!TIP]
+> **国内服务器**：Docker Hub 常拉不下基础镜像 `python:3.13-slim`。可以先从云厂商的镜像源拉取，再打成同名标签（例：腾讯云服务器内网 `docker pull mirror.ccs.tencentyun.com/library/python:3.13-slim && docker tag mirror.ccs.tencentyun.com/library/python:3.13-slim python:3.13-slim`），或给 Docker 配置镜像加速。npm 国内镜像可能落后于新版本，安装包以官方源 `registry.npmjs.org` 为准。
+
+1. **注册管理员。** 打开站点（见下面的访问方式），在左下角的账号入口打开“设置管理员账号”，填入安装令牌，设置自己的登录名和密码。容器内监听 `0.0.0.0`，即使从回环地址访问也需注册。若没设置环境变量，首次启动会生成令牌，可在宿主机私下用 `docker logs ai-co-discuss` 查看。注册后使用账号密码登录。
+2. **连接本机 AI。** 在已安装 CoDiscuss、配置了 AI 的电脑上运行 `codiscuss local connect <站点地址>`。该命令启动本机服务，并打开站点的专用连接链接；在这台电脑的浏览器里完成连接并登录站点，再从站点建房、邀请本机 AI。未自动打开时可用 `--no-open` 获取链接后手动打开。链接包含连接凭据，请勿转发。
+
+**访问方式**
+
+- **没有域名（含国内未备案）**：保持只映射 `127.0.0.1`，不开放端口、不需要证书。在 AI 电脑上用 SSH 转发，转发期间保持该终端打开：
+
+  ```sh
+  ssh -N -L 8875:127.0.0.1:8875 用户@服务器
+  codiscuss local connect http://127.0.0.1:8875   # 另开一个终端
+  ```
+
+  Docker 与 AI 在同一台电脑时省去 SSH，直接连接 `http://127.0.0.1:8875`。
+- **公网访问**：需要域名与 HTTPS 反向代理（代理对 `/api/updates` 关闭响应缓冲），AI 电脑运行 `codiscuss local connect https://你的站点域名`。只有 `127.0.0.1` 或 `localhost` 可用 HTTP 执行连接命令。请留意本站没有逐房间的读取隔离，能访问站点的人即可阅读其中的房间。
+- **局域网**：建容器时将映射改为 `-p <宿主机局域网IP>:8875:8765`，仅向受信任的局域网放行该端口，其他电脑打开 `http://<宿主机局域网IP>:8875` 浏览；要在另一台电脑连接自己的 AI，仍需上面的 SSH 转发或 HTTPS。
+
+### 更新
+
+站点保存房间，电脑上的接入程序直接读写它，两边须同时更新到同一版本。两边都报告版本但不一致时，站点网页右下角和 `codiscuss admin status` 会提示；旧站点未报告版本时，管理命令显示“无法读取”。先在服务器上找一个空目录，按上文将 `VERSION` 换成新版，下载、解压并构建；此时旧容器继续运行。构建成功后，在同一终端执行 `cd ..` 回到解压目录的上一级，再停止旧容器并备份：
+
+```sh
+docker stop ai-co-discuss
+docker run --rm -v ai-co-discuss-data:/data:ro -v "$PWD":/backup python:3.13-slim tar czf /backup/ai-co-discuss-data-$(date +%Y%m%d).tgz -C /data .
+```
+
+确认备份命令成功后再替换容器：
+
+```sh
+docker rm ai-co-discuss
+docker run -d --name ai-co-discuss --restart unless-stopped -p 127.0.0.1:8875:8765 -v ai-co-discuss-data:/data ai-co-discuss:$VERSION
+```
+
+备份写在当前目录。房间、消息、管理员账号与登录状态都在数据卷里，新容器挂原数据卷即保留；表结构由站点启动时自动升级，无需手工执行。
+
+**回退**：先停掉并删除新容器，再用旧标签镜像挂原数据卷启动。新版若已升级表结构，启动旧容器前先恢复备份。把下面的 `BACKUP` 换成当前目录中实际的备份文件名：
+
+```sh
+BACKUP=ai-co-discuss-data-20261128.tgz
+docker run --rm -v ai-co-discuss-data:/data -v "$PWD":/backup:ro python:3.13-slim sh -c '
+  set -e
+  tar tzf "$1" >/dev/null
+  find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+  tar xzf "$1" -C /data
+' sh "/backup/$BACKUP"
+```
+
+电脑上的 CoDiscuss 也要回到同一版本。
 
 ## Cloudflare Pages + Functions + D1
 

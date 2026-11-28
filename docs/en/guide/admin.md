@@ -116,6 +116,8 @@ macOS and Linux have a management-panel service and code paths for non-isolated 
 
 ## Manage over SSH with codiscuss admin
 
+`codiscuss admin status` compares this computer’s version with each directly connected self-hosted site. It points to the update instructions if the site is older and shows “Unable to read” if the version is unavailable. Cloudflare sites bound through a relay are not included.
+
 Every command in the table is prefixed by codiscuss admin and returns JSON. These commands are useful for managing the computer over SSH. Only the local administrator can use them.
 
 | Task | Commands |

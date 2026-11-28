@@ -86,7 +86,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   try { event = JSON.parse(readFileSync(0, 'utf8').replace(/^﻿/, '')); } catch { /* Refused below. */ }
   let extra = [];
   try { extra = JSON.parse(process.env.CODISCUSS_LOCKDOWN_COMMANDS || '[]'); } catch { /* No extra permission. */ }
-  const commands = ['launch host-control create-room', 'launch host-control room-post'].filter(command => Array.isArray(extra) && extra.includes(command));
+  const commands = ['launch host-control create-room', 'launch host-control room-post', 'memory view', 'memory append', 'memory replace']
+    .filter(command => Array.isArray(extra) && extra.includes(command));
   const { code, message } = event ? decide(event, commands) : { code: 2, message: 'unreadable hook input' };
   if (message) process.stderr.write(`${message}\n`);
   process.exitCode = code;

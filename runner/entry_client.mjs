@@ -104,6 +104,7 @@ export function verified_connection(port, key, { host = '127.0.0.1', timeout = H
 }
 
 const KEY_FILE_VARIABLE = 'DISCUSS_ENTRY_KEY_FILE';
+const KEY_PORT_VARIABLE = 'DISCUSS_ENTRY_PORT';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const BODYLESS = new Set([101, 204, 205, 304]);
 
@@ -112,7 +113,7 @@ const BODYLESS = new Set([101, 204, 205, 304]);
  * environment (an original window, the Antigravity sidecar) learn it there. Empty when protection is not configured.
  */
 export function entry_access() {
-  return process.env[KEY_FILE_VARIABLE] ? { entry_key_file: process.env[KEY_FILE_VARIABLE] } : {};
+  return process.env[KEY_FILE_VARIABLE] ? { entry_key_file: process.env[KEY_FILE_VARIABLE], entry_port: local_entry_port() } : {};
 }
 
 // The computer owner's own site is protected while hosting is on (every hosted account's processes share this loopback);
@@ -135,17 +136,16 @@ export function set_owner_protection(home, on) {
   return path;
 }
 
-/**
- * The key file a request to `target` proves itself with when the caller's environment names none: the owner's own site
- * key, for the owner's own port only (the owner's command line in a terminal, started outside the service).
- */
-function default_key_file(target) {
-  const home = process.env.DISCUSS_SERVICE_HOME || join(homedir(), '.codiscuss');
-  const path = owner_key_file(home);
-  if (!existsSync(path)) return '';
-  let port = 8765;
-  try { port = Number(JSON.parse(readFileSync(join(home, 'local-settings.json'), 'utf8')).port) || 8765; } catch { /* default port */ }
-  return Number(target.port || 80) === port ? path : '';
+function local_home() {
+  return process.env.DISCUSS_SERVICE_HOME || join(homedir(), '.codiscuss');
+}
+
+/** The running instance binds its port in the environment; a terminal uses the service configuration. */
+function local_entry_port() {
+  const port = Number(process.env[KEY_PORT_VARIABLE]);
+  if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
+  try { return Number(JSON.parse(readFileSync(join(local_home(), 'local-settings.json'), 'utf8')).port) || 8765; }
+  catch { return 8765; }
 }
 
 /**
@@ -163,7 +163,7 @@ export function signed_site_url(url, home) {
 }
 
 /** The instance key when protection is configured: '' when it is not, an error when it is but unusable. */
-function configured_key(key_file = process.env[KEY_FILE_VARIABLE]) {
+function configured_key(key_file) {
   const path = key_file;
   if (!path) return '';
   let key = '';
@@ -176,18 +176,22 @@ function configured_key(key_file = process.env[KEY_FILE_VARIABLE]) {
 /**
  * `fetch` for this service's own website.
  *
- * When this service runs a protected instance (its environment names the key file), every request to a loopback address
- * goes through the handshake on a verified connection; other addresses, and every request of an unprotected service,
- * use the ordinary `fetch`. `on_request` runs just before sending the HTTP request, after any handshake.
+ * Only the port associated with the key uses a verified connection. Other sites, including forwarded loopback ports,
+ * use ordinary `fetch`. `key_port` identifies an explicitly selected instance other than the caller's own.
  */
-export async function site_fetch(url, init = {}, { key_file, on_request } = {}) {
+export async function site_fetch(url, init = {}, { key_file, key_port, on_request } = {}) {
   const target = new URL(url);
-  const key = LOOPBACK_HOSTS.has(target.hostname) ? configured_key(key_file || process.env[KEY_FILE_VARIABLE] || default_key_file(target)) : '';
+  const port = Number(target.port || (target.protocol === 'https:' ? 443 : 80));
+  let key = '';
+  if (LOOPBACK_HOSTS.has(target.hostname)) {
+    const fallback = owner_key_file(local_home());
+    const path = key_file || process.env[KEY_FILE_VARIABLE] || (existsSync(fallback) ? fallback : '');
+    if (path && port === ((key_file && key_port) || local_entry_port())) key = configured_key(path);
+  }
   if (!key) {
     on_request?.();
     return fetch(url, init);
   }
-  const port = Number(target.port || 80);
   const { socket, header } = await verified_connection(port, key, { signal: init.signal });
   const headers = { ...Object.fromEntries(new Headers(init.headers || {})), host: target.host, 'x-codiscuss-entry': header };
   const body = init.body === undefined || init.body === null ? null : Buffer.from(typeof init.body === 'string' ? init.body : init.body);

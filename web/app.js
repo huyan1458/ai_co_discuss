@@ -883,7 +883,7 @@ state.navigation_version = 0;
 state.admin = { loaded: false, local: false, registered: false, setup_available: false, logged_in: false, profile: null, identity_version: 0 };
 // needs: "" | "pairing" | "renew"; pairing_code arrives from a scanned link (#pair=CODE); prompt waits for the user's tap.
 state.device = { id: "", needs: "", pairing_code: "", pairing_fp: "", pairing_machine: "", prompt: null };
-state.launch = { available: false, remote: false, relay: null, connect_command: "", profiles: {}, projects: [], presets: [], project_presets: [], create_project_roots: [], builtin_presets: [], hidden_builtins: [], skilled_presets: [], skilled_project_presets: [], workflows: [], project_workflows: [], project_roots: [], workflow_trust_prompt: null, description_templates: {}, workspace: {}, scheduler: {}, create_preferences: {}, storage: null, storage_loading: false, storage_error: "", storage_read_at: 0, storage_cleaning: [], error: "", recoveries: [] };
+state.launch = { available: false, remote: false, relay: null, connect_command: "", computer_version: "", profiles: {}, projects: [], presets: [], project_presets: [], create_project_roots: [], builtin_presets: [], hidden_builtins: [], skilled_presets: [], skilled_project_presets: [], workflows: [], project_workflows: [], project_roots: [], workflow_trust_prompt: null, description_templates: {}, workspace: {}, scheduler: {}, create_preferences: {}, storage: null, storage_loading: false, storage_error: "", storage_read_at: 0, storage_cleaning: [], error: "", recoveries: [] };
 state.create_host_workflows = false;
 state.create_host_permissions = null;
 // Mirrors DEFAULT_API_MAX_REQUESTS in runner/adapters/profiles.mjs; this classic script cannot import it.
@@ -3950,7 +3950,10 @@ function predicted_queue(payload, queue) {
   const items = queue.items || [];
   const waits = name => queue.busy_members?.includes(name) || items.some(item => item.to?.includes(name));
   const side = payload.to?.length && !payload.sequential && payload.order !== "auto";
-  const likely = side ? payload.to.every(waits) : queue.busy || items.length;
+  // A `/goal` or `/discuss` start wakes only the host, so it waits as a message to the host (backend/message_queue.py).
+  const host = state.room?.free?.members?.find(member => member.role === "host" && member.status === "active")?.name;
+  const mode_start = !payload.to?.length && host && /^\/(?:goal|discuss)(?!\s+(?:pause|resume|clear|edit|stop)(?:\s|$))(?:\s|$)/.test(payload.text.trim());
+  const likely = side ? payload.to.every(waits) : mode_start ? waits(host) : queue.busy || items.length;
   return likely ? { queued_ids: items.map(item => item.id) } : null;
 }
 
@@ -4695,17 +4698,7 @@ function object_attachment_markup(file) {
   const label = escape_html(t("下载 {name}", { name: file.file_name }));
   const link = `href="#" data-object-href="${escape_html(path)}" data-file-name="${name}"`;
   return `<div class="attachment-file" data-object-state="stored"><a class="attachment-file-main" ${link} aria-label="${label}">${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${escape_html(object_days_left(file) ? t("云空间 · {size} · {days} 天后自动删除", { size: attachment_size(file.size), days: object_days_left(file) }) : t("云空间 · {size}", { size: attachment_size(file.size) }))}</small></span></a>
-    ${object_attachment_actions(file, link, label)}</div>`;
-}
-
-/** The icons of a cloud space attachment card: preview (what a viewer shows), download, and land it in a project. */
-function object_attachment_actions(file, link, label) {
-  const icon = (paths) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
-  const data = `data-attachment-room="${escape_html(file.room_id)}" data-attachment-id="${escape_html(file.id)}" data-file-name="${escape_html(file.file_name)}" data-content-type="${escape_html(file.content_type || "")}" data-file-size="${Number(file.size) || 0}"`;
-  const control = (action, text, paths) => `<button type="button" class="attachment-download" data-attachment-action="${action}" ${data} aria-label="${escape_html(text)}" title="${escape_html(text)}">${icon(paths)}</button>`;
-  return `<span class="attachment-actions">${cloud_previewable(file) ? control("cloud-preview", t("预览 {name}", { name: file.file_name }), ATTACHMENT_ACTION_ICONS.preview) : ""}
-    <a class="attachment-download" ${link} aria-label="${label}" title="${label}">${icon(ATTACHMENT_ACTION_ICONS.download)}</a>
-    ${control("cloud-land", t("把 {name} 取回到项目", { name: file.file_name }), ATTACHMENT_ACTION_ICONS.land)}</span>`;
+    ${attachment_actions(file)}</div>`;
 }
 
 // What a cloud space file can be looked at as: the type only picks the viewer, anything else is downloaded.
@@ -4825,6 +4818,7 @@ const ATTACHMENT_ACTION_ICONS = {
   preview: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
   download: '<path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',
   cloud: '<path d="M12 13v8m-4-4 4-4 4 4"/><path d="M20 16.6A5 5 0 0 0 18 7h-1.3A8 8 0 1 0 4 15.3"/>',
+  more: '<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>',
   land: '<path d="M4 20h16a1 1 0 0 0 1-1V9a1 1 0 0 0-1-1h-7.9a1 1 0 0 1-.8-.4L9.9 5.4a1 1 0 0 0-.8-.4H4a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1Z"/><path d="M12 11v6m-3-3 3 3 3-3"/>',
 };
 
@@ -4833,23 +4827,93 @@ function can_cloud_copy(file) {
   return Boolean(state.object_storage && !SHARE && file.id && file.room_id && !file.local_url && !file.cleared_at && file.storage !== "object");
 }
 
+// The attributes an attachment's controls carry, read back by attachment_action and the "⋯" menu.
+function attachment_data_attributes(file) {
+  return `data-attachment-room="${escape_html(file.room_id)}" data-attachment-id="${escape_html(file.id)}" data-file-name="${escape_html(file.file_name)}" data-content-type="${escape_html(file.content_type || "")}" data-file-size="${Number(file.size) || 0}" data-storage="${file.storage === "object" ? "object" : ""}"`;
+}
+
 /**
- * The row of icons on the right of an attachment card: preview (what the page can show), download, and save to the cloud
- * space. On an image they lie over the picture, which is itself a button, so they are spans acting as buttons there.
+ * The one control on a file, media or cloud space attachment card (user 2026-11-28, #16463): a "⋯" at the same place on
+ * every card, opening a menu of download, saving to the cloud space and landing in a project (attachment_menu_items).
+ * Pressing the card itself still opens or downloads it; an image card has nothing, its viewer's toolbar has these.
  */
-function attachment_actions(file, { preview = false, overlay = false } = {}) {
-  const tag = overlay ? "span" : "button";
-  const item = (action, label) => `<${tag} ${overlay ? 'role="button"' : 'type="button"'} class="attachment-download" data-attachment-action="${action}" data-attachment-room="${escape_html(file.room_id)}" data-attachment-id="${escape_html(file.id)}" data-file-name="${escape_html(file.file_name)}" aria-label="${escape_html(label)}" title="${escape_html(label)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ATTACHMENT_ACTION_ICONS[action]}</svg></${tag}>`;
-  // A copy already under way keeps showing how far it has come when the card is drawn again.
+function attachment_actions(file) {
+  const label = escape_html(t("{name} 的更多操作", { name: file.file_name }));
+  return `<span class="attachment-actions"><button type="button" class="attachment-download attachment-more" data-attachment-more ${attachment_data_attributes(file)} aria-haspopup="menu" aria-label="${label}" title="${label}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ATTACHMENT_ACTION_ICONS.more}</svg></button></span>`;
+}
+
+/**
+ * What one attachment's "⋯" menu offers, as `[action, label]`: a cloud space file previews (what a viewer shows, its card
+ * itself downloads), downloads and lands in a project; a file of the room downloads and, with the cloud space set up,
+ * is saved there (said with its progress while a copy is under way).
+ */
+function attachment_menu_items(file) {
+  if (file.storage === "object") {
+    return [...(cloud_previewable(file) ? [["cloud-preview", t("预览")]] : []), ["object-download", t("下载")], ["cloud-land", t("取回到项目")]];
+  }
   const copying = cloud_copies.get(file.id);
-  const cloud = !can_cloud_copy(file) ? "" : copying === undefined ? item("cloud", t("把 {name} 存到云空间", { name: file.file_name }))
-    : item("cloud", t("正在存到云空间 {percent}%", { percent: copying })).replace(`data-attachment-action="cloud"`, `data-attachment-action="cloud" data-cloud-progress="${copying}"`);
-  const items = [preview ? item("preview", t("预览 {name}", { name: file.file_name })) : "", item("download", t("下载 {name}", { name: file.file_name })), cloud].join("");
-  return `<span class="attachment-actions${overlay ? " is-overlay" : ""}">${items}</span>`;
+  const cloud = !can_cloud_copy(file) ? [] : [["cloud", copying === undefined ? t("存到云空间") : t("正在存到云空间 {percent}%", { percent: copying })]];
+  return [["download", t("下载")], ...cloud];
+}
+
+let attachment_menu = null;
+/** Close the open "⋯" menu, if any. */
+function close_attachment_menu() {
+  if (!attachment_menu) return;
+  attachment_menu.menu.remove();
+  attachment_menu.control.setAttribute("aria-expanded", "false");
+  document.removeEventListener("pointerdown", attachment_menu.outside, true);
+  document.removeEventListener("keydown", attachment_menu.key, true);
+  window.removeEventListener("resize", close_attachment_menu);
+  document.removeEventListener("scroll", close_attachment_menu, true);
+  attachment_menu = null;
+}
+
+/** Open the "⋯" menu of one attachment card under its button (above it when there is no room below). */
+function open_attachment_menu(control) {
+  const reopening = attachment_menu?.control === control;
+  close_attachment_menu();
+  if (reopening) return;
+  const data = control.dataset;
+  const file = { room_id: data.attachmentRoom, id: data.attachmentId, file_name: data.fileName, content_type: data.contentType || "", size: Number(data.fileSize) || 0,
+    ...(data.storage ? { storage: data.storage } : {}) };
+  const menu = document.createElement("div");
+  menu.className = "attachment-menu channel-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = attachment_menu_items(file).map(([action, label]) => `<button type="button" role="menuitem" data-attachment-action="${action}" ${attachment_data_attributes(file)}${action === "cloud" && cloud_copies.has(file.id) ? " aria-disabled=\"true\"" : ""}>${escape_html(label)}</button>`).join("");
+  document.body.append(menu);
+  const box = control.getBoundingClientRect(), height = menu.offsetHeight, width = menu.offsetWidth;
+  const below = box.bottom + 4 + height <= window.innerHeight;
+  menu.style.top = `${below ? box.bottom + 4 : Math.max(4, box.top - 4 - height)}px`;
+  menu.style.left = `${Math.max(4, Math.min(box.right - width, window.innerWidth - width - 4))}px`;
+  control.setAttribute("aria-expanded", "true");
+  const outside = (event) => { if (!menu.contains(event.target) && !control.contains(event.target)) close_attachment_menu(); };
+  const key = (event) => { if (event.key === "Escape") { event.preventDefault(); close_attachment_menu(); control.focus(); } };
+  attachment_menu = { menu, control, outside, key };
+  document.addEventListener("pointerdown", outside, true);
+  document.addEventListener("keydown", key, true);
+  window.addEventListener("resize", close_attachment_menu);
+  document.addEventListener("scroll", close_attachment_menu, true);
+  menu.querySelector("button")?.focus();
 }
 
 // Attachments being copied to the cloud space and the percent each has reached, so a second click waits for the first.
 const cloud_copies = new Map();
+// Attachments this page has copied to the cloud space: the image viewer shows them as already there.
+const cloud_copied = new Set();
+
+/**
+ * The "存到云空间" of the image viewer and the preview window for one attachment: null when there is no such button (no
+ * cloud space set up, or a share page), else why it is greyed out, or "" when it can be pressed. The button stays in
+ * place either way (user #16458).
+ */
+function attachment_cloud_block(file) {
+  if (!state.object_storage || SHARE) return null;
+  if (!file?.id) return t("只有消息里的附件可以从这里存到云空间");
+  if (file.storage === "object" || file.cloud_preview || cloud_copied.has(file.id)) return t("已在云空间");
+  if (cloud_copies.has(file.id)) return t("正在存到云空间 {percent}%", { percent: cloud_copies.get(file.id) });
+  return can_cloud_copy(file) ? "" : t("发送完成后才能存到云空间");
+}
 // How often a copy's progress is asked for, and how long before the page stops asking (the site carries on regardless).
 const CLOUD_COPY_POLL_MS = 1000, CLOUD_COPY_POLL_LIMIT_MS = 30 * 60 * 1000;
 
@@ -4894,7 +4958,10 @@ async function copy_attachment_to_cloud(room_id, id, file_name) {
   const finish = (error = null) => {
     show_cloud_copy(id, file_name, null);
     if (error) notify("error", t("“{name}”存到云空间失败：{reason}", { name: file_name, reason: error.message }));
-    else notify("info", t("“{name}”已存到云空间", { name: file_name }));
+    else {
+      cloud_copied.add(id);
+      notify("info", t("“{name}”已存到云空间", { name: file_name }));
+    }
   };
   show_cloud_copy(id, file_name, 0);
   const detail = { name: file_name, kind: "copy", accepted: false,
@@ -4906,15 +4973,32 @@ async function copy_attachment_to_cloud(room_id, id, file_name) {
   catch (error) { finish(error); }
 }
 
-/** Act on one attachment icon: preview opens the viewer, download saves it, cloud copies it to the cloud space. */
+/**
+ * Act on an attachment's "⋯" or one item of its menu: preview opens the viewer, download saves it, cloud copies it to the
+ * cloud space, cloud-land lands a cloud space file in a project. Any item closes the menu.
+ */
 function attachment_action(event) {
+  const more = event.target.closest?.("[data-attachment-more]");
+  if (more) {
+    event.preventDefault();
+    event.stopPropagation();
+    open_attachment_menu(more);
+    return;
+  }
   const control = event.target.closest?.("[data-attachment-action]");
   if (!control) return;
   event.preventDefault();
   event.stopPropagation();
+  close_attachment_menu();
+  if (control.getAttribute("aria-disabled") === "true") return;
   const { attachmentAction: action, attachmentRoom: room_id, attachmentId: id, fileName: file_name } = control.dataset;
   const cloud_file = { room_id, id, file_name, content_type: control.dataset.contentType || "", size: Number(control.dataset.fileSize) || 0, storage: "object" };
   if (action === "cloud-preview") { run_action(() => preview_cloud_file(cloud_file)); return; }
+  if (action === "object-download") {
+    const link = document.querySelector(`.attachment-file [data-attachment-more][data-attachment-id="${CSS.escape(id)}"]`)?.closest(".attachment-file")?.querySelector("a[data-object-href]");
+    link?.click();
+    return;
+  }
   if (action === "cloud-land") { choose_landing_folder(cloud_file); return; }
   if (action === "preview") {
     const card = control.closest(".attachment-file, .attachment-media, .attachment-image")?.querySelector("[data-preview-attachment]") || control.closest("[data-preview-attachment]");
@@ -4947,10 +5031,9 @@ function attachment_image_markup(file, { inline = false, badge = "" } = {}) {
   const source = typeof local_preview === "string" ? `src="${escape_html(local_preview)}"` : files_by_blob() ? `data-relay-src="${url}"` : `src="${url}"`;
   const inline_attr = inline ? ` data-inline-image="${escape_html(file.id)}"` : "";
   const badge_attr = badge ? ` data-image-badge="${escape_html(badge)}"` : "";
-  // The sending card's local copy has nothing on the site to download or copy yet.
-  const actions = file.local_url || !file.id ? "" : attachment_actions(file, { overlay: true });
+  // Nothing lies over the picture (user 2026-11-28, #16458): saving and copying are in the image viewer's toolbar.
   return `<button type="button" class="attachment-image" ${attachment_preview_attributes(file)}${inline_attr}${badge_attr}${attachment_image_style(file)}>
-      <img ${source} alt="${escape_html(file.file_name)}" loading="lazy">${actions}</button>`;
+      <img ${source} alt="${escape_html(file.file_name)}" loading="lazy"></button>`;
 }
 
 function attachment_markup(files = []) {
@@ -4983,7 +5066,7 @@ function attachment_markup(files = []) {
     return `<div class="attachment-file">${previewable
       ? `<button type="button" class="attachment-file-main" ${preview_attributes}>${content}</button>`
       : `<a class="attachment-file-main" ${download} download aria-label="${escape_html(t("下载 {name}", { name: file.file_name }))}">${content}</a>`}
-      ${attachment_actions(file, { preview: previewable })}</div>`;
+      ${attachment_actions(file)}</div>`;
   }).join("")}</div>`;
 }
 
@@ -7004,6 +7087,15 @@ function discard_launch(id) {
 }
 
 /**
+ * The connected computer's version, compared with this page's only on a self-hosted site. The local site is told apart
+ * by the server's own report, not by the host name: a self-hosted site opened through an SSH tunnel is also 127.0.0.1.
+ * The Cloudflare online site (computer rooms only) never compares.
+ */
+function self_hosted_computer_version(settings) {
+  return local_connection && !state.admin.local && !computer_rooms_only() ? String(settings.version || "") : "";
+}
+
+/**
  * Load reusable client settings once; this neither registers rooms nor starts AI. `relay_known` is called once the paired
  * computer is known (or settings end), so the computer's rooms can be read beside its settings instead of after them.
  */
@@ -7043,6 +7135,7 @@ async function load_launch_settings({ relay_known = () => {} } = {}) {
       presets: (settings.presets || []).map(item => ({ scope: "global", ...item })), builtin_presets: settings.builtin_presets || [], hidden_builtins: settings.hidden_builtins || [], skilled_presets: settings.skilled_presets || [], skilled_project_presets: settings.skilled_project_presets || [], workflows: (settings.workflows || []).map(item => ({ scope: "global", ...item })), card_platforms: settings.platforms || [], description_templates: settings.description_templates || {},
       scheduler_providers: settings.scheduler_providers || {}, invite_site: settings.invite_site || null, error: "",
       notice: relay_machine ? t('经电脑「{value1}」执行本机操作', { value1: relay_machine.name }) : local_connection ? t('已连接本机服务，讨论保存在当前网站') : "" });
+    state.launch.computer_version = self_hosted_computer_version(settings);
     Object.values(state.launch.profiles).forEach(fill_api_key);
     move_browser_description_templates();
     apply_create_preferences();
@@ -7056,7 +7149,7 @@ async function load_launch_settings({ relay_known = () => {} } = {}) {
     // The relay answering that the computer is not connected is shown as the computer being offline.
     if (computer_rooms_only() && !state.remote_rooms) state.remote_online = error.offline ? false : null;
     state.launch.remote = Boolean(local_connection);
-    Object.assign(state.launch, { available: false, room_models: null, error: error.message });
+    Object.assign(state.launch, { available: false, room_models: null, computer_version: "", error: error.message });
     // Without a reachable local service, launches can still go through the paired computer.
     state.launch.relay = await load_relay_machine();
     if (state.launch.relay) state.launch.error = "";
@@ -10974,7 +11067,8 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, trust_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
   save_quota_pins, launch_model_state, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,
-  attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_url, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
+  attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
+  save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
   write_expert: write_view_expert, add_instance: add_view_instance, add_preset: add_preset_instance, platform_of, execute: execute_view_action, theme: change_view_theme,
   reload_workflows, trust_project_workflow, confirm_workflow_trust, dismiss_workflow_trust, save_card_preset, import_expert, workflow_preset, write_create_host_workflows, write_create_api_max_requests, write_create_auto_destroy, write_create_image_generation, set_room_api_max_requests, set_room_image_generation, set_room_scheduler, set_room_extra_directories, set_room_project_directory,
   admin: { register: register_admin, login: login_admin, logout: logout_admin,

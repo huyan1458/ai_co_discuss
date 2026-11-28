@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from backend.entry_guard import KEY_FILE_VARIABLE, proof
 from backend.server import DiscussionServer, init_database
@@ -251,17 +252,11 @@ class EntryGuardTest(ProtectedInstance):
 class CliHandshakeTest(ProtectedInstance):
     """The member CLI reaches a protected instance only through the handshake, never by falling back to a plain request."""
 
-    def cli(self, path="/api/rooms", port=None):
+    def cli(self, path="/api/rooms", port=None, *, instance_port=None):
         from runner import discuss
-        previous = os.environ.get(KEY_FILE_VARIABLE)
-        os.environ[KEY_FILE_VARIABLE] = str(self.key_file)
-        try:
+        with patch.dict(os.environ, {KEY_FILE_VARIABLE: str(self.key_file),
+                                     discuss.ENTRY_PORT_VARIABLE: str(instance_port or self.port)}):
             return discuss.send_request(discuss.RequestPlan(path), f"http://127.0.0.1:{port or self.port}{path}", 5)
-        finally:
-            if previous is None:
-                os.environ.pop(KEY_FILE_VARIABLE, None)
-            else:
-                os.environ[KEY_FILE_VARIABLE] = previous
 
     def fake_upstream(self, answer):
         """A listener that records every connection and what it received, answering each first chunk with `answer(chunk)`."""
@@ -304,11 +299,21 @@ class CliHandshakeTest(ProtectedInstance):
     def test_the_cli_is_served_through_the_handshake(self):
         self.assertIn("rooms", self.cli())
 
+    def test_another_loopback_port_does_not_use_the_entry_key(self):
+        port, seen = self.fake_upstream(lambda _: b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n'
+                                                  b'Content-Length: 12\r\nConnection: close\r\n\r\n{"rooms":[]}')
+        self.assertIn("rooms", self.cli())
+        self.key_file.write_text("{broken", encoding="utf-8")
+        self.assertEqual(self.cli(port=port), {"rooms": []})
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].startswith(b"GET /api/rooms "))
+        self.assertNotIn(b"X-CoDiscuss-Entry", seen[0])
+
     def test_the_cli_sends_nothing_when_its_key_is_broken_or_the_upstream_is_not_the_instance(self):
         from runner import discuss
         port, seen = self.fake_upstream(lambda chunk: b"HTTP/1.1 204 No Content\r\nX-CoDiscuss-Proof: 00\r\nContent-Length: 0\r\n\r\n")
         with self.assertRaises(discuss.CliError):
-            self.cli("/api/rooms/secret-room", port)
+            self.cli("/api/rooms/secret-room", port, instance_port=port)
         time.sleep(0.6)
         self.assertEqual(len(seen), 1)
         self.assertNotIn(b"secret-room", b"".join(seen))
@@ -322,7 +327,7 @@ class CliHandshakeTest(ProtectedInstance):
             with self.subTest(announced_close=bool(extra)):
                 port, seen = self.fake_upstream(self.hello_answer(extra))
                 with self.assertRaises(discuss.CliError):
-                    self.cli("/api/rooms/secret-room", port)
+                    self.cli("/api/rooms/secret-room", port, instance_port=port)
                 time.sleep(0.6)
                 self.assertEqual(sum(chunk.startswith(b"GET /_instance/hello") for chunk in seen), 1, "one connection only")
                 if extra:

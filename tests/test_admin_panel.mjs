@@ -452,6 +452,38 @@ async function serve(data, ops) {
   return { request, port };
 }
 
+test('admin status compares versions of direct sites and excludes Cloudflare bindings', async t => {
+  const { data, ops } = fixture();
+  writeFileSync(join(data, 'local-settings.json'), JSON.stringify({ hosting: false }));
+  const local_version = '0.5.10';
+  const site_versions = ['0.5.9', '0.5.11', local_version, '', 'relay'];
+  const sites = await Promise.all(site_versions.map(async version => {
+    const server = http.createServer((request, response) => {
+      assert.notEqual(version, 'relay', 'a bound site must never be probed');
+      assert.equal(request.url, '/api/health');
+      assert.equal(request.headers['x-codiscuss-connection'], undefined);
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ ok: true, version }));
+    });
+    await new Promise(done => server.listen(0, '127.0.0.1', done));
+    t.after(() => server.close());
+    return `http://127.0.0.1:${server.address().port}`;
+  }));
+  writeFileSync(join(data, 'site-connections.json'), JSON.stringify({ sites: Object.fromEntries(sites.map(site => [site, { token_hash: 'test' }])) }));
+  writeFileSync(join(data, 'machine-links.json'), JSON.stringify({ sites: { [sites.at(-1)]: { id: 'relay', private_key: {} } } }));
+  const { port } = await serve(data, { ...ops, service_overview: () => ({ running: true, version: local_version }) });
+  writeFileSync(join(data, 'admin-panel.json'), JSON.stringify({ port, key: KEY, pid: process.pid }));
+  const status = (...args) => admin_cli(['status', '--data', data, ...args], { print: () => {} });
+  const { self_hosted_sites: raw } = await status('--full');
+  assert.deepEqual(raw, ['site_older', 'computer_older', 'equal', 'unreadable'].map((comparison, index) =>
+    ({ site: sites[index], site_version: site_versions[index], local_version, comparison })));
+  const { self_hosted_sites: summary } = await status();
+  assert.deepEqual(summary.map(row => row.comparison), ['站点较旧', '电脑较旧', '一致', '无法读取']);
+  assert.equal(summary[3].site_version, '无法读取');
+  assert.match(summary[0].hint, /deployment\.md#docker/);
+  assert(summary.slice(1).every(row => !row.hint));
+});
+
 test('tunnel reconnect replaces cloudflared and keeps the sign-in entry process', async t => {
   const { data, ops } = fixture();
   const { request } = await serve(data, ops);

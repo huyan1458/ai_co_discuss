@@ -4,8 +4,8 @@ The owner's composer sends with `queue: true`. A message that names members (`@æ
 side question: it takes no place in the speaking order and goes to each named member as soon as that member has no open
 request and nothing queued for it earlier. A named member still busy keeps its share here, so a message naming a free and a
 busy member goes to the free one at once and to the busy one once it is free (the share of the posted message: its
-`message_id`, `to` the members still waited for). Any other message (unnamed, everyone, everyone in turn) waits for the
-whole room: no open request, turn waiting or running discussion. Each release of a new message goes through the normal
+`message_id`, `to` the members still waited for). A `/goal` or `/discuss` start counts as a message to the host. Any other
+message (unnamed, everyone, everyone in turn) waits for the whole room: no open request, turn waiting or running discussion. Each release of a new message goes through the normal
 message path with its own submission_id, so a repeated drain finds the posted message and only moves on. A failed post
 keeps the row with its reason and holds the queue; the owner's stop pauses it. The owner may send one at once, edit,
 delete, reorder or resume the queue.
@@ -102,8 +102,9 @@ def send_mode(connection, room_id, payload):
 def named_members(connection, room_id, payload):
     """The present members a side question names, as {name: id}; None for a message the whole room waits for.
 
-    A relay without its own names names the current active host, so it waits for that host alone."""
-    if payload.get("relay") and not payload.get("to"):
+    A relay without its own names names the current active host, so it waits for that host alone; so does an owner's
+    `/goal` or `/discuss` start, which wakes only the host (user 2026-11-28, #16666)."""
+    if (payload.get("relay") or wakes_host(payload)) and not payload.get("to"):
         host = connection.execute("SELECT id,name FROM room_members WHERE room_id=? AND role='host' AND status='active'",
                                   (room_id,)).fetchone()
         return {host["name"]: host["id"]} if host else None
@@ -114,6 +115,13 @@ def named_members(connection, room_id, payload):
         "SELECT id,name FROM room_members WHERE room_id=? AND status='active'", (room_id,))}
     found = {name: present[name] for name in named if name in present}
     return found or None
+
+
+def wakes_host(payload):
+    """The message is a `/goal` or `/discuss` start; its other subcommands act on the open mode at once and never queue."""
+    from .mode_room import parse_mode_command  # mode_room imports free_room, which imports this module
+    parsed = parse_mode_command(payload.get("text"))
+    return bool(parsed) and parsed[1] == "start"
 
 
 def addressed(payload):
