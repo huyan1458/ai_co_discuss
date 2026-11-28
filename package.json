@@ -1,6 +1,6 @@
 {
   "name": "ai_co_discuss",
-  "version": "0.5.48",
+  "version": "0.5.49",
   "bin": {
     "codiscuss": "runner/codiscuss.mjs"
   },
@@ -102,6 +102,8 @@
     "backend/migrations/*.sql",
     "frontend/locales/en/*.json",
     "server.py",
+    "deploy/Dockerfile",
+    "deploy/Dockerfile.dockerignore",
     "web/**",
     ".agents/skills/discuss-host/**",
     ".agents/skills/discuss-participant/**",
