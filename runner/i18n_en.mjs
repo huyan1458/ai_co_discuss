@@ -1,5 +1,8 @@
 /** English CLI strings. */
 export default {
+  "无法读取 S3 密钥文件，请提供含非空 access_key 和 secret_key 的 JSON": "Cannot read S3 key file. Provide JSON with nonempty access_key and secret_key strings",
+  "托管账号请使用管理员云空间；独立存储须使用独立的存储桶和 Key": "Hosted accounts must use administrator cloud storage; independent storage requires a separate bucket and key",
+
   "此渠道不支持发送该类型的附件。": "This channel cannot send this type of attachment.",
   "附件超过渠道大小上限，未发送。": "The attachment exceeds the channel's size limit and was not sent.",
   "群附件下载失败。": "Could not download the group attachment.",
@@ -1040,5 +1043,5 @@ export default {
   "OneBot 地址须以 ws:// 或 wss:// 开头，例如 ws://127.0.0.1:3001。": "The OneBot address must start with ws:// or wss://, for example ws://127.0.0.1:3001.",
   "OneBot 地址（如 ws://127.0.0.1:3001）": "OneBot address (e.g. ws://127.0.0.1:3001)",
   "访问令牌（没有可留空）": "Access token (leave empty if none)",
-  "{channel}没有通过凭据验证（{error}）。请核对填写的内容后重试；不清楚去哪里拿，展开“开始设置”看对应平台的步骤。": "{channel} did not accept these credentials ({error}). Check what you entered and try again; for where to find them, open “Set up” for that platform’s steps.",
+  "{channel}没有通过凭据验证（{error}）。请核对填写的内容后重试；不清楚去哪里拿，可以让 MOSS 帮你配置。": "{channel} did not accept these credentials ({error}). Check what you entered and try again; if you are unsure where to find them, ask MOSS to set it up.",
 };

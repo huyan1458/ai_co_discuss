@@ -61,8 +61,8 @@ const items = computed(() => [
 .workflow-control-icon { width: 14px; height: 14px; flex-shrink: 0; color: var(--ui-text-muted); }
 .workflow-control-name { min-width: 0; flex: 1; overflow: hidden; color: var(--ui-text); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .workflow-control-state { display: inline-flex; flex-shrink: 0; align-items: center; gap: 5px; color: var(--ui-text-muted); }
-.workflow-control-dot { width: 6px; height: 6px; border-radius: 50%; background: #3fb950; }
-.is-warning .workflow-control-dot { background: #e5a50a; }
+.workflow-control-dot { width: var(--status-dot); height: var(--status-dot); border-radius: 50%; background: var(--status-running); }
+.is-warning .workflow-control-dot { background: var(--status-waiting); }
 .workflow-control-action { display: inline-flex; flex-shrink: 0; align-items: center; padding: 3px; border-radius: 6px; color: var(--ui-text-muted); }
 .workflow-control-action-icon { width: 13px; height: 13px; }
 .workflow-control-action:hover:not(:disabled) { background: var(--ui-bg-elevated); color: var(--channel-accent); }

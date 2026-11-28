@@ -19,7 +19,7 @@ const {
   available, workflows, writable_roots, draft, saved_id, saved_key,
   active_scope, active_project_id, scope_label, draft_readonly,
   canvas_key, commands_allowed, busy, loading, failure, dirty, add_items, skill_request,
-  skill_open, set_skill_open, stacked, scope, current, reserved, subs, conflict,
+  skill_open, set_skill_open, stacked, scope, current, reserved, subs, conflict, target_scope_items,
 } = library;
 // The SKILL.md panel's width, dragged at its left edge and remembered in this browser; its open state lives in
 // workflow-library.js so the top header bar and this page share the same toggle.
@@ -39,21 +39,6 @@ const experts_missing = computed(() => {
   const cards = draft.value ? [draft.value, ...subs.value].flatMap((part) => part.agents) : [];
   return ready.length > 0 && cards.some((agent) => !ready.includes(agent.name.slice(0, agent.name.length - agent.card.length - 1)));
 });
-// Target scope menu for an unsaved draft when the open room has writable project directories.
-const target_scope_items = computed(() => [[
-  ...writable_roots.value.map((root) => ({
-    label: t("项目 · {name}", { name: root.name }),
-    icon: "i-lucide-folder",
-    trailingIcon: active_scope.value === "project" && active_project_id.value === root.id ? "i-lucide-check" : undefined,
-    onSelect: () => library.set_draft_target("project", root.id),
-  })),
-  {
-    label: t("全局"),
-    icon: "i-lucide-globe",
-    trailingIcon: active_scope.value === "global" ? "i-lucide-check" : undefined,
-    onSelect: () => library.set_draft_target("global"),
-  },
-]]);
 // The open part's other files for the SKILL.md panel: the main flow's leave out the sub-workflows' folders, a
 // sub-workflow's are those under its own folder.
 const part_files = computed(() => {
@@ -145,7 +130,7 @@ function start_resize(event) {
         @update:shared="(value) => { if (draft) draft.agents = value; }" @open-sub="library.enter_sub" @open-skill="show_skill_text" @configure="(card) => { experts_focus = card; experts_open = true; }">
         <template #actions="{ iconsOnly, folded, arrange }">
           <!-- Unsaved drafts in a project room can switch target scope; otherwise the scope shows in the header bar. -->
-          <span class="workflow-library-action" :title="!draft ? loading : draft_readonly ? t('只读项目目录，不可修改') : t('保存归属：{scope}', { scope: scope_label })">
+          <span v-if="stacked" class="workflow-library-action" :title="!draft ? loading : draft_readonly ? t('只读项目目录，不可修改') : t('保存归属：{scope}', { scope: scope_label })">
             <UDropdownMenu :items="target_scope_items" :disabled="!draft || Boolean(saved_id) || !writable_roots.length" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
               <UButton :icon="draft_readonly ? 'i-lucide-lock' : active_scope === 'project' ? 'i-lucide-folder' : 'i-lucide-globe'" :aria-label="t('保存归属：{scope}', { scope: scope_label })" :size="stacked ? 'xs' : 'sm'" color="neutral" variant="soft" :disabled="!draft || Boolean(saved_id) || !writable_roots.length" />
             </UDropdownMenu>
@@ -153,6 +138,9 @@ function start_resize(event) {
           <UTooltip :text="!draft ? loading : draft_readonly ? t('只读项目目录，不可修改') : experts_missing ? t('专家配置：有卡片的软件本机未配置') : t('专家配置：每张卡片的软件、模型、强度与项目权限')"><span class="workflow-library-action">
             <UButton :icon="experts_missing ? 'i-lucide-triangle-alert' : 'i-lucide-sliders-horizontal'" :label="iconsOnly ? undefined : t('专家配置')" :aria-label="t('专家配置')" :size="stacked ? 'xs' : 'sm'" :color="experts_missing ? 'warning' : 'neutral'" variant="ghost" :disabled="!draft || draft_readonly" @click="experts_focus = ''; experts_open = true" /></span></UTooltip>
           <UTooltip v-if="folded" :text="!draft ? loading : draft_readonly ? t('只读项目目录，不可修改') : t('自动整理')"><span class="workflow-library-action"><UButton icon="i-lucide-wand-sparkles" size="xs" color="neutral" variant="ghost" :aria-label="t('自动整理')" :disabled="!arrange" @click="arrange?.()" /></span></UTooltip>
+        </template>
+        <!-- On a desktop 保存归属 and 保存 sit in the page's header bar (WorkflowSaveControls.vue, #16186). -->
+        <template v-if="stacked" #save="{ iconsOnly }">
           <UTooltip :text="draft_readonly ? t('只读项目目录中的工作流不能修改') : dirty ? t('保存（Ctrl+S）：有未保存的修改') : t('没有未保存的修改')"><span class="workflow-library-save">
             <UButton icon="i-lucide-save" :label="iconsOnly ? undefined : t('保存')" :aria-label="t('保存')" :size="stacked ? 'xs' : 'sm'" :class="{ 'channel-primary-button': !stacked || dirty }" :color="stacked && !dirty ? 'primary' : undefined" :variant="stacked && !dirty ? 'ghost' : undefined" :disabled="!draft || !dirty || draft_readonly" :loading="busy" @click="library.save()" />
             <i v-if="dirty && !draft_readonly" class="workflow-library-dirty" /></span></UTooltip>

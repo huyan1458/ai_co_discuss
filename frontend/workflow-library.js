@@ -143,6 +143,21 @@ function create_library({ view, bridge }) {
   const scope_label = computed(() => active_scope.value === "project"
     ? (active_project_name.value ? t("项目 · {name}", { name: active_project_name.value }) : t("项目"))
     : t("全局"));
+  // Where an unsaved draft will be saved: the open room's writable projects or 全局 (header bar, or the canvas on a phone).
+  const target_scope_items = computed(() => [[
+    ...writable_roots.value.map((root) => ({
+      label: t("项目 · {name}", { name: root.name }),
+      icon: "i-lucide-folder",
+      trailingIcon: active_scope.value === "project" && active_project_id.value === root.id ? "i-lucide-check" : undefined,
+      onSelect: () => set_draft_target("project", root.id),
+    })),
+    {
+      label: t("全局"),
+      icon: "i-lucide-globe",
+      trailingIcon: active_scope.value === "global" ? "i-lucide-check" : undefined,
+      onSelect: () => set_draft_target("global"),
+    },
+  ]]);
 
   // Which canvas of the workflow is shown: "" for its main flow, else a sub-workflow's ID; all of them save together.
   const scope = ref("");
@@ -800,7 +815,7 @@ function create_library({ view, bridge }) {
   return {
     conflict, reload, refresh_list, available,
     workflows, global_workflows, project_workflows, project_roots, writable_roots,
-    trusting, trust_submitting, confirm_trust, page_open, overview, overview_filter, open_overview, back_to_overview, flow_of, prefetch, all_list, all_global, all_project, all_roots, draft, saved_id, saved_scope, saved_project_id, saved_key,
+    target_scope_items, trusting, trust_submitting, confirm_trust, page_open, overview, overview_filter, open_overview, back_to_overview, flow_of, prefetch, all_list, all_global, all_project, all_roots, draft, saved_id, saved_scope, saved_project_id, saved_key,
     active_scope, active_project_id, active_project_name, scope_label, draft_readonly, set_draft_target,
     canvas_key, scope, subs, current, reserved, open_scope, enter_sub, add_sub, remove_sub,
     commands_allowed, busy, loading, failure, pending_items, retry: () => retry_read?.(),

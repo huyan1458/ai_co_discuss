@@ -144,9 +144,10 @@ STEWARD_MEMBER_LIMIT = Text("平台主理人房间只能有一名成员，不能
 INVITED_COMMANDS = ("invited-list", "invited-join", "invited-trust", "invited-ai", "invited-pause", "invited-approve", "invited-refuse",
                     "invited-lend", "invited-leave", "invited-remove", "invited-room")
 SITE_COMMANDS = ("site-stage", "site-publish", "site-list", "site-diagnose", "site-renew", "site-rollback", "site-revoke")
-ADMIN_OPERATIONS = ("rename", "archive", "restore", "delete", "auto-destroy")
+ADMIN_OPERATIONS = ("rename", "archive", "restore", "delete", "auto-destroy", "auto-archive")
 # A room may destroy itself after this many days without a message; 0 keeps it. How often the website checks.
 AUTO_DESTROY_DAYS = (0, 1, 7, 30)
+AUTO_ARCHIVE_DAYS = (0, 1)
 AUTO_DESTROY_CHECK_SECONDS = 600
 DIRECTORY_PICKER_TIMEOUT = 600  # the folder dialog waits for the person at the computer
 # Files are streamed to players in pieces of this size.
@@ -731,6 +732,10 @@ def init_database(database, seed=True):
                 connection.execute("ALTER TABLE room_directory ADD COLUMN destroy_after_days INTEGER NOT NULL DEFAULT 0")
             if "destroy_set_at" not in directory_columns:
                 connection.execute("ALTER TABLE room_directory ADD COLUMN destroy_set_at TEXT NOT NULL DEFAULT ''")
+            if "archive_after_days" not in directory_columns:
+                connection.execute("ALTER TABLE room_directory ADD COLUMN archive_after_days INTEGER NOT NULL DEFAULT 0")
+            if "archive_set_at" not in directory_columns:
+                connection.execute("ALTER TABLE room_directory ADD COLUMN archive_set_at TEXT NOT NULL DEFAULT ''")
             # A child room the user lifted out of its parent in the directory; the parent link itself is kept.
             if "detached" not in directory_columns:
                 connection.execute("ALTER TABLE room_directory ADD COLUMN detached INTEGER NOT NULL DEFAULT 0")
@@ -1248,6 +1253,8 @@ def list_rooms(connection, params=None, *, include_group_windows=False, exclude_
               "system_kind": directory[row["id"]]["system_kind"],
               "destroy_after_days": directory[row["id"]]["destroy_after_days"], "destroy_from": destroy_from(connection, dict(row), directory[row["id"]]) if directory[row["id"]]["destroy_after_days"] else None,
               "destroy_blocked": destroy_blocked(connection, row["id"]) if directory[row["id"]]["destroy_after_days"] else False,
+              "archive_after_days": directory[row["id"]]["archive_after_days"],
+              "archive_from": idle_from(connection, row, directory[row["id"]]["archive_set_at"]) if directory[row["id"]]["archive_after_days"] else None,
               "folder_id": assignments[row["id"]], "texts": room_display_texts(connection, dict(row)),
               "share_link": links.get(row["id"]), **({"window": windows[row["id"]]} if row["id"] in windows else {})}
              for row in rows
@@ -1259,16 +1266,21 @@ def list_rooms(connection, params=None, *, include_group_windows=False, exclude_
 
 
 def mark_owner_read(connection, room_id, token, payload):
-    """Write the owner's shared read cursor and optional failure dismissal at a specific message."""
+    """Write the owner's shared read cursor and optional failure dismissal at a specific message.
+
+    `end_wait` also ends the room's open waits for the owner, recorded as ended by the user with no reply message (`end_message_id` 0): a host can mark a
+    finished hand-over as waiting, and the owner clears it without writing in the room (Fable #16215, #16224).
+    """
     begin_write(connection)
     require_owner(connection, room_id, token)
     message_id = payload.get("message_id")
     unread = payload.get("unread", False)
     dismiss = payload.get("dismiss_failure", False)
+    end_wait = payload.get("end_wait", False)
     if type(message_id) is not int or not 0 <= message_id <= MAX_MESSAGE_ID:
         raise ValueError(Text("message_id 须为非负消息编号"))
-    if type(unread) is not bool or type(dismiss) is not bool:
-        raise ValueError(Text("unread 和 dismiss_failure 须为布尔值"))
+    if type(unread) is not bool or type(dismiss) is not bool or type(end_wait) is not bool:
+        raise ValueError(Text("unread、dismiss_failure 和 end_wait 须为布尔值"))
     if message_id and not connection.execute("""SELECT 1 FROM messages m WHERE m.room_id=? AND m.id=?
         AND NOT EXISTS(SELECT 1 FROM internal_task_messages t WHERE t.message_id=m.id)""", (room_id, message_id)).fetchone():
         raise LookupError(Text("消息不存在"))
@@ -1282,7 +1294,9 @@ def mark_owner_read(connection, room_id, token, payload):
     else:
         dismissed = message_id if dismiss else 0
     result = {"owner_read_until": position, "failure_dismissed_at": dismissed}
-    if current is None or dict(current) != result:
+    ended = end_wait and connection.execute("""UPDATE room_waits SET ended_at=MAX(created_at,CAST(strftime('%s','now') AS INTEGER)),
+        end_reason='user' WHERE room_id=? AND ended_at=0""", (room_id,)).rowcount > 0
+    if ended or current is None or dict(current) != result:
         connection.execute("""INSERT INTO room_owner_reads(room_id,owner_read_until,failure_dismissed_at) VALUES(?,?,?)
             ON CONFLICT(room_id) DO UPDATE SET owner_read_until=excluded.owner_read_until,
                 failure_dismissed_at=excluded.failure_dismissed_at""", (room_id, position, dismissed))
@@ -1830,13 +1844,20 @@ def move_folder(connection, folder_id, payload):
     return {"folders": ordered, "uncategorized_position": uncategorized_position}
 
 
-def manage_room(connection, room_id, action, payload):
-    """Move, rename, pin, archive, restore or permanently delete one declared host's room."""
+def manage_room(connection, room_id, action, payload, *, automatic_archive=False):
+    """Manage one room; a watcher archive takes effect only if its idle deadline still applies."""
     begin_write(connection)
     room = require_room(connection, room_id)
     require_host(room, payload)
+    if automatic_archive:
+        # require_room may commit while enforcing a session limit. Check under the writer lock again.
+        begin_write(connection)
+        if not auto_archive_due(connection, room):
+            return None
     if room["system_kind"] and action in ("move", "folder", "detach", "auto-destroy"):
         raise ValueError(Text('系统房间不参与目录管理或自动销毁'))
+    if room["system_kind"] and action == "auto-archive":
+        raise ValueError(Text('系统房间不支持自动存档'))
     if action in ("archive", "delete") and room["pinned"]:
         raise FileExistsError(Text('已固定的房间不能存档或销毁，请先取消固定'))
     if action == "move":
@@ -1893,13 +1914,19 @@ def manage_room(connection, room_id, action, payload):
                 connection.execute("UPDATE session_state SET revision=revision+1 WHERE session_id=?", (session["id"],))
             # An archived room is read-only: nothing it still owes may be delivered or answered later.
             stop_room_work(connection, room_id, "房间已归档", "archived")
-        connection.execute("UPDATE room_directory SET archived=? WHERE room_id=?", (int(action == "archive"), room_id))
+        connection.execute("UPDATE room_directory SET archived=?,archive_after_days=0,archive_set_at='' WHERE room_id=?",
+                           (int(action == "archive"), room_id))
     elif action == "auto-destroy":
         days = payload.get("days")
         if type(days) is not int or days not in AUTO_DESTROY_DAYS:
             raise ValueError(Text('自动销毁只能设为 {choices} 天（0 为不自动销毁）', choices="/".join(map(str, AUTO_DESTROY_DAYS))))
         # Counted from the later of the last activity and this change, so choosing a limit never destroys a room at once.
         connection.execute("UPDATE room_directory SET destroy_after_days=?,destroy_set_at=? WHERE room_id=?", (days, utc_now(), room_id))
+    elif action == "auto-archive":
+        days = payload.get("days")
+        if type(days) is not int or days not in AUTO_ARCHIVE_DAYS:
+            raise ValueError(Text('自动存档只能设为 {choices} 天（0 为不自动存档）', choices="/".join(map(str, AUTO_ARCHIVE_DAYS))))
+        connection.execute("UPDATE room_directory SET archive_after_days=?,archive_set_at=? WHERE room_id=?", (days, utc_now(), room_id))
     elif action == "delete":
         if payload.get("archived_steward_only") is True and (room["system_kind"] != "steward" or not room["archived"]):
             raise FileExistsError(Text('只能删除已存档的平台主理人房间'))
@@ -2159,8 +2186,13 @@ def finish_destruction_files(database, room_id):
 
 
 def destroy_from(connection, room, directory):
-    """When a room's auto-destroy count starts: the latest of its creation, last message, last private chat and the setting itself."""
-    times = [room["created_at"], directory["destroy_set_at"],
+    """Return the starting time of a room's auto-destroy countdown."""
+    return idle_from(connection, room, directory["destroy_set_at"])
+
+
+def idle_from(connection, room, set_at):
+    """Return the latest ISO timestamp among creation, room messages, private chats and the setting itself."""
+    times = [room["created_at"], set_at,
              connection.execute("SELECT MAX(created_at) FROM messages WHERE room_id=?", (room["id"],)).fetchone()[0]]
     chat = connection.execute("SELECT MAX(updated_at) FROM private_chats WHERE room_id=?", (room["id"],)).fetchone()[0]
     moments = [datetime.fromisoformat(value) for value in times if value]
@@ -2170,12 +2202,18 @@ def destroy_from(connection, room, directory):
     return max(moments).isoformat(timespec="seconds")
 
 
-# What keeps a room set to destroy itself from doing so: it still owes work, an answer, or a share page only its owner can take down.
-DESTROY_BLOCKERS = """EXISTS (SELECT 1 FROM member_executions e WHERE e.room_id=:room AND e.status IN ('dispatched','started') AND e.lease_until>:now)
+# Both idle actions wait for work and questions; destruction also waits for the owner to take down the share page.
+IDLE_BLOCKERS = """EXISTS (SELECT 1 FROM member_executions e WHERE e.room_id=:room AND e.status IN ('dispatched','started') AND e.lease_until>:now)
     OR EXISTS (SELECT 1 FROM member_requests q WHERE q.room_id=:room AND q.status IN ('pending','delivering'))
     OR EXISTS (SELECT 1 FROM queued_messages q WHERE q.room_id=:room)
-    OR EXISTS (SELECT 1 FROM room_questions q WHERE q.room_id=:room AND q.status IN ('waiting_user','waiting_recommendation','delegated'))
+    OR EXISTS (SELECT 1 FROM room_questions q WHERE q.room_id=:room AND q.status IN ('waiting_user','waiting_recommendation','delegated'))"""
+DESTROY_BLOCKERS = IDLE_BLOCKERS + """
     OR EXISTS (SELECT 1 FROM room_share_links s WHERE s.room_id=:room AND s.expires_at>:iso)"""
+ARCHIVE_BLOCKERS = IDLE_BLOCKERS + """
+    OR EXISTS (SELECT 1 FROM private_chats c WHERE c.room_id=:room AND c.status IN ('pending','running'))
+    OR EXISTS (SELECT 1 FROM session_requests q JOIN discussion_sessions s ON s.id=q.session_id
+               WHERE s.room_id=:room AND s.status IN ('active','paused') AND q.status='queued')"""
+AUTO_ARCHIVE_ELIGIBLE = "archive_after_days>0 AND archived=0 AND pinned=0 AND system_kind=''"
 
 
 def destroy_blocked(connection, room_id, now=None):
@@ -2211,8 +2249,42 @@ def destroy_expired_rooms(server):
             server.hub.notify_update(None)
 
 
+def auto_archive_due(connection, room):
+    """Check elapsed idle time and work blockers for an enabled normal room."""
+    directory = connection.execute(f"SELECT * FROM room_directory WHERE room_id=? AND {AUTO_ARCHIVE_ELIGIBLE}", (room["id"],)).fetchone()
+    if directory is None:
+        return False
+    now = datetime.now(timezone.utc)
+    if now - datetime.fromisoformat(idle_from(connection, room, directory["archive_set_at"])) < timedelta(days=directory["archive_after_days"]):
+        return False
+    return not connection.execute(f"SELECT {ARCHIVE_BLOCKERS}", {"room": room["id"], "now": int(now.timestamp())}).fetchone()[0]
+
+
+def archive_expired_rooms(server):
+    """Archive eligible rooms via the owner archive path and wake subscribers after each commit."""
+    with closing(connect_db(server.database)) as connection:
+        rows = connection.execute(f"""SELECT r.id,r.created_at FROM rooms r JOIN room_directory d ON d.room_id=r.id
+            WHERE {AUTO_ARCHIVE_ELIGIBLE}""").fetchall()
+        for row in rows:
+            room_id = row["id"]
+            try:
+                if not auto_archive_due(connection, row):
+                    continue
+                archived = manage_room(connection, room_id, "archive", {"actor": "用户"}, automatic_archive=True)
+                if archived is None:
+                    connection.rollback()
+                    continue
+                moss_results.reconcile_delegations(connection, room_id)
+                connection.commit()
+            except (LookupError, PermissionError, ValueError, FileExistsError, sqlite3.Error):
+                connection.rollback()
+                logging.exception("Automatic archive failed: %s", room_id)
+                continue
+            server.hub.notify_update(room_id)
+
+
 def watch_expired_rooms(server):
-    """Check for rooms to destroy automatically every few minutes, for as long as the website runs."""
+    """Check for rooms to destroy or archive automatically for as long as the website runs."""
     next_sweep = 0
     while True:
         if time.monotonic() >= next_sweep:
@@ -2223,6 +2295,10 @@ def watch_expired_rooms(server):
             destroy_expired_rooms(server)
         except Exception:
             logging.exception("Checking rooms to destroy automatically failed")
+        try:
+            archive_expired_rooms(server)
+        except Exception:
+            logging.exception("Checking rooms to archive automatically failed")
         time.sleep(AUTO_DESTROY_CHECK_SECONDS)
 
 
@@ -3253,13 +3329,13 @@ def cloud_land_source(connection, target):
     return row
 
 
-def object_download_result(connection, database, attachment):
+def object_download_result(connection, database, attachment, download=False):
     """Sign a stored object only after its attachment has passed room read permissions."""
     row = get_object_attachment(connection, attachment["room_id"], attachment["id"])
-    return stored_object_download(database, row)
+    return stored_object_download(database, row, download)
 
 
-def stored_object_download(database, row):
+def stored_object_download(database, row, download=False):
     """Sign a stored object from either table using the configured cloud client."""
     cloud_drive.require_available(row)
     if "expires_at" in row.keys():
@@ -3272,7 +3348,8 @@ def stored_object_download(database, row):
     if not client:
         raise AdminError(Text("对象存储暂不可用"), 503)
     try:
-        link = client.download(row["object_name"])
+        link = (client.download(row["object_name"], file_name=row["file_name"]) if download
+                else client.download(row["object_name"]))
     except ObjectMissing:
         raise AdminError(Text("文件已不在对象存储中"), 410) from None
     except StorageUnavailable as error:
@@ -6898,7 +6975,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if session_read_boundary(connection, room_id, token) is not None:
                 raise PermissionError(Text('独立观点阶段需房主凭据导出'))
             return self.respond(room_backup(connection, room_id))
-        if len(parts) == 4 and parts[3] in ("move", "folder", "detach", "pin", "rename", "archive", "restore", "delete", "auto-destroy") and method == "POST":
+        if len(parts) == 4 and parts[3] in (*DIRECTORY_OPERATIONS, *ADMIN_OPERATIONS, "pin") and method == "POST":
             result = manage_room(connection, room_id, parts[3], self.read_payload())
             if parts[3] in ("archive", "delete"):
                 moss_results.reconcile_delegations(connection, room_id)
@@ -7011,14 +7088,14 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             row = get_cloud_file(connection, route[0], room_id)
             if row["purpose"] != "keep":
                 self.authorize_cloud_write(connection, room_id)
-                return self.respond_cloud_link(stored_object_download(database, row))
+                return self.respond_cloud_link(stored_object_download(database, row, self.request_params.get("download") == "1"))
             token = self.headers.get("X-Discussion-Token", "")
             view = cloud_file_view(connection, row)
             cutoff = attachment_cutoff(connection, room_id, self.request_params, token, content=True)
             if cutoff is not None and view["message_id"] is not None and view["message_id"] > cutoff:
                 raise BoundaryError(Text('该附件所在的消息超出本请求读取上界 #{until}', until=cutoff),
                                     code="reading_boundary", read_scope={"request_read_until": cutoff, "boundary_applied": True})
-            return self.respond_cloud_link(stored_object_download(database, row))
+            return self.respond_cloud_link(stored_object_download(database, row, self.request_params.get("download") == "1"))
         if method != "POST" or (route and (len(route) != 2 or route[1] not in {"complete", "release"})):
             raise LookupError(Text('地址不存在'))
         self.authorize_cloud_write(connection, room_id)
@@ -7158,7 +7235,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if len(parts) == 5:
             return self.respond(attachment)
         if parts[5] == "content" and attachment.get("storage") == "object":
-            return self.respond_cloud_link(object_download_result(connection, self.server.database, attachment))
+            return self.respond_cloud_link(object_download_result(connection, self.server.database, attachment, self.request_params.get("download") == "1"))
         if parts[5] in ("content", "zip") and attachment.get("cleared_at"):
             raise LookupError(Text('附件已被清理'))
         if parts[5] == "content":

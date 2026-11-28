@@ -4725,8 +4725,8 @@ function cloud_content_route(file) {
 }
 
 /** A short-lived (600 s) link straight to the storage, signed by the site for this file. */
-async function cloud_link(file) {
-  return (await request_json(`${cloud_content_route(file)}?link=1`)).url;
+async function cloud_link(file, download = false) {
+  return (await request_json(`${cloud_content_route(file)}?link=1${download ? "&download=1" : ""}`)).url;
 }
 
 /**
@@ -4803,7 +4803,7 @@ function download_object_file(event) {
   event.preventDefault();
   event.stopPropagation();
   const card = link.closest(".attachment-file");
-  request_json(`${link.dataset.objectHref}?link=1`).then((result) => {
+  request_json(`${link.dataset.objectHref}?link=1&download=1`).then((result) => {
     const anchor = document.createElement("a");
     anchor.href = result.url;
     anchor.download = link.dataset.fileName || "";
@@ -5347,7 +5347,7 @@ async function preload_room(room_id) {
  * called once the form is valid so it closes at once while the new room shows as being created, and `rejected`, called
  * when nothing was made and no retry record remains, so the form can come back as it was filled in.
  */
-async function submit_room(event, folder_id = null, { accepted = null, rejected = null } = {}) {
+async function submit_room(event, folder_id = null, { accepted = null, rejected = null, auto_archive = 0 } = {}) {
   event.preventDefault();
   if (state.directory_pending.has("create-room")) return;
   const payload = room_creation_payload(folder_id);
@@ -5427,6 +5427,10 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
     // The room is made either way: a failed setting is only a warning, and the discussion or goal still starts.
     if (auto_destroy) await set_auto_destroy(room.id, auto_destroy)
       .catch(error => notify("warning", t('房间已建好，但自动销毁没有设置成功，可在“房间”页重新设置：{value1}', { value1: error.message })));
+    // An auto-destroy chosen in the form wins: an archived room is never destroyed, so both together would drop it.
+    if (auto_archive && !auto_destroy) await request_json(`/api/rooms/${room.id}/auto-archive`, { actor: "用户", days: auto_archive })
+      .then(() => patch_directory_room(room.id, { archive_after_days: auto_archive }))
+      .catch(error => notify("warning", t('房间已建好，但自动存档没有设置成功：{value1}', { value1: error.message })));
     if (discussion) await open_discussion_after_creation(room.id, discussion);
     if (goal) await open_goal_after_creation(room.id, goal);
   })();
@@ -7418,7 +7422,7 @@ async function download_project_via_cloud(room_id, { path, root, kind }, follow)
   const file = done.cloud_file;
   if (!file?.id) throw new Error(t("文件下载失败"));
   const anchor = document.createElement("a");
-  anchor.href = await cloud_link({ ...file, kind: "cloud_file" });
+  anchor.href = await cloud_link({ ...file, kind: "cloud_file" }, true);
   anchor.download = file.file_name || "";
   anchor.rel = "noopener";
   anchor.click();
@@ -10938,7 +10942,7 @@ async function execute_view_action(name, value) {
   const actions = { open_share_card, edit_share_card, refresh: refresh_room, room: select_room, tab: select_tab,
     archives: toggle_archives, backup: backup_room, backup_rooms, share_job_refresh, share_job_action, share_select_days, share_open, share_prepare, share_room, share_cancel, share_publish, share_include_files, share_toggle_kind, share_toggle_file, share_revoke, share_renew, share_copy, import_rooms, manage_channel, retry_destruction, destroy_all_rooms, move_channel, create_folder, move_folder, rename_folder, delete_folder, sort_directory,
     send: () => send_from_composer(event), discard_sending, retry_sending, choose_attachments, remove_attachment, preview_attachment,
-    create: ({ folder_id, accepted, rejected }) => submit_room(event, folder_id, { accepted, rejected }), quick_create: quick_create_room, welcome: open_welcome,
+    create: ({ folder_id, accepted, rejected, auto_archive }) => submit_room(event, folder_id, { accepted, rejected, auto_archive }), quick_create: quick_create_room, welcome: open_welcome,
     save_context: () => save_context(event), save_topic: () => save_topic(event),
     filter: filter_view, reply: set_view_reply, cancel_reply, skip_turn,
     copy_cli: () => copy_context(), copy_background,
@@ -10967,7 +10971,7 @@ function change_view_theme(theme) {
 }
 
 window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, rate_dispatch, upload_progress,
-  write_launch: write_launch_field, default_launch_entry, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, trust_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
+  write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, trust_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
   save_quota_pins, launch_model_state, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,
   attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_url, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,

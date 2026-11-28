@@ -105,6 +105,77 @@ export async function purge_in_batches(request, progress = () => {}) {
   throw new Error(t("云空间暂时删不掉剩下的文件，请稍后重试"));
 }
 
+/** The storage kinds a cloud space can use, in the order the switch shows them. */
+export function object_storage_providers() {
+  return [
+    { value: "resource_center", label: t("资源中心") },
+    { value: "s3", label: t("兼容 S3 的存储") },
+  ];
+}
+
+/** The storage kind of a settings answer; a configuration saved before S3 existed is the resource center. */
+export function object_storage_provider(settings) {
+  return settings?.provider === "s3" ? "s3" : "resource_center";
+}
+
+/**
+ * Whether the saved key belongs to what the form shows: same kind and same address (a key is bound to its address).
+ *
+ * Args:
+ *   settings: the site's settings answer. provider: the kind chosen in the form. base_url: the address in the form.
+ */
+export function object_storage_key_saved(settings, provider, base_url) {
+  return Boolean(settings?.api_key_ref) && object_storage_provider(settings) === provider
+    && String(base_url || "").trim().replace(/\/+$/, "") === settings.base_url;
+}
+
+/**
+ * The request that saves an S3 connection. The keys are never sent back by the site, so both left empty keep the saved
+ * pair, which only works while the address stays the one they were saved for.
+ *
+ * Args:
+ *   form: { base_url, region, bucket, access_key, secret_key } as entered. settings: the site's settings answer.
+ * Returns:
+ *   The payload for the settings endpoint. Throws an Error with a message to show when the form is incomplete.
+ */
+export function s3_connection_payload(form, settings) {
+  const base_url = String(form.base_url || "").trim().replace(/\/+$/, "");
+  const region = String(form.region || "").trim(), bucket = String(form.bucket || "").trim();
+  const access_key = String(form.access_key || "").trim(), secret_key = String(form.secret_key || "");
+  if (!/^https:\/\/[^/]/i.test(base_url)) throw new Error(t("兼容 S3 的存储须填写 https:// 开头的服务地址"));
+  if (!bucket) throw new Error(t("请填写存储桶"));
+  const payload = { provider: "s3", base_url, bucket, ...(region ? { region } : {}) };
+  if (access_key || secret_key.trim()) {
+    if (!access_key || !secret_key.trim()) throw new Error(t("请同时填写 Access Key 和 Secret Key"));
+    return { ...payload, access_key, secret_key };
+  }
+  if (!object_storage_key_saved(settings, "s3", base_url)) throw new Error(t("请填写 Access Key 和 Secret Key"));
+  return { ...payload, api_key_ref: settings.api_key_ref };
+}
+
+// Short-lived certificates (such as Let's Encrypt IP certificates, about 6 days) renew with about 2 days left; below
+// that, renewal has probably failed.
+const CERTIFICATE_WARN_MS = 2 * 24 * 3600 * 1000;
+
+/**
+ * What to tell after a successful connection test: an S3 test answers when the server's HTTPS certificate expires.
+ *
+ * Args:
+ *   result: the test answer, `certificate_expires_at` an ISO 8601 time or absent. now: the current time in ms.
+ * Returns:
+ *   { level, message } for `notify`.
+ */
+export function connection_test_notice(result, now = Date.now()) {
+  const expires = Date.parse(result?.certificate_expires_at || "");
+  if (!Number.isFinite(expires)) return { level: "info", message: t("连接成功") };
+  const time = new Date(expires).toLocaleString();
+  if (expires - now < CERTIFICATE_WARN_MS) {
+    const hours = Math.max(0, Math.floor((expires - now) / 3600000));
+    return { level: "warning", message: t("连接成功，但证书将于 {time} 到期（约剩 {hours} 小时），请检查服务器的自动续期", { time, hours }) };
+  }
+  return { level: "info", message: t("连接成功，证书有效期至 {time}", { time }) };
+}
+
 /** The values to edit for `fields`, read from a settings answer of the site. */
 export function object_storage_values(fields, settings) {
   return Object.fromEntries(fields.map(field => [field.key, Number.isInteger(settings?.[field.key]) ? settings[field.key] : field.fallback]));

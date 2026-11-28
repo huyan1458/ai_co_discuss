@@ -67,7 +67,8 @@ test("one offline notice per outage until the computer replies", () => {
   assert.equal(notices.length, 3);
 });
 
-const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8").replace(/\nrestore_theme\(\);[\s\S]*$/, "");
+// Line endings as in the repository (LF): a checkout may give the file CRLF, and the slices below look for "\n".
+const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8").replace(/\r\n/g, "\n").replace(/\nrestore_theme\(\);[\s\S]*$/, "");
 const discussion_source = readFileSync(new URL("../frontend/ChannelDiscussion.vue", import.meta.url), "utf8");
 
 function send_scroll_fixture() {
@@ -1065,6 +1066,22 @@ test("the recycle bin icon counts what is in the cloud recycle bin from anywhere
   fresh.count_trash();
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(fresh.trash_count.value, 2, "a project tab reads the count without opening the cloud space");
+});
+
+test("the file page's name dialog refuses names a folder cannot take, and cloud deletions ask through the page's dialog", async () => {
+  const { name_problem, use_cloud_drive } = await import("../frontend/cloud-drive.js");
+  assert.equal(name_problem("报告.md", ["草稿.md"]), "");
+  assert.match(name_problem("   "), /请输入名称/);
+  for (const bad of ["a/b", "a\\b", "a:b", "..", "a\u0001b"]) assert.match(name_problem(bad), /不能/, bad);
+  assert.match(name_problem("x".repeat(201)), /200/);
+  assert.match(name_problem("草稿.md", ["草稿.md"]), /已有名为“草稿.md”/, "the dialog stays open on a name taken");
+  const asked = [], sent = [];
+  const bridge = { notify() {}, request: async (route, body) => { if (body) sent.push(route); return { folder: { id: "root", path: [{ id: "root" }] }, folders: [], files: [] }; } };
+  const cloud = use_cloud_drive(bridge, { confirm: async (question) => { asked.push(question.title); return false; } });
+  await cloud.remove([{ id: "f1", kind: "attachment", file_name: "a.mp4" }], []);
+  await cloud.empty_trash();
+  assert.deepEqual(asked, ["彻底删除", "清空回收站"]);
+  assert.deepEqual(sent, [], "nothing is deleted when the dialog is cancelled");
 });
 
 test("the transfer list shows what is going first, then failures, then what is finished, and its badge counts them", async () => {

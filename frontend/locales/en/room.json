@@ -1087,16 +1087,16 @@
   "额度已用尽 · {time} 恢复": "Limit used up · back at {time}",
   "额度已用尽": "Limit used up",
   "额度紧张": "Limit running low",
-  "点图钉常驻到输入框下方，最多 {value1} 个": "Pin up to {value1} to show under the message box",
-  "取消常驻": "Unpin",
-  "最多常驻 {value1} 个，先取消一个": "At most {value1} pinned; unpin one first",
-  "常驻到输入框下方": "Pin under the message box",
   "发送 Enter · 换行 Shift + Enter": "Send Enter · New line Shift + Enter",
   "有新结果": "New results",
   "标为已读": "Mark as read",
   "标为未读": "Mark as unread",
+  "不用等我": "Don't wait for me",
   "额度用完，{time} 恢复": "Usage limit reached, resets at {time}",
   "已读状态没有保存：{reason}": "Read state was not saved: {reason}",
   "点一行查看详情": "Select a row to see its details",
-  "用量": "Usage"
+  "用量": "Usage",
+  "拖动排序，前 {value1} 个常驻在输入框下方": "Drag to order; the first {value1} show under the message box",
+  "{value1}，第 {value2} 位；拖动或用上下方向键调整顺序": "{value1}, position {value2}; drag or use the up and down keys to reorder",
+  "虚线以下不常驻": "Lines below the dashed rule are not pinned"
 }

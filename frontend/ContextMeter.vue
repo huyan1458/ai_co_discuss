@@ -63,6 +63,9 @@ const label = computed(() => fraction.value === null ? t('上下文已用 {used}
    names beside them. */
 .context-meter { display: inline-flex; flex: none; align-items: center; gap: 5px; margin: 0 -4px; padding: 0 4px; border: 0; border-radius: 5px; background: none; color: var(--ui-text-dimmed); font: inherit; font-weight: 400; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; }
 .context-meter[data-mode="alert"], .context-meter[data-mode="row"] { margin: 0; font-size: 11px; line-height: 16px; }
+/* The right column stacks one per member: a fixed box with the ring at its left edge and the figure after it, so the
+   rings form one column and the figures line up whatever their width, ring-only (an unknown window) included (#16194). */
+.context-meter[data-mode="row"] { box-sizing: content-box; width: 4.2em; justify-content: flex-start; }
 .context-meter:hover, .context-meter[aria-expanded="true"] { background: var(--ui-bg-elevated); color: var(--ui-text-muted); }
 .context-meter svg { flex: none; width: 12px; height: 12px; }
 .context-meter-track { fill: none; stroke: var(--ui-border-accented); stroke-width: 2px; }

@@ -9,7 +9,8 @@ import { t } from "../i18n.js";
 import { format_storage_bytes, normalize_storage_snapshot, storage_ratio, storage_tone } from "../storage-format.js";
 import AttachmentCleaner from "../AttachmentCleaner.vue";
 import SecretKeyInput from "../SecretKeyInput.vue";
-import { cloud_delete_notices, delete_cloud_files, object_storage_fields, object_storage_values } from "../object-storage-fields.js";
+import { cloud_delete_notices, connection_test_notice, delete_cloud_files, object_storage_fields, object_storage_key_saved, object_storage_provider,
+  object_storage_providers, object_storage_values, s3_connection_payload } from "../object-storage-fields.js";
 
 const { state, notify, refreshed, reload, storage_raw: raw, storage_loading: loading, storage_error: error, load_storage } = inject("panel");
 const preview = ref(null);
@@ -134,17 +135,39 @@ const object_busy = ref("");
 const object_paths = computed(() => object_account.value
   ? { config: `accounts/${encodeURIComponent(object_account.value)}/object-storage`, keys: `accounts/${encodeURIComponent(object_account.value)}/keys` }
   : { config: "storage/object", keys: "owner/keys" });
-// A stored key belongs to the address it was saved for; another address needs its own.
-const object_key_saved = computed(() => Boolean(object_storage.value?.api_key_ref) && object_url.value.trim() === object_storage.value.base_url);
+// The storage kind being edited: the saved one until another is picked, which saves nothing until its keys are saved.
+const object_providers = computed(() => object_storage_providers());
+const object_provider = ref("resource_center");
+const object_s3 = ref({ region: "", bucket: "", access_key: "", secret_key: "" });
+// A stored key belongs to the kind and address it was saved for; another address needs its own.
+const object_key_saved = computed(() => object_storage_key_saved(object_storage.value, object_provider.value, object_url.value));
 function show_object_storage(result) {
   object_storage.value = result;
+  object_provider.value = object_storage_provider(result);
   object_url.value = result.base_url || "";
+  object_s3.value = { region: result.region || "", bucket: result.bucket || "", access_key: "", secret_key: "" };
+}
+/** Switch the form to another storage kind, showing what is saved for that kind or empty fields. */
+function choose_object_provider(provider) {
+  if (provider === object_provider.value) return;
+  const saved = object_storage.value && object_storage_provider(object_storage.value) === provider ? object_storage.value : {};
+  object_provider.value = provider;
+  object_url.value = saved.base_url || "";
+  object_s3.value = { region: saved.region || "", bucket: saved.bucket || "", access_key: "", secret_key: "" };
+}
+/** Save the S3 address, region, bucket and, when entered, a new key pair; both keys left empty keep the saved pair. */
+async function save_object_s3() {
+  const result = await object_action("s3", () => call(object_paths.value.config,
+    s3_connection_payload({ ...object_s3.value, base_url: object_url.value }, object_storage.value)));
+  if (result) { show_object_storage(result); notify("info", t("已保存")); }
 }
 let object_read = 0;
 async function load_object_storage() {
   const revision = ++object_read;
   object_storage.value = null;
+  object_provider.value = "resource_center";
   object_url.value = "";
+  object_s3.value = { region: "", bucket: "", access_key: "", secret_key: "" };
   object_values.value = {};
   try {
     const result = await call(object_paths.value.config);
@@ -158,7 +181,7 @@ async function save_object_key(api_key) {
   const base_url = object_url.value.trim();
   if (!base_url) throw new Error(t("请先填写资源中心地址"));
   const { api_key_ref } = await call(keys, { base_url, api_key });
-  const result = await call(config, { base_url, api_key_ref });
+  const result = await call(config, { provider: "resource_center", base_url, api_key_ref });
   if (revision === object_read) show_object_storage(result);
   notify("info", t("已保存"));
 }
@@ -215,8 +238,12 @@ async function save_object_mode(admin) {
   const result = await object_action("mode", () => call(object_paths.value.config, { mode: admin ? "admin" : "own" }));
   if (result) { show_object_storage(result); notify("info", t("已保存")); }
 }
+// The test checks what is saved, so it waits while another kind is picked but not yet saved.
+const object_testable = computed(() => Boolean(object_storage.value?.configured)
+  && (object_admin_mode.value || object_storage_provider(object_storage.value) === object_provider.value));
 async function test_object_storage() {
-  if (await object_action("test", () => call(`${object_paths.value.config}/test`, {}))) notify("info", t("连接成功"));
+  const result = await object_action("test", () => call(`${object_paths.value.config}/test`, {}));
+  if (result) { const { level, message } = connection_test_notice(result); notify(level, message); }
 }
 async function clear_object_storage() {
   if (!window.confirm(t("清除后超过上限的文件将无法上传，已存于对象存储的附件也无法下载。确认清除？"))) return;
@@ -256,7 +283,7 @@ watch(refreshed, () => load_storage());
       <span class="panel-tag" :class="object_storage?.configured ? 'is-green' : 'is-gray'">{{ !object_storage ? t("读取中…") : object_storage.configured ? t("已配置") : t("未配置") }}</span>
       <span v-if="state.hosting && state.accounts.length" class="panel-tag" :class="[object_storage?.managed ? 'is-blue' : 'is-gray', { invisible: !object_account || !object_storage?.configured }]">{{ object_storage?.managed ? t("管理员提供") : t("账号自行填写") }}</span>
     </h3>
-    <p class="panel-guide">{{ t("每个账号一份云空间，建在资源中心的对象存储上：大于门槛的附件（最大 2 GiB）存到这里，房间里发的大文件和成员交付的大文件都能从这里取走，也可以在房间网页文件页的“云空间”里直接上传，不建文件夹。可设自动删除，也可在“管理云空间”里手动删除。未配置时只能发送上限以内的附件。存储桶须允许网页所在地址跨域上传。每个账号各用自己的 Key，与 API 密钥一起保存。") }}</p>
+    <p class="panel-guide">{{ t("每个账号一份云空间，可建在资源中心的对象存储上，也可接任意兼容 S3 的存储（如自建的 Garage）：大于门槛的附件（最大 2 GiB）存到这里，房间里发的大文件和成员交付的大文件都能从这里取走，也可以在房间网页文件页的“云空间”里直接上传，不建文件夹。可设自动删除，也可在“管理云空间”里手动删除。未配置时只能发送上限以内的附件。存储桶须允许网页所在地址跨域上传。每个账号各用自己的 Key，与 API 密钥一起保存。") }}</p>
     <div v-if="state.hosting && state.accounts.length" class="panel-chips storage-object-accounts" role="group" :aria-label="t('配置哪个账号的对象存储')">
       <button type="button" class="panel-chip" :class="{ 'is-active': !object_account }" @click="object_account = ''">{{ t("管理员") }}</button>
       <button v-for="account in state.accounts" :key="account.name" type="button" class="panel-chip" :class="{ 'is-active': object_account === account.name }" @click="object_account = account.name">{{ account.name }}</button>
@@ -266,16 +293,32 @@ watch(refreshed, () => load_storage());
         <span><input type="checkbox" :checked="object_admin_mode" :disabled="!object_account || Boolean(object_busy)" @change="save_object_mode($event.target.checked)"> {{ t("使用管理员的云空间") }}</span>
         <small>{{ t("打开后该账号不保存 Key：上传、下载和删除都由你这台电脑代为签发，只能操作该账号自己的目录，空间上限在这里强制执行；需要你的本机服务一直运行。") }}</small>
       </label>
-      <label class="panel-field" :class="{ invisible: object_admin_mode }">{{ t("资源中心地址") }}<input v-model.trim="object_url" class="panel-input" type="url" placeholder="https://…" spellcheck="false" :disabled="object_admin_mode"></label>
-      <div class="panel-field" :class="{ invisible: object_admin_mode }">{{ t("Key") }}
-        <SecretKeyInput :key="`${object_account}\u0000${object_storage?.api_key_ref || ''}\u0000${object_key_saved}`" :save="save_object_key" :saved="object_key_saved" :disabled="!object_storage || object_admin_mode || !object_url.trim()" :label="t('对象存储 Key')" :placeholder="t('填写 Key，失焦或回车保存')" size="sm" @error="(failure) => notify('error', failure.message)" />
+      <div class="panel-field" :class="{ invisible: object_admin_mode }">{{ t("存储类型") }}
+        <div class="panel-chips" role="group" :aria-label="t('存储类型')">
+          <button v-for="item in object_providers" :key="item.value" type="button" class="panel-chip" :class="{ 'is-active': object_provider === item.value }" :aria-pressed="object_provider === item.value" :disabled="object_admin_mode || Boolean(object_busy)" @click="choose_object_provider(item.value)">{{ item.label }}</button>
+        </div>
+      </div>
+      <label class="panel-field" :class="{ invisible: object_admin_mode }">{{ object_provider === "s3" ? t("服务地址") : t("资源中心地址") }}<input v-model.trim="object_url" class="panel-input" type="url" :placeholder="object_provider === 's3' ? 'https://example.com:9443' : 'https://…'" spellcheck="false" :disabled="object_admin_mode"></label>
+      <div class="storage-object-pair" :class="{ invisible: object_admin_mode }">
+        <label class="panel-field">{{ t("区域") }}<input v-model.trim="object_s3.region" class="panel-input" type="text" placeholder="us-east-1" spellcheck="false" :disabled="object_admin_mode || object_provider !== 's3'"></label>
+        <label class="panel-field">{{ t("存储桶") }}<input v-model.trim="object_s3.bucket" class="panel-input" type="text" spellcheck="false" :disabled="object_admin_mode || object_provider !== 's3'"></label>
+        <small>{{ object_provider === "s3" ? t("区域按服务端设置填写，没有要求时留空（默认 us-east-1）。") : t("资源中心不需要区域和存储桶。") }}</small>
+      </div>
+      <div class="panel-field" :class="{ invisible: object_admin_mode }">{{ object_provider === "s3" ? t("Access Key 与 Secret Key") : t("Key") }}
+        <!-- Same input size as the resource center's key field, so switching the kind keeps the rows below in place. -->
+        <form v-if="object_provider === 's3'" class="storage-object-keys" @submit.prevent="save_object_s3">
+          <UInput v-model.trim="object_s3.access_key" type="text" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" :aria-label="t('Access Key')" :placeholder="object_key_saved ? t('已保存，留空不改') : 'Access Key'" :disabled="object_admin_mode" size="sm" class="w-full" />
+          <UInput v-model="object_s3.secret_key" type="password" autocomplete="new-password" spellcheck="false" data-1p-ignore data-lpignore="true" :aria-label="t('Secret Key')" :placeholder="object_key_saved ? t('已保存，留空不改') : 'Secret Key'" :disabled="object_admin_mode" size="sm" class="w-full" />
+          <UButton type="submit" :label="t('保存')" :loading="object_busy === 's3'" :disabled="object_admin_mode || Boolean(object_busy)" color="neutral" variant="soft" size="sm" />
+        </form>
+        <SecretKeyInput v-else :key="`${object_account}\u0000${object_storage?.api_key_ref || ''}\u0000${object_key_saved}`" :save="save_object_key" :saved="object_key_saved" :disabled="!object_storage || object_admin_mode || !object_url.trim()" :label="t('对象存储 Key')" :placeholder="t('填写 Key，失焦或回车保存')" size="sm" @error="(failure) => notify('error', failure.message)" />
         <small v-if="state.hosting && state.accounts.length" :class="{ invisible: !object_account }">{{ t("对方界面不显示 Key，但对方账号里的 AI 成员能读到本账号的密钥文件；请给每个账号单独的 Key。") }}</small>
       </div>
       <label v-for="field in object_fields" :key="field.key" class="panel-field">{{ field.label }}
         <input v-model.number="object_values[field.key]" class="panel-input storage-object-number" type="number" :min="field.min" :max="field.max" step="1" :disabled="Boolean(object_busy)" @change="save_object_field(field)">
         <small>{{ field.help }}</small></label>
       <div class="storage-object-actions">
-        <button class="panel-button is-outline" type="button" :disabled="!object_storage?.configured || Boolean(object_busy)" :title="!object_storage?.configured ? t('未配置') : undefined" @click="test_object_storage">
+        <button class="panel-button is-outline" type="button" :disabled="!object_testable || Boolean(object_busy)" :title="!object_storage?.configured ? t('未配置') : !object_testable ? t('先保存所选存储类型的连接，再测试') : undefined" @click="test_object_storage">
           <UIcon name="i-lucide-loader" :class="object_busy === 'test' ? 'animate-spin' : 'invisible'" />{{ t("测试连接") }}
         </button>
         <button class="panel-button is-outline" type="button" :disabled="!object_storage?.configured" :title="!object_storage?.configured ? t('未配置') : undefined" @click="cloud_open = !cloud_open">{{ cloud_open ? t("收起云空间") : t("管理云空间") }}</button>
@@ -498,6 +541,12 @@ watch(refreshed, () => load_storage());
 .storage-object-accounts { margin-bottom: 8px; }
 .storage-object-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .storage-object-number { max-width: 140px; }
+.storage-object-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px 12px; }
+.storage-object-pair > small { grid-column: 1 / -1; color: var(--panel-muted); font-size: 12px; line-height: 1.5; }
+.storage-object-pair input:disabled { opacity: .5; cursor: not-allowed; }
+/* The S3 note wraps to two lines on a phone; the resource center's keeps the same height so the rows below stay put. */
+@media (max-width: 640px) { .storage-object-pair > small { min-height: 3em; } }
+.storage-object-keys { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; margin: 0; }
 .storage-object-mode > span { display: inline-flex; gap: 6px; align-items: center; }
 @media (max-width: 640px) {
   .storage-draft-room { flex-wrap: wrap; }

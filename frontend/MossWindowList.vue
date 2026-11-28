@@ -133,7 +133,7 @@ async function join({ channel, group, settings, introduce }) {
       <li class="moss-windows-add"><button type="button" class="moss-window-add" @click="add_open = true"><UIcon name="i-lucide-plus" />{{ t("加入群") }}</button></li>
     </ul>
     <MossJoinGroup v-model:open="add_open" @confirm="join" @notify-settings="emit('notify-settings')" />
-    <UModal v-model:open="private_help" :title="t('私聊')" :ui="{ content: 'glass-panel studio-modal', body: 'dialog-body' }">
+    <UModal v-model:open="private_help" :title="t('私聊')" :ui="{ content: 'glass-panel studio-modal channel-folder-modal', body: 'dialog-body' }">
       <template #body>
         <div class="moss-private-help">
           <p>{{ t("你在微信、QQ 等聊天渠道里私聊 MOSS 的消息，都汇到这个窗口；它和主理人的对话、记忆互不相通。") }}</p>
@@ -171,7 +171,7 @@ async function join({ channel, group, settings, introduce }) {
 .moss-window-card-state[data-kind="running"] { color: var(--channel-accent, var(--ui-primary)); }
 .moss-window-card-state:is([data-kind="awaiting"], [data-kind="waiting_user"]) { color: var(--ui-warning); }
 .moss-window-card-state[data-kind="failed"] { color: var(--ui-error); }
-.moss-window-card-state > .pb-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.moss-window-card-state > .pb-dot { --lamp: currentColor; }
 /* Only while a question waits (#16043); the usage keeps its place at the end of the line either way. */
 .moss-window-card-waiting { min-width: 0; overflow: hidden; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--ui-warning) 16%, transparent); color: var(--ui-warning); text-overflow: ellipsis; }
 .moss-window-card-usage { flex-shrink: 0; margin-left: auto; font-variant-numeric: tabular-nums; }

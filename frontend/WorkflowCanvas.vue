@@ -36,7 +36,7 @@ const props = defineProps({ compact: Boolean, readonly: Boolean, reserved: { typ
 const { view, bridge } = inject("discussion");
 const tool_size = computed(() => (props.compact ? "xs" : "sm"));
 // The tools gather in the top-left corner (user 2026-11-21), one group per job: adding a node, editing the canvas (undo,
-// redo, tidy), and the workflow's own actions (the `actions` slot: 专家配置, 保存). On a desktop, zoom and the minimap
+// redo, tidy), and the workflow's own actions (the `actions` slot: 保存归属, 专家配置), then 保存 alone (the `save` slot). On a desktop, zoom and the minimap
 // sit in the top-right corner, zoom first (user 2026-11-22).
 // Every kind of node is added the same way, from one button's menu (user 2026-11-21): a member, the host, a sub-workflow.
 // Below this canvas width the labelled groups would not fit on one row, so they show icons only
@@ -1124,7 +1124,7 @@ function drag_stop() { dragging = false; layered.value = true; stored.value = li
       <Panel position="top-left" class="workflow-canvas-tools">
         <div class="workflow-canvas-toolbar">
           <UTooltip :text="readonly ? t('只读项目目录，不可修改') : t('添加节点：成员、主持人、用户、条件分支或子工作流（也可从圆点拖线到空白处）')"><span class="workflow-canvas-tool"><UButton icon="i-lucide-plus" :label="icons_only ? undefined : t('添加节点')" :aria-label="t('添加节点')" :size="tool_size" color="neutral" variant="ghost" :disabled="readonly" @click="open_add" /></span></UTooltip>
-          <slot v-if="foldable" name="actions" :icons-only="icons_only" :folded="true" :arrange="readonly ? undefined : arrange" />
+          <template v-if="foldable"><slot name="actions" :icons-only="icons_only" :folded="true" :arrange="readonly ? undefined : arrange" /><slot name="save" :icons-only="icons_only" /></template>
         </div>
         <template v-if="!foldable">
           <div class="workflow-canvas-toolbar" :title="readonly ? t('只读项目目录，不可修改') : undefined">
@@ -1133,6 +1133,8 @@ function drag_stop() { dragging = false; layered.value = true; stored.value = li
             <UTooltip :text="t('自动整理')"><UButton icon="i-lucide-wand-sparkles" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('自动整理')" :disabled="readonly" @click="arrange" /></UTooltip>
           </div>
           <div v-if="$slots.actions" class="workflow-canvas-toolbar"><slot name="actions" :icons-only="icons_only" /></div>
+          <!-- 保存 stands in its own group, apart from 专家配置 (#16174). -->
+          <div v-if="$slots.save" class="workflow-canvas-toolbar"><slot name="save" :icons-only="icons_only" /></div>
         </template>
       </Panel>
       <!-- Top right: zoom, with the minimap below it on a desktop; a phone puts undo / redo here and folds zoom into one button. -->

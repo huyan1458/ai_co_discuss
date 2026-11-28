@@ -382,7 +382,7 @@ function remove_expert(name) {
 }
 
 /** Apply the button's readiness checks to every submission, then settle any unfinished wheel gesture. */
-function submit() {
+function submit(options) {
   if (submit_disabled.value) return;
   limit_picker.value?.settle();
   goal_config.value?.settle();
@@ -390,7 +390,32 @@ function submit() {
   // Reading needs a directory: without one picked here the invitation can only be for discussing.
   const drafts = external_drafts.value.map((item) => item.draft).filter((draft) => draft.level);
   invite_after_creation.value = drafts.length ? { drafts, known: (view.value.rooms || []).map((item) => item.id), at: Date.now() } : null;
-  emit("submit");
+  emit("submit", options?.auto_archive ? options : undefined);
+}
+
+// Quick creation (user 2026-11-28, #16256): fill a title, add the first official expert if none, create right away;
+// the room then archives itself after a day without messages, and every message restarts that day.
+const QUICK_ARCHIVE_DAYS = 1;
+/** Fill what quick creation can, then create, or say what still blocks it. */
+async function quick_create() {
+  let added = "";
+  if (!selected_names.value.length) {
+    // The same readiness the create button checks, so the chosen expert can actually start (also through a paired computer).
+    added = experts.find((item) => bridge.launch_clients[item] && (bridge.default_launch_entry(item), bridge.launch_ready(item))) || "";
+    if (!added) return bridge.notify("error", t("还没有可直接唤醒的 AI：请先配置本机 AI 的接入"));
+    add_expert(added);
+    await nextTick();
+  }
+  if (submit_disabled.value) {
+    // Leave the form as the user had it, so trying again picks afresh.
+    if (added) remove_expert(added);
+    return bridge.notify("warning", blocker.value ? t("还差：{reason}", { reason: blocker.value }) : t("暂时无法创建"));
+  }
+  if (!value("title").trim()) {
+    const now = new Date(), pad = (number) => String(number).padStart(2, "0");
+    write("title", t("快速房间 {time}", { time: `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}` }));
+  }
+  submit({ auto_archive: QUICK_ARCHIVE_DAYS });
 }
 
 const summary = computed(() => {
@@ -490,7 +515,8 @@ const summary = computed(() => {
       </div>
       <div class="create-footer-row">
         <span class="create-summary" :class="{ 'is-blocked': blocker }" :title="blocker || summary" role="status"><UIcon v-if="blocker" name="i-lucide-circle-alert" />{{ blocker ? t("还差：{reason}", { reason: blocker }) : selected_names.length || driven ? summary : "" }}</span>
-        <UButton :label="t('取消')" color="neutral" variant="ghost" @click="emit('cancel')" />
+        <UButton class="create-cancel" :label="t('取消')" color="neutral" variant="ghost" @click="emit('cancel')" />
+        <UButton icon="i-lucide-zap" :label="t('快速创建')" color="neutral" variant="soft" :title="t('自动填房间名、加入第一位官方专家并直接创建；房间 1 天没有新消息就自动存档')" :disabled="is_running('create')" @click="quick_create" />
         <UButton type="submit" form="create-discussion-form" class="channel-primary-button" :icon="launching ? 'i-lucide-play' : 'i-lucide-plus'" :label="discussing ? t('创建并开启讨论') : goal ? t('创建并开启 Goal') : automatic ? t('创建并连接') : t('创建协作房间')" :disabled="submit_disabled" :loading="is_running('create')" />
       </div>
     </footer>
@@ -508,7 +534,7 @@ const summary = computed(() => {
 .create-project-spacer { flex-shrink: 0; width: 24px; }
 .create-drive > .expert-card-modes { width: 300px; max-width: 100%; }
 .create-drive-hint { margin: -4px 0 0; }
-.create-scroll { overflow-y: auto; scrollbar-gutter: stable; padding: 20px 26px 24px; gap: 26px !important; }
+.create-scroll { overflow-y: auto; scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: var(--ui-border-accented) transparent; padding: 20px 26px 24px; gap: 26px !important; }
 .create-section { display: flex; flex-direction: column; gap: 14px; }
 .create-extra-directories { margin-top: 6px; }
 .create-section + .create-section { padding-top: 22px; border-top: 1px solid var(--ui-border-muted); }
@@ -575,6 +601,9 @@ const summary = computed(() => {
   .create-modes { grid-template-columns: 1fr; }
   .create-footer { padding: 8px 14px 10px; }
   .create-summary:not(.is-blocked) { display: none; }
-  .create-footer-row { justify-content: flex-end; }
+  /* Three buttons do not fit a phone's width: Cancel gives way to the header's close button, and a blocker gets its own line. */
+  .create-footer-row { flex-wrap: wrap; justify-content: flex-end; }
+  .create-summary.is-blocked { flex-basis: 100%; white-space: normal; }
+  .create-cancel { display: none; }
 }
 </style>

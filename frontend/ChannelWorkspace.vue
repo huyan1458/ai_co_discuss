@@ -1,6 +1,7 @@
 <script setup>
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import ChannelDiscussion from "./ChannelDiscussion.vue";
+import WorkflowSaveControls from "./WorkflowSaveControls.vue";
 import TopicPanel from "./TopicPanel.vue";
 import WorkspaceDialogs from "./WorkspaceDialogs.vue";
 import { active_transfers, resume_transfers } from "./transfers.js";
@@ -14,16 +15,15 @@ import StewardSettings from "./StewardSettings.vue";
 import MossRail from "./MossRail.vue";
 import MossWindowList from "./MossWindowList.vue";
 import WorkflowOverview from "./WorkflowOverview.vue";
-import { is_moss_room, moss_avatar, moss_running } from "./moss.js";
+import { is_moss_room, moss_avatar, moss_running, room_attention } from "./moss.js";
+import { failure_dismissed } from "./room-seen.js";
 import ExecutionTimeline from "./ExecutionTimeline.vue";
 import EventLog from "./EventLog.vue";
 import ProjectFiles from "./ProjectFiles.vue";
 import WorkflowLibrary from "./WorkflowLibrary.vue";
 import AnalyticsPage from "./AnalyticsPage.vue";
 import { use_analytics_page } from "./analytics-state.js";
-import SearchPage from "./SearchPage.vue";
 import RoomFindBar from "./RoomFindBar.vue";
-import { find_handoff, use_search_page } from "./search.js";
 import InvitedRoomPage from "./InvitedRoomPage.vue";
 import InvitedRoomRail from "./InvitedRoomRail.vue";
 import JoinInvitedDialog from "./JoinInvitedDialog.vue";
@@ -148,7 +148,7 @@ const rail_inline = computed(() => viewport_width.value >= RAIL_BREAKPOINT);
 const nav_docked = computed(() => rail_inline.value && !nav_collapsed.value);
 // The rail and channel tools stay in place without a room so the layout never jumps; room-only controls are disabled.
 // A file preview docked beside the messages takes the rail's place until it closes; the rail's own setting is kept.
-const show_rail = computed(() => (invited_page.value || !workflow_page.value && !analytics_page.value && !search_page_open.value && !steward_setup.value && view.value.tab === "discussion") && !rail_collapsed.value && !file_preview.dock_width);
+const show_rail = computed(() => (invited_page.value || !workflow_page.value && !analytics_page.value && !steward_setup.value && view.value.tab === "discussion") && !rail_collapsed.value && !file_preview.dock_width);
 const reserve_rail = computed(() => show_rail.value || (!middle_page.value && Boolean(room.value) && !rail_collapsed.value && !file_preview.dock_width));
 const message_tools = computed(() => Boolean(room.value) && view.value.tab === "discussion");
 const rail_toggles = computed(() => rail_inline.value && !file_preview.dock_width);
@@ -165,6 +165,15 @@ const work_status = computed(() => {
   const tone = working.some((member) => member.execution?.stale) ? "error" : "primary";
   const text = working.length === 1 ? `${bridge.display_name(working[0].name)} ${state(working[0])}` : t("{count} 位执行中", { count: working.length });
   return { tone, text, members: working.slice(0, STATUS_AVATARS), title: working.map((member) => `${bridge.display_name(member.name)} ${state(member)}`).join("\n") };
+});
+// The header shows the open room's lamp as the room list does (Fable #16196): amber when it waits for the user, red when
+// its last run failed, otherwise the work status's own colour; the work status keeps the breathing while anyone runs.
+const header_lamp = computed(() => {
+  const entry = (view.value.rooms || []).find((item) => item.id === room.value?.id) || room.value;
+  const own = entry && room_attention(entry, false);
+  if (own?.kind === "awaiting" || own?.kind === "waiting_user") return "waiting";
+  if (own?.kind === "failed" && !failure_dismissed(entry)) return "failed";
+  return undefined;
 });
 /** Card kinds the transcript filter offers; ChannelDiscussion recognises each value. */
 const CARD_FILTERS = [
@@ -280,9 +289,7 @@ const invited_rooms = use_invited_rooms();
 const { page_open: invited_page, selected: invited_record } = invited_rooms;
 const analytics = use_analytics_page();
 const { page_open: analytics_page } = analytics;
-const search_page = use_search_page();
-const { page_open: search_page_open } = search_page;
-const middle_page = computed(() => workflow_page.value || invited_page.value || analytics_page.value || search_page_open.value || steward_setup.value);
+const middle_page = computed(() => workflow_page.value || invited_page.value || analytics_page.value || steward_setup.value);
 watch(() => !share.value && Boolean(view.value.admin?.local || view.value.admin?.logged_in), (allowed) => {
   if (!allowed && analytics_page.value && view.value.admin?.loaded) analytics.close();
 });
@@ -334,33 +341,34 @@ function open_archives() { nav_open.value = false; modal.value = "archives"; }
 /** Switch the room view (leaving the workflow page) and close the mobile navigation. */
 
 /** The sidebar opened the workflow page: close the mobile navigation. */
-function open_workflows() { nav_open.value = false; steward_setup.value = false; invited_rooms.close(); analytics.close(); search_page.close(); }
+function open_workflows() { nav_open.value = false; steward_setup.value = false; invited_rooms.close(); analytics.close(); }
 
 /** The sidebar chose an invited room: show it in the middle (leaving the workflow page) and close the mobile navigation. */
-function open_invited(id) { nav_open.value = false; workflow_library.close_page(() => { steward_setup.value = false; analytics.close(); search_page.close(); invited_rooms.open(id); }); }
+function open_invited(id) { nav_open.value = false; workflow_library.close_page(() => { steward_setup.value = false; analytics.close(); invited_rooms.open(id); }); }
 
 /** The sidebar opened the owner analytics page: fill the middle and close the mobile navigation. */
-function open_analytics() { nav_open.value = false; workflow_library.close_page(() => { steward_setup.value = false; invited_rooms.close(); search_page.close(); analytics.open(); }); }
+function open_analytics() { nav_open.value = false; workflow_library.close_page(() => { steward_setup.value = false; invited_rooms.close(); analytics.open(); }); }
 
-/** The search page over every room, from the sidebar (empty) or a room's find bar (with its words and switches). */
-function open_search(request = {}) {
-  nav_open.value = false;
-  workflow_library.close_page(() => { steward_setup.value = false; invited_rooms.close(); analytics.close(); search_page.open(request.query || "", request.options || null); });
-}
-
-/** A search result: open its room on that row, the room's find bar taking over the same search. */
-async function open_search_match({ room_id, anchor_message_id, query, options }) {
-  find_handoff.value = { room_id, anchor_message_id, query, options };
-  choose_room(room_id);
-  for (let tries = 0; tries < 50 && room.value?.id !== room_id; tries += 1) await new Promise((resolve) => setTimeout(resolve, 100));
-  if (room.value?.id === room_id && view.value.tab !== "discussion") act("tab", "discussion");
+/** A find result in another room: open that room, then show the result there; a later step replaces an earlier one. */
+let find_room_serial = 0;
+async function open_find_room({ room_id, anchor_message_id }) {
+  const mine = ++find_room_serial;
+  if (room.value?.id !== room_id) choose_room(room_id);
+  for (let tries = 0; tries < 80 && (room.value?.id !== room_id || view.value.messages_loading); tries += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (mine !== find_room_serial) return;
+  }
+  if (room.value?.id !== room_id) return;
+  if (view.value.tab !== "discussion") await act("tab", "discussion");
+  await nextTick();
+  if (mine === find_room_serial && anchor_message_id != null) show_find_match(anchor_message_id);
 }
 
 /** The find bar's current match: show its row in the transcript. */
 function show_find_match(id) { discussion_view.value?.show_match(Number(id)); }
 
 /** Select a shared room (leaving the workflow/analytics page) and close the mobile navigation. */
-function choose_room(id) { nav_open.value = false; workflow_library.close_page(() => { steward_setup.value = false; invited_rooms.close(); analytics.close(); search_page.close(); act("room", id); }); }
+function choose_room(id) { nav_open.value = false; workflow_library.close_page(() => { steward_setup.value = false; invited_rooms.close(); analytics.close(); act("room", id); }); }
 
 const open_steward = (event) => { modal.value = ""; choose_room(event.detail); };
 function open_settings() {
@@ -372,7 +380,6 @@ function open_steward_setup() {
   workflow_library.close_page(() => {
     invited_rooms.close();
     analytics.close();
-    search_page.close();
     modal.value = "";
     info_open.value = false;
     steward_setup.value = true;
@@ -504,7 +511,7 @@ function create_channel(folder = null) {
   bridge.reset_create_form(folder); target_folder.value = folder; modal.value = "create";
 }
 // Leave an invited room or analytics page only once a new room is actually submitted, not when opening the dialog and cancelling.
-watch(() => view.value.creating_room?.opened, (opened) => { if (opened) { steward_setup.value = false; invited_rooms.close(); analytics.close(); search_page.close(); } });
+watch(() => view.value.creating_room?.opened, (opened) => { if (opened) { steward_setup.value = false; invited_rooms.close(); analytics.close(); } });
 
 /** Open folder creation after closing the mobile directory. */
 function create_folder() { target_folder.value = null; nav_open.value = false; modal.value = "folder"; }
@@ -651,7 +658,7 @@ function resize_nav_by_key(event) {
 
 <template>
   <div class="channel-shell" :class="{ 'channel-share': share, 'channel-resizing': rail_drag || nav_drag, 'channel-nav-collapsed': !nav_docked, 'channel-has-rail': reserve_rail }" :style="layout_style">
-    <ChannelSidebar v-if="nav_docked"  :steward-setup="steward_setup" :inert="share ? true : undefined" @select="choose_room" @manage="manage_room" @create="create_channel" @create-folder="create_folder" @manage-folder="edit_folder" @delete-folder="remove_folder" @archive-folder="archive_folder" @archives="open_archives" @destructions="nav_open = false; modal = 'destructions'" @workflows="open_workflows" @invited="open_invited" @analytics="open_analytics" @search="open_search()" @settings="open_settings" />
+    <ChannelSidebar v-if="nav_docked"  :steward-setup="steward_setup" :inert="share ? true : undefined" @select="choose_room" @manage="manage_room" @create="create_channel" @create-folder="create_folder" @manage-folder="edit_folder" @delete-folder="remove_folder" @archive-folder="archive_folder" @archives="open_archives" @destructions="nav_open = false; modal = 'destructions'" @workflows="open_workflows" @invited="open_invited" @analytics="open_analytics" @settings="open_settings" />
     <div v-if="nav_docked" class="channel-nav-resizer" role="separator" tabindex="0" :aria-label="t('调整房间栏宽度')" aria-orientation="vertical" aria-controls="channel-sidebar" :aria-valuemin="NAV_MIN" :aria-valuemax="nav_max" :aria-valuenow="effective_nav_width" :aria-valuetext="t('{count} 像素', { count: effective_nav_width })" :title="t('拖动调整房间栏宽度，也可使用方向键')" @pointerdown="start_nav_resize" @pointermove="resize_nav" @pointerup="finish_nav_resize" @pointercancel="finish_nav_resize" @lostpointercapture="finish_nav_resize" @keydown="resize_nav_by_key"></div>
 
     <main class="channel-main" :class="{ 'has-moss-windows': moss_list_docked }">
@@ -670,7 +677,7 @@ function resize_nav_by_key(event) {
             <div class="channel-title"><div class="channel-title-copy"><h1 v-if="!workflow_draft">{{ t("工作流") }}</h1><h1 v-else>
               <input v-model="workflow_draft.label" class="channel-title-input" :maxlength="32" :placeholder="t('未命名工作流')" :aria-label="t('工作流名称')" :title="t('点击改名')"
                 :style="{ width: `calc(${Math.max(5, Math.min(16, (workflow_draft.label || '').length + 1))}em + 14px)` }" @keydown.enter="$event.target.blur()" /></h1></div></div>
-            <span v-if="workflow_draft" class="channel-header-context">{{ t("工作流") }}<span>·</span>{{ workflow_saved ? t('{count} 位成员', { count: workflow_draft.agents?.length || 0 }) : t('未保存') }}<template v-if="workflow_saved || !workflow_writable_roots.length"><span>·</span><bdi class="channel-header-scope" :title="workflow_scope === 'project' ? t('项目工作流：{name}', { name: workflow_project_name || t('当前项目') }) : t('全局工作流：所有房间可用')">{{ workflow_scope_label }}</bdi></template></span>
+            <span v-if="workflow_draft" class="channel-header-context">{{ t("工作流") }}<span>·</span>{{ workflow_saved ? t('{count} 位成员', { count: workflow_draft.agents?.length || 0 }) : t('未保存') }}<template v-if="workflow_stacked && (workflow_saved || !workflow_writable_roots.length)"><span>·</span><bdi class="channel-header-scope" :title="workflow_scope === 'project' ? t('项目工作流：{name}', { name: workflow_project_name || t('当前项目') }) : t('全局工作流：所有房间可用')">{{ workflow_scope_label }}</bdi></template></span>
           </template>
           <template v-else-if="invited_page">
             <span class="channel-title-icon"><UIcon name="i-lucide-monitor-smartphone" /></span>
@@ -681,11 +688,6 @@ function resize_nav_by_key(event) {
             <span class="channel-title-icon"><UIcon name="i-lucide-bar-chart-3" /></span>
             <div class="channel-title"><div class="channel-title-copy"><h1>{{ t("统计") }}</h1></div></div>
             <span class="channel-header-context">{{ t("全房间行为分析") }}</span>
-          </template>
-          <template v-else-if="search_page_open">
-            <span class="channel-title-icon"><UIcon name="i-lucide-search" /></span>
-            <div class="channel-title"><div class="channel-title-copy"><h1>{{ t("搜索") }}</h1></div></div>
-            <span class="channel-header-context">{{ t("全部房间") }}</span>
           </template>
           <template v-else-if="steward_setup">
             <span class="channel-title-icon"><img class="channel-moss-title" :src="moss_setup.src" alt="" /></span>
@@ -703,13 +705,15 @@ function resize_nav_by_key(event) {
               :aria-label="t('切换 MOSS 的窗口')" :title="t('切换 MOSS 的窗口')" :aria-expanded="moss_windows_open" @click="moss_windows_open = true" />
             <span v-if="show_work_status" class="channel-work-status" :class="`is-${work_status.tone}`" :title="work_status.title">
               <span v-if="work_status.members.length" class="channel-work-avatars"><UAvatar v-for="member in work_status.members" :key="member.id" :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="2xs" class="channel-avatar" :class="bridge.identities[member.name]?.style" /></span>
-              <span class="channel-work-text" role="status">{{ work_status.text }}</span><span class="pb-dot"></span>
+              <span class="pb-dot" :data-lamp="header_lamp"></span><span class="channel-work-text" role="status">{{ work_status.text }}</span>
             </span>
-            <RoomFindBar v-if="!share && !middle_page" :room-id="room?.id || ''" :disabled="!message_tools" @locate="show_find_match" @global="open_search" />
+            <RoomFindBar v-if="!share && !middle_page" :room-id="room?.id || ''" :disabled="!message_tools" @locate="show_find_match" @open-room="open_find_room" />
             <!-- Not modal: a modal menu blocks taps outside it, so on phones the filter icon could not close it again (user 2026-11-25, #10412). -->
             <span v-if="!share && !middle_page" class="inline-flex" :title="message_tools ? t('筛选消息与卡片') : t('请在消息标签使用搜索和筛选')"><UDropdownMenu :modal="false" :items="source_filter_items" :disabled="!message_tools" :content="source_filter_content" :ui="{ content: 'channel-menu channel-source-menu' }"><UButton icon="i-lucide-list-filter" :variant="view.source_filter ? 'soft' : 'ghost'" color="neutral" size="sm" class="channel-icon-button channel-source-filter" :aria-pressed="view.source_filter" :aria-label="t('筛选消息与卡片')" :disabled="!message_tools" /></UDropdownMenu></span>
+            <!-- 保存归属 and 保存 act on the whole workflow, so on a desktop they sit here, before the SKILL.md toggle (#16186). -->
+            <WorkflowSaveControls v-if="workflow_page && !workflow_overview && !workflow_stacked && (workflow_draft || workflow_loading)" />
           </div>
-          <UTooltip v-if="!workflow_page && !analytics_page && !search_page_open && !steward_setup" :text="info_label"><UButton icon="i-lucide-panel-right" color="neutral" variant="ghost" size="sm" class="channel-icon-button channel-panel-toggle channel-info-button" :aria-label="info_label" :disabled="!room && !invited_page && !(rail_inline && view.tab === 'discussion')" :aria-expanded="rail_toggles && (invited_page || view.tab === 'discussion') ? show_rail : info_open" @click="toggle_info" /></UTooltip>
+          <UTooltip v-if="!workflow_page && !analytics_page && !steward_setup" :text="info_label"><UButton icon="i-lucide-panel-right" color="neutral" variant="ghost" size="sm" class="channel-icon-button channel-panel-toggle channel-info-button" :aria-label="info_label" :disabled="!room && !invited_page && !(rail_inline && view.tab === 'discussion')" :aria-expanded="rail_toggles && (invited_page || view.tab === 'discussion') ? show_rail : info_open" @click="toggle_info" /></UTooltip>
           <UTooltip v-else-if="workflow_page && !workflow_overview && !workflow_stacked && (workflow_draft || workflow_loading)" :text="workflow_skill_open ? t('收起 SKILL.md') : t('展开 SKILL.md：主持人照它派活')"><UButton icon="i-lucide-panel-right" label="SKILL.md" color="neutral" variant="ghost" size="sm" class="channel-workflow-skill-toggle channel-panel-toggle" :aria-label="workflow_skill_open ? t('收起 SKILL.md') : t('展开 SKILL.md')" :aria-expanded="workflow_skill_open" :aria-pressed="workflow_skill_open" aria-controls="workflow-skill-panel" @click="workflow_library.set_skill_open(!workflow_skill_open)" /></UTooltip>
         </header>
         <div v-if="(room || creating_preview) && !middle_page" class="channel-tabbar">
@@ -734,7 +738,6 @@ function resize_nav_by_key(event) {
       <div v-else-if="workflow_page" class="channel-body channel-workflow-body"><WorkflowLibrary /></div>
       <div v-else-if="invited_page" class="channel-body"><div class="channel-content"><InvitedRoomPage /></div></div>
       <div v-else-if="analytics_page" class="channel-body"><div class="channel-content"><AnalyticsPage @open-room="choose_room" @open-message="open_room_message" /></div></div>
-      <div v-else-if="search_page_open" class="channel-body"><div class="channel-content"><SearchPage @open-match="open_search_match" /></div></div>
       <!-- MOSS's first page, in the look of its conversation: its picture and one line in the middle, then the choice (#15610). -->
       <div v-if="steward_setup" class="channel-body"><div class="channel-content"><div class="steward-setup-page">
         <img class="steward-setup-avatar" :src="moss_setup.src" alt="" />
@@ -838,7 +841,7 @@ function resize_nav_by_key(event) {
 
     <ShareDialog />
     <USlideover v-model:open="nav_open" side="left" :title="t('房间导航')" :ui="{ overlay: 'channel-drawer-overlay', content: 'channel-navigation-drawer' }">
-      <template #content><ChannelSidebar  :steward-setup="steward_setup" :inert="share ? true : undefined" @select="choose_room" @manage="manage_room" @create="create_channel" @create-folder="create_folder" @manage-folder="edit_folder" @delete-folder="remove_folder" @archive-folder="archive_folder" @archives="open_archives" @destructions="nav_open = false; modal = 'destructions'" @workflows="open_workflows" @invited="open_invited" @analytics="open_analytics" @search="open_search()" @settings="open_settings" /></template>
+      <template #content><ChannelSidebar  :steward-setup="steward_setup" :inert="share ? true : undefined" @select="choose_room" @manage="manage_room" @create="create_channel" @create-folder="create_folder" @manage-folder="edit_folder" @delete-folder="remove_folder" @archive-folder="archive_folder" @archives="open_archives" @destructions="nav_open = false; modal = 'destructions'" @workflows="open_workflows" @invited="open_invited" @analytics="open_analytics" @settings="open_settings" /></template>
     </USlideover>
     <USlideover v-if="room || invited_page" v-model:open="info_open" side="right" :content="{ onInteractOutside: keep_drawer_for_file_float }" :title="invited_page ? t('外部房间') : steward_room ? moss_page_title : room.title" :description="invited_page ? [invited_record?.room_title, invited_record?.machine_name].filter(Boolean).join(' · ') : room.host && !steward_room ? t('{value1} 主持', { value1: bridge.display_name(room.host) }) : ''" :ui="{ overlay: 'channel-drawer-overlay', content: 'progress-drawer', body: 'progress-drawer-body' }">
       <template #body><InvitedRoomRail v-if="invited_page" drawer /><MossRail v-else-if="steward_room" :key="room.id" @open-room="info_open = false; choose_room($event)" /><div v-else-if="share" inert class="channel-share-inert"><FreeBoard /></div><FreeBoard v-else @history="info_open = false; open_consensus()" @locate="(name) => locate_member(name, { close_drawer: true })" /></template>

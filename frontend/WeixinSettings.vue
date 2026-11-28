@@ -26,7 +26,6 @@ let polling = false;
 
 // Every channel in the owner's order, as `launch notify` lists them; an older local service lists none.
 const channels = ref([]);
-const bots = computed(() => channels.value.filter(item => item.id !== "weixin"));
 const summary = computed(() => {
   if (unavailable.value) return t('需连接本机服务');
   if (!status.value) return t('读取中…');
@@ -66,9 +65,42 @@ async function arrange(next) {
 }
 
 function move(index, step) {
+  const to = index + step;
+  if (to < 0 || to >= channels.value.length) return;
   const next = [...channels.value];
-  [next[index], next[index + step]] = [next[index + step], next[index]];
+  next.splice(to, 0, ...next.splice(index, 1));
   arrange(next);
+}
+
+// One channel's details open below its own line, one at a time (#16271); the list itself stays one line per channel.
+const expanded = ref("");
+const state_text = (item) => item.ready ? t('可发送') : item.bound ? t('未就绪') : t('未配置');
+// An older local service lists no channels; Weixin then still gets its line.
+const listed = computed(() => channels.value.length ? channels.value
+  : [{ id: "weixin", label: t('微信'), enabled: true, ready: Boolean(status.value?.context_ready), bound: Boolean(status.value?.bound) }]);
+
+// Dragging a line by its handle reorders the channels, as the account panel does; letting go saves the order.
+const dragging = ref(""), draft = ref(null);
+const shown = computed(() => draft.value || listed.value);
+function start_drag(item, event) {
+  event.currentTarget.setPointerCapture?.(event.pointerId);
+  dragging.value = item.id;
+  draft.value = [...channels.value];
+}
+function move_drag(event) {
+  if (!dragging.value) return;
+  const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-notify-channel]")?.dataset.notifyChannel;
+  if (!target || target === dragging.value) return;
+  const order = [...draft.value], from = order.findIndex((item) => item.id === dragging.value), to = order.findIndex((item) => item.id === target);
+  order.splice(to, 0, ...order.splice(from, 1));
+  draft.value = order;
+}
+function finish_drag(cancelled = false) {
+  if (!dragging.value) return;
+  const order = draft.value;
+  dragging.value = "";
+  draft.value = null;
+  if (!cancelled && order && order.some((item, index) => item.id !== channels.value[index]?.id)) arrange(order);
 }
 
 function toggle(index, enabled) {
@@ -108,39 +140,49 @@ async function act(action, message) {
       </button>
       <template #content>
         <div class="weixin-settings">
-          <UButton class="justify-self-start" size="xs" color="neutral" variant="soft" :label="t('让 MOSS 配置')" @click="ask_setup" />
-          <p class="fine-print">{{ t('Goal 待你确认、或成员向你提的问题等你 3 分钟未答时提醒你：先用主要渠道发送，发不出去再按顺序换下一个已启用的渠道。你在任一已绑定的渠道回复都能发回房间。') }}</p>
-          <ol v-if="channels.length" class="notify-order" :aria-label="t('通知渠道顺序')">
-            <li v-for="(item, index) in channels" :key="item.id">
-              <UCheckbox :model-value="item.enabled" :aria-label="t('启用 {value1}', { value1: item.label })" @update:model-value="toggle(index, $event)" />
-              <span class="notify-order-name">{{ item.label }}</span>
-              <UBadge v-if="item.primary" :label="t('主要')" size="sm" variant="subtle" />
-              <small :class="{ 'is-ready': item.ready }">{{ item.ready ? t('可发送') : item.bound ? t('未就绪') : t('未配置') }}</small>
-              <UButton icon="i-lucide-arrow-up" size="xs" color="neutral" variant="ghost" :disabled="index === 0" :aria-label="t('上移')" @click="move(index, -1)" />
-              <UButton icon="i-lucide-arrow-down" size="xs" color="neutral" variant="ghost" :disabled="index === channels.length - 1" :aria-label="t('下移')" @click="move(index, 1)" />
+          <div class="notify-intro">
+            <p class="fine-print">{{ t('Goal 待你确认、或成员的问题等你 3 分钟未答时提醒你：从上往下用第一个可发送的已启用渠道；在任一渠道回复都能发回房间。拖动调整顺序。') }}</p>
+            <UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-sparkles" :label="t('让 MOSS 配置')" @click="ask_setup" />
+          </div>
+          <p v-if="unavailable" class="fine-print">{{ t('通知由这台电脑的本机服务收发，需要连接本机服务或已配对电脑：{value1}', { value1: unavailable }) }}</p>
+          <ol v-else class="notify-order" :aria-label="t('通知渠道顺序')" @pointermove="move_drag" @pointerup="finish_drag()" @pointercancel="finish_drag(true)">
+            <li v-for="(item, index) in shown" :key="item.id" :data-notify-channel="item.id" :class="{ 'is-dragging': dragging === item.id }">
+              <div class="notify-line">
+                <button v-if="channels.length > 1" type="button" class="notify-handle" :aria-label="t('{value1}，第 {value2} 位；拖动或用上下方向键调整顺序', { value1: item.label, value2: index + 1 })"
+                  @pointerdown.prevent="start_drag(item, $event)" @keydown.up.prevent="move(index, -1)" @keydown.down.prevent="move(index, 1)"><UIcon name="i-lucide-grip-vertical" /></button>
+                <UCheckbox v-if="channels.length" :model-value="item.enabled" :aria-label="t('启用 {value1}', { value1: item.label })" @update:model-value="toggle(index, $event)" />
+                <button type="button" class="notify-name" :aria-expanded="expanded === item.id" @click="expanded = expanded === item.id ? '' : item.id">
+                  <span>{{ item.label }}</span><small v-if="item.primary" class="notify-primary">{{ t('主要') }}</small>
+                  <small class="notify-state" :class="{ 'is-ready': item.ready }">{{ state_text(item) }}</small>
+                  <UIcon :name="expanded === item.id ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" />
+                </button>
+              </div>
+              <div v-if="expanded === item.id" class="notify-detail">
+                <template v-if="item.id === 'weixin'">
+                  <template v-if="status">
+                    <p class="fine-print">{{ t('用个人微信扫码绑定。直接回复通知即作为你的发言发回该房间，引用某条通知回复则发回那条通知的房间；回复问题通知的选项编号即直接作答，其他文字交给主持人代为选择。只转发文字，登录凭据只存这台电脑。') }}</p>
+                    <template v-if="qr">
+                      <!-- eslint-disable-next-line vue/no-v-html -- an SVG this page rendered from the service's QR content -->
+                      <div class="weixin-qr" :aria-label="t('微信绑定二维码')" v-html="qr" />
+                      <p class="fine-print">{{ t('用微信扫码并在手机上确认。') }}</p>
+                    </template>
+                    <p v-else-if="status.bound && !status.context_ready" class="fine-print weixin-warning">{{ t('请先在微信里给机器人发一条任意消息：微信要求先收到你的消息，才能给你发通知。') }}</p>
+                    <p v-if="status.last_failure" class="fine-print weixin-warning">{{ status.last_failure.at ? t('{value1} 发送失败：{value2}', { value1: new Date(status.last_failure.at).toLocaleString(), value2: weixin_failure_text(status.last_failure) }) : t('上次失败：{value1}', { value1: weixin_failure_text(status.last_failure) }) }}</p>
+                    <div class="weixin-actions">
+                      <UButton v-if="!status.bound" :label="t('扫码绑定')" icon="i-lucide-qr-code" size="xs" :loading="busy === 'bind'" :disabled="Boolean(busy)" @click="bind" />
+                      <template v-else>
+                        <UButton :label="t('发送测试')" icon="i-lucide-send" size="xs" color="neutral" variant="outline" :loading="busy === 'test'" :disabled="Boolean(busy)" @click="act('test', t('测试通知已发出'))" />
+                        <UButton :label="t('刷新状态')" icon="i-lucide-refresh-cw" size="xs" color="neutral" variant="ghost" :loading="busy === 'status'" :disabled="Boolean(busy)" @click="act('status')" />
+                        <UButton :label="t('解除绑定')" size="xs" color="neutral" variant="ghost" :loading="busy === 'unbind'" :disabled="Boolean(busy)" @click="act('unbind', t('已解除微信绑定'))" />
+                      </template>
+                    </div>
+                  </template>
+                  <p v-else class="fine-print">{{ t('读取中…') }}</p>
+                </template>
+                <BotChannelSettings v-else :channel="item" :bridge="bridge" embedded @update="update_bot" />
+              </div>
             </li>
           </ol>
-          <h4 class="weixin-channel">{{ t('微信') }}</h4>
-          <p v-if="unavailable" class="fine-print">{{ t('微信通知由这台电脑的本机服务收发，需要连接本机服务或已配对电脑：{value1}', { value1: unavailable }) }}</p>
-          <template v-else-if="status">
-            <p class="fine-print">{{ t('用个人微信扫码绑定。直接回复通知即作为你的发言发回该房间，引用某条通知回复则发回那条通知的房间；回复问题通知的选项编号即直接作答，其他文字交给主持人代为选择。只转发文字，登录凭据只存这台电脑。') }}</p>
-            <template v-if="qr">
-              <!-- eslint-disable-next-line vue/no-v-html -- an SVG this page rendered from the service's QR content -->
-              <div class="weixin-qr" :aria-label="t('微信绑定二维码')" v-html="qr" />
-              <p class="fine-print">{{ t('用微信扫码并在手机上确认。') }}</p>
-            </template>
-            <p v-else-if="status.bound && !status.context_ready" class="fine-print weixin-warning">{{ t('请先在微信里给机器人发一条任意消息：微信要求先收到你的消息，才能给你发通知。') }}</p>
-            <p v-if="status.last_failure" class="fine-print weixin-warning">{{ status.last_failure.at ? t('{value1} 发送失败：{value2}', { value1: new Date(status.last_failure.at).toLocaleString(), value2: weixin_failure_text(status.last_failure) }) : t('上次失败：{value1}', { value1: weixin_failure_text(status.last_failure) }) }}</p>
-            <div class="weixin-actions">
-              <UButton v-if="!status.bound" :label="t('扫码绑定')" icon="i-lucide-qr-code" size="sm" :loading="busy === 'bind'" :disabled="Boolean(busy)" @click="bind" />
-              <template v-else>
-                <UButton :label="t('发送测试')" icon="i-lucide-send" size="sm" color="neutral" variant="outline" class="pb-action" :loading="busy === 'test'" :disabled="Boolean(busy)" @click="act('test', t('测试通知已发出'))" />
-                <UButton :label="t('刷新状态')" icon="i-lucide-refresh-cw" size="sm" color="neutral" variant="ghost" :loading="busy === 'status'" :disabled="Boolean(busy)" @click="act('status')" />
-                <UButton :label="t('解除绑定')" size="sm" color="neutral" variant="ghost" :loading="busy === 'unbind'" :disabled="Boolean(busy)" @click="act('unbind', t('已解除微信绑定'))" />
-              </template>
-            </div>
-          </template>
-          <BotChannelSettings v-for="bot in bots" :key="bot.id" :channel="bot" :bridge="bridge" @update="update_bot" />
         </div>
       </template>
     </UCollapsible>
@@ -161,13 +203,23 @@ async function act(action, message) {
 .weixin-settings { display: grid; gap: 10px; padding-top: 10px; }
 .weixin-settings .fine-print { margin: 0; }
 .weixin-warning { color: var(--ui-warning); }
-.weixin-channel { margin: 4px 0 0; font-size: 13px; font-weight: 600; }
 .weixin-qr { width: 180px; padding: 8px; border-radius: 8px; background: #fff; }
 .weixin-qr :deep(svg) { display: block; width: 100%; height: auto; }
 .weixin-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.notify-order { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
-.notify-order li { display: flex; align-items: center; gap: 8px; min-height: 30px; }
-.notify-order-name { font-size: 13px; }
-.notify-order small { margin-left: auto; color: var(--ui-text-dimmed); font-size: 12px; }
-.notify-order small.is-ready { color: var(--ui-success); }
+/* One line per channel (#16271): handle, switch, name with its state at the right end; details open under the line. */
+.notify-intro { display: flex; align-items: flex-start; gap: 8px; }
+.notify-intro .fine-print { flex: 1; }
+.notify-order { display: grid; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--ui-border); }
+.notify-order > li { border-bottom: 1px solid var(--ui-border); }
+.notify-order > li.is-dragging { background: var(--ui-bg-elevated); }
+.notify-line { display: flex; align-items: center; gap: 6px; min-height: 32px; }
+.notify-handle { display: inline-grid; place-items: center; width: 18px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--ui-text-dimmed); cursor: grab; touch-action: none; }
+.notify-handle:hover, .notify-handle:focus-visible { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); }
+.notify-name { display: flex; flex: 1; min-width: 0; align-items: center; gap: 6px; padding: 4px 0; border: 0; background: none; color: inherit; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.notify-primary { padding: 0 5px; border-radius: 4px; background: color-mix(in srgb, var(--ui-primary) 14%, transparent); color: var(--ui-primary); font-size: 11px; }
+.notify-state { margin-left: auto; color: var(--ui-text-dimmed); font-size: 12px; }
+.notify-state.is-ready { color: var(--ui-success); }
+.notify-name > .iconify { width: 14px; height: 14px; color: var(--ui-text-dimmed); }
+.notify-detail { display: grid; gap: 8px; padding: 2px 0 10px 50px; }
+@media (pointer: coarse) { .notify-handle { width: 32px; height: 32px; } .notify-detail { padding-left: 8px; } }
 </style>

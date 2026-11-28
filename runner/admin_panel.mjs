@@ -706,7 +706,7 @@ export function list_keys(service) {
     const path = join(directory, name);
     try {
       const saved = JSON.parse(readFileSync(path, 'utf8'));
-      return { ref: name.slice(0, -5), base_url: saved.base_url, managed: saved.managed === true, tail: String(saved.api_key || '').slice(-4), time: statSync(path).mtimeMs,
+      return { ref: name.slice(0, -5), base_url: saved.base_url, managed: saved.managed === true, provider: saved.secret_key ? 's3' : 'resource_center', tail: String(saved.access_key || saved.api_key || '').slice(-4), time: statSync(path).mtimeMs,
         ...key_use(saved.base_url, storage_url) };
     } catch { return null; }
   }).filter(Boolean).sort((left, right) => right.time - left.time);
@@ -743,7 +743,7 @@ async function panel_object_files(local, key_file, action, body) {
     if (!Array.isArray(result.files) || !Array.isArray(result.folders)) throw panel_error('账号站点尚不支持云空间回收站');
     return result;
   }
-  if (action === 'link') return panel_cloud_request(local, key_file, `/${id}/content?link=1`, init);
+  if (action === 'link') return panel_cloud_request(local, key_file, `/${id}/content?link=1&download=1`, init);
   // Old sites permanently delete a single `id`. Never send that legacy shape for a reversible delete.
   const payload = action === 'delete' ? { ids: [id], permanent: body.permanent === true }
     : { [body.folder === true ? 'folder_ids' : 'ids']: [id] };
@@ -1101,7 +1101,7 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
       if (method === 'POST' && extra === 'test' && granted && object_storage_status(service).mode === 'admin')
         return test_object_storage(data);
       const result = panel_object_storage(service, method, extra, body, {
-        limit: attachment_limit(data), quota_file: object_quota_path(data, name), admin_allowed: enabling || granted,
+        limit: attachment_limit(data), quota_file: object_quota_path(data, name), admin_allowed: enabling || granted, admin_storage: object_storage_status(data),
       });
       if (enabling || method === 'POST' && extra !== 'test' && result.mode !== 'admin' && granted)
         grant_admin_storage(data, name, enabling);

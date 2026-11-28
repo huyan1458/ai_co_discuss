@@ -33,11 +33,6 @@ const invite = ref(null);
 // The device waiting for the user to confirm unbinding it.
 const unbinding = ref(null);
 const unbinding_open = ref(false);
-const deploy_open = ref(false);
-async function ask_deploy() {
-  if (!await bridge.ensure_steward_configured()) return;
-  deploy_open.value = true;
-}
 const RENEW_SOON_MS = 7 * 86400000;
 const INVITE_POLL_MS = 3000;
 let invite_timer = null;
@@ -168,13 +163,6 @@ const date = (time) => new Date(time).toLocaleString(locale, { month: "numeric",
 <template>
   <section v-if="local || remote || needs_pairing || device.needs" class="device-settings" aria-labelledby="device-heading">
     <h4 id="device-heading">{{ t('已配对的设备') }}</h4>
-    <div v-if="local || remote" class="device-actions">
-      <UButton :label="t('让 MOSS 部署')" icon="i-lucide-cloud-upload" color="neutral" variant="outline" class="pb-action" size="sm" @click="ask_deploy" />
-    </div>
-    <ConfirmDialog v-model:open="deploy_open" :title="t('部署线上站点')"
-      :description="t('MOSS 会准备部署方案。写入 Cloudflare 前会列出实际资源和操作，等你确认。')"
-      @confirm="bridge.request_steward('cloudflare-deploy', {}, { confirmed: true })" />
-
     <form v-if="needs_pairing" class="dialog-form device-pair" :aria-label="t('配对这台设备')" @submit.prevent="pair">
       <p class="fine-print">{{ t('扫描电脑本机网页 设置 → 添加设备 的二维码，或输入配对码。') }}</p>
       <div class="device-pair-row">

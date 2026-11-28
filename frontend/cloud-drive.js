@@ -62,6 +62,23 @@ export function selection_blocks({ files, folders, cloud = false, in_trash = fal
   return { first, move, last: "" };
 }
 
+// What a file or folder name may not be, on a computer and in the cloud space alike.
+const BAD_NAME_CHARACTERS = /[\\/:*?"<>|\u0000-\u001f]/;
+const NAME_MAX_LENGTH = 200;
+
+/**
+ * Why a typed name cannot be used, or "" when it can: the file page's name dialog shows this under the field and stays
+ * open. `taken`: the names already in the folder (without the entry being renamed).
+ */
+export function name_problem(value, taken = []) {
+  const name = String(value || "").trim();
+  if (!name) return t("请输入名称");
+  if (name === "." || name === ".." || BAD_NAME_CHARACTERS.test(name)) return t("名称不能是 . 或 ..，也不能包含 \\ / : * ? \" < > |");
+  if (name.length > NAME_MAX_LENGTH) return t("名称不能超过 {count} 个字符", { count: NAME_MAX_LENGTH });
+  if (taken.includes(name)) return t("这里已有名为“{name}”的项目", { name });
+  return "";
+}
+
 /** A fixed place's name in this page's language; a user's folder keeps its own name. */
 export function cloud_place_name(id, fallback = "") {
   return { root: t("云空间"), rooms: t("房间附件"), transfers: t("传输暂存"), trash: t("回收站") }[id] || fallback;
@@ -161,7 +178,7 @@ export async function walk_dropped(entries) {
  *   { place, listing, loading, query, thumbnails, transfers_empty, path, folders, files, in_trash, trash_count, count_trash, special, usage, can,
  *     reload, open, upload, mkdir, rename, move, remove, restore, empty_trash, download, save_one, preview, share_api }.
  */
-export function use_cloud_drive(bridge) {
+export function use_cloud_drive(bridge, { confirm = ({ description }) => Promise.resolve(window.confirm(description)) } = {}) {
   const place = ref("root");
   const listing = ref(null);
   const loading = ref(false);
@@ -234,13 +251,18 @@ export function use_cloud_drive(bridge) {
     return reload();
   }
 
-  async function act(task, success) {
+  // `raise`: the caller shows the refusal itself (a name dialog keeps it under the field) instead of a notice.
+  async function act(task, success, { raise = false } = {}) {
     try {
       const answer = await task();
       if (success) bridge.notify("info", typeof success === "function" ? success(answer) : success);
       await reload();
       return answer;
-    } catch (error) { bridge.notify("error", error.message); return null; }
+    } catch (error) {
+      if (raise) throw error;
+      bridge.notify("error", error.message);
+      return null;
+    }
   }
 
   /**
@@ -277,8 +299,8 @@ export function use_cloud_drive(bridge) {
     if (done) reload();
   }
 
-  const mkdir = (name) => act(() => bridge.request(`${BASE}/folders`, { parent_id: place.value === "root" ? null : place.value, name }));
-  const rename = (item, name, folder = false) => act(() => bridge.request(`${BASE}/rename`, { kind: folder ? "folder" : "file", id: item.id, name }));
+  const mkdir = (name, options) => act(() => bridge.request(`${BASE}/folders`, { parent_id: place.value === "root" ? null : place.value, name }), null, options);
+  const rename = (item, name, folder = false, options) => act(() => bridge.request(`${BASE}/rename`, { kind: folder ? "folder" : "file", id: item.id, name }), null, options);
   const move = (file_ids, folder_ids, target_id) => act(() => bridge.request(`${BASE}/move`, { file_ids, folder_ids, target_id }), t("已移动"));
   const restore = (file_ids, folder_ids) => act(() => bridge.request(`${BASE}/restore`, { ids: file_ids, folder_ids }), t("已还原"));
 
@@ -300,13 +322,13 @@ export function use_cloud_drive(bridge) {
     const body = { ids: list_files.map((item) => item.id), folder_ids: list_folders.map((item) => item.id) };
     const lasting = permanent || list_files.some((file) => cloud_category(file) !== "drive");
     if (!lasting) return act(() => bridge.request(`${BASE}/delete`, body), t("已移到回收站，30 天内可以还原"));
-    if (!window.confirm(t("这些文件会立即彻底删除，无法恢复。确认删除？"))) return null;
+    if (!await confirm({ title: t("彻底删除"), description: t("这些文件会立即彻底删除，无法恢复。确认删除？"), confirm_label: t("彻底删除") })) return null;
     const count = list_files.length + list_folders.length;
     return purge(count === 1 ? (list_files[0]?.file_name || list_folders[0]?.name) : t("{count} 项", { count }), () => bridge.request(`${BASE}/delete`, { ...body, permanent: true }));
   }
 
   async function empty_trash() {
-    if (!window.confirm(t("回收站里的文件会全部彻底删除，无法恢复。确认清空？"))) return;
+    if (!await confirm({ title: t("清空回收站"), description: t("回收站里的文件会全部彻底删除，无法恢复。确认清空？"), confirm_label: t("清空回收站") })) return;
     await purge(t("清空回收站"), () => bridge.request(`${BASE}/trash/empty`, {}));
   }
 
@@ -314,7 +336,7 @@ export function use_cloud_drive(bridge) {
   async function link_of(file) {
     const route = file.kind === "attachment" || !file.url
       ? `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content` : file.url;
-    return (await bridge.request(`${route}?link=1`)).url;
+    return (await bridge.request(`${route}?link=1&download=1`)).url;
   }
 
   /** Save files one after another (at most 20 at a time); folders are not downloaded whole. */

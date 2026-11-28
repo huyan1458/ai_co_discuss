@@ -454,7 +454,7 @@ export async function channel_command(home, input = {}) {
     if (action !== 'configure') throw error;
     // A bare provider reply ("Unauthorized", "invalid app_secret") does not say what to do; keep it, but say which
     // channel refused the credentials and how to fix them. The original code stays on the error for diagnosis.
-    throw Object.assign(new Error(t('{channel}没有通过凭据验证（{error}）。请核对填写的内容后重试；不清楚去哪里拿，展开“开始设置”看对应平台的步骤。',
+    throw Object.assign(new Error(t('{channel}没有通过凭据验证（{error}）。请核对填写的内容后重试；不清楚去哪里拿，可以让 MOSS 帮你配置。',
       { channel: channel.label, error: error.message })), { code: error.code, detail: error.detail });
   }
   if (!result) throw new Error(`${channel.label}不支持操作 ${action}`);

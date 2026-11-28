@@ -10,13 +10,14 @@ import unittest
 from unittest import mock
 import uuid
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from backend import free_room
-from backend.server import DiscussionServer, init_database
+from backend.server import DiscussionServer, archive_expired_rooms, init_database
 
 
 # shutdown() waits for the server loop to notice; the default 0.5 s poll made every test end half a second late.
@@ -1066,6 +1067,95 @@ class SingleMemberTests(FreeRoomTests):
         self.assertEqual(self.request(f"{self.path}/archive", {"actor": "用户"}, self.owner)[0], 200)
         self.assertEqual(self.say("二")[0], 400)
         self.assertEqual(self.reserve()[0], 409)
+
+    def auto_archive_entry(self):
+        """Read the room's live archive setting in the directory."""
+        return next(room for room in self.request("/api/rooms")[1]["rooms"] if room["id"] == self.room["id"])
+
+    def age_auto_archive(self):
+        """Move known activity far enough back to exercise expiry without waiting."""
+        old = "2020-01-01T00:00:00+00:00"
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE rooms SET created_at=? WHERE id=?", (old, self.room["id"]))
+            connection.execute("UPDATE room_directory SET archive_set_at=? WHERE room_id=?", (old, self.room["id"]))
+            connection.execute("UPDATE messages SET created_at=? WHERE room_id=?", (old, self.room["id"]))
+        return old
+
+    def test_auto_archive_setting_and_activity_restart_idle_time(self):
+        """Only the owner sets 0 or 1, and public messages and private chats restart the countdown."""
+        old = self.age_auto_archive()
+        entry = self.auto_archive_entry()
+        self.assertEqual((entry["archive_after_days"], entry["archive_from"]), (0, None))
+        url = f"{self.path}/auto-archive"
+        setting = {"actor": "用户", "days": 1}
+        self.assertEqual(self.request(url, setting, self.member)[0], 403)
+        for invalid in (7, True, "1"):
+            self.assertEqual(self.request(url, {**setting, "days": invalid}, self.owner)[0], 400)
+        self.assertEqual(self.request(url, setting, self.owner)[0], 200)
+        entry = self.auto_archive_entry()
+        self.assertEqual(entry["archive_after_days"], 1)
+        self.assertGreater(entry["archive_from"], old)
+        archive_expired_rooms(self.server)
+        self.assertFalse(self.auto_archive_entry()["archived"])
+
+        self.age_auto_archive()
+        status, posted = self.say("房间新消息")
+        self.assertEqual(status, 201)
+        self.assertEqual(self.auto_archive_entry()["archive_from"], posted["message"]["created_at"])
+
+        self.age_auto_archive()
+        member_id = self.request(self.path)[1]["free"]["members"][0]["id"]
+        status, chat = self.request(f"{self.path}/members/{member_id}/chat",
+                                    {"text": "新的私聊", "submission_id": uuid.uuid4().hex}, self.owner)
+        self.assertEqual(status, 200, chat)
+        chat_at = datetime.fromtimestamp(chat["updated_at"], timezone.utc).isoformat(timespec="seconds")
+        self.assertEqual(self.auto_archive_entry()["archive_from"], chat_at)
+        self.assertEqual(self.request(url, {**setting, "days": 0}, self.owner)[0], 200)
+        self.assertIsNone(self.auto_archive_entry()["archive_from"])
+
+    def test_auto_archive_expiry_and_restore(self):
+        """Idle rooms are archived through the usual path, with a room update and no restart on restore."""
+        self.assertEqual(self.request(f"{self.path}/auto-archive", {"actor": "用户", "days": 1}, self.owner)[0], 200)
+        self.age_auto_archive()
+        self.assertEqual(self.request(f"{self.path}/pin", {"actor": "用户", "pinned": True}, self.owner)[0], 200)
+        archive_expired_rooms(self.server)
+        self.assertFalse(self.auto_archive_entry()["archived"])
+        self.assertEqual(self.request(f"{self.path}/pin", {"actor": "用户", "pinned": False}, self.owner)[0], 200)
+        version = self.server.hub.update_version
+        archive_expired_rooms(self.server)
+        entry = self.auto_archive_entry()
+        self.assertEqual((entry["archived"], entry["archive_after_days"], entry["archive_from"]), (True, 0, None))
+        self.assertEqual(self.server.hub.changed_rooms(version), [self.room["id"]])
+        self.assertEqual(self.say("存档后不能再发言")[0], 400)
+        self.assertEqual(self.request(f"{self.path}/restore", {"actor": "用户"}, self.owner)[0], 200)
+        archive_expired_rooms(self.server)
+        entry = self.auto_archive_entry()
+        self.assertEqual((entry["archived"], entry["archive_after_days"], entry["archive_from"]), (False, 0, None))
+        self.assertEqual(self.request(f"{self.path}/auto-archive", {"actor": "用户", "days": 1}, self.owner)[0], 200)
+        self.assertEqual(self.request(f"{self.path}/archive", {"actor": "用户"}, self.owner)[0], 200)
+        self.assertEqual(self.auto_archive_entry()["archive_after_days"], 0)
+
+    def test_auto_archive_waits_for_work_and_open_question(self):
+        """A pending request, a live execution and a handoff question each block auto-archive."""
+        self.assertEqual(self.request(f"{self.path}/auto-archive", {"actor": "用户", "days": 1}, self.owner)[0], 200)
+        self.assertEqual(self.say("还要处理", to=["Claude"])[0], 201)
+        self.age_auto_archive()
+        archive_expired_rooms(self.server)
+        self.assertFalse(self.auto_archive_entry()["archived"])
+        status, execution = self.reserve()
+        self.assertEqual(status, 200, execution)
+        archive_expired_rooms(self.server)
+        self.assertFalse(self.auto_archive_entry()["archived"])
+        status, question = self.request(f"{self.path}/questions", {
+            "actor": "Claude", "execution_id": execution["id"], "submission_id": uuid.uuid4().hex,
+            "contract": "handoff", "blocking": True, "explanation": "等待决定",
+            "questions": [{"id": "pick", "prompt": "下一步做什么？"}],
+        }, self.member)
+        self.assertEqual((status, question["status"]), (201, "waiting_user"), question)
+        self.assertTrue(question["execution_completed"])
+        self.age_auto_archive()
+        archive_expired_rooms(self.server)
+        self.assertFalse(self.auto_archive_entry()["archived"])
 
     def test_room_deletion_removes_free_records(self):
         """Deleting a free room leaves no member, request or execution rows."""
@@ -2235,6 +2325,23 @@ class HostTests(HostRoomTests):
             [(row["wait_id"], row["end_message_id"], row["end_reason"]) for row in closed],
             [(item["id"], saved["message"]["id"], "user") for item in waits],
         )
+
+    def test_owner_can_end_a_wait_without_writing_in_the_room(self):
+        """不用等我: the owner ends a wait a host marked by mistake; nothing is posted and the room stops waiting."""
+        self.say("Please proceed")
+        execution_id = self.reserve_for("Claude")[1]["id"]
+        status, saved = self.answer(execution_id, awaiting_user=True, submission_id=uuid.uuid4().hex)
+        self.assertEqual(status, 201, saved)
+        messages = len(self.request(f"{self.path}/messages")[1]["messages"])
+        url = f"{self.path}/owner-read"
+        self.assertEqual(self.request(url, {"message_id": 0, "end_wait": 1}, self.owner)[0], 400)
+        self.assertEqual(self.request(url, {"message_id": 0, "end_wait": True}, self.tokens["Claude"])[0], 403)
+        self.assertEqual(self.request(url, {"message_id": 0, "end_wait": True}, self.owner)[0], 200)
+        self.assertEqual(self.request(self.path)[1]["free"]["waits"], [])
+        room = next(row for row in self.request("/api/rooms")[1]["rooms"] if row["id"] == self.room["id"])
+        self.assertIsNone(room["waiting_user_since"])
+        self.assertEqual(len(self.request(f"{self.path}/messages")[1]["messages"]), messages)
+        self.assert_wait_closed(saved["message"]["id"], "user")
 
     def assert_wait_closed(self, message_id, reason):
         events = self.request(f"{self.path}/events", token=self.owner)[1]["events"]

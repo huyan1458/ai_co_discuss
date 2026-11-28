@@ -19,6 +19,14 @@
   --ui-radius: .375rem;
   --channel-accent: #8791ff;
   --channel-line: #ffffff0a;
+  /* Status lamps (rooms, members, the header): one value per meaning, 7px everywhere (Fable #16196, #16209). Red failed,
+     amber waits for the user, blue new results, green running with nothing to look at, grey idle; breathing means running. */
+  --status-error: #f05252;
+  --status-waiting: #e5a50a;
+  --status-new: #2f81f7;
+  --status-running: #22c55e;
+  --status-idle: var(--ui-text-dimmed);
+  --status-dot: 7px;
   --channel-reading-width: 960px;
   /* Sidebar type scale: brand, every readable label, and metadata; weight and color carry hierarchy. */
   --channel-nav-brand: 16px;
@@ -183,18 +191,18 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 /* Pinned to the row's right edge so swapping time ↔ actions on hover does not move it. */
 /* A room at work shows the dot in its time's place: the name keeps its width and the actions stay lined up across rows,
    and "just now" says nothing a working room's dot does not. */
-.channel-room-running { flex-shrink: 0; width: 7px; height: 7px; margin: 0 4px 0 auto; border-radius: 50%; background: #22c55e; box-shadow: 0 0 6px #22c55e99; animation: channel-room-breathe 2s ease-in-out infinite; }
-@keyframes channel-room-breathe { 50% { opacity: .35; box-shadow: 0 0 2px #22c55e33; } }
-/* A room's one-line state in its time's place, as Claude's "Needs input": only what asks for the user is coloured;
-   a working room keeps the breathing dot before a quiet "进行中". */
+/* Breathing (with its glow) lays over any lamp colour: each dot draws in its `--lamp`, so the glow follows it. */
+@keyframes channel-room-breathe { 50% { opacity: .35; box-shadow: 0 0 2px transparent; } }
+/* A room's state is a dot after its time, in a slot every row keeps (empty when nothing to show), so times line up
+   and the dot never pushes the time aside (user #16181). Only what asks for the user is coloured. */
 .channel-room-attention { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-.channel-room-dot { flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; }
-.channel-room-attention[data-attention="running"] .channel-room-dot { background: #22c55e; animation: channel-room-breathe 2s ease-in-out infinite; }
-.channel-room-attention:is([data-attention="waiting_user"], [data-attention="awaiting"]) .channel-room-dot { background: var(--ui-warning); }
-.channel-room-attention[data-attention="new"] .channel-room-dot { background: var(--ui-info, #3b82f6); }
-.channel-room-attention[data-attention="quota"] .channel-room-dot { width: 8px; height: 8px; background: none; box-shadow: inset 0 0 0 1.5px var(--ui-text-dimmed); }
-/* Red differs from green by more than hue (colour-blind users): it holds still and carries a ring. */
-.channel-room-attention[data-attention="failed"] .channel-room-dot { background: var(--ui-error); box-shadow: 0 0 0 2px color-mix(in srgb, var(--ui-error) 30%, transparent); }
+.channel-room-dot { --lamp: transparent; flex-shrink: 0; width: var(--status-dot); height: var(--status-dot); margin-inline-end: 1px; border-radius: 50%; background: var(--lamp); }
+.channel-room-attention[data-attention="running"] .channel-room-dot { --lamp: var(--status-running); }
+.channel-room-attention:is([data-attention="waiting_user"], [data-attention="awaiting"]) .channel-room-dot { --lamp: var(--status-waiting); }
+.channel-room-attention[data-attention="new"] .channel-room-dot { --lamp: var(--status-new); }
+.channel-room-attention[data-attention="failed"] .channel-room-dot { --lamp: var(--status-error); }
+.channel-room-attention[data-attention="quota"] .channel-room-dot { background: none; box-shadow: inset 0 0 0 1.5px var(--status-idle); }
+.channel-room-attention[data-running]:not([data-attention="quota"]) .channel-room-dot { box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-breathe 2s ease-in-out infinite; }
 .channel-room-select[data-waiting] .channel-room-name > span:not([class*="icon"]) { color: var(--ui-text-highlighted); font-weight: 500; }
 .channel-room-select > span:not([class*="icon"]) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 /* The message count stays visible after a long title, hinting when a room has grown long (user 2026-11-25, #10417). */
@@ -280,7 +288,8 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
    conversation and rail sit to its right in the same place for every window. */
 .channel-main.has-moss-windows { --moss-windows-width: 260px; padding-left: var(--moss-windows-width); }
 .channel-main.has-moss-windows > .channel-topbar.is-overlay { left: var(--moss-windows-width); }
-.channel-moss-windows { position: absolute; inset: 0 auto 0 0; z-index: 21; width: var(--moss-windows-width); border-right: 1px solid var(--channel-edge-panel, var(--ui-border-muted)); background: var(--ui-bg); }
+/* The docked MOSS window list shares the room sidebar's panel colour and seam. */
+.channel-moss-windows { position: absolute; inset: 0 auto 0 0; z-index: 21; width: var(--moss-windows-width); border-right: 1px solid #ffffff0b; background: #202127; }
 .channel-moss-windows-drawer { max-height: 80dvh; }
 .channel-body-discussion .channel-transcript { padding-top: calc(var(--channel-topbar-height, 0px) + 16px); }
 /* The transcript's lower edge fades into the composer. A mask on the scroller itself repaints all of its content every
@@ -436,9 +445,28 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
    between no search, matches, no results and show-only-matches. A narrow header folds it behind one search button and
    opens it over the tabs, as VSCode's find widget sits over the editor. */
 .channel-header { position: relative; }
-.channel-find { gap: 2px; }
-.channel-find-input { width: 200px; }
-.channel-find-input input { padding-right: 78px; }
+.channel-find { position: relative; gap: 2px; }
+/* Every room's results float under the bar and scroll inside a capped height; they never push the transcript down. */
+.channel-find-results { position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; display: grid; align-content: start; gap: 6px; width: 520px; max-width: calc(100vw - 16px); max-height: min(60vh, 520px); overflow-y: auto; overscroll-behavior: contain; padding: 6px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-bg-elevated); box-shadow: 0 10px 28px #00000052; }
+.channel-find-results-note { display: flex; align-items: center; gap: 6px; margin: 0; padding: 4px 8px; color: var(--ui-text-muted); font-size: 12px; }
+.channel-find-results-note.is-error { color: var(--ui-error); }
+.channel-find-results-more { width: 100%; padding-left: 18px; border-radius: 6px; text-align: left; }
+.channel-find-results-more:hover { background: var(--ui-bg-accented); color: var(--ui-text-highlighted); }
+.channel-find-room { display: grid; gap: 1px; }
+.channel-find-room-head { position: sticky; top: -6px; z-index: 1; display: flex; align-items: center; gap: 6px; padding: 4px 8px; background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); font-size: 12px; font-weight: 600; }
+.channel-find-room-head > bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.channel-find-room-count { margin-left: auto; padding: 0 7px; border-radius: 999px; background: var(--ui-bg-accented); color: var(--ui-text-muted); font-size: 11px; font-weight: 500; line-height: 18px; }
+.channel-find-result { display: grid; gap: 2px; width: 100%; padding: 5px 8px 5px 18px; border-radius: 6px; text-align: left; }
+.channel-find-result:hover { background: var(--ui-bg-accented); }
+.channel-find-result.is-current { background: #5865f22b; box-shadow: inset 2px 0 0 #8b93ff; }
+.channel-find-result-meta { display: flex; align-items: baseline; gap: 8px; color: var(--ui-text-muted); font-size: 11px; }
+.channel-find-result-meta strong { color: var(--ui-text-toned); font-weight: 600; }
+.channel-find-result-kind { padding: 0 5px; border: 1px solid var(--ui-border); border-radius: 4px; }
+.channel-find-result-id { margin-left: auto; font-variant-numeric: tabular-nums; }
+.channel-find-result-snippet { display: -webkit-box; overflow: hidden; color: var(--ui-text); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.channel-find-result-snippet mark { border-radius: 2px; background: rgb(250 204 21 / 0.35); color: inherit; }
+.channel-find-input { width: 224px; }
+.channel-find-input input { padding-right: 102px; }
 .channel-find-input [data-slot="trailing"] { gap: 1px; padding-right: 3px; }
 .channel-find-switch[aria-pressed="true"] { color: #c4caff; background: #5865f22b; }
 .channel-find-count { flex-shrink: 0; width: 64px; height: 17px; overflow: hidden; line-height: 17px; color: var(--ui-text-muted); font-size: 11px; font-variant-numeric: tabular-nums; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
@@ -451,7 +479,12 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
   .channel-find-toggle { display: inline-flex; }
   .channel-find:not(.is-open) { display: none; }
   .channel-header .channel-find.is-open { position: absolute; top: calc(100% + 4px); right: 8px; left: 8px; z-index: 30; display: flex; max-width: 560px; margin-left: auto; padding: 4px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-bg-elevated); box-shadow: 0 6px 20px #0000003d; }
-  .channel-header .channel-find.is-open .channel-find-input { flex: 1 1 auto; width: auto; min-width: 0; }
+  /* Four switches leave too little room to type beside the count and buttons: the box takes its own row, they go below it. */
+  .channel-header .channel-find.is-open { flex-wrap: wrap; row-gap: 4px; justify-content: flex-end; }
+  /* Two rows are taller than the tab bar alone: the bar starts over the title row, so it never reaches the messages. */
+  .channel-header .channel-find.is-open { top: 2px; }
+  .channel-header .channel-find.is-open .channel-find-input { flex: 1 1 100%; width: auto; min-width: 0; }
+  .channel-header .channel-find.is-open .channel-find-results { left: -1px; right: -1px; width: auto; max-width: none; }
 }
 ::highlight(codiscuss-find) { background-color: rgb(250 204 21 / 0.35); }
 ::highlight(codiscuss-find-current) { background-color: rgb(249 115 22 / 0.7); }
@@ -467,12 +500,15 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .pb-header { display: flex; align-items: center; gap: 8px; height: 56px; padding: 0 16px; border-bottom: 1px solid #191a1e70; }
 .pb-header strong { color: var(--ui-text-highlighted); font-size: 14px; font-weight: 600; }
 .pb-mode { margin-left: auto; color: var(--ui-text-dimmed); font-size: 12px; }
-.pb-dot { width: 8px; height: 8px; flex-shrink: 0; border-radius: 50%; background: var(--ui-text-dimmed); }
+.pb-dot { --lamp: var(--status-idle); width: var(--status-dot); height: var(--status-dot); flex-shrink: 0; border-radius: 50%; background: var(--lamp); }
 /* Working uses the room list's breathing green; idle stays grey so green always means "working". */
-.is-primary > .pb-dot, .is-primary .pb-status-line .pb-dot { background: #22c55e; box-shadow: 0 0 6px #22c55e99; animation: channel-room-breathe 2s ease-in-out infinite; }
-.is-success > .pb-dot { background: #3fb950; }
-.is-warning > .pb-dot, .is-warning .pb-status-line .pb-dot { background: #e5a50a; }
-.is-error > .pb-dot, .is-error .pb-status-line .pb-dot { background: #f05252; }
+.is-primary > .pb-dot, .is-primary .pb-status-line .pb-dot { --lamp: var(--status-running); box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-breathe 2s ease-in-out infinite; }
+.is-success > .pb-dot { --lamp: var(--status-running); }
+.is-warning > .pb-dot, .is-warning .pb-status-line .pb-dot { --lamp: var(--status-waiting); }
+.is-error > .pb-dot, .is-error .pb-status-line .pb-dot { --lamp: var(--status-error); }
+/* A dot showing a room's lamp (the header): colour from what wants the user, breathing while a member runs. */
+.pb-dot[data-lamp="waiting"] { --lamp: var(--status-waiting); }
+.pb-dot[data-lamp="failed"] { --lamp: var(--status-error); }
 .pb-status-line { display: flex; align-items: center; gap: 8px; }
 .pb-status-line strong { color: var(--ui-text-highlighted); font-size: 15px; font-weight: 600; }
 .pb-status-detail { margin: 6px 0 0 16px; color: var(--ui-text-dimmed); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
@@ -531,7 +567,6 @@ html[data-theme^="channel"] .pb-end:hover { border-color: color-mix(in srgb, #f0
 /* The account's state, never its figures: those are shown once per account (#15754). */
 .pb-member-quota { flex: none; color: var(--ui-text-dimmed); font-size: 11px; white-space: nowrap; }
 .pb-member-quota::before { content: "·"; margin-right: 6px; }
-.pb-member-status .pb-dot { width: 6px; height: 6px; }
 .pb-member-status-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pb-member-status small { color: var(--ui-text-dimmed); font-size: 11px; }
 /* A room still being created lays its members out like the finished speaking order; the setup line fills in once it opens. */
@@ -610,9 +645,6 @@ body.progress-drawer-open .file-float { pointer-events: auto; }
 .channel-overview { margin: 0 16px; padding: 23px 0 20px; border-bottom: 1px solid #ffffff0b; }
 .channel-overview-heading { display: flex; align-items: center; justify-content: space-between; color: #959daa; font-size: 11px; font-weight: 600; margin-bottom: 15px; }
 .channel-phase { font-size: 10px; color: #a8b5c6; background: #ffffff05; border: 0; border-radius: 4px; box-shadow: none; padding: 2px 6px; gap: 5px; }
-.channel-phase-dot { width: 4px; height: 4px; border-radius: 50%; background: #9b9da8; }
-.channel-phase-dot.discussing { background: #7fc5a0; }
-.channel-phase-dot.concluded { background: #a5aff7; }
 .channel-overview h2 { font-size: 15px; line-height: 1.5; font-weight: 600; color: #e2e5eb; margin-bottom: 10px; overflow-wrap: anywhere; }
 .channel-overview-goal, .channel-current-focus p { color: #a5adb9; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .channel-current-focus { margin-top: 18px; padding-left: 10px; border-left: 2px solid #6d78bc; }
@@ -1391,7 +1423,7 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
 @media (min-width: 1900px) {
   .channel-overview { margin-inline: 22px; }
   .channel-search-input { width: 220px; }
-  .channel-find-input { width: 240px; }
+  .channel-find-input { width: 264px; }
 }
 @media (max-width: 1199px) {
   .channel-member-rail, .channel-rail-resizer { display: none; }
@@ -1403,7 +1435,7 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-header-actions { gap: 3px; }
   .channel-title h1 { font-size: 14px; }
   .channel-search-input { width: 152px; }
-  .channel-find-input { width: 180px; }
+  .channel-find-input { width: 204px; }
 }
 @media (max-width: 700px) {
   .channel-shell { display: flex; }
@@ -1516,6 +1548,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 /* Both channel palettes share the layout above, including portalled controls. */
 :root[data-theme="channel-light"] {
   color-scheme: light;
+  --status-new: #0969da;
   --ui-primary: #0969da;
   --ui-text-inverted: #fff;
   --ui-text-dimmed: #767676;
@@ -1539,7 +1572,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 
   .channel-shell * { scrollbar-color: #c6c6c6 transparent; }
   .channel-shell .channel-transcript:not(:hover, :focus-within) { scrollbar-color: transparent transparent; }
-  .channel-sidebar { background: #f6f6f6; border-color: var(--ui-border-muted); }
+  .channel-sidebar, .channel-moss-windows { background: #f6f6f6; border-color: var(--ui-border-muted); }
   .channel-member-rail { background: #ffffff; }
   .channel-nav-resizer, .channel-rail-resizer { background: transparent; }
   .channel-sidebar-footer { background: #f6f6f6; border-top: 1px solid #e6e6e6; }
@@ -1614,8 +1647,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-resizing :is(.channel-nav-resizer, .channel-rail-resizer)::after { background: var(--channel-accent); }
   .channel-header-context { border-color: var(--ui-border); }
   .channel-phase { color: var(--ui-text-muted); background: #f2f2f2; }
-  .channel-phase-dot.discussing, .channel-connection > span.connected { background: #1a7f37; }
-  .channel-phase-dot.concluded { background: var(--channel-accent); }
+  .channel-connection > span.connected { background: #1a7f37; }
   .channel-person-label strong [class*="icon"], .pb-member-name [class*="icon"] { color: #8c6d1f; }
   .pb-free-note.is-warning { color: var(--ui-warning); }
   .channel-sending-status { color: var(--ui-text-muted); }

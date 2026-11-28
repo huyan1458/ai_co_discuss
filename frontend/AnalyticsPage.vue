@@ -299,12 +299,32 @@ const timeline = computed(() => {
     },
   };
 });
+// Moving toward the open rooms panel would step to the next slot and push the panel away (#16171): while the pointer
+// heads for it, the step changes only after it rests, so it can reach the panel.
+const PANEL_INTENT_MS = 200;
+let slot_timer = 0;
+let last_pointer_x = null;
 /** Which time step the pointer is over, from its position across the chart. */
 function hover_timeline(event) {
   const box = event.currentTarget.getBoundingClientRect();
   const count = timeline.value?.points.length || 0;
-  hovered_slot.value = count ? Math.min(count - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * count))) : -1;
+  const next = count ? Math.min(count - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * count))) : -1;
+  const moved = last_pointer_x == null ? 0 : event.clientX - last_pointer_x;
+  last_pointer_x = event.clientX;
+  clearTimeout(slot_timer);
+  const current = hovered_slot.value;
+  const panel_open = current >= 0 && timeline.value?.rooms?.[current]?.rooms.length;
+  const toward_panel = panel_open && (current > count / 2 ? moved < 0 : moved > 0);
+  if (toward_panel && next !== current) slot_timer = setTimeout(() => { hovered_slot.value = next; }, PANEL_INTENT_MS);
+  else hovered_slot.value = next;
 }
+function leave_timeline() {
+  clearTimeout(slot_timer);
+  last_pointer_x = null;
+  hovered_slot.value = -1;
+}
+/** The pointer reached the panel: keep its step. */
+function hold_panel() { clearTimeout(slot_timer); }
 const stepped_in = computed(() => Math.max(0, Number(overview.value?.ended || 0) - Number(overview.value?.unassisted || 0)));
 
 /** Who an issue is about: software, model and effort, or the software alone. */
@@ -683,7 +703,7 @@ async function copy_share_card() {
                 </span>
                 <span v-else class="analytics-dim">{{ t("最近 60 分钟，每分钟一格") }}</span>
               </div>
-              <div class="analytics-timeline-plot" @mousemove="hover_timeline" @mouseleave="hovered_slot = -1">
+              <div class="analytics-timeline-plot" @mousemove="hover_timeline" @mouseleave="leave_timeline">
                 <svg :viewBox="`0 0 ${CHART_W} ${CHART_H + MARK_H + 6}`" preserveAspectRatio="none" role="img" :aria-label="t('同时在跑的专家')">
                   <path class="analytics-area" :d="timeline.area(1).fill" />
                   <path class="analytics-line" :d="timeline.area(1).stroke" vector-effect="non-scaling-stroke" />
@@ -695,7 +715,7 @@ async function copy_share_card() {
                 <span v-for="label in timeline.labels" :key="label.x" class="analytics-axis-label" :style="{ left: `${label.x}%` }">{{ label.text }}</span>
                 <!-- Which rooms ran in the pointed step, each a link (#15959); pointer moves inside the panel keep it put. -->
                 <div v-if="hovered_slot >= 0 && timeline.rooms[hovered_slot]?.rooms.length" class="analytics-timeline-panel"
-                  :class="{ 'is-left': hovered_slot > timeline.points.length / 2 }" :style="{ left: `${((hovered_slot + 0.5) / timeline.points.length) * 100}%` }" @mousemove.stop>
+                  :class="{ 'is-left': hovered_slot > timeline.points.length / 2 }" :style="{ left: `${((hovered_slot + 0.5) / timeline.points.length) * 100}%` }" @mousemove.stop @mouseenter="hold_panel">
                   <strong>{{ t("{when} 在跑的房间", { when: timeline.when(hovered_slot) }) }}</strong>
                   <button v-for="room in timeline.rooms[hovered_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
                     <span>{{ room_label(room.room_id) }}</span><small>{{ room.members.join(" · ") }}</small>
@@ -795,7 +815,7 @@ async function copy_share_card() {
               </span>
               <span v-else class="analytics-dim">{{ t("峰值 {count} 位", { count: timeline.peak_value }) }}</span>
             </div>
-            <div class="analytics-timeline-plot" @mousemove="hover_timeline" @mouseleave="hovered_slot = -1">
+            <div class="analytics-timeline-plot" @mousemove="hover_timeline" @mouseleave="leave_timeline">
               <svg :viewBox="`0 0 ${CHART_W} ${CHART_H + MARK_H + 6}`" preserveAspectRatio="none" role="img" :aria-label="t('同时在跑的专家')">
                 <path class="analytics-area" :d="timeline.area(grow.value.value).fill" />
                 <path class="analytics-line" :d="timeline.area(grow.value.value).stroke" vector-effect="non-scaling-stroke" />
@@ -807,7 +827,7 @@ async function copy_share_card() {
               <span v-for="label in timeline.labels" :key="label.x" class="analytics-axis-label" :style="{ left: `${label.x}%` }">{{ label.text }}</span>
                 <!-- Which rooms ran in the pointed step, each a link (#15959); pointer moves inside the panel keep it put. -->
                 <div v-if="hovered_slot >= 0 && timeline.rooms[hovered_slot]?.rooms.length" class="analytics-timeline-panel"
-                  :class="{ 'is-left': hovered_slot > timeline.points.length / 2 }" :style="{ left: `${((hovered_slot + 0.5) / timeline.points.length) * 100}%` }" @mousemove.stop>
+                  :class="{ 'is-left': hovered_slot > timeline.points.length / 2 }" :style="{ left: `${((hovered_slot + 0.5) / timeline.points.length) * 100}%` }" @mousemove.stop @mouseenter="hold_panel">
                   <strong>{{ t("{when} 在跑的房间", { when: timeline.when(hovered_slot) }) }}</strong>
                   <button v-for="room in timeline.rooms[hovered_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
                     <span>{{ room_label(room.room_id) }}</span><small>{{ room.members.join(" · ") }}</small>
@@ -1304,8 +1324,8 @@ async function copy_share_card() {
 .analytics-key.is-run { background: var(--channel-accent); }
 .analytics-key.is-fail { background: var(--ui-error); }
 .analytics-timeline-plot { position: relative; height: 180px; cursor: crosshair; }
-.analytics-timeline-panel { position: absolute; top: 4px; z-index: 5; display: grid; gap: 2px; width: 260px; max-height: 170px; overflow-y: auto; padding: 8px; transform: translateX(10px); border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-bg-elevated); box-shadow: 0 8px 24px rgb(0 0 0 / .35); cursor: default; }
-.analytics-timeline-panel.is-left { transform: translateX(calc(-100% - 10px)); }
+.analytics-timeline-panel { position: absolute; top: 4px; z-index: 5; display: grid; gap: 2px; width: 260px; max-height: 170px; overflow-y: auto; padding: 8px; transform: translateX(6px); border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-bg-elevated); box-shadow: 0 8px 24px rgb(0 0 0 / .35); cursor: default; }
+.analytics-timeline-panel.is-left { transform: translateX(calc(-100% - 6px)); }
 .analytics-timeline-panel > strong { padding: 2px 6px 4px; font-size: 11.5px; font-weight: 600; color: var(--ui-text-muted); }
 .analytics-timeline-panel button { display: grid; gap: 1px; padding: 5px 6px; border: 0; border-radius: 6px; background: none; text-align: left; cursor: pointer; }
 .analytics-timeline-panel button:hover { background: color-mix(in srgb, var(--ui-text) 6%, transparent); }
@@ -1375,12 +1395,14 @@ async function copy_share_card() {
 /* Details: everything else, folded under a title phrased as the owner's question. */
 .analytics-details-head { margin-top: -6px; font-size: 12px; font-weight: 600; letter-spacing: .04em; color: var(--ui-text-dimmed); }
 .analytics-detail { border-top: 1px solid var(--ui-border-muted); }
+/* Detail sections stack as one list: the page grid gap would leave a band between collapsed titles (#16168). */
+.analytics-detail + .analytics-detail { margin-top: -28px; }
 .analytics-detail summary { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 14px; padding: 14px 2px; cursor: pointer; list-style: none; }
 .analytics-detail summary::-webkit-details-marker { display: none; }
 .analytics-detail summary h2 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 15px; font-weight: 600; color: var(--ui-text-highlighted); }
 .analytics-detail summary > span { font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .analytics-dispatch summary { display: grid; grid-template-columns: max-content minmax(0, 1fr); }
-.analytics-dispatch summary > span { min-height: 3em; text-align: end; }
+.analytics-dispatch summary > span { text-align: end; }
 .analytics-dispatch-action { margin-bottom: 8px; }
 @container (max-width: 580px) {
   .analytics-dispatch summary { grid-template-columns: minmax(0, 1fr); }
@@ -1417,14 +1439,13 @@ async function copy_share_card() {
 .analytics-live-who strong, .analytics-live-where strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .analytics-live-where strong { font-weight: 500; }
 .analytics-live-who span, .analytics-live-where span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-.analytics-live-dot { justify-self: center; width: 8px; height: 8px; border-radius: 50%; background: var(--ui-success); animation: analytics-breathe 1.6s ease-in-out infinite; }
-.analytics-live-dot.is-idle { background: var(--ui-text-dimmed); animation: none; }
+.analytics-live-dot { justify-self: center; width: var(--status-dot); height: var(--status-dot); border-radius: 50%; --lamp: var(--status-running); background: var(--lamp); box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-breathe 2s ease-in-out infinite; }
+.analytics-live-dot.is-idle { --lamp: var(--status-idle); box-shadow: none; animation: none; }
 .analytics-live-room-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 200px; align-items: center; gap: 12px; padding: 7px 18px; border: 0; background: none; text-align: left; cursor: pointer; }
 .analytics-live-room-row:hover { background: color-mix(in srgb, var(--ui-text) 4%, transparent); }
 .analytics-live-error { color: var(--ui-error); }
 .analytics-live-icon.is-error { color: var(--ui-error); }
 .analytics-live-icon.is-done { color: var(--ui-success); }
-@keyframes analytics-breathe { 50% { opacity: 0.35; transform: scale(0.8); } }
 @media (prefers-reduced-motion: reduce) { .analytics-live-dot { animation: none; } }
 .analytics-live-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 18px; border: 0; background: none; text-align: left; cursor: pointer; }
 .analytics-live-row:hover { background: color-mix(in srgb, var(--ui-text) 4%, transparent); }

@@ -2,6 +2,14 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.48 (2026-11-28 09:58)
+
+- New: The cloud space can use your own S3-compatible storage, so large uploads from the web page no longer depend on someone else's bucket settings.
+- New: Workflows open in a flow canvas, and new or imported workflows can be saved globally or to this project.
+- Changed: New folder, rename and delete confirmations now use one dialog; the cloud space "Recycle bin" is a labeled button.
+- Changed: Deleted project files no longer go to a recycle area; you confirm first, and deletion is permanent.
+- Fixed: Clicking "Download" on an image or PDF in the cloud space navigated away from the page; it now downloads.
+
 ## 0.5.47 (2026-11-28 06:35)
 
 - New: "Find in room" at the top of a room (`Ctrl+F`) searches messages, execution progress, and attachment names; "Search" in the left sidebar searches every room and MOSS on this computer at once.

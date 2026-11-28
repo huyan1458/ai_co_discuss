@@ -4,7 +4,8 @@ import { file_preview, file_size, file_type, folder_listings, modified_time, sho
 import { t } from './i18n.js';
 import ProjectFileThumbnail from "./ProjectFileThumbnail.vue";
 import CloudShares from "./CloudShares.vue";
-import { selection_blocks, use_cloud_drive, walk_dropped } from "./cloud-drive.js";
+import { name_problem, selection_blocks, use_cloud_drive, walk_dropped } from "./cloud-drive.js";
+import ConfirmDialog from "./ConfirmDialog.vue";
 import TransferList from "./TransferList.vue";
 import { clear_transfer, run_each, transfer } from "./transfers.js";
 import { cloud_space_visible } from "./object-storage-fields.js";
@@ -34,9 +35,10 @@ const mode = ref(shown?.mode === "roots" ? "roots" : "folder");
 const roots = ref(null);
 const section_failure = ref("");
 const busy = ref(false);
-// A name being typed: `{ kind: "mkdir" | "rename" | "project", entry, value }`.
-const naming = ref(null);
-const name_input = ref(null);
+// The page's one dialog for a name or a confirmation, centred over the page so nothing under it moves (user #16173):
+// `{ title, description, confirm_label, danger, value (null: no name field), select_end, error, working, submit, cancel }`.
+// `submit(value)` resolves to "" once done (the dialog closes) or to why not (shown under the field, the dialog stays).
+const dialog = ref(null);
 // Copied or cut entry, pasted into the folder shown: `{ mode: "copy" | "move", root, path, name }`.
 const clipboard = ref(null);
 // Transfers (uploads, copies, landings, download preparation) show in TransferList, shared with the cloud space view.
@@ -114,7 +116,6 @@ async function read_section(section) {
   const request = ++listing_request;
   sweep_run++;
   mode.value = section;
-  naming.value = null;
   if (section === "roots") remember();
   section_failure.value = "";
   loading.value = true;
@@ -134,13 +135,12 @@ const show_roots = () => read_section("roots");
 // It is drawn with this page's own frame (tools, tabs, path bar, columns, row menus); cloud-drive.js gives its data and
 // which actions each item allows, and the controls it does not allow are left out.
 const cloud_visible = computed(() => cloud_space_visible(view.value));
-const cloud = use_cloud_drive(bridge);
+const cloud = use_cloud_drive(bridge, { confirm: ask_confirm });
 /** Show a place of the cloud space: "root", a folder's ID, or one of "rooms", "transfers", "trash". */
 function show_cloud(place = cloud.place.value) {
   if (left_page) return;
   listing_request++;
   sweep_run++;
-  naming.value = null;
   section_failure.value = "";
   loading.value = false;
   mode.value = "cloud";
@@ -308,8 +308,7 @@ async function read_directory(path = "", append = false) {
   const request = ++listing_request;
   if (!append) {
     mode.value = "folder";
-    naming.value = null;
-    current_path.value = path;
+      current_path.value = path;
     remember();
     listing.value = folder_listings.get(cache_key(path)) || null;
   }
@@ -340,38 +339,81 @@ async function change(payload, done_message = "") {
   }
 }
 
-/** Start typing a name for a new folder, a new project or a renamed entry. */
-async function start_naming(kind, entry = null) {
-  naming.value = { kind, entry, value: entry?.file_name ?? entry?.name ?? "" };
-  await nextTick();
-  name_input.value?.focus();
-  name_input.value?.select();
+/** Ask the user to confirm through the page's dialog; resolves true when confirmed. */
+function ask_confirm({ title, description = "", confirm_label = t("确认"), danger = true }) {
+  return new Promise((resolve) => {
+    dialog.value = { title, description, confirm_label, danger, value: null, error: "", working: false,
+      submit: async () => { resolve(true); return ""; }, cancel: () => resolve(false) };
+  });
 }
 
-/** Apply the typed name. */
-async function finish_naming() {
-  const { kind, entry, value } = naming.value || {};
-  const name = (value || "").trim();
-  if (!name) { naming.value = null; return; }
-  naming.value = null;
-  if (kind === "cloud-mkdir") await cloud.mkdir(name);
-  else if (kind === "cloud-rename" && name !== entry.file_name) await cloud.rename(entry, name);
-  else if (kind === "cloud-rename-folder" && name !== entry.name) await cloud.rename(entry, name, true);
-  else if (kind === "mkdir") await change({ op: "mkdir", path: current_path.value, name });
-  else if (kind === "rename" && name !== entry.name) await change({ op: "rename", path: entry.path, name });
-  else if (kind === "project") {
-    busy.value = true;
-    try {
+/** Run the dialog's action: close it when done, or keep it open with the reason under the field. */
+async function submit_dialog() {
+  const current = dialog.value;
+  if (!current || current.working) return;
+  current.working = true;
+  const problem = await current.submit(current.value);
+  current.working = false;
+  if (dialog.value !== current) return;
+  if (problem) current.error = problem;
+  else dialog.value = null;
+}
+
+/** The dialog closed without confirming (Cancel, Esc, the close button). */
+function close_dialog(open) {
+  if (open) return;
+  const current = dialog.value;
+  dialog.value = null;
+  current?.cancel?.();
+}
+
+const naming_title = (kind) => kind === "project" ? t("新建项目") : kind.includes("rename") ? t("重命名") : t("新建文件夹");
+
+/** The names already in the folder shown, but the entry being renamed: a new name may not be one of them. */
+function names_taken(kind, entry) {
+  const names = mode.value === "cloud" ? [...cloud.folders.value.map((item) => item.name), ...cloud.files.value.map((item) => item.file_name)]
+    : mode.value === "roots" ? [...(roots.value?.projects || []), ...(roots.value?.drafts || [])].map((item) => item.name)
+      : (listing.value?.entries || []).map((item) => item.name);
+  const own = entry?.file_name ?? entry?.name;
+  return kind.includes("rename") ? names.filter((name) => name !== own) : names;
+}
+
+/** Make or rename with the typed name; resolves to "" when done or to the computer's or site's refusal. */
+async function apply_name(kind, entry, name) {
+  try {
+    if (kind === "cloud-mkdir") await cloud.mkdir(name, { raise: true });
+    else if (kind === "cloud-rename") await cloud.rename(entry, name, false, { raise: true });
+    else if (kind === "cloud-rename-folder") await cloud.rename(entry, name, true, { raise: true });
+    else if (kind === "project") {
       await bridge.manage_room_files(room_id, { op: "new-project", name });
       await show_roots();
-    } catch (error) { bridge.notify("error", error.message); }
-    finally { busy.value = false; }
-  }
+    } else {
+      await bridge.manage_room_files(room_id, kind === "mkdir" ? { root: root.value, op: "mkdir", path: current_path.value, name } : { root: root.value, op: "rename", path: entry.path, name });
+      if (mode.value === "folder") read_directory(current_path.value);
+    }
+    return "";
+  } catch (error) { return error.message; }
+}
+
+/**
+ * Ask for a name for a new folder, a new project or a renamed entry, in the page's dialog: the field has the focus with
+ * the name selected (a file's up to its extension); a name that cannot be used is said under it and the dialog stays.
+ */
+function start_naming(kind, entry = null) {
+  const value = entry?.file_name ?? entry?.name ?? "";
+  const dot = entry && entry.kind !== "directory" && !kind.endsWith("folder") ? value.lastIndexOf(".") : -1;
+  dialog.value = { title: naming_title(kind), description: "", confirm_label: entry ? t("重命名") : t("新建"), danger: false, value,
+    select_end: dot > 0 ? dot : -1, error: "", working: false,
+    async submit(typed) {
+      const name = String(typed || "").trim();
+      if (entry && name === value) return "";
+      return name_problem(name, names_taken(kind, entry)) || apply_name(kind, entry, name);
+    } };
 }
 
 /** Delete one entry for good, once the user confirms: projects keep no recycle area. */
-function remove(entry) {
-  if (!window.confirm(t("确定删除“{name}”？删除后无法恢复。", { name: entry.name }))) return;
+async function remove(entry) {
+  if (!await ask_confirm({ title: t("删除“{name}”", { name: entry.name }), description: t("删除后无法恢复。"), confirm_label: t("删除") })) return;
   change({ op: "delete", path: entry.path }, t("已删除 {name}", { name: entry.name }));
 }
 
@@ -563,7 +605,7 @@ async function download(entry) {
 
 /** Delete a whole draft (or an account project) for good, once the user confirms. */
 async function remove_root(item) {
-  if (!window.confirm(t("确定删除“{name}”？删除后无法恢复。", { name: item.name }))) return;
+  if (!await ask_confirm({ title: t("删除“{name}”", { name: item.name }), description: t("删除后无法恢复。"), confirm_label: t("删除") })) return;
   busy.value = true;
   try {
     await bridge.manage_room_files(room_id, { op: "delete-root", root: item.id });
@@ -664,7 +706,7 @@ function slide_list(dx, ms = 0, opacity = "") {
 const section = ref(null);
 let swipe_area = null;
 const list_swipe = side_swipe({
-  start: (event) => !naming.value && !moves_sideways(event.target, swipe_area),
+  start: (event) => !dialog.value && !moves_sideways(event.target, swipe_area),
   move: (dx) => slide_list((dx > 0 ? visited.value.length : ahead.value.length) ? dx : dx * SWIPE_RESIST),
   end(dx, passed) {
     const back = dx > 0;
@@ -802,7 +844,7 @@ async function delete_chosen(permanent = false) {
   selected.value = new Set();
   if (mode.value === "cloud") return cloud.remove(files, folders, permanent || cloud.in_trash.value);
   const entries = [...folders, ...files], from = root.value, folder = current_path.value;
-  if (!window.confirm(t("确定删除这 {count} 项？删除后无法恢复。", { count: entries.length }))) return;
+  if (!await ask_confirm({ title: t("删除 {count} 项", { count: entries.length }), description: t("删除后无法恢复。"), confirm_label: t("删除") })) return;
   const failed = await run_batch(t("删除 {count} 项", { count: entries.length }), "delete", entries,
     async (entry) => { await bridge.manage_room_files(room_id, { root: from, op: "delete", path: entry.path }); });
   if (!failed.length) bridge.notify("info", t("已删除 {name}", { name: t('{count} 项', { count: entries.length }) }));
@@ -896,7 +938,7 @@ function open_entry(entry) {
         <!-- Always here, before "更多操作": its badge counts what is going and turns red on a failure (#15875). -->
         <TransferList />
         <span v-if="cloud_visible" class="project-files-tool project-files-bin" :title="bin_title">
-          <UButton icon="i-lucide-trash" color="neutral" :variant="in_bin ? 'soft' : 'ghost'" size="sm" :aria-label="bin_title" :aria-pressed="in_bin" @click="toggle_bin" />
+          <UButton icon="i-lucide-archive-restore" :label="t('回收站')" color="neutral" :variant="in_bin ? 'soft' : 'ghost'" size="sm" :aria-label="bin_title" :aria-pressed="in_bin" @click="toggle_bin" />
           <span v-if="cloud.trash_count.value" class="project-files-badge" aria-hidden="true">{{ cloud.trash_count.value > 99 ? "99+" : cloud.trash_count.value }}</span>
         </span>
         <UDropdownMenu :items="more_items" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
@@ -914,7 +956,11 @@ function open_entry(entry) {
       </button>
     </div>
 
-    <UModal :open="Boolean(asking)" :title="t('文件已存在')" :close="false" :dismissible="false">
+    <ConfirmDialog :open="Boolean(dialog)" :value="dialog?.value ?? null" :title="dialog?.title || ''" :description="dialog?.description || ''"
+      :confirm-label="dialog?.confirm_label" :danger="dialog?.danger" :error="dialog?.error || ''" :select-end="dialog?.select_end ?? -1" :busy="dialog?.working"
+      @update:value="(value) => { if (dialog) { dialog.value = value; dialog.error = ''; } }" @update:open="close_dialog" @confirm="submit_dialog" />
+
+    <UModal :open="Boolean(asking)" :title="t('文件已存在')" :close="false" :dismissible="false" :ui="{ content: 'glass-panel studio-modal channel-folder-modal channel-manage-modal', body: 'dialog-body' }">
       <template #body>
         <div v-if="asking" class="project-files-ask">
           <p>{{ t('“{value1}”已存在。替换后旧内容无法恢复。', { value1: asking.name }) }}</p>
@@ -979,13 +1025,6 @@ function open_entry(entry) {
       </nav>
       </div>
 
-      <form v-if="naming" class="project-files-naming" @submit.prevent="finish_naming">
-        <UIcon :name="naming.kind === 'rename' ? 'i-lucide-pencil' : 'i-lucide-folder-plus'" />
-        <input ref="name_input" v-model="naming.value" :aria-label="naming.kind === 'rename' ? t('新名称') : naming.kind === 'project' ? t('项目名称') : t('文件夹名称')"
-          :placeholder="naming.kind === 'rename' ? t('新名称') : naming.kind === 'project' ? t('项目名称') : t('文件夹名称')" maxlength="200" @keydown.esc.prevent="naming = null" />
-        <UButton type="submit" :label="t('确定')" size="xs" :disabled="busy" />
-        <UButton :label="t('取消')" color="neutral" variant="ghost" size="xs" @click="naming = null" />
-      </form>
 
       <div v-if="mode !== 'folder' && loading && !roots" class="project-files-rows" role="status" :aria-label="t('正在读取…')">
         <div v-for="row in 6" :key="row" class="project-file-row" aria-hidden="true"><span class="project-file-check"></span><span class="project-file-name"><USkeleton class="h-4 w-4 shrink-0" /><USkeleton class="h-4 w-2/3" /></span><USkeleton class="h-3 w-12 justify-self-end" /><USkeleton class="h-3 w-24 project-file-date" /></div>
@@ -1188,7 +1227,7 @@ function open_entry(entry) {
 .project-files-heading p { margin: 0; color: var(--ui-text-muted); font-size: 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .project-files-tools { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
 .project-files-bin { position: relative; }
-.project-files-badge { position: absolute; top: 0; right: 0; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--ui-text-muted); color: var(--ui-bg);
+.project-files-badge { position: absolute; top: -2px; right: -4px; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--ui-text-muted); color: var(--ui-bg);
   font-size: 9px; font-weight: 600; line-height: 14px; text-align: center; pointer-events: none; font-variant-numeric: tabular-nums; }
 
 .project-roots { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px; }
@@ -1233,8 +1272,6 @@ function open_entry(entry) {
 @media (hover: hover) { .project-explorer-path button:hover:not(:disabled) { background: var(--ui-bg-accented); color: var(--ui-text); } }
 .project-explorer-path button[aria-current] { color: var(--ui-text-highlighted); font-weight: 600; cursor: default; }
 .project-explorer-path button:disabled:not([aria-current]) { cursor: default; }
-.project-files-naming { display: flex; align-items: center; gap: 8px; padding: 6px 14px; border-bottom: 1px solid var(--ui-border); }
-.project-files-naming input { flex: 1; min-width: 0; padding: 4px 8px; border: 1px solid var(--ui-border-accented); border-radius: 6px; background: var(--ui-bg); font-size: 13px; }
 .project-files-group { margin: 8px 10px 2px; color: var(--ui-text-dimmed); font-size: 11px; letter-spacing: .02em; }
 
 .project-files-columns, .project-file-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) 84px 168px; align-items: center; gap: 16px; padding: 0 14px; }

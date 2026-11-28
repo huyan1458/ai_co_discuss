@@ -1,11 +1,15 @@
 """Room attachment credentials issued through the Resource Center COS proxy."""
 
+import base64
+import hashlib
+import hmac
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .admin import AdminError
@@ -143,7 +147,12 @@ def configured_storage(database):
         directory = home / "api-keys"
         if not isinstance(ref, str) or not KEY_REFERENCE.fullmatch(ref) or directory.is_symlink():
             return None
-        key = storage_credentials(private_record(directory / f"{ref}.json"))
+        record = private_record(directory / f"{ref}.json")
+        if config.get("provider") == "s3":
+            if record.get("base_url") != config["base_url"]:
+                return None
+            return S3Storage(config["base_url"], config["region"], config["bucket"], record["access_key"], record["secret_key"])
+        key = storage_credentials(record)
         if key["base_url"] != config["base_url"]:
             return None
         return ResourceCenter(**key)
@@ -188,6 +197,10 @@ class ResourceCenter:
     def upload(self, name, size, content_type):
         """Return only the COS form fields the client needs for the reserved object."""
         data = self.request("POST", "/upload-credential", {"fileName": name, "maxSizeBytes": size, "contentType": content_type})
+        if isinstance(data, dict) and isinstance(data.get("fields"), dict):
+            if not storage_url(data.get("url"), https_only=True):
+                raise StorageUnavailable()
+            return data
         if not isinstance(data, dict) or not storage_url(data.get("url"), https_only=True):
             raise StorageUnavailable()
         fields = {field: data.get(key) for field, key in UPLOAD_FIELDS.items()}
@@ -206,13 +219,17 @@ class ResourceCenter:
             raise StorageUnavailable()
         return size
 
-    def download(self, name):
+    def download(self, name, file_name=None):
         """Request a short-lived URL for the stored object."""
-        data = self.request("GET", "/presigned-download-url", fileName=name, expiresIn=DOWNLOAD_SECONDS)
+        data = self.download_request(name, file_name)
         if (not isinstance(data, dict) or not storage_url(data.get("url"), https_only=True)
                 or not isinstance(data.get("expiresAt"), str) or not data["expiresAt"]):
             raise StorageUnavailable()
         return {"url": data["url"], "expires_at": data["expiresAt"]}
+
+    def download_request(self, name, file_name=None):
+        """Keep the resource center request unchanged for both preview and download."""
+        return self.request("GET", "/presigned-download-url", fileName=name, expiresIn=DOWNLOAD_SECONDS)
 
     def delete(self, name):
         """Remove the object; a previously removed object is already clean."""
@@ -227,6 +244,10 @@ class AdministratorStorage(ResourceCenter):
 
     def __init__(self, credential_file):
         self.credential_file = credential_file
+
+    def download_request(self, name, file_name=None):
+        """Pass the download filename to the administrator's provider signer."""
+        return self.request("GET", "/presigned-download-url", fileName=name, download_name=file_name)
 
     def credentials(self):
         """Read the account-bound token by path, so server-side rotation takes effect on the next call."""
@@ -248,6 +269,8 @@ class AdministratorStorage(ResourceCenter):
             raise StorageUnavailable()
         name = f"codiscuss/{account}/{source.removeprefix('codiscuss/')}"
         data = {"account": account, "name": name}
+        if params.get("download_name") is not None:
+            data["download_name"] = params["download_name"]
         if path == "/upload-credential":
             data.update(size=payload["maxSizeBytes"], content_type=payload["contentType"])
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
@@ -287,3 +310,85 @@ class AdministratorStorage(ResourceCenter):
         except (OSError, ValueError, AttributeError):
             pass
         return StorageUnavailable()
+
+
+class S3Storage:
+    """Sign path-addressed S3 POST policies and object requests using AWS SigV4."""
+
+    def __init__(self, base_url, region, bucket, access_key, secret_key):
+        if (not storage_url(base_url, https_only=True) or urlsplit(base_url).query
+                or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,62}", bucket)
+                or not re.fullmatch(r"[a-z0-9-]+", region)
+                or not all(isinstance(value, str) and value for value in (access_key, secret_key))):
+            raise ValueError()
+        self.base_url, self.region, self.bucket = base_url.rstrip("/"), region, bucket
+        self.access_key, self.secret_key = access_key, secret_key
+
+    def signing_key(self, date):
+        """Derive the date/region/service scoped signing key."""
+        key = ("AWS4" + self.secret_key).encode()
+        for value in (date, self.region, "s3", "aws4_request"):
+            key = hmac.new(key, value.encode(), hashlib.sha256).digest()
+        return key
+
+    def upload(self, name, size, content_type):
+        """Issue a bounded POST form for exactly one object and MIME type."""
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime("%Y%m%dT%H%M%SZ")
+        scope = f"{stamp[:8]}/{self.region}/s3/aws4_request"
+        fields = {"key": name, "Content-Type": content_type, "x-amz-algorithm": "AWS4-HMAC-SHA256",
+                  "x-amz-credential": f"{self.access_key}/{scope}", "x-amz-date": stamp}
+        policy = {"expiration": (now + timedelta(seconds=DOWNLOAD_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "conditions": [{"bucket": self.bucket}, *({key: value} for key, value in fields.items()),
+                                 ["content-length-range", 1, size]]}
+        fields["policy"] = base64.b64encode(json.dumps(policy).encode()).decode()
+        fields["x-amz-signature"] = hmac.new(self.signing_key(stamp[:8]), fields["policy"].encode(), hashlib.sha256).hexdigest()
+        return {"url": self.base_url + "/" + self.bucket, "fields": fields}
+
+    def signed_url(self, method, name, file_name=None):
+        """Sign an object URL with host binding and a ten minute lifetime."""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        scope = f"{stamp[:8]}/{self.region}/s3/aws4_request"
+        url = self.base_url + "/" + self.bucket + "/" + quote(name, safe="/-_.~")
+        params = {"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": f"{self.access_key}/{scope}",
+                  "X-Amz-Date": stamp, "X-Amz-Expires": str(DOWNLOAD_SECONDS), "X-Amz-SignedHeaders": "host"}
+        if method == "GET" and file_name is not None:
+            params["response-content-disposition"] = "attachment; filename*=UTF-8''" + quote(file_name, safe="")
+        query = urlencode(sorted(params.items()), quote_via=quote, safe="~")
+        parsed = urlsplit(url)
+        canonical = f"{method}\n{parsed.path}\n{query}\nhost:{parsed.netloc}\n\nhost\nUNSIGNED-PAYLOAD"
+        message = f"AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
+        signature = hmac.new(self.signing_key(stamp[:8]), message.encode(), hashlib.sha256).hexdigest()
+        return url + "?" + query + "&X-Amz-Signature=" + signature
+
+    def download(self, name, file_name=None):
+        """Return a temporary link, optionally forcing a named browser download."""
+        return {"url": self.signed_url("GET", name, file_name),
+                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=DOWNLOAD_SECONDS)).isoformat()}
+
+    def request(self, method, name):
+        """Execute metadata/deletion without redirects or exposing upstream errors."""
+        try:
+            with build_opener(NoRedirect()).open(Request(self.signed_url(method, name), method=method), timeout=REQUEST_TIMEOUT) as response:
+                return response.headers
+        except HTTPError as error:
+            with error:
+                if error.code == 404:
+                    raise ObjectMissing() from None
+            raise StorageUnavailable() from None
+        except (URLError, OSError, ValueError):
+            raise StorageUnavailable() from None
+
+    def file_size(self, name):
+        """Read the stored size using HEAD."""
+        value = self.request("HEAD", name).get("Content-Length", "")
+        if not value.isascii() or not value.isdigit():
+            raise StorageUnavailable()
+        return int(value)
+
+    def delete(self, name):
+        """Deleting an absent object succeeds."""
+        try:
+            self.request("DELETE", name)
+        except ObjectMissing:
+            pass

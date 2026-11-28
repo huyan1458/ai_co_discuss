@@ -814,10 +814,15 @@
   "传输 · {count} 项进行中": "Transfers · {count} in progress",
   "传输": "Transfers",
   "暂无传输任务": "No transfers",
-  "确定删除“{name}”？删除后无法恢复。": "Delete “{name}”? It cannot be recovered.",
-  "确定删除这 {count} 项？删除后无法恢复。": "Delete these {count} items? They cannot be recovered.",
   "已删除 {name}": "Deleted {name}",
   "云空间回收站": "Cloud space recycle bin",
   "替换": "Replace",
-  "删除后无法恢复": "Cannot be recovered once deleted"
+  "删除后无法恢复": "Cannot be recovered once deleted",
+  "请输入名称": "Enter a name",
+  "名称不能是 . 或 ..，也不能包含 \\ / : * ? \" < > |": "A name cannot be . or .., nor contain \\ / : * ? \" < > |",
+  "名称不能超过 {count} 个字符": "A name can be at most {count} characters",
+  "这里已有名为“{name}”的项目": "There is already an item named “{name}” here",
+  "删除“{name}”": "Delete “{name}”",
+  "删除后无法恢复。": "Once deleted, it cannot be recovered.",
+  "房间已建好，但自动存档没有设置成功：{value1}": "The room was created, but auto-archive could not be set: {value1}"
 }

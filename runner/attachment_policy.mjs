@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
+import { connect } from 'node:tls';
 import { execFileSync } from 'node:child_process';
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { t } from './i18n.mjs';
 import { api_base_url, read_saved_api_key_record } from './discussion_api.mjs';
 import { atomic_json } from './files.mjs';
+import { s3_signature, s3_request } from './object_storage_signer.mjs';
 
 export const policy = JSON.parse(readFileSync(new URL('../backend/attachment_policy.json', import.meta.url), 'utf8'));
 export const CLOUD_STORAGE_RESERVED_NAME = 'cloud';
@@ -67,6 +70,7 @@ function object_storage_settings(home, limit = attachment_limit(home)) {
   } catch { /* Missing or invalid binding. */ }
   return {
     mode: saved?.mode === 'admin' ? 'admin' : 'own',
+    ...(saved?.provider === 's3' ? { provider: 's3', region: saved.region, bucket: saved.bucket } : {}),
     base_url, api_key_ref: saved?.mode !== 'admin' && typeof saved?.api_key_ref === 'string' ? saved.api_key_ref : '',
     retention_days: integer_in(saved?.retention_days, MIN_RETENTION_DAYS, MAX_RETENTION_DAYS) ? saved.retention_days : DEFAULT_RETENTION_DAYS,
     object_threshold_mib: integer_in(saved?.object_threshold_mib, 1, limit) ? saved.object_threshold_mib : Math.min(DEFAULT_THRESHOLD_MIB, limit),
@@ -118,12 +122,18 @@ function checked_storage_url(value) {
   catch { throw storage_error('资源中心地址须为不含凭据、参数或片段的 HTTP(S) 网址'); }
 }
 
-export function object_key(home, { base_url, api_key_ref } = object_storage_settings(home)) {
+export function object_key(home, settings = object_storage_settings(home)) {
+  const { base_url, api_key_ref } = settings;
   if (!/^[a-f0-9-]{36}$/i.test(api_key_ref)) return null;
   try {
     // A panel operator can test a hosted setup. Refuse a key-file link to a different account.
     const directory = join(home, 'api-keys');
     if (!lstatSync(directory).isDirectory() || !lstatSync(join(directory, api_key_ref + '.json')).isFile()) return null;
+    if (settings.provider === 's3') {
+      const record = JSON.parse(readFileSync(join(directory, api_key_ref + '.json'), 'utf8'));
+      if (record.base_url !== base_url || !base_url.startsWith('https://') || typeof record.access_key !== 'string' || !record.access_key || typeof record.secret_key !== 'string' || !record.secret_key) return null;
+      return { ...record, provider: 's3', region: settings.region, bucket: settings.bucket };
+    }
     const record = read_saved_api_key_record(home, base_url, api_key_ref);
     if (typeof record.api_key === 'string' && /^[\x20-\x7e]+$/.test(record.api_key) && record.api_key.trim()) return record;
   } catch { /* Missing key or address mismatch. */ }
@@ -141,33 +151,76 @@ export function object_storage_status(home, { limit, quota_file, admin_allowed =
 }
 
 /** Change this account's cloud policy and/or its reference to an already saved key. */
-export function save_object_storage(home, input, { limit = attachment_limit(home), quota_file, admin_allowed = false } = {}) {
-  const settings = object_storage_settings(home, limit), changes = input ?? {};
+export function save_object_storage(home, input, { limit = attachment_limit(home), quota_file, admin_allowed = false, admin_storage } = {}) {
+  const previous = object_storage_settings(home, limit), settings = { ...previous }, changes = { ...(input ?? {}) };
   if (Object.hasOwn(changes, 'quota_mib')) throw storage_error('由管理员在管理面板设置。');
   const validators = { retention_days: checked_retention, object_threshold_mib: value => checked_threshold(value, limit) };
   const fields = Object.keys(validators).filter(field => Object.hasOwn(changes, field));
   for (const field of fields) settings[field] = validators[field](changes[field]);
+  const credential = apply_storage_provider(settings, changes);
   const binding = Object.hasOwn(changes, 'base_url') || Object.hasOwn(changes, 'api_key_ref');
   if (changes.mode === 'admin') {
-    if (!(admin_allowed || settings.mode === 'admin') || binding) throw storage_error('由管理员在管理面板设置。');
+    if (!(admin_allowed || settings.mode === 'admin') || binding || credential) throw storage_error('由管理员在管理面板设置。');
     Object.assign(settings, { mode: 'admin', base_url: '', api_key_ref: '' });
   } else if (changes.mode === 'own' && !binding) {
     settings.mode = 'own';
   } else if (binding || !fields.length) {
     settings.base_url = checked_storage_url(changes.base_url);
-    settings.api_key_ref = String(changes.api_key_ref || '');
-    if (!object_key(home, settings)) throw storage_error('请先保存此资源中心地址对应的 Key');
+    settings.api_key_ref = credential ? randomUUID() : String(changes.api_key_ref || '');
+    if (!credential && !object_key(home, settings)) throw storage_error('请先保存此资源中心地址对应的 Key');
     settings.mode = 'own';
   }
+  if (settings.mode !== 'admin' && settings.provider === 's3' && admin_storage?.provider === 's3' &&
+      settings.base_url === admin_storage.base_url && settings.bucket === admin_storage.bucket)
+    throw storage_error('托管账号请使用管理员云空间；独立存储须使用独立的存储桶和 Key');
   mkdirSync(home, { recursive: true });
   const { base_url, api_key_ref, ...policy } = settings;
-  atomic_json(object_storage_path(home), settings.mode === 'admin' ? policy : { ...policy, base_url, api_key_ref });
+  if (credential) {
+    mkdirSync(join(home, 'api-keys'), { recursive: true, mode: 0o700 });
+    atomic_json(join(home, 'api-keys', api_key_ref + '.json'), credential);
+  }
+  try { atomic_json(object_storage_path(home), settings.mode === 'admin' ? policy : { ...policy, base_url, api_key_ref }); }
+  catch (error) { if (credential) remove_s3_key(home, settings); throw error; }
+  if (previous.api_key_ref !== settings.api_key_ref) remove_s3_key(home, previous);
   return object_storage_status(home, { limit, quota_file, admin_allowed });
 }
 
-/** Remove the settings without returning old credential data. */
+/** Validate all S3 fields before creating any private file. */
+function apply_storage_provider(settings, changes) {
+  if (changes.mode === 'admin' || settings.mode === 'admin' && changes.provider === undefined) return null;
+  if (changes.provider !== undefined && !['s3', 'resource_center'].includes(changes.provider)) throw storage_error('对象存储未配置');
+  if (changes.provider) settings.provider = changes.provider;
+  if (settings.provider !== 's3') return null;
+  for (const field of ['base_url', 'region', 'bucket', 'access_key', 'secret_key']) {
+    if (Object.hasOwn(changes, field) && typeof changes[field] !== 'string') throw storage_error('对象存储未配置');
+  }
+  settings.region = changes.region ?? settings.region ?? 'us-east-1';
+  settings.bucket = changes.bucket ?? settings.bucket;
+  if (typeof settings.region !== 'string' || typeof settings.bucket !== 'string' ||
+      !/^[a-z0-9-]+$/.test(settings.region) || !/^[a-z0-9][a-z0-9.-]{1,62}$/.test(settings.bucket)) throw storage_error('对象存储未配置');
+  const base_url = checked_storage_url(changes.base_url ?? settings.base_url);
+  if (!base_url.startsWith('https://')) throw storage_error('对象存储未配置');
+  if (!changes.secret_key && !changes.access_key) return null;
+  if (!changes.secret_key?.trim() || !changes.access_key?.trim()) throw storage_error('对象存储未配置');
+  return { base_url, access_key: changes.access_key, secret_key: changes.secret_key };
+}
+
+/** Remove only the S3 credential referenced by the previous settings. */
+function remove_s3_key(home, settings) {
+  if (settings.provider !== 's3' || !/^[a-f0-9-]{36}$/i.test(settings.api_key_ref)) return;
+  const file = join(home, 'api-keys', settings.api_key_ref + '.json');
+  try {
+    if (lstatSync(file).isSymbolicLink()) return;
+    const saved = JSON.parse(readFileSync(file, 'utf8'));
+    if (typeof saved.secret_key === 'string' && typeof saved.access_key === 'string') rmSync(file, { force: true });
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+/** Remove settings and their referenced S3 credential. */
 export function clear_object_storage(home, options) {
+  const previous = object_storage_settings(home);
   rmSync(object_storage_path(home), { force: true });
+  remove_s3_key(home, previous);
   return object_storage_status(home, options);
 }
 
@@ -185,6 +238,19 @@ export async function test_object_storage(home) {
   if (settings.mode === 'admin') return test_admin_object_storage();
   const key = object_key(home, settings);
   if (!key) throw storage_error('对象存储未配置');
+  if (key.provider === 's3') {
+    const name = 'codiscuss/connection-test-' + randomUUID();
+    try {
+      const ticket = s3_signature(key, 'POST', name, { size: 1, content_type: 'application/octet-stream' });
+      const form = new FormData();
+      for (const [field, value] of Object.entries(ticket.fields)) form.append(field, value);
+      form.append('file', new Blob(['x'], { type: 'application/octet-stream' }), 'test');
+      const response = await fetch(ticket.url, { method: 'POST', body: form, redirect: 'error', signal: AbortSignal.timeout(6000) });
+      if (!response.ok || (await s3_request(key, 'file-info', name)).size !== 1) throw new Error();
+      return { ok: true, certificate_expires_at: await storage_certificate_expiry(key.base_url) };
+    } catch { throw storage_error('对象存储连接测试失败'); }
+    finally { await s3_request(key, 'file', name); }
+  }
   try {
     const url = `${settings.base_url}/files?maxKeys=1`;
     const response = await fetch(url, { headers: { 'X-Api-Key': key.api_key.trim() },
@@ -209,4 +275,22 @@ async function test_admin_object_storage() {
     if (error.error_text) throw error;
     throw storage_error('云空间暂不可用（管理员服务未运行）');
   }
+}
+
+
+/** Inspect the verified HTTPS peer certificate, including IP-address certificates. */
+export function storage_certificate_expiry(base_url) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(base_url);
+    const socket = connect({ host: url.hostname, port: Number(url.port || 443),
+      ...(isIP(url.hostname) ? {} : { servername: url.hostname }), rejectUnauthorized: true });
+    socket.setTimeout(6000, () => socket.destroy(new Error('TLS timeout')));
+    socket.once('error', reject);
+    socket.once('secureConnect', () => {
+      const expires = Date.parse(socket.getPeerCertificate().valid_to);
+      socket.end();
+      if (!Number.isFinite(expires)) reject(new Error('Invalid certificate expiry'));
+      else resolve(new Date(expires).toISOString());
+    });
+  });
 }

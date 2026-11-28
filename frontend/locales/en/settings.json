@@ -293,7 +293,6 @@
   "微信未完成绑定（{value1}）": "WeChat linking incomplete ({value1})",
   "微信通知": "WeChat notifications",
   "Goal 等你确认时": "When a Goal needs your confirmation",
-  "微信通知由这台电脑的本机服务收发，需要连接本机服务或已配对电脑：{value1}": "WeChat notifications are sent and received by this computer's local service. Connect to the local service or a paired computer: {value1}",
   "微信绑定二维码": "WeChat linking QR code",
   "用微信扫码并在手机上确认。": "Scan with WeChat and confirm on your phone.",
   "请先在微信里给机器人发一条任意消息：微信要求先收到你的消息，才能给你发通知。": "Send any message to the bot in WeChat first. WeChat requires a message from you before the bot can notify you.",
@@ -918,7 +917,6 @@
   "{value1} 通知没有发出：{value2}": "{value1} notification not sent: {value2}",
   "微信 · 已绑定": "WeChat · Linked",
   "主要：{value1} · {value2} 个可用": "Primary: {value1} · {value2} available",
-  "Goal 待你确认、或成员向你提的问题等你 3 分钟未答时提醒你：先用主要渠道发送，发不出去再按顺序换下一个已启用的渠道。你在任一已绑定的渠道回复都能发回房间。": "When a Goal awaits your confirmation, or a member’s question has waited 3 minutes for your answer, you are reminded on the primary channel; if it cannot send, the next enabled channel in order is tried. A reply on any linked channel goes back to the room.",
   "通知渠道顺序": "Notification channel order",
   "启用 {value1}": "Enable {value1}",
   "主要": "Primary",
@@ -958,5 +956,13 @@
   "保持共议运行，回到开放平台“事件与回调”，选择“使用长连接接收”，添加事件“接收消息”（im.message.receive_v1）。": "Keep CoDiscuss running, go back to “Events & callbacks” on the Open Platform, choose “Receive events through persistent connection,” and add the “Receive messages” event (im.message.receive_v1).",
   "打开飞书开放平台": "Open Feishu Open Platform",
   "开始设置": "Set up",
-  "“{value1}”已存在。替换后旧内容无法恢复。": "\"{value1}\" already exists. If you replace it, the old content cannot be recovered."
+  "“{value1}”已存在。替换后旧内容无法恢复。": "\"{value1}\" already exists. If you replace it, the old content cannot be recovered.",
+  "Goal 待你确认、或成员的问题等你 3 分钟未答时提醒你：从上往下用第一个可发送的已启用渠道；在任一渠道回复都能发回房间。拖动调整顺序。": "When a Goal awaits your confirmation, or a member's question goes unanswered for 3 minutes, you are reminded on the first enabled channel from the top that can send; a reply on any channel goes back to the room. Drag to reorder.",
+  "通知由这台电脑的本机服务收发，需要连接本机服务或已配对电脑：{value1}": "Notifications are sent and received by this computer's local service; connect to it or to a paired computer: {value1}",
+  "原理：QQ 官方不让普通机器人随时私聊你，所以换个办法：准备一个 QQ 小号一直挂在线，由 NapCat 这个免费程序替它收发消息，共议再通过 NapCat 用这个小号给你发提醒。你需要一个 QQ 小号，以及一台一直开着、能装 NapCat 的电脑（就用这台也行）。": "How it works: official QQ bots may not message you whenever they like, so instead a spare QQ account stays online, NapCat (a free program) sends and receives for it, and CoDiscuss reminds you through NapCat as that account. You need a spare QQ account and a computer that stays on and can run NapCat (this one is fine).",
+  "准备一个 QQ 小号当机器人，不要用你平时用的号：之后你要用平时的号和它私聊。": "Prepare a spare QQ account as the bot, not the one you normally use: you will chat with it privately from your usual account.",
+  "点下面“打开 NapCat 文档”，按 Windows 一键包的说明下载、解压并启动 NapCat；它会显示一个二维码，用小号的手机 QQ 扫码登录。": "Select “Open NapCat docs” below and follow the Windows one-click package instructions to download, unzip and start NapCat; it shows a QR code, which you scan with the spare account in mobile QQ to log in.",
+  "启动窗口里会给出 NapCat 网页控制台的地址和登录令牌。打开控制台，进入“网络配置”，新建一个“WebSocket 服务器”：主机填 127.0.0.1，端口填 3001，令牌自己设一串字母数字，保存并启用。": "The startup window shows the address and login token of NapCat’s web console. Open the console, go to “Network settings,” and add a “WebSocket server”: host 127.0.0.1, port 3001, and a token of letters and digits you choose; save and enable it.",
+  "回到这里：OneBot 地址填 ws://127.0.0.1:3001，访问令牌填上一步设的那串，点“保存并验证”。成功后会提示小号的 QQ 号。": "Back here, enter ws://127.0.0.1:3001 as the OneBot address and the token from the previous step as the access token, then select “Save and verify.” On success it shows the spare account’s QQ number.",
+  "已经有在运行的 NapCat 或 SnowLuma（比如服务器上那套）？跳过第 2、3 步，地址填它的 WebSocket 地址；它在别的机器上时，要先把端口接到这台电脑，并停掉其他也连着它的程序，可以让 AI 用 notify-setup 技能帮你做。": "Already running NapCat or SnowLuma (for example on a server)? Skip steps 2 and 3 and enter its WebSocket address. If it runs on another machine, first bring its port to this computer and stop other programs connected to it; an AI with the notify-setup skill can do this for you."
 }

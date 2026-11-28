@@ -1,6 +1,9 @@
+import { createHmac } from 'node:crypto';
+import { s3_signing_key, s3_signature, s3_request, create_object_storage_signer } from '../runner/object_storage_signer.mjs';
+import { save_object_storage, clear_object_storage, object_key, object_storage_status } from '../runner/attachment_policy.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +11,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { add_account, account_home, instance_home, read_accounts } from '../gateway/gateway.mjs';
 import { admin_cli } from '../runner/admin_cli.mjs';
-import { create_panel } from '../runner/admin_panel.mjs';
+import { list_keys, create_panel } from '../runner/admin_panel.mjs';
 import { grant_admin_storage } from '../runner/object_storage_signer.mjs';
 import { listen_local } from './local_port.mjs';
 
@@ -209,4 +212,199 @@ test('Python administrator client reports exhausted quota and a stopped signer',
   await new Promise(resolve => panel.close(resolve));
   assert.deepEqual((await run()).stdout.trim().split(/\r?\n/),
     Array(2).fill('503:云空间暂不可用（管理员服务未运行）'));
+});
+
+
+// Official AWS POST example: https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-post-example.html
+const AWS_POLICY = 'eyAiZXhwaXJhdGlvbiI6ICIyMDE1LTEyLTMwVDEyOjAwOjAwLjAwMFoiLA0KICAiY29uZGl0aW9ucyI6IFsNCiAgICB7ImJ1Y2tldCI6ICJzaWd2NGV4YW1wbGVidWNrZXQifSwNCiAgICBbInN0YXJ0cy13aXRoIiwgIiRrZXkiLCAidXNlci91c2VyMS8iXSwNCiAgICB7ImFjbCI6ICJwdWJsaWMtcmVhZCJ9LA0KICAgIHsic3VjY2Vzc19hY3Rpb25fcmVkaXJlY3QiOiAiaHR0cDovL3NpZ3Y0ZXhhbXBsZWJ1Y2tldC5zMy5hbWF6b25hd3MuY29tL3N1Y2Nlc3NmdWxfdXBsb2FkLmh0bWwifSwNCiAgICBbInN0YXJ0cy13aXRoIiwgIiRDb250ZW50LVR5cGUiLCAiaW1hZ2UvIl0sDQogICAgeyJ4LWFtei1tZXRhLXV1aWQiOiAiMTQzNjUxMjM2NTEyNzQifSwNCiAgICB7IngtYW16LXNlcnZlci1zaWRlLWVuY3J5cHRpb24iOiAiQUVTMjU2In0sDQogICAgWyJzdGFydHMtd2l0aCIsICIkeC1hbXotbWV0YS10YWciLCAiIl0sDQoNCiAgICB7IngtYW16LWNyZWRlbnRpYWwiOiAiQUtJQUlPU0ZPRE5ON0VYQU1QTEUvMjAxNTEyMjkvdXMtZWFzdC0xL3MzL2F3czRfcmVxdWVzdCJ9LA0KICAgIHsieC1hbXotYWxnb3JpdGhtIjogIkFXUzQtSE1BQy1TSEEyNTYifSwNCiAgICB7IngtYW16LWRhdGUiOiAiMjAxNTEyMjlUMDAwMDAwWiIgfQ0KICBdDQp9';
+const S3 = { provider: 's3', base_url: 'https://127.0.0.1:9443', bucket: 'test-bucket', region: 'us-east-1',
+  access_key: 'AKIAIOSFODNN7EXAMPLE', secret_key: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY' };
+
+test('S3 official AWS POST vector agrees in Node and Python', async () => {
+  const expected = '8afdbf4008c03f22c2cd3cdb72e4afbb1f6a588f3255ac628749a66d7f09699e';
+  assert.equal(createHmac('sha256', s3_signing_key(S3.secret_key, '20151229', S3.region)).update(AWS_POLICY).digest('hex'), expected);
+  const { stdout } = await exec_file('python', ['-c', `import hmac,hashlib; from backend.object_storage import S3Storage; s=S3Storage('${S3.base_url}','${S3.region}','${S3.bucket}','${S3.access_key}','${S3.secret_key}'); print(hmac.new(s.signing_key('20151229'),b'${AWS_POLICY}',hashlib.sha256).hexdigest())`]);
+  assert.equal(stdout.trim(), expected);
+});
+
+test('S3 settings keep secrets private and POST policy binds exact object, MIME and size', async () => {
+  const home = mkdtempSync(join(tmpdir(), 's3-policy-'));
+  try {
+    const status = save_object_storage(home, S3);
+    assert.equal(status.configured, true);
+    assert.equal(JSON.stringify(status).includes(S3.secret_key), false);
+    assert.equal(readFileSync(join(home, 'object-storage-settings.json'), 'utf8').includes(S3.secret_key), false);
+    assert.equal(object_key(home).secret_key, S3.secret_key);
+    const name = 'codiscuss/alice/a b.txt';
+    const ticket = s3_signature(S3, 'POST', name, { size: 12, content_type: 'text/plain' });
+    const policy = JSON.parse(Buffer.from(ticket.fields.policy, 'base64'));
+    assert.ok(policy.conditions.some(rule => rule.key === name));
+    assert.ok(policy.conditions.some(rule => rule['Content-Type'] === 'text/plain'));
+    assert.ok(policy.conditions.some(rule => rule[0] === 'content-length-range' && rule[2] === 12));
+    const link = s3_signature(S3, 'GET', name);
+    assert.equal(new URL(link.url).pathname, '/test-bucket/codiscuss/alice/a%20b.txt');
+    assert.equal(new URL(link.url).searchParams.get('X-Amz-Expires'), '600');
+    grant_admin_storage(home, 'alice', true);
+    const signer = create_object_storage_signer(home, () => TOKEN);
+    assert.throws(() => signer.request('upload-credential', { account: 'alice', name: 'codiscuss/bob/x', size: 1, content_type: 'text/plain' }, 'Bearer ' + TOKEN), { status: 403 });
+    const delegated = await signer.request('upload-credential', { account: 'alice', name, size: 12, content_type: 'text/plain' }, 'Bearer ' + TOKEN);
+    assert.equal(delegated.fields.key, name);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('S3 HEAD parses size and DELETE tolerates missing objects without redirects', async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, init) => {
+      assert.equal(init.redirect, 'error');
+      assert.match(new URL(url).searchParams.get('X-Amz-Signature'), /^[a-f0-9]{64}$/);
+      return new Response(null, { status: init.method === 'DELETE' ? 404 : 200, headers: { 'content-length': '42' } });
+    };
+    assert.deepEqual(await s3_request(S3, 'file-info', 'codiscuss/alice/x'), { size: 42 });
+    assert.equal(await s3_request(S3, 'file', 'codiscuss/alice/x'), null);
+    globalThis.fetch = async () => new Response(null, { status: 404 });
+    await assert.rejects(s3_request(S3, 'file-info', 'codiscuss/alice/x'), {
+      status: 404, message: '文件已不在对象存储中',
+      error_text: { template: '文件已不在对象存储中', params: {} },
+    });
+  } finally { globalThis.fetch = original; }
+});
+
+
+test('S3 Python configuration, HEAD, missing DELETE and presigned URLs use the same contract', async () => {
+  const script = `import json,tempfile,pathlib,os
+from unittest.mock import patch,MagicMock
+from urllib.error import HTTPError
+from backend.object_storage import S3Storage,configured_storage,ObjectMissing
+with tempfile.TemporaryDirectory() as d:
+ p=pathlib.Path(d); (p/'api-keys').mkdir(); ref='12345678-1234-1234-1234-123456789abc'
+ (p/'object-storage-settings.json').write_text(json.dumps(dict(provider='s3',base_url='https://example.com',region='us-east-1',bucket='test-bucket',api_key_ref=ref)))
+ (p/'api-keys'/f'{ref}.json').write_text(json.dumps(dict(base_url='https://example.com',access_key='test',secret_key='secret')))
+ with patch.dict(os.environ,{'DISCUSS_SERVICE_HOME':d}):
+  s=configured_storage(p/'db.sqlite'); assert isinstance(s,S3Storage)
+  ticket=s.upload('codiscuss/alice/x',12,'text/plain'); assert ticket['fields']['key']=='codiscuss/alice/x'
+  import base64,re
+  assert re.fullmatch(r'\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z',json.loads(base64.b64decode(ticket['fields']['policy']))['expiration'])
+  assert 'X-Amz-Expires=600' in s.download('codiscuss/alice/x')['url']
+  with patch('backend.object_storage.build_opener') as opener:
+   opener.return_value.open.return_value.__enter__.return_value.headers={'Content-Length':'42'}
+   assert s.file_size('x')==42
+   opener.return_value.open.side_effect=[HTTPError('https://example.com',404,'missing',{},None) for _ in range(2)]
+   s.delete('x')
+   try: s.file_size('x'); raise AssertionError('missing HEAD accepted')
+   except ObjectMissing: pass
+`;
+  await exec_file('python', ['-c', script]);
+});
+
+
+test('S3 CLI sends credentials only to the panel and prints test certificate expiry', async () => {
+  const home = mkdtempSync(join(tmpdir(), 's3-cli-'));
+  const calls = [];
+  try {
+    const file = join(home, 'key.json');
+    writeFileSync(file, JSON.stringify({ access_key: 'access', secret_key: 'private' }));
+    const client = async () => async (path, body) => { calls.push({ path, body }); return { ok: true, certificate_expires_at: '2026-12-01T00:00:00.000Z' }; };
+    await admin_cli(['storage', 'object', '--provider', 's3', '--url', 'https://example.com', '--region', 'us-east-1', '--bucket', 'test-bucket', '--key-file', file], { client, print: () => {} });
+    assert.equal(calls[0].body.provider, 's3');
+    assert.equal(calls[0].body.secret_key, 'private');
+    let printed = '';
+    await admin_cli(['storage', 'object', '--test'], { client, print: value => { printed += value; } });
+    assert.match(printed, /certificate_expires_at/);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+
+test('S3 rotation, clear and rejected writes leave no obsolete credentials', () => {
+  const home = mkdtempSync(join(tmpdir(), 's3-rotation-'));
+  try {
+    const first = save_object_storage(home, S3);
+    const directory = join(home, 'api-keys');
+    const first_file = join(directory, first.api_key_ref + '.json');
+    assert.equal(existsSync(first_file), true);
+    for (const input of [{ ...S3, mode: 'admin' }, { ...S3, retention_days: 100 },
+      { ...S3, bucket: undefined }, { ...S3, bucket: ['bucket'] }, { ...S3, region: 123 },
+      { ...S3, base_url: ['https://example.com'] }, { ...S3, access_key: {} }, { ...S3, secret_key: 123 }]) {
+      assert.throws(() => save_object_storage(home, input));
+      assert.deepEqual(readdirSync(directory), [first.api_key_ref + '.json']);
+    }
+    const next = save_object_storage(home, { ...S3, secret_key: 'rotated-secret' });
+    assert.equal(existsSync(first_file), false);
+    assert.equal(object_key(home).secret_key, 'rotated-secret');
+    const listed = list_keys(home);
+    assert.equal(listed[0].provider, 's3');
+    assert.equal(listed[0].tail, S3.access_key.slice(-4));
+    assert.equal(JSON.stringify(listed).includes('rotated-secret'), false);
+    clear_object_storage(home);
+    assert.deepEqual(readdirSync(directory), []);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('panel refuses a hosted account using the administrator S3 bucket before saving keys', async t => {
+  const { panel, home } = await setup(t);
+  await panel.api('POST', '/api/storage/object', S3);
+  await assert.rejects(panel.api('POST', '/api/accounts/demo/object-storage', S3), /administrator cloud storage|管理员云空间/);
+  assert.equal(existsSync(join(home, 'api-keys')), false);
+  const independent = await panel.api('POST', '/api/accounts/demo/object-storage', { ...S3, bucket: 'independent-bucket' });
+  assert.equal(independent.configured, true);
+});
+
+test('S3 CLI malformed, missing and invalid typed credentials return a fixed private error', async () => {
+  const home = mkdtempSync(join(tmpdir(), 's3-cli-private-'));
+  try {
+    const file = join(home, 'key.json');
+    for (const input of ['private-secret-not-json', '{"access_key":123,"secret_key":"private-secret"}', '{"access_key":" ","secret_key":"private-secret"}', '{}']) {
+      writeFileSync(file, input);
+      await assert.rejects(admin_cli(['storage', 'object', '--provider', 's3', '--url', 'https://example.com',
+        '--region', 'us-east-1', '--bucket', 'test-bucket', '--key-file', file],
+        { client: async () => () => assert.fail('invalid key sent to panel'), print: () => {} }), error => {
+          assert.equal(error.message.includes('private-secret'), false);
+          assert.match(error.message, /access_key.*secret_key/);
+          return true;
+        });
+    }
+    rmSync(file);
+    await assert.rejects(admin_cli(['storage', 'object', '--provider', 's3', '--url', 'https://example.com', '--region', 'us-east-1', '--bucket', 'test-bucket', '--key-file', file], { client: async () => () => assert.fail(), print: () => {} }), /access_key.*secret_key/);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+
+test('S3 named downloads sign the encoded disposition while previews stay inline in Python and Node', async () => {
+  const file_name = '中文 空格 "quote" \'single\'.png';
+  const date = new Date('2026-11-28T00:00:00Z');
+  const name = 'codiscuss/alice/object.png';
+  const inline = s3_signature(S3, 'GET', name, undefined, date);
+  const download = s3_signature(S3, 'GET', name, undefined, { now: date, download_name: file_name });
+  const query = new URL(download.url).searchParams;
+  const disposition = query.get('response-content-disposition');
+  assert.equal(disposition, "attachment; filename*=UTF-8''" + encodeURIComponent(file_name).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase()));
+  assert.equal(new URL(inline.url).searchParams.has('response-content-disposition'), false);
+  assert.notEqual(query.get('X-Amz-Signature'), new URL(inline.url).searchParams.get('X-Amz-Signature'));
+  const script = `import sys,json
+from datetime import datetime,timezone
+from unittest.mock import patch
+from backend.object_storage import S3Storage,ResourceCenter,AdministratorStorage
+c=json.loads(sys.argv[1]); s=S3Storage(c['base_url'],c['region'],c['bucket'],c['access_key'],c['secret_key'])
+with patch('backend.object_storage.datetime') as clock:
+ clock.now.return_value=datetime(2026,11,28,tzinfo=timezone.utc)
+ print(s.signed_url('GET',sys.argv[2],sys.argv[3]))
+with patch.object(AdministratorStorage,'request',return_value={}) as request:
+ AdministratorStorage('unused').download_request('codiscuss/x',sys.argv[3])
+ assert request.call_args.kwargs['download_name']==sys.argv[3]
+with patch.object(ResourceCenter,'request',return_value={}) as request:
+ ResourceCenter('https://example.com','test').download_request('x',sys.argv[3])
+ assert 'download_name' not in request.call_args.kwargs
+`;
+  const { stdout } = await exec_file('python', ['-c', script, JSON.stringify(S3), name, file_name]);
+  assert.equal(stdout.trim(), download.url);
+  const home = mkdtempSync(join(tmpdir(), 's3-disposition-'));
+  try {
+    save_object_storage(home, S3);
+    grant_admin_storage(home, 'alice', true);
+    const signer = create_object_storage_signer(home, () => TOKEN);
+    const result = await signer.request('presigned-download-url', { account: 'alice', name, download_name: file_name }, 'Bearer ' + TOKEN);
+    assert.equal(new URL(result.url).searchParams.get('response-content-disposition'), disposition);
+    const preview = await signer.request('presigned-download-url', { account: 'alice', name }, 'Bearer ' + TOKEN);
+    assert.equal(new URL(preview.url).searchParams.has('response-content-disposition'), false);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

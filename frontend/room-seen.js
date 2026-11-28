@@ -5,7 +5,8 @@
 import { ref } from "vue";
 import { t } from "./i18n.js";
 
-// { [room_id]: { read, dismissed } } — local intent not yet reflected in the room list.
+// { [room_id]: { read, dismissed, wait_ended } } — local intent not yet reflected in the room list; `wait_ended` is the
+// `waiting_user_since` the owner told not to wait for, so a later wait shows again.
 const overrides = ref({});
 
 function current(room) {
@@ -13,6 +14,7 @@ function current(room) {
   return {
     read: local ? local.read : room.owner_read_until ?? room.latest_id ?? 0,
     dismissed: local ? local.dismissed : room.failure_dismissed_at ?? 0,
+    wait_ended: local?.wait_ended || 0,
   };
 }
 
@@ -38,18 +40,28 @@ async function send(bridge, room, payload, next) {
   }
 }
 
+/** Whether the owner just ended the room's current wait ("不用等我") and the room list has not caught up yet. */
+export const wait_ended = (room) => room.waiting_user_since > 0 && current(room).wait_ended === room.waiting_user_since;
+
 /** Mark the room read up to its latest message; `dismiss` also hides its current failure until there is new activity. */
 export function mark_read(bridge, room, dismiss = false) {
   const latest = room.latest_id || 0;
   const now = current(room);
   if (now.read >= latest && (!dismiss || now.dismissed >= latest)) return;
   send(bridge, room, { message_id: latest, ...(dismiss ? { dismiss_failure: true } : {}) },
-    { read: Math.max(now.read, latest), dismissed: dismiss ? latest : now.dismissed });
+    { read: Math.max(now.read, latest), dismissed: dismiss ? latest : now.dismissed, wait_ended: now.wait_ended });
 }
 
 /** Mark the room unread: its latest message counts as not yet seen. */
 export function mark_unread(bridge, room) {
   const latest = room.latest_id || 0;
   if (!latest) return;
-  send(bridge, room, { message_id: latest, unread: true }, { read: latest - 1, dismissed: current(room).dismissed });
+  send(bridge, room, { message_id: latest, unread: true }, { read: latest - 1, dismissed: current(room).dismissed, wait_ended: current(room).wait_ended });
+}
+
+/** "不用等我": end the room's open waits for the owner without writing in it (a host can mark a finished hand-over as waiting). */
+export function end_wait(bridge, room) {
+  const now = current(room);
+  send(bridge, room, { message_id: Math.min(now.read, room.latest_id || 0), end_wait: true },
+    { ...now, wait_ended: room.waiting_user_since });
 }

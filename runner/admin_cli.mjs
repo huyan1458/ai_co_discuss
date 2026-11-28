@@ -97,6 +97,8 @@ API 密钥、技能、工作流、系统提示词（目标同上）
   + t('  storage attachment-limit [MiB]  查看或调整单个附件上限') + '\n'
   + t('  storage analyze  让 MOSS 盘点共议占用') + '\n'
   + t('  notify groups CHANNEL；notify group-enable|group-disable|group-clear-pending CHANNEL CHAT_ID  管理 MOSS 群窗口') + '\n'
+  + t('托管账号请使用管理员云空间；独立存储须使用独立的存储桶和 Key') + '\n'
+  + '  storage object --provider s3 --url HTTPS_URL --region REGION --bucket BUCKET --key-file JSON_FILE [--account NAME]\n'
   + t('  storage object [--account NAME] [[--url URL --key-file FILE|- | --use-admin] [--retention-days N] [--quota-mib N] [--threshold-mib N] | --test | --clear]  管理云空间') + '\n'
   + t('  storage object [list | link ID | delete ID [--purge]] [--account NAME]  查看、下载或删除云空间文件') + '\n'
   + t('  storage object [trash | restore ID [--folder]] [--account NAME]  列出回收站或还原，删除默认进回收站') + '\n'
@@ -443,8 +445,23 @@ function cloud_settings_flags(values) {
 }
 
 /** Run the object storage command through the same authenticated routes as the panel. */
+function read_s3_key(file) {
+  try {
+    const record = JSON.parse(readFileSync(file === '-' ? 0 : file, 'utf8'));
+    if (typeof record?.access_key === 'string' && record.access_key.trim() &&
+        typeof record?.secret_key === 'string' && record.secret_key.trim()) return record;
+  } catch { /* Never include parse or filesystem errors containing private input. */ }
+  throw new Error(t('无法读取 S3 密钥文件，请提供含非空 access_key 和 secret_key 的 JSON'));
+}
+
 async function object_storage_command(call, values, action) {
   const { url, 'key-file': key_file, 'use-admin': use_admin, test, clear, account } = values;
+  if (values.provider === 's3') {
+    if (!url || !key_file || !values.bucket || !values.region || test || clear || use_admin || action.length) throw new Error(HELP);
+    const credentials = read_s3_key(key_file);
+    const target = account && !is_owner(account) ? `accounts/${encodeURIComponent(account)}` : 'owner';
+    return call(target === 'owner' ? 'storage/object' : `${target}/object-storage`, { ...cloud_settings_flags(values), provider: 's3', base_url: url, region: values.region, bucket: values.bucket, access_key: credentials.access_key, secret_key: credentials.secret_key });
+  }
   const target = account && !is_owner(account) ? `accounts/${encodeURIComponent(account)}` : 'owner';
   const path = is_owner(target) ? 'storage/object' : `${target}/object-storage`;
   const settings = cloud_settings_flags(values), has_settings = Object.keys(settings).length > 0;
@@ -463,7 +480,7 @@ async function object_storage_command(call, values, action) {
   if (!url) return call(path, has_settings ? settings : undefined);
   const api_key = readFileSync(key_file === '-' ? 0 : key_file, 'utf8').trim();
   const { api_key_ref } = await call(`${target}/keys`, { base_url: url, api_key });
-  return call(path, { ...settings, base_url: url, api_key_ref });
+  return call(path, { ...settings, provider: 'resource_center', base_url: url, api_key_ref });
 }
 
 function cloud_file_command(call, path, action, { days, purge, folder }) {
@@ -499,6 +516,7 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     since: { type: 'string' }, until: { type: 'string' }, by: { type: 'string' }, weeks: { type: 'string' },
     'project-data-root': { type: 'string' },
     confirm: { type: 'boolean' },
+    provider: { type: 'string' }, region: { type: 'string' }, bucket: { type: 'string' },
     url: { type: 'string' }, 'key-file': { type: 'string' }, 'use-admin': { type: 'boolean' }, 'retention-days': { type: 'string' }, test: { type: 'boolean' }, clear: { type: 'boolean' }, account: { type: 'string' },
     'quota-mib': { type: 'string' }, 'threshold-mib': { type: 'string' },
     days: { type: 'string' }, purge: { type: 'boolean' }, folder: { type: 'boolean' },

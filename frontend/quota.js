@@ -1,5 +1,5 @@
 import { locale, t } from './i18n.js';
-import { quota_account } from '../runner/adapters/profiles.mjs';
+import { API_PROVIDERS, quota_account } from '../runner/adapters/profiles.mjs';
 /**
  * How full a member's session context is, how much of its account's usage limits is gone and the tokens its runs took,
  * for the context meter, the token usage pill and the member cards. The runner reports both after each turn (account quotas also on their own for
@@ -172,7 +172,7 @@ export function cache_hit(usage) {
 export function room_accounts(view) {
   return [...new Set((view?.room?.free?.members || []).filter((member) => member.status === 'active')
     .map((member) => member.usage?.account).filter(Boolean))]
-    .map((account) => ({ account, name: account.replace(/^api:/, ''), quota: account_quota(view, account) }))
+    .map((account) => ({ account, name: account_label(view, account), quota: account_quota(view, account) }))
     .filter((item) => item.quota && (item.quota.windows?.length || item.quota.balance));
 }
 
@@ -204,11 +204,27 @@ export const PINNED_LINES = 3;
  * where the group has a weekly limit but no 5-hour one (shown ∞), or null where nothing was read (shown —). A prepaid
  * model API has only `balance`. Every account the site knows (the manager's list) and the room's members draw on, by name.
  */
+/**
+ * What an account is called: a software's sign-in is its platform name; a model API account is keyed by its key's
+ * reference, an ID nobody recognises (#16197), so it takes the provider its configured address belongs to (`DeepSeek`),
+ * else the name of a room member using it, else `API`.
+ */
+export function account_label(view, account) {
+  if (!account.startsWith('api:')) return account;
+  const reference = account.slice(4);
+  const profile = Object.values(view?.launch?.profiles || {}).find((item) => item?.api_key_ref === reference);
+  const host = (url) => { try { return new URL(url).host; } catch { return ''; } };
+  const provider = profile?.base_url ? Object.entries(API_PROVIDERS).find(([, item]) => item.base_url && host(item.base_url) === host(profile.base_url)) : null;
+  if (provider) return provider[0] === 'Custom' ? host(profile.base_url) : provider[1].label;
+  const member = view?.room?.free?.members?.find((item) => item.usage?.account === account);
+  return member?.name || 'API';
+}
+
 export function quota_lines(view) {
   const accounts = [...new Set([...Object.keys(view?.quotas || {}), ...room_accounts(view).map((item) => item.account)])].sort();
   const lines = accounts.flatMap((account) => {
     const quota = account_quota(view, account);
-    const name = account.replace(/^api:/, '');
+    const name = account_label(view, account);
     if (!quota) return [];
     if (!quota.windows?.length) return quota.balance ? [{ key: `${account}|`, account, name, group: '', five: null, seven: null, balance: quota.balance, updated_at: quota.updated_at, level: '' }] : [];
     return groups(quota).map(([group, items]) => {
@@ -225,11 +241,19 @@ export function quota_lines(view) {
   return lines.filter((line) => !line.group || !own.has(line.group.split(/\s+/)[0].toLowerCase()));
 }
 
-/** The lines under the message box: the owner's pins in their order, or the first PINNED_LINES while never set (null). */
+/**
+ * Every line in the owner's order: the saved order first (lines it names that still exist), the rest after in their
+ * usual order. The first PINNED_LINES of it are the ones under the message box (#16200: being on top is being pinned).
+ */
+export function ordered_lines(view, lines = quota_lines(view)) {
+  const pins = Array.isArray(view?.quota_pins) ? view.quota_pins : [];
+  const first = pins.map((key) => lines.find((line) => line.key === key)).filter(Boolean);
+  return [...first, ...lines.filter((line) => !first.includes(line))];
+}
+
+/** The lines under the message box: the first PINNED_LINES of the owner's order. */
 export function pinned_lines(view, lines = quota_lines(view)) {
-  const pins = view?.quota_pins;
-  if (!Array.isArray(pins)) return lines.slice(0, PINNED_LINES);
-  return pins.map((key) => lines.find((line) => line.key === key)).filter(Boolean);
+  return ordered_lines(view, lines).slice(0, PINNED_LINES);
 }
 
 /** A window cell's text: `65%`, `∞` where there is no such limit, `—` where nothing was read. */

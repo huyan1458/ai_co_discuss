@@ -264,13 +264,14 @@ function form_id(key) {
 }
 
 /** Close the create panel as soon as its form is accepted; other write dialogs close once the save is confirmed. */
-async function save_form() {
+async function save_form(options) {
   topic_limits.value?.settle();
   if (mode.value !== "create") {
     if (await act("save_topic")) mode.value = "";
     return;
   }
-  await act("create", { folder_id: props.targetFolder?.id ?? null, accepted: () => { mode.value = ""; },
+  // Quick creation asks the new room to archive itself after a day without messages.
+  await act("create", { folder_id: props.targetFolder?.id ?? null, auto_archive: options?.auto_archive || 0, accepted: () => { mode.value = ""; },
     rejected: () => { if (!mode.value) mode.value = "create"; } });
 }
 

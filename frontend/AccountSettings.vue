@@ -2,7 +2,8 @@
 import { computed, inject, reactive, ref, watch } from "vue";
 import DeviceSettings from "./DeviceSettings.vue";
 import SecretKeyInput from "./SecretKeyInput.vue";
-import { object_storage_fields, object_storage_values } from "./object-storage-fields.js";
+import { connection_test_notice, object_storage_fields, object_storage_key_saved, object_storage_provider, object_storage_providers, object_storage_values,
+  s3_connection_payload } from "./object-storage-fields.js";
 import { locale, t } from './i18n.js';
 
 const { view, bridge } = inject("discussion");
@@ -22,29 +23,56 @@ const register_blocked = computed(() => state_key.value === "register" && !accou
 const via_entry = computed(() => Boolean(view.value.entry_account));
 const can_set_storage = computed(() => Boolean((via_entry.value || view.value.launch.projects_restricted) && view.value.launch.available));
 const storage = ref(null), storage_url = ref(""), storage_busy = ref("");
-const saved_storage_key = computed(() => storage.value?.configured && normalized_storage_url() === storage.value.base_url);
+// The storage kind being edited: the saved one until another is picked, which saves nothing until its keys are saved.
+const storage_providers = computed(() => object_storage_providers());
+const storage_provider = ref("resource_center");
+const storage_s3 = ref({ region: "", bucket: "", access_key: "", secret_key: "" });
+const saved_storage_key = computed(() => Boolean(storage.value?.configured) && object_storage_key_saved(storage.value, storage_provider.value, storage_url.value));
 const storage_request = (payload = {}) => bridge.local_request("object-storage-settings", payload);
 function normalized_storage_url() { return storage_url.value.trim().replace(/\/+$/, ""); }
+function show_storage(settings) {
+  storage.value = settings;
+  storage_provider.value = object_storage_provider(settings);
+  storage_url.value = settings.base_url;
+  storage_s3.value = { region: settings.region || "", bucket: settings.bucket || "", access_key: "", secret_key: "" };
+}
 watch(can_set_storage, async (available) => {
   if (!available) { storage.value = null; return; }
   try {
     const settings = await storage_request();
     if (!can_set_storage.value) return;
-    storage.value = settings;
-    storage_url.value = settings.base_url;
+    show_storage(settings);
   } catch (error) { bridge.notify("error", error.message); }
 }, { immediate: true });
+/** Switch the form to another storage kind, showing what is saved for that kind or empty fields. */
+function choose_storage_provider(provider) {
+  if (provider === storage_provider.value) return;
+  const saved = object_storage_provider(storage.value) === provider ? storage.value : {};
+  storage_provider.value = provider;
+  storage_url.value = saved.base_url || "";
+  storage_s3.value = { region: saved.region || "", bucket: saved.bucket || "", access_key: "", secret_key: "" };
+}
 
 async function save_storage_key(api_key) {
   const base_url = normalized_storage_url();
   storage_busy.value = "save";
   try {
     const { api_key_ref } = await bridge.local_request("api-key", { base_url, api_key });
-    storage.value = await storage_request({ base_url, api_key_ref });
-    storage_url.value = storage.value.base_url;
+    show_storage(await storage_request({ provider: "resource_center", base_url, api_key_ref }));
     bridge.notify("info", t("已保存"));
     void bridge.execute("refresh", { room: false });
   } finally { storage_busy.value = ""; }
+}
+/** Save the S3 address, region, bucket and, when entered, a new key pair; both keys left empty keep the saved pair. */
+async function save_storage_s3() {
+  if (storage_busy.value) return;
+  storage_busy.value = "s3";
+  try {
+    show_storage(await storage_request(s3_connection_payload({ ...storage_s3.value, base_url: storage_url.value }, storage.value)));
+    bridge.notify("info", t("已保存"));
+    void bridge.execute("refresh", { room: false });
+  } catch (error) { bridge.notify("error", error.message); }
+  finally { storage_busy.value = ""; }
 }
 // The cloud space's number settings (retention days, quota, threshold), each saved on its own when its field is left.
 const storage_fields = computed(() => object_storage_fields(view.value.attachment_limit_mib));
@@ -71,11 +99,13 @@ async function manage_storage(action) {
   try {
     const result = await storage_request({ action });
     if (action === "clear") {
-      storage.value = result;
-      storage_url.value = result.base_url;
+      show_storage(result);
       void bridge.execute("refresh", { room: false });
+      bridge.notify("info", t("已清除"));
+    } else {
+      const { level, message } = connection_test_notice(result);
+      bridge.notify(level, message);
     }
-    bridge.notify("info", action === "test" ? t("连接成功") : t("已清除"));
   } catch (error) { bridge.notify("error", error.message); }
   finally { storage_busy.value = ""; }
 }
@@ -251,11 +281,27 @@ async function save_password() {
       <h4 id="account-object-storage">{{ t("云空间（对象存储）") }} <small v-if="uses_admin_storage || (saved_storage_key && storage.managed)">· {{ t("管理员提供") }}</small></h4>
       <p v-if="uses_admin_storage" class="account-storage-note">{{ t("本账号使用管理员的云空间，由管理员在管理面板设置，不需要填写 Key。") }}</p>
       <template v-else>
-        <UFormField :label="t('资源中心地址')" class="w-full">
-          <UInput v-model="storage_url" type="url" :disabled="Boolean(storage_busy)" :aria-label="t('资源中心地址')" class="w-full" />
+        <UFormField :label="t('存储类型')" class="w-full">
+          <div class="account-storage-providers" role="group" :aria-label="t('存储类型')">
+            <UButton v-for="item in storage_providers" :key="item.value" :label="item.label" :aria-pressed="storage_provider === item.value" :color="storage_provider === item.value ? 'primary' : 'neutral'" :variant="storage_provider === item.value ? 'soft' : 'outline'" size="sm" :disabled="Boolean(storage_busy)" @click="choose_storage_provider(item.value)" />
+          </div>
         </UFormField>
-        <UFormField :label="t('对象存储 Key')" class="w-full">
-          <SecretKeyInput :key="`${normalized_storage_url()} ${storage.api_key_ref}`" :save="save_storage_key" :saved="Boolean(saved_storage_key)" :disabled="Boolean(storage_busy) || !normalized_storage_url()" :label="t('对象存储 Key')" :placeholder="t('填写 Key，失焦或回车保存')" @error="(error) => bridge.notify('error', error.message)" />
+        <UFormField :label="storage_provider === 's3' ? t('服务地址') : t('资源中心地址')" class="w-full">
+          <UInput v-model="storage_url" type="url" :placeholder="storage_provider === 's3' ? 'https://example.com:9443' : undefined" :disabled="Boolean(storage_busy)" :aria-label="storage_provider === 's3' ? t('服务地址') : t('资源中心地址')" class="w-full" />
+        </UFormField>
+        <UFormField :help="storage_provider === 's3' ? t('区域按服务端设置填写，没有要求时留空（默认 us-east-1）。') : t('资源中心不需要区域和存储桶。')" class="w-full">
+          <div class="account-storage-pair">
+            <UFormField :label="t('区域')"><UInput v-model="storage_s3.region" placeholder="us-east-1" :disabled="Boolean(storage_busy) || storage_provider !== 's3'" :aria-label="t('区域')" class="w-full" /></UFormField>
+            <UFormField :label="t('存储桶')"><UInput v-model="storage_s3.bucket" :disabled="Boolean(storage_busy) || storage_provider !== 's3'" :aria-label="t('存储桶')" class="w-full" /></UFormField>
+          </div>
+        </UFormField>
+        <UFormField :label="storage_provider === 's3' ? t('Access Key 与 Secret Key') : t('对象存储 Key')" class="w-full">
+          <form v-if="storage_provider === 's3'" class="account-storage-keys" @submit.prevent="save_storage_s3">
+            <UInput v-model="storage_s3.access_key" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" :placeholder="saved_storage_key ? t('已保存，留空不改') : 'Access Key'" :disabled="Boolean(storage_busy)" :aria-label="t('Access Key')" class="w-full" />
+            <UInput v-model="storage_s3.secret_key" type="password" autocomplete="new-password" spellcheck="false" data-1p-ignore data-lpignore="true" :placeholder="saved_storage_key ? t('已保存，留空不改') : 'Secret Key'" :disabled="Boolean(storage_busy)" :aria-label="t('Secret Key')" class="w-full" />
+            <UButton type="submit" :label="t('保存')" :loading="storage_busy === 's3'" :disabled="Boolean(storage_busy)" color="neutral" variant="soft" />
+          </form>
+          <SecretKeyInput v-else :key="`${normalized_storage_url()} ${storage.api_key_ref}`" :save="save_storage_key" :saved="Boolean(saved_storage_key)" :disabled="Boolean(storage_busy) || !normalized_storage_url()" :label="t('对象存储 Key')" :placeholder="t('填写 Key，失焦或回车保存')" @error="(error) => bridge.notify('error', error.message)" />
         </UFormField>
       </template>
       <!-- The quota is the computer owner's to set (management panel), so a hosted account only sees it here. -->
@@ -273,9 +319,12 @@ async function save_password() {
 </template>
 
 <style scoped>
-.account-settings-body { display: grid; align-content: start; gap: 12px; block-size: min(23rem, 48dvh); overflow: auto; scrollbar-gutter: stable; }
+.account-settings-body { display: grid; align-content: start; gap: 12px; }
 .account-devices { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .account-storage-note { margin: 0; color: var(--ui-text-muted); font-size: 12px; line-height: 1.5; }
+.account-storage-providers { display: flex; flex-wrap: wrap; gap: 6px; }
+.account-storage-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+.account-storage-keys { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; margin: 0; }
 .account-devices h4, .account-form h4 { margin: 0; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }
 .account-device-list { display: flex; flex-direction: column; gap: 4px; width: 100%; margin: 0; padding: 0; list-style: none; }
 .account-device-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 40px; padding: 6px 8px; border: 1px solid var(--ui-border-muted); border-radius: 8px; }

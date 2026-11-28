@@ -25,8 +25,7 @@ import MemoBlock from "./memo-block.js";
 import { use_workflow_library } from "./workflow-library.js";
 import { use_invited_rooms } from "./external-members.js";
 import { use_analytics_page } from "./analytics-state.js";
-import { use_search_page } from "./search.js";
-import { failure_dismissed, is_unread, mark_read, mark_unread } from "./room-seen.js";
+import { end_wait, failure_dismissed, is_unread, mark_read, mark_unread, wait_ended } from "./room-seen.js";
 import { locale, t } from "./i18n.js";
 import { expired_label } from "./sites.js";
 import moss_mark from "./moss-idle.png";
@@ -43,8 +42,7 @@ const props = defineProps({ stewardSetup: Boolean });
 const { page_open: workflow_library_open } = use_workflow_library();
 const { page_open: invited_open } = use_invited_rooms();
 const { page_open: analytics_open } = use_analytics_page();
-const { page_open: search_open } = use_search_page();
-const middle_page = computed(() => workflow_library_open.value || invited_open.value || analytics_open.value || search_open.value || props.stewardSetup);
+const middle_page = computed(() => workflow_library_open.value || invited_open.value || analytics_open.value || props.stewardSetup);
 const project_rooms = computed(() => view.value.rooms.filter((room) => !room.system_kind));
 // Rooms MOSS opened are children of its own room, which the directory never lists: they stand at the top level
 // (their parent is not among the rows) and carry MOSS's small picture instead (#15330).
@@ -68,24 +66,30 @@ const mounted = computed(() => new Set([...children.value.values()].flat().map(r
 const open_room_running = computed(() => (view.value.room?.free?.members || [])
   .some((member) => ["dispatched", "started"].includes(member.execution?.status)));
 // Read by `branches` during setup (its watcher is immediate), so defined before it.
-const ATTENTION_RANK = { awaiting: 4, waiting_user: 3, failed: 2, quota: 1.8, new: 1.5, running: 1 };
+const ATTENTION_RANK = { awaiting: 4, waiting_user: 3, failed: 2, new: 1.8, quota: 1.5, running: 1 };
 /**
  * A row's state: the room's own attention, a dismissed failure hidden, and otherwise "有新结果" when the room has
  * messages after the last one seen on this device and is not the open room (#15998, #16003).
  */
 function row_attention(room) {
-  const own = room_attention(room, room_running(room));
-  if (own?.kind === "failed" && failure_dismissed(room)) return null;
-  if (own) return own;
+  const running = room_running(room) || (room.attention === "running" && room.id !== view.value.room?.id);
+  // The colour says what wants the user; running only makes the dot breathe, so new results are not hidden by work
+  // still going (Fable #16196). Green is left for a room that is running with nothing to look at.
+  const own = room_attention(room, false);
+  const asks = own?.kind === "running" || (own?.kind === "failed" && failure_dismissed(room))
+    || (own?.kind === "awaiting" && wait_ended(room)) ? null : own;
+  if (asks) return { ...asks, running };
+  if (is_unread(room) && room.id !== view.value.room?.id) return { kind: "new", label: t("有新结果"), running };
   // A failure that only waits for a usage limit to reset clears by itself: a hollow ring, not a red dot (#15998).
   if (room.attention === "quota" && room.quota_resets_at * 1000 > Date.now()) {
     const time = new Date(room.quota_resets_at * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-    return { kind: "quota", label: t("额度用完，{time} 恢复", { time }) };
+    return { kind: "quota", label: t("额度用完，{time} 恢复", { time }), running };
   }
-  return is_unread(room) && room.id !== view.value.room?.id ? { kind: "new", label: t("有新结果") } : null;
+  return running ? { kind: "running", label: t("进行中"), running } : null;
 }
-// Every state in the time column is a dot before the time (#15907, Fable #15923): amber for waiting on the owner, with
-// the room name brightened; green breathing for running; red ringed for failed. Words stay in the tooltip and for readers.
+// Every state in the time column is a dot after the time, in a slot every row reserves (#15907, Fable #15923, #16181): red for
+// failed, amber for waiting on the owner (the room name brightened), blue for new results, a hollow grey ring for a used-up
+// limit, green when only running; any colour breathes while a member runs. Words stay in the tooltip and for readers.
 const WAITING_KINDS = new Set(["awaiting", "waiting_user"]);
 const attention_rank = (state) => ATTENTION_RANK[state?.kind] || 0;
 const branches = computed(() => {
@@ -319,7 +323,7 @@ function directory_rows(folder) {
       const folded = kids.length && !expanded;
       rows.push({ room, index, count: group.length, depth, expanded, label,
         highlight: folded && !middle_page.value && branches.value.get(room.id).selected,
-        rollup: folded ? branches.value.get(room.id).attention : null });
+        rollup: folded && branches.value.get(room.id).attention ? { ...branches.value.get(room.id).attention, running: branches.value.get(room.id).running } : null });
       if (expanded) append(kids, depth + 1);
     });
   }
@@ -516,6 +520,8 @@ function actions(room) {
   const state = row_attention(room)?.kind;
   return [[
     ...(state === "new" || state === "failed" ? [{ label: t("标为已读"), icon: "i-lucide-check-check", onSelect: () => mark_read(bridge, room, true) }] : []),
+    // Kept apart from 标为已读 so a real wait is not cleared in passing (Fable #16215).
+    ...(state === "awaiting" ? [{ label: t("不用等我"), icon: "i-lucide-hourglass", onSelect: () => end_wait(bridge, room) }] : []),
     ...(state !== "new" && !WAITING_KINDS.has(state) && room.latest_id ? [{ label: t("标为未读"), icon: "i-lucide-mail", onSelect: () => mark_unread(bridge, room) }] : []),
     { label: t("重命名"), icon: "i-lucide-pencil", disabled: !can_rename(room), onSelect: () => start_rename(room) },
     { label: t("分享"), icon: "i-lucide-share-2", children: [
@@ -583,13 +589,13 @@ function actions(room) {
        </MemoBlock>
        </template>
        <div v-if="folder_open(folder.id)" :class="folder.id ? 'channel-folder-rooms' : 'channel-root-rooms'" :data-drop-folder="folder.id ? undefined : ''">
-      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in directory_rows(folder)" :key="room.id" :deps="[JSON.stringify(room), index, count, depth, expanded, label, highlight, rollup?.kind, row_attention(room)?.kind, by_moss(room), row_state, room_time(room), Boolean(share_link(room)), renaming_id === room.id]">
+      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in directory_rows(folder)" :key="room.id" :deps="[JSON.stringify(room), index, count, depth, expanded, label, highlight, rollup?.kind, rollup?.running, row_attention(room)?.kind, row_attention(room)?.running, by_moss(room), row_state, room_time(room), Boolean(share_link(room)), renaming_id === room.id]">
       <template v-for="row in [room_row(room, index, count)]" :key="room.id">
       <UContextMenu :items="row.items" :content="{ onCloseAutoFocus: keep_rename_focus }" :ui="{ content: 'channel-menu channel-topic-menu' }">
         <div class="channel-room-row" :class="{ active: row.active || highlight, 'is-destroying': row.destroying}" :style="{ marginInlineStart: depth ? `calc(${depth} * var(--channel-nav-text, 13px))` : undefined }" :data-drag-room="room.id" :inert="row.destroying || undefined">
           <button class="channel-room-grip" data-drag-handle :aria-label="t('拖动 {name}', { name: room.title })" :title="t('拖动排序；上下方向键移动')"  @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_channel', { id: room.id, direction: -1, folder_id: room.folder_id || null })" @keydown.down.prevent="act('move_channel', { id: room.id, direction: 1, folder_id: room.folder_id || null })"><UIcon name="i-lucide-grip-vertical" /></button>
           <div class="channel-room-content"><UTooltip v-if="label" :text="label" :ui="{ content: 'channel-topic-tooltip' }"><button class="channel-child-toggle" type="button" :aria-expanded="expanded" :aria-label="label" @click.stop="toggle_parent(room.id)"><UIcon :name="expanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" /></button></UTooltip><span v-if="renaming_id === room.id" class="channel-room-rename"><input :ref="set_rename_input" v-model="rename_text" :maxlength="ROOM_TITLE_MAX" :aria-label="t('{name} 的新名称', { name: room.title })" autocomplete="off"
-            @keydown.enter="rename_enter($event, room)" @keydown.esc.prevent.stop="renaming_id = ''" @blur="commit_rename(room)" @click.stop @dblclick.stop @contextmenu.stop /></span><button v-else class="channel-room-select" data-drag-title :data-waiting="WAITING_KINDS.has((rollup || row.attention)?.kind) || (rollup || row.attention)?.kind === 'new' || undefined" :title="row.title" :aria-label="row.attention ? undefined : room.title" :aria-current="row.active ? 'page' : undefined" @pointerdown="bridge.start_drag($event)" @click="select_room($event, room)"><span class="channel-room-name"><UIcon v-if="room.preset === 'task'" name="i-lucide-clipboard-check" class="channel-room-mark channel-room-task" :title="t('任务房间：一位成员独立完成一件事，做完由程序回报')" :aria-label="t('任务房间')" /><img v-else-if="by_moss(room)" class="channel-room-mark channel-room-moss" :src="moss_mark" :title="t('由 MOSS 新建')" :alt="t('由 MOSS 新建')" /><span>{{ room.title }}</span><small class="channel-room-count">{{ room.message_count ?? 0 }}</small><UIcon v-if="room.pinned" name="i-lucide-pin" class="channel-room-pin" :aria-label="t('已固定')" /></span><small v-if="rollup || row.attention" class="channel-room-time channel-room-attention" :data-attention="(rollup || row.attention).kind" :title="(rollup || row.attention).label"><span class="channel-room-dot" aria-hidden="true" /><span class="sr-only">{{ (rollup || row.attention).label }}</span><span aria-hidden="true">{{ row.time }}</span></small><small v-else class="channel-room-time" aria-hidden="true">{{ row.time }}</small></button></div>
+            @keydown.enter="rename_enter($event, room)" @keydown.esc.prevent.stop="renaming_id = ''" @blur="commit_rename(room)" @click.stop @dblclick.stop @contextmenu.stop /></span><button v-else class="channel-room-select" data-drag-title :data-waiting="WAITING_KINDS.has((rollup || row.attention)?.kind) || (rollup || row.attention)?.kind === 'new' || undefined" :title="row.title" :aria-label="row.attention ? undefined : room.title" :aria-current="row.active ? 'page' : undefined" @pointerdown="bridge.start_drag($event)" @click="select_room($event, room)"><span class="channel-room-name"><UIcon v-if="room.preset === 'task'" name="i-lucide-clipboard-check" class="channel-room-mark channel-room-task" :title="t('任务房间：一位成员独立完成一件事，做完由程序回报')" :aria-label="t('任务房间')" /><img v-else-if="by_moss(room)" class="channel-room-mark channel-room-moss" :src="moss_mark" :title="t('由 MOSS 新建')" :alt="t('由 MOSS 新建')" /><span>{{ room.title }}</span><small class="channel-room-count">{{ room.message_count ?? 0 }}</small><UIcon v-if="room.pinned" name="i-lucide-pin" class="channel-room-pin" :aria-label="t('已固定')" /></span><small v-if="rollup || row.attention" class="channel-room-time channel-room-attention" :data-attention="(rollup || row.attention).kind" :data-running="(rollup || row.attention).running || undefined" :title="(rollup || row.attention).label"><span class="sr-only">{{ (rollup || row.attention).label }}</span><span aria-hidden="true">{{ row.time }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else class="channel-room-time channel-room-attention" aria-hidden="true"><span>{{ row.time }}</span><span class="channel-room-dot" /></small></button></div>
           <div class="channel-room-actions">
             <UTooltip :text="room.archived ? t('恢复房间') : room.pinned ? t('已固定的房间不能存档') : t('存档房间')" :ui="{ content: 'channel-topic-tooltip' }">
               <UButton :icon="room.archived ? 'i-lucide-archive-restore' : 'i-lucide-archive'" :aria-label="room.archived ? t('恢复 {name}', { name: room.title }) : t('存档 {name}', { name: room.title })" class="channel-room-archive" size="xs" color="neutral" variant="ghost" :disabled="row.archiving || (!room.archived && room.pinned)" @click="emit('manage', { room, action: room.archived ? 'restore' : 'archive' })" />

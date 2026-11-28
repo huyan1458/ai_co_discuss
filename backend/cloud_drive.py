@@ -664,7 +664,8 @@ def handle(handler, connection, route, method):
         row = connection.execute("SELECT * FROM attachments WHERE id=? AND storage='object' AND object_name IS NOT NULL",
                                  (identifier,)).fetchone()
         return handler.respond_cloud_link(stored_object_download(database, row if row is not None
-                                                                 else get_cloud_file(connection, identifier)))
+                                                                 else get_cloud_file(connection, identifier),
+                                                                 handler.request_params.get("download") == "1"))
     if method != "POST":
         raise LookupError(Text("地址不存在"))
     if route == ["upload"] or len(route) == 2 and route[1] == "complete":

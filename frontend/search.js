@@ -1,34 +1,11 @@
-import { reactive, ref } from "vue";
-
-// Text search over rooms, in the two shapes VSCode has: the find bar inside a room (Ctrl+F) and the search page over every
-// room (Ctrl+Shift+F). The site answers both (`/api/rooms/{room}/search`, `/api/search`); this module keeps what both share.
+// Helpers for the room's find bar (RoomFindBar.vue), which searches this room (`/api/rooms/{room}/search`) or every room
+// (`/api/search`) with the same box and switches.
 
 /** Highlight names registered with the CSS Custom Highlight API; channel.css styles them. */
 const HIGHLIGHT_ALL = "codiscuss-find";
 const HIGHLIGHT_CURRENT = "codiscuss-find-current";
 // Characters a whole-word match may not touch, for every script (`\b` in JavaScript only knows ASCII letters).
 const WORD_EDGE = "[\\p{L}\\p{N}_]";
-
-/** The search page over every room: open or not, and what it was asked last. */
-const page_open = ref(false);
-const page_request = reactive({ query: "", options: { case: false, word: false, regex: false }, serial: 0 });
-/** A result chosen on the search page, for the room's find bar to take over once that room is on screen. */
-export const find_handoff = ref(null);
-
-/** Shared state for the search page, matching the analytics and workflow pages. */
-export function use_search_page() {
-  return {
-    page_open,
-    request: page_request,
-    open(query = "", options = null) {
-      page_request.query = query;
-      if (options) Object.assign(page_request.options, options);
-      page_request.serial += 1;
-      page_open.value = true;
-    },
-    close() { page_open.value = false; },
-  };
-}
 
 /** The query string both search endpoints take. */
 export function search_params(query, options, extra = {}) {
