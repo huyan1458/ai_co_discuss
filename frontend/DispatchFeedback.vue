@@ -12,7 +12,9 @@ const cards = reactive(new Map());
 <script setup>
 import { t } from './i18n.js';
 /**
- * The owner's 👍/👎 on one host dispatch, with the optional "who should it have gone to / why" form after 👎.
+ * The owner's 👍/👎 on one host dispatch, with an optional open comment after 👎. A dispatch is a whole set of arrangements,
+ * not one pick, so there is no "who should it have gone to" choice as on a smart-scheduling decision (user, #17216);
+ * an older rating's `should_be` is kept as it was.
  * Same control as the smart-scheduling decision's rating (SchedulerDecision.vue). Saves go out one at a time per card,
  * the latest click last, so the site ends with what the page shows.
  */
@@ -23,9 +25,7 @@ import { feedback_client, send_feedback } from "./feedback.js";
 const props = defineProps({
   message: { type: Object, required: true },
 });
-const { view, bridge } = inject("discussion");
-// The select needs a non-empty value for "not specified"; it is saved as an empty answer.
-const UNSET_CORRECTION = "__unset__";
+const { bridge } = inject("discussion");
 
 /** The rating as last confirmed: this page's save, unless the site's copy (only the owner reads it) is newer. */
 function confirmed() {
@@ -104,22 +104,15 @@ async function save_and_send() {
     if (base && await send_feedback(bridge, dispatch_report(base, answer))) correcting.value = null;
   } finally { reporting.value = false; }
 }
-/** Who it could have gone to: every member present. */
-const correction_options = computed(() => [{ label: t('未指定'), value: UNSET_CORRECTION },
-  ...(view.value.room.members || []).filter((member) => member.status === "active")
-    .map((member) => ({ label: bridge.display_name(member.name), value: member.name }))]);
 </script>
 
 <template>
   <div class="channel-dispatch-feedback">
     <div class="channel-dispatch-feedback-row" role="group" :aria-label="t('评价 #{value1} 的派活', { value1: message.id })">
-      <span>{{ t('派活评价') }}</span>
       <button type="button" class="channel-schedule-rate" :class="{ 'is-on': rating === 'good' }" :aria-pressed="rating === 'good'" :aria-label="t('这次派活派得好')" :title="t('派得好')" @click="rate('good')"><UIcon name="i-lucide-thumbs-up" /></button>
       <button type="button" class="channel-schedule-rate" :class="{ 'is-on': rating === 'bad' }" :aria-pressed="rating === 'bad'" :aria-label="t('这次派活派得不好')" :title="t('派得不好')" @click="rate('bad')"><UIcon name="i-lucide-thumbs-down" /></button>
     </div>
     <form v-if="correcting && rating === 'bad'" class="channel-schedule-correction" @submit.prevent="save_correction">
-      <label>{{ t('应该派给谁') }}<USelect :model-value="correcting.should_be || UNSET_CORRECTION" :items="correction_options" :aria-label="t('应该派给谁')" size="xs" class="channel-schedule-correction-select"
-        @update:model-value="correcting.should_be = $event === UNSET_CORRECTION ? '' : $event" /></label>
       <UInput v-model="correcting.note" maxlength="200" :placeholder="t('为什么（可选）')" :aria-label="t('这次派活为什么不好')" size="xs" class="channel-schedule-correction-note" />
       <span class="channel-schedule-correction-actions">
         <UButton type="submit" :label="t('保存')" size="xs" variant="soft" color="primary" />

@@ -392,7 +392,7 @@ const keep_open = (event) => event.preventDefault();
           </section>
           <section class="channel-setting-row">
             <h3 id="channel-room-archive-label">{{ t("房间列表存档按钮") }}</h3>
-            <div class="channel-reading-options" role="group" aria-labelledby="channel-room-archive-label"><UButton v-for="option in roomArchiveOptions" :key="option.value" :label="option.label" color="neutral" variant="ghost" :class="{ chosen: room_archive === option.value }" :aria-pressed="room_archive === option.value" @click="room_archive = option.value" /></div>
+            <div class="channel-reading-options channel-effect-options" role="group" aria-labelledby="channel-room-archive-label"><UButton v-for="option in roomArchiveOptions" :key="option.value" :label="option.label" color="neutral" variant="ghost" :class="{ chosen: room_archive === option.value }" :aria-pressed="room_archive === option.value" @click="room_archive = option.value" /></div>
           </section>
         </div>
         <h3 class="account-appearance-heading">{{ t("阅读") }}</h3>

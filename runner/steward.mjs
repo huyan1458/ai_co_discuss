@@ -230,14 +230,29 @@ export function sync_steward_platform_skills(home, project = PROJECT, refresh = 
   }
 }
 
+/** What the owner asks for when starting a skill from a page button, written in the owner's own voice. */
+const SKILL_REQUESTS = {
+  'dispatch-analysis': locale => [t('帮我分析这段时间主持人的派活情况。', {}, locale), ''],
+  'share-card': locale => [t('帮我给这个房间做一张分享卡。', {}, locale), ''],
+  'notify-setup': locale => [t('帮我配置通知渠道。我还没选渠道，先看现状、推荐合适的渠道并讲清前提，等我选定再动手。', {}, locale),
+    t('我同意你为此更改本机的通知设置。', {}, locale)],
+  'local-stt-setup': locale => [t('帮我安装本机语音输入。', {}, locale), t('我同意你为此在本机安装和配置所需程序。', {}, locale)],
+  'local-tts-setup': locale => [t('帮我安装本机朗读。', {}, locale), t('我同意你为此在本机安装和配置所需程序。', {}, locale)],
+  'cloudflare-deploy': locale => [t('帮我部署线上站点。', {}, locale), t('我同意你为此更改本机配置和 Cloudflare 上的部署。', {}, locale)],
+};
+
 /** Build the ordinary user message, with the skill on its own first line. */
 export function steward_message(skill, context, lang, confirmed = false) {
   const locale = /^en(?:-|$)/i.test(lang || '') ? 'en' : 'zh-CN';
-  const instruction = t('请使用指定技能处理本次平台事务，并在这里交付结果。', {}, locale);
-  const detail = context == null || context === '' ? '' : typeof context === 'string' ? context : JSON.stringify(context, null, 2);
-  const confirmation = confirmed === true && CONFIRMATION_SKILLS.includes(skill)
-    ? t('用户已确认本次安装、配置或部署。', {}, locale) : '';
-  return [`/${skill}`, instruction, confirmation, detail && t('任务上下文：\n{context}', { context: detail }, locale)]
+  const empty = context == null || context === '' || (typeof context === 'object' && !Object.keys(context).length);
+  const words = typeof context === 'string' && !empty;
+  const [request, consent] = SKILL_REQUESTS[skill]?.(locale)
+    || [words ? context : t('请用这个技能处理，结果在这里回复我。', {}, locale), ''];
+  // A sentence from the caller is shown as written; structured data from scripts keeps its labelled JSON block.
+  const detail = empty || request === context ? '' : words ? context
+    : t('任务上下文：\n{context}', { context: JSON.stringify(context, null, 2) }, locale);
+  const confirmation = confirmed === true ? consent : '';
+  return [`/${skill}`, [request, confirmation].filter(Boolean).join(locale === 'en' ? ' ' : ''), detail]
     .filter(Boolean).join('\n\n');
 }
 

@@ -574,7 +574,7 @@ function actions(room) {
     { label: t("重命名"), icon: "i-lucide-pencil", disabled: !can_rename(room), onSelect: () => start_rename(room) },
     { label: t("分享"), icon: "i-lucide-share-2", children: [
       { label: t("分享房间"), icon: "i-lucide-share-2", onSelect: () => emit("manage", { room, action: "share_prepare" }) },
-      { label: t("AI 制作分享卡"), icon: "i-lucide-sparkles", onSelect: () => bridge.request_steward("share-card", { room_id: room.id }) },
+      { label: t("AI 制作分享卡"), icon: "i-lucide-sparkles", onSelect: () => bridge.request_steward("share-card", t("房间：{title}（ID {id}）", { title: room.title, id: room.id })) },
       ...(share_link(room) ? [...(share_link(room).expired ? [] : [{ label: t("复制分享链接"), icon: "i-lucide-link-2", onSelect: () => act("share_copy", room.id) }]),
         { label: t("撤销分享链接"), icon: "i-lucide-link-2-off", onSelect: () => { revoking.value = room; } }] : []),
       { label: t("导出对话"), icon: "i-lucide-upload", disabled: view.value.backup_pending, onSelect: () => act("backup", room.id) },

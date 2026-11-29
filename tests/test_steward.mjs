@@ -209,8 +209,10 @@ test('the delivered steward task brings the participant pages and only allowed f
 });
 
 test('request text localizes full sentences and CLI and remote actions use the same command names', async () => {
-  assert.match(steward_message('share-card', { room_id: 'r' }, 'en-US'), /^\/share-card\n\nUse the specified skill[^\n]+\n\nTask context:\n[\s\S]*"room_id": "r"/);
-  assert.match(steward_message('share-card', '补充', 'zh-CN'), /^\/share-card\n\n请使用指定技能[^\n]+\n\n任务上下文：\n补充$/);
+  assert.match(steward_message('share-card', { room_id: 'r' }, 'en-US'), /^\/share-card\n\nHelp me make a share card[^\n]+\n\nTask context:\n[\s\S]*"room_id": "r"/);
+  assert.equal(steward_message('share-card', '房间：A（ID r）', 'zh-CN'), '/share-card\n\n帮我给这个房间做一张分享卡。\n\n房间：A（ID r）');
+  assert.equal(steward_message('rooms-overview', '有几个房间？', 'zh-CN'), '/rooms-overview\n\n有几个房间？');
+  assert.equal(steward_message('rooms-overview', null, 'zh-CN'), '/rooms-overview\n\n请用这个技能处理，结果在这里回复我。');
   const dispatch = (...args) => args;
   assert.deepEqual(await steward_cli(['settings', '--effort', 'high', '--skills', 'share-card'], dispatch),
     ['steward-settings', { effort: 'high', skills: ['share-card'] }]);
@@ -232,14 +234,13 @@ test('request text localizes full sentences and CLI and remote actions use the s
 });
 
 test('only boolean confirmation for install, configuration or deployment skills appears in the request text', () => {
-  const statement = '用户已确认本次安装、配置或部署。';
   for (const skill of ['local-tts-setup', 'local-stt-setup', 'notify-setup', 'cloudflare-deploy']) {
-    assert.ok(steward_message(skill, null, 'zh-CN', true).includes(statement));
-    assert.ok(!steward_message(skill, null, 'zh-CN').includes(statement));
-    assert.ok(!steward_message(skill, null, 'zh-CN', 'true').includes(statement));
+    assert.match(steward_message(skill, {}, 'zh-CN', true), /^\/[\w-]+\n\n帮我[^\n]+我同意你为此[^\n]+$/);
+    assert.ok(!steward_message(skill, null, 'zh-CN').includes('我同意'));
+    assert.ok(!steward_message(skill, null, 'zh-CN', 'true').includes('我同意'));
   }
-  assert.match(steward_message('cloudflare-deploy', null, 'en', true), /The user confirmed this installation, configuration, or deployment\./);
-  assert.ok(!steward_message('codiscuss-draft-cleanup', null, 'zh-CN', true).includes(statement));
+  assert.match(steward_message('cloudflare-deploy', null, 'en', true), /Help me deploy the online site\. I agree to let you/);
+  assert.ok(!steward_message('codiscuss-draft-cleanup', null, 'zh-CN', true).includes('我同意'));
 });
 
 test('steward CLI lists archived conversations and requires confirmation before deleting one or deploying', async () => {

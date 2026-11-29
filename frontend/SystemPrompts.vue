@@ -80,7 +80,7 @@ async function save() {
           <div v-for="row in rows" :key="row.key" class="prompts-row">
             <span>{{ row.label }}</span>
             <USkeleton v-if="!loaded && !unavailable" class="h-4 w-2/3" />
-            <p v-else :class="{ 'is-empty': !row.text || unavailable }" :title="blocked_reason || row.text">{{ unavailable ? '—' : row.text ? row.text.split('\n')[0] : t('未设置') }}</p>
+            <p v-else :class="{ 'is-empty': !row.text || unavailable }" :title="blocked_reason || row.text">{{ unavailable ? '—' : row.text ? row.text.replace(/\s+/g, ' ').trim() : t('未设置') }}</p>
             <UButton :label="t('编辑')" color="neutral" variant="ghost" size="xs" :disabled="Boolean(blocked_reason)" :title="blocked_reason || undefined" :aria-label="t('编辑 {value1} 的系统提示词', { value1: row.label })" @click="edit(row.key)" />
           </div>
         </div>
@@ -101,7 +101,8 @@ async function save() {
 .prompts-header span { min-width: 0; margin-left: auto; overflow: hidden; color: var(--ui-text-dimmed); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 480px) { .prompts-header small { display: none; } }
 .prompts-header > :last-child { align-self: center; color: var(--ui-text-dimmed); }
-.prompts-settings { display: grid; gap: 6px; padding-top: 10px; }
+/* The 62px header already leaves room below its title, so the list starts close under it and keeps the space at its end instead. */
+.prompts-settings { display: grid; gap: 6px; margin-top: -12px; padding-bottom: 14px; }
 .prompts-settings .fine-print { margin: 0 0 4px; }
 .prompts-row { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; align-items: center; gap: 10px; color: var(--ui-text-dimmed); font-size: 12px; }
 .prompts-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

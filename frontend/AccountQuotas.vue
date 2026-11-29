@@ -1,7 +1,7 @@
 <script setup>
 /**
  * Account usage limits and balances, each account (and model group) once (rule one of #15754). The panel is one compact
- * table, one line per account: name (a model group's short name beside it), then 5h and 7d as `48%  09:10` over a 2px
+ * table, one line per account: name (a model group by its short name alone, `Gemini`, #17189), then 5h and 7d as `48%  09:10` over a 2px
  * bar; ∞ where there is no such limit, — where nothing was read; a clock mark when the reading is over 30 minutes old
  * (#16200). The owner drags lines into order; the first PINNED_LINES are the ones under the message box (`pill`), with a
  * dashed rule below them, so no pin or arrow is needed. One order for the whole site. The pinned line shows both
@@ -113,7 +113,7 @@ function move_by_key(line, step) {
                       @pointerdown.prevent="start_drag(line, $event)" @keydown.up.prevent="move_by_key(line, -1)" @keydown.down.prevent="move_by_key(line, 1)"><UIcon name="i-lucide-grip-vertical" /></button>
                   </td>
                   <th scope="row">
-                    <span>{{ line.name }}</span><small v-if="line.group">{{ short_group(line.group) }}</small>
+                    <span>{{ line_name(line) }}</span>
                     <UIcon v-if="line_age(line)" name="i-lucide-clock-3" class="account-quota-age" :title="line_age(line)" :aria-label="line_age(line)" />
                   </th>
                   <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
@@ -141,7 +141,7 @@ function move_by_key(line, step) {
     <tbody>
       <tr v-for="line in lines" :key="line.key">
         <th scope="row">
-          <span>{{ line.name }}</span><small v-if="line.group">{{ short_group(line.group) }}</small>
+          <span>{{ line_name(line) }}</span>
           <UIcon v-if="line_age(line)" name="i-lucide-clock-3" class="account-quota-age" :title="line_age(line)" :aria-label="line_age(line)" />
         </th>
         <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
@@ -195,8 +195,8 @@ function move_by_key(line, step) {
 .account-quota-table tbody tr > * { position: relative; padding: 5px 8px 6px 0; border-top: 1px solid var(--ui-border); vertical-align: middle; white-space: nowrap; }
 /* The rule under the third line is all the hint the order needs (#16876): above it is what shows under the box. */
 /* A dashed rule after the third line with its meaning written on it, centred (#17027, #17035). */
-.account-quota-table tbody tr.account-quota-divider > td { position: relative; height: 14px; padding: 0; border-top: 0; text-align: center; }
-.account-quota-divider td::before { content: ""; position: absolute; top: 50%; right: 0; left: 0; border-top: 1px dashed var(--ui-text-dimmed); }
+.account-quota-table tbody tr.account-quota-divider > td { position: relative; height: 26px; padding: 6px 0 0; border-top: 0; text-align: center; }
+.account-quota-divider td::before { content: ""; position: absolute; top: calc(50% + 3px); right: 0; left: 0; border-top: 1px dashed var(--ui-text-dimmed); }
 .account-quota-divider span { position: relative; padding: 0 6px; background: var(--ui-bg-elevated, var(--ui-bg)); color: var(--ui-text-dimmed); font-size: 10.5px; }
 .account-quota-table tbody tr.account-quota-divider + tr > * { border-top: 0; }
 .account-quota-table tbody tr.is-dragging > * { background: var(--ui-bg-elevated); }

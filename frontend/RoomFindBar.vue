@@ -23,8 +23,10 @@ const result = reactive({ matches: [], rooms: [], total: 0, truncated: false, lo
 const index = ref(-1);
 // The all-rooms panel shows while there is a search; Esc hides it until the words or switches change.
 const panel_hidden = ref(false);
-// On phones the bar folds behind one search button and opens over the tabs.
-const phone_open = ref(false);
+// The bar folds behind one search button at every width (#17205) and floats while open; on phones over the title row.
+const bar_open = ref(false);
+// Phones fold it on any press outside, words or not (#17101); elsewhere it stays while it holds words.
+const PHONE_QUERY = "(max-width: 700px)";
 const input = ref(null);
 const panel = ref(null);
 let timer = null, serial = 0;
@@ -128,14 +130,19 @@ function clear() {
   run_search();
 }
 
+/** × and Esc: clear the words and fold the bar. */
+function close_bar() {
+  clear();
+  bar_open.value = false;
+}
+
 function on_keydown(event) {
   if (event.key === "Enter") { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
   else if (event.key === "Escape") {
     event.preventDefault();
     // Esc first closes the all-rooms panel, then clears, as VSCode closes its widgets one at a time.
     if (show_panel.value) panel_hidden.value = true;
-    else if (!has_query.value && phone_open.value) phone_open.value = false;
-    else clear();
+    else close_bar();
   }
 }
 
@@ -158,10 +165,10 @@ function open_cut_room(room_id) {
   emit("open-room", { room_id, anchor_message_id: null });
 }
 
-/** A press outside the bar folds what floats: the phone's bar and the all-rooms panel; the words and marks stay. */
+/** A press outside folds the all-rooms panel, and the bar when it is empty or on a phone; the words and marks stay. */
 function on_outside_press(event) {
   if (event.target.closest?.(".channel-find, .channel-find-toggle")) return;
-  phone_open.value = false;
+  if (!has_query.value || window.matchMedia(PHONE_QUERY).matches) bar_open.value = false;
   panel_hidden.value = true;
 }
 
@@ -218,14 +225,14 @@ function on_global_key(event) {
   event.preventDefault();
   // Ctrl+Shift+F, as in VSCode, searches every room; Ctrl+F keeps the scope the bar has.
   if (event.shiftKey && !all_rooms.value) toggle_scope();
-  phone_open.value = true;
+  bar_open.value = true;
   panel_hidden.value = false;
   nextTick(() => { input.value?.inputRef?.focus(); input.value?.inputRef?.select(); });
 }
 
-/** The phone's filter menu opens the bar too (#17101): its own search button gives way to the room's title there. */
+/** The phone's filter menu opens the bar (#17101): its own search button gives way to the room's title there. */
 function open_bar() {
-  phone_open.value = true;
+  bar_open.value = true;
   panel_hidden.value = false;
   // After the menu has closed and handed focus back to its button, so the box keeps it.
   setTimeout(() => input.value?.inputRef?.focus(), 0);
@@ -249,8 +256,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <UButton icon="i-lucide-search" color="neutral" :variant="phone_open || has_query ? 'soft' : 'ghost'" size="sm" class="channel-icon-button channel-find-toggle" :aria-label="t('在房间内查找')" :aria-expanded="phone_open" :disabled="disabled" @click="phone_open = !phone_open; phone_open && nextTick(() => input?.inputRef?.focus())" />
-  <div class="channel-search channel-find" :class="{ 'is-open': phone_open }" role="search" :title="disabled ? t('请在消息标签使用搜索和筛选') : undefined">
+  <UButton icon="i-lucide-search" color="neutral" :variant="bar_open || has_query ? 'soft' : 'ghost'" size="sm" class="channel-icon-button channel-find-toggle" :aria-label="t('在房间内查找')" :aria-expanded="bar_open" :disabled="disabled" @click="bar_open = !bar_open; bar_open && nextTick(() => input?.inputRef?.focus())" />
+  <div class="channel-search channel-find" :class="{ 'is-open': bar_open }" role="search" :title="disabled ? t('请在消息标签使用搜索和筛选') : undefined">
     <UInput ref="input" v-model="query" icon="i-lucide-search" variant="none" size="sm" :placeholder="all_rooms ? t('在全部房间中查找') : t('查找')" :aria-label="all_rooms ? t('在全部房间中查找') : t('在房间内查找')" :disabled="disabled" class="channel-search-input channel-find-input" @keydown="on_keydown" @click="reopen_panel">
       <template #trailing>
         <UButton icon="i-lucide-case-sensitive" color="neutral" :variant="options.case ? 'soft' : 'ghost'" size="xs" class="channel-find-switch" @mousedown.prevent :aria-label="t('区分大小写')" :title="t('区分大小写')" :aria-pressed="options.case" :disabled="disabled" @click="toggle('case')" />
@@ -263,7 +270,7 @@ onBeforeUnmount(() => {
     <UButton icon="i-lucide-arrow-up" color="neutral" variant="ghost" size="xs" class="channel-find-button" :aria-label="t('上一处（Shift+Enter）')" :title="t('上一处（Shift+Enter）')" :disabled="disabled || !result.matches.length" @click="step(-1)" />
     <UButton icon="i-lucide-arrow-down" color="neutral" variant="ghost" size="xs" class="channel-find-button" :aria-label="t('下一处（Enter）')" :title="t('下一处（Enter）')" :disabled="disabled || !result.matches.length" @click="step(1)" />
     <UButton icon="i-lucide-text-search" color="neutral" :variant="filtering ? 'soft' : 'ghost'" size="xs" class="channel-find-button" :aria-label="t('只显示命中')" :title="t('只显示命中')" :aria-pressed="filtering" :disabled="disabled || (!has_query && !filtering)" @click="apply_filter(!filtering)" />
-    <UButton icon="i-lucide-x" color="neutral" variant="ghost" size="xs" class="channel-find-button" :aria-label="t('清除查找')" :title="t('清除查找（Esc）')" :disabled="disabled || (!has_query && !filtering && !phone_open)" @click="clear(); phone_open = false" />
+    <UButton icon="i-lucide-x" color="neutral" variant="ghost" size="xs" class="channel-find-button" :aria-label="t('清除查找')" :title="t('清除查找（Esc）')" :disabled="disabled || (!has_query && !filtering && !bar_open)" @click="close_bar" />
     <!-- Over every room the results float under the bar, as VSCode's widgets float over the editor; nothing moves aside. -->
     <div v-if="show_panel" ref="panel" class="channel-find-results" role="listbox" :aria-label="t('全部房间的查找结果')">
       <p v-if="result.loading && result.searched !== key()" class="channel-find-results-note"><UIcon name="i-lucide-loader-circle" class="animate-spin" />{{ t("正在搜索…") }}</p>

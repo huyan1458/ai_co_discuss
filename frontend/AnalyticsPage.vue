@@ -522,6 +522,14 @@ const dispatch_report = ref(null);
 const dispatch_loading = ref(false);
 const dispatch_error = ref("");
 let dispatch_serial = 0;
+/** The period and room scope of the dispatch analysis, as one sentence the owner can read in the MOSS message. */
+function dispatch_request_scope() {
+  const rooms = scope.value === "all" ? t("含已删除的房间") : t("仅现存的房间");
+  return date_range_label.value && !is_live.value
+    ? t("范围：{period}（{dates}，时区 {tz}），{rooms}。", { period: report_heading.value, dates: date_range_label.value, tz, rooms })
+    : t("范围：{period}（时区 {tz}），{rooms}。", { period: report_heading.value, tz, rooms });
+}
+
 /** Load the host dispatch section for the current period and scope; stale responses are dropped. */
 async function load_dispatch() {
   const serial = ++dispatch_serial;
@@ -1102,7 +1110,7 @@ async function copy_share_card() {
           <div class="analytics-dispatch-action">
             <span :title="can_analyze_dispatch ? undefined : t('主理人的派活分析技能未获准或暂不可用')">
               <UButton :disabled="!can_analyze_dispatch" icon="i-lucide-sparkles" color="neutral" variant="soft" size="xs" :label="t('AI 分析')"
-                @click="bridge.request_steward('dispatch-analysis', { preset, scope, timezone: tz, range: report?.range })" />
+                @click="bridge.request_steward('dispatch-analysis', dispatch_request_scope())" />
             </span>
           </div>
           <p class="analytics-detail-note">{{ t("按主持人模型、版本、提示词和技能分组，可前后对比。") }}<UPopover :content="{ side: 'top' }"><button type="button" class="analytics-info" :aria-label="t('统计口径')"><UIcon name="i-lucide-info" /></button><template #content><p class="analytics-popover">{{ t("只看主持人派过活、已经结束的任务链，按主持人模型、程序版本、主持人提示词和主持技能分组，改了提示词、技能或升级后可以前后对比。作废派活：派出后被主持人撤回、被你停止、撤回或回退；浪费 token：作废、失败和其他取消的运行所花的 token；你出手的链：你对主持人派出的运行做过停止、撤回、回退、改派了主持人的活，或链结束时还有失败没处理；改派只记到能认出的部分，实际可能更多。不足 20 条链只显示次数。看不到漏派，例如该并行没并行、该派没派。") }}</p></template></UPopover></p>

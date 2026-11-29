@@ -4686,7 +4686,8 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <AnswerSites :message="message" :room-id="current_room_id" :execution-id="message.execution_id || 0" />
             <!-- How long it took sits with the run's other costs at the foot, not in the head (Fable #17111): on a phone the head's
                  second row then has room for the whole model name. -->
-            <LiveClock v-if="card.notes_count || card.steps || card.elapsed !== null" v-slot="{ note_map }"><ExecutionNotes :count="card.notes_count || 0" :steps="card.steps || 0" :notes="note_map.get(card.execution_id)" :load="() => load_notes(card.execution_id)" :preload="(near) => preload_notes(card.execution_id, near)"><template v-if="card.usage"><span v-if="card.notes_count || card.steps" class="channel-run-separator"> · </span><TokenUsage :usage="JSON.parse(card.usage)" :title="t('本轮用量')" compact /></template><span v-if="card.elapsed !== null" class="channel-message-elapsed channel-run-elapsed">{{ card.notes_count || card.steps || card.usage ? t(' · 耗时 {value1}', { value1: format_elapsed(card.elapsed) }) : t('耗时 {value1}', { value1: format_elapsed(card.elapsed) }) }}</span></ExecutionNotes></LiveClock>
+            <!-- The dispatch rating's 👍👎 end the process line rather than take a row of their own (#17214). -->
+            <div v-if="card.notes_count || card.steps || card.elapsed !== null" class="channel-run-foot"><LiveClock v-slot="{ note_map }"><ExecutionNotes :count="card.notes_count || 0" :steps="card.steps || 0" :notes="note_map.get(card.execution_id)" :load="() => load_notes(card.execution_id)" :preload="(near) => preload_notes(card.execution_id, near)"><template v-if="card.usage"><span v-if="card.notes_count || card.steps" class="channel-run-separator"> · </span><TokenUsage :usage="JSON.parse(card.usage)" :title="t('本轮用量')" compact /></template><span v-if="card.elapsed !== null" class="channel-message-elapsed channel-run-elapsed">{{ card.notes_count || card.steps || card.usage ? t(' · 耗时 {value1}', { value1: format_elapsed(card.elapsed) }) : t('耗时 {value1}', { value1: format_elapsed(card.elapsed) }) }}</span></ExecutionNotes></LiveClock><DispatchFeedback v-if="card.rate_dispatch" :message="message" /></div>
             <div v-for="{ report, completed, allowable, failed } in card.report_rows" :key="report.id" class="channel-execution-report" role="group" :aria-label="t('执行报告 #{value1}', { value1: report.id })">
               <div v-if="report.change_count || report.tallying" class="channel-answer-summary channel-execution-files">
                 <small>{{ t('文件改动') }}</small>
@@ -4706,11 +4707,11 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                 :busy="card.allowing === report.id" :error="card.allow_errors?.[report.id]" @allow="allow_and_resend(report)" />
             </div>
             <!-- Without a process line the tokens take a labelled row of their own, left-aligned like the rows above (#16077). -->
-            <div v-if="card.usage && !card.notes_count && !card.steps" class="channel-answer-summary">
+            <div v-if="card.usage && !card.notes_count && !card.steps && card.elapsed === null" class="channel-answer-summary">
               <small>{{ t("用量") }}</small>
               <div class="channel-message-text"><TokenUsage :usage="JSON.parse(card.usage)" :title="t('本轮用量')" compact /></div>
             </div>
-            <DispatchFeedback v-if="card.rate_dispatch" :message="message" />
+            <DispatchFeedback v-if="card.rate_dispatch && !card.notes_count && !card.steps && card.elapsed === null" :message="message" />
             <div v-if="card.recommendation" class="channel-recommendation" :class="`is-${card.recommendation.status}`" :aria-label="t('智能调度推荐')" aria-live="polite">
               <template v-for="item in [card.recommendation]" :key="item.message_id">
                 <UIcon name="i-lucide-zap" class="channel-recommendation-icon" />

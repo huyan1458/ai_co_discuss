@@ -2,6 +2,12 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.53 (2026-11-29 01:06)
+
+- Changed: Giving a thumbs-down to a host's assignment now takes a free-form comment instead of choosing "Who should it have gone to"; the rating buttons are just 👍👎 icons.
+- Changed: When a page button asks MOSS to install voice, set up notifications, or deploy, the request is written as one sentence in your own voice, making the room history easier to read.
+- Changed: Pressing `Esc` to clear the room find box also closes it.
+
 ## 0.5.52 (2026-11-28 23:54)
 
 - New: "Settings → Appearance" adds "Archive button in room list": "Menu only" by default, or "Show on hover" to show the archive button when you hover over a room.

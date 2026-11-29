@@ -1,4 +1,8 @@
 {
+  "含已删除的房间": "including deleted rooms",
+  "仅现存的房间": "existing rooms only",
+  "范围：{period}（{dates}，时区 {tz}），{rooms}。": "Scope: {period} ({dates}, time zone {tz}), {rooms}.",
+  "范围：{period}（时区 {tz}），{rooms}。": "Scope: {period} (time zone {tz}), {rooms}.",
   "免介入率": "Unassisted rate",
   "样本不足 10 条，仅显示次数": "Under 10 samples; showing counts only",
   "现存 {count} 个房间，含归档，不含已删除": "{count} existing rooms, including archived, excluding deleted",

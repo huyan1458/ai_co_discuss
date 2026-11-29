@@ -1,4 +1,5 @@
 {
+  "房间：{title}（ID {id}）": "Room: {title} (ID {id})",
   "MOSS 当前为只读。此技能需要运行命令或写入本机文件。请先在 MOSS 设置中把项目权限调到“自动”，再重试。": "MOSS is currently read-only. This skill needs to run commands or write local files. Set project access to Auto in MOSS settings and try again.",
   "MOSS 建房成员设置无效，主持人须在成员名单中": "Invalid MOSS room roster. The host must be in its member list.",
   "MOSS": "MOSS",
