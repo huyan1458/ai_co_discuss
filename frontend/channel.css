@@ -238,6 +238,8 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
   .channel-room-row:is(:hover, :has(:focus-visible), [data-state="open"]) :is(.channel-room-time, .channel-room-running), .channel-room-row:has(.channel-room-actions [aria-expanded="true"]) :is(.channel-room-time, .channel-room-running),
   .channel-folder-row:is(:hover, :has(:focus-visible)) :is(.channel-directory-count, .channel-room-running), .channel-folder-row:has([data-state="open"]) :is(.channel-directory-count, .channel-room-running) { display: none; }
 }
+/* Those actions vanish the moment their menu closes, so a fading menu loses its anchor and flashes at the window's top-left: close at once. */
+.channel-menu.channel-topic-menu[data-state="closed"] { animation: none; }
 /* Archiving from the list is off by default (Settings → Appearance); the "…" menu keeps it, and restoring is never hidden. */
 :root:not([data-room-archive="hover"]) .channel-room-actions .channel-room-archive:not(.is-restore) { display: none; }
 /* Touch and narrow screens keep the name wide: archiving moves into the row's "…" menu, and what stays is big enough to tap. */
@@ -2197,6 +2199,15 @@ html[data-theme^="channel"] .content-page > .timeline-switch { max-width: 1280px
 /* `#123` in a message opens message 123's original text, like the card's own `#id`. */
 .message-ref { display: inline; padding: 0; border: 0; background: none; font: inherit; color: var(--ui-primary); cursor: pointer; }
 .message-ref:hover { text-decoration: underline; }
+/* The composer's file cards, sent as "引用文件：`a`、`b`", read as one chip per file: name first, its folder dimmed. */
+.markdown-body p.file-ref-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.file-ref-label { color: var(--ui-text-muted); font-size: 12px; }
+.file-ref-chip { display: inline-flex; align-items: baseline; gap: 6px; max-width: 100%; padding: 2px 8px; border: 1px solid var(--ui-border);
+  border-radius: 6px; background: var(--ui-bg-elevated); font: inherit; font-size: 13px; line-height: 20px; color: var(--ui-text); }
+button.file-ref-chip { cursor: pointer; }
+button.file-ref-chip:hover { border-color: color-mix(in srgb, var(--ui-primary) 50%, var(--ui-border)); background: color-mix(in srgb, var(--ui-primary) 10%, var(--ui-bg-elevated)); }
+.file-ref-name { flex-shrink: 0; font-weight: 500; }
+.file-ref-dir { min-width: 0; overflow: hidden; color: var(--ui-text-dimmed); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Model pickers: IDs are long, so the list is compact and an ID wraps instead of being cut off. */
 /* A message's request status: one line in the card's header, however many members it went to. */

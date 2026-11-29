@@ -1,13 +1,14 @@
 import { BUILTIN_EXPERT_PRESETS } from './expert_prompts.mjs';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { atomic_json } from './files.mjs';
 import { expert_disk_key, expert_skills, parse_markdown, serialize_markdown } from './workflows.mjs';
 
 const ID = /^[a-zA-Z0-9_]{1,16}$/;
-const FIELDS = ['label', 'description', 'project_access', 'model', 'effort'];
+// Project access is a member's setting in a room (the user or host gives it), never part of an expert's definition.
+const FIELDS = ['label', 'description', 'model', 'effort'];
 
 function checked(...paths) {
   for (const path of paths) {
@@ -30,36 +31,10 @@ function location(directory, id) {
   return existsSync(folder) ? checked(join(folder, id + '.md')) : flat;
 }
 
-function trust_key(root, id) { return 'expert:' + root.id + ':' + id; }
-
-function read_trust(home) {
-  const path = join(home, 'project-trust.json');
-  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
-}
-
-function digest(path) {
-  const hash = createHash('sha256').update(readFileSync(path));
-  const skills = join(dirname(path), 'skills');
-  function visit(directory, prefix) {
-    for (const item of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      const file = checked(join(directory, item.name)), key = prefix + item.name;
-      if (item.isDirectory()) visit(file, key + '/');
-      else if (item.isFile()) hash.update(key).update('\0').update(readFileSync(file)).update('\0');
-    }
-  }
-  if (path === join(dirname(path), basename(dirname(path)) + '.md') && existsSync(checked(skills))) visit(skills, '');
-  return hash.digest('hex');
-}
-
-function record_trust(home, root, id, path) {
-  atomic_json(join(home, 'project-trust.json'), { ...read_trust(home), [trust_key(root, id)]: digest(path) });
-}
-
-/** Read standalone project experts, preserving requested access for owner approval. */
+/** Read the experts saved in a project (or, without a root, the global library). */
 export function project_experts(home, root, validate) {
   const directory = root_path(root, home);
   if (!existsSync(directory)) return [];
-  const records = root ? read_trust(home) : {};
   const result = [];
   for (const item of readdirSync(directory, { withFileTypes: true })) {
     const disk = item.isDirectory() ? item.name : item.name.replace(/\.md$/, '');
@@ -72,17 +47,15 @@ export function project_experts(home, root, validate) {
     const preset = { name: fields.name ? fields.platform + '-' + id : fields.platform, system_prompt: body };
     for (const key of FIELDS) if (fields[key]) preset[key] = fields[key];
     validate?.(preset);
-    const trusted = !root || records[trust_key(root, disk)] === digest(path);
     const skills = checked(join(directory, disk), join(directory, disk, 'skills'));
     if (existsSync(skills)) for (const entry of readdirSync(skills)) checked(join(skills, entry), join(skills, entry, 'SKILL.md'));
     result.push({ ...preset, id, platform: fields.platform, scope: root ? 'project' : 'global',
-      ...(root ? { project_id: root.id, project_name: root.name, readonly: root.readonly, trusted } : {}), skills: expert_skills(join(directory, disk)),
-      ...(!trusted && preset.project_access && preset.project_access !== 'read' ? { project_access: 'read', requested_access: preset.project_access } : {}) });
+      ...(root ? { project_id: root.id, project_name: root.name, readonly: root.readonly } : {}), skills: expert_skills(join(directory, disk)) });
   }
   return result;
 }
 
-/** Edit one project preset under the same local lock as project trust records. */
+/** Edit one project preset under the local workflow lock. */
 export function change_project_expert(home, root, input, validate) {
   return with_expert_lock(home, () => update_definition(home, root, input, validate));
 }
@@ -105,11 +78,6 @@ function update_definition(home, root, input, validate) {
   const platform = name ? name.split('-')[0] : entries[0].platform;
   const disk = expert_disk_key(directory, platform, id);
   const path = location(directory, disk);
-  if (input.action === 'trust') {
-    if (!existsSync(path)) throw new Error('找不到项目专家');
-    if (root) record_trust(home, root, disk, path);
-    return;
-  }
   if (root?.readonly) throw new Error('项目目录只读');
   if (input.action === 'delete') {
     const current = project_experts(home, root, validate).find(item => item.id === id && (!name || item.name === name));
@@ -137,7 +105,6 @@ function update_definition(home, root, input, validate) {
     writeFileSync(tmp, serialize_markdown({ name: name === platform ? '' : id, platform, ...fields }, preset.system_prompt));
     renameSync(tmp, path);
   } finally { rmSync(tmp, { force: true }); }
-  if (root) record_trust(home, root, disk, path);
 }
 
 function update_templates(home, templates) {

@@ -188,7 +188,7 @@ const facts = computed(() => preset.value ? [
     : { label: t('模型'), value: profile.value.model || models.value.defaults?.model || t('软件默认模型') }] : [],
   ...configurable.value && (profile.value.adapter !== "api" || profile.value.effort) ? [{ label: t('强度'), value: effort_label.value }] : [],
   // A workflow card that may change files is pointed out before it joins.
-  ...sets_access.value && !props.joining ? [{ label: t('项目'), value: untrusted_access.value ? t('{current}（请求{requested}，未信任）', { current: access_label(access.value), requested: access_label(preset_origin_data.value.requested_access) }) : access_label(access.value), ...(props.workflow && access.value !== "read" || untrusted_access.value ? { tone: "warn" } : {}) }] : [],
+  ...sets_access.value && !props.joining ? [{ label: t('项目'), value: access_label(access.value), ...(props.workflow && access.value !== "read" ? { tone: "warn" } : {}) }] : [],
   // The crown already offers hosting and the badge names the host, so only the refusal needs a row.
   ...props.hosting && !props.host && !props.hostable ? [{ label: t('主持'), value: host_fact.value }] : [],
   ...props.joining && trust.value ? [{ label: t('本机权限'), value: scope_label(trust.value.confined), ...(trust.value.confined ? {} : { tone: "warn" }) }] : [],
@@ -319,33 +319,6 @@ const writable_projects = computed(() => {
 const preset_origin_data = computed(() => view.value ? bridge.preset_origin_info(props.name) : null);
 const own_preset = computed(() => Boolean(preset_origin_data.value && !preset_origin_data.value.readonly)
   || (!preset_origin_data.value && view.value.launch.presets.some((item) => item.name === props.name)));
-// An untrusted elevated project preset stays read-only until the user ticks to trust and grant its requested access.
-const untrusted_access = computed(() => Boolean(preset_origin_data.value?.scope === "project" && preset_origin_data.value?.requested_access && !preset_origin_data.value?.trusted));
-const trusting_preset = ref(false);
-async function grant_preset_access(event) {
-  if (!event.target.checked || !preset_origin_data.value || trusting_preset.value) return;
-  const requested = preset_origin_data.value.requested_access;
-  trusting_preset.value = true;
-  try {
-    await bridge.trust_expert_preset({
-      id: preset_origin_data.value.id,
-      name: preset_origin_data.value.name,
-      card_name: props.name,
-      project_id: preset_origin_data.value.project_id,
-      room_id: card_room_id.value,
-      cwd: card_cwd.value,
-    });
-    if (requested && !access_options(profile.value.adapter, full_only.value).find((option) => option.value === requested)?.disabled) {
-      write_setting("project_access", requested);
-    }
-    bridge.notify("info", t("已信任项目预设「{name}」并放开权限", { name: member_label.value }));
-  } catch (error) {
-    event.target.checked = false;
-    bridge.notify("error", error.message);
-  } finally {
-    trusting_preset.value = false;
-  }
-}
 // An advisor: a member added from a saved global or project preset that keeps skills of its own.
 const skills_preset_info = computed(() => {
   if (!view.value?.launch.available || props.settingsOnly || props.workflow || props.joining) return null;
@@ -658,13 +631,9 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
           <span>{{ t('项目') }}</span>
           <div class="expert-card-modes" role="radiogroup" :aria-label="t('{value1} 的项目文件权限', { value1: name })">
             <button v-for="option in access_options(profile.adapter, full_only)" :key="option.value" type="button" role="radio" :title="option.hint"
-              :disabled="access_locked || (untrusted_access && option.value !== 'read') || option.disabled" :aria-checked="access === option.value" @click="write_setting('project_access', option.value)">{{ option.label }}</button>
+              :disabled="access_locked || option.disabled" :aria-checked="access === option.value" @click="write_setting('project_access', option.value)">{{ option.label }}</button>
           </div>
         </div>
-        <label v-if="untrusted_access && !joining" class="expert-card-trust">
-          <input type="checkbox" :disabled="trusting_preset" @change="grant_preset_access" />
-          <span>{{ t('该项目预设请求“{access}”权限，未信任目录默认只读；勾选以信任并放开', { access: access_label(preset_origin_data.requested_access) }) }}</span>
-        </label>
         <ApiSettings v-if="api_mode" :name="name" />
         <template v-else-if="configurable && !connection.length">
           <ModelEffortPicker :name="name" :profile="profile" :portable="Boolean(preset)" @model="write_model" @effort="write_setting('effort', $event)" @reset="reset_model" />
@@ -800,8 +769,6 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
 .expert-card-naming-scope { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--ui-text-muted); }
 .expert-card-naming > p { margin: -2px 0 0; color: var(--ui-text-dimmed); font-size: 11px; }
 .expert-card-naming-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
-.expert-card-trust { display: flex; align-items: flex-start; gap: 6px; padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--ui-warning, #e0a33a) 45%, transparent); border-radius: 6px; background: color-mix(in srgb, var(--ui-warning, #e0a33a) 8%, transparent); color: var(--ui-warning, #e0a33a); font-size: 11px; line-height: 1.45; cursor: pointer; }
-.expert-card-trust input { flex-shrink: 0; margin-top: 2px; }
 .expert-card :deep(.expert-card-note) { display: flex; gap: 6px; margin: 0; color: var(--ui-text-muted); font-size: 11px; line-height: 1.7; }
 /* Joining: four-character labels (本机权限, 被点名时) on both faces. */
 .expert-card.is-joining .expert-card-facts > div, .expert-card.is-joining :deep(.expert-card-field) { grid-template-columns: 4.5em minmax(0, 1fr); }

@@ -19,7 +19,7 @@ On the Room tab you can update several members in succession. Access, model and 
 
 On the back of a member card, select the bookmark to “Save as preset”. In “Save as expert preset”, under “Save to”, choose “Global” to reuse it across projects or “Current project” to keep it with a project. If several folders are writable, choose one under “Target project”. On a card added from a preset, select “Update preset” to save changes. To edit the skills of a preset that has them, open “Advanced settings” on the card.
 
-A preset from an untrusted project that requests write access is added as read-only by default. Review the requested access before allowing it on the card. You can use presets from read-only project folders and save changes to a writable location.
+Presets carry no project permission: a member added from a preset starts read-only like any other, and you raise it on the card when needed. You can use presets from read-only project folders and save changes to a writable location.
 
 ## Resume an existing session
 

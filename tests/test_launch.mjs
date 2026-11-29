@@ -1573,7 +1573,7 @@ test('outside a room a workflow folder is checked without saving, then saved wit
   writeFileSync(join(folder, 'SKILL.md'), '---\nname: serial\nlabel: 连载\n---\n先写再审。\n');
   writeFileSync(join(folder, 'agents', 'writer.md'), '---\nname: writer\nplatform: Claude\nproject_access: write\n---\n写。\n');
   const checked = check_or_save_workflow(home, { dir: folder });
-  assert.equal(checked.agents[0].requested_access, 'write');
+  assert.equal(checked.agents[0].project_access, 'write');
   assert.equal(list_workflows(home).length, 0);
   check_or_save_workflow(home, { dir: folder }, true);
   assert.equal(get_workflow(home, 'serial').agents[0].project_access, 'write');

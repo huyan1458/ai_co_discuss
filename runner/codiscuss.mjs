@@ -174,10 +174,15 @@ async function moss_window_guard(args) {
   const file = process.env.DISCUSS_ACCESS_FILE || (flag >= 0 ? args[flag].split(/=(.*)/s)[1] ?? args[flag + 1] : '');
   if (!file) return;
   const { readFileSync } = await import('node:fs');
-  const { window } = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  const { window, private_chat } = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   if (!['private', 'group'].includes(window)) return;
   lockdown_access_guard(args, { CODISCUSS_TOOL_LOCKDOWN: '1', DISCUSS_ACCESS_FILE: file, DISCUSS_ACCESS: process.env.DISCUSS_ACCESS });
   const [command, sub, action] = args;
+  if (window === 'group' && private_chat) {
+    if (['help', '--help', '-h'].includes(command) || (command === 'room' && sub === 'view') ||
+        (command === 'message' && ['view', 'list'].includes(sub))) return;
+    throw new Error(t('群窗口的私聊只能读取房间和消息，不能从命令行发言或修改房间。'));
+  }
   const input = args.some(arg => /^--(?:file|stdin)(?:=|$)/.test(arg));
   const status = !input && (['settings', 'object-storage-settings', 'presets', 'projects', 'image-settings', 'tts-settings',
     'local-speech', 'weixin', 'devices', 'browse-directory'].includes(sub) ||

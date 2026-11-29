@@ -13,7 +13,7 @@ import DiscussionHistory from "./DiscussionHistory.vue";
 import RoomOverview from "./RoomOverview.vue";
 import StewardSettings from "./StewardSettings.vue";
 import MossRail from "./MossRail.vue";
-import MossWindowList from "./MossWindowList.vue";
+import MossWindowList, { preload_moss_windows } from "./MossWindowList.vue";
 import WorkflowOverview from "./WorkflowOverview.vue";
 import { is_moss_room, moss_avatar, moss_running, room_attention } from "./moss.js";
 import { failure_dismissed } from "./room-seen.js";
@@ -77,6 +77,9 @@ const steward_setup = ref(false);
 const steward_setup_window = ref("");
 // MOSS's three windows (§12.1) are all MOSS pages: 主理人, the private chat every channel comes into, and one per group.
 const steward_room = computed(() => is_moss_room(room.value) && !room.value.archived);
+// The window list's cards are read before MOSS is first opened, so it does not open on placeholders (#17304).
+const moss_rooms = computed(() => share.value ? [] : view.value.rooms.filter((item) => is_moss_room(item) && !item.archived));
+watch(() => moss_rooms.value.map((item) => `${item.id}:${item.latest_id}`).join(","), (key) => { if (key) preload_moss_windows(bridge, moss_rooms.value); }, { immediate: true });
 const moss_page_title = computed(() => {
   const kind = room.value?.system_kind;
   if (kind === "steward_group") return t("MOSS · {name}", { name: room.value.title || room.value.window?.chat_id || "" });
@@ -85,7 +88,9 @@ const moss_page_title = computed(() => {
 // The window list (§12.2) is a column left of the conversation where it fits, else a drawer opened from the header; the
 // conversation and right rail keep their place and width whichever window is open.
 const MOSS_LIST_MIN_VIEWPORT = 1200;
-const moss_list_docked = computed(() => steward_room.value && !middle_page.value && !steward_setup.value && viewport_width.value >= MOSS_LIST_MIN_VIEWPORT);
+// 私聊's first page is one of MOSS's windows, so the list stays beside it (#17302); 主理人's first page has no windows yet.
+const private_setup = computed(() => steward_setup.value && steward_setup_window.value === "private");
+const moss_list_docked = computed(() => (private_setup.value || steward_room.value && !middle_page.value && !steward_setup.value) && viewport_width.value >= MOSS_LIST_MIN_VIEWPORT);
 const moss_windows_open = ref(false);
 // Where the list does not fit, the top bar's first row is the windows as tabs (#16829): no title, only search beside them,
 // and filter, the side panel and 全部窗口 in ⋯. The second row and the messages keep their place and height.
@@ -294,12 +299,12 @@ const project_directories = computed((previous) => {
 // On a share page only 消息 and 执行 hold the room; the other tabs open sample pages and are shown dimmed (user 2026-11-22).
 const tabs = computed(() => [
   { value: "discussion", label: t("消息"), icon: "i-lucide-messages-square" },
-  { value: "private", label: t("私聊"), icon: "i-lucide-message-square", ui: { linkLeadingIcon: "is-private-icon" } },
   { value: "timeline", label: t("执行"), icon: "i-lucide-chart-gantt" },
+  { value: "private", label: t("私聊"), icon: "i-lucide-message-square", ui: { linkLeadingIcon: "is-private-icon" } },
   { value: "overview", label: t("房间"), icon: "i-lucide-sliders-horizontal" },
   // The file page's transfers still going show as a count on its tab, so they are seen from the other tabs too.
   { value: "files", label: t("文件"), icon: "i-lucide-files", title: project_directory.value || "", ...(active_transfers() ? { badge: active_transfers() } : {}) },
-].filter(item => !steward_room.value || item.value !== "private").map((item) => share.value && SHARE_LOCKED[item.value] ? { ...item, ui: { ...item.ui, trigger: "is-share-locked" } } : item));
+].map((item) => share.value && SHARE_LOCKED[item.value] ? { ...item, ui: { ...item.ui, trigger: "is-share-locked" } } : item));
 const creating_tabs = computed(() => tabs.value.map((item) => ({ ...item, disabled: item.value !== "discussion" })));
 /** The workflow library belongs to this computer, not a room, so it is not a room tab: the sidebar's 工作流 row opens its
  * page in the middle in place of the room (with no room selected too), first the list, then a chosen workflow's canvas. */
@@ -324,9 +329,6 @@ onMounted(() => { workflow_library.inputs.zip = workflow_zip.value; workflow_lib
 const MERGED_TABS = { context: "discussion", history: "discussion", access: "overview", workflows: "discussion" };
 const free_room = computed(() => !["active", "paused"].includes(room.value?.session?.status));
 watch(() => MERGED_TABS[view.value.tab], (merged) => { if (merged) act("tab", merged); }, { immediate: true });
-// MOSS's room has no 私聊 or 房间 tab: arriving there from another room's one shows its messages.
-// MOSS's settings are its 房间 tab (#16882); only the private-chat tab, which needs a member of its own, stays hidden.
-watch(() => steward_room.value && view.value.tab === "private", (hidden) => { if (hidden) act("tab", "discussion"); }, { immediate: true });
 // A room shows the brief bar only while a discussion is running or paused; afterwards the rail opens the consensus dialog.
 const show_brief = computed(() => !!room.value && (!free_room.value || ["active", "paused"].includes(room.value.session?.status)));
 watch([show_brief, () => room.value?.id, () => view.value.tab], () => { brief_collapsed.value = true; });
@@ -684,7 +686,7 @@ function resize_nav_by_key(event) {
     <div v-if="nav_docked" class="channel-nav-resizer" role="separator" tabindex="0" :aria-label="t('调整房间栏宽度')" aria-orientation="vertical" aria-controls="channel-sidebar" :aria-valuemin="NAV_MIN" :aria-valuemax="nav_max" :aria-valuenow="effective_nav_width" :aria-valuetext="t('{count} 像素', { count: effective_nav_width })" :title="t('拖动调整房间栏宽度，也可使用方向键')" @pointerdown="start_nav_resize" @pointermove="resize_nav" @pointerup="finish_nav_resize" @pointercancel="finish_nav_resize" @lostpointercapture="finish_nav_resize" @keydown="resize_nav_by_key"></div>
 
     <main class="channel-main" :class="{ 'has-moss-windows': moss_list_docked, 'is-moss-rail': moss_list_docked && moss_list_rail }">
-      <aside v-if="moss_list_docked" class="channel-moss-windows"><MossWindowList :rail="moss_list_rail" @toggle="toggle_moss_rail" @open-room="choose_room" @notify-settings="open_settings()" /></aside>
+      <aside v-if="moss_list_docked" class="channel-moss-windows"><MossWindowList :rail="moss_list_rail" :setup="steward_setup ? steward_setup_window || 'main' : ''" @toggle="toggle_moss_rail" @open-room="choose_room" @notify-settings="open_settings()" /></aside>
       <div ref="topbar" class="channel-topbar" :class="{ 'is-overlay': !middle_page && (room || creating_preview) && view.tab === 'discussion' }">
         <header class="channel-header">
           <UTooltip v-if="rail_inline" :text="nav_collapsed ? t('展开房间栏') : t('收起房间栏')"><UButton icon="i-lucide-panel-left" color="neutral" variant="ghost" size="sm" class="channel-desktop-nav channel-icon-button channel-panel-toggle" :aria-label="nav_collapsed ? t('展开房间栏') : t('收起房间栏')" :aria-expanded="!nav_collapsed" aria-controls="channel-sidebar" @click="nav_collapsed = !nav_collapsed" /></UTooltip>
@@ -713,7 +715,7 @@ function resize_nav_by_key(event) {
           </template>
           <template v-else-if="steward_setup">
             <span class="channel-title-icon"><img class="channel-moss-title" :src="moss_setup.src" alt="" /></span>
-            <div class="channel-title"><div class="channel-title-copy"><h1>{{ t("MOSS") }}</h1></div></div>
+            <div class="channel-title"><div class="channel-title-copy"><h1>{{ private_setup ? t("MOSS · 私聊") : t("MOSS") }}</h1></div></div>
           </template>
           <div v-else-if="moss_tabs" class="channel-moss-tabs"><MossWindowList tabs @open-room="choose_room" @notify-settings="open_settings()" @all="moss_windows_open = true" /></div>
           <template v-else>
@@ -763,7 +765,7 @@ function resize_nav_by_key(event) {
         <img class="steward-setup-avatar" :src="moss_setup.src" alt="" />
         <template v-if="steward_setup_window === 'private'">
           <h2>{{ t("先给私聊选一个软件") }}</h2>
-          <p>{{ t("你在微信、QQ 等聊天渠道里私聊 MOSS 的消息都汇到这里，由你选的 AI 软件回复。私聊默认只读，和主理人的对话、记忆互不相通。") }}</p>
+          <p>{{ t("微信、QQ 里私聊 MOSS 的消息都在这里，由你选的软件回复。") }}</p>
         </template>
         <template v-else>
         <h2>{{ t("先给 MOSS 选一个软件") }}</h2>

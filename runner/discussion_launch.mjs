@@ -40,7 +40,7 @@ import { access_levels, BUILTIN_EXPERT_PRESETS, MAX_EXPERT_PROMPT, PROJECT_ACCES
 import { acquire_lock, api, check_extra_directories, DiscussionStore, service_drafts, validate_config } from './discussion_runner.mjs';
 import { FreeRoomRunner, free_task_files, member_drafts, member_extra_directories } from './free_runner.mjs';
 import { skill_digest } from './discussion_skills.mjs';
-import { transfer_workflow, bound_workflow, room_workflow_store, trust_workflow, assert_workflow_enabled, bind_room_workflow, delete_workflow, get_workflow, list_workflows, load_room_workflow, parse_workflow_draft, preview_workflow, rename_workflow, save_workflow, set_workflow_disabled, workflow_cards, workflow_directory, workflow_member_list, WORKFLOW_ID_PATTERN,
+import { transfer_workflow, bound_workflow, room_workflow_store, assert_workflow_enabled, bind_room_workflow, delete_workflow, get_workflow, list_workflows, load_room_workflow, parse_workflow_draft, preview_workflow, rename_workflow, save_workflow, set_workflow_disabled, workflow_cards, workflow_directory, workflow_member_list, WORKFLOW_ID_PATTERN,
   card_folder, expert_disk_key, CARD_ID_PATTERN, expert_skills, experts_home, load_room_workflow as load_workflow_for_cards, parse_markdown, serialize_markdown, SKILL_FILE,
   SKILL_NAME_PATTERN, SKILLS_DIRECTORY, workflow_part_files, write_workflow_part_file, delete_workflow_part_file } from './workflows.mjs';
 import { assert_shared_home, CONNECTION_FIELDS, configuration_snapshot, read_registry, registered_identity, register_room, service_home, service_pid, start_service } from './discussion_service.mjs';
@@ -2516,7 +2516,7 @@ export function presets_command(home, input = {}, restricted = false) {
   if (input.scope && !['project', 'global'].includes(input.scope)) throw new Error('专家作用域无效');
   const roots = library_projects(home, input, restricted);
   let global;
-  if (input.scope === 'project' || input.action === 'trust') {
+  if (input.scope === 'project') {
     const root = roots.find(item => input.project_id ? item.id === input.project_id : item.primary);
     if (!root) throw new Error('找不到已授权的项目目录');
     if (input.action !== 'list') change_project_expert(home, root, input, validate_preset);
@@ -2536,7 +2536,6 @@ export function presets_command(home, input = {}, restricted = false) {
 /** The workflow library: list, read, save, rename, disable or enable, delete, preview an import, or read a room's member cards. */
 export function workflows_command(home, input = {}, restricted = false) {
   const action = input.action || 'list';
-  if (action === 'trust') input = { ...input, scope: 'project' };
   if (restricted && input.folder) throw new Error('其他设备请选择 zip 或文件夹导入工作流');
   if (input.scope && !['global', 'project'].includes(input.scope)) throw new Error('工作流作用域无效');
   const roots = action === 'list' && input.all_projects === true ? saved_workflow_projects(home, restricted)
@@ -2551,7 +2550,7 @@ export function workflows_command(home, input = {}, restricted = false) {
   const root = input.scope === 'project' ? roots.find(item => input.project_id ? item.id === input.project_id : item.primary) : null;
   if (input.scope === 'project' && !root) throw new Error('找不到已授权的项目目录');
   const store = root ? project_store(home, root) : home;
-  if (root?.readonly && !['get', 'export', 'preview', 'skills', 'files', 'export-expert', 'trust', 'copy'].includes(action)) throw new Error('项目目录只读');
+  if (root?.readonly && !['get', 'export', 'preview', 'skills', 'files', 'export-expert', 'copy'].includes(action)) throw new Error('项目目录只读');
   const fields = scope_fields(root);
   const present = workflow => {
     const result = { ...workflow, ...fields };
@@ -2582,10 +2581,6 @@ export function workflows_command(home, input = {}, restricted = false) {
         { move: action === 'move', overwrite: input.overwrite === true, after_publish });
       return { ...result, ...scope_fields(target), room_updated };
     } finally { if (release) release(); }
-  }
-  if (action === 'trust' && root) {
-    trust_workflow(store, input.id);
-    return { ...fields, ok: true, id: input.id, trusted: true };
   }
   if (action === 'get') return present(get_workflow(store, input.id));
   if (action === 'save') return present(save_workflow(store, input.workflow, validate_preset, { base_revision: input.base_revision, overwrite: input.overwrite === true }));
@@ -2626,7 +2621,8 @@ export function workflows_command(home, input = {}, restricted = false) {
 // Exporting and importing an expert (user 2026-11-22): a definition `<id>.md` in the card format (front matter, prompt
 // as body), and, for an expert with knowledge, `skills/<skill>/` beside it. The page and the command line send the
 // same files map; only text files under skills/ and the one definition are taken.
-const EXPERT_FILE_FIELDS = ['label', 'description', 'project_access', 'model', 'effort'];
+// No project access: it is a member's setting in a room, not part of an expert (user 2026-11-29, #17320).
+const EXPERT_FILE_FIELDS = ['label', 'description', 'model', 'effort'];
 const MAX_EXPERT_FILE_BYTES = 1000000;
 const EXPERT_SEGMENT = /^[^./\\:*?"<>|\x00-\x1f][^/\\:*?"<>|\x00-\x1f]{0,99}$/;
 const utf8_strict = new TextDecoder('utf-8', { fatal: true });
@@ -2842,24 +2838,24 @@ export function read_expert_source(path) {
  * zip or folder into these; the command line a .md or folder). The one top-level .md is the definition; skills/<skill>/
  * files with a SKILL.md become its knowledge; anything else is ignored and listed. Nothing is replaced silently: a preset
  * of that name needs `overwrite_preset`, and existing knowledge is kept unless `replace_knowledge`, which first moves
- * the old one into backups/. Project access above reading starts read-only, as a workflow import does.
+ * the old one into backups/.
  */
 export function import_expert(home, { files = {}, ignored: unread = [], overwrite_preset = false, replace_knowledge = false } = {}) {
-  const { preset, key, requested, skills, ignored } = expert_package(files, unread);
+  const { preset, key, skills, ignored } = expert_package(files, unread);
   const current = expert_presets(home);
   const taken = current.presets.some(item => item.name === preset.name);
   if (taken && overwrite_preset !== true) throw expert_failure('expert_preset_exists', '面板上已有预设「{name}」；要用导入的替换它，请明确选择覆盖', { name: preset.name });
   // The preset is saved first: a full list or a bad field stops the import before any knowledge is written.
   change_project_expert(home.service_home || home, home.root, { action: 'save', preset, overwrite: overwrite_preset }, validate_preset);
   const { knowledge, backup } = install_knowledge(home, key && expert_disk_key(experts_home(home), platform_of(preset.name), key), skills, replace_knowledge === true);
-  return { preset, ...(requested ? { requested_access: requested } : {}), ...expert_readiness(home, preset), knowledge, skills: Object.keys(skills).sort(),
+  return { preset, ...expert_readiness(home, preset), knowledge, skills: Object.keys(skills).sort(),
     ...(backup ? { backup } : {}), ignored: [...new Set(ignored)].sort() };
 }
 
 /**
  * Read an expert package `{relative path: text}`: the one top-level .md is the definition, `skills/<skill>/` files of a
- * skill with a SKILL.md its knowledge; anything else is ignored. Project access above reading starts read-only.
- * Returns the preset, its key (the definition's name), the requested access, `{skill: {path: text}}` and the ignored.
+ * skill with a SKILL.md its knowledge; anything else is ignored.
+ * Returns the preset, its key (the definition's name), `{skill: {path: text}}` and the ignored.
  */
 function expert_package(files, unread = []) {
   const ignored = [...unread];
@@ -2872,8 +2868,6 @@ function expert_package(files, unread = []) {
   const preset = { name: key ? `${platform}-${key}` : platform,
     ...Object.fromEntries(EXPERT_FILE_FIELDS.filter(field => typeof fields[field] === 'string' && fields[field]).map(field => [field, fields[field]])),
     ...(body ? { system_prompt: body } : {}) };
-  const requested = preset.project_access && preset.project_access !== 'read' ? preset.project_access : '';
-  if (requested) preset.project_access = 'read';
   validate_preset(preset);
   // Skills: only text files below skills/<skill>/ whose skill has a SKILL.md, and paths that stay inside it.
   const skills = {};
@@ -2888,7 +2882,7 @@ function expert_package(files, unread = []) {
     if (!Object.hasOwn(content, SKILL_FILE)) { ignored.push(...Object.keys(content).map(path => `${SKILLS_DIRECTORY}/${skill}/${path}`)); delete skills[skill]; }
   }
   if (Object.keys(skills).length && !key) throw new Error('带技能的专家须有编号（定义文件的 name）');
-  return { preset, key, requested, skills, ignored };
+  return { preset, key, skills, ignored };
 }
 
 /**
@@ -2929,10 +2923,10 @@ function install_knowledge(home, key, skills, replace) {
  * Import an expert package as a card of a saved workflow (`expert-import --workflow ID [--sub SUB]`): into the main
  * flow's agents/ or a sub-workflow's, a folder card with its skills when the package has any, else a card file. A card
  * ID the workflow already uses anywhere is refused, never replaced. The save names the revision just read, so it keeps
- * every other card's skills as they are. Project access above reading starts read-only, as any import does.
+ * every other card's skills as they are.
  */
 export function import_expert_to_workflow(home, { files = {}, ignored: unread = [], workflow: id, sub } = {}) {
-  const { preset, key, requested, skills, ignored } = expert_package(files, unread);
+  const { preset, key, skills, ignored } = expert_package(files, unread);
   if (!key) throw new Error('导入到工作流的专家须有编号（定义文件的 name），它就是卡片 ID');
   const workflow = get_workflow(home, id);
   if (workflow_cards(workflow).some(agent => agent.card.toLowerCase() === key.toLowerCase())) {
@@ -2946,7 +2940,7 @@ export function import_expert_to_workflow(home, { files = {}, ignored: unread = 
     subs = subs.map(item => item.id === sub ? { ...item, agents: [...item.agents, card] } : item);
   } else agents = [...agents, card];
   const saved = save_workflow(home, { ...workflow, agents, sub_workflows: subs }, validate_preset, { base_revision: workflow.revision });
-  return { workflow: saved.id, ...(sub ? { sub } : {}), card: key, revision: saved.revision, ...(requested ? { requested_access: requested } : {}),
+  return { workflow: saved.id, ...(sub ? { sub } : {}), card: key, revision: saved.revision,
     ...expert_readiness(home, preset), skills: Object.keys(skills).sort(), ignored: [...new Set(ignored)].sort() };
 }
 
@@ -3022,7 +3016,6 @@ export async function room_workflow(home, raw) {
     if (input.action === 'enable') {
       const binding = input.workflow || {};
       const store = room_workflow_store(home, config, binding);
-      if (store.project_id && input.trust === true) trust_workflow(store, binding.id);
       const next = bind_room_workflow(config, { ...binding, project_id: store.project_id, enabled: true });
       bound_workflow(home, next);
       validate_config({ ...next, api_home: home }, dirname(path));
@@ -3981,9 +3974,7 @@ export function check_or_save_workflow(home, { dir, draft, revision, overwrite, 
   const preview = workflows_command(home, { action: 'preview', ...source });
   if (scope === 'project' && !library_projects(home, { cwd: project }).length) throw new Error('找不到项目目录');
   if (!save) return preview;
-  const declared = list => list.map(({ requested_access, ...agent }) => requested_access ? { ...agent, project_access: requested_access } : agent);
-  const sub_workflows = preview.sub_workflows?.map(sub => ({ ...sub, agents: declared(sub.agents) }));
-  return workflows_command(home, { action: 'save', scope, cwd: project, workflow: { ...preview, agents: declared(preview.agents), ...(sub_workflows ? { sub_workflows } : {}) },
+  return workflows_command(home, { action: 'save', scope, cwd: project, workflow: preview,
     base_revision: revision, overwrite: overwrite === true });
 }
 
@@ -4249,16 +4240,15 @@ async function introduce_moss_group(home, channel, group, key, log = () => {}) {
   }
 }
 
-/** Apply the same enable/disable action as the web page, then quote the owner's command. */
-export async function moss_group_channel_control(home, channel, item, enable) {
+/** The owner's 停止工作 in a group: the web page's group-disable, then quote the command. Turning on is web-only (#17310). */
+export async function moss_group_channel_stop(home, channel, item) {
   let reply;
   try {
-    await moss_group_command(home, { action: enable ? 'group-enable' : 'group-disable', channel: channel.id, chat_id: item.chat.id },
+    await moss_group_command(home, { action: 'group-disable', channel: channel.id, chat_id: item.chat.id },
       { channels: [channel], start_service: async () => ({ running: true }) });
-    reply = enable ? t('MOSS 已在本群开始工作。') : t('MOSS 已停止在本群工作，群记录保留。');
+    reply = t('MOSS 已停止在本群工作，群记录保留。');
   } catch (error) {
-    reply = enable ? t('MOSS 未能在本群开始工作：{reason}', { reason: error.message })
-      : t('MOSS 未能在本群停止工作：{reason}', { reason: error.message });
+    reply = t('MOSS 未能在本群停止工作：{reason}', { reason: error.message });
   }
   await channel.deliver(home, reply, { chat: item.chat, reply_to: item.message_id });
 }

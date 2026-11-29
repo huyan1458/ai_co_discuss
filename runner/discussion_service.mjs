@@ -886,9 +886,10 @@ export class DiscussionService {
     const owner = channel.owner_id?.(this.home);
     if (owner && item.sender?.id === owner && item.mentioned === true) {
       const text = item.text?.trim();
-      if (text === '开始工作' || (text === '停止工作' && window?.enabled)) {
-        const { moss_group_channel_control } = await import('./discussion_launch.mjs');
-        return moss_group_channel_control(this.home, channel, item, text === '开始工作');
+      // Only stopping works from the group; a group is turned on from the web page alone (user #17310).
+      if (text === '停止工作' && window?.enabled) {
+        const { moss_group_channel_stop } = await import('./discussion_launch.mjs');
+        return moss_group_channel_stop(this.home, channel, item);
       }
     }
     if (!window?.enabled) return;

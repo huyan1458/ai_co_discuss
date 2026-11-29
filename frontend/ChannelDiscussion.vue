@@ -11,7 +11,6 @@ const execution_notes = module_ref(new Map());
 
 <script setup>
 import AccountQuotas from "./AccountQuotas.vue";
-import WorkflowTrustDialog from "./WorkflowTrustDialog.vue";
 import TokenUsage from "./TokenUsage.vue";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import ScheduleCard from "./ScheduleCard.vue";
@@ -1134,6 +1133,13 @@ watch(() => room.value?.id, (next, previous) => {
   file_preview.excerpts = kept?.excerpts || [];
 }, { immediate: true });
 onBeforeUnmount(() => { stash_room_quotes(quotes_room_id || room.value?.id); quotes_room_id = ""; file_preview.excerpts = []; });
+// Deleting a card's @path from the text drops the card too, so it is not sent. Cards for files in other project
+// directories have no @ text and stay until removed; a room switch swaps text and cards together, so it is skipped.
+watch([text, () => room.value?.id], ([next_text, next_room], [, previous_room]) => {
+  if (next_room !== previous_room || !file_refs.value.length) return;
+  const kept = file_refs.value.filter((ref) => ref.absolute || next_text.includes(`@${ref.path}`) || next_text.includes(`@./${ref.path}`));
+  if (kept.length !== file_refs.value.length) file_refs.value = kept;
+});
 const file_refs_line = () => file_refs.value.length
   ? t('引用文件：{value1}', { value1: file_refs.value.map((ref) => `\`${ref.path}${ref.kind === "directory" ? "/" : ""}\``).join("、") }) : "";
 // Passages quoted from the file preview ("添加到对话") wait as cards and go out after the text, each as a quote with its comment.
@@ -1584,7 +1590,6 @@ const workflow_options = computed(() => {
       workflow: item,
       group,
       project_badge: item.scope === "project" && multi_roots && item.project_name ? item.project_name : "",
-      needs_trust: Boolean(item.needs_trust),
       enabled: is_enabled(item),
       broken: Boolean(problem),
       disabled: problem || workflow_blocked.value,
@@ -1595,45 +1600,6 @@ const workflow_options = computed(() => {
     ...global_list.filter(matches).map((item) => to_option(item, t("全局工作流"))),
   ];
 });
-// Pending trust confirmation when selecting an untrusted project workflow from "/" or when enable returns workflow_untrusted.
-const slash_trust = ref(null);
-const trust_submitting = ref(false);
-const active_trust_prompt = computed(() => {
-  if (slash_trust.value) return { kind: "slash", ...slash_trust.value.workflow };
-  const prompt = view.value.launch.workflow_trust_prompt;
-  return prompt?.room_id === room.value?.id ? { kind: "enable", ...prompt } : null;
-});
-function close_trust_prompt() {
-  if (trust_submitting.value) return;
-  if (slash_trust.value) slash_trust.value = null;
-  else bridge.dismiss_workflow_trust();
-}
-async function confirm_trust_prompt() {
-  const prompt = active_trust_prompt.value;
-  if (!prompt || trust_submitting.value) return;
-  trust_submitting.value = true;
-  try {
-    if (prompt.kind === "slash") {
-      const { workflow, start, end } = slash_trust.value;
-      await bridge.trust_project_workflow({ id: workflow.id, project_id: workflow.project_id, room_id: room.value?.id || "" });
-      slash_trust.value = null;
-      const insertion = workflow_insertion(workflow);
-      const current_text = text.value || "";
-      if (start <= current_text.length && end <= current_text.length && current_text[start] === "/") {
-        await replace_draft(start, replace_end(end, " "), insertion);
-      } else {
-        await replace_draft(current_text.length, current_text.length, current_text && !current_text.endsWith(" ") ? ` ${insertion}` : insertion);
-      }
-      bridge.notify("info", t("已信任项目工作流「{name}」", { name: workflow.label || workflow.id }));
-    } else {
-      await bridge.confirm_workflow_trust();
-    }
-  } catch (error) {
-    bridge.notify("error", error.message);
-  } finally {
-    trust_submitting.value = false;
-  }
-}
 /**
  * Platform skills a user may call with an unaddressed "/". Picking one only inserts `$id` (rendered as a skill tag, see markdown.mjs) and adds no
  * wording of its own: what to do is the user's to write. It brings no member.
@@ -1861,7 +1827,7 @@ async function select_mention(option) {
   // A file in another project directory leaves no @ text: its card carries the full path.
   const insertion = !entry ? `@${mention_handle(option.name)} ` : entry.absolute ? ""
     : `@${file_handle(entry.path)}${entry.kind === "directory" ? "/" : ""}${browse ? "" : " "}`;
-  if (entry && !browse && !file_refs.value.some((ref) => ref.path === entry.path)) file_refs.value = [...file_refs.value, { path: entry.path, name: entry.name, kind: entry.kind }];
+  if (entry && !browse && !file_refs.value.some((ref) => ref.path === entry.path)) file_refs.value = [...file_refs.value, { path: entry.path, name: entry.name, kind: entry.kind, absolute: Boolean(entry.absolute) }];
   mention_context.value = null;
   await replace_draft(start, replace_end(end, insertion), insertion);
   mention_context.value = null;
@@ -1880,10 +1846,6 @@ async function pick_workflow(option, start, end) {
   mention_context.value = null;
   if (option.enabled) return bridge.notify("info", t('本房间已启用工作流「{value1}」', { value1: option.workflow.label }));
   if (option.disabled) return bridge.notify("warning", option.disabled);
-  if (option.workflow.needs_trust) {
-    slash_trust.value = { workflow: option.workflow, start, end };
-    return;
-  }
   await replace_draft(start, replace_end(end, " "), workflow_insertion(option.workflow));
   mention_context.value = null;
 }
@@ -4277,6 +4239,19 @@ function keep_toggle_place(event) {
 function open_message_ref(event) {
   const reference = event.target.closest("[data-message-ref]");
   if (reference) emit("detail", Number(reference.dataset.messageRef));
+  const file = event.target.closest("[data-project-file]");
+  if (file) open_project_file(file.dataset.projectFile);
+}
+
+/** A "引用文件" chip opens its file in the preview: a relative path in the main project directory, a full path in whichever room directory holds it. */
+function open_project_file(path) {
+  const directories = [project_directory.value, ...(room_models.value?.extra_directories || [])];
+  const normal = (value) => value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const absolute = /^([a-z]:[\\/]|\/)/i.test(path);
+  const root = absolute ? directories.findIndex((directory) => directory && normal(path).startsWith(`${normal(directory)}/`)) : 0;
+  if (root < 0 || !directories[root]) return void bridge.notify("warning", t("找不到 {value1} 所在的项目目录", { value1: path }));
+  const relative = absolute ? path.slice(directories[root].replace(/[\\/]+$/, "").length + 1).replace(/\\/g, "/") : path;
+  file_preview.open?.(relative, directories[root], root);
 }
 
 /** Send the shared draft through the established idempotent controller. */
@@ -4861,12 +4836,11 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                 <small :title="option.mode.description">{{ option.mode.description }}</small>
               </template>
               <template v-else-if="option.workflow">
-                <UIcon :name="option.broken ? 'i-lucide-triangle-alert' : option.needs_trust ? 'i-lucide-shield-alert' : 'i-lucide-network'" class="channel-mention-file-icon" :class="{ 'channel-mention-broken': option.broken || option.needs_trust }" />
+                <UIcon :name="option.broken ? 'i-lucide-triangle-alert' : 'i-lucide-network'" class="channel-mention-file-icon" :class="{ 'channel-mention-broken': option.broken }" />
                 <span :class="{ 'channel-mention-disabled': option.disabled && !option.enabled }">{{ option.workflow.label }}</span>
                 <b v-if="option.project_badge" class="channel-mention-tag is-project">{{ option.project_badge }}</b>
                 <small class="channel-mention-brief" :class="{ 'channel-mention-broken': option.broken }" :title="!option.enabled && option.disabled || option.workflow.description">{{ !option.enabled && option.disabled || option.workflow.description }}</small>
                 <b v-if="option.enabled" class="channel-mention-tag">{{ t('已启用') }}</b>
-                <b v-else-if="option.needs_trust" class="channel-mention-tag is-warn">{{ t('待信任') }}</b>
               </template>
               <template v-else-if="option.skill">
                 <UIcon name="i-lucide-sparkles" class="channel-mention-file-icon" />
@@ -4977,8 +4951,6 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
            never cut. The keys moved to the send button's tooltip; the length shows only near the limit. -->
       <div class="channel-composer-note"><span :title="recipient_hint || undefined">{{ recipient_hint }}</span><span v-if="near_length_limit" class="channel-draft-length is-near-limit">{{ text_length }} / {{ bridge.max_message_length }}</span><span class="channel-composer-quota"><AccountQuotas pill /></span></div>
     </div></div>
-    <WorkflowTrustDialog :prompt="active_trust_prompt" :submitting="trust_submitting"
-      :confirm-label="active_trust_prompt?.kind === 'slash' ? t('信任并继续') : t('信任并启用')" @confirm="confirm_trust_prompt" @cancel="close_trust_prompt" />
   </section>
 </template>
 

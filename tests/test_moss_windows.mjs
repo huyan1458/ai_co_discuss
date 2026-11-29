@@ -3,15 +3,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { measure } from '../runner/storage_guard.mjs';
 import { save_api_key } from '../runner/discussion_api.mjs';
 import { activate_steward_for_delivery, host_control, launch_settings, moss_group_command, room_member, room_member_access, room_member_adapter, room_member_allow, room_settings, save_launch_settings, steward_command, steward_task_memory } from '../runner/discussion_launch.mjs';
-import { api } from '../runner/discussion_runner.mjs';
+import { api, DiscussionStore } from '../runner/discussion_runner.mjs';
 import { configuration_snapshot, DiscussionService, read_registry } from '../runner/discussion_service.mjs';
-import { free_task_files } from '../runner/free_runner.mjs';
+import { FreeRoomRunner, free_task_files, member_drafts } from '../runner/free_runner.mjs';
 import { participant_tools } from '../runner/adapters/api.mjs';
 import { flush_moss_group, moss_window_delegation, moss_window_habits, moss_windows, route_moss_group, save_moss_window, send_moss_group_question } from '../runner/moss_windows.mjs';
 import { group_public_text } from '../runner/channels.mjs';
@@ -101,7 +101,7 @@ function configure_group_test_adapter(home) {
     api_protocol: 'chat', model: 'deepseek-v4-pro', system_prompt: 'must not inherit' } } }, { adapter: 'api' });
 }
 
-test('an owner can enable and disable its group over the channel and the room round-trips a backend wake', async t => {
+test('a group turns on only from the web page, the owner can stop it over the channel, and the room round-trips a backend wake', async t => {
   const { home, channel, event, sent } = fixture(t);
   await moss_test_site(t, home);
   const service = new DiscussionService(home);
@@ -112,16 +112,13 @@ test('an owner can enable and disable its group over the channel and the room ro
   await incoming('unmentioned-start', { text: '开始工作', mentioned: false, sender: owner });
   assert.deepEqual(read_registry(home), []);
   assert.deepEqual(sent, []);
-  await incoming('unsupported', { text: '开始工作', sender: owner });
-  assert.match(sent[0].text, /不支持.*收窄|does not support.*restrictions/);
-  assert.equal(sent[0].options.reply_to, 'unsupported');
-  assert.deepEqual(read_registry(home), []);
   configure_group_test_adapter(home);
-  await incoming('start', { text: '开始工作', sender: owner });
-  await incoming('start-again', { text: '开始工作', sender: owner });
+  await incoming('owner-start', { text: '开始工作', sender: owner });
+  assert.deepEqual(read_registry(home), []);
+  assert.deepEqual(sent, []);
+  await moss_group_command(home, { action: 'group-enable', channel: channel.id, chat_id: '7' },
+    { channels: [channel], start_service: async () => ({ running: true }) });
   assert.equal(read_registry(home).length, 1);
-  assert.deepEqual(sent.slice(1).map(item => item.options.reply_to), ['start', 'start-again']);
-  assert.match(sent[1].text, /已在本群开始工作|now active/);
   const group = (await moss_group_command(home, { action: 'groups', channel: channel.id }, { channels: [channel] })).groups[0];
   assert.deepEqual([group.work_policy, group.daily_limit, group.daily_tasks, group.read_directory, group.skills], ['small', 30, 5, '', []]);
   const read_directory = join(home, 'reference');
@@ -367,6 +364,62 @@ test('MOSS room controls persist window settings and enforce group and private b
   assert.equal(await activate_steward_for_delivery(config(direct.room_id)), true);
   assert.equal(config(direct.room_id).participants[private_input.name].model, model);
   assert.deepEqual(config(direct.room_id).extra_directories, []);
+});
+
+test('a MOSS group private chat waits for the public turn and only answers in private', async t => {
+  const { home, channel, event, sent } = fixture(t);
+  await moss_test_site(t, home);
+  configure_group_test_adapter(home);
+  const folder = join(home, 'reference');
+  mkdirSync(folder);
+  await moss_group_command(home, { action: 'group-enable', channel: channel.id, chat_id: '7', settings: { read_directories: [folder] } },
+    { channels: [channel], start_service: async () => ({ running: true }) });
+  const { config } = configuration_snapshot(read_registry(home)[0]);
+  const ops = { config, channel, request: api, log: error => assert.fail(error) };
+  await route_moss_group(home, ops, event('public-msg'));
+  const [member] = (await api(config, '')).free.members;
+  const execution = await api(config, '/executions', { member_id: member.id, client_id: 'public-run' });
+  await api(config, `/executions/${execution.id}`, { action: 'delivery', steer: true, progress: true, stoppable: true });
+  const path = `/members/${member.id}/chat`;
+  const chat = await api(config, path, { text: '给房主的私聊', submission_id: 'private-line' });
+  assert.equal(chat.status, 'pending');
+  const inbox = () => api(config, '/inbox');
+  assert.equal((await inbox()).executions[0].interjections?.length || 0, 0);
+  const store = new DiscussionStore(join(home, 'private-chat-run'));
+  let delivered;
+  try {
+    store.bind(member.name, 'public-session');
+    const runner = new FreeRoomRunner(config, store, async (profile, binding, task) => {
+      delivered = { profile, binding: { ...binding }, task };
+      task.on_note('只存在私聊表的答复');
+      task.on_exit();
+      return { session_id: 'private-session' };
+    });
+    await api(config, '/messages', { author: member.name, execution_id: execution.id, text: '公开回复', submission_id: 'public-answer' }, config.members[member.name].token);
+    await flush_moss_group(home, ops, await api(config, ''));
+    assert.equal(sent.length, 1);
+    await runner.run_chats((await inbox()).members);
+    const deadline = Date.now() + 3000;
+    let line;
+    do { line = (await api(config, path)).chats.find(item => item.id === chat.id); } while (line.status === 'running' && Date.now() < deadline);
+    assert.equal(line.reply, '只存在私聊表的答复');
+    assert.equal(store.binding(member.name).session_id, 'public-session');
+  } finally { store.close(); }
+  assert.equal(delivered.profile.project_access, 'read');
+  assert.equal(delivered.binding.session_id, undefined);
+  assert.equal(delivered.task.tool_lockdown, true);
+  assert.deepEqual(delivered.task.lockdown_read_directories, [folder]);
+  assert.notEqual(delivered.task.draft_directory, member_drafts(config, member.name));
+  assert.equal(delivered.task.api_context.allowed_room_tools.includes('submit_chat'), false);
+  const run_cli = (...args) => spawnSync(process.execPath, ['runner/codiscuss.mjs', ...args], { encoding: 'utf8',
+    env: { ...process.env, DISCUSS_ACCESS_FILE: delivered.task.access_path, CODISCUSS_TOOL_LOCKDOWN: '1' } });
+  const refused = run_cli('message', 'post', '--proactive', '--body', '不应进群');
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /群窗口的私聊只能|Private chat in a group window/);
+  assert.equal(run_cli('message', 'list').status, 0);
+  await flush_moss_group(home, ops, await api(config, ''));
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch(JSON.stringify(await api(config, '/messages')), /只存在私聊表的答复|给房主的私聊/);
 });
 
 test('group events are ignored while disabled, deduplicated, and only mentions wake without Jev', async t => {

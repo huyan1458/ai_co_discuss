@@ -2,6 +2,12 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.56 (2026-11-29 07:12)
+
+- New: MOSS's Main, Private chat, and group windows all have a "Private chat" tab like any room, for talking to MOSS on its own; private chat in a group window stays on the website and is never sent to the group.
+- Changed: MOSS can only be added to a group from the website; @-mentioning MOSS with "开始工作" (start work) in the group no longer turns it on. The room owner can still send "停止工作" (stop work) in the group to stop it.
+- Changed: Enabling a project workflow no longer asks you to trust it first; cards import with the project access the workflow specifies, which you can change at any time. Members added from a preset always start read-only.
+
 ## 0.5.55 (2026-11-29 04:08)
 
 - Fixed: MOSS private chat could not be set up on first use. Clicking "Private chat" on the website now asks you to choose software, then "Start conversation"; if a channel message arrives first, the link in MOSS's reply opens the same page.

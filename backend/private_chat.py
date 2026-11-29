@@ -81,8 +81,11 @@ def member_chat(connection, room_id, member_id, token, payload=None):
     now = int(time.time())
     # A room execution that takes interjections (mid-turn, or by a pause and resume) hears it now; one that cannot
     # waits, like a turn already running.
+    # A MOSS group's public execution must never receive the owner's private line as an interjection.
     execution = connection.execute("""SELECT e.* FROM member_executions e JOIN execution_capabilities c ON c.execution_id=e.id
-        WHERE e.member_id=? AND e.status IN ('dispatched','started') AND (c.steer=1 OR c.resume=1) ORDER BY e.id DESC LIMIT 1""",
+        WHERE e.member_id=? AND e.status IN ('dispatched','started') AND (c.steer=1 OR c.resume=1)
+        AND NOT EXISTS(SELECT 1 FROM room_directory d WHERE d.room_id=e.room_id AND d.system_kind='steward_group')
+        ORDER BY e.id DESC LIMIT 1""",
                                    (member["id"],)).fetchone()
     status, execution_id = "pending", None
     if execution:

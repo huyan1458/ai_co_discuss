@@ -155,10 +155,9 @@ async function import_package(kind, event) {
     const files = kind === "md" ? await expert_files_from_md(list[0]) : kind === "zip" ? await expert_files_from_zip(list[0]) : await expert_files_from_folder(list);
     const result = await bridge.local_request("workflows", { action: "import-expert-workflow", files, workflow: saved_id.value, sub: package_target.value?.id || "", ...workflow_scope_params() });
     const notes = [t('已导入专家「{value1}」', { value1: result.card })];
-    if (result.requested_access) notes.push(t('它要求的项目权限“{value1}”已降为只读，需要时在这里改', { value1: result.requested_access }));
     if (result.ignored?.length) notes.push(t('已忽略：{value1}', { value1: result.ignored.join("、") }));
     notes.push(...readiness_notes(result));
-    bridge.notify(result.ignored?.length || result.requested_access || result.needs_platform || result.unknown_model ? "warning" : "info", notes.join("；"));
+    bridge.notify(result.ignored?.length || result.needs_platform || result.unknown_model ? "warning" : "info", notes.join("；"));
     reload();
     focus.value = result.card;
   } catch (error) { bridge.notify("error", error.message); }
@@ -309,7 +308,6 @@ watch([open, () => entries.value.map((entry) => entry.agent.name).join()], ([sho
                   <span v-else class="workflow-experts-none">{{ t('这个软件不分强度') }}</span></label>
                 <label class="workflow-experts-field"><span>{{ t('项目权限') }}</span>
                   <USelect :model-value="current.agent.project_access || 'read'" :items="access_items(current.agent)" class="w-full"
-                    :disabled="Boolean(current.agent.requested_access && current.agent.project_access === 'read')" :title="current.agent.requested_access ? t('导入的卡片先在画布上授予它要求的权限') : undefined"
                     @update:model-value="update(current.part, current.agent.card, { project_access: $event })" /></label>
               </div>
             </div>

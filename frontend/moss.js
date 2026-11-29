@@ -1,6 +1,7 @@
 import moss_idle_src from "./moss-idle.png";
 import moss_running_src from "./moss-running.png";
 import moss_waiting_src from "./moss-waiting.png";
+import { reactive } from "vue";
 import { t } from "./i18n.js";
 
 /**
@@ -78,3 +79,28 @@ export const report_tone = (state) => REPORT_TONES[state] || "";
 
 /** A MOSS send card's state: its report once the program has one, else the work is under way. */
 export const delegation_state = (message) => message.relay_report_state || "running";
+
+/**
+ * What this computer knows about MOSS's chat channels, kept for the page's life and shared by the window list and 加入群
+ * (#17304, #17306): `channels` (whether one is bound, MOSS's account) and `groups`, every group MOSS's account is in with
+ * its counts, waiting question and whether it is on (`channel`, `channel_label` added). Both stay `null` until the first
+ * read; a later read replaces them in place, and a failed one keeps what was there and sets `error`.
+ */
+export const moss_local = reactive({ channels: null, groups: null, error: "", loading: false });
+let moss_local_reading = null;
+/** Reads the channels and their groups again; a read already under way is shared. */
+export function load_moss_local(bridge) {
+  moss_local_reading ||= (async () => {
+    moss_local.loading = true;
+    try {
+      const channels = (await bridge.local_request("notify", {})).channels || [];
+      const lists = await Promise.all(channels.filter((item) => item.capabilities?.groups && item.ready).map(async (channel) =>
+        ((await bridge.local_request("notify", { channel: channel.id, action: "groups" })).groups || [])
+          .map((group) => ({ ...group, channel: channel.id, channel_label: channel.label }))));
+      Object.assign(moss_local, { channels, groups: lists.flat(), error: "" });
+    } catch (error) {
+      Object.assign(moss_local, { channels: moss_local.channels || [], groups: moss_local.groups || [], error: error.message });
+    } finally { moss_local.loading = false; moss_local_reading = null; }
+  })();
+  return moss_local_reading;
+}

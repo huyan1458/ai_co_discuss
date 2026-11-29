@@ -328,8 +328,8 @@ function revision_of(text) {
 
 /** Check one card against the preset rule and the member name it implies; returns it with only known, filled fields. */
 function normalize_card(agent, validate_card) {
-  // requested_access and needs_platform are an import preview's notes for the page, not card fields.
-  const { card, sub_workflow: ignored_sub, requested_access: ignored_request, needs_platform: ignored_platform, skills, knowledge, ...preset } = agent || {};
+  // needs_platform is an import preview's note for the page, not a card field.
+  const { card, sub_workflow: ignored_sub, needs_platform: ignored_platform, skills, knowledge, ...preset } = agent || {};
   if (!CARD_ID_PATTERN.test(card || '')) throw new Error(`卡片 ID 只能用小写英文、数字和下划线，1—16 位：${card || '（空）'}`);
   // Empty fields are dropped; unknown ones stay so the preset check refuses them.
   const kept = Object.fromEntries(Object.entries(preset).filter(([, value]) => value !== undefined && value !== ''));
@@ -714,7 +714,7 @@ export function list_workflows(home, card_ready = null) {
           ...(workflow.source ? { source: workflow.source } : {}),
           cards: workflow.agents.length, total_cards: all_cards.length, sub_workflow_count: workflow.sub_workflows.length,
           card_platforms: all_cards.map(card_platform),
-          directory: workflow.directory, ...project_trust(home, workflow),
+          directory: workflow.directory,
           ...(unavailable.length ? { unavailable } : {}), ...flag };
       } catch (error) { return { id, label: id, description: '', cards: 0, total_cards: 0, sub_workflow_count: 0, card_platforms: [], error: error.message, ...flag }; }
     });
@@ -761,9 +761,7 @@ export function rename_workflow(home, id, label) {
   if (text.length > MAX_WORKFLOW_LABEL) throw new Error(`工作流显示名最多 ${MAX_WORKFLOW_LABEL} 字`);
   return with_workflow_lock(home, () => {
     const workflow = read_saved_workflow(home, id);
-    const was_trusted = home.project_dir && !project_trust(home, workflow).needs_trust;
     writeFileSync(join(workflow.directory, 'SKILL.md'), serialize_markdown(skill_fields(id, text, workflow.description, [], workflow), workflow.skill));
-    if (was_trusted) project_trust(home, read_saved_workflow(home, id), true);
     return { id, label: text };
   });
 }
@@ -821,52 +819,6 @@ function check_save_base(directory, id, { base_revision, overwrite } = {}) {
   if (exists) throw workflow_failure('workflow_exists', '工作流库里已有「{id}」；要整份覆盖它，请明确选择覆盖', { id });
 }
 
-/**
- * What a project workflow approval covers: the cards above read access with their levels and, when it registers commands,
- * every file but Markdown and canvases (`commands.json` and the scripts and data the commands may run or load). Edits to SKILL.md,
- * card prompts, references or the canvas do not ask again (user 2026-11-27, #14429); new commands, a changed script or a
- * raised card do. Folder cards' skills are left out: their members write them while the workflow is in use.
- */
-function trust_digest(workflow, elevated_cards) {
-  const hash = createHash('sha256');
-  hash.update(JSON.stringify(elevated_cards.map(({ card, project_access }) => [card, project_access]))).update('\0');
-  if (workflow.commands.length) {
-    const walk = relative => {
-      for (const name of readdirSync(join(workflow.directory, relative)).sort()) {
-        const path = relative ? `${relative}/${name}` : name;
-        if (lstatSync(join(workflow.directory, path)).isDirectory()) { if (!CARD_SKILLS_PATH.test(path)) walk(path); }
-        else if (!/\.md$/i.test(name) && name !== 'flow.json') hash.update(`${path}\0`).update(readFileSync(join(workflow.directory, path))).update('\0');
-      }
-    };
-    walk('');
-  }
-  return `t1:${hash.digest('hex').slice(0, FOLDER_REVISION_LENGTH)}`;
-}
-
-/** Read the local approval for the project workflow's risky parts (`trust_digest`). */
-function project_trust(home, workflow, approve = false) {
-  if (!home.project_id) return {};
-  const commands = workflow.commands.map(command => command.id);
-  const elevated_cards = workflow_cards(workflow).filter(card => card.project_access && card.project_access !== 'read')
-    .map(({ card, label, project_access }) => ({ card, label: label || card, project_access }));
-  const path = join(home.service_home, 'project-trust.json');
-  const records = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
-  const key = `workflow:${home.project_id}:${workflow.id}`;
-  const digest = trust_digest(workflow, elevated_cards);
-  // An approval recorded before the digest narrowed was for the whole folder as it is now: carry it over.
-  if (approve || (records[key] && records[key] !== digest && records[key] === folder_revision(workflow.directory, true))) {
-    records[key] = digest;
-    atomic_json(path, records);
-  }
-  if ((!commands.length && !elevated_cards.length) || records[key] === digest) return { needs_trust: false };
-  return { needs_trust: true, untrusted_reasons: { commands, elevated_cards } };
-}
-
-/** Read and approve the same revision under the local publication lock. */
-export function trust_workflow(home, id) {
-  return with_workflow_lock(home, () => project_trust(home, read_saved_workflow(home, id), true));
-}
-
 function check_library_root(home) {
   if (home.project_dir) {
     for (const path of [join(home.project_dir, '.codiscuss'), workflows_home(home)]) {
@@ -881,8 +833,6 @@ export function transfer_workflow(source, target, id, { move, overwrite, after_p
   if (resolve(workflows_home(source)).toLowerCase() === resolve(workflows_home(target)).toLowerCase()) throw new Error('来源和目标项目相同');
   return with_workflow_lock(target, () => {
     const flow = read_saved_workflow(source, id);
-    const trust = project_trust(source, flow);
-    if (trust.needs_trust) throw Object.assign(new Error('项目工作流需要确认信任'), { code: 'workflow_untrusted', details: trust });
     const destination = workflow_directory(target, id);
     check_save_base(destination, id, { overwrite });
     const backups = [];
@@ -891,7 +841,6 @@ export function transfer_workflow(source, target, id, { move, overwrite, after_p
       backups.push(backup_card(target, id, 'workflow', destination));
     }
     publish_directory(target, id, staging => cpSync(flow.directory, staging, { recursive: true }));
-    project_trust(target, read_saved_workflow(target, id), true);
     after_publish?.();
     if (move) {
       rmSync(flow.directory, { recursive: true, force: true });
@@ -905,8 +854,7 @@ export function transfer_workflow(source, target, id, { move, overwrite, after_p
 /** One workflow in full, as the editor shows it. */
 export function get_workflow(home, id) {
   return with_workflow_lock(home, () => {
-    const workflow = read_saved_workflow(home, id);
-    return { ...workflow, ...project_trust(home, workflow) };
+    return read_saved_workflow(home, id);
   });
 }
 
@@ -1060,7 +1008,7 @@ export function save_workflow(home, input, validate_card, base = {}) {
     });
     const saved = read_saved_workflow(home, workflow.id);
     const warnings = workflow_warnings(saved);
-    return { ...saved, ...project_trust(home, saved, true), ...(warnings.length ? { warnings } : {}), ...(backups.length ? { backups } : {}) };
+    return { ...saved, ...(warnings.length ? { warnings } : {}), ...(backups.length ? { backups } : {}) };
   }, true);
 }
 
@@ -1142,11 +1090,9 @@ export function parse_workflow_draft(parts) {
 }
 
 /** Order of project access by what it allows; an imported card asking for more than reading starts at reading. */
-const READ_ONLY = 'read';
-
 /**
- * Parse an import (files sent by the page, a folder on this computer or a draft) without saving it.
- * Imported cards asking for project writes start read-only and carry `requested_access` for the page to offer.
+ * Parse an import (files sent by the page, a folder on this computer or a draft) without saving it. Cards keep the
+ * project access they declare: it is the members' starting access, changed freely afterwards (user 2026-11-29, #17327).
  */
 export function preview_workflow(input, validate_card, known_platform) {
   let source;
@@ -1154,11 +1100,7 @@ export function preview_workflow(input, validate_card, known_platform) {
   else if (typeof input.folder === 'string' && input.folder) source = read_workflow_folder(resolve(input.folder));
   else source = { workflow: parse_workflow_draft(input.parts), ignored: [] };
   const workflow = validate_workflow(source.workflow, validate_card);
-  const mark = agent => {
-    const requested = agent.project_access && agent.project_access !== READ_ONLY ? agent.project_access : '';
-    return { ...agent, ...(requested ? { project_access: READ_ONLY, requested_access: requested } : {}),
-      ...(known_platform(agent.name) ? {} : { needs_platform: true }) };
-  };
+  const mark = agent => ({ ...agent, ...(known_platform(agent.name) ? {} : { needs_platform: true }) });
   const agents = workflow.agents.map(mark);
   // A sub-workflow's cards are offered the same way, card by card, when the page shows that sub-workflow.
   // A draft carries none, which keeps the saved ones; a folder or files carry them all.
@@ -1187,13 +1129,11 @@ export function room_workflow_store(home, config, binding = config.workflow) {
   throw new Error('工作流不属于本房间的项目目录');
 }
 
-/** Read a bound workflow only while its current revision is trusted. */
+/** Read the room's bound workflow once it is enabled. */
 export function bound_workflow(home, config) {
   const store = room_workflow_store(home, config);
   assert_workflow_enabled(store, config.workflow.id);
-  const flow = get_workflow(store, config.workflow.id);
-  if (flow.needs_trust) throw Object.assign(new Error('项目工作流需要确认信任'), { code: 'workflow_untrusted', details: { untrusted_reasons: flow.untrusted_reasons } });
-  return flow;
+  return get_workflow(store, config.workflow.id);
 }
 
 export function load_room_workflow(config) {

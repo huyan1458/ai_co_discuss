@@ -1,53 +1,14 @@
-<script setup>
-/**
- * MOSS's windows (`.dev/plans/MOSS对外窗口/` §12.2): 主理人 and 私聊 always first, then the groups turned on (one waiting
- * on the owner first, the rest by last activity), and 加入群 always last. Each card is one window's room, the same height
- * whatever it has: name and time, the last message in one line, its state, and for a group today's use and whether it
- * waits on the owner. Docked as a column left of the conversation on a wide screen; in a drawer on a phone (`drawer`).
- * Emits `open-room` with a room id and `notify-settings` when the owner should bind a chat channel first.
- */
-import { computed, inject, nextTick, onMounted, reactive, ref, watch } from "vue";
-import MossJoinGroup from "./MossJoinGroup.vue";
-import { moss_avatar, moss_running, moss_window_key, room_attention } from "./moss.js";
-import { locale, t } from "./i18n.js";
+<script>
+import { reactive } from "vue";
+import { load_moss_local, moss_local } from "./moss.js";
 
-// `tabs`: a narrow screen's top bar (Fable #16822, #16829): the same windows in the same order as one row of tabs, name
-// and state dot only (主理人 keeps MOSS's picture), "+" last; a long press asks for the full list (`all`).
-// `rail`: the docked column folded to pictures only (user #17004, after Discord's server rail); `toggle` asks to fold or unfold.
-const props = defineProps({ drawer: Boolean, tabs: Boolean, rail: Boolean });
-const emit = defineEmits(["open-room", "notify-settings", "all", "toggle"]);
-const { view, bridge } = inject("discussion");
-
+// What the list shows is kept for the page's life and read as soon as the site opens (`preload_moss_windows`), so
+// opening MOSS shows the last known cards at once and refreshes them in place (#17304); the list itself mounts afresh
+// each time MOSS is opened. Channels and groups are `moss_local` (shared with 加入群); `excerpts` is each window's last
+// message in one line, read by its id when it changes (the room list carries only the id).
 const EXCERPT_CHARS = 80;
-const DEFAULT_DAILY_LIMIT = 30;
-const live = (kind) => view.value.rooms.filter((room) => room.system_kind === kind && !room.archived);
-const main_room = computed(() => live("steward")[0] || null);
-const private_room = computed(() => live("steward_private")[0] || null);
-const activity = (room) => Date.parse(room?.latest_speech_at || room?.latest_at || room?.created_at || 0) || 0;
-
-// What the computer knows that the room list does not: whether a chat channel is bound (for 私聊) and each group's
-// counts and waiting question (for its card). Read once when the list appears; the cards show placeholders until then.
-const channels = ref(null);
-const group_state = reactive({});
-async function load_local() {
-  try { channels.value = (await bridge.local_request("notify", {})).channels || []; }
-  catch { channels.value = []; return; }
-  for (const channel of channels.value.filter((item) => item.capabilities?.groups && item.ready)) {
-    try {
-      const { groups } = await bridge.local_request("notify", { channel: channel.id, action: "groups" });
-      for (const group of groups || []) group_state[`${channel.id}:${group.id}`] = group;
-    } catch { /* The group cards keep their placeholders. */ }
-  }
-}
-onMounted(load_local);
-const channel_bound = computed(() => channels.value === null ? null : channels.value.some((item) => item.enabled !== false && item.ready));
-
-const groups = computed(() => live("steward_group").map((room) => ({ room, state: group_state[moss_window_key(room)] || null }))
-  .sort((left, right) => Number(Boolean(right.state?.pending_owner)) - Number(Boolean(left.state?.pending_owner)) || activity(right.room) - activity(left.room)));
-
-// The last message of each window in one line, read by its id when it changes (the room list carries only the id).
 const excerpts = reactive({});
-async function load_excerpt(room) {
+async function load_excerpt(bridge, room) {
   const latest = room.latest_id;
   if (!latest || excerpts[room.id]?.id === latest) return;
   excerpts[room.id] = { id: latest, text: excerpts[room.id]?.text || "" };
@@ -56,8 +17,52 @@ async function load_excerpt(room) {
     if (excerpts[room.id]?.id === latest) excerpts[room.id] = { id: latest, text: String(message.text || "").replace(/[#>*_`~[\]]+/g, "").replace(/\s+/g, " ").trim() };
   } catch { /* An unreadable message leaves the line empty. */ }
 }
+/** Reads the MOSS windows' channels and groups once and the given MOSS rooms' last lines, before the list is first opened. */
+export function preload_moss_windows(bridge, rooms) {
+  if (moss_local.channels === null && !moss_local.loading) load_moss_local(bridge);
+  for (const room of rooms) load_excerpt(bridge, room);
+}
+</script>
+
+<script setup>
+/**
+ * MOSS's windows (`.dev/plans/MOSS对外窗口/` §12.2): 主理人 and 私聊 always first, then the groups turned on (one waiting
+ * on the owner first, the rest by last activity), and 加入群 always last. Each card is one window's room, the same height
+ * whatever it has: name and time, the last message in one line, its state, and for a group today's use and whether it
+ * waits on the owner. Docked as a column left of the conversation on a wide screen; in a drawer on a phone (`drawer`).
+ * Emits `open-room` with a room id and `notify-settings` when the owner should bind a chat channel first.
+ */
+import { computed, inject, nextTick, onMounted, ref, watch } from "vue";
+import MossJoinGroup from "./MossJoinGroup.vue";
+import { moss_avatar, moss_running, moss_window_key, room_attention } from "./moss.js";
+import { locale, t } from "./i18n.js";
+
+// `tabs`: a narrow screen's top bar (Fable #16822, #16829): the same windows in the same order as one row of tabs, name
+// and state dot only (主理人 keeps MOSS's picture), "+" last; a long press asks for the full list (`all`).
+// `rail`: the docked column folded to pictures only (user #17004, after Discord's server rail); `toggle` asks to fold or unfold.
+// `setup`: the window whose first page is open ("private"), so its card is the current one rather than the room behind it.
+const props = defineProps({ drawer: Boolean, tabs: Boolean, rail: Boolean, setup: { type: String, default: "" } });
+const is_current = (card) => props.setup ? card.kind === props.setup : Boolean(card.room && card.room.id === view.value.room?.id);
+const emit = defineEmits(["open-room", "notify-settings", "all", "toggle"]);
+const { view, bridge } = inject("discussion");
+
+const DEFAULT_DAILY_LIMIT = 30;
+const live = (kind) => view.value.rooms.filter((room) => room.system_kind === kind && !room.archived);
+const main_room = computed(() => live("steward")[0] || null);
+const private_room = computed(() => live("steward_private")[0] || null);
+const activity = (room) => Date.parse(room?.latest_speech_at || room?.latest_at || room?.created_at || 0) || 0;
+
+// Refreshed each time the list appears; until the first read finishes the cards show placeholders.
+onMounted(() => load_moss_local(bridge));
+const channels = computed(() => moss_local.channels);
+const group_state = computed(() => Object.fromEntries((moss_local.groups || []).map((group) => [`${group.channel}:${group.id}`, group])));
+const channel_bound = computed(() => channels.value === null ? null : channels.value.some((item) => item.enabled !== false && item.ready));
+
+const groups = computed(() => live("steward_group").map((room) => ({ room, state: group_state.value[moss_window_key(room)] || null }))
+  .sort((left, right) => Number(Boolean(right.state?.pending_owner)) - Number(Boolean(left.state?.pending_owner)) || activity(right.room) - activity(left.room)));
+
 watch(() => [main_room.value, private_room.value, ...groups.value.map((item) => item.room)].filter(Boolean).map((room) => `${room.id}:${room.latest_id}`).join(","),
-  () => { for (const room of [main_room.value, private_room.value, ...groups.value.map((item) => item.room)]) if (room) load_excerpt(room); }, { immediate: true });
+  () => { for (const room of [main_room.value, private_room.value, ...groups.value.map((item) => item.room)]) if (room) load_excerpt(bridge, room); }, { immediate: true });
 
 const STATES = { running: () => t("工作中"), awaiting: () => t("等你回答"), waiting_user: () => t("等你回答"), failed: () => t("执行失败") };
 function state_of(room) {
@@ -92,7 +97,7 @@ const cards = computed(() => [
 // it has one, #17292); otherwise say why it is empty and, with no channel bound, where to bind one.
 const private_help = ref(false);
 async function choose(card) {
-  if (card.room) { if (card.room.id !== view.value.room?.id) emit("open-room", card.room.id); }
+  if (card.room) { if (props.setup || card.room.id !== view.value.room?.id) emit("open-room", card.room.id); }
   else if (card.kind === "main") bridge.open_steward();
   else if (card.kind === "private") {
     try {
@@ -130,7 +135,7 @@ async function join({ channel, group, settings, introduce }) {
     const result = await bridge.local_request("notify", { action: "group-enable", channel, chat_id: group.id,
       ...(Object.keys(settings).length ? { settings } : {}), ...(introduce ? { introduce: true } : {}) });
     const room_id = result?.room_id || result?.group?.room;
-    await load_local();
+    await load_moss_local(bridge);
     if (room_id) await bridge.show_steward_room(room_id);
   } catch (error) { bridge.notify("error", t("没能让 MOSS 进入「{name}」：{error}", { name: group.title || group.id, error: error.message })); }
   finally { joining.delete(key); }
@@ -139,8 +144,8 @@ async function join({ channel, group, settings, introduce }) {
 
 <template>
   <nav v-if="tabs" ref="strip" class="moss-window-tabs" role="tablist" :aria-label="t('MOSS 的窗口')">
-    <button v-for="card in cards" :key="card.key" type="button" role="tab" class="moss-window-tab" :class="{ 'is-current': card.room && card.room.id === view.room?.id, 'is-muted': card.muted }"
-      :aria-selected="Boolean(card.room && card.room.id === view.room?.id)" :data-state="card.waiting ? 'owner' : state_of(card.room).kind"
+    <button v-for="card in cards" :key="card.key" type="button" role="tab" class="moss-window-tab" :class="{ 'is-current': is_current(card), 'is-muted': card.muted }"
+      :aria-selected="is_current(card)" :data-state="card.waiting ? 'owner' : state_of(card.room).kind"
       :title="card.waiting ? t('{name} · 在等你答复', { name: card.name }) : t('{name} · {state}', { name: card.name, state: state_of(card.room).label })"
       @click="tab_click(card)" @pointerdown="press_start" @pointerup="press_end" @pointerleave="press_end" @pointercancel="press_end" @contextmenu.prevent="emit('all')">
       <img v-if="card.kind === 'main'" :src="card.icon" class="moss-window-tab-avatar" alt="" /><span class="moss-window-tab-dot" aria-hidden="true"></span><span class="moss-window-tab-name">{{ card.name }}</span>
@@ -157,8 +162,8 @@ async function join({ channel, group, settings, introduce }) {
     <!-- One row per window, as a chat app lists conversations: picture with a state lamp, name and time, the last line. -->
     <ul class="moss-windows-list">
       <li v-for="card in cards" :key="card.key">
-        <button type="button" class="moss-window-card" :class="{ 'is-current': card.room && card.room.id === view.room?.id, 'is-muted': card.muted }"
-          :aria-current="card.room && card.room.id === view.room?.id ? 'page' : undefined" :data-state="card.waiting ? 'owner' : state_of(card.room).kind"
+        <button type="button" class="moss-window-card" :class="{ 'is-current': is_current(card), 'is-muted': card.muted }"
+          :aria-current="is_current(card) ? 'page' : undefined" :data-state="card.waiting ? 'owner' : state_of(card.room).kind"
           :title="card.waiting ? t('{name} · 在等你答复', { name: card.name }) : t('{name} · {state}', { name: card.name, state: state_of(card.room).label })" @click="choose(card)">
           <!-- A group shows the first character of its name, so folded pictures can be told apart. -->
           <span class="moss-window-card-icon"><img v-if="card.kind === 'main'" :src="card.icon" alt="" /><span v-else-if="card.kind === 'group'" class="moss-window-card-initial" aria-hidden="true">{{ [...card.name][0] }}</span><UIcon v-else :name="card.icon" /><i class="moss-window-card-lamp" aria-hidden="true"></i></span>

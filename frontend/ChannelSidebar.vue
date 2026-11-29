@@ -38,8 +38,8 @@ function open_moss() {
 // 工作流 opens its own page like MOSS and 统计 (#15672); the list, new, import and each workflow's menu live there.
 const library = use_workflow_library();
 const { workflows, page_open } = library;
-// A dot on the row when a workflow needs looking at: it cannot be read, is stopped, waits for trust or misses software.
-const workflows_need_care = computed(() => workflows.value.some((item) => item.disabled || item.needs_trust || workflow_problem(item)));
+// A dot on the row when a workflow needs looking at: it cannot be read, is stopped or misses software.
+const workflows_need_care = computed(() => workflows.value.some((item) => item.disabled || workflow_problem(item)));
 function open_workflows() {
   library.open_overview();
   emit("workflows");
@@ -109,7 +109,7 @@ const account_status = computed(() => {
 .channel-nav-item.active { background: var(--channel-ghost-active); color: var(--ui-text-highlighted); font-weight: 600; }
 .channel-nav-item:disabled { opacity: .55; }
 .channel-nav-item:focus-visible { box-shadow: inset 0 0 0 1px var(--ui-border-accented); }
-/* Something in the workflow page wants a look (stopped, untrusted, broken): a small dot at the row's end. */
+/* Something in the workflow page wants a look (stopped, broken): a small dot at the row's end. */
 .channel-nav-dot { flex-shrink: 0; width: var(--status-dot); height: var(--status-dot); border-radius: 50%; background: var(--status-waiting); }
 /* MOSS's own picture stands in the glyph's place, a little larger so its state frame reads; no label beside it. */
 /* The first row is the one action among page entries: same height and grey palette as the others, set apart by a tile

@@ -33,6 +33,8 @@ Tasks MOSS sends to its own child rooms appear on the handoff card. “Completed
 - **Private chat**: your direct messages across linked channels arrive here, and answers go back to the original channel. A quoted reply to a proactive report goes to the Steward window. A quoted reply to another room's notice goes to that room. The Steward and Private chat windows have separate new messages, AI sessions, and settings. Older history stays where it is.
 - **Group**: each enabled group has its own window. You can read the record on the website but cannot send a message to the group from it. On a phone, the top row of the header is a tab for each window; swipe sideways to switch, and a group waiting on you has a brighter dot. To see each window’s latest message and today’s usage, choose “All windows” at the end of the filter button’s menu at the top right, or press and hold any tab.
 
+Each of the three windows has a “Private chat” tab, as an ordinary room does, where you can talk to MOSS on your own (see [Private chat and interruptions during a run](working.md#5-private-chat-and-interruptions-during-a-run)); it is not the Private chat window above. In a group window, the private chat stays on the website and is never sent to the group; while MOSS is replying in the group, it waits until that reply is done.
+
 The first time you click “Private chat” on the website, choose its software, model, and effort, then click “Start conversation”; after that, private messages from your channels go straight to this window. If a channel message arrives before private chat has software, MOSS replies with a link that opens this same page. Private chat is read-only by default and can be set to “Automatic” independently. It can create rooms and pass messages between them. Platform skills are not listed, and the CLI blocks platform-changing commands. If you raise access, the local process may still be able to call local interfaces or edit configuration files directly. Use the Steward window for platform changes. Private chat restrictions are not a local sandbox.
 
 There is no separate acknowledgment for successful direct messages. You’ll see a notice if a message is queued, MOSS isn’t configured, or delivery fails. Replies are split to fit the channel’s message limit. Above three messages, MOSS sends an overview and a web link.
@@ -43,13 +45,12 @@ New messages wait in the queue while MOSS is busy. If the AI app supports live i
 
 Group windows currently support QQ groups linked through a personal account using OneBot. They receive text and can send images and files. This is an unofficial protocol, and QQ may restrict or ban the account. Enable it only in groups where you have agreed to record messages.
 
-First add the QQ account used by MOSS to the group in QQ. Then choose either way to turn it on:
+First add the QQ account used by MOSS to the group in QQ, then turn it on from the website. Adding it to the group does not turn it on, and neither does @mentioning MOSS:
 
 - **Collapse the window list**: on a computer the window list sits left of the conversation. The button beside “Windows” folds it into a column of pictures; select it again to expand.
 - **On the website**: select “Join a group” at the bottom of the MOSS window list to see MOSS’s QQ number. Search for the group and confirm the settings. If a group you just joined is missing, refresh the list. The dialog warns you if it can verify that your linked owner account is not a member. If membership cannot be verified, it shows no warning. The option to post an introduction is off by default.
-- **In the QQ group**: from the linked owner account, @mention MOSS and write `开始工作` (“start working”). MOSS confirms in the group or explains why it cannot start. Defaults are “Do small things,” 30 wake-ups and 5 delegations per day, with no readable folder or skills selected. The command checks the linked account ID. Other accounts cannot use it, even with the owner's display name.
 
-To stop MOSS, turn off the group in its website settings, or @mention MOSS from the same owner account in QQ and write `停止工作` (“stop working”). MOSS confirms a successful in-group command. It stops receiving and replying to new messages, keeps the existing record, and does not leave the QQ group.
+To stop MOSS, turn off the group in its website settings, or @mention MOSS from the linked owner account in QQ and write `停止工作` (“stop working”); other accounts cannot use it, even with the owner's display name. MOSS confirms a successful in-group command. It stops receiving and replying to new messages, keeps the existing record, and does not leave the QQ group.
 
 If a configured scheduler request fails, MOSS still handles direct mentions and messages from the owner. Existing limits and permissions apply, and MOSS decides whether to reply. Other messages are recorded without waking MOSS. The group settings show the latest failure.
 

@@ -883,7 +883,7 @@ state.navigation_version = 0;
 state.admin = { loaded: false, local: false, registered: false, setup_available: false, logged_in: false, profile: null, identity_version: 0 };
 // needs: "" | "pairing" | "renew"; pairing_code arrives from a scanned link (#pair=CODE); prompt waits for the user's tap.
 state.device = { id: "", needs: "", pairing_code: "", pairing_fp: "", pairing_machine: "", prompt: null };
-state.launch = { available: false, remote: false, relay: null, connect_command: "", computer_version: "", profiles: {}, projects: [], presets: [], project_presets: [], create_project_roots: [], builtin_presets: [], hidden_builtins: [], skilled_presets: [], skilled_project_presets: [], workflows: [], project_workflows: [], project_roots: [], workflow_trust_prompt: null, description_templates: {}, workspace: {}, scheduler: {}, create_preferences: {}, storage: null, storage_loading: false, storage_error: "", storage_read_at: 0, storage_cleaning: [], error: "", recoveries: [] };
+state.launch = { available: false, remote: false, relay: null, connect_command: "", computer_version: "", profiles: {}, projects: [], presets: [], project_presets: [], create_project_roots: [], builtin_presets: [], hidden_builtins: [], skilled_presets: [], skilled_project_presets: [], workflows: [], project_workflows: [], project_roots: [], description_templates: {}, workspace: {}, scheduler: {}, create_preferences: {}, storage: null, storage_loading: false, storage_error: "", storage_read_at: 0, storage_cleaning: [], error: "", recoveries: [] };
 state.create_host_workflows = false;
 state.create_host_permissions = null;
 // Mirrors DEFAULT_API_MAX_REQUESTS in runner/adapters/profiles.mjs; this classic script cannot import it.
@@ -2693,7 +2693,6 @@ async function select_room(room_id) {
   for (const stashed of state.stashed_drafts) release_files(stashed.drafts);
   state.stashed_drafts = [];
   state.launch.repair = null;
-  state.launch.workflow_trust_prompt = null;
   state.launch.room_models = listed && recent_room_models.get(room_id) || null;
   state.launch.project_workflows = state.launch.room_models?.project_workflows || [];
   state.launch.project_roots = state.launch.room_models?.project_roots || [];
@@ -2819,6 +2818,25 @@ function render_room_markdown(text, options = {}) {
   return window.discuss_markdown.render_markdown(text, mention_highlights(), { message_refs: true, ...options });
 }
 
+// The composer's file cards go out as a paragraph "引用文件：`a`、`b`" (ChannelDiscussion.vue file_refs_line), written in
+// the sender's language; it shows as one chip per file, which opens in the file preview (not on a share page).
+const FILE_REFERENCE_LINE = /<p>(?:引用文件：|File references: )((?:<code>[^<]+<\/code>(?:、|, )?)+)<\/p>/g;
+function file_reference_chips(html) {
+  return html.replace(FILE_REFERENCE_LINE, (match, codes) => {
+    const chips = [...codes.matchAll(/<code>([^<]+)<\/code>/g)].map(([, escaped]) => {
+      const path = escaped.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+      const folder = path.endsWith("/");
+      const parts = path.replace(/\/$/, "").split(/[\\/]/);
+      const name = parts.pop() + (folder ? "/" : "");
+      const parent = parts.length ? parts.join("/") : "";
+      const inner = `<span class="file-ref-name">${escape_html(name)}</span>${parent ? `<span class="file-ref-dir">${escape_html(parent)}</span>` : ""}`;
+      return SHARE || folder ? `<span class="file-ref-chip" title="${escape_html(path)}">${inner}</span>`
+        : `<button type="button" class="file-ref-chip" data-project-file="${escape_html(path)}" title="${escape_html(path)}">${inner}</button>`;
+    });
+    return `<p class="file-ref-line"><span class="file-ref-label">${escape_html(t("引用文件"))}</span>${chips.join("")}</p>`;
+  });
+}
+
 /** Render a member's visual fences as numbered slots, keeping raw HTML out of the parent document. */
 function render_message_body(message) {
   const visual_blocks = [];
@@ -2826,8 +2844,8 @@ function render_message_body(message) {
   const inlined = new Set();
   // A linked room's host message went to the host this room had when it was posted; it reads as naming them.
   const text = message.relay_to ? `@${mention_handles(message.relay_to, (state.room?.members || []).map(member => member.name))[0]} ${message.text}` : message.text;
-  const rendered_text = link_attachment_placeholders(render_room_markdown(text,
-    { visual_label, visual_blocks: SHARE ? undefined : visual_blocks }), message.attachments, inlined);
+  const rendered_text = file_reference_chips(link_attachment_placeholders(render_room_markdown(text,
+    { visual_label, visual_blocks: SHARE ? undefined : visual_blocks }), message.attachments, inlined));
   return { rendered_text, visual_blocks, inline_images: [...inlined] };
 }
 
@@ -3164,8 +3182,6 @@ function apply_expert_preset(name, preset) {
       project_id: preset.project_id || "",
       project_name: preset.project_name || "",
       readonly: Boolean(preset.readonly),
-      requested_access: preset.requested_access || "",
-      trusted: preset.trusted,
       skills: Array.isArray(preset.skills) ? [...preset.skills] : undefined,
     };
   } else delete preset_origins[name];
@@ -3178,7 +3194,7 @@ function preset_origin(name) {
   return typeof origin === "string" ? origin : origin?.name || "";
 }
 
-/** Full origin metadata (`{ name, id, scope, project_id, project_name, readonly, requested_access, trusted, skills }`) or null. */
+/** Full origin metadata (`{ name, id, scope, project_id, project_name, readonly, skills }`) or null. */
 function preset_origin_info(name) {
   const origin = preset_origins[name];
   if (!origin) return null;
@@ -3240,7 +3256,7 @@ async function save_expert_preset(name, label, options = {}) {
     : expert_presets();
   const id = label === undefined ? origin?.name || name : preset_identity(name, label, pool);
   const shown = label === undefined ? (pool.find(item => item.name === id)?.label || label_drafts[name] || "") : label.trim();
-  const preset = { name: id, ...shown && shown !== id ? { label: shown } : {}, description: description_draft(name).trim(), project_access: profile.project_access || "read" };
+  const preset = { name: id, ...shown && shown !== id ? { label: shown } : {}, description: description_draft(name).trim() };
   // Model and effort are always kept, "" meaning the software's own default, so a card added from the preset never
   // takes whatever the platform's card was last set to.
   for (const field of ["model", "effort"]) preset[field] = profile[field] || "";
@@ -3258,8 +3274,6 @@ async function save_expert_preset(name, label, options = {}) {
       project_id: saved?.project_id || project_id,
       project_name: saved?.project_name || origin?.project_name || "",
       readonly: false,
-      requested_access: "",
-      trusted: true,
       skills: saved?.skills || origin?.skills,
     };
     if (scope === "project") {
@@ -3293,21 +3307,6 @@ async function delete_expert_preset(target, options = {}) {
     if (scope === "project" && room_id && state.room?.id === room_id) await reload_room_models().catch(() => {});
     show_toast(t('已删除预设「{value1}」', { value1: shown }));
   } catch (error) { show_toast(t('预设未删除：{value1}', { value1: error.message }), true); }
-}
-
-/** Record local trust for an elevated project expert preset and refresh its status. */
-async function trust_expert_preset({ id = "", name = "", card_name = "", project_id = "", room_id = "", cwd = "" } = {}) {
-  const payload = { action: "trust", ...(project_id ? { project_id } : {}), ...(room_id ? { room_id } : {}),
-    ...(cwd ? { cwd } : {}), ...(id ? { id } : {}), ...(name ? { name } : {}) };
-  const result = await local_launch_request("presets", payload);
-  if (card_name && preset_origins[card_name]) {
-    preset_origins[card_name] = { ...preset_origins[card_name], trusted: true, requested_access: "" };
-  }
-  apply_presets_result(result, { room_id });
-  if (room_id && state.room?.id === room_id) await reload_room_models().catch(() => {});
-  else if (cwd || project_id) await load_project_presets({ cwd, extra_directories: state.launch.workspace?.extra_directories || [], project_id }).catch(() => {});
-  publish_view();
-  return result;
 }
 
 /** The description a card currently shows: its own draft, else its platform's template. */
@@ -5750,7 +5749,7 @@ async function local_launch_request(action, payload) {
   catch { throw new Error(t('本机服务返回了无法识别的内容（HTTP {status}）：{excerpt}', { status: response.status, excerpt: raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) })); }
   // `code` names a refusal the page acts on (e.g. a workflow changed since it was loaded); the text alone is for people.
   // `files` and `spots` list what a website deploy refused (runner/site_deploy.mjs).
-  if (!response.ok) throw Object.assign(new Error(server_text(result.error_text, result.error) || t('本机启动请求失败')), { status: response.status, launch: result.launch, code: result.code, files: result.files, spots: result.spots, untrusted_reasons: result.untrusted_reasons });
+  if (!response.ok) throw Object.assign(new Error(server_text(result.error_text, result.error) || t('本机启动请求失败')), { status: response.status, launch: result.launch, code: result.code, files: result.files, spots: result.spots });
   return result;
 }
 
@@ -6281,7 +6280,7 @@ async function relay_command_once(action, payload) {
   try { answer = await relay_exchange(action, payload, limit); }
   catch (error) { if (computer_rooms_only() || (error.status !== 404 && !error.offline)) throw error; }
   const { status, body } = answer ?? await queued_relay_command(action, payload, limit);
-  if (status >= 400) throw Object.assign(new Error(server_text(body.error_text, body.error) || t('本机操作失败')), { status, launch: body.launch, need: body.need, room_id: body.room_id, code: body.code, untrusted_reasons: body.untrusted_reasons });
+  if (status >= 400) throw Object.assign(new Error(server_text(body.error_text, body.error) || t('本机操作失败')), { status, launch: body.launch, need: body.need, room_id: body.room_id, code: body.code });
   return body;
 }
 
@@ -8330,62 +8329,19 @@ async function reload_workflows(options = {}) {
 }
 
 /** A workflow card as an expert preset: the card ID is only the workflow's own handle. */
-function workflow_preset({ card, requested_access, needs_platform, ...preset }) {
+function workflow_preset({ card, needs_platform, ...preset }) {
   return { ...preset, _from_workflow: true };
 }
 
 /** Bind a workflow to this room after its cards were invited (or brought back); the host reads it from the next task. */
-async function enable_room_workflow({ id, scope = "", project_id = "", members, trust = false, label = "", project_name = "" }) {
+async function enable_room_workflow({ id, scope = "", project_id = "", members }) {
   const room_id = state.room.id;
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
   const wf = { id, ...(scope ? { scope } : {}), ...(project_id ? { project_id } : {}), members };
-  try {
-    await local_launch_request("room-workflow", { room_id, token, action: "enable", workflow: wf, ...(trust ? { trust: true } : {}) });
-  } catch (error) {
-    if (error.code === "workflow_untrusted") {
-      const matched = (state.launch.project_workflows || []).find(item => item.id === id && (!project_id || item.project_id === project_id));
-      state.launch.workflow_trust_prompt = {
-        room_id, id, scope: scope || "project", project_id: project_id || matched?.project_id || "",
-        label: label || matched?.label || id, project_name: project_name || matched?.project_name || "",
-        members, untrusted_reasons: error.untrusted_reasons || matched?.untrusted_reasons || {}, error: error.message,
-      };
-      publish_view();
-      error.notified = true;
-    }
-    throw error;
-  }
-  state.launch.workflow_trust_prompt = null;
+  await local_launch_request("room-workflow", { room_id, token, action: "enable", workflow: wf });
   notify("info", t('工作流已启用，主持人下一次任务起按它组织工作'));
   await reload_room_models();
   reload_workflows().catch(() => {});
-}
-
-/** Trust a project workflow on this computer and refresh the workflow lists. */
-async function trust_project_workflow({ id, project_id = "", room_id = "", cwd = "" }) {
-  const target_room = room_id || state.room?.id || "";
-  await local_launch_request("workflows", { action: "trust", id, ...(project_id ? { project_id } : {}), ...(target_room ? { room_id: target_room } : {}), ...(cwd ? { cwd } : {}) });
-  await reload_workflows();
-  if (target_room && state.room?.id === target_room) await reload_room_models();
-}
-
-/** Confirm the pending untrusted workflow prompt by enabling it with `trust: true`. */
-async function confirm_workflow_trust() {
-  const prompt = state.launch.workflow_trust_prompt;
-  if (!prompt) return false;
-  try {
-    await enable_room_workflow({ id: prompt.id, scope: prompt.scope, project_id: prompt.project_id, members: prompt.members, trust: true, label: prompt.label, project_name: prompt.project_name });
-    return true;
-  } catch (error) {
-    if (!error.notified) notify("error", error.message);
-    return false;
-  }
-}
-
-/** Dismiss the pending untrusted workflow confirmation prompt. */
-function dismiss_workflow_trust() {
-  if (!state.launch.workflow_trust_prompt) return;
-  state.launch.workflow_trust_prompt = null;
-  publish_view();
 }
 
 /**
@@ -11158,13 +11114,13 @@ function change_view_theme(theme) {
 }
 
 window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, rate_dispatch, load_dispatch_case, feedback_software, send_feedback, upload_feedback_file, upload_progress,
-  write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, trust_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
+  write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
   save_quota_pins, launch_model_state, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,
   attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
   save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
   write_expert: write_view_expert, add_instance: add_view_instance, add_preset: add_preset_instance, platform_of, execute: execute_view_action, theme: change_view_theme,
-  reload_workflows, trust_project_workflow, confirm_workflow_trust, dismiss_workflow_trust, save_card_preset, import_expert, workflow_preset, write_create_host_workflows, write_create_api_max_requests, write_create_auto_destroy, write_create_image_generation, set_room_api_max_requests, set_room_image_generation, set_room_scheduler, set_room_extra_directories, set_room_project_directory,
+  reload_workflows, save_card_preset, import_expert, workflow_preset, write_create_host_workflows, write_create_api_max_requests, write_create_auto_destroy, write_create_image_generation, set_room_api_max_requests, set_room_image_generation, set_room_scheduler, set_room_extra_directories, set_room_project_directory,
   admin: { register: register_admin, login: login_admin, logout: logout_admin,
     update_profile: update_admin_profile, avatar_from_file: admin_avatar_from_file, validate: validate_admin_form,
     sessions: admin_sessions, revoke: revoke_admin_sessions, change_password: change_admin_password },

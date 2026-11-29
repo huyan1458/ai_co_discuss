@@ -747,6 +747,7 @@ export function interjection_text(item) {
 
 // The fixed opening of a private chat turn: where the words come from and how to answer them; the owner's text follows.
 const CHAT_PREAMBLE = '房主在私聊窗口直接对你说（不在房间消息流里，其他成员看不到）。像在终端里对话一样直接用文字回答，不要用 codiscuss 提交到房间，除非房主明确要求；可以照常按你的权限读写项目文件。';
+const group_chat_preamble = () => t('房主正在与群窗口的 MOSS 私聊。请直接用文字回答，不要向群里发消息或提交到房间。仅可读取获准的目录。');
 
 /**
  * Write the member-only credential file for one private chat turn and describe it as a task: the member's own session,
@@ -754,27 +755,37 @@ const CHAT_PREAMBLE = '房主在私聊窗口直接对你说（不在房间消息
  */
 export function chat_task_files(config, member, chat, binding, { protection = '' } = {}) {
   const id = `chat-${chat.id}`;
-  const draft_directory = member_drafts(config, member.name);
+  const group = config.moss_window;
+  const scope = group ? group_private_chat_key(member.name) : member.name;
+  const draft_directory = member_drafts(config, scope);
   mkdirSync(draft_directory, { recursive: true });
-  const member_directory = member_runtime(config, member.name);
+  const member_directory = member_runtime(config, scope);
   const access_path = join(member_directory, `${id}.access.json`);
   // The same protected level as a room run while an external user is in a conservative room.
-  const profile = protected_profile(effective_profile(config.participants[member.name], member.name, null), protection);
-  const extra_directories = member_extra_directories(config, profile);
-  const lockdown = protection === 'conservative' ? protected_task_fields(config, profile, extra_directories) : null;
+  const effective = effective_profile(config.participants[member.name], member.name, null);
+  const profile = group ? { ...effective, project_access: 'read' } : protected_profile(effective, protection);
+  if (group) { delete profile.session_id; delete profile.source_thread_id; }
+  const directories = group ? moss_window_habits(moss_task_settings(config.api_home), moss_window_key(group.channel, group.chat_id)).read_directories : [];
+  const extra_directories = group ? directories.map(path => ({ path, access: 'read' })) : member_extra_directories(config, profile);
+  const lockdown = group ? { tool_lockdown: true, lockdown_read_directories: directories }
+    : protection === 'conservative' ? protected_task_fields(config, profile, extra_directories) : null;
   atomic_json(access_path, { ...entry_access(), site: config.site, room: config.room, member: member.name, token: config.members[member.name].token,
-    session_id: binding.session_id || '', ...file_scope(config, profile, { member_directory, draft_directory,
+    session_id: binding.session_id || '', ...(group ? { window: 'group', private_chat: true, file_scope: { read: directories, write: [] } }
+      : {}), ...(!group ? file_scope(config, profile, { member_directory, draft_directory,
       knowledge_directory: member_knowledge(config.api_home, member.name, null, room_directories(config), profile),
-      extra_directories }) });
+      extra_directories }) : {}) });
   // A chat turn runs in the member's session too: software taking a system prompt is given the current text again, or a
   // launch without it would read as the prompts being removed (Pi records the change in the session).
-  const relaunched = Boolean(adapter_of(profile.adapter)?.capabilities.system_prompt) && profile.project_access !== 'own';
+  const relaunched = !group && Boolean(adapter_of(profile.adapter)?.capabilities.system_prompt) && profile.project_access !== 'own';
   const prompts = relaunched ? system_text(profile, prompt_layers(config.api_home), member_platform(member.name), PLATFORM_LABELS[member_platform(member.name)], member.role) : '';
   return { id, participant: member.name, directory: config.directory, member_directory, draft_directory, extra_directories, ...lockdown,
-    skill_directories: [join(config.project, '.agents', 'skills')], access_path,
-    prompt: `${CHAT_PREAMBLE}${lockdown ? `\n\n${PROTECTED_NOTE}` : ''}\n\n${chat.text}`, inbox: false, profile,
+    skill_directories: group ? [] : [join(config.project, '.agents', 'skills')], access_path,
+    prompt: `${group ? group_chat_preamble() : CHAT_PREAMBLE}${!group && lockdown ? `\n\n${PROTECTED_NOTE}` : ''}\n\n${chat.text}`, inbox: false, profile,
     ...(prompts ? { system_text: prompts } : {}) };
 }
+
+// Use a separate software session and draft location so private lines do not become part of later group context.
+function group_private_chat_key(member) { return `${member}/private-chat`; }
 
 /**
  * Write the credential a manual member taken over by this service uses for proactive messages from its own window,
@@ -2778,7 +2789,6 @@ export class FreeRoomRunner {
    * as an interjection; a running line the owner stopped ends its process; one the runner lost at a restart fails.
    */
   async run_chats(members) {
-    if (this.config.moss_window) return;
     for (const member of members) {
       const chats = member.chats || [];
       const failed_steers = new Set();
@@ -2821,14 +2831,17 @@ export class FreeRoomRunner {
   /** Start one chat line as its own turn; the turn reports its reply or failure when it ends, without holding the tick. */
   async start_chat(member, chat) {
     const profile = this.config.participants[member.name];
-    const binding = this.store.binding(member.name) || {};
+    const group = this.config.moss_window;
+    const chat_key = group ? group_private_chat_key(member.name) : member.name;
+    const binding = this.store.binding(chat_key) || {};
     const adapter = profile && adapter_of(profile.adapter);
     if (!adapter || !capabilities_of(profile.adapter).chat || (!adapter.chat && adapter.into_window?.(profile, binding))) {
       return this.chat_report(chat.id, { action: 'fail', reason: room_text("这位成员的接入方式看不到它的输出，暂不支持私聊窗；可在它自己的窗口里对话") });
     }
     // A private chat is a run of this room too: it takes the room's protection now, as a room delivery does (#14633 item 7).
     const protection = guest_protection(await this.read_guest_state());
-    const paused = protection_pause(profile, protection);
+    const paused = group && !lockdown_support(profile.adapter, { ...profile, project_access: 'read' }).supported
+      ? t('当前 MOSS 软件不支持群窗口所需的工具收窄。') : protection_pause(profile, protection);
     if (paused) return this.chat_report(chat.id, { action: 'fail', reason: paused });
     if (!await this.chat_report(chat.id, { action: 'start' })) return;
     const turn = { id: chat.id, child: null, steer: null, steered: new Set() };
@@ -2837,22 +2850,27 @@ export class FreeRoomRunner {
     let settle;
     const ended = new Promise(resolve => { settle = resolve; });
     try {
-      await this.bind_invited(member.name, profile, binding);
-      this.pending_fork(member.name, profile, binding);
+      if (!group) {
+        await this.bind_invited(member.name, profile, binding);
+        this.pending_fork(member.name, profile, binding);
+      }
       const task = chat_task_files(this.config, member, chat, binding, { protection });
       // Software without its own session (the model API) takes the earlier lines as its context.
       const history = (await api(this.config, `/members/${member.id}/chat`).catch(() => ({ chats: [] }))).chats
         .filter(item => item.id !== chat.id && item.status === 'answered').map(item => ({ text: item.text, reply: item.reply }));
       const result = await this.deliver(task.profile, binding, { ...task, room_title: this.room_title, chat: true, chat_history: history,
         api_context: { site: this.config.site, room: this.config.room, token: this.config.members[member.name].token,
-          home: this.config.api_home, mode: 'free', role: member.role || 'member', cwd: task.profile.cwd || this.config.cwd,
+          home: this.config.api_home, mode: 'free', role: group ? 'member' : member.role || 'member',
+          cwd: group ? task.lockdown_read_directories[0] : task.profile.cwd || this.config.cwd,
+          ...(group ? { extra_directories: task.extra_directories.slice(1), allow_public_web: capabilities_of(profile.adapter).lockdown_public_web === true,
+            allowed_room_tools: ['read_room', 'read_messages', 'read_message', ...(task.extra_directories.length ? ['read', 'glob', 'grep'] : [])] } : {}),
           project_access: task.profile.project_access, ...(Number.isInteger(this.config.api_max_requests) ? { max_requests: this.config.api_max_requests } : {}) },
-        on_binding: session => this.store.bind(member.name, session),
+        on_binding: session => this.store.bind(chat_key, session),
         on_process: child => { turn.child = child; this.track(member.name, child, `chat-${chat.id}`); },
         on_output: (path, chunk) => appendFileSync(path, chunk, { mode: 0o600 }),
         on_activity: () => {}, on_note: text => notes.push(text), on_edits: () => {},
         on_failure: error => settle({ error }), on_exit: () => settle({}), on_denials: () => {} });
-      if (result.session_id) this.store.bind(member.name, result.session_id);
+      if (result.session_id) this.store.bind(chat_key, result.session_id);
       turn.steer = result.steer || null;
     } catch (error) { settle({ error: error.message }); }
     ended.then(async ({ error }) => {

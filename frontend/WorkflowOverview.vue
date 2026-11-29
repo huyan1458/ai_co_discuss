@@ -9,7 +9,6 @@ import { computed, inject, ref, watch } from "vue";
 import { use_workflow_library, workflow_key, workflow_problem } from "./workflow-library.js";
 import HelpTip from "./HelpTip.vue";
 import WorkflowThumb from "./WorkflowThumb.vue";
-import WorkflowTrustDialog from "./WorkflowTrustDialog.vue";
 import { t } from "./i18n.js";
 
 const library = use_workflow_library();
@@ -18,7 +17,7 @@ const { bridge } = inject("discussion");
 const LAYOUT_KEY = "codiscuss.workflow_overview_layout";
 const layout = ref(remembered_layout());
 watch(layout, (value) => { try { localStorage.setItem(LAYOUT_KEY, value); } catch { /* storage blocked: it lasts this visit */ } });
-const { available, global_workflows, project_workflows, project_roots, writable_roots, all_list, all_global, all_project, all_roots, overview_filter, renaming, rename_text, pending_items, trusting, trust_submitting } = library;
+const { available, global_workflows, project_workflows, project_roots, writable_roots, all_list, all_global, all_project, all_roots, overview_filter, renaming, rename_text, pending_items } = library;
 
 // 全局 first, then one group per saved project that has workflows; empty groups are not shown (#15723: 新建 and 复制到项目
 // pick the project from their own menus). Until the computer's full list is read (or on an older computer without it),
@@ -75,13 +74,10 @@ function state_label(item) {
   if (item.error) return t("无法读取");
   if (item.disabled) return t("已停用");
   if (item.unavailable?.length) return t("{count} 张卡片不可用", { count: item.unavailable.length });
-  if (item.needs_trust) return t("待信任");
   if (item.readonly) return t("只读");
   return "";
 }
-// "待信任" opens the trust prompt itself (#16106), the same one as the card's menu and the room's "/".
-const awaits_trust = (item) => state_label(item) === t("待信任");
-const state_tone = (item) => item.error || item.unavailable?.length ? "warn" : item.needs_trust ? "trust" : "";
+const state_tone = (item) => item.error || item.unavailable?.length ? "warn" : "";
 // Experts across the main flow and its sub-workflows (`total_cards`); an older list only counts the main flow (`cards`).
 const expert_count = (item) => item.total_cards ?? item.cards ?? 0;
 const sub_count = (item) => item.sub_workflow_count || 0;
@@ -136,8 +132,7 @@ function lineup(item) {
             </span>
             <span v-else>{{ t("{count} 位专家", { count: expert_count(item) }) }}</span>
             <span v-if="sub_count(item)">{{ t("{count} 个子工作流", { count: sub_count(item) }) }}</span>
-            <button v-if="awaits_trust(item)" type="button" class="workflow-overview-state is-action" data-tone="trust" :title="t('查看并信任')" @click="trusting = item">{{ state_label(item) }}</button>
-            <span v-else-if="state_label(item)" class="workflow-overview-state" :data-tone="state_tone(item)">{{ state_label(item) }}</span>
+            <span v-if="state_label(item)" class="workflow-overview-state" :data-tone="state_tone(item)">{{ state_label(item) }}</span>
             <span v-if="home" class="workflow-overview-home">{{ home }}</span>
           </p>
           <UDropdownMenu v-if="renaming !== workflow_key(item)" :disabled="pending_items.has(workflow_key(item))" :items="library.item_menu(item)" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu channel-topic-menu' }">
@@ -146,7 +141,6 @@ function lineup(item) {
         </div>
       </li>
     </ul>
-    <WorkflowTrustDialog :prompt="trusting" :submitting="trust_submitting" @confirm="library.confirm_trust" @cancel="trusting = null" />
   </section>
 </template>
 
@@ -183,7 +177,6 @@ function lineup(item) {
 .workflow-overview-state[data-tone="warn"] { background: color-mix(in srgb, var(--ui-warning) 16%, transparent); color: var(--ui-warning); }
 .workflow-overview-state.is-action { border: 0; font: inherit; cursor: pointer; }
 @media (hover: hover) { .workflow-overview-state.is-action:hover { background: color-mix(in srgb, var(--channel-accent, var(--ui-primary)) 28%, transparent); } }
-.workflow-overview-state[data-tone="trust"] { background: color-mix(in srgb, var(--channel-accent, var(--ui-primary)) 16%, transparent); color: var(--channel-accent, var(--ui-primary)); }
 .workflow-overview-menu { position: absolute; top: 8px; right: 10px; }
 .workflow-overview-rename { display: flex; }
 .workflow-overview-rename input { flex: 1; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--channel-accent, var(--ui-primary)); border-radius: 6px; background: var(--ui-bg); color: var(--ui-text-highlighted); font-size: 14px; outline: none; }

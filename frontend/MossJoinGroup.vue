@@ -10,7 +10,7 @@ import { computed, inject, ref, watch } from "vue";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import HelpTip from "./HelpTip.vue";
 import MossGroupFields from "./MossGroupFields.vue";
-import { window_changes } from "./moss.js";
+import { load_moss_local, moss_local, window_changes } from "./moss.js";
 import { t } from "./i18n.js";
 
 const open = defineModel("open", { type: Boolean, default: false });
@@ -19,9 +19,11 @@ const { view, bridge } = inject("discussion");
 const SKELETON_ROWS = 3;
 
 const step = ref(1);
-const channels = ref(null);
-const groups = ref(null);
-const load_error = ref("");
+// The groups come from the list shared with the window list (#17306): shown at once from what was last read, refreshed
+// in place each time the dialog opens; the skeleton only before the very first read.
+const channels = computed(() => moss_local.channels);
+const groups = computed(() => moss_local.groups);
+const load_error = computed(() => moss_local.error);
 const query = ref("");
 const chosen = ref(null);
 const draft = ref({});
@@ -39,18 +41,10 @@ const scheduler_ready = computed(() => {
 const adapter = computed(() => steward.value?.settings?.adapter || "");
 const platform = computed(() => adapter_profile(adapter.value)?.platform || (adapter.value ? bridge.platform_of(adapter.value) : ""));
 
-/** Read the channels and every group MOSS's account is in; `refresh` asks the channel again. */
-async function load() {
-  load_error.value = "";
-  groups.value = null;
-  try {
-    const [notify, status] = await Promise.all([bridge.local_request("notify", {}), steward.value ? Promise.resolve(steward.value) : bridge.local_request("steward", {})]);
-    channels.value = notify.channels || [];
-    steward.value = status;
-    const lists = await Promise.all(bound_channels.value.map(async (channel) => ((await bridge.local_request("notify", { channel: channel.id, action: "groups" })).groups || [])
-      .map((group) => ({ ...group, channel: channel.id, channel_label: channel.label }))));
-    groups.value = lists.flat();
-  } catch (error) { load_error.value = error.message; groups.value = []; }
+/** Read the channels and every group MOSS's account is in again, and MOSS's own settings (its software, group skills). */
+function load() {
+  load_moss_local(bridge);
+  bridge.local_request("steward", {}).then((status) => { steward.value = status; }).catch(() => { /* Step 2 falls back to 主理人's software. */ });
 }
 watch(open, (value) => {
   if (!value) return;
@@ -90,7 +84,7 @@ function set_draft(patch) {
           <!-- What has to happen in QQ first, and the other way in: both always on top, the list below never moves. -->
           <div class="moss-join-howto">
             <p>{{ account ? t("先在 QQ 里把 MOSS 的号 {id} 拉进群，它在群里才收得到消息。", { id: account }) : t("先在 QQ 里把 MOSS 的号拉进群，它在群里才收得到消息。") }}</p>
-            <p>{{ t("也可以在群里 @MOSS 说“开始工作”，用默认设置开启；说“停止工作”就停下。只认你本人的账号。") }}</p>
+            <p>{{ t("只能在这里开启；要停下，可以在群里 @MOSS 说“停止工作”，只认你本人的账号。") }}</p>
           </div>
           <template v-if="channels && !bound_channels.length">
             <p class="moss-join-empty">{{ group_channels.length ? t("还没有绑定 QQ 个人号，绑定后才能选群。") : t("还没有能进群的聊天渠道；目前只有 QQ 个人号（OneBot）可以。") }}</p>
@@ -99,7 +93,7 @@ function set_draft(patch) {
           <template v-else>
             <div class="moss-join-search">
               <UInput v-model="query" icon="i-lucide-search" size="sm" class="grow" :placeholder="t('搜索群名或群号')" :aria-label="t('搜索群名或群号')" />
-              <UButton icon="i-lucide-refresh-cw" size="sm" color="neutral" variant="soft" :label="t('刷新')" :loading="channels !== null && groups === null" @click="load" />
+              <UButton icon="i-lucide-refresh-cw" size="sm" color="neutral" variant="soft" :label="t('刷新')" :loading="moss_local.loading" @click="load" />
             </div>
             <ul class="moss-join-groups" :aria-busy="groups === null || undefined">
               <template v-if="groups === null"><li v-for="row in SKELETON_ROWS" :key="row" class="moss-join-group" aria-hidden="true"><USkeleton class="h-4 w-44" /></li></template>

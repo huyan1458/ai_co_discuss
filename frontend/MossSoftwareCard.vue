@@ -57,8 +57,8 @@ function choose(adapter) {
         @model="emit('update', { model: $event === '__default__' ? '' : String($event || '').trim(), effort: '' })"
         @effort="emit('update', { effort: $event })" @reset="emit('update', { model: '', effort: '' })" />
     </div>
-    <!-- Before a pick, the card's slot holds the hint at the card's size, so 开始对话 does not move (#15841). -->
-    <div v-else-if="choosing && candidates.length" class="steward-software-card is-empty"><p class="steward-software-hint">{{ t("先选一个软件") }}</p></div>
+    <!-- Before a pick, one hint line instead of an empty card's worth of blank (#17302); the card comes with the user's pick. -->
+    <p v-else-if="choosing && candidates.length" class="steward-software-hint">{{ t("先选一个软件") }}</p>
     <slot />
     <UButton v-if="!choosing && !changing && chosen" class="justify-self-start" icon="i-lucide-arrow-left-right" :label="t('更换软件')" size="xs" color="neutral" variant="soft" @click="changing = true" />
   </div>
@@ -73,7 +73,6 @@ function choose(adapter) {
 .steward-software-choices > button.is-selected { border-color: color-mix(in srgb, var(--channel-accent, var(--ui-primary)) 70%, transparent); background: color-mix(in srgb, var(--channel-accent, var(--ui-primary)) 16%, transparent); color: var(--ui-text-highlighted); font-weight: 600; }
 /* The model list's loading or error line shares the 恢复默认 row instead of a blank row of its own (#15841). */
 .steward-software-card { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "name name" "field field" "effort effort" "defaults catalog"; align-content: start; gap: 8px; width: min(100%, 340px); padding: 12px; border: 1px solid var(--ui-border-muted); border-radius: 10px; background: color-mix(in srgb, var(--ui-text) 3%, transparent); text-align: left; }
-.steward-software-card.is-empty { grid-template-areas: none; place-content: center; }
 .steward-software-name { grid-area: name; display: flex; align-items: center; gap: 8px; min-width: 0; }
 .steward-software-name > strong { color: var(--ui-text-highlighted); font-size: 14px; }
 .steward-software-follow { color: var(--ui-text-dimmed); font-size: 12px; }

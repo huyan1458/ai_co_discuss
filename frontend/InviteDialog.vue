@@ -174,7 +174,6 @@ const library_items = computed(() => [...invite_choices.value.map((name) => ({ v
     tag: preset.project_name || (preset.readonly ? t("只读") : ""),
     title: [
       preset.readonly ? t("只读目录") : "",
-      preset.requested_access && !preset.trusted ? t("未信任目录的高权限预设，加入后默认只读，可在卡片背面确认放开") : "",
       preset.description || t("项目专家预设"),
     ].filter(Boolean).join(" · "),
     aria_label: t("添加项目预设 {name}", { name: preset.label || preset.name }),

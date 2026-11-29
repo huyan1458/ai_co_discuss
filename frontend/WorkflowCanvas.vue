@@ -481,11 +481,6 @@ function node_double_click({ node }) {
   if (node.type === "sub") open_sub(node.data.sub);
 }
 
-/** An imported card asked for more than reading; the user grants it card by card. */
-function grant(agent, allowed) {
-  agent.project_access = allowed ? agent.requested_access : "read";
-}
-
 /**
  * How low a loop runs: `auto` clears every node it spans and the loops inside it; the user's offset moves it from there
  * (user 2026-11-20), but never above `floor`, where its corners would cross its own ends.
@@ -1092,8 +1087,6 @@ function drag_stop() { dragging = false; layered.value = true; stored.value = li
             <div v-if="!readonly" class="workflow-card-tools">
               <UButton icon="i-lucide-sliders-horizontal" size="xs" color="neutral" variant="ghost" :aria-label="t('配置 {value1}', { value1: agent.label || agent.card })" :title="t('配置：软件、模型、描述与专属提示词（也可双击卡片）')" @click="emit('configure', agent.card)" />
             </div>
-            <label v-if="!readonly && agent_of(node.data.card).requested_access" class="workflow-card-grant">
-              <input type="checkbox" :checked="agent_of(node.data.card).project_access !== 'read'" @change="grant(agent_of(node.data.card), $event.target.checked)" /> {{ t('允许「{value1}」', { value1: access_label(agent_of(node.data.card).requested_access) }) }}</label>
           </div>
           <Handle type="source" :position="Position.Right" class="workflow-handle" />
         </div>
@@ -1336,7 +1329,6 @@ function drag_stop() { dragging = false; layered.value = true; stored.value = li
 .workflow-card-tools { display: flex; flex-direction: column; align-self: stretch; justify-content: center; gap: 2px; }
 .workflow-canvas-skill { color: var(--channel-accent, var(--ui-primary)); text-decoration: underline; text-underline-offset: 3px; }
 .workflow-canvas-skill:hover { color: var(--ui-text-highlighted); }
-.workflow-card-grant { position: absolute; top: calc(100% + 6px); left: 0; display: flex; gap: 6px; align-items: center; color: var(--ui-warning, #e0a33a); font-size: 12px; white-space: nowrap; }
 
 /* Ports: round, larger than Vue Flow's default; the start's pulses while nothing is connected. */
 :deep(.workflow-handle) { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--channel-accent, var(--ui-primary)); background: var(--ui-bg); transition: background .15s; }

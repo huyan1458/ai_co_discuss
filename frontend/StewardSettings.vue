@@ -51,7 +51,7 @@ async function submit() {
       <div v-else class="steward-settings-form" role="status" :aria-label="t('读取中…')">
         <section class="steward-group" aria-hidden="true">
           <USkeleton class="h-[30px] w-full rounded-full" />
-          <USkeleton class="steward-software-card" />
+          <USkeleton class="h-5 w-24 justify-self-center" />
         </section>
         <USkeleton class="h-8 w-24 justify-self-center" />
       </div>

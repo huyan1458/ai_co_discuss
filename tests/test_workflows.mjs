@@ -197,16 +197,16 @@ test('pasted drafts merge by part header and refuse missing parts, repeated file
   assert.throws(() => parse_workflow_draft([skill, card.replace('agents/writer.md', 'references/a.md')]), /只能包含/);
 });
 
-test('an import starts write cards read-only and marks platforms this computer lacks', () => {
+test('an import keeps the access its cards declare and marks platforms this computer lacks', () => {
   const draft = ['<!-- workflow-part: 1/1 id: novel-serial -->', '<!-- workflow-file: SKILL.md -->', '---', 'name: novel-serial', '---', '做法',
     '<!-- workflow-file: agents/writer.md -->', '---', 'name: Antigravity-writer', 'project_access: write', '---', '写'].join('\n');
   const preview = preview_workflow({ parts: [draft] }, validate_preset, name => !name.startsWith('Antigravity'));
-  assert.deepEqual(preview.agents, [{ card: 'writer', name: 'Antigravity-writer', project_access: 'read', requested_access: 'write',
+  assert.deepEqual(preview.agents, [{ card: 'writer', name: 'Antigravity-writer', project_access: 'write',
     system_prompt: '写', needs_platform: true }]);
-  // A zip or folder the page opened arrives as files; the same downgrade applies, other text files come along and unreadable ones are named back.
+  // A zip or folder the page opened arrives as files; other text files come along and unreadable ones are named back.
   const files = { 'SKILL.md': '---\nname: novel-serial\n---\n做法', 'agents/writer.md': '---\nname: writer\nplatform: Codex\nproject_access: write\n---\n写', 'README.md': '说明', 'cover.png': null };
   const opened = preview_workflow({ files }, validate_preset, () => true);
-  assert.deepEqual(opened.agents, [{ card: 'writer', name: 'Codex-writer', project_access: 'read', requested_access: 'write', system_prompt: '写' }]);
+  assert.deepEqual(opened.agents, [{ card: 'writer', name: 'Codex-writer', project_access: 'write', system_prompt: '写' }]);
   assert.deepEqual([opened.resources, opened.ignored], [{ 'README.md': '说明' }, ['cover.png']]);
   assert.throws(() => preview_workflow({ files: { 'agents/writer.md': '' } }, validate_preset, () => true), /没有 SKILL\.md/);
 });
@@ -341,7 +341,7 @@ test('sub-workflows live in workflows/<id>/ as workflows of their own: their car
     'workflows/rehearsal/SKILL.md': readFileSync(join(folder, 'workflows', 'rehearsal', 'SKILL.md'), 'utf8'),
     'workflows/rehearsal/agents/hero.md': readFileSync(join(folder, 'workflows', 'rehearsal', 'experts', 'hero.md'), 'utf8') };
   const imported = preview_workflow({ files }, validate_preset, () => true);
-  assert.deepEqual(imported.sub_workflows[0].agents[0], { ...rehearsal.agents[0], project_access: 'read', requested_access: 'write' });
+  assert.deepEqual(imported.sub_workflows[0].agents[0], rehearsal.agents[0]);
   assert.throws(() => preview_workflow({ files: { ...files, 'workflows/rehearsal/SKILL.md': undefined, 'workflows/orphan/agents/a.md': files['workflows/rehearsal/agents/hero.md'] } }, validate_preset, () => true), /没有 SKILL\.md/);
   // The host sees each sub-workflow to read on demand; its cards are not "missing" until it is used.
   const config = { api_home: home, workflow: { id: 'novel-serial', enabled: true, members: { writer: 'Antigravity-writer', hero: 'Claude-hero' } } };
@@ -592,12 +592,12 @@ test('a workflow with folder cards saves, reads back, exports and imports whole,
   assert.equal(readFileSync(join(target, 'skills', 'cold', 'references', 'fire.md'), 'utf8'), '积累\n');
   assert.equal(imported.requested_access, undefined);
   assert.throws(() => import_expert_to_workflow(other, { ...read_expert_source(exported.path), workflow: 'second' }), error => error.code === 'expert_card_exists');
-  // A bare definition imports as a card file; writing access starts read-only.
+  // A bare definition imports as a card file; an expert carries no project access, so the card starts read-only.
   const plain = export_expert(home, { workflow: NOVEL.id, card: 'writer', dir: out });
   const bare = import_expert_to_workflow(other, { ...read_expert_source(plain.path), workflow: 'second' });
-  assert.equal(bare.requested_access, 'write');
+  assert.equal(bare.requested_access, undefined);
   assert.ok(existsSync(join(other, 'workflows', 'second', 'experts', 'writer.md')));
-  assert.equal(get_workflow(other, 'second').agents.find(agent => agent.card === 'writer').project_access, 'read');
+  assert.equal(get_workflow(other, 'second').agents.find(agent => agent.card === 'writer').project_access ?? 'read', 'read');
 });
 
 test('a panel expert exports and imports its own knowledge; saving a folder card as a preset copies its skills, never silently over others', t => {
@@ -634,8 +634,7 @@ test('a panel expert exports and imports its own knowledge; saving a folder card
   assert.ok(plain.path.endsWith('writer.md') && plain.skills.length === 0);
   assert.throws(() => export_expert(home, { workflow: NOVEL.id, card: 'writer', dir: out }), error => error.code === 'expert_target_exists');
   const back = import_expert(other, read_expert_source(plain.path));
-  assert.deepEqual(back.preset, { name: 'Antigravity-writer', label: '执笔', description: '按骨架写正文', project_access: 'read', system_prompt: '克制、具体。' });
-  assert.equal(back.requested_access, 'write');
+  assert.deepEqual(back.preset, { name: 'Antigravity-writer', label: '执笔', description: '按骨架写正文', system_prompt: '克制、具体。' });
   // What an import cannot take is ignored and listed, never written elsewhere.
   const third = home_fixture(t);
   const hostile = { 'luke.md': readFileSync(join(from_preset.path, 'luke.md'), 'utf8'), 'skills/cold/SKILL.md': '---\nname: cold\ndescription: x\n---\n',
@@ -1071,7 +1070,7 @@ test('workflow display metadata (author, source) round-trips, survives rename, c
 });
 
 
-test('project and global workflow IDs are independent and project approvals expire after edits', t => {
+test('project and global workflow IDs are independent', t => {
   const home = home_fixture(t), cwd = home_fixture(t);
   const local = { cwd, scope: 'project' }, id = NOVEL.id;
   workflows_command(home, { action: 'save', workflow: NOVEL });
@@ -1081,13 +1080,6 @@ test('project and global workflow IDs are independent and project approvals expi
   assert.equal(listed.workflows[0].label, NOVEL.label);
   assert.deepEqual(readdirSync(join(cwd, '.codiscuss')), ['workflows']);
   const card = join(cwd, '.codiscuss', 'workflows', id, 'experts', 'writer.md');
-  // Editing a prompt keeps the approval; raising a card's access asks again.
-  writeFileSync(card, readFileSync(card, 'utf8') + 'edited');
-  assert.equal(workflows_command(home, { ...local, action: 'get', id }).needs_trust, false);
-  writeFileSync(card, readFileSync(card, 'utf8').replace('project_access: write', 'project_access: full'));
-  assert.equal(workflows_command(home, { ...local, action: 'get', id }).needs_trust, true);
-  assert.throws(() => workflows_command(home, { ...local, action: 'move', id, target_scope: 'global' }), { code: 'workflow_untrusted' });
-  workflows_command(home, { ...local, action: 'trust', id });
   assert.throws(() => workflows_command(home, { ...local, action: 'move', id, target_scope: 'global' }), { code: 'workflow_exists' });
   assert.throws(() => workflows_command(home, { ...local, action: 'delete', id }, true));
   workflows_command(home, { action: 'delete', id });
@@ -1132,17 +1124,17 @@ test('one workflow list includes all saved projects through the same paired-devi
   assert.deepEqual(relayed.body.project_workflows, listed.project_workflows);
 });
 
-test('external project presets start at read access and readonly roots refuse saves', t => {
+test('experts carry no project access and readonly roots refuse saves', t => {
   const home = home_fixture(t), cwd = home_fixture(t), extra = home_fixture(t);
   const local = { scope: 'project', cwd }, preset = { name: 'Codex-writer', project_access: 'write' };
-  const saved = presets_command(home, { ...local, action: 'save', preset });
-  assert.equal(saved.project_presets[0].trusted, true);
+  presets_command(home, { ...local, action: 'save', preset });
   const file = join(cwd, '.codiscuss', 'experts', 'writer.md');
-  writeFileSync(file, readFileSync(file, 'utf8') + 'edited');
+  assert.doesNotMatch(readFileSync(file, 'utf8'), /project_access/);
+  // A card written before keeps the line on disk; it is not read.
+  writeFileSync(file, readFileSync(file, 'utf8').replace('platform: Codex', 'platform: Codex\nproject_access: full'));
   const list = presets_command(home, { cwd: extra, extra_directories: [{ path: cwd, access: 'read' }] });
   const [expert] = list.project_presets;
-  assert.equal(expert.project_access, 'read');
-  assert.equal(expert.requested_access, 'write');
+  assert.equal(expert.project_access, undefined);
   assert.throws(() => presets_command(home, { action: 'delete', scope: 'project', cwd: extra,
     extra_directories: [{ path: cwd, access: 'read' }], project_id: expert.project_id, id: expert.id }));
 });
