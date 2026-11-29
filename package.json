@@ -1,6 +1,6 @@
 {
   "name": "ai_co_discuss",
-  "version": "0.5.56",
+  "version": "0.5.57",
   "bin": {
     "codiscuss": "runner/codiscuss.mjs"
   },
@@ -119,7 +119,7 @@
     ".agents/steward-skills/cloudflare-deploy/**",
     ".agents/steward-skills/rooms-overview/**",
     ".agents/steward-skills/codiscuss-help/**",
-    ".agents/steward-skills/moss-core/SKILL.md",
+    ".agents/steward-skills/moss-core/*.md",
     "workflows/**",
     ".github/SECURITY.md",
     "docs/**",
