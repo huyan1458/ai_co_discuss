@@ -177,7 +177,6 @@
   "你在各聊天渠道里私聊 MOSS 的消息都汇到这里，它和主理人的对话、记忆互不相通；之前渠道里的私聊记录留在主理人里。安装、部署和配置请到主理人。": "Your private messages to MOSS from every chat channel come here. It doesn't share conversation or memory with the main window; earlier private messages from channels stay there. For installing, deploying and configuring, use the main window.",
   "MOSS · 私聊": "MOSS · Private chat",
   "MOSS · 主理人": "MOSS · Main",
-  "切换 MOSS 的窗口": "Switch MOSS window",
   "MOSS 的窗口": "MOSS windows",
   "每天最多委托几个房间": "Most rooms delegated per day",
   "别人让它做的大事，它新建房间交给成员去做，做完把结果发回群里。用完后改为先在群里问你；你本人的不计入。": "Bigger things others ask for, it hands to a new room and posts the result back to the group. Once used up, it asks you in the group first; yours don't count.",
@@ -250,5 +249,8 @@
   "这个窗口的对话会移入“旧对话”，MOSS 换一个新会话重新开始；设置、目录和记忆都保留。旧对话可以在“旧对话”里打开或彻底删除。": "This window's conversation moves to “Past conversations” and MOSS starts over in a new session; settings, folders and memory stay. You can open or permanently delete it there.",
   "清空": "Clear",
   "工作目录已换，新目录里原本就有 MEMORY.md，两份都保留，旧目录的记忆没有搬过去。": "The working folder changed, but the new folder already had a MEMORY.md; both are kept and the old memory wasn't moved.",
-  "记忆已复制到新的工作目录，但旧目录里的 MEMORY.md 没能删除。": "Memory was copied to the new working folder, but the MEMORY.md in the old folder couldn't be removed."
+  "记忆已复制到新的工作目录，但旧目录里的 MEMORY.md 没能删除。": "Memory was copied to the new working folder, but the MEMORY.md in the old folder couldn't be removed.",
+  "全部窗口": "All windows",
+  "{name} · 在等你答复": "{name} · waiting on you",
+  "{name} · {state}": "{name} · {state}"
 }

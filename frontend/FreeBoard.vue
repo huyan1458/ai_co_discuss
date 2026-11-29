@@ -12,7 +12,6 @@ import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import InviteDialog from "./InviteDialog.vue";
 import LinkedRooms from "./LinkedRooms.vue";
 import WorkflowControl from "./WorkflowControl.vue";
-import RoomWorkflowPicker from "./RoomWorkflowPicker.vue";
 import { active_workflow } from "./workflow-state.js";
 import StartDiscussionDialog from "./StartDiscussionDialog.vue";
 import StartGoalDialog from "./StartGoalDialog.vue";
@@ -518,10 +517,10 @@ watch(() => room.value.id, () => { starting.value = false; });
       <p class="pb-focus" :class="{ 'is-expanded': task_expanded }">{{ task }}</p>
       <button v-if="task.length > TASK_PREVIEW_LENGTH" type="button" class="pb-link" @click="task_expanded = !task_expanded">{{ task_expanded ? t('收起') : t('展开') }}</button>
     </section>
-    <section v-if="workflow ? !workflow_hidden : can_pick_workflow" class="pb-section" :aria-label="t('房间工作流')">
+    <!-- Only while a workflow is on: choosing one is rare, so it lives in 房间 → 协作设置 and the message box's "/" (#16856). -->
+    <section v-if="workflow && !workflow_hidden" class="pb-section" :aria-label="t('房间工作流')">
       <h4 class="pb-workflow-heading">{{ t('工作流') }}<button v-if="can_pick_workflow" type="button" class="pb-link" :title="t('到工作流页新建、导入和修改')" @click="manage_workflows">{{ t('管理') }}</button></h4>
-      <WorkflowControl v-if="workflow" :workflow="workflow" dismissible @dismiss="hide_workflow" />
-      <RoomWorkflowPicker v-else />
+      <WorkflowControl :workflow="workflow" dismissible @dismiss="hide_workflow" />
     </section>
     <section class="pb-section" :aria-label="t('发言顺序')">
       <h4>{{ t('发言顺序') }}</h4>

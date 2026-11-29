@@ -1930,6 +1930,8 @@ def manage_room(connection, room_id, action, payload, *, automatic_archive=False
         if not title or len(title) > 80:
             raise ValueError(Text('title 内容为空或超过 80 字'))
         connection.execute("UPDATE rooms SET title=? WHERE id=?", (title, room_id))
+        # Naming a room means keeping it (user 2026-11-29, #16824): a quick room's auto-archive ends here.
+        connection.execute("UPDATE room_directory SET archive_after_days=0,archive_set_at='' WHERE room_id=?", (room_id,))
     elif action in ("archive", "restore"):
         if action == "restore" and connection.execute("SELECT 1 FROM moss_window_clears WHERE previous_room_id=?", (room_id,)).fetchone():
             raise FileExistsError(Text("清空后的旧对话不能恢复为当前窗口"))
@@ -2875,12 +2877,9 @@ def attachment_view(connection, row):
     is_object = result.get("storage") == "object"
     result["stored"] = not is_object or stored_at is not None
     if is_object:
-        result["expires_at"] = None
-        if stored_at:
-            database = connection.execute("PRAGMA database_list").fetchone()["file"]
-            retention = object_storage_retention_days(database)
-            if retention:
-                result["expires_at"] = (datetime.fromisoformat(stored_at) + timedelta(days=retention)).isoformat()
+        database = connection.execute("PRAGMA database_list").fetchone()["file"]
+        deadline = object_attachment_deadline(stored_at, object_storage_retention_days(database))
+        result["expires_at"] = deadline.isoformat() if deadline is not None else None
     base = f"/api/rooms/{result['room_id']}/attachments/{result['id']}/content"
     result.update(url=base, download_url=base + "?download=1")
     if result.get("thumbnail_type"):
@@ -3254,7 +3253,8 @@ def reserve_cloud_file(connection, database, room_id, metadata):
     begin_write(connection)
     metadata = {"purpose": "keep", "source_version": None, "folder_id": None, **metadata}
     previous = connection.execute("""SELECT * FROM cloud_files WHERE room_id IS ? AND submission_id=?
-        AND (room_id IS NOT NULL OR source_kind='upload')""", (room_id, metadata["submission_id"])).fetchone()
+        AND (room_id IS NOT NULL OR source_kind='upload')""",
+                                  (room_id, metadata["submission_id"])).fetchone()
     if previous is not None:
         # A relocation or rename of a direct upload does not change its original submission.
         mutable = {"folder_id"}
@@ -3302,18 +3302,27 @@ def verify_object_size(client, record):
         raise FileExistsError(Text("对象存储中的文件大小与上传声明不一致"))
 
 
+def require_temporary_file_fresh(expires_at, cleared_at=None):
+    """Report expiry separately from a deletion that happened before the deadline."""
+    if not expires_at:
+        return
+    deadline = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+    cutoff = datetime.fromisoformat(cleared_at.replace("Z", "+00:00")) if cleared_at else datetime.now(timezone.utc)
+    if deadline <= cutoff.replace(tzinfo=cutoff.tzinfo or timezone.utc):
+        raise AdminError(Text("临时文件已过期"), 410)
+
+
 def require_cloud_file_fresh(record):
-    """Do not issue new upload or download credentials once a transfer's deadline has passed."""
-    if record["expires_at"] is not None and record["expires_at"] <= utc_now():
-        raise AdminError(Text("文件已不在对象存储中"), 410)
+    """Do not issue new credentials once a transfer's deadline has passed."""
+    require_temporary_file_fresh(record["expires_at"], record["cleared_at"])
 
 
 def finish_cloud_file(connection, client, record):
     """Verify a cloud copy, then mark it stored if its reservation still exists."""
-    if record["cleared_at"]:
-        raise AdminError(Text("文件已不在对象存储中"), 410)
-    cloud_drive.require_available(record)
     require_cloud_file_fresh(record)
+    if record["cleared_at"]:
+        raise AdminError(Text("已删除"), 410)
+    cloud_drive.require_available(record)
     if record["stored_at"]:
         return record
     if not client:
@@ -3325,10 +3334,10 @@ def finish_cloud_file(connection, client, record):
         connection.execute("""UPDATE cloud_files SET stored_at=? WHERE id=? AND cleared_at IS NULL AND stored_at IS NULL
             AND trashed_at IS NULL AND (expires_at IS NULL OR expires_at>?)""", (now, identifier, now))
         result = get_cloud_file(connection, identifier)
-        if result["cleared_at"]:
-            raise AdminError(Text("文件已不在对象存储中"), 410)
-        cloud_drive.require_available(result)
         require_cloud_file_fresh(result)
+        if result["cleared_at"]:
+            raise AdminError(Text("已删除"), 410)
+        cloud_drive.require_available(result)
         return result
 
 
@@ -3374,6 +3383,20 @@ def stream_cloud_copy(source, record, upload, progress):
         raise StorageUnavailable() from None
 
 
+def object_attachment_deadline(stored_at, days):
+    """Calculate the room attachment lifetime from its original upload time in UTC."""
+    if not stored_at:
+        return None
+    stored = datetime.fromisoformat(stored_at.replace("Z", "+00:00"))
+    return stored.replace(tzinfo=stored.tzinfo or timezone.utc).astimezone(timezone.utc) + timedelta(days=days)
+
+
+def require_object_attachment_fresh(database, record):
+    """Refuse new reads or copies of expired attachments, even before periodic cleanup."""
+    deadline = object_attachment_deadline(record["stored_at"], object_storage_retention_days(database))
+    require_temporary_file_fresh(deadline.isoformat() if deadline else None, record["cleared_at"])
+
+
 def get_object_attachment(connection, room_id, identifier):
     """Find an object-storage record in its original room."""
     row = connection.execute("SELECT * FROM attachments WHERE room_id=? AND id=? AND storage='object'",
@@ -3406,12 +3429,17 @@ def cloud_land_source(connection, target):
     _, source, identifier = target
     row = (get_cloud_file(connection, identifier) if source is None
            else get_object_attachment(connection, source, identifier))
-    if (source is not None and not row["message_id"]) or not row["stored_at"] or not row["object_name"] or row["cleared_at"]:
+    if (source is not None and not row["message_id"]) or not row["stored_at"] or not row["object_name"]:
         raise LookupError(Text("附件不存在"))
     if source is None:
         cloud_drive.require_available(row)
         if row["purpose"] != "keep":
             raise LookupError(Text("附件不存在"))
+    else:
+        database = connection.execute("PRAGMA database_list").fetchone()["file"]
+        require_object_attachment_fresh(database, row)
+    if row["cleared_at"]:
+        raise LookupError(Text("附件不存在"))
     return row
 
 
@@ -3426,7 +3454,11 @@ def stored_object_download(database, row, download=False):
     cloud_drive.require_available(row)
     if "expires_at" in row.keys():
         require_cloud_file_fresh(row)
-    if not row["object_name"] or row["cleared_at"]:
+    else:
+        require_object_attachment_fresh(database, row)
+    if row["cleared_at"]:
+        raise AdminError(Text("已删除"), 410)
+    if not row["object_name"]:
         raise AdminError(Text("文件已不在对象存储中"), 410)
     if row["stored_at"] is None:
         raise FileExistsError(Text("附件尚未完成上传"))
@@ -3535,8 +3567,6 @@ def sweep_unsent_object_attachments(connection, database, identifiers):
 def sweep_object_attachments(connection, database, expired_drafts):
     """Delete expired objects first, then mark only confirmed deletions as cleared."""
     retention = object_storage_retention_days(database)
-    if not retention:
-        return set()
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention)
     rows = connection.execute(f"""SELECT id,room_id,object_name FROM attachments
         WHERE {LIVE_CLOUD_ATTACHMENTS} AND julianday(stored_at) <= julianday(?)""", (cutoff.isoformat(),)).fetchall()
@@ -4330,6 +4360,17 @@ def rate_dispatch(connection, room_id, message_id, token, payload):
         connection.execute("INSERT OR REPLACE INTO dispatch_feedback_cases (message_id,room_id,snapshot) VALUES (?,?,?)",
                            (message_id, room_id, json.dumps(snapshot, ensure_ascii=False)))
     return {"message_id": message_id, "dispatch_feedback": dispatch_feedback(connection, message_id)}
+
+
+def dispatch_feedback_case(connection, room_id, message_id, token):
+    """Read the owner's rated dispatch as it would be retained now, for the page to show or send to the developers."""
+    require_owner(connection, room_id, token)
+    message = connection.execute("SELECT * FROM messages WHERE id=? AND room_id=?", (message_id, room_id)).fetchone()
+    if not message or not is_host_dispatch(connection, message_id):
+        raise LookupError(Text('没有这条主持人派活'))
+    if not dispatch_feedback(connection, message_id):
+        raise LookupError(Text('这条派活还没有评价'))
+    return dispatch_case(connection, message)
 
 
 def dispatch_attempts(connection, request):
@@ -5276,7 +5317,9 @@ class CloudCopyJobs:
     def _state(self, connection, record):
         identifier = record["id"]
         if record["cleared_at"]:
-            raise AdminError(Text("文件已不在对象存储中"), 410)
+            raise AdminError(Text("已删除"), 410)
+        if record["trashed_at"]:
+            raise FileExistsError(Text("已在回收站，请先还原"))
         if record["stored_at"]:
             return {"task_id": identifier, "status": "completed", "progress": 1,
                     "cloud_file": cloud_file_view(connection, record)}
@@ -5322,7 +5365,20 @@ class CloudCopyJobs:
         if not client:
             raise FileExistsError(Text("对象存储未配置"))
         identifier = record["id"]
-        path = attachment_path(self.database, {"id": record["source_ref"]})
+        source = connection.execute("SELECT * FROM attachments WHERE room_id=? AND id=?",
+                                    (record["room_id"], record["source_ref"])).fetchone()
+        if not source:
+            raise LookupError(Text("附件已被清理"))
+        if source["storage"] == "object":
+            require_object_attachment_fresh(self.database, source)
+            if source["cleared_at"]:
+                raise AdminError(Text("已删除"), 410)
+            if source["message_id"] is None or not source["object_name"] or not source["stored_at"]:
+                raise LookupError(Text("附件不存在"))
+            return self._copy_object(connection, client, source, record)
+        if source["cleared_at"]:
+            raise LookupError(Text("附件已被清理"))
+        path = attachment_path(self.database, source)
         if path != path.resolve() or not path.is_file():
             raise LookupError(Text("附件原文件缺失"))
         with path.open("rb") as file:
@@ -5332,6 +5388,12 @@ class CloudCopyJobs:
             upload = client.upload(record["object_name"], record["size"], record["content_type"])
             stream_cloud_copy(file, record, upload, lambda stage, fraction: self._progress(identifier, stage, fraction))
         self._progress(identifier, "verifying", 0.99)
+        finish_cloud_file(connection, client, record)
+
+    def _copy_object(self, connection, client, source, record):
+        self._progress(record["id"], "copying", 0)
+        client.copy(source["object_name"], record["object_name"], record["size"])
+        self._progress(record["id"], "verifying", 0.99)
         finish_cloud_file(connection, client, record)
 
     def _run(self, identifier):
@@ -6068,11 +6130,17 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json":
                 raise ValueError(Text('本机操作须使用 application/json'))
             payload = self.read_payload(MAX_FILE_PART_BODY_BYTES if command == "room-files" else MAX_BODY_BYTES)
+            payload.pop("_moss_owner", None)
             if command in ("start", "room-config", "room-models", "room-skills", "room-files", "share-job", "room-page", "room-media", "execution-details", "room-member", "room-member-access", "room-member-allow", "room-member-adapter", "room-member-model", "room-profiles", "room-restore", "room-fork", "room-workflow", "room-settings", "workflows") + SITE_COMMANDS:
                 payload.pop("access_file", None)
                 payload.update(site=site, entry="web")
             if command in ("room-skills", "room-files", "share-job", "room-page", "room-media", "execution-details", "room-workflow", "room-settings", "room-member", "room-member-access", "room-member-allow", "room-member-model", "room-member-adapter") + SITE_COMMANDS and payload.get("room_id") and not payload.get("token") and not self.bridge_origin:
                 with closing(connect_db(self.server.database)) as connection:
+                    if (command in ("room-member-access", "room-member-model", "room-member-adapter", "room-settings")
+                            and not self.headers.get("X-Discussion-Token") and not self.headers.get(ACTING_MEMBER_HEADER)
+                            and not self.entry_member_request() and not self.read_only_request()
+                            and (self.bridged or self.local_visitor() or self.admin_session(connection))):
+                        payload["_moss_owner"] = True
                     self.admin_as_owner(connection, payload.get("room_id", ""))
                     payload["token"] = self.headers.get("X-Discussion-Token", "")
             # A fork from a browser without the source room's credential acts as its owner, as the commands above do.
@@ -7240,17 +7308,20 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if state["status"] != "failed":
                 return self.respond(state, 202 if state["status"] == "running" else 200)
         attachment = get_attachment(connection, room_id, identifier)
-        if attachment["storage"] == "object":
-            raise ValueError(Text("附件已在云空间"))
+        require_temporary_file_fresh(attachment.get("expires_at"), attachment.get("cleared_at"))
         if attachment["cleared_at"]:
-            raise LookupError(Text('附件已被清理'))
+            raise AdminError(Text("已删除"), 410)
         database = self.server.database
-        client = configured_storage(database)
-        if not client:
+        if not configured_storage(database):
             raise FileExistsError(Text("对象存储未配置"))
-        path = attachment_path(database, attachment)
-        if path != path.resolve() or not path.is_file():
-            raise LookupError(Text('附件原文件缺失'))
+        if attachment["storage"] == "object":
+            source = get_object_attachment(connection, room_id, identifier)
+            if not source["message_id"] or not source["stored_at"] or not source["object_name"]:
+                raise LookupError(Text("附件不存在"))
+        else:
+            path = attachment_path(database, attachment)
+            if path != path.resolve() or not path.is_file():
+                raise LookupError(Text('附件原文件缺失'))
         metadata = object_upload_metadata({**attachment, "submission_id": copy_id}, "用户")
         metadata.update(source_kind="attachment", source_ref=identifier)
         row = reserve_cloud_file(connection, database, room_id, metadata)
@@ -7319,6 +7390,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 raise ValueError(Text('附件内容不完整'))
             return self.respond(store_attachment_thumbnail(connection, self.server.database, room_id, parts[4],
                                                          self.headers.get("X-Discussion-Token", ""), data))
+        if method == "POST" and len(parts) == 6 and parts[5] == "cache":
+            return self.cache_room_attachment(connection, parts, params)
         if method == "GET" and len(parts) in (5, 6):
             return self.read_room_attachment(connection, parts, params)
         raise LookupError(Text('地址不存在'))
@@ -7353,6 +7426,51 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                     else zip_preview(path, entry))
             return self.send_file(None, "application/octet-stream", entry.split("/")[-1], "attachment", data=data)
         raise LookupError(Text('地址不存在'))
+
+    def cache_room_attachment(self, connection, parts, params):
+        """Only programs on this computer can fill its cache. Normal attachment read authorization still applies."""
+        from runner.attachment_cache import TRANSFER_SECONDS, CacheError, cache_local_attachment, get_cached_attachment, source_key
+        from runner.discuss import CliError, download_object_attachment
+
+        host = self.headers.get("Host", "")
+        if (not self.server.local_launch or not self.server.service_home or self.client_address[0] != "127.0.0.1"
+                or self.bridged or self.bridge_origin or self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site")
+                or host not in (f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}")):
+            raise LookupError(Text("地址不存在"))
+        lease = self.read_payload().get("lease")
+        room_id, identifier = parts[2], parts[4]
+        token = self.headers.get("X-Discussion-Token", "")
+        if token:
+            try:
+                require_member(connection, room_id, token)
+            except PermissionError:
+                require_owner(connection, room_id, token)
+        elif not self.local_visitor():
+            raise PermissionError(Text("需要管理员登录"))
+        attachment = get_attachment(connection, room_id, identifier, params, token, content=True)
+        require_temporary_file_fresh(attachment.get("expires_at"), attachment.get("cleared_at"))
+        if attachment.get("cleared_at"):
+            raise AdminError(Text("已删除"), 410)
+        database = self.server.database
+
+        def download(destination):
+            if attachment.get("storage") == "object":
+                link = object_download_result(connection, database, attachment)
+                if link["size"] != attachment["size"]:
+                    raise CacheError("附件下载不完整或大小不符；未保存文件")
+                download_object_attachment(destination, link, 60)
+                return
+            cache_local_attachment(attachment_path(database, attachment), destination, attachment)
+
+        source = source_key("http://" + host, room_id, attachment)
+        try:
+            result = get_cached_attachment(self.server.service_home, (identifier, source), attachment, download,
+                                           lease=lease, timeout=TRANSFER_SECONDS)
+            return self.respond(result)
+        except CacheError as error:
+            raise AdminError(Text(str(error)), 409) from error
+        except (CliError, OSError, sqlite3.Error) as error:
+            raise AdminError(Text("附件缓存写入失败，请稍后重试"), 502) from error
 
     def respond_cloud_link(self, result):
         """Send a short-lived download link as JSON or redirect a regular browser download."""
@@ -7508,6 +7626,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             result = rate_scheduler_decision(connection, room_id, int(parts[4]), token, self.read_payload())
         elif len(parts) == 5 and parts[3] == "dispatch-feedback" and method == "POST":
             result = rate_dispatch(connection, room_id, int(parts[4]), token, self.read_payload())
+        elif len(parts) == 5 and parts[3] == "dispatch-feedback" and method == "GET":
+            result = dispatch_feedback_case(connection, room_id, int(parts[4]), token)
         else:
             raise LookupError(Text('地址不存在'))
         connection.commit()

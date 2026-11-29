@@ -6,10 +6,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import test from 'node:test';
 
-import { activate_steward_for_delivery, host_control, launch_settings, save_launch_projects, save_launch_settings, steward_command } from '../runner/discussion_launch.mjs';
+import { activate_steward_for_delivery, host_control, launch_settings, room_member_adapter, room_settings, save_launch_projects, save_launch_settings, steward_command } from '../runner/discussion_launch.mjs';
+import { DiscussionStore } from '../runner/discussion_runner.mjs';
 import { free_task_files, user_request_texts } from '../runner/free_runner.mjs';
 import { relayed_command, run_launch_command } from '../runner/remote_launch.mjs';
-import { DiscussionService, read_registry } from '../runner/discussion_service.mjs';
+import { configuration_snapshot, DiscussionService, read_registry } from '../runner/discussion_service.mjs';
 import { proactive_settings, revise_proactive_list, steward_proactive_tick } from '../runner/steward_proactive.mjs';
 import { require_steward_skill, steward_cli, steward_defaults, steward_message, steward_settings_patch, steward_skill, steward_status, steward_task_catalog, sync_steward_platform_skills } from '../runner/steward.mjs';
 
@@ -456,7 +457,7 @@ test('history lists only archived steward rooms and paired devices can delete on
 });
 
 test('changing the main MOSS directory moves its memory without overwriting another file', async t => {
-  const { home } = await steward_fixture(t);
+  const { home, options } = await steward_fixture(t);
   const command = (action, input) => steward_command(home, action, input);
   const original = await command('steward-memory', { action: 'replace', text: '主理人记忆' });
   const next = join(home, 'next'), occupied = join(home, 'occupied');
@@ -464,7 +465,13 @@ test('changing the main MOSS directory moves its memory without overwriting anot
   mkdirSync(occupied);
   const occupied_file = join(occupied, 'MEMORY.md');
   writeFileSync(occupied_file, '已有记忆');
-  assert.equal((await command('steward-settings', { cwd: next })).memory_move, 'moved');
+  const main = await steward_command(home, 'steward', { open: true }, options);
+  const current = () => read_registry(home).map(file => configuration_snapshot(file).config).find(config => config.room === main.room_id);
+  const { site, token } = current();
+  assert.deepEqual(await room_settings(home, { site, token, room_id: main.room_id, cwd: next }),
+    { room_id: main.room_id, project_directory: next, memory_move: 'moved' });
+  assert.equal(current().cwd, next);
+  assert.equal(launch_settings(home).steward.cwd, next);
   assert.equal(existsSync(original.path), false);
   assert.equal((await command('steward-memory', { action: 'view' })).text, '主理人记忆');
   const conflict = await command('steward-settings', { cwd: occupied });
@@ -472,6 +479,21 @@ test('changing the main MOSS directory moves its memory without overwriting anot
   assert.equal(conflict.memory_move, 'target_exists');
   assert.equal(readFileSync(join(next, 'MEMORY.md'), 'utf8'), '主理人记忆');
   assert.equal(readFileSync(occupied_file, 'utf8'), '已有记忆');
+});
+
+test('switching the main MOSS connection keeps its member and session after the next delivery', async t => {
+  const { home, options } = await steward_fixture(t);
+  const room = await steward_command(home, 'steward', { open: true }, options);
+  const current = () => read_registry(home).map(file => configuration_snapshot(file).config).find(config => config.room === room.room_id);
+  const { site, token, directory } = current();
+  const session = '12345678-1234-1234-1234-123456789012';
+  const store = new DiscussionStore(directory);
+  try { store.bind('Codex', session); } finally { store.close(); }
+  const receipt = await room_member_adapter(home, { site, token, room_id: room.room_id, name: 'Codex', adapter: 'codex' });
+  assert.deepEqual(receipt, { room_id: room.room_id, member: 'Codex', adapter: 'codex' });
+  assert.equal(launch_settings(home).steward.adapter, 'codex');
+  assert.equal(await activate_steward_for_delivery(current()), false);
+  assert.equal(current().participants.Codex.session_id, session);
 });
 
 test('nothing opens or posts until the user chooses software, even with a configured participant', async t => {

@@ -710,7 +710,7 @@ def checked_quota_window(item):
 
 
 def checked_quota(value):
-    """Validate normalized account windows and optional balance, plan, and reset credits."""
+    """Validate normalized account windows and optional balance, label, plan, and reset credits."""
     windows = value.get("windows") if isinstance(value, dict) else None
     if not isinstance(windows, list) or len(windows) > MAX_QUOTA_WINDOWS:
         raise ValueError(Text("quota.windows 须为不超过 {value1} 项的数组", value1=MAX_QUOTA_WINDOWS))
@@ -720,6 +720,12 @@ def checked_quota(value):
         if not isinstance(balance, dict) or not isinstance(balance.get("amount"), str) or not isinstance(balance.get("currency", ""), str):
             raise ValueError(Text("quota.balance 须带字符串 amount 与 currency"))
         result["balance"] = {"amount": balance["amount"][:32], "currency": balance.get("currency", "")[:8]}
+    if "label" in value:
+        label = value["label"]
+        if not isinstance(label, str):
+            raise ValueError(Text("quota.label 须为字符串"))
+        if label.strip():
+            result["label"] = label.strip()[:40]
     plan = value.get("plan")
     if isinstance(plan, str) and plan.strip():
         result["plan"] = plan.strip()[:64]
@@ -5430,6 +5436,10 @@ def member_action(connection, room_id, member_id, token, payload):
     """
     member = owned_member(connection, room_id, member_id, token)
     action = payload.get("action")
+    if action in ("away", "remove", "role"):
+        directory = connection.execute("SELECT system_kind FROM room_directory WHERE room_id=?", (room_id,)).fetchone()
+        if directory and directory["system_kind"] in ("steward", "steward_private", "steward_group"):
+            raise FileExistsError(Text("MOSS 窗口不能移除成员、让成员暂离或更换主持人。"))
     if member["access"] == "external" and action in ("role", "active", "adopt"):
         raise ValueError(Text("外部成员不能担任主持人或被请回；需要时重新邀请"))
     routed = []

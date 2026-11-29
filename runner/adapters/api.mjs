@@ -21,7 +21,7 @@ import { is_web_tool, run_web_tool, web_search_key, web_tools } from './api_web.
 import { mark_question_public } from '../question_weixin.mjs';
 import { ensure_pi } from '../pi_runtime.mjs';
 import { execution_marker, log_entries, newest_record, not_sent } from './common.mjs';
-import { DEFAULT_API_MAX_REQUESTS, takes_images } from './profiles.mjs';
+import { API_PROVIDERS, DEFAULT_API_MAX_REQUESTS, takes_images } from './profiles.mjs';
 import { room_image } from '../image_service.mjs';
 import { t } from '../i18n.mjs';
 import { site_fetch as entry_fetch } from '../entry_client.mjs';
@@ -326,7 +326,7 @@ async function read_attachment(context, args) {
   const meta = await room_request(context, `/attachments/${args.id}`);
   const view = { id: meta.id, file_name: meta.file_name, size: meta.size, content_type: meta.content_type, message_id: meta.message_id, sha256: meta.sha256 };
   if (meta.message_id) await room_request(context, execution_read_path(context, `/messages/${meta.message_id}`));
-  if (meta.storage === 'object') return { ...view, readable: false, reason: t('存于云空间，本成员读不到，请交给本机软件成员') };
+  if (meta.storage === 'object') return { ...view, readable: false, reason: t('本成员无法读取此临时文件，请交给本机软件成员') };
   const type = String(meta.content_type || '');
   const text_like = type === 'application/octet-stream' || type === 'image/svg+xml' || type.startsWith('text/');
   // A model that takes images sees one read on demand through the same image input as the woken messages' (#3165).
@@ -940,14 +940,17 @@ export function api_lockdown(task) {
 /** Read a prepaid balance only from DeepSeek's official service. */
 async function api_quota(profile, { home, service_home, fetch_impl = fetch } = {}) {
   try {
-    if (new URL(profile.base_url).hostname !== 'api.deepseek.com') return null;
+    const host = new URL(profile.base_url).hostname;
+    if (host !== 'api.deepseek.com') return null;
+    const provider = Object.values(API_PROVIDERS).find(item => item.base_url && new URL(item.base_url).hostname === host);
     const key = read_api_key(service_home || home || process.env.DISCUSS_SERVICE_HOME || join(homedir(), '.codiscuss'), profile);
     const response = await fetch_impl('https://api.deepseek.com/user/balance', {
       headers: { Authorization: `Bearer ${key}` }, redirect: 'error', signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) return null;
     const info = (await response.json()).balance_infos?.[0];
-    return typeof info?.total_balance === 'string' ? { balance: { amount: info.total_balance, currency: info.currency } } : null;
+    return typeof info?.total_balance === 'string'
+      ? { label: provider?.label, balance: { amount: info.total_balance, currency: info.currency } } : null;
   } catch { return null; }
 }
 

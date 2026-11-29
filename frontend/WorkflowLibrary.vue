@@ -19,10 +19,10 @@ const {
   available, workflows, writable_roots, draft, saved_id, saved_key,
   active_scope, active_project_id, scope_label, draft_readonly,
   canvas_key, commands_allowed, busy, loading, failure, dirty, add_items, skill_request,
-  skill_open, set_skill_open, stacked, scope, current, reserved, subs, conflict, target_scope_items,
+  stacked, scope, current, reserved, subs, conflict, target_scope_items,
 } = library;
-// The SKILL.md panel's width, dragged at its left edge and remembered in this browser; its open state lives in
-// workflow-library.js so the top header bar and this page share the same toggle.
+// The SKILL.md panel's width, dragged at its left edge and remembered in this browser; on a wide page it is always
+// shown, with no toggle (#16885).
 const SKILL_WIDTH = { min: 280, max: 760, initial: 340, step: 16, key: "codiscuss.workflow_skill_width" };
 const skill_width = ref(stored_width(SKILL_WIDTH));
 // A phone, and a tablet held upright, show one of the canvas and SKILL.md at a time ("画布" first, then "工作流" for
@@ -51,7 +51,7 @@ const part_files = computed(() => {
 // The canvas was laid out hidden; place its view once it shows.
 watch(pane, (value) => { if (value === "canvas") nextTick(() => requestAnimationFrame(() => canvas.value?.fit())); });
 watch(skill_request, () => show_skill_text());
-const show_skill = computed(() => Boolean(draft.value || loading.value) && (stacked.value ? pane.value === "skill" : skill_open.value));
+const show_skill = computed(() => Boolean(draft.value || loading.value) && (!stacked.value || pane.value === "skill"));
 const broken = computed(() => workflows.value.find((item) => workflow_key(item) === saved_key.value)?.error || "");
 // While a saved workflow is fetched (slow through the relay), an empty, inert canvas with its controls shows at once.
 const placeholder = ref({ flow: null, agents: [] });
@@ -59,7 +59,6 @@ const placeholder = ref({ flow: null, agents: [] });
 /** Show SKILL.md: the panel on a wide page, the 工作流 pane when stacked. */
 function show_skill_text() {
   if (stacked.value) pane.value = "skill";
-  else set_skill_open(true);
 }
 
 /** Copy the currently open read-only project workflow into global so the user can edit it. */

@@ -17,7 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from backend.server import DiscussionServer, init_database, without_empty_fields
-from runner import discuss
+from runner import attachment_cache, discuss
 
 # shutdown() waits for the server loop to notice; the default 0.5 s poll made every test end half a second late.
 SERVER_POLL_SECONDS = 0.02
@@ -132,25 +132,38 @@ class CliTests(unittest.TestCase):
         self.assertEqual(destination.read_bytes(), data)
         self.assertTrue(self.cli("attachment", "download", self.room, attachment["id"], "--dest", destination)["reused"])
         args = ("attachment", "download", self.room, attachment["id"])
-        original_dir = Path.cwd()
-        try:
-            os.chdir(self.directory.name)
-            inbox = Path.cwd() / ".codiscuss-inbox"
-            saved = self.cli(*args)
-            path = inbox / attachment["id"] / source.name
-            self.assertEqual(Path(saved["path"]), path)
-            self.assertEqual((inbox / ".gitignore").read_text(encoding="utf-8"), "*\n")
-            self.assertTrue(self.cli(*args)["reused"])
-            incorrect = b"x" * len(data)
-            path.write_bytes(incorrect)
-            self.rejected(args)
-            self.assertEqual(path.read_bytes(), incorrect)
-        finally:
-            os.chdir(original_dir)
+        home = Path(self.directory.name).resolve() / "service"
+        saved = self.cli(*args)
+        path = home / "attachment-cache" / attachment["id"] / source.name
+        self.assertEqual(Path(saved["path"]), path)
+        self.assertTrue(self.cli(*args)["reused"])
+        path.write_bytes(b"x" * len(data))
+        self.assertFalse(self.cli(*args)["reused"])
+        self.assertEqual(path.read_bytes(), data)
+        if self.external:
+            return
+        credential = json.loads(Path(self.room_access[self.room]["Codex"]).read_text(encoding="utf-8"))
+        credential["file_scope"] = {"read": [str(source.parent)], "write": []}
+        readonly = home / "readonly-access.json"
+        readonly.write_text(json.dumps(credential), encoding="utf-8")
+        # Simulate the member not being able to write its own cache: a distinct private service location is used instead.
+        service = home / "instance"
+        with patch.object(self.server, "local_launch", True), patch.object(self.server, "service_home", service):
+            fetched = self.cli(*args, "--access-file", readonly)
+            self.assertEqual(Path(fetched["path"]), service / "attachment-cache" / attachment["id"] / source.name)
+            self.assertEqual(Path(fetched["path"]).read_bytes(), data)
+            self.assertEqual(self.rejected([*args, "--dest", source.parent / "outside-output", "--access-file", readonly])["exit_code"], 2)
+            url = self.base + f"/api/rooms/{self.room}/attachments/{attachment['id']}/cache"
+            request = Request(url, b"{}", headers={"Content-Type": "application/json", "X-Discussion-Token": "invalid-token"})
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(request, timeout=5)
+            self.assertEqual(denied.exception.code, 403)
+            denied.exception.close()
 
     def invoke(self, arguments, stdin=None, environment=None):
         """Run the actual entrypoint with UTF-8 streams and no inherited target."""
-        env = {**os.environ, "DISCUSS_URL": "", "DISCUSS_ACCESS_FILE": "", "DISCUSS_ACCESS": "", **(environment or {})}
+        env = {**os.environ, "DISCUSS_URL": "", "DISCUSS_ACCESS_FILE": "", "DISCUSS_ACCESS": "",
+               "DISCUSS_SERVICE_HOME": str(Path(self.directory.name) / "service"), **(environment or {})}
         return subprocess.run([sys.executable, str(ROOT / "runner" / "discuss.py"), *map(str, arguments)],
                               input=stdin, capture_output=True, text=True, encoding="utf-8",
                               env=env, timeout=10)
@@ -713,6 +726,104 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.rejected([*arguments, "--goal", "不同建房请求"], 1)["http_status"], 409)
         self.assertEqual(self.cli("room", "list", "--submission-id", "unknown-room-request")["rooms"], [])
 
+class AttachmentCacheTests(unittest.TestCase):
+    def test_attachment_cache_reloads_a_stale_site_address_or_port(self):
+        """An ID is no longer reusable when the authorized source changes, but can be downloaded again."""
+        with tempfile.TemporaryDirectory() as folder:
+            identifier = "a" * 32
+            metadata = {"file_name": "sample.bin", "size": 4, "storage": "object"}
+
+            def fetch(site, content):
+                source = attachment_cache.source_key(site, "room", metadata)
+                return attachment_cache.get_cached_attachment(folder, (identifier, source), metadata,
+                                                               lambda path: path.write_bytes(content))
+
+            first = fetch("http://127.0.0.1:8765", b"old1")
+            newer = fetch("http://127.0.0.1:8766", b"new2")
+            self.assertFalse(newer["reused"])
+            self.assertEqual(newer["path"], first["path"])
+            self.assertEqual(Path(newer["path"]).read_bytes(), b"new2")
+            self.assertTrue(fetch("http://localhost:8766", b"bad!").get("reused"))
+
+    def test_attachment_cache_clear_skips_active_tasks_and_in_progress_parts(self):
+        """Clear only owned cache entries that are not in use, accounting for bytes actually present."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            root = home / "attachment-cache"
+            marker = root / ".leases" / ("f" * 32)
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            metadata = {"file_name": "data.bin", "size": 4, "storage": "object"}
+            pinned = attachment_cache.get_cached_attachment(home, ("a" * 32, "site"), metadata,
+                                                           lambda path: path.write_bytes(b"hold"), lease=marker.name)
+            unpinned = attachment_cache.get_cached_attachment(home, ("b" * 32, "site"), metadata,
+                                                             lambda path: path.write_bytes(b"free"))
+            active = "c" * 32
+            with attachment_cache.slot(root, active, 0):
+                staged = root / active / "data.bin.part"
+                staged.parent.mkdir()
+                staged.write_bytes(b"in")
+                self.assertEqual(attachment_cache.cache_inventory(home)["bytes"], 10)
+                result = attachment_cache.cache_inventory(home, clear=True)
+                self.assertEqual((result["bytes"], result["freed_bytes"], result["cleared"], result["skipped"]), (6, 4, 1, 2))
+                self.assertTrue(staged.exists())
+            self.assertTrue(Path(pinned["path"]).exists())
+            self.assertFalse(Path(unpinned["path"]).exists())
+            marker.unlink()
+            self.assertEqual(attachment_cache.cache_inventory(home, clear=True)["freed_bytes"], 6)
+            self.assertEqual(attachment_cache.cache_inventory(home)["files"], 0)
+
+    def test_attachment_cache_evicts_least_recent_unpinned_attachment(self):
+        """Reserve within the limit, preserving a live task's exact cache entry."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            marker = home / "attachment-cache" / ".leases" / ("f" * 32)
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            metadata = {"file_name": "资料.dat", "size": 4, "storage": "object"}
+
+            def put(identifier, lease=None, site="site"):
+                return attachment_cache.get_cached_attachment(home, (identifier * 32, site), metadata,
+                                                            lambda path: path.write_bytes(b"data"), lease=lease, limit=8)
+
+            first = put("a", marker.name)
+            second = put("b")
+            third = put("c")
+            self.assertTrue(Path(first["path"]).exists())
+            self.assertFalse(Path(second["path"]).exists())
+            self.assertTrue(put("c")["reused"])
+            with self.assertRaises(attachment_cache.CacheError):
+                put("a", site="different site")
+            marker.unlink()
+            put("d")
+            self.assertFalse(Path(first["path"]).exists())
+            self.assertTrue(Path(third["path"]).exists())
+
+    def test_attachment_cache_recovers_from_interrupted_transfer(self):
+        """Do not expose an interrupted object as an existing attachment."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            identity = ("a" * 32, "site")
+            metadata = {"file_name": "资料.dat", "size": 4, "storage": "object"}
+            destination = home / "attachment-cache" / identity[0] / metadata["file_name"]
+
+            def interrupted(path):
+                path.with_suffix(".dat.part").write_bytes(b"da")
+                raise KeyboardInterrupt
+
+            with self.assertRaises(KeyboardInterrupt):
+                attachment_cache.get_cached_attachment(home, identity, metadata, interrupted)
+            self.assertFalse(destination.exists())
+            with patch.object(discuss, "build_opener") as opener:
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.read.side_effect = [b"data", b""]
+                download = lambda path: discuss.download_object_attachment(path, {"url": "https://cos.invalid/object", "size": 4}, 1)
+                recovered = attachment_cache.get_cached_attachment(home, identity, metadata, download)
+            self.assertFalse(recovered["reused"])
+            self.assertEqual(destination.read_bytes(), b"data")
+            self.assertFalse(destination.with_suffix(".dat.part").exists())
+
+
 class ProactiveAccessTests(unittest.TestCase):
     def test_a_taken_over_member_is_pointed_at_its_proactive_credential(self):
         """The refusal of an old manual credential names the local file the service wrote for proactive messages."""
@@ -884,9 +995,11 @@ class CliContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             dest = Path(folder) / "expired.bin"
             plan = discuss.RequestPlan(path, download_file=str(dest))
-            for language, expected in (("zh-CN", "已从云空间删除"), ("en", "Deleted from cloud storage")):
+            for language, expected in (("zh-CN", "已删除"), ("en", "Deleted")):
                 with self.subTest(language=language), patch.dict(os.environ, {"CODISCUSS_LANG": language}), \
-                        patch.object(discuss, "attachment_request", return_value={"storage": "object", "cleared_at": "2026-11-27T00:00:00Z"}) as request:
+                        patch.object(discuss, "attachment_request", return_value={
+                            "storage": "object", "expires_at": "2000-11-28T00:00:00Z", "cleared_at": "2000-11-27T00:00:00Z",
+                        }) as request:
                     with self.assertRaises(discuss.CliError) as caught:
                         discuss.send_request(plan, "https://room.test" + path, 3)
                     self.assertEqual(str(caught.exception), expected)
@@ -894,6 +1007,26 @@ class CliContractTests(unittest.TestCase):
                     self.assertEqual(request.call_args.args[0].path, path.removesuffix("/content"))
                     request.assert_called_once()
             self.assertFalse(dest.exists())
+
+    def test_expired_object_attachment_stops_cached_and_explicit_downloads(self):
+        """Show expiry before requesting bytes or reusing an existing copy."""
+        path = f"/api/rooms/abcdef123456/attachments/{'a' * 32}/content"
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "expired.bin"
+            dest.write_bytes(b"existing")
+            for cleared_at in (None, "2000-11-29T00:00:00Z"):
+                meta = {"storage": "object", "expires_at": "2000-11-28T00:00:00+00:00", "cleared_at": cleared_at, "size": 8}
+                for target, language, expected in (("", "zh-CN", "临时文件已过期"), (str(dest), "en", "The temporary file has expired")):
+                    with self.subTest(cleared_at=cleared_at, target=target), patch.dict(os.environ, {"CODISCUSS_LANG": language}), \
+                            patch.object(discuss, "attachment_request", return_value=meta) as request:
+                        plan = discuss.RequestPlan(path, download_file=target)
+                        with self.assertRaises(discuss.CliError) as caught:
+                            discuss.send_request(plan, "https://room.test" + path, 3)
+                        self.assertEqual(str(caught.exception), expected)
+                        self.assertEqual(caught.exception.details["http_status"], 410)
+                        self.assertEqual(request.call_args.args[0].path, path.removesuffix("/content"))
+                        request.assert_called_once()
+            self.assertEqual(dest.read_bytes(), b"existing")
 
     def test_room_and_state_reads_keep_the_reason_a_field_was_withheld(self):
         """必 4: `field_notes` from the service survives the CLI projection, so hidden is not shown as empty."""

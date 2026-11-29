@@ -9,7 +9,6 @@ import { flow_in_use } from "../runner/workflow_flow.mjs";
 import { t } from "./i18n.js";
 
 const COMMANDS_FILE = "commands.json";
-const SKILL_OPEN_KEY = "codiscuss.workflow_skill_open";
 const STACKED_QUERY = "(max-width: 760px), (pointer: coarse) and (orientation: portrait)";
 const NEW_SKILL = "写下主持人怎么组织这个工作流：每一步找哪位成员、交回什么、怎么验收。";
 const NEW_SUB_SKILL = "写下主线之外什么时候用这个子工作流，以及主持人怎么组织它：每一步找哪位成员、交回什么、怎么验收。";
@@ -197,17 +196,10 @@ function create_library({ view, bridge }) {
   // The hidden file inputs, registered by the workspace that renders them; `skill_request` asks the page to show SKILL.md.
   const inputs = { zip: null, folder: null };
   const skill_request = ref(0);
-  // Whether the docked SKILL.md side panel is open (remembered in this browser) and whether the viewport stacks canvas/SKILL.md.
-  let saved_skill_open = true;
-  try { saved_skill_open = localStorage.getItem(SKILL_OPEN_KEY) !== "0"; } catch { /* storage blocked */ }
-  const skill_open = ref(saved_skill_open);
+  // Whether the viewport stacks canvas/SKILL.md; on a wide page SKILL.md is always docked on the right (#16885).
   const stacked_media = typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia(STACKED_QUERY) : null;
   const stacked = ref(Boolean(stacked_media?.matches));
   stacked_media?.addEventListener("change", (event) => { stacked.value = event.matches; });
-  function set_skill_open(open) {
-    skill_open.value = Boolean(open);
-    try { localStorage.setItem(SKILL_OPEN_KEY, skill_open.value ? "1" : "0"); } catch { /* storage blocked */ }
-  }
   // While a freshly mounted canvas fills itself in, nothing counts as unsaved.
   const settling = ref(false);
   const dirty = computed(() => Boolean(draft.value) && !draft_readonly.value && !(saved_id.value && settling.value)
@@ -820,7 +812,7 @@ function create_library({ view, bridge }) {
     canvas_key, scope, subs, current, reserved, open_scope, enter_sub, add_sub, remove_sub,
     commands_allowed, busy, loading, failure, pending_items, retry: () => retry_read?.(),
     deleting, deleting_label, leaving, renaming, rename_text, inputs,
-    skill_request, skill_open, set_skill_open, stacked, dirty, add_items,
+    skill_request, stacked, dirty, add_items,
     guard, discard, select, create_blank, close_page, on_zip, on_folder, save,
     remove, move_workflow, copy_workflow, item_menu, start_rename, commit_rename,
   };

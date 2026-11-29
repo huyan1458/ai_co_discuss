@@ -130,7 +130,8 @@ test('Claude, Codex and Pi report the latest input context and observed limits',
     assert.equal(options.headers.Authorization, 'Bearer fixture');
     return Response.json({ balance_infos: [{ total_balance: '23.50', currency: 'CNY' }] });
   };
-  assert.deepEqual(await account_quota(profile, { home, fetch_impl }), { windows: [], balance: { amount: '23.50', currency: 'CNY' } });
+  assert.deepEqual(await account_quota(profile, { home, fetch_impl }),
+    { windows: [], label: 'DeepSeek', balance: { amount: '23.50', currency: 'CNY' } });
 });
 
 test('Codex reads account limits over stdio without opening a conversation', async () => {
@@ -475,35 +476,48 @@ test('woken messages bring their attachments: local copies by placeholder, image
   const image = Buffer.from('89504e470d0a1a0a', 'hex'), sha = data => createHash('sha256').update(data).digest('hex');
   const files = [{ id: 'a'.repeat(32), file_name: 'shot.png', content_type: 'image/png', size: image.length, sha256: sha(image) },
     { id: 'b'.repeat(32), file_name: 'notes.pdf', content_type: 'application/pdf', size: 3, sha256: sha('bad') },
-    { id: 'c'.repeat(32), file_name: 'large.png', content_type: 'image/png', size: 104857600, storage: 'object', stored: true }];
+    { id: 'c'.repeat(32), file_name: 'large.png', content_type: 'image/png', size: image.length, storage: 'object', stored: true },
+    { id: 'd'.repeat(32), file_name: 'oversize.zip', content_type: 'application/zip', size: 2 * 1024 ** 3 + 1, storage: 'object', stored: true }];
   const requested = [];
   const server = createServer((request, response) => {
     const url = new URL(request.url, 'http://local');
     if (url.pathname.endsWith('/attachments')) return response.end(JSON.stringify({ attachments: url.searchParams.get('message_id') === '9' ? files : [] }));
     requested.push(url.pathname);
+    if (url.pathname === '/cos') {
+      assert.equal(request.headers['x-discussion-token'], undefined);
+      return response.end(image);
+    }
+    if (url.searchParams.get('link') === '1') {
+      assert.ok(request.headers['x-discussion-token']);
+      return response.end(JSON.stringify({ url: `http://127.0.0.1:${server.address().port}/cos`, size: image.length }));
+    }
     response.end(url.pathname.includes('a'.repeat(32)) ? image : Buffer.from('pdf'));
   });
   await listen_local(server);
   t.after(() => server.close());
   const { config } = task_fixture(t);
   config.site = `http://127.0.0.1:${server.address().port}`;
+  config.api_home = join(config.directory, 'service');
   // An API member's model reads images only when the owner says so on its card.
-  config.participants = { Claude: { adapter: 'claude' }, Agy: { adapter: 'antigravity_cli' },
+  config.participants = { Claude: { adapter: 'claude', project_access: 'read' }, Agy: { adapter: 'antigravity_cli' },
     Vision: { adapter: 'api', model: 'm', api_protocol: 'chat', image_input: 'image' }, Text: { adapter: 'api', model: 'm', api_protocol: 'chat' } };
   config.members = Object.fromEntries(Object.keys(config.participants).map(name => [name, { token: name[0].repeat(32) }]));
   const execution = { id: 4, read_until: 0, requests: [{ id: 1, message_id: 9, purpose: 'ask' }] };
   const attachments = await request_attachments(config, execution);
   assert.deepEqual(attachments.map(item => [item.placeholder, Boolean(item.path), Boolean(item.error)]),
-    [['[图片 #1]', true, false], ['[文件 #2]', false, true], ['[图片 #3]', false, false]]);
-  assert.equal(requested.length, 2, 'object storage bytes do not pass through the runner');
+    [['[图片 #1]', true, false], ['[文件 #2]', false, true], ['[图片 #3]', true, false], ['[文件 #4]', false, true]]);
+  assert.equal(requested.length, 4);
   assert.deepEqual(readFileSync(attachments[0].path), image);
+  assert.deepEqual(readFileSync(attachments[2].path), image);
   const task = name => free_task_files(config, { name }, execution, {}, { attachments });
   const claude = task('Claude'), agy = task('Agy');
   assert.match(claude.prompt, /#9 \[图片 #1\] shot\.png：本机副本 .+shot\.png/);
-  assert.match(claude.prompt, /#9 \[文件 #2\] notes\.pdf：未能取到本机副本.+attachment download/);
-  assert.match(claude.prompt, /large\.png（104857600 字节.+attachment download room c{32}.*\.codiscuss-inbox/);
-  const command = JSON.parse(readFileSync(claude.task_path, 'utf8')).attachments[2].download_command;
-  assert.match(command, /attachment download room c{32}/);
+  assert.match(claude.prompt, /notes\.pdf.+未能取到本机副本.+attachment download/);
+  assert.match(claude.prompt, /large\.png：本机副本 .+attachment-cache/);
+  assert.match(claude.prompt, /oversize\.zip.+2 GiB.+attachment download/);
+  assert.ok(claude.extra_directories.some(entry => entry.access === 'read' && entry.path === dirname(attachments[2].path)));
+  const command = JSON.parse(readFileSync(claude.task_path, 'utf8')).attachments[3].download_command;
+  assert.match(command, /attachment download room d{32}/);
   assert.doesNotMatch(command, /--dest/);
   assert.doesNotMatch(claude.prompt, /简单消息可跳过技能/);
   assert.deepEqual(claude.images.map(item => item.path), [attachments[0].path]);
@@ -516,14 +530,50 @@ test('woken messages bring their attachments: local copies by placeholder, image
   assert.deepEqual(content.map(block => block.type), ['text', 'image']);
   assert.equal(content[1].source.data, image.toString('base64'));
   assert.equal(JSON.parse(claude_input('看图', [{ ...claude.images[0], size: 4_000_000 }])).message.content.length, 1);
-  config.cwd = config.directory;
-  const cloud_inbox = join(config.cwd, '.codiscuss-inbox', files[2].id);
-  mkdirSync(cloud_inbox, { recursive: true });
-  writeFileSync(join(cloud_inbox, 'large.png'), image);
-  attachments[2].size = image.length;
-  const reused = task('Claude');
+  const next = await request_attachments(config, { ...execution, id: 5 });
+  assert.equal(next[2].path, attachments[2].path);
+  assert.equal(requested.filter(path => path === '/cos').length, 1);
+  const reused = free_task_files(config, { name: 'Claude' }, execution, {}, { attachments: next });
   assert.match(reused.prompt, /large\.png：已在 .+large\.png/);
   assert.equal(reused.images.length, 1, 'the reused cloud copy is not inlined into the model prompt');
+});
+
+test('attachment cache admin CLI reports and clears only the selected account', async t => {
+  const { admin_cli } = await import('../runner/admin_cli.mjs');
+  const { create_panel } = await import('../runner/admin_panel.mjs');
+  const { account_home, add_account, instance_home } = await import('../gateway/gateway.mjs');
+  const data = mkdtempSync(join(tmpdir(), 'codiscuss-admin-cache-'));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  writeFileSync(join(data, 'local-settings.json'), JSON.stringify({ hosting: true }));
+  add_account(data, 'demo');
+  t.after(() => rmSync(account_home(data, 'demo'), { recursive: true, force: true }));
+  const hosted = instance_home(data, 'demo');
+  const seed = (home, bytes) => {
+    const folder = join(home, 'attachment-cache', 'a'.repeat(32));
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'file'), Buffer.alloc(bytes));
+  };
+  seed(data, 4); seed(hosted, 8);
+  let isolated = false;
+  const isolated_calls = [];
+  const { api } = create_panel({ data, port: 0, key: '', ops: {
+    storage_isolated: name => name === 'demo' && isolated,
+    account_env: (owner, account, action, input) => { isolated_calls.push({ owner, account, action, input }); return { bytes: 0 }; },
+  } });
+  const admin = (...args) => admin_cli(['storage', 'cache', '--data', data, ...args], {
+    client: async () => (route, body) => api(body === undefined ? 'GET' : 'POST', '/api/' + route, body), print: () => {},
+  });
+  assert.equal((await api('GET', '/api/storage')).attachment_cache.bytes, 4);
+  assert.equal((await admin()).bytes, 4);
+  assert.equal((await admin('--account', 'demo')).bytes, 8);
+  assert.equal((await admin('clear', '--account', 'demo')).freed_bytes, 8);
+  assert.equal((await admin('--account', 'demo')).bytes, 0);
+  assert.equal((await admin()).bytes, 4);
+  await assert.rejects(admin('clear', '--account', 'missing'));
+  assert.equal((await admin('clear')).freed_bytes, 4);
+  isolated = true;
+  await api('POST', '/api/accounts/demo/storage/cache/clear', { home: data });
+  assert.deepEqual(isolated_calls, [{ owner: data, account: 'demo', action: 'attachment-cache', input: { home: hosted, clear: true } }]);
 });
 
 test('object storage admin CLI uses panel routes and never returns the key', async t => {
@@ -557,13 +607,13 @@ test('object storage admin CLI uses panel routes and never returns the key', asy
     client: async () => (route, body) => api(body === undefined ? 'GET' : 'POST', '/api/' + route, body),
     print: output => assert.ok(!output.includes(key)),
   });
-  const empty = { configured: false, base_url: '', api_key_ref: '', managed: false, retention_days: 0, quota_mib: 10240, object_threshold_mib: 20 };
+  const empty = { configured: false, base_url: '', api_key_ref: '', managed: false, retention_days: 7, quota_mib: 10240, object_threshold_mib: 20 };
   assert.deepEqual(await admin(), { ...empty, object_threshold_mib: policy.min_mib });
   assert.deepEqual(await admin('--account', 'demo'), { ...empty, object_threshold_mib: policy.min_mib });
   save_attachment_limit(data, 35);
   assert.deepEqual(await admin(), empty);
   assert.deepEqual(await admin('--retention-days', '1'), { ...empty, retention_days: 1 });
-  await assert.rejects(admin('--retention-days', '1.5'));
+  for (const invalid of ['0', '91', '1.5']) await assert.rejects(admin('--retention-days', invalid));
   const owner = await admin('--url', url, '--key-file', key_file);
   assert.deepEqual(owner, { ...empty, configured: true, base_url: url, api_key_ref: owner.api_key_ref, retention_days: 1 });
   assert.deepEqual(await admin('--account', 'demo'), empty);
@@ -571,20 +621,19 @@ test('object storage admin CLI uses panel routes and never returns the key', asy
   await assert.rejects(api('POST', '/api/storage/object', { base_url: url }));
   const hosted_key = 'hosted-stub-key-not-for-output';
   writeFileSync(key_file, hosted_key);
-  const hosted = await admin('--account', 'demo', '--url', url, '--key-file', key_file, '--retention-days', '30', '--quota-mib', '128', '--threshold-mib', '29');
+  const hosted = await admin('--account', 'demo', '--url', url, '--key-file', key_file, '--retention-days', '90', '--quota-mib', '128', '--threshold-mib', '29');
   assert.match(hosted.api_key_ref, /^[a-f0-9-]{36}$/i);
   assert.notEqual(hosted.api_key_ref, owner.api_key_ref);
-  assert.deepEqual(hosted, { ...empty, configured: true, base_url: url, api_key_ref: hosted.api_key_ref, managed: true, retention_days: 30, quota_mib: 128, object_threshold_mib: 29 });
+  assert.deepEqual(hosted, { ...empty, configured: true, base_url: url, api_key_ref: hosted.api_key_ref, managed: true, retention_days: 90, quota_mib: 128, object_threshold_mib: 29 });
   assert.deepEqual(JSON.parse(readFileSync(join(hosted_home, 'object-storage-settings.json'), 'utf8')),
-    { mode: 'own', base_url: url, api_key_ref: hosted.api_key_ref, retention_days: 30, object_threshold_mib: 29 });
+    { mode: 'own', provider: 'resource_center', base_url: url, api_key_ref: hosted.api_key_ref, retention_days: 90, object_threshold_mib: 29 });
   assert.equal(JSON.parse(readFileSync(object_quota_path(data, 'demo'), 'utf8')), 128);
   await assert.rejects(account_object_storage(hosted_home, { quota_mib: 99999 }));
   const hosted_path = '/api/accounts/demo/object-storage';
-  for (const retention_days of [-1, 31, 2.5, '7', null]) await assert.rejects(api('POST', hosted_path, { retention_days }));
+  for (const retention_days of [-1, 0, 91, 2.5, '7', null]) await assert.rejects(api('POST', hosted_path, { retention_days }));
   for (const quota_mib of [0, 1048577, 2.5, '128', null]) await assert.rejects(api('POST', hosted_path, { quota_mib }));
   for (const object_threshold_mib of [0, 36, 2.5, '29', null]) await assert.rejects(api('POST', hosted_path, { object_threshold_mib }));
   assert.deepEqual(await api('GET', hosted_path), hosted);
-  assert.deepEqual(await admin('--account', 'demo', '--retention-days', '0'), { ...hosted, retention_days: 0 });
   const [listed] = await api('GET', '/api/accounts/demo/keys');
   assert.equal(listed.object_storage, true);
   assert.deepEqual(await admin('--test'), { ok: true });
@@ -595,8 +644,10 @@ test('object storage admin CLI uses panel routes and never returns the key', asy
   assert.deepEqual(await admin(), owner);
   assert.deepEqual(await admin('--clear'), empty);
   await assert.rejects(admin('--test'));
-  writeFileSync(join(data, 'object-storage-settings.json'), JSON.stringify({ retention_days: 31 }));
-  assert.deepEqual(await admin(), empty);
+  for (const retention_days of [0, 91]) {
+    writeFileSync(join(data, 'object-storage-settings.json'), JSON.stringify({ retention_days }));
+    assert.deepEqual(await admin(), empty);
+  }
 });
 
 test('cloud file admin panel and CLI use the selected instance for trash, restore and purge', async t => {
@@ -616,7 +667,7 @@ test('cloud file admin panel and CLI use the selected instance for trash, restor
       const raw = Buffer.concat(chunks).toString(), payload = raw ? JSON.parse(raw) : null;
       calls.push([account, request.method, request.url, payload]);
       let result = inventory;
-      if (request.url.endsWith('/content?link=1')) result = link(account);
+      if (request.url.endsWith('/content?link=1&download=1')) result = link(account);
       else if (request.url.endsWith('?folder=trash')) result = account === 'demo' ? trash : inventory;
       else if (request.url.endsWith('/delete')) result = payload.permanent ? { cleared: [id] } : { trashed: [id] };
       else if (request.url.endsWith('/restore')) result = { restored: payload.ids ?? payload.folder_ids };
@@ -652,8 +703,8 @@ test('cloud file admin panel and CLI use the selected instance for trash, restor
   assert.deepEqual(await admin('delete', id, '--purge', '--account', 'demo'), { cleared: [id] });
   assert.deepEqual(calls, [
     ['owner', 'GET', '/api/rooms/cloud-attachments', null],
-    ['owner', 'GET', `/api/rooms/cloud-attachments/${id}/content?link=1`, null],
-    ['demo', 'GET', `/api/rooms/cloud-attachments/${id}/content?link=1`, null],
+    ['owner', 'GET', `/api/rooms/cloud-attachments/${id}/content?link=1&download=1`, null],
+    ['demo', 'GET', `/api/rooms/cloud-attachments/${id}/content?link=1&download=1`, null],
     ['owner', 'POST', '/api/rooms/cloud-attachments/delete', { ids: [id], permanent: false }],
     ['demo', 'POST', '/api/rooms/cloud-attachments/delete', { ids: [id], permanent: false }],
     ['owner', 'GET', '/api/rooms/cloud-attachments?folder=trash', null],

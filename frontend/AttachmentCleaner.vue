@@ -162,7 +162,7 @@ defineExpose({ reload });
   <div class="attachment-cleaner">
     <template v-if="cloud">
       <p class="cleaner-usage"><template v-if="usage.quota_mib">{{ t("云空间已用 {used} / 上限 {quota}", { used: format_storage_bytes(usage.used_bytes), quota: format_storage_bytes(usage.quota_mib * MIB) }) }}</template><USkeleton v-else-if="loading" class="h-4 w-40" /></p>
-      <p class="cleaner-note">{{ t("删除的网盘文件先进回收站，30 天内可以在文件页的“云空间”里还原；房间附件和传输暂存会立即彻底删除，消息仍在，附件卡片标“已从云空间删除”。") }}</p>
+      <p class="cleaner-note">{{ t("删除的云盘文件先进回收站，30 天内可以在文件页的“云空间”里还原；临时文件会立即彻底删除，消息仍在，附件卡片标“已删除”。") }}</p>
     </template>
     <p v-else class="cleaner-note">{{ t("清理后消息仍在，附件卡片保留文件名、大小和图片缩略图并标“已清理”，原文件无法再打开或下载，成员也读不到；此操作无法撤销。") }}</p>
     <input v-if="search" v-model="query" type="search" class="cleaner-search" :placeholder="t('按名称搜索')" :aria-label="t('按名称搜索')">

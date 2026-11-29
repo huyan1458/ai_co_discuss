@@ -4,7 +4,7 @@ import { file_preview, file_size, file_type, folder_listings, modified_time, sho
 import { t } from './i18n.js';
 import ProjectFileThumbnail from "./ProjectFileThumbnail.vue";
 import CloudShares from "./CloudShares.vue";
-import { name_problem, selection_blocks, use_cloud_drive, walk_dropped } from "./cloud-drive.js";
+import { expiry_of, name_problem, selection_blocks, use_cloud_drive, walk_dropped } from "./cloud-drive.js";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import TransferList from "./TransferList.vue";
 import { clear_transfer, run_each, transfer } from "./transfers.js";
@@ -181,7 +181,9 @@ function cloud_file_menu(file) {
     ...(can.rename ? [{ label: t("重命名"), icon: "i-lucide-pencil", onSelect: () => start_naming("cloud-rename", file) }] : []),
     ...(can.move ? [{ label: t("移动"), icon: "i-lucide-folder-input", onSelect: () => open_cloud_move([file], []) }] : []),
     ...(can.delete ? [{ label: t("删除"), icon: "i-lucide-trash-2", color: "error", onSelect: () => cloud.remove([file], []) }] : []),
+    ...(can.keep ? [{ label: t("转存到云盘"), icon: "i-lucide-cloud-upload", onSelect: () => keep_in_drive(file) }] : []),
     ...(can.share ? [{ label: t("分享"), icon: "i-lucide-link", onSelect: () => { cloud_sharing.value = file; } }] : []),
+    ...(can.keep ? [{ label: t("转存到云盘并分享"), icon: "i-lucide-link", onSelect: () => keep_in_drive(file, true) }] : []),
     ...(can.land ? [{ label: t("取回到项目"), icon: "i-lucide-folder-down", onSelect: () => land_from_cloud(file) }] : []),
   ]];
 }
@@ -203,6 +205,16 @@ function open_cloud_file(file) {
   else cloud.download([file]);
 }
 const cloud_sharing = ref(null);
+
+/**
+ * Copy a temporary file (a message's large attachment) to the drive, on the cloud side; with `share`, open the sharing
+ * dialog on the copy once it is made, a temporary file not being shared itself (user 2026-11-29, #16913, #16914).
+ */
+async function keep_in_drive(file, share = false) {
+  const copy = await bridge.save_attachment_to_cloud({ room_id: file.room_id, id: file.id, file_name: file.file_name });
+  cloud.reload();
+  if (share && copy?.id) cloud_sharing.value = { ...copy, file_name: copy.file_name || file.file_name };
+}
 // The folder picker of a move: the items moving and the folder being looked into.
 const cloud_moving = ref(null);
 async function open_cloud_move(files, folders) {
@@ -551,10 +563,10 @@ async function follow_cloud_task(task_id, on_progress = () => {}) {
     await new Promise((resolve) => setTimeout(resolve, CLOUD_POLL_MS));
     // Followed on after this view closes too: the transfer list belongs to the whole page.
     const state = await bridge.project_cloud_status(task_id);
-    if (state.status === "failed") throw new Error(state.error_text?.template ? t(state.error_text.template, state.error_text.params) : state.error || t('存到云空间失败'));
+    if (state.status === "failed") throw new Error(state.error_text?.template ? t(state.error_text.template, state.error_text.params) : state.error || t('转存到云盘失败'));
     if (state.status === "completed") return state;
     on_progress(Math.min(0.99, Number(state.progress) || 0));
-    if (Date.now() - started > CLOUD_POLL_LIMIT_MS) throw new Error(t('存到云空间超时，请稍后在云空间里查看是否已完成'));
+    if (Date.now() - started > CLOUD_POLL_LIMIT_MS) throw new Error(t('转存到云盘超时，请稍后在云空间里查看是否已完成'));
   }
 }
 
@@ -568,7 +580,7 @@ async function save_to_cloud(entry) {
     task(task_id);
     return follow_cloud_task(task_id, progress);
   });
-  if (outcome.ok) bridge.notify("info", t('“{name}”已存到云空间', { name: entry.name }));
+  if (outcome.ok) bridge.notify("info", t('“{name}”已转存到云盘', { name: entry.name }));
 }
 
 // A cloud space attachment waiting to be landed in a project: it goes into the folder open when "放到这里" is pressed.
@@ -618,11 +630,12 @@ async function remove_root(item) {
 /** The menu of one row. */
 function entry_menu(entry) {
   const items = [];
+  // Cloud before download, as everywhere both appear (user 2026-11-28, #16858).
+  if (view.value.object_storage && ["file", "directory"].includes(entry.kind)) {
+    items.push({ label: t('转存到云盘'), icon: "i-lucide-cloud-upload", onSelect: () => save_to_cloud(entry) });
+  }
   if (entry.kind === "file") items.push({ label: t('下载'), icon: "i-lucide-download", onSelect: () => download(entry) });
   if (entry.kind === "directory") items.push({ label: t('下载文件夹'), icon: "i-lucide-download", onSelect: () => download_folder(entry) });
-  if (view.value.object_storage && ["file", "directory"].includes(entry.kind)) {
-    items.push({ label: t('存到云空间'), icon: "i-lucide-cloud-upload", onSelect: () => save_to_cloud(entry) });
-  }
   items.push({ label: t('重命名'), icon: "i-lucide-pencil", onSelect: () => start_naming("rename", entry) });
   items.push({ label: t('复制'), icon: "i-lucide-copy", onSelect: () => take(entry, "copy") });
   items.push({ label: t('剪切'), icon: "i-lucide-scissors", onSelect: () => take(entry, "move") });
@@ -1061,7 +1074,7 @@ function open_entry(entry) {
           <div v-for="folder in cloud.folders.value" :key="`d:${folder.id}`" class="project-file-tile" :class="{ 'is-chosen': selected.has(cloud_key(folder, true)) }">
             <input v-if="!folder.readonly" type="checkbox" class="project-tile-check" :checked="selected.has(cloud_key(folder, true))" :aria-label="t('选择 {name}', { name: folder.name })" @change="toggle_chosen(cloud_key(folder, true))">
             <button type="button" :disabled="cloud.in_trash.value" :title="folder.name" @click="navigate(() => show_cloud(folder.id))">
-              <span class="project-cloud-tile-icon"><UIcon name="i-lucide-folder" class="project-file-icon is-folder" /></span>
+              <span class="project-cloud-tile-icon"><UIcon :name="folder.id === 'temp' ? 'i-lucide-folder-clock' : 'i-lucide-folder'" class="project-file-icon is-folder" /></span>
               <span class="project-file-tile-name">{{ folder.name }}<small v-if="folder.readonly" class="project-cloud-readonly">{{ t('只读') }}</small></span>
             </button>
             <span v-if="cloud_folder_menu(folder)[0].length" class="project-file-more project-file-tile-menu">
@@ -1091,7 +1104,7 @@ function open_entry(entry) {
             <div v-for="folder in cloud.folders.value" :key="`d:${folder.id}`" class="project-file-row" :class="{ 'is-chosen': selected.has(cloud_key(folder, true)) }">
               <span class="project-file-check"><input v-if="!folder.readonly" type="checkbox" :checked="selected.has(cloud_key(folder, true))" :aria-label="t('选择 {name}', { name: folder.name })" @change="toggle_chosen(cloud_key(folder, true))"></span>
               <button type="button" class="project-file-name" :disabled="cloud.in_trash.value" :title="folder.name" @click="navigate(() => show_cloud(folder.id))">
-                <UIcon name="i-lucide-folder" class="project-file-icon is-folder" /><span>{{ folder.name }}</span><small v-if="folder.readonly" class="project-cloud-readonly">{{ t('只读') }}</small>
+                <UIcon :name="folder.id === 'temp' ? 'i-lucide-folder-clock' : 'i-lucide-folder'" class="project-file-icon is-folder" /><span>{{ folder.name }}</span><small v-if="folder.readonly" class="project-cloud-readonly">{{ t('只读') }}</small>
               </button>
               <span class="project-file-size"></span>
               <span class="project-file-actions">
@@ -1111,7 +1124,9 @@ function open_entry(entry) {
               </button>
               <span class="project-file-size">{{ file_size(file.size) }}</span>
               <span class="project-file-actions">
-                <time :datetime="file.trashed_at || file.updated_at || file.created_at">{{ modified_time(file.trashed_at || file.updated_at || file.created_at) }}</time>
+                <span v-if="!cloud.in_trash.value && expiry_of(file.expires_at)" class="project-cloud-expiry" :class="`is-${expiry_of(file.expires_at).tone}`" :title="file.expires_at">
+                  <UIcon name="i-lucide-clock" />{{ expiry_of(file.expires_at).text }}</span>
+                <time v-else :datetime="file.trashed_at || file.updated_at || file.created_at">{{ modified_time(file.trashed_at || file.updated_at || file.created_at) }}</time>
                 <span class="project-file-more">
                   <UDropdownMenu :items="cloud_file_menu(file)" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
                     <UButton icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="xs" :aria-label="t('{value1} 的操作', { value1: file.file_name })" />
@@ -1128,7 +1143,7 @@ function open_entry(entry) {
           </p>
         </div>
         <footer v-if="cloud.listing.value" class="project-files-footer">
-          <span>{{ t('{value1} 项', { value1: cloud.folders.value.length + cloud.files.value.length }) }}<template v-if="cloud.in_trash.value"> · {{ t('回收站里的文件保留 30 天，仍占用空间') }}</template></span>
+          <span>{{ t('{value1} 项', { value1: cloud.folders.value.length + cloud.files.value.length }) }}<template v-if="cloud.in_trash.value"> · {{ t('回收站里的文件保留 30 天，仍占用空间') }}</template><template v-else-if="cloud.in_temp.value"> · {{ t('这里的文件到期后自动删除。想长期保留，选“转存到云盘”。') }}</template></span>
         </footer>
       </template>
 
@@ -1247,6 +1262,9 @@ function open_entry(entry) {
 .project-cloud-side { display: flex; flex-shrink: 0; gap: 10px; align-items: center; padding-right: 10px; }
 .project-cloud-search { width: 180px; padding: 3px 8px; color: inherit; font: inherit; font-size: 12px; background: transparent; border: 1px solid var(--ui-border); border-radius: 6px; }
 .project-cloud-usage { width: 16ch; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--ui-text-muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.project-cloud-expiry { display: inline-flex; gap: 4px; align-items: center; color: var(--ui-text-dimmed); font-size: 12px; white-space: nowrap; }
+.project-cloud-expiry.is-today { color: var(--ui-warning); }
+.project-cloud-expiry.is-expired { color: var(--ui-text-dimmed); text-decoration: line-through; }
 .project-cloud-readonly { flex-shrink: 0; margin-left: 6px; padding: 0 6px; color: var(--ui-text-muted); font-size: 11px; border: 1px solid var(--ui-border); border-radius: 999px; }
 .project-cloud-thumb { width: 18px; height: 18px; flex-shrink: 0; object-fit: cover; border-radius: 3px; }
 .project-cloud-tile-icon { display: grid; place-items: center; width: 100%; aspect-ratio: 4 / 3; }

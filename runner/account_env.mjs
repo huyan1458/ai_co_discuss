@@ -29,6 +29,8 @@ import { dirname, join, resolve } from 'node:path';
 
 import { SKILLS, install_skills, install_workflows, remove_legacy_skills, shipped_workflows } from './discussion_skills.mjs';
 import { workflow_directory } from './workflows.mjs';
+import { manage_attachment_cache } from './attachment_cache.mjs';
+import { local_settings } from './discussion_setup.mjs';
 
 const HOME = homedir();
 const SKILLS_DIR = join(HOME, '.agents', 'skills');
@@ -195,7 +197,8 @@ async function main() {
   const request = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
   // The job folder is the owner's; the request goes when the owner removes it.
   try { rmSync(path, { force: true }); } catch { /* removed with the job folder */ }
-  const run = { init, status, skills: () => skills(job, request), prompt, site, direct }[action];
+  const run = { init, status, skills: () => skills(job, request), prompt, site, direct,
+    'attachment-cache': ({ home, clear }) => manage_attachment_cache(home, clear === true, local_settings(home).python) }[action];
   if (!run) throw new Error(`未知操作：${action}`);
   process.stdout.write(`${JSON.stringify(await run(request))}\n`);
 }

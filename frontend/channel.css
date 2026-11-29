@@ -23,7 +23,7 @@
      amber waits for the user, blue new results, green running with nothing to look at, grey idle; breathing means running. */
   --status-error: #f05252;
   --status-waiting: #e5a50a;
-  --status-new: #2f81f7;
+  --status-new: #1d4ed8;
   --status-running: #22c55e;
   --status-idle: var(--ui-text-dimmed);
   --status-dot: 7px;
@@ -67,12 +67,6 @@ html[data-theme^="channel"] .channel-icon-button { width: 32px; height: 32px; pa
 html[data-theme^="channel"] .channel-icon-button:hover { background: var(--channel-ghost-hover); color: #f2f3f5; }
 html[data-theme^="channel"] .channel-icon-button > [class*="icon"] { width: 19px; height: 19px; }
 html[data-theme^="channel"] .channel-panel-toggle { flex-shrink: 0; }
-html[data-theme^="channel"] .channel-workflow-skill-toggle { height: 30px; padding: 0 10px; gap: 6px; border: 1px solid #ffffff14; border-radius: 6px; background: transparent; color: #b7bec8; font-size: 12px; font-weight: 500; white-space: nowrap; transition: background .12s, border-color .12s, color .12s; }
-html[data-theme^="channel"] .channel-workflow-skill-toggle > [class*="icon"] { width: 15px; height: 15px; }
-html[data-theme^="channel"] .channel-workflow-skill-toggle:hover { background: var(--channel-ghost-hover); border-color: #ffffff24; color: #f2f3f5; }
-html[data-theme^="channel"] .channel-workflow-skill-toggle[aria-pressed="true"] { background: #5865f226; border-color: #8791ff4d; color: #dfe2ff; }
-html[data-theme^="channel"] .channel-workflow-skill-toggle[aria-pressed="true"] > [class*="icon"] { color: var(--channel-accent); }
-html[data-theme^="channel"] .channel-workflow-skill-toggle[aria-pressed="true"]:hover { background: #5865f238; border-color: #8791ff6e; color: #f2f3f5; }
 
 /* Channel navigation and a persistent current-identity footer. */
 .channel-sidebar { min-height: 0; display: flex; flex-direction: column; background: #202127; border-right: 1px solid #16171b; }
@@ -209,6 +203,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-room-name { display: flex; align-items: baseline; }
 .channel-room-name > span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 /* A pinned room keeps its place; only a pin after the message count sets it apart, so titles stay aligned (user 2026-11-25, #10598, #10639, #10656). */
+.channel-room-name > .channel-room-expiring { flex-shrink: 0; align-self: center; width: 12px; height: 12px; min-width: 12px; margin-left: 4px; color: var(--ui-text-dimmed); }
 .channel-room-name > .channel-room-pin { flex-shrink: 0; align-self: center; width: 12px; height: 12px; min-width: 12px; margin-left: 4px; color: #939dff; transform: rotate(45deg); }
 .channel-room-count { flex-shrink: 0; margin-left: .45em; color: var(--ui-text-dimmed); opacity: .55; font-weight: 400; font-size: .75em; font-variant-numeric: tabular-nums; }
 /* A room MOSS opened leads its name with MOSS's small picture; a task room with a task glyph instead, its words on hover.
@@ -435,6 +430,10 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-header-context > span { color: #656d7b; }
 .channel-header-scope { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .channel-header-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+/* MOSS's windows as tabs in the title's place where the window list does not fit (#16829): the row takes what the title
+   took, scrolls sideways inside it, and leaves the icons at the end where they were. */
+.channel-moss-tabs { display: flex; flex: 1 1 auto; min-width: 0; }
+.channel-moss-tabs > * { flex: 1 1 auto; min-width: 0; }
 .channel-search { display: flex; align-items: center; flex-shrink: 0; }
 .channel-search-input { width: 190px; }
 .channel-search-input input { height: 29px; padding-right: 30px; font-size: 12px; color: #d3d8e1; background: #1e1f24; border: 1px solid transparent; border-radius: 5px; box-shadow: none; }
@@ -1447,7 +1446,11 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-title { grid-column: 2; grid-row: 1; max-width: none; }
   .channel-header-actions { grid-column: 3; grid-row: 1; min-width: 0; max-width: 52vw; margin-left: 0; gap: 3px; }
   .channel-info-button { grid-column: 4; grid-row: 1; }
+  .channel-header:has(> .channel-moss-tabs) { grid-template-columns: 36px minmax(0, 1fr) auto; }
+  .channel-moss-tabs { grid-column: 2; grid-row: 1; }
   .channel-title-icon, .channel-search { display: none; }
+  /* Phone: the open find bar is its own panel across the whole top, over the title row and tabs. */
+  .channel-header .channel-find.is-open { top: 0; right: 0; left: 0; max-width: none; padding: 8px 10px; border-width: 0 0 1px; border-radius: 0; }
   .channel-work-status { max-width: 132px; padding: 0 6px; }
   .channel-tabbar { display: flex; height: 36px; padding-inline: 8px; }
   .channel-tabs [data-slot="list"] { padding-block: 3px; }
@@ -1468,6 +1471,8 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-composer-dock { grid-column: 1 / -1; }
   .channel-filter-summary { padding: 6px 16px; font-size: 11px; }
   .channel-transcript { padding-top: 2px; }
+  /* Phone: the last card's own margin is the gap above the composer; the desktop's extra 28px read as a blank band (#16825). */
+  .channel-conversation .channel-transcript { padding-bottom: calc(var(--channel-composer-height, 0px) + var(--visual-tail-space, 0px)); }
   .channel-date-divider { padding: 12px 16px; }
   .channel-message { margin: 0 8px 14px !important; padding: 14px 15px 16px !important; }
   .channel-locate.is-outside { margin-inline: 8px; }
@@ -1546,7 +1551,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 /* Both channel palettes share the layout above, including portalled controls. */
 :root[data-theme="channel-light"] {
   color-scheme: light;
-  --status-new: #0969da;
+  --status-new: #1e3a8a;
   --ui-primary: #0969da;
   --ui-text-inverted: #fff;
   --ui-text-dimmed: #767676;
@@ -1612,11 +1617,6 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-answer-toggle, .channel-answer-toggle:hover { color: var(--channel-accent); }
   .channel-icon-button { color: var(--ui-text-muted); }
   .channel-icon-button:hover { color: var(--ui-text-highlighted); background: var(--channel-ghost-hover); }
-  .channel-workflow-skill-toggle { color: var(--ui-text-muted); background: #fff; border-color: var(--ui-border); }
-  .channel-workflow-skill-toggle:hover { color: var(--ui-text-highlighted); background: #f6f6f6; border-color: var(--ui-border-accented); }
-  .channel-workflow-skill-toggle[aria-pressed="true"] { color: var(--channel-accent); background: #0969da12; border-color: #0969da3d; }
-  .channel-workflow-skill-toggle[aria-pressed="true"] > [class*="icon"] { color: var(--channel-accent); }
-  .channel-workflow-skill-toggle[aria-pressed="true"]:hover { color: var(--channel-accent); background: #0969da1c; border-color: #0969da59; }
   .channel-surface-button { color: var(--ui-text); background: #fff; border-color: var(--ui-border); }
   .channel-surface-button:hover { background: #f6f6f6; border-color: var(--ui-border-accented); }
   .channel-surface-button:active { background: #ededed; }
@@ -2201,7 +2201,7 @@ html[data-theme^="channel"] .content-page > .timeline-switch { max-width: 1280px
 .viewer-container .viewer-toolbar > ul > .viewer-rotate-left::before { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e6e8ec' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8'/%3E%3Cpath d='M3 3v5h5'/%3E%3C/svg%3E"); }
 .viewer-container .viewer-toolbar > ul > .viewer-rotate-right::before { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e6e8ec' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8'/%3E%3Cpath d='M21 3v5h-5'/%3E%3C/svg%3E"); }
 .viewer-container .viewer-toolbar > ul > .viewer-save::before { content: "Save"; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e6e8ec' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3'/%3E%3C/svg%3E"); }
-/* "存到云空间" beside save, for a message's images when the account has a cloud space (user 2026-11-28, #16458); greyed out
+/* "转存到云盘" left of save (cloud left, download right, #16858), for a message's images when the account has a cloud space (user 2026-11-28, #16458); greyed out
    in place, its tooltip saying why, for an image already there. */
 .viewer-container .viewer-toolbar > ul > .viewer-cloud::before { content: "Cloud"; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e6e8ec' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 13v8m-4-4 4-4 4 4'/%3E%3Cpath d='M20 16.6A5 5 0 0 0 18 7h-1.3A8 8 0 1 0 4 15.3'/%3E%3C/svg%3E"); }
 .viewer-container .viewer-toolbar > ul > .viewer-cloud.is-disabled { opacity: .4; cursor: default; }

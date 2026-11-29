@@ -249,7 +249,9 @@ class SingleMemberTests(FreeRoomTests):
         free = self.request(self.path)[1]["free"]
         self.assertEqual(next(item for item in free["executions"] if item["id"] == execution["id"])["usage"], turn)
         self.assertEqual(next(item for item in free["members"] if item["name"] == "Claude")["usage"]["totals"], turn)
-        balance = {"windows": [], "balance": {"amount": "23.50", "currency": "CNY"}}
+        balance = {"windows": [], "label": " DeepSeek ", "balance": {"amount": "23.50", "currency": "CNY"}}
+        invalid = {"account": "api:deepseek", "quota": {**balance, "label": 123}}
+        self.assertEqual(self.request(f"{self.path}/quotas", invalid, self.owner)[0], 400)
         self.assertEqual(self.request(f"{self.path}/quotas", {"account": "api:deepseek", "quota": balance}, self.owner)[0], 200)
         self.assertEqual(self.request(f"{self.path}/quotas", {"account": "api:deepseek", "quota": balance})[0], 403)
         # Balances are the owner's: a page that is not the manager's gets no list.
@@ -257,7 +259,11 @@ class SingleMemberTests(FreeRoomTests):
         member_id = next(item["id"] for item in free["members"] if item["name"] == "Claude")
         self.assertEqual(self.request(f"{self.path}/members/{member_id}/capabilities", {"rewind": "cut", "account": "api:deepseek"}, self.owner)[0], 200)
         free = self.request(self.path)[1]["free"]
-        self.assertEqual(free["quotas"]["api:deepseek"]["balance"]["amount"], "23.50")
+        expected = {**balance, "label": "DeepSeek"}
+        quota = free["quotas"]["api:deepseek"]
+        self.assertEqual({key: quota[key] for key in expected}, expected)
+        self.server.local_site = True
+        self.assertEqual(self.request("/api/rooms")[1]["quotas"]["api:deepseek"], quota)
 
     def test_message_reads_name_members_as_shown_and_count_what_remains(self):
         """`author` takes the display name as well as the ID; pages say how many matches still follow."""
@@ -1112,6 +1118,9 @@ class SingleMemberTests(FreeRoomTests):
         self.assertEqual(self.auto_archive_entry()["archive_from"], chat_at)
         self.assertEqual(self.request(url, {**setting, "days": 0}, self.owner)[0], 200)
         self.assertIsNone(self.auto_archive_entry()["archive_from"])
+        self.assertEqual(self.request(url, setting, self.owner)[0], 200)
+        self.assertEqual(self.request(f"{self.path}/rename", {"actor": "用户", "title": "留下的房间"}, self.owner)[0], 200)
+        self.assertEqual(self.auto_archive_entry()["archive_after_days"], 0)
 
     def test_auto_archive_expiry_and_restore(self):
         """Idle rooms are archived through the usual path, with a room update and no restart on restore."""
@@ -2570,6 +2579,13 @@ class HostTests(HostRoomTests):
         status, result = self.request(url, payload, self.owner)
         self.assertEqual(status, 200, result)
         self.assertEqual(result["dispatch_feedback"]["should_be"], "Antigravity")
+        # The case the page sends to the developers is the owner's alone to read.
+        for token in (None, self.member, self.codex):
+            self.assertEqual(self.request(url, token=token)[0], 403)
+        status, case = self.request(url, token=self.owner)
+        self.assertEqual(status, 200, case)
+        self.assertEqual((case["message_id"], case["rating"], case["feedback"]["note"]), (message_id, "bad", "熟悉项目"))
+        self.assertIn("dispatch_text", case)
         shown = self.request(f"{self.path}/messages/{message_id}", token=self.owner)[1]
         self.assertTrue(shown["host_dispatch"])
         self.assertEqual(shown["dispatch_feedback"], result["dispatch_feedback"])
@@ -2593,6 +2609,7 @@ class HostTests(HostRoomTests):
         imported = self.request("/api/rooms/dispatchcopy/messages?after=0", token=importer)[1]["messages"]
         self.assertEqual(next(row["dispatch_feedback"] for row in imported if row.get("host_dispatch")), result["dispatch_feedback"])
         self.assertEqual(self.request(url, {"rating": None}, self.owner)[1]["dispatch_feedback"], None)
+        self.assertEqual(self.request(url, token=self.owner)[0], 404)
         with closing(sqlite3.connect(self.database)) as connection:
             self.assertIsNone(connection.execute("SELECT 1 FROM dispatch_feedback_cases WHERE message_id=?", (message_id,)).fetchone())
 

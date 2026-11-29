@@ -63,7 +63,7 @@ Shutdown and sleep interrupt local execution. During an internet outage, the loc
 
 ## Settings index
 
-To see what changed in this version, click the version number after "AI CoDiscuss" at the top left to open "Changelog". It shows the current version; click "Show earlier versions" for older ones.
+To see what changed in this version, click the version number after "AI CoDiscuss" at the top left to open "Changelog". It shows the current version; click "Show earlier versions" for older ones. To report a problem or suggest something, click "Send feedback" at the bottom of "Changelog", describe it (contact is optional) and send it straight to the developers; the version, system and names of the software you set up are attached.
 
 | Section | Controls | Where to learn more |
 | --- | --- | --- |

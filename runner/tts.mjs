@@ -87,7 +87,9 @@ export function tts_settings(home) {
   const local_stt = STT_PROVIDERS.find(item => item.local);
   const stt_provider = STT_IDS.includes(saved.stt_provider) ? saved.stt_provider : latest_key_ref(keys, local_stt) ? local_stt.id : 'volcengine';
   const stt = STT_PROVIDERS.find(item => item.id === stt_provider);
+  // Switched off in "Settings → Speech": the service stays configured, but the pages hide its buttons on every device.
   return { provider, speech_rate: saved.speech_rate ?? 0, providers, catalog: TTS_PROVIDERS,
+    reading_enabled: saved.reading_enabled !== false, input_enabled: saved.input_enabled !== false,
     api_key_ref: ready ? active.api_key_ref : '', speaker: active.speaker, member_voices: active.member_voices, file_voice: active.file_voice,
     stt_provider, stt_catalog: STT_PROVIDERS, stt_key_ref: stt.local ? latest_key_ref(keys, stt) : providers[stt.id]?.api_key_ref || '' };
 }
@@ -131,8 +133,14 @@ export function save_tts_settings(home, input) {
   const stt_provider = input.stt_provider ?? saved.stt_provider;
   if (stt_provider !== undefined && !STT_IDS.includes(stt_provider)) throw new Error('请选择语音输入服务');
   const providers = Object.fromEntries(TTS_PROVIDERS.map(item => [item.id, check_provider(item, input.providers?.[item.id] || current.providers[item.id])]));
+  const switch_of = (name) => {
+    const value = input[name] ?? saved[name] ?? true;
+    if (typeof value !== 'boolean') throw new Error('语音开关须为 true 或 false');
+    return value;
+  };
+  const reading_enabled = switch_of('reading_enabled'), input_enabled = switch_of('input_enabled');
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  atomic_json(join(home, SETTINGS_FILE), { provider, speech_rate, providers, stt_provider });
+  atomic_json(join(home, SETTINGS_FILE), { provider, speech_rate, providers, stt_provider, reading_enabled, input_enabled });
   return tts_settings(home);
 }
 

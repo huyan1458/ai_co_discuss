@@ -10,7 +10,7 @@ import { format_storage_bytes, normalize_storage_snapshot, storage_ratio, storag
 import AttachmentCleaner from "../AttachmentCleaner.vue";
 import SecretKeyInput from "../SecretKeyInput.vue";
 import { cloud_delete_notices, connection_test_notice, delete_cloud_files, object_storage_fields, object_storage_key_saved, object_storage_provider,
-  object_storage_providers, object_storage_values, s3_connection_payload } from "../object-storage-fields.js";
+  object_storage_providers, object_storage_values, s3_connection_payload, setting_change_warning } from "../object-storage-fields.js";
 
 const { state, notify, refreshed, reload, storage_raw: raw, storage_loading: loading, storage_error: error, load_storage } = inject("panel");
 const preview = ref(null);
@@ -114,6 +114,27 @@ function tag_class(tone) {
   return tone === "error" ? "is-red" : tone === "warning" ? "is-amber" : "is-green";
 }
 
+// The attachment cache (user 2026-11-28, #16893): the copies of cloud space attachments members read, downloaded to this
+// computer and kept apart from the 10 GiB data. The snapshot carries `attachment_cache: { bytes, files, limit_bytes }`;
+// clearing skips the files in use and leaves the cloud space's originals alone.
+const cache = computed(() => raw.value?.attachment_cache || null);
+const cache_confirming = ref(false);
+const cache_clearing = ref(false);
+const cache_block = computed(() => !cache.value ? t("接入程序还没有提供附件缓存的统计，更新后可用") : !cache.value.bytes ? t("附件缓存是空的") : "");
+async function clear_cache() {
+  cache_confirming.value = false;
+  if (cache_clearing.value) return;
+  cache_clearing.value = true;
+  try {
+    const result = await call("storage/cache/clear", {});
+    if (result?.storage) raw.value = result.storage;
+    else await load_storage();
+    const skipped = Number(result?.skipped) || 0;
+    notify(skipped ? "warning" : "info", t("已释放 {size}，跳过 {count} 项", { size: format_storage_bytes(Number(result?.freed_bytes) || 0), count: skipped }));
+  } catch (failure) { notify("error", failure.message); }
+  finally { cache_clearing.value = false; }
+}
+
 const attachment_mib = ref(null);
 async function save_limit() {
   try {
@@ -193,6 +214,8 @@ async function save_object_field(field) {
   const value = object_values.value[field.key];
   if (!Number.isInteger(value) || value < field.min || value > field.max) { notify("error", field.invalid); return; }
   if (value === object_storage.value?.[field.key]) return;
+  const warning = setting_change_warning(field, value, object_storage.value?.[field.key]);
+  if (warning && !window.confirm(warning)) { object_values.value = { ...object_values.value, [field.key]: object_storage.value[field.key] }; return; }
   const result = await object_action(field.key, () => call(object_paths.value.config, { [field.key]: value }));
   if (result) { object_storage.value = result; notify("info", t("已保存")); }
 }
@@ -246,7 +269,7 @@ async function test_object_storage() {
   if (result) { const { level, message } = connection_test_notice(result); notify(level, message); }
 }
 async function clear_object_storage() {
-  if (!window.confirm(t("清除后超过上限的文件将无法上传，已存于对象存储的附件也无法下载。确认清除？"))) return;
+  if (!window.confirm(t("清除后超过上限的文件将无法上传，临时文件和云盘文件也无法下载。确认清除？"))) return;
   const result = await object_action("clear", () => call(`${object_paths.value.config}/clear`, {}));
   if (result) { show_object_storage(result); notify("info", t("已清除")); }
 }
@@ -428,6 +451,25 @@ watch(refreshed, () => load_storage());
             <span class="panel-sub">{{ t("保存房间消息、事件与附件原件，计入 10 GiB 数据上限；程序不会自动删除。可在下方按房间清理附件原件，或销毁旧房间。") }}</span>
           </div>
         </div>
+
+        <div class="panel-row">
+          <div class="panel-tile"><UIcon name="i-lucide-hard-drive-download" /></div>
+          <div class="panel-main">
+            <div class="panel-title">
+              {{ t("附件缓存（attachment-cache/）") }}
+              <span class="panel-tag is-gray">{{ cache ? t("{used} / {limit}", { used: format_storage_bytes(cache.bytes), limit: format_storage_bytes(cache.limit_bytes) }) : "—" }}</span>
+            </div>
+            <span class="panel-sub">{{ t("成员读取云空间附件时下载到本机的副本，单独计算、不计入 10 GiB 数据上限；超过上限时按最久未用自动清理。") }}</span>
+          </div>
+          <div class="panel-side">
+            <span :title="cache_block || undefined">
+              <button type="button" class="panel-button is-outline is-small" :disabled="Boolean(cache_block) || cache_clearing" @click="cache_confirming = true">
+                <UIcon :name="cache_clearing ? 'i-lucide-loader' : 'i-lucide-trash-2'" :class="{ 'animate-spin': cache_clearing }" />
+                {{ cache_clearing ? t("清理中…") : t("清空") }}
+              </button>
+            </span>
+          </div>
+        </div>
       </div>
 
       <template v-if="raw?.attachment_rooms?.length">
@@ -531,6 +573,15 @@ watch(refreshed, () => load_storage());
       </div>
     </template>
   </section>
+  <UModal :open="cache_confirming" :title="t('清空附件缓存')" @update:open="(open) => { if (!open) cache_confirming = false; }">
+    <template #body>
+      <p style="margin: 0; color: #4b5563; font-size: 14px; line-height: 1.7">{{ t("只清掉本机下载的副本，云空间里的原件不受影响。正在使用的文件会跳过；成员下次需要时会重新下载。") }}</p>
+      <div class="panel-form-foot">
+        <button type="button" class="panel-button is-plain" @click="cache_confirming = false">{{ t("取消") }}</button>
+        <button type="button" class="panel-button is-primary" @click="clear_cache">{{ t("清空") }}</button>
+      </div>
+    </template>
+  </UModal>
 </template>
 
 <style scoped>

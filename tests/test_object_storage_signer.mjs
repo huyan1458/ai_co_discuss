@@ -25,6 +25,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 function fake_center(clock) {
   const objects = new Map(), requests = [];
   let active_key = OWNER_KEY;
+  let copy_unavailable = false;
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
     const send = data => response.end(JSON.stringify({ succeed: true, data }));
@@ -44,13 +45,23 @@ function fake_center(clock) {
         qKeyTime: 'key-time', qSignature: 'signature', qSignAlgorithm: 'sha1' });
       return;
     }
+    if (url.pathname === '/copy' && request.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const { sourceFileName, destFileName } = JSON.parse(Buffer.concat(chunks));
+      if (!objects.has(sourceFileName)) { response.writeHead(404).end('{}'); return; }
+      if (copy_unavailable) { response.writeHead(503).end('{}'); return; }
+      objects.set(destFileName, objects.get(sourceFileName));
+      send(null);
+      return;
+    }
     const name = url.searchParams.get('fileName');
     if (url.pathname === '/file') { objects.delete(name); send(null); return; }
     if (!objects.has(name)) { response.writeHead(404).end('{}'); return; }
     send(url.pathname === '/file-info' ? { size: objects.get(name), extra: OWNER_KEY }
       : { url: 'https://cos.example.test/download', expiresAt: 'soon', extra: OWNER_KEY });
   });
-  return { server, objects, requests, rotate_key: value => { active_key = value; } };
+  return { server, objects, requests, rotate_key: value => { active_key = value; }, fail_copy: () => { copy_unavailable = true; } };
 }
 
 async function setup(t) {
@@ -87,10 +98,10 @@ async function setup(t) {
 }
 
 async function request(panel, action, name, options = {}) {
-  const { token = TOKEN, size = LIMIT, origin, account = 'demo' } = options;
+  const { token = TOKEN, size = LIMIT, origin, account = 'demo', source_name } = options;
   const response = await fetch('http://127.0.0.1:' + panel.address().port + '/internal/object-storage/' + action, {
     method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json', ...(origin ? { Origin: origin } : {}) },
-    body: JSON.stringify({ account, name, size, content_type: 'application/octet-stream' }),
+    body: JSON.stringify({ account, name, size, source_name, content_type: 'application/octet-stream' }),
   });
   const body = await response.json();
   assert.ok(!JSON.stringify(body).includes(OWNER_KEY));
@@ -127,6 +138,67 @@ test('administrator signing preserves Unicode object keys in all storage operati
   assert.equal((await request(panel, 'presigned-download-url', path)).status, 200);
   assert.equal((await request(panel, 'file', path)).status, 200);
   assert.equal(objects.has(path), false);
+});
+
+test('administrator copy validates both exact namespace paths before contacting storage', async t => {
+  const { panel, requests } = await setup(t);
+  const target = 'codiscuss/demo/cloud/target', source = 'codiscuss/demo/cloud/source';
+  for (const invalid of ['codiscuss/other/cloud/file', 'codiscuss/demo2/cloud/file',
+    'codiscuss/demo/../other/file', 'codiscuss/demo/%2e%2e/other/file', 'codiscuss/demo//file']) {
+    assert.equal((await request(panel, 'copy', target, { source_name: invalid })).status, 403);
+    assert.equal((await request(panel, 'copy', invalid, { source_name: source })).status, 403);
+  }
+  assert.equal((await request(panel, 'copy', target, { source_name: target })).status, 400);
+  assert.equal((await request(panel, 'copy', target, { source_name: source, token: 'cd'.repeat(32) })).status, 403);
+  assert.deepEqual(requests, []);
+});
+
+test('Resource Center copy charges the copy once, preserves its source and survives a signer restart', async t => {
+  const { panel, options, objects, requests } = await setup(t);
+  const source = 'codiscuss/demo/cloud/原件 100%.pdf', target = 'codiscuss/demo/cloud/云盘 副本.pdf';
+  const half = LIMIT / 2;
+  assert.equal((await request(panel, 'upload-credential', source, { size: half })).status, 200);
+  objects.set(source, String(half));
+  assert.equal((await request(panel, 'copy', target, { source_name: source, size: 1 })).status, 503);
+  const too_large = await request(panel, 'copy', target, { source_name: source, size: LIMIT });
+  assert.equal(too_large.status, 409);
+  assert.equal(too_large.body.error_text.params.used, half);
+  assert.equal(requests.includes('/copy'), false);
+  const competing = await Promise.all([target, target + '.other'].map(name =>
+    request(panel, 'copy', name, { source_name: source, size: half })));
+  assert.deepEqual(competing.map(result => result.status).sort(), [200, 409]);
+  const accepted = competing[0].status === 200 ? target : target + '.other';
+  assert.equal(objects.get(accepted), String(half));
+  assert.equal(objects.get(source), String(half));
+  assert.equal((await request(panel, 'upload-credential', accepted, { size: half })).status, 409);
+  const restarted = await listen_local(create_panel(options));
+  t.after(() => restarted.close());
+  assert.deepEqual((await request(restarted, 'copy', accepted, { source_name: source, size: half })).body.data, { size: half });
+  assert.equal(requests.filter(path => path === '/copy').length, 1);
+  const over = await request(restarted, 'upload-credential', target + '.third', { size: 1 });
+  assert.equal(over.body.error_text.params.used, LIMIT);
+  assert.equal((await request(restarted, 'file', accepted)).status, 200);
+  assert.equal(objects.has(source), true);
+  assert.equal((await request(restarted, 'upload-credential', target + '.third', { size: half })).status, 200);
+});
+
+test('an uncertain copy keeps its quota after delete until the sweep can remove a late result', async t => {
+  const { panel, objects, time, fail_copy } = await setup(t);
+  const source = 'codiscuss/demo/cloud/source', name = 'codiscuss/demo/cloud/copy';
+  const extra = 'codiscuss/demo/cloud/extra', half = LIMIT / 2;
+  assert.equal((await request(panel, 'upload-credential', source, { size: half })).status, 200);
+  objects.set(source, half);
+  assert.equal((await request(panel, 'file-info', source)).status, 200);
+  fail_copy();
+  assert.equal((await request(panel, 'copy', name, { source_name: source, size: half })).status, 503);
+  assert.equal((await request(panel, 'file', name)).status, 200);
+  assert.equal((await request(panel, 'upload-credential', extra, { size: 1 })).status, 409);
+  objects.set(name, half); // The provider completed the interrupted write after the first delete.
+  time.now += DAY_MS;
+  await panel.sweep_object_storage();
+  assert.equal(objects.has(name), false);
+  assert.equal(objects.get(source), half);
+  assert.equal((await request(panel, 'upload-credential', extra, { size: half })).status, 200);
 });
 
 test('administrator quota serializes concurrent reservations and retains signed capacity across restarts', async t => {
@@ -214,6 +286,22 @@ test('Python administrator client reports exhausted quota and a stopped signer',
     Array(2).fill('503:云空间暂不可用（管理员服务未运行）'));
 });
 
+test('Python copies through an account signer or directly using the Resource Center contract', async t => {
+  const { home, panel, objects, url } = await setup(t);
+  const file = join(home, 'test-token.json');
+  writeFileSync(file, JSON.stringify({ account: 'demo', token: TOKEN, port: panel.address().port }));
+  objects.set('codiscuss/demo/cloud/原件', 1);
+  objects.set('codiscuss/cloud/原件', 1);
+  const script = `import sys
+from backend.object_storage import AdministratorStorage, ResourceCenter
+AdministratorStorage(sys.argv[1]).copy('codiscuss/cloud/原件', 'codiscuss/cloud/管理副本', 1)
+ResourceCenter(sys.argv[2], sys.argv[3]).copy('codiscuss/cloud/原件', 'codiscuss/cloud/自有副本', 1)
+`;
+  await exec_file(process.env.PYTHON || 'python', ['-X', 'utf8', '-c', script, file, url, OWNER_KEY]);
+  assert.equal(objects.get('codiscuss/demo/cloud/管理副本'), 1);
+  assert.equal(objects.get('codiscuss/cloud/自有副本'), 1);
+});
+
 
 // Official AWS POST example: https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-post-example.html
 const AWS_POLICY = 'eyAiZXhwaXJhdGlvbiI6ICIyMDE1LTEyLTMwVDEyOjAwOjAwLjAwMFoiLA0KICAiY29uZGl0aW9ucyI6IFsNCiAgICB7ImJ1Y2tldCI6ICJzaWd2NGV4YW1wbGVidWNrZXQifSwNCiAgICBbInN0YXJ0cy13aXRoIiwgIiRrZXkiLCAidXNlci91c2VyMS8iXSwNCiAgICB7ImFjbCI6ICJwdWJsaWMtcmVhZCJ9LA0KICAgIHsic3VjY2Vzc19hY3Rpb25fcmVkaXJlY3QiOiAiaHR0cDovL3NpZ3Y0ZXhhbXBsZWJ1Y2tldC5zMy5hbWF6b25hd3MuY29tL3N1Y2Nlc3NmdWxfdXBsb2FkLmh0bWwifSwNCiAgICBbInN0YXJ0cy13aXRoIiwgIiRDb250ZW50LVR5cGUiLCAiaW1hZ2UvIl0sDQogICAgeyJ4LWFtei1tZXRhLXV1aWQiOiAiMTQzNjUxMjM2NTEyNzQifSwNCiAgICB7IngtYW16LXNlcnZlci1zaWRlLWVuY3J5cHRpb24iOiAiQUVTMjU2In0sDQogICAgWyJzdGFydHMtd2l0aCIsICIkeC1hbXotbWV0YS10YWciLCAiIl0sDQoNCiAgICB7IngtYW16LWNyZWRlbnRpYWwiOiAiQUtJQUlPU0ZPRE5ON0VYQU1QTEUvMjAxNTEyMjkvdXMtZWFzdC0xL3MzL2F3czRfcmVxdWVzdCJ9LA0KICAgIHsieC1hbXotYWxnb3JpdGhtIjogIkFXUzQtSE1BQy1TSEEyNTYifSwNCiAgICB7IngtYW16LWRhdGUiOiAiMjAxNTEyMjlUMDAwMDAwWiIgfQ0KICBdDQp9';
@@ -268,6 +356,64 @@ test('S3 HEAD parses size and DELETE tolerates missing objects without redirects
       error_text: { template: '文件已不在对象存储中', params: {} },
     });
   } finally { globalThis.fetch = original; }
+});
+
+test('administrator S3 copy signs its Unicode source and rejects errors inside HTTP 200', async () => {
+  const home = mkdtempSync(join(tmpdir(), 's3-copy-'));
+  const original = globalThis.fetch;
+  const source = 'codiscuss/alice/原件 100%.pdf', name = 'codiscuss/alice/副本.pdf';
+  const source_header = '/test-bucket/codiscuss/alice/%E5%8E%9F%E4%BB%B6%20100%25.pdf';
+  let put, reject_copy = true, copied = false;
+  try {
+    save_object_storage(home, S3);
+    grant_admin_storage(home, 'alice', true);
+    const signer = create_object_storage_signer(home, () => TOKEN);
+    globalThis.fetch = async (url, init) => {
+      const path = decodeURIComponent(new URL(url).pathname);
+      if (init.method === 'HEAD') {
+        const present = path === '/test-bucket/' + source || copied;
+        return new Response(null, { status: present ? 200 : 404, headers: { 'content-length': '42' } });
+      }
+      assert.equal(init.method, 'PUT');
+      assert.equal(init.redirect, 'error');
+      assert.equal(path, '/test-bucket/' + name);
+      assert.equal(init.headers['x-amz-copy-source'], source_header);
+      assert.equal(new URL(url).searchParams.get('X-Amz-SignedHeaders'), 'host;x-amz-copy-source');
+      put = url;
+      if (reject_copy) return new Response('<Error><Code>InternalError</Code></Error>');
+      copied = true;
+      return new Response(' \n<?xml version="1.0"?><CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>test</ETag></CopyObjectResult>');
+    };
+    const copy = () => signer.request('copy', { account: 'alice', name, source_name: source, size: 42 }, 'Bearer ' + TOKEN);
+    await assert.rejects(copy(), { status: 503 });
+    reject_copy = false;
+    assert.deepEqual(await copy(), { size: 42 });
+    const stamp = new URL(put).searchParams.get('X-Amz-Date');
+    const script = `import json,sys
+from datetime import datetime,timezone
+from unittest.mock import patch
+from backend.object_storage import S3Storage,StorageUnavailable
+c=json.loads(sys.argv[1]); storage=S3Storage(c['base_url'],c['region'],c['bucket'],c['access_key'],c['secret_key'])
+stamp=datetime.strptime(sys.argv[2],'%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
+with patch('backend.object_storage.datetime') as clock, patch('backend.object_storage.build_opener') as opener:
+ clock.now.return_value=stamp
+ response=opener.return_value.open.return_value.__enter__.return_value
+ response.read.side_effect=[b'<Error/>', b' \\n<?xml version="1.0"?><CopyObjectResult/>']
+ try: storage.copy(sys.argv[3],sys.argv[4],42); raise AssertionError('embedded error accepted')
+ except StorageUnavailable: pass
+ storage.copy(sys.argv[3],sys.argv[4],42)
+ request=opener.return_value.open.call_args.args[0]
+ assert request.get_method()=='PUT'
+ assert request.get_header('X-amz-copy-source')==sys.argv[5]
+ print(request.full_url)
+`;
+    const { stdout } = await exec_file(process.env.PYTHON || 'python', ['-X', 'utf8', '-c', script,
+      JSON.stringify(S3), stamp, source, name, source_header]);
+    assert.equal(stdout.trim(), put);
+  } finally {
+    globalThis.fetch = original;
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 

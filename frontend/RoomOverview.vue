@@ -31,7 +31,10 @@ import { member_quota, member_usage, quota_state } from "./quota.js";
 import AccountQuotas from "./AccountQuotas.vue";
 import ContextMeter from "./ContextMeter.vue";
 import { access_label, access_options, MAX_EXPERT_PROMPT } from "../runner/expert_prompts.mjs";
-import { adapter_profile } from "../runner/adapters/profiles.mjs";
+import { adapter_profile, lockdown_support } from "../runner/adapters/profiles.mjs";
+import ConfirmDialog from "./ConfirmDialog.vue";
+import StewardSettings from "./StewardSettings.vue";
+import { MOSS_KINDS, moss_window_key } from "./moss.js";
 import { t } from "./i18n.js";
 import { member_protection, use_guest_state } from "./external-guests.js";
 
@@ -44,6 +47,53 @@ const ADAPTER_LABELS = { api: "API", codex: "App", antigravity: "App" };
 const room = computed(() => view.value.room);
 const free = computed(() => !["active", "paused"].includes(room.value.session?.status));
 const saved = computed(() => view.value.launch.room_models?.room_id === room.value.id ? view.value.launch.room_models : null);
+// MOSS's three windows use this page too (#16882): the member card, project folders and storage as in any room, and
+// MOSS's own settings below; inviting, hosting, ordering and the room's collaboration settings do not apply to it.
+const moss = computed(() => MOSS_KINDS.includes(room.value?.system_kind));
+const moss_window = computed(() => room.value.system_kind === "steward_private" ? "private" : room.value.system_kind === "steward_group" ? moss_window_key(room.value) : "");
+// The project access a window allows (the computer refuses the rest too): a group only reads, the private chat reads or runs.
+const MOSS_ACCESS = { steward_private: ["read", "auto"], steward_group: ["read"] };
+function access_choices(member) {
+  const adapter = saved.value?.participants?.[member.name]?.adapter;
+  const options = access_options(adapter, bridge.full_only_hint?.(adapter));
+  const allowed = MOSS_ACCESS[room.value.system_kind];
+  if (!allowed) return options;
+  const hint = room.value.system_kind === "steward_group" ? t("群窗口固定只读") : t("私聊只能只读或自动");
+  return options.map((option) => allowed.includes(option.value) ? option : { ...option, disabled: true, hint });
+}
+// 更换软件 on MOSS's card: this computer's configured software (a group only what can run confined). Saved as the
+// window's software, which starts a new session; the card shows the same MOSS with the new software.
+const moss_software = computed(() => {
+  const result = new Map();
+  for (const [platform, { adapter }] of Object.entries(view.value.launch.saved_profiles || {})) {
+    const facts = adapter_profile(adapter);
+    if (!facts || result.has(adapter) || (room.value.system_kind === "steward_group" && !lockdown_support(adapter).supported)) continue;
+    result.set(adapter, { adapter, label: facts.platform ? t(facts.label) : bridge.default_name(bridge.platform_of(platform)) });
+  }
+  return [...result.values()];
+});
+const software_target = ref(null);
+function moss_software_items(member) {
+  const current = saved.value?.participants?.[member.name]?.adapter;
+  return [moss_software.value.map((item) => ({ label: item.label, icon: item.adapter === current ? "i-lucide-check" : undefined, disabled: item.adapter === current,
+    onSelect: () => { software_target.value = item; } }))];
+}
+const software_label = (member) => { const facts = adapter_profile(saved.value?.participants?.[member.name]?.adapter); return facts ? t(facts.label) : ""; };
+async function switch_software() {
+  const target = software_target.value;
+  software_target.value = null;
+  if (!target) return;
+  const reset = { adapter: target.adapter, model: "", effort: "" };
+  try {
+    let status;
+    if (room.value.system_kind === "steward_group") {
+      const [channel, chat_id] = moss_window.value.split(":");
+      status = await bridge.local_request("notify", { action: "group-settings", channel, chat_id, settings: reset });
+    } else status = await bridge.local_request("steward-settings", moss_window.value ? { private: reset } : reset);
+    bridge.notify(status?.busy ? "warning" : "info", status?.busy ? t("MOSS 正在工作，换软件会在它空闲后生效") : t("已改用 {name}，下一次对话起生效。", { name: target.label }));
+    await bridge.reload_room_models();
+  } catch (error) { bridge.notify("error", error.message); }
+}
 // While an external user is in under the conservative mode, a member reads as temporarily read-only or paused, here as in the rail.
 const guest_state = use_guest_state(bridge, () => (view.value.access?.can_manage && !view.value.share ? room.value?.id : "")).state;
 const protection_of = (member) => member_protection(guest_state.value, live(member), saved.value);
@@ -94,8 +144,10 @@ const directories_editable = computed(() => view.value.access?.can_manage && !ro
 async function save_directories() {
   saving_directories.value = true;
   try {
+    // MOSS 主理人 can change its working folder and its other folders together; any other room sets its main one once.
+    const extras_changed = JSON.stringify(directories_draft.value) !== JSON.stringify(saved_extra_directories.value);
     if (main_draft.value.trim()) await bridge.set_room_project_directory(main_draft.value.trim());
-    else await bridge.set_room_extra_directories(directories_draft.value);
+    if (extras_changed || !main_draft.value.trim()) await bridge.set_room_extra_directories(directories_draft.value);
     bridge.notify("info", t("项目目录已保存，从各成员下一次执行起生效"));
   } catch { /* The error is shown; the draft stays for another try. */ } finally { saving_directories.value = false; }
 }
@@ -442,6 +494,14 @@ const destroy_left = computed(() => {
   const hours = Math.max(0, Math.ceil((Date.parse(listed.value.destroy_from || listed.value.created_at) + days * 24 * HOUR_MS - Date.now()) / HOUR_MS));
   return hours >= 24 ? t("还剩 {count} 天", { count: Math.ceil(hours / 24) }) : t("还剩 {count} 小时", { count: hours });
 });
+// Quick rooms archive themselves after a day without messages; the user sees when, and can keep the room (#16823).
+const ARCHIVE_OPTIONS = [{ value: 0, label: t("不自动存档") }, { value: 1, label: t("1 天无消息") }];
+const archive_left = computed(() => {
+  if (!listed.value?.archive_after_days) return "";
+  if (room.value.pinned) return t("已固定，不会自动存档");
+  const hours = Math.max(1, Math.ceil((Date.parse(listed.value.archive_from || listed.value.created_at) + listed.value.archive_after_days * 24 * HOUR_MS - Date.now()) / HOUR_MS));
+  return t("约 {count} 小时后存档，有新消息会重新计时；存档后可在“已存档”恢复", { count: hours });
+});
 const created = computed(() => room.value.created_at ? new Date(room.value.created_at).toLocaleString("zh-CN", { hour12: false }) : "");
 /** Current room draft usage and service-wide storage status from the local or paired computer. */
 const storage_snapshot = computed(() => normalize_storage_snapshot(view.value.launch.storage));
@@ -492,8 +552,11 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
           : t('主目录只能设置一次，之后不能更改。已在房间的成员保留原会话，按自己的项目权限读写它；之后邀请的成员在其中工作。') }}</span></header>
       <div v-if="saved?.registered" class="overview-directories">
         <template v-if="saved.project_directory">
+          <!-- MOSS 主理人's working folder can be moved (its MEMORY.md moves with it); every other room's main folder is set once. -->
+          <ProjectDirectoryField v-if="room.system_kind === 'steward' && directories_editable" :model-value="main_draft || saved.project_directory" compact :disabled="saving_directories"
+            @update:model-value="main_draft = $event === saved.project_directory ? '' : $event" />
           <!-- Shaped like the extra directory rows below, but locked: the lock replaces the project picker, copy replaces removal. -->
-          <div class="overview-main-box" :title="t('主目录，设置后不能更改')"><span class="overview-main-prefix"><UIcon name="i-lucide-lock" /></span>
+          <div v-else class="overview-main-box" :title="t('主目录，设置后不能更改')"><span class="overview-main-prefix"><UIcon name="i-lucide-lock" /></span>
             <span class="overview-main-path">{{ bridge.display_path(saved.project_directory) }}</span><span class="overview-main-tag">{{ t("主目录") }}</span>
             <UButton v-if="!view.launch.projects_restricted" icon="i-lucide-copy" color="neutral" variant="ghost" size="xs" class="self-center" :aria-label="t('复制项目目录')" :title="t('复制路径')" @click="act('copy', saved.project_directory)" /></div>
           <ExtraDirectoriesField v-model="directories_draft" :disabled="!directories_editable || saving_directories" />
@@ -510,7 +573,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
         <span v-else class="overview-muted">{{ t("未指定") }}</span>
       </div>
     </section>
-    <div class="page-heading overview-heading"><div><h2>{{ t("成员与设置") }}</h2><p class="overview-phone-hidden">{{ t("成员的接入、权限与全部操作，以及房间的协作设置；右栏成员菜单是同样操作的快捷入口。") }}</p></div><UButton v-if="!room.archived" icon="i-lucide-plus" :label="t('邀请 AI 加入')" variant="outline" color="neutral" class="channel-surface-button" :disabled="!view.access?.can_manage" @click="inviting = true" /></div>
+    <div class="page-heading overview-heading"><div><h2>{{ t("成员与设置") }}</h2><p class="overview-phone-hidden">{{ moss ? t("MOSS 在这个窗口用的软件、模型与项目权限；下面是 MOSS 在这个窗口的其他设置。") : t("成员的接入、权限与全部操作，以及房间的协作设置；右栏成员菜单是同样操作的快捷入口。") }}</p></div><UButton v-if="!room.archived && !moss" icon="i-lucide-plus" :label="t('邀请 AI 加入')" variant="outline" color="neutral" class="channel-surface-button" :disabled="!view.access?.can_manage" @click="inviting = true" /></div>
     <section class="overview-section">
       <h3 class="overview-phone-hidden">{{ t("成员") }}</h3>
       <!-- Usage limits belong to an account, not a member: each account the members draw on is listed once here (#15303). -->
@@ -530,10 +593,10 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
               @pointercancel="finish_drag($event, true)" @lostpointercapture="finish_drag($event, true)"
               @keydown.up.prevent="commit_move(member.name, movable_names.indexOf(member.name) - 1)" @keydown.down.prevent="commit_move(member.name, movable_names.indexOf(member.name) + 1)"><UIcon name="i-lucide-grip-vertical" /></button>
             <UAvatar :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="md" class="channel-avatar" :class="bridge.identities[member.name]?.style" />
-            <div class="member-card-name"><strong><MemberNameEdit :name="member.name" :editable="Boolean(view.access?.can_manage)" /></strong><small v-if="room.descriptions?.[member.name]" :title="room.descriptions[member.name]">{{ room.descriptions[member.name] }}</small></div>
+            <div class="member-card-name"><strong v-if="moss">{{ t("MOSS") }}</strong><strong v-else><MemberNameEdit :name="member.name" :editable="Boolean(view.access?.can_manage)" /></strong><small v-if="moss">{{ software_label(member) }}</small><small v-else-if="room.descriptions?.[member.name]" :title="room.descriptions[member.name]">{{ room.descriptions[member.name] }}</small></div>
             <!-- The host's crown sits where the other cards offer 设为主持人, so every card shows it in one place. -->
-            <span v-if="member.role === 'host'" class="member-card-host is-current" :title="t('主持人')"><UIcon name="i-lucide-crown" /><span data-slot="label">{{ t('主持人') }}</span></span>
-            <UButton v-else-if="actions(member).host" class="member-card-host" :title="actions(member).host.label" :icon="actions(member).host.icon" :label="actions(member).host.label" size="xs" variant="ghost" color="neutral" :disabled="actions(member).host.disabled" @click="actions(member).host.onSelect()" />
+            <span v-if="member.role === 'host' && !moss" class="member-card-host is-current" :title="t('主持人')"><UIcon name="i-lucide-crown" /><span data-slot="label">{{ t('主持人') }}</span></span>
+            <UButton v-else-if="!moss && actions(member).host" class="member-card-host" :title="actions(member).host.label" :icon="actions(member).host.icon" :label="actions(member).host.label" size="xs" variant="ghost" color="neutral" :disabled="actions(member).host.disabled" @click="actions(member).host.onSelect()" />
             <UBadge v-if="in_workflow(member.name)" color="neutral" variant="outline" size="sm" :title="t('来自工作流「{name}」，提示词按工作流卡片发送', { name: workflow.label })">{{ t("工作流") }}</UBadge>
             <UBadge :color="unregistered(member) || protection_of(member)?.paused ? 'warning' : member.status === 'active' ? 'success' : 'neutral'" variant="subtle" size="sm" :title="protection_of(member)?.paused ? t('外部用户在场，保守保护下暂停接单：{reason}', { reason: protection_of(member).reason }) : undefined">{{ unregistered(member) ? (member.access === 'external' ? t('待签到') : t('待注册')) : member.status === 'active' && protection_of(member)?.paused ? t('暂停接单') : STATUS_LABELS[member.status] || member.status }}</UBadge>
             <span v-if="quota_state(member_quota(view, member.name))" class="overview-muted member-card-quota">{{ quota_state(member_quota(view, member.name)) }}</span>
@@ -565,7 +628,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
               <UButton v-if="model_editable(member)" icon="i-lucide-pencil" size="xs" variant="ghost" color="neutral" :aria-label="t('更改 {name} 的模型与强度', { name: member.name })" :title="t('更改模型与思考强度')" @click="edit_model(member)" /></dd></div>
             <div><dt>{{ t("项目文件") }}</dt><dd>
               <div v-if="files(member).value" class="expert-card-modes overview-switch" :class="{ 'is-locked': !files(member).editable }" role="radiogroup" :aria-label="t('{name} 的项目文件权限', { name: member.name })" :title="files(member).hint || undefined">
-                <button v-for="option in access_options(saved?.participants?.[member.name]?.adapter, bridge.full_only_hint?.(saved?.participants?.[member.name]?.adapter))" :key="option.value" type="button" role="radio" :aria-checked="files(member).value === option.value" :title="option.hint"
+                <button v-for="option in access_choices(member)" :key="option.value" type="button" role="radio" :aria-checked="files(member).value === option.value" :title="option.hint"
                   :disabled="option.disabled || !files(member).editable" @click="switch_access(member, option.value)">{{ option.label }}</button>
               </div>
               <span v-else class="overview-muted" :title="files(member).hint">{{ files(member).text }}</span>
@@ -581,7 +644,12 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
               :title="t('主持人最近一次执行失败：{reason}。若它长期不可用（如额度用尽），在另一位成员卡片右上角点“设为主持人”换人。', { reason: live(member).execution.result || t('原因未知') })">
               <UIcon name="i-lucide-triangle-alert" /><span>{{ t('主持人最近一次执行失败：{reason}', { reason: live(member).execution.result || t('原因未知') }) }}</span></div>
           </dl>
-          <footer class="member-card-actions" :aria-label="t('{name} 的操作', { name: member.name })">
+          <!-- MOSS's card offers only 更换软件: its name, host role, members and prompts are not set here. -->
+          <footer v-if="moss" class="member-card-actions" :aria-label="t('MOSS 的操作')">
+            <div><UDropdownMenu :items="moss_software_items(member)" :content="{ align: 'start' }" :ui="{ content: 'channel-menu' }">
+              <UButton icon="i-lucide-arrow-left-right" :label="t('更换软件')" size="xs" variant="ghost" color="neutral" :disabled="!view.access?.can_manage || room.archived || !moss_software.length" /></UDropdownMenu></div>
+          </footer>
+          <footer v-else class="member-card-actions" :aria-label="t('{name} 的操作', { name: member.name })">
             <div><UButton v-for="item in [...actions(member).taking_part, ...prompt_tools(member)]" :key="item.label" class="member-card-tool" :icon="item.icon" :label="item.label" size="xs" variant="ghost" color="neutral" :disabled="item.disabled" :title="item.title" @click="item.onSelect()" />
               <!-- A phone folds these into one menu, so a card's actions fit on a single line. -->
               <UDropdownMenu v-if="actions(member).taking_part.length || prompt_tools(member).length" :items="[[...actions(member).taking_part, ...prompt_tools(member)]]" :content="{ align: 'start' }" :ui="{ content: 'channel-menu' }"><UButton class="member-card-more" icon="i-lucide-ellipsis" size="xs" variant="ghost" color="neutral" :aria-label="t('更多操作')" /></UDropdownMenu></div>
@@ -599,9 +667,9 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
           <UButton v-if="!room.archived && view.access?.can_manage" :label="t('重新邀请')" icon="i-lucide-user-round-plus" size="xs" variant="ghost" color="neutral" @click="open_external(member, true)" />
         </li>
       </ul>
-      <p class="overview-result">{{ t("复制说明或下载配置不代表 AI 已接入，以实际回答和运行记录为准。") }}</p>
+      <p v-if="!moss" class="overview-result">{{ t("复制说明或下载配置不代表 AI 已接入，以实际回答和运行记录为准。") }}</p>
     </section>
-    <section class="overview-section">
+    <section v-if="!moss" class="overview-section">
       <h3>{{ t("协作设置") }}</h3>
       <dl class="overview-settings">
         <div><dt>{{ t("主持人") }}</dt><dd>{{ room.host ? bridge.display_name(room.host) : t('未指定') }}</dd></div>
@@ -628,6 +696,9 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
         <div v-if="saved?.registered"><dt>{{ t("API 请求上限") }}</dt><dd>
           <ApiRequestsField :model-value="requests_shown" :disabled="!view.access?.can_manage || room.archived || saving_requests" @update:model-value="save_requests" /></dd></div>
         <div v-if="!free"><dt>{{ t("逐人追问") }}</dt><dd>{{ room.named_followup ? t('开启：主持人每轮给每位专家写针对性追问') : t('关闭：首轮后请专家回应上一轮观点') }}</dd></div>
+        <div><dt>{{ t("自动存档") }}</dt><dd class="overview-destroy">
+          <USelect :model-value="listed?.archive_after_days || 0" :items="ARCHIVE_OPTIONS" size="sm" class="overview-archive-select" :aria-label="t('自动存档')" :disabled="!view.access?.can_manage || room.archived || room.pinned" @update:model-value="act('manage_channel', { id: room.id, action: 'auto-archive', days: $event })" />
+          <span class="overview-muted">{{ archive_left || t("快速创建的房间默认开启；重命名后不再自动存档") }}</span></dd></div>
         <div><dt>{{ t("自动销毁") }}</dt><dd class="overview-destroy">
           <AutoDestroyField :model-value="listed?.destroy_after_days || 0" :disabled="!view.access?.can_manage || room.archived" @update:model-value="act('manage_channel', { id: room.id, action: 'auto-destroy', days: $event })" />
           <span class="overview-muted">{{ destroy_left || t("可随时在左侧房间菜单中销毁") }}</span></dd></div>
@@ -635,6 +706,8 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
         <div v-if="created"><dt>{{ t("创建时间") }}</dt><dd>{{ created }}</dd></div>
       </dl>
     </section>
+    <!-- MOSS's own settings, as sections of this page: new rooms, reports, skills, how it talks, memory, a fresh start, past conversations. -->
+    <StewardSettings v-if="moss" :key="room.id" page :window="moss_window" />
     <details v-if="room_storage" :key="room.id" open class="pb-storage" :class="`is-${room_storage.tone}`" :aria-label="t('存储空间')">
       <summary>{{ t('存储空间') }}</summary>
       <div class="pb-meter" :title="t('本房间成员草稿与临时文件占用；按周期采样检查，并非写入层硬拦截，达到 80% 时提示，超过上限将停止派活')">
@@ -692,6 +765,8 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
         </form>
       </template>
     </UModal>
+    <ConfirmDialog :open="Boolean(software_target)" :title="t('更换软件')" :description="t('MOSS 会改用 {name}，并开始新的 AI 会话；这个窗口的记录、设置和记忆都保留。', { name: software_target?.label || '' })"
+      @update:open="!$event && (software_target = null)" @confirm="switch_software" />
     <ExternalMemberDialog v-model:open="external_open" :member="external_member" :reinvite="external_reinvite" />
     <MemberTextDialog v-model:open="host_prompt_open" v-model:draft="host_prompt_draft" :title="t('主持人提示词')"
       :description="t('所有房间的主持人都会收到，和“设置 → 系统提示词 → 主持人”是同一份；写你派活、选人的偏好，比如哪家额度多、谁擅长什么。')"
@@ -781,6 +856,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .overview-ended-name { overflow: hidden; color: var(--ui-text-toned); white-space: nowrap; text-overflow: ellipsis; }
 .overview-ended li > :last-child { margin-left: auto; }
 .overview-workflow { display: flex; align-items: center; gap: 6px; }
+.overview-archive-select { min-width: 96px; }
 .overview-destroy { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .overview-model > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .overview-model > button { padding: 2px; color: var(--ui-text-muted); }

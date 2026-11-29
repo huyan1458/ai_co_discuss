@@ -356,7 +356,10 @@ function checked_quota(quota) {
   const plan = typeof quota.plan === 'string' ? quota.plan.trim().slice(0, 64) : '';
   const available = quota.reset_credits?.available;
   const reset_credits = Number.isInteger(available) && available >= 0 && available <= 10_000 ? { available } : null;
-  return windows.length || balance ? { windows, ...(balance && { balance }), ...(plan && { plan }), ...(reset_credits && { reset_credits }) } : null;
+  const label = typeof quota.label === 'string' ? [...quota.label.trim()].slice(0, 40).join('') : '';
+  return windows.length || balance
+    ? { windows, ...(balance && { balance }), ...(plan && { plan }), ...(reset_credits && { reset_credits }), ...(label && { label }) }
+    : null;
 }
 
 /** Public model metadata only; failures leave the original-software default available to the UI. */

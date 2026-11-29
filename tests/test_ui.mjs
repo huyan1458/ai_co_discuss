@@ -923,14 +923,17 @@ test("attachment cards carry one menu button whose menu offers saving to the clo
   assert.equal([...card.matchAll(/<button/g)].length, 1, "one button on the card, nothing else");
   assert.match(card, /data-attachment-more/);
   const items = (item) => [...context.attachment_menu_items(item)].map(([action]) => action);
-  assert.deepEqual(items(file), ["download", "cloud"]);
+  assert.deepEqual(items(file), ["cloud", "download"]);
+  assert.equal(context.attachment_menu_items(file)[0][1], "转存到云盘");
   assert.deepEqual(items({ ...file, cleared_at: "2026-11-27" }), ["download"]);
-  assert.deepEqual(items({ ...file, storage: "object" }), ["cloud-preview", "object-download", "cloud-land"], "a cloud space file previews, downloads and lands");
-  assert.deepEqual(items({ ...file, storage: "object", content_type: "application/zip" }), ["object-download", "cloud-land"]);
+  assert.deepEqual(items({ ...file, storage: "object" }), ["cloud-preview", "cloud", "object-download", "cloud-land"],
+    "a temporary file previews, is kept in the drive, downloads and lands");
+  assert.deepEqual(items({ ...file, storage: "object", content_type: "application/zip" }), ["cloud", "object-download", "cloud-land"]);
   cloud_copies.set(file.id, 40);
-  assert.match(context.attachment_menu_items(file)[1][1], /40%/, "a copy under way says how far it has come");
+  assert.match(context.attachment_menu_items(file)[0][1], /40%/, "a copy under way says how far it has come");
   state.object_storage = false;
-  assert.deepEqual(items(file), ["download"], "without the cloud space there is nothing to save to");
+  assert.deepEqual(items(file), ["download"], "without the cloud space there is nothing to keep it in");
+  assert.deepEqual(items({ ...file, storage: "object" }), ["cloud-preview", "object-download", "cloud-land"]);
 });
 
 test("the file page shows the cloud space only when it is set up, and only to the account's administrator", async () => {
@@ -952,7 +955,7 @@ test("saving an attachment to the cloud space follows the site's task until it i
   const route = "/api/rooms/one/attachments/a/cloud-copy";
   await context.copy_attachment_to_cloud("one", "a", "录像.mp4");
   assert.deepEqual(requests, [[route, "POST"], [route, "GET"], [route, "GET"]], "one start, then reads of the same task");
-  assert.deepEqual(notified, [["info", "“录像.mp4”已存到云空间"]]);
+  assert.deepEqual(notified, [["info", "“录像.mp4”已转存到云盘"]]);
   assert.equal(vm.runInContext("cloud_copies.size", context), 0, "the icon is plain again once the copy is over");
   answers.push({ kind: "cloud_file", id: "c" });
   requests.length = notified.length = 0;
@@ -972,7 +975,7 @@ test("an attachment's copy to the cloud space joins the file page's transfer lis
   const row = transfers.rows.find(item => item.name === "录像.mp4");
   assert.equal(row?.kind, "copy", "the copy is a row of the transfer list");
   assert.equal(row.status, "done");
-  assert.deepEqual(notified, [["info", "“录像.mp4”已存到云空间"]], "said once, by the list's completion");
+  assert.deepEqual(notified, [["info", "“录像.mp4”已转存到云盘"]], "said once, by the list's completion");
 });
 
 test("a permanent deletion asks again until the site says none remain, and stops when it makes no progress", async () => {
@@ -1011,7 +1014,8 @@ test("the cloud space offers in the shared row menu only what each item allows",
   const { cloud_can, plan_cloud_upload } = await import("../frontend/cloud-drive.js");
   const on = (can) => Object.keys(can).filter(key => can[key]).sort();
   assert.deepEqual(on(cloud_can({ content_type: "video/mp4" })), ["delete", "download", "land", "move", "preview", "rename", "share"], "a drive file allows everything");
-  assert.deepEqual(on(cloud_can({ kind: "attachment", content_type: "application/zip" })), ["delete", "download", "land", "share"], "a room attachment cannot be renamed or moved");
+  assert.deepEqual(on(cloud_can({ kind: "attachment", content_type: "application/zip" })), ["delete", "download", "keep", "land"],
+    "a temporary file cannot be renamed, moved or shared; it is kept in the drive instead (#16913)");
   assert.deepEqual(on(cloud_can({ purpose: "outbound" })), ["delete", "download"], "a transfer copy is only downloaded or deleted");
   assert.deepEqual(on(cloud_can({ content_type: "image/png" }, { in_trash: true })), ["purge", "restore"]);
   assert.deepEqual(on(cloud_can({ id: "rooms", readonly: true }, { folder: true })), ["open"], "a read-only place has no menu actions");
@@ -1082,6 +1086,26 @@ test("the file page's name dialog refuses names a folder cannot take, and cloud 
   await cloud.empty_trash();
   assert.deepEqual(asked, ["彻底删除", "清空回收站"]);
   assert.deepEqual(sent, [], "nothing is deleted when the dialog is cancelled");
+});
+
+test("a temporary file says in how many days it expires, today in the warning colour, then that it expired", async () => {
+  const { expiry_of, temporary_place } = await import("../frontend/cloud-drive.js");
+  const now = Date.parse("2026-11-29T12:00:00Z"), day = 24 * 60 * 60 * 1000;
+  assert.deepEqual({ ...expiry_of(new Date(now + 6.2 * day).toISOString(), now) }, { text: "7 天后过期", tone: "" });
+  assert.deepEqual({ ...expiry_of(new Date(now + 3 * 60 * 60 * 1000).toISOString(), now) }, { text: "今天过期", tone: "today" });
+  assert.deepEqual({ ...expiry_of(new Date(now - 1000).toISOString(), now) }, { text: "已过期", tone: "expired" });
+  assert.equal(expiry_of("", now), null, "a drive file has no expiry");
+  assert.ok(temporary_place("temp") && temporary_place("temp:5ec90b7f2cce") && temporary_place("rooms"));
+  assert.ok(!temporary_place("root") && !temporary_place("trash"));
+});
+
+test("shortening the retention of temporary files asks first, lengthening it or other settings do not", async () => {
+  const { object_storage_fields, setting_change_warning } = await import("../frontend/object-storage-fields.js");
+  const [retention, quota] = object_storage_fields(50);
+  assert.match(setting_change_warning(retention, 3, 7), /超过 3 天的临时文件会立即过期.*从 7 天改为 3 天/);
+  assert.equal(setting_change_warning(retention, 14, 7), "", "a longer retention expires nothing");
+  assert.equal(setting_change_warning(retention, 3, undefined), "", "nothing saved before, nothing to lose");
+  assert.equal(setting_change_warning(quota, 100, 10240), "");
 });
 
 test("the transfer list shows what is going first, then failures, then what is finished, and its badge counts them", async () => {

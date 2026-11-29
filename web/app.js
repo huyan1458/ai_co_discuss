@@ -1407,6 +1407,7 @@ function toggle_archives() { state.archive_view = !state.archive_view; render_ro
 /** Dispatch directory changes without waiting for unrelated reads. */
 async function manage_channel({ id, action, title, before_id, folder_id, undo, days, detached, pinned }) {
   if (action === "auto-destroy") return set_auto_destroy(id, days);
+  if (action === "auto-archive") return set_auto_archive(id, days);
   if (action === "detach") return detach_channel(id, detached);
   if (action === "pin") return pin_channel(id, pinned);
   if (action === "folder") return assign_channel_folder(id, folder_id ?? null);
@@ -1471,7 +1472,17 @@ async function rename_channel(id, title) {
   return update_directory({ key: `rename:${id}`, patch, label: t('「{value1}」重命名', { value1: room.title }),
     apply: () => patch_directory_room(id, patch), rollback: () => patch_directory_room(id, { title: room.title }),
     save: () => request_json(`/api/rooms/${id}/rename`, { actor: "用户", ...patch }),
-    commit: saved => patch_directory_room(id, { title: saved.title }) });
+    commit: saved => patch_directory_room(id, { title: saved.title, archive_after_days: 0, archive_from: null }) });
+}
+
+/** Turn a room's auto-archive on (1 day without messages) or off; renaming also turns it off. */
+async function set_auto_archive(id, days) {
+  const room = state.rooms.find(item => item.id === id);
+  if (!room) return;
+  const previous = { archive_after_days: room.archive_after_days || 0, archive_from: room.archive_from || null };
+  patch_directory_room(id, { archive_after_days: days, archive_from: days ? new Date().toISOString() : null });
+  try { await request_json(`/api/rooms/${id}/auto-archive`, { actor: "用户", days }); }
+  catch (error) { patch_directory_room(id, previous); notify("error", error.message); }
 }
 
 /**
@@ -2590,7 +2601,8 @@ const LAST_ROOM_KEY = "ai-codiscuss-last-room";
 let moss_notification_link = new URLSearchParams(location.search).get("moss");
 
 function opening_room() {
-  if (state.rooms.some(room => room.id === moss_notification_link && room.system_kind === "steward")) {
+  // Any of MOSS's windows (主理人, 私聊, a group): reloading one stays in it (§12.2).
+  if (state.rooms.some(room => room.id === moss_notification_link && room.system_kind?.startsWith("steward"))) {
     const room_id = moss_notification_link;
     moss_notification_link = null;
     return room_id;
@@ -2701,7 +2713,7 @@ async function select_room(room_id) {
   select_tab("discussion", { refresh: false });
   // A share page is one file or one fixed address: its location and this browser's last room stay as they are.
   if (!SHARE) history.replaceState(null, "", state.room
-    ? `/?${state.room.system_kind === "steward" ? "moss" : "room"}=${encodeURIComponent(room_id)}` : "/");
+    ? `/?${state.room.system_kind?.startsWith("steward") ? "moss" : "room"}=${encodeURIComponent(room_id)}` : "/");
   if (state.room && !SHARE) remember_room(room_id);
   if (state.room) state.archive_view = Boolean(state.room.archived);
   else {
@@ -4151,7 +4163,7 @@ function add_attachments(files, target = null) {
     insert_placeholders(added.map(item => item.placeholder).join(" "), target);
     // Kept until deleted, a file in the cloud space needs no warning; one the account set to expire does.
     if (state.object_retention_days > 0 && added.some(item => goes_to_object_storage(item.file))) {
-      notify("info", t('大文件存入云空间，{days} 天后自动删除；需要长期保留请在期限内下载', { days: state.object_retention_days }));
+      notify("info", t('大文件作为临时文件发送，{days} 天后过期；想长期保留，发出后选“转存到云盘”', { days: state.object_retention_days }));
     }
     preupload_drafts(added);
   }
@@ -4351,6 +4363,26 @@ const OBJECT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
  * Days until a file in the account's cloud space is deleted automatically, or 0 when it is kept until someone deletes
  * it: from its `expires_at`, else (a file still uploading) the account's retention days, 0 meaning none.
  */
+/**
+ * A temporary file's expiry after its size on a card (user 2026-11-29, #16914): a clock and "N 天后过期", "今天过期" (in
+ * the warning colour) under a day, "已过期" once past. "" when it has no expiry.
+ */
+function expiry_markup(file) {
+  const expires = Date.parse(file?.expires_at || "");
+  const days = Number.isFinite(expires) ? (expires - Date.now()) / DAY_MS : state.object_retention_days || 0;
+  if (!days && !Number.isFinite(expires)) return "";
+  const clock = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+  const state_name = days <= 0 ? "is-expired" : days < 1 ? "is-today" : "";
+  const text = days <= 0 ? t("已过期") : days < 1 ? t("今天过期") : t("{days} 天后过期", { days: Math.ceil(days) });
+  return `<span class="attachment-expiry ${state_name}">${clock}${escape_html(text)}</span>`;
+}
+
+/** Whether a temporary file is past its expiry, though the sweep has not removed it yet. */
+function expired(file) {
+  const expires = Date.parse(file?.expires_at || "");
+  return Number.isFinite(expires) && expires <= Date.now();
+}
+
 function object_days_left(file) {
   const expires = Date.parse(file?.expires_at || "");
   if (!Number.isFinite(expires)) return state.object_retention_days || 0;
@@ -4582,7 +4614,7 @@ function link_attachment_placeholders(html, files = [], inlined = null) {
     const previewable = file.content_type.startsWith("image/") || file.content_type === "application/pdf" || is_text_attachment(file);
     // The stored `[图片 #n]` / `[文件 #n]` is protocol text; only the shown label follows the page language.
     const label = escape_html(kind === "图片" ? t("[图片 #{number}]", { number }) : t("[文件 #{number}]", { number }));
-    if (file.cleared_at) return `<span class="attachment-placeholder is-cleared" title="${escape_html(file.storage === "object" ? t("这个大文件已从云空间删除") : t("原文件已由房主清理以释放空间"))}">${label}</span>`;
+    if (file.cleared_at) return `<span class="attachment-placeholder is-cleared" title="${escape_html(file.storage === "object" ? (Date.parse(file.expires_at || "") <= Date.parse(file.cleared_at || "") ? t("这个临时文件已过期，已自动删除") : t("这个临时文件已删除")) : t("原文件已由房主清理以释放空间"))}">${label}</span>`;
     if (file.storage === "object") return file.stored && !SHARE
       ? `<a class="attachment-placeholder" href="#" data-object-href="${escape_html(`/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`)}" data-file-name="${escape_html(file.file_name)}" title="${escape_html(t("下载 {name}", { name: file.file_name }))}">${label}</a>`
       : `<span class="attachment-placeholder is-cleared" title="${escape_html(file.file_name)}">${label}</span>`;
@@ -4678,8 +4710,9 @@ function cleared_attachment_markup(file) {
   const icon = source ? `<img ${source} alt="${name}" loading="lazy" class="attachment-cleared-thumb">` : attachment_file_icon(file.file_name);
   // A cloud space file goes when its retention days are over or someone deletes it from the cloud space.
   const object = file.storage === "object";
-  const title = object ? t("这个大文件已从云空间删除") : t("原文件已由房主清理以释放空间");
-  const note = object ? t("已从云空间删除 · {size}", { size: attachment_size(file.size) }) : t("已清理 · {size}", { size: attachment_size(file.size) });
+  const lapsed = object && Date.parse(file.expires_at || "") <= Date.parse(file.cleared_at || "");
+  const title = !object ? t("原文件已由房主清理以释放空间") : lapsed ? t("这个临时文件已过期，已自动删除") : t("这个临时文件已删除");
+  const note = !object ? t("已清理 · {size}", { size: attachment_size(file.size) }) : lapsed ? t("临时文件 · {size} · 已过期", { size: attachment_size(file.size) }) : t("临时文件 · {size} · 已删除", { size: attachment_size(file.size) });
   return `<div class="attachment-file is-cleared" title="${escape_html(title)}"><span class="attachment-file-main">${icon}<span class="attachment-name"><span>${name}</span><small>${escape_html(note)}</small></span></span></div>`;
 }
 
@@ -4692,12 +4725,13 @@ function object_attachment_markup(file) {
   const kind = attachment_kind(file.file_name)[0];
   // A message cannot take a file whose upload was never confirmed, so one shown unconfirmed (an imported room's) has no
   // file to give. A share page carries no object storage files.
-  const note = !file.stored ? t("{kind} · {size} · 文件已不在对象存储中", { kind, size: attachment_size(file.size) }) : SHARE ? t("云空间 · {size} · 未包含在分享中", { size: attachment_size(file.size) }) : "";
+  const note = !file.stored ? t("{kind} · {size} · 文件已不在对象存储中", { kind, size: attachment_size(file.size) }) : SHARE ? t("临时文件 · {size} · 未包含在分享中", { size: attachment_size(file.size) })
+    : expired(file) ? t("临时文件 · {size} · 已过期", { size: attachment_size(file.size) }) : "";
   if (note) return `<div class="attachment-file is-cleared" data-object-state="${file.stored ? "shared" : "unavailable"}"><span class="attachment-file-main">${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${escape_html(note)}</small></span></span></div>`;
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
   const label = escape_html(t("下载 {name}", { name: file.file_name }));
   const link = `href="#" data-object-href="${escape_html(path)}" data-file-name="${name}"`;
-  return `<div class="attachment-file" data-object-state="stored"><a class="attachment-file-main" ${link} aria-label="${label}">${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${escape_html(object_days_left(file) ? t("云空间 · {size} · {days} 天后自动删除", { size: attachment_size(file.size), days: object_days_left(file) }) : t("云空间 · {size}", { size: attachment_size(file.size) }))}</small></span></a>
+  return `<div class="attachment-file" data-object-state="stored"><a class="attachment-file-main" ${link} aria-label="${label}">${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${escape_html(t("临时文件 · {size}", { size: attachment_size(file.size) }))}${expiry_markup(file) ? ` · ${expiry_markup(file)}` : ""}</small></span></a>
     ${attachment_actions(file)}</div>`;
 }
 
@@ -4844,16 +4878,18 @@ function attachment_actions(file) {
 
 /**
  * What one attachment's "⋯" menu offers, as `[action, label]`: a cloud space file previews (what a viewer shows, its card
- * itself downloads), downloads and lands in a project; a file of the room downloads and, with the cloud space set up,
- * is saved there (said with its progress while a copy is under way).
+ * itself downloads), downloads and lands in a project; a file of the room, with the cloud space set up, is saved there
+ * (said with its progress while a copy is under way) and downloads: cloud first, as everywhere both appear (#16858).
  */
 function attachment_menu_items(file) {
-  if (file.storage === "object") {
-    return [...(cloud_previewable(file) ? [["cloud-preview", t("预览")]] : []), ["object-download", t("下载")], ["cloud-land", t("取回到项目")]];
-  }
   const copying = cloud_copies.get(file.id);
-  const cloud = !can_cloud_copy(file) ? [] : [["cloud", copying === undefined ? t("存到云空间") : t("正在存到云空间 {percent}%", { percent: copying })]];
-  return [["download", t("下载")], ...cloud];
+  const keep = copying === undefined ? t("转存到云盘") : t("正在转存到云盘 {percent}%", { percent: copying });
+  if (file.storage === "object") {
+    return [...(cloud_previewable(file) ? [["cloud-preview", t("预览")]] : []), ...(state.object_storage && !SHARE ? [["cloud", keep]] : []),
+      ["object-download", t("下载")], ["cloud-land", t("取回到项目")]];
+  }
+  const cloud = !can_cloud_copy(file) ? [] : [["cloud", keep]];
+  return [...cloud, ["download", t("下载")]];
 }
 
 let attachment_menu = null;
@@ -4899,20 +4935,22 @@ function open_attachment_menu(control) {
 
 // Attachments being copied to the cloud space and the percent each has reached, so a second click waits for the first.
 const cloud_copies = new Map();
-// Attachments this page has copied to the cloud space: the image viewer shows them as already there.
+// Attachments this page has kept in the cloud drive ("转存到云盘"): the image viewer shows them as already kept.
 const cloud_copied = new Set();
 
 /**
- * The "存到云空间" of the image viewer and the preview window for one attachment: null when there is no such button (no
+ * The "转存到云盘" of the image viewer and the preview window for one attachment: null when there is no such button (no
  * cloud space set up, or a share page), else why it is greyed out, or "" when it can be pressed. The button stays in
  * place either way (user #16458).
  */
 function attachment_cloud_block(file) {
   if (!state.object_storage || SHARE) return null;
-  if (!file?.id) return t("只有消息里的附件可以从这里存到云空间");
-  if (file.storage === "object" || file.cloud_preview || cloud_copied.has(file.id)) return t("已在云空间");
-  if (cloud_copies.has(file.id)) return t("正在存到云空间 {percent}%", { percent: cloud_copies.get(file.id) });
-  return can_cloud_copy(file) ? "" : t("发送完成后才能存到云空间");
+  if (!file?.id) return t("只有消息里的附件可以从这里转存到云盘");
+  if (cloud_copied.has(file.id)) return t("已转存到云盘");
+  if (cloud_copies.has(file.id)) return t("正在转存到云盘 {percent}%", { percent: cloud_copies.get(file.id) });
+  // A temporary file in the cloud space is copied there as a drive file, on the cloud side.
+  if (file.storage === "object" || file.cloud_preview) return expired(file) ? t("这个临时文件已过期") : "";
+  return can_cloud_copy(file) ? "" : t("发送完成后才能转存到云盘");
 }
 // How often a copy's progress is asked for, and how long before the page stops asking (the site carries on regardless).
 const CLOUD_COPY_POLL_MS = 1000, CLOUD_COPY_POLL_LIMIT_MS = 30 * 60 * 1000;
@@ -4922,7 +4960,7 @@ function show_cloud_copy(id, file_name, percent) {
   if (percent === null) cloud_copies.delete(id);
   else cloud_copies.set(id, percent);
   for (const control of document.querySelectorAll(`[data-attachment-action="cloud"][data-attachment-id="${CSS.escape(id)}"]`)) {
-    const label = percent === null ? t("把 {name} 存到云空间", { name: file_name }) : t("正在存到云空间 {percent}%", { percent });
+    const label = percent === null ? t("把 {name} 转存到云盘", { name: file_name }) : t("正在转存到云盘 {percent}%", { percent });
     control.title = label;
     control.setAttribute("aria-label", label);
     if (percent === null) control.removeAttribute("data-cloud-progress");
@@ -4947,8 +4985,8 @@ async function copy_attachment_to_cloud(room_id, id, file_name) {
     const started = Date.now();
     // A cloud file view (`kind: "cloud_file"`) is a copy already made; anything else is a task to follow.
     while (answer.kind !== "cloud_file" && answer.status !== "completed") {
-      if (answer.status === "failed") throw new Error(answer.error || t("存到云空间失败"));
-      if (Date.now() - started > CLOUD_COPY_POLL_LIMIT_MS) throw new Error(t("存到云空间超时，请稍后在云空间里查看是否已完成"));
+      if (answer.status === "failed") throw new Error(answer.error || t("转存到云盘失败"));
+      if (Date.now() - started > CLOUD_COPY_POLL_LIMIT_MS) throw new Error(t("转存到云盘超时，请稍后在云空间里查看是否已完成"));
       report(Number(answer.progress) || 0);
       await new Promise(resolve => setTimeout(resolve, CLOUD_COPY_POLL_MS));
       answer = await request_json(route);
@@ -4957,20 +4995,23 @@ async function copy_attachment_to_cloud(room_id, id, file_name) {
   };
   const finish = (error = null) => {
     show_cloud_copy(id, file_name, null);
-    if (error) notify("error", t("“{name}”存到云空间失败：{reason}", { name: file_name, reason: error.message }));
+    if (error) notify("error", t("“{name}”转存到云盘失败：{reason}", { name: file_name, reason: error.message }));
     else {
       cloud_copied.add(id);
-      notify("info", t("“{name}”已存到云空间", { name: file_name }));
+      notify("info", t("“{name}”已转存到云盘", { name: file_name }));
     }
   };
   show_cloud_copy(id, file_name, 0);
+  let settle = () => {};
+  const settled = new Promise((resolve) => { settle = resolve; });
   const detail = { name: file_name, kind: "copy", accepted: false,
     run: ({ progress = () => {}, task } = {}) => work((share) => { progress(share); show_cloud_copy(id, file_name, Math.min(99, Math.floor(share * 100))); }, task),
-    done: () => finish(), failed: (error, cancelled) => cancelled ? show_cloud_copy(id, file_name, null) : finish(error) };
+    done: (result) => { finish(); settle(result || null); },
+    failed: (error, cancelled) => { if (cancelled) show_cloud_copy(id, file_name, null); else finish(error); settle(null); } };
   document.dispatchEvent(new CustomEvent("discuss:transfer", { detail }));
-  if (detail.accepted) return;
-  try { await detail.run(); finish(); }
-  catch (error) { finish(error); }
+  if (detail.accepted) return settled;
+  try { const result = await detail.run(); finish(); return result || null; }
+  catch (error) { finish(error); return null; }
 }
 
 /**
@@ -7532,7 +7573,7 @@ async function follow_project_cloud_task(task_id) {
     const task = await project_cloud_status(task_id);
     if (task.status === "failed") throw new Error(server_text(task.error_text, task.error) || t("文件下载失败"));
     if (task.status === "completed") return task;
-    if (Date.now() - started > CLOUD_TASK_POLL_LIMIT_MS) throw new Error(t("存到云空间超时，请稍后在云空间里查看是否已完成"));
+    if (Date.now() - started > CLOUD_TASK_POLL_LIMIT_MS) throw new Error(t("转存到云盘超时，请稍后在云空间里查看是否已完成"));
   }
 }
 
@@ -8158,12 +8199,16 @@ function warn_outside_members(before, after) {
   }
 }
 
-/** Give a room created without a project its main directory; it can be set only once. */
+/** Give a room created without a project its main directory (set once; MOSS 主理人's working folder can be moved). */
 async function set_room_project_directory(cwd) {
   const room_id = state.room.id;
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
-  try { await local_launch_request("room-settings", { room_id, token, cwd }); }
+  let result;
+  try { result = await local_launch_request("room-settings", { room_id, token, cwd }); }
   catch (error) { notify("error", error.message); throw error; }
+  // MOSS 主理人's working folder takes its MEMORY.md along; say so when it could not (`memory_move`, #16648).
+  if (result?.memory_move === "target_exists") notify("warning", t("工作目录已换，新目录里原本就有 MEMORY.md，两份都保留，旧目录的记忆没有搬过去。"));
+  else if (result?.memory_move === "source_retained") notify("warning", t("记忆已复制到新的工作目录，但旧目录里的 MEMORY.md 没能删除。"));
   await reload_room_models();
   reload_workflows().catch(() => {});
 }
@@ -9248,6 +9293,23 @@ function rate_dispatch(message_id, { rating, should_be = "", note = "" }) {
   return request_json(`/api/rooms/${state.room.id}/dispatch-feedback/${message_id}`, { rating, should_be, note });
 }
 
+/** The owner's rated dispatch as the site retains it now (dispatch, nearby messages, host version), to show or send. */
+function load_dispatch_case(message_id) {
+  return request_json(`/api/rooms/${state.room.id}/dispatch-feedback/${message_id}`);
+}
+
+/** Which software this computer has set up, as `platform:adapter`, for a feedback report; empty when unknown. */
+function feedback_software() {
+  if (!state.launch.available) return [];
+  return Object.entries(state.launch.profiles || {}).filter(([name]) => platform_configured(name))
+    .map(([name, profile]) => `${name}:${profile.adapter}`).sort();
+}
+
+/** Send one feedback report from this browser to the official share site; returns `{id}` or throws its refusal. */
+function send_feedback(report) {
+  return share_site_request("POST", "/api/feedback", report);
+}
+
 /** Read what the decision model was given for one decision (state and questions), for the card's input view. */
 async function load_decision_input(decision_id) {
   return request_json(`/api/rooms/${state.room.id}/scheduler-decisions/${decision_id}`);
@@ -9933,7 +9995,7 @@ function view_snapshot() {
     connected: state.connected, reconnecting: state.reconnecting, rooms_loading: state.rooms_loading, observed_until: state.observed_until, resuming: state.resuming, backup_pending: Boolean(state.backup_pending), page: state.page, pages: state.pages, query: state.query,
     attachment_limit_mib: state.attachment_limit_mib, object_storage: state.object_storage, object_threshold_mib: state.object_threshold_mib || state.attachment_limit_mib,
     pending_land: state.pending_land || null,
-    attachment_drafts: state.attachment_drafts.map(item => ({ id: item.id, file_name: item.file.name, size: item.file.size, preview_url: item.preview_url, placeholder: item.placeholder || "" })),
+    attachment_drafts: state.attachment_drafts.map(item => ({ id: item.id, file_name: item.file.name, size: item.file.size, preview_url: item.preview_url, placeholder: item.placeholder || "", cloud: goes_to_object_storage(item.file) })),
     upload_status: state.upload_status, sending_message: send_queue.some(job => job.room_id === state.room?.id), sending_previews, sending_preview: sending_previews[0] || null, queueing_previews: room_queueing_previews(), queue_reading: state.queue_reading, queue_taking: [...state.queue_taking],
     failed_sends: state.failed_sends.filter(job => job.room_id === state.room?.id).map((failed) => ({ id: failed.id, ...failed.preview })),
     mention_only: state.mention_only, host_only: state.host_only, authors: state.authors, card_kinds: state.card_kinds, query_options: state.query_options,
@@ -11063,7 +11125,7 @@ function change_view_theme(theme) {
   try { localStorage.setItem(THEME_STORAGE_KEY, document.documentElement.dataset.theme); } catch { /* Keep the session preference. */ }
 }
 
-window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, rate_dispatch, upload_progress,
+window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, rate_dispatch, load_dispatch_case, feedback_software, send_feedback, upload_progress,
   write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, trust_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
   save_quota_pins, launch_model_state, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,

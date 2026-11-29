@@ -220,18 +220,20 @@ class CloudShareTests(unittest.TestCase):
             self.assertNotIn("Location", headers)
             signer.assert_called_once()
 
-    def test_object_attachment_is_shareable_but_local_attachment_is_not(self):
-        cloud, local = "c" * 32, "f" * 32
+    def test_temporary_attachments_cannot_share_and_old_links_do_not_sign(self):
+        cloud, local, token, share_id = "c" * 32, "f" * 32, "a" * 64, "e" * 32
         with closing(connect_db(self.database)) as connection, connection:
             for identifier, storage in ((cloud, "object"), (local, None)):
                 connection.execute("""INSERT INTO attachments (id,room_id,file_name,content_type,size,sha256,
                     actor,submission_id,created_at,storage,object_name,stored_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                                    (identifier, self.room, "note.txt", "text/plain", 7, "hash",
                                     "user", identifier, "created", storage, "codiscuss/room/c/note.txt", "stored"))
+            connection.execute("""INSERT INTO cloud_shares (id,file_id,kind,token_hash,created_at,expires_at)
+                VALUES (?,?, 'attachment', ?,0,4102444800)""", (share_id, cloud, hashlib.sha256(token.encode()).hexdigest()))
         base = "/api/rooms/cloud-attachments/"
         self.assertEqual(self.request(base + local + "/shares", {})[0], 409)
-        status, _, created = self.request(base + cloud + "/shares", {})
-        self.assertEqual(status, 201, created)
-        with patch("backend.server.stored_object_download", return_value={"url": "https://cos.test/note"}) as signer:
-            self.assertEqual(self.request(self.redeem_path(created["share"]))[0], 302)
-            self.assertEqual(signer.call_args.args[1]["id"], cloud)
+        self.assertEqual(self.request(base + cloud + "/shares", {})[0], 409)
+        self.assertEqual(self.request(base + cloud + "/shares")[2]["shares"][0]["status"], "unavailable")
+        with patch("backend.server.stored_object_download") as signer:
+            self.assertEqual(self.request("/_cloud-share/" + token)[0], 404)
+            signer.assert_not_called()

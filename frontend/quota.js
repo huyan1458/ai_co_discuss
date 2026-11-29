@@ -16,6 +16,8 @@ const clock = (seconds) => new Date(seconds * 1000).toLocaleString([], { month: 
 // A reset within a day reads as a time of day, a later one with its weekday (#15754).
 const DAY_SECONDS = 86400;
 // 24-hour clock in the page's language, never the browser's “04:10 AM” (#15866).
+/** The time zone reset times are shown in: this device's own, as its short offset (`GMT+8`), named once in the panel (#16805). */
+export const time_zone = () => new Intl.DateTimeFormat(locale, { timeZoneName: 'shortOffset' }).formatToParts(new Date()).find((part) => part.type === 'timeZoneName')?.value || '';
 export const reset_time = (seconds) => new Date(seconds * 1000).toLocaleString(locale, seconds - Date.now() / 1000 < DAY_SECONDS
   ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 // A reading older than this says how old it is; a fresher one says nothing about it.
@@ -210,6 +212,9 @@ export const PINNED_LINES = 3;
  * else the name of a room member using it, else `API`.
  */
 export function account_label(view, account) {
+  // The runner names a model API's provider with its reading (`label`), which every device receives; the rest is for older readings.
+  const named = account_quota(view, account)?.label;
+  if (named) return named;
   if (!account.startsWith('api:')) return account;
   const reference = account.slice(4);
   const profile = Object.values(view?.launch?.profiles || {}).find((item) => item?.api_key_ref === reference);

@@ -6,13 +6,15 @@
  * waits on the owner. Docked as a column left of the conversation on a wide screen; in a drawer on a phone (`drawer`).
  * Emits `open-room` with a room id and `notify-settings` when the owner should bind a chat channel first.
  */
-import { computed, inject, onMounted, reactive, ref, watch } from "vue";
+import { computed, inject, nextTick, onMounted, reactive, ref, watch } from "vue";
 import MossJoinGroup from "./MossJoinGroup.vue";
 import { moss_avatar, moss_running, moss_window_key, room_attention } from "./moss.js";
 import { locale, t } from "./i18n.js";
 
-const props = defineProps({ drawer: Boolean });
-const emit = defineEmits(["open-room", "notify-settings"]);
+// `tabs`: a narrow screen's top bar (Fable #16822, #16829): the same windows in the same order as one row of tabs, name
+// and state dot only (主理人 keeps MOSS's picture), "+" last; a long press asks for the full list (`all`).
+const props = defineProps({ drawer: Boolean, tabs: Boolean });
+const emit = defineEmits(["open-room", "notify-settings", "all"]);
 const { view, bridge } = inject("discussion");
 
 const EXCERPT_CHARS = 80;
@@ -95,6 +97,22 @@ function choose(card) {
 // "加入群" (#16110): pick a group and its settings in a dialog, then turn it on here. The card shows at once; once the
 // computer has made the group's window, it opens; a refusal takes the card away and says why.
 const add_open = ref(false);
+// Tabs: a long press (or a right click) opens the full list instead of switching; the open window's tab is kept in view.
+const strip = ref(null);
+const LONG_PRESS_MS = 550;
+let press_timer = 0, long_pressed = false;
+function press_start(event) {
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  long_pressed = false;
+  clearTimeout(press_timer);
+  press_timer = setTimeout(() => { long_pressed = true; emit("all"); }, LONG_PRESS_MS);
+}
+function press_end() { clearTimeout(press_timer); }
+function tab_click(card) {
+  if (long_pressed) { long_pressed = false; return; }
+  choose(card);
+}
+watch(() => [props.tabs, view.value.room?.id, cards.value.length], () => nextTick(() => strip.value?.querySelector(".is-current")?.scrollIntoView({ inline: "nearest", block: "nearest" })), { immediate: true });
 const joining = reactive(new Map());
 async function join({ channel, group, settings, introduce }) {
   const key = `${channel}:${group.id}`;
@@ -112,7 +130,16 @@ async function join({ channel, group, settings, introduce }) {
 </script>
 
 <template>
-  <nav class="moss-windows" :class="{ 'is-drawer': drawer }" :aria-label="t('MOSS 的窗口')">
+  <nav v-if="tabs" ref="strip" class="moss-window-tabs" role="tablist" :aria-label="t('MOSS 的窗口')">
+    <button v-for="card in cards" :key="card.key" type="button" role="tab" class="moss-window-tab" :class="{ 'is-current': card.room && card.room.id === view.room?.id, 'is-muted': card.muted }"
+      :aria-selected="Boolean(card.room && card.room.id === view.room?.id)" :data-state="card.waiting ? 'owner' : state_of(card.room).kind"
+      :title="card.waiting ? t('{name} · 在等你答复', { name: card.name }) : t('{name} · {state}', { name: card.name, state: state_of(card.room).label })"
+      @click="tab_click(card)" @pointerdown="press_start" @pointerup="press_end" @pointerleave="press_end" @pointercancel="press_end" @contextmenu.prevent="emit('all')">
+      <img v-if="card.kind === 'main'" :src="card.icon" class="moss-window-tab-avatar" alt="" /><span class="moss-window-tab-dot" aria-hidden="true"></span><span class="moss-window-tab-name">{{ card.name }}</span>
+    </button>
+    <button type="button" class="moss-window-tab is-add" :aria-label="t('加入群')" :title="t('加入群')" @click="add_open = true"><UIcon name="i-lucide-plus" /></button>
+  </nav>
+  <nav v-else class="moss-windows" :class="{ 'is-drawer': drawer }" :aria-label="t('MOSS 的窗口')">
     <header v-if="!drawer" class="moss-windows-head"><strong>{{ t("窗口") }}</strong></header>
     <ul class="moss-windows-list">
       <li v-for="card in cards" :key="card.key">
@@ -132,18 +159,18 @@ async function join({ channel, group, settings, introduce }) {
       </li>
       <li class="moss-windows-add"><button type="button" class="moss-window-add" @click="add_open = true"><UIcon name="i-lucide-plus" />{{ t("加入群") }}</button></li>
     </ul>
-    <MossJoinGroup v-model:open="add_open" @confirm="join" @notify-settings="emit('notify-settings')" />
-    <UModal v-model:open="private_help" :title="t('私聊')" :ui="{ content: 'glass-panel studio-modal channel-folder-modal', body: 'dialog-body' }">
-      <template #body>
-        <div class="moss-private-help">
-          <p>{{ t("你在微信、QQ 等聊天渠道里私聊 MOSS 的消息，都汇到这个窗口；它和主理人的对话、记忆互不相通。") }}</p>
-          <p v-if="channel_bound === false">{{ t("还没有绑定聊天渠道。在“设置 → 通知”里绑定后，就能在手机上私聊 MOSS。") }}</p>
-          <p v-else>{{ t("在已绑定的聊天渠道里给 MOSS 发一条消息，私聊记录就会出现在这里。") }}</p>
-          <UButton v-if="channel_bound === false" :label="t('去绑定聊天渠道')" icon="i-lucide-settings" @click="private_help = false; emit('notify-settings')" />
-        </div>
-      </template>
-    </UModal>
   </nav>
+  <MossJoinGroup v-model:open="add_open" @confirm="join" @notify-settings="emit('notify-settings')" />
+  <UModal v-model:open="private_help" :title="t('私聊')" :ui="{ content: 'glass-panel studio-modal channel-folder-modal', body: 'dialog-body' }">
+    <template #body>
+      <div class="moss-private-help">
+        <p>{{ t("你在微信、QQ 等聊天渠道里私聊 MOSS 的消息，都汇到这个窗口；它和主理人的对话、记忆互不相通。") }}</p>
+        <p v-if="channel_bound === false">{{ t("还没有绑定聊天渠道。在“设置 → 通知”里绑定后，就能在手机上私聊 MOSS。") }}</p>
+        <p v-else>{{ t("在已绑定的聊天渠道里给 MOSS 发一条消息，私聊记录就会出现在这里。") }}</p>
+        <UButton v-if="channel_bound === false" :label="t('去绑定聊天渠道')" icon="i-lucide-settings" @click="private_help = false; emit('notify-settings')" />
+      </div>
+    </template>
+  </UModal>
 </template>
 
 <style scoped>
@@ -177,6 +204,21 @@ async function join({ channel, group, settings, introduce }) {
 .moss-window-card-usage { flex-shrink: 0; margin-left: auto; font-variant-numeric: tabular-nums; }
 .moss-window-add { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 40px; border: 1px dashed var(--ui-border); border-radius: 10px; color: var(--ui-text-muted); font-size: 13px; }
 @media (hover: hover) { .moss-window-add:hover { border-color: var(--ui-border-accented); color: var(--ui-text-highlighted); } }
+/* The tab row: scrolls sideways, no bar, each tab one line; the dot says idle, working or waiting on you. */
+.moss-window-tabs { display: flex; align-items: center; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
+.moss-window-tabs::-webkit-scrollbar { display: none; }
+.moss-window-tab { display: inline-flex; flex-shrink: 0; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: 999px; color: var(--ui-text-muted); font-size: 13px; white-space: nowrap; -webkit-touch-callout: none; user-select: none; }
+.moss-window-tab.is-current { background: color-mix(in srgb, var(--ui-bg-accented) 85%, transparent); color: var(--ui-text-highlighted); font-weight: 600; }
+.moss-window-tab.is-muted { opacity: .55; }
+.moss-window-tab.is-add { width: 30px; padding: 0; justify-content: center; border: 1px dashed var(--ui-border); }
+.moss-window-tab-avatar { width: 18px; height: 18px; object-fit: contain; }
+.moss-window-tab-name { max-width: 8em; overflow: hidden; text-overflow: ellipsis; }
+.moss-window-tab-dot { flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--ui-text-dimmed); }
+.moss-window-tab[data-state="running"] .moss-window-tab-dot { background: var(--channel-accent, var(--ui-primary)); }
+.moss-window-tab:is([data-state="awaiting"], [data-state="waiting_user"]) .moss-window-tab-dot { background: var(--ui-warning); }
+.moss-window-tab[data-state="failed"] .moss-window-tab-dot { background: var(--ui-error); }
+/* A group waiting on your answer: the brightest dot, with a ring so it reads at a glance. */
+.moss-window-tab[data-state="owner"] .moss-window-tab-dot { width: 8px; height: 8px; background: var(--ui-warning); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-warning) 30%, transparent); }
 .moss-private-help { display: grid; gap: 10px; color: var(--ui-text-toned); font-size: 14px; line-height: 1.6; }
 .moss-private-help > p { margin: 0; }
 .moss-private-help > button { justify-self: start; }

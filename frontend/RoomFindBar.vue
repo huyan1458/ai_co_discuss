@@ -134,6 +134,7 @@ function on_keydown(event) {
     event.preventDefault();
     // Esc first closes the all-rooms panel, then clears, as VSCode closes its widgets one at a time.
     if (show_panel.value) panel_hidden.value = true;
+    else if (!has_query.value && phone_open.value) phone_open.value = false;
     else clear();
   }
 }
@@ -155,6 +156,13 @@ function open_cut_room(room_id) {
   if (room_id === props.roomId) { schedule_search(); return; }
   keep_words_for = room_id;
   emit("open-room", { room_id, anchor_message_id: null });
+}
+
+/** A press outside the bar folds what floats: the phone's bar and the all-rooms panel; the words and marks stay. */
+function on_outside_press(event) {
+  if (event.target.closest?.(".channel-find, .channel-find-toggle")) return;
+  phone_open.value = false;
+  panel_hidden.value = true;
 }
 
 /** Back in the box after Esc closed the panel: show it again. */
@@ -219,6 +227,7 @@ onMounted(() => {
   observer = Object.assign(new MutationObserver(repaint), { root: null });
   repaint();
   document.addEventListener("keydown", on_global_key);
+  document.addEventListener("pointerdown", on_outside_press);
 });
 onBeforeUnmount(() => {
   clearTimeout(timer);
@@ -226,6 +235,7 @@ onBeforeUnmount(() => {
   observer?.disconnect();
   clear_matches();
   document.removeEventListener("keydown", on_global_key);
+  document.removeEventListener("pointerdown", on_outside_press);
 });
 </script>
 
@@ -244,7 +254,7 @@ onBeforeUnmount(() => {
     <UButton icon="i-lucide-arrow-up" color="neutral" variant="ghost" size="xs" class="channel-find-button" :aria-label="t('上一处（Shift+Enter）')" :title="t('上一处（Shift+Enter）')" :disabled="disabled || !result.matches.length" @click="step(-1)" />
     <UButton icon="i-lucide-arrow-down" color="neutral" variant="ghost" size="xs" class="channel-find-button" :aria-label="t('下一处（Enter）')" :title="t('下一处（Enter）')" :disabled="disabled || !result.matches.length" @click="step(1)" />
     <UButton icon="i-lucide-text-search" color="neutral" :variant="filtering ? 'soft' : 'ghost'" size="xs" class="channel-find-button" :aria-label="t('只显示命中')" :title="t('只显示命中')" :aria-pressed="filtering" :disabled="disabled || (!has_query && !filtering)" @click="apply_filter(!filtering)" />
-    <UButton icon="i-lucide-x" color="neutral" variant="ghost" size="xs" class="channel-find-button" :aria-label="t('清除查找')" :title="t('清除查找（Esc）')" :disabled="disabled || (!has_query && !filtering)" @click="clear(); phone_open = false" />
+    <UButton icon="i-lucide-x" color="neutral" variant="ghost" size="xs" class="channel-find-button" :aria-label="t('清除查找')" :title="t('清除查找（Esc）')" :disabled="disabled || (!has_query && !filtering && !phone_open)" @click="clear(); phone_open = false" />
     <!-- Over every room the results float under the bar, as VSCode's widgets float over the editor; nothing moves aside. -->
     <div v-if="show_panel" ref="panel" class="channel-find-results" role="listbox" :aria-label="t('全部房间的查找结果')">
       <p v-if="result.loading && result.searched !== key()" class="channel-find-results-note"><UIcon name="i-lucide-loader-circle" class="animate-spin" />{{ t("正在搜索…") }}</p>

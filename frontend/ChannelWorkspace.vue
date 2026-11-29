@@ -85,6 +85,9 @@ const moss_page_title = computed(() => {
 const MOSS_LIST_MIN_VIEWPORT = 1200;
 const moss_list_docked = computed(() => steward_room.value && !middle_page.value && !steward_setup.value && viewport_width.value >= MOSS_LIST_MIN_VIEWPORT);
 const moss_windows_open = ref(false);
+// Where the list does not fit, the top bar's first row is the windows as tabs (#16829): no title, only search beside them,
+// and filter, the side panel and 全部窗口 in ⋯. The second row and the messages keep their place and height.
+const moss_tabs = computed(() => steward_room.value && !moss_list_docked.value && !middle_page.value);
 // Before MOSS has a room there is no state to show: its picture at rest.
 const moss_setup = computed(() => moss_avatar(null));
 const moss_title = computed(() => moss_avatar(view.value.rooms.find((item) => item.id === room.value?.id) || room.value, moss_running(room.value)));
@@ -276,12 +279,12 @@ const tabs = computed(() => [
   { value: "overview", label: t("房间"), icon: "i-lucide-sliders-horizontal" },
   // The file page's transfers still going show as a count on its tab, so they are seen from the other tabs too.
   { value: "files", label: t("文件"), icon: "i-lucide-files", title: project_directory.value || "", ...(active_transfers() ? { badge: active_transfers() } : {}) },
-].filter(item => !steward_room.value || !["overview", "private"].includes(item.value)).map((item) => share.value && SHARE_LOCKED[item.value] ? { ...item, ui: { ...item.ui, trigger: "is-share-locked" } } : item));
+].filter(item => !steward_room.value || item.value !== "private").map((item) => share.value && SHARE_LOCKED[item.value] ? { ...item, ui: { ...item.ui, trigger: "is-share-locked" } } : item));
 const creating_tabs = computed(() => tabs.value.map((item) => ({ ...item, disabled: item.value !== "discussion" })));
 /** The workflow library belongs to this computer, not a room, so it is not a room tab: the sidebar's 工作流 row opens its
  * page in the middle in place of the room (with no room selected too), first the list, then a chosen workflow's canvas. */
 const workflow_library = use_workflow_library();
-const { page_open: workflow_page, overview: workflow_overview, draft: workflow_draft, loading: workflow_loading, saved_id: workflow_saved, deleting: workflow_deleting, leaving: workflow_leaving, skill_open: workflow_skill_open, stacked: workflow_stacked, scope_label: workflow_scope_label, active_scope: workflow_scope, active_project_name: workflow_project_name, writable_roots: workflow_writable_roots } = workflow_library;
+const { page_open: workflow_page, overview: workflow_overview, draft: workflow_draft, loading: workflow_loading, saved_id: workflow_saved, deleting: workflow_deleting, leaving: workflow_leaving, stacked: workflow_stacked, scope_label: workflow_scope_label, active_scope: workflow_scope, active_project_name: workflow_project_name, writable_roots: workflow_writable_roots } = workflow_library;
 // Opening the mobile sidebar drawer should reflect workflows saved via CLI without a full page reload.
 watch(nav_open, (open) => { if (open) workflow_library.refresh_list(); });
 // An invited room (a room on another computer this computer's AI joined) also fills the middle in place of the room.
@@ -302,7 +305,8 @@ const MERGED_TABS = { context: "discussion", history: "discussion", access: "ove
 const free_room = computed(() => !["active", "paused"].includes(room.value?.session?.status));
 watch(() => MERGED_TABS[view.value.tab], (merged) => { if (merged) act("tab", merged); }, { immediate: true });
 // MOSS's room has no 私聊 or 房间 tab: arriving there from another room's one shows its messages.
-watch(() => steward_room.value && ["private", "overview"].includes(view.value.tab), (hidden) => { if (hidden) act("tab", "discussion"); }, { immediate: true });
+// MOSS's settings are its 房间 tab (#16882); only the private-chat tab, which needs a member of its own, stays hidden.
+watch(() => steward_room.value && view.value.tab === "private", (hidden) => { if (hidden) act("tab", "discussion"); }, { immediate: true });
 // A room shows the brief bar only while a discussion is running or paused; afterwards the rail opens the consensus dialog.
 const show_brief = computed(() => !!room.value && (!free_room.value || ["active", "paused"].includes(room.value.session?.status)));
 watch([show_brief, () => room.value?.id, () => view.value.tab], () => { brief_collapsed.value = true; });
@@ -391,22 +395,15 @@ function manage_workflows(event) {
   open_workflows();
   workflow_library.open_overview(event.detail);
 }
-/** A workflow picked in the right column goes into the message box: show the messages and close the phone's drawer. */
-function show_picked_workflow() {
-  info_open.value = false;
-  if (view.value.tab !== "discussion") act("tab", "discussion");
-}
 onMounted(() => {
   document.addEventListener("discuss:open-steward", open_steward);
   document.addEventListener("discuss:steward-setup", open_steward_setup);
   document.addEventListener("discuss:open-workflows", manage_workflows);
-  document.addEventListener("discuss:pick-workflow", show_picked_workflow);
 });
 onBeforeUnmount(() => {
   document.removeEventListener("discuss:open-steward", open_steward);
   document.removeEventListener("discuss:steward-setup", open_steward_setup);
   document.removeEventListener("discuss:open-workflows", manage_workflows);
-  document.removeEventListener("discuss:pick-workflow", show_picked_workflow);
 });
 
 /** From the analytics page: open a room and show the message that asked for one run, once that room is on screen. */
@@ -502,7 +499,9 @@ const creating_preview = computed(() => {
   return { ...creating, members, host_name, recipient, detail, can_start: host?.access === "runner" && view.value.launch.available };
 });
 // The composer's broadcast switch is there once speech is set up; the placeholder keeps the same row of buttons.
-const creating_speech_ready = (() => { try { return localStorage.getItem("ai-codiscuss-speech-ready") === "1"; } catch { return false; } })();
+const stored_flag = (key) => { try { return localStorage.getItem(key) === "1"; } catch { return false; } };
+const creating_speech_ready = stored_flag("ai-codiscuss-speech-ready");
+const creating_voice_input_ready = stored_flag("ai-codiscuss-voice-input-ready");
 
 /** Open the shared creation form from either navigation surface. */
 function create_channel(folder = null) {
@@ -557,8 +556,18 @@ function save_layout() {
   catch { /* The current page can still use the selected layout. */ }
 }
 
+/** ⋯ on a narrow MOSS page: the full window list, the message filter and the side panel (#16829). */
+const moss_more_items = computed(() => [
+  [{ label: t("全部窗口"), icon: "i-lucide-layout-list", onSelect: () => { moss_windows_open.value = true; } }],
+  [{ label: t("筛选消息与卡片"), icon: "i-lucide-list-filter", disabled: !message_tools.value, children: source_filter_items.value }],
+  [{ label: info_label.value, icon: "i-lucide-settings", onSelect: toggle_info },
+    { label: t("派出的工作"), icon: "i-lucide-panel-right", onSelect: () => { info_open.value = true; } }],
+]);
+
 /** Toggle the inline overview rail on wide discussion views; otherwise open channel details. */
 function toggle_info() {
+  // On a MOSS page this button is "MOSS 配置": its settings are the 房间 tab (#16882).
+  if (steward_room.value) { info_open.value = false; act("tab", "overview"); return; }
   if (rail_toggles.value && (invited_page.value || view.value.tab === "discussion")) rail_collapsed.value = !rail_collapsed.value;
   else info_open.value = true;
 }
@@ -693,6 +702,7 @@ function resize_nav_by_key(event) {
             <span class="channel-title-icon"><img class="channel-moss-title" :src="moss_setup.src" alt="" /></span>
             <div class="channel-title"><div class="channel-title-copy"><h1>{{ t("MOSS") }}</h1></div></div>
           </template>
+          <div v-else-if="moss_tabs" class="channel-moss-tabs"><MossWindowList tabs @open-room="choose_room" @notify-settings="open_settings()" @all="moss_windows_open = true" /></div>
           <template v-else>
             <span class="channel-title-icon"><img v-if="room?.system_kind?.startsWith('steward')" class="channel-moss-title moss-avatar" :class="`is-${moss_title.state}`" :src="moss_title.src" :title="moss_title.title" :alt="moss_title.title" /><UIcon v-else name="i-lucide-hash" /></span>
             <div class="channel-title"><div class="channel-title-copy"><h1 :title="room?.system_kind?.startsWith('steward') ? moss_page_title : room?.title || creating_title">{{ room?.system_kind?.startsWith('steward') ? moss_page_title : room?.title || creating_title || t('共议') }}</h1></div><UBadge v-if="room?.archived" color="neutral" variant="subtle" size="sm">{{ t("已存档") }}</UBadge></div>
@@ -700,21 +710,20 @@ function resize_nav_by_key(event) {
           <span v-if="room && !middle_page && !steward_room" class="channel-header-context">{{ tabs.find((item) => item.value === view.tab)?.label }}<span>·</span>{{ t("{count} 条记录", { count: room.message_count }) }}<template v-if="created_label"><span>·</span><time :datetime="room.created_at" :title="new Date(room.created_at).toLocaleString(locale, { hour12: false })">{{ created_label }}</time></template></span>
           <span v-else-if="creating_preview && !middle_page" class="channel-header-context">{{ t("消息") }}<span>·</span>{{ t("正在创建") }}</span>
           <div class="channel-header-actions">
-            <!-- On a narrow screen MOSS's windows open from here, first among the actions on every MOSS window, so nothing shifts between them. -->
-            <UButton v-if="steward_room && !moss_list_docked && !middle_page" icon="i-lucide-messages-square" color="neutral" variant="ghost" size="sm" class="channel-icon-button channel-moss-windows-toggle"
-              :aria-label="t('切换 MOSS 的窗口')" :title="t('切换 MOSS 的窗口')" :aria-expanded="moss_windows_open" @click="moss_windows_open = true" />
-            <span v-if="show_work_status" class="channel-work-status" :class="`is-${work_status.tone}`" :title="work_status.title">
+            <span v-if="show_work_status && !moss_tabs" class="channel-work-status" :class="`is-${work_status.tone}`" :title="work_status.title">
               <span v-if="work_status.members.length" class="channel-work-avatars"><UAvatar v-for="member in work_status.members" :key="member.id" :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="2xs" class="channel-avatar" :class="bridge.identities[member.name]?.style" /></span>
               <span class="pb-dot" :data-lamp="header_lamp"></span><span class="channel-work-text" role="status">{{ work_status.text }}</span>
             </span>
             <RoomFindBar v-if="!share && !middle_page" :room-id="room?.id || ''" :disabled="!message_tools" @locate="show_find_match" @open-room="open_find_room" />
             <!-- Not modal: a modal menu blocks taps outside it, so on phones the filter icon could not close it again (user 2026-11-25, #10412). -->
-            <span v-if="!share && !middle_page" class="inline-flex" :title="message_tools ? t('筛选消息与卡片') : t('请在消息标签使用搜索和筛选')"><UDropdownMenu :modal="false" :items="source_filter_items" :disabled="!message_tools" :content="source_filter_content" :ui="{ content: 'channel-menu channel-source-menu' }"><UButton icon="i-lucide-list-filter" :variant="view.source_filter ? 'soft' : 'ghost'" color="neutral" size="sm" class="channel-icon-button channel-source-filter" :aria-pressed="view.source_filter" :aria-label="t('筛选消息与卡片')" :disabled="!message_tools" /></UDropdownMenu></span>
+            <UDropdownMenu v-if="moss_tabs" :modal="false" :items="moss_more_items" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu channel-source-menu' }">
+              <UButton icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="sm" class="channel-icon-button channel-moss-more" :aria-label="t('更多')" :title="t('更多')" />
+            </UDropdownMenu>
+            <span v-else-if="!share && !middle_page" class="inline-flex" :title="message_tools ? t('筛选消息与卡片') : t('请在消息标签使用搜索和筛选')"><UDropdownMenu :modal="false" :items="source_filter_items" :disabled="!message_tools" :content="source_filter_content" :ui="{ content: 'channel-menu channel-source-menu' }"><UButton icon="i-lucide-list-filter" :variant="view.source_filter ? 'soft' : 'ghost'" color="neutral" size="sm" class="channel-icon-button channel-source-filter" :aria-pressed="view.source_filter" :aria-label="t('筛选消息与卡片')" :disabled="!message_tools" /></UDropdownMenu></span>
             <!-- 保存归属 and 保存 act on the whole workflow, so on a desktop they sit here, before the SKILL.md toggle (#16186). -->
             <WorkflowSaveControls v-if="workflow_page && !workflow_overview && !workflow_stacked && (workflow_draft || workflow_loading)" />
           </div>
-          <UTooltip v-if="!workflow_page && !analytics_page && !steward_setup" :text="info_label"><UButton icon="i-lucide-panel-right" color="neutral" variant="ghost" size="sm" class="channel-icon-button channel-panel-toggle channel-info-button" :aria-label="info_label" :disabled="!room && !invited_page && !(rail_inline && view.tab === 'discussion')" :aria-expanded="rail_toggles && (invited_page || view.tab === 'discussion') ? show_rail : info_open" @click="toggle_info" /></UTooltip>
-          <UTooltip v-else-if="workflow_page && !workflow_overview && !workflow_stacked && (workflow_draft || workflow_loading)" :text="workflow_skill_open ? t('收起 SKILL.md') : t('展开 SKILL.md：主持人照它派活')"><UButton icon="i-lucide-panel-right" label="SKILL.md" color="neutral" variant="ghost" size="sm" class="channel-workflow-skill-toggle channel-panel-toggle" :aria-label="workflow_skill_open ? t('收起 SKILL.md') : t('展开 SKILL.md')" :aria-expanded="workflow_skill_open" :aria-pressed="workflow_skill_open" aria-controls="workflow-skill-panel" @click="workflow_library.set_skill_open(!workflow_skill_open)" /></UTooltip>
+          <UTooltip v-if="!workflow_page && !analytics_page && !steward_setup && !moss_tabs" :text="info_label"><UButton :icon="steward_room ? 'i-lucide-settings' : 'i-lucide-panel-right'" color="neutral" variant="ghost" size="sm" class="channel-icon-button channel-panel-toggle channel-info-button" :aria-label="info_label" :disabled="!room && !invited_page && !(rail_inline && view.tab === 'discussion')" :aria-expanded="rail_toggles && (invited_page || view.tab === 'discussion') ? show_rail : info_open" @click="toggle_info" /></UTooltip>
         </header>
         <div v-if="(room || creating_preview) && !middle_page" class="channel-tabbar">
           <UTabs v-model="selected_tab" :items="room ? tabs : creating_tabs" :content="false" variant="pill" color="neutral" size="sm" class="channel-tabs" :aria-label="t('房间视图')" />
@@ -789,7 +798,7 @@ function resize_nav_by_key(event) {
             <template #footer>
               <UButton type="button" icon="i-lucide-paperclip" class="channel-attach-button" :aria-label="t('添加附件')" color="neutral" variant="ghost" size="sm" disabled />
               <UButton v-if="creating_speech_ready" type="button" icon="i-lucide-radio" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-broadcast-button" :aria-label="t('开启语音播报')" disabled />
-              <UButton type="button" icon="i-lucide-mic" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-voice-mic" :aria-label="t('语音输入')" disabled />
+              <UButton v-if="creating_voice_input_ready" type="button" icon="i-lucide-mic" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-voice-mic" :aria-label="t('语音输入')" disabled />
               <UButton type="button" icon="i-lucide-arrow-up" color="neutral" size="sm" class="channel-primary-button channel-round-button channel-send" :aria-label="t('发送')" disabled />
             </template>
           </UChatPrompt>

@@ -2,8 +2,10 @@
 /**
  * The changelog, opened from the version number under the brand: the running version's changes, with earlier versions
  * folded below. The entries come from CHANGELOG.md (English) / CHANGELOG.zh-CN.md at build time (vite.config.mjs read_changelog).
+ * Its footer opens "反馈问题", which closes the changelog first so only one dialog is open.
  */
 import { computed, ref, watch } from "vue";
+import FeedbackDialog from "./FeedbackDialog.vue";
 import { locale, t } from "./i18n.js";
 
 const props = defineProps({ version: { type: String, required: true } });
@@ -20,6 +22,11 @@ const current = computed(() => entries.value.find((entry) => entry.version === p
 const earlier = computed(() => entries.value.filter((entry) => entry !== current.value));
 const show_earlier = ref(false);
 watch(open, (value) => { if (value) show_earlier.value = false; });
+const feedback_open = ref(false);
+function open_feedback() {
+  open.value = false;
+  feedback_open.value = true;
+}
 </script>
 
 <template>
@@ -46,7 +53,11 @@ watch(open, (value) => { if (value) show_earlier.value = false; });
         </template>
       </template>
     </template>
+    <template #footer>
+      <p class="changelog-feedback">{{ t('遇到问题或有建议？') }}<UButton :label="t('反馈问题')" icon="i-lucide-message-square-warning" variant="link" color="primary" size="sm" @click="open_feedback" /></p>
+    </template>
   </UModal>
+  <FeedbackDialog v-model:open="feedback_open" />
 </template>
 
 <style scoped>
@@ -61,4 +72,5 @@ watch(open, (value) => { if (value) show_earlier.value = false; });
 .changelog-more { display: inline-flex; align-items: center; gap: 4px; margin-top: 16px; padding: 4px 6px; margin-left: -6px; border-radius: 6px; color: var(--ui-text-muted); font-size: 13px; cursor: pointer; }
 .changelog-more:hover { background: var(--ui-bg-accented); color: var(--ui-text); }
 .changelog-empty { color: var(--ui-text-muted); }
+.changelog-feedback { display: flex; align-items: center; gap: 2px; margin: 0; color: var(--ui-text-muted); font-size: 13px; }
 </style>

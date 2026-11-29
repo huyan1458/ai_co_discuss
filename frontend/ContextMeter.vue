@@ -2,8 +2,9 @@
 /**
  * How full one member's session context is, and nothing else: the context belongs to the member's session, while
  * usage limits belong to an account and are shown once per account (AccountQuotas; the design language of #15754).
- * Drawn as dsh draws it, a 12px ring that only ever means context, with the percentage beside it; where the window is
- * unknown the ring is hollow and the indicator carries no figure. Pressing it opens the details: tokens used against
+ * Drawn as a small horizontal battery that only ever means context (rings mean account limits, #16877), green while
+ * there is room, amber from 80%, red when full, with the percentage beside it; where the window is unknown the battery
+ * stays empty and the indicator carries no figure. Pressing it opens the details: tokens used against
  * the window. Three levels of detail by place: `alert` (a name or a working card) only from QUOTA_WARN on, `row` (the
  * right column's status line) and `full` (a member card's end, the private chat; `labelled` names it) always.
  */
@@ -19,8 +20,8 @@ const props = defineProps({
   // In `full` mode, name the reading with “上下文” where no label sits beside it.
   labelled: Boolean,
 });
-const RADIUS = 5.5;
-const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
+// A small horizontal battery: rings mean account limits (the phone's double ring), so the context takes another shape (#16877).
+const BATTERY = { width: 16, height: 9, inner: 13 };
 const fraction = computed(() => context_fraction(props.usage));
 const percent = computed(() => fraction.value === null ? "" : `${Math.round(fraction.value * 100)}%`);
 const level = computed(() => used_level(fraction.value || 0));
@@ -35,9 +36,10 @@ const label = computed(() => fraction.value === null ? t('上下文已用 {used}
   <UPopover v-if="shown" :content="{ side: 'top', align: 'start', sideOffset: 6 }">
     <button type="button" class="context-meter" :data-mode="mode" :aria-label="label" @click.stop>
       <span v-if="mode === 'full' && labelled" class="context-meter-label">{{ t('上下文') }}</span>
-      <svg viewBox="0 0 14 14" width="14" height="14" aria-hidden="true">
-        <circle class="context-meter-track" cx="7" cy="7" :r="RADIUS" />
-        <circle v-if="fraction !== null" class="context-meter-fill" :class="level && `is-${level}`" cx="7" cy="7" :r="RADIUS" :stroke-dasharray="`${CIRCUMFERENCE * fraction} ${CIRCUMFERENCE}`" transform="rotate(-90 7 7)" />
+      <svg :viewBox="`0 0 ${BATTERY.width + 2} ${BATTERY.height}`" :width="BATTERY.width + 2" :height="BATTERY.height" aria-hidden="true">
+        <rect class="context-meter-track" x="0.5" y="0.5" :width="BATTERY.width - 1" :height="BATTERY.height - 1" rx="2" />
+        <rect class="context-meter-cap" :x="BATTERY.width" y="3" width="1.5" height="3" rx="0.5" />
+        <rect v-if="fraction !== null" class="context-meter-fill" :class="level && `is-${level}`" x="2" y="2" :width="Math.max(BATTERY.inner * fraction, 1)" :height="BATTERY.height - 4" rx="1" />
       </svg>
       <span v-if="percent">{{ percent }}</span>
       <span v-if="mode === 'full'" class="context-meter-muted">{{ summary }}</span>
@@ -67,11 +69,14 @@ const label = computed(() => fraction.value === null ? t('上下文已用 {used}
    rings form one column and the figures line up whatever their width, ring-only (an unknown window) included (#16194). */
 .context-meter[data-mode="row"] { box-sizing: content-box; width: 4.2em; justify-content: flex-start; }
 .context-meter:hover, .context-meter[aria-expanded="true"] { background: var(--ui-bg-elevated); color: var(--ui-text-muted); }
-.context-meter svg { flex: none; width: 12px; height: 12px; }
-.context-meter-track { fill: none; stroke: var(--ui-border-accented); stroke-width: 2px; }
-.context-meter-fill { fill: none; stroke: var(--ui-text-dimmed); stroke-width: 2px; stroke-linecap: round; }
-.context-meter-fill.is-warn { stroke: color-mix(in srgb, var(--ui-warning) 75%, transparent); }
-.context-meter-fill.is-error { stroke: color-mix(in srgb, var(--ui-error) 75%, transparent); }
+/* The battery: an outline with a cap, filled as far as the context is used; green while there is room, amber from 80%,
+   red when full. Where the window is unknown it stays an empty outline. */
+.context-meter svg { flex: none; }
+.context-meter-track { fill: none; stroke: var(--ui-text-dimmed); stroke-width: 1px; }
+.context-meter-cap { fill: var(--ui-text-dimmed); }
+.context-meter-fill { fill: var(--ui-success); }
+.context-meter-fill.is-warn { fill: var(--ui-warning); }
+.context-meter-fill.is-error { fill: var(--ui-error); }
 .context-meter-peak { display: inline-flex; align-items: center; gap: 4px; }
 .context-meter-dot { flex: none; width: 5px; height: 5px; border-radius: 50%; background: var(--ui-text-dimmed); }
 .context-meter-dot.is-warn { background: var(--ui-warning); }

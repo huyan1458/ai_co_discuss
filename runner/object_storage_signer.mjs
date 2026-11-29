@@ -9,8 +9,10 @@ const MIB = 1024 ** 2;
 const MAX_BYTES = 2 * 1024 * MIB;
 const PENDING_MS = 24 * 60 * 60 * 1000;
 const UPSTREAM_TIMEOUT_MS = 5_000;
+const COPY_TIMEOUT_MS = 30_000;
+const MAX_COPY_RESPONSE_BYTES = 64 * 1024;
 const DOWNLOAD_SECONDS = 600;
-const STORAGE_ACTIONS = new Set(['upload-credential', 'presigned-download-url', 'file-info', 'file']);
+const STORAGE_ACTIONS = new Set(['upload-credential', 'presigned-download-url', 'file-info', 'file', 'copy']);
 
 function cloud_error(status, template, params = {}) {
   return Object.assign(new Error(t(template, params)), { status, error_text: { template, params } });
@@ -57,16 +59,18 @@ function checked_name(account, name) {
   return name;
 }
 
-async function center_request(credentials, action, name, upload, download_name) {
-  if (credentials.provider === 's3') return s3_request(credentials, action, name, upload, download_name);
-  const method = action === 'file' ? 'DELETE' : upload ? 'POST' : 'GET';
+async function center_request(credentials, action, name, payload, download_name) {
+  if (credentials.provider === 's3') return s3_request(credentials, action, name, payload, download_name);
+  const method = action === 'file' ? 'DELETE' : payload ? 'POST' : 'GET';
   const params = new URLSearchParams({ fileName: name });
   if (action === 'presigned-download-url') params.set('expiresIn', String(DOWNLOAD_SECONDS));
-  const body = upload && JSON.stringify({ fileName: name, maxSizeBytes: upload.size, contentType: upload.content_type });
+  const body = payload && JSON.stringify(action === 'copy' ? { sourceFileName: payload.source_name, destFileName: name }
+    : { fileName: name, maxSizeBytes: payload.size, contentType: payload.content_type });
   let response, result;
   try {
     response = await fetch(credentials.base_url + '/' + action + (body ? '' : '?' + params), {
-      method, body: body || undefined, redirect: 'error', signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+      method, body: body || undefined, redirect: 'error',
+      signal: AbortSignal.timeout(action === 'copy' ? COPY_TIMEOUT_MS : UPSTREAM_TIMEOUT_MS),
       headers: { 'X-Api-Key': credentials.api_key.trim(), Accept: 'application/json', 'Content-Type': 'application/json' },
     });
     result = response.status === 404 ? null : await response.json();
@@ -107,6 +111,20 @@ function read_ledger(path, base_url) {
   }
 }
 
+function check_quota({ account, data, ledger }, size) {
+  const quota_mib = object_storage_quota(object_quota_path(data, account));
+  const used = [...ledger.values()].reduce((total, row) => total + row.size, 0);
+  if (used + size > quota_mib * MIB)
+    throw cloud_error(409, '云空间已用 {used} 字节，上限 {quota} MiB，请先清理云空间', { used, quota: quota_mib });
+}
+
+function object_size(result) {
+  // The resource center answers the size as a decimal string ("5"), though its guide shows a number.
+  const size = typeof result?.size === 'string' && /^\d+$/.test(result.size) ? Number(result.size) : result?.size;
+  if (!Number.isSafeInteger(size) || size < 0 || result?.isDirectory) throw unavailable();
+  return size;
+}
+
 async function remove_object(credentials, name) {
   try { await center_request(credentials, 'file', name); }
   catch (error) { if (error.status !== 404) throw error; }
@@ -126,24 +144,54 @@ async function sweep_account(credentials, ledger, save, now) {
 }
 
 async function issue_ticket(context, name, upload) {
-  const { account, credentials, data, ledger, save, now } = context;
+  const { credentials, ledger, save, now } = context;
   const { size, content_type } = upload;
   if (!Number.isSafeInteger(size) || size < 1 || size > MAX_BYTES ||
       typeof content_type !== 'string' || content_type.length > 127 ||
       !/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(content_type))
     throw cloud_error(400, '云空间上传参数无效');
   const existing = ledger.get(name);
-  if (existing && (existing.deleting || existing.size !== size)) throw cloud_error(409, '云空间上传预留不匹配');
-  const quota_mib = object_storage_quota(object_quota_path(data, account));
-  const used = [...ledger.values()].reduce((total, row) => total + row.size, 0);
-  if (!existing && used + size > quota_mib * MIB)
-    throw cloud_error(409, '云空间已用 {used} 字节，上限 {quota} MiB，请先清理云空间', { used, quota: quota_mib });
+  if (existing && (existing.deleting || existing.copy_source || existing.size !== size))
+    throw cloud_error(409, '云空间上传预留不匹配');
+  if (!existing) check_quota(context, size);
   const raw = await center_request(credentials, 'upload-credential', name, upload);
   const result = credentials.provider === 's3' ? { expires: now + DOWNLOAD_SECONDS * 1000, ticket: raw } : checked_ticket(raw, name, size, now);
   // Persist before the ticket crosses the trust boundary. A timeout, restart or lost reply cannot skip accounting.
   ledger.set(name, { ...(existing || { size, started: now }), expires: Math.max(existing?.expires || 0, result.expires) });
   save();
   return result.ticket;
+}
+
+async function copy_object(context, name, { source_name, size }) {
+  const { credentials, ledger, now, save } = context;
+  if (name === source_name || !Number.isSafeInteger(size) || size < 1 || size > MAX_BYTES)
+    throw cloud_error(400, '云空间复制参数无效');
+  const existing = ledger.get(name);
+  if (existing && (existing.deleting || existing.copy_source !== source_name || existing.size !== size))
+    throw cloud_error(409, '云空间复制目标已存在');
+  if (!existing) check_quota(context, size);
+  let target_size;
+  try { target_size = object_size(await center_request(credentials, 'file-info', name)); }
+  catch (error) { if (error.status !== 404) throw error; }
+  if (target_size !== undefined) {
+    if (!existing) throw cloud_error(409, '云空间复制目标已存在');
+    if (target_size !== size) throw unavailable();
+  } else {
+    const source = ledger.get(source_name);
+    if (source?.deleting) throw cloud_error(404, '文件已不在对象存储中');
+    // Check the real source size and any still-live upload cap before reserving or copying.
+    if (object_size(await center_request(credentials, 'file-info', source_name)) !== size ||
+        (source?.expires > now && source.size > size)) throw unavailable();
+    // An interrupted request can still finish upstream. Keep charging it until the sweep can delete it again.
+    ledger.set(name, { size, started: now, expires: now + PENDING_MS, copy_source: source_name });
+    save();
+    await center_request(credentials, 'copy', name, { source_name });
+    if (object_size(await center_request(credentials, 'file-info', name)) !== size) throw unavailable();
+    if (!existing) ledger.get(name).expires = 0;
+  }
+  ledger.get(name).stored = true;
+  save();
+  return { size };
 }
 
 async function access_object(context, action, name, download_name) {
@@ -157,10 +205,7 @@ async function access_object(context, action, name, download_name) {
   }
   const result = await center_request(credentials, action, name, undefined, download_name);
   if (action === 'presigned-download-url') return { url: result?.url, expiresAt: result?.expiresAt };
-  const { isDirectory } = result ?? {};
-  // The resource center answers the size as a decimal string ("5"), though its guide shows a number.
-  const size = typeof result?.size === 'string' && /^\d+$/.test(result.size) ? Number(result.size) : result?.size;
-  if (!Number.isSafeInteger(size) || size < 0 || isDirectory) throw unavailable();
+  const size = object_size(result);
   if (row && !row.deleting && !row.stored) {
     if (size === row.size) row.stored = true;
     else row.deleting = true;
@@ -191,10 +236,13 @@ export function create_object_storage_signer(data, token_for, clock = Date.now) 
       authenticate(token_for, data, account, authorization);
       checked_name(account, name);
       if (!STORAGE_ACTIONS.has(action)) throw cloud_error(404, '接口不存在');
+      if (action === 'copy') checked_name(account, body.source_name);
       return serialized(account, async () => {
         authenticate(token_for, data, account, authorization);
         const context = open_account(account);
-        return action === 'upload-credential' ? issue_ticket(context, name, body) : access_object(context, action, name, download_name);
+        if (action === 'copy') return copy_object(context, name, body);
+        if (action === 'upload-credential') return issue_ticket(context, name, body);
+        return access_object(context, action, name, download_name);
       });
     },
     async sweep() {
@@ -224,7 +272,7 @@ export function s3_signing_key(secret, date, region) {
 }
 /** Build a path-style S3 POST form or presigned URL using only built-in crypto. */
 export function s3_signature(credentials, method, name, upload, options = {}) {
-  const { now = new Date(), download_name } = options instanceof Date ? { now: options } : options;
+  const { now = new Date(), download_name, headers = {} } = options instanceof Date ? { now: options } : options;
   const { base_url, bucket, region, access_key, secret_key } = credentials;
   const stamp = now.toISOString().replace(/[:-]|\.\d{3}/g, ''), date = stamp.slice(0, 8);
   const scope = `${date}/${region}/s3/aws4_request`, key = s3_signing_key(secret_key, date, region);
@@ -241,16 +289,43 @@ export function s3_signature(credentials, method, name, upload, options = {}) {
     return { url, fields };
   }
   const target = new URL(url + '/' + name.split('/').map(aws_encode).join('/'));
+  const canon_headers = { host: target.host, ...headers };
+  const header_names = Object.keys(canon_headers).sort();
+  const signed_headers = header_names.join(';');
+  const header_lines = header_names.map(key => `${key}:${canon_headers[key]}\n`).join('');
   const params = { 'X-Amz-Algorithm': 'AWS4-HMAC-SHA256', 'X-Amz-Credential': `${access_key}/${scope}`,
-    'X-Amz-Date': stamp, 'X-Amz-Expires': String(DOWNLOAD_SECONDS), 'X-Amz-SignedHeaders': 'host' };
+    'X-Amz-Date': stamp, 'X-Amz-Expires': String(DOWNLOAD_SECONDS), 'X-Amz-SignedHeaders': signed_headers };
   if (method === 'GET' && download_name !== undefined) params['response-content-disposition'] = "attachment; filename*=UTF-8''" + aws_encode(download_name);
   const query = Object.entries(params).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, value]) => aws_encode(key) + '=' + aws_encode(value)).join('&');
-  const canonical = `${method}\n${target.pathname}\n${query}\nhost:${target.host}\n\nhost\nUNSIGNED-PAYLOAD`;
+  const canonical = `${method}\n${target.pathname}\n${query}\n${header_lines}\n${signed_headers}\nUNSIGNED-PAYLOAD`;
   return { url: target.href + '?' + query + '&X-Amz-Signature=' + sign(`AWS4-HMAC-SHA256\n${stamp}\n${scope}\n${sha256(canonical)}`), expiresAt };
 }
+
+async function s3_copy(credentials, name, source_name) {
+  const headers = { 'x-amz-copy-source': '/' + credentials.bucket + '/' + source_name.split('/').map(aws_encode).join('/') };
+  const { url } = s3_signature(credentials, 'PUT', name, undefined, { headers });
+  try {
+    const response = await fetch(url, { method: 'PUT', headers, redirect: 'error', signal: AbortSignal.timeout(COPY_TIMEOUT_MS) });
+    if (response.status === 404) throw cloud_error(404, '文件已不在对象存储中');
+    if (!response.ok || !response.body) throw unavailable();
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > MAX_COPY_RESPONSE_BYTES) throw unavailable();
+      chunks.push(chunk);
+    }
+    const xml = Buffer.concat(chunks).toString('utf8').trim();
+    // CopyObject can return an XML Error with HTTP 200.
+    if (!/^(?:<\?xml\s[^?]*\?>\s*)?<CopyObjectResult(?:\s[^>]*)?>[\s\S]*<\/CopyObjectResult>$/.test(xml)) throw unavailable();
+  } catch (error) { if (error.status === 404) throw error; throw unavailable(); }
+  return null;
+}
+
 /** Execute provider operations, treating missing deletes as successful. */
-export async function s3_request(credentials, action, name, upload, download_name) {
-  if (upload) return s3_signature(credentials, 'POST', name, upload);
+export async function s3_request(credentials, action, name, payload, download_name) {
+  if (action === 'copy') return s3_copy(credentials, name, payload.source_name);
+  if (payload) return s3_signature(credentials, 'POST', name, payload);
   const method = action === 'file' ? 'DELETE' : action === 'file-info' ? 'HEAD' : 'GET';
   const signed = s3_signature(credentials, method, name, undefined, { download_name });
   if (method === 'GET') return signed;

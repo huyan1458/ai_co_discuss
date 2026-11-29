@@ -32,7 +32,7 @@ import { active_workflow } from "./workflow-state.js";
 import { workflow_problem } from "./workflow-library.js";
 import { open_private_chat } from "./private-chat.js";
 import { ENTER_SENDS } from "./enter-sends.js";
-import { use_read_aloud } from "./read-aloud.js";
+import { speech_switches, take_speech_switches, use_read_aloud } from "./read-aloud.js";
 import { use_broadcast } from "./broadcast.js";
 import { format_voice_time, use_voice_input, use_voice_press } from "./voice-input.js";
 import ExcerptEditCard from "./ExcerptEditCard.vue";
@@ -94,7 +94,8 @@ let speech_checked = 0, speech = {};
 async function speech_settings(fresh_ms = SPEECH_CHECK_MS) {
   if (Date.now() - speech_checked < fresh_ms) return speech;
   speech_checked = Date.now();
-  try { speech = await bridge.local_request("tts-settings", {}); } catch { speech = {}; }
+  try { speech = await bridge.local_request("tts-settings", {}); take_speech_switches(speech); } catch { speech = {}; }
+  set_speech_ready(Boolean(speech.api_key_ref), Boolean(speech.stt_key_ref));
   return speech;
 }
 // Read-aloud runs on the local service; a long answer is shown in full before it is read so its sentences can be highlighted.
@@ -110,14 +111,25 @@ const reader = use_read_aloud({ bridge, container: () => transcript.value,
   } });
 // Voice broadcast announces new replies and room events while on; the switch sits beside the microphone.
 const broadcast = use_broadcast({ view, bridge, reader });
-// Whether speech was set up when last read in this browser, so the broadcast switch is in place before the read returns.
+// Whether read-aloud and voice input were set up when last read in this browser, so their buttons are in place before
+// the read returns; without a service they are not shown at all.
 const SPEECH_READY_KEY = "ai-codiscuss-speech-ready";
-const speech_ready = ref((() => { try { return localStorage.getItem(SPEECH_READY_KEY) === "1"; } catch { return false; } })());
-/** Show the broadcast switch as the latest read says and remember it for the next visit. */
-function set_speech_ready(ready) {
-  speech_ready.value = ready;
-  try { localStorage.setItem(SPEECH_READY_KEY, ready ? "1" : "0"); } catch { /* Shown only after the read next time. */ }
+const VOICE_INPUT_READY_KEY = "ai-codiscuss-voice-input-ready";
+const stored_flag = (key) => { try { return localStorage.getItem(key) === "1"; } catch { return false; } };
+const speech_configured_here = ref(stored_flag(SPEECH_READY_KEY));
+const voice_input_configured = ref(stored_flag(VOICE_INPUT_READY_KEY));
+// Shown when the service is set up and not switched off in "Settings → Speech".
+const speech_ready = computed(() => speech_configured_here.value && speech_switches.reading);
+const voice_input_ready = computed(() => voice_input_configured.value && speech_switches.input);
+/** Show the speech buttons as the latest read says and remember it for the next visit. */
+function set_speech_ready(reading, input) {
+  speech_configured_here.value = reading;
+  voice_input_configured.value = input;
 }
+// Remembered as shown (set up and switched on), so the next visit starts with the same buttons.
+watch([speech_ready, voice_input_ready], ([reading, input]) => {
+  try { localStorage.setItem(SPEECH_READY_KEY, reading ? "1" : "0"); localStorage.setItem(VOICE_INPUT_READY_KEY, input ? "1" : "0"); } catch { /* Shown only after the read next time. */ }
+});
 // Voice input inserts recognized text where the caret was in the composer.
 const voice = use_voice_input({ bridge, on_text: (spoken) => {
   const area = prompt.value?.textareaRef, value = text.value || "";
@@ -127,7 +139,7 @@ const voice = use_voice_input({ bridge, on_text: (spoken) => {
   nextTick(() => { if (ENTER_SENDS) area?.focus(); area?.setSelectionRange(start + spoken.length, start + spoken.length); });
 } });
 // Tap, hold or Space to talk, the same as on the welcome page's composer.
-const voice_press = use_voice_press({ voice, textarea: () => prompt.value?.textareaRef, text, busy: () => is_running("send") });
+const voice_press = use_voice_press({ voice, textarea: () => prompt.value?.textareaRef, text, busy: () => is_running("send") || !voice_input_ready.value });
 const voice_hold = voice_press.hold;
 // Where "listen from here" shows for text selected in a message, with the selection kept for the click.
 const listen_here = ref(null);
@@ -146,7 +158,7 @@ const QUOTE_COMMENT_WIDTH = 440;
 const QUOTE_COMMENT_HEIGHT = 92;
 const QUOTE_GAP = 6;
 let listen_timer = 0, pointer_down = false, selection_check = 0;
-const speech_configured = async () => Boolean((await speech_settings()).api_key_ref);
+const speech_configured = async () => Boolean((await speech_settings()).api_key_ref) && speech_switches.reading;
 // A selection being added to the chat: `{ id, range, text, to, touch, left, top }`, waiting for an optional comment.
 const quoting = ref(null);
 const quote_comment = ref("");
@@ -317,7 +329,10 @@ onMounted(() => {
   // A wide table or code block scrolls sideways inside its message: its marks follow it.
   transcript.value?.addEventListener("scroll", inner_scroll_follower(() => { if (file_preview.excerpts.length) place_marks(); }), { capture: true, passive: true });
   watch(() => room.value?.id, () => { reader.stop(); voice.cancel(); cancel_quote(); });
-  speech_configured().then(set_speech_ready);
+  // Switching a service off (or losing it) ends what it was doing, so a hidden button leaves nothing playing or recording.
+  watch(speech_ready, (ready) => { if (ready) return; if (broadcast.on.value) broadcast.toggle(); reader.stop(); listen_here.value = null; });
+  watch(voice_input_ready, (ready) => { if (!ready) voice.cancel(); });
+  speech_settings().catch(() => {});
 });
 onBeforeUnmount(() => { document.removeEventListener("selectionchange", schedule_listen); document.removeEventListener("pointerdown", press); document.removeEventListener("pointerup", release); document.removeEventListener("pointercancel", release); window.removeEventListener("resize", place_marks); window.clearTimeout(listen_timer); narrow_query.removeEventListener("change", track_narrow); reader.stop(); voice.cancel(); hold_selection(null); globalThis.CSS?.highlights?.delete(QUOTED_HIGHLIGHT); });
 // A folded excerpt ends at a sentence boundary when one falls past this share of its length.
@@ -1871,25 +1886,6 @@ async function pick_workflow(option, start, end) {
   mention_context.value = null;
 }
 
-/**
- * A workflow picked in the right column (`RoomWorkflowPicker.vue`, #15749) lands here as if picked with "/": the same
- * checks and trust prompt, its `/id` appended to whatever is already typed.
- */
-async function pick_listed_workflow({ detail }) {
-  if (!can_pick_workflow.value || !detail?.id) return;
-  const same = (item) => item.id === detail.id && (item.scope || "global") === (detail.scope || "global") && (item.scope !== "project" || item.project_id === detail.project_id);
-  mention_context.value = null;
-  const option = workflow_options.value.find((item) => same(item.workflow));
-  if (!option) return bridge.notify("warning", t('这个工作流已不在本房间可用的列表里'));
-  if (option.enabled) return bridge.notify("info", t('本房间已启用工作流「{value1}」', { value1: option.workflow.label }));
-  if (option.disabled) return bridge.notify("warning", option.disabled);
-  const typed = text.value || "";
-  if (option.workflow.needs_trust) { slash_trust.value = { workflow: option.workflow, start: typed.length, end: typed.length }; return; }
-  const insertion = workflow_insertion(option.workflow);
-  await replace_draft(typed.length, typed.length, `${typed && !/\s$/.test(typed) ? " " : ""}${insertion}${/\s$/.test(insertion) ? "" : " "}`);
-}
-onMounted(() => document.addEventListener("discuss:pick-workflow", pick_listed_workflow));
-onBeforeUnmount(() => document.removeEventListener("discuss:pick-workflow", pick_listed_workflow));
 
 /** Write the mode's command in place of the typed "/…"; one that needs text after it keeps the caret there. */
 async function pick_mode(option, start, end) {
@@ -4071,7 +4067,7 @@ async function allow_and_resend(report) {
 function message_actions(message) {
   return [[
     ...(can_take_back(message) || has_private_chat(message) ? [{ label: t('回复'), icon: "i-lucide-corner-up-left", onSelect: () => reply_to(message) }] : []),
-    ...(narrow.value && !view.value.share && message.kind !== "receipt" && editing.value.id !== message.id ? [reader.state.message_id === message.id
+    ...(narrow.value && speech_ready.value && !view.value.share && message.kind !== "receipt" && editing.value.id !== message.id ? [reader.state.message_id === message.id
       ? { label: t('停止朗读'), icon: "i-lucide-square", onSelect: () => reader.stop() }
       : { label: t('朗读'), icon: "i-lucide-volume-2", onSelect: () => reader.start(message.id) }] : []),
     ...(message.text && !message.withdrawn ? [{ label: t('复制正文'), icon: "i-lucide-copy", onSelect: () => act("copy", message.text) }] : []),
@@ -4741,7 +4737,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <component :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" v-if="!card.private_chat && !card.can_take_back && !is_share" :text="t('回复')"><UButton icon="i-lucide-corner-up-left" size="xs" color="neutral" variant="ghost" :aria-label="t('回复 #{value1}', { value1: message.id })" @click="reply_to(message)" /></component>
             <component :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" v-if="card.can_retract && !card.editing" :text="t('撤回')"><UButton icon="i-lucide-undo-2" size="xs" color="neutral" variant="ghost" :aria-label="t('撤回 #{value1}', { value1: message.id })" @click="retract(message.id)" :loading="card.retracting" /></component>
             <component :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" v-if="card.can_take_back && !card.editing" :text="t('编辑')"><UButton icon="i-lucide-pencil" size="xs" color="neutral" variant="ghost" :aria-label="t('编辑 #{value1}，回退到它之前重新发送', { value1: message.id })" @click="start_edit(message)" /></component>
-            <component :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" v-if="!card.narrow && !is_share && message.kind !== 'receipt' && !card.editing" :text="card.reading ? t('停止朗读') : t('朗读')"><UButton :icon="card.reading ? 'i-lucide-square' : 'i-lucide-volume-2'" size="xs" color="neutral" variant="ghost" :aria-label="card.reading ? t('停止朗读') : t('从 #{value1} 开始朗读', { value1: message.id })" @click="card.reading ? reader.stop() : reader.start(message.id)" /></component>
+            <component :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" v-if="!card.narrow && speech_ready && !is_share && message.kind !== 'receipt' && !card.editing" :text="card.reading ? t('停止朗读') : t('朗读')"><UButton :icon="card.reading ? 'i-lucide-square' : 'i-lucide-volume-2'" size="xs" color="neutral" variant="ghost" :aria-label="card.reading ? t('停止朗读') : t('从 #{value1} 开始朗读', { value1: message.id })" @click="card.reading ? reader.stop() : reader.start(message.id)" /></component>
             <UDropdownMenu v-if="card.armed" :open="card.menu_open" :items="card.actions" :content="{ align: 'start', sideOffset: 5 }" :ui="{ content: 'channel-menu' }" @update:open="(open) => menu_open_id = open ? message.id : 0"><UButton icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :aria-label="t('消息 #{value1} 的更多操作', { value1: message.id })" /></UDropdownMenu>
             <UButton v-else icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :aria-label="t('消息 #{value1} 的更多操作', { value1: message.id })" aria-haspopup="menu" @click="open_card_menu(message.id)" />
           </div></div></div></template>
@@ -4928,15 +4924,18 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               <span class="attachment-name"><span>{{ ref_item.name }}</span><small>{{ ref_item.kind === 'directory' ? t('项目文件夹') : t('项目文件') }} · {{ ref_item.path }}</small></span>
               <button type="button" class="attachment-remove" :aria-label="t('移除 {value1}', { value1: ref_item.path })" @click="file_refs = file_refs.filter((item) => item !== ref_item)"><UIcon name="i-lucide-x" /></button>
             </div>
-            <div v-for="file in view.attachment_drafts" :key="file.id" :class="file.preview_url ? 'attachment-draft-image' : 'attachment-draft-file'">
+            <!-- A file over the threshold goes through the cloud space (user 2026-11-28, #16855): its card says so in the same
+                 line and its tooltip why, so nothing moves. -->
+            <div v-for="file in view.attachment_drafts" :key="file.id" :class="file.preview_url ? 'attachment-draft-image' : 'attachment-draft-file'"
+              :title="file.cloud ? t('大文件经你的云空间中转，不占用房间附件额度') : undefined">
               <img v-if="file.preview_url" :src="file.preview_url" :alt="file.file_name" :title="file.file_name">
               <template v-else>
                 <span v-html="bridge.attachment_file_icon(file.file_name)"></span>
-                <span class="attachment-name"><span :title="file.file_name">{{ file.file_name }}</span><small>{{ bridge.attachment_size(file.size) }}<UploadPercent :id="file.id" v-slot="{ percent, phase }"><template v-if="percent !== null"> · {{ phase === 'compress' ? t('压缩中 {percent}%', { percent }) : percent < 100 ? t('上传中 {percent}%', { percent }) : t('已上传') }}</template></UploadPercent></small></span>
+                <span class="attachment-name"><span :title="file.file_name">{{ file.file_name }}</span><small>{{ bridge.attachment_size(file.size) }}<UploadPercent :id="file.id" v-slot="{ percent, phase }"><template v-if="file.cloud"> · {{ percent === null ? t('经云空间上传') : percent < 100 ? t('上传到云空间 {percent}%', { percent }) : t('已上传到云空间') }}</template><template v-else-if="percent !== null"> · {{ phase === 'compress' ? t('压缩中 {percent}%', { percent }) : percent < 100 ? t('上传中 {percent}%', { percent }) : t('已上传') }}</template></UploadPercent></small></span>
               </template>
               <AttachmentUploadRing v-if="file.preview_url" :id="file.id" />
               <UploadPercent v-else :id="file.id" v-slot="{ percent, phase }">
-                <span v-if="percent !== null && percent < 100" class="attachment-draft-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="percent" :aria-label="phase === 'compress' ? t('压缩中 {percent}%', { percent }) : t('上传中 {percent}%', { percent })"><i :style="{ width: `${percent}%` }" /></span>
+                <span v-if="percent !== null && percent < 100" class="attachment-draft-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="percent" :aria-label="file.cloud ? t('上传到云空间 {percent}%', { percent }) : phase === 'compress' ? t('压缩中 {percent}%', { percent }) : t('上传中 {percent}%', { percent })"><i :style="{ width: `${percent}%` }" /></span>
               </UploadPercent>
               <button type="button" class="attachment-remove" :aria-label="t('移除 {value1}', { value1: file.file_name })" @click="act('remove_attachment', file.id)"><UIcon name="i-lucide-x" /></button>
             </div>
@@ -4962,7 +4961,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <!-- Phones only (the note line under the box carries it on wider screens): the account rings beside the clip (#16430, #16432). -->
             <span class="channel-quota-ring"><AccountQuotas ring /></span>
             <UTooltip v-if="speech_ready" :text="broadcast.on.value ? t('关闭语音播报') : t('语音播报：新回复自动朗读摘要')"><UButton type="button" icon="i-lucide-radio" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-broadcast-button" :class="{ 'is-on': broadcast.on.value }" :aria-pressed="broadcast.on.value" :aria-label="broadcast.on.value ? t('关闭语音播报') : t('开启语音播报')" @click="broadcast.toggle()" /></UTooltip>
-            <UTooltip :text="ENTER_SENDS ? t('语音输入 · 也可按住空格说话') : t('按住说话，或轻点开始')"><UButton type="button" icon="i-lucide-mic" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-voice-mic" :aria-label="t('语音输入')" @pointerdown="voice_press.pointerdown" @click="voice_press.click" @contextmenu.prevent /></UTooltip>
+            <UTooltip v-if="voice_input_ready" :text="ENTER_SENDS ? t('语音输入 · 也可按住空格说话') : t('按住说话，或轻点开始')"><UButton type="button" icon="i-lucide-mic" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-voice-mic" :aria-label="t('语音输入')" @pointerdown="voice_press.pointerdown" @click="voice_press.click" @contextmenu.prevent /></UTooltip>
             <UButton type="button" icon="i-lucide-arrow-up" color="neutral" size="sm" class="channel-primary-button channel-round-button channel-send" :aria-label="t('发送')" :title="ENTER_SENDS ? t('发送 Enter · 换行 Shift + Enter') : t('发送')" :disabled="!has_draft" @click="send" />
           </template>
         </template>

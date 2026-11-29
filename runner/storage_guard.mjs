@@ -35,6 +35,8 @@ export const DISK_CHECK_MS = 2_000;
 
 // Legacy local speech model directories inside `~/.codiscuss`; excluded from the 10 GiB data budget.
 export const MODEL_DIRS = ['yovoice', 'crispasr'];
+// Managed independently by the attachment cache's own 20 GiB limit. Free disk space is still checked.
+const ATTACHMENT_CACHE_DIR = 'attachment-cache';
 
 const DRAFTS_DIR = 'drafts';
 const LOCAL_DIR = 'local';
@@ -213,7 +215,7 @@ async function scan_directory(frame, queue, state, config) {
 }
 
 /**
- * Asynchronously measure `.codiscuss` storage usage, excluding speech model directories and nested links/reparse points.
+ * Asynchronously measure the service data budget, excluding the managed attachment cache, speech models and nested links.
  * Resolves the service root itself through a symlink or Windows junction so redirected roots still enforce quotas.
  * @param {string} home Service home directory (e.g. `~/.codiscuss`).
  * @param {object} [options] Optional overrides (`max_files`, `model_dirs`, `exclude_paths`, `readdir`, `lstat`, `realpath`).
@@ -255,7 +257,7 @@ export async function measure(home, options = {}) {
     scratch: build_scratch_lookup(options.scratch, logical_root, real_root),
     readdir: options.readdir || readdir,
     lstat: lstat_fn,
-    excluded_names: new Set(model_dirs.map(path_key)),
+    excluded_names: new Set([...model_dirs, ATTACHMENT_CACHE_DIR].map(path_key)),
     excluded_paths: await build_excluded_paths(logical_root, real_root, options, state, realpath_fn),
   };
   const queue = [{ path: real_root, depth: options.room_key ? 2 : 0, in_drafts: Boolean(options.room_key),

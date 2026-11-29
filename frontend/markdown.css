@@ -149,6 +149,13 @@ html[data-theme="channel-light"] .markdown-body {
 .attachment-name { display: block; min-width: 0; flex: 1; font-size: 13px; line-height: 1.5; }
 .attachment-name > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attachment-name small { display: block; margin-top: 4px; color: #808998; font-size: 11px; font-weight: normal; }
+/* A temporary file's expiry after its size (web/app.js expiry_markup): one line, so the card keeps its height. */
+.attachment-file .attachment-name { min-width: 0; }
+.attachment-file .attachment-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-expiry { display: inline-flex; gap: 3px; align-items: center; vertical-align: -1px; }
+.attachment-expiry svg { width: 11px; height: 11px; flex-shrink: 0; }
+.attachment-expiry.is-today { color: #d97706; }
+.attachment-expiry.is-expired { color: #9aa3b2; }
 .attachment-download { display: grid; padding: 0; background: none; border: 0; cursor: pointer; place-items: center; flex-shrink: 0; width: 32px; height: 32px; border-radius: 5px; color: #707b8c; text-decoration: none; }
 .attachment-download svg { width: 18px; height: 18px; }
 .attachment-download:hover { color: #3868d9; background: #edf2fc; }
@@ -188,6 +195,9 @@ audio.cloud-player-media { width: min(560px, 100%); background: none; }
 .attachment-draft-file { position: relative; gap: 10px; width: min(280px, 100%); padding: 10px; }
 @keyframes attachment-spin { to { transform: rotate(360deg); } }
 .attachment-draft-file > span:first-child { flex-shrink: 0; }
+/* One line of size and state, however long the state ("上传到云空间 45%"), so the card keeps its height. */
+.attachment-draft-file .attachment-name { min-width: 0; }
+.attachment-draft-file .attachment-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attachment-draft-file .attachment-file-icon { width: 28px; height: 34px; }
 .attachment-draft-file .attachment-file-icon > span { top: 18px; font-size: 8px; }
 .attachment-composer-tools { display: flex; gap: 12px; align-items: center; margin-top: 8px; font-size: 12px; }

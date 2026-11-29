@@ -30,7 +30,11 @@ TRASH_TTL = timedelta(days=30)
 THUMBNAIL_MAX_BYTES = 64 * 1024
 THUMBNAIL_MAX_SIDE = 480
 THUMBNAIL_TYPES = {"image/webp", "image/jpeg"}
-SYSTEM_FOLDERS = {"root": "云空间", "rooms": "房间附件", "transfers": "传输暂存", "trash": "回收站"}
+TEMPORARY = "temp"
+TEMPORARY_ROOM_PREFIX = "temp:"
+ORPHANED = "orphaned"
+# Existing admin clients can still read the old rooms/transfers routes; only the new temporary root is listed.
+SYSTEM_FOLDERS = {"root": "云空间", TEMPORARY: "临时文件", "rooms": "房间附件", "transfers": "传输暂存", "trash": "回收站"}
 CLOUD_FILE_MIGRATIONS = (
     ("folder_id", "TEXT REFERENCES cloud_folders(id) ON DELETE SET NULL"),
     ("trashed_at", "TEXT"),
@@ -252,33 +256,55 @@ def move(connection, payload):
     return {"moved": file_ids + [row["id"] for row in roots]}
 
 
-def cloud_rows(connection, folder, search):
-    """Select cloud and attachment rows for a legacy, scoped, or search view."""
+def temporary_rooms(connection, language):
+    """Build read-only virtual folders from the rooms with stored temporary objects."""
+    from .server import LIVE_CLOUD_ATTACHMENTS, read_text
+
+    rows = connection.execute(f"""SELECT source.room_id, rooms.title FROM (
+        SELECT room_id FROM attachments WHERE {LIVE_CLOUD_ATTACHMENTS}
+            AND message_id IS NOT NULL AND stored_at IS NOT NULL
+        UNION
+        SELECT room_id FROM cloud_files WHERE purpose!='keep' AND stored_at IS NOT NULL AND cleared_at IS NULL
+    ) AS source LEFT JOIN rooms ON rooms.id=source.room_id ORDER BY rooms.title, source.room_id""")
+    return [{"id": TEMPORARY_ROOM_PREFIX + (row["room_id"] or ORPHANED),
+             "name": row["title"] or read_text(Text("已删除房间"), language), "room_id": row["room_id"], "kind": "folder",
+             "parent_id": TEMPORARY, "readonly": True} for row in rows]
+
+
+def cloud_rows(connection, folder, search, virtual_room):
+    """Select drive objects, temporary files or legacy flat account inventory."""
     from .server import LIVE_CLOUD_ATTACHMENTS
 
+    if folder == TEMPORARY and not search:
+        return [], []
     cloud_where = "c.cleared_at IS NULL"
     if folder == "trash":
         cloud_where += " AND c.trash_root=c.id AND c.trashed_at IS NOT NULL"
     else:
         cloud_where += " AND c.trashed_at IS NULL"
-    if folder is not None and folder != "trash":
-        cloud_where += " AND c.stored_at IS NOT NULL AND (c.expires_at IS NULL OR c.expires_at>?)"
-        values = [utc_now()]
+    values = []
+    if folder not in (None, "trash"):
+        cloud_where += " AND c.stored_at IS NOT NULL"
         if not search and folder != "rooms":
-            if folder == "transfers":
+            if virtual_room is not None:
+                cloud_where += " AND c.purpose!='keep' AND c.room_id IS ?"
+                values.append(virtual_room["room_id"])
+            elif folder == "transfers":
                 cloud_where += " AND c.purpose!='keep'"
             else:
                 cloud_where += " AND c.purpose='keep' AND c.folder_id IS ?"
                 values.append(None if folder == "root" else folder)
-    else:
-        values = []
     cloud = [] if folder == "rooms" and not search else connection.execute(f"""SELECT c.*,r.title AS room_title
         FROM cloud_files c LEFT JOIN rooms r ON r.id=c.room_id WHERE {cloud_where}""", values).fetchall()
     attachments = []
-    if folder in (None, "rooms") or search and folder != "trash":
+    if folder in (None, "rooms") or virtual_room is not None or search and folder != "trash":
         sent = "" if folder is None else " AND a.message_id IS NOT NULL AND a.stored_at IS NOT NULL"
+        params = []
+        if virtual_room is not None and not search:
+            sent += " AND a.room_id IS ?"
+            params.append(virtual_room["room_id"])
         attachments = connection.execute(f"""SELECT a.*,r.title AS room_title FROM attachments a
-            JOIN rooms r ON r.id=a.room_id WHERE {LIVE_CLOUD_ATTACHMENTS}{sent}""").fetchall()
+            JOIN rooms r ON r.id=a.room_id WHERE {LIVE_CLOUD_ATTACHMENTS}{sent}""", params).fetchall()
     return cloud, attachments
 
 
@@ -288,14 +314,14 @@ def listed_folders(connection, folder, search):
         where, params = "trashed_at IS NOT NULL AND trash_root=id", ()
     elif search:
         where, params = "trashed_at IS NULL", ()
-    elif folder in ("rooms", "transfers"):
+    elif folder in ("rooms", "transfers", TEMPORARY) or folder.startswith(TEMPORARY_ROOM_PREFIX):
         return []
     else:
         where, params = "trashed_at IS NULL AND parent_id IS ?", (None if folder == "root" else folder,)
     result = [folder_view(row) for row in connection.execute(f"SELECT * FROM cloud_folders WHERE {where}", params)]
     if folder == "root" and not search:
         result = [{"id": key, "name": SYSTEM_FOLDERS[key], "kind": "folder", "readonly": True,
-                   "parent_id": None} for key in ("rooms", "transfers")] + result
+                   "parent_id": None} for key in (TEMPORARY,)] + result
     return [item for item in result if search in item["name"].casefold()]
 
 
@@ -306,15 +332,23 @@ def usage(connection, database):
     return {"used_bytes": object_storage_used_bytes(connection), "quota_mib": object_storage_quota_mib(database)}
 
 
-def list_entries(connection, database, params):
+def list_entries(connection, database, params, language="zh"):
     """Keep the legacy flat API while offering folder views, global search and trash accounting."""
     from .server import attachment_view, cloud_file_view
 
     connection.execute("BEGIN")
     folder = params.get("folder")
     search = params.get("q", "").strip().casefold() if folder is not None else ""
-    chain = [] if folder is None or folder in SYSTEM_FOLDERS else folder_chain(connection, folder)
-    cloud, attachments = cloud_rows(connection, folder, search)
+    folders = temporary_rooms(connection, language) if folder and (folder == TEMPORARY or folder.startswith(TEMPORARY_ROOM_PREFIX)) else []
+    virtual_room = next((item for item in folders if item["id"] == folder), None)
+    temporary = {"id": TEMPORARY, "name": SYSTEM_FOLDERS[TEMPORARY], "readonly": True}
+    if virtual_room:
+        chain = [temporary, virtual_room]
+    elif folder and folder.startswith(TEMPORARY_ROOM_PREFIX):
+        raise LookupError(Text("找不到云盘文件夹 {id}", id=folder))
+    else:
+        chain = [] if folder is None or folder in SYSTEM_FOLDERS else folder_chain(connection, folder)
+    cloud, attachments = cloud_rows(connection, folder, search, virtual_room)
     files = [cloud_file_view(connection, row) for row in cloud if search in row["file_name"].casefold()]
     files += [{**attachment_view(connection, row), "kind": "attachment", "source_kind": "attachment",
                "source_ref": row["id"]} for row in attachments if search in row["file_name"].casefold()]
@@ -327,7 +361,8 @@ def list_entries(connection, database, params):
     path = [root] + (chain if chain or folder == "root" else [{"id": folder, "name": SYSTEM_FOLDERS[folder]}])
     trash_bytes = connection.execute("""SELECT COALESCE(SUM(size),0) FROM cloud_files
         WHERE cleared_at IS NULL AND trashed_at IS NOT NULL""").fetchone()[0]
-    return {"folder": {**path[-1], "path": path}, "folders": listed_folders(connection, folder, search),
+    children = folders if folder == TEMPORARY and not search else listed_folders(connection, folder, search)
+    return {"folder": {**path[-1], "path": path}, "folders": children,
             "files": files, "trash_bytes": trash_bytes, **stats}
 
 
@@ -656,7 +691,7 @@ def handle(handler, connection, route, method):
     handler.require_cloud_account(connection)
     database = handler.server.database
     if method == "GET" and not route:
-        return handler.respond(list_entries(connection, database, handler.request_params))
+        return handler.respond(list_entries(connection, database, handler.request_params, handler.headers.get("Accept-Language")))
     if len(route) == 2 and route[1] == "thumbnail" and method in ("GET", "POST"):
         return thumbnail(handler, connection, method, route[0])
     if method == "GET" and len(route) == 2 and route[1] == "content":

@@ -52,7 +52,7 @@ function* zip_paths(root, path = '') {
     const relative = path ? `${path}/${child.name}` : child.name;
     const target = join(directory, child.name);
     const info = lstatSync(target);
-    if (info.isSymbolicLink() || !(info.isFile() || info.isDirectory())) throw cloud_error('不能将含链接或特殊文件的文件夹存入云空间');
+    if (info.isSymbolicLink() || !(info.isFile() || info.isDirectory())) throw cloud_error('不能将含链接或特殊文件的文件夹转存到云盘');
     if (info.size > MAX_BYTES) throw size_error();
     yield { path: relative, folder: info.isDirectory() };
     if (info.isDirectory()) yield* zip_paths(root, relative);
@@ -146,7 +146,7 @@ async function project_cloud_request(url, body, fetcher, headers) {
     body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(SITE_TIMEOUT),
   });
   const data = await response.json();
-  if (!response.ok) throw Object.assign(new Error(data.error || t('无法将文件存到云空间')), {
+  if (!response.ok) throw Object.assign(new Error(data.error || t('转存到云盘失败')), {
     error_text: data.error_text, status: response.status, http_status: response.status, code: 'cloud_request_failed', details: {},
   });
   return data;
@@ -293,7 +293,7 @@ async function upload_form(upload, file, name, content_type, fetcher) {
   form.append('file', await openAsBlob(file, { type: content_type }), name);
   const result = await fetcher(url.href, { method: 'POST', body: form, redirect: 'error', signal: AbortSignal.timeout(STORAGE_TIMEOUT) });
   await result.body?.cancel();
-  if (!result.ok) throw cloud_error('无法将文件存到云空间');
+  if (!result.ok) throw cloud_error('转存到云盘失败');
 }
 
 /** Reserve, send bytes directly to COS without room credentials, and only then complete. */
@@ -357,7 +357,7 @@ export async function start_project_cloud(home, request) {
     child.once('error', reject);
     child.stdin.once('error', reject);
     child.stdin.end(JSON.stringify({ home, request: { ...request, id } }), resolve);
-  }).catch(error => { save_status(home, id, { status: 'failed', error: t('无法将文件存到云空间') }); throw error; });
+  }).catch(error => { save_status(home, id, { status: 'failed', error: t('转存到云盘失败') }); throw error; });
   child.unref();
   return { task_id: id, ...pending };
 }
@@ -371,7 +371,7 @@ async function run_worker() {
     const result = request.target ? await land_cloud_project(request, { progress }) : { cloud_file: await upload_cloud_project(home, request, { progress }) };
     save_status(home, request.id, { status: 'completed', progress: 1, ...result });
   } catch (error) {
-    const fallback = request.target ? '无法从云空间取回文件' : '无法将文件存到云空间';
+    const fallback = request.target ? '无法从云空间取回文件' : '转存到云盘失败';
     const error_text = error.error_text || { template: fallback, params: {} };
     save_status(home, request.id, { status: 'failed', error: error.status || error.error_text ? error.message : t(fallback), error_text });
   }

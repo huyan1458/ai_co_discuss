@@ -38,7 +38,7 @@ Adding clear role descriptions for members can improve routing. Open the member 
 
 - **Decision cards:** Each judgment appears in the transcript. Cards show whom the model selected or why it returned the request to the host. In recommendation mode, click “Accept” when the host is idle to dispatch the recommendation. If the host is busy, first choose how to handle its current work. “Cancel acceptance” closes the pending choice. It cannot withdraw a request that has already been sent.
 - **Inspect the input:** Click “Model input” on a decision card to review the prompt, context, and candidate options the model saw. Confidence appears beside the decision title.
-- **Rate the result:** Room owners can click 👍 (“Good decision”) or 👎 (“Poor decision”). When giving a negative rating, you can add the member who should have answered and a note. This feedback is used to improve how scheduling decides.
+- **Rate the result:** Room owners can click 👍 (“Good decision”) or 👎 (“Poor decision”). When giving a negative rating, you can add the member who should have answered and a note. This feedback is used to improve how scheduling decides. The 👎 form also has “Save and send to developers”: it saves as usual, then sends the decision (question, options, choice and the context at the time) with your note, the version, system and names of the software you set up to the official service. Click “See what will be sent” to read it first. If sending fails you are told, and your rating stays saved here.
 
 ## Things to know
 

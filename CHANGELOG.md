@@ -2,6 +2,14 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.50 (2026-11-28 20:16)
+
+- New: "Send feedback" at the bottom of "Changelog" sends your report straight to the developers, with the version, system, and configured software names attached.
+- New: Members read cloud-space attachments from a local attachment cache, so the same attachment is no longer downloaded once per member, and read-only members can read it too.
+- Changed: The cloud space is split into "Temporary files" and cloud drive files: large attachments sent with messages are kept for 7 days by default, and anything you want to keep can go to "Keep in cloud drive".
+- Changed: A member's context use is now shown as a small battery bar, distinct from the quota ring; green with room to spare, amber at 80%, red when full.
+- Changed: Software, folder, memory, and other settings for each MOSS window are gathered in that window's "Room" tab.
+
 ## 0.5.49 (2026-11-28 15:13)
 
 - New: Each MOSS window can "Clear conversation", moving the old history to "Past conversations"; settings add "Memory", where you can view and edit what MOSS keeps long term. Clearing the conversation or changing software keeps it.

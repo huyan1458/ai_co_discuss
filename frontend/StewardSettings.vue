@@ -3,11 +3,9 @@ import { computed, inject, onMounted, reactive, ref } from "vue";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import HelpTip from "./HelpTip.vue";
-import ExtraDirectoriesField from "./ExtraDirectoriesField.vue";
 import MossGroupFields from "./MossGroupFields.vue";
 import MossSoftwareCard from "./MossSoftwareCard.vue";
 import MossWindowSettings from "./MossWindowSettings.vue";
-import ProjectDirectoryField from "./ProjectDirectoryField.vue";
 import RosterAdd from "./RosterAdd.vue";
 import { is_platform_skill, skill_label } from "./moss-skills.js";
 import { WINDOW_DEFAULTS, moss_window_key, window_changes } from "./moss.js";
@@ -20,7 +18,9 @@ import { locale, t } from "./i18n.js";
 const { view, bridge } = inject("discussion");
 // `window`: whose settings to show (§12): "" the owner's own window (主理人, everything below), "private" the private
 // chat's, or a group's key ("<channel>:<chat_id>"). `focus: "windows"` opens the main settings at 聊天窗口.
-const props = defineProps({ choosing: Boolean, changeSoftware: Boolean, window: { type: String, default: "" }, focus: { type: String, default: "" } });
+// `page`: MOSS's own sections on a window's 房间 page (#16882); software, project access and folders are the page's member
+// card and project folders there, so they are not repeated here.
+const props = defineProps({ choosing: Boolean, changeSoftware: Boolean, page: Boolean, window: { type: String, default: "" }, focus: { type: String, default: "" } });
 const window_mode = computed(() => !props.window ? "" : props.window === "private" ? "private" : "group");
 const emit = defineEmits(["done"]);
 const saved = ref(null);
@@ -115,8 +115,7 @@ const shown_mutes = computed(() => mutes.value.filter((item) => !dropped_mutes.h
 
 const dirty = computed(() => Object.keys(changed.value).length > 0 || Object.keys(private_changes.value).length > 0 || window_patches.value.length > 0 || memory_changed.value
   || spawn_changed.value || dropped_duties.size > 0 || dropped_mutes.size > 0);
-// The private chat's project access: read-only by default, 自动 when the owner raises it; separate from 主理人's (§12.1).
-const PRIVATE_ACCESS = [{ value: "read", label: t("只读") }, { value: "auto", label: t("自动") }];
+
 
 // The private chat's and a group's own settings sit in the same draft (`private`, `windows`) and save with 保存 (§12.3).
 const private_draft = computed(() => draft.value.private || {});
@@ -265,6 +264,15 @@ function allow_skill(id, allowed) {
   draft.value.skills = skills.value.map(skill => skill.id).filter(id => selected.has(id));
 }
 
+/** 取消 on the page: every unsaved edit back to what is saved. */
+function reset_draft() {
+  draft.value = { ...saved.value };
+  spawn.value = null;
+  dropped_duties.clear();
+  dropped_mutes.clear();
+  if (memory.value && !memory.value.error) memory.value = { ...memory.value, text: memory.value.saved };
+}
+
 /** Remove the marked list items on the computer; one that fails comes back with the reason. */
 async function remove_marked(marked, list, action) {
   for (const id of [...marked]) {
@@ -323,27 +331,15 @@ async function save() {
 </script>
 
 <template>
-  <section class="steward-settings">
+  <section class="steward-settings" :class="{ 'is-page': page }">
     <div class="steward-settings-body" :class="{ 'is-choosing': choosing }">
     <form v-if="saved" ref="form" class="steward-settings-form" @submit.prevent="submit">
       <!-- 主理人's and the private chat's software: the same card as a group's (#16079, #16489). -->
-      <section v-if="window_mode !== 'group'" class="steward-group">
-        <h4 v-if="!choosing">{{ t("软件") }}</h4>
+      <section v-if="choosing" class="steward-group">
         <MossSoftwareCard v-model:changing="changing_software" :value="soft" :choosing="choosing" @update="set_soft" />
       </section>
       <!-- The private chat's own settings (§12.1, §12.3): how it talks and which skills it gets; platform skills stay with 主理人. -->
       <template v-if="window_mode === 'private'">
-        <section class="steward-group">
-          <h4>{{ t("项目权限") }}<HelpTip :text="t('默认只读；调到自动后，私聊里的 MOSS 能运行命令、改文件。和主理人的设置互不影响。')" /></h4>
-          <div class="steward-access" role="radiogroup" :aria-label="t('项目权限')">
-            <button v-for="item in PRIVATE_ACCESS" :key="item.value" type="button" role="radio" :aria-checked="(soft.project_access || 'read') === item.value"
-              :class="{ 'is-selected': (soft.project_access || 'read') === item.value }" @click="set_soft({ project_access: item.value })">{{ item.label }}</button>
-          </div>
-        </section>
-        <section class="steward-group">
-          <h4>{{ t("其他目录") }}<HelpTip :text="t('私聊里的 MOSS 按上面的项目权限读写这些目录。')" /></h4>
-          <ExtraDirectoriesField :model-value="soft.extra_directories || []" @update:model-value="set_soft({ extra_directories: $event })" />
-        </section>
         <section class="steward-group">
           <h4>{{ t("说话方式") }}</h4>
           <UTextarea :model-value="draft.habits?.private || ''" :maxlength="500" :rows="2" autoresize :maxrows="6" class="w-full"
@@ -358,14 +354,8 @@ async function save() {
       </template>
       <!-- A group's own settings, the same fields as its row in 聊天窗口. -->
       <MossGroupFields v-else-if="window_mode === 'group'" v-model:changing-software="changing_software" :value="group_draft" :used-today="group_today.used_today" :tasks-today="group_today.tasks_used_today"
-        :adapter="draft.adapter" :platform="card_platform || ''" :skills="group_skills" @update="set_group" />
+        :adapter="draft.adapter" :platform="card_platform || ''" :skills="group_skills" in-room @update="set_group" />
       <template v-if="!choosing && !window_mode">
-        <section class="steward-group">
-          <h4>{{ t("工作目录") }}</h4>
-          <ProjectDirectoryField v-model="draft.cwd" compact />
-          <!-- Other folders, the room settings' own rows (#16489); MOSS works in them at its project access. -->
-          <ExtraDirectoriesField :model-value="draft.extra_directories || []" @update:model-value="draft = { ...draft, extra_directories: $event }" />
-        </section>
         <section class="steward-group">
           <h4>{{ t("新建房间") }}<HelpTip :text="t('关闭后 MOSS 不能建房，也不能给其他房间传话。')" /></h4>
           <!-- On unless the user turned it off: an older computer that does not send the setting yet reads as on. -->
@@ -439,7 +429,7 @@ async function save() {
       </template>
       <div class="steward-settings-actions">
         <UButton type="submit" :label="choosing ? t('开始对话') : t('保存')" :loading="saving" :disabled="!draft.adapter || (!choosing && !dirty) || memory_over" />
-        <UButton v-if="!choosing" color="neutral" variant="ghost" :label="t('取消')" :disabled="saving" @click="emit('done')" />
+        <UButton v-if="!choosing" color="neutral" variant="ghost" :label="t('取消')" :disabled="saving || !dirty" @click="reset_draft" />
       </div>
     </form>
     <div v-else class="steward-settings-form" role="status" :aria-label="t('读取中…')">
@@ -482,6 +472,11 @@ async function save() {
 .steward-group { display: grid; gap: 8px; min-width: 0; }
 .steward-group > h4 { margin: 0; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }
 .steward-history-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* On a window's 房间 page: no box of its own, headings as the page's other sections. */
+.steward-settings.is-page .steward-settings-body { block-size: auto; overflow: visible; scrollbar-gutter: auto; }
+.steward-settings.is-page .steward-settings-form { gap: 28px; }
+.steward-settings.is-page .steward-group > h4 { margin-bottom: 2px; font-size: 14px; }
+.steward-settings.is-page .steward-history { margin-top: 28px; padding-top: 0; border-top: 0; }
 .steward-history { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--ui-border-muted); }
 .steward-settings-actions { display: flex; gap: 8px; }
 /* One pick among the configured software: the new-room chips' pill look, the chosen one filled (#15658). */

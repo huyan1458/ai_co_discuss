@@ -19,9 +19,28 @@ const SKIPPED_NAMES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
 const PREVIEWABLE = /^(image|video|audio)\/|^application\/pdf$/;
 const THUMB_EDGE = 480, THUMB_MAX_BYTES = 64 * 1024, THUMB_VIDEO_TIMEOUT_MS = 8000;
 const DOWNLOAD_GAP_MS = 400;
-// The read-only places beside the folders, by the `folder` value the site takes.
-export const CLOUD_READONLY = ["rooms", "transfers"];
-const SPECIAL_PLACES = ["rooms", "transfers", "trash"];
+// The read-only places beside the folders, by the `folder` value the site takes: "temp" holds the temporary files (the
+// large attachments of messages and transfer copies, one read-only folder per room, user 2026-11-29 #16914); "rooms"
+// and "transfers" are what a site before it shows instead.
+export const CLOUD_READONLY = ["temp", "rooms", "transfers"];
+const SPECIAL_PLACES = ["temp", "rooms", "transfers", "trash"];
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Whether a place of the cloud space holds temporary files: "temp", one of its room folders ("temp:<room>"), or an older site's places. */
+export const temporary_place = (place) => ["temp", "rooms", "transfers"].includes(place) || String(place || "").startsWith("temp:");
+
+/**
+ * A temporary file's expiry as `{ text, tone }` ("N 天后过期"; "今天过期" under a day, tone "today"; "已过期", tone
+ * "expired"), or null when it has none. The same words as the message cards (web/app.js expiry_markup).
+ */
+export function expiry_of(expires_at, now = Date.now()) {
+  const expires = Date.parse(expires_at || "");
+  if (!Number.isFinite(expires)) return null;
+  const days = (expires - now) / DAY_MS;
+  if (days <= 0) return { text: t("已过期"), tone: "expired" };
+  if (days < 1) return { text: t("今天过期"), tone: "today" };
+  return { text: t("{days} 天后过期", { days: Math.ceil(days) }), tone: "" };
+}
 
 /** What a file is: a drive file (everything allowed), a room attachment, or a transfer copy (both read-only). */
 export function cloud_category(file) {
@@ -44,7 +63,9 @@ export function cloud_can(item, { in_trash = false, folder = false } = {}) {
     rename: category === "drive",
     move: category === "drive",
     delete: true,
-    share: category !== "transfer",
+    // A temporary file is not shared (user #16913): it is copied to the drive first ("转存到云盘并分享").
+    share: category === "drive",
+    keep: category === "room",
     land: category !== "transfer",
   };
 }
@@ -81,7 +102,7 @@ export function name_problem(value, taken = []) {
 
 /** A fixed place's name in this page's language; a user's folder keeps its own name. */
 export function cloud_place_name(id, fallback = "") {
-  return { root: t("云空间"), rooms: t("房间附件"), transfers: t("传输暂存"), trash: t("回收站") }[id] || fallback;
+  return { root: t("云空间"), temp: t("临时文件"), rooms: t("房间附件"), transfers: t("传输暂存"), trash: t("回收站") }[id] || fallback;
 }
 
 /** A stable submission ID for one file of one upload batch, so a retry is the same file. */
@@ -194,7 +215,8 @@ export function use_cloud_drive(bridge, { confirm = ({ description }) => Promise
     bridge.request(`${BASE}?${new URLSearchParams({ folder: "trash" })}`)
       .then((bin) => { trash_count.value = (bin.folders || []).length + (bin.files || []).length; }).catch(() => {});
   }
-  const special = computed(() => SPECIAL_PLACES.includes(place.value));
+  const special = computed(() => SPECIAL_PLACES.includes(place.value) || temporary_place(place.value));
+  const in_temp = computed(() => temporary_place(place.value));
   const searching = computed(() => Boolean(query.value.trim()));
   // Read-only places first, then the user's folders; an empty "传输暂存" is left out.
   const folders = computed(() => {
@@ -375,6 +397,6 @@ export function use_cloud_drive(bridge, { confirm = ({ description }) => Promise
     revoke: (file, share) => bridge.request(`${share_route(file)}/${encodeURIComponent(share.id)}/revoke`, {}),
   };
 
-  return { place, listing, loading, query, thumbnails, transfers_empty, path, folders, files, in_trash, trash_count, count_trash, special, searching, usage, can,
+  return { place, listing, loading, query, thumbnails, transfers_empty, path, folders, files, in_trash, in_temp, trash_count, count_trash, special, searching, usage, can,
     reload, open, upload, mkdir, rename, move, remove, restore, empty_trash, download, save_one, preview, child_folders, share_api };
 }

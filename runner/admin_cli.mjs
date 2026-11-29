@@ -96,6 +96,7 @@ API 密钥、技能、工作流、系统提示词（目标同上）
   + t('  quota-usage [--weeks N]  查看订阅利用情况') + '\n'
   + t('  storage attachment-limit [MiB]  查看或调整单个附件上限') + '\n'
   + t('  storage analyze  让 MOSS 盘点共议占用') + '\n'
+  + t('  storage cache [clear] [--account NAME]  查看附件缓存或清理未使用的本机副本') + '\n'
   + t('  notify groups CHANNEL；notify group-enable|group-disable|group-clear-pending CHANNEL CHAT_ID  管理 MOSS 群窗口') + '\n'
   + t('托管账号请使用管理员云空间；独立存储须使用独立的存储桶和 Key') + '\n'
   + '  storage object --provider s3 --url HTTPS_URL --region REGION --bucket BUCKET --key-file JSON_FILE [--account NAME]\n'
@@ -103,7 +104,7 @@ API 密钥、技能、工作流、系统提示词（目标同上）
   + t('  storage object [list | link ID | delete ID [--purge]] [--account NAME]  查看、下载或删除云空间文件') + '\n'
   + t('  storage object [trash | restore ID [--folder]] [--account NAME]  列出回收站或还原，删除默认进回收站') + '\n'
   + t('  storage object [share ID [--days N] | shares ID | revoke-share ID SHARE_ID] [--account NAME]  管理云空间分享链接') + '\n'
-  + t('    保留天数 0–30（默认 0，不自动删除），空间上限默认 10240 MiB，走云空间门槛默认 20 MiB 且不超过附件上限') + '\n'
+  + t('    大附件保留 1–90 天（默认 7 天），空间上限默认 10240 MiB，走云空间门槛默认 20 MiB 且不超过附件上限') + '\n'
   + t('  storage attachments [ROOM [clear ID... --confirm]]  按房间查看附件占用、列出某房间附件或清理所选附件原件') + '\n'
   + t('  account add <名> --project-data-root <目录>   将新账号的项目、工作区和成员草稿放在指定目录') + '\n'
   + t('  account migrate-data <名> --project-data-root <目录>   停止实例并迁移项目数据') + '\n'
@@ -577,6 +578,13 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     storage: () => {
       if (!rest.length) return call('storage');
       if (rest.length === 1 && rest[0] === 'analyze') return call('storage/steward', {});
+      if (rest[0] === 'cache') {
+        const account = values.account;
+        const path = account && !is_owner(account) ? `accounts/${encodeURIComponent(account)}/storage/cache` : 'storage/cache';
+        if (rest.length === 1) return call(path);
+        if (rest.length === 2 && rest[1] === 'clear') return call(`${path}/clear`, {});
+        throw new Error(HELP);
+      }
       if (rest[0] === 'object') return object_storage_command(call, values, rest.slice(1));
       if (rest[0] === 'attachment-limit' && rest.length <= 2)
         return call('storage/attachment-limit', rest.length === 2 ? { limit_mib: checked_limit(Number(rest[1])) } : undefined);

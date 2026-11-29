@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from xml.etree.ElementTree import ParseError, fromstring
 
 from .admin import AdminError
 from .texts import Text
@@ -18,13 +19,15 @@ from .texts import Text
 OBJECT_MAX_BYTES = 2 * 1024**3
 REQUEST_TIMEOUT = 6
 ADMIN_REQUEST_TIMEOUT = 7
+COPY_TIMEOUT = 30
+ADMIN_COPY_TIMEOUT = 50  # Signer also performs quota, source and destination checks.
 DOWNLOAD_SECONDS = 600
 MAX_RESPONSE_BYTES = 64 * 1024
 KEY_REFERENCE = re.compile(r"[a-f0-9-]{36}", re.IGNORECASE)
 SETTINGS_NAME = "object-storage-settings.json"
 QUOTA_NAME = "object-storage-quota.json"
-DEFAULT_RETENTION_DAYS = 0
-MAX_RETENTION_DAYS = 30
+DEFAULT_RETENTION_DAYS = 7
+MAX_RETENTION_DAYS = 90
 DEFAULT_QUOTA_MIB = 10240
 MAX_QUOTA_MIB = 1048576
 DEFAULT_THRESHOLD_MIB = 20
@@ -116,8 +119,8 @@ def object_storage_setting(database, name, default, bounds):
 
 
 def object_storage_retention_days(database):
-    """Return days to retain an object, or zero to keep it until manually cleared."""
-    return object_storage_setting(database, "retention_days", DEFAULT_RETENTION_DAYS, (0, MAX_RETENTION_DAYS))
+    """Return the account's temporary message-attachment lifetime, defaulting legacy zero to seven days."""
+    return object_storage_setting(database, "retention_days", DEFAULT_RETENTION_DAYS, (1, MAX_RETENTION_DAYS))
 
 
 def object_storage_quota_mib(database):
@@ -175,8 +178,9 @@ class ResourceCenter:
         if payload is not None:
             headers["Content-Type"] = "application/json"
             data = json.dumps(payload).encode("utf-8")
+        timeout = COPY_TIMEOUT if path == "/copy" else REQUEST_TIMEOUT
         try:
-            with build_opener(NoRedirect()).open(Request(url, data, headers, method=method), timeout=REQUEST_TIMEOUT) as response:
+            with build_opener(NoRedirect()).open(Request(url, data, headers, method=method), timeout=timeout) as response:
                 body = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(body) > MAX_RESPONSE_BYTES or not 200 <= response.status < 300:
                     raise StorageUnavailable()
@@ -231,6 +235,10 @@ class ResourceCenter:
         """Keep the resource center request unchanged for both preview and download."""
         return self.request("GET", "/presigned-download-url", fileName=name, expiresIn=DOWNLOAD_SECONDS)
 
+    def copy(self, source, target, size):
+        """Request a same-provider copy without transferring bytes through Python."""
+        self.request("POST", "/copy", {"sourceFileName": source, "destFileName": target})
+
     def delete(self, name):
         """Remove the object; a previously removed object is already clean."""
         try:
@@ -249,6 +257,10 @@ class AdministratorStorage(ResourceCenter):
         """Pass the download filename to the administrator's provider signer."""
         return self.request("GET", "/presigned-download-url", fileName=name, download_name=file_name)
 
+    def copy(self, source, target, size):
+        """Use the same qualified source and destination paths, with the requested quota size."""
+        self.request("POST", "/copy", {"sourceFileName": source, "destFileName": target, "size": size})
+
     def credentials(self):
         """Read the account-bound token by path, so server-side rotation takes effect on the next call."""
         try:
@@ -264,11 +276,11 @@ class AdministratorStorage(ResourceCenter):
     def request(self, method, path, payload=None, **params):
         """Send an operation to the loopback signer without consulting the system HTTP proxy."""
         account, port, token = self.credentials()
-        source = (payload or params)["fileName"]
-        if not source.startswith("codiscuss/"):
-            raise StorageUnavailable()
-        name = f"codiscuss/{account}/{source.removeprefix('codiscuss/')}"
+        target = payload["destFileName"] if path == "/copy" else (payload or params)["fileName"]
+        name = self.account_object_name(account, target)
         data = {"account": account, "name": name}
+        if path == "/copy":
+            data.update(source_name=self.account_object_name(account, payload["sourceFileName"]), size=payload["size"])
         if params.get("download_name") is not None:
             data["download_name"] = params["download_name"]
         if path == "/upload-credential":
@@ -276,8 +288,9 @@ class AdministratorStorage(ResourceCenter):
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
         request = Request(f"http://127.0.0.1:{port}/internal/object-storage{path}",
                           json.dumps(data).encode("utf-8"), headers, method="POST")
+        timeout = ADMIN_COPY_TIMEOUT if path == "/copy" else ADMIN_REQUEST_TIMEOUT
         try:
-            with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=ADMIN_REQUEST_TIMEOUT) as response:
+            with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
                 body = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(body) > MAX_RESPONSE_BYTES:
                     raise StorageUnavailable()
@@ -292,6 +305,13 @@ class AdministratorStorage(ResourceCenter):
         if not isinstance(result, dict) or result.get("succeed") is not True:
             raise StorageUnavailable()
         return result.get("data")
+
+    @staticmethod
+    def account_object_name(account, name):
+        """Apply the same account namespace to both ends of an object operation."""
+        if not isinstance(name, str) or not name.startswith("codiscuss/"):
+            raise StorageUnavailable()
+        return f"codiscuss/{account}/{name.removeprefix('codiscuss/')}"
 
     @staticmethod
     def request_error(error):
@@ -345,18 +365,23 @@ class S3Storage:
         fields["x-amz-signature"] = hmac.new(self.signing_key(stamp[:8]), fields["policy"].encode(), hashlib.sha256).hexdigest()
         return {"url": self.base_url + "/" + self.bucket, "fields": fields}
 
-    def signed_url(self, method, name, file_name=None):
+    def signed_url(self, method, name, file_name=None, copy_source=None):
         """Sign an object URL with host binding and a ten minute lifetime."""
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         scope = f"{stamp[:8]}/{self.region}/s3/aws4_request"
         url = self.base_url + "/" + self.bucket + "/" + quote(name, safe="/-_.~")
+        parsed = urlsplit(url)
+        headers = {"host": parsed.netloc}
+        if copy_source is not None:
+            headers["x-amz-copy-source"] = copy_source
+        signed_headers = ";".join(headers)
         params = {"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": f"{self.access_key}/{scope}",
-                  "X-Amz-Date": stamp, "X-Amz-Expires": str(DOWNLOAD_SECONDS), "X-Amz-SignedHeaders": "host"}
+                  "X-Amz-Date": stamp, "X-Amz-Expires": str(DOWNLOAD_SECONDS), "X-Amz-SignedHeaders": signed_headers}
         if method == "GET" and file_name is not None:
             params["response-content-disposition"] = "attachment; filename*=UTF-8''" + quote(file_name, safe="")
         query = urlencode(sorted(params.items()), quote_via=quote, safe="~")
-        parsed = urlsplit(url)
-        canonical = f"{method}\n{parsed.path}\n{query}\nhost:{parsed.netloc}\n\nhost\nUNSIGNED-PAYLOAD"
+        canonical_headers = "".join(f"{key}:{value}\n" for key, value in headers.items())
+        canonical = f"{method}\n{parsed.path}\n{query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD"
         message = f"AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
         signature = hmac.new(self.signing_key(stamp[:8]), message.encode(), hashlib.sha256).hexdigest()
         return url + "?" + query + "&X-Amz-Signature=" + signature
@@ -385,6 +410,24 @@ class S3Storage:
         if not value.isascii() or not value.isdigit():
             raise StorageUnavailable()
         return int(value)
+
+    def copy(self, source, target, size):
+        """Use the signed S3 CopyObject request and reject an embedded error even on HTTP 200."""
+        copy_source = quote(f"/{self.bucket}/{source}", safe="/-_.~")
+        url = self.signed_url("PUT", target, copy_source=copy_source)
+        request = Request(url, b"", {"x-amz-copy-source": copy_source}, method="PUT")
+        try:
+            with build_opener(NoRedirect()).open(request, timeout=COPY_TIMEOUT) as response:
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(body) > MAX_RESPONSE_BYTES or fromstring(body.strip()).tag.rsplit("}", 1)[-1] != "CopyObjectResult":
+                raise StorageUnavailable()
+        except HTTPError as error:
+            with error:
+                if error.code == 404:
+                    raise ObjectMissing() from None
+            raise StorageUnavailable() from None
+        except (URLError, OSError, ParseError, ValueError):
+            raise StorageUnavailable() from None
 
     def delete(self, name):
         """Deleting an absent object succeeds."""

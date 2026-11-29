@@ -17,6 +17,8 @@ import { t } from './i18n.js';
  * the latest click last, so the site ends with what the page shows.
  */
 import { computed, inject, ref } from "vue";
+import FeedbackPreview from "./FeedbackPreview.vue";
+import { feedback_client, send_feedback } from "./feedback.js";
 
 const props = defineProps({
   message: { type: Object, required: true },
@@ -38,14 +40,21 @@ const feedback = computed(() => {
 });
 const rating = computed(() => feedback.value?.rating || null);
 
-/** Show the choice at once and save it; a click while a save is on its way is sent when that one returns. */
-async function save(value) {
+/**
+ * Show the choice at once and save it; a click while a save is on its way is sent when that one returns. Resolves when
+ * the card has nothing left to save.
+ */
+function save(value) {
   const id = props.message.id;
-  if (!cards.has(id)) cards.set(id, { wanted: undefined, sending: false, saved: undefined, saved_over: "" });
+  if (!cards.has(id)) cards.set(id, { wanted: undefined, sending: false, saved: undefined, saved_over: "", done: null });
   const local = cards.get(id);
   local.wanted = value;
-  if (local.sending) return;
+  if (local.sending) return local.done;
   local.sending = true;
+  local.done = drain(local, id);
+  return local.done;
+}
+async function drain(local, id) {
   while (local.wanted !== undefined) {
     const sent = local.wanted;
     try {
@@ -75,6 +84,26 @@ function save_correction() {
   correcting.value = null;
   save({ rating: "bad", should_be, note: note.trim() });
 }
+/** The developers' copy: the dispatch case as retained, with the form's answer in place of the saved one. */
+function dispatch_report(base, { should_be, note }) {
+  return { kind: "dispatch", text: note.trim(), client: feedback_client(bridge),
+    snapshot: { ...base, feedback: { ...base.feedback, rating: "bad", should_be, note: note.trim() } } };
+}
+/** Save here as usual, then send; the form stays open until the report arrives, and a failed send keeps the save. */
+const reporting = ref(false);
+async function save_and_send() {
+  if (reporting.value) return;
+  const answer = { ...correcting.value };
+  reporting.value = true;
+  try {
+    await save({ rating: "bad", should_be: answer.should_be, note: answer.note.trim() });
+    const base = await bridge.load_dispatch_case(props.message.id).catch((failure) => {
+      bridge.notify("error", t("发给开发者失败：{value1}", { value1: failure.message }));
+      return null;
+    });
+    if (base && await send_feedback(bridge, dispatch_report(base, answer))) correcting.value = null;
+  } finally { reporting.value = false; }
+}
 /** Who it could have gone to: every member present. */
 const correction_options = computed(() => [{ label: t('未指定'), value: UNSET_CORRECTION },
   ...(view.value.room.members || []).filter((member) => member.status === "active")
@@ -94,8 +123,10 @@ const correction_options = computed(() => [{ label: t('未指定'), value: UNSET
       <UInput v-model="correcting.note" maxlength="200" :placeholder="t('为什么（可选）')" :aria-label="t('这次派活为什么不好')" size="xs" class="channel-schedule-correction-note" />
       <span class="channel-schedule-correction-actions">
         <UButton type="submit" :label="t('保存')" size="xs" variant="soft" color="primary" />
+        <UButton :label="t('保存并发给开发者')" :loading="reporting" size="xs" variant="soft" color="neutral" @click="save_and_send" />
         <UButton :label="t('关闭')" size="xs" variant="ghost" color="neutral" @click="correcting = null" />
       </span>
+      <FeedbackPreview :load="() => bridge.load_dispatch_case(message.id)" :report="(base) => dispatch_report(base, correcting)" />
     </form>
   </div>
 </template>

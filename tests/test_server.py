@@ -860,8 +860,8 @@ class DiscussionTests(unittest.TestCase):
         (home / SETTINGS_NAME).write_text(json.dumps({"base_url": base_url, "api_key_ref": ref}), encoding="utf-8")
 
         def open_request(request, timeout):
-            self.assertEqual((request.get_header("X-api-key"), timeout), ("dummy-secret", 6))
             path = urlsplit(request.full_url).path.removeprefix("/api/cos")
+            self.assertEqual((request.get_header("X-api-key"), timeout), ("dummy-secret", 30 if path == "/copy" else 6))
             params = parse_qs(urlsplit(request.full_url).query)
             result = callback(request.get_method(), path, params, request.data)
             response = io.BytesIO(json.dumps(result).encode())
@@ -917,7 +917,7 @@ class DiscussionTests(unittest.TestCase):
             self.assertFalse(local("object-storage-settings")["configured"])
             ref = local("api-key", {"base_url": base_url, "api_key": key})["api_key_ref"]
             config = {"base_url": base_url, "api_key_ref": ref}
-            bound = {**config, "configured": True, "managed": False, "retention_days": 0, "quota_mib": 128, "object_threshold_mib": 20}
+            bound = {**config, "configured": True, "managed": False, "retention_days": 7, "quota_mib": 128, "object_threshold_mib": 20}
             self.assertEqual(local("object-storage-settings", config), bound)
             bound.update(retention_days=12, object_threshold_mib=19)
             self.assertEqual(local("object-storage-settings", {"retention_days": 12, "object_threshold_mib": 19}), bound)
@@ -1008,13 +1008,14 @@ class DiscussionTests(unittest.TestCase):
         settings_path = self.database.with_name(SETTINGS_NAME)
         field = "object_storage_retention_days"
         self.assertEqual(self.request("/api/attachment-limit")[1][field], DEFAULT_RETENTION_DAYS)
-        for contents in ("{", "{}", *[json.dumps({"retention_days": invalid}) for invalid in (True, -1, 31, "2")]):
+        for contents in ("{", "{}", *[json.dumps({"retention_days": invalid}) for invalid in (True, -1, 0, 91, "2")]):
             with self.subTest(contents=contents):
                 settings_path.write_text(contents, encoding="utf-8")
                 self.assertEqual(self.request("/api/rooms")[1][field], DEFAULT_RETENTION_DAYS)
-        settings_path.write_text('{"retention_days": 2}', encoding="utf-8")
-        for route in ("/api/rooms", "/api/attachment-limit"):
-            self.assertEqual(self.request(route)[1][field], 2)
+        for days in (1, 2, 90):
+            settings_path.write_text(json.dumps({"retention_days": days}), encoding="utf-8")
+            for route in ("/api/rooms", "/api/attachment-limit"):
+                self.assertEqual(self.request(route)[1][field], days)
 
     def test_object_attachment_retention_retries_only_unconfirmed_deletions(self):
         """Expire stored files on the account's schedule while preserving message attachment records."""
@@ -1061,10 +1062,16 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual({file["expires_at"] for file in listed}, {expires_at, (recent + timedelta(days=2)).isoformat()})
         self.assertIsNone(attachment("pending")["expires_at"])
         settings_path.write_text(json.dumps({**settings, "retention_days": 0}), encoding="utf-8")
-        self.assertIsNone(attachment("stored")["expires_at"])
+        self.assertEqual(attachment("stored")["expires_at"], (old + timedelta(days=7)).isoformat())
         self.assertEqual(sweep_attachments(self.database), set())
         self.assertEqual(attempts, [])
         settings_path.write_text(json.dumps({**settings, "retention_days": 2}), encoding="utf-8")
+        self.server.local_launch = True
+        self.server.service_home = self.database.parent
+        location = f"{base}/attachments/stored"
+        for suffix, body in (("content?link=1", None), ("cache", {}), ("cloud-copy", {})):
+            status, response = self.request(f"{location}/{suffix}", body)
+            self.assertEqual((status, response["error"]), (410, "临时文件已过期"))
         with self.assertLogs(level="WARNING"):
             self.assertEqual(sweep_attachments(self.database), {room_id})
         self.assertCountEqual(attempts, ["stored", "missing", "retry"])
@@ -1074,13 +1081,21 @@ class DiscussionTests(unittest.TestCase):
         self.assertIsNone(attachment("retry")["cleared_at"])
         self.assertIsNone(attachment("recent")["cleared_at"])
         self.assertFalse(attachment("pending")["stored"])
-        self.assertEqual(self.request(f"{base}/attachments/stored/content?link=1")[0], 410)
+        for suffix, body in (("content?link=1", None), ("cache", {})):
+            status, response = self.request(f"{location}/{suffix}", body)
+            self.assertEqual((status, response["error"]), (410, "临时文件已过期"))
 
         self.assertEqual(sweep_attachments(self.database), {room_id})
         self.assertEqual(attempts[3:], ["retry"])
         self.assertTrue(attachment("retry")["cleared_at"])
         self.assertEqual(sweep_attachments(self.database), set())
         self.assertEqual(attempts[3:], ["retry"])
+        # A manual deletion before the deadline remains distinguishable even when read much later.
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("UPDATE attachments SET stored_at=?,cleared_at=? WHERE id='recent'",
+                               (old.isoformat(), (old + timedelta(days=1)).isoformat()))
+        status, response = self.request(f"{base}/attachments/recent/cache", {})
+        self.assertEqual((status, response["error"]), (410, "已删除"))
 
     def test_object_attachment_sweep_retries_stale_uploads_and_releases_confirmed_space(self):
         """Published and queued objects stay, and only confirmed deletions free space."""
@@ -1138,6 +1153,14 @@ class DiscussionTests(unittest.TestCase):
                 attempts.append((method, name))
                 return {"succeed": True, "data": {"url": "https://cos.example/upload", "key": name, "policy": "policy",
                     "qAk": "dummy-id", "qKeyTime": "1;2", "qSignature": "dummy", "qSignAlgorithm": "sha1"}}
+            if (method, path) == ("POST", "/copy"):
+                copy = json.loads(data)
+                source, destination = copy["sourceFileName"], copy["destFileName"]
+                attempts.append((method, path, source, destination))
+                if source not in objects:
+                    return {"succeed": False, "code": 404}
+                objects[destination] = objects[source]
+                return {"succeed": True}
             name = params["fileName"][0]
             attempts.append((method, path, name))
             if path == "/file" and method == "DELETE":
@@ -1217,7 +1240,8 @@ class DiscussionTests(unittest.TestCase):
         with closing(connect_db(self.database)) as connection, connection:
             connection.execute("UPDATE cloud_files SET expires_at='2000-01-02T00:00:00+00:00', created_at='2000-01-01T00:00:00+00:00' WHERE id IN (?,?)",
                                (done_id, pending_id))
-        self.assertEqual(self.request(f"{route}/{done_id}/content?link=1")[0], 410)
+        status, response = self.request(f"{route}/{done_id}/content?link=1")
+        self.assertEqual((status, response["error"]), (410, "临时文件已过期"))
         with self.assertLogs(level="WARNING"):
             sweep_attachments(self.database)
         remote_deletes = [item[-1] for item in attempts if item[0] == "DELETE"]
@@ -1310,12 +1334,13 @@ class DiscussionTests(unittest.TestCase):
         identifier = uuid.uuid4().hex
         name = f"codiscuss/{room}/{identifier}/source.zip"
         objects[name] = 16
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with closing(connect_db(self.database)) as connection, connection:
             connection.execute("""INSERT INTO attachments
                 (id,room_id,message_id,file_name,content_type,size,sha256,actor,submission_id,created_at,storage,object_name,stored_at)
                 VALUES (?,?,?,'source.zip','application/zip',16,'','用户','landing-source',
-                        '2026-11-27T00:00:00+00:00','object',?,'2026-11-27T00:00:00+00:00')""",
-                (identifier, room, message, name))
+                        ?,'object',?,?)""",
+                (identifier, room, message, now, name, now))
         self.server.local_launch = True
         return {"room": self.room["id"], "attachment_room": room, "attachment_id": identifier}
 
@@ -1544,7 +1569,7 @@ class DiscussionTests(unittest.TestCase):
         self.assertFalse(any(self.database.parent.glob(f"*.attachments/cloud-{first}.thumbnail")))
 
     def test_cloud_drive_system_entries_are_read_only_and_delete_immediately(self):
-        """Attachments and transfers appear only in their system folders, without drive mutations."""
+        """Temporary objects are grouped by room and do not allow drive mutations."""
         sent = self.cloud_land_fixture()
         self.server.local_site = True
         account = "/api/rooms/cloud-attachments"
@@ -1558,9 +1583,20 @@ class DiscussionTests(unittest.TestCase):
         transfer_key = result["upload"]["fields"]["key"]
         with patch("backend.server.verify_object_size"):
             self.assertEqual(self.request(f"{route}/{transfer}/complete", {})[0], 200)
-        self.assertEqual([row["id"] for row in self.account_drive_request(account + "?folder=rooms")[1]["files"]], [attachment])
-        self.assertEqual([row["id"] for row in self.account_drive_request(account + "?folder=transfers")[1]["files"]], [transfer])
-        self.assertEqual(self.account_drive_request(account + "?folder=root")[1]["files"], [])
+        root = self.account_drive_request(account + "?folder=root")[1]
+        self.assertEqual(root["files"], [])
+        self.assertEqual([item["id"] for item in root["folders"]], ["temp"])
+        temporary = self.account_drive_request(account + "?folder=temp")[1]
+        by_room = {item["room_id"]: item for item in temporary["folders"]}
+        self.assertEqual(by_room[sent["attachment_room"]]["name"], "云端来源")
+        self.assertEqual(by_room[sent["room"]]["name"], self.room["title"])
+        self.assertTrue(all(item["readonly"] for item in by_room.values()))
+        for room, expected in ((sent["attachment_room"], attachment), (sent["room"], transfer)):
+            place = "temp:" + room
+            scoped = self.account_drive_request(account + "?" + urlencode({"folder": place}))[1]
+            self.assertEqual([item["id"] for item in scoped["folder"]["path"]], ["root", "temp", place])
+            self.assertEqual([row["id"] for row in scoped["files"]], [expected])
+            self.assertGreater(datetime.fromisoformat(scoped["files"][0]["expires_at"]), datetime.now(timezone.utc))
         for identifier in (attachment, transfer):
             self.assertEqual(self.account_drive_request(account + "/rename", {"kind": "file", "id": identifier, "name": "other"})[0], 404)
             self.assertEqual(self.account_drive_request(account + "/move", {"file_ids": [identifier]})[0], 404)
@@ -1813,6 +1849,85 @@ class DiscussionTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("Cloud copy did not finish")
 
+    def test_attachment_cloud_copy_uses_provider_copy_and_keeps_copy_after_source_expiry(self):
+        """A sent attachment is copied without moving bytes or changing its original lifetime."""
+        sent = self.cloud_land_fixture()
+        self.server.local_site = True
+        attachment = sent["attachment_id"]
+        source = f"/api/rooms/{sent['attachment_room']}/attachments/{attachment}"
+        path = source + "/cloud-copy"
+        account = "/api/rooms/cloud-attachments"
+        self.assertEqual(self.account_drive_request(path, {}, token=self.owner)[0], 403)
+        with patch("backend.server.stream_cloud_copy") as stream:
+            status, job = self.account_drive_request(path, {})
+            self.assertEqual(status, 202, job)
+            for _ in range(100):
+                _, result = self.account_drive_request(path + "/" + job["task_id"])
+                if result["status"] != "running":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(result["status"], "completed", result)
+            stream.assert_not_called()
+        copied = result["cloud_file"]
+        self.assertNotEqual(copied["id"], attachment)
+        self.assertEqual((copied["purpose"], copied["expires_at"], copied["size"]), ("keep", None, 16))
+        self.assertEqual(self.account_drive_request(path, {})[1]["task_id"], copied["id"])
+        self.assertEqual(self.account_drive_request(f"{account}/delete", {"id": copied["id"]})[1]["trashed"], [copied["id"]])
+        status, response = self.account_drive_request(path, {})
+        self.assertEqual((status, response["error"]), (409, "已在回收站，请先还原"))
+        self.assertEqual(self.account_drive_request(f"{account}/restore", {"ids": [copied["id"]]})[0], 200)
+        self.assertEqual(self.account_drive_request(path, {})[1]["task_id"], copied["id"])
+        self.server.connections_file = self.database.with_name("test-connections.json")
+        self.server.connections_file.write_text(json.dumps({
+            "sites": {"https://pages.test": {"machine_id": "a" * 32}},
+        }), encoding="utf-8")
+        self.assertEqual(self.account_drive_request(f"{account}/{attachment}/shares", {"days": 30})[0], 409)
+        self.assertEqual(self.account_drive_request(f"{account}/{copied['id']}/shares", {"days": 30})[0], 201)
+        self.assertEqual(self.account_drive_request("/api/attachment-limit")[1]["object_storage_used_bytes"], 32)
+        with closing(connect_db(self.database)) as connection, connection:
+            expired = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+            connection.execute("UPDATE attachments SET stored_at=? WHERE id=?", (expired, attachment))
+        self.assertEqual(self.account_drive_request(source + "/content?link=1")[0], 410)
+        self.assertEqual(sweep_attachments(self.database), {sent["attachment_room"]})
+        self.assertEqual(self.account_drive_request(f"{account}/{copied['id']}/content?link=1")[0], 200)
+        self.assertEqual(self.account_drive_request("/api/attachment-limit")[1]["object_storage_used_bytes"], 16)
+
+    def test_object_storage_s3_copy_signs_encoded_source_and_handles_embedded_error(self):
+        """CopyObject must authenticate the source header and read successful HTTP responses for XML errors."""
+        from backend.object_storage import COPY_TIMEOUT, S3Storage, StorageUnavailable
+
+        client = S3Storage("https://s3.example", "local", "test-bucket", "fake-access", "fake-secret")
+        with patch("backend.object_storage.build_opener") as build:
+            opener = build.return_value.open
+            result = opener.return_value.__enter__.return_value
+            result.read.return_value = b'<CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>"test"</ETag></CopyObjectResult>'
+            client.copy("codiscuss/source/一 二.pdf", "codiscuss/cloud/target.pdf", 16)
+            request = opener.call_args.args[0]
+            self.assertEqual(opener.call_args.kwargs["timeout"], COPY_TIMEOUT)
+            self.assertEqual(request.method, "PUT")
+            self.assertEqual(request.get_header("X-amz-copy-source"), "/test-bucket/codiscuss/source/%E4%B8%80%20%E4%BA%8C.pdf")
+            query = parse_qs(urlsplit(request.full_url).query)
+            self.assertEqual(query["X-Amz-SignedHeaders"], ["host;x-amz-copy-source"])
+            result.read.return_value = b"<Error><Code>InternalError</Code></Error>"
+            with self.assertRaises(StorageUnavailable):
+                client.copy("codiscuss/source/a.pdf", "codiscuss/cloud/target.pdf", 16)
+
+    def test_object_storage_managed_copy_qualifies_both_paths(self):
+        """Managed Python CopyObject requests hand the signer both scoped paths and reserved bytes."""
+        from backend.object_storage import ADMIN_COPY_TIMEOUT, AdministratorStorage
+
+        client = AdministratorStorage(None)
+        with patch.object(client, "credentials", return_value=("alice", 43100, "a" * 64)), \
+                patch("backend.object_storage.build_opener") as build:
+            opener = build.return_value.open
+            opener.return_value.__enter__.return_value.read.return_value = b'{"succeed":true}'
+            client.copy("codiscuss/room/source", "codiscuss/cloud/copy", 16)
+            request = opener.call_args.args[0]
+            self.assertEqual(urlsplit(request.full_url).path, "/internal/object-storage/copy")
+            self.assertEqual(opener.call_args.kwargs["timeout"], ADMIN_COPY_TIMEOUT)
+            self.assertEqual(json.loads(request.data), {"account": "alice", "name": "codiscuss/alice/cloud/copy",
+                             "source_name": "codiscuss/alice/room/source", "size": 16})
+
     def test_attachment_cloud_copy_streams_original_and_deduplicates_running_requests(self):
         """The response precedes upload completion and retries do not post another form."""
         objects, attempts = {}, []
@@ -1868,7 +1983,7 @@ class DiscussionTests(unittest.TestCase):
             "file_name": "already.zip", "size": 30 * 1024 * 1024, "content_type": "application/zip",
             "submission_id": "already-on-cos",
         })
-        self.assertEqual(self.request(base + f"/attachments/{remote['attachment']['id']}/cloud-copy", {})[0], 400)
+        self.assertEqual(self.request(base + f"/attachments/{remote['attachment']['id']}/cloud-copy", {})[0], 404)
 
     def test_attachment_cloud_copy_failure_can_retry_same_task(self):
         """A COS failure is visible by polling, and the next POST reuses the quota reservation."""

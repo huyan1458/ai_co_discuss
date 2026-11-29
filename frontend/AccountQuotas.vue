@@ -10,7 +10,7 @@
  */
 import { computed, inject, ref } from "vue";
 import { t } from "./i18n.js";
-import { cell_text, line_age, ordered_lines, PINNED_LINES, quota_lines, reset_time } from "./quota.js";
+import { cell_text, line_age, ordered_lines, PINNED_LINES, quota_lines, reset_time, time_zone } from "./quota.js";
 
 // `ring` (phones, #16430, #16432): a button in the message box's tool row, two coloured rings for the first account in
 // the owner's order (outer 7d, inner 5h), a dot when another account runs low; the same table opens on a tap.
@@ -99,7 +99,7 @@ function move_by_key(line, step) {
       <div class="account-quota-panel">
         <div class="account-quota-panel-head">
           <span>{{ t("账号额度") }}</span>
-          <small v-if="can_order">{{ t("拖动排序，前 {value1} 个常驻在输入框下方", { value1: PINNED_LINES }) }}</small>
+          <small class="account-quota-zone" :title="t('重置时间按本机时区')">{{ time_zone() }}</small>
         </div>
         <table class="account-quota-table">
           <thead><tr><th v-if="can_order" /><th>{{ t("账号") }}</th><th>5h</th><th>7d</th></tr></thead>
@@ -125,11 +125,11 @@ function move_by_key(line, step) {
             </tr>
           </tbody>
         </table>
-        <p v-if="can_order && shown.length > PINNED_LINES" class="account-quota-fold-note">{{ t("虚线以下不常驻") }}</p>
       </div>
     </template>
   </UPopover>
   <table v-else-if="!pill && lines.length" class="account-quota-table is-standalone" :aria-label="t('账号额度')">
+    <caption class="account-quota-caption" :title="t('重置时间按本机时区')">{{ time_zone() }}</caption>
     <thead><tr><th>{{ t("账号") }}</th><th>5h</th><th>7d</th></tr></thead>
     <tbody>
       <tr v-for="line in lines" :key="line.key">
@@ -176,13 +176,15 @@ function move_by_key(line, step) {
 .account-quota-panel { width: min(380px, 100vw - 24px); padding: 10px 12px; font-size: 12px; line-height: 18px; color: var(--ui-text-muted); }
 .account-quota-panel-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin-bottom: 6px; }
 .account-quota-panel-head span { color: var(--ui-text-highlighted); font-weight: 500; }
-.account-quota-panel-head small, .account-quota-fold-note { color: var(--ui-text-dimmed); font-size: 11px; }
-.account-quota-fold-note { margin: 4px 0 0; }
+.account-quota-panel-head small { color: var(--ui-text-dimmed); font-size: 11px; }
+.account-quota-zone { margin-left: auto; }
+.account-quota-caption { caption-side: bottom; padding-top: 4px; color: var(--ui-text-dimmed); font-size: 11px; text-align: left; }
 .account-quota-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
 .account-quota-table.is-standalone { max-width: 480px; margin: 0 0 12px; color: var(--ui-text-muted); }
 .account-quota-table thead th { padding: 0 8px 4px 0; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 500; text-align: left; }
 .account-quota-table tbody tr > * { position: relative; padding: 5px 8px 6px 0; border-top: 1px solid var(--ui-border); vertical-align: middle; white-space: nowrap; }
-.account-quota-table tbody tr.is-fold > * { border-bottom: 1px dashed var(--ui-border-accented); }
+/* The rule under the third line is all the hint the order needs (#16876): above it is what shows under the box. */
+.account-quota-table tbody tr.is-fold > * { border-bottom: 1px dashed var(--ui-text-dimmed); }
 .account-quota-table tbody tr.is-dragging > * { background: var(--ui-bg-elevated); }
 .account-quota-table tbody th { font-weight: 500; text-align: left; color: var(--ui-text); }
 .account-quota-table tbody th small { margin-left: 5px; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 400; }

@@ -11,7 +11,7 @@ import { clear_finished, clear_transfer, ordered_transfers, transfer_counts, tra
 // A name too long for its line keeps its end (the extension and a little before it): only the start is cut, so the
 // ellipsis falls in the middle at any width. The full name is its tooltip.
 const NAME_TAIL = 10;
-const KINDS = computed(() => ({ drive: t("上传到云空间"), project: t("上传到项目"), prepare: t("准备下载"), land: t("取回到项目"), copy: t("存到云空间"),
+const KINDS = computed(() => ({ drive: t("上传到云空间"), project: t("上传到项目"), prepare: t("准备下载"), land: t("取回到项目"), copy: t("转存到云盘"),
   purge: t("彻底删除"), download: t("下载"), delete: t("删除") }));
 const ICONS = { drive: "i-lucide-upload", project: "i-lucide-upload", prepare: "i-lucide-download", download: "i-lucide-download",
   copy: "i-lucide-cloud-upload", land: "i-lucide-folder-down", purge: "i-lucide-trash-2", delete: "i-lucide-trash-2" };

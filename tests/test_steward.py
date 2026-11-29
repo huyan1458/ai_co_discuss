@@ -65,6 +65,24 @@ class StewardRoomTests(unittest.TestCase):
         self.assertEqual(status, 200, result)
         self.assertEqual({member["name"] for member in result["members"]}, {"Codex", "Claude"})
 
+    def test_moss_member_removal_away_and_host_changes_conflict_without_changing_the_member(self):
+        for kind in ("steward", "steward_private", "steward_group"):
+            with self.subTest(kind=kind):
+                payload = {"title": kind, "system_kind": kind, "host": "Codex", "submission_id": uuid.uuid4().hex,
+                           "members": [{"name": "Codex", "token": uuid.uuid4().hex, "access": "runner", "session_mode": "new"}]}
+                if kind == "steward_group":
+                    payload["window"] = {"channel": "qq", "chat_id": "7"}
+                status, room = self.request("/api/rooms", payload, self.owner)
+                self.assertEqual(status, 201, room)
+                base = f"/api/rooms/{room['id']}"
+                member_id = room["free"]["members"][0]["id"]
+                for action in ("away", "remove", "role"):
+                    status, result = self.request(f"{base}/members/{member_id}", {"action": action, "role": "host"}, self.owner)
+                    self.assertEqual(status, 409, result)
+                    self.assertIn("MOSS", result["error_text"]["template"])
+                member = self.request(base, token=self.owner)[1]["free"]["members"][0]
+                self.assertEqual((member["status"], member["role"]), ("active", "host"))
+
     def test_steward_member_replacement_keeps_history_and_revokes_old_member(self):
         old_token, owner_token = uuid.uuid4().hex, uuid.uuid4().hex
         status, room = self.create("steward", member_token=old_token, owner_token=owner_token)

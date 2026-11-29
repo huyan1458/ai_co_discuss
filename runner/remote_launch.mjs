@@ -266,7 +266,7 @@ export function relayed_command(site, action, payload) {
   let input = payload;
   if (['presets', 'workflows'].includes(action) && (payload?.cwd || payload?.extra_directories?.length)) throw new Error('其他设备须使用项目编号或房间编号');
   if (ROOM_ACTIONS.has(action) || (action === 'presets' && payload.room_id)) {
-    const { access_file, ...rest } = payload;
+    const { access_file, _moss_owner, ...rest } = payload;
     input = { ...rest, site, entry: 'web' };
   }
   // A path names a folder on the computer itself; another device sends the files it opened.
@@ -277,6 +277,9 @@ export function relayed_command(site, action, payload) {
 /** Run the local entrypoint as the local website does, under the limits for other devices, and answer in its HTTP shape. */
 export function run_launch_command({ command, input, browser, device }) {
   return new Promise(resolve => {
+    if (device && input?.room_id && !input.token && ['room-member-access', 'room-member-model', 'room-member-adapter', 'room-settings'].includes(command)) {
+      input = { ...input, _moss_owner: true };
+    }
     const args = [LAUNCH_SCRIPT, command, '--remote', ...(device ? ['--device', device] : []), ...(browser ? ['--browser'] : []),
       ...(input === undefined ? [] : ['--stdin'])];
     const child = spawn(process.execPath, args, { windowsHide: true });

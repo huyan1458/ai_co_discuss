@@ -6,6 +6,8 @@ import { t } from './i18n.js';
  */
 import { computed, inject, ref } from "vue";
 import ScheduleCard from "./ScheduleCard.vue";
+import FeedbackPreview from "./FeedbackPreview.vue";
+import { feedback_client, send_feedback } from "./feedback.js";
 
 const props = defineProps({
   decision: { type: Object, required: true },
@@ -125,6 +127,27 @@ function save_correction() {
   correcting.value = null;
   act("rate_decision", { decision_id: props.decision.id, rating: "bad", should_be, note });
 }
+// What the developers get of a decision: its question, options, choice and the room state the model saw.
+const REPORTED_FIELDS = ["id", "kind", "after_message_id", "label", "confidence", "applied", "provider", "created_at", "context", "detail", "input"];
+function decision_report(base, { should_be, note }) {
+  return { kind: "scheduler", text: note.trim(), client: feedback_client(bridge),
+    snapshot: { ...Object.fromEntries(REPORTED_FIELDS.map((key) => [key, base[key] ?? null])), rating: "bad", should_be, note: note.trim() } };
+}
+/** Save here as usual, then send; the form stays open until the report arrives, and a failed send keeps the save. */
+const reporting = ref(false);
+async function save_and_send() {
+  if (reporting.value) return;
+  const answer = { ...correcting.value };
+  reporting.value = true;
+  try {
+    await act("rate_decision", { decision_id: props.decision.id, rating: "bad", should_be: answer.should_be, note: answer.note });
+    const base = await bridge.load_decision_input(props.decision.id).catch((failure) => {
+      bridge.notify("error", t("发给开发者失败：{value1}", { value1: failure.message }));
+      return null;
+    });
+    if (base && await send_feedback(bridge, decision_report(base, answer))) correcting.value = null;
+  } finally { reporting.value = false; }
+}
 /** Who could have answered: every member present, plus the host; a free room's routing can also pick everyone or no one. */
 const correction_options = computed(() => [{ label: t('未指定'), value: UNSET_CORRECTION }, ...(view.value.room.members || []).filter((member) => member.status === "active")
   .map((member) => ({ label: bridge.display_name(member.name), value: member.name })),
@@ -167,7 +190,9 @@ const correction_options = computed(() => [{ label: t('未指定'), value: UNSET
     <UInput v-model="correcting.note" maxlength="200" :placeholder="t('想说的话（可选）')" :aria-label="t('对这次调度判断想说的话')" size="xs" class="channel-schedule-correction-note" />
     <span class="channel-schedule-correction-actions">
       <UButton type="submit" :label="t('保存')" size="xs" variant="soft" color="primary" />
+      <UButton :label="t('保存并发给开发者')" :loading="reporting" size="xs" variant="soft" color="neutral" @click="save_and_send" />
       <UButton :label="t('关闭')" size="xs" variant="ghost" color="neutral" @click="correcting = null" />
     </span>
+    <FeedbackPreview :load="() => bridge.load_decision_input(decision.id)" :report="(base) => decision_report(base, correcting)" />
   </form>
 </template>

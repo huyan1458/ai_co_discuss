@@ -7,7 +7,7 @@
  */
 import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
-import { request_tts } from "./read-aloud.js";
+import { request_tts, take_speech_switches } from "./read-aloud.js";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import { t } from './i18n.js';
 
@@ -15,7 +15,7 @@ const { bridge } = inject("discussion");
 const SAVED_MARK = "••••••••••••";
 const PREVIEW_TEXT = "你好，我会用这个声音为你朗读房间里的消息。";
 const rates = [{ value: -20, label: "0.8×" }, { value: 0, label: "1×" }, { value: 20, label: "1.2×" }, { value: 50, label: "1.5×" }, { value: 100, label: "2×" }];
-const settings = reactive({ provider: "volcengine", speech_rate: 0, providers: {}, catalog: [], api_key_ref: "", stt_provider: "volcengine", stt_catalog: [], stt_key_ref: "" });
+const settings = reactive({ reading_enabled: true, input_enabled: true, provider: "volcengine", speech_rate: 0, providers: {}, catalog: [], api_key_ref: "", stt_provider: "volcengine", stt_catalog: [], stt_key_ref: "" });
 // One voice per AI platform; members of an unset platform, the user and program messages use the default voice.
 const platforms = Object.keys(bridge.launch_clients).map((name) => ({ name, label: bridge.identities[name]?.label || name }));
 // Key of the project-file voice row, apart from platform names.
@@ -41,7 +41,7 @@ const stt_service = computed(() => settings.stt_catalog.find((item) => item.id =
 const input_service = computed(() => settings.provider === settings.stt_provider ? null : settings.catalog.find((item) => item.id === settings.stt_provider));
 
 onMounted(async () => {
-  try { Object.assign(settings, await bridge.local_request("tts-settings", {})); loaded.value = true; }
+  try { Object.assign(settings, await bridge.local_request("tts-settings", {})); take_speech_switches(settings); loaded.value = true; }
   catch (error) { unavailable.value = error.message; }
 });
 
@@ -93,8 +93,18 @@ async function save_with(chosen) {
   const { speech_rate, providers } = settings;
   try { Object.assign(settings, await bridge.local_request("tts-settings", { speech_rate, providers, ...chosen })); }
   catch (error) { bridge.notify("error", error.message); }
+  take_speech_switches(settings);
 }
 const save = () => save_with({});
+/** Turn read-aloud or voice input on or off for every device; shown at once, put back if the save fails. */
+async function switch_service(field, on) {
+  settings[field] = on;
+  take_speech_switches(settings);
+  const { speech_rate, providers } = settings;
+  try { Object.assign(settings, await bridge.local_request("tts-settings", { speech_rate, providers, [field]: on })); }
+  catch (error) { settings[field] = !on; bridge.notify("error", error.message); }
+  take_speech_switches(settings);
+}
 
 /** Switch the voice-input service. */
 function choose_input(provider) {
@@ -202,7 +212,7 @@ onBeforeUnmount(stop_preview);
         <div class="speech-settings">
           <p v-if="unavailable" class="fine-print">{{ t('语音由这台电脑的本机服务调用语音服务，需要连接本机服务或已配对电脑：{value1}', { value1: unavailable }) }}</p>
           <template v-else-if="loaded">
-            <h4>{{ t('朗读') }}</h4>
+            <h4 class="speech-section">{{ t('朗读') }}<USwitch :model-value="settings.reading_enabled" size="xs" :label="t('启用')" :aria-label="t('启用朗读')" @update:model-value="switch_service('reading_enabled', $event)" /></h4>
             <div class="speech-row"><span>{{ t('服务') }}</span>
               <div class="speech-rates speech-providers" role="group" :aria-label="t('朗读语音服务')"><UButton v-for="item in settings.catalog" :key="item.id" :label="item.label" color="neutral" variant="ghost" size="xs" :class="{ chosen: settings.provider === item.id }" :aria-pressed="settings.provider === item.id" @click="choose(item.id)" /></div>
             </div>
@@ -266,7 +276,7 @@ onBeforeUnmount(stop_preview);
                 <UButton v-if="services.tts?.state === 'running'" icon="i-lucide-power" :aria-label="t('强行停止本机朗读服务')" :title="t('强行停止本机朗读服务（连同子进程）')" color="error" variant="ghost" size="sm" :loading="busy === 'stop:tts'" :disabled="Boolean(busy)" @click="stop_service('tts')" />
               </div>
             </div>
-            <h4>{{ t('语音输入') }}</h4>
+            <h4 class="speech-section">{{ t('语音输入') }}<USwitch :model-value="settings.input_enabled" size="xs" :label="t('启用')" :aria-label="t('启用语音输入')" @update:model-value="switch_service('input_enabled', $event)" /></h4>
             <div class="speech-row"><span>{{ t('服务') }}</span>
               <div class="speech-rates speech-providers" role="group" :aria-label="t('语音输入服务')"><UButton v-for="item in settings.stt_catalog" :key="item.id" :label="item.label" color="neutral" variant="ghost" size="xs" :class="{ chosen: settings.stt_provider === item.id }" :aria-pressed="settings.stt_provider === item.id" @click="choose_input(item.id)" /></div>
             </div>
@@ -316,6 +326,8 @@ onBeforeUnmount(stop_preview);
 .speech-settings { display: grid; align-content: start; gap: 10px; block-size: min(36rem, 60dvh); overflow: auto; scrollbar-gutter: stable; padding-top: 10px; }
 .speech-skeleton-row { margin-bottom: 10px; }
 .speech-settings h4 { margin: 4px 0 0; color: var(--ui-text-muted); font-size: 12px; font-weight: 600; }
+.speech-settings h4.speech-section { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.speech-settings h4.speech-section :deep(label) { font-weight: 400; color: var(--ui-text-muted); }
 .speech-settings .fine-print { margin: 0; }
 .speech-settings a { color: var(--ui-primary); text-decoration: underline; }
 .speech-row { display: grid; grid-template-columns: 56px minmax(0, 1fr); align-items: center; gap: 10px; color: var(--ui-text-dimmed); font-size: 12px; }

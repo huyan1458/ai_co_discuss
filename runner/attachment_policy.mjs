@@ -14,9 +14,9 @@ export const CLOUD_STORAGE_RESERVED_NAME = 'cloud';
 export const policy_path = home => process.env.DISCUSS_ATTACHMENT_POLICY_FILE || join(home, 'local', 'attachment-limit.json');
 export const object_quota_path = (home, account = '') => join(home, 'local', `object-storage-quota${account ? '-' + account : ''}.json`);
 const object_storage_path = home => join(home, 'object-storage-settings.json');
-const MIN_RETENTION_DAYS = 0;
-const MAX_RETENTION_DAYS = 30;
-const DEFAULT_RETENTION_DAYS = 0;
+const MIN_RETENTION_DAYS = 1;
+const MAX_RETENTION_DAYS = 90;
+const DEFAULT_RETENTION_DAYS = 7;
 const DEFAULT_QUOTA_MIB = 10240;
 const MAX_QUOTA_MIB = 1048576;
 const DEFAULT_THRESHOLD_MIB = 20;
@@ -88,7 +88,7 @@ function integer_in(value, min, max) {
 /** Check the requested retention period before saving it. */
 export function checked_retention(value) {
   if (!integer_in(value, MIN_RETENTION_DAYS, MAX_RETENTION_DAYS))
-    throw storage_error('保留天数须为 0 到 30 的整数');
+    throw storage_error('保留天数须为 1 到 90 的整数');
   return value;
 }
 

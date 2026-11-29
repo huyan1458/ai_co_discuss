@@ -3,7 +3,6 @@ import { computed, inject, onMounted, reactive, ref, watch } from "vue";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import ContextMeter from "./ContextMeter.vue";
-import StewardSettings from "./StewardSettings.vue";
 import { delegation_state, moss_running, moss_window_key, report_state_label, report_tone, room_attention } from "./moss.js";
 import { member_usage } from "./quota.js";
 import { t } from "./i18n.js";
@@ -17,8 +16,6 @@ import { t } from "./i18n.js";
 const { view, bridge, act } = inject("discussion");
 const emit = defineEmits(["open-room"]);
 const settings = ref(null);
-const settings_open = ref(false);
-const change_software = ref(false);
 
 // MOSS's own member in its room: its context in use is the same ring as on any member's row (#15623).
 const moss_member = computed(() => (view.value.room?.free?.members || []).find((member) => member.status !== "removed"));
@@ -34,13 +31,11 @@ const status = computed(() => {
 // Which of MOSS's windows this rail belongs to (§12.1): its settings are that window's own.
 const kind = computed(() => view.value.room?.system_kind);
 const settings_window = computed(() => kind.value === "steward_private" ? "private" : kind.value === "steward_group" ? moss_window_key(view.value.room) : "");
-const settings_title = computed(() => kind.value === "steward_private" ? t("私聊设置")
-  : kind.value === "steward_group" ? t("「{name}」的设置", { name: view.value.room?.title || "" }) : t("MOSS 配置"));
 // 换个新脑子 and 更换软件 are rare and weighty, so they wait in the row's menu; each acts on this window's own session
 // and software, the same in all three windows (#16489).
 const more_items = computed(() => [[
   { label: t("换个新脑子"), icon: "i-lucide-brain", disabled: !software.value || renewing.value, onSelect: () => { renew_confirm.value = true; } },
-  { label: t("更换软件"), icon: "i-lucide-arrow-left-right", onSelect: () => open_settings(true) },
+  { label: t("更换软件"), icon: "i-lucide-arrow-left-right", onSelect: open_settings },
 ]]);
 
 async function load() {
@@ -68,14 +63,8 @@ const software = computed(() => {
     setup: [value.model || t("软件默认模型"), value.effort].filter(Boolean).join(" · ") };
 });
 
-function open_settings(software_change = false) {
-  change_software.value = software_change;
-  settings_open.value = true;
-}
-function settings_done(saved) {
-  settings_open.value = false;
-  if (saved) settings.value = saved;
-}
+// This window's settings are its 房间 tab (#16882): 设置 and 更换软件 go there (the member card offers 更换软件).
+function open_settings() { act("tab", "overview"); }
 
 // A fresh session for the same software and model, by the user's hand only (#15576): the room, its record and settings stay.
 const renew_confirm = ref(false);
@@ -189,9 +178,6 @@ const loaded_work = computed(() => {
       <p v-else class="moss-work-empty">{{ t("这个窗口还没有派出工作。MOSS 把事情交给其他房间时，会列在这里。") }}</p>
       <USwitch v-if="archived_count" v-model="show_archived" size="xs" class="moss-work-archived" :label="t('显示已存档（{count}）', { count: archived_count })" />
     </section>
-    <UModal v-model:open="settings_open" :title="settings_title" :ui="{ content: 'glass-panel studio-modal moss-settings-modal', body: 'dialog-body' }">
-      <template #body><StewardSettings :key="settings_window" :window="settings_window" :change-software="change_software" @done="settings_done" /></template>
-    </UModal>
     <ConfirmDialog :open="Boolean(archive_target)" :title="t('存档「{name}」', { name: archive_target?.title || '' })" :description="t('存档后房间移入已存档列表，记录保留，可随时恢复。')"
       :confirm-label="t('存档')" @update:open="!$event && (archive_target = null)" @confirm="archive_room" />
     <ConfirmDialog v-model:open="renew_confirm" :title="t('换个新脑子')" :description="t('MOSS 会用同一个软件和模型开始新的会话，当前会话的上下文会清掉；房间记录、职责和配置都保留。')" :confirm-label="t('换新会话')" @confirm="renew" />

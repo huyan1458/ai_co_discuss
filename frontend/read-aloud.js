@@ -7,6 +7,15 @@
 import { reactive } from "vue";
 import { t } from './i18n.js';
 
+// The switches in "Settings → Speech", kept by the local service: a configured service can be turned off for a while,
+// which hides its buttons without touching the keys. Shared here so a change shows on this page at once.
+export const speech_switches = reactive({ reading: true, input: true });
+/** Take the switches from speech settings the local service returned. */
+export function take_speech_switches(settings) {
+  speech_switches.reading = settings.reading_enabled !== false;
+  speech_switches.input = settings.input_enabled !== false;
+}
+
 // Code is skipped; the rest is read as plain text (links and tables by their words).
 const SKIP_SELECTOR = "pre, svg, script, style, button, .katex-mathml";
 const BLOCK_TAGS = new Set(["P", "LI", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE", "TR", "TD", "TH", "DIV", "UL", "OL", "TABLE", "DT", "DD", "BR", "HR", "PRE"]);

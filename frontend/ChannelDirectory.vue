@@ -79,7 +79,8 @@ function row_attention(room) {
   const asks = own?.kind === "running" || (own?.kind === "failed" && failure_dismissed(room))
     || (own?.kind === "awaiting" && wait_ended(room)) ? null : own;
   if (asks) return { ...asks, running };
-  if (is_unread(room) && room.id !== view.value.room?.id) return { kind: "new", label: t("有新结果"), running };
+  // Blue means finished with results to read; while members still run the room stays green (user #16836).
+  if (!running && is_unread(room) && room.id !== view.value.room?.id) return { kind: "new", label: t("有新结果"), running };
   // A failure that only waits for a usage limit to reset clears by itself: a hollow ring, not a red dot (#15998).
   if (room.attention === "quota" && room.quota_resets_at * 1000 > Date.now()) {
     const time = new Date(room.quota_resets_at * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
@@ -92,6 +93,12 @@ function row_attention(room) {
 // limit, green when only running; any colour breathes while a member runs. Words stay in the tooltip and for readers.
 const WAITING_KINDS = new Set(["awaiting", "waiting_user"]);
 const attention_rank = (state) => ATTENTION_RANK[state?.kind] || 0;
+/** A folded parent's lamp: its branch's most pressing state, green rather than blue while any room in it runs. */
+function folded_rollup(branch) {
+  if (!branch.attention) return null;
+  if (branch.attention.kind === "new" && branch.running) return { kind: "running", label: t("进行中"), running: true };
+  return { ...branch.attention, running: branch.running };
+}
 const branches = computed(() => {
   const result = new Map();
   function visit(room) {
@@ -229,10 +236,18 @@ watch(() => {
   if (room && !middle_page.value && is_unread(room)) mark_read(bridge, room);
 }, { immediate: true });
 
+const ARCHIVE_HOUR_MS = 3_600_000;
+/** When a room set to archive itself will do so, or '' when it is kept (user 2026-11-29, #16823). */
+function archive_hint(room) {
+  if (!room.archive_after_days || room.archived || room.pinned) return "";
+  const hours = Math.max(1, Math.ceil((Date.parse(room.archive_from || room.created_at) + room.archive_after_days * 24 * ARCHIVE_HOUR_MS - Date.now()) / ARCHIVE_HOUR_MS));
+  return t("约 {count} 小时后自动存档（有新消息会重新计时）；重命名或在菜单点“保留房间”即不再存档", { count: hours });
+}
+
 function room_row(room, index, count) {
   return { items: actions(room), active: !middle_page.value && room.id === view.value.room?.id,
     archiving: view.value.archive_pending.includes(room.id), time: room_time(room), title: room_time_title(room),
-    attention: row_attention(room), destroying: view.value.destroying.includes(room.id) };
+    attention: row_attention(room), destroying: view.value.destroying.includes(room.id), archive_hint: archive_hint(room) };
 }
 
 /** Whether a room is at work; the open room's own live state is the fresher one. */
@@ -323,7 +338,7 @@ function directory_rows(folder) {
       const folded = kids.length && !expanded;
       rows.push({ room, index, count: group.length, depth, expanded, label,
         highlight: folded && !middle_page.value && branches.value.get(room.id).selected,
-        rollup: folded && branches.value.get(room.id).attention ? { ...branches.value.get(room.id).attention, running: branches.value.get(room.id).running } : null });
+        rollup: folded_rollup(branches.value.get(room.id)) });
       if (expanded) append(kids, depth + 1);
     });
   }
@@ -547,6 +562,7 @@ function actions(room) {
     ...(room.parent_room_id && !moss_rooms.value.has(room.parent_room_id) ? [room.detached
       ? { label: t("放回父房间"), icon: "i-lucide-corner-down-right", onSelect: () => act("manage_channel", { id: room.id, action: "detach", detached: false }) }
       : { label: t("设为独立房间"), icon: "i-lucide-corner-up-left", onSelect: () => act("manage_channel", { id: room.id, action: "detach", detached: true }) }] : []),
+    ...(room.archive_after_days && !room.archived ? [{ label: t("保留房间"), icon: "i-lucide-hourglass", onSelect: () => act("manage_channel", { id: room.id, action: "auto-archive", days: 0 }) }] : []),
     { label: room.pinned ? t("取消固定") : t("固定房间"), icon: room.pinned ? "i-lucide-pin-off" : "i-lucide-pin", disabled: view.value.directory_pending.includes(`pin:${room.id}`), onSelect: () => act("manage_channel", { id: room.id, action: "pin", pinned: !room.pinned }) },
   ], [
     { label: room.archived ? t("恢复房间") : t("存档房间"), icon: room.archived ? "i-lucide-archive-restore" : "i-lucide-archive", disabled: view.value.archive_pending.includes(room.id) || (!room.archived && room.pinned), onSelect: () => emit("manage", { room, action: room.archived ? "restore" : "archive" }) },
@@ -603,7 +619,7 @@ function actions(room) {
         <div class="channel-room-row" :class="{ active: row.active || highlight, 'is-destroying': row.destroying}" :style="{ marginInlineStart: depth ? `calc(${depth} * var(--channel-nav-text, 13px))` : undefined }" :data-drag-room="room.id" :inert="row.destroying || undefined">
           <button class="channel-room-grip" data-drag-handle :aria-label="t('拖动 {name}', { name: room.title })" :title="t('拖动排序；上下方向键移动')"  @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_channel', { id: room.id, direction: -1, folder_id: room.folder_id || null })" @keydown.down.prevent="act('move_channel', { id: room.id, direction: 1, folder_id: room.folder_id || null })"><UIcon name="i-lucide-grip-vertical" /></button>
           <div class="channel-room-content"><UTooltip v-if="label" :text="label" :ui="{ content: 'channel-topic-tooltip' }"><button class="channel-child-toggle" type="button" :aria-expanded="expanded" :aria-label="label" @click.stop="toggle_parent(room.id)"><UIcon :name="expanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" /></button></UTooltip><span v-if="renaming_id === room.id" class="channel-room-rename"><input :ref="set_rename_input" v-model="rename_text" :maxlength="ROOM_TITLE_MAX" :aria-label="t('{name} 的新名称', { name: room.title })" autocomplete="off"
-            @keydown.enter="rename_enter($event, room)" @keydown.esc.prevent.stop="renaming_id = ''" @blur="commit_rename(room)" @click.stop @dblclick.stop @contextmenu.stop /></span><button v-else class="channel-room-select" data-drag-title :data-waiting="WAITING_KINDS.has((rollup || row.attention)?.kind) || (rollup || row.attention)?.kind === 'new' || undefined" :title="row.title" :aria-label="row.attention ? undefined : room.title" :aria-current="row.active ? 'page' : undefined" @pointerdown="bridge.start_drag($event)" @click="select_room($event, room)"><span class="channel-room-name"><UIcon v-if="room.preset === 'task'" name="i-lucide-clipboard-check" class="channel-room-mark channel-room-task" :title="t('任务房间：一位成员独立完成一件事，做完由程序回报')" :aria-label="t('任务房间')" /><img v-else-if="by_moss(room)" class="channel-room-mark channel-room-moss" :src="moss_mark" :title="t('由 MOSS 新建')" :alt="t('由 MOSS 新建')" /><span>{{ room.title }}</span><small class="channel-room-count">{{ room.message_count ?? 0 }}</small><UIcon v-if="room.pinned" name="i-lucide-pin" class="channel-room-pin" :aria-label="t('已固定')" /></span><small v-if="rollup || row.attention" class="channel-room-time channel-room-attention" :data-attention="(rollup || row.attention).kind" :data-running="(rollup || row.attention).running || undefined" :title="(rollup || row.attention).label"><span class="sr-only">{{ (rollup || row.attention).label }}</span><span aria-hidden="true">{{ row.time }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else class="channel-room-time channel-room-attention" aria-hidden="true"><span>{{ row.time }}</span><span class="channel-room-dot" /></small></button></div>
+            @keydown.enter="rename_enter($event, room)" @keydown.esc.prevent.stop="renaming_id = ''" @blur="commit_rename(room)" @click.stop @dblclick.stop @contextmenu.stop /></span><button v-else class="channel-room-select" data-drag-title :data-waiting="WAITING_KINDS.has((rollup || row.attention)?.kind) || (rollup || row.attention)?.kind === 'new' || undefined" :title="row.title" :aria-label="row.attention ? undefined : room.title" :aria-current="row.active ? 'page' : undefined" @pointerdown="bridge.start_drag($event)" @click="select_room($event, room)"><span class="channel-room-name"><UIcon v-if="room.preset === 'task'" name="i-lucide-clipboard-check" class="channel-room-mark channel-room-task" :title="t('任务房间：一位成员独立完成一件事，做完由程序回报')" :aria-label="t('任务房间')" /><img v-else-if="by_moss(room)" class="channel-room-mark channel-room-moss" :src="moss_mark" :title="t('由 MOSS 新建')" :alt="t('由 MOSS 新建')" /><span>{{ room.title }}</span><small class="channel-room-count">{{ room.message_count ?? 0 }}</small><UIcon v-if="room.pinned" name="i-lucide-pin" class="channel-room-pin" :aria-label="t('已固定')" /><UIcon v-else-if="row.archive_hint" name="i-lucide-hourglass" class="channel-room-expiring" :title="row.archive_hint" :aria-label="row.archive_hint" /></span><small v-if="rollup || row.attention" class="channel-room-time channel-room-attention" :data-attention="(rollup || row.attention).kind" :data-running="(rollup || row.attention).running || undefined" :title="(rollup || row.attention).label"><span class="sr-only">{{ (rollup || row.attention).label }}</span><span aria-hidden="true">{{ row.time }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else class="channel-room-time channel-room-attention" aria-hidden="true"><span>{{ row.time }}</span><span class="channel-room-dot" /></small></button></div>
           <div class="channel-room-actions">
             <UTooltip :text="room.archived ? t('恢复房间') : room.pinned ? t('已固定的房间不能存档') : t('存档房间')" :ui="{ content: 'channel-topic-tooltip' }">
               <UButton :icon="room.archived ? 'i-lucide-archive-restore' : 'i-lucide-archive'" :aria-label="room.archived ? t('恢复 {name}', { name: room.title }) : t('存档 {name}', { name: room.title })" class="channel-room-archive" size="xs" color="neutral" variant="ghost" :disabled="row.archiving || (!room.archived && room.pinned)" @click="emit('manage', { room, action: room.archived ? 'restore' : 'archive' })" />

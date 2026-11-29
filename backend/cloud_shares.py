@@ -78,7 +78,7 @@ def _object(connection, identifier, kind=None):
 
 def _available(row):
     return (row is not None and row["object_name"] and row["stored_at"] and row["cleared_at"] is None
-            and ("purpose" not in row.keys() or row["purpose"] == "keep")
+            and "purpose" in row.keys() and row["purpose"] == "keep"
             and ("trashed_at" not in row.keys() or row["trashed_at"] is None))
 
 
@@ -158,13 +158,16 @@ def manage(handler, connection, route, method, require_owner):
 
 def _create(handler, connection, identifier, kind, lifetime):
     now, days, protected = lifetime
+    row, _ = _object(connection, identifier, kind)
+    if not _available(row):
+        raise FileExistsError(Text("只有云盘文件可以分享"))
     base = _public_base(handler)
     code = "".join(secrets.choice(CODE_CHARACTERS) for _ in range(CODE_LENGTH)) if protected else None
     code_hash = hash_password(code) if code else None
     begin_write(connection)
     row, _ = _object(connection, identifier, kind)
     if not _available(row):
-        raise FileExistsError(Text("只有已上传且长期保留的云空间文件可以分享"))
+        raise FileExistsError(Text("只有云盘文件可以分享"))
     token, share_id = secrets.token_hex(32), secrets.token_hex(16)
     # An earlier development build may already have created shares without these fields.
     columns = {column[1] for column in connection.execute("PRAGMA table_info(cloud_shares)")}

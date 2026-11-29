@@ -2,7 +2,7 @@
 import { computed, inject, reactive, ref, watch } from "vue";
 import DeviceSettings from "./DeviceSettings.vue";
 import SecretKeyInput from "./SecretKeyInput.vue";
-import { connection_test_notice, object_storage_fields, object_storage_key_saved, object_storage_provider, object_storage_providers, object_storage_values,
+import { connection_test_notice, setting_change_warning, object_storage_fields, object_storage_key_saved, object_storage_provider, object_storage_providers, object_storage_values,
   s3_connection_payload } from "./object-storage-fields.js";
 import { locale, t } from './i18n.js';
 
@@ -82,6 +82,8 @@ async function save_storage_field(field) {
   const value = storage_values.value[field.key];
   if (!Number.isInteger(value) || value < field.min || value > field.max) { bridge.notify("error", field.invalid); return; }
   if (value === storage.value?.[field.key] || storage_busy.value) return;
+  const warning = setting_change_warning(field, value, storage.value?.[field.key]);
+  if (warning && !window.confirm(warning)) { storage_values.value = { ...storage_values.value, [field.key]: storage.value[field.key] }; return; }
   storage_busy.value = field.key;
   try {
     storage.value = await storage_request({ [field.key]: value });
@@ -94,7 +96,7 @@ async function save_storage_field(field) {
 // The files themselves are managed in the file page's "云空间".
 const uses_admin_storage = computed(() => storage.value?.mode === "admin");
 async function manage_storage(action) {
-  if (action === "clear" && !window.confirm(t("清除后超过上限的文件将无法上传，已存于对象存储的附件也无法下载。确认清除？"))) return;
+  if (action === "clear" && !window.confirm(t("清除后超过上限的文件将无法上传，临时文件和云盘文件也无法下载。确认清除？"))) return;
   storage_busy.value = action;
   try {
     const result = await storage_request({ action });

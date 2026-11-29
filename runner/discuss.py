@@ -25,6 +25,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+if __package__:
+    from .attachment_cache import TRANSFER_SECONDS, CacheError, get_cached_attachment, source_key
+else:
+    from attachment_cache import TRANSFER_SECONDS, CacheError, get_cached_attachment, source_key
+
 VERSION = "0.2.0"
 DEFAULT_TIMEOUT = 20
 # A refused connection never reached the site, so resending is safe; the local site is back within seconds of an upgrade restart.
@@ -38,12 +43,18 @@ OBJECT_TRANSFER_ERRORS = {
     "对象存储凭证响应无效": "Invalid object storage credential response",
     "对象存储上传未完成；请沿用原提交编号重试": "Object upload did not complete. Retry with the original submission ID",
     "对象存储下载不完整或无法写入；未保存文件": "The object download was incomplete or could not be written. No file was saved",
-    "已从云空间删除": "Deleted from cloud storage",
+    "已删除": "Deleted",
+    "临时文件已过期": "The temporary file has expired",
     "外部成员不支持上传或下载附件": "External members cannot upload or download attachments",
     "下载附件，默认保存到项目收件箱，已下载的文件直接复用": "Download an attachment to the project inbox by default, reusing an existing verified copy",
-    "项目不可写；请有写权限的成员下载，或请用户选择‘取回到项目’": "The project is not writable. Ask a member with write access to download it, or ask the user to choose Retrieve to project",
     "已有文件与附件不符，不会覆盖": "The existing file does not match the attachment and will not be overwritten",
     "默认附件路径不安全，请明确指定 --dest": "The default attachment path is unsafe. Specify --dest explicitly",
+    "可选保存路径，父目录须已存在；默认保存至附件缓存": "Optional destination. Its parent must exist. By default, save to the attachment cache.",
+    "单个附件不能超过 2 GiB": "An attachment cannot exceed 2 GiB",
+    "附件缓存空间不足，正在使用的附件不会清理": "The attachment cache is full. Attachments in use are not removed.",
+    "附件正在下载，请稍后重试": "The attachment is still downloading. Try again later.",
+    "缓存中的旧附件仍在使用，请稍后重试": "The old cached attachment is still in use. Try again later.",
+    "附件下载不完整或大小不符；未保存文件": "The attachment was incomplete or did not match its declared size. Nothing was saved.",
 }
 MAX_MESSAGE_ATTACHMENTS = 10
 # Environment variables a hosting AI session exposes its own ID through, with the client name the room records.
@@ -140,7 +151,7 @@ class RequestPlan:
     download_file: str | None = None
     title_query: str | None = None
     limit_mib: int = 0
-    inbox_read_only: bool = False
+    cache_lease: str | None = None
 
 
 class JoinPreviousStep(argparse.Action):
@@ -490,7 +501,7 @@ def attachment_commands(subcommands, registry):
     upload.add_argument("--submission-id", type=submission_id, help="上传唯一编号；省略时按命令与内容自动生成，同样内容重试得到同一编号")
     download = add_leaf(subcommands, registry, "attachment download", attachment_text("下载附件，默认保存到项目收件箱，已下载的文件直接复用"), True)
     download.add_argument("id", type=attachment_id)
-    download.add_argument("--dest", help="可选保存路径，父目录须已存在；默认 .codiscuss-inbox/<附件编号>/<原文件名>")
+    download.add_argument("--dest", help=attachment_text("可选保存路径，父目录须已存在；默认保存至附件缓存"))
 
 
 def turn_commands(subcommands, registry):
@@ -1059,8 +1070,7 @@ def plan_attachment(args):
     if args.action == "download":
         if args.dest is not None and (not args.dest or not Path(args.dest).parent.is_dir()):
             raise CliError("--dest 的父目录须已存在")
-        return RequestPlan(f"{base}/{args.id}/content", params={"download": "1"}, download_file=args.dest or "",
-                           inbox_read_only=args.dest is None and attachment_inbox_read_only(load_access(args)))
+        return RequestPlan(f"{base}/{args.id}/content", params={"download": "1"}, download_file=args.dest or "")
     return RequestPlan(f"{base}/{args.id}")
 
 
@@ -1501,12 +1511,15 @@ def download_object_attachment(destination, link, timeout):
     partial = path.with_name(path.name + ".part")
     verified = partial.with_name(f".codiscuss-{uuid.uuid4().hex}.part")
     identity = None
+    deadline = time.monotonic() + TRANSFER_SECONDS
     try:
         partial.unlink(missing_ok=True)
         with build_opener(NoRedirect()).open(Request(url), timeout=timeout) as response, partial.open("xb") as target:
             identity = os.fstat(target.fileno())
             remaining = size
             for chunk in iter(lambda: response.read(FILE_CHUNK_BYTES), b""):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Attachment transfer exceeded its time limit")
                 remaining -= len(chunk)
                 if remaining < 0:
                     raise OSError("Object is larger than declared")
@@ -1537,31 +1550,6 @@ def download_object_attachment(destination, link, timeout):
     return {"path": str(path.resolve()), "size": size, "sha256": ""}
 
 
-def attachment_inbox_read_only(access):
-    """Do not add a new write destination for a restricted or read-only execution."""
-    if os.getenv("CODISCUSS_TOOL_LOCKDOWN") == "1" or access.get("tool_lockdown"):
-        return True
-    scope = access.get("file_scope")
-    if not isinstance(scope, dict):
-        return False
-    writable = [Path(item).resolve() for item in scope.get("write") or [] if isinstance(item, str) and item]
-    return not within(Path.cwd().resolve(), writable)
-
-
-def attachment_inbox_path(plan, attachment):
-    """Use the original leaf filename and reject aliases or redirected private inbox components."""
-    name, identifier = attachment.get("file_name"), plan.path.split("/")[-2]
-    if (not isinstance(name, str) or name in ("", ".", "..") or name[-1] in ". "
-            or re.search(r'[<>:"/\\|?*\x00-\x1f\x7f]', name)
-            or re.fullmatch(r"(?i:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])", name.split(".")[0].rstrip())
-            or not re.fullmatch(r"[a-f0-9]{32}", identifier)):
-        raise CliError(attachment_text("默认附件路径不安全，请明确指定 --dest"), 2)
-    path = Path.cwd().resolve() / ".codiscuss-inbox" / identifier / name
-    if path.resolve() != path:
-        raise CliError(attachment_text("默认附件路径不安全，请明确指定 --dest"), 2)
-    return path
-
-
 def reuse_attachment(path, metadata):
     """Only reuse a regular file of the declared size and, for ordinary attachments, the same SHA-256."""
     if not path.exists() and not path.is_symlink():
@@ -1581,29 +1569,67 @@ def reuse_attachment(path, metadata):
     return {"path": str(path.resolve()), "size": metadata["size"], "sha256": digest, "reused": True}
 
 
-def prepare_download_path(plan, attachment):
-    """Choose the path after metadata authentication, then reuse or open a private download destination."""
-    default = plan.download_file == ""
-    path = attachment_inbox_path(plan, attachment) if default else Path(plan.download_file)
-    reused = reuse_attachment(path, attachment)
-    if default and reused is None:
-        denied = attachment_text("项目不可写；请有写权限的成员下载，或请用户选择‘取回到项目’")
-        if plan.inbox_read_only:
-            raise CliError(denied, 2)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            marker = path.parent.parent / ".gitignore"
-            if attachment_inbox_path(plan, attachment) != path or marker.is_symlink():
-                raise CliError(attachment_text("默认附件路径不安全，请明确指定 --dest"), 2)
+def cached_from_room(plan, url, timeout, headers, attachment, home):
+    """Cache authenticated room bytes on this computer. The link is obtained only on a cache miss."""
+    room, identifier = plan.path.split("/")[3:6:2]
+    source = source_key(url, room, attachment)
+
+    def download(destination):
+        if attachment.get("storage") == "object":
+            link = attachment_request(RequestPlan(plan.path, params={"link": "1"}), url, timeout, headers)
+            if link.get("size") != attachment["size"]:
+                raise CacheError("附件下载不完整或大小不符；未保存文件")
+            download_object_attachment(destination, link, timeout)
+        else:
+            partial = destination.with_name(destination.name + ".part")
             try:
-                with marker.open("x", encoding="utf-8") as handle:
-                    handle.write("*\n")
-            except FileExistsError:
-                pass
-        except PermissionError as error:
-            raise CliError(denied, 2) from error
-    plan.download_file = str(path)
-    return reused
+                explicit = RequestPlan(plan.path, params=plan.params, download_file=str(partial))
+                result = send_request(explicit, url, timeout, headers)
+                if result["sha256"] != attachment.get("sha256") or result["size"] != attachment["size"]:
+                    raise CacheError("附件下载不完整或大小不符；未保存文件")
+                partial.replace(destination)
+            finally:
+                partial.unlink(missing_ok=True)
+
+    return get_cached_attachment(home, (identifier, source), attachment, download,
+                                 lease=plan.cache_lease, timeout=max(timeout, TRANSFER_SECONDS))
+
+
+def require_object_download_available(attachment):
+    """Reject expired or deleted cloud attachments before reusing a local copy."""
+    if attachment.get("storage") != "object":
+        return
+    deadline, cleared = attachment.get("expires_at"), attachment.get("cleared_at")
+    expired = False
+    if deadline:
+        try:
+            expires_at = datetime.fromisoformat(deadline.replace("Z", "+00:00"))
+            cutoff = datetime.fromisoformat(cleared.replace("Z", "+00:00")) if cleared else datetime.now(timezone.utc)
+            expired = expires_at.replace(tzinfo=expires_at.tzinfo or timezone.utc) <= cutoff.replace(tzinfo=cutoff.tzinfo or timezone.utc)
+        except (TypeError, ValueError):
+            pass
+    if expired or cleared:
+        message = "临时文件已过期" if expired else "已删除"
+        raise CliError(attachment_text(message), 1, http_status=410, outcome="unavailable")
+
+
+def default_cached_download(plan, url, timeout, headers, attachment):
+    """Let the local service write its own cache when the calling member may not."""
+    origin = urlsplit(url)
+    if origin.scheme == "http" and origin.hostname in ("127.0.0.1", "localhost"):
+        try:
+            cache = RequestPlan(plan.path.removesuffix("/content") + "/cache", "POST", body={"lease": plan.cache_lease})
+            result = attachment_request(cache, url, max(timeout, TRANSFER_SECONDS), headers)
+            if result.get("cached") is True:
+                return result
+        except CliError as error:
+            if error.details.get("http_status") != 404:
+                raise
+    home = os.getenv("DISCUSS_SERVICE_HOME") or Path.home() / ".codiscuss"
+    try:
+        return cached_from_room(plan, url, timeout, headers, attachment, home)
+    except CacheError as error:
+        raise CliError(attachment_text(str(error)), 3, outcome="unavailable") from error
 
 
 def http_error(error, plan):
@@ -1616,6 +1642,8 @@ def http_error(error, plan):
         value, message = None, f"HTTP {error.code}: {error.reason}"
     if isinstance(value, dict) and value.get("code") == "adopted":
         message = f"{message}。{proactive_hint(error.filename, plan.path, value.get('member', ''))}"
+    if error.code == 410 and message in ("临时文件已过期", "已删除"):
+        message = attachment_text(message)
     uncertain = plan.method == "POST" and error.code >= 500
     return CliError(str(message), 1, http_status=error.code,
                     outcome="unknown" if uncertain else "rejected")
@@ -1763,12 +1791,13 @@ def send_request(plan, url, timeout, headers=None):
     """Send once it is accepted, retrying only a refused connection, with TLS verification and bounded waiting."""
     if plan.download_file is not None:
         attachment = attachment_request(RequestPlan(plan.path.removesuffix("/content")), url, timeout, headers)
-        reused = prepare_download_path(plan, attachment)
+        require_object_download_available(attachment)
+        if plan.download_file == "":
+            return default_cached_download(plan, url, timeout, headers, attachment)
+        reused = reuse_attachment(Path(plan.download_file), attachment)
         if reused is not None:
             return reused
         if attachment.get("storage") == "object":
-            if attachment.get("cleared_at"):
-                raise CliError(attachment_text("已从云空间删除"), 1, http_status=410, outcome="unavailable")
             link = attachment_request(RequestPlan(plan.path, params={"link": "1"}), url, timeout, headers)
             return download_object_attachment(plan.download_file, link, timeout)
         plan.limit_mib = ATTACHMENT_POLICY["max_mib"]
@@ -2218,13 +2247,14 @@ def run(args, registry):
     if getattr(args, "dry_run", False):
         return {"ok": True, "data": {"method": plan.method, "url": url, "body": preview_body(plan.body),
                                    **({"file": plan.upload_file} if plan.upload_file else {}),
-                                   **({"destination": plan.download_file or f".codiscuss-inbox/{plan.path.split('/')[-2]}/<原文件名>"}
+                                   **({"destination": plan.download_file or f"attachment-cache/{plan.path.split('/')[-2]}/<原文件名>"}
                                       if plan.download_file is not None else {})},
                 "meta": {**meta, "dry_run": True, "validation": "仅本地参数；未验证房间、身份或服务端状态"}}
     try:
         prepare_creation_access(args, site, plan)
         # A member started outside the service's environment learns its instance's key file from the task's access file.
         access = load_access(args)
+        plan.cache_lease = access.get("attachment_cache_lease")
         key_file = access.get("entry_key_file")
         if isinstance(key_file, str) and key_file and not os.getenv(ENTRY_KEY_VARIABLE):
             os.environ[ENTRY_KEY_VARIABLE] = key_file

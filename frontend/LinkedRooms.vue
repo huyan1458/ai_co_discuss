@@ -3,6 +3,8 @@ import { ref } from "vue";
 // Folding the section is one choice for every room, kept in this browser so switching rooms or reloading keeps it;
 // the rail and the drawer share it, and refreshing the list never changes it.
 const FOLDED_KEY = "ai-codiscuss-family-rooms-folded";
+// Each room's last read, kept across room switches so returning to a room shows its family at once.
+const cached_links = new Map();
 const folded = ref((() => { try { return localStorage.getItem(FOLDED_KEY) === "1"; } catch { return false; } })());
 function toggle_folded() {
   folded.value = !folded.value;
@@ -28,6 +30,20 @@ const room = computed(() => view.value.room);
 const links = ref([]);
 let reading = 0;
 
+/**
+ * Rows to show before this room's read returns, so switching rooms never makes the section vanish and reappear:
+ * the last read of that room, else the family the sidebar's room list already knows (host and state filled in by the read).
+ */
+function initial_links(room_id) {
+  if (cached_links.has(room_id)) return cached_links.get(room_id);
+  const rooms = view.value.rooms || [];
+  const own = rooms.find((item) => item.id === room_id);
+  const parent = own?.parent_room_id && rooms.find((item) => item.id === own.parent_room_id);
+  const children = rooms.filter((item) => item.parent_room_id === room_id);
+  return [...(parent ? [{ ...parent, relation: "parent" }] : []), ...children.map((item) => ({ ...item, relation: "child" }))]
+    .map((item) => ({ room_id: item.id, title: item.title, relation: item.relation, pending: true }));
+}
+
 /** Read the room's parent and child rooms; a slower earlier read never overwrites a later one. */
 async function refresh() {
   const room_id = room.value?.id;
@@ -35,10 +51,11 @@ async function refresh() {
   const ticket = ++reading;
   try {
     const result = await bridge.request(`/api/rooms/${encodeURIComponent(room_id)}/room-links`);
+    cached_links.set(room_id, result.links || []);
     if (ticket === reading && room.value?.id === room_id) links.value = result.links || [];
   } catch { /* Keep what was shown; the section only reads. */ }
 }
-watch(() => room.value?.id, () => { links.value = []; refresh(); }, { immediate: true });
+watch(() => room.value?.id, (room_id) => { links.value = room_id ? initial_links(room_id) : []; refresh(); }, { immediate: true });
 // New messages may bring a new child room or change the other hosts' state.
 watch(() => view.value.snapshot_id, refresh);
 
@@ -46,6 +63,7 @@ const shown = computed(() => links.value.filter((link) => RELATION_LABELS[link.r
 
 /** The row's state: the other room's host and whether it is working. */
 function link_status(link) {
+  if (link.pending) return { tone: "neutral", text: " " };
   const host = link.host ? t("{host} 主持", { host: link.host }) : t("无主持人");
   return link.busy ? { tone: "primary", text: t("{host} · 处理中", { host }) } : { tone: "neutral", text: t("{host} · 空闲", { host }) };
 }

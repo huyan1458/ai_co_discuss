@@ -15,9 +15,9 @@ import { t } from "./i18n.js";
 export function object_storage_fields(attachment_limit_mib = 50) {
   const limit = Math.max(1, Number(attachment_limit_mib) || 50);
   return [
-    { key: "retention_days", label: t("保留天数"), min: 0, max: 30, fallback: 0,
-      help: t("上传后满这么多天自动删除；填 0 表示不自动删除。需要自动清理时填 1 到 30。"),
-      invalid: t("保留天数须为 0 到 30 的整数") },
+    { key: "retention_days", label: t("保留天数"), min: 1, max: 90, fallback: 7,
+      help: t("随消息发送的大附件从上传完成起计算保留天数。可设 1 到 90 天，默认 7 天，不影响云盘文件。"),
+      invalid: t("保留天数须为 1 到 90 的整数") },
     { key: "quota_mib", label: t("空间上限（MiB）"), min: 1, max: 1048576, fallback: 10240,
       help: t("本账号云空间最多存放的总大小，默认 10240（10 GiB）；用满后新的大文件上传会被拒绝，需要先删除旧文件。"),
       invalid: t("空间上限须为 1 到 1048576 的整数") },
@@ -25,6 +25,18 @@ export function object_storage_fields(attachment_limit_mib = 50) {
       help: t("大于这个大小的附件存入云空间，其余仍作普通附件保存在电脑上；最大为单个附件上限 {limit} MiB。", { limit }),
       invalid: t("门槛须为 1 到 {limit} 的整数", { limit }) },
   ];
+}
+
+/**
+ * What to ask before a setting is saved, or "" to save it at once: making the retention shorter expires the temporary
+ * files already older than the new number of days, which the next sweep deletes for good (user 2026-11-29, #16929).
+ *
+ * Args:
+ *   field: one of object_storage_fields. value: the new value. saved: the value saved before (none: nothing to ask).
+ */
+export function setting_change_warning(field, value, saved) {
+  if (field.key !== "retention_days" || !Number.isInteger(saved) || value >= saved) return "";
+  return t("上传已超过 {days} 天的临时文件会立即过期，并在下次清理时删除，不能恢复。确认把保留天数从 {from} 天改为 {days} 天？", { days: value, from: saved });
 }
 
 /**

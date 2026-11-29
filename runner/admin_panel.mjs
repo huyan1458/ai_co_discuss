@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { panel_clean, panel_clear_attachments, panel_room_attachments, panel_storage, panel_repair } from './admin_maintenance.mjs';
+import { manage_attachment_cache } from './attachment_cache.mjs';
 import { homedir, tmpdir } from 'node:os';
 import tls from 'node:tls';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -894,7 +895,15 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     }
     if (section === 'storage' && name === 'object' && parts.length <= 3)
       return panel_object_storage(data, method, action, body, { limit: attachment_limit(data), quota_file: object_quota_path(data) });
-    if (path === '/api/storage' && method === 'GET') return panel_storage(data, site_url(data));
+    if (path === '/api/storage' && method === 'GET') {
+      const [report, attachment_cache] = await Promise.all([
+        panel_storage(data, site_url(data)),
+        Promise.resolve().then(() => manage_attachment_cache(data, false, owner_python(data))).catch(() => null),
+      ]);
+      return { ...report, attachment_cache };
+    }
+    if (path === '/api/storage/cache' && method === 'GET') return manage_attachment_cache(data, false, owner_python(data));
+    if (path === '/api/storage/cache/clear' && method === 'POST') return manage_attachment_cache(data, true, owner_python(data));
     if (path === '/api/storage/steward' && method === 'POST') return panel_storage_steward(data);
     if (path === '/api/notify/moss-groups' && method === 'POST') return panel_moss_groups(data, body);
     if (path === '/api/storage/clean' && method === 'POST') return panel_clean(data, site_url(data), body);
@@ -1092,6 +1101,13 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     if (method === 'POST' && action === 'env' && extra === 'skills') return op.account_skills(data, name, { install: body.install || [], remove: body.remove || [] });
     if (method === 'POST' && action === 'env' && extra === 'prompt') return op.account_env(data, name, 'prompt', { home: instance_home(data, name), prompt: String(body.text ?? '') });
     const service = instance_home(data, name);
+    if (action === 'storage' && extra === 'cache' && (method === 'GET' && parts.length === 4
+        || method === 'POST' && parts.length === 5 && parts[4] === 'clear')) {
+      const clear = method === 'POST';
+      // Maintenance still works when an instance is stopped, but only its own OS identity accesses an isolated cache.
+      return isolated_account(name) ? op.account_env(data, name, 'attachment-cache', { home: service, clear })
+        : manage_attachment_cache(service, clear, owner_python(data));
+    }
     if (action === 'object-storage' && extra === 'files') {
       const target = read_accounts(data)[name];
       if (parts[5] === 'shares') return panel_cloud_shares(`http://127.0.0.1:${target.port}/`, target.protected ? instance_key_file(name) : '',

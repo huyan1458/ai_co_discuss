@@ -23,6 +23,8 @@ The AI checks GPU, disk space, and CoDiscuss version, reports expected resource 
 
 ### Use read aloud and voice input
 
+Read-aloud buttons (“Read aloud,” “Listen here,” and the broadcast switch) appear only after a read-aloud service is set up; the microphone button appears only after a voice-input service is set up. To pause either for a while, turn off “Enable” next to “Read aloud” or “Voice input” under “Settings → Speech.” Its buttons disappear on every device and any reading or recording in progress stops; keys and voices are kept.
+
 1. **Choose voices:** Under “Settings → Speech,” choose and preview a general voice. You can also choose separate voices for AI platforms such as Claude, Codex, and Gemini, and for project files.
 2. **Read replies and turn on speech broadcast:**
    - To read one message, choose “Read aloud” in its toolbar. On a phone, find it in the “…” menu. Select text and choose “Listen here” to start there. When it finishes, playback continues with later messages and skips code blocks. The current sentence is highlighted. Click it to pause or resume. At the bottom, choose “Follow” to scroll with playback or “Exit” to stop.

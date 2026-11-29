@@ -18,7 +18,9 @@ import { is_platform_skill as is_platform, skill_label } from "./moss-skills.js"
 import { t } from "./i18n.js";
 
 const props = defineProps({ value: { type: Object, default: () => ({}) }, usedToday: { type: Number, default: 0 }, tasksToday: { type: Number, default: 0 },
-  adapter: { type: String, default: "" }, platform: { type: String, default: "" }, skills: { type: Array, default: () => [] } });
+  adapter: { type: String, default: "" }, platform: { type: String, default: "" }, skills: { type: Array, default: () => [] },
+  // On the group window's 房间 page the folders and software are the page's project folders and member card (#16882).
+  inRoom: Boolean });
 const emit = defineEmits(["update"]);
 
 const TEXT_LIMIT = 500;
@@ -82,11 +84,11 @@ function allow_skill(id, allowed) {
           <small>{{ t("今天已委托 {count} 个", { count: tasksToday }) }}</small></div>
       </div>
     </div>
-    <div class="moss-group-field">
+    <div v-if="!inRoom" class="moss-group-field">
       <span class="moss-group-label">{{ t("可读目录") }}<HelpTip :text="t('群里的 MOSS 只能读这些目录，不能改；一个都不加就不能读你的任何项目。')" /></span>
       <ExtraDirectoriesField :model-value="directories" @update:model-value="write_directories" />
     </div>
-    <div class="moss-group-field">
+    <div v-if="!inRoom" class="moss-group-field">
       <span class="moss-group-label">{{ t("软件、模型与强度") }}<HelpTip :text="t('只列出能在群里收窄运行的软件；没选时跟主理人相同。群里默认用便宜的配置，不跟私聊走。')" /></span>
       <MossSoftwareCard v-model:changing="changing_software" :value="{ adapter: value.adapter || '', model: value.model || '', effort: value.effort || '' }" lockdown :fallback="adapter" @update="emit('update', $event)">
         <p v-if="software" class="moss-group-note" :class="{ 'is-warn': !confines }">{{ confines ? t("这个软件在群里固定只读，读不到本机其他文件。") : t("这个软件在群里固定只读，但仍能读到本机其他文件，程序拦不住；介意的话换一个软件。") }}</p>

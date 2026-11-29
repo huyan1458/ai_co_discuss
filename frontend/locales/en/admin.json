@@ -568,7 +568,6 @@
   "Key": "Key",
   "测试连接": "Test connection",
   "连接成功": "Connected",
-  "清除后超过上限的文件将无法上传，已存于对象存储的附件也无法下载。确认清除？": "After clearing, files over the limit cannot be uploaded and attachments in object storage cannot be downloaded. Clear it?",
   "已清除": "Cleared",
   "配置哪个账号的对象存储": "Account whose object storage to configure",
   "对象存储 Key": "Object storage key",
@@ -598,5 +597,11 @@
   "连接成功，但证书将于 {time} 到期（约剩 {hours} 小时），请检查服务器的自动续期": "Connected, but the certificate expires at {time} (about {hours} hours left). Check the server's automatic renewal.",
   "连接成功，证书有效期至 {time}": "Connected. The certificate is valid until {time}.",
   "每个账号一份云空间，可建在资源中心的对象存储上，也可接任意兼容 S3 的存储（如自建的 Garage）：大于门槛的附件（最大 2 GiB）存到这里，房间里发的大文件和成员交付的大文件都能从这里取走，也可以在房间网页文件页的“云空间”里直接上传，不建文件夹。可设自动删除，也可在“管理云空间”里手动删除。未配置时只能发送上限以内的附件。存储桶须允许网页所在地址跨域上传。每个账号各用自己的 Key，与 API 密钥一起保存。": "Each account has one cloud space, on the resource center's object storage or on any S3-compatible storage (such as a self-hosted Garage). Attachments over the threshold (up to 2 GiB) are kept there, so large files sent in rooms and large deliverables from members can be taken from it; files can also be uploaded straight into it under “Cloud space” on the Files page of the room website. There are no folders. Set automatic deletion or delete files under “Manage cloud space”. Without it only attachments within the limit can be sent. The bucket must allow cross-origin uploads from the web page's address. Each account uses its own key, kept with its API keys.",
-  "MOSS 现在是只读，分析占用要运行命令。请先在网站的 MOSS 设置里把项目权限调到“自动”，再回来重试。": "MOSS is read-only, and analyzing storage runs commands. Raise its project access to “Auto” in MOSS settings on the website, then try again."
+  "MOSS 现在是只读，分析占用要运行命令。请先在网站的 MOSS 设置里把项目权限调到“自动”，再回来重试。": "MOSS is read-only, and analyzing storage runs commands. Raise its project access to “Auto” in MOSS settings on the website, then try again.",
+  "接入程序还没有提供附件缓存的统计，更新后可用": "The local runner does not report the attachment cache yet; it will after an update",
+  "附件缓存是空的": "The attachment cache is empty",
+  "附件缓存（attachment-cache/）": "Attachment cache (attachment-cache/)",
+  "成员读取云空间附件时下载到本机的副本，单独计算、不计入 10 GiB 数据上限；超过上限时按最久未用自动清理。": "Copies of cloud space attachments downloaded to this computer when members read them. Counted separately, not against the 10 GiB data limit; over its own limit, the least recently used are removed automatically.",
+  "清空附件缓存": "Clear the attachment cache",
+  "只清掉本机下载的副本，云空间里的原件不受影响。正在使用的文件会跳过；成员下次需要时会重新下载。": "Only the copies downloaded to this computer are removed; the originals in the cloud space are not affected. Files in use are skipped, and members download them again when they next need them."
 }

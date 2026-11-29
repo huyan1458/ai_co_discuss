@@ -10,11 +10,12 @@ import { t } from './i18n.js';
 
 /**
  * The viewer only looks at an image and saves it (user 2026-11-18, #4516, #4520): zoom in, zoom out, back to fit,
- * rotate left, rotate right, save, and with `cloud` given, save to the cloud space last (user 2026-11-28, #16458).
+ * rotate left, rotate right, then with `cloud` given save to the cloud space, and save to this device last: cloud on the
+ * left, download on the right, as everywhere both appear (user 2026-11-28, #16458, #16858).
  * `source` returns the current `{ url, name }`; nothing is saved before the image has an address.
  */
 export function image_toolbar(source, cloud = null) {
-  return { zoomIn: 1, zoomOut: 1, reset: 1, rotateLeft: 1, rotateRight: 1, save: { show: 1, click() {
+  return { zoomIn: 1, zoomOut: 1, reset: 1, rotateLeft: 1, rotateRight: 1, ...(cloud ? { cloud: { show: 1, click: cloud } } : {}), save: { show: 1, click() {
     const { url, name, save } = source();
     if (save) return save();
     if (!url) return;
@@ -22,10 +23,10 @@ export function image_toolbar(source, cloud = null) {
     link.href = url;
     link.download = name || "";
     link.click();
-  } }, ...(cloud ? { cloud: { show: 1, click: cloud } } : {}) };
+  } } };
 }
 
-// How often the cloud button's state is read again while the viewer is open: a copy reports its percent, then "已在云空间".
+// How often the cloud button's state is read again while the viewer is open: a copy reports its percent, then "已转存到云盘".
 const CLOUD_STATE_MS = 1000;
 // Two fingers only pinch to zoom: Viewer.js would also turn the image by any small twist of the fingers (rotateOnGesture,
 // rotateOnTouch), which tilts it at odd angles; the toolbar still rotates by 90 degrees.
@@ -160,7 +161,7 @@ const SWIPE_SIDEWAYS_RATIO = 1.5;
  * the side buttons fade out when left idle and come back on any activity (user 2026-11-26, #13469). `load_url(file)`
  * resolves one file's address; `load_thumbnail(file)` its smaller copy's, or "" when it has none: that copy shows first
  * and the original takes its place once read. `cloud`, for a message's images: `{ block(file), save(file) }`, where
- * `block` says why "存到云空间" is greyed out for that image ("" when it is not) or null when there is no such button.
+ * `block` says why "转存到云盘" is greyed out for that image ("" when it is not) or null when there is no such button.
  */
 export function open_image_viewer(files, index, load_url, load_thumbnail = () => Promise.resolve(""), cloud = null) {
   const image = document.createElement("img");
@@ -189,7 +190,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     const control = with_cloud && viewer.toolbar?.querySelector(".viewer-cloud");
     if (!control || closed) return;
     const reason = cloud.block(files[current]) || "";
-    const label = reason || t("把 {name} 存到云空间", { name: file_name() });
+    const label = reason || t("把 {name} 转存到云盘", { name: file_name() });
     control.setAttribute("aria-label", label);
     control.setAttribute("title", label);
     control.setAttribute("aria-disabled", reason ? "true" : "false");

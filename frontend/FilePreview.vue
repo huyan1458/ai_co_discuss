@@ -1,6 +1,6 @@
 <script setup>
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { use_read_aloud } from "./read-aloud.js";
+import { speech_switches, take_speech_switches, use_read_aloud } from "./read-aloud.js";
 import ExcerptEditCard from "./ExcerptEditCard.vue";
 import MediaViewer from "./MediaViewer.vue";
 import { open_image_viewer } from "./image-viewer.js";
@@ -12,6 +12,7 @@ import Papa from "papaparse";
 import { gunzip } from "fflate";
 import { ATTACHMENT_TEXT_LIMIT, HTML_SANDBOX, add_excerpt as put_excerpt, crumbs_of, document_kind_of, excerpt_range, file_preview, file_size, file_type, hold_selection, html_document, inner_scroll_follower, media_of, project_markdown_images, modified_time, read_attachment, scrolled_out, subtitle_cues, text_kind_of, text_offset } from "./file-preview.js";
 import { t } from './i18n.js';
+import { expiry_of } from "./cloud-drive.js";
 import { INLINE_VISUAL_SANDBOX, RELAY_FRAME, relay_frame_loaded, inline_visual_document, inline_visual_theme, observe_visual_theme, open_html_preview_tab, send_visual_theme } from "./inline-visual.js";
 
 // The file preview window: several files open as tabs; it folds into a floating button that keeps every tab, its mode
@@ -260,7 +261,7 @@ const speech_settings = () => bridge.local_request("tts-settings", {});
 const reader = use_read_aloud({ bridge, container: () => markdown_scroll.value, hosts: ".project-markdown-preview",
   voice_for: async () => { try { return (await speech_settings()).file_voice || ""; } catch { return ""; } },
   title: () => view.value.room?.title || "" });
-const can_read = computed(() => speech_ready.value && format.value === "markdown" && !source.value && Boolean(preview.value?.text));
+const can_read = computed(() => speech_ready.value && speech_switches.reading && format.value === "markdown" && !source.value && Boolean(preview.value?.text));
 /** Read the entire archive only after a download is requested. */
 async function download_current_file() {
   const item = tab.value;
@@ -273,7 +274,7 @@ async function download_current_file() {
   } catch (error) { bridge.notify("error", error.message); }
 }
 
-// "存到云空间" in the head, for a message's attachment, when the account has a cloud space (user 2026-11-28, #16463): the
+// "转存到云盘" in the head, for a message's attachment, when the account has a cloud space (user 2026-11-28, #16463): the
 // button stays in place for every file, greyed out with the reason (a project file, one already there, a copy under
 // way). The copy's state lives in web/app.js, so it is read again every second while the window is open.
 const CLOUD_STATE_MS = 1000;
@@ -287,6 +288,11 @@ onBeforeUnmount(() => clearInterval(cloud_timer));
 const cloud_block = computed(() => {
   cloud_tick.value;
   return bridge.attachment_cloud_block(tab.value?.attachment || null);
+});
+// A temporary file's expiry (a message's large attachment), at the end of the head's tools so nothing before it moves.
+const expiry = computed(() => {
+  cloud_tick.value;
+  return expiry_of(tab.value?.attachment?.expires_at);
 });
 function save_current_to_cloud() {
   if (cloud_block.value || !tab.value?.attachment) return;
@@ -305,8 +311,9 @@ const file_menu = computed(() => {
   ]);
   const rest = [];
   if (tab.value?.media?.preview) rest.push({ label: t("查看原图"), icon: tab.value.loading_original ? "i-lucide-loader-circle" : "i-lucide-image", disabled: tab.value.loading_original, onSelect: show_original });
+  if (cloud_block.value !== null) rest.push({ label: t("转存到云盘"), icon: "i-lucide-cloud-upload", disabled: Boolean(cloud_block.value), onSelect: save_current_to_cloud });
+  if (expiry.value) rest.push({ label: expiry.value.text, icon: "i-lucide-clock", disabled: true });
   if (tab.value) rest.push({ label: t("下载"), icon: "i-lucide-download", onSelect: download_current_file });
-  if (cloud_block.value !== null) rest.push({ label: t("存到云空间"), icon: "i-lucide-cloud-upload", disabled: Boolean(cloud_block.value), onSelect: save_current_to_cloud });
   if (showing_source.value) rest.push({ label: wrap.value ? t('关闭自动换行') : t('自动换行'), icon: "i-lucide-wrap-text", onSelect: () => { wrap.value = !wrap.value; } });
   if (can_edit.value) rest.push({ label: t('编辑'), icon: "i-lucide-pencil", disabled: tab.value.starting_edit, onSelect: () => start_edit() });
   if (can_read.value) rest.push(reader.state.reading ? { label: t('停止朗读'), icon: "i-lucide-square", onSelect: () => reader.stop() } : { label: t('朗读'), icon: "i-lucide-volume-2", onSelect: () => read_file() });
@@ -324,7 +331,7 @@ const file_menu = computed(() => {
  * was opened again (2026-11-16, iPhone: gone after switching to the source and back).
  */
 function check_speech() {
-  speech_settings().then((settings) => { speech_ready.value = Boolean(settings.api_key_ref); }, () => {});
+  speech_settings().then((settings) => { take_speech_switches(settings); speech_ready.value = Boolean(settings.api_key_ref); }, () => {});
 }
 
 /** Read one tab's file, discarding answers to its earlier requests; a tab already shown keeps its text meanwhile. */
@@ -1318,11 +1325,11 @@ onBeforeUnmount(() => {
           <span class="project-editor-tool" :title="tab?.media?.preview ? undefined : t('当前预览方式不支持此操作')">
             <UButton icon="i-lucide-image" color="neutral" variant="ghost" size="sm" :title="t('查看原图')" :aria-label="t('查看原图')" :loading="tab?.loading_original" :disabled="!tab?.media?.preview || tab.loading_original" @click="show_original" />
           </span>
+          <span v-if="cloud_block !== null" class="project-editor-tool" :title="cloud_block || undefined">
+            <UButton icon="i-lucide-cloud-upload" color="neutral" variant="ghost" size="sm" :title="cloud_block ? undefined : t('转存到云盘')" :aria-label="t('转存到云盘')" :disabled="Boolean(cloud_block)" @click="save_current_to_cloud" />
+          </span>
           <span class="project-editor-tool">
             <UButton icon="i-lucide-download" color="neutral" variant="ghost" size="sm" :title="t('下载')" :aria-label="t('下载')" :disabled="!tab" @click="download_current_file" />
-          </span>
-          <span v-if="cloud_block !== null" class="project-editor-tool" :title="cloud_block || undefined">
-            <UButton icon="i-lucide-cloud-upload" color="neutral" variant="ghost" size="sm" :title="cloud_block ? undefined : t('存到云空间')" :aria-label="t('存到云空间')" :disabled="Boolean(cloud_block)" @click="save_current_to_cloud" />
           </span>
           <span class="project-editor-tool" :title="can_edit ? undefined : t('当前预览方式不支持此操作')">
             <UButton icon="i-lucide-pencil" color="neutral" variant="ghost" size="sm" :title="t('编辑')" :aria-label="t('编辑此文件')" :loading="tab?.starting_edit" :disabled="!can_edit || tab?.starting_edit" @click="start_edit" />
@@ -1342,6 +1349,7 @@ onBeforeUnmount(() => {
             <button type="button" :disabled="!can_render" :aria-pressed="!source" :title="t('预览')" @click="source = false"><UIcon name="i-lucide-eye" class="project-mode-icon" /><span>{{ t('预览') }}</span></button>
             <button type="button" :disabled="!can_render" :aria-pressed="source" :title="t('源码')" @click="source = true"><UIcon name="i-lucide-code-xml" class="project-mode-icon" /><span>{{ t('源码') }}</span></button>
           </div>
+          <span v-if="expiry" class="project-editor-expiry" :class="`is-${expiry.tone}`" :title="tab.attachment.expires_at"><UIcon name="i-lucide-clock" />{{ expiry.text }}</span>
         </div>
         <div class="project-editor-window-actions">
           <span v-if="folded_actions" class="project-editor-tool" :title="file_menu.length ? undefined : t('当前预览方式不支持此操作')">
@@ -1510,6 +1518,8 @@ onBeforeUnmount(() => {
 .project-editor-window-actions { grid-area: window; padding: 0 6px; }
 .project-editor-file-actions:empty + .project-editor-window-actions { border-left: 1px solid var(--ui-border); }
 .project-editor-modes { display: flex; padding: 2px; border-radius: 6px; background: var(--ui-bg-accented); }
+.project-editor-expiry { display: inline-flex; flex-shrink: 0; gap: 4px; align-items: center; margin-left: 6px; color: var(--ui-text-dimmed); font-size: 12px; white-space: nowrap; }
+.project-editor-expiry.is-today { color: var(--ui-warning); }
 .project-editor-modes button { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 4px; font-size: 12px; color: var(--ui-text-muted); cursor: pointer; }
 .project-mode-icon { flex-shrink: 0; width: 14px; height: 14px; }
 .project-editor-font { display: flex; align-items: center; }

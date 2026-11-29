@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { measure } from '../runner/storage_guard.mjs';
 import { save_api_key } from '../runner/discussion_api.mjs';
-import { activate_steward_for_delivery, host_control, moss_group_command, save_launch_settings, steward_command, steward_task_memory } from '../runner/discussion_launch.mjs';
+import { activate_steward_for_delivery, host_control, launch_settings, moss_group_command, room_member, room_member_access, room_member_adapter, room_member_allow, room_settings, save_launch_settings, steward_command, steward_task_memory } from '../runner/discussion_launch.mjs';
 import { api } from '../runner/discussion_runner.mjs';
 import { configuration_snapshot, DiscussionService, read_registry } from '../runner/discussion_service.mjs';
 import { free_task_files } from '../runner/free_runner.mjs';
@@ -16,7 +16,7 @@ import { participant_tools } from '../runner/adapters/api.mjs';
 import { flush_moss_group, moss_window_delegation, moss_window_habits, moss_windows, route_moss_group, save_moss_window, send_moss_group_question } from '../runner/moss_windows.mjs';
 import { group_public_text } from '../runner/channels.mjs';
 import { mark_question_public } from '../runner/question_weixin.mjs';
-import { relayed_command } from '../runner/remote_launch.mjs';
+import { relayed_command, run_launch_command } from '../runner/remote_launch.mjs';
 
 function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), 'moss-window-'));
@@ -81,7 +81,7 @@ async function moss_test_site(t, home) {
     'from pathlib import Path', 'import sys',
     'from backend.server import DiscussionServer, init_database',
     'db = Path(sys.argv[1])', 'init_database(db, seed=False)',
-    'site = DiscussionServer(("127.0.0.1", 0), db)',
+    'site = DiscussionServer(("127.0.0.1", 0), db, local_launch=True)',
     'print(site.server_port, flush=True)', 'site.serve_forever()',
   ].join('\n'), join(home, 'db.sqlite3')], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true,
     env: { ...process.env, DISCUSS_SERVICE_HOME: home } });
@@ -298,6 +298,75 @@ test('main and private clear their own room, preserve memory and keep validated 
   save_launch_settings(home, {}, { cwd: private_cwd });
   await assert.rejects(steward_command(home, 'steward-memory', { window: 'main', action: 'replace', text: 'wrong window' }), /当前 MOSS|current MOSS/);
   assert.equal(readFileSync(join(private_cwd, 'MEMORY.md'), 'utf8'), 'private');
+});
+
+test('MOSS room controls persist window settings and enforce group and private boundaries', async t => {
+  const { home, channel } = fixture(t);
+  await moss_test_site(t, home);
+  configure_group_test_adapter(home);
+  const options = { channels: [channel], start_service: async () => ({ running: true }) };
+  const group = await moss_group_command(home, { action: 'group-enable', channel: channel.id, chat_id: '7' }, options);
+  await steward_command(home, 'steward-settings', { window: 'private', adapter: 'api', skills: [] });
+  const direct = await steward_command(home, 'steward', { window: 'private', open: true }, options);
+  const config = id => read_registry(home).map(file => configuration_snapshot(file).config).find(item => item.room === id);
+  const context = id => { const { site, room, token, participants } = config(id); return { site, room_id: room, token, name: Object.keys(participants)[0] }; };
+  const group_input = context(group.room_id);
+  const private_input = context(direct.room_id);
+  await assert.rejects(room_member_access(home, { ...group_input, project_access: 'write' }), /只读|read-only/);
+  await assert.rejects(room_member_adapter(home, { ...group_input, adapter: 'codex_cli' }), /收窄|restrictions/);
+  await assert.rejects(room_member_access(home, { ...private_input, project_access: 'full' }), /自动档|automatic/);
+  for (const action of ['add', 'rejoin', 'remove', 'away', 'role']) await assert.rejects(room_member(home, { ...group_input, action }), /成员名单|roster/);
+  await assert.rejects(room_member_allow(home, { ...group_input, rules: ['read'] }), /放行工具|additional tools/);
+  await assert.rejects(room_settings(home, { ...private_input, cwd: home }), /工作目录固定|working folder is fixed/);
+  await assert.rejects(room_settings(home, { ...group_input, extra_directories: [{ path: home, access: 'read' }] }), /互相包含|overlap/);
+  const reference = join(home, 'reference');
+  mkdirSync(reference);
+  await assert.rejects(room_settings(home, { ...group_input, extra_directories: [{ path: reference, access: 'write' }] }), /只读|read-only/);
+  const extra_directories = [{ path: reference, access: 'read' }];
+  assert.deepEqual((await room_settings(home, { ...group_input, extra_directories })).extra_directories, extra_directories);
+  assert.deepEqual(launch_settings(home).steward.windows['fake:7'].read_directories, [reference]);
+  assert.deepEqual(config(group.room_id).extra_directories, extra_directories);
+  const model = 'new-private-model';
+  const local = (action, body) => fetch(`${private_input.site}/api/local/${action}`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-CoDiscuss-Local': '1' }, body: JSON.stringify(body) });
+  const browser_body = { room_id: private_input.room_id, name: private_input.name };
+  const denied = await local('room-member-model', { ...browser_body, model, token: 'not-a-room-owner', _moss_owner: true });
+  assert.notEqual(denied.status, 200);
+  const model_reply = await local('room-member-model', { ...browser_body, model, effort: 'low' });
+  assert.equal(model_reply.status, 200);
+  assert.equal((await model_reply.json()).model, model);
+  const forwarded = relayed_command(private_input.site, 'room-member-model', { ...browser_body, model, effort: 'low', _moss_owner: true });
+  assert.equal(Object.hasOwn(forwarded.input, '_moss_owner'), false);
+  const previous_home = process.env.DISCUSS_SERVICE_HOME;
+  process.env.DISCUSS_SERVICE_HOME = home;
+  try {
+    assert.notEqual((await run_launch_command(forwarded)).status, 200);
+    const paired = await run_launch_command({ ...forwarded, device: 'paired-test-device' });
+    assert.equal(paired.status, 200);
+    assert.equal(paired.body.model, model);
+  } finally {
+    if (previous_home === undefined) delete process.env.DISCUSS_SERVICE_HOME;
+    else process.env.DISCUSS_SERVICE_HOME = previous_home;
+  }
+  const directory_reply = await local('room-settings', { ...browser_body, extra_directories });
+  assert.equal(directory_reply.status, 200);
+  assert.deepEqual((await directory_reply.json()).extra_directories, extra_directories);
+  assert.equal(launch_settings(home).steward.private.model, model);
+  assert.equal(config(direct.room_id).participants[private_input.name].model, model);
+  assert.deepEqual(launch_settings(home).steward.private.extra_directories, extra_directories);
+  const before_delivery = config(direct.room_id);
+  await api(before_delivery, '/messages', { author: '用户', text: '验收投递', submission_id: 'verify-moss-room-settings' });
+  assert.equal(await activate_steward_for_delivery(before_delivery), false);
+  const current = config(direct.room_id);
+  const [member] = (await api(current, '')).free.members;
+  const execution = await api(current, '/executions', { member_id: member.id, client_id: 'verify-moss-room-settings' });
+  const task = free_task_files(current, member, execution, {});
+  assert.equal(task.profile.model, model);
+  assert.deepEqual(task.extra_directories, extra_directories);
+  await steward_command(home, 'steward-settings', { window: 'private', extra_directories: [] });
+  assert.equal(await activate_steward_for_delivery(config(direct.room_id)), true);
+  assert.equal(config(direct.room_id).participants[private_input.name].model, model);
+  assert.deepEqual(config(direct.room_id).extra_directories, []);
 });
 
 test('group events are ignored while disabled, deduplicated, and only mentions wake without Jev', async t => {

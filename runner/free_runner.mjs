@@ -11,6 +11,7 @@ import { capture_base, file_diffs } from './file_diff.mjs';
 import { correctable_refusals, free_task_text, MAX_REFUSAL_RETRIES, PROMPTS_REPLACED, PROMPTS_REVOKED, refusal_retry_prompt, restart_resume_prompt, runs_commands, system_text, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
 import { host_skill_digest } from './discussion_skills.mjs';
 import { entry_access, site_fetch } from './entry_client.mjs';
+import { CACHE_HEARTBEAT_MS, create_cache_lease, download_cached_attachment, drop_cache_lease, touch_cache_lease } from './attachment_cache.mjs';
 import { atomic_json } from './files.mjs';
 import { t } from './i18n.mjs';
 import { image_settings } from './image_service.mjs';
@@ -392,14 +393,14 @@ function library_has(config, id, target) {
 }
 
 /**
- * Download the attachments of the messages that woke this execution into its own folder, checked against their SHA-256,
- * so the member reads local copies and software that takes images gets them with the task. A file that cannot be fetched
+ * Download ordinary attachments into this execution's folder and cloud attachments into the instance cache.
+ * A file that cannot be fetched
  * keeps an empty path and its reason; the member can still fetch it with `attachment download`.
  *
  * @returns {Promise<Array<{message_id: number, number: number, placeholder: string, file_name: string,
  *   content_type: string, size: number, id: string, path: string, error?: string}>>}
  */
-export async function request_attachments(config, execution, member_directory = config.directory) {
+export async function request_attachments(config, execution, member_directory = config.directory, lease = undefined) {
   const message_ids = [...new Set((execution.requests || []).map(item => item.message_id).filter(Number.isInteger))];
   const result = [];
   for (const message_id of message_ids) {
@@ -412,11 +413,14 @@ export async function request_attachments(config, execution, member_directory = 
         content_type: file.content_type, size: file.size, id: file.id, path: '' };
       // The owner freed this file's bytes; say so instead of failing a download.
       if (file.cleared_at) { entry.error = '附件已被房主清理，原文件不可用'; result.push(entry); continue; }
-      if (file.storage === 'object') entry.storage = 'object';
-      else {
-        try { entry.path = await save_attachment(config, member_directory, execution.id, message_id, entry, file.sha256); }
-        catch (error) { entry.error = error.message; }
-      }
+      try {
+        if (file.storage === 'object') {
+          entry.storage = 'object';
+          if (lease === false) throw new Error(t('附件缓存目录不可用'));
+          const local = await download_cached_attachment(config, file, lease);
+          Object.assign(entry, { path: local.path, reused: local.reused });
+        } else entry.path = await save_attachment(config, member_directory, execution.id, message_id, entry, file.sha256);
+      } catch (error) { entry.error = error.message; }
       result.push(entry);
     }
   }
@@ -478,7 +482,7 @@ function task_window(config, requests) {
 
 export function free_task_files(config, member, execution, binding, { session = null, suggestions = [], reviews = [], stopped = [], process_access = true,
   workflow = null, room_members = [], goal = null, attachments = [], room = null, model_change = null, request_texts = [], linked_rooms = null,
-  prompt_record = null, prompt_layers = {}, protection = '' } = {}) {
+  prompt_record = null, prompt_layers = {}, protection = '', attachment_cache_lease = undefined } = {}) {
   if (config.steward || config.steward_private || config.moss_window) member = { ...member, role: 'member' };
   const id = `free-${execution.id}`;
   const draft_directory = member_drafts(config, member.name);
@@ -494,30 +498,31 @@ export function free_task_files(config, member, execution, binding, { session = 
   const host_workflow = member.role === 'host' && workflow && !workflow.error && workflow_in_use(workflow, room_members) ? workflow : null;
   const adapter = adapter_of(profile.adapter);
   const extra_directories = member_extra_directories(config, profile);
+  // Name only the cache entries authorized for this execution, not the shared cache root.
+  const attachment_directories = [...new Set(attachments.filter(item => item.storage === 'object' && item.path).map(item => dirname(item.path)))];
+  const readable_directories = [...extra_directories, ...attachment_directories.map(path => ({ path, access: 'read' }))];
   const group_key = config.moss_window && moss_window_key(config.moss_window.channel, config.moss_window.chat_id);
   const read_directories = group_key ? moss_window_habits(moss_task_settings(config.api_home), group_key).read_directories : [];
   const window_memory = config.cwd && (config.steward || config.steward_private || config.moss_window) ? steward_memory_path(config.cwd) : '';
   const memory_commands = ['memory view', 'memory append', 'memory replace'];
   const lockdown = config.moss_window ? { tool_lockdown: true, lockdown_read_directories: read_directories,
     lockdown_commands: ['launch host-control create-room', 'launch host-control room-post', ...memory_commands] }
-    : protection === 'conservative' ? protected_task_fields(config, profile, extra_directories) : null;
+    : protection === 'conservative' ? protected_task_fields(config, profile, readable_directories) : null;
   // The expert this member plays keeps its own knowledge, which only it may write (its project access stays as set).
   const knowledge_directory = member_knowledge(config.api_home, member.name, workflow, room_directories(config), profile);
   atomic_json(access_path, { ...entry_access(), site: config.site, room: config.room, member: member.name, token: config.members[member.name].token,
     ...(config.steward ? { steward: true } : {}),
     ...(config.steward_private ? { window: 'private' } : config.moss_window ? { window: 'group' } : {}),
-    session_id: binding.session_id || '', execution_id: execution.id,
-    ...file_scope(config, profile, { member_directory, draft_directory, knowledge_directory, extra_directories }) });
+    session_id: binding.session_id || '', execution_id: execution.id, attachment_cache_lease,
+    ...file_scope(config, profile, { member_directory, draft_directory, knowledge_directory, extra_directories: readable_directories }) });
   const readonly_knowledge = knowledge_directory && (config.extra_directories || []).some(item =>
     item.access === 'read' && overlapping_directories(item.path, knowledge_directory));
   const cli = process.platform === 'win32' ? adapter?.windows_command || 'codiscuss.cmd' : 'codiscuss';
   const inbox = Boolean(adapter?.into_window?.(profile, binding));
   const bound_access = process_access && !inbox && Boolean(adapter?.capabilities.access_env);
   attachments = attachments.map(item => {
-    if (item.storage !== 'object') return item;
-    const local = cloud_attachment_inbox(item, profile.cwd ?? config.cwd);
-    if (local.reused) return { ...item, ...local };
-    return { ...item, ...local, download_read_only: profile.project_access === 'read',
+    if (item.path || !/^[a-f0-9]{32}$/.test(item.id)) return item;
+    return { ...item,
       download_command: `${cli} attachment download ${config.room} ${item.id}${bound_access ? '' : ` --access-file "${access_path}"`}` };
   });
   const messages = execution.requests.map(item => `#${item.message_id}`).join('、');
@@ -645,7 +650,8 @@ export function free_task_files(config, member, execution, binding, { session = 
     cli, subcommands: config.moss_window ? ['room view', 'message list', 'message view', 'message post', 'question', 'launch host-control create-room', 'launch host-control room-post', ...memory_commands]
       : config.steward || config.steward_private ? [...TASK_SUBCOMMANDS, 'room dispatches', 'launch host-control create-room', 'launch host-control room-post', ...memory_commands] : TASK_SUBCOMMANDS,
     ...(bound_access ? { access_env: 'DISCUSS_ACCESS_FILE' } : { access_file: access_path }), instructions });
-  return { id, participant: member.name, directory: config.directory, member_directory, task_path, draft_directory, scratch_directory, scratch_created, extra_directories,
+  return { id, participant: member.name, directory: config.directory, member_directory, task_path, draft_directory, scratch_directory, scratch_created,
+    extra_directories: readable_directories,
     ...lockdown, ...(member.role === 'host' ? { skill_hash: host_skill_digest(skills_directory) } : {}),
     ...(knowledge_directory && !readonly_knowledge ? { knowledge_directory } : {}), ...(goal_field ? { goal: goal_field } : {}),
     ...(goal_of_room ? { room_goal: goal_of_room } : {}),
@@ -715,21 +721,6 @@ function file_scope(config, profile, { member_directory, draft_directory, knowle
       ...extra_directories.map(item => item.path)].filter(Boolean),
     write: [draft_directory, knowledge_directory, ...extra_directories.filter(item => item.access === 'write').map(item => item.path)].filter(Boolean),
   } };
-}
-
-function cloud_attachment_inbox(item, cwd) {
-  const name = item.file_name;
-  if (typeof name !== 'string' || !name || /[<>:"/\\|?*\x00-\x1f\x7f]|[. ]$/.test(name)
-      || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *($|\.)/i.test(name) || !/^[a-f0-9]{32}$/.test(item.id)) return {};
-  const download_path = `.codiscuss-inbox/${item.id}/${name}`;
-  if (cwd) {
-    try {
-      const target = join(realpathSync(cwd), download_path);
-      const info = lstatSync(target);
-      if (info.isFile() && info.size === item.size && realpathSync(target) === target) return { path: target, reused: true };
-    } catch { /* An unavailable copy is not described as already downloaded. */ }
-  }
-  return { download_path };
 }
 
 /** An API host cannot open files outside the project, so its sub-workflows carry their text instead of a path. */
@@ -1600,7 +1591,14 @@ export class FreeRoomRunner {
       // An unreadable workflow leaves members on their room settings; it is logged once per error, not every execution.
       if (workflow?.error && this.workflow_error !== workflow.error) this.log(`工作流 ${workflow.id} 不可用：${workflow.error}`);
       this.workflow_error = workflow?.error || '';
-      const attachments = group ? [] : await request_attachments(this.config, execution, member_runtime(this.config, member.name));
+      const { attachments, attachment_cache_lease } = group ? { attachments: [] } : await this.delivery_attachments(member, execution);
+      if (attachments.some(item => item.storage === 'object')) {
+        const latest = await api(this.config, `/executions/${execution.id}`);
+        if (!['dispatched', 'started'].includes(latest.status) || latest.retry?.stopped) {
+          this.save(member.name, { status: 'idle' });
+          return;
+        }
+      }
       const request_texts = member.role === 'host' ? await user_request_texts(this.config, execution) : [];
       const model_change = this.model_change(member.name);
       const linked_rooms = member.role === 'host' && !this.config.steward && !group
@@ -1611,7 +1609,7 @@ export class FreeRoomRunner {
       const task = free_task_files(delivery_config, member, execution, binding, {
         session, suggestions: scheduler_suggestions, reviews: review_handoffs, stopped, workflow, room_members: this.room?.members,
         goal: this.room?.goal_state?.goal || null, attachments, room: this.room, model_change, request_texts, linked_rooms,
-        prompt_record: this.prompt_record(member.name), prompt_layers: prompt_layers(this.config.api_home), protection,
+        prompt_record: this.prompt_record(member.name), prompt_layers: prompt_layers(this.config.api_home), protection, attachment_cache_lease,
       });
       // A resumed turn sends its resume text instead, so a prompt meant for the task text has not reached the session.
       const prompt_sent = !(resume && task.expert_prompt_in_task);
@@ -1994,6 +1992,7 @@ export class FreeRoomRunner {
       this.store.db.prepare('DELETE FROM metadata WHERE key=?').run(`${prefix}:${old}`);
     }
     this.store.db.prepare('UPDATE metadata SET key=? WHERE key=?').run(`scratch:${id}`, `scratch:${old}`);
+    this.store.db.prepare('UPDATE OR IGNORE metadata SET key=? WHERE key=?').run(`attachment-lease:${id}`, `attachment-lease:${old}`);
     const workflow = this.diagnostics.get(old)?.workflow;
     await this.report_segments(old, true);
     if (workflow) this.record_diagnostics(id, { workflow });
@@ -2695,10 +2694,49 @@ export class FreeRoomRunner {
     // Copies sit in each member's runtime folder (older versions put them in the runtime directory itself).
     const folders = [this.config.directory, ...member_folders(this.config.directory)];
     const names = folders.flatMap(folder => { try { return readdirSync(folder).filter(name => /^free-\d+-files$/.test(name)).map(name => [folder, name]); } catch { return []; } });
-    if (!names.length) return;
     const live = new Set(this.store.db.prepare('SELECT * FROM free_deliveries').all()
-      .filter(row => LIVE.includes(row.status)).map(row => `free-${row.execution_id}-files`));
-    for (const [folder, name] of names) if (!live.has(name)) rmSync(join(folder, name), { recursive: true, force: true });
+      .filter(row => LIVE.includes(row.status)).map(row => row.execution_id));
+    for (const [folder, name] of names) if (!live.has(Number(name.split('-')[1]))) rmSync(join(folder, name), { recursive: true, force: true });
+    this.sweep_attachment_leases(live);
+  }
+  /** Keeps cache entries pinned for active deliveries, including after a service reload. */
+  sweep_attachment_leases(live) {
+    const rows = this.store.db.prepare("SELECT key,value FROM metadata WHERE key LIKE 'attachment-lease:%'").all();
+    for (const row of rows) {
+      const id = Number(row.key.split(':')[1]);
+      try {
+        const marker = create_cache_lease(this.config, row.value);
+        if (live.has(id) || this.execution_processes.get(id)?.size) touch_cache_lease(marker);
+        else {
+          drop_cache_lease(marker);
+          this.store.db.prepare('DELETE FROM metadata WHERE key=?').run(row.key);
+        }
+      } catch { /* A missing cache must not stop the room runner. */ }
+    }
+  }
+  /** Fetch wake-up attachments without allowing the server execution reservation to expire mid-transfer. */
+  async delivery_attachments(member, execution) {
+    const key = `attachment-lease:${execution.id}`;
+    let attachment_cache_lease = false;
+    if (this.config.api_home) {
+      const prior = this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(key)?.value;
+      try {
+        const marker = create_cache_lease(this.config, prior || randomUUID().replaceAll('-', ''));
+        touch_cache_lease(marker);
+        this.store.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run(key, marker.lease);
+        attachment_cache_lease = marker.lease;
+      } catch (error) { this.log(error.message); }
+    }
+    const timer = setInterval(() => {
+      if (this.store.db.isOpen === false || this.row(member.name)?.execution_id !== execution.id) return;
+      this.sweep_attachment_leases(new Set(this.store.db.prepare('SELECT execution_id,status FROM free_deliveries').all()
+        .filter(row => LIVE.includes(row.status)).map(row => row.execution_id)));
+      api(this.config, `/executions/${execution.id}`, { action: 'renew' }).catch(() => {});
+    }, Math.min(RENEW_MS, CACHE_HEARTBEAT_MS)).unref();
+    try {
+      const attachments = await request_attachments(this.config, execution, member_runtime(this.config, member.name), attachment_cache_lease);
+      return { attachments, attachment_cache_lease: attachment_cache_lease || undefined };
+    } finally { clearInterval(timer); }
   }
   /**
    * A request that queued for a member while it works is pointed out to it once, through the same channel as an
