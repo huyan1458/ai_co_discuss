@@ -1,6 +1,6 @@
 {
   "name": "ai_co_discuss",
-  "version": "0.5.49",
+  "version": "0.5.50",
   "bin": {
     "codiscuss": "runner/codiscuss.mjs"
   },
