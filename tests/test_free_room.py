@@ -218,6 +218,26 @@ class SingleMemberTests(FreeRoomTests):
             "five_hour": {"hits": 1, "wait_seconds": 100},
         }])
 
+    def test_model_quota_cap_survives_unrelated_readings_until_reset(self):
+        """Keep an observed model cap across normal account reports until it expires or receives a new reading."""
+        now = int(time.time())
+        model = {"kind": "seven_day", "minutes": 10080, "group": "Fable", "used": 1, "resets_at": now + 120}
+        account = {**model, "group": "", "used": 0.8}
+        unknown = {**model, "group": "Opus", "resets_at": 0}
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.row_factory = sqlite3.Row
+            free_room.save_account_quota(connection, "Claude", {"windows": [model, unknown]}, now)
+            free_room.save_account_quota(connection, "Claude", {"windows": [account]}, now + 60)
+            saved = free_room.account_quotas(connection)["Claude"]["windows"]
+            self.assertEqual([window["group"] for window in saved], ["", "Fable"])
+            self.assertEqual(saved[1], {**model, "models": []})
+            replacement = {**model, "used": 0.3}
+            free_room.save_account_quota(connection, "Claude", {"windows": [replacement]}, now + 61)
+            self.assertEqual(free_room.account_quotas(connection)["Claude"]["windows"], [{**replacement, "models": []}])
+            free_room.save_account_quota(connection, "Claude", {"windows": [model]}, now + 62)
+            free_room.save_account_quota(connection, "Claude", {"windows": [account]}, now + 120)
+            self.assertEqual(free_room.account_quotas(connection)["Claude"]["windows"], [{**account, "models": []}])
+
     def test_quota_usage_verdicts(self):
         """Recommendations depend on finished weeks, short caps, and early resets."""
         cases = [(2, 0.4, 0, 0, ("insufficient", 1)), (3, 0.4, 0, 0, ("downgrade", 0)),
@@ -1848,6 +1868,12 @@ class MultiMemberTests(FreeRoomTests):
         message = self.request(f"{child_path}/messages?after=0")[1]["messages"][-1]
         self.assertEqual((message["relay_room"], message["relay_host"], message["relay_title"], message["relay_to"]), (self.room["id"], "Claude", "自由单聊", "Claude"))
         self.assertEqual([(item["member"], item["status"]) for item in self.request(child_path)[1]["free"]["requests"]], [("Claude", "pending")])
+
+    def test_room_list_counts_members_for_first_open_placeholders(self):
+        rooms = self.request("/api/rooms")[1]["rooms"]
+        listed = next(room for room in rooms if room["id"] == self.room["id"])
+        detail = self.request(self.path)[1]
+        self.assertEqual(listed["member_count"], len([m for m in detail["members"] if m["status"] in ("active", "away")]))
 
     def test_outgoing_relay_receipts_survive_target_deletion_without_routing(self):
         target = self.request("/api/rooms", {"title": "接收房", "members": [

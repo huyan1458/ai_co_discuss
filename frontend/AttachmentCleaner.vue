@@ -15,7 +15,6 @@
  *     from attachments or projects (`kind: "cloud_file"`), each named by its source.
  *   download: async (file) => void, saves one cloud space file to this device; without it the list has no download.
  *   preview: async (file) => void, looks at an image, audio, video or PDF without downloading it.
- *   land: (file) => void, starts landing a sent attachment in a project folder.
  *   shares: the share link calls for CloudShares ({ list, create, revoke }); without it the list offers no sharing.
  * Emits `cleared(result)` after a successful clear, `failed(message)` when loading or clearing fails.
  */
@@ -25,7 +24,7 @@ import { format_storage_bytes } from "./storage-format.js";
 import CloudShares from "./CloudShares.vue";
 
 const props = defineProps({ load: { type: Function, required: true }, clear: { type: Function, required: true }, cloud: Boolean,
-  download: { type: Function, default: null }, preview: { type: Function, default: null }, land: { type: Function, default: null },
+  download: { type: Function, default: null }, preview: { type: Function, default: null },
   shares: { type: Object, default: null }, search: Boolean });
 // Part of a name to find, in the cloud space list (`search`).
 const query = ref("");
@@ -192,10 +191,6 @@ defineExpose({ reload });
             <span class="cleaner-size">{{ format_storage_bytes(file.size) }}</span>
             <button v-if="cloud && preview && PREVIEWABLE.test(file.content_type || '')" type="button" class="cleaner-download" :title="t('预览 {name}', { name: file.file_name })" :aria-label="t('预览 {name}', { name: file.file_name })" @click.prevent.stop="preview_file(file)">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
-            </button>
-            <!-- Any file of the cloud space lands in a project: an attachment by its room, any other by its own ID. -->
-            <button v-if="cloud && land && file.stored !== false" type="button" class="cleaner-download" :title="t('把 {name} 取回到项目', { name: file.file_name })" :aria-label="t('把 {name} 取回到项目', { name: file.file_name })" @click.prevent.stop="land(file)">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16a1 1 0 0 0 1-1V9a1 1 0 0 0-1-1h-7.9a1 1 0 0 1-.8-.4L9.9 5.4a1 1 0 0 0-.8-.4H4a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1Z"/><path d="M12 11v6m-3-3 3 3 3-3"/></svg>
             </button>
             <button v-if="cloud && shares && shareable(file)" type="button" class="cleaner-download" :aria-expanded="sharing === file.id" :title="t('分享 {name}', { name: file.file_name })" :aria-label="t('分享 {name}', { name: file.file_name })" @click.prevent.stop="sharing = sharing === file.id ? '' : file.id">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>

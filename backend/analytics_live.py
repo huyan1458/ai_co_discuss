@@ -132,13 +132,15 @@ def live_snapshot(connection, now):
     connection.execute("BEGIN")
     start = now - WINDOW
     rows = connection.execute(RECENT, (now, start)).fetchall()
-    spans, shown = defaultdict(list), defaultdict(list)
+    spans, shown, room_spans = defaultdict(list), defaultdict(list), defaultdict(list)
     for row in rows:
         left, right = max(start, row["created_at"]), min(now, row["finished_at"] or now)
         if left < right:
             spans[(row["room_id"], row["name"])].append((left, right))
             shown[(row["room_id"], row["label"] or row["name"])].append((left, right))
+            room_spans[row["room_id"]].append((left, right))
     timeline = concurrency_series(spans, start, now, MINUTE)
+    timeline["room_points"] = concurrency_series(room_spans, start, now, MINUTE)["points"]
     timeline["rooms"] = bucket_rooms(shown, start, now, MINUTE)
     timeline["unfinished"] = unfinished_series(rows, start, now, MINUTE)
     timeline["start"] = start

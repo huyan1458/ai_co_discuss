@@ -2,6 +2,13 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.51 (2026-11-28 22:30)
+
+- Changed: A member's context use is now a thin progress bar: gray normally, amber at 80%, red at 95%.
+- Changed: On a computer, the MOSS window list can collapse into a column of avatars; to add MOSS to a group, click "Join a group" at the bottom of the list.
+- Changed: "Collaboration settings" in the MOSS "Room" tab are now rows you turn on with "Enable", taking effect immediately; click "Settings" on a row for details.
+- Changed: The "…" menu for cloud-space files no longer offers "Bring into project".
+
 ## 0.5.50 (2026-11-28 20:16)
 
 - New: "Send feedback" at the bottom of "Changelog" sends your report straight to the developers, with the version, system, and configured software names attached.

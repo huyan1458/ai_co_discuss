@@ -88,6 +88,13 @@ const moss_windows_open = ref(false);
 // Where the list does not fit, the top bar's first row is the windows as tabs (#16829): no title, only search beside them,
 // and filter, the side panel and 全部窗口 in ⋯. The second row and the messages keep their place and height.
 const moss_tabs = computed(() => steward_room.value && !moss_list_docked.value && !middle_page.value);
+// The docked list folds to a rail of pictures to give the conversation the width (user #17004); kept per browser.
+const MOSS_RAIL_KEY = "discuss-moss-windows-rail";
+const moss_list_rail = ref((() => { try { return localStorage.getItem(MOSS_RAIL_KEY) === "1"; } catch { return false; } })());
+function toggle_moss_rail() {
+  moss_list_rail.value = !moss_list_rail.value;
+  try { localStorage.setItem(MOSS_RAIL_KEY, moss_list_rail.value ? "1" : "0"); } catch { /* The choice lasts for this visit only. */ }
+}
 // Before MOSS has a room there is no state to show: its picture at rest.
 const moss_setup = computed(() => moss_avatar(null));
 const moss_title = computed(() => moss_avatar(view.value.rooms.find((item) => item.id === room.value?.id) || room.value, moss_running(room.value)));
@@ -670,8 +677,8 @@ function resize_nav_by_key(event) {
     <ChannelSidebar v-if="nav_docked"  :steward-setup="steward_setup" :inert="share ? true : undefined" @select="choose_room" @manage="manage_room" @create="create_channel" @create-folder="create_folder" @manage-folder="edit_folder" @delete-folder="remove_folder" @archive-folder="archive_folder" @archives="open_archives" @destructions="nav_open = false; modal = 'destructions'" @workflows="open_workflows" @invited="open_invited" @analytics="open_analytics" @settings="open_settings" />
     <div v-if="nav_docked" class="channel-nav-resizer" role="separator" tabindex="0" :aria-label="t('调整房间栏宽度')" aria-orientation="vertical" aria-controls="channel-sidebar" :aria-valuemin="NAV_MIN" :aria-valuemax="nav_max" :aria-valuenow="effective_nav_width" :aria-valuetext="t('{count} 像素', { count: effective_nav_width })" :title="t('拖动调整房间栏宽度，也可使用方向键')" @pointerdown="start_nav_resize" @pointermove="resize_nav" @pointerup="finish_nav_resize" @pointercancel="finish_nav_resize" @lostpointercapture="finish_nav_resize" @keydown="resize_nav_by_key"></div>
 
-    <main class="channel-main" :class="{ 'has-moss-windows': moss_list_docked }">
-      <aside v-if="moss_list_docked" class="channel-moss-windows"><MossWindowList @open-room="choose_room" @notify-settings="open_settings()" /></aside>
+    <main class="channel-main" :class="{ 'has-moss-windows': moss_list_docked, 'is-moss-rail': moss_list_docked && moss_list_rail }">
+      <aside v-if="moss_list_docked" class="channel-moss-windows"><MossWindowList :rail="moss_list_rail" @toggle="toggle_moss_rail" @open-room="choose_room" @notify-settings="open_settings()" /></aside>
       <div ref="topbar" class="channel-topbar" :class="{ 'is-overlay': !middle_page && (room || creating_preview) && view.tab === 'discussion' }">
         <header class="channel-header">
           <UTooltip v-if="rail_inline" :text="nav_collapsed ? t('展开房间栏') : t('收起房间栏')"><UButton icon="i-lucide-panel-left" color="neutral" variant="ghost" size="sm" class="channel-desktop-nav channel-icon-button channel-panel-toggle" :aria-label="nav_collapsed ? t('展开房间栏') : t('收起房间栏')" :aria-expanded="!nav_collapsed" aria-controls="channel-sidebar" @click="nav_collapsed = !nav_collapsed" /></UTooltip>

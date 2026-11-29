@@ -78,7 +78,7 @@ const account_status = computed(() => {
     </header>
     <!-- One column of equal rows, icon then label, as Claude's sidebar (user #15318): no row is a button-shaped block. -->
     <nav class="channel-fixed-tools" :aria-label="t('常用入口')">
-      <button type="button" class="channel-nav-item" :disabled="view.directory_pending.includes('create-room')" @click="emit('create', null)"><UIcon name="i-lucide-plus" /><span>{{ t("新建房间") }}</span></button>
+      <button type="button" class="channel-nav-item channel-nav-create" :disabled="view.directory_pending.includes('create-room')" @click="emit('create', null)"><span class="channel-nav-create-icon" aria-hidden="true"><UIcon name="i-lucide-plus" /></span><span>{{ t("新建房间") }}</span></button>
       <button v-if="show_admin_tools" type="button" class="channel-nav-item" :class="{ active: moss_current }" :disabled="!can_view_analytics" :title="can_view_analytics ? moss_avatar.title : unavailable_tools" :aria-label="moss_avatar.title" :aria-current="moss_current ? 'page' : undefined" @click="open_moss"><img class="channel-moss-avatar moss-avatar" :class="`is-${moss_avatar.state}`" :src="moss_avatar.src" alt="" /><span>{{ t("MOSS") }}</span><small v-if="moss_attention" class="channel-room-time channel-room-attention" :data-attention="moss_attention.kind">{{ moss_attention.label }}</small></button>
       <button type="button" class="channel-nav-item" :class="{ active: page_open }" :aria-current="page_open ? 'page' : undefined" @click="open_workflows"><UIcon name="i-lucide-network" /><span>{{ t("工作流") }}</span><i v-if="workflows_need_care" class="channel-nav-dot" :title="t('有工作流需要处理')" /></button>
       <button v-if="show_admin_tools" type="button" class="channel-nav-item" :class="{ active: analytics_open }" :disabled="!can_view_analytics" :title="can_view_analytics ? undefined : unavailable_tools" :aria-current="analytics_open ? 'page' : undefined" @click="emit('analytics')"><UIcon name="i-lucide-bar-chart-3" /><span>{{ t("统计") }}</span></button>
@@ -112,6 +112,13 @@ const account_status = computed(() => {
 /* Something in the workflow page wants a look (stopped, untrusted, broken): a small dot at the row's end. */
 .channel-nav-dot { flex-shrink: 0; width: var(--status-dot); height: var(--status-dot); border-radius: 50%; background: var(--status-waiting); }
 /* MOSS's own picture stands in the glyph's place, a little larger so its state frame reads; no label beside it. */
+/* The first row is the one action among page entries: same height and grey palette as the others, set apart by a tile
+   behind its glyph, the only bright label, and 6px of space below. No accent colour: colour in this column means state (#17023). */
+.channel-nav-create { margin-bottom: 6px; color: var(--ui-text-highlighted); font-weight: 500; }
+.channel-nav-item > .channel-nav-create-icon { flex: none; display: grid; place-items: center; width: 20px; height: 20px; margin: 0 -2px; border-radius: 6px; background: color-mix(in srgb, var(--ui-text-highlighted) 12%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ui-text-highlighted) 10%, transparent); transition: background .12s; }
+.channel-nav-create-icon > :deep(svg) { width: 14px; height: 14px; color: var(--ui-text-highlighted); }
+@media (hover: hover) { .channel-nav-create:hover:not(:disabled) .channel-nav-create-icon { background: color-mix(in srgb, var(--ui-text-highlighted) 20%, transparent); } }
+.channel-nav-create:active:not(:disabled) .channel-nav-create-icon { background: color-mix(in srgb, var(--ui-text-highlighted) 26%, transparent); }
 .channel-nav-item > .channel-moss-avatar { width: 20px; height: 20px; margin: 0 -2px; object-fit: contain; flex-shrink: 0; }
 /* The version number opens the changelog. A small chevron after it says it can be opened without hover, which phones
    never show; no chip around it, so the brand line stays quiet (user 2026-11-23). */

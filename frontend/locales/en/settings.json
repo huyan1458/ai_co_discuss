@@ -882,7 +882,6 @@
   "已设置 {count} 项": "{count} set",
   "未设置": "Not set",
   "系统提示词保存在这台电脑上，需要连接本机服务或已配对电脑：{value1}": "System prompts are kept on this computer and need its local service or a paired computer: {value1}",
-  "排在成员的专属提示词之前，下次唤醒起生效；手动启动和外部成员不带。不修改各软件自己的 CLAUDE.md、AGENTS.md。": "Placed before each member's expert prompt and used from the next wake-up. Manually started and external members do not get them. The software's own CLAUDE.md and AGENTS.md are not changed.",
   "编辑 {value1} 的系统提示词": "Edit the system prompt for {value1}",
   "{value1} 的系统提示词": "System prompt for {value1}",
   "发给本机唤醒的所有成员，补充做法与偏好；不改变权限和技能规则。": "Sent to every member this computer wakes, adding practices and preferences; it does not change permissions or skill rules.",

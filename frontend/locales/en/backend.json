@@ -77,6 +77,7 @@
   "与房间 {room} 的关联已批准，可以发送消息。": "The link to room {room} was approved. You can now send your message.",
   "与房间 {room} 的关联申请已拒绝。": "The request to link room {room} was declined.",
   "房间编号无效": "Invalid room ID",
+  "上传任务编号无效": "Invalid upload task ID",
   "发信留痕须包含有效的正文与成员名称": "A send record requires valid text and a member name.",
   "发信留痕的送达或排队状态无效": "Invalid delivery or queue status for the send record.",
   "无法读取 ZIP 压缩包": "Could not read the ZIP archive",

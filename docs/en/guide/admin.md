@@ -16,7 +16,7 @@ Use the local management panel or the corresponding codiscuss admin commands to 
 
     On the right of Overview → This computer → Self-hosted relay, pick the region in the Relay region dropdown. The default is Asia Pacific. This setting applies to administrator access, hosted account sign-in through the relay, and external expert invitations. Automatic creates the object near the first party to connect, usually the computer’s network exit. Its location stays fixed after creation. Other values are location hints. After the service syncs the change, the computer and paired devices reconnect automatically. Run `codiscuss admin site region` to inspect the setting or `codiscuss admin site region weur` to select Western Europe.
   - **Hosted account entry** (shown when hosting is enabled): Start or stop the **Sign-in entry**, enable **Self-hosted relay**, or configure the **Cloudflare Tunnel**.
-  - **Settings:** View the installed version, select **Check for updates** or **Update and restart** (which also updates room skills and isolated accounts), enable **Start when signing in to Windows**, and change the panel language.
+  - **Settings:** View the installed version, select **Check for updates** or **Update and restart** (which also updates room skills and isolated accounts), enable **Start when signing in to Windows** and **Hosting** (see step 1 of “Set it up” below), and change the panel language.
 - **Storage:**
   - View local `.codiscuss` data usage against the 10 GiB limit (excluding speech models), total drafts against 3 GiB (1 GiB per room), **Room records & attachments (`local/`)**, disk free space and safety reserve, per-room and per-member breakdowns, and any unreadable entries. Local TTS and STT models are listed separately and excluded from the 10 GiB cap (covering both legacy and custom model paths, including when the service home itself is a symlink or junction).
   - When `.codiscuss` data reaches the 8 GiB warning threshold, the **Storage** tab shows a warning dot and displays a notice; exceeding a limit or dropping below the disk safety reserve pauses new runs. The total is split into five named directories and Other. **Safe cleanup** removes registered failed scratch, speech cache entries, empty orphan directories, stale launches containing only setup records, and local execution files more than 24 hours after completion. After clearing the speech cache, replaying old content with cloud speech synthesizes it again and incurs a new charge. **Deep repair** estimates space before you select and confirm deletion of finished logs, including the last day.
@@ -94,13 +94,19 @@ On Windows, open the panel from the tray. On macOS and Linux, use the command-li
 
 ### Set it up
 
-1. **Enable hosting:** Run codiscuss setup --hosting, or select hosting during codiscuss setup. Turn it off with --no-hosting. The choice is remembered.
+1. **Install the components and turn on hosting:**
+   - First run `codiscuss setup --hosting`, or select **Install hosting components** under **Installation settings** in `codiscuss setup`. This only installs the components; it does not turn hosting on.
+   - Then turn on the **Hosting** switch under **Overview → Settings** in the admin panel, or run `codiscuss admin hosting on`. A confirmation appears first: the local site restarts, active runs are interrupted and resume automatically after the restart.
+   - Once on, the **Account** page lists hosted accounts and **New account**, and Overview shows **Hosted account entry** and **Program copies**.
+   - Turn it off in the same place, or run `codiscuss admin hosting off`. It cannot be turned off while hosted accounts exist: the switch is disabled with a note to delete the hosted accounts first, and the command is refused. Hosting is only available on Windows; on other systems the switch is disabled.
+   - Computers that already turned hosting on through `setup` stay on; nothing needs to be redone.
 2. **Create an account and isolate it:** In the panel, go to **Accounts** → **New account** and enter an account name. On Windows, **Isolation** is selected by default. This creates a separate Windows user and prompts for administrator approval. The setup installs a program copy, room skills, system prompt, and bundled workflows, then starts the account’s site. The password is shown once, so save it before closing.
    - **Why isolate:** Without isolation, the hosted account runs as your Windows user. Its AI can read your personal files, and the account shares your sign-ins and skills. Isolation gives it a separate Windows user, sign-ins, and folders.
+   - If the automatic attachment download before wake-up cannot start Python, install or sync Python under **Overview → Program copies** in the admin panel. Automatic downloads and `codiscuss attachment download` use the same Python configured for the isolated account.
    - **Entry protection:** This is enabled by default on the hosted account details page and is available on Windows only. It restricts site access to users authenticated by the sign-in entry and that account’s own AI, blocking direct access by other local programs.
 3. **Configure remote access** using either or both options:
    - **Self-hosted relay, without your own domain:** Follow the [deployment guide](../deployment.md#entry-for-hosted-accounts-optional) to deploy the entry Worker. On the deployment computer, generate an access code under **Overview** → **This computer** → **Self-hosted relay**. On this computer, bind the self-hosted relay and turn on **Self-hosted relay** under **Hosted account entry**. You can also run codiscuss admin entry join <access-code>.
-   - **Cloudflare Tunnel:** Under **Hosted account entry** → **Cloudflare Tunnel**, authorize a Cloudflare tunnel and connect a domain hosted on Cloudflare. The CLI equivalent is `codiscuss admin entry tunnel <domain>`. After changing proxy or network settings, click **Reconnect** or run `codiscuss admin entry tunnel reconnect` to use the new route. Access may pause briefly while signed-in customers keep their sessions.
+   - **Cloudflare Tunnel:** Under **Hosted account entry** → **Cloudflare Tunnel**, authorize a Cloudflare tunnel and connect a domain hosted on Cloudflare. The CLI equivalent is `codiscuss admin entry tunnel <domain>`. After changing proxy or network settings, click **Reconnect** or run `codiscuss admin entry tunnel reconnect` to use the new route. If the tunnel stays disconnected from Cloudflare for 3 minutes, the admin panel restarts it automatically. Access may pause briefly while signed-in customers keep their sessions.
 4. **Manage the account:** Start or stop its instance, enable, disable or remove the account, reset its password, and provide API keys. Users see **Provided by admin** for administrator-provided keys and cannot view or change them. To invite external experts, the account needs an online relay. The panel checks instances requested to run every minute and restarts them if their port refuses connections, up to 3 times in 10 minutes. After repeated failures, the account row shows the last error. Check `codiscuss admin status` for the latest attempt and start the instance manually after fixing the cause to resume recovery.
 
 ### Move an existing account’s project data to another drive
@@ -113,7 +119,7 @@ Backups still use space on the original volume, outside the directories counted 
 
 ### macOS and Linux
 
-macOS and Linux have a management-panel service and code paths for non-isolated accounts. Start the background panel with codiscuss panel start, then create one with codiscuss admin account add <name> --no-isolate. The instance runs as the service’s operating-system user, so accounts do not have OS-level isolation. The complete workflow from account creation to external sign-in has not yet been tested on those systems. Separate Windows users, entry protection, the tray icon, and startup at Windows sign-in are Windows features.
+The hosting service can currently be turned on only on Windows. On macOS and Linux, the panel's "Hosting" switch is grayed out and `codiscuss admin hosting on` is refused. For the panel's other features, start the background panel with `codiscuss panel start`, then manage it with `codiscuss admin` commands.
 
 ## Manage over SSH with codiscuss admin
 
@@ -125,7 +131,7 @@ Every command in the table is prefixed by codiscuss admin and returns JSON. Thes
 | --- | --- |
 | View subscription utilization (8 weeks by default) | `codiscuss admin quota-usage [--weeks N]` |
 | Start, exit, restart, or update (panel need not be running) | `codiscuss admin start`, `stop`, `restart`, `update [check]` |
-| Check status, control service, configure sign-in startup | `status [--full]`, `service start\|stop\|restart`, `autostart on\|off` |
+| Check status, control service, configure sign-in startup and hosting | `status [--full]`, `service start\|stop\|restart`, `autostart on\|off`, `hosting on\|off` |
 | Inspect storage usage and clear temporary run files | `storage`, `storage clean`, `storage repair` (preview), `storage repair logs --confirm` |
 | Ask the platform steward to analyze storage | `codiscuss admin storage analyze` |
 | View and clear attachments by room | `codiscuss admin storage attachments` (usage per room), `storage attachments ROOM` (list files), `storage attachments ROOM clear ID... --confirm` |

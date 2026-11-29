@@ -48,6 +48,7 @@ export const HELP = t(`用法：codiscuss admin <命令> [参数]（与管理面
   status [--full]                          概览：服务、中转状态、自托管站点版本比对、开机自启、登录入口、托管账号；--full 输出面板的完整状态
   service start|stop|restart               只启停共议服务（网站与讨论服务）
   autostart on|off                         登录 Windows 时自动启动
+  hosting on|off                           开关托管服务并重启本机网站（仅 Windows）
 
 管理员入口
   site status                              本地网页地址与线上网站地址
@@ -620,6 +621,10 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     },
     service: () => call(`service/${need(rest[0], 'start|stop|restart')}`, {}),
     autostart: () => call('autostart', { on: need(rest[0], 'on|off') === 'on' }),
+    hosting: () => {
+      if (rest.length !== 1 || !['on', 'off'].includes(rest[0])) throw new Error(t('用法：codiscuss admin hosting on|off'));
+      return call('hosting', { on: rest[0] === 'on' });
+    },
     update: () => (rest[0] === 'check' ? call('update/check') : update(call, data)),
     site: () => site_command(call, rest, values.subdomains),
     entry: () => entry_command(call, rest, values),

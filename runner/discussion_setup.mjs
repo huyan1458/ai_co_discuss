@@ -50,8 +50,7 @@ install 将当前 npm 包安装为持久命令，再运行 setup；setup 配置�
   --no-start / --no-open     只配置 / 启动但不打开浏览器
   --prefix DIR              npm 安装前缀（install）
   --skills-home DIR         技能用户根目录（默认当前用户目录）
-  --hosting / --no-hosting  在管理面板中显示 / 隐藏托管管理（用户、Windows 用户、命令行登录、API 密钥），选择会记住；
-                            Windows 上加 --hosting 时还会设好登录入口（随管理面板启动）、开启登录自启，并检查入口能否打开
+  --hosting / --no-hosting  在 Windows 上安装 / 跳过托管所需组件，不改变托管服务开关；启用在管理面板 → 设置 → 托管服务
   --entry-port PORT         登录入口端口，默认 8780
   --public-host 域名         外网地址（可选），如 codiscuss.example.com；终端里运行 --hosting 而不给时会询问。域名须已托管在 Cloudflare；会安装 cloudflared、
                             在浏览器里授权 Cloudflare、建固定隧道并添加域名记录，隧道由管理面板运行
@@ -70,6 +69,11 @@ export function local_settings(home = service_home()) {
   return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
 }
 
+/** Use the instance's configured Python for room commands and their background workers. */
+export function website_python(home) {
+  return local_settings(home).python || (process.platform === 'win32' ? 'python' : 'python3');
+}
+
 /** Validate prerequisites before installing a package or changing configuration. */
 function setup_environment(options) {
   if (Number(process.versions.node.split('.')[0]) < MIN_NODE_MAJOR) throw new Error(t('需要 Node.js 24+，请升级后重试。'));
@@ -79,7 +83,7 @@ function setup_environment(options) {
   const python = detect_python(options.python || previous.python);
   const port = Number(options.port || previous.port || DEFAULT_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(t('端口必须为 1–65535 的整数'));
-  return { home, previous, python, port };
+  return { home, python, port };
 }
 
 /** Summarise the checked runtime in one short line for the styled installer. */
@@ -182,17 +186,15 @@ async function selected_clients(options, detected) {
  * --workflows. Never remembered.
  * Launcher: always offered to an interactive run on Windows, checked while the exe or its desktop shortcut is missing and
  * unchecked (to rebuild) once both exist; a non-interactive run never builds it (`codiscuss launcher` does).
- * Hosting: offered on Windows, checked as last saved (off at first); --hosting / --no-hosting set it without asking.
- * Remembered in local-settings.json, as it stays on rather than being a one-off action.
+ * Hosting components: offered unchecked on Windows, unless an explicit option already selects or skips them.
  */
-async function install_choices(options, home, previous) {
+async function install_choices(options, home) {
   const shipped = shipped_workflows();
   const windows = process.platform === 'win32';
-  const hosting_flag = options.hosting ? true : options['no-hosting'] ? false : undefined;
   const offer_workflows = options.workflows === undefined && shipped.length;
-  const offer_hosting = windows && hosting_flag === undefined;
+  const offer_hosting = windows && !(options.hosting || options['no-hosting'] || options['public-host'] || options['entry-port']);
   const defaults = { workflows: options.workflows ? shipped.map(item => item.name) : [], launcher: false,
-    hosting: windows && (hosting_flag ?? previous.hosting === true) };
+    hosting: hosting_requested(options) };
   // The tree needs key-by-key input; a terminal that cannot give it keeps the default.
   if (options.yes || !process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function' || (!offer_workflows && !windows)) return defaults;
   const installed = windows && launcher_installed(home);
@@ -205,9 +207,8 @@ async function install_choices(options, home, previous) {
     items: [installed
       ? { label: t('重新生成“共议”快捷方式'), hint: 'launcher', description: t('已经有了；Node 或共议的安装位置变了、双击打不开时再勾选'), checked: false }
       : { label: t('创建“共议”快捷方式'), hint: 'launcher', description: t('用本机自带的 C# 编译器生成 共议.exe，不下载任何东西'), checked: true }] });
-  if (offer_hosting) groups.push({ key: 'hosting', label: t('托管管理'),
-    description: t('给别人开账号用这台电脑上的 AI 时才需要；一般自用不用勾。勾选会记住，下次 setup 可取消'),
-    items: [{ label: t('托管管理'), hint: 'hosting', description: t('管理面板里多出用户、命令行登录、API 密钥三页：给托管账号开户、建 Windows 用户、登录与分配密钥'),
+  if (offer_hosting) groups.push({ key: 'hosting', label: t('托管服务'),
+    items: [{ label: t('安装托管所需组件'), hint: 'hosting', description: t('只安装组件，启用在管理面板 → 设置 → 托管服务'),
       checked: defaults.hosting }] });
   const picked = await tree_prompt(t('安装配置'), groups);
   const chosen = key => picked[groups.findIndex(group => group.key === key)];
@@ -419,7 +420,7 @@ async function confirm_restart(reason, options) {
 /** Configure Python, selected clients and skills, returning partial results on startup failure. */
 async function setup(options) {
   intro(t('配置 AI CoDiscuss'), PACKAGE.version, t('让不同 AI 在各自软件中协作的共享讨论空间'));
-  const { home, previous, python, port } = setup_environment(options);
+  const { home, python, port } = setup_environment(options);
   if (styled && !process.env.CODISCUSS_TUI_NESTED) step(t('运行环境就绪'), [environment_line(python, port)]);
   const scan = spinner(t('检测已安装的 AI 软件'));
   const detected = detect_clients(options);
@@ -428,14 +429,12 @@ async function setup(options) {
     ? detected.map(item => `${pad(item.name, width)}  ${tone.dim(item.executable ? short_path(item.executable) : t('未检测到 CLI'))}`) : [];
   scan.done(t('检测到 {value1} 个可接入的 CLI', { value1: detected.filter(item => item.executable).length }), listed);
   const selected = await selected_clients(options, detected);
-  const choices = await install_choices(options, home, previous);
+  const choices = await install_choices(options, home);
   const workflow_names = choices.workflows;
   const configured = await configure_clients(home, selected, options, launch_settings(home).participants);
   // The remote entry is retired: a saved remote_port from an older version is dropped here.
-  const { remote_port: retired, ...kept } = previous;
-  // The panel reads hosting on each request, so a change shows on its next refresh.
-  const { hosting: _previous_hosting, ...rest } = kept;
-  atomic_json(join(home, 'local-settings.json'), { ...rest, python, port, ...(choices.hosting ? { hosting: true } : {}) });
+  const { remote_port: retired, ...kept } = local_settings(home);
+  atomic_json(join(home, 'local-settings.json'), { ...kept, python, port });
   step(t('已写入软件配置与技能'), configured.skills.map(group => `${pad(group.client, width)}  ${tone.dim(short_path(dirname(group.results[0].path)))}`));
   // Shipped workflows are installed only when asked for each time, so a copy the user or a host edited is never replaced unasked.
   const workflows = workflow_names.length ? install_workflows(home, workflow_names) : [];
@@ -458,17 +457,17 @@ async function setup(options) {
     } catch (error) { launcher_error = error.message; work.fail(error.message); }
   }
   // Hosting asked for: the entry, its optional outside address and starting with Windows, before the service starts.
-  const hosting_setup = hosting_requested(options, choices.hosting);
+  const hosting_setup = choices.hosting;
   let hosting = null;
   if (hosting_setup) {
     // The outside address is asked here when not given (a terminal run): the domain, the tunnel name, the Cloudflare checks.
     const show = (title, lines) => styled ? step(title, lines, tone.yellow('▲')) : process.stderr.write(`${[title, ...lines].join('\n')}\n`);
     await ask_hosting(home, options, { ask, show });
     // No spinner: installing cloudflared and signing in to Cloudflare print and wait for the owner.
-    hosting = await configure_hosting(home, options, { say: line => process.stderr.write(`${line}\n`) });
+    hosting = await configure_hosting(home, options, { already_enabled: kept.hosting === true, say: line => process.stderr.write(`${line}\n`) });
     step(hosting.issues.length ? t('登录入口已设置，有待处理项') : t('登录入口已设置'), [...hosting.lines, ...hosting.issues]);
   }
-  const result = { home, python, clients: selected.map(item => item.name), ...configured, workflows, ...(choices.hosting ? { hosting: true } : {}),
+  const result = { home, python, clients: selected.map(item => item.name), ...configured, workflows, ...(kept.hosting === true ? { hosting: true } : {}),
     command: check_command(), ai_verified: false, ...(pi ? { pi: pi.version } : {}), ...(launcher ? { launcher: launcher.shortcuts[0] } : {}),
     ...(hosting ? { hosting_setup: hosting.lines } : {}) };
   result.issues = [...setup_issues(result), ...(hosting?.issues || [])];
@@ -491,7 +490,7 @@ async function setup(options) {
       result.local = await local_main([options['no-open'] ? 'start' : 'open'], () => {});
       launch.done(t('网站与讨论服务已在后台运行'), [`${tone.cyan(result.local.url)}${options['no-open'] ? tone.dim(t('  未打开浏览器，可直接访问此地址')) : tone.dim(t('  已在浏览器打开'))}`]);
       if (result.configured) result.status = 'ready';
-      if (hosting_setup) {
+      if (hosting_setup && local_settings(home).hosting === true) {
         const check = spinner(t('重启管理面板并检查登录入口（外网检查最多 2 分钟）'));
         const checked = await finish_hosting(home);
         check.done(checked.issues.length ? t('登录入口检查未全部通过') : t('登录入口检查通过'), [...checked.lines, ...checked.issues]);

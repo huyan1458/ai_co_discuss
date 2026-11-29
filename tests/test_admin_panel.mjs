@@ -36,6 +36,32 @@ test('update steps report failures even when the reason contains no Chinese', as
   assert.match(steps[0].text, /connection refused/);
 });
 
+test('admin hosting changes the switch in order with the same service restart as the panel', { skip: process.platform !== 'win32' }, async () => {
+  const data = mkdtempSync(join(tmpdir(), 'panel-hosting-'));
+  folders.push(data);
+  const settings_file = join(data, 'local-settings.json');
+  writeFileSync(settings_file, JSON.stringify({ port: 18765 }));
+  save_entry_settings(data, { running: true });
+  const calls = [];
+  const note = action => calls.push([action, JSON.parse(readFileSync(settings_file, 'utf8')).hosting]);
+  const { api } = create_panel({ data, key: KEY, port: 0, ops: {
+    run_owner_service: async (_home, command) => note(command),
+    start_entry: async () => note('entry start'), keep_tunnel: async () => note('tunnel keep'),
+    stop_entry: async () => note('entry stop'), stop_tunnel: () => note('tunnel stop'),
+  } });
+  const run = value => admin_cli(['hosting', value], {
+    client: async () => (path, body) => api('POST', '/api/' + path, body), print: () => {},
+  });
+  await assert.rejects(run('invalid'), /hosting on\|off/);
+  assert.deepEqual(await run('on'), { hosting: true });
+  assert.deepEqual(await run('off'), { hosting: false });
+  assert.deepEqual(calls, [
+    ['stop', true], ['start', true], ['entry start', true], ['tunnel keep', true],
+    ['entry stop', true], ['tunnel stop', true], ['stop', false], ['start', false],
+  ]);
+  assert.deepEqual(JSON.parse(readFileSync(settings_file, 'utf8')), { port: 18765, hosting: false });
+});
+
 const KEY = 'owner-key';
 const folders = [];
 after(() => { for (const folder of folders) rmSync(folder, { recursive: true, force: true }); });
@@ -543,6 +569,12 @@ test('the panel opens only with the owner key, only for its own address, and ref
   const created = await request('/api/accounts', { cookie, body: { name: 'next' } });
   assert.equal(created.status, 200);
   assert.ok((await created.json()).password);
+  const blocked = await request('/api/hosting', { cookie, body: { on: false } });
+  assert.equal(blocked.status, 409);
+  assert.deepEqual((await blocked.json()).error_text.params, { value1: 2 });
+  const unchanged = await (await request('/api/state', { cookie })).json();
+  assert.equal(unchanged.hosting, true);
+  assert.equal(unchanged.hosting_available, process.platform === 'win32');
   // With hosting off the panel keeps its overview but refuses every account operation.
   writeFileSync(join(data, 'local-settings.json'), JSON.stringify({}));
   const plain = await (await request('/api/state', { cookie })).json();
@@ -834,14 +866,13 @@ test('setup sets the entry up only when hosting is asked for, and keeps it to th
   const { configure_hosting, hosting_requested } = await import('../runner/hosting_setup.mjs');
   const { entry_settings } = await import('../gateway/gateway.mjs');
   // The panel's update runs `setup --yes` without --hosting: it must not turn the entry or starting with Windows back on.
-  assert.equal(hosting_requested({ yes: true }, true), false);
-  assert.equal(hosting_requested({ hosting: true }, true), process.platform === 'win32');
+  assert.equal(hosting_requested({ yes: true }), false);
+  assert.equal(hosting_requested({ hosting: true }), process.platform === 'win32');
   const data = mkdtempSync(join(tmpdir(), 'hosting-'));
   folders.push(data);
   const result = await configure_hosting(data, { hosting: true, 'entry-port': '8790' }, { interactive: false });
   assert.deepEqual({ ...entry_settings(data) }, { port: 8790, public_url: '', running: true, tunnel: null, relay_enabled: false, tunnel_enabled: false, relay_url: '' });
-  // No launcher in a fresh folder: starting with Windows is left for the owner, and said so.
-  assert.ok(result.issues.some(issue => issue.includes('登录自启')));
+  assert.deepEqual(result.issues, []);
 });
 
 test('the entry keeps the way an older version chose, and the relay and the tunnel can be on together', async () => {

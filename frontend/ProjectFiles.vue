@@ -4,7 +4,7 @@ import { file_preview, file_size, file_type, folder_listings, modified_time, sho
 import { t } from './i18n.js';
 import ProjectFileThumbnail from "./ProjectFileThumbnail.vue";
 import CloudShares from "./CloudShares.vue";
-import { expiry_of, name_problem, selection_blocks, use_cloud_drive, walk_dropped } from "./cloud-drive.js";
+import { cloud_folder_label, expiry_of, name_problem, selection_blocks, use_cloud_drive, walk_dropped } from "./cloud-drive.js";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import TransferList from "./TransferList.vue";
 import { clear_transfer, run_each, transfer } from "./transfers.js";
@@ -184,7 +184,6 @@ function cloud_file_menu(file) {
     ...(can.keep ? [{ label: t("转存到云盘"), icon: "i-lucide-cloud-upload", onSelect: () => keep_in_drive(file) }] : []),
     ...(can.share ? [{ label: t("分享"), icon: "i-lucide-link", onSelect: () => { cloud_sharing.value = file; } }] : []),
     ...(can.keep ? [{ label: t("转存到云盘并分享"), icon: "i-lucide-link", onSelect: () => keep_in_drive(file, true) }] : []),
-    ...(can.land ? [{ label: t("取回到项目"), icon: "i-lucide-folder-down", onSelect: () => land_from_cloud(file) }] : []),
   ]];
 }
 /** The "…" menu of a cloud space folder; a read-only place has none. */
@@ -506,7 +505,7 @@ async function upload_files(files) {
     const landing = await bridge.upload_project_via_cloud(room_id, target, file, { conflict, signal, on_progress: (share) => progress(share * CLOUD_SEND_SHARE) });
     task(landing.task_id);
     return follow_cloud_task(landing.task_id, (share) => progress(CLOUD_SEND_SHARE + share * (1 - CLOUD_SEND_SHARE)));
-  }, { parallel: true, retries: 0, browser: true, cancellable: cloud })));
+  }, { parallel: true, retries: 0, browser: true, cancellable: cloud, size: file.size })));
   const uploaded = results.filter((item) => item.ok).length;
   if (uploaded) {
     bridge.notify("info", t('已上传 {value1} 个文件', { value1: uploaded }));
@@ -531,7 +530,7 @@ function downloads_via_cloud(entry) {
 async function download_via_cloud(entry) {
   const outcome = await transfer(entry.name, "prepare", ({ progress, task }) => bridge.download_project_via_cloud(room_id,
     { path: entry.path, root: root.value, kind: entry.kind === "directory" ? "folder" : "file" },
-    (task_id) => { task(task_id); return follow_cloud_task(task_id, progress); }));
+    (task_id) => { task(task_id); return follow_cloud_task(task_id, progress); }), { size: entry.kind === "directory" ? 0 : entry.size });
   if (outcome.ok) return true;
   // The plain download takes over, so the failed row would only repeat the notice.
   clear_transfer(outcome.id);
@@ -579,34 +578,10 @@ async function save_to_cloud(entry) {
     const { task_id } = await bridge.save_project_to_cloud(room_id, { path: entry.path, root: root.value, kind: entry.kind === "directory" ? "folder" : "file" });
     task(task_id);
     return follow_cloud_task(task_id, progress);
-  });
+  }, { size: entry.kind === "directory" ? 0 : entry.size });
   if (outcome.ok) bridge.notify("info", t('“{name}”已转存到云盘', { name: entry.name }));
 }
 
-// A cloud space attachment waiting to be landed in a project: it goes into the folder open when "放到这里" is pressed.
-const pending_land = computed(() => view.value.pending_land);
-
-/** Land the waiting attachment in the folder shown; the copy in the cloud space stays. */
-async function land_here() {
-  const waiting = pending_land.value;
-  if (!waiting) return;
-  const target = { root: root.value, path: current_path.value };
-  bridge.clear_pending_land();
-  const outcome = await transfer(waiting.file_name, "land", async ({ progress, task }) => {
-    const { task_id } = await bridge.land_in_project(room_id, { source: waiting, ...target });
-    task(task_id);
-    return follow_cloud_task(task_id, progress);
-  });
-  if (!outcome.ok) return;
-  bridge.notify("info", t('“{name}”已取回到项目', { name: outcome.result?.path || waiting.file_name }));
-  if (!left_page && mode.value === "folder" && root.value === target.root && current_path.value === target.path) read_directory(current_path.value);
-}
-
-/** From the cloud space list: pick this attachment, then open the projects to choose its folder. */
-function land_from_cloud(file) {
-  bridge.choose_landing_folder(file);
-  navigate(() => open_project(current_path.value));
-}
 
 /** Save one file to this device. */
 async function download(entry) {
@@ -826,7 +801,8 @@ const blocks = computed(() => selection_blocks({ ...chosen.value, cloud: mode.va
  */
 async function run_batch(name, kind, items, work) {
   let failed = [];
-  await transfer(name, kind, async ({ progress }) => { failed = await run_each(items, work, progress); });
+  const size = items.reduce((total, item) => total + (Number(item.size) || 0), 0);
+  await transfer(name, kind, async ({ progress }) => { failed = await run_each(items, work, progress); }, { size: kind === "download" ? size : 0 });
   if (failed.length) bridge.notify("warning", t("{done} 项完成，{failed} 项失败：{names}", { done: items.length - failed.length, failed: failed.length,
     names: failed.slice(0, 3).map(({ item, error }) => `${item.name ?? item.file_name}（${error.message}）`).join(", ") }));
   return failed;
@@ -931,7 +907,7 @@ function open_entry(entry) {
              a new folder, how they are shown, the transfer list, the recycle bin, then "更多操作" (refreshing, the recycle area). One that does not apply
              is greyed out in place, its wrapper saying why (a disabled button shows no tooltip of its own). -->
         <UButton v-if="clipboard && mode === 'folder'" icon="i-lucide-clipboard-paste" color="neutral" variant="soft" size="sm" :label="t('粘贴')" :title="t('粘贴 {value1}', { value1: clipboard.name })" :disabled="busy" @click="paste" />
-        <span class="project-files-tool" :title="tool_blocks.upload || (mode === 'cloud' ? t('上传文件或文件夹（单个不超过 2 GiB）') : t('上传文件（单个不超过 {limit} MiB）', { limit: view.attachment_limit_mib }))">
+        <span class="project-files-tool" :title="tool_blocks.upload || (mode === 'cloud' ? t('上传文件或文件夹（单个不超过 2 GiB）') : view.object_storage ? t('上传文件（单个不超过 2 GiB）') : t('上传文件（单个不超过 {limit} MiB）', { limit: view.attachment_limit_mib }))">
           <UDropdownMenu v-if="mode === 'cloud' && !tool_blocks.upload" :items="cloud_upload_items" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
             <UButton icon="i-lucide-upload" color="neutral" variant="ghost" size="sm" :aria-label="t('上传')" />
           </UDropdownMenu>
@@ -1075,7 +1051,7 @@ function open_entry(entry) {
             <input v-if="!folder.readonly" type="checkbox" class="project-tile-check" :checked="selected.has(cloud_key(folder, true))" :aria-label="t('选择 {name}', { name: folder.name })" @change="toggle_chosen(cloud_key(folder, true))">
             <button type="button" :disabled="cloud.in_trash.value" :title="folder.name" @click="navigate(() => show_cloud(folder.id))">
               <span class="project-cloud-tile-icon"><UIcon :name="folder.id === 'temp' ? 'i-lucide-folder-clock' : 'i-lucide-folder'" class="project-file-icon is-folder" /></span>
-              <span class="project-file-tile-name">{{ folder.name }}<small v-if="folder.readonly" class="project-cloud-readonly">{{ t('只读') }}</small></span>
+              <span class="project-file-tile-name">{{ cloud_folder_label(folder).name }}<small v-if="cloud_folder_label(folder).short" class="project-cloud-room-id"> · {{ cloud_folder_label(folder).short }}</small><small v-if="folder.readonly" class="project-cloud-readonly">{{ t('只读') }}</small></span>
             </button>
             <span v-if="cloud_folder_menu(folder)[0].length" class="project-file-more project-file-tile-menu">
               <UDropdownMenu :items="cloud_folder_menu(folder)" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
@@ -1090,7 +1066,7 @@ function open_entry(entry) {
                 <img v-if="cloud.thumbnails[file.id]" :src="cloud.thumbnails[file.id]" alt="" loading="lazy">
                 <UIcon v-else :name="file_type(file.file_name)[1]" class="project-file-icon" />
               </span>
-              <span class="project-file-tile-name">{{ file.file_name }}</span>
+              <span class="project-file-tile-name">{{ file.file_name }}<small v-if="file.room_destroyed" class="project-cloud-room-id"> · {{ t("已销毁的房间") }}</small></span>
             </button>
             <span class="project-file-more project-file-tile-menu">
               <UDropdownMenu :items="cloud_file_menu(file)" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
@@ -1104,7 +1080,7 @@ function open_entry(entry) {
             <div v-for="folder in cloud.folders.value" :key="`d:${folder.id}`" class="project-file-row" :class="{ 'is-chosen': selected.has(cloud_key(folder, true)) }">
               <span class="project-file-check"><input v-if="!folder.readonly" type="checkbox" :checked="selected.has(cloud_key(folder, true))" :aria-label="t('选择 {name}', { name: folder.name })" @change="toggle_chosen(cloud_key(folder, true))"></span>
               <button type="button" class="project-file-name" :disabled="cloud.in_trash.value" :title="folder.name" @click="navigate(() => show_cloud(folder.id))">
-                <UIcon :name="folder.id === 'temp' ? 'i-lucide-folder-clock' : 'i-lucide-folder'" class="project-file-icon is-folder" /><span>{{ folder.name }}</span><small v-if="folder.readonly" class="project-cloud-readonly">{{ t('只读') }}</small>
+                <UIcon :name="folder.id === 'temp' ? 'i-lucide-folder-clock' : 'i-lucide-folder'" class="project-file-icon is-folder" /><span>{{ cloud_folder_label(folder).name }}</span><small v-if="cloud_folder_label(folder).short" class="project-cloud-room-id">· {{ cloud_folder_label(folder).short }}</small><small v-if="folder.readonly" class="project-cloud-readonly">{{ t('只读') }}</small>
               </button>
               <span class="project-file-size"></span>
               <span class="project-file-actions">
@@ -1120,7 +1096,7 @@ function open_entry(entry) {
               <span class="project-file-check"><input type="checkbox" :checked="selected.has(cloud_key(file))" :aria-label="t('选择 {name}', { name: file.file_name })" @change="toggle_chosen(cloud_key(file))"></span>
               <button type="button" class="project-file-name" :title="file.file_name" @click="open_cloud_file(file)">
                 <img v-if="cloud.thumbnails[file.id]" :src="cloud.thumbnails[file.id]" alt="" class="project-cloud-thumb" loading="lazy">
-                <UIcon v-else :name="file_type(file.file_name)[1]" class="project-file-icon" /><span>{{ file.file_name }}</span>
+                <UIcon v-else :name="file_type(file.file_name)[1]" class="project-file-icon" /><span>{{ file.file_name }}</span><small v-if="file.room_destroyed" class="project-cloud-room-id">· {{ t("已销毁的房间") }}</small>
               </button>
               <span class="project-file-size">{{ file_size(file.size) }}</span>
               <span class="project-file-actions">
@@ -1223,13 +1199,6 @@ function open_entry(entry) {
         </div>
       </template>
     </UModal>
-    <div v-if="pending_land" class="project-files-land-layer">
-      <div class="project-files-land" role="status">
-        <UIcon name="i-lucide-folder-down" /><span>{{ mode === 'folder' ? t('把“{name}”放到当前文件夹？', { name: pending_land.file_name }) : t('打开要放入“{name}”的文件夹', { name: pending_land.file_name }) }}</span>
-        <UButton v-if="mode === 'folder'" :label="t('放到这里')" size="xs" :disabled="busy" @click="land_here" />
-        <UButton :label="t('取消')" color="neutral" variant="ghost" size="xs" @click="bridge.clear_pending_land()" />
-      </div>
-    </div>
   </section>
 
 </template>
@@ -1262,6 +1231,8 @@ function open_entry(entry) {
 .project-cloud-side { display: flex; flex-shrink: 0; gap: 10px; align-items: center; padding-right: 10px; }
 .project-cloud-search { width: 180px; padding: 3px 8px; color: inherit; font: inherit; font-size: 12px; background: transparent; border: 1px solid var(--ui-border); border-radius: 6px; }
 .project-cloud-usage { width: 16ch; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--ui-text-muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* A room's short ID after the name of its temporary files' folder, telling apart rooms of the same name. */
+.project-cloud-room-id { flex-shrink: 0; margin-left: 4px; color: var(--ui-text-dimmed); font-size: 12px; font-variant-numeric: tabular-nums; }
 .project-cloud-expiry { display: inline-flex; gap: 4px; align-items: center; color: var(--ui-text-dimmed); font-size: 12px; white-space: nowrap; }
 .project-cloud-expiry.is-today { color: var(--ui-warning); }
 .project-cloud-expiry.is-expired { color: var(--ui-text-dimmed); text-decoration: line-through; }
@@ -1278,9 +1249,6 @@ function open_entry(entry) {
   .project-cloud-search { width: 110px; }
   .project-cloud-usage { display: none; }
 }
-.project-files-land-layer { position: sticky; z-index: 5; bottom: 12px; height: 0; }
-.project-files-land { position: absolute; right: 0; bottom: 0; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; width: min(100%, 440px); padding: 8px 10px; border: 1px solid var(--ui-border-muted); border-radius: 8px; box-shadow: 0 4px 16px #0002; background: var(--ui-bg); font-size: 12px; }
-.project-files-land > span { flex: 1; min-width: 0; }
 .project-explorer { overflow: hidden; border: 1px solid var(--ui-border); border-radius: 10px; background: color-mix(in srgb, var(--ui-bg-elevated) 45%, transparent); }
 .project-explorer-bar { display: flex; align-items: center; border-bottom: 1px solid var(--ui-border); }
 .project-explorer-steps { display: flex; flex-shrink: 0; align-items: center; padding: 0 2px 0 6px; }

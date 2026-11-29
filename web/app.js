@@ -648,7 +648,7 @@ const RELAY_CIPHER_INFO = "codiscuss-relay-v1";
 // The rooms kept on the paired computer are read and written through its relay connection; only room routes go there.
 const RELAY_PROTOCOL = "codiscuss-relay";
 const RELAY_PING_MS = 25000;
-const ROOM_RELAY_PATH = /^\/api\/(rooms|folders|revisions|sites|analytics|search)(\/|\?|$)/;
+const ROOM_RELAY_PATH = /^\/api\/(rooms|folders|revisions|sites|analytics|search|quota-usage|quota-pins)(\/|\?|$)/;
 // One part is base64-encoded, encrypted and base64-encoded again (about 16/9 of its size), and the sealed request
 // must stay inside the hosted site's 512 KiB request limit (backend/worker.mjs MAX_BODY_BYTES). Parts stay small enough
 // for a slow phone network to carry one well inside its wait: 256 KiB parts took 3.4 s each on a phone, and one that ran
@@ -4853,7 +4853,6 @@ const ATTACHMENT_ACTION_ICONS = {
   download: '<path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',
   cloud: '<path d="M12 13v8m-4-4 4-4 4 4"/><path d="M20 16.6A5 5 0 0 0 18 7h-1.3A8 8 0 1 0 4 15.3"/>',
   more: '<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>',
-  land: '<path d="M4 20h16a1 1 0 0 0 1-1V9a1 1 0 0 0-1-1h-7.9a1 1 0 0 1-.8-.4L9.9 5.4a1 1 0 0 0-.8-.4H4a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1Z"/><path d="M12 11v6m-3-3 3 3 3-3"/>',
 };
 
 /** Whether a sent file of this page's room can be copied to the account's cloud space (it stays on the computer too). */
@@ -4882,15 +4881,29 @@ function attachment_actions(file) {
  * (said with its progress while a copy is under way) and downloads: cloud first, as everywhere both appear (#16858).
  */
 function attachment_menu_items(file) {
-  const copying = cloud_copies.get(file.id);
-  const keep = copying === undefined ? t("转存到云盘") : t("正在转存到云盘 {percent}%", { percent: copying });
+  check_cloud_copy(file);
+  const keep = cloud_copy_item(file.id);
   if (file.storage === "object") {
-    return [...(cloud_previewable(file) ? [["cloud-preview", t("预览")]] : []), ...(state.object_storage && !SHARE ? [["cloud", keep]] : []),
-      ["object-download", t("下载")], ["cloud-land", t("取回到项目")]];
+    return [...(cloud_previewable(file) ? [["cloud-preview", t("预览")]] : []), ...(state.object_storage && !SHARE ? [keep] : []),
+      ["object-download", t("下载")]];
   }
-  const cloud = !can_cloud_copy(file) ? [] : [["cloud", keep]];
+  const cloud = !can_cloud_copy(file) ? [] : [keep];
   return [...cloud, ["download", t("下载")]];
 }
+
+/**
+ * The "转存到云盘" item of one attachment as `[action, label, disabled, title]`, as things stand (user #17059): kept
+ * ("已转存到云盘", greyed out), under way (its percent, or "正在转存到云盘…" while the site gives none), or pressable,
+ * with the reason of a failed try as its tooltip.
+ */
+function cloud_copy_item(id) {
+  if (cloud_copied.has(id)) return ["cloud", t("已转存到云盘"), true, ""];
+  if (cloud_copies.has(id)) return ["cloud", copy_progress_label(cloud_copies.get(id)), true, ""];
+  return ["cloud", t("转存到云盘"), false, cloud_copy_failures.get(id) || ""];
+}
+
+/** A copy's progress in words: its percent once the site reports one, else that it is under way. */
+const copy_progress_label = (percent) => percent > 0 ? t("正在转存到云盘 {percent}%", { percent }) : t("正在转存到云盘…");
 
 let attachment_menu = null;
 /** Close the open "⋯" menu, if any. */
@@ -4916,12 +4929,14 @@ function open_attachment_menu(control) {
   const menu = document.createElement("div");
   menu.className = "attachment-menu channel-menu";
   menu.setAttribute("role", "menu");
-  menu.innerHTML = attachment_menu_items(file).map(([action, label]) => `<button type="button" role="menuitem" data-attachment-action="${action}" ${attachment_data_attributes(file)}${action === "cloud" && cloud_copies.has(file.id) ? " aria-disabled=\"true\"" : ""}>${escape_html(label)}</button>`).join("");
+  menu.innerHTML = attachment_menu_items(file).map(([action, label, disabled = false, title = ""]) => `<button type="button" role="menuitem" data-attachment-action="${action}" ${attachment_data_attributes(file)}${disabled ? " aria-disabled=\"true\"" : ""}${title ? ` title="${escape_html(title)}"` : ""}>${escape_html(label)}</button>`).join("");
   document.body.append(menu);
+  // From the button to the right and down (user #17059); to the left where the right has no room, up where below has none.
   const box = control.getBoundingClientRect(), height = menu.offsetHeight, width = menu.offsetWidth;
   const below = box.bottom + 4 + height <= window.innerHeight;
+  const rightward = box.left + width <= window.innerWidth - 4;
   menu.style.top = `${below ? box.bottom + 4 : Math.max(4, box.top - 4 - height)}px`;
-  menu.style.left = `${Math.max(4, Math.min(box.right - width, window.innerWidth - width - 4))}px`;
+  menu.style.left = `${Math.max(4, rightward ? box.left : box.right - width)}px`;
   control.setAttribute("aria-expanded", "true");
   const outside = (event) => { if (!menu.contains(event.target) && !control.contains(event.target)) close_attachment_menu(); };
   const key = (event) => { if (event.key === "Escape") { event.preventDefault(); close_attachment_menu(); control.focus(); } };
@@ -4937,6 +4952,33 @@ function open_attachment_menu(control) {
 const cloud_copies = new Map();
 // Attachments this page has kept in the cloud drive ("转存到云盘"): the image viewer shows them as already kept.
 const cloud_copied = new Set();
+// Attachments whose copy in the cloud drive this page has asked the site about, so it asks once: after a reload the page
+// does not remember what it kept, the site does (GET …/cloud-copy).
+const cloud_copy_checked = new Set();
+// The reason the last try to keep an attachment failed, shown on its item until it is tried again.
+const cloud_copy_failures = new Map();
+
+/** Ask the site once whether this attachment already has a copy in the cloud drive, and show what it says. */
+function check_cloud_copy(file) {
+  if (!file?.id || !file.room_id || SHARE || !state.object_storage || cloud_copy_checked.has(file.id) || cloud_copies.has(file.id)) return;
+  cloud_copy_checked.add(file.id);
+  request_json(`/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/cloud-copy`).then((answer) => {
+    if (answer?.kind === "cloud_file" || answer?.status === "completed") cloud_copied.add(file.id);
+    else return;
+    refresh_cloud_copy_controls(file.id);
+  }).catch(() => { /* No copy yet (404), or the site cannot say: the item stays pressable. */ });
+}
+
+/** Bring every "转存到云盘" control of one attachment (an open menu included) in line with its state. */
+function refresh_cloud_copy_controls(id) {
+  const [, label, disabled, title] = cloud_copy_item(id);
+  for (const control of document.querySelectorAll(`[data-attachment-action="cloud"][data-attachment-id="${CSS.escape(id)}"]`)) {
+    if (control.getAttribute("role") === "menuitem") control.textContent = label;
+    control.title = title || label;
+    control.setAttribute("aria-label", label);
+    control.setAttribute("aria-disabled", disabled ? "true" : "false");
+  }
+}
 
 /**
  * The "转存到云盘" of the image viewer and the preview window for one attachment: null when there is no such button (no
@@ -4947,7 +4989,8 @@ function attachment_cloud_block(file) {
   if (!state.object_storage || SHARE) return null;
   if (!file?.id) return t("只有消息里的附件可以从这里转存到云盘");
   if (cloud_copied.has(file.id)) return t("已转存到云盘");
-  if (cloud_copies.has(file.id)) return t("正在转存到云盘 {percent}%", { percent: cloud_copies.get(file.id) });
+  check_cloud_copy(file);
+  if (cloud_copies.has(file.id)) return copy_progress_label(cloud_copies.get(file.id));
   // A temporary file in the cloud space is copied there as a drive file, on the cloud side.
   if (file.storage === "object" || file.cloud_preview) return expired(file) ? t("这个临时文件已过期") : "";
   return can_cloud_copy(file) ? "" : t("发送完成后才能转存到云盘");
@@ -4958,14 +5001,8 @@ const CLOUD_COPY_POLL_MS = 1000, CLOUD_COPY_POLL_LIMIT_MS = 30 * 60 * 1000;
 /** Show a copy's progress on every icon of that attachment, or the plain icon again once it is over (`percent` null). */
 function show_cloud_copy(id, file_name, percent) {
   if (percent === null) cloud_copies.delete(id);
-  else cloud_copies.set(id, percent);
-  for (const control of document.querySelectorAll(`[data-attachment-action="cloud"][data-attachment-id="${CSS.escape(id)}"]`)) {
-    const label = percent === null ? t("把 {name} 转存到云盘", { name: file_name }) : t("正在转存到云盘 {percent}%", { percent });
-    control.title = label;
-    control.setAttribute("aria-label", label);
-    if (percent === null) control.removeAttribute("data-cloud-progress");
-    else control.dataset.cloudProgress = String(percent);
-  }
+  else { cloud_copies.set(id, percent); cloud_copy_failures.delete(id); }
+  refresh_cloud_copy_controls(id);
 }
 
 /**
@@ -4994,10 +5031,11 @@ async function copy_attachment_to_cloud(room_id, id, file_name) {
     return answer;
   };
   const finish = (error = null) => {
+    if (error) cloud_copy_failures.set(id, t("上次转存失败：{reason}", { reason: error.message }));
+    else cloud_copied.add(id);
     show_cloud_copy(id, file_name, null);
     if (error) notify("error", t("“{name}”转存到云盘失败：{reason}", { name: file_name, reason: error.message }));
     else {
-      cloud_copied.add(id);
       notify("info", t("“{name}”已转存到云盘", { name: file_name }));
     }
   };
@@ -5015,8 +5053,8 @@ async function copy_attachment_to_cloud(room_id, id, file_name) {
 }
 
 /**
- * Act on an attachment's "⋯" or one item of its menu: preview opens the viewer, download saves it, cloud copies it to the
- * cloud space, cloud-land lands a cloud space file in a project. Any item closes the menu.
+ * Act on an attachment's "⋯" or one item of its menu: preview opens the viewer, download saves it, cloud keeps it in the
+ * cloud drive. Any item closes the menu.
  */
 function attachment_action(event) {
   const more = event.target.closest?.("[data-attachment-more]");
@@ -5040,7 +5078,6 @@ function attachment_action(event) {
     link?.click();
     return;
   }
-  if (action === "cloud-land") { choose_landing_folder(cloud_file); return; }
   if (action === "preview") {
     const card = control.closest(".attachment-file, .attachment-media, .attachment-image")?.querySelector("[data-preview-attachment]") || control.closest("[data-preview-attachment]");
     if (card) run_action(() => preview_attachment({ ...card.dataset, room_id: card.dataset.attachmentRoom, id: card.dataset.previewAttachment }));
@@ -7501,16 +7538,6 @@ async function upload_project_via_cloud(room_id, { root, path }, file, { on_prog
 }
 
 /**
- * Land a cloud space file in a project folder; the cloud copy stays. `source` is a sent attachment (`kind` "attachment",
- * with its room) or any other file of the cloud space (`kind` "cloud_file"). Answers the landing task.
- */
-function land_in_project(room_id, { source, root, path, conflict }) {
-  const from = source.kind === "cloud_file" ? { cloud_file_id: source.id } : { attachment_room: source.room_id, attachment_id: source.id };
-  return local_launch_request("project-cloud-land", { room: room_id, ...from, root, path, ...(conflict ? { conflict } : {}),
-    token: localStorage.getItem(`discuss-access:${room_id}`) });
-}
-
-/**
  * Put a file straight into the account's cloud space, not through any room (its "U 盘"): the site reserves it, this page
  * sends it to the storage (progress, cancel by `signal`), then the site checks it is there.
  */
@@ -7591,23 +7618,6 @@ async function download_project_entry(room_id, { path, root, size }) {
     notify("warning", t("云空间暂时用不了（{reason}），改用普通下载", { reason: error.message }));
     return download_project_file(room_id, path, root);
   }
-}
-
-/**
- * Remember a cloud space file to land in a project, and open the file page: the folder is chosen there by opening it
- * and pressing "放到这里", as a copied file is pasted.
- */
-function choose_landing_folder(file) {
-  state.pending_land = { kind: file.kind === "cloud_file" ? "cloud_file" : "attachment", room_id: file.room_id || null, id: file.id,
-    file_name: file.file_name, size: Number(file.size) || 0 };
-  publish_view();
-  execute_view_action("tab", "files");
-  notify("info", t("打开要放入的文件夹，点“放到这里”"));
-}
-
-function clear_pending_land() {
-  state.pending_land = null;
-  publish_view();
 }
 
 // Upload parts: small enough for the relay's frame when the computer is reached through it, larger on the computer itself.
@@ -9994,7 +10004,6 @@ function view_snapshot() {
     destroying: [...state.destroying.keys()], dissolving: [...state.dissolving], destructions: state.destructions, quotas: state.quotas || {}, quota_pins: state.quota_pins ?? null,
     connected: state.connected, reconnecting: state.reconnecting, rooms_loading: state.rooms_loading, observed_until: state.observed_until, resuming: state.resuming, backup_pending: Boolean(state.backup_pending), page: state.page, pages: state.pages, query: state.query,
     attachment_limit_mib: state.attachment_limit_mib, object_storage: state.object_storage, object_threshold_mib: state.object_threshold_mib || state.attachment_limit_mib,
-    pending_land: state.pending_land || null,
     attachment_drafts: state.attachment_drafts.map(item => ({ id: item.id, file_name: item.file.name, size: item.file.size, preview_url: item.preview_url, placeholder: item.placeholder || "", cloud: goes_to_object_storage(item.file) })),
     upload_status: state.upload_status, sending_message: send_queue.some(job => job.room_id === state.room?.id), sending_previews, sending_preview: sending_previews[0] || null, queueing_previews: room_queueing_previews(), queue_reading: state.queue_reading, queue_taking: [...state.queue_taking],
     failed_sends: state.failed_sends.filter(job => job.room_id === state.room?.id).map((failed) => ({ id: failed.id, ...failed.preview })),
@@ -11139,7 +11148,7 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   device: { recent_timings: () => recent_relay_times.slice(), request: device_request, pair: pair_this_device, take_scanned: take_scanned_pairing, invite: invite_device, renew: renew_this_device, forget: forget_pairing,
     label: device_label, prompt_confirm: () => state.device.prompt?.run(), prompt_cancel: () => state.device.prompt?.cancel() },
   request: request_json, rewind_plan, load_earlier_messages, load_messages_until, can_retract_message, identities: IDENTITIES, platform_identity: name => PLATFORM_IDENTITIES[name], display_name, mention_handles, mentioned_members, render_room_markdown, sources: SOURCE_LABELS,
-  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, allow_denials, set_member_adapter, reload_room_models, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, land_in_project, choose_landing_folder, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, clear_pending_land, preview_cloud_file, opened_on_this_computer, upload_project_file, download_project_file, download_project_folder, room_title, read_room_page, local_page_url, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
+  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, allow_denials, set_member_adapter, reload_room_models, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, upload_project_file, download_project_file, download_project_folder, room_title, read_room_page, local_page_url, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
   turn_label, turn_guidance, round_groups, limit_rounds, progress_speaker, brief_meta, max_message_length: MAX_MESSAGE_LENGTH, provenance: message_provenance, format_time };
 
 restore_theme();

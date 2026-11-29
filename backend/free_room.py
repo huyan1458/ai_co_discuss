@@ -741,9 +741,16 @@ def checked_quota(value):
 def save_account_quota(connection, account, quota, now):
     """Keep the latest quota one account showed; every room on this site reads the same row."""
     quota = checked_quota(quota)
+    reported_windows = quota["windows"]
     previous = connection.execute("SELECT quota FROM account_quotas WHERE account=?", (account,)).fetchone()
     if previous:
         saved = json.loads(previous["quota"])
+        reported = {(window["group"], window["kind"]) for window in reported_windows}
+        quota["windows"] = reported_windows + [
+            window for window in saved["windows"]
+            if window.get("group") and window["used"] >= 1 and window["resets_at"] > now
+            and (window["group"], window["kind"]) not in reported
+        ]
         for key in ("plan", "reset_credits"):
             if key in saved:
                 quota.setdefault(key, saved[key])
@@ -751,7 +758,7 @@ def save_account_quota(connection, account, quota, now):
         ON CONFLICT(account) DO UPDATE SET quota=excluded.quota,updated_at=excluded.updated_at""",
                        (account, json.dumps(quota, ensure_ascii=False), now))
     connection.execute("DELETE FROM account_quota_history WHERE read_at < ?", (now - QUOTA_HISTORY_SECONDS,))
-    for window in quota["windows"]:
+    for window in reported_windows:
         key = (account, window["group"], window["kind"], window["minutes"])
         latest = connection.execute("""SELECT used, resets_at FROM account_quota_history
             WHERE account=? AND group_name=? AND kind=? AND minutes=? ORDER BY id DESC LIMIT 1""", key).fetchone()

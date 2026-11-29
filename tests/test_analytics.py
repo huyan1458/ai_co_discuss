@@ -210,6 +210,7 @@ class AnalyticsTests(HostRoomTests):
         self.assertEqual({run["room_id"] for run in stopped[0]["runs"]}, {first})
         self.assertTrue(all(run["title"] for run in stopped[0]["runs"]))
         self.assertEqual(max(report["time"]["concurrency"]["points"]), report["time"]["peak"]["members"])
+        self.assertEqual(max(report["time"]["concurrency"]["room_points"]), report["time"]["peak"]["rooms"])
         workflow, = report["workflows"]
         self.assertEqual((workflow["id"], workflow["executions"], workflow["completed"], workflow["rooms"]), ("wf", 2, 2, 1))
         self.assertEqual((workflow["cards"], workflow["sub_workflows"]), ({"writer": 1, "editor": 1}, {"polish": 1}))

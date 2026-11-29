@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { detect_python } from './discussion_setup.mjs';
+import { detect_python, website_python } from './discussion_setup.mjs';
 import { t } from './i18n.mjs';
 
 const worker = fileURLToPath(new URL('./attachment_cache.py', import.meta.url));
@@ -45,11 +45,12 @@ export function drop_cache_lease({ path }) {
   try { unlinkSync(path); } catch { /* The eviction process treats absent or expired markers as inactive. */ }
 }
 
-function cache_worker(request, timeout, python_path) {
-  const executable = python_path || (python ||= detect_python());
+function cache_worker(request, timeout, executable) {
   return new Promise((done, fail) => {
-    const child = spawn(executable, [worker], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], timeout,
+    const child = spawn(executable, [worker], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
       env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+    // An executable that cannot start emits close without exit, so clear the deadline on close.
+    const deadline = setTimeout(() => child.kill(), timeout).unref();
     const invalid = () => new Error(t('附件缓存写入失败，请稍后重试'));
     let stdout = '';
     child.stdout.setEncoding('utf8').on('data', chunk => {
@@ -59,6 +60,7 @@ function cache_worker(request, timeout, python_path) {
     child.once('error', fail);
     child.stdin.on('error', fail);
     child.once('close', status => {
+      clearTimeout(deadline);
       if (status !== 0) return fail(invalid());
       try {
         const result = JSON.parse(stdout);
@@ -74,8 +76,12 @@ function cache_worker(request, timeout, python_path) {
 export async function download_cached_attachment(config, file, lease) {
   if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > ATTACHMENT_MAX_BYTES) throw new Error(t('单个附件不能超过 2 GiB'));
   const home = cache_home(config);
+  const executable = website_python(config.api_home);
   const result = await cache_worker({ home, site: config.site, room: config.room, id: file.id, metadata: file,
-    token: config.token, timeout: SOCKET_TIMEOUT_SECONDS, lease }, WORKER_LIMIT_MS);
+    token: config.token, timeout: SOCKET_TIMEOUT_SECONDS, lease }, WORKER_LIMIT_MS, executable).catch(error => {
+    if (!['ENOENT', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+    throw new Error(t('唤醒前自动下载附件失败：无法启动 Python 3.10+（{path}）。本机可运行 codiscuss setup --python PATH 指定路径；隔离的托管账号请由管理员在管理面板“概览 → 程序副本”安装或同步 Python。', { path: executable }), { cause: error });
+  });
   if (typeof result.path !== 'string' || result.cached !== true || result.size !== file.size
       || dirname(result.path) !== join(realpathSync(home), 'attachment-cache', file.id)) throw new Error(t('附件缓存写入失败，请稍后重试'));
   return result;
@@ -86,5 +92,5 @@ export function manage_attachment_cache(home, clear = false, python_path = '') {
   if (!lstatSync(join(home, 'attachment-cache'), { throwIfNoEntry: false })) {
     return { bytes: 0, files: 0, limit_bytes: CACHE_LIMIT_BYTES, ...(clear ? { freed_bytes: 0, cleared: 0, skipped: 0, failed: 0 } : {}) };
   }
-  return cache_worker({ home, action: clear ? 'clear' : 'inspect' }, MANAGE_LIMIT_MS, python_path);
+  return cache_worker({ home, action: clear ? 'clear' : 'inspect' }, MANAGE_LIMIT_MS, python_path || (python ||= detect_python()));
 }

@@ -26,6 +26,7 @@ import { t } from './i18n.js';
  * one box for everything, and the items behind it to tick one by one. Emits the whole `{ items, room_limit }`.
  */
 import { computed, ref, watch } from "vue";
+import SettingChecklistRow from "./SettingChecklistRow.vue";
 import { HOST_ITEMS, UNLIMITED_HOST_ROOM_LIMIT, normalize_host_permissions } from "../runner/host_permissions.mjs";
 
 const props = defineProps({
@@ -55,6 +56,7 @@ const unlimited = computed(() => current.value.room_limit === UNLIMITED_HOST_ROO
 // The finite limit shown while "unlimited" is ticked and restored when it is unticked.
 const finite_limit = ref(DEFAULT_FINITE_ROOM_LIMIT);
 watch(() => current.value.room_limit, (value) => { if (value !== UNLIMITED_HOST_ROOM_LIMIT) finite_limit.value = value; }, { immediate: true });
+const host_items = HOST_ITEMS.map((item) => ({ value: item, label: ITEM_TEXTS[item][0], description: ITEM_TEXTS[item][1] }));
 const all = computed(() => current.value.items.length === HOST_ITEMS.length ? true : current.value.items.length ? "indeterminate" : false);
 
 function send(items, room_limit = current.value.room_limit) {
@@ -80,33 +82,26 @@ function write_limit(value) {
 </script>
 
 <template>
-  <div class="host-permissions">
-    <UCheckbox :model-value="all" :disabled="disabled" :label="t('主持人完整权限')" :aria-label="t('主持人完整权限')"
-      :description="t('主持人自行处理问题、持续推进，按需调整成员的项目权限。')"
-      @update:model-value="send($event === true ? HOST_ITEMS : [])" />
-    <span v-if="edits.has(roomId)" class="host-saving" role="status">{{ t('保存中…') }}</span>
-    <details class="host-permission-items" :open="roomId ? open_rooms.has(roomId) : undefined" @toggle="roomId && ($event.target.open ? open_rooms.add(roomId) : open_rooms.delete(roomId))">
-      <summary>{{ t('具体权限（已选 {count} / {total}）', { count: current.items.length, total: HOST_ITEMS.length }) }}<UIcon name="i-lucide-chevron-down" /></summary>
-      <div v-for="item in HOST_ITEMS" :key="item" class="host-permission-item">
-        <UCheckbox :model-value="current.items.includes(item)" :disabled="disabled" :label="ITEM_TEXTS[item][0]" :description="ITEM_TEXTS[item][1]" @update:model-value="toggle(item, $event === true)" />
-        <div v-if="item === 'create_rooms' && current.items.includes(item)" class="host-room-limit"><span>{{ t('最多新建') }}</span>
-          <UInput type="number" size="xs" :min="1" :model-value="unlimited ? finite_limit : current.room_limit" :disabled="disabled || unlimited" :aria-label="t('主持人最多新建的房间数')" @update:model-value="write_limit" /><span>{{ t('个房间') }}</span>
-          <UCheckbox :model-value="unlimited" :disabled="disabled" :label="t('不限')" :aria-label="t('主持人新建房间数不限')" :ui="{ root: 'items-center' }" @update:model-value="send(current.items, $event ? UNLIMITED_HOST_ROOM_LIMIT : finite_limit)" />
-        </div>
+  <!-- One box for everything above the shared check list of the items, the same list as every such row on the room page. -->
+  <SettingChecklistRow :items="host_items" :selected="current.items" :title="t('具体权限（已选 {count} / {total}）', { count: current.items.length, total: HOST_ITEMS.length })"
+    :disabled="disabled" indent :open="roomId ? open_rooms.has(roomId) : undefined" @toggle="roomId && ($event ? open_rooms.add(roomId) : open_rooms.delete(roomId))" @update:selected="send">
+    <template #head>
+      <UCheckbox :model-value="all" :disabled="disabled" :label="t('主持人完整权限')" :aria-label="t('主持人完整权限')"
+        :description="t('主持人自行处理问题、持续推进，按需调整成员的项目权限。')"
+        @update:model-value="send($event === true ? HOST_ITEMS : [])" />
+      <span v-if="edits.has(roomId)" class="host-saving">{{ t('保存中…') }}</span>
+    </template>
+    <template #item="{ item, checked }">
+      <div v-if="item.value === 'create_rooms' && checked" class="host-room-limit"><span>{{ t('最多新建') }}</span>
+        <UInput type="number" size="xs" :min="1" :model-value="unlimited ? finite_limit : current.room_limit" :disabled="disabled || unlimited" :aria-label="t('主持人最多新建的房间数')" @update:model-value="write_limit" /><span>{{ t('个房间') }}</span>
+        <UCheckbox :model-value="unlimited" :disabled="disabled" :label="t('不限')" :aria-label="t('主持人新建房间数不限')" :ui="{ root: 'items-center' }" @update:model-value="send(current.items, $event ? UNLIMITED_HOST_ROOM_LIMIT : finite_limit)" />
       </div>
-    </details>
-  </div>
+    </template>
+  </SettingChecklistRow>
 </template>
 
 <style scoped>
-.host-permissions { display: grid; gap: 6px; position: relative; }
 .host-saving { position: absolute; right: 0; top: 0; font-size: 12px; color: var(--ui-text-muted); }
-.host-permission-items { margin-left: 26px; }
-.host-permission-items > summary { display: inline-flex; align-items: center; gap: 4px; color: var(--channel-accent); font-size: 12px; cursor: pointer; list-style: none; user-select: none; }
-.host-permission-items > summary::-webkit-details-marker { display: none; }
-.host-permission-items > summary > span { width: 13px; height: 13px; transition: transform .15s; }
-.host-permission-items[open] > summary > span { transform: rotate(180deg); }
-.host-permission-item { margin-top: 8px; }
 .host-room-limit { display: flex; align-items: center; gap: 6px; margin: 6px 0 0 26px; color: var(--ui-text-muted); font-size: 12px; }
 .host-room-limit :deep(input) { width: 64px; }
 </style>

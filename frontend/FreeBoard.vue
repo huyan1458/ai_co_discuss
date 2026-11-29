@@ -37,6 +37,9 @@ const ACCESS_LABELS = { runner: t('本机唤醒'), manual: t('手动接入') };
 const TASK_PREVIEW_LENGTH = 90;
 const room = computed(() => view.value.room);
 const free = computed(() => room.value.free || {});
+// A room opened for the first time holds only its directory entry until the site answers: the rail shows placeholders
+// in the loaded layout instead of an empty room ("暂无成员", no host) that turns into its members a moment later (#16963).
+const read = computed(() => Array.isArray(room.value.members));
 // While an external user is in, the conservative mode reads every woken member as temporarily read-only, or paused
 // when its software cannot be confined (external-guests.js member_protection).
 const guest_state = use_guest_state(bridge, () => (view.value.access?.can_manage && !view.value.share ? room.value?.id : "")).state;
@@ -220,6 +223,7 @@ async function continue_chain(chain_id, rounds) {
 
 const status = computed(() => {
   if (room.value.archived) return { tone: "neutral", title: t('已存档'), detail: "" };
+  if (!read.value) return { tone: "neutral", title: "", detail: "" };
   const working = (free.value.members || []).filter(busy);
   if (working.some((member) => member.execution?.stale)) return { tone: "error", title: t('执行失联'), detail: t('停止未确认，可在成员菜单中停止后重发') };
   const undeliverable = working.find((member) => member.pending && member.adopt_error && !LIVE.includes(member.execution?.status));
@@ -466,13 +470,13 @@ watch(() => room.value.id, () => { starting.value = false; });
 
 <template>
   <div ref="board" class="progress-board is-docked">
-    <header class="pb-header"><strong>{{ discussion ? t('讨论进度') : t('房间') }}</strong><span class="pb-mode">{{ host ? t('{value1} 主持', { value1: bridge.display_name(host.name) }) : t('无主持人') }}</span></header>
+    <header class="pb-header"><strong>{{ discussion ? t('讨论进度') : t('房间') }}</strong><span class="pb-mode"><USkeleton v-if="!read" class="inline-block h-3 w-16 align-middle" />{{ !read ? "" : host ? t('{value1} 主持', { value1: bridge.display_name(host.name) }) : t('无主持人') }}</span></header>
     <GuestPresence variant="rail" />
     <ProgressBoard v-if="discussion" />
     <section v-else class="pb-status" :class="`is-${status.tone}`" :aria-label="t('房间状态')">
       <div class="pb-status-line"><span class="pb-dot"></span>
         <UPopover :content="{ side: 'bottom', align: 'start', sideOffset: 6, collisionPadding: 12 }">
-          <button type="button" class="pb-status-trigger" :title="status.detail || status.title"><strong role="status">{{ status.title }}</strong><UIcon name="i-lucide-chevron-down" aria-hidden="true" /></button>
+          <button type="button" class="pb-status-trigger" :title="status.detail || status.title"><strong role="status"><USkeleton v-if="!read" class="inline-block h-3 w-10 align-middle" />{{ status.title }}</strong><UIcon name="i-lucide-chevron-down" aria-hidden="true" /></button>
           <template #content>
             <div class="pb-status-popover">
               <p class="pb-popover-note">{{ status.detail || status.title }}</p>
@@ -487,7 +491,9 @@ watch(() => room.value.id, () => { starting.value = false; });
             </div>
           </template>
         </UPopover>
-        <UDropdownMenu v-if="view.access?.can_manage && !room.archived && status.continue_chain" :items="continue_actions" :content="{ align: 'end' }" :ui="{ content: 'channel-menu' }">
+        <!-- Unread yet: whether this slot holds "全部停止" or "继续" is unknown, so it holds a placeholder (#16982). -->
+        <USkeleton v-if="!read && view.access?.can_manage && !room.archived" class="pb-primary-slot rounded-md" aria-hidden="true" />
+        <UDropdownMenu v-else-if="view.access?.can_manage && !room.archived && status.continue_chain" :items="continue_actions" :content="{ align: 'end' }" :ui="{ content: 'channel-menu' }">
           <UButton :label="t('继续')" icon="i-lucide-play" size="xs" color="success" variant="soft" class="pb-primary-slot pb-continue-chain" :title="status.detail" :loading="Boolean(continuing)" :disabled="Boolean(continuing)" />
         </UDropdownMenu>
         <UButton v-else-if="view.access?.can_manage && !room.archived" :label="t('全部停止')" size="xs" color="error" variant="soft" class="pb-primary-slot pb-stop-all" :title="status.title === t('处理中') ? t('停止所有成员正在做的工作，并取消还没投递的请求；发新消息即重新开始') : status.title"
@@ -540,6 +546,10 @@ watch(() => room.value.id, () => { starting.value = false; });
           </MemoBlock>
         </template>
       </SpeakingOrder>
+      <ul v-if="!read" class="pb-members" aria-hidden="true">
+        <li v-for="row in room.member_count ?? 1" :key="row" class="pb-member"><USkeleton class="size-6 rounded-full" />
+          <div class="pb-member-body"><div class="pb-member-name"><USkeleton class="inline-block h-3 w-20 align-middle" /></div><div class="pb-member-model"><USkeleton class="inline-block h-2.5 w-24 align-middle" /></div><div class="pb-member-status"><USkeleton class="inline-block h-2.5 w-12 align-middle" /></div></div></li>
+      </ul>
       <ul v-if="ended_externals.length" class="pb-ended-members" :aria-label="t('已离开的外部专家')">
         <li v-for="member in ended_externals" :key="member.id" class="pb-member is-away is-locatable" @click="select_ended(member.name, $event)">
           <UAvatar :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="xs" class="channel-avatar" :class="bridge.identities[member.name]?.style" />
@@ -558,7 +568,7 @@ watch(() => room.value.id, () => { starting.value = false; });
         <UButton icon="i-lucide-messages-square" :label="t('开启讨论')" size="sm" color="neutral" variant="outline" class="pb-action pb-restart" :title="t('由主持人推进成员轮流发言，到上限或结束时停止')" :disabled="!can_start" @click="starting = true" />
         <UButton icon="i-lucide-target" :label="t('开启 Goal')" size="sm" color="neutral" variant="outline" class="pb-action pb-restart" :title="t('主持人持续推进一个目标：房间空闲时自动接着做，直到完成、卡住或你结束')" :disabled="!can_start" @click="goal_dialog = true" />
       </div>
-      <p v-if="!can_start" class="pb-free-note">{{ t('开启讨论或 Goal 需要一位由本机唤醒的 AI 主持人。') }}</p>
+      <p v-if="read && !can_start" class="pb-free-note">{{ t('开启讨论或 Goal 需要一位由本机唤醒的 AI 主持人。') }}</p>
     </section>
     <section v-if="has_history" class="pb-actions pb-history-actions" :aria-label="t('共识与讨论记录')"><UButton icon="i-lucide-history" :label="t('共识与讨论记录')" size="sm" color="neutral" variant="outline" class="pb-action pb-action-block" @click="emit('history')" /></section>
     <LinkedRooms />

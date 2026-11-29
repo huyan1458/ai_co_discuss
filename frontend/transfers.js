@@ -44,7 +44,7 @@ function remember() {
   try {
     // Only IDs and names: never links or credentials. `source` says which site route follows a site-run task.
     const kept = transfers.rows.filter((row) => row.status === "queued" || row.status === "running")
-      .map(({ name, kind, task_id, source }) => ({ name, kind, ...(task_id ? { task_id } : {}), ...(source ? { source } : {}) }));
+      .map(({ name, kind, size, task_id, source }) => ({ name, kind, ...(size ? { size } : {}), ...(task_id ? { task_id } : {}), ...(source ? { source } : {}) }));
     localStorage.setItem(STORE_KEY, JSON.stringify(kept));
   } catch { /* Storage may be disabled; the list still works for this page. */ }
 }
@@ -97,7 +97,7 @@ function queue(job) {
  *
  * Args:
  *   name: what the row shows. kind: "drive" (upload to the cloud drive), "project" (large upload into a project),
- *     "prepare" (download preparation), "land" (into a project), "copy" (to the cloud space).
+ *     "prepare" (download preparation), "copy" (kept in the cloud drive).
  *   run: async ({ signal, progress(share), task(task_id) }) => result; `task` records a background task to follow
  *     after a reload. options: { parallel (three at a time with automatic retries), retries, browser (made by this
  *     page, so it cannot survive a reload), cancellable (defaults to `browser`), done(result, id),
@@ -105,9 +105,9 @@ function queue(job) {
  * Returns:
  *   The row's ID.
  */
-export function add_transfer(name, kind, run, { parallel = false, retries = parallel ? RETRIES : 0, browser = false, cancellable = browser, done, failed } = {}) {
+export function add_transfer(name, kind, run, { parallel = false, retries = parallel ? RETRIES : 0, browser = false, cancellable = browser, size = 0, done, failed } = {}) {
   const id = `transfer-${Date.now()}-${++serial}`;
-  transfers.rows.unshift({ id, name, kind, progress: 0, status: "queued", error: "", browser, task_id: "", cancel: null, retry: null });
+  transfers.rows.unshift({ id, name, kind, size: Number(size) || 0, progress: 0, status: "queued", error: "", browser, task_id: "", cancel: null, retry: null });
   remember();
   queue({ id, run, parallel, retries, cancellable, done, failed });
   return id;
@@ -179,10 +179,10 @@ export function resume_transfers(bridge, follow = (item, progress) => follow_sav
   for (const item of Array.isArray(saved) ? saved : []) {
     if (typeof item?.name !== "string") continue;
     if (!item.task_id) {
-      transfers.rows.push({ id: `transfer-${Date.now()}-${++serial}`, name: item.name, kind: item.kind, progress: 0, status: "interrupted", error: "", browser: true });
+      transfers.rows.push({ id: `transfer-${Date.now()}-${++serial}`, name: item.name, kind: item.kind, size: Number(item.size) || 0, progress: 0, status: "interrupted", error: "", browser: true });
       continue;
     }
-    add_transfer(item.name, item.kind, async ({ progress, task }) => { task(item.task_id, item.source || null); return follow(item, progress); });
+    add_transfer(item.name, item.kind, async ({ progress, task }) => { task(item.task_id, item.source || null); return follow(item, progress); }, { size: item.size });
   }
   remember();
 }
@@ -201,7 +201,7 @@ export function take_transfer(event) {
   const detail = event?.detail;
   if (!detail || typeof detail.run !== "function" || typeof detail.name !== "string") return;
   detail.accepted = true;
-  add_transfer(detail.name, detail.kind || "copy", detail.run, { done: detail.done, failed: detail.failed });
+  add_transfer(detail.name, detail.kind || "copy", detail.run, { size: detail.size, done: detail.done, failed: detail.failed });
 }
 
 if (typeof document !== "undefined") document.addEventListener("discuss:transfer", take_transfer);

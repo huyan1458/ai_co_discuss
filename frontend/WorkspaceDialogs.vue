@@ -188,6 +188,7 @@ function destruction_label(item) {
   const count = item.count ?? 0;
   const labels = { messages: () => t("消息 {count} 条", { count }), private_chats: () => t("私聊 {count} 条", { count }),
     attachments: () => t("附件 {count} 个", { count }), database: () => t("数据库中的删除残留"),
+    cloud_temporary: () => t("云上临时文件：已删除 {deleted} 个，待清理 {pending} 个", { deleted: item.deleted_count ?? 0, pending: item.pending_count ?? 0 }),
     sessions: () => t("{software} 的 AI 会话记录 {count} 个", { software: software_label(item.adapter), count }),
     runtime_files: () => t("运行文件与草稿"), kept_sessions: () => t("沿用你原有的会话，或与其他房间共用的会话 {count} 个", { count }),
     software_stores: () => t("{software} 自身共用的索引与数据库（未改动）", { software: software_label(item.adapter) }),

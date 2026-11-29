@@ -89,6 +89,24 @@ async function toggle_autostart() {
   finally { busy.value = ""; }
 }
 
+// Hosting is switched on here, not by installing it; it cannot be turned off while hosted accounts exist.
+const hosting_confirming = ref(false);
+const hosting_accounts = computed(() => (state.value.accounts || []).length);
+const hosting_locked = computed(() => Boolean(state.value.hosting) && hosting_accounts.value > 0);
+const hosting_note = computed(() => {
+  if (!state.value.hosting_available) return t('托管服务只支持 Windows');
+  if (hosting_locked.value) return t('现有 {value1} 个托管账号，先删除托管账号才能关闭', { value1: hosting_accounts.value });
+  return t('开启后可以给别人开托管账号：“账号”页可新建托管账号，概览显示托管账号入口与程序副本');
+});
+
+async function toggle_hosting() {
+  hosting_confirming.value = false;
+  busy.value = "hosting";
+  try { const { hosting } = await call("hosting", { on: !state.value.hosting }); notify("info", hosting ? t('托管服务已开启') : t('托管服务已关闭')); await reload(); }
+  catch (failure) { notify("error", failure.message); await reload(); }
+  finally { busy.value = ""; }
+}
+
 onMounted(() => check());
 // The header's refresh asks npm again rather than reusing the hourly answer.
 watch(refreshed, () => check(true));
@@ -166,6 +184,17 @@ watch(refreshed, () => check(true));
       </div>
 
       <div class="panel-row">
+        <div class="panel-tile"><UIcon name="i-lucide-users" /></div>
+        <div class="panel-main">
+          <div class="panel-title">{{ t('托管服务') }}</div>
+          <span class="panel-sub hosting-note" :title="hosting_note">{{ hosting_note }}</span>
+        </div>
+        <div class="panel-side">
+          <USwitch :model-value="Boolean(state.hosting)" :loading="busy === 'hosting'" :disabled="Boolean(busy) || !state.hosting_available || hosting_locked" :aria-label="t('托管服务')" @update:model-value="hosting_confirming = true" />
+        </div>
+      </div>
+
+      <div class="panel-row">
         <div class="panel-tile"><UIcon name="i-lucide-languages" /></div>
         <div class="panel-main">
           <!-- Bilingual so someone who cannot read the current language still finds it. -->
@@ -187,6 +216,16 @@ watch(refreshed, () => check(true));
     </template>
   </UModal>
 
+  <UModal :open="hosting_confirming" :title="state.hosting ? t('关闭托管服务') : t('开启托管服务')" @update:open="(open) => !open && (hosting_confirming = false)">
+    <template #body>
+      <p class="panel-note"><UIcon name="i-lucide-info" />{{ t('本机网站会重启，进行中的执行会中断，重启后自动续跑。') }}</p>
+      <div class="panel-form-foot">
+        <button type="button" class="panel-button is-plain" @click="hosting_confirming = false">{{ t('取消') }}</button>
+        <button type="button" class="panel-button is-primary" @click="toggle_hosting">{{ state.hosting ? t('关闭并重启') : t('开启并重启') }}</button>
+      </div>
+    </template>
+  </UModal>
+
   <UModal :open="Boolean(report)" :title="report?.ok ? t('已更新到 v{value1}', { value1: report?.version }) : t('更新失败')" :dismissible="false" @update:open="(open) => !open && reload_page()">
     <template #body>
       <ul class="update-steps">
@@ -201,7 +240,10 @@ watch(refreshed, () => check(true));
 .runtime-row .panel-title, .version-row .panel-title { flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
 .runtime-row .panel-button, .version-row .panel-button { min-inline-size: 9rem; justify-content: center; white-space: nowrap; }
 .version-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; block-size: 3lh; }
+/* The note changes with the switch's state; a fixed height keeps the rows below in place. */
+.hosting-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; block-size: 2lh; }
 @media (max-width: 560px) {
+  .hosting-note { -webkit-line-clamp: 3; block-size: 3lh; }
   .runtime-row .panel-button, .version-row .panel-button { min-inline-size: 0; inline-size: 7.6rem; padding-inline: 5px; }
 }
 .update-steps { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; font-size: 14px; }

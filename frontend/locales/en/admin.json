@@ -416,6 +416,17 @@
   "已更新到 v{value1}": "Updated to v{value1}",
   "更新失败": "Update failed",
   "完成": "Done",
+  "托管服务": "Hosting",
+  "托管服务只支持 Windows": "Hosting is only available on Windows",
+  "现有 {value1} 个托管账号，先删除托管账号才能关闭": "{value1} hosted account(s) exist. Delete the hosted accounts before turning hosting off",
+  "开启后可以给别人开托管账号：“账号”页可新建托管账号，概览显示托管账号入口与程序副本": "Lets you create hosted accounts for other people: add them on the Account page, and Overview shows Hosted account entry and Program copies",
+  "托管服务已开启": "Hosting turned on",
+  "托管服务已关闭": "Hosting turned off",
+  "关闭托管服务": "Turn off hosting",
+  "开启托管服务": "Turn on hosting",
+  "本机网站会重启，进行中的执行会中断，重启后自动续跑。": "The local site will restart. Active runs will be interrupted and automatically resumed after restart.",
+  "关闭并重启": "Turn off and restart",
+  "开启并重启": "Turn on and restart",
   "本机（你自己）": "Local (you)",
   "管理员房间中的成员及未隔离的托管账号均使用此处登录。Claude Code 建议使用 Setup Token（一次授权，有效期一年）。": "Members in admin rooms and hosted accounts without isolation use these sign-ins. Setup Token is recommended for Claude Code (one authorization, valid for a year).",
   "{value1} 的系统提示词已保存": "System prompt saved for {value1}",
@@ -603,5 +614,7 @@
   "附件缓存（attachment-cache/）": "Attachment cache (attachment-cache/)",
   "成员读取云空间附件时下载到本机的副本，单独计算、不计入 10 GiB 数据上限；超过上限时按最久未用自动清理。": "Copies of cloud space attachments downloaded to this computer when members read them. Counted separately, not against the 10 GiB data limit; over its own limit, the least recently used are removed automatically.",
   "清空附件缓存": "Clear the attachment cache",
-  "只清掉本机下载的副本，云空间里的原件不受影响。正在使用的文件会跳过；成员下次需要时会重新下载。": "Only the copies downloaded to this computer are removed; the originals in the cloud space are not affected. Files in use are skipped, and members download them again when they next need them."
+  "只清掉本机下载的副本，云空间里的原件不受影响。正在使用的文件会跳过；成员下次需要时会重新下载。": "Only the copies downloaded to this computer are removed; the originals in the cloud space are not affected. Files in use are skipped, and members download them again when they next need them.",
+  "托管服务开关需要布尔值": "The hosting service switch requires a boolean value",
+  "托管服务正在切换，请稍后再试": "The hosting service is changing state. Try again shortly"
 }

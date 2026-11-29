@@ -48,7 +48,7 @@ const RESPONSE_MAX_BYTES = 700 * 1024;
 // The website closes the whole connection on a frame over 1 MiB, failing every request on it; a larger answer is
 // replaced by an error so only that request fails.
 const FRAME_MAX_BYTES = 1024 * 1024 - 1024;
-const ROOM_API_PATH = /^\/api\/(rooms|folders|revisions|sites|analytics|quota-usage)(\/[A-Za-z0-9_.~-]+)*(\?[A-Za-z0-9_.*~%=&,:+-]*)?$/;
+const ROOM_API_PATH = /^\/api\/(rooms|folders|revisions|sites|analytics|quota-usage|quota-pins)(\/[A-Za-z0-9_.~-]+)*(\?[A-Za-z0-9_.*~%=&,:+-]*)?$/;
 const SEARCH_API_PATH = /^\/api\/search(?:\?[A-Za-z0-9_.*~%=&,:+-]*)?$/;
 const PROJECT_CLOUD = 'project-files/cloud';
 const PROJECT_CLOUD_STATUS = /^project-files\/cloud\/[a-f0-9]{32}$/;

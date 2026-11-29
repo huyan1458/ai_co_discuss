@@ -178,6 +178,8 @@
   "MOSS · 私聊": "MOSS · Private chat",
   "MOSS · 主理人": "MOSS · Main",
   "MOSS 的窗口": "MOSS windows",
+  "收起窗口列表": "Collapse the window list",
+  "展开窗口列表": "Expand the window list",
   "每天最多委托几个房间": "Most rooms delegated per day",
   "别人让它做的大事，它新建房间交给成员去做，做完把结果发回群里。用完后改为先在群里问你；你本人的不计入。": "Bigger things others ask for, it hands to a new room and posts the result back to the group. Once used up, it asks you in the group first; yours don't count.",
   "今天已委托 {count} 个": "{count} delegated today",

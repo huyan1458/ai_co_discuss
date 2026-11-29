@@ -26,6 +26,23 @@ export const CLOUD_READONLY = ["temp", "rooms", "transfers"];
 const SPECIAL_PLACES = ["temp", "rooms", "transfers", "trash"];
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+// How much of a room's ID follows the name of its temporary files' folder, telling apart rooms of the same name.
+const ROOM_ID_SHOWN = 6;
+
+/**
+ * The name of a folder as the cloud space lists it, as `{ name, short }`: a room's folder of temporary files
+ * ("temp:<room>") has the room's current title and `short`, the first characters of its ID, shown after it in grey;
+ * a destroyed room's folder (no title left, or no room) is "已销毁的房间" (user 2026-11-29, #17054). Other folders keep
+ * their name and have no `short`.
+ */
+export function cloud_folder_label(folder) {
+  if (!String(folder?.id || "").startsWith("temp:")) return { name: folder?.name || "", short: "" };
+  const room_id = folder.room_id || "";
+  // The site marks a room destroyed (`destroyed`) when its title is gone; a file without a room has none.
+  const destroyed = Boolean(folder.destroyed) || !room_id;
+  return { name: destroyed ? t("已销毁的房间") : folder.name, short: room_id.slice(0, ROOM_ID_SHOWN) };
+}
+
 /** Whether a place of the cloud space holds temporary files: "temp", one of its room folders ("temp:<room>"), or an older site's places. */
 export const temporary_place = (place) => ["temp", "rooms", "transfers"].includes(place) || String(place || "").startsWith("temp:");
 
@@ -66,7 +83,6 @@ export function cloud_can(item, { in_trash = false, folder = false } = {}) {
     // A temporary file is not shared (user #16913): it is copied to the drive first ("转存到云盘并分享").
     share: category === "drive",
     keep: category === "room",
-    land: category !== "transfer",
   };
 }
 
@@ -306,7 +322,7 @@ export function use_cloud_drive(bridge, { confirm = ({ description }) => Promise
         // The small picture is a courtesy: a file without one shows its type icon.
         if (id) make_thumbnail(file).then((blob) => blob && bridge.save_cloud_thumbnail(id, blob)).catch(() => {});
         return answer;
-      }, { parallel: true, browser: true });
+      }, { parallel: true, browser: true, size: file.size });
     }));
     const done = results.filter((item) => item.ok).length;
     const failed = results.filter((item) => !item.ok && !item.cancelled).length;

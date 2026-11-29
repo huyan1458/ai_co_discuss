@@ -388,6 +388,7 @@ def time_stats(connection, requests, executions, bounds, now, sealed):
     members, members_at = peak_concurrent(member_spans)
     peak = {"rooms": rooms, "at": rooms_at, "members": members, "members_at": members_at}
     concurrency = concurrency_series(member_spans, start, end)
+    concurrency["room_points"] = concurrency_series(spans, start, end, concurrency["step"])["points"]
     concurrency["rooms"] = bucket_rooms(shown_spans, start, end, concurrency["step"])
     active_rooms = [room for room in room_rows.values() if room["initiated"] or room["execution_seconds"]]
     return {"folders": list(folders.values()), "rooms": active_rooms, "peak": peak, "concurrency": concurrency, "sealed_execution_seconds": counts["execution_seconds"],

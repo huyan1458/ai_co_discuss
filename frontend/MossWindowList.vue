@@ -13,8 +13,9 @@ import { locale, t } from "./i18n.js";
 
 // `tabs`: a narrow screen's top bar (Fable #16822, #16829): the same windows in the same order as one row of tabs, name
 // and state dot only (主理人 keeps MOSS's picture), "+" last; a long press asks for the full list (`all`).
-const props = defineProps({ drawer: Boolean, tabs: Boolean });
-const emit = defineEmits(["open-room", "notify-settings", "all"]);
+// `rail`: the docked column folded to pictures only (user #17004, after Discord's server rail); `toggle` asks to fold or unfold.
+const props = defineProps({ drawer: Boolean, tabs: Boolean, rail: Boolean });
+const emit = defineEmits(["open-room", "notify-settings", "all", "toggle"]);
 const { view, bridge } = inject("discussion");
 
 const EXCERPT_CHARS = 80;
@@ -139,25 +140,37 @@ async function join({ channel, group, settings, introduce }) {
     </button>
     <button type="button" class="moss-window-tab is-add" :aria-label="t('加入群')" :title="t('加入群')" @click="add_open = true"><UIcon name="i-lucide-plus" /></button>
   </nav>
-  <nav v-else class="moss-windows" :class="{ 'is-drawer': drawer }" :aria-label="t('MOSS 的窗口')">
-    <header v-if="!drawer" class="moss-windows-head"><strong>{{ t("窗口") }}</strong></header>
+  <nav v-else class="moss-windows" :class="{ 'is-drawer': drawer, 'is-rail': rail && !drawer }" :aria-label="t('MOSS 的窗口')">
+    <header v-if="!drawer" class="moss-windows-head">
+      <strong v-if="!rail">{{ t("窗口") }}</strong>
+      <button type="button" class="moss-windows-fold" :aria-expanded="!rail" :aria-label="rail ? t('展开窗口列表') : t('收起窗口列表')" :title="rail ? t('展开窗口列表') : t('收起窗口列表')" @click="emit('toggle')">
+        <UIcon :name="rail ? 'i-lucide-panel-left-open' : 'i-lucide-panel-left-close'" />
+      </button>
+    </header>
+    <!-- One row per window, as a chat app lists conversations: picture with a state lamp, name and time, the last line. -->
     <ul class="moss-windows-list">
       <li v-for="card in cards" :key="card.key">
         <button type="button" class="moss-window-card" :class="{ 'is-current': card.room && card.room.id === view.room?.id, 'is-muted': card.muted }"
-          :aria-current="card.room && card.room.id === view.room?.id ? 'page' : undefined" @click="choose(card)">
-          <span class="moss-window-card-icon"><img v-if="card.kind === 'main'" :src="card.icon" alt="" /><UIcon v-else :name="card.icon" /></span>
-          <span class="moss-window-card-body">
-            <span class="moss-window-card-top"><strong :title="card.name">{{ card.name }}</strong><time>{{ time_of(card.room) }}</time></span>
-            <span class="moss-window-card-excerpt" :title="excerpts[card.room?.id]?.text">{{ card.note || excerpts[card.room?.id]?.text || "" }}</span>
+          :aria-current="card.room && card.room.id === view.room?.id ? 'page' : undefined" :data-state="card.waiting ? 'owner' : state_of(card.room).kind"
+          :title="card.waiting ? t('{name} · 在等你答复', { name: card.name }) : t('{name} · {state}', { name: card.name, state: state_of(card.room).label })" @click="choose(card)">
+          <!-- A group shows the first character of its name, so folded pictures can be told apart. -->
+          <span class="moss-window-card-icon"><img v-if="card.kind === 'main'" :src="card.icon" alt="" /><span v-else-if="card.kind === 'group'" class="moss-window-card-initial" aria-hidden="true">{{ [...card.name][0] }}</span><UIcon v-else :name="card.icon" /><i class="moss-window-card-lamp" aria-hidden="true"></i></span>
+          <span v-if="!rail || drawer" class="moss-window-card-body">
+            <span class="moss-window-card-top"><strong>{{ card.name }}</strong><time>{{ time_of(card.room) }}</time></span>
             <span class="moss-window-card-foot">
-              <span class="moss-window-card-state" :data-kind="state_of(card.room).kind"><span class="pb-dot"></span>{{ state_of(card.room).label }}</span>
+              <span class="moss-window-card-excerpt">{{ card.note || excerpts[card.room?.id]?.text || state_of(card.room).label }}</span>
               <span v-if="card.waiting" class="moss-window-card-waiting">{{ t("在等你答复") }}</span>
-              <span v-if="card.kind === 'group'" class="moss-window-card-usage">{{ card.usage }}</span>
+              <span v-else-if="card.kind === 'group'" class="moss-window-card-usage">{{ card.usage }}</span>
             </span>
           </span>
         </button>
       </li>
-      <li class="moss-windows-add"><button type="button" class="moss-window-add" @click="add_open = true"><UIcon name="i-lucide-plus" />{{ t("加入群") }}</button></li>
+      <li>
+        <button type="button" class="moss-window-card is-add" :aria-label="t('加入群')" :title="rail && !drawer ? t('加入群') : undefined" @click="add_open = true">
+          <span class="moss-window-card-icon"><UIcon name="i-lucide-plus" /></span>
+          <span v-if="!rail || drawer" class="moss-window-card-add">{{ t("加入群") }}</span>
+        </button>
+      </li>
     </ul>
   </nav>
   <MossJoinGroup v-model:open="add_open" @confirm="join" @notify-settings="emit('notify-settings')" />
@@ -175,35 +188,46 @@ async function join({ channel, group, settings, introduce }) {
 
 <style scoped>
 .moss-windows { display: flex; flex-direction: column; min-height: 0; height: 100%; }
-/* As tall as the page's top bar, the heading on the same line as the page title. */
-.moss-windows-head { display: flex; align-items: flex-start; flex-shrink: 0; height: var(--channel-topbar-height, 56px); padding: 17px 16px 0; border-bottom: 1px solid var(--channel-edge-panel, var(--ui-border-muted)); }
+/* A compact heading whose text sits on the page title's line (54px, centred), with the fold button at its end. */
+.moss-windows-head { display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; height: 54px; padding: 0 8px 0 16px; }
 .moss-windows-head > strong { color: var(--ui-text-highlighted); font-size: 14px; }
-.moss-windows-list { display: grid; align-content: start; gap: 4px; flex: 1; min-height: 0; margin: 0; padding: 8px; overflow-y: auto; list-style: none; }
+.moss-windows-fold { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 7px; color: var(--ui-text-muted); }
+.moss-windows-fold > :deep(svg) { width: 16px; height: 16px; }
+@media (hover: hover) { .moss-windows-fold:hover { background: color-mix(in srgb, var(--ui-text) 8%, transparent); color: var(--ui-text-highlighted); } }
+.moss-windows-list { display: grid; align-content: start; gap: 2px; flex: 1; min-height: 0; margin: 0; padding: 4px 8px 8px; overflow-y: auto; list-style: none; }
 .moss-windows.is-drawer .moss-windows-list { padding: 4px 0 8px; overflow: visible; }
-/* Every card the same height whatever it carries: three fixed lines, the missing ones left blank (§12.2). */
-.moss-window-card { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 10px; width: 100%; height: 74px; padding: 9px 10px; border-radius: 10px; text-align: left; transition: background .12s; }
-@media (hover: hover) { .moss-window-card:hover { background: color-mix(in srgb, var(--ui-bg-accented) 55%, transparent); } }
-.moss-window-card.is-current { background: color-mix(in srgb, var(--ui-bg-accented) 85%, transparent); }
+/* Every row the same height whatever it carries: picture, then two fixed lines (name and time; last line and its end). */
+.moss-window-card { position: relative; display: grid; grid-template-columns: 36px minmax(0, 1fr); align-items: center; gap: 10px; width: 100%; height: 56px; padding: 0 10px; border-radius: 8px; text-align: left; transition: background .12s; }
+@media (hover: hover) { .moss-window-card:hover { background: color-mix(in srgb, var(--ui-text) 6%, transparent); } }
+.moss-window-card.is-current { background: color-mix(in srgb, var(--ui-text) 10%, transparent); }
 .moss-window-card.is-muted { opacity: .55; }
-.moss-window-card-icon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: color-mix(in srgb, var(--ui-text) 7%, transparent); color: var(--ui-text-muted); }
-.moss-window-card-icon > img { width: 24px; height: 24px; object-fit: contain; }
-.moss-window-card-icon > :deep(svg) { width: 15px; height: 15px; }
-.moss-window-card-body { display: grid; grid-template-rows: 20px 18px 18px; min-width: 0; }
+.moss-window-card-icon { position: relative; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: color-mix(in srgb, var(--ui-text) 9%, transparent); color: var(--ui-text-muted); }
+.moss-window-card-icon > img { width: 30px; height: 30px; object-fit: contain; }
+.moss-window-card-icon > :deep(svg) { width: 17px; height: 17px; }
+.moss-window-card-initial { color: var(--ui-text-toned); font-size: 15px; font-weight: 600; line-height: 1; }
+/* The state lamp on the picture's corner: grey idle, accent working, amber waiting on you, red failed. */
+.moss-window-card-lamp { position: absolute; right: -1px; bottom: -1px; width: 11px; height: 11px; border: 2px solid var(--moss-windows-bg, var(--ui-bg)); border-radius: 50%; background: var(--ui-text-dimmed); }
+.moss-window-card[data-state="running"] .moss-window-card-lamp { background: var(--channel-accent, var(--ui-primary)); }
+.moss-window-card:is([data-state="awaiting"], [data-state="waiting_user"], [data-state="owner"]) .moss-window-card-lamp { background: var(--ui-warning); }
+.moss-window-card[data-state="failed"] .moss-window-card-lamp { background: var(--ui-error); }
+.moss-window-card-body { display: grid; grid-template-rows: 20px 18px; min-width: 0; }
 .moss-window-card-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .moss-window-card-top > strong { flex: 1; min-width: 0; overflow: hidden; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .moss-window-card-top > time { flex-shrink: 0; color: var(--ui-text-dimmed); font-size: 11px; font-variant-numeric: tabular-nums; }
-.moss-window-card-excerpt { min-width: 0; overflow: hidden; color: var(--ui-text-muted); font-size: 12px; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
 .moss-window-card-foot { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--ui-text-dimmed); font-size: 11px; white-space: nowrap; }
-.moss-window-card-state { display: inline-flex; align-items: center; gap: 5px; }
-.moss-window-card-state[data-kind="running"] { color: var(--channel-accent, var(--ui-primary)); }
-.moss-window-card-state:is([data-kind="awaiting"], [data-kind="waiting_user"]) { color: var(--ui-warning); }
-.moss-window-card-state[data-kind="failed"] { color: var(--ui-error); }
-.moss-window-card-state > .pb-dot { --lamp: currentColor; }
-/* Only while a question waits (#16043); the usage keeps its place at the end of the line either way. */
-.moss-window-card-waiting { min-width: 0; overflow: hidden; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--ui-warning) 16%, transparent); color: var(--ui-warning); text-overflow: ellipsis; }
-.moss-window-card-usage { flex-shrink: 0; margin-left: auto; font-variant-numeric: tabular-nums; }
-.moss-window-add { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 40px; border: 1px dashed var(--ui-border); border-radius: 10px; color: var(--ui-text-muted); font-size: 13px; }
-@media (hover: hover) { .moss-window-add:hover { border-color: var(--ui-border-accented); color: var(--ui-text-highlighted); } }
+.moss-window-card-excerpt { flex: 1; min-width: 0; overflow: hidden; color: var(--ui-text-muted); font-size: 12px; line-height: 18px; text-overflow: ellipsis; }
+/* Only while a question waits (#16043); it takes the usage's place at the end of the line. */
+.moss-window-card-waiting { flex-shrink: 0; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--ui-warning) 16%, transparent); color: var(--ui-warning); }
+.moss-window-card-usage { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+/* 加入群 is one more row, its picture a dashed ring. */
+.moss-window-card.is-add { color: var(--ui-text-muted); font-size: 13px; }
+.moss-window-card.is-add > .moss-window-card-icon { border: 1px dashed var(--ui-border-accented); background: none; }
+@media (hover: hover) { .moss-window-card.is-add:hover { color: var(--ui-text-highlighted); } }
+/* Folded: pictures only, centred in a 60px rail; the open window is marked by a bar on the rail's edge. */
+.moss-windows.is-rail .moss-windows-head { justify-content: center; padding: 0; }
+.moss-windows.is-rail .moss-windows-list { justify-items: center; gap: 6px; padding: 4px 0 8px; }
+.moss-windows.is-rail .moss-window-card { grid-template-columns: 36px; width: 48px; height: 48px; padding: 0 6px; border-radius: 12px; }
+.moss-windows.is-rail .moss-window-card.is-current::before { content: ""; position: absolute; left: -6px; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0; background: var(--ui-text-highlighted); }
 /* The tab row: scrolls sideways, no bar, each tab one line; the dot says idle, working or waiting on you. */
 .moss-window-tabs { display: flex; align-items: center; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
 .moss-window-tabs::-webkit-scrollbar { display: none; }

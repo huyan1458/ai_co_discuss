@@ -76,7 +76,7 @@ async function save() {
       </button>
       <template #content>
         <div class="prompts-settings">
-          <p class="fine-print prompts-note" :title="blocked_reason || undefined">{{ unavailable ? blocked_reason : t('排在成员的专属提示词之前，下次唤醒起生效；手动启动和外部成员不带。不修改各软件自己的 CLAUDE.md、AGENTS.md。') }}</p>
+          <p v-if="unavailable" class="fine-print">{{ blocked_reason }}</p>
           <div v-for="row in rows" :key="row.key" class="prompts-row">
             <span>{{ row.label }}</span>
             <USkeleton v-if="!loaded && !unavailable" class="h-4 w-2/3" />
@@ -103,7 +103,6 @@ async function save() {
 .prompts-header > :last-child { align-self: center; color: var(--ui-text-dimmed); }
 .prompts-settings { display: grid; gap: 6px; padding-top: 10px; }
 .prompts-settings .fine-print { margin: 0 0 4px; }
-.prompts-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; block-size: 4lh; overflow: hidden; }
 .prompts-row { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; align-items: center; gap: 10px; color: var(--ui-text-dimmed); font-size: 12px; }
 .prompts-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prompts-row p { margin: 0; overflow: hidden; color: var(--ui-text); text-overflow: ellipsis; white-space: nowrap; }

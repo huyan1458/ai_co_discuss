@@ -48,7 +48,7 @@ export function account_quota(view, account) {
 /**
  * Only the windows that bind a model, where the software keeps a quota per group of models (agy's Gemini group and its
  * Claude and GPT group): the groups listing the model, with any window that names no models. Unchanged when the model
- * is unknown or no group lists it.
+ * is unknown; where no group lists it, the windows that list other models are left out.
  */
 export function for_model(quota, model) {
   const id = String(model || '').toLowerCase();
@@ -58,7 +58,9 @@ export function for_model(quota, model) {
   // the model's family (`gemini` in "Gemini Models") is taken.
   const family = (item) => Boolean(item.group) && item.group.toLowerCase().includes(id.split(/[-_.]/)[0]);
   const fits = windows.some(listed) ? listed : windows.some(family) ? family : null;
-  if (!id || !fits) return quota;
+  if (!id) return quota;
+  // No group fits: a window that lists other models (Claude's Fable limit for an Opus member, #17070) is left out.
+  if (!fits) return { ...quota, windows: windows.filter((item) => !item.models?.length) };
   return { ...quota, windows: windows.filter((item) => (!item.models?.length && !item.group) || fits(item)) };
 }
 

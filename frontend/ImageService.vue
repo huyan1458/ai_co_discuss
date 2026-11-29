@@ -8,6 +8,7 @@
  */
 import { computed, inject, nextTick, onMounted, reactive, ref, watch } from "vue";
 import RosterAdd from "./RosterAdd.vue";
+import SettingToggleRow from "./SettingToggleRow.vue";
 import { t } from './i18n.js';
 
 const props = defineProps({ enabled: { type: Boolean, default: false }, disabled: { type: Boolean, default: false }, compact: { type: Boolean, default: false } });
@@ -102,13 +103,10 @@ function remove() {
 
 <template>
   <div class="image-service" :class="{ 'is-compact': compact }">
-    <div v-if="compact" class="image-row">
-      <UCheckbox :model-value="enabled" :disabled="disabled || Boolean(unavailable)" :label="t('开启')" :aria-label="t('本房间开启生图')"
-        :title="unavailable ? t('需连接本机服务：{value1}', { value1: unavailable }) : undefined" @update:model-value="toggle" />
-      <span class="image-summary" :class="enabled && `is-${status.tone}`" :title="summary"><i v-if="enabled" aria-hidden="true" />{{ summary }}</span>
-      <UButton v-if="enabled && !disabled && !unavailable" :icon="editing ? 'i-lucide-chevron-up' : 'i-lucide-settings-2'" :label="editing ? t('收起') : t('设置')" size="xs" color="neutral" variant="ghost"
-        :aria-expanded="editing" :aria-label="t('设置生图服务')" @click="editing ? editing = false : open_settings()" />
-    </div>
+    <!-- In the room's settings the switch row is the shared setting row; the settings card opens below it here. -->
+    <SettingToggleRow v-if="compact" :enabled="enabled" :editing="editing" :summary="summary" :tone="status.tone" :disabled="disabled || Boolean(unavailable)"
+      :label="t('本房间开启生图')" :title="unavailable ? t('需连接本机服务：{value1}', { value1: unavailable }) : undefined" :settings-label="t('设置生图服务')"
+      @update:enabled="toggle" @update:editing="$event ? open_settings() : editing = false" />
     <div v-else>
       <p class="image-title">{{ t('生图') }}<UBadge size="xs" variant="soft" class="image-badge">{{ t('图片模型') }}</UBadge><small>{{ t('可选') }}</small></p>
       <p class="image-description">{{ t('接入图片模型，房间里的成员都能按需出图、改图，图片随回答发出；按张计费。') }}</p>
@@ -165,14 +163,6 @@ function remove() {
 .image-service { display: flex; flex-direction: column; gap: 10px; padding-top: 14px; border-top: 1px solid var(--ui-border-muted); }
 /* In the room's settings the row sits in its own cell, so it needs no top rule. */
 .image-service.is-compact { padding-top: 0; border-top: 0; }
-.image-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
-/* Switch and 设置 on top, the summary below as the row's help line, like the other room settings. */
-.image-row { flex-wrap: wrap; justify-content: space-between; row-gap: 4px; min-height: 28px; }
-.image-summary { order: 1; flex: 1 0 100%; min-width: 0; color: var(--ui-text-muted); font-size: 12px; line-height: 1.6; }
-.image-summary > i { display: inline-block; width: 6px; height: 6px; margin: 0 6px 1px 0; vertical-align: middle; border-radius: 50%; background: var(--ui-text-dimmed); }
-.image-summary.is-ready { color: var(--ui-text-toned); }
-.image-summary.is-ready > i { background: var(--ui-success, #3fb27f); }
-.image-summary.is-warn > i { background: var(--ui-warning, #e0a33a); }
 /* In the room's settings the expanded settings are a plain panel the width of the row, not a square card in a slot. */
 .is-compact .image-cards { grid-template-columns: minmax(0, 420px); }
 .is-compact .image-slot { padding: 0; border: 0; }

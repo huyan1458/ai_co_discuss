@@ -238,9 +238,11 @@ watch(() => {
 
 const ARCHIVE_HOUR_MS = 3_600_000;
 /** When a room set to archive itself will do so, or '' when it is kept (user 2026-11-29, #16823). */
+/** Whole hours left before a room archives itself, at least 1. */
+const archive_hours = (room) => Math.max(1, Math.ceil((Date.parse(room.archive_from || room.created_at) + room.archive_after_days * 24 * ARCHIVE_HOUR_MS - Date.now()) / ARCHIVE_HOUR_MS));
 function archive_hint(room) {
   if (!room.archive_after_days || room.archived || room.pinned) return "";
-  const hours = Math.max(1, Math.ceil((Date.parse(room.archive_from || room.created_at) + room.archive_after_days * 24 * ARCHIVE_HOUR_MS - Date.now()) / ARCHIVE_HOUR_MS));
+  const hours = archive_hours(room);
   return t("约 {count} 小时后自动存档（有新消息会重新计时）；重命名或在菜单点“保留房间”即不再存档", { count: hours });
 }
 
@@ -355,6 +357,29 @@ function hidden_waiting(folder) {
   const visible = new Set(visible_rooms(folder));
   return top_rooms(folder).filter((room) => !visible.has(room)).reduce((sum, room) => sum + count(room), 0);
 }
+/**
+ * The lamp for rooms a closed folder or "show more" hides, children included: the most pressing state among them, as on a
+ * folded parent, breathing while any of them runs. Blue is left out: a room never opened on this device would keep the
+ * lamp lit (user #17028).
+ */
+function hidden_lamp(list) {
+  let best = null;
+  let running = false;
+  const visit = (room) => {
+    const state = row_attention(room);
+    running ||= room_running(room);
+    if (state && state.kind !== "new" && attention_rank(state) > attention_rank(best)) best = state;
+    (children.value.get(room.id) || []).forEach(visit);
+  };
+  list.forEach(visit);
+  if (!best) return running ? { kind: "running", label: t("进行中"), running } : null;
+  return { ...best, running };
+}
+/** The lamp on a folder's show-more control, null when nothing is folded behind it. */
+function hidden_list_lamp(folder) {
+  const visible = new Set(visible_rooms(folder));
+  return hidden_lamp(top_rooms(folder).filter((room) => !visible.has(room)));
+}
 /** The label of a folder's show-more control, empty when the folder has nothing to fold. */
 function list_toggle_label(folder) {
   if (manual_order.value || top_rooms(folder).length <= ROOM_BATCH_COUNT) return "";
@@ -375,9 +400,9 @@ function toggle_room_list(folder) {
 function folder_head(folder, index) {
   const items = folder.id ? folder_actions(folder, index) : [];
   const head = { items, collapsed: !folder_open(folder.id), active: view.value.room?.folder_id === folder.id,
-    creating: view.value.directory_pending.includes("create-room"), running: !folder_open(folder.id) && folder.rooms.some((room) => room_running(room)),
+    creating: view.value.directory_pending.includes("create-room"), lamp: folder_open(folder.id) ? null : hidden_lamp(top_rooms(folder)),
     waiting: folder_open(folder.id) ? 0 : folder.rooms.filter((room) => room.waiting_user_since > 0).length };
-  head.key = JSON.stringify([folder, head.collapsed, head.active, head.creating, head.running, head.waiting, items.map((group) => group.map((item) => [item.label, item.disabled]))]);
+  head.key = JSON.stringify([folder, head.collapsed, head.active, head.creating, head.lamp, head.waiting, items.map((group) => group.map((item) => [item.label, item.disabled]))]);
   return head;
 }
 // Folders stay as the user left them. Opening a room whose folder is closed opens that folder once; nothing is ever
@@ -562,7 +587,7 @@ function actions(room) {
     ...(room.parent_room_id && !moss_rooms.value.has(room.parent_room_id) ? [room.detached
       ? { label: t("放回父房间"), icon: "i-lucide-corner-down-right", onSelect: () => act("manage_channel", { id: room.id, action: "detach", detached: false }) }
       : { label: t("设为独立房间"), icon: "i-lucide-corner-up-left", onSelect: () => act("manage_channel", { id: room.id, action: "detach", detached: true }) }] : []),
-    ...(room.archive_after_days && !room.archived ? [{ label: t("保留房间"), icon: "i-lucide-hourglass", onSelect: () => act("manage_channel", { id: room.id, action: "auto-archive", days: 0 }) }] : []),
+    ...(room.archive_after_days && !room.archived ? [{ label: room.pinned ? t("保留房间") : t("保留房间（{count} 小时后存档）", { count: archive_hours(room) }), icon: "i-lucide-hourglass", onSelect: () => act("manage_channel", { id: room.id, action: "auto-archive", days: 0 }) }] : []),
     { label: room.pinned ? t("取消固定") : t("固定房间"), icon: room.pinned ? "i-lucide-pin-off" : "i-lucide-pin", disabled: view.value.directory_pending.includes(`pin:${room.id}`), onSelect: () => act("manage_channel", { id: room.id, action: "pin", pinned: !room.pinned }) },
   ], [
     { label: room.archived ? t("恢复房间") : t("存档房间"), icon: room.archived ? "i-lucide-archive-restore" : "i-lucide-archive", disabled: view.value.archive_pending.includes(room.id) || (!room.archived && room.pinned), onSelect: () => emit("manage", { room, action: room.archived ? "restore" : "archive" }) },
@@ -587,6 +612,7 @@ function actions(room) {
       </button>
       <div class="channel-directory-actions">
         <UTooltip :text="t('新建文件夹')"><UButton icon="i-lucide-folder-plus" color="neutral" variant="ghost" size="xs" :aria-label="t('新建文件夹')" :disabled="view.directory_pending.includes('create-folder')" @click="emit('create-folder')" /></UTooltip>
+        <UTooltip :text="t('新建房间')"><UButton icon="i-lucide-plus" color="neutral" variant="ghost" size="xs" :aria-label="t('新建房间')" :disabled="view.directory_pending.includes('create-room')" @click="emit('create', null)" /></UTooltip>
         <UDropdownMenu :items="directory_actions" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu channel-directory-menu' }"><UButton icon="i-lucide-ellipsis" :aria-label="t('房间目录选项')" :title="t('排列、导入与导出')" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
         <input ref="import_input" type="file" accept=".zip,.json" multiple hidden :aria-label="t('选择房间备份')" @change="choose_imports">
       </div>
@@ -603,7 +629,7 @@ function actions(room) {
        <MemoBlock v-if="folder.id" :deps="[head.key]">
        <UContextMenu :items="head.items" :ui="{ content: 'channel-menu channel-topic-menu' }">
        <div class="channel-folder-row" :class="{ active: head.collapsed && head.active }">
-       <button class="channel-folder-heading" data-drop-folder data-drag-handle type="button" :disabled="folder.pending" :aria-label="folder.name" :aria-expanded="!head.collapsed" :title="t('拖动文件夹排序；上下方向键移动')" @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_folder', { id: folder.order_id, direction: -1 })" @keydown.down.prevent="act('move_folder', { id: folder.order_id, direction: 1 })" @click="toggle_folder(folder.id)"><UIcon :name="head.collapsed ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'" /><UIcon name="i-lucide-folder" /><span class="channel-folder-name">{{ folder.name }}</span><small v-if="head.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: head.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: head.waiting }) }}</span><span aria-hidden="true">{{ head.waiting }}</span></small><i v-if="head.running && !folder.pending" class="channel-room-running" :title="t('正在执行')" /><small v-else-if="folder.pending" class="channel-directory-count" aria-hidden="true">{{ t('保存中') }}</small></button>
+       <button class="channel-folder-heading" data-drop-folder data-drag-handle type="button" :disabled="folder.pending" :aria-label="folder.name" :aria-expanded="!head.collapsed" :title="t('拖动文件夹排序；上下方向键移动')" @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_folder', { id: folder.order_id, direction: -1 })" @keydown.down.prevent="act('move_folder', { id: folder.order_id, direction: 1 })" @click="toggle_folder(folder.id)"><UIcon :name="head.collapsed ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'" /><UIcon name="i-lucide-folder" /><span class="channel-folder-name">{{ folder.name }}</span><small v-if="head.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: head.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: head.waiting }) }}</span><span aria-hidden="true">{{ head.waiting }}</span></small><small v-if="head.lamp && !folder.pending" class="channel-directory-count channel-room-attention" :data-attention="head.lamp.kind" :data-running="head.lamp.running || undefined" :title="head.lamp.label"><span class="sr-only">{{ head.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else-if="folder.pending" class="channel-directory-count" aria-hidden="true">{{ t('保存中') }}</small></button>
         <div class="channel-folder-actions">
           <UTooltip :text="t('在{name}中新建房间', { name: folder.name })"><UButton icon="i-lucide-plus" :aria-label="t('在{name}中新建房间', { name: folder.name })" :disabled="folder.pending || head.creating" size="xs" color="neutral" variant="ghost" @click="emit('create', folder.id ? folder : null)" /></UTooltip>
           <UDropdownMenu :items="head.items" :content="{ align: 'start', side: 'bottom', sideOffset: 6 }" :ui="{ content: 'channel-menu channel-topic-menu' }"><UButton icon="i-lucide-ellipsis" :aria-label="t('管理文件夹 {name}', { name: folder.name })" :title="t('文件夹选项')" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
@@ -630,7 +656,7 @@ function actions(room) {
       </UContextMenu>
       </template>
       </MemoBlock>
-      <button v-if="list_toggle_label(folder)" type="button" class="channel-room-more" @click="toggle_room_list(folder)">{{ list_toggle_label(folder) }}<small v-for="count in [hidden_waiting(folder)]" v-show="count" :key="count" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count })"><span class="sr-only">{{ t("{count} 个房间在等你", { count }) }}</span><span aria-hidden="true">{{ count }}</span></small></button>
+      <button v-if="list_toggle_label(folder)" type="button" class="channel-room-more" @click="toggle_room_list(folder)">{{ list_toggle_label(folder) }}<small v-for="count in [hidden_waiting(folder)]" v-show="count" :key="count" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count })"><span class="sr-only">{{ t("{count} 个房间在等你", { count }) }}</span><span aria-hidden="true">{{ count }}</span></small><small v-for="lamp in [hidden_list_lamp(folder)]" v-show="lamp" :key="lamp?.kind" class="channel-room-time channel-room-attention" :data-attention="lamp?.kind" :data-running="lamp?.running || undefined" :title="lamp?.label"><span class="sr-only">{{ lamp?.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small></button>
       <div v-if="view.creating_room && (view.creating_room.folder_id || '') === folder.id" class="channel-room-row channel-room-creating" :class="{ active: view.creating_room.opened && !view.room?.id }" role="status" :aria-label="t('正在创建：{name}', { name: view.creating_room.title })">
         <span aria-hidden="true"></span>
         <span class="channel-room-select"><span>{{ view.creating_room.title }}</span><UIcon name="i-lucide-loader-circle" class="animate-spin" /></span>

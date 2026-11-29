@@ -11,7 +11,7 @@ test('room-owned reasons carry source templates while replies and truncated text
 });
 import { DatabaseSync } from 'node:sqlite';
 import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readdirSync, rmdirSync, rmSync, unlinkSync, existsSync, readFileSync, symlinkSync, utimesSync } from 'node:fs';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -22,6 +22,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { listen_local } from './local_port.mjs';
 import { DiscussionStore, load_config, service_drafts, validate_config } from '../runner/discussion_runner.mjs';
 import { slash_insertion } from '../runner/slash_names.mjs';
@@ -536,6 +537,45 @@ test('woken messages bring their attachments: local copies by placeholder, image
   const reused = free_task_files(config, { name: 'Claude' }, execution, {}, { attachments: next });
   assert.match(reused.prompt, /large\.png：已在 .+large\.png/);
   assert.equal(reused.images.length, 1, 'the reused cloud copy is not inlined into the model prompt');
+});
+
+test('hosted wake-up and CLI use the instance Python even when it is not on PATH', async t => {
+  const { detect_python } = await import('../runner/discussion_setup.mjs');
+  const { instance_home } = await import('../gateway/gateway.mjs');
+  const { config } = task_fixture(t);
+  const home = config.api_home = instance_home(join(config.directory, 'owner'), 'alice');
+  const empty_path = join(config.directory, 'empty-path');
+  mkdirSync(empty_path);
+  mkdirSync(home, { recursive: true });
+  const settings = join(home, 'local-settings.json');
+  writeFileSync(settings, JSON.stringify({ python: detect_python() }));
+  const bytes = Buffer.from('hosted attachment');
+  const file = { id: 'a'.repeat(32), file_name: 'answer.pdf', size: bytes.length, storage: 'object', stored: true };
+  const server = createServer((request, response) => {
+    if (request.url === '/object') return response.end(bytes);
+    if (request.url.endsWith('/content?link=1')) return response.end(JSON.stringify({ url: config.site + '/object', size: bytes.length }));
+    return response.end(JSON.stringify({ attachments: [file] }));
+  });
+  await listen_local(server);
+  t.after(() => server.close());
+  config.site = `http://127.0.0.1:${server.address().port}`;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'path'));
+  const run = args => promisify(execFile)(process.execPath, args, { cwd: empty_path, timeout: 15_000,
+    env: { ...env, PATH: empty_path, DISCUSS_SERVICE_HOME: home, CODISCUSS_LANG: 'zh-CN' }, windowsHide: true });
+  const cli = await run([fileURLToPath(new URL('../runner/codiscuss.mjs', import.meta.url)), 'attachment', '--help']);
+  assert.match(cli.stdout, /attachment/);
+  const preload = ['--input-type=module', '--eval', `
+    import { request_attachments } from ${JSON.stringify(new URL('../runner/free_runner.mjs', import.meta.url).href)};
+    const [file] = await request_attachments(JSON.parse(process.argv[1]), { id: 4, requests: [{ message_id: 9 }] });
+    console.log(JSON.stringify(file));
+  `, JSON.stringify(config)];
+  const downloaded = JSON.parse((await run(preload)).stdout);
+  assert.equal(downloaded.path, join(home, 'attachment-cache', file.id, file.file_name));
+  assert.deepEqual(readFileSync(downloaded.path), bytes);
+  writeFileSync(settings, JSON.stringify({ python: join(empty_path, 'missing-python') }));
+  const unavailable = JSON.parse((await run(preload)).stdout);
+  assert.equal(unavailable.path, '');
+  assert.match(unavailable.error, /唤醒前自动下载附件失败.*概览 → 程序副本/);
 });
 
 test('attachment cache admin CLI reports and clears only the selected account', async t => {
@@ -1729,6 +1769,34 @@ test('Claude 2.1.332 quota errors in stream-json report the reset time without r
   assert.ok(Number.isSafeInteger(reset_at) && reset_at > before);
   const time = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Los_Angeles', hour: '2-digit', minute: '2-digit' });
   assert.equal(time.format(new Date(reset_at * 1000)), '04:10');
+});
+
+test('Claude model quota errors add a dated weekly window without confusing account limits', async t => {
+  const { session_usage } = await import('../runner/adapters/index.mjs');
+  const { clock_reset_at } = await import('../runner/adapters/common.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'claude-model-quota-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const now = Date.parse('2026-11-29T10:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const log_path = join(home, 'claude.log');
+  const resets = 'Dec 3, 5pm (America/Los_Angeles)';
+  const reset_at = Date.parse('2026-12-04T01:00:00Z') / 1000;
+  const window = { kind: 'seven_day', minutes: 10080, used: 1, resets_at: reset_at, group: 'Fable', models: ['claude-fable', 'fable'] };
+  const quota_error = name => ({ type: 'assistant', is_api_error_message: true, error: 'rate_limit',
+    message: { content: [{ type: 'text', text: `You've hit your ${name} limit · resets ${resets}` }] } });
+  for (const name of ['Fable', 'Fable weekly']) {
+    writeFileSync(log_path, JSON.stringify(quota_error(name)));
+    assert.deepEqual(session_usage('claude', 'model-quota-fixture', { home, log_path })?.account.windows, [window]);
+  }
+  for (const name of ['5-hour', 'weekly']) {
+    writeFileSync(log_path, JSON.stringify(quota_error(name)));
+    assert.equal(session_usage('claude', 'model-quota-fixture', { home, log_path }), null);
+  }
+  assert.equal(clock_reset_at('Dec 3 at 5pm (America/Los_Angeles)', now), reset_at);
+  assert.equal(clock_reset_at('Dec 3 at 5pm', now), new Date(2026, 11, 3, 17).getTime() / 1000);
+  assert.equal(clock_reset_at('Feb 30, 5pm (America/Los_Angeles)', now), 0);
+  assert.equal(clock_reset_at('Jan 2, 5pm (America/Los_Angeles)', Date.parse('2026-12-31T12:00:00Z')),
+    Date.parse('2027-01-03T01:00:00Z') / 1000);
 });
 
 test('agy lists the background work its tool steps show and ends it as the steps and the result say (1.5.16 shapes)', async t => {

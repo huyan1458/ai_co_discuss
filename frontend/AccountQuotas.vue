@@ -12,8 +12,9 @@ import { computed, inject, ref } from "vue";
 import { t } from "./i18n.js";
 import { cell_text, line_age, ordered_lines, PINNED_LINES, quota_lines, reset_time, time_zone } from "./quota.js";
 
-// `ring` (phones, #16430, #16432): a button in the message box's tool row, two coloured rings for the first account in
-// the owner's order (outer 7d, inner 5h), a dot when another account runs low; the same table opens on a tap.
+// `ring` (phones, #16430, #16432): a button in the message box's tool row, two coloured rings (outer 7d, inner 5h) for
+// each pinned line in the owner's order, as the desktop line shows them (#17091; a balance has no ring), and a dot when
+// an account not shown runs low; the same table opens on a tap.
 const props = defineProps({ pill: Boolean, ring: Boolean, account: { type: String, default: "" } });
 const { view, bridge } = inject("discussion");
 const lines = computed(() => quota_lines(view.value).filter((line) => !props.account || line.account === props.account));
@@ -32,9 +33,9 @@ const arc = (radius, window) => {
   const length = 2 * Math.PI * radius;
   return `${length * Math.min(Number.isFinite(window?.used) ? window.used : 0, 1)} ${length}`;
 };
-const first = computed(() => ordered.value[0] || null);
-const others_low = computed(() => ordered.value.slice(1).reduce((worst, line) => (worst === "error" || line.level === "error") ? "error" : worst || line.level, ""));
-const ring_label = computed(() => first.value ? t("账号额度：{value1}", { value1: line_text(first.value) }) : t("账号额度"));
+const ringed = computed(() => pinned.value.filter((line) => !line.balance));
+const others_low = computed(() => ordered.value.filter((line) => !ringed.value.includes(line)).reduce((worst, line) => (worst === "error" || line.level === "error") ? "error" : worst || line.level, ""));
+const ring_label = computed(() => ringed.value.length ? t("账号额度：{value1}", { value1: ringed.value.map(line_text).join("，") }) : t("账号额度"));
 const level_of = (window) => (window?.used >= 1 ? "error" : window?.used >= 0.8 ? "warn" : "");
 const reset_title = (window) => (window?.resets_at ? t("{time} 重置", { time: reset_time(window.resets_at) }) : undefined);
 const reset_short = (window) => (window?.resets_at ? reset_time(window.resets_at) : "");
@@ -76,8 +77,8 @@ function move_by_key(line, step) {
 <template>
   <UPopover v-if="(pill || ring) && lines.length" :content="{ side: 'top', align: ring ? 'start' : 'end', sideOffset: 6 }">
     <button v-if="ring" type="button" class="account-quota-ring" :aria-label="ring_label">
-      <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
-        <template v-for="(window, place) in { outer: first?.seven, inner: first?.five }" :key="place">
+      <svg v-for="line in ringed" :key="line.key" viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
+        <template v-for="(window, place) in { outer: line.seven, inner: line.five }" :key="place">
           <circle class="account-quota-ring-track" cx="9" cy="9" :r="RING[place]" :class="{ 'is-open': window?.open }" />
           <circle v-if="Number.isFinite(window?.used)" class="account-quota-ring-fill" :class="level_of(window) && `is-${level_of(window)}`" cx="9" cy="9" :r="RING[place]"
             :stroke-dasharray="arc(RING[place], window)" transform="rotate(-90 9 9)" />
@@ -104,25 +105,31 @@ function move_by_key(line, step) {
         <table class="account-quota-table">
           <thead><tr><th v-if="can_order" /><th>{{ t("账号") }}</th><th>5h</th><th>7d</th></tr></thead>
           <tbody @pointermove="move_drag" @pointerup="finish_drag()" @pointercancel="finish_drag(true)">
-            <tr v-for="(line, index) in shown" :key="line.key" :data-quota-line="line.key"
-              :class="{ 'is-dragging': dragging === line.key, 'is-fold': index === PINNED_LINES - 1 && shown.length > PINNED_LINES }">
-              <td v-if="can_order" class="account-quota-handle">
-                <button type="button" :aria-label="t('{value1}，第 {value2} 位；拖动或用上下方向键调整顺序', { value1: line_name(line), value2: index + 1 })"
-                  @pointerdown.prevent="start_drag(line, $event)" @keydown.up.prevent="move_by_key(line, -1)" @keydown.down.prevent="move_by_key(line, 1)"><UIcon name="i-lucide-grip-vertical" /></button>
-              </td>
-              <th scope="row">
-                <span>{{ line.name }}</span><small v-if="line.group">{{ short_group(line.group) }}</small>
-                <UIcon v-if="line_age(line)" name="i-lucide-clock-3" class="account-quota-age" :title="line_age(line)" :aria-label="line_age(line)" />
-              </th>
-              <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
-              <template v-else>
-                <td v-for="window in [line.five, line.seven]" :key="window === line.five ? 'five' : 'seven'" :title="reset_title(window)">
-                  <strong :class="level_of(window) && `is-${level_of(window)}`">{{ cell_text(window) }}</strong>
-                  <small v-if="reset_short(window)">{{ reset_short(window) }}</small>
-                  <span v-if="Number.isFinite(window?.used)" class="account-quota-bar"><i :class="level_of(window) && `is-${level_of(window)}`" :style="{ width: `${Math.min(window.used, 1) * 100}%` }" /></span>
-                </td>
-              </template>
-            </tr>
+            <template v-for="(line, index) in shown" :key="line.key">
+              <tr :data-quota-line="line.key"
+                :class="{ 'is-dragging': dragging === line.key }">
+                  <td v-if="can_order" class="account-quota-handle">
+                    <button type="button" :aria-label="t('{value1}，第 {value2} 位；拖动或用上下方向键调整顺序', { value1: line_name(line), value2: index + 1 })" :title="t('拖动调整顺序')"
+                      @pointerdown.prevent="start_drag(line, $event)" @keydown.up.prevent="move_by_key(line, -1)" @keydown.down.prevent="move_by_key(line, 1)"><UIcon name="i-lucide-grip-vertical" /></button>
+                  </td>
+                  <th scope="row">
+                    <span>{{ line.name }}</span><small v-if="line.group">{{ short_group(line.group) }}</small>
+                    <UIcon v-if="line_age(line)" name="i-lucide-clock-3" class="account-quota-age" :title="line_age(line)" :aria-label="line_age(line)" />
+                  </th>
+                  <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
+                  <template v-else>
+                    <td v-for="window in [line.five, line.seven]" :key="window === line.five ? 'five' : 'seven'" :title="reset_title(window)">
+                      <strong :class="level_of(window) && `is-${level_of(window)}`">{{ cell_text(window) }}</strong>
+                      <small v-if="reset_short(window)">{{ reset_short(window) }}</small>
+                      <span v-if="Number.isFinite(window?.used)" class="account-quota-bar"><i :class="level_of(window) && `is-${level_of(window)}`" :style="{ width: `${Math.min(window.used, 1) * 100}%` }" /></span>
+                    </td>
+                  </template>
+                </tr>
+              <!-- Where the lines under the message box end, said in words on the rule itself (Fable #17035). -->
+              <tr v-if="index === PINNED_LINES - 1 && shown.length > PINNED_LINES" class="account-quota-divider" aria-hidden="true">
+                <td :colspan="can_order ? 4 : 3"><span>{{ t("以上显示在输入框下方") }}</span></td>
+              </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -159,18 +166,21 @@ function move_by_key(line, step) {
 .account-quota-name { color: var(--ui-text-muted); }
 .account-quota-legend { color: var(--ui-text-dimmed); }
 .account-quota-pill b { font-weight: 400; }
-.account-quota-pill b.is-warn, .account-quota-table .is-warn { color: var(--ui-warning); }
-.account-quota-pill b.is-error, .account-quota-table .is-error { color: var(--ui-error); }
+/* Muted with grey so the limits stay quiet beside the text (#17092): the calm green most, amber and red a little. */
+:root { --quota-ok: color-mix(in oklab, var(--ui-success) 55%, var(--ui-text-dimmed)); --quota-warn: color-mix(in oklab, var(--ui-warning) 75%, var(--ui-text-dimmed));
+  --quota-error: color-mix(in oklab, var(--ui-error) 80%, var(--ui-text-dimmed)); }
+.account-quota-pill b.is-warn, .account-quota-table .is-warn { color: var(--quota-warn); }
+.account-quota-pill b.is-error, .account-quota-table .is-error { color: var(--quota-error); }
 @media (pointer: coarse) { .account-quota-pill { min-height: 32px; } }
 /* The phone's button: outer ring 7d, inner 5h, green while there is room, amber from 80%, red when used up; a dashed
    track where there is no such limit. 32px to tap, like the icons beside it. */
-.account-quota-ring { position: relative; display: inline-grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: none; cursor: pointer; }
+.account-quota-ring { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 32px; height: 32px; padding: 0 7px; border: 0; border-radius: 8px; background: none; cursor: pointer; }
 .account-quota-ring:hover, .account-quota-ring[aria-expanded="true"] { background: var(--ui-bg-elevated); }
 .account-quota-ring-track { fill: none; stroke: var(--ui-border-accented); stroke-width: 2px; }
 .account-quota-ring-track.is-open { stroke-dasharray: 1.5 2; }
-.account-quota-ring-fill { fill: none; stroke: var(--ui-success); stroke-width: 2px; stroke-linecap: round; }
-.account-quota-ring-fill.is-warn { stroke: var(--ui-warning); }
-.account-quota-ring-fill.is-error { stroke: var(--ui-error); }
+.account-quota-ring-fill { fill: none; stroke: var(--quota-ok); stroke-width: 2px; stroke-linecap: round; }
+.account-quota-ring-fill.is-warn { stroke: var(--quota-warn); }
+.account-quota-ring-fill.is-error { stroke: var(--quota-error); }
 .account-quota-ring > .context-meter-dot { position: absolute; top: 6px; right: 5px; }
 /* The panel: one table, one line per account (#16200). */
 .account-quota-panel { width: min(380px, 100vw - 24px); padding: 10px 12px; font-size: 12px; line-height: 18px; color: var(--ui-text-muted); }
@@ -184,7 +194,11 @@ function move_by_key(line, step) {
 .account-quota-table thead th { padding: 0 8px 4px 0; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 500; text-align: left; }
 .account-quota-table tbody tr > * { position: relative; padding: 5px 8px 6px 0; border-top: 1px solid var(--ui-border); vertical-align: middle; white-space: nowrap; }
 /* The rule under the third line is all the hint the order needs (#16876): above it is what shows under the box. */
-.account-quota-table tbody tr.is-fold > * { border-bottom: 1px dashed var(--ui-text-dimmed); }
+/* A dashed rule after the third line with its meaning written on it, centred (#17027, #17035). */
+.account-quota-table tbody tr.account-quota-divider > td { position: relative; height: 14px; padding: 0; border-top: 0; text-align: center; }
+.account-quota-divider td::before { content: ""; position: absolute; top: 50%; right: 0; left: 0; border-top: 1px dashed var(--ui-text-dimmed); }
+.account-quota-divider span { position: relative; padding: 0 6px; background: var(--ui-bg-elevated, var(--ui-bg)); color: var(--ui-text-dimmed); font-size: 10.5px; }
+.account-quota-table tbody tr.account-quota-divider + tr > * { border-top: 0; }
 .account-quota-table tbody tr.is-dragging > * { background: var(--ui-bg-elevated); }
 .account-quota-table tbody th { font-weight: 500; text-align: left; color: var(--ui-text); }
 .account-quota-table tbody th small { margin-left: 5px; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 400; }
@@ -195,8 +209,8 @@ function move_by_key(line, step) {
 /* The bar is a 2px rule along the cell's foot, not a layer of its own. */
 .account-quota-bar { position: absolute; right: 8px; bottom: 2px; left: 0; height: 2px; overflow: hidden; border-radius: 1px; background: var(--ui-border); }
 .account-quota-bar i { display: block; height: 100%; background: var(--ui-text-dimmed); }
-.account-quota-bar i.is-warn { background: var(--ui-warning); }
-.account-quota-bar i.is-error { background: var(--ui-error); }
+.account-quota-bar i.is-warn { background: var(--quota-warn); }
+.account-quota-bar i.is-error { background: var(--quota-error); }
 .account-quota-table .account-quota-handle { width: 1%; padding-right: 4px; }
 .account-quota-handle button { display: inline-grid; place-items: center; width: 18px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--ui-text-dimmed); cursor: grab; touch-action: none; }
 .account-quota-handle button:hover, .account-quota-handle button:focus-visible { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); }

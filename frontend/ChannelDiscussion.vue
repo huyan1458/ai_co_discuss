@@ -1087,6 +1087,8 @@ const recipient_hint = computed(() => {
     // The prompt already says 给 MOSS 发消息; the line below speaks only when sending would queue (#15598).
     return busy ? t('{value1} 正忙，这条先排队；可在排队项上插话或打断', { value1: t("MOSS") }) : "";
   }
+  // Until the room is read its members are unknown, not absent: say nothing rather than "只作留言" (#16982).
+  if (!Array.isArray(room.value?.members)) return "";
   const named_group = (aliases) => aliases.some((alias) => MENTION_PATTERN(alias).test(draft_prose.value));
   if (free.value && named_group(SEQUENTIAL_ALIASES)) return t('依次发给 {value1}，前一位结束后下一位开始', { value1: in_turn(free_members.value).map((member) => bridge.display_name(member.name)).join(" → ") });
   if (free.value && named_group(ALL_ALIASES)) return t('发给 {value1}', { value1: free_members.value.map((member) => bridge.display_name(member.name)).join("、") });
@@ -3246,11 +3248,13 @@ watch(() => view.value.sending_preview?.id, (id) => {
   sent_position = { id };
   gesture_window.value = null;
   prepend_anchor = null;
-  // Sending is the reader's own move to the end; a scroll of theirs still settling no longer holds the transcript.
-  release_reader();
   if (document.documentElement.dataset.motion === "off") send_entry.jump(1);
   else { send_entry.jump(0); send_entry.set(1); }
+  // The glide is queued before release_reader's track_scroll: run first, that check found the new card already pushing
+  // the end more than FOLLOW_TAIL_THRESHOLD away and turned following off, so the send never reached the end (#17032).
   follow_messages(true);
+  // Sending is the reader's own move to the end; a scroll of theirs still settling no longer holds the transcript.
+  release_reader();
 });
 // Applied after the DOM update and before paint, so the saved card never shows a frame at full opacity.
 watch(() => view.value.messages, (messages) => {

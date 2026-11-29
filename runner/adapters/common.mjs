@@ -748,28 +748,41 @@ export function query_catalog(profile, args, reader, options = {}) {
 
 /**
  * The Unix second of the next time a usage limit resets, from a clock time as a software writes it ("3pm",
- * "2:30pm (America/Los_Angeles)", "15:00"), in its named time zone or this computer's; 0 when the text is not such a
+ * "2:30pm (America/Los_Angeles)", "Dec 3 at 5pm"), in its named time zone or this computer's; 0 when the text is not such a
  * time. For the `reset_at` of a `quota` failure (`on_failure(reason, {failure_class, resets, reset_at})`), so the room
  * holds the member until then instead of a fixed while.
  */
 export function clock_reset_at(text, now = Date.now()) {
-  const match = /^\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([A-Za-z_]+(?:\/[A-Za-z_+-]+)*)\))?\s*$/i.exec(String(text || ''));
+  const match = /^\s*(?:(?<month>[A-Za-z]+)\s+(?<day>\d{1,2})(?:,|\s+at)?\s+)?(?<hours>\d{1,2})(?::(?<minutes>\d{2}))?\s*(?<half>am|pm)?\s*(?:\((?<zone>[A-Za-z_]+(?:\/[A-Za-z_+-]+)*)\))?\s*$/i.exec(String(text || ''));
   if (!match) return 0;
-  let hour = Number(match[1]);
-  const minute = Number(match[2] || 0), half = match[3]?.toLowerCase();
-  if (half ? hour < 1 || hour > 12 : hour > 23) return 0;
+  const { month, day, hours, minutes, half: meridiem, zone: named_zone } = match.groups;
+  let hour = Number(hours);
+  const minute = Number(minutes || 0), half = meridiem?.toLowerCase();
+  if (minute > 59 || (half ? hour < 1 || hour > 12 : hour > 23)) return 0;
   if (half) hour = hour % 12 + (half === 'pm' ? 12 : 0);
-  const zone = match[4] || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const zone = named_zone || Intl.DateTimeFormat().resolvedOptions().timeZone;
   let parts;
   try { parts = zone_parts(now, zone); } catch { return 0; }
-  for (const day of [0, 1]) {
-    const wall = Date.UTC(parts.year, parts.month - 1, parts.day + day, hour, minute);
+  const date = month ? reset_date(month, Number(day), parts) : { ...parts, month: parts.month - 1 };
+  if (!date) return 0;
+  for (const offset of month ? [0] : [0, 1]) {
+    const wall = Date.UTC(date.year, date.month, date.day + offset, hour, minute);
     // The zone's offset at that wall time, read back from the zone itself (daylight saving included).
     const guess = wall - zone_offset(wall, zone);
     const at = wall - zone_offset(guess, zone);
     if (at > now) return Math.floor(at / 1000);
   }
   return 0;
+}
+
+function reset_date(name, day, today) {
+  const months = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+  const key = name.toLowerCase();
+  const month = months.findIndex(full => key === full || key === full.slice(0, 3));
+  if (month < 0 || day < 1) return null;
+  const year = month + 1 < today.month - 6 ? today.year + 1 : today.year;
+  const date = new Date(Date.UTC(year, month, day));
+  return date.getUTCMonth() === month ? { year, month, day } : null;
 }
 
 function zone_parts(instant, zone) {

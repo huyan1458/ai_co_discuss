@@ -663,26 +663,18 @@ export async function room_cloud_upload(home, raw) {
     size: input.size, name: input.name, content_type: input.content_type || 'application/octet-stream', submission_id: input.submission_id });
 }
 
-/** Start landing a verified inbound reservation, attachment or account cloud file. */
+/** Start landing a verified inbound reservation at its saved destination. */
 export async function room_cloud_land(home, raw) {
   const { input, config } = await member_room_context(home, { ...raw, room_id: raw.room });
-  const { task_id, attachment_id, attachment_room, attachment_grant, cloud_file_id, conflict } = input;
+  const { task_id, conflict } = input;
   const request = { site: input.site, room: input.room_id, token: input.token };
-  const valid_id = id => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id);
-  const ids = [task_id, attachment_id, cloud_file_id].filter(id => id !== undefined);
-  if (ids.length !== 1 || !valid_id(ids[0]) || !attachment_id && attachment_room != null
-      || conflict != null && !['replace', 'keep_both'].includes(conflict)) throw expert_failure('invalid_cloud_land', '云空间取回请求无效');
-  const cross_room = attachment_id && attachment_room != null && attachment_room !== input.room_id;
-  const needs_grant = cross_room || cloud_file_id;
-  if (cross_room && (typeof attachment_room !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(attachment_room))
-      || needs_grant && (typeof attachment_grant !== 'string' || !/^[a-f0-9]{64}$/.test(attachment_grant)))
-    throw Object.assign(expert_failure('cloud_attachment_room', '需要管理员登录'), { http_status: 403, details: {} });
-  const original = task_id ? read_cloud_inbound(home, { ...request, task_id }) : null;
-  const target = project_cloud_target(home, config, original ? original.root : input.root ?? 0, original ? original.path : input.path);
-  if (original && (original.base !== target.base || original.folder !== target.folder))
+  if (conflict != null && !['replace', 'keep_both'].includes(conflict))
+    throw expert_failure('invalid_cloud_land', '云空间上传参数无效');
+  const original = read_cloud_inbound(home, { ...request, task_id });
+  const target = project_cloud_target(home, config, original.root, original.path);
+  if (original.base !== target.base || original.folder !== target.folder)
     throw expert_failure('cloud_target_changed', '云空间上传的目标文件夹已改变');
-  return start_project_cloud(home, { ...request, target, conflict, original, inbound_id: task_id, attachment_id, cloud_file_id,
-    ...(needs_grant ? { attachment_room, attachment_grant } : {}) });
+  return start_project_cloud(home, { ...request, target, conflict, original, inbound_id: task_id });
 }
 
 /** Share only the computer's own rooms, under the same owner proof as project file reads. */

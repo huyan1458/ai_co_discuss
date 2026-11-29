@@ -1,5 +1,5 @@
 /**
- * What `codiscuss setup --hosting` does beyond turning hosting on, so a computer is ready to host accounts: the entry's
+ * What `codiscuss setup --hosting` prepares without turning hosting on: the entry's
  * port and start with the panel, the optional outside address (a Cloudflare tunnel from the owner's own domain, see
  * hosting_tunnel.mjs), starting with Windows, then a restart of the panel so it runs the entry and tunnel as set, and a
  * check that the entry answers here and outside. Safe to run again: what is already done is kept.
@@ -25,8 +25,8 @@ const PROBE_MS = 3000;
 const PROBE_TIMEOUT_MS = 10_000;
 
 /** Whether this run should set hosting up: asked for with --hosting or one of the entry's options, on Windows. */
-export function hosting_requested(options, hosting_on) {
-  return process.platform === 'win32' && hosting_on && Boolean(options.hosting || options['public-host'] || options['entry-port']);
+export function hosting_requested(options) {
+  return process.platform === 'win32' && !options['no-hosting'] && Boolean(options.hosting || options['public-host'] || options['entry-port']);
 }
 
 // What the owner checks on the Cloudflare site of the domain first: it may serve another website, and its rules apply to
@@ -74,7 +74,7 @@ export async function ask_hosting(home, options, { ask, show, interactive = Bool
  * Save the entry's settings and prepare the outside address, before the service starts. Returns { lines, issues }:
  * what was set, and what is left for the owner.
  */
-export async function configure_hosting(home, options, { interactive = Boolean(process.stdin.isTTY), say = () => {} } = {}) {
+export async function configure_hosting(home, options, { interactive = Boolean(process.stdin.isTTY), say = () => {}, already_enabled = false } = {}) {
   const lines = [], issues = [];
   const changes = { running: true };
   if (options['entry-port']) changes.port = Number(options['entry-port']);
@@ -90,9 +90,10 @@ export async function configure_hosting(home, options, { interactive = Boolean(p
     } catch (error) { issues.push(t('外网地址没有设好：{value1}', { value1: error.message })); }
   }
   const saved = save_entry_settings(home, changes);
-  lines.unshift(t('登录入口：本机 {value1} 端口，随管理面板启动', { value1: saved.port }));
+  lines.unshift(t('登录入口：本机 {value1} 端口，托管服务开启后由管理面板启动', { value1: saved.port }));
   if (!saved.tunnel && !options['public-host']) lines.push(t('未设外网地址，仅本机可访问；有托管在 Cloudflare 的域名时，加 --public-host 域名 重新运行'));
-  if (existsSync(launcher_path(home))) { set_autostart(true, home); lines.push(t('已开启登录 Windows 时自动启动')); }
+  if (!already_enabled) lines.push(t('只安装组件，启用在管理面板 → 设置 → 托管服务'));
+  else if (existsSync(launcher_path(home))) { set_autostart(true, home); lines.push(t('已开启登录 Windows 时自动启动')); }
   else issues.push(t('还没有“共议”程序，没有开启登录自启：重新运行 setup 并勾选创建桌面快捷方式'));
   return { lines, issues };
 }

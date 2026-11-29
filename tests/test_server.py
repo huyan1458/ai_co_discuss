@@ -1291,12 +1291,14 @@ class DiscussionTests(unittest.TestCase):
             "cloud": {"root": 0, "path": "素材", "kind": "folder", "purpose": "outbound"},
             "cloud-upload": {"root": 0, "path": "素材", "name": "大.zip", "size": 800,
                              "content_type": "application/zip", "submission_id": "source-01"},
-            "cloud-land": {"attachment_id": "a" * 32, "attachment_room": room, "root": 0, "path": "素材", "conflict": "keep_both"},
+            "cloud-land": {"task_id": "a" * 32, "conflict": "keep_both"},
         }
         headers = {"Content-Type": "application/json", "X-CoDiscuss-Local": "1"}
         with patch("backend.server.DiscussionHandler.local_command_result", return_value=(200, {"task_id": "receipt"})) as invoke:
             for action, fields in inputs.items():
                 body = {**fields, "room": room, "token": self.owner, "site": "https://ignored.example", "access_file": "ignored"}
+                if action == "cloud-land":
+                    body.update(attachment_id="b" * 32, cloud_file_id="c" * 32, root=1, path="ignored")
                 for interface in (f"project-files/{action}", f"project-{action}"):
                     request = Request(self.base + "/api/local/" + interface, json.dumps(body).encode(), headers)
                     with urlopen(request, timeout=5) as response:
@@ -1321,14 +1323,51 @@ class DiscussionTests(unittest.TestCase):
                 command, forwarded, _, remote = invoke.call_args.args
                 self.assertEqual(command, "project-" + action)
                 self.assertTrue(forwarded["token"])
+                self.assertEqual({key: value for key, value in forwarded.items() if key not in {"room", "site", "token"}}, fields)
                 self.assertTrue(remote)
 
-    def cloud_land_fixture(self):
+    def test_cloud_file_local_land_rejects_retired_sources_and_missing_or_invalid_receipts(self):
+        """Only an upload receipt reaches the local service; old permits have no redemption route."""
+        if self.external:
+            self.skipTest("Requires the Python local launch entry")
+        self.server.local_launch = True
+        room = self.room["id"]
+        attachment = "a" * 32
+        legacy = [
+            {"attachment_id": attachment, "attachment_room": room, "root": 0, "path": "directory"},
+            {"attachment_id": attachment, "attachment_room": "another-room"},
+            {"cloud_file_id": attachment},
+        ]
+        with patch("backend.server.DiscussionHandler.local_command_result") as invoke:
+            for fields in ({}, *legacy, {"task_id": "bad-id"}, {"task_id": 123}):
+                for route in ("project-files/cloud-land", "project-cloud-land"):
+                    status, _ = self.local_cloud_request(route, {"room": room, "token": self.owner, **fields})
+                    self.assertEqual(status, 400, (route, fields))
+            invoke.assert_not_called()
+        self.server.local_site = True
+        claim = {"attachment_room": "another-room", "attachment_id": attachment, "grant": "b" * 64}
+        retired = self.account_drive_request(f"/api/rooms/{room}/cloud-land/redeem", claim)
+        unknown = self.account_drive_request(f"/api/rooms/{room}/unknown/redeem", claim)
+        self.assertEqual(retired, unknown)
+
+    def local_cloud_request(self, route, body):
+        """Send JSON with the desktop local-entry header."""
+        request = Request(self.base + "/api/local/" + route, json.dumps(body).encode(), {
+            "Content-Type": "application/json", "X-CoDiscuss-Local": "1",
+        })
+        try:
+            response = urlopen(request, timeout=5)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.load(response)
+
+    def sent_cloud_attachment_fixture(self):
         """Create a sent COS attachment in a differently owned room, with a fake link signer."""
         objects, attempts = {}, []
         self.mock_cloud_files(objects, attempts)
         owner = uuid.uuid4().hex
-        room = self.request("/api/rooms", {"title": "云端来源", "goal": "跨房间取回"}, token=owner)[1]["id"]
+        room = self.request("/api/rooms", {"title": "云端来源", "goal": "云端附件"}, token=owner)[1]["id"]
         message = self.request(f"/api/rooms/{room}/messages",
                                {"author": "用户", "text": "已上传", "submission_id": "landing-source"}, token=owner)[1]["message"]["id"]
         identifier = uuid.uuid4().hex
@@ -1341,90 +1380,7 @@ class DiscussionTests(unittest.TestCase):
                 VALUES (?,?,?,'source.zip','application/zip',16,'','用户','landing-source',
                         ?,'object',?,?)""",
                 (identifier, room, message, now, name, now))
-        self.server.local_launch = True
         return {"room": self.room["id"], "attachment_room": room, "attachment_id": identifier}
-
-    def cloud_land_request(self, route, body, headers=None):
-        """Send a local JSON request without defaulting to a room token header."""
-        request = Request(self.base + route, json.dumps(body).encode(), {
-            "Content-Type": "application/json", "X-CoDiscuss-Local": "1", **(headers or {}),
-        })
-        try:
-            response = urlopen(request, timeout=5)
-        except HTTPError as error:
-            response = error
-        with response:
-            return response.status, json.load(response)
-
-    def test_cloud_attachment_cross_room_landing_needs_account_authority_and_one_use_grant(self):
-        """A room credential cannot mint the local permit, and concurrent claims open only one link."""
-        target = self.cloud_land_fixture()
-        put = "/api/local/project-files/cloud-land"
-        redeem = f"/api/rooms/{target['room']}/cloud-land/redeem"
-        payload = {**target, "token": self.owner, "attachment_grant": "b" * 64}
-        with patch("backend.server.DiscussionHandler.local_command_result", return_value=(200, {"task_id": "receipt"})) as invoke:
-            self.assertEqual(self.cloud_land_request(put, payload)[0], 403)
-            invoke.assert_not_called()
-            self.server.local_site = True
-            self.assertEqual(self.cloud_land_request(put, payload, {"X-Discussion-Token": self.owner})[0], 403)
-            self.assertEqual(self.cloud_land_request(put, payload), (200, {"task_id": "receipt"}))
-            forwarded = invoke.call_args.args[1]
-            grant = forwarded["attachment_grant"]
-            self.assertNotEqual(grant, payload["attachment_grant"])
-            self.assertEqual(forwarded["token"], self.owner)
-
-        claim = {"attachment_room": target["attachment_room"], "attachment_id": target["attachment_id"], "grant": grant}
-        self.assertEqual(self.cloud_land_request(redeem, {**claim, "attachment_id": "c" * 32})[0], 403)
-        self.assertEqual(self.cloud_land_request("/api/rooms/different-room/cloud-land/redeem", claim)[0], 403)
-        self.assertEqual(self.cloud_land_request(redeem, claim, {"X-Discussion-Token": self.owner})[0], 403)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda _: self.cloud_land_request(redeem, claim), range(2)))
-        self.assertCountEqual([status for status, _ in results], [200, 403])
-        receipt = next(body for status, body in results if status == 200)
-        self.assertEqual(receipt["attachment"]["room_id"], target["attachment_room"])
-        self.assertEqual(receipt["attachment"]["id"], target["attachment_id"])
-        self.assertEqual(receipt["link"]["url"], "https://cos.example/read")
-        with closing(connect_db(self.database)) as connection:
-            events = [row[0] for row in connection.execute("SELECT data FROM room_events WHERE room_id=?", (target["room"],))]
-        self.assertNotIn(grant, "".join(events))
-
-    def test_cloud_attachment_cross_room_landing_accepts_admin_login(self):
-        """An administrator session permits issuance without implicit local administrator status."""
-        target = self.cloud_land_fixture()
-        self.assertFalse(self.server.local_site)
-        registration = Request(self.base + "/api/admin/register", json.dumps({
-            "username": "TestAdmin", "password": "test-admin-password", "setup_key": self.server.admin_setup_key,
-        }).encode(), {"Content-Type": "application/json"})
-        with urlopen(registration, timeout=5) as response:
-            admin = {"Cookie": response.headers["Set-Cookie"].split(";", 1)[0]}
-        payload = {**target, "token": self.owner}
-        with patch("backend.server.DiscussionHandler.local_command_result", return_value=(200, {"task_id": "receipt"})) as invoke:
-            self.assertEqual(self.cloud_land_request("/api/local/project-files/cloud-land", payload, admin)[0], 200)
-            self.assertRegex(invoke.call_args.args[1]["attachment_grant"], r"^[0-9a-f]{64}$")
-
-    def test_cloud_attachment_cross_room_grants_expire_and_cannot_be_redeemed_over_relay(self):
-        """A paired device may authorize landing, but only the local runner may redeem the grant."""
-        target = self.cloud_land_fixture()
-        self.server.local_site = True
-        website, bridge_token = "https://paired.example", "a" * 64
-        self.server.connections_file = self.database.with_name("site-connections.json")
-        self.server.connections_file.write_text(json.dumps({"sites": {website: {
-            "bridge_hash": hashlib.sha256(bridge_token.encode()).hexdigest(),
-        }}}), encoding="utf-8")
-        paired = {"X-CoDiscuss-Bridge": bridge_token, "X-CoDiscuss-Bridge-Site": website}
-        put = "/api/local/project-files/cloud-land"
-        redeem = f"/api/rooms/{target['room']}/cloud-land/redeem"
-        claim = {key: target[key] for key in ("attachment_room", "attachment_id")}
-        with patch("backend.server.DiscussionHandler.local_command_result", return_value=(200, {"task_id": "receipt"})) as invoke:
-            with patch("backend.server.CLOUD_LAND_GRANT_SECONDS", 0):
-                self.assertEqual(self.cloud_land_request(put, target, paired)[0], 200)
-            expired = invoke.call_args.args[1]["attachment_grant"]
-            self.assertEqual(self.cloud_land_request(redeem, {**claim, "grant": expired})[0], 403)
-            self.assertEqual(self.cloud_land_request(put, target, paired)[0], 200)
-            self.assertTrue(invoke.call_args.args[3])
-            live = invoke.call_args.args[1]["attachment_grant"]
-            self.assertEqual(self.cloud_land_request(redeem, {**claim, "grant": live}, paired)[0], 403)
-            self.assertEqual(self.cloud_land_request(redeem, {**claim, "grant": live})[0], 200)
 
     def prepare_cloud_drive(self):
         """Use the loopback account and an isolated fake COS index."""
@@ -1570,7 +1526,7 @@ class DiscussionTests(unittest.TestCase):
 
     def test_cloud_drive_system_entries_are_read_only_and_delete_immediately(self):
         """Temporary objects are grouped by room and do not allow drive mutations."""
-        sent = self.cloud_land_fixture()
+        sent = self.sent_cloud_attachment_fixture()
         self.server.local_site = True
         account = "/api/rooms/cloud-attachments"
         attachment = sent["attachment_id"]
@@ -1600,8 +1556,6 @@ class DiscussionTests(unittest.TestCase):
         for identifier in (attachment, transfer):
             self.assertEqual(self.account_drive_request(account + "/rename", {"kind": "file", "id": identifier, "name": "other"})[0], 404)
             self.assertEqual(self.account_drive_request(account + "/move", {"file_ids": [identifier]})[0], 404)
-        target = {"room": sent["room"], "cloud_file_id": transfer}
-        self.assertEqual(self.cloud_land_request("/api/local/project-files/cloud-land", target)[0], 404)
         receipt = self.account_drive_request(account + "/delete", {"ids": [attachment, transfer]})[1]
         self.assertCountEqual(receipt["cleared"], [attachment, transfer])
         self.assertEqual((receipt["trashed"], receipt["freed_bytes"], receipt["used_bytes"]), ([], 32, 0))
@@ -1711,61 +1665,29 @@ class DiscussionTests(unittest.TestCase):
         draft = {"file_name": "随身材料.zip", "size": 25, "content_type": "application/zip", "submission_id": "drive-test-file"}
         self.assertEqual(self.request(upload, draft, token=self.owner)[0], 403)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            replies = list(pool.map(lambda _: self.cloud_land_request(upload, draft), range(2)))
+            replies = list(pool.map(lambda _: self.account_drive_request(upload, draft), range(2)))
         self.assertEqual([status for status, _ in replies], [200, 200], replies)
         file = replies[0][1]["cloud_file"]
         self.assertIsNone(file["room_id"])
         self.assertEqual((file["source_kind"], file["source_ref"], file["purpose"]), ("upload", draft["file_name"], "keep"))
         self.assertEqual(replies[1][1]["cloud_file"]["id"], file["id"])
-        self.assertEqual(self.cloud_land_request(upload, {**draft, "size": 26})[0], 409)
+        self.assertEqual(self.account_drive_request(upload, {**draft, "size": 26})[0], 409)
         self.assertEqual(self.request("/api/attachment-limit")[1]["object_storage_used_bytes"], 25)
 
         complete = f"{route}/{file['id']}/complete"
         self.assertEqual(self.request(complete, {}, token=self.owner)[0], 403)
-        self.assertEqual(self.cloud_land_request(complete, {})[0], 409)
+        self.assertEqual(self.account_drive_request(complete, {})[0], 409)
         key = replies[0][1]["upload"]["fields"]["key"]
         objects[key] = 26
-        self.assertEqual(self.cloud_land_request(complete, {})[0], 409)
+        self.assertEqual(self.account_drive_request(complete, {})[0], 409)
         objects[key] = 25
         for _ in range(2):
-            self.assertTrue(self.cloud_land_request(complete, {})[1]["cloud_file"]["stored"])
-        self.assertIsNone(self.cloud_land_request(upload, draft)[1]["upload"])
+            self.assertTrue(self.account_drive_request(complete, {})[1]["cloud_file"]["stored"])
+        self.assertIsNone(self.account_drive_request(upload, draft)[1]["upload"])
         with urlopen(self.base + file["url"] + "?link=1", timeout=5) as response:
             self.assertEqual(json.load(response)["size"], 25)
         room_route = f"/api/rooms/{self.room['id']}/cloud-files/{file['id']}/content?link=1"
         self.assertEqual(self.request(room_route)[0], 404)
-
-    def test_cloud_drive_landing_grant_names_one_saved_account_file(self):
-        """A U-disk takeback advances only when the account administrator authorizes that exact file."""
-        objects, attempts = {}, []
-        self.mock_cloud_files(objects, attempts)
-        self.server.local_launch = True
-        self.server.local_site = True
-        account = "/api/rooms/cloud-attachments"
-        _, upload = self.cloud_land_request(account + "/upload", {
-            "file_name": "brief.txt", "size": 12, "content_type": "text/plain", "submission_id": "drive-to-project"})
-        file = upload["cloud_file"]
-        room = self.room["id"]
-        body = {"room": room, "cloud_file_id": file["id"], "token": self.owner, "root": 0, "path": ""}
-        put = "/api/local/project-files/cloud-land"
-        claim = f"/api/rooms/{room}/cloud-land/redeem"
-        with patch("backend.server.DiscussionHandler.local_command_result", return_value=(200, {"task_id": "receipt"})) as invoke:
-            self.assertEqual(self.cloud_land_request(put, body)[0], 404)
-            key = upload["upload"]["fields"]["key"]
-            objects[key] = 12
-            self.assertEqual(self.cloud_land_request(f"{account}/{file['id']}/complete", {})[0], 200)
-            self.assertEqual(self.cloud_land_request(put, body, {"X-Discussion-Token": self.owner})[0], 403)
-            self.assertEqual(self.cloud_land_request(put, {**body, "attachment_id": file["id"]})[0], 400)
-            self.assertEqual(self.cloud_land_request(put, body), (200, {"task_id": "receipt"}))
-            forwarded = invoke.call_args.args[1]
-        self.assertEqual(forwarded["cloud_file_id"], file["id"])
-        params = {"cloud_file_id": file["id"], "grant": forwarded["attachment_grant"]}
-        self.assertEqual(self.cloud_land_request(claim, {**params, "cloud_file_id": "b" * 32})[0], 403)
-        status, receipt = self.cloud_land_request(claim, params)
-        self.assertEqual(status, 200, receipt)
-        self.assertEqual((receipt["cloud_file"]["id"], receipt["link"]["size"]), (file["id"], 12))
-        self.assertEqual(self.cloud_land_request(claim, params)[0], 403)
-        self.assertIn(key, objects)
 
     def test_cloud_file_outbound_reservation_reuses_live_version_and_renews_after_expiry(self):
         """Expired downloads can be staged again without freeing unconfirmed remote bytes."""
@@ -1851,7 +1773,7 @@ class DiscussionTests(unittest.TestCase):
 
     def test_attachment_cloud_copy_uses_provider_copy_and_keeps_copy_after_source_expiry(self):
         """A sent attachment is copied without moving bytes or changing its original lifetime."""
-        sent = self.cloud_land_fixture()
+        sent = self.sent_cloud_attachment_fixture()
         self.server.local_site = True
         attachment = sent["attachment_id"]
         source = f"/api/rooms/{sent['attachment_room']}/attachments/{attachment}"
@@ -2188,6 +2110,8 @@ class DiscussionTests(unittest.TestCase):
 
     def test_object_attachment_cleanup_and_backup_do_not_reuse_remote_paths(self):
         """Only live local records can delete their objects; imported paths cannot sign or delete them."""
+        from backend.server import retry_destruction
+
         deleted = []
         size = 91 * 1024 * 1024
         def resource(method, path, params, data):
@@ -2245,6 +2169,7 @@ class DiscussionTests(unittest.TestCase):
                                                     (self.room["id"],)).fetchone())
         self.assertEqual(self.request(file["url"] + "?link=1")[0], 410)
         self.assertEqual(self.request(base + "/delete", {"actor": "用户"})[0], 200)
+        retry_destruction(self.database)
         self.assertCountEqual(deleted, [swept_object, original_object, original_object, pending_object])
 
     def test_attachments_round_trip_link_replay_and_room_delete(self):
@@ -3279,6 +3204,93 @@ class DiscussionTests(unittest.TestCase):
         finished = self.request(base + "/destruction", report, token=self.owner)[1]
         self.assertEqual((finished["status"], finished["title"]), ("done", ""))
         self.assertIn("destructions", self.request("/api/rooms")[1])
+
+    def test_destroy_cleans_temporary_cloud_objects_retries_failures_and_keeps_drive_copy(self):
+        """Destruction leaves a durable, private cloud queue and preserves the independent copy."""
+        from backend.server import retry_destruction
+
+        objects, attempts = {}, []
+        self.mock_cloud_files(objects, attempts)
+        self.server.local_site = True
+        room = self.request("/api/rooms", {"title": "Temporary cloud cleanup", "experts": {}})[1]
+        base = f"/api/rooms/{room['id']}"
+        account = "/api/rooms/cloud-attachments"
+        size = 21 * 1024 * 1024
+        _, upload = self.request(base + "/attachments/object", {
+            "file_name": "attachment.zip", "size": size, "content_type": "application/zip",
+            "submission_id": "destroy-attachment", "actor": "用户",
+        })
+        identifier = upload["attachment"]["id"]
+        attachment_key = upload["upload"]["fields"]["key"]
+        objects[attachment_key] = size
+        self.assertEqual(self.request(f"{base}/attachments/{identifier}/complete", {})[0], 200)
+        code, message = self.request(base + "/messages", {"author": "用户", "text": "Sent",
+                                     "attachment_ids": [identifier], "submission_id": "destroy-message"})
+        self.assertEqual(code, 201, message)
+        _, job = self.request(f"{base}/attachments/{identifier}/cloud-copy", {})
+        copied = self.wait_for_cloud_copy(f"{base}/attachments/{identifier}/cloud-copy/{job['task_id']}")["cloud_file"]
+        draft = {"file_name": "transfer.zip", "size": 16, "content_type": "application/zip",
+                 "source_kind": "project_file", "source_ref": "0:transfer.zip", "purpose": "outbound"}
+        _, transfer = self.request(base + "/cloud-files", {**draft, "submission_id": "destroy-transfer"})
+        transfer_key = transfer["upload"]["fields"]["key"]
+        objects[transfer_key] = 16
+        self.assertEqual(self.request(f"{base}/cloud-files/{transfer['cloud_file']['id']}/complete", {})[0], 200)
+        objects[transfer_key] = -1
+
+        status, result = self.request(base + "/delete", {"actor": "用户", "confirm_title": room["title"]})
+        self.assertEqual(status, 200, result)
+        pending = next(item for item in result["destruction"]["items"] if item["kind"] == "cloud_temporary")
+        self.assertEqual((pending["deleted_count"], pending["pending_count"]), (0, 2))
+        self.assertNotIn("objects", pending)
+        self.assertEqual(self.request(base)[0], 404)
+        self.assertEqual(self.account_drive_request(account + "?folder=temp")[1]["folders"], [])
+        self.assertEqual(self.request("/api/attachment-limit")[1]["object_storage_used_bytes"], size * 2 + 16)
+        saved = self.account_drive_request(account + "?folder=root")[1]["files"][0]
+        self.assertEqual((saved["id"], saved["room_title"], saved["room_destroyed"]),
+                         (copied["id"], "已销毁的房间", True))
+
+        with self.assertLogs(level="WARNING"):
+            retry_destruction(self.database)
+        receipt = self.request(base + "/destruction")[1]
+        pending = next(item for item in receipt["items"] if item["kind"] == "cloud_temporary")
+        self.assertEqual((receipt["status"], pending["deleted_count"], pending["pending_count"]), ("cleaning", 1, 1))
+        self.assertEqual(self.request("/api/attachment-limit")[1]["object_storage_used_bytes"], size + 16)
+        self.assertNotIn(attachment_key, objects)
+        objects[transfer_key] = 16
+        init_database(self.database, seed=False)
+        retry_destruction(self.database)
+        receipt = self.request(base + "/destruction")[1]
+        complete = next(item for item in receipt["items"] if item["kind"] == "cloud_temporary")
+        self.assertEqual((receipt["status"], complete["deleted_count"], complete["pending_count"]), ("done", 2, 0))
+        self.assertCountEqual([call[-1] for call in attempts if call[0] == "DELETE"],
+                              [attachment_key, transfer_key, transfer_key])
+        self.assertEqual(self.account_drive_request(f"{account}/{copied['id']}/content?link=1")[0], 200)
+
+    def test_destroy_keeps_unconfirmed_cloud_reservation_until_late_upload_window_closes(self):
+        """Do not forget a still-valid upload reservation before its object could arrive."""
+        from backend.server import retry_destruction
+
+        objects, attempts = {}, []
+        self.mock_cloud_files(objects, attempts)
+        room_id = self.room["id"]
+        base = f"/api/rooms/{room_id}"
+        _, pending = self.request(base + "/cloud-files", {"file_name": "inbound.zip", "size": 16,
+                                 "content_type": "application/zip", "source_kind": "project_file",
+                                 "source_ref": "0:inbound.zip", "purpose": "inbound", "submission_id": "destroy-inflight"})
+        key = pending["upload"]["fields"]["key"]
+        self.assertEqual(self.request(base + "/delete", {"actor": "用户"})[0], 200)
+        retry_destruction(self.database)
+        self.assertEqual([item[-1] for item in attempts if item[0] == "DELETE"], [key])
+        self.assertEqual(self.request("/api/attachment-limit")[1]["object_storage_used_bytes"], 16)
+        objects[key] = 16
+        with closing(connect_db(self.database)) as connection, connection:
+            row = connection.execute("SELECT items FROM room_destructions WHERE room_id=?", (room_id,)).fetchone()
+            items = json.loads(row["items"])
+            next(item for item in items if item["kind"] == "cloud_temporary")["objects"][0]["ready_at"] = "2000-01-01"
+            connection.execute("UPDATE room_destructions SET items=? WHERE room_id=?", (json.dumps(items), room_id))
+        retry_destruction(self.database)
+        self.assertNotIn(key, objects)
+        self.assertEqual(self.request("/api/attachment-limit")[1]["object_storage_used_bytes"], 0)
 
     def test_destroy_reclaims_sqlite_free_pages_for_new_and_legacy_databases(self):
         """Destroying a room shrinks the SQLite file incrementally, and legacy auto_vacuum=0 DBs upgrade once."""

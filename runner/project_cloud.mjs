@@ -140,9 +140,9 @@ export function cloud_project_source(directory, path, kind) {
   return { base, kind: actual, path, name: basename(path.replaceAll('\\', '/')) || basename(target) };
 }
 
-async function project_cloud_request(url, body, fetcher, headers) {
-  const response = await fetcher(url, {
-    method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', ...headers },
+async function cloud_request({ site, room, token }, suffix, body, fetcher) {
+  const response = await fetcher(`${site}/api/rooms/${room}/cloud-files${suffix}`, {
+    method: body === undefined ? 'GET' : 'POST', headers: { 'Content-Type': 'application/json', 'X-Discussion-Token': token },
     body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(SITE_TIMEOUT),
   });
   const data = await response.json();
@@ -151,10 +151,6 @@ async function project_cloud_request(url, body, fetcher, headers) {
   });
   return data;
 }
-
-const room_cloud_request = (request, path, body, fetcher) => project_cloud_request(`${request.site}/api/rooms/${request.room}${path}`, body, fetcher,
-  { 'X-Discussion-Token': request.token });
-const cloud_request = (request, suffix, body, fetcher) => room_cloud_request(request, `/cloud-files${suffix}`, body, fetcher);
 
 /** Resolve the requested folder and rule out a read-only project even if reached through another root. */
 export function cloud_landing_target(directory, path, readonly) {
@@ -206,32 +202,7 @@ export async function reserve_cloud_inbound(home, request, { fetch_site = site_f
   return { task_id: cloud_file.id, upload };
 }
 
-async function claim_landing_source(request, fetcher) {
-  const { site, room, attachment_room, attachment_id, attachment_grant, cloud_file_id } = request;
-  const origin = new URL(site);
-  if (typeof attachment_grant !== 'string' || !/^[a-f0-9]{64}$/.test(attachment_grant) || origin.protocol !== 'http:'
-      || !['127.0.0.1', 'localhost'].includes(origin.hostname) || origin.username || origin.password || !/^[A-Za-z0-9_-]{1,64}$/.test(room))
-    throw cloud_error('需要管理员登录');
-  const url = new URL(`/api/rooms/${room}/cloud-land/redeem`, origin);
-  const target = cloud_file_id ? { cloud_file_id } : { attachment_room, attachment_id };
-  const { attachment: meta, cloud_file, link } = await project_cloud_request(url.href, { ...target, grant: attachment_grant }, fetcher);
-  if (cloud_file_id) {
-    if (cloud_file?.id !== cloud_file_id || !cloud_file.stored || cloud_file.cleared_at) throw cloud_error('对象存储凭证响应无效');
-    return { meta: cloud_file, link };
-  }
-  if (meta?.id !== attachment_id || meta.room_id !== attachment_room || meta.storage !== 'object' || !meta.message_id || !meta.stored || meta.cleared_at)
-    throw cloud_error('只能取回已发送且仍在云空间的附件');
-  return { meta, link };
-}
-
 async function landing_link(request, fetcher) {
-  if (request.cloud_file_id || (request.attachment_room && request.attachment_room !== request.room)) return claim_landing_source(request, fetcher);
-  if (request.attachment_id) {
-    const path = `/attachments/${request.attachment_id}`;
-    const meta = await room_cloud_request(request, path, undefined, fetcher);
-    if (meta.storage !== 'object' || !meta.message_id || !meta.stored || meta.cleared_at) throw cloud_error('只能取回已发送且仍在云空间的附件');
-    return { meta, link: await room_cloud_request(request, `${path}/content?link=1`, undefined, fetcher) };
-  }
   const path = `/${request.inbound_id}`, { cloud_file: meta } = await cloud_request(request, `${path}/complete`, {}, fetcher);
   if (meta?.purpose !== 'inbound' || meta.file_name !== request.original.name || meta.size !== request.original.size)
     throw cloud_error('对象存储凭证响应无效');
@@ -243,13 +214,13 @@ async function stream_landing(link, size, fd, { fetch_cos, progress }) {
   try { url = new URL(link?.url); } catch { /* Invalid links are refused below. */ }
   if (url?.protocol !== 'https:' || url.username || url.password || link.size !== size) throw cloud_error('对象存储凭证响应无效');
   const response = await fetch_cos(url.href, { redirect: 'error', signal: AbortSignal.timeout(STORAGE_TIMEOUT) });
-  if (!response.ok || (!response.body && size !== 0)) { await response.body?.cancel(); throw cloud_error('无法从云空间取回文件'); }
+  if (!response.ok || !response.body) { await response.body?.cancel(); throw cloud_error('无法将上传文件保存到项目'); }
   let received = 0, last_progress = -1;
-  for await (const chunk of response.body ?? []) {
+  for await (const chunk of response.body) {
     received += chunk.length;
     if (received > size) throw cloud_error('云空间文件大小不符，未保存到项目');
     for (let offset = 0; offset < chunk.length;) offset += (await fd.write(chunk, offset, chunk.length - offset)).bytesWritten;
-    const percent = size === 0 ? 80 : Math.floor(received * 80 / size);
+    const percent = Math.floor(received * 80 / size);
     if (percent > last_progress) { progress('downloading', (10 + percent) / 100); last_progress = percent; }
   }
   if (received !== size) throw cloud_error('云空间文件大小不符，未保存到项目');
@@ -261,7 +232,7 @@ export async function land_cloud_project(request, { fetch_site = site_fetch, fet
   progress('verifying', 0.05);
   const { meta, link } = await landing_link(request, fetch_site);
   const name = check_name(meta.file_name), size = meta.size;
-  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_BYTES) throw size_error();
+  if (!Number.isSafeInteger(size) || size < 1 || size > MAX_BYTES) throw size_error();
   const validate = () => {
     if (cloud_landing_target(target.base, target.path, target.readonly).folder !== target.folder) throw cloud_error('云空间上传的目标文件夹已改变');
   };
@@ -276,10 +247,8 @@ export async function land_cloud_project(request, { fetch_site = site_fetch, fet
     progress('landing', 0.95);
     path = place_project_download({ root: target.base, path: target.path, name, temporary, conflict });
   } finally { await rm(temporary, { force: true }); }
-  if (inbound_id) {
-    try { await cloud_request(request, `/${inbound_id}/release`, {}, fetch_site); }
-    catch { return { path, release_pending: true }; }
-  }
+  try { await cloud_request(request, `/${inbound_id}/release`, {}, fetch_site); }
+  catch { return { path, release_pending: true }; }
   return { path };
 }
 
@@ -371,7 +340,7 @@ async function run_worker() {
     const result = request.target ? await land_cloud_project(request, { progress }) : { cloud_file: await upload_cloud_project(home, request, { progress }) };
     save_status(home, request.id, { status: 'completed', progress: 1, ...result });
   } catch (error) {
-    const fallback = request.target ? '无法从云空间取回文件' : '转存到云盘失败';
+    const fallback = request.target ? '无法将上传文件保存到项目' : '转存到云盘失败';
     const error_text = error.error_text || { template: fallback, params: {} };
     save_status(home, request.id, { status: 'failed', error: error.status || error.error_text ? error.message : t(fallback), error_text });
   }

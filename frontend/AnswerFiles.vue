@@ -1,6 +1,24 @@
 <script>
 // Keep verified cards when switching away from a room unmounts its transcript.
 const found_files = new Map();
+// Each answer's result also outlives a reload: otherwise every answer naming a file it did not change showed a
+// placeholder that vanished a moment later, moving the transcript twice (#16963).
+const SAVED_KEY = "answer-files";
+const SAVED_LIMIT = 300;
+let saved_files = null;
+function saved() {
+  if (!saved_files) {
+    try { saved_files = new Map(JSON.parse(localStorage.getItem(SAVED_KEY) || "[]")); } catch { saved_files = new Map(); }
+  }
+  return saved_files;
+}
+function save(key, files) {
+  const entries = saved();
+  entries.delete(key);
+  entries.set(key, files);
+  while (entries.size > SAVED_LIMIT) entries.delete(entries.keys().next().value);
+  try { localStorage.setItem(SAVED_KEY, JSON.stringify([...entries])); } catch { /* storage full or blocked: this page only */ }
+}
 </script>
 <script setup>
 /**
@@ -104,8 +122,10 @@ async function delivered(named_list) {
 // A completed lookup is reused; a failed request must retry on the next visit.
 watch([lookup_key, nearby], async ([key, visible], _, on_cleanup) => {
   const cached = found_files.get(key);
-  settled_key.value = cached ? key : "";
-  files.value = cached ?? found_files.get(message_key.value) ?? [];
+  // A result from an earlier visit counts as settled: it shows at once and is refreshed below without a placeholder.
+  const known = found_files.get(message_key.value) ?? saved().get(message_key.value);
+  settled_key.value = cached || known ? key : "";
+  files.value = cached ?? known ?? [];
   if (!key || cached || !visible) return;
   let active = true;
   on_cleanup(() => { active = false; });
@@ -117,6 +137,7 @@ watch([lookup_key, nearby], async ([key, visible], _, on_cleanup) => {
   files.value = results.filter(Boolean);
   found_files.set(key, files.value);
   found_files.set(message_key.value, files.value);
+  save(message_key.value, files.value);
 }, { immediate: true });
 
 // A page the answer delivered can go public as a website, after the owner confirms what it holds.
@@ -193,7 +214,7 @@ onBeforeUnmount(() => observer?.disconnect());
       <!-- Publishing a page keeps its own button; everything else is in the "⋯", at the right as on an attachment card. -->
       <div class="answer-file-actions">
         <UTooltip v-if="deployable(file)" :text="t('部署为网站')"><button type="button" class="attachment-download answer-file-deploy" :aria-label="t('把 {value1} 部署为网站', { value1: file.name })" @click="deploy_file(file)"><UIcon name="i-lucide-rocket" /></button></UTooltip>
-        <UDropdownMenu :items="file_menu(file)" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
+        <UDropdownMenu :items="file_menu(file)" :content="{ side: 'bottom', align: 'start', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
           <button type="button" class="attachment-download attachment-more" aria-haspopup="menu" :aria-label="t('{name} 的更多操作', { name: file.name })" :title="t('{name} 的更多操作', { name: file.name })"><UIcon name="i-lucide-ellipsis" /></button>
         </UDropdownMenu>
       </div>

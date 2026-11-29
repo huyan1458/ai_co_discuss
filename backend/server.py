@@ -123,7 +123,6 @@ BYTES_PER_MIB = 1024 * 1024
 ORPHAN_ATTACHMENT_GRACE_SECONDS = 60 * 60
 CLOUD_COPY_CHUNK_BYTES = 1024 * 1024
 CLOUD_COPY_TIMEOUT_SECONDS = 30
-CLOUD_LAND_GRANT_SECONDS = 60
 CLOUD_COPY_WORKERS = 4
 CLOUD_COPY_FAILED_RESULTS = 128
 MAX_CLOUD_SOURCE_REF = 4096
@@ -1251,6 +1250,7 @@ def list_rooms(connection, params=None, *, include_group_windows=False, exclude_
         COALESCE(reads.owner_read_until,stats.latest_id,0) AS owner_read_until,
         COALESCE(reads.failure_dismissed_at,0) AS failure_dismissed_at,
         CASE WHEN EXISTS(SELECT 1 FROM moss_task_rooms t WHERE t.room_id=rooms.id) THEN 'task' ELSE '' END AS preset,
+        (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id=rooms.id AND rm.status IN ('active','away')) AS member_count,
         {ROOM_WAITING_SINCE_SQL} AS waiting_user_since
         FROM rooms LEFT JOIN room_message_stats stats ON stats.room_id=rooms.id
         LEFT JOIN room_owner_reads reads ON reads.room_id=rooms.id {where}
@@ -1983,6 +1983,8 @@ def manage_room(connection, room_id, action, payload, *, automatic_archive=False
             counts.append({"kind": "feedback_cases", "state": "kept", "count": feedback})
         if not room["system_kind"]:
             seal_room(connection, room_id, int(time.time()))
+        # The receipt owns these temporary keys once their room is gone. Do not detach them as drive files.
+        connection.execute("DELETE FROM cloud_files WHERE room_id=? AND purpose!='keep'", (room_id,))
         delete_room_records(connection, room_id, keep_feedback=keep_feedback)
         connection.execute("""INSERT OR REPLACE INTO room_destructions (room_id,title,control_hash,status,expect_runner,automatic,items,sessions,created_at)
             VALUES (?,?,?,'cleaning',?,?,?,?,?)""", (room_id, room["title"], control[0] if control else "", int(expect_runner),
@@ -2059,20 +2061,42 @@ RUNNER_DESTRUCTION_KINDS = ("sessions", "runtime_files", "kept_sessions", "softw
 DESTRUCTION_LIST_LIMIT = 20
 
 
+def destruction_cloud_objects(connection, room_id):
+    """Snapshot the room's object keys before cascades remove their records."""
+    # Older manual attachment cleanup could set cleared_at even if the provider failed.
+    rows = connection.execute(f"""SELECT id,object_name,size,stored_at FROM attachments
+        WHERE room_id=? AND storage='object' AND object_name IS NOT NULL
+        UNION ALL
+        SELECT id,object_name,size,stored_at FROM cloud_files
+        WHERE room_id=? AND purpose!='keep' AND cleared_at IS NULL""", (room_id, room_id))
+    objects = []
+    for row in rows:
+        item = {key: row[key] for key in ("id", "object_name", "size")}
+        item["room_id"] = room_id
+        if row["stored_at"] is None:
+            # An issued upload form can arrive late. Keep its reservation through the ordinary draft window.
+            item["ready_at"] = (datetime.now(timezone.utc) + UNSENT_ATTACHMENT_TTL).isoformat()
+        objects.append(item)
+    return objects
+
+
 def destruction_counts(connection, room_id):
-    """The receipt items the website itself removes and checks: records and attachment files, plus what it keeps."""
+    """Snapshot receipt counts, local attachment IDs and the durable cloud cleanup queue."""
     count = lambda query: connection.execute(query, (room_id,)).fetchone()[0]
-    files = connection.execute("SELECT id,size,storage,object_name FROM attachments WHERE room_id=?", (room_id,)).fetchall()
-    # The file IDs stay with the item until each file is checked gone, so a held file can be retried later.
-    return [{"kind": "messages", "state": "pending", "count": count("SELECT COUNT(*) FROM messages WHERE room_id=?")},
-            {"kind": "private_chats", "state": "pending", "count": count("SELECT COUNT(*) FROM private_chats WHERE room_id=?")},
-            {"kind": "attachments", "state": "pending", "count": len(files), "bytes": sum(row["size"] for row in files),
-             "ids": [row["id"] for row in files if row["storage"] != "object"],
-             "objects": [{"id": row["id"], "room_id": room_id, "object_name": row["object_name"]}
-                         for row in files if row["storage"] == "object" and row["object_name"]]},
-            {"kind": "database", "state": "pending"},
-            {"kind": "project_files", "state": "kept"},
-            {"kind": "providers", "state": "elsewhere"}]
+    files = connection.execute("""SELECT id,size FROM attachments
+        WHERE room_id=? AND storage IS NOT 'object'""", (room_id,)).fetchall()
+    objects = destruction_cloud_objects(connection, room_id)
+    items = [{"kind": "messages", "state": "pending", "count": count("SELECT COUNT(*) FROM messages WHERE room_id=?")},
+             {"kind": "private_chats", "state": "pending", "count": count("SELECT COUNT(*) FROM private_chats WHERE room_id=?")},
+             {"kind": "attachments", "state": "pending", "count": len(files), "bytes": sum(row["size"] for row in files),
+              "ids": [row["id"] for row in files]},
+             {"kind": "database", "state": "pending"},
+             {"kind": "project_files", "state": "kept"},
+             {"kind": "providers", "state": "elsewhere"}]
+    if objects:
+        items.append({"kind": "cloud_temporary", "state": "pending", "count": len(objects),
+                      "deleted_count": 0, "pending_count": len(objects), "objects": objects})
+    return items
 
 
 def destruction_view(connection, room_id):
@@ -2186,7 +2210,6 @@ def finish_destruction_files(database, room_id):
             return
         items = {item["kind"]: item for item in json.loads(row["items"])}
         files = items["attachments"]
-        failures = files.get("object_delete_failures", 0) + delete_remote_attachments(database, files.get("objects", []))
         left = []
         for file_id in files.get("ids", []):
             path = attachment_path(database, {"id": file_id})
@@ -2206,10 +2229,50 @@ def finish_destruction_files(database, room_id):
         with connection:
             begin_write(connection)
             updates = [{**items["messages"], "state": "deleted"}, {**items["private_chats"], "state": "deleted"},
-                       {**files, "ids": left, "objects": [], "object_delete_failures": failures, "state": "failed" if left else "deleted"},
+                       {**files, "ids": left, "state": "failed" if left or files.get("objects") else "deleted"},
                        {"kind": "database", "state": "failed" if busy else "deleted"}]
             update_destruction(connection, room_id, updates)
     sweep_attachments(database, expire_objects=False)
+
+
+def cloud_destruction_item(connection, room_id):
+    """Read the current cloud queue, including pending keys written by older versions."""
+    row = connection.execute("SELECT items FROM room_destructions WHERE room_id=? AND status='cleaning'", (room_id,)).fetchone()
+    if row:
+        items = {item["kind"]: item for item in json.loads(row["items"])}
+        return items.get("cloud_temporary") or items.get("attachments", {})
+    return {}
+
+
+def finish_destruction_cloud(database, room_id):
+    """Retry due keys without holding a write lock, then remove only keys confirmed gone."""
+    with closing(connect_db(database)) as connection:
+        item = cloud_destruction_item(connection, room_id)
+        now = datetime.now(timezone.utc).isoformat()
+        due = [row for row in item.get("objects", []) if not row.get("initial_delete_done") or row.get("ready_at", "") <= now]
+        if not due:
+            return False
+        client = configured_storage(database)
+        removed = {row["id"] for row in due if delete_remote_attachment(database, row, client)}
+        confirmed = {row["id"] for row in due if row["id"] in removed and row.get("ready_at", "") <= now}
+        with connection:
+            begin_write(connection)
+            current = cloud_destruction_item(connection, room_id)
+            if not current:
+                return False
+            pending = [{**row, "initial_delete_done": True} if row["id"] in removed else row
+                       for row in current.get("objects", []) if row["id"] not in confirmed]
+            failed = any(row["id"] not in removed for row in due)
+            update = {**current, "objects": pending}
+            if current["kind"] == "cloud_temporary":
+                update.update(deleted_count=current["count"] - len(pending), pending_count=len(pending),
+                              state="failed" if failed and pending else "pending" if pending else "deleted")
+            else:
+                update["state"] = "failed" if pending or current.get("ids") else "deleted"
+            if update == current:
+                return False
+            update_destruction(connection, room_id, [update])
+            return True
 
 
 def destroy_from(connection, room, directory):
@@ -2314,6 +2377,7 @@ def watch_expired_rooms(server):
     """Check for rooms to destroy or archive automatically for as long as the website runs."""
     next_sweep = 0
     while True:
+        server.destruction_wake.clear()
         if time.monotonic() >= next_sweep:
             for room_id in sweep_attachments(server.database):
                 server.hub.notify_update(room_id)
@@ -2326,15 +2390,28 @@ def watch_expired_rooms(server):
             archive_expired_rooms(server)
         except Exception:
             logging.exception("Checking rooms to archive automatically failed")
-        time.sleep(AUTO_DESTROY_CHECK_SECONDS)
+        try:
+            retry_destruction(server.database, server.hub.notify_update)
+        except Exception:
+            logging.exception("Retrying room destructions failed")
+        server.destruction_wake.wait(AUTO_DESTROY_CHECK_SECONDS)
 
 
-def retry_destruction(database):
-    """Retry the website's part of every unfinished destruction: attachment files left behind and an untruncated log."""
+def retry_destruction(database, notify=None):
+    """Retry local files and cloud objects for every unfinished receipt."""
     with closing(connect_db(database)) as connection:
-        rows = connection.execute("SELECT room_id FROM room_destructions WHERE status='cleaning'").fetchall()
+        rows = connection.execute("""SELECT d.room_id, EXISTS (
+            SELECT 1 FROM json_each(d.items) AS item WHERE json_extract(item.value,'$.kind') IN
+                ('messages','private_chats','attachments','database')
+            AND json_extract(item.value,'$.state') IN ('pending','failed')
+        ) AS local_pending FROM room_destructions AS d WHERE d.status='cleaning'""").fetchall()
     for row in rows:
-        finish_destruction_files(database, row["room_id"])
+        room_id = row["room_id"]
+        if row["local_pending"]:
+            finish_destruction_files(database, room_id)
+        cloud_updated = finish_destruction_cloud(database, room_id)
+        if notify and (row["local_pending"] or cloud_updated):
+            notify(None)
 
 
 def redact_payload(value, texts=None, path="payload"):
@@ -3152,7 +3229,9 @@ def object_storage_used_bytes(connection):
     """Count all live objects and upload reservations in this account's database."""
     return connection.execute(f"""SELECT
         (SELECT COALESCE(SUM(size),0) FROM attachments WHERE {LIVE_CLOUD_ATTACHMENTS}) +
-        (SELECT COALESCE(SUM(size),0) FROM cloud_files WHERE cleared_at IS NULL)""").fetchone()[0]
+        (SELECT COALESCE(SUM(size),0) FROM cloud_files WHERE cleared_at IS NULL) +
+        (SELECT COALESCE(SUM(json_extract(object.value,'$.size')),0) FROM room_destructions AS d,
+         json_each(d.items) AS item, json_each(item.value,'$.objects') AS object WHERE d.status='cleaning')""").fetchone()[0]
 
 
 def require_cloud_quota(connection, database, size):
@@ -3236,6 +3315,7 @@ def cloud_file_view(connection, row):
     if result.get("thumbnail_type") and not result.get("trashed_at"):
         result["thumbnail_url"] = f"{cloud_drive.PREFIX}/{result['id']}/thumbnail"
     identifier, room_id = result["id"], result["room_id"]
+    result["room_destroyed"] = room_id is None and result["purpose"] == "keep" and result["source_kind"] != "upload"
     base = (f"/api/rooms/{room_id}/cloud-files/{identifier}" if room_id is not None
             else f"/api/rooms/cloud-attachments/{identifier}")
     result.update(url=base + "/content", download_url=base + "/content?download=1")
@@ -3402,43 +3482,6 @@ def get_object_attachment(connection, room_id, identifier):
     row = connection.execute("SELECT * FROM attachments WHERE room_id=? AND id=? AND storage='object'",
                              (room_id, identifier)).fetchone()
     if row is None:
-        raise LookupError(Text("附件不存在"))
-    return row
-
-
-def cloud_land_target(payload):
-    """Validate a cross-room request's immutable permit binding."""
-    room, source, attachment, cloud_file = (payload.get(key) for key in ("room", "attachment_room", "attachment_id", "cloud_file_id"))
-    if not isinstance(room, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", room):
-        raise ValueError(Text("房间编号无效"))
-    if cloud_file is not None:
-        if source is not None or attachment is not None:
-            raise ValueError(Text("附件编号无效"))
-        identifier = cloud_file
-    else:
-        if not isinstance(source, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", source) or room == source:
-            raise ValueError(Text("房间编号无效"))
-        identifier = attachment
-    if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
-        raise ValueError(Text("附件编号无效"))
-    return room, source, identifier
-
-
-def cloud_land_source(connection, target):
-    """Locate an available cloud file or a sent cloud attachment in this account."""
-    _, source, identifier = target
-    row = (get_cloud_file(connection, identifier) if source is None
-           else get_object_attachment(connection, source, identifier))
-    if (source is not None and not row["message_id"]) or not row["stored_at"] or not row["object_name"]:
-        raise LookupError(Text("附件不存在"))
-    if source is None:
-        cloud_drive.require_available(row)
-        if row["purpose"] != "keep":
-            raise LookupError(Text("附件不存在"))
-    else:
-        database = connection.execute("PRAGMA database_list").fetchone()["file"]
-        require_object_attachment_fresh(database, row)
-    if row["cleared_at"]:
         raise LookupError(Text("附件不存在"))
     return row
 
@@ -5421,35 +5464,6 @@ class CloudCopyJobs:
                         self.failed.popitem(last=False)
 
 
-class CloudLandGrants:
-    """Account-local, short-lived, single-use permits to land an exact source attachment."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.pending = {}
-
-    def issue(self, target):
-        """Bind a random permit to the destination room, source room and attachment."""
-        secret = secrets.token_hex(32)
-        now = time.monotonic()
-        with self.lock:
-            self.pending = {key: value for key, value in self.pending.items() if value[0] > now}
-            self.pending[token_hash(secret)] = (now + CLOUD_LAND_GRANT_SECONDS, target)
-        return secret
-
-    def consume(self, secret, target):
-        """Claim a matching permit before contacting storage; a second claim always fails."""
-        if not isinstance(secret, str) or not re.fullmatch(r"[0-9a-f]{64}", secret):
-            return False
-        key = token_hash(secret)
-        with self.lock:
-            entry = self.pending.get(key)
-            if entry is None or entry[0] <= time.monotonic() or entry[1] != target:
-                return False
-            del self.pending[key]
-            return True
-
-
 class DiscussionServer(ThreadingHTTPServer):
     """HTTP server carrying the configured SQLite path."""
 
@@ -5470,7 +5484,7 @@ class DiscussionServer(ThreadingHTTPServer):
         # The server whose update stream this one shares; a site's local and remote entries see the same changes.
         self.hub = hub or self
         self.cloud_copies = hub.cloud_copies if hub else CloudCopyJobs(self.database)
-        self.cloud_land_grants = hub.cloud_land_grants if hub else CloudLandGrants()
+        self.destruction_wake = hub.destruction_wake if hub else threading.Event()
         self.updates = threading.Condition()
         self.update_version = 0
         # Recent (version, room id or None) pairs, so a stream names the rooms that changed; None means the whole site.
@@ -6315,10 +6329,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         room = payload.get("room")
         if not isinstance(room, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", room):
             raise ValueError(Text('房间编号无效'))
-        grant = None
-        if command == "project-cloud-land" and (payload.get("cloud_file_id") is not None
-                                                or payload.get("attachment_room") not in (None, room)):
-            grant = self.authorize_cross_room_landing(payload)
+        if command == "project-cloud-land":
+            task_id = payload.get("task_id")
+            if not isinstance(task_id, str) or not re.fullmatch(r"[a-f0-9]{32}", task_id):
+                raise ValueError(Text("上传任务编号无效"))
         token = self.headers.get("X-Discussion-Token") or payload.get("token")
         if not token and not self.bridge_origin:
             with closing(connect_db(self.server.database)) as connection:
@@ -6327,41 +6341,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         fields = {
             "project-cloud": ("room", "path", "root", "kind", "purpose"),
             "project-cloud-upload": ("room", "root", "path", "name", "size", "content_type", "submission_id"),
-            "project-cloud-land": ("room", "task_id", "attachment_id", "attachment_room", "cloud_file_id", "root", "path", "conflict"),
+            "project-cloud-land": ("room", "task_id", "conflict"),
         }[command]
         request = {key: payload[key] for key in fields if key in payload}
-        if grant is not None:
-            request["attachment_grant"] = grant
         return self.run_local_command(command, {**request, "site": site, "token": token}, remote=bool(self.bridged or self.bridge_origin))
-
-    def authorize_cross_room_landing(self, payload):
-        """Use account authority to issue a permit; the supplied room token is for the target only."""
-        target = cloud_land_target(payload)
-        if payload.get("task_id") is not None:
-            raise ValueError(Text("附件编号无效"))
-        with closing(connect_db(self.server.database)) as connection:
-            self.require_cloud_account(connection)
-            if not connection.execute("SELECT 1 FROM rooms WHERE id=?", (target[0],)).fetchone():
-                raise LookupError(Text('房间不存在'))
-            cloud_land_source(connection, target)
-        return self.server.cloud_land_grants.issue(target)
-
-    def claim_local_cloud_landing(self, connection, room_id, method):
-        """Redeem a permit from this computer and return only its authorized attachment and short link."""
-        if method != "POST" or self.headers.get_content_type() != "application/json":
-            raise LookupError(Text('地址不存在'))
-        if (not self.server.local_launch or self.client_address[0] != "127.0.0.1" or not self.local_visitor()
-                or self.bridged or self.read_only_request() or self.headers.get(ACTING_MEMBER_HEADER)
-                or self.headers.get("X-Discussion-Token") is not None):
-            raise PermissionError(Text('需要管理员登录'))
-        payload = self.read_payload()
-        target = cloud_land_target({**payload, "room": room_id})
-        if not self.server.cloud_land_grants.consume(payload.get("grant"), target):
-            raise PermissionError(Text('需要管理员登录'))
-        row = cloud_land_source(connection, target)
-        view = ({"cloud_file": cloud_file_view(connection, row)} if target[1] is None
-                else {"attachment": attachment_view(connection, row)})
-        return self.respond({**view, "link": stored_object_download(self.server.database, row)})
 
     def local_command_result(self, command, payload, configuration_locked=False, remote=False):
         """Run the fixed local Node entrypoint; returns `(status, result)`, 400 with its error when it fails."""
@@ -6728,9 +6711,6 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             result = self.steward_member_write(connection, parts)
             if result is not None:
                 return self.respond(result)
-        if len(parts) == 5 and parts[:2] == ["api", "rooms"] and parts[3:] == ["cloud-land", "redeem"]:
-            # Interpret the permit before implicit local ownership can add a room credential.
-            return self.claim_local_cloud_landing(connection, parts[2], method)
         if parts == ["api", "attachment-limit"] and method == "GET":
             limit = attachment_limit_mib(self.server.database)
             return self.respond({"limit_mib": limit, **object_storage_limits(connection, self.server.database, limit)})
@@ -6869,6 +6849,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 if not (self.bridged or self.admin_session(connection)):
                     raise PermissionError(Text('需要管理员身份'))
                 finish_destruction_files(self.server.database, room_id)
+                self.server.destruction_wake.set()
                 return self.respond(destruction_view(connection, room_id) or {})
             result = report_destruction(connection, room_id, self.headers.get("X-Discussion-Token", ""), payload)
             connection.commit()
@@ -7146,6 +7127,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             connection.commit()
             if parts[3] == "delete":
                 finish_destruction_files(self.server.database, room_id)
+                self.server.destruction_wake.set()
                 result["destruction"] = destruction_view(connection, room_id)
             return self.respond(result)
         if len(parts) == 3 and method == "GET":
@@ -7219,7 +7201,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         raise LookupError(Text('地址不存在'))
 
     def require_cloud_account(self, connection):
-        """Use the same administrator check for account inventory and cross-room landing."""
+        """Require an account administrator for account-wide cloud files."""
         if (self.bridge_origin or self.read_only_request() or self.headers.get("X-Discussion-Token") is not None
                 or self.headers.get(ACTING_MEMBER_HEADER) or not self.admin_session(connection)):
             raise PermissionError(Text('需要管理员登录'))
@@ -7934,7 +7916,6 @@ def main():
         backfill_thumbnails(args.database, args.backfill_thumbnails)
         return
     init_database(args.database, seed=not args.no_demo)
-    retry_destruction(args.database)
     if args.reset_admin:
         with closing(connect_db(args.database)) as connection, connection:
             connection.execute("DELETE FROM admin_logins")

@@ -86,8 +86,11 @@ html[data-theme^="channel"] .channel-panel-toggle { flex-shrink: 0; }
 .channel-section-toggle { display: flex; align-items: center; gap: 5px; padding: 4px 0; color: inherit; cursor: pointer; }
 .channel-section-toggle:hover { color: var(--ui-text-highlighted); }
 .channel-directory-heading [class*="icon"] { width: 12px; height: 12px; }
-.channel-directory-actions { display: flex; align-items: center; gap: 0; opacity: 0; pointer-events: none; }
-.channel-directory-heading:is(:hover, :focus-within) .channel-directory-actions, .channel-directory-heading:has([data-state="open"]) .channel-directory-actions { opacity: 1; pointer-events: auto; }
+/* New folder, new room and "…" always show (#17023): dimmed at rest, the usual grey while the heading is hovered.
+   New room sits second from the right, the same column as each folder row's plus, so "…" lines up too. */
+.channel-directory-actions { display: flex; align-items: center; gap: 0; }
+.channel-directory-actions button:not(:hover, [data-state="open"]) { color: var(--ui-text-dimmed); }
+.channel-directory-heading:is(:hover, :focus-within) .channel-directory-actions button:not(:hover, [data-state="open"]) { color: color-mix(in srgb, var(--ui-text-muted) 75%, transparent); }
 .channel-archive-toggle { display: flex; justify-content: flex-start; gap: 6px; width: 100%; min-height: 30px; padding: 5px 10px 5px 13px; border-radius: 5px; color: var(--ui-text-dimmed); font-size: 12px; font-weight: 400; }
 /* Right padding offsets the icon (14px + 6px gap) so the label itself sits on the centre line. */
 html[data-theme^="channel"] .channel-new-conversation { display: flex; justify-content: center; width: 100%; min-height: 34px; margin: 2px 0 10px; padding: 6px 32px 6px 12px; gap: 6px; border-radius: 8px; font-weight: 500; letter-spacing: .02em; }
@@ -180,7 +183,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-room-row.drop-before::before { top: 0; }
 .channel-room-row.drop-after::after { bottom: 0; }
 .channel-room-select { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 4px; text-align: left; cursor: pointer; font-size: var(--channel-nav-text); user-select: none; touch-action: pan-y; }
-.channel-room-row.active .channel-room-select, .channel-folder-row.active .channel-folder-heading { color: var(--ui-text-highlighted); font-weight: 600; }
+.channel-room-row.active .channel-room-select, .channel-folder-row.active .channel-folder-heading { color: var(--ui-text-highlighted); -webkit-text-stroke: .4px currentColor; }
 .channel-room-select > [class*="icon"] { flex-shrink: 0; width: 17px; height: 17px; color: #808998; }
 /* Pinned to the row's right edge so swapping time ↔ actions on hover does not move it. */
 /* A room at work shows the dot in its time's place: the name keeps its width and the actions stay lined up across rows,
@@ -197,7 +200,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-room-attention[data-attention="failed"] .channel-room-dot { --lamp: var(--status-error); }
 .channel-room-attention[data-attention="quota"] .channel-room-dot { background: none; box-shadow: inset 0 0 0 1.5px var(--status-idle); }
 .channel-room-attention[data-running]:not([data-attention="quota"]) .channel-room-dot { box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-breathe 2s ease-in-out infinite; }
-.channel-room-select[data-waiting] .channel-room-name > span:not([class*="icon"]) { color: var(--ui-text-highlighted); font-weight: 500; }
+.channel-room-select[data-waiting] .channel-room-name > span:not([class*="icon"]) { color: var(--ui-text-highlighted); -webkit-text-stroke: .2px currentColor; }
 .channel-room-select > span:not([class*="icon"]) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 /* The message count stays visible after a long title, hinting when a room has grown long (user 2026-11-25, #10417). */
 .channel-room-name { display: flex; align-items: baseline; }
@@ -249,7 +252,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 /* The newest room leads this order, so one still being created already stands where it will land. */
 .channel-room-list.is-recent :is(.channel-folder-rooms, .channel-root-rooms) { display: flex; flex-direction: column; }
 .channel-room-list.is-recent .channel-room-creating { order: -1; }
-.channel-room-more { display: block; width: 100%; padding: 6px 8px; border-radius: 8px; color: var(--ui-text-dimmed); font-size: var(--channel-nav-meta); text-align: left; cursor: pointer; }
+.channel-room-more { display: flex; align-items: center; width: 100%; padding: 6px 8px; border-radius: 8px; color: var(--ui-text-dimmed); font-size: var(--channel-nav-meta); text-align: left; cursor: pointer; }
 @media (hover: hover) { .channel-room-more:hover { color: var(--ui-text-toned); background: var(--channel-ghost-hover); } }
 .channel-root-rooms { padding-left: 20px; }
 /* Align the room toggle's center with the folder icon, 30px from the section edge. */
@@ -281,10 +284,14 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-topbar.is-overlay { position: absolute; top: 0; left: 0; right: 0; }
 /* MOSS's window list (§12.2): a fixed 260px column at the start of the middle area, scrolling on its own; the header,
    conversation and rail sit to its right in the same place for every window. */
-.channel-main.has-moss-windows { --moss-windows-width: 260px; padding-left: var(--moss-windows-width); }
+.channel-main.has-moss-windows { --moss-windows-width: 260px; padding-left: var(--moss-windows-width); transition: padding-left .16s ease; }
+/* Folded to a rail of pictures (#17004): the conversation takes the freed width. */
+.channel-main.has-moss-windows.is-moss-rail { --moss-windows-width: 60px; }
+.channel-moss-windows { transition: width .16s ease; }
+@media (prefers-reduced-motion: reduce) { .channel-main.has-moss-windows, .channel-moss-windows { transition: none; } }
 .channel-main.has-moss-windows > .channel-topbar.is-overlay { left: var(--moss-windows-width); }
 /* The docked MOSS window list shares the room sidebar's panel colour and seam. */
-.channel-moss-windows { position: absolute; inset: 0 auto 0 0; z-index: 21; width: var(--moss-windows-width); border-right: 1px solid #ffffff0b; background: #202127; }
+.channel-moss-windows { position: absolute; inset: 0 auto 0 0; z-index: 21; width: var(--moss-windows-width); border-right: 1px solid #ffffff0b; --moss-windows-bg: #202127; background: var(--moss-windows-bg); overflow: hidden; }
 .channel-moss-windows-drawer { max-height: 80dvh; }
 .channel-body-discussion .channel-transcript { padding-top: calc(var(--channel-topbar-height, 0px) + 16px); }
 /* The transcript's lower edge fades into the composer. A mask on the scroller itself repaints all of its content every
@@ -1027,13 +1034,21 @@ html[data-theme^="channel"] .channel-round-button:active:not(:disabled) { transf
 .channel-launch-copy-label { display: grid; }
 .channel-launch-copy-label > span { grid-area: 1 / 1; justify-self: start; }
 .channel-launch-copy-label > .is-hidden { visibility: hidden; }
-.channel-composer-note { display: flex; justify-content: space-between; gap: 10px; padding: 7px 4px 0; font-size: 11px; line-height: 16px; color: #929cad; }
+.channel-composer-note { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 4px 0; font-size: 11px; line-height: 16px; color: #929cad; }
 .channel-note-divider { margin-inline: 6px; color: #677181; }
 .channel-draft-length { white-space: nowrap; font-variant-numeric: tabular-nums; color: #858f9f; }
 .channel-composer-note > span:first-child { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 /* The account limits sit right of the recipient hint, before the key hints; the hint gives way first (#15745). */
 .channel-composer-note .channel-composer-quota { flex: none; margin-left: auto; }
+/* On touch screens the account button grows to a 32px target; it must not push the hint off its line (#16937). */
+.channel-composer-note .account-quota-pill { min-height: 0; }
 .channel-quota-ring { display: none; }
+/* Narrower than the full layout (a tablet, a small window), the hint and three accounts no longer fit on one line and the
+   hint was cut short (#16935): there the accounts move into the box as the phone's ring button, and the hint keeps the line. */
+@media (max-width: 1100px) {
+  .channel-quota-ring { display: inline-flex; }
+  .channel-composer-note .channel-composer-quota { display: none; }
+}
 .channel-draft-length .is-near-limit { color: #f0b232; }
 /* Shortcut hints only appear while the composer has focus. */
 .channel-key-hint { opacity: 0; transition: opacity .15s; }
@@ -1576,6 +1591,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-shell * { scrollbar-color: #c6c6c6 transparent; }
   .channel-shell .channel-transcript:not(:hover, :focus-within) { scrollbar-color: transparent transparent; }
   .channel-sidebar, .channel-moss-windows { background: #f6f6f6; border-color: var(--ui-border-muted); }
+  .channel-moss-windows { --moss-windows-bg: #f6f6f6; }
   .channel-member-rail { background: #ffffff; }
   .channel-nav-resizer, .channel-rail-resizer { background: transparent; }
   .channel-sidebar-footer { background: #f6f6f6; border-top: 1px solid #e6e6e6; }

@@ -268,19 +268,23 @@ const timeline = computed(() => {
   const series = is_live.value ? live_info : report.value?.time?.concurrency;
   const points = series?.points || [];
   const unfinished = series?.unfinished || [];
+  const room_points = series?.room_points || [];
   if (points.length < 2) return null;
-  const peak_value = Math.max(1, ...points);
+  const peak_value = Math.max(1, ...points, ...room_points);
   const worst = Math.max(1, ...unfinished);
   const slot = CHART_W / points.length;
-  const shared = { peak_value, slot, step: series.step, points, unfinished, rooms: series.rooms || [],
+  const shared = { peak_value, slot, step: series.step, points, unfinished, room_points, rooms: series.rooms || [],
     area: (scale) => {
       const y = (value) => CHART_H - (value / peak_value) * (CHART_H - 8) * scale;
-      const line = points.map((value, index) => `${(index + 0.5) * slot},${y(value).toFixed(1)}`).join(" L");
-      return { fill: `M0,${CHART_H} L${line} L${CHART_W},${CHART_H} Z`, stroke: `M${line}` };
+      const path = (values) => values.map((value, index) => `${(index + 0.5) * slot},${y(value).toFixed(1)}`).join(" L");
+      const line = path(points);
+      return { fill: `M0,${CHART_H} L${line} L${CHART_W},${CHART_H} Z`, stroke: `M${line}`, rooms: room_points.length ? `M${path(room_points)}` : "" };
     },
     marks: unfinished.map((count, index) => (count ? { x: index * slot, h: Math.max(3, (count / worst) * MARK_H), count, index } : null)).filter(Boolean) };
   if (live_info) {
-    return { ...shared, when: live_info.clock,
+    // Live steps slide with every refresh, so a pinned step is kept by its time, not its index.
+    return { ...shared, when: live_info.clock, at: (index) => series.start + (index + 0.5) * series.step,
+      index_at: (stamp) => Math.floor((stamp - series.start) / series.step),
       labels: points.map((_, index) => index).filter((index) => index % live_info.label_every === 0)
         .map((index) => ({ x: (index / points.length) * 100, text: live_info.clock(index) })) };
   }
@@ -289,7 +293,7 @@ const timeline = computed(() => {
   const stamp = (index) => new Date(origin + index * series.step * 1000);
   const label_every = Math.max(1, Math.ceil((points.length * series.step) / 86400 / AXIS_LABELS)) * Math.max(1, Math.round(86400 / series.step));
   return {
-    ...shared,
+    ...shared, at: (index) => index, index_at: (stamp) => stamp,
     labels: points.map((_, index) => index).filter((index) => index % label_every === 0)
       .map((index) => ({ x: (index / points.length) * 100, text: stamp(index).toLocaleDateString(undefined, { month: "numeric", day: "numeric", timeZone: "UTC" }) })),
     when: (index) => {
@@ -299,32 +303,42 @@ const timeline = computed(() => {
     },
   };
 });
-// Moving toward the open rooms panel would step to the next slot and push the panel away (#16171): while the pointer
-// heads for it, the step changes only after it rests, so it can reach the panel.
-const PANEL_INTENT_MS = 200;
-let slot_timer = 0;
-let last_pointer_x = null;
+// Hovering only previews a step: the rooms panel lets the pointer through, so it never blocks moving across the chart
+// (#17085). A click pins the step, and only a pinned panel takes the pointer so its rooms can be opened.
+const pinned_at = ref(null);
+const pinned_slot = computed(() => {
+  if (pinned_at.value == null || !timeline.value) return -1;
+  const index = timeline.value.index_at(pinned_at.value);
+  return index >= 0 && index < timeline.value.points.length ? index : -1;
+});
+const readout_slot = computed(() => (hovered_slot.value >= 0 ? hovered_slot.value : pinned_slot.value));
+const panel_slot = computed(() => (pinned_slot.value >= 0 ? pinned_slot.value : hovered_slot.value));
+watch([preset, scope], () => { pinned_at.value = null; });
 /** Which time step the pointer is over, from its position across the chart. */
 function hover_timeline(event) {
   const box = event.currentTarget.getBoundingClientRect();
   const count = timeline.value?.points.length || 0;
-  const next = count ? Math.min(count - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * count))) : -1;
-  const moved = last_pointer_x == null ? 0 : event.clientX - last_pointer_x;
-  last_pointer_x = event.clientX;
-  clearTimeout(slot_timer);
-  const current = hovered_slot.value;
-  const panel_open = current >= 0 && timeline.value?.rooms?.[current]?.rooms.length;
-  const toward_panel = panel_open && (current > count / 2 ? moved < 0 : moved > 0);
-  if (toward_panel && next !== current) slot_timer = setTimeout(() => { hovered_slot.value = next; }, PANEL_INTENT_MS);
-  else hovered_slot.value = next;
+  hovered_slot.value = count ? Math.min(count - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * count))) : -1;
 }
-function leave_timeline() {
-  clearTimeout(slot_timer);
-  last_pointer_x = null;
-  hovered_slot.value = -1;
+function leave_timeline() { hovered_slot.value = -1; }
+/** Pin the pointed step's rooms panel; clicking the pinned step again unpins it. */
+function pin_timeline() {
+  const slot = hovered_slot.value;
+  const has_rooms = slot >= 0 && timeline.value?.rooms?.[slot]?.rooms.length;
+  pinned_at.value = !has_rooms || slot === pinned_slot.value ? null : timeline.value.at(slot);
 }
-/** The pointer reached the panel: keep its step. */
-function hold_panel() { clearTimeout(slot_timer); }
+function unpin_outside(event) {
+  if (pinned_at.value != null && !event.target.closest?.(".analytics-timeline-plot")) pinned_at.value = null;
+}
+function unpin_on_escape(event) { if (event.key === "Escape") pinned_at.value = null; }
+onMounted(() => {
+  document.addEventListener("pointerdown", unpin_outside);
+  document.addEventListener("keydown", unpin_on_escape);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener("pointerdown", unpin_outside);
+  document.removeEventListener("keydown", unpin_on_escape);
+});
 const stepped_in = computed(() => Math.max(0, Number(overview.value?.ended || 0) - Number(overview.value?.unassisted || 0)));
 
 /** Who an issue is about: software, model and effort, or the software alone. */
@@ -696,31 +710,34 @@ async function copy_share_card() {
               <div class="analytics-timeline-head">
                 <span class="analytics-legend-inline">
                   <span><i class="analytics-key is-run" />{{ t("同时在跑的专家") }}</span>
+                  <span><i class="analytics-key is-room" />{{ t("同时在跑的房间") }}</span>
                   <span><i class="analytics-key is-fail" />{{ t("出错的运行") }}</span>
                 </span>
-                <span v-if="hovered_slot >= 0" class="analytics-timeline-readout">
-                  {{ t("{when}：{experts} 位专家在跑，{count} 次出错", { when: timeline.when(hovered_slot), experts: timeline.points[hovered_slot], count: timeline.unfinished[hovered_slot] || 0 }) }}
+                <span v-if="readout_slot >= 0" class="analytics-timeline-readout">
+                  {{ t("{when}：{experts} 位专家在 {rooms} 个房间里跑，{count} 次出错", { when: timeline.when(readout_slot), experts: timeline.points[readout_slot], rooms: timeline.room_points[readout_slot] ?? 0, count: timeline.unfinished[readout_slot] || 0 }) }}
                 </span>
                 <span v-else class="analytics-dim">{{ t("最近 60 分钟，每分钟一格") }}</span>
               </div>
-              <div class="analytics-timeline-plot" @mousemove="hover_timeline" @mouseleave="leave_timeline">
+              <div class="analytics-timeline-plot" @mousemove="hover_timeline" @mouseleave="leave_timeline" @click="pin_timeline">
                 <svg :viewBox="`0 0 ${CHART_W} ${CHART_H + MARK_H + 6}`" preserveAspectRatio="none" role="img" :aria-label="t('同时在跑的专家')">
                   <path class="analytics-area" :d="timeline.area(1).fill" />
                   <path class="analytics-line" :d="timeline.area(1).stroke" vector-effect="non-scaling-stroke" />
+                  <path v-if="timeline.room_points.length" class="analytics-room-line" :d="timeline.area(1).rooms" vector-effect="non-scaling-stroke" />
                   <line :x1="0" :x2="CHART_W" :y1="CHART_H" :y2="CHART_H" class="analytics-axis" vector-effect="non-scaling-stroke" />
                   <rect v-for="mark in timeline.marks" :key="mark.index" class="analytics-fail-mark" :x="mark.x" :y="CHART_H + 4" :width="Math.max(2, timeline.slot - 1)" :height="mark.h" />
-                  <line v-if="hovered_slot >= 0" class="analytics-guide" vector-effect="non-scaling-stroke"
-                    :x1="(hovered_slot + 0.5) * timeline.slot" :x2="(hovered_slot + 0.5) * timeline.slot" y1="0" :y2="CHART_H + MARK_H + 6" />
+                  <line v-if="readout_slot >= 0" class="analytics-guide" vector-effect="non-scaling-stroke"
+                    :x1="(readout_slot + 0.5) * timeline.slot" :x2="(readout_slot + 0.5) * timeline.slot" y1="0" :y2="CHART_H + MARK_H + 6" />
                 </svg>
                 <span v-for="label in timeline.labels" :key="label.x" class="analytics-axis-label" :style="{ left: `${label.x}%` }">{{ label.text }}</span>
-                <!-- Which rooms ran in the pointed step, each a link (#15959); pointer moves inside the panel keep it put. -->
-                <div v-if="hovered_slot >= 0 && timeline.rooms[hovered_slot]?.rooms.length" class="analytics-timeline-panel"
-                  :class="{ 'is-left': hovered_slot > timeline.points.length / 2 }" :style="{ left: `${((hovered_slot + 0.5) / timeline.points.length) * 100}%` }" @mousemove.stop @mouseenter="hold_panel">
-                  <strong>{{ t("{when} 在跑的房间", { when: timeline.when(hovered_slot) }) }}</strong>
-                  <button v-for="room in timeline.rooms[hovered_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
+                <!-- Which rooms ran in the pointed step (#15959): a hover preview lets the pointer through, a click pins it so its rooms open. -->
+                <div v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length" class="analytics-timeline-panel"
+                  :class="{ 'is-left': panel_slot > timeline.points.length / 2, 'is-pinned': pinned_slot >= 0 }" :style="{ left: `${((panel_slot + 0.5) / timeline.points.length) * 100}%` }" @click.stop>
+                  <strong>{{ t("{when} 在跑的房间", { when: timeline.when(panel_slot) }) }}</strong>
+                  <button v-for="room in timeline.rooms[panel_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
                     <span>{{ room_label(room.room_id) }}</span><small>{{ room.members.join(" · ") }}</small>
                   </button>
-                  <small v-if="timeline.rooms[hovered_slot].more" class="analytics-dim">{{ t("另有 {count} 个房间", { count: timeline.rooms[hovered_slot].more }) }}</small>
+                  <small v-if="timeline.rooms[panel_slot].more" class="analytics-dim">{{ t("另有 {count} 个房间", { count: timeline.rooms[panel_slot].more }) }}</small>
+                  <small class="analytics-dim analytics-timeline-pin">{{ pinned_slot >= 0 ? t("已固定，点击图表外或按 Esc 取消") : t("点击固定，可打开房间") }}</small>
                 </div>
               </div>
             </div>
@@ -808,31 +825,34 @@ async function copy_share_card() {
             <div class="analytics-timeline-head">
               <span class="analytics-legend-inline">
                 <span><i class="analytics-key is-run" />{{ t("同时在跑的专家") }}</span>
+                  <span><i class="analytics-key is-room" />{{ t("同时在跑的房间") }}</span>
                 <span><i class="analytics-key is-fail" />{{ t("出错的运行") }}</span>
               </span>
-              <span v-if="hovered_slot >= 0" class="analytics-timeline-readout">
-                {{ t("{when}：{experts} 位专家在跑，{count} 次出错", { when: timeline.when(hovered_slot), experts: timeline.points[hovered_slot], count: timeline.unfinished[hovered_slot] || 0 }) }}
+              <span v-if="readout_slot >= 0" class="analytics-timeline-readout">
+                {{ t("{when}：{experts} 位专家在 {rooms} 个房间里跑，{count} 次出错", { when: timeline.when(readout_slot), experts: timeline.points[readout_slot], rooms: timeline.room_points[readout_slot] ?? 0, count: timeline.unfinished[readout_slot] || 0 }) }}
               </span>
               <span v-else class="analytics-dim">{{ t("峰值 {count} 位", { count: timeline.peak_value }) }}</span>
             </div>
-            <div class="analytics-timeline-plot" @mousemove="hover_timeline" @mouseleave="leave_timeline">
+            <div class="analytics-timeline-plot" @mousemove="hover_timeline" @mouseleave="leave_timeline" @click="pin_timeline">
               <svg :viewBox="`0 0 ${CHART_W} ${CHART_H + MARK_H + 6}`" preserveAspectRatio="none" role="img" :aria-label="t('同时在跑的专家')">
                 <path class="analytics-area" :d="timeline.area(grow.value.value).fill" />
                 <path class="analytics-line" :d="timeline.area(grow.value.value).stroke" vector-effect="non-scaling-stroke" />
+                <path v-if="timeline.room_points.length" class="analytics-room-line" :d="timeline.area(grow.value.value).rooms" vector-effect="non-scaling-stroke" />
                 <line :x1="0" :x2="CHART_W" :y1="CHART_H" :y2="CHART_H" class="analytics-axis" vector-effect="non-scaling-stroke" />
                 <rect v-for="mark in timeline.marks" :key="mark.index" class="analytics-fail-mark" :x="mark.x" :y="CHART_H + 4" :width="Math.max(2, timeline.slot - 1)" :height="mark.h * grow.value.value" />
-                <line v-if="hovered_slot >= 0" class="analytics-guide" vector-effect="non-scaling-stroke"
-                  :x1="(hovered_slot + 0.5) * timeline.slot" :x2="(hovered_slot + 0.5) * timeline.slot" y1="0" :y2="CHART_H + MARK_H + 6" />
+                <line v-if="readout_slot >= 0" class="analytics-guide" vector-effect="non-scaling-stroke"
+                  :x1="(readout_slot + 0.5) * timeline.slot" :x2="(readout_slot + 0.5) * timeline.slot" y1="0" :y2="CHART_H + MARK_H + 6" />
               </svg>
               <span v-for="label in timeline.labels" :key="label.x" class="analytics-axis-label" :style="{ left: `${label.x}%` }">{{ label.text }}</span>
-                <!-- Which rooms ran in the pointed step, each a link (#15959); pointer moves inside the panel keep it put. -->
-                <div v-if="hovered_slot >= 0 && timeline.rooms[hovered_slot]?.rooms.length" class="analytics-timeline-panel"
-                  :class="{ 'is-left': hovered_slot > timeline.points.length / 2 }" :style="{ left: `${((hovered_slot + 0.5) / timeline.points.length) * 100}%` }" @mousemove.stop @mouseenter="hold_panel">
-                  <strong>{{ t("{when} 在跑的房间", { when: timeline.when(hovered_slot) }) }}</strong>
-                  <button v-for="room in timeline.rooms[hovered_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
+                <!-- Which rooms ran in the pointed step (#15959): a hover preview lets the pointer through, a click pins it so its rooms open. -->
+                <div v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length" class="analytics-timeline-panel"
+                  :class="{ 'is-left': panel_slot > timeline.points.length / 2, 'is-pinned': pinned_slot >= 0 }" :style="{ left: `${((panel_slot + 0.5) / timeline.points.length) * 100}%` }" @click.stop>
+                  <strong>{{ t("{when} 在跑的房间", { when: timeline.when(panel_slot) }) }}</strong>
+                  <button v-for="room in timeline.rooms[panel_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
                     <span>{{ room_label(room.room_id) }}</span><small>{{ room.members.join(" · ") }}</small>
                   </button>
-                  <small v-if="timeline.rooms[hovered_slot].more" class="analytics-dim">{{ t("另有 {count} 个房间", { count: timeline.rooms[hovered_slot].more }) }}</small>
+                  <small v-if="timeline.rooms[panel_slot].more" class="analytics-dim">{{ t("另有 {count} 个房间", { count: timeline.rooms[panel_slot].more }) }}</small>
+                  <small class="analytics-dim analytics-timeline-pin">{{ pinned_slot >= 0 ? t("已固定，点击图表外或按 Esc 取消") : t("点击固定，可打开房间") }}</small>
                 </div>
             </div>
           </div>
@@ -1323,9 +1343,13 @@ async function copy_share_card() {
 .analytics-key { display: inline-block; width: 9px; height: 9px; border-radius: 3px; }
 .analytics-key.is-run { background: var(--channel-accent); }
 .analytics-key.is-fail { background: var(--ui-error); }
+.analytics-key.is-room { height: 2px; border-radius: 0; background: var(--viz-4); }
 .analytics-timeline-plot { position: relative; height: 180px; cursor: crosshair; }
 .analytics-timeline-panel { position: absolute; top: 4px; z-index: 5; display: grid; gap: 2px; width: 260px; max-height: 170px; overflow-y: auto; padding: 8px; transform: translateX(6px); border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-bg-elevated); box-shadow: 0 8px 24px rgb(0 0 0 / .35); cursor: default; }
 .analytics-timeline-panel.is-left { transform: translateX(calc(-100% - 6px)); }
+.analytics-timeline-panel:not(.is-pinned) { pointer-events: none; }
+.analytics-timeline-panel.is-pinned { border-color: var(--channel-accent); }
+.analytics-timeline-panel > small.analytics-timeline-pin { padding-top: 4px; white-space: normal; font-size: 11px; }
 .analytics-timeline-panel > strong { padding: 2px 6px 4px; font-size: 11.5px; font-weight: 600; color: var(--ui-text-muted); }
 .analytics-timeline-panel button { display: grid; gap: 1px; padding: 5px 6px; border: 0; border-radius: 6px; background: none; text-align: left; cursor: pointer; }
 .analytics-timeline-panel button:hover { background: color-mix(in srgb, var(--ui-text) 6%, transparent); }
@@ -1336,6 +1360,7 @@ async function copy_share_card() {
 .analytics-timeline-plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .analytics-area { fill: color-mix(in srgb, var(--channel-accent) 22%, transparent); }
 .analytics-line { fill: none; stroke: var(--channel-accent); stroke-width: 2px; stroke-linejoin: round; }
+.analytics-room-line { fill: none; stroke: var(--viz-4); stroke-width: 1.5px; stroke-dasharray: 4 3; stroke-linejoin: round; }
 .analytics-axis { stroke: var(--ui-border); stroke-width: 1px; }
 .analytics-fail-mark { fill: var(--ui-error); opacity: .85; }
 .analytics-guide { stroke: var(--ui-text-dimmed); stroke-width: 1px; stroke-dasharray: 3 3; }

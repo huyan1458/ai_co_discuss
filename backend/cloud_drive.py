@@ -266,8 +266,8 @@ def temporary_rooms(connection, language):
         UNION
         SELECT room_id FROM cloud_files WHERE purpose!='keep' AND stored_at IS NOT NULL AND cleared_at IS NULL
     ) AS source LEFT JOIN rooms ON rooms.id=source.room_id ORDER BY rooms.title, source.room_id""")
-    return [{"id": TEMPORARY_ROOM_PREFIX + (row["room_id"] or ORPHANED),
-             "name": row["title"] or read_text(Text("已删除房间"), language), "room_id": row["room_id"], "kind": "folder",
+    return [{"id": TEMPORARY_ROOM_PREFIX + (row["room_id"] or ORPHANED), "destroyed": row["title"] is None,
+             "name": row["title"] or read_text(Text("已销毁的房间"), language), "room_id": row["room_id"], "kind": "folder",
              "parent_id": TEMPORARY, "readonly": True} for row in rows]
 
 
@@ -334,7 +334,7 @@ def usage(connection, database):
 
 def list_entries(connection, database, params, language="zh"):
     """Keep the legacy flat API while offering folder views, global search and trash accounting."""
-    from .server import attachment_view, cloud_file_view
+    from .server import attachment_view, cloud_file_view, read_text
 
     connection.execute("BEGIN")
     folder = params.get("folder")
@@ -350,6 +350,9 @@ def list_entries(connection, database, params, language="zh"):
         chain = [] if folder is None or folder in SYSTEM_FOLDERS else folder_chain(connection, folder)
     cloud, attachments = cloud_rows(connection, folder, search, virtual_room)
     files = [cloud_file_view(connection, row) for row in cloud if search in row["file_name"].casefold()]
+    for file in files:
+        if file.get("room_destroyed"):
+            file["room_title"] = read_text(Text("已销毁的房间"), language)
     files += [{**attachment_view(connection, row), "kind": "attachment", "source_kind": "attachment",
                "source_ref": row["id"]} for row in attachments if search in row["file_name"].casefold()]
     files.sort(key=lambda item: item["id"])

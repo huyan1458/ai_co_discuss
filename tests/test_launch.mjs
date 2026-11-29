@@ -357,36 +357,12 @@ test('project cloud upload returns a pollable task and checks the project and ro
   const reserve = { room: config.room, root: 0, path: '', name: 'notes.txt', size: 13, content_type: 'text/plain', submission_id: 'inbound-fixture' };
   assert.equal((await request(f.site, `${route}-upload`, { ...reserve, path: '../outside' }, local)).status, 400);
   assert.equal((await request(f.site, `${route}-upload`, reserve, local)).status, 409, 'permission checked and request reached the unconfigured storage backend');
-  const cross_room = { room: config.room, attachment_id: 'a'.repeat(32), attachment_room: 'another-room', root: 0, path: '' };
   const { room_cloud_land } = await import('../runner/discussion_launch.mjs');
-  const bound = { ...cross_room, site: f.site, token: config.token };
-  await assert.rejects(room_cloud_land(f.home, bound), { http_status: 403 });
-  await assert.rejects(room_cloud_land(f.home, { ...bound, attachment_grant: {} }), { http_status: 403 });
-  const foreign = await request(f.site, `${route}-land`, cross_room, { ...local, 'X-Discussion-Token': config.token });
-  assert.equal(foreign.status, 403);
-
-  const source = await launch_discussion(f.home, { ...f.input, cwd: project,
-    room: { ...f.input.room, title: 'Source', submission_id: randomUUID() } }, f.options);
-  const source_room = load_config(source.config_path).room;
-  const db = new DatabaseSync(join(f.directory, 'site.sqlite3'));
-  try {
-    const { lastInsertRowid: message_id } = db.prepare(`INSERT INTO messages (room_id,author,text,source,submission_id,created_at)
-      VALUES (?, '用户', 'Source attachment', 'user', 'cross-room-message', CURRENT_TIMESTAMP)`).run(source_room);
-    db.prepare(`INSERT INTO attachments (id,room_id,message_id,file_name,content_type,size,sha256,actor,submission_id,created_at,storage,object_name,stored_at)
-      VALUES (?, ?, ?, 'source.txt', 'text/plain', 3, '', '用户', 'cross-room-upload', CURRENT_TIMESTAMP, 'object', 'source-fixture', CURRENT_TIMESTAMP)`)
-      .run(cross_room.attachment_id, source_room, message_id);
-  } finally { db.close(); }
-  const authorized = await request(f.site, `${route}-land`, { ...cross_room, attachment_room: source_room, token: config.token }, local);
-  assert.equal(authorized.status, 200, JSON.stringify(authorized.body));
-  assert.equal(authorized.body.status, 'running');
-  for (let attempt = 0; attempt < 20; attempt++) {
-    result = await request(f.site, `${route}/${authorized.body.task_id}`, undefined, local);
-    if (result.body.status !== 'running') break;
-    await new Promise(resolve => setTimeout(resolve, 50));
+  const landing = { room: config.room, root: 0, path: '' }, id = 'a'.repeat(32);
+  for (const removed of [{ attachment_id: id }, { attachment_id: id, attachment_room: 'other' }, { cloud_file_id: id }]) {
+    await assert.rejects(room_cloud_land(f.home, { ...landing, ...removed, site: f.site, token: config.token }),
+      /没有这项云空间上传任务|No such cloud storage upload task/);
   }
-  assert.equal(result.body.status, 'failed', JSON.stringify(result.body));
-  assert.equal(result.body.error_text?.template, '对象存储暂不可用', 'the actual worker redeemed the source grant without asking COS');
-  assert.equal(Object.hasOwn(result.body, 'attachment_grant'), false);
 });
 
 test('project cloud folder sends a readable ZIP to COS and deletes its temporary archive', async t => {
@@ -510,7 +486,7 @@ test('project cloud landing validates the destination and only releases complete
     if (endpoint === 'complete') return Response.json({ cloud_file: meta });
     if (endpoint === 'content') return Response.json({ url: 'https://cos.example.invalid/download', size: 3 });
     if (endpoint === 'release') return Response.json({ released: true });
-    return Response.json({ ...meta, storage: 'object', message_id: 5, stored: true, file_name: 'attachment.txt' });
+    assert.fail(`Unexpected landing request ${url}`);
   };
   const reserved = await reserve_cloud_inbound(home, { ...request, root: 0, name: 'notes.txt', size: 3, content_type: 'text/plain', submission_id: 'fixture-submission' }, { fetch_site });
   assert.equal(reserved.task_id, id);
@@ -527,83 +503,8 @@ test('project cloud landing validates the destination and only releases complete
   assert.equal(readFileSync(join(dest, 'notes.txt'), 'utf8'), 'old');
   assert.equal(readFileSync(join(dest, 'notes (1).txt'), 'utf8'), 'new');
   assert.equal(calls.at(-1), 'release');
-  const attachment = { ...request, attachment_id: id, conflict: 'replace' };
-  writeFileSync(join(dest, 'attachment.txt'), 'old');
-  await assert.rejects(land_cloud_project(attachment, { fetch_site, fetch_cos: async () => new Response('x') }));
-  assert.equal(readFileSync(join(dest, 'attachment.txt'), 'utf8'), 'old');
-  assert.deepEqual(await land_cloud_project(attachment, { fetch_site, fetch_cos }), { path: 'dest/attachment.txt' });
-  assert.equal(readFileSync(join(dest, 'attachment.txt'), 'utf8'), 'new');
-  assert.deepEqual(readdirSync(dest).sort(), ['attachment.txt', 'notes (1).txt', 'notes.txt']);
+  assert.deepEqual(readdirSync(dest).sort(), ['notes (1).txt', 'notes.txt']);
   assert.equal(calls.filter(item => item === 'release').length, 1);
-});
-
-test('cross-room project cloud landing claims exactly one attachment without a room credential', async t => {
-  const { cloud_landing_target, land_cloud_project } = await import('../runner/project_cloud.mjs');
-  const directory = mkdtempSync(join(tmpdir(), 'codiscuss-cloud-cross-room-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const target = cloud_landing_target(directory, '', []);
-  const id = 'a'.repeat(32), attachment_id = 'b'.repeat(32), attachment_grant = 'c'.repeat(64);
-  const request = { id, site: 'http://127.0.0.1:8765', room: 'target-room', token: 'target-room-token',
-    attachment_room: 'source-room', attachment_id, target };
-  const attachment = { id: attachment_id, room_id: 'source-room', file_name: 'notes.txt', size: 3, storage: 'object', stored: true, message_id: 2 };
-  const link = { url: 'https://cos.example.invalid/download', size: 3 };
-  const reads = [];
-  const fetch_cos = async (url, options) => { reads.push(url); assert.equal(options.headers, undefined); return new Response('new'); };
-  let claimed = false;
-  const fetch_site = async (url, init) => {
-    reads.push(String(url));
-    assert.equal(String(url), 'http://127.0.0.1:8765/api/rooms/target-room/cloud-land/redeem');
-    assert.equal(init.method, 'POST');
-    assert.equal(init.redirect, 'error');
-    assert.equal(new Headers(init.headers).get('X-Discussion-Token'), null);
-    assert.deepEqual(JSON.parse(init.body), { attachment_room: 'source-room', attachment_id, grant: attachment_grant });
-    if (claimed) return Response.json({ error: 'Forbidden' }, { status: 403 });
-    claimed = true;
-    return Response.json({ attachment, link });
-  };
-  await assert.rejects(land_cloud_project(request, { fetch_site, fetch_cos }));
-  await assert.rejects(land_cloud_project({ ...request, attachment_grant, site: 'https://example.invalid' }, { fetch_site, fetch_cos }));
-  assert.deepEqual(reads, []);
-  const authorized = { ...request, attachment_grant };
-  assert.deepEqual(await land_cloud_project(authorized, { fetch_site, fetch_cos }), { path: 'notes.txt' });
-  assert.equal(readFileSync(join(directory, 'notes.txt'), 'utf8'), 'new');
-  await assert.rejects(land_cloud_project(authorized, { fetch_site, fetch_cos }), { status: 403 });
-  const mismatched = async () => Response.json({ attachment: { ...attachment, room_id: 'other-room' }, link });
-  await assert.rejects(land_cloud_project(authorized, { fetch_site: mismatched, fetch_cos }));
-  assert.deepEqual(reads, ['http://127.0.0.1:8765/api/rooms/target-room/cloud-land/redeem', link.url,
-    'http://127.0.0.1:8765/api/rooms/target-room/cloud-land/redeem']);
-  assert.deepEqual(readdirSync(directory), ['notes.txt']);
-});
-
-test('project cloud landing redeems an account cloud file without releasing the original', async t => {
-  const { cloud_landing_target, land_cloud_project } = await import('../runner/project_cloud.mjs');
-  const directory = mkdtempSync(join(tmpdir(), 'codiscuss-cloud-account-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const cloud_file_id = 'b'.repeat(32), attachment_grant = 'c'.repeat(64);
-  const request = { id: 'a'.repeat(32), site: 'http://127.0.0.1:8765', room: 'target-room', token: 'target-room-token',
-    cloud_file_id, target: cloud_landing_target(directory, '', []) };
-  const cloud_file = { id: cloud_file_id, room_id: null, file_name: 'empty.txt', size: 0, stored: true };
-  const link = { url: 'https://cos.example.invalid/download', size: cloud_file.size };
-  const seen = [];
-  const fetch_site = async (url, init) => {
-    seen.push(`${init.method} ${url}`);
-    assert.equal(new Headers(init.headers).get('X-Discussion-Token'), null);
-    assert.deepEqual(JSON.parse(init.body), { cloud_file_id, grant: attachment_grant });
-    return Response.json({ cloud_file, link });
-  };
-  const fetch_cos = async (url, init) => {
-    seen.push(url);
-    assert.equal(init.headers, undefined);
-    return new Response(null);
-  };
-  await assert.rejects(land_cloud_project(request, { fetch_site, fetch_cos }));
-  await assert.rejects(land_cloud_project({ ...request, attachment_grant }, {
-    fetch_site: async () => Response.json({ cloud_file: { ...cloud_file, id: 'd'.repeat(32) }, link }), fetch_cos,
-  }));
-  assert.deepEqual(seen, []);
-  assert.deepEqual(await land_cloud_project({ ...request, attachment_grant }, { fetch_site, fetch_cos }), { path: 'empty.txt' });
-  assert.deepEqual(seen, ['POST http://127.0.0.1:8765/api/rooms/target-room/cloud-land/redeem', link.url]);
-  assert.equal(statSync(join(directory, 'empty.txt')).size, 0);
 });
 
 test('project cloud relay can only address submit and status routes', async t => {

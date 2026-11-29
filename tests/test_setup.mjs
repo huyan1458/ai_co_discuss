@@ -225,15 +225,17 @@ test('setup configures native CLI, preserves existing profile and uses configure
     const asked = execute(['setup', ...options, '--workflows']);
     assert.deepEqual(JSON.parse(asked.stdout).workflows.map(item => [item.name, item.status]),
       ['decision-council', 'story-serial', 'task-dispatch', 'tri-model-dev', 'trpg-classic'].map(id => [id, 'installed']));
-    // Hosting (the management panel) is remembered once turned on, and stays until turned off.
+    // Installing or skipping hosting components never changes the hosting service switch.
     if (process.platform === 'win32') {
-      const hosting = () => JSON.parse(readFileSync(join(env.DISCUSS_SERVICE_HOME, 'local-settings.json'), 'utf8')).hosting;
-      assert.equal(hosting(), undefined);
-      execute(['setup', ...options, '--hosting']);
-      execute(['setup', ...options]);
-      assert.equal(hosting(), true);
+      const path = join(env.DISCUSS_SERVICE_HOME, 'local-settings.json');
+      const settings = () => JSON.parse(readFileSync(path, 'utf8'));
+      assert.equal(settings().hosting, undefined);
+      const installed = execute(['setup', ...options, '--hosting']);
+      assert.ok(JSON.parse(installed.stdout).hosting_setup.length);
+      assert.equal(settings().hosting, undefined);
+      writeFileSync(path, JSON.stringify({ ...settings(), hosting: true }));
       execute(['setup', ...options, '--no-hosting']);
-      assert.equal(hosting(), undefined);
+      assert.equal(settings().hosting, true);
     }
     const schema = execute(['schema', 'message', 'post']);
     assert.equal(schema.status, 0, schema.stderr);

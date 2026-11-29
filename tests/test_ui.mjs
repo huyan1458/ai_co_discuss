@@ -848,7 +848,7 @@ test("a file over the limit goes to object storage: reserve, post the form as gi
 });
 
 test("the transfer list runs page uploads three at a time, retries a failure, and after a reload follows only background tasks", async () => {
-  const stored = new Map([["codiscuss-transfers", JSON.stringify([{ name: "素材.zip", kind: "drive" }, { name: "成片.mp4", kind: "land", task_id: "t1" }])]]);
+  const stored = new Map([["codiscuss-transfers", JSON.stringify([{ name: "素材.zip", kind: "drive" }, { name: "成片.mp4", kind: "project", task_id: "t1" }])]]);
   globalThis.localStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) };
   const { transfers, transfer, resume_transfers } = await import(`../frontend/transfers.js?case=${Date.now()}`);
   const followed = [];
@@ -888,7 +888,7 @@ test("a project file downloads through the cloud space only away from the comput
   const context = vm.createContext({ state, notify() {}, opened_on_this_computer: () => on_computer,
     download_project_file: async (room, path) => routes.push(["plain", path]),
     download_project_via_cloud: async (room, { path, kind }) => routes.push(["cloud", path, kind]) });
-  vm.runInContext(source.slice(source.indexOf("// How often a computer's cloud task is asked about"), source.indexOf("/**\n * Remember a cloud space file to land")), context);
+  vm.runInContext(source.slice(source.indexOf("// How often a computer's cloud task is asked about"), source.indexOf("// Upload parts: small enough for the relay's frame")), context);
   const big = { path: "成片.mp4", root: 0, size: 30 * 1024 * 1024 }, small = { path: "说明.md", root: 0, size: 1024 };
   await context.download_project_entry("one", big);
   await context.download_project_entry("one", small);
@@ -906,7 +906,7 @@ test("a download the cloud space cannot take falls back to the plain download an
     notify: (level, message) => notified.push([level, message]), opened_on_this_computer: () => false,
     download_project_file: async (room, path) => routes.push(["plain", path]),
     download_project_via_cloud: async () => { throw new Error("云空间已用满"); } });
-  vm.runInContext(source.slice(source.indexOf("// How often a computer's cloud task is asked about"), source.indexOf("/**\n * Remember a cloud space file to land")), context);
+  vm.runInContext(source.slice(source.indexOf("// How often a computer's cloud task is asked about"), source.indexOf("// Upload parts: small enough for the relay's frame")), context);
   await context.download_project_entry("one", { path: "成片.mp4", root: 0, size: 30 * 1024 * 1024 });
   assert.deepEqual(JSON.parse(JSON.stringify(routes)), [["plain", "成片.mp4"]]);
   assert.deepEqual(notified.at(-1), ["warning", "云空间暂时用不了（云空间已用满），改用普通下载"]);
@@ -915,7 +915,8 @@ test("a download the cloud space cannot take falls back to the plain download an
 test("attachment cards carry one menu button whose menu offers saving to the cloud space only where it can be done", () => {
   const state = { object_storage: true };
   const cloud_copies = new Map();
-  const context = vm.createContext({ state, SHARE: null, escape_html: text => String(text), cloud_copies,
+  const cloud_copied = new Set(), cloud_copy_failures = new Map();
+  const context = vm.createContext({ state, SHARE: null, escape_html: text => String(text), cloud_copies, cloud_copied, cloud_copy_failures, check_cloud_copy() {},
     cloud_previewable: file => /^(image|video|audio)\/|^application\/pdf$/.test(file.content_type || "") });
   vm.runInContext(source.slice(source.indexOf("const ATTACHMENT_ACTION_ICONS"), source.indexOf("// Attachments being copied to the cloud space")), context);
   const file = { id: "a".repeat(32), room_id: "one", file_name: "报告.pdf", content_type: "application/pdf" };
@@ -926,14 +927,23 @@ test("attachment cards carry one menu button whose menu offers saving to the clo
   assert.deepEqual(items(file), ["cloud", "download"]);
   assert.equal(context.attachment_menu_items(file)[0][1], "转存到云盘");
   assert.deepEqual(items({ ...file, cleared_at: "2026-11-27" }), ["download"]);
-  assert.deepEqual(items({ ...file, storage: "object" }), ["cloud-preview", "cloud", "object-download", "cloud-land"],
-    "a temporary file previews, is kept in the drive, downloads and lands");
-  assert.deepEqual(items({ ...file, storage: "object", content_type: "application/zip" }), ["cloud", "object-download", "cloud-land"]);
+  assert.deepEqual(items({ ...file, storage: "object" }), ["cloud-preview", "cloud", "object-download"],
+    "a temporary file previews, is kept in the drive and downloads");
+  assert.deepEqual(items({ ...file, storage: "object", content_type: "application/zip" }), ["cloud", "object-download"]);
+  cloud_copies.set(file.id, 0);
+  assert.deepEqual([...context.attachment_menu_items(file)[0]].slice(0, 3), ["cloud", "正在转存到云盘…", true], "no percent yet: no 0%");
   cloud_copies.set(file.id, 40);
   assert.match(context.attachment_menu_items(file)[0][1], /40%/, "a copy under way says how far it has come");
+  cloud_copies.delete(file.id);
+  cloud_copy_failures.set(file.id, "上次转存失败：存储不可用");
+  assert.deepEqual([...context.attachment_menu_items(file)[0]], ["cloud", "转存到云盘", false, "上次转存失败：存储不可用"], "a failed try can be pressed again, saying why");
+  cloud_copy_failures.delete(file.id);
+  cloud_copied.add(file.id);
+  assert.deepEqual([...context.attachment_menu_items(file)[0]].slice(0, 3), ["cloud", "已转存到云盘", true], "kept: greyed out");
+  cloud_copied.delete(file.id);
   state.object_storage = false;
   assert.deepEqual(items(file), ["download"], "without the cloud space there is nothing to keep it in");
-  assert.deepEqual(items({ ...file, storage: "object" }), ["cloud-preview", "object-download", "cloud-land"]);
+  assert.deepEqual(items({ ...file, storage: "object" }), ["cloud-preview", "object-download"]);
 });
 
 test("the file page shows the cloud space only when it is set up, and only to the account's administrator", async () => {
@@ -951,6 +961,8 @@ test("saving an attachment to the cloud space follows the site's task until it i
   const context = vm.createContext({ notify: (level, message) => notified.push([level, message]), CSS: { escape: String },
     document: { querySelectorAll: () => [], dispatchEvent() {} }, CustomEvent, setTimeout: callback => callback(),
     request_json: async (url, payload) => { requests.push([url, payload === undefined ? "GET" : "POST"]); return answers.shift(); } });
+  // The menu item words live with the menu, in another slice; these tests follow the task.
+  context.cloud_copy_item = () => ["cloud", "", false, ""];
   vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/**\n * Act on an attachment's")), context);
   const route = "/api/rooms/one/attachments/a/cloud-copy";
   await context.copy_attachment_to_cloud("one", "a", "录像.mp4");
@@ -969,6 +981,8 @@ test("an attachment's copy to the cloud space joins the file page's transfer lis
   const context = vm.createContext({ notify: (level, message) => notified.push([level, message]), CSS: { escape: String }, CustomEvent,
     document: { querySelectorAll: () => [], dispatchEvent: (event) => take_transfer(event) }, setTimeout: callback => callback(),
     request_json: async () => ({ kind: "cloud_file", id: "c" }) });
+  // The menu item words live with the menu, in another slice; these tests follow the task.
+  context.cloud_copy_item = () => ["cloud", "", false, ""];
   vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/**\n * Act on an attachment's")), context);
   await context.copy_attachment_to_cloud("one", "a", "录像.mp4");
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -994,6 +1008,8 @@ test("an attachment's copy remembers the site's task, and a reload follows it at
   const context = vm.createContext({ notify() {}, CSS: { escape: String }, CustomEvent, setTimeout: callback => callback(),
     document: { querySelectorAll: () => [], dispatchEvent: (event) => { event.detail.accepted = true; context.handed = event.detail; } },
     request_json: async (url, payload) => payload ? { task_id: "t9", status: "running", progress: 0 } : { status: "completed" } });
+  // The menu item words live with the menu, in another slice; these tests follow the task.
+  context.cloud_copy_item = () => ["cloud", "", false, ""];
   vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/**\n * Act on an attachment's")), context);
   await context.copy_attachment_to_cloud("one", "a", "录像.mp4");
   await context.handed.run({ progress() {}, task: (task_id, where) => remembered.push([task_id, where]) });
@@ -1013,8 +1029,8 @@ test("an attachment's copy remembers the site's task, and a reload follows it at
 test("the cloud space offers in the shared row menu only what each item allows", async () => {
   const { cloud_can, plan_cloud_upload } = await import("../frontend/cloud-drive.js");
   const on = (can) => Object.keys(can).filter(key => can[key]).sort();
-  assert.deepEqual(on(cloud_can({ content_type: "video/mp4" })), ["delete", "download", "land", "move", "preview", "rename", "share"], "a drive file allows everything");
-  assert.deepEqual(on(cloud_can({ kind: "attachment", content_type: "application/zip" })), ["delete", "download", "keep", "land"],
+  assert.deepEqual(on(cloud_can({ content_type: "video/mp4" })), ["delete", "download", "move", "preview", "rename", "share"], "a drive file allows everything");
+  assert.deepEqual(on(cloud_can({ kind: "attachment", content_type: "application/zip" })), ["delete", "download", "keep"],
     "a temporary file cannot be renamed, moved or shared; it is kept in the drive instead (#16913)");
   assert.deepEqual(on(cloud_can({ purpose: "outbound" })), ["delete", "download"], "a transfer copy is only downloaded or deleted");
   assert.deepEqual(on(cloud_can({ content_type: "image/png" }, { in_trash: true })), ["purge", "restore"]);
@@ -1099,6 +1115,29 @@ test("a temporary file says in how many days it expires, today in the warning co
   assert.ok(!temporary_place("root") && !temporary_place("trash"));
 });
 
+test("after a reload the page asks the site once whether an attachment is already kept in the cloud drive", async () => {
+  const asked = [];
+  const context = vm.createContext({ state: { object_storage: true }, SHARE: null, CSS: { escape: String }, document: { querySelectorAll: () => [] },
+    request_json: async (url) => { asked.push(url); return url.includes("/kept/") ? { status: "completed" } : Promise.reject(Object.assign(new Error("no copy"), { status: 404 })); } });
+  context.cloud_copy_item = () => ["cloud", "", false, ""];
+  vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/**\n * Act on an attachment's")), context);
+  context.check_cloud_copy({ id: "kept", room_id: "one" });
+  context.check_cloud_copy({ id: "kept", room_id: "one" });
+  context.check_cloud_copy({ id: "fresh", room_id: "one" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(asked, ["/api/rooms/one/attachments/kept/cloud-copy", "/api/rooms/one/attachments/fresh/cloud-copy"], "once per attachment");
+  assert.equal(vm.runInContext("cloud_copied.has('kept')", context), true, "a copy the site has is shown as kept");
+  assert.equal(vm.runInContext("cloud_copied.has('fresh')", context), false, "none yet: it stays pressable");
+});
+
+test("a room's folder of temporary files shows its title and a short ID, and a destroyed room says so", async () => {
+  const { cloud_folder_label } = await import("../frontend/cloud-drive.js");
+  assert.deepEqual({ ...cloud_folder_label({ id: "temp:5ec90b7f2cce", room_id: "5ec90b7f2cce", name: "附件大小限制" }) }, { name: "附件大小限制", short: "5ec90b" });
+  assert.deepEqual({ ...cloud_folder_label({ id: "temp:67fa48153796", room_id: "67fa48153796", name: "已删除房间", destroyed: true }) }, { name: "已销毁的房间", short: "67fa48" });
+  assert.equal(cloud_folder_label({ id: "temp:orphaned", room_id: null, name: "已删除房间" }).name, "已销毁的房间");
+  assert.deepEqual({ ...cloud_folder_label({ id: "f1", name: "素材" }) }, { name: "素材", short: "" }, "other folders keep their name");
+});
+
 test("shortening the retention of temporary files asks first, lengthening it or other settings do not", async () => {
   const { object_storage_fields, setting_change_warning } = await import("../frontend/object-storage-fields.js");
   const [retention, quota] = object_storage_fields(50);
@@ -1106,6 +1145,18 @@ test("shortening the retention of temporary files asks first, lengthening it or 
   assert.equal(setting_change_warning(retention, 14, 7), "", "a longer retention expires nothing");
   assert.equal(setting_change_warning(retention, 3, undefined), "", "nothing saved before, nothing to lose");
   assert.equal(setting_change_warning(quota, 100, 10240), "");
+});
+
+test("a transfer keeps its total size, and a background one remembers it across a reload", async () => {
+  const stored = new Map();
+  globalThis.localStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) };
+  const { transfers, add_transfer } = await import(`../frontend/transfers.js?case=size-${Date.now()}`);
+  add_transfer("成片.mp4", "project", ({ task }) => { task("t7"); return new Promise(() => {}); }, { size: 70 * 1024 * 1024 });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(transfers.rows[0].size, 70 * 1024 * 1024);
+  assert.equal(JSON.parse(stored.get("codiscuss-transfers"))[0].size, 70 * 1024 * 1024, "the size is kept with the task's ID and name");
+  add_transfer("说明.md", "copy", async () => {});
+  assert.equal(transfers.rows[0].size, 0, "no size given: none shown");
 });
 
 test("the transfer list shows what is going first, then failures, then what is finished, and its badge counts them", async () => {

@@ -1361,6 +1361,24 @@ function claude_turn(entries) {
 }
 
 /**
+ * A per-model usage limit Claude Code reported in this turn's error text ("hit your Fable weekly limit · resets …"),
+ * as an exhausted weekly window of that model's group; credentials are never read (#17061, #17070).
+ */
+function claude_model_limit(entries) {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const error = claude_api_error(entries[index]);
+    if (error?.kind !== 'rate_limit') continue;
+    const limit = /hit your (.+?) limit\b/i.exec(error.text)?.[1];
+    const family = /\b(fable|opus|sonnet|haiku)\b/i.exec(limit || '')?.[1].toLowerCase();
+    if (!family) continue;
+    const group = family[0].toUpperCase() + family.slice(1);
+    return { kind: 'seven_day', minutes: 7 * 24 * 60, group, models: [`claude-${family}`, family], used: 1,
+      resets_at: claude_failure_class(error).reset_at || 0 };
+  }
+  return null;
+}
+
+/**
  * The member's context after the turn, the plan limits and this turn's tokens, read from the turn's log in one pass (the
  * session file when there is no log). The context is the main agent's last call: a sub-agent's calls (with
  * `parent_tool_use_id`, or `isSidechain` in the session file) hold their own, smaller context, though they count in the turn.
@@ -1376,6 +1394,8 @@ function claude_usage(id, { env, home, log_path, profile } = {}) {
     const limit = limits?.[kind];
     if (Number.isFinite(limit?.utilization)) windows.push({ kind, minutes, used: limit.utilization, resets_at: limit.resetsAt });
   }
+  const model_limit = claude_model_limit(entries);
+  if (model_limit) windows.push(model_limit);
   const usage = message?.usage;
   // The API returns the plain model ID; only the member's own setting says it asked for the 1M variant.
   const extended = [message?.model, profile?.model].some(model => String(model || '').includes('[1m]'));

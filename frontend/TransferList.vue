@@ -6,15 +6,16 @@
  */
 import { computed, onBeforeUnmount, ref } from "vue";
 import { t } from "./i18n.js";
+import { format_storage_bytes } from "./storage-format.js";
 import { clear_finished, clear_transfer, ordered_transfers, transfer_counts, transfers } from "./transfers.js";
 
 // A name too long for its line keeps its end (the extension and a little before it): only the start is cut, so the
 // ellipsis falls in the middle at any width. The full name is its tooltip.
 const NAME_TAIL = 10;
-const KINDS = computed(() => ({ drive: t("上传到云空间"), project: t("上传到项目"), prepare: t("准备下载"), land: t("取回到项目"), copy: t("转存到云盘"),
+const KINDS = computed(() => ({ drive: t("上传到云空间"), project: t("上传到项目"), prepare: t("准备下载"), copy: t("转存到云盘"),
   purge: t("彻底删除"), download: t("下载"), delete: t("删除") }));
 const ICONS = { drive: "i-lucide-upload", project: "i-lucide-upload", prepare: "i-lucide-download", download: "i-lucide-download",
-  copy: "i-lucide-cloud-upload", land: "i-lucide-folder-down", purge: "i-lucide-trash-2", delete: "i-lucide-trash-2" };
+  copy: "i-lucide-cloud-upload", purge: "i-lucide-trash-2", delete: "i-lucide-trash-2" };
 
 const phone_query = window.matchMedia("(max-width: 700px)");
 const phone = ref(phone_query.matches);
@@ -31,13 +32,19 @@ const badge = computed(() => counts.value.active || counts.value.failed);
 const finished = computed(() => transfers.rows.some((row) => row.status === "done" || row.status === "cancelled" || row.status === "interrupted"));
 
 const name_parts = (name) => name.length > NAME_TAIL * 2 ? [name.slice(0, -NAME_TAIL), name.slice(-NAME_TAIL)] : [name, ""];
-/** The row's second line: its kind, then how far it got or why it stopped (said in full). */
+/**
+ * The row's second line: its kind, its size, then how far it got or why it stopped (said in full). A transfer this page
+ * makes itself knows how much has gone ("12 MB / 70 MB · 17%"); one the computer runs, only the share (user #17079).
+ */
 function state_line(row) {
   const kind = KINDS.value[row.kind] || "";
-  const state = row.status === "running" ? `${Math.round(row.progress * 100)}%` : row.status === "queued" ? t("等待中")
+  const percent = `${Math.round(row.progress * 100)}%`;
+  const size = row.size > 0 ? (row.status === "running" && row.browser
+    ? t("{done} / {total}", { done: format_storage_bytes(row.size * row.progress), total: format_storage_bytes(row.size) }) : format_storage_bytes(row.size)) : "";
+  const state = row.status === "running" ? percent : row.status === "queued" ? t("等待中")
     : row.status === "failed" ? t("失败：{reason}", { reason: row.error || t("未知原因") }) : row.status === "done" ? t("已完成")
       : row.status === "cancelled" ? t("已取消") : t("已中断，请重新选择文件");
-  return kind ? `${kind} · ${state}` : state;
+  return [kind, size, state].filter(Boolean).join(" · ");
 }
 const trigger_label = computed(() => badge.value ? t("传输列表，{count} 项", { count: badge.value }) : t("传输列表"));
 const busy = (row) => row.status === "queued" || row.status === "running";
@@ -73,7 +80,7 @@ const busy = (row) => row.status === "queued" || row.status === "running";
     </span>
     <template #body><TransferList panel /></template>
   </USlideover>
-  <UPopover v-else v-model:open="open" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu transfer-popover' }">
+  <UPopover v-else v-model:open="open" :content="{ side: 'bottom', align: 'start', sideOffset: 4, collisionPadding: 8 }" :ui="{ content: 'channel-menu transfer-popover' }">
     <span class="project-files-tool transfer-trigger" :title="t('传输列表')">
       <UButton icon="i-lucide-arrow-down-up" color="neutral" variant="ghost" size="sm" :aria-label="trigger_label" />
       <span v-if="badge" class="transfer-badge" :class="{ 'is-failed': counts.failed }" aria-hidden="true">{{ badge }}</span>

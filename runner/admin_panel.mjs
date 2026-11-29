@@ -10,7 +10,7 @@
 import { CLOUD_STORAGE_RESERVED_NAME, attachment_limit, checked_quota, clear_object_storage, object_quota_path, object_storage_status, policy_path, save_attachment_limit, save_object_quota, save_object_storage, test_object_storage } from './attachment_policy.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { panel_clean, panel_clear_attachments, panel_room_attachments, panel_storage, panel_repair } from './admin_maintenance.mjs';
 import { manage_attachment_cache } from './attachment_cache.mjs';
@@ -46,6 +46,8 @@ import { list_workflows, workflows_home } from './workflows.mjs';
 import { launch_settings, save_managed_prompt } from './discussion_launch.mjs';
 import { hosted_prompt, import_skill, library_root, list_library, remove_library_skill, save_hosted_prompt } from './skill_library.mjs';
 import { local_status, save_site_connection } from './discussion_local.mjs';
+import { local_settings } from './discussion_setup.mjs';
+import { atomic_json } from './files.mjs';
 import { autostart_enabled, launcher_path, set_autostart } from './launcher.mjs';
 import { show_tray } from './tray.mjs';
 import { OPERATOR_EVENTS_FILE } from './account_space.mjs';
@@ -81,6 +83,9 @@ const STORAGE_STEWARD_TIMEOUT_MS = 60_000;
 const TUNNEL_CONNECT_MS = 30_000;
 const TUNNEL_POLL_MS = 500;
 const TUNNEL_CHECK_MS = 60_000;
+// cloudflared can stay running yet never reconnect (seen behind Clash TUN fake-IP: "no free edge addresses left");
+// only a fresh process recovers, so the panel restarts it once it has been disconnected this long.
+const TUNNEL_STALL_MS = 3 * 60_000;
 const ENTRY_BACK_MS = 15_000;
 // How long the panel waits for the relay's entry Worker to answer whether it is reachable.
 const RELAY_CHECK_MS = 5000;
@@ -857,7 +862,40 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
   const op = { list_accounts, add_account, reset_password, set_account_disabled, remove_account, run_instance, create_os_user, remove_os_user, restrict_other_drives,
     login_status, apply_login, logout, start_login, login_progress, submit_login, cancel_login, install_runtime, prepare_account, account_env, account_skills, account_workflows, owner_env, owner_skills, shared_cli_state,
     save_api_key, list_keys, remove_key, use_shared_programs, service_overview, run_owner_service, latest_version, check_package, begin_update,
-    set_account_external, reconcile_external, autostart_enabled, set_autostart, entry_overview, start_entry, stop_entry, keep_tunnel, start_tunnel_setup, set_entry_way, set_relay_url, connect_site, make_access_code, join_relay, protect_account, start_verified, hand_over: () => {}, ...ops };
+    set_account_external, reconcile_external, autostart_enabled, set_autostart, entry_overview, start_entry, stop_entry, stop_tunnel, keep_tunnel, start_tunnel_setup, set_entry_way, set_relay_url, connect_site, make_access_code, join_relay, protect_account, start_verified, hand_over: () => {}, ...ops };
+  const windows = process.platform === 'win32';
+  const run_service = async command => {
+    if (command !== 'start') await op.run_owner_service(data, 'stop');
+    if (command !== 'stop') await op.run_owner_service(data, 'start');
+    return op.service_overview(data);
+  };
+  let changing_hosting = false;
+  async function change_hosting(on) {
+    if (typeof on !== 'boolean') throw panel_error('托管服务开关需要布尔值');
+    if (changing_hosting) throw Object.assign(panel_error('托管服务正在切换，请稍后再试'), { status: 409 });
+    if (!on) {
+      const count = Object.keys(read_accounts(data)).length;
+      if (count) throw Object.assign(panel_error('现有 {value1} 个托管账号，先删除托管账号才能关闭', { value1: count }), { status: 409 });
+    }
+    if (!windows) throw panel_error('托管服务只支持 Windows');
+    if (on === hosting_enabled(data)) return { hosting: on };
+    changing_hosting = true;
+    try {
+      if (!on) {
+        await op.stop_entry(data);
+        op.stop_tunnel(data);
+      }
+      atomic_json(join(data, 'local-settings.json'), { ...local_settings(data), hosting: on });
+      await run_service('restart');
+      if (on) {
+        if (entry_settings(data).running) await op.start_entry(data);
+        await op.keep_tunnel(data);
+      }
+      return { hosting: on };
+    } finally {
+      changing_hosting = false;
+    }
+  }
   let reconnecting_tunnel;
   const hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
   const isolated_account = ops.storage_isolated || (name => Boolean(read_os_users(data)[name]?.user));
@@ -914,10 +952,9 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
       return self_hosted_sites(data, op.service_overview(data).version || VERSION);
     }
     if (method === 'GET' && section === 'state') {
-      const windows = process.platform === 'win32';
       const service = op.service_overview(data), bound = bound_site(data);
       const restarts = hosting ? recovery.status() : {};
-      return { hosting, version: VERSION, service, online_site: bound?.site || '', relay_region: bound?.region ?? 'apac', platform: process.platform,
+      return { hosting, hosting_available: windows, version: VERSION, service, online_site: bound?.site || '', relay_region: bound?.region ?? 'apac', platform: process.platform,
         relay_health: read_relay_health(data, bound, service.running && service.pid),
         launcher: windows && existsSync(launcher_path(data)), autostart: windows && op.autostart_enabled(), login_methods: LOGIN_METHODS, providers: API_PROVIDERS,
         ...(hosting ? { accounts: (await op.list_accounts(data)).map(item => ({ ...item, last_restart: restarts[item.name] })), clis: op.shared_cli_state(), entry: await op.entry_overview(data, { reach: false }) }
@@ -928,11 +965,7 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     // This computer: the owner's own service, its updates and login autostart.
     // The owner's site opens in the default browser (not the panel's own window), through a signed link while it is protected.
     if (method === 'POST' && section === 'service' && name === 'open') { open_browser(signed_site_url(site_url(data), data)); return { ok: true }; }
-    if (method === 'POST' && section === 'service' && ['start', 'stop', 'restart'].includes(name)) {
-      if (name !== 'start') await op.run_owner_service(data, 'stop');
-      if (name !== 'stop') await op.run_owner_service(data, 'start');
-      return op.service_overview(data);
-    }
+    if (method === 'POST' && section === 'service' && ['start', 'stop', 'restart'].includes(name)) return run_service(name);
     if (method === 'GET' && section === 'update' && name === 'progress') return update_job(data) || { status: 'none' };
     if (method === 'GET' && section === 'update') {
       const current = op.service_overview(data).version || VERSION, version = await op.latest_version(name === 'check');
@@ -944,6 +977,7 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
       return op.begin_update(data, version, op.hand_over);
     }
     if (method === 'POST' && section === 'autostart') return { autostart: op.set_autostart(Boolean(body.on), data) };
+    if (method === 'POST' && section === 'hosting') return change_hosting(body.on);
     // Command-line sign-in: '_' is the owner; an account name is a hosted account with its own Windows user.
     if (section === 'login-jobs') {
       if (method === 'GET') return op.login_progress(name);
@@ -1012,7 +1046,8 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
       return { requested: true, site: bound.site };
     }
     // Hosting: only once the owner turned it on in setup.
-    if (!hosting) throw panel_error('托管管理未打开：运行 codiscuss setup 勾选“托管管理（管理面板）”');
+    if (!hosting) throw panel_error('托管管理未打开');
+    if (changing_hosting && method === 'POST') throw Object.assign(panel_error('托管服务正在切换，请稍后再试'), { status: 409 });
     if (method === 'POST' && section === 'clis' && name === 'install') return op.install_runtime(data);
     // Hosted accounts' Windows users kept off every drive but the system drive; what they run must already lie there.
     if (method === 'POST' && section === 'drives' && name === 'restrict') {
@@ -1215,10 +1250,28 @@ async function reconnect_tunnel(data) {
   }
 }
 
-/** Keep the entry's tunnel as the settings say: running while hosting is on and the entry is meant to run. */
-function keep_tunnel(data) {
+// When the panel first saw the running tunnel without a Cloudflare connection, by data folder.
+const tunnel_down_since = new Map();
+
+/**
+ * Keep the entry's tunnel as the settings say: running while hosting is on and the entry is meant to run, and restarted
+ * when cloudflared has stayed disconnected for TUNNEL_STALL_MS (its own retries do not always recover).
+ */
+async function keep_tunnel(data) {
   const { tunnel, port, running, tunnel_enabled } = entry_settings(data);
-  return ensure_tunnel(data, hosting_enabled(data) && tunnel_enabled ? tunnel : null, port, running);
+  const want = hosting_enabled(data) && tunnel_enabled ? tunnel : null;
+  const result = await ensure_tunnel(data, want, port, running);
+  const status = result === 'running' ? await tunnel_status(data) : null;
+  if (!status?.running || status.connected) { tunnel_down_since.delete(data); return result; }
+  const now = Date.now();
+  if (!tunnel_down_since.has(data)) tunnel_down_since.set(data, now);
+  if (now - Math.max(tunnel_down_since.get(data), status.since) < TUNNEL_STALL_MS) return result;
+  tunnel_down_since.delete(data);
+  stop_tunnel(data);
+  // Into cloudflared's own log, which is kept across panel restarts, so its failures and our restarts read as one timeline.
+  appendFileSync(join(data, 'tunnel.log'), `${new Date(now).toISOString()} panel: `
+    + t('隧道连不上 Cloudflare 已超过 {minutes} 分钟，重启 cloudflared\n', { minutes: TUNNEL_STALL_MS / 60_000 }));
+  return ensure_tunnel(data, want, port, running);
 }
 
 /** The online site this computer is bound to (`codiscuss local connect`) and its id there, or null. */
@@ -1849,7 +1902,7 @@ function run_owner_service(data, command) {
   });
 }
 
-/** Whether the owner turned on hosting (setup's "托管管理"); only then does the panel show the hosting pages. */
+/** Whether the owner turned on hosting; only then does the panel show the hosting pages. */
 export function hosting_enabled(data) {
   try { return JSON.parse(readFileSync(join(data, 'local-settings.json'), 'utf8')).hosting === true; } catch { return false; }
 }
