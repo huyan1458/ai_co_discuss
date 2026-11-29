@@ -837,8 +837,8 @@ function slash_command(profile, command, options = {}) {
 }
 
 // Every agy run may refresh its sign-in, and a refresh meeting a network drop opens the Google sign-in page in a browser
-// (2026-11-05, see default-model caching), so `/usage` is asked at most this often, and after a failure much less often.
-const QUOTA_READ_MS = 30 * 60_000;
+// (2026-11-05, see default-model caching). `/usage` is asked only after an agy member's turn (user #17254), and after a
+// failure (often a sign-in page waiting) not again for this long.
 const QUOTA_FAILED_MS = 6 * 3600_000;
 // Kept per process launcher, so a test's fake agy and the real one never share a reading.
 const quota_reads = new WeakMap();
@@ -850,8 +850,10 @@ async function quota(profile, options = {}) {
   const launcher = options.spawn_process || options.spawn || real_launcher;
   if (!quota_reads.has(launcher)) quota_reads.set(launcher, new Map());
   const reads = quota_reads.get(launcher), last = reads.get(profile.executable);
-  // Within the wait nothing new is known; returning the old reading again would let it be stored as read now.
-  if (last && Date.now() - last.at < (last.ok ? QUOTA_READ_MS : QUOTA_FAILED_MS)) return null;
+  // After a failure nothing is asked until the wait ends. A read under way counts as one: several agy members may finish
+  // at once, and before this each started its own agy, one sign-in page each (#17252).
+  if (last && (last.pending || (!last.ok && Date.now() - last.at < QUOTA_FAILED_MS))) return null;
+  reads.set(profile.executable, { at: Date.now(), ok: false, pending: true });
   let value = null;
   try { value = await slash_command(profile, 'usage', options); }
   catch { value = null; }

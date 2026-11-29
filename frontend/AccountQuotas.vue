@@ -2,8 +2,8 @@
 /**
  * Account usage limits and balances, each account (and model group) once (rule one of #15754). The panel is one compact
  * table, one line per account: name (a model group by its short name alone, `Gemini`, #17189), then 5h and 7d as `48%  09:10` over a 2px
- * bar; ∞ where there is no such limit, — where nothing was read; a clock mark when the reading is over 30 minutes old
- * (#16200). The owner drags lines into order; the first PINNED_LINES are the ones under the message box (`pill`), with a
+ * bar; ∞ where there is no such limit, — where nothing was read; how old a reading is, under the name, once it is
+ * over an hour old (#16200, #17248, #17250). The owner drags lines into order; the first PINNED_LINES are the ones under the message box (`pill`), with a
  * dashed rule below them, so no pin or arrow is needed. One order for the whole site. The pinned line shows both
  * windows, the labels once: `5h / 7d　Claude 65% / 33%` (#15913, #15954). Without `pill` the table stands alone (the
  * room page, read-only). `account` narrows everything to one account (the private chat).
@@ -114,7 +114,7 @@ function move_by_key(line, step) {
                   </td>
                   <th scope="row">
                     <span>{{ line_name(line) }}</span>
-                    <UIcon v-if="line_age(line)" name="i-lucide-clock-3" class="account-quota-age" :title="line_age(line)" :aria-label="line_age(line)" />
+                    <small v-if="line_age(line)" class="account-quota-age">{{ line_age(line) }}</small>
                   </th>
                   <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
                   <template v-else>
@@ -142,7 +142,7 @@ function move_by_key(line, step) {
       <tr v-for="line in lines" :key="line.key">
         <th scope="row">
           <span>{{ line_name(line) }}</span>
-          <UIcon v-if="line_age(line)" name="i-lucide-clock-3" class="account-quota-age" :title="line_age(line)" :aria-label="line_age(line)" />
+          <small v-if="line_age(line)" class="account-quota-age">{{ line_age(line) }}</small>
         </th>
         <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
         <template v-else>
@@ -202,7 +202,8 @@ function move_by_key(line, step) {
 .account-quota-table tbody tr.is-dragging > * { background: var(--ui-bg-elevated); }
 .account-quota-table tbody th { font-weight: 500; text-align: left; color: var(--ui-text); }
 .account-quota-table tbody th small { margin-left: 5px; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 400; }
-.account-quota-age { width: 11px; height: 11px; margin-left: 4px; vertical-align: -1px; color: var(--ui-text-dimmed); }
+/* An old reading says how old under the name, readable on touch where a hover title never shows (#17248). */
+.account-quota-table tbody th small.account-quota-age { display: block; margin: 0; font-size: 10.5px; line-height: 14px; white-space: nowrap; }
 .account-quota-table td { width: 32%; }
 .account-quota-table td strong { font-weight: 500; color: var(--ui-text-highlighted); }
 .account-quota-table td small { margin-left: 6px; color: var(--ui-text-dimmed); font-size: 11px; }

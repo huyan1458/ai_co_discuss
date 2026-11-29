@@ -1923,8 +1923,12 @@ test('Antigravity CLI and App read session context usage from gen_metadata or st
       { kind: 'seven_day', minutes: 10080, used: 0, resets_at: 0, group: 'Claude and GPT models', models: [] },
     ],
   });
-  // Asked again within the wait, agy is not run and the old reading is not passed on as new.
-  assert.equal(await account_quota({ adapter: 'antigravity_cli', executable: process.execPath }, { spawn_process: spawn_usage }), null);
+  // Several members finishing at the same moment start agy once, not once each (#17252: one sign-in page per run).
+  let runs = 0;
+  const counted = (...args) => { runs += 1; return spawn_usage(...args); };
+  const together = await Promise.all([1, 2, 3, 4].map(() => account_quota({ adapter: 'antigravity_cli', executable: process.execPath }, { spawn_process: counted })));
+  assert.equal(runs, 1);
+  assert.equal(together.filter(Boolean).length, 1);
 });
 
 test('Codex classifies software error codes without interpreting prose or retrying the delivery', async t => {

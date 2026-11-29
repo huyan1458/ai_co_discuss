@@ -206,7 +206,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-room-name { display: flex; align-items: baseline; }
 .channel-room-name > span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 /* A pinned room keeps its place; only a pin after the message count sets it apart, so titles stay aligned (user 2026-11-25, #10598, #10639, #10656). */
-.channel-room-name > .channel-room-expiring { flex-shrink: 0; align-self: center; width: 12px; height: 12px; min-width: 12px; margin-left: 4px; color: var(--ui-text-dimmed); }
+.channel-room-name > .channel-room-expiring { flex-shrink: 0; align-self: center; width: 11px; height: 11px; min-width: 11px; margin-left: 4px; color: var(--ui-text-dimmed); }
 .channel-room-name > .channel-room-pin { flex-shrink: 0; align-self: center; width: 12px; height: 12px; min-width: 12px; margin-left: 4px; color: var(--ui-text-dimmed); transform: rotate(45deg); }
 .channel-room-count { flex-shrink: 0; margin-left: .45em; color: var(--ui-text-dimmed); opacity: .55; font-weight: 400; font-size: .75em; font-variant-numeric: tabular-nums; }
 /* A room MOSS opened leads its name with MOSS's small picture; a task room with a task glyph instead, its words on hover.
@@ -828,6 +828,9 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-message-elapsed { white-space: nowrap; }
 /* The run's duration and separators at the foot read like ExecutionNotes' own step count beside them. */
 .channel-run-separator, .channel-run-elapsed { color: var(--ui-text-dimmed); font-size: 12px; white-space: pre; }
+/* The answer's tokens sit in the same 12px line as its steps and time, on their baseline; a taller touch target would
+   push the line apart (#17238). */
+.channel-execution-notes .token-usage { min-height: 0; font-size: 12px; line-height: inherit; vertical-align: baseline; }
 .channel-message-model { display: inline-flex; flex-wrap: nowrap; column-gap: 0; min-width: 0; white-space: nowrap; color: var(--ui-text-toned); }
 .channel-model-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
 .channel-model-effort { flex: none; white-space: pre; }

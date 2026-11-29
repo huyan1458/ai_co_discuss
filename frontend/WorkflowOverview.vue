@@ -5,7 +5,7 @@
  * name, description, line-up and state. A card opens its canvas; its own menu renames, stops, deletes, exports, moves or
  * copies it (`workflow-library.js`), not a second copy of those actions.
  */
-import { computed, inject } from "vue";
+import { computed, inject, ref, watch } from "vue";
 import { use_workflow_library, workflow_key, workflow_problem } from "./workflow-library.js";
 import HelpTip from "./HelpTip.vue";
 import WorkflowThumb from "./WorkflowThumb.vue";
@@ -14,6 +14,10 @@ import { t } from "./i18n.js";
 
 const library = use_workflow_library();
 const { bridge } = inject("discussion");
+// 卡片 (the canvas as a thumbnail) or 列表 (one row per workflow), remembered in this browser.
+const LAYOUT_KEY = "codiscuss.workflow_overview_layout";
+const layout = ref(remembered_layout());
+watch(layout, (value) => { try { localStorage.setItem(LAYOUT_KEY, value); } catch { /* storage blocked: it lasts this visit */ } });
 const { available, global_workflows, project_workflows, project_roots, writable_roots, all_list, all_global, all_project, all_roots, overview_filter, renaming, rename_text, pending_items, trusting, trust_submitting } = library;
 
 // 全局 first, then one group per saved project that has workflows; empty groups are not shown (#15723: 新建 and 复制到项目
@@ -61,6 +65,11 @@ const create_items = computed(() => library.add_items.value.map((group) => group
 const import_items = computed(() => library.add_items.value.map((group) => group.filter((item) => IMPORT_ICONS.has(item.icon))).filter((group) => group.length));
 const single_create = computed(() => create_items.value.flat().length === 1 ? create_items.value[0][0] : null);
 
+/** The remembered layout, or 卡片 (storage may be blocked). */
+function remembered_layout() {
+  try { return localStorage.getItem(LAYOUT_KEY) === "list" ? "list" : "grid"; } catch { return "grid"; }
+}
+
 /** The card's state in a word; empty when it is ready to use. */
 function state_label(item) {
   if (item.error) return t("无法读取");
@@ -94,6 +103,8 @@ function lineup(item) {
         <HelpTip :text="t('在房间里用输入框的“/”或右栏启用。')" />
       </div>
       <div v-if="available" class="workflow-overview-actions">
+        <UButton :icon="layout === 'grid' ? 'i-lucide-list' : 'i-lucide-layout-grid'" size="sm" color="neutral" variant="ghost"
+          :aria-label="layout === 'grid' ? t('列表视图') : t('卡片视图')" :title="layout === 'grid' ? t('列表视图') : t('卡片视图')" @click="layout = layout === 'grid' ? 'list' : 'grid'" />
         <UButton v-if="create_target || single_create" icon="i-lucide-plus" :label="t('新建')" size="sm" class="channel-primary-button" @click="create_target ? library.create_blank(create_target) : single_create.onSelect()" />
         <UDropdownMenu v-else :items="create_items" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
           <UButton icon="i-lucide-plus" trailing-icon="i-lucide-chevron-down" :label="t('新建')" size="sm" class="channel-primary-button" />
@@ -106,10 +117,10 @@ function lineup(item) {
     <p v-if="!available" class="workflow-overview-empty">{{ t("连接本机服务后管理工作流") }}</p>
     <p v-else-if="!groups.length && filter === 'all'" class="workflow-overview-empty">{{ t("还没有工作流。点右上角“新建”，或导入别人分享的工作流。") }}</p>
     <p v-else-if="!cards.length" class="workflow-overview-empty">{{ t("这里还没有工作流，点右上角“新建”。") }}</p>
-    <ul v-else class="workflow-overview-grid">
+    <ul v-else class="workflow-overview-grid" :class="{ 'is-list': layout === 'list' }">
       <li v-for="{ item, home } in cards" :key="workflow_key(item)" class="workflow-overview-card" :class="{ 'is-disabled': item.disabled, 'is-pending': pending_items.has(workflow_key(item)) }">
         <!-- The picture and the name both open the canvas; the words between them are read, not clicked. -->
-        <button type="button" class="workflow-overview-thumb" tabindex="-1" aria-hidden="true" @click="library.select(item)"><WorkflowThumb :flow="library.flow_of(item)" /></button>
+        <button v-if="layout === 'grid'" type="button" class="workflow-overview-thumb" tabindex="-1" aria-hidden="true" @click="library.select(item)"><WorkflowThumb :flow="library.flow_of(item)" /></button>
         <div class="workflow-overview-body">
           <span v-if="renaming === workflow_key(item)" class="workflow-overview-rename">
             <input v-model="rename_text" data-workflow-rename :maxlength="32" :aria-label="t('新名称')" @keydown.enter.prevent="library.commit_rename" @keydown.esc.prevent="renaming = ''" @blur="library.commit_rename" />
@@ -141,7 +152,8 @@ function lineup(item) {
 
 <style scoped>
 /* Large cards, three to a row on a wide screen (#15749): the canvas as a picture on top, the words below. */
-.workflow-overview { display: grid; gap: 20px; align-content: start; width: min(100%, 1320px); margin: 0 auto; padding: 24px 28px 40px; }
+/* The page scrolls itself: its parent is a flex column that clips (#17240). The side padding keeps the content within 1320px. */
+.workflow-overview { flex: 1; display: grid; gap: 20px; align-content: start; min-height: 0; overflow-y: auto; padding: 24px max(28px, calc((100% - 1320px) / 2 + 28px)) 40px; }
 .workflow-overview-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
 .workflow-overview-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .workflow-overview-filter { display: inline-flex; flex-shrink: 0; align-items: center; gap: 6px; max-width: 220px; height: 30px; padding: 0 12px; overflow: hidden; border: 1px solid var(--ui-border-muted); border-radius: 999px; color: var(--ui-text-toned); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; transition: background .12s, border-color .12s, color .12s; }
@@ -175,5 +187,21 @@ function lineup(item) {
 .workflow-overview-menu { position: absolute; top: 8px; right: 10px; }
 .workflow-overview-rename { display: flex; }
 .workflow-overview-rename input { flex: 1; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--channel-accent, var(--ui-primary)); border-radius: 6px; background: var(--ui-bg); color: var(--ui-text-highlighted); font-size: 14px; outline: none; }
-@media (max-width: 560px) { .workflow-overview { padding: 16px 14px 32px; } .workflow-overview-grid { grid-template-columns: minmax(0, 1fr); } }
+/* 列表: one row each, name | description | line-up and state | menu. */
+.workflow-overview-grid.is-list { grid-template-columns: minmax(0, 1fr); gap: 0; overflow: hidden; border: 1px solid var(--ui-border-muted); border-radius: 12px; }
+.is-list > .workflow-overview-card { border: 0; border-radius: 0; background: none; }
+.is-list > .workflow-overview-card + .workflow-overview-card { border-top: 1px solid var(--ui-border-muted); }
+@media (hover: hover) { .is-list > .workflow-overview-card:hover { background: color-mix(in srgb, var(--ui-text) 4%, transparent); } }
+.is-list .workflow-overview-body { grid-template-columns: minmax(120px, 220px) minmax(0, 1fr) auto; align-items: center; gap: 4px 16px; padding: 10px 48px 10px 16px; }
+.is-list .workflow-overview-open { margin-right: 0; }
+.is-list .workflow-overview-desc { display: block; min-height: 0; text-overflow: ellipsis; white-space: nowrap; }
+.is-list .workflow-overview-meta { flex-wrap: nowrap; margin: 0; }
+.is-list .workflow-overview-home { margin-left: 0; }
+.is-list .workflow-overview-menu { top: 50%; transform: translateY(-50%); }
+@media (max-width: 560px) {
+  .workflow-overview { padding: 16px 14px 32px; } .workflow-overview-grid { grid-template-columns: minmax(0, 1fr); }
+  .is-list .workflow-overview-body { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .is-list .workflow-overview-meta { flex-wrap: wrap; }
+  .is-list .workflow-overview-menu { top: 8px; transform: none; }
+}
 </style>

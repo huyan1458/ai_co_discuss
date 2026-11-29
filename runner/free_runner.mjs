@@ -32,8 +32,6 @@ const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', impor
 const RENEW_MS = 30_000;
 /** A changed phase is reported early, but no more often than this, since each report refreshes open pages. */
 const ACTIVITY_REPORT_MS = 10_000;
-// How old an account quota may grow before the runner asks the software again, where its adapter can ask without a turn.
-const QUOTA_REFRESH_MS = 10 * 60_000;
 /** Segments and progress notes are reported quietly, waking no page, so they may go every tick. */
 const PROGRESS_REPORT_MS = 2_000;
 const MAX_DELIVERY_ATTEMPTS = 3;
@@ -971,7 +969,6 @@ export class FreeRoomRunner {
     await this.expire_guest();
     if (!inbox.archived) await this.sync_review_capabilities(inbox);
     if (!inbox.archived) await this.sync_member_capabilities(inbox, room);
-    if (!inbox.archived) this.refresh_quotas(inbox);
     if (!inbox.archived && room.session?.status === 'active'
       && await this.session_driver.tick(room, inbox)) {
       // A scheduled plan completes the pending host request and creates a speaker request.
@@ -2217,33 +2214,22 @@ export class FreeRoomRunner {
   }
   /**
    * Tell the site what the member's session context holds after the turn, and the account quota the turn's output
-   * carried, as its adapter reads them; a lost report only leaves the earlier reading.
+   * carried, as its adapter reads them; a lost report only leaves the earlier reading. Quotas are read only here, after a
+   * member worked, never on a timer (user #17254: agy's timed reads opened sign-in pages): where the turn's output
+   * carried none, the adapter that can ask its software (agy's /usage, an API's balance) is asked once now.
    */
   report_usage(execution_id, profile, session_id) {
     const account = quota_account(profile);
     const log_path = join(this.config.directory, `${profile.adapter}-free-${execution_id}.log`);
     const usage = account ? session_usage(profile.adapter, session_id, { log_path, profile }) : null;
+    if (account && !usage?.account?.windows?.length && reads_quota(profile)) {
+      account_quota(profile, { service_home: this.config.api_home }).then(quota => quota && api(this.config, '/quotas', { account, quota }))
+        .catch(error => this.log(`${account} 的额度未能读取：${error.message}`));
+    }
     if (!usage) return;
     api(this.config, `/executions/${execution_id}`, { action: 'usage', account, ...(usage.context && { context: usage.context }),
       ...(usage.account && { quota: usage.account }), ...(usage.turn && { turn: usage.turn }) })
       .catch(error => this.log(`执行 #${execution_id} 的用量未能上报：${error.message}`));
-  }
-  /**
-   * Ask the software of each member here for its account quota when the site's reading (shared by every room) is older
-   * than QUOTA_REFRESH_MS, for adapters that can without an agent turn; one question per account at a time.
-   */
-  refresh_quotas(inbox) {
-    this.quota_asks ||= new Map();
-    const kept = this.room?.free?.quotas || {};
-    for (const member of inbox.members) {
-      const profile = this.config.participants[member.name];
-      const account = profile && reads_quota(profile) ? quota_account(profile) : '';
-      const last = Math.max(this.quota_asks.get(account) || 0, (kept[account]?.updated_at || 0) * 1000);
-      if (!account || Date.now() - last < QUOTA_REFRESH_MS) continue;
-      this.quota_asks.set(account, Date.now());
-      account_quota(profile, { service_home: this.config.api_home }).then(quota => quota && api(this.config, '/quotas', { account, quota }))
-        .catch(error => this.log(`${account} 的额度未能刷新：${error.message}`));
-    }
   }
   /** Retry durable stop reports even after the member went idle, left, or started a later execution. */
   async report_stops(active) {

@@ -615,7 +615,7 @@ function entry_menu(entry) {
   items.push({ label: t('复制'), icon: "i-lucide-copy", onSelect: () => take(entry, "copy") });
   items.push({ label: t('剪切'), icon: "i-lucide-scissors", onSelect: () => take(entry, "move") });
   items.push({ label: t('删除'), icon: "i-lucide-trash-2", color: "error", onSelect: () => remove(entry) });
-  return [items];
+  return [items, [{ label: t('多选'), icon: "i-lucide-list-checks", onSelect: () => { choosing.value = true; toggle_chosen(project_key(entry)); } }]];
 }
 
 /** Why a project or draft cannot be deleted here, or "" when it can. */
@@ -734,6 +734,7 @@ const more_items = computed(() => [
   mode.value === "cloud" ? { label: t('刷新'), icon: "i-lucide-refresh-cw", disabled: cloud.loading.value, onSelect: () => cloud.reload() }
     : { label: t('刷新'), icon: "i-lucide-refresh-cw", disabled: loading.value || busy.value,
       onSelect: () => mode.value === "roots" ? show_roots() : (read_directory(current_path.value), sweep_folders()) },
+  { label: t('多选'), icon: "i-lucide-list-checks", disabled: !choosable.value.length, onSelect: () => { choosing.value = true; } },
   ...(cloud_visible.value ? [{ label: t('清空回收站'), icon: "i-lucide-trash-2", color: "error", disabled: !in_bin.value, onSelect: () => cloud.empty_trash() }] : []),
 ]);
 
@@ -769,8 +770,16 @@ const tool_blocks = computed(() => {
 // ---- choosing several entries (a project folder or the cloud space) ----
 // Keys: `p:<path>` for a project entry, `f:<id>` / `d:<id>` for a cloud file or folder. Leaving the folder clears them.
 const BATCH_DOWNLOAD_GAP_MS = 400;
+// Checkboxes show only while choosing: turned on by "多选" in "更多操作" or by ticking one (a mouse shows the box of the
+// entry it points at); a press on an entry then ticks it instead of opening it (user #17241).
 const selected = ref(new Set());
-watch([mode, current_path, root, () => cloud.place.value], () => { selected.value = new Set(); });
+const choosing = ref(false);
+const selecting = computed(() => choosing.value || selected.value.size > 0);
+// Only a finger ticks an entry by pressing it; with a mouse a press always opens and the box ticks (Fable #17244).
+const TOUCH_SCREEN = typeof matchMedia === "function" && matchMedia("(hover: none)").matches;
+const tap_chooses = computed(() => TOUCH_SCREEN && selecting.value);
+function end_choosing() { selected.value = new Set(); choosing.value = false; }
+watch([mode, current_path, root, () => cloud.place.value], end_choosing);
 const project_key = (entry) => `p:${entry.path}`;
 const cloud_key = (item, folder = false) => `${folder ? "d" : "f"}:${item.id}`;
 /** The entries of the folder shown that can be chosen: read-only places and unreadable entries cannot. */
@@ -793,7 +802,8 @@ const chosen = computed(() => {
   if (mode.value === "cloud") return { files: cloud.files.value.filter((item) => selected.value.has(cloud_key(item))), folders: cloud.folders.value.filter((item) => selected.value.has(cloud_key(item, true))) };
   return { files: [], folders: [] };
 });
-const blocks = computed(() => selection_blocks({ ...chosen.value, cloud: mode.value === "cloud", in_trash: cloud.in_trash.value }));
+const nothing_chosen = () => { const reason = t("先勾选文件或文件夹"); return { first: reason, move: reason, last: reason }; };
+const blocks = computed(() => selected.value.size ? selection_blocks({ ...chosen.value, cloud: mode.value === "cloud", in_trash: cloud.in_trash.value }) : nothing_chosen());
 
 /**
  * Run one action over several entries as a row of the transfer list (the computer takes one entry per request), the
@@ -811,7 +821,7 @@ async function run_batch(name, kind, items, work) {
 /** Download the chosen files one by one, at most 20; away from the computer a large one goes through the cloud space. */
 async function download_chosen() {
   const files = chosen.value.files, from = root.value;
-  selected.value = new Set();
+  end_choosing();
   return run_batch(t("下载 {count} 个文件", { count: files.length }), "download", files, async (item) => {
     if (mode.value === "cloud") await cloud.save_one(item);
     else if (!(downloads_via_cloud(item) && await download_via_cloud(item))) await bridge.download_project_file(room_id, item.path, from);
@@ -822,7 +832,7 @@ async function download_chosen() {
 /** Move the chosen entries: in a project by cutting them for "粘贴" in the folder to go to, in the cloud space by its dialog. */
 function move_chosen() {
   const { files, folders } = chosen.value;
-  selected.value = new Set();
+  end_choosing();
   if (mode.value === "cloud") return open_cloud_move(files, folders);
   take_many([...folders, ...files], "move");
 }
@@ -830,10 +840,11 @@ function move_chosen() {
 /** Delete the chosen entries: a project's for good once confirmed; the cloud space follows its own rules. */
 async function delete_chosen(permanent = false) {
   const { files, folders } = chosen.value;
-  selected.value = new Set();
-  if (mode.value === "cloud") return cloud.remove(files, folders, permanent || cloud.in_trash.value);
+  if (mode.value === "cloud") { end_choosing(); return cloud.remove(files, folders, permanent || cloud.in_trash.value); }
   const entries = [...folders, ...files], from = root.value, folder = current_path.value;
+  // Cancelling the confirmation keeps what was chosen (Fable #17244).
   if (!await ask_confirm({ title: t("删除 {count} 项", { count: entries.length }), description: t("删除后无法恢复。"), confirm_label: t("删除") })) return;
+  end_choosing();
   const failed = await run_batch(t("删除 {count} 项", { count: entries.length }), "delete", entries,
     async (entry) => { await bridge.manage_room_files(room_id, { root: from, op: "delete", path: entry.path }); });
   if (!failed.length) bridge.notify("info", t("已删除 {name}", { name: t('{count} 项', { count: entries.length }) }));
@@ -842,7 +853,7 @@ async function delete_chosen(permanent = false) {
 
 function restore_chosen() {
   const { files, folders } = chosen.value;
-  selected.value = new Set();
+  end_choosing();
   cloud.restore(files.map((item) => item.id), folders.map((item) => item.id));
 }
 
@@ -963,22 +974,22 @@ function open_entry(entry) {
       </template>
     </UModal>
 
-    <div ref="explorer" class="project-explorer" :aria-busy="loading || busy" @dragover="cloud_drop" @drop="cloud_drop">
+    <div ref="explorer" class="project-explorer" :class="{ 'is-choosing': selecting }" :aria-busy="loading || busy" @dragover="cloud_drop" @drop="cloud_drop">
       <!-- With entries chosen, their actions take the path bar's row at its height, so the list below does not move; the
            actions keep fixed places and the ones that do not apply are greyed out with the reason. -->
-      <div v-if="selected.size" class="project-explorer-bar project-selection-bar" role="toolbar" :aria-label="t('所选项目的操作')">
+      <div v-if="selecting" class="project-explorer-bar project-selection-bar" role="toolbar" :aria-label="t('所选项目的操作')">
         <span class="project-selection-count">{{ t('已选 {count} 项', { count: selected.size }) }}</span>
         <span class="project-files-tool" :title="blocks.first">
-          <UButton v-if="mode === 'cloud' && cloud.in_trash.value" icon="i-lucide-undo-2" :label="t('还原')" color="neutral" variant="ghost" size="sm" @click="restore_chosen" />
+          <UButton v-if="mode === 'cloud' && cloud.in_trash.value" icon="i-lucide-undo-2" :label="t('还原')" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.first)" @click="restore_chosen" />
           <UButton v-else icon="i-lucide-download" :label="t('下载')" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.first)" @click="download_chosen" />
         </span>
         <span class="project-files-tool" :title="blocks.move">
           <UButton icon="i-lucide-folder-input" :label="t('移动')" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.move)" @click="move_chosen" />
         </span>
         <span class="project-files-tool" :title="blocks.last">
-          <UButton icon="i-lucide-trash-2" :label="mode === 'cloud' && cloud.in_trash.value ? t('彻底删除') : t('删除')" color="error" variant="ghost" size="sm" @click="delete_chosen()" />
+          <UButton icon="i-lucide-trash-2" :label="mode === 'cloud' && cloud.in_trash.value ? t('彻底删除') : t('删除')" color="error" variant="ghost" size="sm" :disabled="Boolean(blocks.last)" @click="delete_chosen()" />
         </span>
-        <UButton icon="i-lucide-x" :label="t('退出选择')" color="neutral" variant="ghost" size="sm" @click="selected = new Set()" />
+        <UButton icon="i-lucide-x" :label="t('退出多选')" color="neutral" variant="ghost" size="sm" @click="end_choosing" />
       </div>
       <!-- Back and forward stay in place beside the path, which scrolls to its end on a narrow screen (user #13910). -->
       <div v-else class="project-explorer-bar">
@@ -1049,7 +1060,7 @@ function open_entry(entry) {
         <div v-if="layout === 'icons' && (cloud.folders.value.length || cloud.files.value.length)" class="project-files-tiles">
           <div v-for="folder in cloud.folders.value" :key="`d:${folder.id}`" class="project-file-tile" :class="{ 'is-chosen': selected.has(cloud_key(folder, true)) }">
             <input v-if="!folder.readonly" type="checkbox" class="project-tile-check" :checked="selected.has(cloud_key(folder, true))" :aria-label="t('选择 {name}', { name: folder.name })" @change="toggle_chosen(cloud_key(folder, true))">
-            <button type="button" :disabled="cloud.in_trash.value" :title="folder.name" @click="navigate(() => show_cloud(folder.id))">
+            <button type="button" :disabled="cloud.in_trash.value" :title="folder.name" @click="tap_chooses && !folder.readonly ? toggle_chosen(cloud_key(folder, true)) : navigate(() => show_cloud(folder.id))">
               <span class="project-cloud-tile-icon"><UIcon :name="folder.id === 'temp' ? 'i-lucide-folder-clock' : 'i-lucide-folder'" class="project-file-icon is-folder" /></span>
               <span class="project-file-tile-name">{{ cloud_folder_label(folder).name }}<small v-if="cloud_folder_label(folder).short" class="project-cloud-room-id"> · {{ cloud_folder_label(folder).short }}</small><small v-if="folder.readonly" class="project-cloud-readonly">{{ t('只读') }}</small></span>
             </button>
@@ -1061,7 +1072,7 @@ function open_entry(entry) {
           </div>
           <div v-for="file in cloud.files.value" :key="`f:${file.id}`" class="project-file-tile" :class="{ 'is-chosen': selected.has(cloud_key(file)) }">
             <input type="checkbox" class="project-tile-check" :checked="selected.has(cloud_key(file))" :aria-label="t('选择 {name}', { name: file.file_name })" @change="toggle_chosen(cloud_key(file))">
-            <button type="button" :title="file.file_name" @click="open_cloud_file(file)">
+            <button type="button" :title="file.file_name" @click="tap_chooses ? toggle_chosen(cloud_key(file)) : open_cloud_file(file)">
               <span class="project-cloud-tile-icon">
                 <img v-if="cloud.thumbnails[file.id]" :src="cloud.thumbnails[file.id]" alt="" loading="lazy">
                 <UIcon v-else :name="file_type(file.file_name)[1]" class="project-file-icon" />
@@ -1079,7 +1090,7 @@ function open_entry(entry) {
           <template v-if="layout === 'list'">
             <div v-for="folder in cloud.folders.value" :key="`d:${folder.id}`" class="project-file-row" :class="{ 'is-chosen': selected.has(cloud_key(folder, true)) }">
               <span class="project-file-check"><input v-if="!folder.readonly" type="checkbox" :checked="selected.has(cloud_key(folder, true))" :aria-label="t('选择 {name}', { name: folder.name })" @change="toggle_chosen(cloud_key(folder, true))"></span>
-              <button type="button" class="project-file-name" :disabled="cloud.in_trash.value" :title="folder.name" @click="navigate(() => show_cloud(folder.id))">
+              <button type="button" class="project-file-name" :disabled="cloud.in_trash.value" :title="folder.name" @click="tap_chooses && !folder.readonly ? toggle_chosen(cloud_key(folder, true)) : navigate(() => show_cloud(folder.id))">
                 <UIcon :name="folder.id === 'temp' ? 'i-lucide-folder-clock' : 'i-lucide-folder'" class="project-file-icon is-folder" /><span>{{ cloud_folder_label(folder).name }}</span><small v-if="cloud_folder_label(folder).short" class="project-cloud-room-id">· {{ cloud_folder_label(folder).short }}</small><small v-if="folder.readonly" class="project-cloud-readonly">{{ t('只读') }}</small>
               </button>
               <span class="project-file-size"></span>
@@ -1094,7 +1105,7 @@ function open_entry(entry) {
             </div>
             <div v-for="file in cloud.files.value" :key="`f:${file.id}`" class="project-file-row" :class="{ 'is-chosen': selected.has(cloud_key(file)) }">
               <span class="project-file-check"><input type="checkbox" :checked="selected.has(cloud_key(file))" :aria-label="t('选择 {name}', { name: file.file_name })" @change="toggle_chosen(cloud_key(file))"></span>
-              <button type="button" class="project-file-name" :title="file.file_name" @click="open_cloud_file(file)">
+              <button type="button" class="project-file-name" :title="file.file_name" @click="tap_chooses ? toggle_chosen(cloud_key(file)) : open_cloud_file(file)">
                 <img v-if="cloud.thumbnails[file.id]" :src="cloud.thumbnails[file.id]" alt="" class="project-cloud-thumb" loading="lazy">
                 <UIcon v-else :name="file_type(file.file_name)[1]" class="project-file-icon" /><span>{{ file.file_name }}</span><small v-if="file.room_destroyed" class="project-cloud-room-id">· {{ t("已销毁的房间") }}</small>
               </button>
@@ -1126,12 +1137,12 @@ function open_entry(entry) {
       <template v-else-if="mode === 'folder'">
         <div v-if="layout === 'list'" class="project-files-columns"><span class="project-file-check"><input type="checkbox" :checked="all_chosen" :disabled="!choosable.length" :aria-label="t('全选')" @change="toggle_all_chosen"></span><span aria-hidden="true">{{ t('名称') }}</span><span aria-hidden="true">{{ t('大小') }}</span><span aria-hidden="true">{{ t('修改时间') }}</span></div>
         <!-- Tiles change only with the listing; each loads its own thumbnail once it scrolls into view. -->
-        <div v-if="layout === 'icons' && listing?.entries.length" v-memo="[listing, directory, root, busy, menu_epoch, selected]" class="project-files-tiles">
+        <div v-if="layout === 'icons' && listing?.entries.length" v-memo="[listing, directory, root, busy, menu_epoch, selected, tap_chooses]" class="project-files-tiles">
           <UContextMenu v-for="entry in listing.entries" :key="`${entry.path}#${menu_epoch}`" :disabled="entry.kind === 'unavailable' || busy" :items="entry_menu(entry)" :ui="{ content: 'channel-menu project-file-menu' }">
           <div class="project-file-tile" :class="{ 'is-hidden': entry.name.startsWith('.'), 'is-unavailable': entry.kind === 'unavailable', 'is-chosen': selected.has(project_key(entry)) }">
             <input v-if="entry.kind !== 'unavailable'" type="checkbox" class="project-tile-check" :checked="selected.has(project_key(entry))" :aria-label="t('选择 {name}', { name: entry.name })" @change="toggle_chosen(project_key(entry))">
             <button type="button" :disabled="entry.kind === 'unavailable'" :title="entry.kind === 'unavailable' ? t('{value1}（无法读取或指向项目外）', { value1: entry.name }) : entry.name"
-              @click="open_entry(entry)">
+              @click="tap_chooses ? toggle_chosen(project_key(entry)) : open_entry(entry)">
               <ProjectFileThumbnail :key="`${entry.size}:${entry.modified_at}`" :entry="entry" :root="root" :icon="tile_icon(entry)" />
               <span class="project-file-tile-name">{{ entry.name }}</span>
             </button>
@@ -1144,13 +1155,13 @@ function open_entry(entry) {
           </UContextMenu>
         </div>
         <!-- Rows change only with the listing; the room's directories arrive as a new array on every view publish. -->
-        <div v-memo="[listing, loading, directory, root, busy, layout, menu_epoch, selected]" class="project-files-rows">
+        <div v-memo="[listing, loading, directory, root, busy, layout, menu_epoch, selected, tap_chooses]" class="project-files-rows">
           <template v-if="layout === 'list'">
           <UContextMenu v-for="entry in listing?.entries || []" :key="`${entry.path}#${menu_epoch}`" :disabled="entry.kind === 'unavailable' || busy" :items="entry_menu(entry)" :ui="{ content: 'channel-menu project-file-menu' }">
           <div class="project-file-row" :class="{ 'is-hidden': entry.name.startsWith('.'), 'is-unavailable': entry.kind === 'unavailable', 'is-chosen': selected.has(project_key(entry)) }">
             <span class="project-file-check"><input v-if="entry.kind !== 'unavailable'" type="checkbox" :checked="selected.has(project_key(entry))" :aria-label="t('选择 {name}', { name: entry.name })" @change="toggle_chosen(project_key(entry))"></span>
             <button type="button" class="project-file-name" :disabled="entry.kind === 'unavailable'" :title="entry.kind === 'unavailable' ? t('{value1}（无法读取或指向项目外）', { value1: entry.name }) : entry.name"
-              @click="open_entry(entry)">
+              @click="tap_chooses ? toggle_chosen(project_key(entry)) : open_entry(entry)">
               <UIcon :name="entry_icon(entry)[0]" class="project-file-icon" :class="entry_icon(entry)[1]" /><span>{{ entry.name }}</span>
             </button>
             <span class="project-file-size">{{ file_size(entry.size) }}</span>
@@ -1265,10 +1276,29 @@ function open_entry(entry) {
 .project-files-columns > :nth-child(3), .project-file-size { text-align: right; }
 /* The choice column leads every row of a project folder and the cloud space; rows that cannot be chosen keep it empty. */
 .project-file-check { display: flex; align-items: center; justify-content: center; }
-.project-file-check input, .project-tile-check { width: 14px; height: 14px; margin: 0; accent-color: var(--ui-primary); cursor: pointer; }
+.project-file-check input, .project-tile-check { appearance: none; -webkit-appearance: none; flex-shrink: 0; width: 16px; height: 16px; margin: 0;
+  border: 1.5px solid var(--ui-border-accented); border-radius: 4px; background: color-mix(in srgb, var(--ui-bg-elevated) 85%, transparent); cursor: pointer;
+  transition: background-color .12s, border-color .12s, opacity .12s; }
+.project-file-check input:checked, .project-tile-check:checked { border-color: var(--ui-primary); background: var(--ui-primary)
+  url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='white' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5l3 3 6-7'/%3E%3C/svg%3E") center / 12px no-repeat; }
+.project-file-check input:disabled { opacity: .4; cursor: default; }
+.project-file-check input:focus-visible, .project-tile-check:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 1px; }
+/* Out of choosing the boxes are hidden; a mouse shows the one of the entry under it, a phone gives the column back to the names. */
+.project-explorer:not(.is-choosing) :is(.project-tile-check, .project-file-check input) { opacity: 0; pointer-events: none; }
+@media (hover: hover) {
+  .project-explorer:not(.is-choosing) :is(.project-file-tile:hover .project-tile-check, .project-file-row:hover .project-file-check input, .project-files-columns:hover .project-file-check input),
+  .project-explorer:not(.is-choosing) :is(.project-tile-check, .project-file-check input):focus-visible { opacity: 1; pointer-events: auto; }
+}
+@media (hover: none) {
+  .project-explorer:not(.is-choosing) .project-file-check { display: none; }
+  .project-explorer:not(.is-choosing) :is(.project-files-columns, .project-file-row) { grid-template-columns: minmax(0, 1fr) 84px 168px; }
+}
+@media (hover: none) and (max-width: 640px) {
+  .project-explorer:not(.is-choosing) :is(.project-files-columns, .project-file-row) { grid-template-columns: minmax(0, 1fr) 64px auto; }
+}
 .project-file-row.is-chosen, .project-file-tile.is-chosen { background: color-mix(in srgb, var(--ui-primary) 10%, transparent); }
 .project-tile-check { position: absolute; top: 8px; left: 8px; z-index: 1; }
-/* Takes the place of the path bar, at its height, while anything is chosen. */
+/* Takes the place of the path bar, at its height, while choosing. */
 .project-selection-bar { gap: 2px; min-height: 39px; padding: 0 8px 0 12px; }
 .project-selection-count { margin-right: auto; font-size: 13px; font-weight: 600; white-space: nowrap; }
 .project-files-rows { padding: 4px; }

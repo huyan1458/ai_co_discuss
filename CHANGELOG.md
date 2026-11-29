@@ -2,6 +2,13 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.54 (2026-11-29 03:19)
+
+- New: The "Workflows" page switches between "Card view" and "List view", and your browser remembers the choice.
+- Changed: To select multiple project or cloud-space files, choose "Select" under "More actions"; in project folders you can also long-press (right-click on a computer) an item.
+- Changed: "New folder" moves next to the "Rooms" heading in the left sidebar; on phones it is at the top of the "…" menu there.
+- Changed: Account quotas are read after a member finishes a round instead of being polled in the background; readings older than 1 hour show how many minutes ago they were read.
+
 ## 0.5.53 (2026-11-29 01:06)
 
 - Changed: Giving a thumbs-down to a host's assignment now takes a free-form comment instead of choosing "Who should it have gone to"; the rating buttons are just 👍👎 icons.

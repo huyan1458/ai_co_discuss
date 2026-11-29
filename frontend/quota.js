@@ -20,8 +20,9 @@ const DAY_SECONDS = 86400;
 export const time_zone = () => new Intl.DateTimeFormat(locale, { timeZoneName: 'shortOffset' }).formatToParts(new Date()).find((part) => part.type === 'timeZoneName')?.value || '';
 export const reset_time = (seconds) => new Date(seconds * 1000).toLocaleString(locale, seconds - Date.now() / 1000 < DAY_SECONDS
   ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-// A reading older than this says how old it is; a fresher one says nothing about it.
-const STALE_SECONDS = 30 * 60;
+// A reading older than this says how old it is; a fresher one says nothing about it. Readings come only after a member's
+// turn (#17254), so an old one means the software has not worked for a while.
+const STALE_SECONDS = 60 * 60;
 function read_age(updated_at) {
   const age = Date.now() / 1000 - (updated_at || 0);
   if (!updated_at || age < STALE_SECONDS) return '';

@@ -17,7 +17,7 @@ const listed_counts = module_ref(new Map());
 </script>
 
 <script setup>
-import { computed, inject, nextTick, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import ImportDialog from "./ImportDialog.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import SitesPanel from "./SitesPanel.vue";
@@ -146,7 +146,17 @@ const directory_title = computed(() => {
   if (!source.value.remote) return source.value.online === false ? t("协作房间（电脑离线）") : t("协作房间（电脑未连接）");
   return source.value.online === false ? t("协作房间（电脑离线）") : t("协作房间");
 });
+/* Touch and narrow screens fold "New folder" into the heading's "…" menu (top item); desktop keeps the hover icon (user #17230, #17232). */
+const touch_query = window.matchMedia("(max-width: 700px), (hover: none), (pointer: coarse)");
+const touch_layout = ref(touch_query.matches);
+const sync_touch_layout = () => { touch_layout.value = touch_query.matches; };
+touch_query.addEventListener("change", sync_touch_layout);
+onBeforeUnmount(() => touch_query.removeEventListener("change", sync_touch_layout));
 const directory_actions = computed(() => [
+  ...(touch_layout.value ? [
+    { label: t("新建文件夹"), icon: "i-lucide-folder-plus", disabled: view.value.directory_pending.includes("create-folder"), onSelect: () => emit("create-folder") },
+    { type: "separator" },
+  ] : []),
   { label: t("对话排列方式"), type: "label" },
   ...[{ value: "manual", label: t("手动排序") }, { value: "recent", label: t("最近发言") }].map((item) => ({
     label: item.label, type: "checkbox", checked: (view.value.directory_sort || "manual") === item.value,
@@ -611,7 +621,7 @@ function actions(room) {
         </small>
       </button>
       <div class="channel-directory-actions">
-        <UTooltip :text="t('新建文件夹')"><UButton icon="i-lucide-folder-plus" color="neutral" variant="ghost" size="xs" :aria-label="t('新建文件夹')" :disabled="view.directory_pending.includes('create-folder')" @click="emit('create-folder')" /></UTooltip>
+        <UTooltip v-if="!touch_layout" :text="t('新建文件夹')"><UButton icon="i-lucide-folder-plus" color="neutral" variant="ghost" size="xs" :aria-label="t('新建文件夹')" :disabled="view.directory_pending.includes('create-folder')" @click="emit('create-folder')" /></UTooltip>
         <UTooltip :text="t('新建房间')"><UButton icon="i-lucide-plus" color="neutral" variant="ghost" size="xs" :aria-label="t('新建房间')" :disabled="view.directory_pending.includes('create-room')" @click="emit('create', null)" /></UTooltip>
         <UDropdownMenu :items="directory_actions" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu channel-directory-menu' }"><UButton icon="i-lucide-ellipsis" :aria-label="t('房间目录选项')" :title="t('排列、导入与导出')" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
         <input ref="import_input" type="file" accept=".zip,.json" multiple hidden :aria-label="t('选择房间备份')" @change="choose_imports">
