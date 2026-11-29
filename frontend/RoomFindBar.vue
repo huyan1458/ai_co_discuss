@@ -223,6 +223,15 @@ function on_global_key(event) {
   nextTick(() => { input.value?.inputRef?.focus(); input.value?.inputRef?.select(); });
 }
 
+/** The phone's filter menu opens the bar too (#17101): its own search button gives way to the room's title there. */
+function open_bar() {
+  phone_open.value = true;
+  panel_hidden.value = false;
+  // After the menu has closed and handed focus back to its button, so the box keeps it.
+  setTimeout(() => input.value?.inputRef?.focus(), 0);
+}
+defineExpose({ open_bar, active: computed(() => has_query.value || filtering.value) });
+
 onMounted(() => {
   observer = Object.assign(new MutationObserver(repaint), { root: null });
   repaint();

@@ -63,7 +63,7 @@ Shutdown and sleep interrupt local execution. During an internet outage, the loc
 
 ## Settings index
 
-To see what changed in this version, click the version number after "AI CoDiscuss" at the top left to open "Changelog". It shows the current version; click "Show earlier versions" for older ones. To report a problem or suggest something, click "Send feedback" at the bottom of "Changelog", describe it (contact is optional) and send it straight to the developers; the version, system and names of the software you set up are attached.
+To see what changed in this version, click the version number after "AI CoDiscuss" at the top left to open "Changelog". It shows the current version; click "Show earlier versions" for older ones. To report a problem or suggest something, click "Send feedback" at the bottom of "Changelog", describe it (contact is optional) and send it straight to the developers; the version, system and names of the software you set up are attached. Click "Add images or videos", or paste or drop screenshots and recordings: up to 5 files, 50 MiB each and 100 MiB in total. The text goes first, then each file uploads; if one fails, click its thumbnail to retry just that file.
 
 | Section | Controls | Where to learn more |
 | --- | --- | --- |
@@ -73,6 +73,7 @@ To see what changed in this version, click the version number after "AI CoDiscus
 | Appearance | Channel, Channel · Light | Choose a theme. Changes take effect immediately. |
 | Appearance → Language · 语言 | 简体中文, English | Choose the display language. Changes take effect immediately. |
 | Appearance → Visual effects | Full, Compact | Compact turns off background blur and layered shadows for smoother scrolling on slower devices. |
+| Appearance → Archive button in room list | Menu only, Show on hover | Menu only is the default: hovering a room on desktop shows just “…”, and you archive from that menu. Show on hover adds the archive button next to it. Applies to this device only. |
 | Reading → Conversation width | Narrow, Default, Wide | Set the width of the conversation for reading. |
 | Reading → Card text size | Small, Medium, Large | Text size inside message cards. Medium is the default; the choice applies to this device only. |
 | Reading → Fold answers longer than | 0.5 screens, 0.7 screens, 1.2 screens | Answers longer than the chosen number of screen heights fold. 1.2 screens is the default; the choice applies to this device only. |

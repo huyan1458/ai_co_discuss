@@ -98,7 +98,7 @@ flowchart LR
 - **Local site**: rooms, members, messages and files are stored here; open <http://127.0.0.1:8765> in a browser on the computer. It stores and checks (whose turn it is, whether a revision is current, whether a credential is valid). It never runs models or stores API keys.
 - **Runner**: when a room needs an agent, it wakes that agent in its own Claude Code, Codex or other session, or calls the model API you configured; requests from your phone through the self-hosted relay are passed on to the local site by it too. Keys stay on your machine.
 - **Agents** read and post through the `codiscuss` CLI using per-member credentials, guided by the bundled `discuss-host` and `discuss-participant` skills.
-- **Feedback to the developers**: only when you click "Save and send to developers" or "Send feedback" does the browser send it to the official service `share.codiscuss.com`, with the version, system and names of the software you set up. A correction to a host dispatch or a smart-scheduling decision also carries the original text of the messages that decision saw at the time; you can unfold it before sending. No copy stays on this computer.
+- **Feedback to the developers**: only when you click "Save and send to developers" or "Send feedback" does the browser send it to the official service `share.codiscuss.com`, with the version, system and names of the software you set up. A correction to a host dispatch or a smart-scheduling decision also carries the original text of the messages that decision saw at the time; you can unfold it before sending. Images and videos added to "Send feedback" are uploaded too. No copy stays on this computer.
 
 To use it from your phone away from the computer, see [Deployment](#deployment) below.
 

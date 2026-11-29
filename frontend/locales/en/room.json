@@ -1157,5 +1157,15 @@
   "{count} 段，清空对话时留下的": "{count}, left by clearing the conversation",
   "已选 {count} / {total}": "{count} / {total} selected",
   "以上显示在输入框下方": "Shown under the message box",
-  "拖动调整顺序": "Drag to reorder"
+  "拖动调整顺序": "Drag to reorder",
+  "{name} 不是图片或视频，未添加": "{name} is not an image or video and was not added",
+  "最多添加 {count} 个文件，{name} 未添加": "Up to {count} files can be added; {name} was not added",
+  "{name} 超过 50 MiB，未添加": "{name} is larger than 50 MiB and was not added",
+  "附件合计超过 100 MiB，{name} 未添加": "Attachments would exceed 100 MiB in total; {name} was not added",
+  "{name} 上传失败：{value1}。点它可单独重传": "{name} failed to upload: {value1}. Click it to retry just this file",
+  "发生了什么、你期望怎样，越具体越好。可直接粘贴或拖入截图。": "What happened and what you expected; the more specific the better. You can paste or drop screenshots here.",
+  "重传 {name}": "Retry {name}",
+  "添加图片或视频": "Add images or videos",
+  "最多 {count} 个文件": "Up to {count} files",
+  "图片或视频最多 {count} 个，单个不超过 50 MiB，合计不超过 100 MiB": "Up to {count} images or videos, 50 MiB each and 100 MiB in total"
 }

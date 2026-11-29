@@ -81,7 +81,7 @@ html[data-theme^="channel"] .channel-panel-toggle { flex-shrink: 0; }
 .channel-brand-text > span { color: #808792; font-size: var(--channel-nav-meta); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The scrollbar's room is kept even when the list fits, so expanding or collapsing a folder never changes the width. */
 .channel-sidebar-content { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 6px 8px 15px; }
-.channel-directory-heading { display: flex; align-items: center; justify-content: space-between; min-height: 34px; padding: 0 8px; color: #969da8; font-size: var(--channel-nav-text); font-weight: 600; }
+.channel-directory-heading { display: flex; align-items: center; justify-content: space-between; min-height: 34px; padding: 0 16px 0 8px; color: #969da8; font-size: var(--channel-nav-text); font-weight: 600; }
 .channel-directory-heading > span { display: flex; align-items: center; gap: 5px; }
 .channel-section-toggle { display: flex; align-items: center; gap: 5px; padding: 4px 0; color: inherit; cursor: pointer; }
 .channel-section-toggle:hover { color: var(--ui-text-highlighted); }
@@ -207,7 +207,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-room-name > span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 /* A pinned room keeps its place; only a pin after the message count sets it apart, so titles stay aligned (user 2026-11-25, #10598, #10639, #10656). */
 .channel-room-name > .channel-room-expiring { flex-shrink: 0; align-self: center; width: 12px; height: 12px; min-width: 12px; margin-left: 4px; color: var(--ui-text-dimmed); }
-.channel-room-name > .channel-room-pin { flex-shrink: 0; align-self: center; width: 12px; height: 12px; min-width: 12px; margin-left: 4px; color: #939dff; transform: rotate(45deg); }
+.channel-room-name > .channel-room-pin { flex-shrink: 0; align-self: center; width: 12px; height: 12px; min-width: 12px; margin-left: 4px; color: var(--ui-text-dimmed); transform: rotate(45deg); }
 .channel-room-count { flex-shrink: 0; margin-left: .45em; color: var(--ui-text-dimmed); opacity: .55; font-weight: 400; font-size: .75em; font-variant-numeric: tabular-nums; }
 /* A room MOSS opened leads its name with MOSS's small picture; a task room with a task glyph instead, its words on hover.
    The end of the row is left to the time or state, so the name keeps its room (#15598). */
@@ -238,6 +238,8 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
   .channel-room-row:is(:hover, :has(:focus-visible), [data-state="open"]) :is(.channel-room-time, .channel-room-running), .channel-room-row:has(.channel-room-actions [aria-expanded="true"]) :is(.channel-room-time, .channel-room-running),
   .channel-folder-row:is(:hover, :has(:focus-visible)) :is(.channel-directory-count, .channel-room-running), .channel-folder-row:has([data-state="open"]) :is(.channel-directory-count, .channel-room-running) { display: none; }
 }
+/* Archiving from the list is off by default (Settings → Appearance); the "…" menu keeps it, and restoring is never hidden. */
+:root:not([data-room-archive="hover"]) .channel-room-actions .channel-room-archive:not(.is-restore) { display: none; }
 /* Touch and narrow screens keep the name wide: archiving moves into the row's "…" menu, and what stays is big enough to tap. */
 @media (max-width: 700px), (hover: none), (pointer: coarse) {
   .channel-room-actions .channel-room-archive { display: none; }
@@ -822,6 +824,8 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 /* Only a request's state gives way (a long failure reason, user 2026-11-23); time, number and duration stay whole. */
 .channel-message-facts > :not(.channel-request-status) { flex: none; }
 .channel-message-elapsed { white-space: nowrap; }
+/* The run's duration and separators at the foot read like ExecutionNotes' own step count beside them. */
+.channel-run-separator, .channel-run-elapsed { color: var(--ui-text-dimmed); font-size: 12px; white-space: pre; }
 .channel-message-model { display: inline-flex; flex-wrap: nowrap; column-gap: 0; min-width: 0; white-space: nowrap; color: var(--ui-text-toned); }
 .channel-model-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
 .channel-model-effort { flex: none; white-space: pre; }
@@ -1192,6 +1196,8 @@ html[data-theme^="channel"] .channel-menu [data-slot="label"] { color: #8e97a9; 
 /* A member's description on top of its rail menu on a touch screen: read-only, three lines at most. */
 html[data-theme^="channel"] .channel-menu [data-slot="label"].pb-menu-description { display: -webkit-box; max-width: 240px; overflow: hidden; font-size: 12px; line-height: 1.45; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 html[data-theme^="channel"] .channel-menu .pb-menu-description [data-slot="itemLabel"] { overflow: visible; white-space: normal; }
+/* MOSS's filter menu off the messages tab (#17150): the default 75% left the greyed filters looking live. */
+html[data-theme^="channel"] .channel-source-menu [data-slot="item"][data-disabled] { opacity: .4; }
 /* Phone filter menu: one line per item, tighter rows and group labels so the whole list fits without scrolling. */
 @media (max-width: 700px) {
   html[data-theme^="channel"] .channel-menu.channel-source-menu { min-width: 168px; }
@@ -1461,12 +1467,15 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-title { grid-column: 2; grid-row: 1; max-width: none; }
   .channel-header-actions { grid-column: 3; grid-row: 1; min-width: 0; max-width: 52vw; margin-left: 0; gap: 3px; }
   .channel-info-button { grid-column: 4; grid-row: 1; }
-  .channel-header:has(> .channel-moss-tabs) { grid-template-columns: 36px minmax(0, 1fr) auto; }
   .channel-moss-tabs { grid-column: 2; grid-row: 1; }
   .channel-title-icon, .channel-search { display: none; }
   /* Phone: the open find bar is its own panel across the whole top, over the title row and tabs. */
   .channel-header .channel-find.is-open { top: 0; right: 0; left: 0; max-width: none; padding: 8px 10px; border-width: 0 0 1px; border-radius: 0; }
   .channel-work-status { max-width: 132px; padding: 0 6px; }
+  /* Phone: the title keeps the row (#17101). The status is its lamp and avatars, the words stay for screen readers and
+     sit in the rail's 处理中; search opens from the filter menu's first item instead of its own button. */
+  .channel-work-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .channel-find-toggle { display: none !important; }
   .channel-tabbar { display: flex; height: 36px; padding-inline: 8px; }
   .channel-tabs [data-slot="list"] { padding-block: 3px; }
   /* Phone room tabs keep a finger-sized target; past the width they scroll sideways rather than squeeze. */
@@ -1665,7 +1674,6 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-person-label strong [class*="icon"], .pb-member-name [class*="icon"] { color: #8c6d1f; }
   .pb-free-note.is-warning { color: var(--ui-warning); }
   .channel-sending-status { color: var(--ui-text-muted); }
-  .channel-room-name > .channel-room-pin { color: var(--channel-accent); }
   .channel-filter-summary { color: #0969da; background: #f3f7fd; border-color: #cddff5; }
   .channel-map-round + .channel-map-round::before { border-color: var(--ui-border-accented); }
   .channel-round-number { color: var(--ui-text-toned); }

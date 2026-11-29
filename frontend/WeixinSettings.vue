@@ -141,7 +141,7 @@ async function act(action, message) {
       <template #content>
         <div class="weixin-settings">
           <div class="notify-intro">
-            <p class="fine-print">{{ t('Goal 待你确认、或成员的问题等你 3 分钟未答时提醒你：从上往下用第一个可发送的已启用渠道；在任一渠道回复都能发回房间。拖动调整顺序。') }}</p>
+            <p class="fine-print">{{ t('按顺序用第一个可用渠道提醒，拖动排序。') }}</p>
             <UButton size="xs" color="neutral" variant="ghost" icon="i-lucide-sparkles" :label="t('让 MOSS 配置')" @click="ask_setup" />
           </div>
           <p v-if="unavailable" class="fine-print">{{ t('通知由这台电脑的本机服务收发，需要连接本机服务或已配对电脑：{value1}', { value1: unavailable }) }}</p>
@@ -207,8 +207,8 @@ async function act(action, message) {
 .weixin-qr :deep(svg) { display: block; width: 100%; height: auto; }
 .weixin-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 /* One line per channel (#16271): handle, switch, name with its state at the right end; details open under the line. */
-.notify-intro { display: flex; align-items: flex-start; gap: 8px; }
-.notify-intro .fine-print { flex: 1; }
+.notify-intro { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.notify-intro .fine-print { flex: 1 1 260px; }
 .notify-order { display: grid; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--ui-border); }
 .notify-order > li { border-bottom: 1px solid var(--ui-border); }
 .notify-order > li.is-dragging { background: var(--ui-bg-elevated); }

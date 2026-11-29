@@ -956,7 +956,7 @@
   "打开飞书开放平台": "Open Feishu Open Platform",
   "开始设置": "Set up",
   "“{value1}”已存在。替换后旧内容无法恢复。": "\"{value1}\" already exists. If you replace it, the old content cannot be recovered.",
-  "Goal 待你确认、或成员的问题等你 3 分钟未答时提醒你：从上往下用第一个可发送的已启用渠道；在任一渠道回复都能发回房间。拖动调整顺序。": "When a Goal awaits your confirmation, or a member's question goes unanswered for 3 minutes, you are reminded on the first enabled channel from the top that can send; a reply on any channel goes back to the room. Drag to reorder.",
+  "按顺序用第一个可用渠道提醒，拖动排序。": "Uses the first available channel in order. Drag to reorder.",
   "通知由这台电脑的本机服务收发，需要连接本机服务或已配对电脑：{value1}": "Notifications are sent and received by this computer's local service; connect to it or to a paired computer: {value1}",
   "原理：QQ 官方不让普通机器人随时私聊你，所以换个办法：准备一个 QQ 小号一直挂在线，由 NapCat 这个免费程序替它收发消息，共议再通过 NapCat 用这个小号给你发提醒。你需要一个 QQ 小号，以及一台一直开着、能装 NapCat 的电脑（就用这台也行）。": "How it works: official QQ bots may not message you whenever they like, so instead a spare QQ account stays online, NapCat (a free program) sends and receives for it, and CoDiscuss reminds you through NapCat as that account. You need a spare QQ account and a computer that stays on and can run NapCat (this one is fine).",
   "准备一个 QQ 小号当机器人，不要用你平时用的号：之后你要用平时的号和它私聊。": "Prepare a spare QQ account as the bot, not the one you normally use: you will chat with it privately from your usual account.",

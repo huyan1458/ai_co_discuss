@@ -101,7 +101,7 @@
   "交给已有房间": "Handed to existing rooms",
   "返工": "Rework",
   "改回在对话里做": "Taken back into the conversation",
-  "MOSS 把事情分出去的情况，用来判断分流规则合不合适；只统计 MOSS 自己发起的。": "How MOSS sent work out, to judge whether its routing rules fit; only work MOSS itself started is counted.",
+  "只统计 MOSS 自己发起的分流。": "Only what MOSS itself handed off.",
   "暂无数据": "No data yet",
   "MOSS 执行": "MOSS runs",
   "渠道排队回执": "Channel “queued” replies",

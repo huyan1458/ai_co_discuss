@@ -43,7 +43,7 @@ const runs = computed(() => stats.value?.executions || null);
 
 <template>
   <div class="moss-analytics">
-    <p class="analytics-detail-note">{{ t("MOSS 把事情分出去的情况，用来判断分流规则合不合适；只统计 MOSS 自己发起的。") }}</p>
+    <p class="analytics-detail-note">{{ t("只统计 MOSS 自己发起的分流。") }}</p>
       <dl class="moss-analytics-figures" :aria-busy="!loaded">
         <div v-for="item in figures" :key="item.key"><dt>{{ item.label }}</dt><dd class="num"><USkeleton v-if="!loaded" class="moss-analytics-value" /><span v-else :title="item.value === null ? t('暂无数据') : undefined">{{ item.value ?? "—" }}</span></dd></div>
       </dl>

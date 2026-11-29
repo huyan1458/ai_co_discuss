@@ -550,6 +550,12 @@ export function install_shared_runtime(python_source = '', { run = run_powershel
   // The owner's npm command is inside the owner's profile, out of reach of an account's Windows user.
   mkdirSync(COMMAND_ROOT, { recursive: true });
   writeFileSync(join(COMMAND_ROOT, 'codiscuss.cmd'), `@"${process.execPath}" "${join(APP_ROOT, 'runner', 'codiscuss.mjs')}" %*\r\n`);
+  // Members whose shell is Git Bash (Pi for model API members, Claude Code) call plain `codiscuss`, and bash does not try
+  // `.cmd`: without this script they find no command (found 2026-11-29 on the test machine, a model API member under
+  // an isolated account could neither read the room nor answer).
+  const posix = path => path.replaceAll('\\', '/');
+  writeFileSync(join(COMMAND_ROOT, 'codiscuss'),
+    `#!/bin/sh\nexec "${posix(process.execPath)}" "${posix(join(APP_ROOT, 'runner', 'codiscuss.mjs'))}" "$@"\n`);
   if (python_source && existsSync(python_source)) {
     const failed = copy_over(dirname(python_source), PYTHON_ROOT, source => !PYTHON_SKIP.has(basename(source)));
     if (failed) warnings.push(`Python：${failed}`); else installed.push('Python');

@@ -107,6 +107,7 @@ const summary = field("state-input");
 const brief = field("brief-input");
 const LAYOUT_KEY = "ai-codiscuss-channel-layout";
 const EFFECT_OPTIONS = [{ value: "full", label: t("完整") }, { value: "reduced", label: t("精简") }];
+const ROOM_ARCHIVE_OPTIONS = [{ value: "menu", label: t("只在菜单里") }, { value: "hover", label: t("悬停显示") }];
 // How readily long answers fold; ChannelDiscussion.vue MESSAGE_FOLD_LEVELS gives each level's heights.
 // Text size inside message cards; channel.css maps each value to --card-text-scale.
 const CARD_TEXT_OPTIONS = [{ value: "small", label: t("小") }, { value: "medium", label: t("中") }, { value: "large", label: t("大") }];
@@ -139,6 +140,7 @@ const reading_width = ref(saved_layout.reading);
 const effects = ref(saved_layout.effects);
 const fold_level = ref(saved_layout.fold);
 const card_text = ref(saved_layout.card_text);
+const room_archive = ref(saved_layout.room_archive);
 const fold_keep = ref(saved_layout.fold_keep);
 provide("fold_level", fold_level);
 provide("fold_keep", fold_keep);
@@ -162,7 +164,7 @@ const show_rail = computed(() => (invited_page.value || !workflow_page.value && 
 const reserve_rail = computed(() => show_rail.value || (!middle_page.value && Boolean(room.value) && !rail_collapsed.value && !file_preview.dock_width));
 const message_tools = computed(() => Boolean(room.value) && view.value.tab === "discussion");
 const rail_toggles = computed(() => rail_inline.value && !file_preview.dock_width);
-const info_label = computed(() => steward_room.value ? t("MOSS 配置") : rail_toggles.value && (invited_page.value || view.value.tab === "discussion") ? (rail_collapsed.value ? t("展开房间概览") : t("收起房间概览")) : t("讨论进度"));
+const info_label = computed(() => rail_toggles.value && (invited_page.value || view.value.tab === "discussion") ? (rail_collapsed.value ? t("展开房间概览") : t("收起房间概览")) : steward_room.value ? t("派出的工作") : t("讨论进度"));
 const LIVE_EXECUTION = ["dispatched", "started"];
 const STATUS_AVATARS = 4;
 /** Who is working right now, always shown in the title bar; same rule as the rail's 处理中. */
@@ -208,13 +210,21 @@ const source_filter_items = computed(() => {
     { type: "checkbox", label: t("用户"), icon: "i-lucide-user", checked: view.value.authors.includes("用户"), onUpdateChecked: (checked) => toggle_author("用户", checked), onSelect: keep_open },
     { type: "checkbox", label: `@${bridge.display_name("用户")}`, icon: "i-lucide-at-sign", checked: view.value.mention_only, onUpdateChecked: (checked) => act("filter", { mention: checked }), onSelect: keep_open },
   ]];
+  // Phones have no search button in the title row (#17101): the find bar opens from here, above the filters.
+  if (narrow.value) groups.unshift([{ label: t("搜索消息"), icon: "i-lucide-search", onSelect: () => find_bar.value?.open_bar() }]);
   if (members.length) groups.push([{ type: "label", label: t("成员") }, ...members]);
   groups.push([{ type: "label", label: t("卡片") }, ...CARD_FILTERS.map((kind) => ({
     type: "checkbox", label: kind.label, icon: kind.icon, checked: view.value.card_kinds.includes(kind.value), onSelect: keep_open,
     onUpdateChecked: (checked) => act("filter", { kinds: checked ? [...view.value.card_kinds, kind.value] : view.value.card_kinds.filter((item) => item !== kind.value) }),
   }))]);
-  return groups;
+  if (!moss_tabs.value) return groups;
+  // A narrow MOSS page has no other place for its full window list (#17140); a long press on a window tab opens it too.
+  // So its menu opens on every tab (#17150): off the messages tab only search and the filters grey out.
+  const filters = message_tools.value ? groups : [[{ type: "label", label: t("请在消息标签使用搜索和筛选") }],
+    ...groups.map((group) => group.map((item) => item.type === "label" ? item : { ...item, disabled: true }))];
+  return [...filters, [{ label: t("全部窗口"), icon: "i-lucide-layout-list", onSelect: () => { moss_windows_open.value = true; } }]];
 });
+const find_bar = ref(null);
 // On phones the filter menu hugs the screen's right edge: an oversized offset is clamped back by the collision padding.
 const narrow_query = window.matchMedia("(max-width: 700px)");
 const narrow = ref(narrow_query.matches);
@@ -251,6 +261,7 @@ watch(reading_width, (value) => { document.documentElement.style.setProperty("--
 // Portalled menus and dialogs sit outside the shell, so the preference marks the document root.
 watch(effects, (value) => { document.documentElement.dataset.effects = value; save_layout(); }, { immediate: true });
 watch(card_text, (value) => { document.documentElement.dataset.cardText = value; save_layout(); }, { immediate: true });
+watch(room_archive, (value) => { document.documentElement.dataset.roomArchive = value; save_layout(); }, { immediate: true });
 watch([fold_level, fold_keep], save_layout);
 watch(nav_collapsed, save_layout);
 watch(rail_collapsed, save_layout);
@@ -541,6 +552,7 @@ function read_layout() {
       fold: FOLD_OPTIONS.some((option) => option.value === saved.fold) ? saved.fold : "loose",
       fold_keep: FOLD_KEEP_OPTIONS.some((option) => option.value === saved.fold_keep) ? saved.fold_keep : "medium",
       card_text: CARD_TEXT_OPTIONS.some((option) => option.value === saved.card_text) ? saved.card_text : "medium",
+      room_archive: saved.room_archive === "hover" ? "hover" : "menu",
       rail: Number.isFinite(saved.rail) ? Math.min(RAIL_MAX, Math.max(RAIL_MIN, saved.rail)) : RAIL_DEFAULT,
       nav: Number.isFinite(saved.nav) ? Math.min(NAV_MAX, Math.max(NAV_MIN, saved.nav)) : default_nav_width(),
       collapsed: saved.collapsed === true,
@@ -548,7 +560,7 @@ function read_layout() {
       rail_collapsed: saved.rail_collapsed === true,
       rail_chosen: typeof saved.rail_collapsed === "boolean",
     };
-  } catch { return { reading: "default", effects: "full", fold: "loose", fold_keep: "medium", card_text: "medium", rail: RAIL_DEFAULT, nav: default_nav_width(), collapsed: false, brief_collapsed: false, rail_collapsed: false, rail_chosen: false }; }
+  } catch { return { reading: "default", effects: "full", fold: "loose", fold_keep: "medium", card_text: "medium", room_archive: "menu", rail: RAIL_DEFAULT, nav: default_nav_width(), collapsed: false, brief_collapsed: false, rail_collapsed: false, rail_chosen: false }; }
 }
 
 /** Preserve the existing responsive navigation width on first use. */
@@ -559,22 +571,13 @@ function default_nav_width() {
 
 /** Keep layout preferences local without blocking adjustments when storage is unavailable. */
 function save_layout() {
-  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify({ reading: reading_width.value, effects: effects.value, fold: fold_level.value, fold_keep: fold_keep.value, card_text: card_text.value, rail: rail_width.value, nav: nav_width.value, collapsed: nav_collapsed.value, brief_collapsed: brief_collapsed.value, rail_collapsed: rail_collapsed.value })); }
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify({ reading: reading_width.value, effects: effects.value, fold: fold_level.value, fold_keep: fold_keep.value, card_text: card_text.value, room_archive: room_archive.value, rail: rail_width.value, nav: nav_width.value, collapsed: nav_collapsed.value, brief_collapsed: brief_collapsed.value, rail_collapsed: rail_collapsed.value })); }
   catch { /* The current page can still use the selected layout. */ }
 }
 
-/** ⋯ on a narrow MOSS page: the full window list, the message filter and the side panel (#16829). */
-const moss_more_items = computed(() => [
-  [{ label: t("全部窗口"), icon: "i-lucide-layout-list", onSelect: () => { moss_windows_open.value = true; } }],
-  [{ label: t("筛选消息与卡片"), icon: "i-lucide-list-filter", disabled: !message_tools.value, children: source_filter_items.value }],
-  [{ label: info_label.value, icon: "i-lucide-settings", onSelect: toggle_info },
-    { label: t("派出的工作"), icon: "i-lucide-panel-right", onSelect: () => { info_open.value = true; } }],
-]);
 
 /** Toggle the inline overview rail on wide discussion views; otherwise open channel details. */
 function toggle_info() {
-  // On a MOSS page this button is "MOSS 配置": its settings are the 房间 tab (#16882).
-  if (steward_room.value) { info_open.value = false; act("tab", "overview"); return; }
   if (rail_toggles.value && (invited_page.value || view.value.tab === "discussion")) rail_collapsed.value = !rail_collapsed.value;
   else info_open.value = true;
 }
@@ -721,16 +724,14 @@ function resize_nav_by_key(event) {
               <span v-if="work_status.members.length" class="channel-work-avatars"><UAvatar v-for="member in work_status.members" :key="member.id" :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="2xs" class="channel-avatar" :class="bridge.identities[member.name]?.style" /></span>
               <span class="pb-dot" :data-lamp="header_lamp"></span><span class="channel-work-text" role="status">{{ work_status.text }}</span>
             </span>
-            <RoomFindBar v-if="!share && !middle_page" :room-id="room?.id || ''" :disabled="!message_tools" @locate="show_find_match" @open-room="open_find_room" />
+            <RoomFindBar v-if="!share && !middle_page" ref="find_bar" :room-id="room?.id || ''" :disabled="!message_tools" @locate="show_find_match" @open-room="open_find_room" />
             <!-- Not modal: a modal menu blocks taps outside it, so on phones the filter icon could not close it again (user 2026-11-25, #10412). -->
-            <UDropdownMenu v-if="moss_tabs" :modal="false" :items="moss_more_items" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu channel-source-menu' }">
-              <UButton icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="sm" class="channel-icon-button channel-moss-more" :aria-label="t('更多')" :title="t('更多')" />
-            </UDropdownMenu>
-            <span v-else-if="!share && !middle_page" class="inline-flex" :title="message_tools ? t('筛选消息与卡片') : t('请在消息标签使用搜索和筛选')"><UDropdownMenu :modal="false" :items="source_filter_items" :disabled="!message_tools" :content="source_filter_content" :ui="{ content: 'channel-menu channel-source-menu' }"><UButton icon="i-lucide-list-filter" :variant="view.source_filter ? 'soft' : 'ghost'" color="neutral" size="sm" class="channel-icon-button channel-source-filter" :aria-pressed="view.source_filter" :aria-label="t('筛选消息与卡片')" :disabled="!message_tools" /></UDropdownMenu></span>
+            <!-- A narrow MOSS page uses these same buttons, its side panel (派出的工作) behind the rail toggle (#17140). -->
+            <span v-if="!share && !middle_page" class="inline-flex" :title="message_tools || moss_tabs ? t('筛选消息与卡片') : t('请在消息标签使用搜索和筛选')"><UDropdownMenu :modal="false" :items="source_filter_items" :disabled="!message_tools && !moss_tabs" :content="source_filter_content" :ui="{ content: 'channel-menu channel-source-menu' }"><UButton icon="i-lucide-list-filter" :variant="view.source_filter || narrow && find_bar?.active ? 'soft' : 'ghost'" color="neutral" size="sm" class="channel-icon-button channel-source-filter" :aria-pressed="view.source_filter" :aria-label="t('筛选消息与卡片')" :disabled="!message_tools && !moss_tabs" /></UDropdownMenu></span>
             <!-- 保存归属 and 保存 act on the whole workflow, so on a desktop they sit here, before the SKILL.md toggle (#16186). -->
             <WorkflowSaveControls v-if="workflow_page && !workflow_overview && !workflow_stacked && (workflow_draft || workflow_loading)" />
           </div>
-          <UTooltip v-if="!workflow_page && !analytics_page && !steward_setup && !moss_tabs" :text="info_label"><UButton :icon="steward_room ? 'i-lucide-settings' : 'i-lucide-panel-right'" color="neutral" variant="ghost" size="sm" class="channel-icon-button channel-panel-toggle channel-info-button" :aria-label="info_label" :disabled="!room && !invited_page && !(rail_inline && view.tab === 'discussion')" :aria-expanded="rail_toggles && (invited_page || view.tab === 'discussion') ? show_rail : info_open" @click="toggle_info" /></UTooltip>
+          <UTooltip v-if="!workflow_page && !analytics_page && !steward_setup" :text="info_label"><UButton icon="i-lucide-panel-right" color="neutral" variant="ghost" size="sm" class="channel-icon-button channel-panel-toggle channel-info-button" :aria-label="info_label" :disabled="!room && !invited_page && !(rail_inline && view.tab === 'discussion')" :aria-expanded="rail_toggles && (invited_page || view.tab === 'discussion') ? show_rail : info_open" @click="toggle_info" /></UTooltip>
         </header>
         <div v-if="(room || creating_preview) && !middle_page" class="channel-tabbar">
           <UTabs v-model="selected_tab" :items="room ? tabs : creating_tabs" :content="false" variant="pill" color="neutral" size="sm" class="channel-tabs" :aria-label="t('房间视图')" />
@@ -867,7 +868,7 @@ function resize_nav_by_key(event) {
     </USlideover>
     <FilePreview />
     <JoinInvitedDialog />
-    <WorkspaceDialogs v-model="modal" v-model:reading-width="reading_width" v-model:effects="effects" v-model:fold-level="fold_level" v-model:fold-keep="fold_keep" v-model:card-text="card_text" :fold-options="FOLD_OPTIONS" :fold-keep-options="FOLD_KEEP_OPTIONS" :card-text-options="CARD_TEXT_OPTIONS" :reading-options="width_options" :effect-options="EFFECT_OPTIONS" :target-room="managed_room" :target-folder="target_folder" />
+    <WorkspaceDialogs v-model="modal" v-model:reading-width="reading_width" v-model:effects="effects" v-model:fold-level="fold_level" v-model:fold-keep="fold_keep" v-model:card-text="card_text" v-model:room-archive="room_archive" :room-archive-options="ROOM_ARCHIVE_OPTIONS" :fold-options="FOLD_OPTIONS" :fold-keep-options="FOLD_KEEP_OPTIONS" :card-text-options="CARD_TEXT_OPTIONS" :reading-options="width_options" :effect-options="EFFECT_OPTIONS" :target-room="managed_room" :target-folder="target_folder" />
   </div>
 </template>
 

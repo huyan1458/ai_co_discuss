@@ -13,13 +13,14 @@ import LanguagePicker from "./LanguagePicker.vue";
 import { t } from "./i18n.js";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
 
-const props = defineProps({ targetRoom: { type: Object, default: null }, targetFolder: { type: Object, default: null }, readingOptions: { type: Array, default: () => [] }, effectOptions: { type: Array, default: () => [] }, foldOptions: { type: Array, default: () => [] }, foldKeepOptions: { type: Array, default: () => [] }, cardTextOptions: { type: Array, default: () => [] } });
+const props = defineProps({ targetRoom: { type: Object, default: null }, targetFolder: { type: Object, default: null }, readingOptions: { type: Array, default: () => [] }, effectOptions: { type: Array, default: () => [] }, foldOptions: { type: Array, default: () => [] }, foldKeepOptions: { type: Array, default: () => [] }, cardTextOptions: { type: Array, default: () => [] }, roomArchiveOptions: { type: Array, default: () => [] } });
 const mode = defineModel({ type: String, default: "" });
 const reading_width = defineModel("readingWidth", { type: String, default: "default" });
 const effects = defineModel("effects", { type: String, default: "full" });
 const fold_level = defineModel("foldLevel", { type: String, default: "loose" });
 const fold_keep = defineModel("foldKeep", { type: String, default: "medium" });
 const card_text = defineModel("cardText", { type: String, default: "medium" });
+const room_archive = defineModel("roomArchive", { type: String, default: "menu" });
 const rendered_mode = ref(mode.value);
 watch(mode, (value) => { if (value) rendered_mode.value = value; });
 const { view, bridge, act, is_running } = inject("discussion");
@@ -388,6 +389,10 @@ const keep_open = (event) => event.preventDefault();
           <section class="channel-setting-row">
             <h3 id="channel-effects-label">{{ t("视觉效果") }}</h3>
             <div class="channel-reading-options channel-effect-options" role="group" aria-labelledby="channel-effects-label"><UButton v-for="option in effectOptions" :key="option.value" :label="option.label" color="neutral" variant="ghost" :class="{ chosen: effects === option.value }" :aria-pressed="effects === option.value" @click="effects = option.value" /></div>
+          </section>
+          <section class="channel-setting-row">
+            <h3 id="channel-room-archive-label">{{ t("房间列表存档按钮") }}</h3>
+            <div class="channel-reading-options" role="group" aria-labelledby="channel-room-archive-label"><UButton v-for="option in roomArchiveOptions" :key="option.value" :label="option.label" color="neutral" variant="ghost" :class="{ chosen: room_archive === option.value }" :aria-pressed="room_archive === option.value" @click="room_archive = option.value" /></div>
           </section>
         </div>
         <h3 class="account-appearance-heading">{{ t("阅读") }}</h3>

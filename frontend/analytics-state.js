@@ -13,6 +13,35 @@ export function use_analytics_page() {
   };
 }
 
+// The last report per period, scope and time zone, kept in this browser so the page opens on it at once while a fresh
+// one is computed (user #17166). Only the few latest are kept: a report can run to a few hundred KB.
+const REPORT_CACHE_STORAGE = "codiscuss.analytics-cache";
+const REPORT_CACHE_LIMIT = 6;
+let report_cache = null;
+
+function report_cache_entries() {
+  if (report_cache) return report_cache;
+  try { report_cache = JSON.parse(localStorage.getItem(REPORT_CACHE_STORAGE) || "{}") || {}; } catch { report_cache = {}; }
+  return report_cache;
+}
+
+/** The cache key for one report. */
+export const report_cache_key = (preset, scope, tz) => `${preset}|${scope}|${tz}`;
+
+/** The cached `{ data, at }` for a key, or null. */
+export function read_report_cache(key) {
+  const entry = report_cache_entries()[key];
+  return entry?.data && entry.at ? entry : null;
+}
+
+/** Keep a fresh report, dropping the oldest beyond the limit; a full storage keeps it for this page only. */
+export function write_report_cache(key, data, at) {
+  const entries = report_cache_entries();
+  entries[key] = { data, at };
+  for (const old of Object.keys(entries).sort((a, b) => entries[a].at - entries[b].at).slice(0, -REPORT_CACHE_LIMIT)) delete entries[old];
+  try { localStorage.setItem(REPORT_CACHE_STORAGE, JSON.stringify(entries)); } catch { /* storage full: memory only */ }
+}
+
 /** Browser's IANA time zone name, falling back to UTC when unavailable. */
 export function browser_timezone() {
   try {

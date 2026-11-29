@@ -149,6 +149,7 @@
   "展开或收起各专家的任务": "Expand or collapse member tasks",
   "主持人安排：{value1}": "Host schedule: {value1}",
   "耗时 {value1}": "Duration {value1}",
+  " · 耗时 {value1}": " · Duration {value1}",
   "定时检查": "Scheduled check",
   "展开或收起主持人的检查回复": "Expand or collapse the host's check reply",
   "定时检查 · {value1}：{value2}": "Scheduled check · {value1}: {value2}",

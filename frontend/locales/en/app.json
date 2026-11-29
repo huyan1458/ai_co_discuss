@@ -840,5 +840,6 @@
   "上次转存失败：{reason}": "The last try failed: {reason}",
   "云上临时文件：已删除 {deleted} 个，待清理 {pending} 个": "Temporary cloud files: {deleted} deleted, {pending} remaining",
   "上传文件（单个不超过 2 GiB）": "Upload files (up to 2 GiB each)",
-  "{done} / {total}": "{done} / {total}"
+  "{done} / {total}": "{done} / {total}",
+  "无法连接分享站": "Could not reach the share site"
 }

@@ -9315,9 +9315,31 @@ function feedback_software() {
     .map(([name, profile]) => `${name}:${profile.adapter}`).sort();
 }
 
-/** Send one feedback report from this browser to the official share site; returns `{id}` or throws its refusal. */
+/**
+ * Send one feedback report from this browser to the official share site. Returns `{id}`, and with declared `files` also
+ * `{upload_token, files: [{index}]}` for upload_feedback_file; throws the site's refusal.
+ */
 function send_feedback(report) {
   return share_site_request("POST", "/api/feedback", report);
+}
+
+/** Upload one declared feedback file as its raw bytes, reporting `on_progress(share)`; throws the site's refusal. */
+function upload_feedback_file(feedback_id, index, file, upload_token, on_progress) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("PUT", `${SHARE_SITE}/api/feedback/${encodeURIComponent(feedback_id)}/files/${index}`);
+    request.setRequestHeader("Authorization", `Bearer ${upload_token}`);
+    request.setRequestHeader("Content-Type", file.type);
+    request.upload.onprogress = (event) => { if (event.lengthComputable) on_progress(event.loaded / event.total); };
+    request.onload = () => {
+      if (request.status >= 200 && request.status < 300) return resolve();
+      let error = "";
+      try { error = JSON.parse(request.responseText).error || ""; } catch { /* not JSON */ }
+      reject(new Error(error || t('分享站拒绝了这次请求（{status}）', { status: request.status })));
+    };
+    request.onerror = () => reject(new Error(t('无法连接分享站')));
+    request.send(file);
+  });
 }
 
 /** Read what the decision model was given for one decision (state and questions), for the card's input view. */
@@ -11134,7 +11156,7 @@ function change_view_theme(theme) {
   try { localStorage.setItem(THEME_STORAGE_KEY, document.documentElement.dataset.theme); } catch { /* Keep the session preference. */ }
 }
 
-window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, rate_dispatch, load_dispatch_case, feedback_software, send_feedback, upload_progress,
+window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, rate_dispatch, load_dispatch_case, feedback_software, send_feedback, upload_feedback_file, upload_progress,
   write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, trust_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
   save_quota_pins, launch_model_state, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,

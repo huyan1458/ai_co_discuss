@@ -10,6 +10,9 @@ import {
   format_timestamp,
   group_model_rows,
   inclusive_date_range,
+  read_report_cache,
+  report_cache_key,
+  write_report_cache,
 } from "./analytics-state.js";
 import { analytics_card_blob, draw_analytics_card } from "./analytics-card.js";
 import { live_series, use_live_analytics, waited_text, waiting_title, WAITING_ICONS } from "./analytics-live.js";
@@ -56,6 +59,8 @@ onBeforeUnmount(() => {
   document.removeEventListener("discuss:steward-skills-changed", refresh_steward_skills);
 });
 const report = ref(null);
+// When the shown report was computed (ms); a cached one shows at once while a fresh one is computed (user #17166).
+const report_at = ref(0);
 const loading = ref(true);
 const error = ref("");
 const members_expanded = ref(false);
@@ -68,6 +73,7 @@ const share_open = ref(false);
 const share_canvas = ref(null);
 const copied_image = ref(false);
 let request_serial = 0;
+let report_key = "";
 let regrow = true;
 
 const can_copy_image = typeof ClipboardItem !== "undefined" && Boolean(navigator.clipboard?.write);
@@ -142,22 +148,31 @@ function live_room_summary(room) {
     : t("最近 1 小时 {runs} 次运行 · {messages} 条消息", { runs: room.runs, messages: room.messages });
 }
 const live_clock = (stamp) => new Date(stamp * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+const report_time = computed(() => (report_at.value ? format_timestamp(report_at.value / 1000, tz) : ""));
 const live_updated = computed(() => (live.value ? new Date(live.value.at * 1000).toLocaleTimeString() : ""));
 function refresh(manual) {
   if (is_live.value) load_live(manual);
   else load(manual);
 }
 
-/** Load the analytics snapshot for the active period and room scope; stale responses are dropped. */
+/** Load the analytics snapshot for the active period and room scope; stale responses are dropped. The last report for
+ * the same period shows at once from the cache and is replaced when the new one arrives. */
 async function load(manual = false) {
   if (preset.value === "live") return;
   const serial = ++request_serial;
+  const key = report_cache_key(preset.value, scope.value, tz);
+  const cached = read_report_cache(key);
+  if (cached) { report.value = cached.data; report_at.value = cached.at; }
+  else if (report_key !== key) { report.value = null; report_at.value = 0; }
+  report_key = key;
   loading.value = true;
   error.value = "";
   try {
     const data = await bridge.request(analytics_query(preset.value, tz, scope.value));
     if (serial !== request_serial) return;
     report.value = data;
+    report_at.value = Date.now();
+    write_report_cache(key, data, report_at.value);
   } catch (problem) {
     if (serial !== request_serial) return;
     const message = problem?.message || t("读取统计失败");
@@ -657,6 +672,7 @@ async function copy_share_card() {
             <span v-if="is_live">{{ t("此刻 AI 在做什么、有什么在等你") }}</span>
             <span v-if="date_range_label && !is_live">{{ date_range_label }}</span>
             <span v-if="prev_range_label && !is_live" class="analytics-dim">{{ t("对比上期：{range}", { range: prev_range_label }) }}</span>
+            <span v-if="report_time && !is_live" class="analytics-dim analytics-stamp" :aria-busy="loading">{{ t("{time} 统计", { time: report_time }) }}<UIcon name="i-lucide-loader-circle" class="analytics-stamp-spin" :class="{ 'is-on': loading }" :aria-label="loading ? t('正在更新') : undefined" /></span>
           </p>
         </div>
         <div class="analytics-controls">
@@ -969,7 +985,7 @@ async function copy_share_card() {
             <h2><UIcon name="i-lucide-chevron-right" class="analytics-detail-chevron" />{{ t("哪些项目在吃时间") }}</h2>
             <span v-if="top_folder" class="analytics-dim">{{ t("{name} 占 {share}", { name: top_folder.display_name, share: share_text(top_folder.share) }) }}</span>
           </summary>
-          <p class="analytics-detail-note">{{ t('按房间当前所在的文件夹统计；几位成员同时运行的时间分别计入。') }}</p>
+          <p class="analytics-detail-note">{{ t('按房间所在文件夹统计。') }}</p>
           <div class="analytics-panel">
             <template v-if="folders.length">
               <div class="analytics-stack" role="img" :aria-label="t('文件夹精力分布')">
@@ -1029,7 +1045,7 @@ async function copy_share_card() {
             <h2><UIcon name="i-lucide-chevron-right" class="analytics-detail-chevron" />{{ t("哪个模型值得多用") }}</h2>
             <span v-if="top_model" class="analytics-dim">{{ t("{who} 承担了 {share} 的运行", { who: issue_who(top_model), share: share_text(top_model.run_share) }) }}</span>
           </summary>
-          <p class="analytics-detail-note">{{ t('按软件、模型与强度汇总所有房间。点表头可排序；完成率旁的小条拆开了完成、失败、你停止、其他取消和进行中。不同模型接的活不一样，完成率不能直接比较好坏。') }}</p>
+          <p class="analytics-detail-note">{{ t('点表头排序；各模型接的活不同，完成率不宜直接比较。') }}</p>
           <div v-if="model_rows.length" class="analytics-panel analytics-table-wrap">
             <table class="analytics-table">
               <thead>
@@ -1089,7 +1105,7 @@ async function copy_share_card() {
                 @click="bridge.request_steward('dispatch-analysis', { preset, scope, timezone: tz, range: report?.range })" />
             </span>
           </div>
-          <p class="analytics-detail-note">{{ t("只看主持人派过活、已经结束的任务链，按主持人模型、程序版本、主持人提示词和主持技能分组，改了提示词、技能或升级后可以前后对比。作废派活：派出后被主持人撤回、被你停止、撤回或回退；浪费 token：作废、失败和其他取消的运行所花的 token；你出手的链：你对主持人派出的运行做过停止、撤回、回退、改派了主持人的活，或链结束时还有失败没处理；改派只记到能认出的部分，实际可能更多。不足 20 条链只显示次数。看不到漏派，例如该并行没并行、该派没派。") }}</p>
+          <p class="analytics-detail-note">{{ t("按主持人模型、版本、提示词和技能分组，可前后对比。") }}<UPopover :content="{ side: 'top' }"><button type="button" class="analytics-info" :aria-label="t('统计口径')"><UIcon name="i-lucide-info" /></button><template #content><p class="analytics-popover">{{ t("只看主持人派过活、已经结束的任务链，按主持人模型、程序版本、主持人提示词和主持技能分组，改了提示词、技能或升级后可以前后对比。作废派活：派出后被主持人撤回、被你停止、撤回或回退；浪费 token：作废、失败和其他取消的运行所花的 token；你出手的链：你对主持人派出的运行做过停止、撤回、回退、改派了主持人的活，或链结束时还有失败没处理；改派只记到能认出的部分，实际可能更多。不足 20 条链只显示次数。看不到漏派，例如该并行没并行、该派没派。") }}</p></template></UPopover></p>
           <div v-if="dispatch_loading && !dispatch_report" class="analytics-skeleton"><USkeleton class="h-24 w-full rounded-xl" /></div>
           <p v-else-if="dispatch_error" class="analytics-dim analytics-small">{{ dispatch_error }}</p>
           <div v-else-if="dispatch_report?.groups?.length" class="analytics-panel analytics-table-wrap">
@@ -1140,11 +1156,11 @@ async function copy_share_card() {
             <h2><UIcon name="i-lucide-chevron-right" class="analytics-detail-chevron" />{{ t("工作流用得怎样") }}</h2>
             <span class="analytics-dim">{{ workflow_rows.length ? t("工作流中的运行占 {share}", { share: share_text(workflow_share.share) }) : t("没有工作流运行") }}</span>
           </summary>
-          <p class="analytics-detail-note">{{ t("按房间启用的工作流统计成员的运行；卡片是这次运行所扮演的角色，子工作流是被调用的分支流程。只含现存房间。") }}</p>
+          <p class="analytics-detail-note">{{ t("只含现存房间。") }}</p>
           <div v-if="workflow_rows.length" class="analytics-panel analytics-table-wrap">
             <div class="analytics-mix">
               <div class="analytics-mix-head">
-                <span>{{ t("工作流中的运行占全部运行的 {share}", { share: share_text(workflow_share.share) }) }}</span>
+                <strong>{{ share_text(workflow_share.share) }}</strong>
                 <span class="analytics-dim">{{ t("{inside} / {runs} 次", { inside: workflow_share.inside, runs: workflow_share.runs }) }}</span>
               </div>
               <div class="analytics-meter analytics-meter-wide" aria-hidden="true"><i :style="{ width: `${workflow_share.share * grow.value.value}%` }" /></div>
@@ -1296,6 +1312,11 @@ async function copy_share_card() {
 @container (max-width: 760px) { .analytics-head { grid-template-columns: minmax(0, 1fr); } }
 .analytics-title h1 { margin: 0; font-size: 24px; line-height: 1.25; font-weight: 650; letter-spacing: -.01em; color: var(--ui-text-highlighted); }
 .analytics-title p { block-size: calc(3em + 4px); line-height: 1.5; display: flex; flex-wrap: wrap; align-content: start; gap: 4px 14px; margin: 6px 0 0; font-size: 13px; color: var(--ui-text-toned); font-variant-numeric: tabular-nums; }
+/* When the shown figures were computed; the spinner turns while newer ones are computed, in a slot that never moves the text. */
+.analytics-stamp { display: inline-flex; align-items: center; gap: 4px; }
+.analytics-stamp-spin { width: 12px; height: 12px; visibility: hidden; }
+.analytics-stamp-spin.is-on { visibility: visible; animation: analytics-stamp-turn 1s linear infinite; }
+@keyframes analytics-stamp-turn { to { transform: rotate(360deg); } }
 .analytics-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .analytics-segmented { display: inline-flex; padding: 2px; border: 1px solid var(--ui-border-muted); border-radius: 8px; background: var(--ui-bg-muted); }
 .analytics-segmented button { padding: 4px 11px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text-muted); font-size: 12.5px; line-height: 20px; }

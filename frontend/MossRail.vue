@@ -31,11 +31,10 @@ const status = computed(() => {
 // Which of MOSS's windows this rail belongs to (§12.1): its settings are that window's own.
 const kind = computed(() => view.value.room?.system_kind);
 const settings_window = computed(() => kind.value === "steward_private" ? "private" : kind.value === "steward_group" ? moss_window_key(view.value.room) : "");
-// 换个新脑子 and 更换软件 are rare and weighty, so they wait in the row's menu; each acts on this window's own session
+// 换个新脑子 is rare and weighty, so it waits in the row's menu; it acts on this window's own session
 // and software, the same in all three windows (#16489).
 const more_items = computed(() => [[
   { label: t("换个新脑子"), icon: "i-lucide-brain", disabled: !software.value || renewing.value, onSelect: () => { renew_confirm.value = true; } },
-  { label: t("更换软件"), icon: "i-lucide-arrow-left-right", onSelect: open_settings },
 ]]);
 
 async function load() {
@@ -63,8 +62,6 @@ const software = computed(() => {
     setup: [value.model || t("软件默认模型"), value.effort].filter(Boolean).join(" · ") };
 });
 
-// This window's settings are its 房间 tab (#16882): 设置 and 更换软件 go there (the member card offers 更换软件).
-function open_settings() { act("tab", "overview"); }
 
 // A fresh session for the same software and model, by the user's hand only (#15576): the room, its record and settings stay.
 const renew_confirm = ref(false);
@@ -142,7 +139,8 @@ const loaded_work = computed(() => {
   <div class="moss-rail progress-board is-docked">
     <header class="pb-header"><strong>MOSS</strong></header>
     <section class="pb-section" :aria-label="t('软件')">
-      <h4 class="moss-heading">{{ t("软件") }}<button type="button" class="pb-link" @click="open_settings()">{{ t("设置") }}</button></h4>
+      <!-- Settings are on the 房间 tab only (#17133): no 设置 link here. -->
+      <h4 class="moss-heading">{{ t("软件") }}</h4>
       <!-- The same three lines whether loading or loaded, so nothing below moves when the settings arrive. -->
       <div class="pb-member moss-member">
         <UAvatar v-if="software" :src="software.identity.icon" :text="software.identity.initials" size="xs" class="channel-avatar" :class="software.identity.style" />
@@ -188,7 +186,6 @@ const loaded_work = computed(() => {
 /* Section spacing, heading type, the member row, lights and the title bar all come from the room rail (`pb-*`). */
 .moss-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .moss-heading > span { font-weight: 400; font-variant-numeric: tabular-nums; }
-.moss-heading > .pb-link { margin: 0; font-weight: 400; letter-spacing: 0; }
 /* The one row is not something to press, so it has no hover fill and starts flush with the heading. */
 .moss-member { align-items: start; padding: 4px 0; }
 .moss-member:hover { background: none; }

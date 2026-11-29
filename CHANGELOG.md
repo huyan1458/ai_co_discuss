@@ -2,6 +2,13 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.52 (2026-11-28 23:54)
+
+- New: "Settings → Appearance" adds "Archive button in room list": "Menu only" by default, or "Show on hover" to show the archive button when you hover over a room.
+- Changed: Reopening the "Analytics" page first shows this device's previous results with the time they were computed, then updates automatically when the recalculation finishes.
+- Changed: On phones, find in a room through the filter button at the top right, then "Search messages".
+- Changed: The duration on member cards moves to the end of the process line at the bottom of the card.
+
 ## 0.5.51 (2026-11-28 22:30)
 
 - Changed: A member's context use is now a thin progress bar: gray normally, amber at 80%, red at 95%.

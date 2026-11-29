@@ -45,7 +45,7 @@ const complete_weeks = (item) => item.weeks.filter((week) => week.complete).leng
 
 <template>
   <div class="subscription-usage">
-    <p class="analytics-detail-note">{{ t("各家订阅套餐每周用到多少、5 小时窗口撞限几次、用了几次提前重置，帮你决定下个周期升级还是降级。数字是下限：窗口重置前最后一次读到的值；只统计这台电脑读到的账号，包括你在共议之外直接使用的消耗。") }}</p>
+    <p class="analytics-detail-note">{{ t("数字是下限，含共议之外的使用。") }}</p>
     <p v-if="failed" class="analytics-calm analytics-calm-plain"><UIcon name="i-lucide-gauge" />{{ t("读取失败") }}</p>
     <p v-else-if="data && !accounts.length" class="analytics-calm analytics-calm-plain"><UIcon name="i-lucide-gauge" />{{ t("还没有额度记录：成员干活或本机查询额度后开始累积。") }}</p>
     <template v-else-if="accounts.length">
