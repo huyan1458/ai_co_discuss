@@ -2,6 +2,11 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.55 (2026-11-29 04:08)
+
+- Fixed: MOSS private chat could not be set up on first use. Clicking "Private chat" on the website now asks you to choose software, then "Start conversation"; if a channel message arrives first, the link in MOSS's reply opens the same page.
+- Changed: MOSS hands work to an existing room only when it continues that room's current or just-finished work, or when you name the room; other new tasks get a new project room.
+
 ## 0.5.54 (2026-11-29 03:19)
 
 - New: The "Workflows" page switches between "Card view" and "List view", and your browser remembers the choice.

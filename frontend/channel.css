@@ -292,8 +292,8 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-moss-windows { transition: width .16s ease; }
 @media (prefers-reduced-motion: reduce) { .channel-main.has-moss-windows, .channel-moss-windows { transition: none; } }
 .channel-main.has-moss-windows > .channel-topbar.is-overlay { left: var(--moss-windows-width); }
-/* The docked MOSS window list shares the room sidebar's panel colour and seam. */
-.channel-moss-windows { position: absolute; inset: 0 auto 0 0; z-index: 21; width: var(--moss-windows-width); border-right: 1px solid #ffffff0b; --moss-windows-bg: #202127; background: var(--moss-windows-bg); overflow: hidden; }
+/* MOSS's window list is part of the MOSS page, not the site sidebar: it takes the main area's ground so the two columns never read as one. */
+.channel-moss-windows { position: absolute; inset: 0 auto 0 0; z-index: 21; width: var(--moss-windows-width); border-right: 1px solid #ffffff0b; --moss-windows-bg: var(--ui-bg); background: var(--moss-windows-bg); overflow: hidden; }
 .channel-moss-windows-drawer { max-height: 80dvh; }
 .channel-body-discussion .channel-transcript { padding-top: calc(var(--channel-topbar-height, 0px) + 16px); }
 /* The transcript's lower edge fades into the composer. A mask on the scroller itself repaints all of its content every
@@ -1604,8 +1604,8 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 
   .channel-shell * { scrollbar-color: #c6c6c6 transparent; }
   .channel-shell .channel-transcript:not(:hover, :focus-within) { scrollbar-color: transparent transparent; }
-  .channel-sidebar, .channel-moss-windows { background: #f6f6f6; border-color: var(--ui-border-muted); }
-  .channel-moss-windows { --moss-windows-bg: #f6f6f6; }
+  .channel-sidebar, .channel-moss-windows { border-color: var(--ui-border-muted); }
+  .channel-sidebar { background: #f6f6f6; }
   .channel-member-rail { background: #ffffff; }
   .channel-nav-resizer, .channel-rail-resizer { background: transparent; }
   .channel-sidebar-footer { background: #f6f6f6; border-top: 1px solid #e6e6e6; }
@@ -1994,10 +1994,11 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 .channel-schedule-card.is-skipped { border-color: var(--ui-border); background: transparent; color: var(--ui-text-muted); }
 .channel-schedule-card.is-skipped .channel-schedule-icon { color: var(--ui-text-dimmed); }
 /* Same right inset as the message cards, which leave room for their action column. */
-@media (min-width: 701px) { .channel-schedule-card { margin-right: var(--message-inset-end); } }
+@media (min-width: 701px) { .channel-schedule-card, .channel-delegation { margin-right: var(--message-inset-end); } }
 /* Side margins switch with the message cards' own breakpoint, so the edges stay lined up. */
 @media (max-width: 700px) {
   .channel-schedule-card { margin: -4px 8px 14px; }
+  .channel-delegation { margin-inline: 8px; }
   /* On a phone the figures (置信度, 耗时) start their own line under the decision instead of wrapping mid-phrase. */
   .channel-schedule-text > small:first-of-type { margin-left: 0; }
   .channel-schedule-text > small:first-of-type::before { content: "\A"; white-space: pre; }

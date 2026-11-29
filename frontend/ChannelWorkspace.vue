@@ -73,6 +73,8 @@ const TIMELINE_VIEWS = [{ value: "waterfall", label: t("瀑布") }, { value: "ev
 const timeline_view = ref("waterfall");
 const modal = ref("");
 const steward_setup = ref(false);
+// Which MOSS window the first page sets up: "" for 主理人, "private" for 私聊 (#17292).
+const steward_setup_window = ref("");
 // MOSS's three windows (§12.1) are all MOSS pages: 主理人, the private chat every channel comes into, and one per group.
 const steward_room = computed(() => is_moss_room(room.value) && !room.value.archived);
 const moss_page_title = computed(() => {
@@ -397,8 +399,9 @@ function open_settings() {
   nav_open.value = false;
   modal.value = "settings";
 }
-function open_steward_setup() {
+function open_steward_setup(event) {
   nav_open.value = false;
+  steward_setup_window.value = event?.detail === "private" ? "private" : "";
   workflow_library.close_page(() => {
     invited_rooms.close();
     analytics.close();
@@ -758,6 +761,11 @@ function resize_nav_by_key(event) {
       <!-- MOSS's first page, in the look of its conversation: its picture and one line in the middle, then the choice (#15610). -->
       <div v-if="steward_setup" class="channel-body"><div class="channel-content"><div class="steward-setup-page">
         <img class="steward-setup-avatar" :src="moss_setup.src" alt="" />
+        <template v-if="steward_setup_window === 'private'">
+          <h2>{{ t("先给私聊选一个软件") }}</h2>
+          <p>{{ t("你在微信、QQ 等聊天渠道里私聊 MOSS 的消息都汇到这里，由你选的 AI 软件回复。私聊默认只读，和主理人的对话、记忆互不相通。") }}</p>
+        </template>
+        <template v-else>
         <h2>{{ t("先给 MOSS 选一个软件") }}</h2>
         <p>{{ t("MOSS 用你选的 AI 软件工作。选好后点“开始对话”，它会先说说现在各房间的情况。") }}</p>
         <!-- What MOSS does, under the heading it explains; this page has no right column (#15685). -->
@@ -766,7 +774,8 @@ function resize_nav_by_key(event) {
           <li><UIcon name="i-lucide-wrench" />{{ t("直接办平台的事：安装、部署、配置、排障。") }}</li>
           <li><UIcon name="i-lucide-send" />{{ t("项目上的事，开房间交给其他 AI，做完回来向你汇报。") }}</li>
         </ul>
-        <StewardSettings choosing />
+        </template>
+        <StewardSettings choosing :key="steward_setup_window" :window="steward_setup_window" />
       </div></div></div>
       <div v-else-if="room" v-show="!middle_page" class="channel-body" :class="{ 'channel-body-discussion': view.tab === 'discussion', 'is-moss': steward_room }">
         <div class="channel-content">

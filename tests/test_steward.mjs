@@ -538,11 +538,11 @@ test('unquoted DMs use an independent private MOSS and quoted reports stay in th
   const { home, requests, options } = await steward_fixture(t, { selected: false });
   const service = new DiscussionService(home);
   const reply = { channel: 'telegram', label: 'Telegram', text: 'How do I get started?' };
-  assert.match(await service.moss_reply(reply), /\?moss=settings$/);
+  assert.match(await service.moss_reply(reply), /\?moss=private-settings$/);
   assert.equal(requests.length, 0);
   await steward_command(home, 'steward-settings', { adapter: 'codex_cli', skills: [] }, options);
   const main = await steward_command(home, 'steward', { open: true }, options);
-  assert.match(await service.moss_reply(reply), /\?moss=settings$/);
+  assert.match(await service.moss_reply(reply), /\?moss=private-settings$/);
   await steward_command(home, 'steward-settings', { window: 'private', adapter: 'codex_cli', skills: [] }, options);
   await service.moss_reply(reply);
   assert.equal(requests.length, 3);

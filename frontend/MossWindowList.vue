@@ -88,12 +88,19 @@ const cards = computed(() => [
     usage: t("今天 {used}/{limit}", { used: state?.used_today ?? 0, limit: state?.daily_limit ?? DEFAULT_DAILY_LIMIT }), waiting: Boolean(state?.pending_owner) })),
 ]);
 
-// 私聊 without a room yet: say why and, with no channel bound, where to bind one.
+// 私聊 without a room yet: with no software chosen, the same first page as 主理人's (the window cannot be made before
+// it has one, #17292); otherwise say why it is empty and, with no channel bound, where to bind one.
 const private_help = ref(false);
-function choose(card) {
+async function choose(card) {
   if (card.room) { if (card.room.id !== view.value.room?.id) emit("open-room", card.room.id); }
   else if (card.kind === "main") bridge.open_steward();
-  else if (card.kind === "private") private_help.value = true;
+  else if (card.kind === "private") {
+    try {
+      const status = await bridge.local_request("steward", { window: "private" });
+      if (status.configured === false) { document.dispatchEvent(new CustomEvent("discuss:steward-setup", { detail: "private" })); return; }
+    } catch (error) { bridge.notify("error", error.message); return; }
+    private_help.value = true;
+  }
 }
 // "加入群" (#16110): pick a group and its settings in a dialog, then turn it on here. The card shows at once; once the
 // computer has made the group's window, it opens; a refusal takes the card away and says why.
@@ -144,7 +151,7 @@ async function join({ channel, group, settings, introduce }) {
     <header v-if="!drawer" class="moss-windows-head">
       <strong v-if="!rail">{{ t("窗口") }}</strong>
       <button type="button" class="moss-windows-fold" :aria-expanded="!rail" :aria-label="rail ? t('展开窗口列表') : t('收起窗口列表')" :title="rail ? t('展开窗口列表') : t('收起窗口列表')" @click="emit('toggle')">
-        <UIcon :name="rail ? 'i-lucide-panel-left-open' : 'i-lucide-panel-left-close'" />
+        <UIcon :name="rail ? 'i-lucide-chevrons-right' : 'i-lucide-chevrons-left'" />
       </button>
     </header>
     <!-- One row per window, as a chat app lists conversations: picture with a state lamp, name and time, the last line. -->
@@ -223,11 +230,10 @@ async function join({ channel, group, settings, introduce }) {
 .moss-window-card.is-add { color: var(--ui-text-muted); font-size: 13px; }
 .moss-window-card.is-add > .moss-window-card-icon { border: 1px dashed var(--ui-border-accented); background: none; }
 @media (hover: hover) { .moss-window-card.is-add:hover { color: var(--ui-text-highlighted); } }
-/* Folded: pictures only, centred in a 60px rail; the open window is marked by a bar on the rail's edge. */
+/* Folded: pictures only, centred in a 60px rail; the open window keeps the same tinted ground as when unfolded (no edge bar: on the seam it read as the site sidebar's marker). */
 .moss-windows.is-rail .moss-windows-head { justify-content: center; padding: 0; }
 .moss-windows.is-rail .moss-windows-list { justify-items: center; gap: 6px; padding: 4px 0 8px; }
 .moss-windows.is-rail .moss-window-card { grid-template-columns: 36px; width: 48px; height: 48px; padding: 0 6px; border-radius: 12px; }
-.moss-windows.is-rail .moss-window-card.is-current::before { content: ""; position: absolute; left: -6px; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0; background: var(--ui-text-highlighted); }
 /* The tab row: scrolls sideways, no bar, each tab one line; the dot says idle, working or waiting on you. */
 .moss-window-tabs { display: flex; align-items: center; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
 .moss-window-tabs::-webkit-scrollbar { display: none; }

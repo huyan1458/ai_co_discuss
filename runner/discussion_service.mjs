@@ -309,11 +309,12 @@ export async function phone_link(home, site, room) {
   return origin ? `${origin}/?room=${encodeURIComponent(room)}` : '';
 }
 
-async function moss_phone_link(home, site, room = '') {
+/** `page` names the setup page to open when there is no room: 主理人's (`settings`) or 私聊's (`private-settings`). */
+async function moss_phone_link(home, site, room = '', page = 'settings') {
   const remote = await phone_link(home, site, room);
   const url = new URL(remote || site);
   url.searchParams.delete('room');
-  url.searchParams.set('moss', room || 'settings');
+  url.searchParams.set('moss', room || page);
   return url.href;
 }
 
@@ -859,7 +860,8 @@ export class DiscussionService {
       const { steward_command } = await import('./discussion_launch.mjs');
       const status = await steward_command(this.home, 'steward', { window: 'private' });
       if (!status.configured) {
-        const link = await moss_phone_link(this.home, steward_site(this.home));
+        // 私聊 has no software yet: the link opens its own first page, where the owner picks one (#17292).
+        const link = await moss_phone_link(this.home, steward_site(this.home), '', 'private-settings');
         return moss_setup_text(link);
       }
       const opened = await steward_command(this.home, 'steward', { window: 'private', open: true, lang: resolve_locale() },

@@ -9964,9 +9964,10 @@ async function initialize() {
   state.rooms_loading = false;
   prefetched.clear();
   publish_view();
-  if (moss_notification_link === "settings") {
+  if (moss_notification_link === "settings" || moss_notification_link === "private-settings") {
+    const detail = moss_notification_link === "private-settings" ? "private" : "";
     moss_notification_link = null;
-    const setup = () => document.dispatchEvent(new Event("discuss:steward-setup"));
+    const setup = () => document.dispatchEvent(new CustomEvent("discuss:steward-setup", { detail }));
     if (document.querySelector("#modern-root[data-v-app]")) setup();
     else document.getElementById("modern-script")?.addEventListener("load", setup, { once: true });
   }

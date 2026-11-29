@@ -86,6 +86,8 @@
   "未指定，将使用 {name}": "Not set; {name} will be used",
   "未指定，将使用第一位本机已配置的 AI": "Not set; the first AI configured on this computer will be used",
   "先给 MOSS 选一个软件": "Choose software for MOSS first",
+  "先给私聊选一个软件": "Choose software for private chat first",
+  "你在微信、QQ 等聊天渠道里私聊 MOSS 的消息都汇到这里，由你选的 AI 软件回复。私聊默认只读，和主理人的对话、记忆互不相通。": "Your private messages to MOSS on WeChat, QQ and other chat channels all come here and are answered by the AI software you choose. Private chat is read-only by default and doesn't share conversation or memory with the main window.",
   "MOSS 用你选的 AI 软件工作。选好后点“开始对话”，它会先说说现在各房间的情况。": "MOSS works through the AI software you choose. Pick one and select “Start conversation”; it will begin by telling you how your rooms are doing.",
   "告诉你各房间现在怎么样、哪里在等你。": "Tell you how each room is doing and where you're needed.",
   "直接办平台的事：安装、部署、配置、排障。": "Handle platform tasks itself: installing, deploying, configuring and troubleshooting.",
