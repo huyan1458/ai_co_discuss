@@ -235,7 +235,7 @@ const status = computed(() => {
   if (halted?.reason === "budget" && halted.asked_rounds) return { tone: "warning", title: t('主持人申请轮数'), continue_chain: latest_chain,
     asked_rounds: halted.asked_rounds, detail: t('申请再给 {value1} 轮：{value2}。批准即发出暂存的派活；发新消息则重新开始', { value1: halted.asked_rounds, value2: halted.asked_reason }) };
   if (halted?.reason === "budget") return { tone: "warning", title: t('任务链已停'), continue_chain: latest_chain,
-    detail: t('达到连续派活上限；主持人的下一次派活已暂存，继续即发出。发新消息则重新开始') };
+    detail: t('任务链轮数已用完。继续可增加轮数，并发出暂存的派活（如有）。发新消息则重新开始') };
   if (halted) return { tone: "warning", title: t('任务链已停'), detail: t('派出的成员都失败了；发新消息即重新开始') };
   if (!(free.value.members || []).length) return { tone: "neutral", title: t('暂无成员'), detail: t('在下方邀请 AI 加入') };
   return { tone: "neutral", title: t('空闲'), detail: host.value
@@ -484,7 +484,7 @@ watch(() => room.value.id, () => { starting.value = false; });
                 <div class="pb-meter-label"><span>{{ t('连续派活') }}</span><b>{{ rounds_meter.text }}</b></div>
                 <div v-if="rounds_meter.ratio != null" class="pb-bar"><i :style="{ width: `${Math.round(rounds_meter.ratio * 100)}%` }"></i></div>
               </div>
-              <div v-if="checkin" class="pb-checkin" :title="t('主持人给自己设的定时检查：房间还有进行中的工作时按间隔唤醒它查看进展，房间空闲后自动结束')">
+              <div v-if="checkin" class="pb-checkin" :title="t('主持人给自己设的定时检查：房间空闲时也按间隔唤醒，每次用一轮，轮数用完自动关闭')">
                 <span>{{ t('定时检查 · 每 {value1} 分钟 · 下次 {value2}', { value1: checkin.minutes, value2: bridge.format_time(checkin.due_at * 1000) }) }}</span>
                 <UButton v-if="view.access?.can_manage" :label="t('关闭')" size="xs" color="neutral" variant="ghost" :loading="is_running('stop_host_checkin')" @click="act('stop_host_checkin')" />
               </div>

@@ -12,7 +12,7 @@ import { moss_habits_patch, moss_windows_patch } from './moss_windows.mjs';
 import { acquire_lock, api, check_extra_directories } from './discussion_runner.mjs';
 import { local_settings } from './discussion_setup.mjs';
 import { access_levels, PROJECT_ACCESS } from './expert_prompts.mjs';
-import { proactive_patch, proactive_settings } from './steward_proactive.mjs';
+import { proactive_patch, proactive_settings, scheduled_duties } from './steward_proactive.mjs';
 import { resolve_locale, t } from './i18n.mjs';
 import { parse_markdown } from './workflows.mjs';
 
@@ -42,7 +42,7 @@ export function steward_task_permissions(config) {
 
 export function steward_task_proactive(config) {
   const { duties, mutes } = proactive_settings(read_steward_settings(config)?.steward?.proactive);
-  return { duties, mutes };
+  return { duties: duties.filter(item => !item.schedule), mutes };
 }
 
 /** Resolve only shipped steward skills in the package's dedicated directory. */
@@ -62,7 +62,7 @@ export function steward_defaults(home, settings, project = PROJECT) {
     adapter, model: saved.model ?? profile.model ?? '', effort: saved.effort ?? profile.effort ?? '',
     project_access: steward_access(adapter), cwd: saved.cwd || join(account_space(home).workspace, 'steward'),
     extra_directories: saved.extra_directories || [],
-    skills: saved.skills ?? available, create_rooms: saved.create_rooms !== false, proactive: proactive_settings(saved.proactive),
+    skills: saved.skills ?? available, create_rooms: saved.create_rooms !== false, proactive: scheduled_duties(home, proactive_settings(saved.proactive)),
     habits: saved.habits || { private: '', group: '' },
     windows: saved.windows || {},
   };
@@ -71,9 +71,11 @@ export function steward_defaults(home, settings, project = PROJECT) {
 /** Return skill availability separately from the owner's allowed IDs. */
 export function steward_status(home, settings, room_id) {
   const view = steward_defaults(home, settings);
+  const duty_runs = Object.fromEntries(view.proactive.duties.filter(duty => duty.schedule)
+    .map(({ id, last_run, next_run, skipped_at }) => [id, { last_run: last_run ?? null, next_run, skipped_at: skipped_at ?? null }]));
   return { configured: Boolean(view.adapter), room_id: room_id || null, settings: { ...view, private: {
       ...steward_private_defaults(home, settings), room_id: settings.steward?.private?.room_id || null } },
-    channel_queue_receipts: moss_queue_receipts(home), group_skills: steward_group_skill_choices(),
+    duty_runs, channel_queue_receipts: moss_queue_receipts(home), group_skills: steward_group_skill_choices(),
     group_adapters: [...new Set(Object.values(settings.participants || {}).map(profile => profile.adapter)
       .filter(adapter => lockdown_support(adapter, { project_access: 'read' }).supported))],
     skills: SKILLS.map(id => ({ id, available: Boolean(steward_skill(id)), allowed: view.skills.includes(id), platform: platform_skill(id) })) };
@@ -280,7 +282,7 @@ export function steward_task_skills(config, request_texts, catalog = steward_tas
   const selected = request_texts.map(text => /^\/([a-z0-9-]+)[ \t]*(?:\r?\n|$)/.exec(text)?.[1])
     .map(skill => paths.get(skill)).filter(Boolean);
   return [join(root, 'SKILL.md'), join(root, 'references', 'room.md'),
-    ...(window === 'main' ? [join(config.project, '.agents', 'steward-skills', 'moss-core', 'SKILL.md')] : []), ...new Set(selected)];
+    ...(['main', 'private'].includes(window) ? [join(config.project, '.agents', 'steward-skills', 'moss-core', window === 'main' ? 'SKILL.md' : 'dispatch.md')] : []), ...new Set(selected)];
 }
 
 /** Keep the steward on this account's own website, including when called through the paired-device relay. */
@@ -326,6 +328,13 @@ export async function post_steward_channel_message(config, { text, submission_id
   return { message_id: result.message?.id ?? result.id, queued: result.queued };
 }
 
+/** Translate CLI clock and weekday flags into the steward-duty payload. */
+export function duty_schedule_options(values) {
+  if (values.at === undefined && values.weekdays === undefined && values.deliver === undefined) return {};
+  return { schedule: { at: values.at, ...(values.weekdays === undefined ? {} :
+    { weekdays: values.weekdays.split(',').map(day => /^[0-6]$/.test(day) ? Number(day) : -1) }) }, deliver: values.deliver };
+}
+
 /** Parse the public CLI into the same local actions the browser calls. */
 export async function steward_cli(args, dispatch) {
   const help = () => process.stdout.write(t('用法：codiscuss steward status | settings [--adapter ID --model MODEL --effort LEVEL --cwd DIR --skills SKILL,... --create-rooms on|off] | ask SKILL [--room ROOM --note TEXT --confirm] | history | delete ROOM --confirm') + '\n');
@@ -334,24 +343,28 @@ export async function steward_cli(args, dispatch) {
     cwd: { type: 'string' }, skills: { type: 'string' }, room: { type: 'string' },
     note: { type: 'string' }, confirm: { type: 'boolean' }, 'create-rooms': { type: 'string' },
     proactive: { type: 'string' }, 'active-hours': { type: 'string' }, 'digest-at': { type: 'string' },
-    text: { type: 'string' }, id: { type: 'string' }, reason: { type: 'string' }, private: { type: 'boolean' }, window: { type: 'string' }, 'project-access': { type: 'string' },
+    at: { type: 'string' }, weekdays: { type: 'string' }, deliver: { type: 'string' }, text: { type: 'string' }, id: { type: 'string' }, reason: { type: 'string' }, private: { type: 'boolean' }, window: { type: 'string' }, 'project-access': { type: 'string' },
   } });
   const [command, target, ...extra] = positionals;
   if (!command || command === 'help' || values.help) {
     help();
-    process.stdout.write(t('开始新会话：codiscuss steward renew') + '\n');
+    process.stdout.write(t('开始新会话：codiscuss steward renew [--window main|private|CHANNEL:CHAT] [--adapter ID] [--model MODEL] [--effort LEVEL]') + '\n');
     process.stdout.write(t('清空窗口对话：codiscuss steward clear --window main|private|CHANNEL:CHAT --confirm') + '\n');
-    process.stdout.write(t('私聊设置：codiscuss steward settings --private [--adapter ID --model MODEL --effort LEVEL --project-access read|auto --skills SKILL,...]') + '\n');
-    return process.stdout.write(t('主动汇报：settings --proactive on|off --active-hours 09:00-22:00 --digest-at 21:00；duty add --text 正文 | duty remove --id ID | duty list；mute MESSAGE_ID --reason 原因') + '\n');
+    process.stdout.write(t('私信设置：codiscuss steward settings --private [--adapter ID --model MODEL --effort LEVEL --project-access read|auto --skills SKILL,...]') + '\n');
+    return process.stdout.write(t('主动汇报：settings --proactive on|off --active-hours 09:00-22:00 --digest-at 21:00；duty add --text 正文 [--at HH:MM --weekdays 0,1 --deliver channel|window] | duty remove --id ID | duty list；mute MESSAGE_ID --reason 原因') + '\n');
   }
   if (command === 'duty' && ['add', 'remove', 'list'].includes(target) && extra.length <= 1) {
-    return dispatch('steward-duty', { action: target, ...(target === 'add' ? { text: values.text ?? extra[0] } : target === 'remove' ? { id: values.id ?? extra[0] } : {}) });
+    return dispatch('steward-duty', { action: target, ...(target === 'add' ? { text: values.text ?? extra[0], ...duty_schedule_options(values) } : target === 'remove' ? { id: values.id ?? extra[0] } : {}) });
   }
   if (command === 'mute' && target && !extra.length) return dispatch('steward-mute', { message_id: Number(target), reason: values.reason });
   if (extra.length || (target && !['ask', 'delete'].includes(command))) throw new Error(t('MOSS 命令参数无效'));
   const window = values.window ? { window: values.window } : values.private ? { window: 'private' } : {};
   if (command === 'status') return dispatch('steward', window);
-  if (command === 'renew') return dispatch('steward-renew', window);
+  if (command === 'renew') {
+    const { adapter, model, effort } = values;
+    const selection = Object.fromEntries(Object.entries({ adapter, model, effort }).filter(([, value]) => value !== undefined));
+    return dispatch('steward-renew', { ...window, ...selection });
+  }
   if (command === 'history') return dispatch('steward-history', window);
   if (command === 'clear') {
     if (!values.confirm) throw new Error(t('清空 MOSS 对话前须用 --confirm 确认'));

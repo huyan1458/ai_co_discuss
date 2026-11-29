@@ -102,7 +102,7 @@ export function bot_channel(spec) {
       session.abort();
     }
   }
-  return { id: spec.id, label: spec.label, not_ready: spec.not_ready,
+  return { id: spec.id, label: spec.label, send_guidance: spec.send_guidance, owner_id: home => account(home)?.owner_id || '', not_ready: spec.not_ready,
     fields: [{ key: 'token', label: 'Bot Token', secret: true }],
     bound: home => Boolean(account(home)), ready: home => Boolean(account(home)?.owner_id),
     status, command, deliver, receive };

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { route_scheduled_report } from './channels.mjs';
 import { api } from './discussion_runner.mjs';
 import { site_fetch } from './entry_client.mjs';
 import { atomic_json } from './files.mjs';
@@ -9,6 +10,7 @@ import { t } from './i18n.mjs';
 const TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const POLL_MS = 5_000;
 const MAX_BATCH = 100;
+const SCHEDULE_GRACE_MS = 30 * 60_000;
 const MAX_MUTES = 50;
 const MUTE_TEXT_LENGTH = 200;
 
@@ -32,6 +34,15 @@ export function revise_proactive_list(settings, field, action, input) {
   const reason = typeof input.reason === 'string' ? input.reason.trim() : '';
   if (action !== 'add' || !text || (field === 'mutes' && !reason)) throw new Error(t('MOSS 职责或屏蔽记录参数无效'));
   const entry = { id: randomUUID(), text, created_at: new Date().toISOString() };
+  if (field === 'duties' && (input.schedule !== undefined || input.deliver !== undefined)) {
+    const schedule = input.schedule;
+    const days = schedule?.weekdays;
+    if (!schedule || typeof schedule.at !== 'string' || !TIME.test(schedule.at) || (days !== undefined && (!Array.isArray(days) || !days.length ||
+        days.some(day => !Number.isInteger(day) || day < 0 || day > 6))) ||
+        !['window', 'channel'].includes(input.deliver ?? 'window')) throw new Error(t('MOSS 职责或屏蔽记录参数无效'));
+    entry.schedule = { at: schedule.at, ...(days ? { weekdays: [...new Set(days)].sort() } : {}) };
+    entry.deliver = input.deliver ?? 'window';
+  }
   return field === 'mutes' ? [...settings[field], { ...entry, text: [...text].slice(0, MUTE_TEXT_LENGTH).join(''), reason }].slice(-MAX_MUTES)
     : [...settings[field], entry];
 }
@@ -104,18 +115,67 @@ async function read_rooms(site) {
   return (await response.json()).rooms;
 }
 
-function send_trigger(config, batch) {
+/** Locate one occurrence in local calendar time, including across a week boundary. */
+function occurrence(schedule, now, direction) {
+  const [hour, minute] = schedule.at.split(':').map(Number);
+  for (let offset = 0; offset <= 7; offset++) {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + direction * offset, hour, minute);
+    if ((!schedule.weekdays || schedule.weekdays.includes(date.getDay())) && (direction > 0 ? date > now : date <= now)) return date;
+  }
+}
+
+/** Show run status alongside stored duties without persisting derived fields in settings. */
+export function scheduled_duties(home, settings, now = new Date()) {
+  if (!settings.duties.some(duty => duty.schedule)) return settings;
+  const path = join(home, 'steward-proactive.json');
+  const runs = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).scheduled || {} : {};
+  return { ...settings, duties: settings.duties.map(duty => duty.schedule ? { ...duty,
+    last_run: runs[duty.id]?.last_run, skipped_at: runs[duty.id]?.skipped_at, next_run: occurrence(duty.schedule, now, 1).toISOString() } : duty) };
+}
+
+async function run_scheduled(path, state, config, duties, now, send, skip) {
+  for (const duty of duties.filter(item => item.schedule)) {
+    const due = occurrence(duty.schedule, now, -1);
+    if (due < new Date(duty.created_at)) continue;
+    const slot = due.toISOString();
+    state.scheduled ??= {};
+    const previous = state.scheduled[duty.id] || {};
+    if ([previous.last_run, previous.skipped_at].includes(slot)) continue;
+    if (now - due > SCHEDULE_GRACE_MS && previous.pending !== slot) {
+      await skip(config, { duty_id: duty.id, slot });
+      state.scheduled[duty.id] = { ...previous, skipped_at: slot };
+    } else {
+      state.scheduled[duty.id] = { ...previous, pending: slot };
+      atomic_json(path, state);
+      const result = await send(config, { duty, slot, id: duty.id + '-' + slot });
+      if (!result.message?.id) continue;
+      state.scheduled[duty.id] = { ...previous, last_run: slot };
+      delete state.scheduled[duty.id].pending;
+    }
+    atomic_json(path, state);
+  }
+}
+
+async function send_trigger(config, batch) {
+  if (batch.duty) {
+    const result = await api(config, '/messages', { author: '用户', text: batch.duty.text,
+    steward_scheduled: true, duty_id: batch.duty.id, deliver: batch.duty.deliver, submission_id: 'scheduled-' + batch.id });
+    if (batch.duty.deliver === 'channel' && result.message?.id) route_scheduled_report(config.api_home, config, 'scheduled-' + batch.id, result.message.id);
+    return result;
+  }
+
   const text = batch.events.map(event => `${event.type} ${config.site}/?room=${event.room}${event.message ? ` #${event.message}` : ''}`).join('\n');
   return api(config, '/messages', { author: '用户', text, steward_proactive: true, submission_id: `steward-proactive-${batch.id}` });
 }
 
 /** Sample the local site once for all rooms. Persist before sending so a lost receipt never wakes MOSS twice. */
-export async function steward_proactive_tick(home, config, settings, { now = new Date(), rooms = read_rooms, send = send_trigger, current = () => settings } = {}) {
+export async function steward_proactive_tick(home, config, settings, { now = new Date(), rooms = read_rooms, send = send_trigger, skip = (room, occurrence) => api(room, '/steward-schedule-skip', occurrence), current = () => settings } = {}) {
   const path = join(home, 'steward-proactive.json');
   const saved = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
-  const state = saved?.room === config?.room && saved ? saved : { room: config?.room, events: {} };
+  const state = saved?.room === config?.room && saved ? saved : { room: config?.room, events: {}, scheduled: saved?.scheduled || {} };
   const snapshot = JSON.stringify(saved);
-  const eligible = value => value.enabled && value.duties.length;
+  if (config) await run_scheduled(path, state, config, current().duties, now, send, skip);
+  const eligible = value => value.enabled && value.duties.some(item => !item.schedule);
   if (!config || !eligible(settings)) {
     if (!saved) return;
     state.events = {};

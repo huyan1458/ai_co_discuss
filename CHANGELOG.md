@@ -2,6 +2,14 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.57 (2026-11-29 09:53)
+
+- New: You can give MOSS scheduled duties, such as "report yesterday's status every day at 9:00". The Main window runs them on time and shows the result as a "Scheduled report" card, also sent to you when a message channel is bound.
+- New: In the Main window or "Direct messages", ask MOSS to check what a group is talking about, and it passes the request to that group's MOSS. By default it only does the work without speaking in the group, and reports back to the window that asked.
+- Changed: MOSS's private chat window is renamed "Direct messages". Its answers are no longer sent back to the channel automatically; MOSS decides what to send, and hands platform tasks such as installing or deploying to the Main window.
+- Changed: Changing MOSS's software, model, and effort now uses the "Software and model" dialog, where you can "Switch" and keep the current conversation or start a "New conversation".
+- Changed: The host's "Scheduled check" now wakes it at its interval even when the room is idle, using one round of the original task chain each time, and turns off when the rounds run out.
+
 ## 0.5.56 (2026-11-29 07:12)
 
 - New: MOSS's Main, Private chat, and group windows all have a "Private chat" tab like any room, for talking to MOSS on its own; private chat in a group window stays on the website and is never sent to the group.

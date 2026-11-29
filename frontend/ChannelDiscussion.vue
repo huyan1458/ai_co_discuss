@@ -54,7 +54,7 @@ import { declined, awaiting_member, copy_seat_link as copy_seat } from "./extern
 import GuestPresence from "./GuestPresence.vue";
 import { member_protection, use_guest_state } from "./external-guests.js";
 import RequestStatus from "./RequestStatus.vue";
-import { delegation_state, moss_avatar, moss_running, report_state_label, report_tone } from "./moss.js";
+import { delegation_state, moss_avatar, moss_local, moss_running, moss_window_name, report_state_label, report_tone } from "./moss.js";
 
 const pending_seat = ref(null), pending_seat_open = ref(false);
 const emit = defineEmits(["detail", "edit", "open-room-message", "return-room"]);
@@ -568,6 +568,8 @@ function message_name(message) {
   return message.relay_room ? message.relay_host : bridge.display_name(message.author);
 }
 function relay_label(message) {
+  const window = moss_window_name(room_of(message.relay_room));
+  if (window) return t('来自 {window}', { window });
   const room = message.relay_title ?? t('已删除的房间');
   return message.relay_relation === 'parent' ? t('父房间主持 · {room}', { room })
     : message.relay_relation === 'child' ? t('子房间主持 · {room}', { room }) : t('来自房间「{room}」的主持人', { room });
@@ -641,6 +643,31 @@ const is_group_window = computed(() => room.value?.system_kind === "steward_grou
 // the reason goes to this computer's mute list through `steward-mute`, and MOSS leaves that kind out from then on (#15355).
 const proactive_requests = computed(() => is_moss.value
   ? new Set(view.value.messages.filter((item) => item.texts?.template === "steward_proactive").map((item) => item.id)) : new Set());
+// A scheduled duty's trigger (template `steward_scheduled`, Design_MOSS §3.6): its answer is a 定时汇报 card naming the
+// duty, and has no "这条不用告诉我" (deleting the duty stops it).
+const scheduled_duties = computed(() => is_moss.value
+  ? new Map(view.value.messages.filter((item) => item.texts?.template === "steward_scheduled")
+    .map((item) => [item.id, item.texts?.text?.params?.events || item.text])) : new Map());
+/** The duty a 定时汇报 answers, or "" for any other card. */
+const scheduled_duty = (message) => message.author === "用户" ? "" : scheduled_duties.value.get(message.request_message_id) ?? "";
+// Where an answer sent to a chat channel stands (`channel_out`, §3.5); one badge whose words change in place, no reflow.
+const CHANNEL_OUT_LABELS = {
+  pending: (channel) => [t("待发往{channel}", { channel }), t("正在发到消息渠道")],
+  sent: (channel) => [t("已发往{channel}", { channel }), t("已发到消息渠道")],
+  failed: (channel) => [t("发往{channel}失败", { channel }), t("发到消息渠道时失败，回答只在这里")],
+  dropped: (channel) => [t("未发往{channel}", { channel }), t("发送前复查判断不再需要发出，回答只在这里")],
+};
+/** The 已发往 badge's words and hover text, both "" for an answer that was not sent to a channel. */
+function channel_out_label(message) {
+  const out = message.channel_out;
+  if (!out) return ["", ""];
+  const channel = moss_local.channels?.find((item) => item.id === out.channel)?.label || out.channel || t("消息渠道");
+  return (CHANNEL_OUT_LABELS[out.state] || CHANNEL_OUT_LABELS.pending)(channel);
+}
+// A relay between MOSS's windows names the window, and one sent to a group window says whether MOSS may speak in the group
+// (`speak`, §3.4): without it the group's MOSS only does the work and reports back.
+const room_of = (id) => view.value.rooms.find((item) => item.id === id);
+const relay_mode = (speak) => speak ? t("对外发言") : t("内部指令");
 const mute_open = ref(0);
 const mute_reason = ref("");
 const mute_sending = ref(0);
@@ -4124,7 +4151,8 @@ function message_card(message) {
     armed: armed_cards.has(message.id), menu_open: menu_open_id.value === message.id, locate: view_source_filter.value,
     // Only the owner rates a host dispatch.
     rate_dispatch: Boolean(message.host_dispatch && view.value.access?.can_manage && !is_share.value),
-    mute: mute_state(message),
+    mute: mute_state(message), scheduled_duty: scheduled_duty(message),
+    channel_out: channel_out_label(message)[0], channel_out_title: channel_out_label(message)[1],
   };
   // Set after the dependencies are read: a fresh object each time would re-render every card; its text and edge stand in for it.
   // A follow-up's answer says so even once its execution has left the recent list.
@@ -4400,7 +4428,8 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
         <section v-else-if="message.source === 'room_relay_sent' && is_moss" class="channel-delegation" :aria-label="message.relay_sent_title || t('已删除的房间')">
           <header>
             <UIcon name="i-lucide-send" class="channel-delegation-icon" />
-            <strong><bdi dir="auto">{{ message.relay_sent_title || t('已删除的房间') }}</bdi></strong>
+            <strong><bdi dir="auto">{{ moss_window_name(room_of(message.relay_sent_room)) || message.relay_sent_title || t('已删除的房间') }}</bdi></strong>
+            <UBadge v-if="room_of(message.relay_sent_room)?.system_kind === 'steward_group'" size="xs" color="neutral" variant="soft" class="channel-source" :title="message.relay_sent_speak ? t('群里的 MOSS 可以把回答发到群里') : t('群里的 MOSS 只办事并回报，回答不发到群里')">{{ relay_mode(message.relay_sent_speak) }}</UBadge>
             <span class="channel-relay-report" :data-state="report_tone(delegation_state(message))">{{ report_state_label(delegation_state(message)) }}</span>
             <UButton v-if="message.relay_sent_title && !view.share" size="xs" variant="link" :label="message.relay_report_message_id ? t('查看结果') : t('打开房间')" @click.stop="open_sent_room(message, message.relay_report_message_id || undefined)" />
           </header>
@@ -4629,7 +4658,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <div class="channel-message-byline">
               <UAvatar :src="message_identity(message)?.icon" :icon="message.relay_room && !message_identity(message)?.icon ? 'i-lucide-link' : undefined" :text="message_identity(message)?.initials || '?'" :alt="message_name(message)" size="md" class="channel-avatar" :class="message_identity(message)?.style" />
               <div class="channel-message-meta">
-                <div class="channel-message-author"><strong>{{ message_name(message) }}</strong><UBadge v-if="message.external?.owner" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('你绑定的账号在群里的发言')">{{ t('房主') }}</UBadge><UBadge v-if="message.silent" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('MOSS 判断不需要在群里回应，没有发到群里；这段理由只在这里显示')">{{ t('未发言') }}</UBadge><UBadge v-if="message.interjection_parent_id" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('插话') }}</UBadge><span class="channel-message-round">{{ card.round_label }}</span><UBadge v-for="badge in card.line.badges.filter((item) => !item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="!QUIET_SOURCES.has(message.source)" size="xs" color="neutral" variant="soft" class="channel-source">{{ bridge.sources[message.source] }}</UBadge><UBadge v-if="message.kind === 'receipt'" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('运行回执') }}</UBadge><UBadge v-if="message.proactive" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员在自己的窗口里应用户要求主动发言，不是在回答房间的请求')">{{ t('主动发言') }}</UBadge><UBadge v-if="message.relay_room" :disabled="message.relay_title == null" as="button" type="button" size="xs" color="neutral" variant="soft" class="channel-source channel-relay-source" :title="t('另一房间的主持人经房主凭据在本房间发言；点击打开该房间')" @click="message.relay_title !== null && act('room', message.relay_room)">{{ relay_label(message) }}</UBadge><UBadge v-if="message.submitted_by && message.submitted_by !== message.author && !(message.source === 'proxy' && message.submitted_by === '用户') && !message.author?.startsWith('guest:')" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('{value1} 代发', { value1: bridge.display_name(message.submitted_by) }) }}</UBadge><UBadge v-if="message.source === 'auto'" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员结束时没有提交回答，本机服务把它最后一段回复收录为本次回答')">{{ t('自动收录') }}</UBadge><UBadge v-for="badge in card.line.badges.filter((item) => item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="card.waits" size="xs" color="neutral" variant="soft" class="channel-source" :title="card.speaking_expert ? t('{value1} 说完后交给主持人处理', { value1: bridge.display_name(card.speaking_expert) }) : t('等待主持人处理')">{{ t('待主持人处理') }}</UBadge></div>
+                <div class="channel-message-author"><strong>{{ message_name(message) }}</strong><UBadge v-if="message.external?.owner" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('你绑定的账号在群里的发言')">{{ t('房主') }}</UBadge><UBadge v-if="message.silent && !card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('这条回答没有经两步发送，只留在这里，没有发到群里')">{{ t('未发往群') }}</UBadge><UBadge v-if="card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="card.channel_out_title">{{ card.channel_out }}</UBadge><UBadge v-if="card.scheduled_duty" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('职责：{text}', { text: card.scheduled_duty })">{{ t('定时汇报') }}</UBadge><UBadge v-if="message.interjection_parent_id" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('插话') }}</UBadge><span class="channel-message-round">{{ card.round_label }}</span><UBadge v-for="badge in card.line.badges.filter((item) => !item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="!QUIET_SOURCES.has(message.source)" size="xs" color="neutral" variant="soft" class="channel-source">{{ bridge.sources[message.source] }}</UBadge><UBadge v-if="message.kind === 'receipt'" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('运行回执') }}</UBadge><UBadge v-if="message.proactive" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员在自己的窗口里应用户要求主动发言，不是在回答房间的请求')">{{ t('主动发言') }}</UBadge><UBadge v-if="message.relay_room" :disabled="message.relay_title == null" as="button" type="button" size="xs" color="neutral" variant="soft" class="channel-source channel-relay-source" :title="t('另一房间的主持人经房主凭据在本房间发言；点击打开该房间')" @click="message.relay_title !== null && act('room', message.relay_room)">{{ relay_label(message) }}</UBadge><UBadge v-if="message.relay_room && is_group_window" size="xs" color="neutral" variant="soft" class="channel-source" :title="message.relay?.speak ? t('上级窗口要求 MOSS 把回答发到群里') : t('只办事并回报上级窗口，回答不发到群里')">{{ relay_mode(message.relay?.speak) }}</UBadge><UBadge v-if="message.submitted_by && message.submitted_by !== message.author && !(message.source === 'proxy' && message.submitted_by === '用户') && !message.author?.startsWith('guest:')" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('{value1} 代发', { value1: bridge.display_name(message.submitted_by) }) }}</UBadge><UBadge v-if="message.source === 'auto'" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员结束时没有提交回答，本机服务把它最后一段回复收录为本次回答')">{{ t('自动收录') }}</UBadge><UBadge v-for="badge in card.line.badges.filter((item) => item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="card.waits" size="xs" color="neutral" variant="soft" class="channel-source" :title="card.speaking_expert ? t('{value1} 说完后交给主持人处理', { value1: bridge.display_name(card.speaking_expert) }) : t('等待主持人处理')">{{ t('待主持人处理') }}</UBadge></div>
                 <span v-if="card.model || card.effort" class="channel-message-provenance channel-message-model" :title="[card.model, card.effort].filter(Boolean).join(' · ')"><bdi v-if="card.model" class="channel-model-id">{{ card.model }}</bdi><span v-if="card.effort" class="channel-model-effort">{{ card.model ? ` · ${card.effort}` : card.effort }}</span></span>
               </div>
               <div class="channel-message-provenance channel-message-facts"><RequestStatus v-if="card.badges?.length" :badges="card.badges" @locate="(id) => locate({ id })" /><time :title="new Date(message.created_at).toLocaleString(locale)">{{ bridge.format_time(message.created_at) }}</time><UButton :label="`#${message.id}`" color="neutral" variant="link" size="xs" :aria-label="t('查看原文 #{value1}', { value1: message.id })" class="channel-message-id" @click="emit('detail', message.id)" /></div>
@@ -4703,6 +4732,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                 </template>
               </template>
             </div>
+            <div v-if="card.scheduled_duty" class="channel-proactive-mute is-done"><UIcon name="i-lucide-alarm-clock" /><span>{{ t("定时汇报 · {text}", { text: card.scheduled_duty }) }}</span></div>
             <div v-if="card.mute === 'done'" class="channel-proactive-mute is-done"><UIcon name="i-lucide-bell-off" /><span>{{ t("已记下，同类提醒不再告诉你") }}</span></div>
             <form v-else-if="card.mute === 'open' || card.mute === 'sending'" class="channel-proactive-mute is-open" @submit.prevent="send_mute(message)">
               <UInput v-model="mute_reason" size="sm" autofocus :maxlength="200" :placeholder="t('为什么不用告诉你？一句话即可')" :aria-label="t('不用告诉你的原因')" :disabled="card.mute === 'sending'" @keydown.esc.prevent="mute_open = 0" />
@@ -4792,7 +4822,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       </div>
       <div v-if="view.messages_loading && !transcript_messages.length" class="channel-message-group channel-loading-skeleton grid gap-6 py-6" role="status" :aria-label="t('正在读取消息')"><div v-for="row in 3" :key="row" class="grid gap-3"><USkeleton class="h-5 w-28" /><USkeleton class="h-4 w-full" /><USkeleton class="h-4 w-2/3" /></div></div>
       <div v-else-if="view.messages_failure && !transcript_messages.length" class="channel-empty" role="status"><p>{{ view.messages_failure }}</p><UButton :label="t('重新读取消息')" icon="i-lucide-refresh-cw" color="neutral" variant="soft" @click="act('refresh')" /></div>
-      <div v-else-if="is_moss && !view_query && !view_source_filter && !view.messages_loading && !transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length" class="channel-empty is-moss"><img class="moss-avatar" :class="`is-${moss_picture.state}`" :src="moss_picture.src" :title="moss_picture.title" alt="" /><template v-if="is_private_window"><h2>{{ t("这是你和 MOSS 的私聊") }}</h2><p>{{ t("你在各聊天渠道里私聊 MOSS 的消息都汇到这里，它和主理人的对话、记忆互不相通；之前渠道里的私聊记录留在主理人里。安装、部署和配置请到主理人。") }}</p></template><template v-else><h2>{{ t("我是 MOSS，有什么可以帮你？") }}</h2><p>{{ t("问我各房间现在怎么样、有什么等你处理；平台的安装、部署和配置也可以交给我。") }}</p></template></div>
+      <div v-else-if="is_moss && !view_query && !view_source_filter && !view.messages_loading && !transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length" class="channel-empty is-moss"><img class="moss-avatar" :class="`is-${moss_picture.state}`" :src="moss_picture.src" :title="moss_picture.title" alt="" /><template v-if="is_private_window"><h2>{{ t("这是你给 MOSS 的私信") }}</h2><p>{{ t("你在各聊天渠道里发给 MOSS 的私信都汇到这里，它和主理人的对话、记忆互不相通；之前渠道里的私信记录留在主理人里。安装、部署和配置请到主理人。") }}</p></template><template v-else><h2>{{ t("我是 MOSS，有什么可以帮你？") }}</h2><p>{{ t("问我各房间现在怎么样、有什么等你处理；平台的安装、部署和配置也可以交给我。") }}</p></template></div>
       <div v-else-if="!transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length" class="channel-empty"><UIcon :name="view_query || view_source_filter ? 'i-lucide-search' : 'i-lucide-hash'" /><h2>{{ view_query || view_source_filter ? t('没有找到消息') : room.title }}</h2><p>{{ view_query || view_source_filter ? t('试试其他关键词，或清除筛选。') : bridge.empty_discussion_message(room) }}</p></div>
     </div>
     <!-- Back from the background: the opening load covers the old cards until the room is read again (state.resuming). -->

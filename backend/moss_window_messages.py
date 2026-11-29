@@ -14,8 +14,7 @@ def validate_message_flags(room, payload, actor):
     if "external" in payload and not group:
         raise ValueError(Text("external 只用于群窗口"))
     if "silent" in payload:
-        if not group or actor == "用户" or payload.get("kind") not in (None, "chat") or type(payload["silent"]) is not bool:
-            raise ValueError(Text("silent 只能作为群窗口回答的布尔值"))
+        raise ValueError(Text("请用两步发送向群发言，窗口回答无需 silent"))
     if not group:
         return
     if actor == "用户" and "external" not in payload:

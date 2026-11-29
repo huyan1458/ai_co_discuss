@@ -8,7 +8,7 @@ import test from 'node:test';
 
 import { activate_steward_for_delivery, host_control, launch_settings, room_member_adapter, room_settings, save_launch_projects, save_launch_settings, steward_command } from '../runner/discussion_launch.mjs';
 import { DiscussionStore } from '../runner/discussion_runner.mjs';
-import { free_task_files, user_request_texts } from '../runner/free_runner.mjs';
+import { free_task_files, FreeRoomRunner, user_request_texts } from '../runner/free_runner.mjs';
 import { relayed_command, run_launch_command } from '../runner/remote_launch.mjs';
 import { configuration_snapshot, DiscussionService, read_registry } from '../runner/discussion_service.mjs';
 import { proactive_settings, revise_proactive_list, steward_proactive_tick } from '../runner/steward_proactive.mjs';
@@ -26,6 +26,37 @@ function add_skill(project, root, name) {
   writeFileSync(path, `---\nname: ${name}\ndescription: Test description for ${name}\n---\n# Test skill`);
   return path;
 }
+
+test('scheduled duties retry one occurrence, bypass quiet hours and skip expired slots', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'steward-schedule-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const config = { room: 'steward' };
+  const duty = { id: 'daily', text: 'Report', created_at: new Date(2026, 0, 1).toISOString(),
+    schedule: { at: '03:00' }, deliver: 'window' };
+  const settings = proactive_settings({ duties: [duty] });
+  const sent = [], skipped = [];
+  const tick = (day, minute) => steward_proactive_tick(home, config, settings, {
+    now: new Date(2026, 1, day, 3, minute), skip: async (_, occurrence) => skipped.push(occurrence), send: async (_, batch) => {
+      sent.push(batch.id);
+      if (sent.length === 1) throw new Error('lost reply');
+      return { message: { id: 123 } };
+    },
+  });
+  await assert.rejects(tick(1, 0), /lost reply/);
+  await tick(1, 1);
+  await steward_proactive_tick(home, null, settings);
+  config.room = 'replacement';
+  await tick(1, 2);
+  await tick(2, 31);
+  assert.equal(skipped.length, 1);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0], sent[1]);
+  const state = JSON.parse(readFileSync(join(home, 'steward-proactive.json')));
+  assert.equal(state.scheduled.daily.skipped_at, new Date(2026, 1, 2, 3).toISOString());
+  const { duty_runs, settings: view } = steward_status(home, { steward: { proactive: settings } });
+  assert.deepEqual(duty_runs.daily, { last_run: state.scheduled.daily.last_run,
+    next_run: view.proactive.duties[0].next_run, skipped_at: state.scheduled.daily.skipped_at });
+});
 
 test('proactive polling only wakes on eligible transitions, defers when busy and groups the digest', async t => {
   const home = temp(t);
@@ -247,6 +278,8 @@ test('steward CLI lists archived conversations and requires confirmation before 
   const dispatch = (...args) => args;
   assert.deepEqual(await steward_cli(['history'], dispatch), ['steward-history', {}]);
   assert.deepEqual(await steward_cli(['renew'], dispatch), ['steward-renew', {}]);
+  assert.deepEqual(await steward_cli(['renew', '--window', 'private', '--adapter', 'codex_cli', '--model=', '--effort', 'high'], dispatch),
+    ['steward-renew', { window: 'private', adapter: 'codex_cli', model: '', effort: 'high' }]);
   await assert.rejects(steward_cli(['delete', 'old'], dispatch), /--confirm/);
   assert.deepEqual(await steward_cli(['delete', 'old', '--confirm'], dispatch), ['steward-delete', { room_id: 'old' }]);
   await assert.rejects(steward_cli(['ask', 'cloudflare-deploy'], dispatch), /--confirm/);
@@ -367,7 +400,7 @@ test('MOSS uses saved project defaults and an isolated task preset, with no chil
   for (const option of [{ interrupt: true }, { member: 'Codex' }]) {
     await assert.rejects(run('room-post', { room: child.room_id, text: 'Hello', ...option }), /不能|cannot/);
   }
-  await assert.rejects(run('room-post', { room: opened.room_id, text: 'Hello' }), /项目房间|project room/);
+  await assert.rejects(run('room-post', { room: opened.room_id, text: 'Hello' }), /来源链|relay chain/);
   const relay = await run('room-post', { room: child.room_id, text: 'Hello', expect: 'reply' });
   assert.ok(relay.message_id);
   assert.equal(controls.find(item => item.tail === 'host-room-post').payload.expect, 'reply');
@@ -547,6 +580,7 @@ test('unquoted DMs use an independent private MOSS and quoted reports stay in th
   await service.moss_reply(reply);
   assert.equal(requests.length, 3);
   assert.equal(requests[1].system_kind, 'steward_private');
+  assert.match(requests[1].title, /^MOSS (私信|Direct messages)$/);
   assert.equal(requests[2].author, '用户');
   assert.equal(requests[2].queue, true);
   assert.match(requests[2].text, /Telegram\n\nHow do I get started\?$/);
@@ -716,6 +750,80 @@ test('same-app renewal waits until idle and keeps the model, configuration and r
   assert.deepEqual(launch_settings(home).steward, saved);
   assert.equal(await activate_steward_for_delivery(config(), false), false);
   assert.equal(relayed_command('https://relay.test', 'steward-renew', {}).command, 'steward-renew');
+});
+
+test('a queued renewal delivers on the latest model in a fresh session', async t => {
+  const { home, rooms, options } = await steward_fixture(t);
+  const { room_id } = await steward_command(home, 'steward', { open: true }, options);
+  const room = rooms.get(room_id);
+  const [path] = read_registry(home);
+  const config = () => configuration_snapshot(path).config;
+  const store = new DiscussionStore(config().directory);
+  try {
+    store.bind(room.host, 'original-session');
+    room.busy = true;
+    const renewal = await steward_command(home, 'steward-renew', { model: 'new-model', effort: 'medium' });
+    assert.equal(renewal.busy, true);
+    assert.equal(renewal.settings.model, 'new-model');
+    assert.equal(config().participants[room.host].model, 'test-model');
+    await steward_command(home, 'steward-settings', { model: 'latest-model' });
+    room.busy = false;
+    assert.equal(await activate_steward_for_delivery(config()), true);
+
+    const { message_id } = await steward_command(home, 'steward-request', { skill: 'share-card' }, options);
+    const delivered = [];
+    const runner = new FreeRoomRunner(config(), store, async (profile, binding, task) => {
+      delivered.push({ model: profile.model, effort: profile.effort, session_id: binding.session_id });
+      task.on_binding('fresh-session');
+      return { status: 'accepted' };
+    });
+    await runner.invoke({ name: room.host, role: 'host' }, { id: 1, read_until: 0, requests: [{ id: 1, message_id, purpose: 'route' }] });
+    assert.deepEqual(delivered, [{ model: 'latest-model', effort: 'medium', session_id: undefined }]);
+    assert.equal(room.members.at(-1).session_mode, 'new');
+    assert.equal(store.binding(room.host).session_id, 'fresh-session');
+    assert.equal(store.binding('Codex').session_id, 'original-session');
+  } finally { store.close(); }
+});
+
+test('a switched MOSS adapter receives window context once, while later and renewed turns start clean', async t => {
+  const { home, rooms, options } = await steward_fixture(t);
+  const { room_id } = await steward_command(home, 'steward', { open: true }, options);
+  const room = rooms.get(room_id);
+  const [path] = read_registry(home);
+  const config = () => configuration_snapshot(path).config;
+  const store = new DiscussionStore(config().directory);
+  let execution_id = 0;
+  const deliver_once = async () => {
+    execution_id++;
+    const delivered = [];
+    const runner = new FreeRoomRunner(config(), store, async (_profile, _binding, task) => {
+      delivered.push(task.prompt);
+      task.on_binding(`session-${room.host}`);
+      return { status: 'accepted' };
+    });
+    await runner.invoke({ name: room.host, role: 'host' }, {
+      id: execution_id, read_until: 0, requests: [{ id: execution_id, message_id: 1, purpose: 'route' }],
+    });
+    assert.equal(delivered.length, 1);
+    return delivered[0];
+  };
+  try {
+    store.bind('Codex', 'original-session');
+    room.busy = true;
+    assert.equal((await steward_command(home, 'steward-settings', { adapter: 'claude', model: 'test-other-model' })).busy, true);
+    room.busy = false;
+    assert.equal(await activate_steward_for_delivery(config()), true);
+    const context_note = /本窗口的对话在继续|This window’s conversation is continuing/;
+    assert.match(await deliver_once(), context_note);
+    assert.doesNotMatch(await deliver_once(), context_note);
+    await steward_command(home, 'steward-settings', { model: 'changed-model' });
+    assert.equal(await activate_steward_for_delivery(config()), true);
+    assert.doesNotMatch(await deliver_once(), context_note);
+
+    await steward_command(home, 'steward-renew', { adapter: 'codex_cli', model: 'test-model' });
+    assert.doesNotMatch(await deliver_once(), context_note);
+    assert.equal(room.members.at(-1).session_mode, 'new');
+  } finally { store.close(); }
 });
 
 test('opening a new MOSS room posts one initial overview and reopening does not post again', async t => {

@@ -83,7 +83,7 @@ watch(() => moss_rooms.value.map((item) => `${item.id}:${item.latest_id}`).join(
 const moss_page_title = computed(() => {
   const kind = room.value?.system_kind;
   if (kind === "steward_group") return t("MOSS · {name}", { name: room.value.title || room.value.window?.chat_id || "" });
-  return kind === "steward_private" ? t("MOSS · 私聊") : t("MOSS · 主理人");
+  return kind === "steward_private" ? t("MOSS · 私信") : t("MOSS · 主理人");
 });
 // The window list (§12.2) is a column left of the conversation where it fits, else a drawer opened from the header; the
 // conversation and right rail keep their place and width whichever window is open.
@@ -715,7 +715,7 @@ function resize_nav_by_key(event) {
           </template>
           <template v-else-if="steward_setup">
             <span class="channel-title-icon"><img class="channel-moss-title" :src="moss_setup.src" alt="" /></span>
-            <div class="channel-title"><div class="channel-title-copy"><h1>{{ private_setup ? t("MOSS · 私聊") : t("MOSS") }}</h1></div></div>
+            <div class="channel-title"><div class="channel-title-copy"><h1>{{ private_setup ? t("MOSS · 私信") : t("MOSS") }}</h1></div></div>
           </template>
           <div v-else-if="moss_tabs" class="channel-moss-tabs"><MossWindowList tabs @open-room="choose_room" @notify-settings="open_settings()" @all="moss_windows_open = true" /></div>
           <template v-else>
@@ -764,8 +764,8 @@ function resize_nav_by_key(event) {
       <div v-if="steward_setup" class="channel-body"><div class="channel-content"><div class="steward-setup-page">
         <img class="steward-setup-avatar" :src="moss_setup.src" alt="" />
         <template v-if="steward_setup_window === 'private'">
-          <h2>{{ t("先给私聊选一个软件") }}</h2>
-          <p>{{ t("微信、QQ 里私聊 MOSS 的消息都在这里，由你选的软件回复。") }}</p>
+          <h2>{{ t("先给私信选一个软件") }}</h2>
+          <p>{{ t("微信、QQ 里发给 MOSS 的私信都在这里，由你选的软件回复。") }}</p>
         </template>
         <template v-else>
         <h2>{{ t("先给 MOSS 选一个软件") }}</h2>

@@ -74,6 +74,7 @@ async function listen(account, options) {
 }
 
 export const discord_channel = bot_channel({
+  send_guidance: { 'zh-CN': 'Discord 渲染 Markdown，可用加粗、列表和代码块，不用表格。', en: 'Discord renders Markdown. Use bold, lists and code blocks. Avoid tables.' },
   id: 'discord', label: 'Discord',
   valid_token: token => /^[\w.-]+$/.test(token),
   hint: () => t('打开 Discord 与已安装机器人的私聊并发送绑定码。'),

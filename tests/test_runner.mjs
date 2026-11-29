@@ -4238,6 +4238,18 @@ test('storage guard removes completed scratch while retaining member drafts and 
   assert.equal(measured.at(-1), config.draft_directory);
 });
 
+test('a timed host check-in keeps an otherwise idle room polling until the schedule ends', async t => {
+  const f = await free_fixture(t);
+  f.state.pending = [];
+  f.state.room.free = { host_checkin: { minutes: 5, due_at: 300 } };
+  const runner = new FreeRoomRunner(f.config, f.store, async () => ({ status: 'accepted' }));
+  await runner.tick();
+  assert.equal(runner.idle(), false, 'the schedule needs regular inbox ticks');
+  f.state.room.free.host_checkin = null;
+  await runner.tick();
+  assert.equal(runner.idle(), true, 'the service can wait for updates once the schedule ends');
+});
+
 test('an idle goal wakes the host only after the room stays unchanged for the grace period', async t => {
   const f = await free_fixture(t);
   f.state.pending = [];

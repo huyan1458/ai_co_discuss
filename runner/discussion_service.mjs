@@ -358,7 +358,7 @@ class RoomWorker {
     if ('notifier' in this.runner) this.runner.notifier = {
       ready: () => config.moss_window ? Boolean(group_ops(this.home, config, this.log)) : can_notify(this.home), sent: key => notice_sent(this.home, key),
       send: async notice => {
-        if (config.steward && notice.question) {
+        if ((config.steward || config.steward_private) && notice.question) {
           const link = await moss_phone_link(this.home, notice.room.site, notice.room.room);
           const safe = { ...notice, paragraphs: [moss_approval_text(link)], question: null, web_only: true, verbatim: true };
           const channels = moss_question_channels(this.home, config, this.runner.room, notice.question.id);

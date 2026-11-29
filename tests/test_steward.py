@@ -251,6 +251,108 @@ class StewardRoomTests(unittest.TestCase):
         self.assertEqual(retried["message"]["id"], message_id)
         self.assertEqual(self.request(base, {**payload, "text": "different events"}, self.owner)[0], 409)
 
+    def test_scheduled_duty_queues_while_busy_and_deduplicates(self):
+        room_id = self.create("steward")[1]["id"]
+        base = f"/api/rooms/{room_id}"
+        self.reserve_named_request(base, "Codex")
+        payload = {"author": "用户", "text": "昨日运行状态", "steward_scheduled": True,
+                   "submission_id": uuid.uuid4().hex, "duty_id": "daily", "deliver": "window"}
+        status, result = self.request(base + "/messages", payload, self.owner)
+        self.assertEqual(status, 201, result)
+        message = result["message"]
+        self.assertEqual(message["texts"]["template"], "steward_scheduled")
+        self.assertEqual(message["texts"]["text"]["params"]["duty_id"], "daily")
+        self.assertEqual(self.request(base + "/messages", payload, self.owner)[1]["message"]["id"], message["id"])
+
+    def test_private_handoff_round_trip_and_loop_refusal(self):
+        main_token, main_owner = uuid.uuid4().hex, uuid.uuid4().hex
+        private = self.create("steward_private")[1]["id"]
+        main = self.create("steward", member_token=main_token, owner_token=main_owner)[1]["id"]
+        execution = self.reserve_named_request(f"/api/rooms/{private}", "Codex")
+        sent = self.host_relay(private, main, self.member, "请核对设置", expect="reply", execution_id=execution)
+        incoming = sent["message"]["id"]
+        message = self.request(f"/api/rooms/{main}/messages/{incoming}", token=main_owner)[1]
+        self.assertEqual(message["relay"], {"chain": [private, main], "origin": "owner", "speak": False})
+        member = self.request(f"/api/rooms/{main}", token=main_owner)[1]["free"]["members"][0]
+        run = self.request(f"/api/rooms/{main}/executions", {"member_id": member["id"], "client_id": uuid.uuid4().hex}, main_owner)[1]["id"]
+        status, _ = self.request(f"/api/rooms/{main}/host-room-post", {
+            "target_room_id": private, "text": "请再处理", "execution_id": run, "submission_id": uuid.uuid4().hex
+        }, main_owner, headers={"X-Acting-Member-Token": main_token})
+        self.assertEqual(status, 409)
+        status, reply = self.request(f"/api/rooms/{main}/host-room-post", {"target_room_id": private, "text": "已核对",
+            "reply_to": incoming, "execution_id": run, "submission_id": uuid.uuid4().hex}, main_owner,
+            headers={"X-Acting-Member-Token": main_token})
+        self.assertEqual(status, 200, reply)
+        self.assertTrue(reply["answer_id"])
+
+    def test_group_relay_checks_activation_origin_and_internal_send_permission(self):
+        private = self.create("steward_private")[1]["id"]
+        group_token, group_owner = uuid.uuid4().hex, uuid.uuid4().hex
+        group = self.request("/api/rooms", {"system_kind": "steward_group", "title": "群", "host": "Codex",
+            "window": {"channel": "onebot", "chat_id": "7"}, "members": [{"name": "Codex", "token": group_token}],
+            "submission_id": uuid.uuid4().hex}, group_owner)[1]["id"]
+        self.server.service_home = self.database.parent
+        register = self.server.service_home / "notify" / "moss-windows.json"
+        register.parent.mkdir(exist_ok=True)
+        def relay(**extra):
+            return self.request(f"/api/rooms/{private}/host-room-post", {"text": "核对群记录", "target_room_id": group,
+                "submission_id": uuid.uuid4().hex, **extra}, self.owner, headers={"X-Acting-Member-Token": self.member})
+        self.assertEqual(relay()[0], 409)
+        register.write_text(json.dumps({"onebot:7": {"enabled": True, "room": group}}), encoding="utf-8")
+        self.assertEqual(relay(speak=True)[0], 403)
+        run = self.reserve_named_request(f"/api/rooms/{private}", "Codex")
+        status, sent = relay(execution_id=run)
+        self.assertEqual(status, 200, sent)
+        base = f"/api/rooms/{group}"
+        source = {"sender_id": "peer", "sender_name": "群友", "message_id": "platform-id", "mentioned": True, "owner": False}
+        external = self.request(base + "/messages", {"text": "群友的问题", "author": "用户",
+            "submission_id": uuid.uuid4().hex, "external": source}, group_owner)[1]["message"]["id"]
+        self.assertEqual(self.request(base + "/window-wake", {"message_id": external}, group_owner)[0], 200)
+        member = self.request(base, token=group_owner)[1]["free"]["members"][0]
+        group_task = self.request(base + "/executions", {"member_id": member["id"], "client_id": "group-run"}, group_owner)[1]
+        self.assertEqual([item["message_id"] for item in group_task["requests"]], [sent["message"]["id"]])
+        group_run = group_task["id"]
+        status, denied = self.request(base + "/channel-sends/ticket", {"execution_id": group_run,
+            "target": {"channel": "onebot", "chat_id": "7"}}, group_owner, headers={"X-Acting-Member-Token": group_token})
+        self.assertEqual(status, 403, denied)
+        self.assertEqual(relay(execution_id=run, speak=True)[0], 200)
+        self.assertEqual(self.request(base + "/messages", {"author": "Codex", "text": "内部处理完成",
+            "execution_id": group_run, "submission_id": uuid.uuid4().hex}, group_token)[0], 201)
+        next_task = self.request(base + "/executions", {"member_id": member["id"], "client_id": "peer-request"}, group_owner)[1]
+        self.assertEqual([item["message_id"] for item in next_task["requests"]], [external])
+        self.assertEqual(self.request(base + "/channel-sends/ticket", {"execution_id": next_task["id"],
+            "target": {"channel": "onebot", "chat_id": "7"}}, group_owner, headers={"X-Acting-Member-Token": group_token})[0], 200)
+        messages = self.request(f"/api/rooms/{private}/messages", token=self.owner)[1]["messages"]
+        receipts = [item for item in messages if item.get("relay_sent_room") == group]
+        self.assertEqual([item["relay_sent_speak"] for item in receipts], [False, True])
+
+    def test_channel_ticket_has_one_target_and_one_live_execution(self):
+        room = self.create("steward")[1]["id"]
+        base = f"/api/rooms/{room}"
+        endpoint = base + "/channel-sends"
+        execution = self.reserve_named_request(base, "Codex")
+        headers = {"X-Acting-Member-Token": self.member}
+        target = {"channel": "telegram", "chat_id": "owner"}
+        args = {"target": target, "execution_id": execution}
+        post = lambda suffix, body: self.request(endpoint + suffix, body, self.owner, headers=headers)
+        self.assertEqual(post("", args)[0], 400)
+        status, issued = post("/ticket", args)
+        self.assertEqual(status, 200, issued)
+        self.assertEqual(issued["target"], target)
+        status, refreshed = post("", {**args, "ticket": "invalid"})
+        self.assertEqual(status, 409, refreshed)
+        submission = {**args, "ticket": refreshed["ticket"], "text": "updated wording", "submission_id": uuid.uuid4().hex}
+        self.assertEqual(post("", {**submission, "attachments": ["file"]})[0], 400)
+        status, sent = post("", submission)
+        self.assertEqual(status, 201, sent)
+        message = sent["message"]["id"]
+        retry_status, retry = post("", submission)
+        self.assertEqual((retry_status, retry["duplicate"], retry["message"]["id"]), (200, True, message))
+        self.assertEqual(self.request(base + f"/messages/{message}")[1]["channel_out"]["state"], "pending")
+        self.assertEqual(post("/ticket", args)[0], 409)
+        self.assertEqual(self.request(endpoint + f"/{message}/result", {"state": "sent"}, self.owner)[0], 200)
+        self.assertEqual(self.request(base + f"/messages/{message}")[1]["channel_out"]["state"], "sent")
+
     def attention(self, room_id):
         """Read the public summary, not the room's inner state."""
         return next(room["attention"] for room in self.request("/api/rooms")[1]["rooms"] if room["id"] == room_id)
@@ -436,7 +538,7 @@ class StewardRoomTests(unittest.TestCase):
 
         duplicate = self.create("steward_private", owner_token=uuid.uuid4().hex, member_token=uuid.uuid4().hex)
         self.assertEqual(duplicate[0], 409, duplicate[1])
-        self.assertEqual(duplicate[1]["error_text"]["template"], "私聊窗口已存在")
+        self.assertEqual(duplicate[1]["error_text"]["template"], "私信窗口已存在")
         self.assertNotEqual(self.request("/api/dispatches?view=chains", token=member_token)[0], 200)
 
         other_owner = uuid.uuid4().hex
@@ -447,6 +549,10 @@ class StewardRoomTests(unittest.TestCase):
 
         main_owner, main_member = uuid.uuid4().hex, uuid.uuid4().hex
         main = self.create("steward", owner_token=main_owner, member_token=main_member)[1]
+        for credential in (main_owner, main_member):
+            status, feed = self.request(f"/api/rooms/{room['id']}/messages", token=credential,
+                                        headers={"X-Discussion-Read-Only": "1"})
+            self.assertEqual(status, 200, feed)
         status, denied = self.request(f"/api/rooms/{main['id']}/messages", token=member_token,
                                       headers={"X-Discussion-Read-Only": "1"})
         self.assertEqual(status, 403, denied)
@@ -719,6 +825,26 @@ class StewardRoomTests(unittest.TestCase):
         self.assertEqual(status, 200, deletion)
         self.assertEqual(self.request("/api/analytics?range=today")[1]["scope"]["sealed_rooms"], 0)
 
+    def test_moss_direct_messages_migrate_only_old_default_titles(self):
+        cases = (("steward_private", "MOSS 私聊", "MOSS 私信"),
+                 ("steward_private", "MOSS private chat", "MOSS Direct messages"),
+                 ("steward_private", "我自己的 MOSS 私聊", "我自己的 MOSS 私聊"),
+                 ("", "MOSS 私聊", "MOSS 私聊"))
+        rooms = []
+        for kind, old_title, new_title in cases:
+            status, room = self.create(kind, member_token=uuid.uuid4().hex)
+            self.assertEqual(status, 201, room)
+            path = f"/api/rooms/{room['id']}"
+            with closing(connect_db(self.database)) as connection, connection:
+                connection.execute("UPDATE rooms SET title=? WHERE id=?", (old_title, room["id"]))
+            if kind and old_title != "我自己的 MOSS 私聊":
+                self.assertEqual(self.request(path + "/archive", {"actor": "用户"}, self.owner)[0], 200)
+            rooms.append((path, new_title))
+        for _ in range(2):
+            init_database(self.database, seed=False)
+            for path, title in rooms:
+                self.assertEqual(self.request(path, token=self.owner)[1]["title"], title)
+
     def test_legacy_directory_gains_empty_system_kind(self):
         ordinary = self.create()[1]["id"]
         with closing(connect_db(self.database)) as connection, connection:
@@ -930,6 +1056,31 @@ class StewardRoomTests(unittest.TestCase):
         self.assertEqual(status, 201, result)
         card, reviews = self.moss_review_requests(moss, child, root)
         self.assertEqual((card["relay_report_state"], card["relay_report_message_id"], len(reviews)), ("completed", result["message"]["id"], 1))
+
+    def test_project_decision_returns_as_report_without_group_speech(self):
+        moss = self.create("steward")[1]["id"]
+        child_token = uuid.uuid4().hex
+        child = self.create(member_token=child_token)[1]["id"]
+        self.link_child(moss, self.owner, child, self.owner)
+        base = f"/api/rooms/{moss}"
+        run = self.reserve_named_request(base, "Codex")
+        work = self.host_relay(moss, child, self.member, "核对范围", execution_id=run)
+        self.assertEqual(self.request(f"/api/rooms/{child}/messages/{work['message']['id']}")[1]["relay"]["origin"], "owner")
+        self.assertEqual(self.request(base + "/messages", {"text": "已分派", "author": "Codex",
+            "execution_id": run, "submission_id": uuid.uuid4().hex}, self.member)[0], 201)
+        question = self.host_relay(child, moss, child_token, "请决定范围", expect="reply", execution_id=self.reserve_moss_work(child))
+        self.assertEqual(self.request(base + f"/messages/{question['message']['id']}")[1]["relay"]["origin"], "report")
+        group = self.request("/api/rooms", {"system_kind": "steward_group", "title": "群", "host": "Codex",
+            "window": {"channel": "onebot", "chat_id": "7"}, "members": [{"name": "Codex", "token": uuid.uuid4().hex}],
+            "submission_id": uuid.uuid4().hex}, uuid.uuid4().hex)[1]["id"]
+        self.server.service_home = self.database.parent
+        registry = self.server.service_home / "notify" / "moss-windows.json"
+        registry.parent.mkdir(exist_ok=True)
+        registry.write_text(json.dumps({"onebot:7": {"enabled": True, "room": group}}), encoding="utf-8")
+        status, _ = self.request(base + "/host-room-post", {"target_room_id": group, "speak": True,
+            "execution_id": self.reserve_moss_work(moss), "text": "汇报", "submission_id": uuid.uuid4().hex},
+            self.owner, headers={"X-Acting-Member-Token": self.member})
+        self.assertEqual(status, 403)
 
     def test_moss_delegation_reports_failed_execution(self):
         moss, child, root, _, _ = self.start_moss_delegation()

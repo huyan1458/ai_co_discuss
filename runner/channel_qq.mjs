@@ -177,6 +177,8 @@ async function receive(home, options) {
 }
 
 export const qq_channel = {
+  owner_id: home => read_account(home)?.owner_id || '',
+  send_guidance: { 'zh-CN': 'QQ 按纯文本显示。用短段落和裸链接。群里能用两三句说完就不分段。', en: 'QQ displays plain text. Use short paragraphs and bare URLs. Keep brief group replies in one paragraph.' },
   id: 'qq', label: 'QQ',
   fields: [{ key: 'app_id', label: 'AppID', secret: false }, { key: 'app_secret', label: 'AppSecret', secret: true }],
   bound: home => Boolean(read_account(home)), ready: home => Boolean(read_account(home)?.owner_id),

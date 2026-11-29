@@ -2,7 +2,7 @@ import moss_idle_src from "./moss-idle.png";
 import moss_running_src from "./moss-running.png";
 import moss_waiting_src from "./moss-waiting.png";
 import { reactive } from "vue";
-import { t } from "./i18n.js";
+import { locale, t } from "./i18n.js";
 
 /**
  * MOSS's three kinds of window (`.dev/plans/MOSS对外窗口/` §12.1): the owner's own (主理人), the private chat every channel
@@ -12,6 +12,25 @@ export const MOSS_KINDS = ["steward", "steward_private", "steward_group"];
 export const is_moss_room = (room) => MOSS_KINDS.includes(room?.system_kind);
 /** The key a group window's settings are kept under (`steward.windows`), from its room's `window`. */
 export const moss_window_key = (room) => room?.window ? `${room.window.channel}:${room.window.chat_id}` : "";
+/** A MOSS window's name (主理人, 私信, a group by its title), or "" for any other room: where a relay came from or went. */
+export function moss_window_name(room) {
+  if (room?.system_kind === "steward") return t("MOSS · 主理人");
+  if (room?.system_kind === "steward_private") return t("MOSS · 私信");
+  if (room?.system_kind === "steward_group") return t("MOSS · {name}", { name: room.title || room.window?.chat_id || "" });
+  return "";
+}
+/**
+ * When a scheduled duty runs (`schedule: {at, weekdays?}`, weekdays 0–6 from Sunday, none for every day), in the page's
+ * language; "" for a duty that answers to state instead of the clock.
+ */
+export function duty_schedule_label(schedule) {
+  if (!schedule?.at) return "";
+  const days = (schedule.weekdays || []).slice().sort();
+  if (!days.length || days.length === 7) return t("每天 {at}", { at: schedule.at });
+  // 2023-01-01 was a Sunday: day n of the week is that date plus n.
+  const names = days.map((day) => new Intl.DateTimeFormat(locale, { weekday: "short" }).format(new Date(2023, 0, 1 + day)));
+  return t("{days} {at}", { days: names.join(t("、")), at: schedule.at });
+}
 /** A group window's settings when the owner has not set them (the computer's own defaults, `group-settings`). */
 // `adapter` empty: the group runs on 主理人's software. `read_directories`: the folders it may read (#16489; an older
 // computer keeps one in `read_directory`, see `read_directories_of`).

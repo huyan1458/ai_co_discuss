@@ -218,6 +218,7 @@ function group_account(home) {
 }
 
 export const onebot_channel = { ...channel,
+  send_guidance: { 'zh-CN': 'QQ 按纯文本显示。用短段落和裸链接。群里能用两三句说完就不分段。', en: 'QQ displays plain text. Use short paragraphs and bare URLs. Keep brief group replies in one paragraph.' },
   capabilities: { groups: true, text_limit: TEXT_LIMIT, media: MEDIA },
   status(home) {
     const status = channel.status(home);

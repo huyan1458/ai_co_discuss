@@ -183,13 +183,14 @@ export function room_accounts(view) {
 
 /**
  * What a member's line says of its account's limits: a state, never figures, which stay with the account (rule four of
- * #15754). '' while every window is below QUOTA_WARN, `额度紧张` from there, `额度已用尽 · 14:00 恢复` once one is used up.
+ * #15754). Only `额度已用尽 · 14:00 恢复` once a window is used up, since work sent then fails; a limit running low says
+ * nothing here (user #17398: the account panel already shows it).
  */
 export function quota_state(quota) {
   const windows = (quota?.windows || []).filter((item) => !item.open);
   const spent = windows.filter((item) => item.used >= 1).sort((left, right) => right.resets_at - left.resets_at)[0];
-  if (spent) return spent.resets_at ? t('额度已用尽 · {time} 恢复', { time: reset_time(spent.resets_at) }) : t('额度已用尽');
-  return windows.some((item) => item.used >= QUOTA_WARN) ? t('额度紧张') : '';
+  if (!spent) return '';
+  return spent.resets_at ? t('额度已用尽 · {time} 恢复', { time: reset_time(spent.resets_at) }) : t('额度已用尽');
 }
 
 /** Each account's tightest window, `Claude 5h 44%`, with its level; a balance-only account shows its balance. */

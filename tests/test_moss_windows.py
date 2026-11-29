@@ -162,6 +162,8 @@ class GroupWindowTests(unittest.TestCase):
         self.assertEqual(status, 201, ordinary)
         for token in (other_owner, other_member):
             self.assertEqual(self.request(f"/api/rooms/{group_id}", token=token)[0], 403)
+            status, feed = self.request(f"/api/rooms/{group_id}/messages", token=token, headers=lookup_headers)
+            self.assertEqual(status, 200, feed)
         cross_read = self.request(f"/api/rooms/{ordinary['id']}/messages", token=self.member, headers=lookup_headers)
         self.assertEqual(cross_read[0], 200)
 
@@ -176,7 +178,7 @@ class GroupWindowTests(unittest.TestCase):
         }, owner_token)[1]
         status, answer = self.request(base + "/messages", {
             "author": "Codex", "text": "已完成", "execution_id": execution["id"],
-            "silent": True, "submission_id": uuid.uuid4().hex,
+            "submission_id": uuid.uuid4().hex,
         }, member_token)
         self.assertEqual(status, 201, answer)
         self.assertTrue(answer["message"]["silent"])

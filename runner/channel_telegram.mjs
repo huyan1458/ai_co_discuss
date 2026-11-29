@@ -40,6 +40,7 @@ async function send(account, text, options) {
 }
 
 export const telegram_channel = bot_channel({
+  send_guidance: { 'zh-CN': 'Telegram 按纯文本发送。用短段落和裸链接，不用 Markdown。', en: 'Telegram sends plain text. Use short paragraphs and bare URLs without Markdown.' },
   id: 'telegram', label: 'Telegram',
   valid_token: token => /^\d+:[\w-]+$/.test(token),
   hint: account => account?.username

@@ -12,7 +12,7 @@ import { t } from "./i18n.js";
  * @param {() => object} room_of The open room.
  */
 export function use_moss_room_settings(bridge, room_of) {
-  const state = reactive({ loaded: false, settings: null, skills: [], group_skills: [], group: null, channels: [], groups: [], memory: null, history: null, saving: new Set() });
+  const state = reactive({ loaded: false, settings: null, skills: [], group_skills: [], duty_runs: {}, group: null, channels: [], groups: [], memory: null, history: null, saving: new Set() });
   const kind = computed(() => room_of()?.system_kind || "");
   const group_key = computed(() => kind.value === "steward_group" ? moss_window_key(room_of()) : "");
   const window_param = computed(() => kind.value === "steward_private" ? { window: "private" } : group_key.value ? { window: group_key.value } : {});
@@ -44,6 +44,7 @@ export function use_moss_room_settings(bridge, room_of) {
       state.settings = status.settings || {};
       state.skills = status.skills || [];
       state.group_skills = status.group_skills || [];
+      state.duty_runs = status.duty_runs || {};
     } catch (error) { bridge.notify("error", error.message); }
     state.loaded = true;
     load_groups(); load_memory(); load_history();

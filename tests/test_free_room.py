@@ -3073,8 +3073,8 @@ class HostTests(HostRoomTests):
         status, sent = FreeRoomTests.say(self, "写下一集", queue=True)
         self.assertEqual((status, "queued" in sent), (201, False), sent)
 
-    def test_a_host_checkin_wakes_it_while_work_is_in_flight_and_ends_once_the_room_is_idle(self):
-        """The timed check-in is set during the host's own execution, fires while members work, and on idle checks once more."""
+    def test_host_checkins_keep_firing_when_idle_and_only_idle_wakes_cost_rounds(self):
+        """A check-in follows its interval across busy and idle periods and only idle wakes spend rounds."""
         FreeRoomTests.say(self, "请安排")
         execution = self.reserve_for("Claude")[1]
         self.assertEqual(self.request(f"{self.path}/host-checkin", {"minutes": 1}, self.owner)[0], 400)
@@ -3082,8 +3082,7 @@ class HostTests(HostRoomTests):
         self.assertEqual(self.request(f"{self.path}/host-checkin", {"minutes": 5}, self.owner)[0], 200)
         self.request(f"{self.path}/messages", {"author": "Claude", "text": "派活", "source": "cli", "submission_id": uuid.uuid4().hex,
                                                "execution_id": execution["id"], "to": ["Codex"]}, self.member)
-        due = lambda: self.database_value("UPDATE free_host_checkins SET due_at=unixepoch()-1")
-        due()
+        self.database_value("UPDATE free_host_checkins SET due_at=unixepoch()-1")
         self.request(self.path + "/inbox", token=self.owner)
         self.assertIn(("Claude", "notice", "pending"), self.requests())
         self.work("Claude")
@@ -3091,40 +3090,47 @@ class HostTests(HostRoomTests):
         free = self.request(self.path)[1]["free"]
         notice_id = next(item["message_id"] for item in free["requests"] if item["purpose"] == "notice")
         self.assertEqual([item["message_id"] for item in free["quiet_checkins"]], [notice_id])
+        self.assertEqual(free["chain_rounds"][0]["used"], 1, "the dispatch used a round but the busy check did not")
         self.work("Codex")
         self.work("Claude")
-        # Idle now: one last check, at once, asking whether the work is done; the check stays until the host answers it.
         self.request(self.path + "/inbox", token=self.owner)
-        self.request(self.path + "/inbox", token=self.owner)
-        self.assertEqual(self.requests().count(("Claude", "notice", "pending")), 1)
-        self.assertEqual(len([text for _, text, _ in self.messages() if text.startswith("定时检查（最后一次）")]), 1)
-        last = self.reserve_for("Claude")[1]
-        before = len(self.messages())
-        self.assertEqual(self.request(f"{self.path}/executions/{last['id']}", {"action": "quiet"}, self.owner)[0], 200)
-        self.request(self.path + "/inbox", token=self.owner)
-        self.request(self.path + "/inbox", token=self.owner)
-        self.assertEqual(len(self.messages()), before)
-        with closing(sqlite3.connect(self.database)) as connection:
-            self.assertIsNone(connection.execute("SELECT 1 FROM free_host_checkins").fetchone())
+        self.assertNotIn(("Claude", "notice", "pending"), self.requests(), "going idle is not an immediate wake")
+        for used in (2, 3):
+            self.database_value(f"UPDATE free_host_checkins SET due_at=unixepoch()-{used * 10}")
+            for _ in range(2):
+                self.request(self.path + "/inbox", token=self.owner)
+            self.assertEqual(self.requests().count(("Claude", "notice", "pending")), 1)
+            check_message, text, _ = self.messages()[-1]
+            self.assertIn("房间当前没有成员在工作", text)
+            self.work("Claude")
+            free = self.request(self.path)[1]["free"]
+            self.assertEqual(free["chain_rounds"][0]["used"], used)
+            self.assertIn(check_message, [item["message_id"] for item in free["quiet_checkins"]])
+            self.assertIsNotNone(free["host_checkin"])
 
-    def test_a_host_that_dispatches_on_the_idle_check_keeps_its_timed_check(self):
-        """Work dispatched on the last check keeps the check going, and the next idle spell gets its own last check."""
+    def test_idle_checkins_stop_at_the_chain_limit_and_only_the_owner_can_add_rounds(self):
+        """The last round still wakes the host but closes the schedule; approval adds rounds without rearming it."""
+        self.assertEqual(self.request(f"{self.path}/budget", {"max_rounds": 1}, self.owner)[0], 200)
         FreeRoomTests.say(self, "请安排")
         execution = self.reserve_for("Claude")[1]
         self.assertEqual(self.request(f"{self.path}/host-checkin", {"minutes": 5}, self.owner)[0], 200)
-        self.answer(execution["id"], token=self.member, to=["Codex"])
-        self.work("Codex")
+        self.assertEqual(self.answer(execution["id"])[0], 201)
+        self.database_value("UPDATE free_host_checkins SET due_at=unixepoch()-1")
+        self.request(self.path + "/inbox", token=self.owner)
+        self.assertEqual(self.requests()[-1], ("Claude", "notice", "pending"))
+        free = self.request(self.path)[1]["free"]
+        self.assertIsNone(free["host_checkin"])
+        chain = free["chain_rounds"][0]
+        self.assertEqual((chain["used"], chain["allowed"]), (1, 1))
+        self.assertEqual(free["halted_chains"][0]["reason"], "budget")
         self.work("Claude")
         self.request(self.path + "/inbox", token=self.owner)
-        last = self.reserve_for("Claude")[1]
-        self.answer(last["id"], token=self.member, to=["Codex"])
-        self.request(self.path + "/inbox", token=self.owner)
-        with closing(sqlite3.connect(self.database)) as connection:
-            self.assertEqual(connection.execute("SELECT idle_notice FROM free_host_checkins").fetchone(), (0,))
-        self.work("Codex")
-        self.work("Claude")
-        self.request(self.path + "/inbox", token=self.owner)
-        self.assertEqual(len([text for _, text, _ in self.messages() if text.startswith("定时检查（最后一次）")]), 2)
+        self.assertNotIn(("Claude", "notice", "pending"), self.requests())
+        path, approval = f"{self.path}/chains/{chain['chain_id']}", {"action": "continue", "rounds": 1}
+        self.assertEqual(self.request(path, approval, self.member)[0], 403)
+        status, free = self.request(path, approval, self.owner)
+        self.assertEqual((status, free["chain_rounds"][0]["allowed"]), (200, 2))
+        self.assertIsNone(free["host_checkin"])
 
     def test_a_notice_with_nothing_to_handle_ends_without_a_message(self):
         """A timed check the host has nothing to say about ends completed with no message; an ask cannot end that way."""

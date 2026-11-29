@@ -3,13 +3,14 @@ import { computed, inject, onMounted, reactive, ref, watch } from "vue";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import ContextMeter from "./ContextMeter.vue";
+import MossSoftwareDialog from "./MossSoftwareDialog.vue";
 import { delegation_state, moss_running, moss_window_key, report_state_label, report_tone, room_attention } from "./moss.js";
 import { member_usage } from "./quota.js";
 import { t } from "./i18n.js";
 
 /**
  * MOSS's rail, laid out as a room's rail is (#15890): the software it runs on as one member row (state light, context
- * ring, the menu for a fresh session), then the work it has sent out with where each piece stands. Settings open in a
+ * ring, the 软件与模型 button), then the work it has sent out with where each piece stands. Settings open in a
  * dialog from here (#15598). MOSS has no project access to show: it always runs with full access (#15951).
  * Emits `open-room` with a room id when a row is chosen.
  */
@@ -31,11 +32,8 @@ const status = computed(() => {
 // Which of MOSS's windows this rail belongs to (§12.1): its settings are that window's own.
 const kind = computed(() => view.value.room?.system_kind);
 const settings_window = computed(() => kind.value === "steward_private" ? "private" : kind.value === "steward_group" ? moss_window_key(view.value.room) : "");
-// 换个新脑子 is rare and weighty, so it waits in the row's menu; it acts on this window's own session
-// and software, the same in all three windows (#16489).
-const more_items = computed(() => [[
-  { label: t("换个新脑子"), icon: "i-lucide-brain", disabled: !software.value || renewing.value, onSelect: () => { renew_confirm.value = true; } },
-]]);
+// 软件与模型 on the row itself (#17383): switch software or model, or start a fresh session, for this window.
+const choosing = ref(false);
 
 async function load() {
   try { settings.value = (await bridge.local_request("steward", {})).settings; }
@@ -62,20 +60,6 @@ const software = computed(() => {
     setup: [value.model || t("软件默认模型"), value.effort].filter(Boolean).join(" · ") };
 });
 
-
-// A fresh session for the same software and model, by the user's hand only (#15576): the room, its record and settings stay.
-const renew_confirm = ref(false);
-const renewing = ref(false);
-async function renew() {
-  if (renewing.value) return;
-  renewing.value = true;
-  try {
-    const status = await bridge.local_request("steward-renew", settings_window.value ? { window: settings_window.value } : {});
-    if (status?.busy) bridge.notify("warning", t("MOSS 正在工作，空闲后再换"));
-    else bridge.notify("info", t("MOSS 已开始新会话"));
-  } catch (error) { bridge.notify("error", error.message); }
-  finally { renewing.value = false; }
-}
 
 // The work MOSS sent out: rooms it created and rooms it delegated to, one row each, waiting on the user first.
 // The site lists them with each room's latest delegation (`steward-work`, #15610); a site without that list leaves the
@@ -156,9 +140,7 @@ const loaded_work = computed(() => {
           </div>
           <div class="pb-member-status" :class="`is-${status.tone}`"><span class="pb-dot"></span><span class="pb-member-status-text" role="status">{{ status.label }}</span><ContextMeter :usage="moss_usage" mode="row" class="pb-member-usage" /></div>
         </div>
-        <UDropdownMenu :items="more_items" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
-          <UButton icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :title="t('更多')" :aria-label="t('更多')" :loading="renewing" />
-        </UDropdownMenu>
+        <UButton icon="i-lucide-arrow-left-right" size="xs" color="neutral" variant="ghost" :title="t('软件与模型')" :aria-label="t('软件与模型')" :disabled="!settings" @click="choosing = true" />
       </div>
     </section>
     <section class="pb-section moss-work" :aria-label="t('派出的工作')">
@@ -178,7 +160,7 @@ const loaded_work = computed(() => {
     </section>
     <ConfirmDialog :open="Boolean(archive_target)" :title="t('存档「{name}」', { name: archive_target?.title || '' })" :description="t('存档后房间移入已存档列表，记录保留，可随时恢复。')"
       :confirm-label="t('存档')" @update:open="!$event && (archive_target = null)" @confirm="archive_room" />
-    <ConfirmDialog v-model:open="renew_confirm" :title="t('换个新脑子')" :description="t('MOSS 会用同一个软件和模型开始新的会话，当前会话的上下文会清掉；房间记录、职责和配置都保留。')" :confirm-label="t('换新会话')" @confirm="renew" />
+    <MossSoftwareDialog v-model:open="choosing" @saved="load" />
   </div>
 </template>
 

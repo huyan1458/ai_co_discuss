@@ -83,7 +83,7 @@ function time_of(room) {
 
 const cards = computed(() => [
   { key: "main", kind: "main", room: main_room.value, name: t("主理人"), icon: moss_avatar(main_room.value).src },
-  { key: "private", kind: "private", room: private_room.value, name: t("私聊"), icon: "i-lucide-message-circle",
+  { key: "private", kind: "private", room: private_room.value, name: t("私信"), icon: "i-lucide-message-circle",
     muted: channel_bound.value === false, note: channel_bound.value === false ? t("还没有绑定聊天渠道") : !private_room.value ? t("还没有消息") : "" },
   // A group being turned on shows at once, ahead of the others, until its window's room arrives (UI first, #16110).
   ...[...joining.entries()].filter(([key]) => !groups.value.some(({ room }) => moss_window_key(room) === key))
@@ -186,12 +186,12 @@ async function join({ channel, group, settings, introduce }) {
     </ul>
   </nav>
   <MossJoinGroup v-model:open="add_open" @confirm="join" @notify-settings="emit('notify-settings')" />
-  <UModal v-model:open="private_help" :title="t('私聊')" :ui="{ content: 'glass-panel studio-modal channel-folder-modal', body: 'dialog-body' }">
+  <UModal v-model:open="private_help" :title="t('私信')" :ui="{ content: 'glass-panel studio-modal channel-folder-modal', body: 'dialog-body' }">
     <template #body>
       <div class="moss-private-help">
-        <p>{{ t("你在微信、QQ 等聊天渠道里私聊 MOSS 的消息，都汇到这个窗口；它和主理人的对话、记忆互不相通。") }}</p>
-        <p v-if="channel_bound === false">{{ t("还没有绑定聊天渠道。在“设置 → 通知”里绑定后，就能在手机上私聊 MOSS。") }}</p>
-        <p v-else>{{ t("在已绑定的聊天渠道里给 MOSS 发一条消息，私聊记录就会出现在这里。") }}</p>
+        <p>{{ t("你在微信、QQ 等聊天渠道里发给 MOSS 的私信，都汇到这个窗口；它和主理人的对话、记忆互不相通。") }}</p>
+        <p v-if="channel_bound === false">{{ t("还没有绑定聊天渠道。在“设置 → 通知”里绑定后，就能在手机上给 MOSS 发私信。") }}</p>
+        <p v-else>{{ t("在已绑定的聊天渠道里给 MOSS 发一条私信，就会出现在这里。") }}</p>
         <UButton v-if="channel_bound === false" :label="t('去绑定聊天渠道')" icon="i-lucide-settings" @click="private_help = false; emit('notify-settings')" />
       </div>
     </template>

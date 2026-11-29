@@ -240,7 +240,7 @@ test('window memory follows the live owner request and survives replacing the gr
   assert.match(JSON.parse(readFileSync(guest.task.task_path, 'utf8')).instructions, /房主本人明确要求记住|owner explicitly asks you to remember/);
   assert.equal((await steward_task_memory(home, guest.task.access_path, 'view')).text, 'group keeps this');
   await assert.rejects(steward_task_memory(home, guest.task.access_path, 'append', { text: 'no' }), /房主本人|owner/);
-  const reply = await api(config, '/messages', { author: member.name, execution_id: guest.execution.id, text: 'handled', silent: true,
+  const reply = await api(config, '/messages', { author: member.name, execution_id: guest.execution.id, text: 'handled',
     submission_id: 'group-memory-first' }, config.members[member.name].token);
   await flush_moss_group(home, { config, channel, request: api, log: error => assert.fail(error) }, await api(config, ''));
   assert.ok(reply.message.id);
@@ -395,7 +395,17 @@ test('a MOSS group private chat waits for the public turn and only answers in pr
       task.on_exit();
       return { session_id: 'private-session' };
     });
-    await api(config, '/messages', { author: member.name, execution_id: execution.id, text: '公开回复', submission_id: 'public-answer' }, config.members[member.name].token);
+    const channel_call = async (suffix, body) => {
+      const response = await fetch(config.site + '/api/rooms/' + config.room + '/channel-sends' + suffix, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Discussion-Token': config.token,
+          'X-Acting-Member-Token': config.members[member.name].token }, body: JSON.stringify(body) });
+      const result = await response.json();
+      assert.ok(response.ok, JSON.stringify(result));
+      return result;
+    };
+    const args = { execution_id: execution.id, target: { channel: channel.id, chat_id: '7' } };
+    const { ticket } = await channel_call('/ticket', args);
+    await channel_call('', { ...args, ticket, text: '公开回复', submission_id: 'public-answer' });
     await flush_moss_group(home, ops, await api(config, ''));
     assert.equal(sent.length, 1);
     await runner.run_chats((await inbox()).members);
@@ -442,7 +452,7 @@ test('a returned delegation quotes its original group request once without spend
   const config = moss_windows(home)[key];
   save_moss_window(home, key, { ...config, pending: { 50: { platform_id: 'original-qq-message', delegated: true } } });
   const request = ops.request;
-  ops.request = async (...args) => args[1] === '/messages/51' ? { text: 'Finished the delegated task' } : request(...args);
+  ops.request = async (...args) => args[1] === '/messages/51' ? { channel_out: { channel: 'fake', state: 'pending' }, text: 'Finished the delegated task' } : request(...args);
   const room = { free: { requests: [{ message_id: 50, purpose: 'notice', answer_id: 51 }] } };
   await flush_moss_group(home, ops, room);
   await flush_moss_group(home, ops, room);
@@ -508,9 +518,9 @@ test('private approval belongs to its owner; group output is quoted, text-only, 
   await route_moss_group(home, ops, event('impostor', { owner_notice: true }));
   await route_moss_group(home, ops, event('owner', { owner_notice: true, owner: true, sender: { id: 'owner', name: '同名' } }));
   assert.deepEqual(requests, [receipts.get('owner').id]);
-  const answer = { id: 51, text: `${ops.config.site} ${'答'.repeat(550)}` };
+  const answer = { channel_out: { channel: 'fake', state: 'pending' }, id: 51, text: `${ops.config.site} ${'答'.repeat(550)}` };
   const request = ops.request;
-  ops.request = (_, path, payload) => path === '/messages/51' ? answer : request(_, path, payload);
+  ops.request = (_, path, payload) => ['/messages/51', '/messages/52'].includes(path) ? answer : request(_, path, payload);
   ops.scheduler = null;
   const room = { free: { requests: [{ message_id: requests[0], answer_id: 51 }] } };
   await flush_moss_group(home, ops, room);
@@ -519,7 +529,7 @@ test('private approval belongs to its owner; group output is quoted, text-only, 
   assert.match(sent[2].text, /已截断|Truncated/);
   await route_moss_group(home, ops, event('retry'));
   ops.channel.deliver = async () => { throw new Error('unknown provider receipt'); };
-  room.free.requests = [{ message_id: requests[1], answer_id: 51 }];
+  room.free.requests = [{ message_id: requests[1], answer_id: 52 }];
   await flush_moss_group(home, ops, room);
   await flush_moss_group(home, ops, room);
   assert.equal(errors.filter(text => text.includes('unknown provider receipt')).length, 1);
@@ -542,10 +552,10 @@ test('group outbound attachments use channel capabilities, keep public links, an
   };
   const image = { id: 'image', file_name: 'a.png', size: 3, content_type: 'image/png' };
   const file = { id: 'file', file_name: 'b.txt', size: 3, content_type: 'text/plain' };
-  const answer = { text: 'https://public.test/demo [房间](http://site.test/?moss=1)', attachments: [image, file, { ...file, size: 6, id: 'oversize' }] };
+  const answer = { channel_out: { channel: 'fake', state: 'pending' }, text: 'https://public.test/demo [房间](http://site.test/?moss=1)', attachments: [image, file, { ...file, size: 6, id: 'oversize' }] };
   const request = ops.request;
-  ops.request = (config, path, payload) => path === '/messages/61' ? answer : request(config, path, payload);
-  const view = () => ({ free: { requests: [{ message_id: requests.at(-1), answer_id: 61 }] } });
+  ops.request = (config, path, payload) => ['/messages/61', '/messages/62'].includes(path) ? answer : request(config, path, payload);
+  const view = () => ({ free: { requests: [{ message_id: requests.at(-1), answer_id: requests.length === 1 ? 61 : 62 }] } });
   await flush_moss_group(home, ops, view());
   assert.deepEqual(delivered, [{ name: 'a.png', type: 'image', body: 'abc', reply_to: 'media' },
     { name: 'b.txt', type: 'file', body: 'abc', reply_to: 'media' }]);
@@ -602,7 +612,7 @@ test('only one request runs per group and a reply deemed obsolete stays in the w
   const check = [];
   ops.check_output = async (...args) => { check.push(args[2]); return { action: 'note', send: false }; };
   const request = ops.request;
-  ops.request = (config, path, payload) => path === '/messages/41' ? { id: 41, text: '旧答案' }
+  ops.request = (config, path, payload) => path === '/messages/41' ? { channel_out: { channel: 'fake', state: 'pending' }, id: 41, text: '旧答案' }
     : path.startsWith('/messages?after=') ? { messages: [receipts.get('second')] } : request(config, path, payload);
   await flush_moss_group(home, ops, { free: { requests: [{ message_id: requests[0], answer_id: 41 }] } });
   assert.equal(check.length, 1);
@@ -618,7 +628,7 @@ test('window habits are scoped, and API groups have no cross-room, command or fi
   assert.equal(moss_window_habits(settings, 'fake:8').habit, '默认群');
   const tools = participant_tools({ tool_lockdown: true, role: 'member', silent_answer: true,
     allowed_room_tools: ['read_room', 'read_messages', 'read_message', 'read_question', 'ask_question', 'submit_chat'] });
-  assert.ok(tools.find(item => item.name === 'submit_chat').parameters.properties.silent);
+  assert.equal(tools.find(item => item.name === 'submit_chat').parameters.properties.silent, undefined);
   assert.ok(tools.every(item => !item.parameters.properties.room && !/command|file|repo/.test(item.name)));
 });
 

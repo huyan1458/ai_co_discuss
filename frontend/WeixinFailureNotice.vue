@@ -21,7 +21,7 @@ const waiting = computed(() => (props.room.free?.questions || []).some(question 
 async function read() {
   try {
     const { channels } = await bridge.local_request("notify", {});
-    failures.value = channels.filter(item => item.bound && item.last_failure).map(item => ({ id: item.id, label: item.label,
+    failures.value = channels.filter(item => item.bound && item.enabled && item.last_failure).map(item => ({ id: item.id, label: item.label,
       text: item.id === "weixin" ? weixin_failure_text(item.last_failure) : item.last_failure.message }));
   } catch {
     // Without the local service there is no channel to report on.
@@ -47,6 +47,6 @@ onBeforeUnmount(() => clearInterval(timer));
 </template>
 
 <style scoped>
-.weixin-failure-notice { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 8px; padding: 6px 14px; border: 1px dashed var(--ui-border-accented); border-radius: 8px; color: var(--ui-text-muted); font-size: 12px; line-height: 1.5; }
+.weixin-failure-notice { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 8px; padding: 6px 14px; border: 1px dashed var(--ui-border-accented); border-radius: 8px; background: var(--channel-glass-bg, var(--channel-topbar-bg)); -webkit-backdrop-filter: var(--channel-glass-filter); backdrop-filter: var(--channel-glass-filter); color: var(--ui-text-muted); font-size: 12px; line-height: 1.5; }
 .weixin-failure-notice > :first-child { flex-shrink: 0; margin-top: 2px; color: var(--ui-warning); }
 </style>

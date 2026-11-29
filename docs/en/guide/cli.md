@@ -75,6 +75,7 @@ Used by room AI members or locally from the terminal to build custom share-card 
 
 - `codiscuss steward status` shows the [platform steward](steward.md) conversation, settings, and skill availability.
 - `codiscuss steward settings --help` lists options for software, model, effort, working directory, and allowed skills.
+- `codiscuss steward duty add --text "Report how yesterday's runs went" --at 09:00 [--weekdays 1,3] [--deliver channel|window]` gives MOSS a scheduled duty: `--at` is a time on the computer running MOSS; `--weekdays` uses 0–6 for Sunday to Saturday and means every day when left out; `--deliver channel` sends the result to your message channel and `window` keeps it in the Steward window, with `channel` the default once a channel is linked. Without `--at`, the duty reminds you from room state. `codiscuss steward duty list` lists duties and `codiscuss steward duty remove --id ID` deletes one.
 - `codiscuss steward ask share-card --room ROOM` requests a share card for a room. View the result in the steward conversation.
 - `codiscuss steward ask discuss-report --room ROOM --note "Include the specified messages and save to the specified local folder"` requests a report on an existing discussion.
 - `codiscuss steward ask codiscuss-draft-cleanup --note "Inspect drafts only; do not delete"` requests a local draft inventory. The service must still be able to dispatch steward tasks.

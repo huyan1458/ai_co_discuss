@@ -1,15 +1,12 @@
 <script setup>
 /**
  * "加入群" (Fable #16041, user #16110): put MOSS in a chat group in two steps of one dialog. Step 1 picks a group MOSS's
- * account is already in (searchable, refreshable, groups already on marked); step 2 shows the group's settings with
- * their defaults (the same `MossGroupFields` as a group's own settings), whether the owner is in that group, and an
- * unticked "say a word of introduction". Emits `confirm` with `{channel, group, settings, introduce}` and closes; the
+ * account is already in (searchable, refreshable, groups already on marked); step 2 is the least a start needs (user
+ * #17368): an optional line about the group, whether the owner is in that group, and an unticked "say a word of
+ * introduction"; every other setting keeps its default and is changed on the group window's 房间 page. Emits `confirm` with `{channel, group, settings, introduce}` and closes; the
  * caller turns the group on and shows its card at once. Emits `notify-settings` when a chat channel has to be bound first.
  */
 import { computed, inject, ref, watch } from "vue";
-import { adapter_profile } from "../runner/adapters/profiles.mjs";
-import HelpTip from "./HelpTip.vue";
-import MossGroupFields from "./MossGroupFields.vue";
 import { load_moss_local, moss_local, window_changes } from "./moss.js";
 import { t } from "./i18n.js";
 
@@ -17,6 +14,7 @@ const open = defineModel("open", { type: Boolean, default: false });
 const emit = defineEmits(["confirm", "notify-settings"]);
 const { view, bridge } = inject("discussion");
 const SKELETON_ROWS = 3;
+const ABOUT_LIMIT = 500;
 
 const step = ref(1);
 // The groups come from the list shared with the window list (#17306): shown at once from what was last read, refreshed
@@ -28,7 +26,6 @@ const query = ref("");
 const chosen = ref(null);
 const draft = ref({});
 const introduce = ref(false);
-const steward = ref(null);
 
 const group_channels = computed(() => (channels.value || []).filter((item) => item.capabilities?.groups));
 const bound_channels = computed(() => group_channels.value.filter((item) => item.ready));
@@ -38,14 +35,9 @@ const scheduler_ready = computed(() => {
   const scheduler = view.value.launch.scheduler || {};
   return Boolean(scheduler.enabled && scheduler.provider && scheduler.model && scheduler.api_key_ref);
 });
-const adapter = computed(() => steward.value?.settings?.adapter || "");
-const platform = computed(() => adapter_profile(adapter.value)?.platform || (adapter.value ? bridge.platform_of(adapter.value) : ""));
 
-/** Read the channels and every group MOSS's account is in again, and MOSS's own settings (its software, group skills). */
-function load() {
-  load_moss_local(bridge);
-  bridge.local_request("steward", {}).then((status) => { steward.value = status; }).catch(() => { /* Step 2 falls back to 主理人's software. */ });
-}
+/** Read the channels and every group MOSS's account is in again. */
+function load() { load_moss_local(bridge); }
 watch(open, (value) => {
   if (!value) return;
   step.value = 1; chosen.value = null; query.value = ""; introduce.value = false; draft.value = {};
@@ -76,7 +68,7 @@ function set_draft(patch) {
 </script>
 
 <template>
-  <UModal v-model:open="open" :title="step === 1 ? t('加入群') : t('MOSS 在「{name}」里能做什么', { name: chosen?.title || chosen?.id || '' })"
+  <UModal v-model:open="open" :title="step === 1 ? t('加入群') : t('让 MOSS 进入「{name}」', { name: chosen?.title || chosen?.id || '' })"
     :ui="{ content: 'glass-panel studio-modal moss-settings-modal moss-join-modal', body: 'dialog-body' }">
     <template #body>
       <div class="moss-join">
@@ -116,14 +108,18 @@ function set_draft(patch) {
         </template>
         <template v-else-if="chosen">
           <p class="moss-join-note">{{ scheduler_ready ? t("它会自己判断哪些话是对它说的，其余只记下不回应。") : t("没有配置智能调度：只有 @ 它时才会回应。") }}</p>
-          <p v-if="chosen.owner_in_group === false" class="moss-join-note is-warn">{{ t("你自己的 QQ 号不在这个群里：拿不准的事没法在群里问你，会改发到私聊。") }}</p>
-          <MossGroupFields :value="draft" :adapter="adapter" :platform="platform" :skills="steward?.group_skills || []" @update="set_draft" />
+          <p v-if="chosen.owner_in_group === false" class="moss-join-note is-warn">{{ t("你自己的 QQ 号不在这个群里：拿不准的事没法在群里问你，会改发私信给你。") }}</p>
+          <!-- Only what turning it on needs (user #17368): one optional line about the group; every other setting keeps its
+               default and is changed later on the group window's 房间 page. -->
+          <UFormField :label="t('群说明（可不填）')" :description="t('这个群是什么群、里面是谁、MOSS 在这里的角色、可以答应什么。')">
+            <UTextarea :model-value="draft.about || ''" :maxlength="ABOUT_LIMIT" :rows="2" autoresize :maxrows="5" class="w-full" @update:model-value="set_draft({ about: $event })" />
+          </UFormField>
           <UCheckbox v-model="introduce" :label="t('进群后说一句自我介绍')" :description="t('不勾时它安静地开始听，有人对它说话才回应。')" />
+          <p class="moss-join-note">{{ t("其余都用默认设置：说话方式、别人让它做事时怎么办、每天次数、可读目录、软件和技能。开启后在这个群的“房间”页里随时可改。") }}</p>
         </template>
         <div v-if="step === 2" class="moss-join-actions">
           <UButton icon="i-lucide-check" :label="t('开启')" @click="confirm" />
           <UButton color="neutral" variant="ghost" :label="t('上一步')" @click="step = 1" />
-          <HelpTip :text="t('之后点这个群的卡片，在右栏“设置”里随时可改，下一条消息起生效。')" />
         </div>
       </div>
     </template>

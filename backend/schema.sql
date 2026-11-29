@@ -230,6 +230,16 @@ CREATE TABLE IF NOT EXISTS external_message_sources (
     owner INTEGER NOT NULL CHECK(owner IN (0,1)),
     UNIQUE(room_id,platform_message_id)
 );
+CREATE TABLE IF NOT EXISTS moss_send_tickets (
+    execution_id INTEGER PRIMARY KEY REFERENCES member_executions(id) ON DELETE CASCADE,
+    ticket TEXT NOT NULL, target TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS moss_channel_out (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    channel TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+    platform_ids TEXT NOT NULL DEFAULT '[]'
+);
 -- A private answer that the group-window runner records but does not deliver to the group.
 CREATE TABLE IF NOT EXISTS moss_silent_answers (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
@@ -239,6 +249,9 @@ CREATE TABLE IF NOT EXISTS moss_silent_answers (
 CREATE TABLE IF NOT EXISTS message_relays (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     source_room_id TEXT NOT NULL,
+    chain TEXT NOT NULL DEFAULT '[]',
+    origin TEXT NOT NULL DEFAULT 'report',
+    speak INTEGER NOT NULL DEFAULT 0,
     expect TEXT NOT NULL DEFAULT 'reply',
     reply_to INTEGER,
     host TEXT NOT NULL,

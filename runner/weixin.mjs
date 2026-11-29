@@ -252,6 +252,7 @@ export function legacy_notices(home) {
  * channel is ready once the owner has messaged the bot since binding.
  */
 export const weixin_channel = {
+  send_guidance: { 'zh-CN': "微信按纯文本显示。用短段落和换行，链接贴网址，不用 Markdown 标题、表格、代码块、加粗或列表符号。", en: "WeChat displays plain text. Use short paragraphs and bare URLs. Avoid Markdown headings, tables, code fences, bold and list markers." },
   id: 'weixin',
   label: '微信',
   bound: home => Boolean(weixin_account(home)),

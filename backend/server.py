@@ -43,6 +43,8 @@ from .remote_launch import (COMMAND_WAIT_MAX, claim_machine_commands, finish_mac
 from .free_room import (active_members, add_member, after_free_message, after_proactive, authorize_free_write, check_answer, execution_action, free_view,
                         inbox, interrupt_for_message, interrupt_member, member_action, member_capability, member_values, migrate_free_tables, reserve_execution,
                         room_failure_wakes, room_quiet_checkins, save_room_access, view_execution, recent_executions, MAX_MESSAGE_ID)
+from . import moss_channel_sends
+from .free_room import relay_provenance
 from .free_room import ROOM_FAILURE_RESET_SQL, ROOM_WAITING_SINCE_SQL, STEWARD_SESSION_TEMPLATE, convert_suggestion, message_suggestions, replace_steward_member, save_suggestions, sync_participants
 from .free_room import account_quotas, quota_usage, report_quota
 from .free_room import HOST_WITHDRAW_RESULT, OWNER_INTERRUPT_RESULT, OWNER_REWIND_RESULT, OWNER_STOP_RESULT, observed_host_versions
@@ -221,7 +223,7 @@ LEGACY_DISCUSSION_SQL = (Path(__file__).resolve().parent / "migrations" / "drop_
 # and fields whose names look like credentials are replaced, so the log never holds a secret.
 API_LOG_TEXT = 2000
 API_LOG_PAYLOAD = 8000
-API_LOG_SECRET = re.compile(r"token|password|secret|api_?key|credential|authorization|^grant$", re.IGNORECASE)
+API_LOG_SECRET = re.compile(r"ticket|token|password|secret|api_?key|credential|authorization|^grant$", re.IGNORECASE)
 # Lease renewals and phase reports arrive every few seconds per execution; the timeline already keeps their content.
 API_LOG_QUIET_ACTIONS = ("renew", "segments")
 # A room's discussion phase: its open discussion's phase, its last discussion's end, or `discussing` before any discussion.
@@ -310,9 +312,12 @@ CASE WHEN messages.author='用户' THEN (
 ) END AS interjection_parent_id,
 EXISTS(SELECT 1 FROM proactive_messages p WHERE p.message_id=messages.id) AS proactive,
 EXISTS(SELECT 1 FROM moss_silent_answers s WHERE s.message_id=messages.id) AS silent,
+outbound.channel AS out_channel, outbound.state AS out_state,
 (SELECT f.source_id FROM execution_followups f WHERE f.execution_id=answered.execution_id) AS followup_of,
 EXISTS(SELECT 1 FROM execution_schedules s WHERE s.execution_id=answered.execution_id) AS scheduled,
 sent.target_room_id AS relay_sent_room, sent.host AS relay_sent_host, sent.target_message_id AS relay_sent_message_id,
+CASE WHEN sent.message_id IS NOT NULL THEN COALESCE(sent_relay.speak,json_extract(sent_queue.payload,'$.relay.speak'),0)
+     END AS relay_sent_speak,
 CASE WHEN report.message_id<>messages.id AND report.state IN ('','waiting','waiting_user') AND sent.state='replied'
      THEN 'delivered' ELSE sent.state END AS relay_sent_state, relay.expect AS relay_expect, relay.reply_to AS relay_reply_to,
  report.state AS relay_report_state, report.summary AS relay_report_summary, report.result_message_id AS relay_report_message_id,
@@ -320,7 +325,7 @@ CASE WHEN report.message_id<>messages.id AND report.state IN ('','waiting','wait
 sent.queued_id AS relay_sent_queued_id, sent.interrupted AS relay_sent_interrupted,
 (SELECT r.title FROM rooms r WHERE r.id=sent.target_room_id) AS relay_sent_title,
 (SELECT relation FROM room_links WHERE room_id=messages.room_id AND other_room_id=sent.target_room_id) AS relay_sent_relation,
-relay.source_room_id AS relay_room, relay.host AS relay_host,
+relay.chain AS relay_chain, relay.origin AS relay_origin, relay.speak AS relay_speak, relay.source_room_id AS relay_room, relay.host AS relay_host,
 COALESCE(NULLIF(relay.member,''),(SELECT name FROM room_members WHERE room_id=relay.source_room_id AND role='host' AND status='active')) AS relay_member,
 (SELECT relation FROM room_links WHERE room_id=messages.room_id AND other_room_id=relay.source_room_id) AS relay_relation,
 (SELECT l.other_room_id FROM room_links l WHERE l.message_id=messages.id) AS link_room,
@@ -330,8 +335,11 @@ COALESCE(NULLIF(relay.member,''),(SELECT name FROM room_members WHERE room_id=re
 CASE WHEN relay.message_id IS NOT NULL THEN (SELECT m.name FROM member_requests q JOIN room_members m ON m.id=q.member_id
     WHERE q.message_id=messages.id ORDER BY q.id LIMIT 1) END AS relay_to
 FROM messages LEFT JOIN message_details AS details ON details.message_id=messages.id
+LEFT JOIN moss_channel_out AS outbound ON outbound.message_id=messages.id
 LEFT JOIN (SELECT message_id,target_room_id,host,target_message_id,queued_id,interrupted,state FROM room_relay_sends) AS sent
     ON sent.message_id=messages.id
+LEFT JOIN message_relays AS sent_relay ON sent_relay.message_id=sent.target_message_id
+LEFT JOIN (SELECT id AS queue_id,payload FROM queued_messages) AS sent_queue ON sent_queue.queue_id=sent.queued_id
 LEFT JOIN moss_delegations AS report ON report.message_id=COALESCE(
     (SELECT message_id FROM moss_reworks WHERE root_message_id=messages.id ORDER BY message_id DESC LIMIT 1),messages.id)
 LEFT JOIN message_relays AS relay ON relay.message_id=messages.id
@@ -728,6 +736,10 @@ def init_database(database, seed=True):
                 connection.execute("ALTER TABLE message_relays ADD COLUMN member TEXT NOT NULL DEFAULT ''")
             connection.execute("DELETE FROM room_links WHERE relation='peer'")
             relay_columns = {row[1] for row in connection.execute("PRAGMA table_info(message_relays)")}
+            for name, definition in (("chain", "TEXT NOT NULL DEFAULT '[]'"), ("origin", "TEXT NOT NULL DEFAULT 'report'"),
+                                     ("speak", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in relay_columns:
+                    connection.execute(f"ALTER TABLE message_relays ADD COLUMN {name} {definition}")
             if "expect" not in relay_columns:
                 connection.execute("ALTER TABLE message_relays ADD COLUMN expect TEXT NOT NULL DEFAULT 'reply'")
             if "reply_to" not in relay_columns:
@@ -756,6 +768,9 @@ def init_database(database, seed=True):
                 connection.execute("ALTER TABLE room_directory ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
             if "system_kind" not in directory_columns:
                 connection.execute("ALTER TABLE room_directory ADD COLUMN system_kind TEXT NOT NULL DEFAULT ''")
+            connection.executemany("""UPDATE rooms SET title=? WHERE title=? AND id IN
+                (SELECT room_id FROM room_directory WHERE system_kind='steward_private')""",
+                (("MOSS 私信", "MOSS 私聊"), ("MOSS Direct messages", "MOSS private chat")))
             task_columns = {row[1] for row in connection.execute("PRAGMA table_info(moss_task_rooms)")}
             if "source_window_id" not in task_columns:
                 connection.execute("ALTER TABLE moss_task_rooms ADD COLUMN source_window_id TEXT REFERENCES rooms(id) ON DELETE SET NULL")
@@ -881,6 +896,11 @@ def require_room(connection, room_id):
     room["host_arrangements"] = host_arrangements(connection, room_id, room["scheduler_decisions"])
     room["cancelled_turns"] = cancelled_turns(connection, room_id)
     room["free"] = free_view(connection, room_id)
+    if room.get("system_kind") in ("steward", "steward_private", "steward_group"):
+        room["channel_pending"] = [dict(row) for row in connection.execute("""SELECT o.message_id,o.channel,
+            (SELECT MIN(q.message_id) FROM member_requests q WHERE q.answer_id=o.message_id) AS request_id
+            FROM moss_channel_out o JOIN messages m ON m.id=o.message_id WHERE m.room_id=? AND o.state='pending'
+            AND NOT EXISTS(SELECT 1 FROM message_withdrawals WHERE message_id=m.id) ORDER BY m.id""", (room_id,))]
     external_fields = {member["id"]: member.get("external") for member in room["free"]["members"] if member["access"] == "external"}
     for member in room["members"]:
         if member["id"] in external_fields:
@@ -2514,7 +2534,7 @@ def require_no_active_steward_private(connection):
     """Reject a second active private MOSS window and identify the existing room."""
     row = connection.execute("SELECT room_id FROM room_directory WHERE system_kind='steward_private' AND archived=0").fetchone()
     if row:
-        error = FileExistsError(Text('私聊窗口已存在'))
+        error = FileExistsError(Text('私信窗口已存在'))
         error.details = {"room_id": row["room_id"]}
         raise error
 
@@ -3012,6 +3032,12 @@ def renumbered_expected(expected, payload, previous):
 def message_with_attachments(connection, row):
     """Attach the published file list to an original message."""
     message = dict(row)
+    chain, origin, speak = (message.pop(key, None) for key in ("relay_chain", "relay_origin", "relay_speak"))
+    if origin:
+        message["relay_speak"] = bool(speak)
+        message["relay"] = {"chain": json.loads(chain), "origin": origin, "speak": bool(speak)}
+    if message.get("relay_sent_room"):
+        message["relay_sent_speak"] = bool(message["relay_sent_speak"])
     if message["source"] == "guest":
         origin = guest_origin(connection, message["id"])
         if origin:
@@ -3020,7 +3046,10 @@ def message_with_attachments(connection, row):
         origin = moss_window_messages.external_origin(connection, message["id"])
         if origin:
             message.update(external=origin, author_label=origin["sender_name"])
-    if message.pop("silent", False):
+    channel, state = message.pop("out_channel", None), message.pop("out_state", None)
+    if channel:
+        message["channel_out"] = {"channel": channel, "state": state}
+    if message.pop("silent", False) and not channel:
         message["silent"] = True
     if is_host_dispatch(connection, message["id"]):
         message["host_dispatch"] = True
@@ -3030,7 +3059,7 @@ def message_with_attachments(connection, row):
         return {**message, "text": "", "summary": "", "suggestions": [], "attachments": []}
     message["texts"] = load_texts(connection, "message", message["id"])
     template = message["texts"].get("trigger", {}).get("template")
-    if template in (STEWARD_PROACTIVE_TEMPLATE, STEWARD_SESSION_TEMPLATE):
+    if template in (STEWARD_PROACTIVE_TEMPLATE, STEWARD_SESSION_TEMPLATE, "steward_scheduled"):
         message["texts"]["template"] = template
     message["suggestions"] = message_suggestions(connection, message["id"])
     files = with_image_sizes(connection, connection.execute("SELECT * FROM attachments WHERE message_id=? ORDER BY position,id",
@@ -3910,7 +3939,7 @@ def wake_group_window(connection, room_id, payload):
 def append_free_message(connection, room, payload, actor):
     """Append a free-room message: the owner's creates requests, a member's completes its execution."""
     awaiting_user = awaiting_user_flag(payload, actor)
-    silent = payload.get("silent") is True
+    silent = actor != "用户" and payload.get("execution_id") is not None and room.get("system_kind") == "steward_group"
     if payload.get("kind") == "moderation":
         if any(payload.get(field) for field in ("next_review", "review_scope", "review_roster", "sequential", "loop", "parallel", "gates", "detach", "need_rounds", "keep_working")):
             raise ValueError(Text('主持说明不能声明评审授权、依次接力或申请轮数；请在派活时提交'))
@@ -4108,7 +4137,11 @@ def append_message(connection, room_id, payload, actor):
     message_values(payload)
     begin_write(connection)
     room = require_room(connection, room_id)
-    if payload.get("steward_proactive") is True:
+    relay = payload.get("relay")
+    if isinstance(relay, dict) and (room["system_kind"] == moss_window_messages.GROUP_KIND or
+                                    any(field in relay for field in ("speak", "origin", "chain"))):
+        raise PermissionError(Text("窗口传话须通过主持人传话接口"))
+    if payload.get("steward_proactive") is True or payload.get("steward_scheduled") is True:
         moss_window_messages.validate_message_flags(room, payload, actor)
         if "awaiting_user" in payload:
             raise ValueError(Text("awaiting_user 只能用于绑定执行的回答或主动发言"))
@@ -4121,22 +4154,28 @@ def append_steward_trigger(connection, room, payload, actor):
     if actor != "用户" or room["system_kind"] != "steward" or room["archived"]:
         raise PermissionError(Text("需要本房间的控制凭据"))
     room_id, submission = room["id"], payload["submission_id"]
+    scheduled = payload.get("steward_scheduled") is True
+    template = "steward_scheduled" if scheduled else STEWARD_PROACTIVE_TEMPLATE
+    if scheduled and (not isinstance(payload.get("duty_id"), str) or not payload["duty_id"] or
+                      payload.get("deliver") not in ("window", "channel")):
+        raise ValueError(Text("MOSS 职责或屏蔽记录参数无效"))
     old = connection.execute(f"{MESSAGE_QUERY} WHERE room_id=? AND submission_id=?", (room_id, room_id, submission)).fetchone()
     if old:
         message = message_with_attachments(connection, old)
         events = message["texts"].get("text", {}).get("params", {}).get("events", message["text"])
-        if message["texts"].get("template") != STEWARD_PROACTIVE_TEMPLATE or events != payload["text"]:
+        if message["texts"].get("template") != template or events != payload["text"]:
             raise FileExistsError(Text('这个提交编号已被另一条内容使用，请为新发言生成新编号'))
         return {"message": message, "duplicate": True}
     host = connection.execute("SELECT id FROM room_members WHERE room_id=? AND role='host' AND status='active'", (room_id,)).fetchone()
-    if not host or connection.execute("SELECT 1 FROM member_requests WHERE member_id=? AND status IN ('pending','delivering')", (host["id"],)).fetchone() or connection.execute(
-            "SELECT 1 FROM member_executions WHERE member_id=? AND status IN ('dispatched','started')", (host["id"],)).fetchone():
+    if not host or not scheduled and (connection.execute("SELECT 1 FROM member_requests WHERE member_id=? AND status IN ('pending','delivering')", (host["id"],)).fetchone() or connection.execute(
+            "SELECT 1 FROM member_executions WHERE member_id=? AND status IN ('dispatched','started')", (host["id"],)).fetchone()):
         return {"busy": True, "duplicate": True}
-    display = Text("主动汇报触发：{events}", events=payload["text"])
+    display = (Text("定时汇报：{events}", events=payload["text"], duty_id=payload["duty_id"], deliver=payload["deliver"])
+               if scheduled else Text("主动汇报触发：{events}", events=payload["text"]))
     message_id = connection.execute("INSERT INTO messages(room_id,author,text,source,submission_id,created_at) VALUES(?, '系统',?,'system',?,?)",
                                      (room_id, str(display), submission, utc_now())).lastrowid
     connection.execute("INSERT INTO message_details(message_id,kind,submitted_by) VALUES(?,'notice','系统')", (message_id,))
-    save_text(connection, "message", message_id, "trigger", Text(STEWARD_PROACTIVE_TEMPLATE))
+    save_text(connection, "message", message_id, "trigger", Text(template))
     save_text(connection, "message", message_id, "text", display)
     insert_request(connection, room_id, host["id"], message_id, message_id, "notice", "system")
     return {"message": get_message(connection, room_id, message_id), "duplicate": False}
@@ -4151,19 +4190,38 @@ def post_host_relay(connection, host, target, payload, execution_id):
     payload["text"] = message_values(payload)[1]
     begin_write(connection)
     source = connection.execute("SELECT system_kind FROM room_directory WHERE room_id=?", (room_id,)).fetchone()
+    chain, origin = relay_provenance(connection, room_id, host["id"], execution_id)
+    # A project child may ask for a decision on its active delegation and receive the answer there.
+    decision = source["system_kind"] == "" and incoming.get("expect") == "reply" and connection.execute("""
+        SELECT 1 FROM member_requests q JOIN room_relay_sends s ON s.target_message_id=q.chain_id
+        JOIN moss_delegations d ON d.message_id=s.message_id WHERE q.member_id=? AND q.execution_id=?
+        AND q.status='delivering' AND s.room_id=? AND s.target_room_id=?""", (host["id"], execution_id, target, room_id)).fetchone()
+    if target in chain and not incoming.get("reply_to") and not decision:
+        raise FileExistsError(Text("目标房间已在传话来源链上"))
+    if target in chain:
+        origin = "report"
+    incoming.update(chain=[*chain, target], origin=origin)
     if source["system_kind"] == moss_window_messages.GROUP_KIND and (
             payload.get("interrupt") is True or not moss_delegation.may_post_to(connection, room_id, target)):
         raise PermissionError(Text("群窗口只能给自己创建的委托房间传话，不能打断执行"))
     room = require_room(connection, target)
     if source["system_kind"] in ("steward", "steward_private"):
-        if room["system_kind"] or payload.get("interrupt") is True:
+        if room["system_kind"] == "steward" and source["system_kind"] == "steward_private" and incoming.get("expect", "reply") != "reply" and not incoming.get("reply_to"):
+            raise PermissionError(Text("向主理人转交须等待回复"))
+        if room["archived"] or payload.get("interrupt") is True:
             raise PermissionError(Text("MOSS 只能给项目房间的主持人留言，不能打断执行"))
         if not any(member["role"] == "host" for member in active_members(connection, target).values()):
             raise FileExistsError(Text("目标房间没有在场的主持人"))
+    if incoming.get("speak") and (origin != "owner" or room["system_kind"] != "steward_group" or
+                                  source["system_kind"] not in ("steward", "steward_private")):
+        raise PermissionError(Text("只有房主发起的任务可要求群窗口发言"))
+    if incoming.get("speak"):
+        moss_channel_sends.check_channel_execution(connection, room_id, host, execution_id, False)
     if delegation := moss_results.delegation_for_reply(connection, target, room_id, incoming.get("reply_to")):
         return post_moss_report(connection, host, payload, execution_id, delegation)
-    if room["system_kind"] == moss_window_messages.GROUP_KIND:
-        raise PermissionError(Text("只有已关联的群委托才能向群窗口回报"))
+    if room["system_kind"] in ("steward", "steward_private", "steward_group") and source["system_kind"] not in ("steward", "steward_private"):
+        if room["system_kind"] == "steward_group" or not (incoming.get("reply_to") or decision):
+            raise PermissionError(Text("只有已关联的群委托才能向群窗口回报"))
     request = connection.execute("""SELECT r.id,r.answer_id,m.submission_id,m.text,s.target_message_id,s.queued_id,s.interrupted FROM member_requests r
         JOIN message_relays relay ON relay.message_id=r.message_id
         LEFT JOIN messages m ON m.id=r.answer_id LEFT JOIN room_relay_sends s ON s.message_id=r.answer_id
@@ -4211,7 +4269,8 @@ def send_new_host_relay(connection, host, room, payload, execution_id):
     """Track new parent-to-child delegations and their decision relays."""
     source, target = host["room_id"], room["id"]
     expects_reply = payload["relay"].get("expect", "reply") == "reply"
-    if expects_reply and moss_results.is_child_delegation(connection, source, target):
+    window_dispatch = room["system_kind"] in ("steward", "steward_private", "steward_group") and not moss_results.is_child_delegation(connection, target, source) and not payload["relay"].get("reply_to")
+    if expects_reply and (window_dispatch or moss_results.is_child_delegation(connection, source, target)):
         return send_moss_delegation(connection, host, room, payload, execution_id)
     result = append_room_message(connection, room, payload, "用户")
     if expects_reply and moss_results.is_child_delegation(connection, target, source):
@@ -4256,6 +4315,8 @@ def post_moss_report(connection, host, payload, execution_id, delegation):
 
 def append_room_message(connection, room, payload, actor):
     """Append to a resolved room under the current write lock."""
+    if room["system_kind"] == moss_window_messages.GROUP_KIND and actor == "用户" and payload.get("relay"):
+        return append_free_message(connection, room, {**payload, "queue": True}, actor)
     moss_window_messages.validate_message_flags(room, payload, actor)
     if room["system_kind"] == moss_window_messages.GROUP_KIND and actor == "用户":
         return append_external_group_message(connection, room, payload)
@@ -5815,6 +5876,21 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return parts[3]
         return parts[1] if parts[:1] == ["r"] and len(parts) >= 2 else None
 
+    def can_read_lower_window(self, connection, parts, method, target_kind):
+        """Allow an active senior window to read a lower window's public room feed."""
+        if method != "GET" or not self.read_only_request() or self.headers.get(ACTING_MEMBER_HEADER):
+            return False
+        if parts[:2] != ["api", "rooms"] or not (len(parts) == 3 or
+                parts[3:] == ["messages"] or (len(parts) == 5 and parts[3] == "messages" and parts[4].isdigit())):
+            return False
+        hashed = token_hash(self.headers.get("X-Discussion-Token", ""))
+        allowed = {"steward"} if target_kind == "steward_private" else {"steward", "steward_private"}
+        rows = connection.execute("""SELECT d.system_kind FROM room_directory d JOIN room_members m ON m.room_id=d.room_id
+            WHERE d.archived=0 AND m.status='active' AND m.role='host' AND m.token_hash=?
+            UNION SELECT d.system_kind FROM room_directory d JOIN room_modes a ON a.room_id=d.room_id
+            WHERE d.archived=0 AND a.control_hash=?""", (hashed, hashed))
+        return any(row["system_kind"] in allowed for row in rows)
+
     def guard_private_window_access(self, connection, parts, method):
         """Keep private-chat records out of ordinary rooms and protect their direct room routes."""
         target = self.group_window_room(parts)
@@ -5831,12 +5907,12 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 WHERE a.control_hash IN ({placeholders}) AND d.system_kind='steward_private' LIMIT 1""",
                                                 (*hashes, *hashes)).fetchone() is not None
         if target_row and target_row["system_kind"] == "steward" and source_private:
-            raise PermissionError(Text("私聊窗口不能跨房读取主理人房间"))
+            raise PermissionError(Text("私信窗口不能跨房读取主理人房间"))
         if source_private and target is None and method == "GET" and parts == ["api", "search"]:
-            raise PermissionError(Text("私聊窗口不能读取全站搜索结果"))
+            raise PermissionError(Text("私信窗口不能读取全站搜索结果"))
         if not target_row:
             return
-        if target_row["system_kind"] != "steward_private":
+        if target_row["system_kind"] != "steward_private" or self.can_read_lower_window(connection, parts, method, "steward_private"):
             return
         explicit = bool(self.headers.get("X-Discussion-Token") or self.headers.get(ACTING_MEMBER_HEADER))
         if explicit:
@@ -5847,10 +5923,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                         AND role='host' AND status='active' LIMIT 1""", (target, *hashes, target, *hashes)).fetchone()
                 if authorized:
                     return
-            raise PermissionError(Text("私聊窗口需要房主或托管成员凭据"))
+            raise PermissionError(Text("私信窗口需要房主或托管成员凭据"))
         if self.bridged or self.local_visitor() or self.admin_session(connection):
             return
-        raise PermissionError(Text("私聊窗口需要房主或托管成员凭据"))
+        raise PermissionError(Text("私信窗口需要房主或托管成员凭据"))
 
     def private_window_credential(self, connection):
         """Whether either supplied room credential belongs to the private MOSS window."""
@@ -5905,6 +5981,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         directory = connection.execute("SELECT system_kind FROM room_directory WHERE room_id=?", (target,)).fetchone()
         if not directory or directory["system_kind"] != "steward_group":
             return
+        if self.can_read_lower_window(connection, parts, method, "steward_group"):
+            return
         token = self.headers.get("X-Discussion-Token", "")
         acting = self.headers.get(ACTING_MEMBER_HEADER, "")
         hashes = [token_hash(value) for value in (token, acting) if value]
@@ -5919,6 +5997,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 raise PermissionError(Text("其他房间成员凭据不能读取群窗口"))
             route = parts[3:] if parts[:2] == ["api", "rooms"] else []
             if acting:
+                if route[:1] == ["channel-sends"] and method == "POST":
+                    return  # The endpoint requires both credentials.
                 if self.is_group_host_relay(connection, target, route, method):
                     return
                 raise PermissionError(Text("群窗口成员凭据不能与房主凭据混用"))
@@ -6598,6 +6678,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if target == member["room_id"] and acting_token == token and member["active"]:
             if not (len(route) == 1 and route[0] in (*DIRECTORY_OPERATIONS, *ADMIN_OPERATIONS)):
                 return None  # Own-room member routes still enforce the normal member credential rules.
+        if target == member["room_id"] and route[:1] == ["channel-sends"] and member["active"]:
+            return None
         if target == member["room_id"] and route in (["host-room-post"], ["room-link"], ["room-relay-sent"], ["host-actions"]):
             self.read_payload()
             begin_write(connection)
@@ -6908,6 +6990,25 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if not 0 <= limit <= 100:
                 raise ValueError(Text("relay.limit 须为 0–100 的整数，0 表示不限"))
             return self.respond(list_links(connection, room_id, limit))
+        if parts[3:] == ["steward-schedule-skip"] and method == "POST":
+            begin_write(connection)
+            require_owner(connection, room_id, token)
+            if require_room(connection, room_id)["system_kind"] != "steward" or self.headers.get(ACTING_MEMBER_HEADER):
+                raise PermissionError(Text("需要本房间的控制凭据"))
+            payload = self.read_payload()
+            fields = {key: payload.get(key) for key in ("duty_id", "slot")}
+            if not all(isinstance(value, str) and 0 < len(value) <= 100 for value in fields.values()):
+                raise ValueError(Text("MOSS 职责或屏蔽记录参数无效"))
+            data = json.dumps(fields, sort_keys=True)
+            connection.execute("""INSERT INTO room_events(room_id,at,kind,data) SELECT ?,?,'steward_schedule_skipped',?
+                WHERE NOT EXISTS(SELECT 1 FROM room_events WHERE room_id=? AND kind='steward_schedule_skipped' AND data=?)""",
+                (room_id, int(time.time()*1000), data, room_id, data))
+            return self.respond({"skipped": True})
+        if parts[3:4] == ["channel-sends"] and method == "POST":
+            result, status = moss_channel_sends.channel_action(connection, require_room(connection, room_id), parts[4:],
+                self.read_payload(), (token, self.headers.get(ACTING_MEMBER_HEADER)), append_free_message, get_message)
+            connection.commit()
+            return self.respond(result, status)
         if parts[3:] == ["host-room-post"] and method == "POST":
             begin_write(connection)
             require_owner(connection, room_id, token)
@@ -6918,7 +7019,13 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 raise guest_error()
             body = self.read_payload()
             target = body.get("target_room_id")
-            relay = {key: body[key] for key in ("limit", "expect", "reply_to") if key in body}
+            relay = {key: body[key] for key in ("limit", "expect", "reply_to", "speak") if key in body}
+            window = connection.execute("SELECT channel,chat_id FROM moss_windows WHERE room_id=?", (target,)).fetchone()
+            if window and not relay.get("reply_to") and not moss_delegation.may_post_to(connection, target, room_id):
+                registry = self.server.service_home and self.server.service_home / "notify" / "moss-windows.json"
+                saved = json.loads(registry.read_text(encoding="utf-8-sig")) if registry and registry.exists() else {}
+                if not saved.get(f"{window['channel']}:{window['chat_id']}", {}).get("enabled"):
+                    raise FileExistsError(Text("群窗口尚未开启"))
             relay.update(room_id=room_id, member=host["name"], host=member_display_names(connection, room_id)[host["name"]])
             payload = dict(author="用户", text=body.get("text"), submission_id=body.get("submission_id"),
                            interrupt=body.get("interrupt", False), relay=relay)

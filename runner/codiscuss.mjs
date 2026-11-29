@@ -194,7 +194,7 @@ async function moss_window_guard(args) {
   const private_skill = window === 'private' && (['analytics', 'schema'].includes(command) ||
     (['execution', 'state'].includes(command) && sub === 'view') ||
     (command === 'share-card' && ['materials', 'render', 'help', '--help', '-h'].includes(sub)));
-  if (service_read || private_skill || ['help', '--help', '-h', 'status', 'list'].includes(command) ||
+  if ((command === 'channel' && sub === 'send') || service_read || private_skill || ['help', '--help', '-h', 'status', 'list'].includes(command) ||
       (command === 'steward' && (['help', '--help', '-h', 'status'].includes(sub) || (sub === 'settings' && args.length === 2))) ||
       (command === 'launch' && (status || room_control || ['help', '--help', '-h'].includes(sub))) ||
       ['room', 'message', 'attachment', 'question', 'turn', 'search', 'memory'].includes(command)) return;
@@ -213,6 +213,15 @@ async function main(args = process.argv.slice(2)) {
     (await import('./external_client.mjs')).lockdown_launch_guard(args.slice(1));
   }
   if (command === 'launch') return launch_main(args.slice(1));
+  if (command === 'channel' && args[1] === 'send') {
+    const { values } = parseArgs({ args: args.slice(2), options: { text: { type: 'string' },
+      'body-file': { type: 'string' }, attachment: { type: 'string', multiple: true }, ticket: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
+    if (values.help) return process.stdout.write(t('用法：codiscuss channel send --text 正文或 --body-file FILE [--ticket TICKET]。群窗口另支持 --attachment ID。') + '\n');
+    const { host_control } = await import('./discussion_launch.mjs');
+    const result = await host_control(service_home(), 'channel-send', { access_file: process.env.DISCUSS_ACCESS_FILE,
+      text: values.text, body_file: values['body-file'], ticket: values.ticket, attachments: values.attachment });
+    return process.stdout.write(JSON.stringify(result) + '\n');
+  }
   if (command === 'memory') {
     const { values, positionals } = parseArgs({ args: args.slice(1), allowPositionals: true, options: {
       text: { type: 'string' }, 'body-file': { type: 'string' }, 'access-file': { type: 'string' }, help: { type: 'boolean', short: 'h' },

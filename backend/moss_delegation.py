@@ -57,6 +57,16 @@ def delegation_source(connection, payload, owner, acting):
           AND (? IS NULL OR s.message_id=?) ORDER BY s.message_id DESC LIMIT 1""",
                                 (room_id, host["id"], execution, message, message)).fetchone()
     if not origin:
+        origin = connection.execute("""SELECT s.message_id FROM member_requests r
+            JOIN member_executions e ON e.id=r.execution_id AND e.member_id=r.member_id
+            JOIN message_relays s ON s.message_id IN (r.message_id,r.chain_id)
+            JOIN room_directory d ON d.room_id=s.source_room_id
+            LEFT JOIN message_withdrawals w ON w.message_id=s.message_id
+            WHERE r.room_id=? AND r.member_id=? AND r.execution_id=? AND r.status='delivering'
+              AND e.status IN ('dispatched','started') AND w.message_id IS NULL
+              AND d.system_kind IN ('steward','steward_private') AND (? IS NULL OR s.message_id=?)
+            ORDER BY s.message_id DESC LIMIT 1""", (room_id, host["id"], execution, message, message)).fetchone()
+    if not origin:
         raise PermissionError(Text("群委托来源须为本次执行中的群消息"))
     return {"source_window_id": room_id, "source_message_id": origin["message_id"], **dict(window), "host": host["name"]}
 

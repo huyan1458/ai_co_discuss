@@ -75,6 +75,7 @@
 
 - `codiscuss steward status` 查看[平台主理人](steward.md)的房间、设置与技能是否可用。
 - `codiscuss steward settings --help` 查看软件、模型、强度、工作目录与允许技能的设置选项。
+- `codiscuss steward duty add --text "汇报昨天的运行状态" --at 09:00 [--weekdays 1,3] [--deliver channel|window]` 给 MOSS 加一项定时职责：`--at` 是运行 MOSS 的电脑上的时间点；`--weekdays` 用 0–6 表示周日到周六，省略即每天；`--deliver channel` 把结果发到消息渠道，`window` 只留在主理人窗口，已绑定渠道时默认 `channel`。不带 `--at` 的是按房间状态提醒的职责。`codiscuss steward duty list` 列出职责，`codiscuss steward duty remove --id ID` 删除。
 - `codiscuss steward ask share-card --room ROOM` 为指定房间发起分享卡请求，结果在主理人对话中查看。
 - `codiscuss steward ask discuss-report --room ROOM --note "整理指定消息范围，保存到所指定的本机目录"` 为已有讨论生成报告。
 - `codiscuss steward ask codiscuss-draft-cleanup --note "盘点草稿，不删除"` 盘点本机草稿。服务必须仍能派发主理人任务。

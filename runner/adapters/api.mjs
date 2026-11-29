@@ -112,6 +112,13 @@ function role_tools(context) {
     tool('read_goal', '读取 Goal 的目标、状态、续跑次数、用时与是否空闲'),
     // With Pi's own tools (a writable member) its read/edit/write/bash replace our file tools and registered commands.
     ...repo_tools(context), ...(context.native_shell ? [] : [...file_tools(context.project), ...command_tools(context.commands, context.project)]), ...web_tools(context), ...image_tools(context.image)];
+  if (context.channel_send_access) tools.push(tool('channel_send', t('先读渠道发送要求，再带凭据提交回答。'),
+    { text: TEXT, ticket: TEXT, ...(context.moss_window_access ? { attachments: { type: 'array', items: TEXT } } : {}) }, ['text']));
+  if (context.moss_relay_access) tools.push(
+    tool('list_window_targets', t('列出本窗口可联系的窗口和关联房间。')),
+    tool('post_window_message', t('向目标窗口或项目传话。要求群里发言时使用 speak。'),
+      { room_id: TEXT, text: TEXT, submission_id: TEXT, expect: { type: 'string', enum: ['reply', 'none'] },
+        speak: { type: 'boolean' }, reply_to: { type: 'integer' } }, ['room_id', 'text', 'submission_id']));
   if (context.moss_window_access) tools.push(
     tool('create_task_room', '在当前群窗口内委派任务。使用稳定的 submission_id 重试。',
       { title: TEXT, text: TEXT, submission_id: TEXT }, ['title', 'text', 'submission_id']),
@@ -124,7 +131,6 @@ function role_tools(context) {
     tool('append_memory', t('追加本窗口记忆。群里只有房主本人的请求才能修改。'), { text: TEXT }, ['text']),
     tool('replace_memory', t('替换本窗口记忆。群里只有房主本人的请求才能修改。'), { text: TEXT }, ['text']));
   const answer = { text: { ...TEXT, maxLength: 32000 }, summary: { ...TEXT, maxLength: 1000 }, reply_to: NUMBER,
-    ...(context.silent_answer ? { silent: { type: 'boolean', description: '不向渠道发言。text 写给房主看的简短理由。' } } : {}),
     also_request_ids: { type: 'array', items: NUMBER, maxItems: 20, description: '执行中又排队给你、这条回答已一并交付的普通请求编号（read_execution 的 queued_requests），同时关闭；不相关的不要填' },
     ...(context.image ? { attachments: { type: 'array', maxItems: MAX_MESSAGE_ATTACHMENTS, items: TEXT,
       description: `要随回答发出的图片附件 ID，按顺序：本次生成的，或 task.unsent_images 里之前生成未发出的；不填则发出本次生成的全部图片（最多 ${MAX_MESSAGE_ATTACHMENTS} 张）` } } : {}) };
@@ -375,7 +381,6 @@ function write_action(context, name, args) {
   const proactive = context.role === 'host' && args.proactive === true;
   if (name === 'submit_chat') return with_stable_submission(context, name, { path: '/messages', body: {
     author: actor, submitted_by: actor, source: 'api', text: args.text, kind: 'chat',
-    ...(context.silent_answer && args.silent === true ? { silent: true } : {}),
     summary: args.summary, reply_to: args.reply_to, ...(proactive ? { proactive: true } : { execution_id: context.execution_id }),
     ...(!proactive && Array.isArray(args.also_request_ids) && args.also_request_ids.length ? { also_request_ids: args.also_request_ids } : {}),
     ...(args.attachment_ids?.length ? { attachment_ids: args.attachment_ids } : {}),
@@ -437,6 +442,17 @@ async function run_tool(context, call) {
   try { args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments || {}; }
   catch { return { result: { error: '工具参数必须为 JSON 对象' } }; }
   if (!args || typeof args !== 'object' || Array.isArray(args)) return { result: { error: '工具参数必须为 JSON 对象' } };
+  if (context.channel_send_access && call.name === 'channel_send') {
+    const { host_control } = await import('../discussion_launch.mjs');
+    return { result: await host_control(context.home, 'channel-send', { access_file: context.channel_send_access,
+      text: args.text, attachments: args.attachments, ticket: args.ticket }) };
+  }
+  if (context.moss_relay_access && ['list_window_targets', 'post_window_message'].includes(call.name)) {
+    const { host_control } = await import('../discussion_launch.mjs');
+    return { result: await host_control(context.home, call.name === 'list_window_targets' ? 'rooms' : 'room-post',
+      { access_file: context.moss_relay_access, room: args.room_id, text: args.text, submission_id: args.submission_id,
+        expect: args.expect, speak: args.speak === true, reply_to: args.reply_to }) };
+  }
   if (context.moss_window_access && ['view_memory', 'append_memory', 'replace_memory'].includes(call.name)) {
     const { steward_task_memory } = await import('../discussion_launch.mjs');
     try { return { result: await steward_task_memory(context.home, context.moss_window_access, call.name.split('_')[0], { text: args.text }) }; }

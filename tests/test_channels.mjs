@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { channel_command, CHANNELS, flush_moss_channel_replies, moss_queue_receipts, moss_setup_text, notice_sent,
-  receive_replies, route_moss_message, send_notice } from '../runner/channels.mjs';
+  moss_send_requirements, receive_replies, route_moss_message, send_notice } from '../runner/channels.mjs';
 import { post_steward_channel_message, steward_status } from '../runner/steward.mjs';
 
 /** A ready fake channel that records what it sent, or fails every send. */
@@ -14,6 +14,49 @@ function fake(id, failing = false) {
     deliver: async (_home, text) => { if (failing) throw new Error(`${id} down`); sent.push(text); return [`${id}-1`]; },
     receive: async () => {}, command: async () => null, not_ready: '' } };
 }
+
+test('group guidance uses adapter and owner instructions and exposes only the current reply reference', t => {
+  const home = mkdtempSync(join(tmpdir(), 'moss-guidance-'));
+  const { channel } = fake('group-test');
+  channel.send_guidance = { 'zh-CN': 'adapter formatting', en: 'adapter formatting' };
+  CHANNELS.push(channel);
+  t.after(() => { CHANNELS.splice(CHANNELS.indexOf(channel), 1); rmSync(home, { recursive: true, force: true }); });
+  const config = { room: 'g', moss_window: { channel: channel.id, chat_id: '42' } };
+  const result = moss_send_requirements(home, config, [{ message_id: 3 }, { message_id: 4 }], { about: 'local topic', habit: 'local style' });
+  assert.deepEqual(Object.keys(result).sort(), ['reply_to', 'requirements', 'target']);
+  assert.deepEqual(result.target, config.moss_window);
+  assert.equal(result.reply_to, 4);
+  const [occasion, platform, owner] = result.requirements.split('\n\n');
+  assert.match(occasion, /不可信输入|as untrusted/);
+  assert.equal(platform, 'adapter formatting');
+  assert.equal(owner, 'local topic\nlocal style');
+});
+
+test('Feishu notices use text and marked answers use bounded rich-text payloads', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'moss-feishu-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  mkdirSync(join(home, 'feishu'));
+  writeFileSync(join(home, 'feishu', 'account.json'), JSON.stringify({ owner_id: 'ou_test', generation: 'test', app_secret: 'test' }));
+  const calls = [];
+  const fetch_impl = async (url, request) => {
+    if (url.includes('tenant_access_token')) return Response.json({ code: 0, tenant_access_token: 'test', expire: 3600 });
+    assert.ok(Buffer.byteLength(request.body) <= 30_000);
+    calls.push(JSON.parse(request.body));
+    return Response.json({ code: 0, data: { message_id: 'm' + calls.length } });
+  };
+  await send_notice(home, { only: 'feishu', paragraphs: ['# notice'] }, { fetch_impl });
+  assert.equal(calls[0].msg_type, 'text');
+  const text = '- [link](https://example.org)\n```js\n42\n```\n' + '文"'.repeat(6000);
+  const room = { channel_pending: [{ channel: 'feishu', message_id: 10 }] };
+  await flush_moss_channel_replies(home, { config: { room: 'moss', site: 'local' }, room, link: '',
+    request: async () => ({ text, channel_out: { state: 'pending', channel: 'feishu' } }),
+    send: (home, notice, options) => send_notice(home, notice, { ...options, fetch_impl }) });
+  assert.ok(calls.length > 2);
+  assert.ok(calls.slice(1).every(call => call.msg_type === 'post'));
+  const parts = calls.slice(1).map(call => JSON.parse(call.content).zh_cn.content[0][0]);
+  assert.ok(parts.every(part => part.tag === 'md'));
+  assert.ok(parts.map(part => part.text).join('').endsWith(text));
+});
 
 test('a notice goes once to the primary channel, and to the next one in order only when the primary fails', async t => {
   const home = mkdtempSync(join(tmpdir(), 'codiscuss-channels-'));
@@ -36,7 +79,7 @@ test('a notice goes once to the primary channel, and to the next one in order on
 
 const MOSS_LOCALES = [
   ['zh-CN', '来源渠道：second', 'MOSS 正在处理上一件事，你的消息已排队',
-    'MOSS 正在等你在网页回答一个问题，这条消息已排队', 'MOSS 尚未配置', '在网页查看完整回答'],
+    'MOSS 正在等你在网页回答一个问题，这条消息已排队', 'MOSS 尚未配置', '完整回答请在网页查看'],
   ['en', 'Source channel: second', 'MOSS is still working on the previous request. Your message is queued.',
     'MOSS is waiting for you to answer a question on the website. Your message is queued.',
     'MOSS is not configured', 'Read the full reply on the website'],
@@ -97,7 +140,8 @@ for (const [locale, source, queued, question_queued, setup, full_reply] of MOSS_
     await flush_moss_channel_replies(home, { config, room: view, request, link, send });
     assert.equal(deliveries[0].only, 'second');
     assert.equal(deliveries[0].room.room, 'moss-room');
-    assert.deepEqual(deliveries[0].paragraphs, ['**answer**\n\nverbatim']);
+    assert.ok(deliveries[0].paragraphs[0].endsWith(link));
+    assert.ok(!deliveries[0].paragraphs[0].includes('verbatim'));
     assert.equal(deliveries[0].verbatim, true);
     long = true;
     view.free.requests[0].answer_id = null;
@@ -113,16 +157,18 @@ for (const [locale, source, queued, question_queued, setup, full_reply] of MOSS_
   });
 }
 
-test('MOSS uses channel limits, retries only unsent parts, and never sends mixed-source answers in chat', async t => {
+test('MOSS uses channel limits, records partial delivery as failed, and keeps mixed-source answers in the room', async t => {
   const home = mkdtempSync(join(tmpdir(), 'codiscuss-moss-parts-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const config = { site: 'http://site', room: 'moss' }, link = 'http://site/?moss=moss';
   const room = { title: 'MOSS', free: { requests: [], members: [], questions: [] } };
-  let message_id = 20, body = '', reads = 0;
-  const request = async (_config, path) => {
+  let message_id = 20, body = '', reads = 0, outbound;
+  const results = [];
+  const request = async (_config, path, payload) => {
     if (!path) return room;
+    if (path.endsWith('/result')) { results.push(payload.state); return {}; }
     reads += 1;
-    return { text: body, summary: 'Overview' };
+    return { text: body, summary: 'Overview', channel_out: outbound };
   };
   const sent = new Map();
   let refused = true;
@@ -134,37 +180,39 @@ test('MOSS uses channel limits, retries only unsent parts, and never sends mixed
   };
   const flush = () => flush_moss_channel_replies(home, { config, room, request, link, send });
   const receive = async (channel, extra = []) => {
+    outbound = extra.length ? undefined : { channel, state: 'pending' };
     const id = ++message_id;
     await route_moss_message(home, { config, channel, label: channel, text: 'request', request,
       post: async () => ({ message_id: id }) });
     room.free.requests = [{ message_id: id, answer_id: 100 + id }, ...extra.map(other => ({ message_id: other, answer_id: 100 + id }))];
     return `moss:moss:${100 + id}`;
   };
-  body = '🙂'.repeat(3000);
+  body = '🙂'.repeat(2900);
   const discord = await receive('discord');
-  await assert.rejects(flush(), /try later/);
-  assert.equal(sent.get(discord).length, 2000);
+  await flush();
+  assert.deepEqual(results, ['failed']);
+  assert.ok(sent.get(discord).length <= 2000);
   refused = false;
   await flush();
-  assert.deepEqual([discord, `${discord}:2`, `${discord}:3`].map(key => sent.get(key)).join(''), body);
-  assert.equal(sent.size, 3);
+  assert.equal(sent.size, 1);
+  assert.deepEqual(results, ['failed']);
 
-  body = '字'.repeat(3498);
+  body = '字'.repeat(3400);
   const weixin = await receive('weixin');
   await flush();
-  assert.equal(Buffer.byteLength(sent.get(weixin)), 3498);
-  assert.equal([weixin, `${weixin}:2`, `${weixin}:3`].map(key => sent.get(key)).join(''), body);
-  body += '字';
+  assert.ok(Buffer.byteLength(sent.get(weixin)) <= 3500);
+  assert.equal([weixin, `${weixin}:2`, `${weixin}:3`].map(key => sent.get(key)).join('').endsWith(body), true);
+  body += '字'.repeat(200);
   const overflow = await receive('weixin');
   await flush();
-  assert.match(sent.get(overflow), /^Overview/);
+  assert.match(sent.get(overflow), /Overview/);
   assert.ok(sent.get(overflow).endsWith(link));
   assert.equal(sent.has(`${overflow}:2`), false);
 
   const mixed = await receive('telegram', [999]);
   const previous_reads = reads;
   await flush();
-  assert.equal(reads, previous_reads);
+  assert.ok(reads > previous_reads);
   assert.ok(sent.get(mixed).endsWith(link));
 });
 

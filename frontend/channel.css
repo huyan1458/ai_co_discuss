@@ -832,7 +832,8 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-run-separator, .channel-run-elapsed { color: var(--ui-text-dimmed); font-size: 12px; white-space: pre; }
 /* The answer's tokens sit in the same 12px line as its steps and time, on their baseline; a taller touch target would
    push the line apart (#17238). */
-.channel-execution-notes .token-usage { min-height: 0; font-size: 12px; line-height: inherit; vertical-align: baseline; }
+.channel-execution-notes .token-usage { min-height: 0; font-size: 12px; line-height: inherit; vertical-align: baseline; align-items: baseline; }
+.channel-execution-notes .token-usage .iconify { align-self: center; }
 .channel-message-model { display: inline-flex; flex-wrap: nowrap; column-gap: 0; min-width: 0; white-space: nowrap; color: var(--ui-text-toned); }
 .channel-model-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
 .channel-model-effort { flex: none; white-space: pre; }

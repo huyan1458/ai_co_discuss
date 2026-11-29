@@ -73,18 +73,19 @@ LAYOUT_AFTER_SQL = f"""COALESCE((SELECT MAX(l.after_message_id) FROM member_requ
 # time (including `host_failed:<id>` wake-ups, so the failed card stays visible and the wake-up follows below it).
 LAYOUT_AT_SQL = "(SELECT created_at FROM member_executions WHERE id=r.execution_id)"
 # Rounds used and the owner's additions in the room's recent chains, for "第 2/3 轮"; parameter: the room.
-# A round is a host dispatch (a batch) or a continue the host asked for (`free_host_wakes` with a `continue:` key); a
-# relay's later steps in the same pass (`free_relay_steps`) ride on its first, so a whole pass is one round.
+# A round is a host dispatch, a host-requested continue or an idle check-in. A relay's later steps in the same pass
+# (`free_relay_steps`) ride on its first, so a whole pass is one round.
 CHAIN_PROGRESS_SQL = """SELECT b.chain_id,COUNT(*) AS used,COALESCE((SELECT h.extra_rounds FROM free_chain_holds h
     WHERE h.room_id=b.room_id AND h.chain_id=b.chain_id),0) AS extra
     FROM (SELECT room_id,chain_id FROM free_batches f WHERE NOT EXISTS(SELECT 1 FROM free_relay_steps s
         WHERE s.room_id=f.room_id AND s.batch_id=f.batch_id)
-        UNION ALL SELECT room_id,chain_id FROM free_host_wakes WHERE key LIKE 'continue:%') b
+        UNION ALL SELECT room_id,chain_id FROM free_host_wakes WHERE key LIKE 'continue:%' OR key LIKE 'checkin:idle:%') b
     WHERE b.room_id=?
     GROUP BY b.chain_id ORDER BY b.chain_id DESC LIMIT 10"""
 CHAIN_USED_SQL = """SELECT (SELECT COUNT(*) FROM free_batches f WHERE f.room_id=?1 AND f.chain_id=?2 AND NOT EXISTS(
         SELECT 1 FROM free_relay_steps s WHERE s.room_id=f.room_id AND s.batch_id=f.batch_id))
-    + (SELECT COUNT(*) FROM free_host_wakes WHERE room_id=?1 AND chain_id=?2 AND key LIKE 'continue:%')"""
+    + (SELECT COUNT(*) FROM free_host_wakes WHERE room_id=?1 AND chain_id=?2
+        AND (key LIKE 'continue:%' OR key LIKE 'checkin:idle:%'))"""
 TIMELINE_STATES = {"completed": "done", "failed": "failed", "cancelled": "cancelled"}
 TIMELINE_FREE_IDS = """SELECT id FROM member_executions WHERE room_id=?1 AND (?3=0 OR finished_at=0 OR finished_at>=?3)
     AND (?4=0 OR id<?4) ORDER BY id DESC LIMIT ?2"""
@@ -2149,7 +2150,7 @@ def set_chain_rounds(connection, room_id, token, payload):
 
 
 def continue_chain(connection, room_id, token, chain_id, payload):
-    """Owner lets a chain the round limit stopped run on: adds rounds and sends the dispatch the limit held back.
+    """Owner adds rounds to a chain stopped by the limit and sends any dispatch it held back.
 
     Bound to one known chain, so it takes no revision; a chain that is not stopped by its limit is refused.
     """
@@ -2196,13 +2197,13 @@ def hold_dispatch(connection, room_id, host, message_id, names, chain_id, handof
 def wake_host(connection, room_id, chain_id, text, key):
     """Hand something the program noticed to the host once: a visible notice with a host request (`notice`) on it.
 
-    Nothing happens without a present host or for a key already handed over; a continue (key `continue:`) also needs a
+    Nothing happens without a present host or for a key already handed over; a continue or an idle check-in needs a
     round left in its chain and costs one. When the host already has a request waiting to be delivered, the notice only
     joins the transcript: that delivery reads it as a new message, so the host is not woken twice. Returns whether a
     notice was written.
     """
     host = connection.execute("SELECT id FROM room_members WHERE room_id=? AND role='host' AND status='active'", (room_id,)).fetchone()
-    if not host or not chain_id or key.startswith(("continue:", "mention:")) and out_of_rounds(connection, room_id, chain_id):
+    if not host or not chain_id or key.startswith(("continue:", "checkin:idle:", "mention:")) and out_of_rounds(connection, room_id, chain_id):
         return False
     if connection.execute("SELECT 1 FROM free_host_wakes WHERE room_id=? AND key=?", (room_id, key)).fetchone():
         return False
@@ -3546,8 +3547,9 @@ def withdraw_dispatch(connection, room_id, token, message_id, execution_id=None)
 
 
 def set_host_checkin(connection, room_id, token, payload):
-    """The host (through the runner, owner credential) asks to be checked in on every `minutes` while work is in flight,
-    or turns it off. Bound to the chain of the host's running execution, so it must be set while the host works.
+    """Set or turn off periodic host check-ins through the runner with the owner credential.
+
+    Setting a check-in binds it to the chain of the host's current execution.
     """
     require_owner(connection, room_id, token)
     begin_write(connection)
@@ -3566,17 +3568,12 @@ def set_host_checkin(connection, room_id, token, payload):
     due_at = int(time.time()) + minutes * 60
     connection.execute("""INSERT INTO free_host_checkins (room_id,host_id,chain_id,interval_seconds,due_at) VALUES (?,?,?,?,?)
         ON CONFLICT(room_id) DO UPDATE SET host_id=excluded.host_id,chain_id=excluded.chain_id,
-        interval_seconds=excluded.interval_seconds,due_at=excluded.due_at,idle_notice=0""", (room_id, row["host_id"], row["chain_id"], minutes * 60, due_at))
+        interval_seconds=excluded.interval_seconds,due_at=excluded.due_at""", (room_id, row["host_id"], row["chain_id"], minutes * 60, due_at))
     return {"checkin": {"minutes": minutes, "due_at": due_at}}
 
 
 def fire_host_checkin(connection, room_id):
-    """Hand the host its timed check-in when due and work is still in flight; a changed host ends it.
-
-    Once the room goes idle the host gets one last check, as soon as it is free, asking whether the work is done or has a
-    next step; the check ends when the room is still idle after that. `idle_notice` holds that last check's message and
-    is cleared once work is in flight again, so each idle spell gets it once.
-    """
+    """Wake the host on schedule; idle check-ins spend a round and stop at the chain limit."""
     row = connection.execute("SELECT * FROM free_host_checkins WHERE room_id=?", (room_id,)).fetchone()
     now = int(time.time())
     if not row:
@@ -3585,28 +3582,27 @@ def fire_host_checkin(connection, room_id):
     if not host or host["id"] != row["host_id"]:
         connection.execute("DELETE FROM free_host_checkins WHERE room_id=?", (room_id,))
         return
-    busy = connection.execute("""SELECT 1 FROM member_requests WHERE room_id=? AND status IN ('pending','delivering') AND member_id<>?
-        UNION SELECT 1 FROM free_sequences WHERE room_id=? AND status='running'""", (room_id, row["host_id"], room_id)).fetchone()
-    if not busy:
-        if connection.execute("SELECT 1 FROM member_requests WHERE member_id=? AND status IN ('pending','delivering')", (row["host_id"],)).fetchone():
-            return
-        if row["idle_notice"]:
-            connection.execute("DELETE FROM free_host_checkins WHERE room_id=?", (room_id,))
-            return
-        key = f"checkin_idle:{connection.execute('SELECT COALESCE(MAX(id),0) FROM member_requests WHERE room_id=?', (room_id,)).fetchone()[0]}"
-        wake_host(connection, room_id, row["chain_id"], Text("定时检查（最后一次）：房间已空闲，没有成员在工作。对照用户的要求确认是已经做完，还是还有下一步：有下一步就派活，定时检查继续；确实做完了就直接结束本次执行，不发消息，定时检查随之关闭。"), key)
-        notice = connection.execute("SELECT message_id FROM free_host_wakes WHERE room_id=? AND key=?", (room_id, key)).fetchone()
-        connection.execute("UPDATE free_host_checkins SET idle_notice=? WHERE room_id=?", (notice[0] if notice else -1, room_id))
-        return
-    if row["idle_notice"]:
-        connection.execute("UPDATE free_host_checkins SET idle_notice=0 WHERE room_id=?", (room_id,))
     if row["due_at"] > now:
         return
+    busy = connection.execute("""SELECT 1 FROM member_requests WHERE room_id=? AND status IN ('pending','delivering') AND member_id<>?
+        UNION SELECT 1 FROM free_sequences WHERE room_id=? AND status='running'""", (room_id, row["host_id"], room_id)).fetchone()
+    chain_id = row["chain_id"]
+    due_at = row["due_at"]
+    if not busy:
+        if not out_of_rounds(connection, room_id, chain_id):
+            if connection.execute("SELECT 1 FROM member_requests WHERE member_id=? AND status IN ('pending','delivering')", (row["host_id"],)).fetchone():
+                return
+            wake_host(connection, room_id, chain_id, Text("定时检查：房间当前没有成员在工作。检查你在等的事是否已有结果，有下一步就派活，不需要再等就用 checkin --off 关闭检查。没有需要处理的就直接结束本次执行，不发消息。"), f"checkin:idle:{due_at}")
+        if out_of_rounds(connection, room_id, chain_id):
+            halt_chain(connection, room_id, chain_id, "budget")
+            connection.execute("DELETE FROM free_host_checkins WHERE room_id=?", (room_id,))
+            return
+    else:
+        host_working = connection.execute("SELECT 1 FROM member_executions WHERE member_id=? AND status IN ('dispatched','started')",
+                                          (row["host_id"],)).fetchone()
+        if not host_working:
+            wake_host(connection, room_id, chain_id, Text("定时检查：房间里还有进行中的工作。读一下 room view 与各成员的执行进展，确认没有卡住、跑偏或失败未处理；没有需要处理的就直接结束本次执行，不发消息。"), f"checkin:{due_at}")
     connection.execute("UPDATE free_host_checkins SET due_at=? WHERE room_id=?", (now + row["interval_seconds"], room_id))
-    host_working = connection.execute("SELECT 1 FROM member_executions WHERE member_id=? AND status IN ('dispatched','started')",
-                                      (row["host_id"],)).fetchone()
-    if not host_working:
-        wake_host(connection, room_id, row["chain_id"], Text("定时检查：房间里还有进行中的工作。读一下 room view 与各成员的执行进展，确认没有卡住、跑偏或失败未处理；没有需要处理的就直接结束本次执行，不发消息。"), f"checkin:{row['due_at']}")
 
 
 def inbox(connection, room_id, token):
@@ -5091,7 +5087,7 @@ def replace_steward_member(connection, room_id, token, payload, now):
         raise FileExistsError(Text("房间已存档；恢复后才能继续协作"))
     member = member_value(payload)
     if directory["system_kind"] == "steward_private" and member["access"] != "runner":
-        raise ValueError(Text("私聊窗口须由托管成员担任主持人"))
+        raise ValueError(Text("私信窗口须由托管成员担任主持人"))
     if directory["system_kind"] == "steward_group" and (member["access"] != "runner" or member["session_mode"] != "new"):
         raise ValueError(Text("群窗口须由唯一托管成员担任主持人"))
     hashed = token_hash(member["token"])
@@ -5377,11 +5373,35 @@ def check_relay(connection, room_id, relay):
     return host
 
 
+def relay_provenance(connection, room_id, member_id, execution_id):
+    """Combine the roots served by this execution without elevating a mixed-origin chain."""
+    rows = connection.execute("""SELECT m.author,m.source,r.chain,r.origin,e.owner,t.template,q.purpose,q.message_id,q.chain_id
+        FROM member_requests q JOIN messages m ON m.id=CASE WHEN q.chain_id>0 THEN q.chain_id ELSE q.message_id END
+        LEFT JOIN message_relays r ON r.message_id=m.id LEFT JOIN external_message_sources e ON e.message_id=m.id
+        LEFT JOIN stored_texts t ON t.owner='message' AND t.owner_id=m.id AND t.field='trigger'
+        WHERE q.room_id=? AND q.member_id=? AND q.execution_id=? ORDER BY q.id""", (room_id, member_id, execution_id))
+    chain, origins = [], set()
+    for row in rows:
+        if row["purpose"] == "notice" and row["message_id"] != row["chain_id"]:
+            origins.add("report")
+        if row["origin"]:
+            chain.extend(json.loads(row["chain"]))
+            origins.add(row["origin"])
+        elif row["owner"] is not None:
+            origins.add("owner" if row["owner"] else "external")
+        elif row["template"] in ("steward_scheduled", "steward_proactive"):
+            origins.add(row["template"].removeprefix("steward_"))
+        else:
+            origins.add("owner" if row["author"] == "用户" and row["source"] not in ("guest", "system") else "report")
+    return list(dict.fromkeys([*chain, room_id])), origins.pop() if len(origins) == 1 else "report"
+
+
 def save_message_relay(connection, room_id, message_id, relay):
     """Label an owner-credential message the host of another room sent: `relay = {room_id, host}`."""
     host = check_relay(connection, room_id, relay)
-    connection.execute("INSERT INTO message_relays (message_id,source_room_id,host,member,expect,reply_to) VALUES (?,?,?,?,?,?)",
-                       (message_id, relay["room_id"], host, relay.get("member", ""), relay.get("expect", "reply"), relay.get("reply_to")))
+    connection.execute("INSERT INTO message_relays (message_id,source_room_id,host,member,expect,reply_to,chain,origin,speak) VALUES (?,?,?,?,?,?,?,?,?)",
+                       (message_id, relay["room_id"], host, relay.get("member", ""), relay.get("expect", "reply"), relay.get("reply_to"),
+                        json.dumps(relay.get("chain", [])), relay.get("origin", "report"), int(relay.get("speak") is True)))
     if relay.get("reply_to"):
         connection.execute("""UPDATE room_relay_sends SET state='replied'
             WHERE room_id=? AND target_room_id=? AND target_message_id=?""", (room_id, relay["room_id"], relay["reply_to"]))

@@ -75,11 +75,11 @@ function tenant_token(home, account, post) {
   return entry.promise;
 }
 
-async function send_text(home, account, text, post) {
+async function send_text(home, account, text, post, markdown = false) {
   const token = await tenant_token(home, account, post);
   if (read_account(home)?.generation !== account.generation) throw new Error(t('飞书绑定已更改'));
   const { data } = await post('/open-apis/im/v1/messages?receive_id_type=open_id', { receive_id: account.owner_id,
-    msg_type: 'text', content: JSON.stringify({ text }) }, { token });
+    msg_type: markdown ? 'post' : 'text', content: JSON.stringify(markdown ? { zh_cn: { content: [[{ tag: 'md', text }]] } } : { text }) }, { token });
   if (!data?.message_id) throw new Error(t('飞书未返回消息编号'));
   return [data.message_id];
 }
@@ -92,11 +92,11 @@ function save_failure(home, account, error) {
   if (failure || current.last_failure) write_account(home, { ...current, last_failure: failure });
 }
 
-async function deliver(home, text, { fetch_impl = globalThis.fetch } = {}) {
+async function deliver(home, text, { fetch_impl = globalThis.fetch, markdown = false } = {}) {
   const account = read_account(home);
   try {
     if (!account?.owner_id) throw new Error(t('请先在飞书绑定房主'));
-    const ids = await send_text(home, account, text, api_client(fetch_impl, account.app_secret));
+    const ids = await send_text(home, account, text, api_client(fetch_impl, account.app_secret), markdown);
     save_failure(home, account, null);
     return ids;
   } catch (error) {
@@ -194,6 +194,8 @@ async function receive(home, options = {}) {
 
 /** Feishu's notification channel definition and owner binding commands. */
 export const feishu_channel = {
+  owner_id: home => read_account(home)?.owner_id || '',
+  send_guidance: { 'zh-CN': '飞书支持 Markdown。可用加粗、列表、链接和代码块，不用多级标题或表格。', en: 'Feishu renders Markdown. Use bold, lists, links and code blocks. Avoid nested headings and tables.' },
   id: 'feishu', label: t('飞书'), fields: [{ key: 'app_id', label: 'App ID' }, { key: 'app_secret', label: 'App Secret', secret: true }],
   not_ready: t('请先在飞书绑定房主'), bound: home => Boolean(read_account(home)), ready: home => Boolean(read_account(home)?.owner_id),
   status, deliver, receive,

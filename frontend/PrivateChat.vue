@@ -74,6 +74,8 @@ const details = ref(new Map());
 const errors = ref(new Map());
 const open_output = ref(new Set());
 const error = ref("");
+// A touch screen has no key hint, so with no error and no context reading the hint row would be an empty band (#17364).
+const hint_empty = computed(() => !error.value && !unsupported.value && !ENTER_SENDS && !member.value?.usage?.context_used);
 const loading = ref(false);
 const now = ref(Date.now() / 1000);
 let timer = null;
@@ -668,7 +670,7 @@ function recall(event, step) {
     <div class="term-background-line">
       <button v-if="background.length" type="button" class="term-background-toggle" :class="{ 'is-running': background.some((task) => task.state === 'running') }" :aria-expanded="background_open" @click="toggle_background">{{ background_line }}</button>
     </div>
-    <div class="term-hint">
+    <div class="term-hint" :class="{ 'is-empty': hint_empty }">
       <span v-if="error" class="term-warn">{{ error }}</span>
       <span v-else-if="unsupported" class="term-warn">{{ unsupported }}</span>
       <span v-else-if="ENTER_SENDS">{{ t('enter 发送 · shift+enter 换行 · ↑↓ 历史{value1}', { value1: can_interrupt ? ` · esc ${stop_label}` : "" }) }}</span>
@@ -814,6 +816,8 @@ function recall(event, step) {
 .term-background-toggle:is(:hover, :focus-visible) { text-decoration: underline; }
 .term-stats { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; font-family: system-ui, sans-serif; }
 .term-hint { display: flex; align-items: start; gap: 8px; height: calc(50px + env(safe-area-inset-bottom)); overflow: auto; padding: 4px calc(var(--term-gutter) + 2px) calc(10px + env(safe-area-inset-bottom)); color: var(--term-faint); font-size: 11.5px; line-height: 18px; }
+/* Nothing to show (touch, no error, no context reading): only the safe area stays; an account pill shown alone still fits. */
+.term-hint.is-empty { height: auto; padding-top: 0; padding-bottom: env(safe-area-inset-bottom); }
 .term-unread { position: absolute; right: max(20px, calc((100% - var(--term-width)) / 2 + 20px)); bottom: 10px; padding: 3px 12px; border: 1px solid var(--term-border); border-radius: 999px;
   background: var(--term-bg); color: var(--term-text); font: inherit; font-size: 12px; cursor: pointer; }
 .term button { touch-action: manipulation; }
