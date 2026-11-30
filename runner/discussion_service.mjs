@@ -15,7 +15,7 @@ import { ensure_global_experts_migrated } from './experts.mjs';
 import { atomic_json } from './files.mjs';
 import * as storage_guard from './storage_guard.mjs';
 import { relay_health_writer } from './relay_health.mjs';
-import { resolve_locale, t } from './i18n.mjs';
+import { text_locale, t, with_channel_locale } from './i18n.mjs';
 import { DiscussionStore, acquire_lock, api, load_config, pause_if_running, service_drafts, validate_config } from './discussion_runner.mjs';
 import { FreeRoomRunner, LIVE, member_drafts, write_proactive_access } from './free_runner.mjs';
 import { CHANNELS, can_notify, flush_moss_channel_replies, moss_approval_text, moss_question_channels, moss_setup_text,
@@ -49,6 +49,7 @@ const REMOTE_POLL_MS = 10_000;
 const REVISION_POLL_MS = 3000;
 // Safety interval for an idle room whose changes arrive by revision or update stream (local sites included).
 const IDLE_REMOTE_POLL_MS = 5 * 60_000;
+const BULK_WAKE_CONCURRENCY = 8;
 const REVISION_TIMEOUT_MS = 10_000;
 const UPDATE_RETRY_MS = 5000;
 // The update stream sends a heartbeat every 15 seconds; silence longer than this means it may have dropped unnoticed.
@@ -356,6 +357,7 @@ class RoomWorker {
     if (this.runner.on_decided) this.runner.on_decided = () => this.wake();
     // A goal waiting on the owner reaches their Weixin, when this computer has one bound.
     if ('notifier' in this.runner) this.runner.notifier = {
+      home: this.home,
       ready: () => config.moss_window ? Boolean(group_ops(this.home, config, this.log)) : can_notify(this.home), sent: key => notice_sent(this.home, key),
       send: async notice => {
         if ((config.steward || config.steward_private) && notice.question) {
@@ -369,7 +371,7 @@ class RoomWorker {
           return ops ? send_moss_group_question(this.home, ops, notice) : { status: 'unbound' };
         }
         const link = await phone_link(this.home, notice.room.site, notice.room.room);
-        const opening = link ? [`打开房间（需在已配对的设备上）：${link}`] : [];
+        const opening = link ? [t('打开房间（需在已配对的设备上）：{link}', { link })] : [];
         return send_notice(this.home, { ...notice, paragraphs: [...notice.paragraphs, ...opening] });
       } };
     // A hosted account's instance has no Weixin of its own: its failures go to an outbox the computer owner's panel relays.
@@ -435,10 +437,10 @@ class RoomWorker {
       if (!this.runner) this.open();
       await this.refresh_control();
       const result = await this.runner.tick();
-      if (this.config.steward || this.config.steward_private) await this.flush_moss_replies();
+      if (this.config.steward || this.config.steward_private) await with_channel_locale(this.home, () => this.flush_moss_replies());
       if (this.config.moss_window) {
         const ops = group_ops(this.home, this.config, this.log);
-        if (ops) await flush_moss_group(this.home, ops, this.runner.room);
+        if (ops) await with_channel_locale(this.home, () => flush_moss_group(this.home, ops, this.runner.room));
       }
       await this.adopt_manual_members();
       Object.assign(this.state, { status: TICK_STATES[result], error: '' });
@@ -526,6 +528,7 @@ export class DiscussionService {
     // The resident service turns this on so a site's update stream checks its rooms at once; tests leave it off.
     this.push = false;
     this.streams = new Map();
+    this.bulk_wakes = new Map();
     this.closed = false;
   }
   /**
@@ -546,7 +549,8 @@ export class DiscussionService {
         this.workers.set(path, worker);
       }
       const worker = this.workers.get(path);
-      if (!worker.busy && (wait || Date.now() >= (worker.next_at ?? 0))) this.start(path, worker);
+      const queued = this.bulk_wakes.get(worker.state.site)?.pending.has(path);
+      if (!worker.busy && !queued && (wait || Date.now() >= (worker.next_at ?? 0))) this.start(path, worker);
     }
     if (this.push) for (const site of new Set([...this.workers.values()].map(worker => worker.state.site).filter(Boolean))) this.watch(site);
     const checks = this.check_revisions();
@@ -626,9 +630,33 @@ export class DiscussionService {
   }
   /** Check a site's rooms now, as its website reported a change; `rooms` limits it to the rooms that changed. */
   wake(site, rooms = null) {
+    if (this.closed || rooms?.length === 0) return;
+    const queue = this.bulk_wakes.get(site) ?? { pending: new Map(), active: 0 };
     for (const [path, worker] of this.workers) {
-      if (worker.state.site === site && (!rooms || rooms.includes(worker.state.room))) this.start(path, worker);
+      if (worker.state.site !== site) continue;
+      if (rooms === null) queue.pending.set(path, worker);
+      else if (rooms.includes(worker.state.room)) {
+        queue.pending.delete(path);
+        this.start(path, worker);
+      }
     }
+    if (rooms !== null || !queue.pending.size) return;
+    this.bulk_wakes.set(site, queue);
+    this.drain_bulk_wake(site, queue);
+  }
+  /** Limit reconnect and overflow work per site without delaying named room changes. */
+  drain_bulk_wake(site, queue) {
+    if (this.closed) return;
+    for (const [path, worker] of queue.pending) {
+      if (queue.active >= BULK_WAKE_CONCURRENCY) break;
+      queue.pending.delete(path);
+      if (this.workers.get(path) !== worker || worker.state.site !== site) continue;
+      this.start(path, worker);
+      queue.active++;
+      const next = () => { queue.active--; this.drain_bulk_wake(site, queue); };
+      worker.busy.then(next, next);
+    }
+    if (!queue.pending.size && !queue.active) this.bulk_wakes.delete(site);
   }
   /**
    * Follow a site's `/api/updates` stream and wake the rooms each change names, so a message reaches the AI within
@@ -653,7 +681,7 @@ export class DiscussionService {
             for (let end = buffer.indexOf('\n\n'); end >= 0; end = buffer.indexOf('\n\n')) {
               // `ready` comes on every (re)connection, so changes missed while disconnected are picked up too.
               const frame = buffer.slice(0, end);
-              if (/^event: (change|ready)$/m.test(frame)) this.wake(site, changed_rooms(frame));
+              if (/^event: ?(change|ready)$/m.test(frame)) this.wake(site, changed_rooms(frame));
               buffer = buffer.slice(end + 2);
             }
           }
@@ -864,7 +892,7 @@ export class DiscussionService {
         const link = await moss_phone_link(this.home, steward_site(this.home), '', 'private-settings');
         return moss_setup_text(link);
       }
-      const opened = await steward_command(this.home, 'steward', { window: 'private', open: true, lang: resolve_locale() },
+      const opened = await steward_command(this.home, 'steward', { window: 'private', open: true, lang: text_locale() },
         { start_service: async () => ({ running: true }) });
       for (const path of read_registry(this.home)) {
         if (registered_identity(path)?.room !== opened.room_id) continue;
@@ -928,10 +956,11 @@ export class DiscussionService {
     }
     await api(worker.config, '/messages', { author: '用户', text, submission_id: randomUUID() });
     worker.wake();
-    return `已发到房间「${worker.runner?.room_title || room}」`;
+    return t('已发到房间「{room}」', { room: worker.runner?.room_title || room });
   }
   async close() {
     this.closed = true;
+    this.bulk_wakes.clear();
     await this.storage_scan?.catch(error => this.log(error.message));
     await Promise.all(this.storage_stops.values());
     for (const stream of this.streams.values()) stream.controller.abort();
@@ -943,10 +972,13 @@ export class DiscussionService {
   }
 }
 
-/** The rooms an update event names, or null when it names none and any room may have changed. */
+/** Named rooms, an empty list for directory-only changes, or null when any room may have changed. */
 function changed_rooms(frame) {
-  const data = frame.match(/^data: (.*)$/m)?.[1];
-  try { const rooms = JSON.parse(data).rooms; return Array.isArray(rooms) && rooms.length ? rooms : null; }
+  const data = frame.match(/^data: ?(.*)$/m)?.[1];
+  try {
+    const { rooms, directory } = JSON.parse(data);
+    return Array.isArray(rooms) && rooms.length ? rooms : directory === true ? [] : null;
+  }
   catch { return null; }
 }
 

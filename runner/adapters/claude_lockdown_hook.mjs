@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Claude Code PreToolUse hook for a confined task (`task.tool_lockdown`): a Bash or PowerShell command runs only when it
+ * Claude Code PreToolUse hook for read/write and confined tasks: a Bash or PowerShell command runs only when it
  * is one plain `codiscuss <listed subcommand> …` call. Claude Code 2.1.332 approves its own read-only commands (`echo`,
  * `whoami`, `hostname`, `date`, `netstat`, `Write-Output`, `Get-Location`, and `ls` / `cat` inside the working
  * directories) whatever the allow list and permission mode say (measured 2026-11-27, Ref_外部软件通信.md §2.11); a hook's
@@ -41,8 +41,10 @@ const QUOTED = new RegExp(String.raw`^(?:${SAFE}| |\\(?![\\]))+$`, 'u');
  * white space other than plain spaces).
  */
 export function literal_words(command) {
-  const text = String(command ?? '').trim();
-  if (!text || /[^\S ]/.test(text)) return null;
+  const raw_command = String(command ?? '');
+  if (/[^\S ]/.test(raw_command)) return null;
+  const text = raw_command.trim();
+  if (!text) return null;
   const words = [];
   for (const raw of text.match(/(?:[^ '"]+|'[^']*'|"[^"]*")+|['"]/g) || []) {
     const quote = raw.search(/['"]/);
@@ -87,7 +89,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   let extra = [];
   try { extra = JSON.parse(process.env.CODISCUSS_LOCKDOWN_COMMANDS || '[]'); } catch { /* No extra permission. */ }
   const commands = ['channel send', 'launch host-control create-room', 'launch host-control room-post', 'memory view', 'memory append', 'memory replace']
-    .filter(command => Array.isArray(extra) && extra.includes(command));
+    .filter(command => process.argv[2] !== '--room-only' && Array.isArray(extra) && extra.includes(command));
   const { code, message } = event ? decide(event, commands) : { code: 2, message: 'unreadable hook input' };
   if (message) process.stderr.write(`${message}\n`);
   process.exitCode = code;

@@ -5,10 +5,11 @@
  * bar; ∞ where there is no such limit, — where nothing was read; how old a reading is, under the name, once it is
  * over an hour old (#16200, #17248, #17250). The owner drags lines into order; the first PINNED_LINES are the ones under the message box (`pill`), with a
  * dashed rule below them, so no pin or arrow is needed. One order for the whole site. The pinned line shows both
- * windows, the labels once: `5h / 7d　Claude 65% / 33%` (#15913, #15954). Without `pill` the table stands alone (the
+ * windows, the labels once at the end: `Claude 65% / 33%　5h / 7d` (#15913, #15954, #18041). Without `pill` the table stands alone (the
  * room page, read-only). `account` narrows everything to one account (the private chat).
  */
 import { computed, inject, ref } from "vue";
+import { format_plan_label } from "../runner/adapters/profiles.mjs";
 import { t } from "./i18n.js";
 import { cell_text, line_age, ordered_lines, PINNED_LINES, quota_lines, reset_time, time_zone } from "./quota.js";
 
@@ -22,9 +23,18 @@ const ordered = computed(() => props.account ? lines.value : ordered_lines(view.
 const pinned = computed(() => ordered.value.slice(0, props.account ? ordered.value.length : PINNED_LINES));
 // The order is the manager's, kept by the site; elsewhere (a share, a guest) the table is read-only.
 const can_order = computed(() => !props.account && Boolean(view.value?.access?.can_manage) && typeof bridge.save_quota_pins === "function" && ordered.value.length > 1);
+const can_set_plan = computed(() => view.value?.can_set_quota_plan && typeof bridge.save_quota_plan === "function");
+const plan_column = computed(() => can_set_plan.value && ordered.value.some(line => line.plan_options.length));
 const short_group = (group) => group.split(/\s+/)[0];
 // A model group goes by its family alone (`Gemini`, #15961).
 const line_name = (line) => line.group ? short_group(line.group) : line.name;
+const plan_name = (line) => format_plan_label(line.account, line.plan);
+function plan_menu(line) {
+  return [{ value: "", label: t("未设置") }, ...line.plan_options].map(({ value, label }) => ({
+    label, icon: line.plan === value ? "i-lucide-check" : undefined,
+    onSelect: () => { if (line.plan !== value) bridge.save_quota_plan(line.account, value); },
+  }));
+}
 const line_text = (line) => line.balance ? `${line_name(line)} ${line.balance.amount} ${line.balance.currency}`.trim()
   : `${line_name(line)} 5h ${cell_text(line.five)}，7d ${cell_text(line.seven)}`;
 const label = computed(() => t("账号额度：{value1}", { value1: pinned.value.map(line_text).join("，") }));
@@ -88,22 +98,19 @@ function move_by_key(line, step) {
     </button>
     <button v-else type="button" class="account-quota-pill" :aria-label="label">
       <UIcon name="i-lucide-gauge" aria-hidden="true" />
-      <!-- Both windows, fixed (user #15954); their labels once, as a table's header would (#15913). -->
-      <span v-if="pinned.some((line) => !line.balance)" class="account-quota-legend">5h / 7d</span>
+      <!-- Both windows, fixed (user #15954); their labels once at the end (#15913, #18041). -->
       <span v-for="line in pinned" :key="line.key" class="account-quota-item">
         <span class="account-quota-name">{{ line_name(line) }}</span>
         <template v-if="line.balance">{{ `${line.balance.amount} ${line.balance.currency}`.trim() }}</template>
         <span v-else><b :class="level_of(line.five) && `is-${level_of(line.five)}`">{{ cell_text(line.five) }}</b> / <b :class="level_of(line.seven) && `is-${level_of(line.seven)}`">{{ cell_text(line.seven) }}</b></span>
       </span>
+      <span v-if="pinned.some((line) => !line.balance)" class="account-quota-legend">5h / 7d</span>
     </button>
     <template #content>
-      <div class="account-quota-panel">
-        <div class="account-quota-panel-head">
-          <span>{{ t("账号额度") }}</span>
-          <small class="account-quota-zone" :title="t('重置时间按本机时区')">{{ time_zone() }}</small>
-        </div>
-        <table class="account-quota-table">
-          <thead><tr><th v-if="can_order" /><th>{{ t("账号") }}</th><th>5h</th><th>7d</th></tr></thead>
+      <div class="account-quota-panel" :class="{ 'has-plan-column': plan_column }">
+        <small v-if="time_zone()" class="account-quota-zone" :title="t('重置时间按本机时区')">{{ time_zone() }}</small>
+        <table class="account-quota-table" :aria-label="t('账号额度')">
+          <thead><tr><th v-if="can_order" /><th>{{ t("账号") }}</th><th>5h</th><th>7d</th><th v-if="plan_column" /></tr></thead>
           <tbody @pointermove="move_drag" @pointerup="finish_drag()" @pointercancel="finish_drag(true)">
             <template v-for="(line, index) in shown" :key="line.key">
               <tr :data-quota-line="line.key"
@@ -114,6 +121,7 @@ function move_by_key(line, step) {
                   </td>
                   <th scope="row">
                     <span>{{ line_name(line) }}</span>
+                    <small v-if="line.plan" class="account-quota-plan" :title="plan_name(line)">{{ plan_name(line) }}</small>
                     <small v-if="line_age(line)" class="account-quota-age">{{ line_age(line) }}</small>
                   </th>
                   <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
@@ -124,10 +132,15 @@ function move_by_key(line, step) {
                       <span v-if="Number.isFinite(window?.used)" class="account-quota-bar"><i :class="level_of(window) && `is-${level_of(window)}`" :style="{ width: `${Math.min(window.used, 1) * 100}%` }" /></span>
                     </td>
                   </template>
+                  <td v-if="plan_column" class="account-quota-plan-cell">
+                    <UDropdownMenu v-if="line.plan_options.length" :items="plan_menu(line)" :modal="false" :content="{ side: 'top', align: 'end' }">
+                      <button type="button" :aria-label="t('设置 {account} 的订阅套餐', { account: line_name(line) })" :title="t('设置 {account} 的订阅套餐', { account: line_name(line) })"><UIcon name="i-lucide-settings-2" aria-hidden="true" /></button>
+                    </UDropdownMenu>
+                  </td>
                 </tr>
-              <!-- Where the lines under the message box end, said in words on the rule itself (Fable #17035). -->
-              <tr v-if="index === PINNED_LINES - 1 && shown.length > PINNED_LINES" class="account-quota-divider" aria-hidden="true">
-                <td :colspan="can_order ? 4 : 3"><span>{{ t("以上显示在输入框下方") }}</span></td>
+              <!-- Where the lines under the message box end, marked by an eye icon on the dashed rule (#17035, #18348). -->
+              <tr v-if="index === PINNED_LINES - 1 && shown.length > PINNED_LINES" class="account-quota-divider">
+                <td :colspan="3 + Number(can_order) + Number(plan_column)"><span :title="t('以上显示在输入框下方')" :aria-label="t('以上显示在输入框下方')"><UIcon name="i-lucide-eye" aria-hidden="true" /></span></td>
               </tr>
             </template>
           </tbody>
@@ -142,6 +155,7 @@ function move_by_key(line, step) {
       <tr v-for="line in lines" :key="line.key">
         <th scope="row">
           <span>{{ line_name(line) }}</span>
+          <small v-if="line.plan" class="account-quota-plan" :title="plan_name(line)">{{ plan_name(line) }}</small>
           <small v-if="line_age(line)" class="account-quota-age">{{ line_age(line) }}</small>
         </th>
         <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
@@ -182,39 +196,48 @@ function move_by_key(line, step) {
 .account-quota-ring-fill.is-warn { stroke: var(--quota-warn); }
 .account-quota-ring-fill.is-error { stroke: var(--quota-error); }
 .account-quota-ring > .context-meter-dot { position: absolute; top: 6px; right: 5px; }
-/* The panel: one table, one line per account (#16200). */
-.account-quota-panel { width: min(380px, 100vw - 24px); padding: 10px 12px; font-size: 12px; line-height: 18px; color: var(--ui-text-muted); }
-.account-quota-panel-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin-bottom: 6px; }
-.account-quota-panel-head span { color: var(--ui-text-highlighted); font-weight: 500; }
-.account-quota-panel-head small { color: var(--ui-text-dimmed); font-size: 11px; }
-.account-quota-zone { margin-left: auto; }
+/* The panel: one compact table, one line per account (#16200, #18052, #18366). */
+.account-quota-panel { position: relative; width: min(308px, 100vw - 24px); padding: 7px 10px; font-size: 12px; line-height: 16px; color: var(--ui-text-muted); }
+.account-quota-panel.has-plan-column { width: min(356px, 100vw - 24px); }
+.account-quota-zone { position: absolute; top: 7px; right: 10px; color: var(--ui-text-dimmed); font-size: 10.5px; line-height: 16px; }
 .account-quota-caption { caption-side: bottom; padding-top: 4px; color: var(--ui-text-dimmed); font-size: 11px; text-align: left; }
 .account-quota-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
 .account-quota-table.is-standalone { max-width: 480px; margin: 0 0 12px; color: var(--ui-text-muted); }
-.account-quota-table thead th { padding: 0 8px 4px 0; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 500; text-align: left; }
-.account-quota-table tbody tr > * { position: relative; padding: 5px 8px 6px 0; border-top: 1px solid var(--ui-border); vertical-align: middle; white-space: nowrap; }
+.account-quota-table thead th { padding: 0 10px 3px 0; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 500; text-align: left; }
+.account-quota-table thead th:last-child { padding-right: 0; }
+.account-quota-table tbody tr > * { position: relative; padding: 3px 10px 5px 0; border-top: 1px solid var(--ui-border); vertical-align: middle; white-space: nowrap; }
+.account-quota-table tbody tr > :last-child { padding-right: 0; }
 /* The rule under the third line is all the hint the order needs (#16876): above it is what shows under the box. */
-/* A dashed rule after the third line with its meaning written on it, centred (#17027, #17035). */
-.account-quota-table tbody tr.account-quota-divider > td { position: relative; height: 26px; padding: 6px 0 0; border-top: 0; text-align: center; }
-.account-quota-divider td::before { content: ""; position: absolute; top: calc(50% + 3px); right: 0; left: 0; border-top: 1px dashed var(--ui-text-dimmed); }
-.account-quota-divider span { position: relative; padding: 0 6px; background: var(--ui-bg-elevated, var(--ui-bg)); color: var(--ui-text-dimmed); font-size: 10.5px; }
+/* A dashed rule after the third line with a centred eye icon (#17027, #17035, #18348, #18395). */
+.account-quota-table tbody tr.account-quota-divider > td { width: auto; height: 18px; padding: 3px 0 0; border-top: 0; line-height: 12px; }
+.account-quota-divider span { display: flex; align-items: center; gap: 5px; color: var(--ui-text-dimmed); }
+.account-quota-divider span::before, .account-quota-divider span::after { content: ""; flex: 1; border-top: 1px dashed currentColor; opacity: .55; }
+.account-quota-divider .iconify { flex: none; width: 12px; height: 12px; }
 .account-quota-table tbody tr.account-quota-divider + tr > * { border-top: 0; }
 .account-quota-table tbody tr.is-dragging > * { background: var(--ui-bg-elevated); }
-.account-quota-table tbody th { font-weight: 500; text-align: left; color: var(--ui-text); }
+.account-quota-table tbody th { padding-right: 12px; font-weight: 500; text-align: left; color: var(--ui-text); }
 .account-quota-table tbody th small { margin-left: 5px; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 400; }
+.account-quota-plan { display: inline-block; max-width: 78px; vertical-align: bottom; overflow: hidden; text-overflow: ellipsis; }
+.account-quota-table .account-quota-plan-cell { width: 1%; padding-block: 0; }
+.account-quota-plan-cell button { display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--ui-text-dimmed); cursor: pointer; }
+.account-quota-plan-cell button:hover, .account-quota-plan-cell button:focus-visible, .account-quota-plan-cell button[aria-expanded="true"] { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); }
+.account-quota-plan-cell .iconify { width: 13px; height: 13px; }
 /* An old reading says how old under the name, readable on touch where a hover title never shows (#17248). */
-.account-quota-table tbody th small.account-quota-age { display: block; margin: 0; font-size: 10.5px; line-height: 14px; white-space: nowrap; }
-.account-quota-table td { width: 32%; }
+.account-quota-table tbody th small.account-quota-age { display: block; margin: 0; font-size: 10.5px; line-height: 13px; white-space: nowrap; }
+.account-quota-table td { width: 96px; }
+.account-quota-table td:last-child { width: 86px; }
+.account-quota-table .account-quota-balance { width: auto; }
 .account-quota-table td strong { font-weight: 500; color: var(--ui-text-highlighted); }
-.account-quota-table td small { margin-left: 6px; color: var(--ui-text-dimmed); font-size: 11px; }
+.account-quota-table td small { margin-left: 4px; color: var(--ui-text-dimmed); font-size: 11px; }
 /* The bar is a 2px rule along the cell's foot, not a layer of its own. */
-.account-quota-bar { position: absolute; right: 8px; bottom: 2px; left: 0; height: 2px; overflow: hidden; border-radius: 1px; background: var(--ui-border); }
+.account-quota-bar { position: absolute; right: 10px; bottom: 1px; left: 0; height: 2px; overflow: hidden; border-radius: 1px; background: var(--ui-border); }
+.account-quota-table td:last-child > .account-quota-bar { right: 0; }
 .account-quota-bar i { display: block; height: 100%; background: var(--ui-text-dimmed); }
 .account-quota-bar i.is-warn { background: var(--quota-warn); }
 .account-quota-bar i.is-error { background: var(--quota-error); }
-.account-quota-table .account-quota-handle { width: 1%; padding-right: 4px; }
-.account-quota-handle button { display: inline-grid; place-items: center; width: 18px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--ui-text-dimmed); cursor: grab; touch-action: none; }
+.account-quota-table .account-quota-handle { width: 1%; padding-right: 3px; }
+.account-quota-handle button { display: inline-grid; place-items: center; width: 16px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--ui-text-dimmed); cursor: grab; touch-action: none; }
 .account-quota-handle button:hover, .account-quota-handle button:focus-visible { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); }
-.account-quota-handle .iconify { width: 13px; height: 13px; }
-@media (pointer: coarse) { .account-quota-handle button { width: 32px; height: 32px; } }
+.account-quota-handle .iconify { width: 12px; height: 12px; }
+@media (pointer: coarse) { .account-quota-handle button, .account-quota-plan-cell button { width: 32px; height: 32px; } }
 </style>

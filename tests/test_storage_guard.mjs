@@ -197,6 +197,64 @@ test('split hosted drafts are counted per room while projects stay outside the b
   assert.deepEqual(storage_disk(home, drafts, check, () => 1), check(home));
 });
 
+test('measure skips hard-linked runtime projections of attachment-cache files without exempting drafts or copies', async t => {
+  const home = make_home(t);
+  const id = 'a'.repeat(32);
+  const cache_file = join(home, 'attachment-cache', id, 'video.mp4');
+  const local_file = join(home, 'local', 'discuss.sqlite3.attachments', 'room-1', id);
+  const projected = join(home, 'launches', 'run-1', 'runtime', 'members', 'm1', 'dl-7', id, 'video.mp4');
+  const extra_copy = join(home, 'launches', 'run-1', 'runtime', 'members', 'm1', 'dl-7', 'extra.bin');
+  const draft_link = join(home, 'drafts', 'room-1', 'linked.mp4');
+  for (const target of [cache_file, local_file, projected, extra_copy, draft_link]) {
+    mkdirSync(join(target, '..'), { recursive: true });
+  }
+  writeFileSync(local_file, Buffer.alloc(10_000));
+  writeFileSync(cache_file, Buffer.alloc(10_000));
+  linkSync(cache_file, projected);
+  writeFileSync(extra_copy, Buffer.alloc(2_500));
+
+  const runtime_only = await measure(home, { members: true });
+  assert.equal(runtime_only.local_bytes, 10_000);
+  assert.equal(runtime_only.total_bytes, 12_500);
+  assert.equal(runtime_only.shared_links, false);
+
+  linkSync(cache_file, draft_link);
+  const with_draft = await measure(home);
+  assert.equal(with_draft.draft_bytes, 10_000);
+  assert.equal(with_draft.total_bytes, 22_500);
+});
+
+test('measure does not descend into a mounted attachment-cache root or child folder', async t => {
+  const home = make_home(t);
+  const cache_root = join(home, 'attachment-cache');
+  const id = 'b'.repeat(32);
+  const cache_child = join(cache_root, id);
+  const cache_file = join(cache_child, 'clip.mp4');
+  const projected = join(home, 'launches', 'run-1', 'runtime', 'members', 'm1', 'dl-9', id, 'clip.mp4');
+  for (const target of [cache_file, projected]) mkdirSync(join(target, '..'), { recursive: true });
+  writeFileSync(cache_file, Buffer.alloc(4_000));
+  linkSync(cache_file, projected);
+
+  for (const mount_target of [cache_root, cache_child]) {
+    const read_paths = [];
+    const snapshot = await measure(home, {
+      readdir: async (target, opts) => {
+        read_paths.push(resolve(target));
+        return readdir(target, opts);
+      },
+      lstat: async (target, opts) => {
+        const info = await lstat(target, opts);
+        if (resolve(target) === resolve(mount_target)) {
+          return Object.assign(Object.create(Object.getPrototypeOf(info)), info, { dev: info.dev + 1n });
+        }
+        return info;
+      },
+    });
+    assert.equal(read_paths.includes(resolve(mount_target)), false);
+    assert.equal(snapshot.total_bytes, 4_000);
+  }
+});
+
 test('disk_free computes min(max(10 GiB, 5%), 30 GiB) and walks up missing paths', () => {
   const block = 4096;
   const mock = (total_gib, avail_gib) => () => ({

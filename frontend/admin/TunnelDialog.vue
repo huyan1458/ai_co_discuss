@@ -7,6 +7,7 @@
  */
 import { computed, inject, onBeforeUnmount, ref, watch } from "vue";
 import { call } from "./api.js";
+import { create_latest_guard } from "../latest-guard.js";
 import { t } from '../i18n.js';
 
 const props = defineProps({ open: { type: Boolean, required: true } });
@@ -22,29 +23,53 @@ const CHECKS = [
 ];
 const host = ref(""), name = ref(""), checked = ref(false), job = ref(null), starting = ref(false);
 let timer = null;
+let disposed = false;
+const task_seq = create_latest_guard();
 
 const tunnel = computed(() => state.value.entry?.tunnel || null);
-// A job already under way (the dialog was closed and opened again) is shown rather than a new form.
-watch(() => props.open, async (open) => {
-  if (!open) return stop_polling();
+watch(() => props.open, (open) => {
+  stop_polling();
+  const seq = task_seq.next();
+  if (!open) return;
   host.value = tunnel.value?.host || ""; name.value = tunnel.value?.name || "codiscuss"; checked.value = false;
-  job.value = await call("tunnel/setup").catch(() => null);
-  if (job.value?.status === "running") poll(); else job.value = null;
-});
+  if (job.value?.status !== "running") job.value = null;
+  resume(seq);
+}, { flush: "sync" });
 
 function stop_polling() { if (timer) { clearTimeout(timer); timer = null; } }
-async function poll() {
-  stop_polling();
-  try { job.value = await call("tunnel/setup"); } catch { /* try again */ }
-  if (job.value?.status === "running") timer = setTimeout(poll, POLL_MS);
-  else if (job.value?.status === "done") { notify("info", t('外网地址已设为 https://{value1}', { value1: job.value.host })); reload(); }
+
+async function resume(seq) {
+  const current = await call("tunnel/setup").catch(() => null);
+  if (!task_seq.is_current(seq)) return;
+  if (current?.status === "running" || job.value?.status === "running") apply_progress(seq, current);
 }
-onBeforeUnmount(stop_polling);
+
+async function poll(seq) {
+  if (!task_seq.is_current(seq)) return;
+  const current = await call("tunnel/setup").catch(() => null);
+  if (task_seq.is_current(seq)) apply_progress(seq, current);
+}
+
+function apply_progress(seq, current) {
+  if (current) job.value = current;
+  if (job.value?.status === "running") timer = setTimeout(() => poll(seq), POLL_MS);
+  else if (job.value?.status === "done") {
+    notify("info", t('外网地址已设为 https://{value1}', { value1: job.value.host }));
+    reload();
+  }
+}
+onBeforeUnmount(() => { disposed = true; task_seq.invalidate(); stop_polling(); });
 
 async function start() {
+  if (starting.value) return;
+  stop_polling();
+  const seq = task_seq.next();
   starting.value = true;
-  try { job.value = await call("tunnel/setup", { host: host.value.trim(), name: name.value.trim() }); poll(); }
-  catch (failure) { notify("error", failure.message); }
+  try {
+    const current = await call("tunnel/setup", { host: host.value.trim(), name: name.value.trim() });
+    if (task_seq.is_current(seq)) apply_progress(seq, current);
+    else if (!disposed && props.open) { stop_polling(); resume(task_seq.next()); }
+  } catch (failure) { if (task_seq.is_current(seq)) notify("error", failure.message); }
   finally { starting.value = false; }
 }
 

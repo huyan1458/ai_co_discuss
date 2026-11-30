@@ -13,6 +13,7 @@ import { site_fetch } from './entry_client.mjs';
 import { atomic_json } from './files.mjs';
 import { t } from './i18n.mjs';
 import { guest_state_of } from './host_permissions.mjs';
+import { project_html_kind, room_directories } from './project_files.mjs';
 
 export const SITES_DOMAIN = 'bimcanvas.com';
 
@@ -206,18 +207,21 @@ function room_project_directory(config) {
   return config?.cwd || config?.workdir || '';
 }
 
+function site_project_roots(config) {
+  return config ? room_directories({ ...config, cwd: room_project_directory(config) }) : [];
+}
+
 function room_allowed_roots(config, home) {
   const roots = [];
   const add = (dir) => {
     if (!dir) return;
     try {
-      const real = realpathSync(dir);
+      const real = realpathSync.native(dir);
       if (statSync(real).isDirectory() && !roots.includes(real)) roots.push(real);
     } catch { /* ignore missing dir */ }
   };
   if (config) {
-    add(room_project_directory(config));
-    for (const extra of config.extra_directories || []) add(extra);
+    for (const directory of site_project_roots(config)) add(directory);
     // Not `config.directory`: that is the launch's runtime folder, holding task files and member credentials.
   }
   // Draft directory for member-generated HTML files
@@ -236,8 +240,7 @@ function resolve_target_path(home, config, input) {
     candidate = resolve(raw);
   } else if (config) {
     const root_index = Number.isInteger(input.root) ? input.root : 0;
-    const base_dir = (root_index === 0 ? room_project_directory(config) : (config.extra_directories || [])[root_index - 1])
-      || room_project_directory(config);
+    const base_dir = site_project_roots(config)[root_index];
     if (!base_dir) {
       throw new SiteCommandError(t('房间未设置项目目录，无法解析相对路径'), { code: 'invalid_path', http_status: 400 });
     }
@@ -248,7 +251,7 @@ function resolve_target_path(home, config, input) {
 
   let real_target;
   try {
-    real_target = realpathSync(candidate);
+    real_target = realpathSync.native(candidate);
   } catch {
     throw new SiteCommandError(t('目标目录或文件不存在：{path}', { path: raw }), { code: 'missing', http_status: 404 });
   }
@@ -270,20 +273,29 @@ function resolve_target_path(home, config, input) {
 
   const stat = statSync(real_target);
   const kind = stat.isDirectory() ? 'directory' : 'file';
-  let display_dir = basename(real_target);
-  if (room_project_directory(config)) {
-    try {
-      const real_project = realpathSync(room_project_directory(config));
-      if (inside_directory(real_project, real_target)) {
-        display_dir = relative(real_project, real_target).replaceAll('\\', '/') || '.';
-      }
-    } catch { /* keep basename */ }
+  const roots_by_index = site_project_roots(config);
+  // An explicitly selected root takes precedence when one project root contains another.
+  const indexes = [...new Set([input.root, ...roots_by_index.keys()])];
+  if (input.entry_name && roots_by_index.some(directory => {
+    try { return relative(realpathSync.native(directory), real_target) === ''; } catch { return false; }
+  })) {
+    throw new SiteCommandError(t('请把多文件 HTML 和资源放在独立子目录，再部署为网站'), { code: 'invalid_path', http_status: 400 });
   }
-  return { real_target, kind, display_dir };
+  for (const root of indexes) {
+    if (!roots_by_index[root]) continue;
+    try {
+      const directory = realpathSync.native(roots_by_index[root]);
+      if (inside_directory(directory, real_target)) {
+        const display_dir = relative(directory, real_target).replaceAll('\\', '/') || '.';
+        return { real_target, kind, display_dir, root };
+      }
+    } catch { /* The room can contain unavailable project roots. */ }
+  }
+  return { real_target, kind, display_dir: basename(real_target), root: null };
 }
 
 /** Collect manifest entries, rejected files and sensitive text spots for a directory or single HTML file. */
-export function scan_site_source(real_target, kind, exclude = []) {
+export function scan_site_source(real_target, kind, exclude = [], entry_name = '') {
   const excluded = new Set((Array.isArray(exclude) ? exclude : []).map((p) => String(p).replaceAll('\\', '/').replace(/^\/+/, '')));
   const files = [];
   const rejected_files = [];
@@ -316,16 +328,18 @@ export function scan_site_source(real_target, kind, exclude = []) {
         const full = join(dir, entry.name);
         let real_file;
         try {
-          real_file = realpathSync(full);
+          real_file = realpathSync.native(full);
           if (!inside_directory(real_target, real_file)) continue;
           if (!statSync(real_file).isFile()) continue;
         } catch {
           continue;
         }
-        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const source_path = prefix ? prefix + '/' + entry.name : entry.name;
+        const rel = source_path === entry_name ? 'index.html' : source_path;
+        if (excluded.has(source_path)) continue;
         if (excluded.has(rel)) continue;
         const stat = statSync(real_file);
-        const inspected = inspect_local_path(rel);
+        const inspected = inspect_local_path(source_path);
         if (!inspected.ok) {
           rejected_files.push({ path: rel, bytes: stat.size, reason: inspected.reason });
           continue;
@@ -361,6 +375,7 @@ export function scan_site_source(real_target, kind, exclude = []) {
     });
   }
   const has_index = files.some((f) => f.path === 'index.html');
+  if (entry_name && !has_index) throw new SiteCommandError(t('找不到要部署的 HTML 入口'), { code: 'missing', http_status: 404 });
   return {
     files,
     public_files: files.map(({ path, bytes, sha256, content_type }) => ({ path, bytes, sha256, content_type })),
@@ -370,6 +385,7 @@ export function scan_site_source(real_target, kind, exclude = []) {
     file_count: files.length,
     bytes: total_bytes,
     has_index,
+    entry_name,
     ready: files.length > 0 && rejected_files.length === 0 && quota_issues.length === 0 && spots.length === 0,
   };
 }
@@ -494,9 +510,13 @@ function resolve_room_connection(home, input) {
   return { room_id, config, site, write_token };
 }
 
-async function write_stage_record(home, { room_id, site, write_token }, { real_target, kind, display_dir }, scan, input, fetcher) {
+async function write_stage_record(home, { room_id, site, write_token }, { real_target, kind, display_dir, root, entry_name = 'index.html' }, scan, input, fetcher) {
   const stage_id = input.stage_id || randomBytes(6).toString('hex');
   const title = (input.title || display_dir || '未命名站点').slice(0, 200);
+  const index = scan.files.find(file => file.path === 'index.html');
+  const entry_path = kind === 'file' ? display_dir : (display_dir === '.' ? entry_name : display_dir + '/' + entry_name);
+  const entry = index && Number.isInteger(root) ? { root, path: entry_path,
+    html_kind: scan.file_count > 1 ? 'multi' : project_html_kind(index.abs_path) } : null;
   const payload = {
     action: 'stage',
     stage_id,
@@ -508,13 +528,13 @@ async function write_stage_record(home, { room_id, site, write_token }, { real_t
     kind,
     file_count: scan.file_count,
     bytes: scan.bytes,
-    files: scan.public_files.map(({ path, bytes, content_type }) => ({ path, bytes, content_type })),
+    files: scan.public_files.map(({ path, bytes, content_type }) => ({ path, bytes, content_type, ...(path === 'index.html' ? { entry } : {}) })),
     spots: scan.spots,
     rejected_files: scan.rejected_files,
     ready: scan.ready,
   };
   save_local_stage(home, stage_id, {
-    stage_id, room_id, local_path: real_target, kind, directory: display_dir, title,
+    stage_id, room_id, local_path: real_target, kind, directory: display_dir, root, entry_name: scan.entry_name, title,
     exclude: Array.isArray(input.exclude) ? input.exclude : [], created_at: new Date().toISOString(),
   });
   // The owner's deploy dialog stages a file only to show what would go public (`preview`): the stage stays on this
@@ -527,7 +547,7 @@ async function write_stage_record(home, { room_id, site, write_token }, { real_t
   return {
     stage_id, room_id, title, directory: display_dir, kind,
     file_count: scan.file_count, bytes: scan.bytes, ready: scan.ready,
-    has_index: scan.has_index,
+    has_index: scan.has_index, entry,
     files: payload.files, spots: scan.spots, rejected_files: scan.rejected_files,
   };
 }
@@ -662,6 +682,25 @@ async function refuse_publish_with_guest(conn, input, fetcher) {
   }
 }
 
+/** Validate the selected entry and refuse implicit scans of any workspace root. */
+function site_entry_name(target, name) {
+  if (!name) return undefined;
+  if (target.kind !== 'directory' || target.display_dir === '.' || !Number.isInteger(target.root)) {
+    throw new SiteCommandError(t('请把多文件 HTML 和资源放在独立子目录，再部署为网站'), { code: 'invalid_path', http_status: 400 });
+  }
+  if (typeof name !== 'string' || !/^[^/\\:]+\.html?$/i.test(name)) {
+    throw new SiteCommandError(t('找不到要部署的 HTML 入口'), { code: 'invalid', http_status: 400 });
+  }
+  const names = readdirSync(target.real_target);
+  const same_casefold = names.filter(item => item.toLowerCase() === name.toLowerCase());
+  const actual_name = names.includes(name) ? name
+    : same_casefold.length === 1 && existsSync(join(target.real_target, name)) ? same_casefold[0] : name;
+  if (actual_name !== 'index.html' && names.includes('index.html')) {
+    throw new SiteCommandError(t('目录已有其他 index.html，请将这份网页放在独立子目录后部署'), { code: 'invalid', http_status: 400 });
+  }
+  return actual_name;
+}
+
 /** Execute a local site command. */
 export async function site_command(home, command, input = {}, { fetcher = fetch, sites_origin: origin_override = '' } = {}) {
   const origin = sites_origin(origin_override || input.sites_origin || '');
@@ -669,7 +708,8 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
 
   if (command === 'site-stage') {
     const target = resolve_target_path(home, conn.config, input);
-    const scan = scan_site_source(target.real_target, target.kind, input.exclude);
+    target.entry_name = site_entry_name(target, input.entry_name);
+    const scan = scan_site_source(target.real_target, target.kind, input.exclude, target.entry_name);
     return write_stage_record(home, conn, target, scan, input, fetcher);
   }
 
@@ -680,21 +720,22 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
     let effective_title = input.title || '';
     if (input.stage_id) {
       const staged = load_local_stage(home, input.stage_id);
-      if (!staged) throw new SiteCommandError(t('待部署记录不存在或已失效，请重新生成'), { code: 'missing', http_status: 404 });
+      if (!staged || !Object.hasOwn(staged, 'root')) throw new SiteCommandError(t('待部署记录不存在或已失效，请重新生成'), { code: 'missing', http_status: 404 });
       if (conn.room_id && staged.room_id && staged.room_id !== conn.room_id) {
         throw new SiteCommandError(t('待部署记录不属于当前房间'), { code: 'auth', http_status: 403 });
       }
       if (!existsSync(staged.local_path)) {
         throw new SiteCommandError(t('待部署的本地目录或文件已不存在'), { code: 'missing', http_status: 404 });
       }
-      target = { real_target: staged.local_path, kind: staged.kind, display_dir: staged.directory };
+      target = { real_target: staged.local_path, kind: staged.kind, display_dir: staged.directory, root: staged.root };
+      target.entry_name = site_entry_name(target, staged.entry_name);
       if (!effective_exclude.length && Array.isArray(staged.exclude)) effective_exclude = staged.exclude;
       if (!effective_title) effective_title = staged.title;
     } else {
       target = resolve_target_path(home, conn.config, input);
     }
 
-    const scan = scan_site_source(target.real_target, target.kind, effective_exclude);
+    const scan = scan_site_source(target.real_target, target.kind, effective_exclude, target.entry_name);
     if (!scan.file_count && !scan.rejected_files.length) {
       throw new SiteCommandError(t('目录为空，没有可发布的静态文件'), { code: 'invalid', http_status: 400 });
     }
@@ -980,11 +1021,24 @@ const SITE_CLI_HELP = () => t(`AI CoDiscuss 网站部署
 `);
 
 function read_access_file(explicit_path = '') {
-  const path = explicit_path || process.env.DISCUSS_ACCESS_FILE || '';
-  if (!path || !existsSync(path)) return {};
+  const bound = process.env.DISCUSS_ACCESS_FILE || '';
+  if (bound && explicit_path && resolve(explicit_path) !== resolve(bound)) {
+    throw new Error('本次运行只能使用任务绑定的凭据（DISCUSS_ACCESS_FILE），不能改用其他凭据文件');
+  }
+  const path = bound || explicit_path;
+  if (!path || !existsSync(path)) {
+    if (bound) throw new Error('任务绑定的凭据文件不存在或无法读取');
+    return {};
+  }
   try {
-    return JSON.parse(readFileSync(path, 'utf8'));
+    const value = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('not object');
+    if (bound && !(typeof value.token === 'string' && value.token || value.transport === 'external' && typeof value.record === 'string' && value.record.trim())) {
+      throw new Error('empty bound identity');
+    }
+    return value;
   } catch {
+    if (bound) throw new Error('任务绑定的凭据文件无效');
     return {};
   }
 }

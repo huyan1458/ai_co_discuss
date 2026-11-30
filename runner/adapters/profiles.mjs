@@ -12,10 +12,9 @@
  *   the levels are read from the software for the chosen model. `models`: whether its CLI lists models (an API member's
  *   model is a typed ID).
  * - `access_levels`: project access levels it can enforce per run, or null when the App or API decides; `access_hints`
- *   says what each level does in it (measured headless on Claude Code 2.1.312, Codex CLI 0.163, agy 1.4.10; not yet
- *   rechecked on Claude Code 2.1.319 or agy 1.5.2) and
+ *   says what each level does in it (checked on Claude Code 2.1.332, Codex CLI 0.169.1, agy 1.5.20, Pi 1.5.2,
+ *   2026-11-30) and
  *   `unsupported_hints` why a level it lacks is disabled.
- * - `per_tool_allow`: a refused operation can be allowed one rule at a time.
  * - `client`: the software a manual member says it runs in when it registers (`codex`, `claude`, `antigravity`).
  * - `adopt`: an existing conversation can be taken over: `session`, or `own_cwd` when it must resume in the directory it
  *   was made in; '' when it cannot. `host_existing`: it may also host from, or be bound to, an existing conversation.
@@ -40,8 +39,8 @@
  *   `lockdown_draft_write` (can write its own drafts, not the read-only directory). Unverified defaults to false.
  *   `ripgrep` (bundles rg on Windows); `file_tools` (works on
  *   the project only through the runner's file tools, running no commands); `limits_directories` (a directory it may
- *   only read stays read-only even while it may write elsewhere and run commands: a sandbox or file tools, not rules
- *   that a command could bypass); `chat` (the owner's private chat runs as a turn of its own session and its reply is
+ *   only read stays read-only at the write level); `sandbox_commands` (general commands at the write level run in a
+ *   sandbox that enforces directory limits); `chat` (the owner's private chat runs as a turn of its own session and its reply is
  *   read from the software's output); `resume` (a stopped turn can go on in the same session, so the owner may pause
  *   a room execution from the private chat without ending it; not yet measured on real software); `close_grace_ms` (after a
  *   normal completion its process is left this long to record the receipt it got before it is stopped; measured per
@@ -62,12 +61,14 @@
  * - `session_family`: profiles sharing one session store; switching among them keeps the conversation.
  * - `windows_command`: how its shell names the codiscuss CLI on Windows.
  * - `task_rules(cli, {runs_commands})`: fixed task text this software needs, added by the runner so no member prompt drops it;
- *   built from `rules`: each `{ id, when, text(cli) }`, `when` being `always` or `read_only` (only while it may not run
- *   any command). The settings page shows each by its `id` with a line for people (SystemPrompts.vue).
+ *   built from `rules`: each `{ id, when, text(cli) }`, `when` being `always` or `read_only` (only while general
+ *   commands are unavailable). The settings page shows each by its `id` with a line for people (SystemPrompts.vue).
  * - `sandbox_needs_desktop`: its sandbox cannot start in a background session without a desktop, so there it runs without
  *   one and `adapter_capabilities` reports `no_sandbox` and no enforced limits (see `NO_DESKTOP_VARIABLE`).
  */
 const ALL_ACCESS = ['read', 'write', 'auto', 'full'];
+// Identity marker so check_locales.mjs indexes hover hints while profiles.mjs stays import-free.
+const t = text => text;
 /**
  * The card shows only the software's text between tool calls, not its thinking (Claude Code, measured 2026-11-21; agy
  * 1.5.16 gives only a thinking token count, 2026-11-25): without this rule a user waiting sees nothing of its progress.
@@ -111,35 +112,56 @@ const IN_APP = { stoppable: false, progress: false };
 // `capture`: what the runner saves as the answer (`source: auto`) when the software ends normally while the service has no
 // answer for the execution and no refused submit from it; false when the delivery never captures (spec #3262 items 3, 7).
 const FINAL_REMARK = 'final_remark';
+const CODEX_PLANS = { promax: 'Pro Max', pro_max: 'Pro Max', edu: 'Edu', chatgptteam: 'Team' };
+const CLAUDE_PLANS = { max_5x: 'Max 5x', max_20x: 'Max 20x', max5x: 'Max 5x', max20x: 'Max 20x' };
+const COMMON_PLANS = Object.fromEntries(
+  ['Free', 'Plus', 'Pro', 'Max', 'Ultra', 'Team', 'Business', 'Enterprise'].map(label => [label.toLowerCase(), label]),
+);
+const GOOGLE_PLANS = [
+  ['free', 'Free', 'Free'], ['plus', 'Plus', 'Google AI Plus'], ['pro', 'Pro', 'Google AI Pro'],
+  ['ultra_5x', 'Ultra 5x', 'Google AI Ultra 5x'], ['ultra_20x', 'Ultra 20x', 'Google AI Ultra 20x'],
+].map(([value, short, label]) => ({ value, short, label }));
 
 export const ADAPTER_PROFILES = {
   codex_cli: {
+    plan_labels: CODEX_PLANS,
     platform: 'Codex', label: 'Codex CLI', kind: 'cli', location: 'executable', fields: ['project_id', 'project_name'],
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], models: true, access_levels: ALL_ACCESS, per_tool_allow: false,
-    access_hints: { read: '只读沙箱', write: '项目可写的沙箱，命令在沙箱内运行、可联网',
-      auto: '沙箱外的操作由模型申请提权，Codex 自动审核代替人工批准', full: '无沙箱、无审批（--dangerously-bypass-approvals-and-sandbox）' },
+    service_tiers: ['default', 'priority', 'ultrafast'],
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], models: true, access_levels: ALL_ACCESS,
+    access_hints: {
+      read: t('只读沙箱：限制本机写入目录（草稿与可写额外目录除外）；命令可在沙箱内运行并联网，可能通过已登录账号修改远端数据'),
+      write: t('项目可写沙箱：可在沙箱内运行测试与命令，禁止写项目外与只读目录；命令可联网并可能通过已登录账号修改远端数据'),
+      auto: t('软件自动审批：从项目沙箱起步，越界操作由模型申请提权并经 Codex 自动审核放行（可能修改项目外文件）'),
+      full: t('全放开：无沙箱、无审批（--dangerously-bypass-approvals-and-sandbox），不强制保护只读额外目录'),
+    },
     client: 'codex', adopt: 'session', host_existing: true, session_family: 'codex', browse_sessions: true, copy_bound: true,
-    lockdown_hint: '沙箱只读档仍可读整个磁盘、运行任意只读命令，无法只放行 codiscuss 命令',
+    lockdown_hint: t('沙箱只读档仍可读整个磁盘、运行任意只读命令，无法只放行 codiscuss 命令'),
     sandbox_needs_desktop: true,
-    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, enforces_read_only: true, limits_directories: true, ripgrep: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
+    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, enforces_read_only: true, limits_directories: true, sandbox_commands: true, ripgrep: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
       tool_lockdown: false, system_prompt: 'session',
       // Codex CLI 0.163 records a command's output in its session about 0.1 s after reporting it done (2026-11-15).
       close_grace_ms: 1500 },
   },
   codex: {
+    plan_labels: CODEX_PLANS,
     platform: 'Codex', label: 'Codex App', kind: 'app', location: 'executable', fields: ['source_thread_id', 'project_id', 'project_name'],
-    efforts: null, models: false, access_levels: null, per_tool_allow: false,
+    efforts: null, models: false, access_levels: null,
     client: 'codex', adopt: 'session', host_existing: true, session_family: 'codex', browse_sessions: true,
-    lockdown_hint: '权限由 App 决定，接入程序无法逐次收窄',
+    lockdown_hint: t('权限由 App 决定，接入程序无法逐次收窄'),
     capabilities: { delivery: IN_APP, rewind: 'cut', project: true, chat: true, capture: false, tool_lockdown: false },
   },
   claude: {
-    platform: 'Claude', label: 'Claude Code', kind: 'cli', location: 'executable', fields: ['allowed_tools'],
+    plan_labels: CLAUDE_PLANS,
+    platform: 'Claude', label: 'Claude Code', kind: 'cli', location: 'executable', fields: [],
     // `models_open`: the listed models are its picker's aliases and the CLI also takes full model IDs, so a model missing
     // from the list is not known to be unavailable.
-    efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: true, models_open: true, access_levels: ALL_ACCESS, per_tool_allow: true,
-    access_hints: { read: '只放行网站命令与草稿，不改项目文件、不跑其他命令', write: '可改项目文件，Bash / PowerShell 命令全部放行（无沙箱）',
-      auto: 'Claude auto 模式：由分类器判断，实测项目外写入和联网都会放行', full: 'bypassPermissions：跳过全部权限检查' },
+    efforts: ['low', 'medium', 'high', 'xhigh', 'max'], models: true, models_open: true, access_levels: ALL_ACCESS,
+    access_hints: {
+      read: t('主项目只读：可查网页、读技能、写草稿与可写额外目录；命令行仅放行房间子命令'),
+      write: t('项目内可写：可编辑主项目与可写额外目录，保护只读目录；命令行仅放行房间子命令'),
+      auto: t('Claude 自动审批：由分类器判断放行命令与越界操作（实测项目外写入和联网可能放行，不强制保护只读额外目录）'),
+      full: t('全放开（bypassPermissions）：跳过命令与目录权限审批，不承诺保护只读额外目录'),
+    },
     client: 'claude', adopt: 'own_cwd', host_existing: true, restore_manual: true, browse_sessions: true, copy_bound: true,
     resume_command: session_id => `claude --resume ${session_id}`,
     // Claude Code runs commands through bash on Windows too, where the npm shim works without .cmd.
@@ -147,7 +169,7 @@ export const ADAPTER_PROFILES = {
     // Confined by --restricted --tools, dontAsk and our PreToolUse hook, which alone stops its own read-only commands
     // (claude_lockdown, 2.1.332 measured 2026-11-27); a taken-over manual member keeps its own window.
     capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, chat: true, resume: true, images: true, capture: FINAL_REMARK, tool_lockdown: true,
-      confines_reads: true, lockdown_draft_write: true, system_prompt: 'session',
+      limits_directories: true, confines_reads: true, lockdown_draft_write: true, system_prompt: 'session',
       // Only the window's session log marks a fire; a `-p` process loses its schedules when it exits (2.1.326).
       schedule_reports: 'window' },
     // The card shows only Claude's text between tool calls, not its thinking; without this rule it wrote one line per
@@ -156,20 +178,24 @@ export const ADAPTER_PROFILES = {
     task_rules(cli, options) { return rules_text(this.rules, cli, options); },
   },
   antigravity_cli: {
+    plan_options: GOOGLE_PLANS,
     platform: 'Antigravity', label: 'Antigravity CLI', kind: 'cli', location: 'executable', fields: ['project_id', 'project_name'],
     // agy names the thinking level inside the model ID (gemini-4-neon-xhigh) and, since 1.5, refuses a separate --effort
     // that disagrees with it, so the level is chosen with the model and no effort is offered.
     efforts: null, models: true, defaults_by_query: true,
     // Headless agy refuses `--mode auto` ("not available for this account", 1.4.10–1.4.11 and 1.5.16), so 自动 is not offered.
-    access_levels: ['read', 'write', 'full'], per_tool_allow: true,
-    access_hints: { read: '只放行网站命令；碰到未放行的命令会直接结束本轮', write: '可写项目，命令全部放行（在 agy 沙箱内）',
-      full: '跳过全部权限确认（--dangerously-skip-permissions），并放开沙箱外命令与 MCP 工具' },
-    unsupported_hints: { auto: 'agy 只在交互窗口提供自动模式，后台运行（-p）不支持' },
+    access_levels: ['read', 'write', 'full'],
+    access_hints: {
+      read: t('主项目只读：可查网页、读技能、写草稿与可写额外目录；命令行仅放行房间子命令，未放行命令或越界读取会中断当轮并自动续接提示改正'),
+      write: t('项目内可写：可编辑主项目与可写额外目录，保护只读目录；命令行仅放行房间子命令，未放行命令或越界读取会中断当轮并自动续接提示改正'),
+      full: t('全放开：跳过权限确认（--dangerously-skip-permissions），放开全部命令与 MCP 工具，不承诺保护只读额外目录'),
+    },
+    unsupported_hints: { auto: t('agy 只在交互窗口提供自动模式，后台运行（-p）不支持') },
     // Only a conversation this tool created gets its session rules; an existing one keeps its own project and permissions.
     client: 'antigravity', adopt: 'session', host_existing: false, own_project_when_bound: true, browse_sessions: true, copy_bound: true,
     // Confined by session rules that allow only the codiscuss commands and deny MCP and web reads (agy_lockdown_grants).
-    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, chat: true, capture: FINAL_REMARK, tool_lockdown: true },
-    // A read-only agy session allows only codiscuss commands and headless agy ends the turn on a denied one; agy streams no
+    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, limits_directories: true, chat: true, capture: FINAL_REMARK, tool_lockdown: true },
+    // In read and write, agy allows only codiscuss commands and headless agy ends the turn on a denied one; agy streams no
     // thinking text, so without a word at each turning point the page cannot show how far it got.
     // A denied command ends headless agy's turn at once (1.5.16, 2026-11-25), so it must not list or read through the shell.
     rules: [{ id: 'commands_only', when: 'read_only', text: cli => `无人值守下 run_command 只能运行 ${cli} 的 subcommands 子命令，其他命令会被自动拒绝，本轮任务随即中断；列目录、搜索或读取文件用你环境自带的文件工具，不要经 run_command。` },
@@ -177,28 +203,32 @@ export const ADAPTER_PROFILES = {
     task_rules(cli, options) { return rules_text(this.rules, cli, options); },
   },
   antigravity: {
+    plan_options: GOOGLE_PLANS,
     platform: 'Antigravity', label: 'Antigravity App', kind: 'app', location: 'ipc_directory', fields: ['project_id', 'project_name'],
-    efforts: null, models: false, access_levels: null, per_tool_allow: false,
+    efforts: null, models: false, access_levels: null,
     client: 'antigravity', adopt: 'session', host_existing: true,
-    lockdown_hint: '权限由 App 决定，接入程序无法逐次收窄',
+    lockdown_hint: t('权限由 App 决定，接入程序无法逐次收窄'),
     capabilities: { delivery: IN_APP, rewind: 'kept', project: true, chat: true, capture: false, tool_lockdown: false },
   },
   api: {
     platform: '', label: '模型 API', kind: 'api', location: '', fields: ['base_url', 'api_protocol', 'api_key_ref', 'image_input'],
     // Pi passes the level as each protocol's own reasoning parameter; it clamps xhigh / max to high without a per-model map,
     // so only the three levels every protocol takes are offered. A chat endpoint without a reasoning parameter ignores it.
-    efforts: ['low', 'medium', 'high'], models: false, access_levels: ['read', 'write'], per_tool_allow: false, adopt: '', host_existing: false,
-    access_hints: { read: '用 Pi 自带的读取工具读项目；写入只放行草稿目录，命令只放行网站命令（由接入程序拦截）；可读取网页，本机保存了 DeepSeek API Key 时可联网搜索（由 DeepSeek 计费）',
-      write: '用 Pi 自带的读写、编辑与命令行在项目里工作，和本地 CLI 可写一致；Pi 没有审批，可写即可直接运行命令；可读取网页，本机保存了 DeepSeek API Key 时可联网搜索（由 DeepSeek 计费）' },
-    unsupported_hints: { auto: 'Pi 没有需要软件审批的操作，可写即可直接运行命令', full: 'Pi 没有需要软件审批的操作，可写即可直接运行命令' },
+    efforts: ['low', 'medium', 'high'], models: false, access_levels: ['read', 'write', 'full'], adopt: '', host_existing: false,
+    access_hints: {
+      read: t('主项目只读：可读取项目与技能、查网页、写草稿与可写额外目录；命令行仅放行房间子命令'),
+      write: t('项目内可写：可编辑主项目与可写额外目录，强制保护只读目录；命令行仅放行房间子命令'),
+      full: t('全放开：放开全部读写与命令行（无沙箱；原生编辑工具仍拦截只读额外目录，命令行不受限）'),
+    },
+    unsupported_hints: { auto: t('Pi 没有命令安全分类器与系统沙箱，不支持自动审批档位') },
     // Runs as Pi itself (api_pi.mjs), like a CLI member (user 2026-11-25): Pi's own tools and skills, codiscuss in its
     // Git Bash with the credential in its environment, the last remark captured, a private chat a turn of its session.
-    // Pi has no sandbox; read-only is enforced by our extension's tool_call check. Whether a model reads images depends on the model, not
+    // Pi has no sandbox; directory limits are enforced by our extension's tool_call check. Whether a model reads images depends on the model, not
     // the protocol: the owner says so on the card (`image_input`). Confined (lent to another computer's room), it keeps
     // only our room tools (api_lockdown).
     windows_command: 'codiscuss',
     // Group windows use tool_lockdown with bounded file tools and explicitly enabled public web tools, not native Pi.
-    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, enforces_read_only: true, confines_reads: true, lockdown_public_web: true,
+    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, limits_directories: true, confines_reads: true, lockdown_public_web: true,
       chat: true, images: 'configured', capture: FINAL_REMARK, tool_lockdown: true, system_prompt: 'session' },
   },
 };
@@ -249,6 +279,21 @@ export function quota_account(profile) {
   return facts.platform;
 }
 
+/** The manually selectable tiers for this account, if the adapter offers them. */
+export function account_plan_options(account) {
+  return ADAPTER_PROFILES[platform_adapters(account)[0]]?.plan_options ?? [];
+}
+
+/** Display a vendor's plan identifier as a short label without guessing unknown tiers. */
+export function format_plan_label(account, plan) {
+  if (!plan) return '';
+  const key = plan.toLowerCase().replace(/[ -]+/g, '_');
+  const labels = ADAPTER_PROFILES[platform_adapters(account)[0]]?.plan_labels;
+  if (labels && Object.hasOwn(labels, key)) return labels[key];
+  return account_plan_options(account).find(option => option.value === key)?.short
+    ?? (Object.hasOwn(COMMON_PLANS, key) ? COMMON_PLANS[key] : plan);
+}
+
 /** The adapters serving one platform, in table order; a model API serves every platform. */
 export function platform_adapters(platform) {
   return ADAPTER_IDS.filter(id => ADAPTER_PROFILES[id].platform === platform || ADAPTER_PROFILES[id].platform === '');
@@ -269,9 +314,9 @@ export function takes_images(profile) {
  */
 export function lockdown_support(id, config = {}) {
   const profile = ADAPTER_PROFILES[id];
-  if (!profile) return { supported: false, reason: '不支持的软件适配器' };
+  if (!profile) return { supported: false, reason: t('不支持的软件适配器') };
   if (!profile.capabilities.tool_lockdown) return { supported: false, reason: profile.lockdown_hint || '' };
-  if (config.project_access === 'own') return { supported: false, reason: '托管的已有会话沿用它自己的权限，无法收窄' };
+  if (config.project_access === 'own') return { supported: false, reason: t('托管的已有会话沿用它自己的权限，无法收窄') };
   return { supported: true, reason: '' };
 }
 
@@ -282,5 +327,5 @@ export function adapter_capabilities(id) {
   if (!profile) return { delivery: IN_APP, rewind: 'kept', project: false, capture: false, ...group_defaults };
   const capabilities = { ...group_defaults, ...profile.capabilities };
   return profile.sandbox_needs_desktop && no_desktop()
-    ? { ...capabilities, no_sandbox: true, enforces_read_only: false, limits_directories: false, ...group_defaults } : capabilities;
+    ? { ...capabilities, no_sandbox: true, enforces_read_only: false, limits_directories: false, sandbox_commands: false, ...group_defaults } : capabilities;
 }

@@ -14,7 +14,8 @@ import { t, locale } from './i18n.js';
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { adapter_capabilities } from "../runner/adapters/profiles.mjs";
 import { ENTER_SENDS } from "./enter-sends.js";
-import { private_chat } from "./private-chat.js";
+import { cache_scope } from "./latest-guard.js";
+import { private_chat, private_room_key, private_session } from "./private-chat.js";
 import { PHASE_LABELS } from "./timeline-model.js";
 import BackgroundTaskList from "./BackgroundTaskList.vue";
 import ContextMeter from "./ContextMeter.vue";
@@ -46,8 +47,7 @@ const SCROLL_IDLE_MS = 200;
 // Space left above a turn opened from a message card, and how long it stays marked.
 const JUMP_GAP_PX = 12;
 const TARGET_MS = 2000;
-// Each member's lines and steps, kept while the page is open so switching back shows them at once (at the bottom).
-const SESSIONS = new Map();
+
 
 const room = computed(() => view.value.room);
 // Same order as the room page's member cards: the room's default speaking order, others after it.
@@ -56,7 +56,15 @@ const members = computed(() => {
   const place = (name) => rank.includes(name) ? rank.indexOf(name) : rank.length;
   return [...(room.value?.free?.members || [])].sort((left, right) => place(left.name) - place(right.name));
 });
-const member = computed(() => members.value.find((item) => item.name === private_chat.member) || members.value[0] || null);
+const room_key = computed(() => private_room_key(view.value));
+const member = computed(() => (private_chat.room_key === room_key.value
+  ? members.value.find((item) => item.name === private_chat.member) : null) || members.value[0] || null);
+const jump_id = computed(() => private_chat.room_key === room_key.value ? private_chat.execution_id : null);
+const member_key = computed(() => member.value ? JSON.stringify([room_key.value, member.value.id]) : "");
+const composer = computed(() => private_session(member_key.value).composer);
+const draft = computed({ get: () => composer.value.draft, set: (value) => { composer.value.draft = value; } });
+const sending = computed(() => Boolean(composer.value.pending));
+let history_index = -1;
 const name = computed(() => member.value?.name || "");
 /** Why this member cannot take a private line here, or "" when it can. */
 // An external expert runs on the other computer: its session is not here, so only its room tasks and answers show.
@@ -76,13 +84,13 @@ const open_output = ref(new Set());
 const error = ref("");
 // A touch screen has no key hint, so with no error and no context reading the hint row would be an empty band (#17364).
 const hint_empty = computed(() => !error.value && !unsupported.value && !ENTER_SENDS && !member.value?.usage?.context_used);
-const loading = ref(false);
+const loading = ref(false), has_chat_snapshot = ref(false);
 const now = ref(Date.now() / 1000);
 let timer = null;
 // Whether the screen follows new output (false once the owner scrolls up to read).
 let stick = true;
 let serial = 0;
-let sending_chat_id = "";
+
 // The scrolling screen and its content (see "Scrolling" below).
 const screen = ref(null);
 const content = ref(null);
@@ -113,7 +121,7 @@ let still_timer = 0;
 const waiting = new Set();
 // Whether this member's turns have all been read once, so further growth is new output.
 let settled = false;
-// The room and member shown, the key of what SESSIONS keeps for them.
+// The key of the room and member currently shown.
 let session_key = "";
 // The turn a message card asked for: kept on the screen even when older than the last SHOWN_EXECUTIONS, and marked.
 const kept_execution = ref(null);
@@ -125,7 +133,8 @@ const items = computed(() => {
   const executions = (room.value?.free?.executions || []).filter((item) => item.member === name.value)
     .sort((a, b) => a.id - b.id).filter((item, index, all) => index >= all.length - SHOWN_EXECUTIONS || item.id === kept_execution.value);
   return [...executions.map((execution) => ({ key: `exec-${execution.id}`, at: execution.created_at, execution })),
-    ...chats.value.map((chat) => ({ key: `chat-${chat.id}`, at: chat.created_at, chat }))].sort((a, b) => a.at - b.at);
+    ...[...chats.value, ...(composer.value.pending ? [composer.value.pending] : [])]
+      .map((chat) => ({ key: `chat-${chat.id}`, at: chat.created_at, chat }))].sort((a, b) => a.at - b.at);
 });
 // The turns on screen, with what the owner said and the final reply: as of the last moment the screen was still (see
 // when_still), so a turn added or dropped, or a room message leaving the page's window, does not move the screen
@@ -182,14 +191,12 @@ async function refresh() {
       if (!unsupported.value || chats.value.length) {
         const next = (await bridge.read_member_chat(room_id, target.id)).chats;
         if (current !== serial) return;
-        // A line still on its way to the site stays on screen through a poll that does not hold it yet.
-        const unsent = chats.value.filter((chat) => chat.id === sending_chat_id);
-        if (unsent.length) next.push(...unsent);
         if (JSON.stringify(next) !== JSON.stringify(chats.value)) chats.value = next;
+        has_chat_snapshot.value = private_session(session_key).read = true;
       }
       error.value = "";
     } catch (failure) {
-      if (current === serial) error.value = failure.message || t('未能读取私聊');
+      if (current === serial && !private_session(session_key).read) error.value = failure.message || t('未能读取私聊');
     } finally {
       if (current === serial) loading.value = false;
     }
@@ -230,7 +237,7 @@ async function read_steps(item, room_id, current) {
       }
     });
   } catch (failure) {
-    if (current !== serial) return;
+    if (current !== serial || details.value.has(item.key)) return;
     when_still(() => { errors.value = new Map(errors.value).set(item.key, { message: failure.message || t('未能读取过程'), at: Date.now() / 1000 }); });
   }
 }
@@ -261,12 +268,14 @@ function on_visibility() {
 }
 document.addEventListener("visibilitychange", on_visibility);
 // A string key: the room object is replaced on every refresh, and only another room or member starts the page over.
-watch(() => `${room.value?.id}\n${name.value}`, (key) => {
+watch(member_key, (key) => {
   save_session();
   session_key = key;
-  const saved = SESSIONS.get(key);
-  chats.value = saved?.chats || []; details.value = saved?.details || new Map(); errors.value = new Map();
-  open_output.value = saved?.open_output || new Set(); anchor = null; anchor_lines = null; unread.value = false; settled = Boolean(saved); waiting.clear(); shown_items.value = snapshot();
+  const saved = private_session(key);
+  chats.value = saved.chats; details.value = saved.details; errors.value = new Map();
+  error.value = ""; loading.value = false; has_chat_snapshot.value = saved.read; deferred = []; history_index = -1;
+  kept_execution.value = jump_id.value;
+  open_output.value = saved.open_output; anchor = null; anchor_lines = null; unread.value = false; settled = saved.read; waiting.clear(); shown_items.value = snapshot();
   to_bottom();
   refresh();
 }, { immediate: true });
@@ -274,7 +283,7 @@ const clock = setInterval(() => { now.value = Date.now() / 1000; }, 1000);
 const frame = ref(0);
 const spinner = setInterval(() => { if (running_item.value) frame.value = (frame.value + 1) % SPINNER.length; }, SPIN_MS);
 // Leaving the page keeps what it showed, so coming back starts from there instead of empty while the reads catch up.
-onBeforeUnmount(() => { save_session(); serial++; clearTimeout(timer); clearInterval(clock); clearInterval(spinner); document.removeEventListener("visibilitychange", on_visibility); });
+onBeforeUnmount(() => { save_session(); session_key = ""; serial++; clearTimeout(timer); clearInterval(clock); clearInterval(spinner); document.removeEventListener("visibilitychange", on_visibility); });
 
 /** A room message's text as the page already holds it (the message stream keeps the room's recent messages). */
 function room_text(id) {
@@ -469,11 +478,11 @@ function to_bottom() {
 /** Keep this member's lines and steps, so coming back to it (or to this page) shows them at once. */
 function save_session() {
   if (!session_key) return;
-  SESSIONS.set(session_key, { chats: chats.value.filter((chat) => chat.status !== "sending"), details: details.value, open_output: open_output.value });
+  Object.assign(private_session(session_key), { chats: chats.value, details: details.value, open_output: open_output.value });
 }
 /** Open the turn a message card asked for ("查看这次执行的过程") at the top of the screen, marked for a moment. */
 function jump_to_execution() {
-  const id = private_chat.execution_id;
+  const id = jump_id.value;
   const section = id && screen.value && content.value?.querySelector(`[data-key="exec-${id}"]`);
   if (!section) return;
   private_chat.execution_id = null;
@@ -485,8 +494,8 @@ function jump_to_execution() {
   clearTimeout(target_timer);
   target_timer = setTimeout(() => { target.value = ""; }, TARGET_MS);
 }
-watch(() => [private_chat.execution_id, shown_items.value.length], () => {
-  if (private_chat.execution_id) kept_execution.value = private_chat.execution_id;
+watch(() => [jump_id.value, shown_items.value.length], () => {
+  if (jump_id.value) kept_execution.value = jump_id.value;
   nextTick(jump_to_execution);
 }, { immediate: true });
 onMounted(() => {
@@ -494,7 +503,7 @@ onMounted(() => {
   observer.observe(screen.value);
   observer.observe(content.value);
 });
-onBeforeUnmount(() => { save_session(); observer?.disconnect(); cancelAnimationFrame(anchor_frame); clearTimeout(target_timer); clearTimeout(still_timer); });
+onBeforeUnmount(() => { observer?.disconnect(); cancelAnimationFrame(anchor_frame); clearTimeout(target_timer); clearTimeout(still_timer); });
 
 /*
  * The member's background work for its latest room task, as in Claude Code: one line under the input box says how much
@@ -515,41 +524,39 @@ function toggle_background() {
   if (!background_open.value) nextTick(() => field.value?.focus());
 }
 
-const draft = ref("");
-const sending = ref(false);
-const history = [];
-let history_index = -1;
-let retry = null;
+
 
 /** Send the line; a failed send keeps the text and its submission id for the retry. */
 async function send() {
   const text = draft.value.trim();
   if (!text || sending.value || unsupported.value) return;
-  const room_id = room.value.id, member_id = member.value.id;
-  const submission_id = retry?.text === text && retry.room_id === room_id && retry.member_id === member_id
-    ? retry.submission_id : crypto.randomUUID();
-  retry = { text, room_id, member_id, submission_id };
-  sending.value = true;
-  // The line shows at once, marked as sending, and the field is free again: the screen answers the tap, not the relay.
-  // The next read replaces it with the saved line; a failed send takes it back out and returns the text to the field.
-  const local = { id: `sending-${submission_id}`, text, status: "sending", created_at: Date.now() / 1000, updated_at: Date.now() / 1000 };
-  sending_chat_id = local.id;
-  chats.value = [...chats.value, local];
-  draft.value = "";
-  history.push(text);
+  const room_id = room.value.id, member_id = member.value.id, state = composer.value;
+  const send_scope = cache_scope(view.value);
+  const session = private_session(session_key);
+  const active = () => Boolean(session_key) && state === composer.value;
+  const submission_id = state.retry?.text === text ? state.retry.submission_id : crypto.randomUUID();
+  state.retry = { text, submission_id };
+  const now = Date.now() / 1000;
+  state.pending = { id: `sending-${submission_id}`, text, status: "sending", created_at: now, updated_at: now };
+  state.draft = "";
+  state.history.push(text);
   history_index = -1;
   to_bottom();
   try {
-    await bridge.send_member_chat(room_id, member_id, text, submission_id);
-    sending_chat_id = "";
-    retry = null;
-    await refresh();
+    const chat = await bridge.send_member_chat(room_id, member_id, text, submission_id);
+    const known = active() ? chats.value : session.chats;
+    if (chat?.id && !known.some((item) => item.id === chat.id)) {
+      session.chats = [...known, chat];
+      if (active()) chats.value = session.chats;
+    }
+    state.retry = null;
+    state.pending = null;
+    if (active()) await refresh();
   } catch (failure) {
-    sending_chat_id = "";
-    chats.value = chats.value.filter((chat) => chat.id !== local.id);
-    if (!draft.value) draft.value = text;
-    bridge.notify("error", failure.message || t('未能发出'));
-  } finally { sending.value = false; }
+    state.pending = null;
+    if (!state.draft) state.draft = text;
+    if (cache_scope(view.value) === send_scope) bridge.notify("error", failure.message || t('未能发出'));
+  }
 }
 /** Enter sends with a keyboard, except while an input method is still composing (choosing Chinese characters). */
 function on_enter(event) {
@@ -582,6 +589,7 @@ function recall(event, step) {
   if (!ENTER_SENDS) return;
   const field = event.target;
   const at_edge = step < 0 ? !field.value.slice(0, field.selectionStart).includes("\n") : !field.value.slice(field.selectionEnd).includes("\n");
+  const history = composer.value.history;
   if (!history.length || !at_edge) return;
   event.preventDefault();
   history_index = history_index < 0 ? (step < 0 ? history.length - 1 : -1) : history_index + step;
@@ -596,7 +604,7 @@ function recall(event, step) {
     <div class="term-tabs-bar">
     <nav class="term-tabs" :aria-label="t('成员')">
       <button v-for="item in members" :key="item.id" type="button" class="term-tab" :class="{ 'is-current': item.name === name }"
-        :aria-current="item.name === name" @click="private_chat.member = item.name; private_chat.execution_id = null">
+        :aria-current="item.name === name" @click="private_chat.room_key = room_key; private_chat.member = item.name; private_chat.execution_id = null">
         <span class="term-dot" :class="{ 'is-busy': ACTIVE.includes(item.execution?.status) }" />{{ bridge.display_name(item.name) }}
       </button>
     </nav>
@@ -610,7 +618,7 @@ function recall(event, step) {
         <div class="term-dim">{{ external ? t('它在对方电脑上运行，这里只显示它在房间里收到的任务和回答') : group_window ? t('私聊只在这里，不会发到群；MOSS 正在群里回复时，私聊会等它回复完再处理') : t('用它在房间里的同一个会话回答，记录只有你看得到') }}</div>
       </div>
       <p v-else class="term-dim">{{ t('房间里还没有 AI 成员') }}</p>
-      <div v-if="loading && !shown_items.length" class="grid gap-4 py-4" role="status" :aria-label="t('正在读取私聊')"><USkeleton v-for="row in 4" :key="row" class="h-4" :class="row % 2 ? 'w-2/3' : 'w-full'" /></div>
+      <div v-if="loading && !has_chat_snapshot && !shown_items.length" class="grid gap-4 py-4" role="status" :aria-label="t('正在读取私聊')"><USkeleton v-for="row in 4" :key="row" class="h-4" :class="row % 2 ? 'w-2/3' : 'w-full'" /></div>
       <section v-for="item in shown_items" :key="item.key" class="term-turn" :class="{ 'is-target': target === item.key }" :data-key="item.key"
         v-memo="[item.at, item.prompt, item.reply, JSON.stringify(item.tail), running(item), item.chat && chat_note(item.chat), details.get(item.key), errors.get(item.key), open_output, target === item.key]">
         <div v-for="meta in [turn_meta(item)]" :key="'meta'" class="term-meta">
@@ -648,10 +656,12 @@ function recall(event, step) {
       </section>
       </div>
     </div>
-    <button v-if="unread || away" type="button" class="term-unread" @click="to_bottom">{{ unread ? t('↓ 新输出') : t('↓ 回到底部') }}</button>
     </div>
-    <div class="term-status" :class="{ 'is-running': running_item && !paused }" role="status">
-      <span v-if="running_item && !paused" class="term-spin">{{ SPINNER[frame] }}</span><span>{{ status_line }}</span>
+    <div class="term-status" :class="{ 'is-running': running_item && !paused }">
+      <span class="term-status-text" role="status" :title="status_line">
+        <span v-if="running_item && !paused" class="term-spin">{{ SPINNER[frame] }}</span><span>{{ status_line }}</span>
+      </span>
+      <button v-if="unread || away" type="button" class="term-unread" :class="{ 'is-unread': unread }" @click="to_bottom">{{ unread ? t('↓ 新输出') : t('↓ 回到底部') }}</button>
     </div>
     <!-- The background panel floats above the composer without changing its position. -->
     <div class="term-composer">
@@ -712,9 +722,9 @@ function recall(event, step) {
 .term-dot.is-busy { background: var(--term-accent); animation: term-pulse 1.2s ease-in-out infinite; }
 @keyframes term-pulse { 50% { opacity: .3; } }
 /* The browser's own scroll anchoring is off: the script keeps the reading position, in every browser alike. */
-/* The screen and the button back to the bottom, which sits on the screen's lower edge whatever the input's height. */
+/* Reserve the scrollbar's room on both sides so the centred column lines up with the tabs and composer whether or not it scrolls. */
 .term-stage { position: relative; display: flex; flex: 1; min-height: 0; }
-.term-screen { flex: 1; min-width: 0; overflow-y: auto; padding: 20px 0 12px; overscroll-behavior: contain; overflow-anchor: none; }
+.term-screen { flex: 1; min-width: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; padding: 20px 0 12px; overscroll-behavior: contain; overflow-anchor: none; }
 .term-content { padding-inline: var(--term-gutter); }
 /* A turn opened from a message card is marked for a moment. */
 .term-turn.is-target { animation: term-flash 2s ease-out; border-radius: 4px; }
@@ -784,9 +794,12 @@ function recall(event, step) {
 .term-out.is-removed { background: var(--term-removed); }
 .term-more { all: unset; display: block; cursor: pointer; color: var(--term-faint); }
 .term-more:hover { color: var(--term-dim); text-decoration: underline; }
-.term-status { display: flex; align-items: center; gap: 1ch; min-height: 30px; padding: 4px calc(var(--term-gutter) + 2px) 4px; color: var(--term-dim); font-size: 12.5px; }
+/* Fixed height so showing or hiding the jump button at the right end never shifts the stream or composer. */
+.term-status { display: flex; align-items: center; gap: 12px; height: 32px; padding: 0 var(--term-gutter) 0 calc(var(--term-gutter) + 2px); color: var(--term-dim); font-size: 12.5px; }
+.term-status-text { display: flex; align-items: center; gap: 1ch; min-width: 0; flex: 1; }
+.term-status-text > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .term-status.is-running { color: var(--term-accent); }
-.term-spin { display: inline-block; width: 1ch; text-align: center; }
+.term-spin { display: inline-block; flex: none; width: 1ch; text-align: center; }
 /* The input box looks like the message composer: a filled, rounded field on the page colour. */
 .term-input { display: flex; align-items: flex-start; gap: 1ch; width: calc(100% - 2 * var(--term-gutter)); max-width: calc(var(--term-width) - 2 * var(--term-gutter));
   padding: 9px 10px 9px 14px; border: 1px solid var(--term-border); border-radius: 12px; background: var(--term-field); transition: border-color .15s; }
@@ -810,7 +823,7 @@ function recall(event, step) {
 /* The line under the input box that opens the background panel, in the column with the hint under it. */
 .term-background-line { width: 100%; max-width: var(--term-width); min-height: 24px; margin-inline: auto; padding: 6px calc(var(--term-gutter) + 2px) 0; font-size: 12px; line-height: 18px; }
 .term-composer { position: relative; }
-.term-background-panel { position: absolute; z-index: 2; inset: auto var(--term-gutter) calc(100% + 8px); max-width: var(--term-width); max-height: 45dvh; margin-inline: auto; overflow: auto; background: var(--term-bg); border: 1px solid var(--term-border); border-radius: 12px; }
+.term-background-panel { position: absolute; z-index: 2; inset: auto var(--term-gutter) calc(100% + 8px); width: calc(100% - 2 * var(--term-gutter)); max-width: calc(var(--term-width) - 2 * var(--term-gutter)); max-height: 45dvh; margin-inline: auto; overflow: auto; background: var(--term-bg); border: 1px solid var(--term-border); border-radius: 12px; }
 .term-background-toggle { all: unset; cursor: pointer; color: var(--term-dim); }
 .term-background-toggle.is-running { color: var(--term-blue); }
 .term-background-toggle:is(:hover, :focus-visible) { text-decoration: underline; }
@@ -818,11 +831,16 @@ function recall(event, step) {
 .term-hint { display: flex; align-items: start; gap: 8px; height: calc(50px + env(safe-area-inset-bottom)); overflow: auto; padding: 4px calc(var(--term-gutter) + 2px) calc(10px + env(safe-area-inset-bottom)); color: var(--term-faint); font-size: 11.5px; line-height: 18px; }
 /* Nothing to show (touch, no error, no context reading): only the safe area stays; an account pill shown alone still fits. */
 .term-hint.is-empty { height: auto; padding-top: 0; padding-bottom: env(safe-area-inset-bottom); }
-.term-unread { position: absolute; right: max(20px, calc((100% - var(--term-width)) / 2 + 20px)); bottom: 10px; padding: 3px 12px; border: 1px solid var(--term-border); border-radius: 999px;
-  background: var(--term-bg); color: var(--term-text); font: inherit; font-size: 12px; cursor: pointer; }
+.term-unread { flex: none; height: 24px; padding: 0 10px; border: 1px solid var(--term-border); border-radius: 999px;
+  background: var(--term-field); color: var(--term-text); font: inherit; font-size: 12px; line-height: 22px; white-space: nowrap; cursor: pointer; transition: border-color .12s, background .12s, color .12s; }
+.term-unread:hover { border-color: var(--ui-border-accented, var(--term-dim)); color: var(--term-strong); }
+.term-unread.is-unread { border-color: color-mix(in srgb, var(--term-accent) 55%, var(--term-border)); color: var(--term-accent); }
+.term-unread.is-unread:hover { background: color-mix(in srgb, var(--term-accent) 12%, var(--term-field)); }
 .term button { touch-action: manipulation; }
 /* Touch: send and stop buttons with room to tap, and a 16px input so iOS does not zoom (its placeholder stays small). */
 @media (pointer: coarse) {
+  .term-status { height: 36px; }
+  .term-unread { height: 28px; padding: 0 12px; line-height: 26px; }
   .term-button { display: grid; width: 32px; height: 32px; font-size: 15px; }
   .term-input { align-items: center; padding: 4px 4px 4px 12px; }
   .term-input textarea { font-size: 16px; }

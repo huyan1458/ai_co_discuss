@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { crc32, deflateSync } from 'node:zlib';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync, symlinkSync, truncateSync } from 'node:fs';
-import { request as http_request } from 'node:http';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, existsSync, symlinkSync, truncateSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { createServer as http_server, request as http_request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,14 +15,16 @@ import { test } from 'node:test';
 
 import { admin_cli } from '../runner/admin_cli.mjs';
 import { create_panel } from '../runner/admin_panel.mjs';
-import { project_preview_reader, adopt_member_profile, adopt_workflow, host_control, borrowed_session, cached_software_defaults, check_or_save_workflow, join_workflow, launch_discussion, leave_sub_workflow, launch_settings, room_configuration, room_files, room_media, room_models, room_page, room_member, room_member_model, room_settings, room_skills, room_workflow, save_launch_projects, save_launch_settings, validate_preset } from '../runner/discussion_launch.mjs';
+import { account_roots, open_local_file, project_preview_reader, adopt_member_profile, adopt_workflow, host_control, borrowed_session, cached_software_defaults, cached_software_models, expert_presets, save_expert_presets, check_or_save_workflow, join_workflow, launch_discussion, leave_sub_workflow, launch_settings, room_configuration, room_files, room_media, room_models, room_page, room_member, room_member_model, room_settings, room_skills, room_workflow, save_launch_projects, save_launch_settings, validate_preset } from '../runner/discussion_launch.mjs';
 import { get_workflow, list_workflows, save_workflow } from '../runner/workflows.mjs';
+import { room_templates_command } from '../runner/room_templates.mjs';
 // Saves that replace a saved workflow on purpose; a save naming the version it edited is tested on its own.
 const REPLACE = { overwrite: true };
 import { API_PROVIDERS, save_api_key } from '../runner/discussion_api.mjs';
 import { read_project_files } from '../runner/project_files.mjs';
 import { api, DiscussionStore, load_config } from '../runner/discussion_runner.mjs';
-import { FreeRoomRunner, free_task_files, user_request_texts } from '../runner/free_runner.mjs';
+import { ATTACHMENT_MAX_BYTES, create_cache_lease, download_cached_attachment } from '../runner/attachment_cache.mjs';
+import { FreeRoomRunner, free_task_files, request_attachments, user_request_texts } from '../runner/free_runner.mjs';
 import { DiscussionService, read_registry } from '../runner/discussion_service.mjs';
 import { host_permissions } from '../runner/host_permissions.mjs';
 import { save_site_connection } from '../runner/discussion_local.mjs';
@@ -64,13 +67,13 @@ test('model discovery initializes Codex and reads every catalog page without cre
     if (request.method === 'initialize') result = {};
     else if (request.method === 'model/list') result = request.params.cursor
       ? { data: [{ model: 'second', displayName: 'Second', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }] }
-      : { data: [{ model: 'first', displayName: 'First', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+      : { data: [{ model: 'first', displayName: 'First', isDefault: true, serviceTiers: [{ id: 'priority' }, { id: 'ultrafast' }], supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
         { model: 'hidden', hidden: true }], nextCursor: 'page-2' };
     if (result) child.stdout.write(`${JSON.stringify({ id: request.id, result })}\n`);
   });
   const result = await software_models({ adapter: 'codex_cli', executable: process.execPath }, f);
   assert.deepEqual(result, { adapter: 'codex_cli', source: 'codex-app-server', models: [
-    { id: 'first', label: 'First', efforts: ['high'] }, { id: 'second', label: 'Second', efforts: ['low'] }] });
+    { id: 'first', label: 'First', efforts: ['high'], service_tiers: ['priority', 'ultrafast'], is_default: true }, { id: 'second', label: 'Second', efforts: ['low'], service_tiers: [] }] });
   assert.deepEqual(f.requests.map(row => row.method), ['initialize', 'initialized', 'model/list', 'model/list']);
   assert.equal(f.child.killed, true);
   assert.equal(f.invocations[0][2].shell, false);
@@ -273,9 +276,11 @@ test('local room-config route edits only the authorized paused room and reports 
 });
 
 /** Run the real website in a temporary database; no actual AI software is invoked. */
-async function fixture(t, local_launch = true) {
+async function fixture(t, local_launch = true, entry_key = '') {
   const directory = mkdtempSync(join(tmpdir(), 'codiscuss-launch-'));
   const home = join(directory, 'service');
+  const protection = entry_key ? { DISCUSS_ENTRY_KEY_FILE: join(directory, 'entry.json') } : {};
+  if (entry_key) writeFileSync(protection.DISCUSS_ENTRY_KEY_FILE, JSON.stringify({ key: entry_key }));
   const script = 'import sys; from backend.server import DiscussionServer,init_database; '
     + 'init_database(sys.argv[1],seed=False); '
     + `server=DiscussionServer(('127.0.0.1',0),sys.argv[1],local_launch=${local_launch ? 'True' : 'False'});\n`
@@ -283,7 +288,7 @@ async function fixture(t, local_launch = true) {
     + 'print(server.server_port,flush=True); '
     + 'server.serve_forever()';
   const child = spawn(process.platform === 'win32' ? 'python' : 'python3', ['-u', '-c', script, join(directory, 'site.sqlite3')],
-    { cwd: ROOT, windowsHide: true, env: { ...process.env, DISCUSS_SERVICE_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+    { cwd: ROOT, windowsHide: true, env: { ...process.env, DISCUSS_SERVICE_HOME: home, ...protection }, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
   let errors = '';
   child.stderr.on('data', chunk => { errors += chunk; });
@@ -547,6 +552,495 @@ test('project cloud relay can only address submit and status routes', async t =>
   assert.deepEqual(relayed_command(site, 'project-cloud-status', actions['project-cloud-status']).input, { task_id: id });
   for (const action of ['project-cloud-upload', 'project-cloud-land'])
     assert.deepEqual(relayed_command(site, action, actions[action]).input, { ...actions[action], site, entry: 'web' });
+});
+
+test('local project upload writes nested files atomically and protects the local boundary', async t => {
+  if (existsSync('/.dockerenv') || existsSync('/run/.containerenv') ||
+      (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)) return t.skip('requires local desktop capability');
+  const f = await fixture(t);
+  const project = join(f.directory, 'project');
+  mkdirSync(project);
+  const readonly = join(f.directory, 'readonly');
+  mkdirSync(readonly);
+  save_launch_projects(f.home, { projects: [{ name: 'Read only', path: readonly }] });
+  symlinkSync(f.directory, join(project, 'outside'), 'junction');
+  const launched = await launch_discussion(f.home, { ...f.input, cwd: project, extra_directories: [{ path: readonly, access: 'read' }] }, f.options);
+  const config = load_config(launched.config_path);
+  const { room, members } = config;
+  const send = (fields, headers = {}, body = 'payload') => {
+    const params = new URLSearchParams({ room_id: room, root: 0, name: '子目录/你好.txt', ...fields });
+    return fetch(f.site + '/api/local/project-upload?' + params, {
+      method: 'POST', headers: { 'X-CoDiscuss-Local': '1', 'Content-Type': 'application/octet-stream', ...headers }, body });
+  };
+  assert.equal((await send({}, { 'Forwarded': 'for=192.0.2.1' })).status, 403);
+  for (const header of ['X-Forwarded-Proto', 'X-Forwarded-Host', 'X-Real-IP', 'Via']) {
+    assert.equal((await send({}, { [header]: 'proxy' })).status, 403);
+  }
+  const account_id = account_roots(f.home).find(item => item.path === readonly).id;
+  for (const root of [1, account_id]) {
+    const refused = await send({ root });
+    assert.equal(refused.status, 400);
+    assert.equal((await refused.json()).code, 'project_read_only');
+  }
+  assert.equal((await send({}, { Origin: 'https://other.example' })).status, 403);
+  assert.equal((await send({}, { 'X-CoDiscuss-Local': '0' })).status, 403);
+  assert.ok((await send({}, { 'X-Discussion-Token': members.Codex.token })).status >= 400);
+  for (const name of ['../escaped.txt', '/abs.txt', 'outside/escaped.txt']) assert.equal((await send({ name })).status, 400);
+  assert.equal((await send({})).status, 201);
+  assert.equal((await send({})).status, 409);
+  assert.equal((await send({ conflict: 'replace' }, {}, 'new')).status, 201);
+  assert.equal((await send({ conflict: 'keep_both' })).status, 201);
+  assert.equal((await send({ name: '子目录', conflict: 'replace' })).status, 400);
+  assert.equal(readFileSync(join(project, '子目录', '你好.txt'), 'utf8'), 'new');
+  assert.deepEqual(readdirSync(join(project, '子目录')).sort(), ['你好 (1).txt', '你好.txt']);
+  save_launch_projects(f.home, { projects: [{ name: 'Project', path: project }] });
+  const project_id = account_roots(f.home).find(item => item.path === project).id;
+  const checked = await room_files(f.home, { site: f.site, room_id: room, token: config.token, op: 'stat-batch', include_entries: true,
+    items: [{ root: project_id, path: '子目录/你好.txt' }, { root: project_id, path: '子目录' },
+      { root: project_id, path: '子目录/不存在' }, { root: 'unknown-id', path: '子目录' },
+      { root: project_id, path: 'outside' }] });
+  assert.deepEqual(checked.items.map(item => item?.kind ?? null), ['file', 'directory', null, null, 'unavailable']);
+});
+
+test('ordinary wake attachments use local cache and fall back to verified streamed bytes', async t => {
+  const f = await fixture(t);
+  const launched = await launch_discussion(f.home, f.input, f.options);
+  const config = load_config(launched.config_path);
+  const bytes = Buffer.alloc(1024 * 1024 + 11, 42);
+  const params = new URLSearchParams({ actor: '用户', file_name: 'fixture.bin', submission_id: randomUUID() });
+  const upload = await fetch(f.site + '/api/rooms/' + config.room + '/attachments?' + params, {
+    method: 'POST', headers: { 'X-Discussion-Token': config.token }, body: bytes });
+  assert.equal(upload.status, 201);
+  const { attachment } = await upload.json();
+  const sent = await api(config, '/messages', { author: '用户', text: '测试', attachment_ids: [attachment.id], submission_id: randomUUID() });
+  const execution = { id: 987, requests: [{ message_id: sent.message.id }] };
+  const leased = create_cache_lease({ api_home: f.home }, randomUUID().replaceAll('-', ''));
+  const [cached] = await request_attachments({ ...config, api_home: f.home }, execution, f.directory, leased.lease);
+  assert.match(cached.path, /attachment-cache/);
+  assert.deepEqual(readFileSync(cached.path), bytes);
+  assert.equal(existsSync(join(f.directory, 'free-987-files')), false);
+  const cache_index = new DatabaseSync(join(f.home, 'attachment-cache', '.index.sqlite3'));
+  try {
+    assert.equal(cache_index.prepare('SELECT lease FROM pins WHERE id=?').get(attachment.id).lease, leased.lease);
+  } finally { cache_index.close(); }
+  const [fallback] = await request_attachments(config, execution, f.directory, false);
+  assert.match(fallback.path, /free-987-files/);
+  assert.deepEqual(readFileSync(fallback.path), bytes);
+  const database = new DatabaseSync(join(f.directory, 'site.sqlite3'));
+  try { database.prepare('UPDATE attachments SET sha256 = ? WHERE id = ?').run('0'.repeat(64), attachment.id); }
+  finally { database.close(); }
+  const [bad] = await request_attachments(config, { ...execution, id: 988 }, f.directory, false);
+  assert.equal(bad.path, '');
+  assert.ok(bad.error);
+  assert.deepEqual(readdirSync(join(f.directory, 'free-988-files')), []);
+});
+
+test('ordinary wake attachment above the object limit reaches the leased local cache', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'codiscuss-large-attachment-'));
+  const config = { room: 'fake', directory, api_home: directory, token: 'fixture-token' };
+  const file = { id: 'a'.repeat(32), file_name: 'large.bin', size: ATTACHMENT_MAX_BYTES + 1 };
+  const lease = create_cache_lease(config, 'b'.repeat(32));
+  const path = join(directory, 'attachment-cache', file.id, file.file_name);
+  const requests = [];
+  let cache_full = false;
+  mkdirSync(dirname(path));
+  // Exercise the declared boundary without writing multiple GiB to the test disk.
+  const server = http_server(async (req, res) => {
+    requests.push(req.url);
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url.endsWith('/cache')) {
+      const units = [];
+      for await (const chunk of req) units.push(chunk);
+      if (req.headers['x-discussion-token'] !== config.token || JSON.parse(Buffer.concat(units)).lease !== lease.lease) {
+        res.writeHead(403).end('{}');
+        return;
+      }
+      if (cache_full) {
+        res.writeHead(409).end(JSON.stringify({ error: '缓存中的旧附件仍在使用，请稍后重试' }));
+        return;
+      }
+      res.end(JSON.stringify({ cached: true, size: file.size, path: join(realpathSync(directory), 'attachment-cache', file.id, file.file_name) }));
+    } else if (req.url.includes('/attachments?')) res.end(JSON.stringify({ attachments: [file] }));
+    else res.writeHead(500).end('{}');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); rmSync(directory, { recursive: true, force: true }); });
+  config.site = 'http://127.0.0.1:' + server.address().port;
+  const [entry] = await request_attachments(config, { id: 7, requests: [{ message_id: 2 }] }, directory, lease.lease);
+  assert.equal(entry.path, join(realpathSync(directory), 'attachment-cache', file.id, file.file_name), entry.error);
+  assert.deepEqual(requests, ['/api/rooms/fake/attachments?message_id=2', `/api/rooms/fake/attachments/${file.id}/cache`]);
+  assert.equal(existsSync(join(directory, 'free-7-files')), false);
+  requests.length = 0;
+  cache_full = true;
+  const [rejected] = await request_attachments(config, { id: 8, requests: [{ message_id: 2 }] }, directory, lease.lease);
+  assert.equal(rejected.path, '');
+  assert.ok(rejected.error);
+  assert.deepEqual(requests, ['/api/rooms/fake/attachments?message_id=2', `/api/rooms/fake/attachments/${file.id}/cache`]);
+  assert.equal(existsSync(join(directory, 'free-8-files')), false);
+});
+
+test('protected attachment cache worker uses the configured instance home for its handshake', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'codiscuss-protected-cache-'));
+  const key = 'e'.repeat(64), challenge = 'a'.repeat(32);
+  const sign = (kind, nonce) => createHmac('sha256', Buffer.from(key, 'hex')).update(`${kind}|${nonce}`).digest('hex');
+  const file = { id: 'b'.repeat(32), file_name: 'protected.txt', size: 1 };
+  const requests = [];
+  const server = http_server((req, res) => {
+    requests.push(req.url);
+    if (req.url === '/_instance/hello') {
+      res.writeHead(204, { 'X-CoDiscuss-Nonce': challenge, 'X-CoDiscuss-Proof': sign('instance', req.headers['x-codiscuss-nonce']) }).end();
+    } else if (req.headers['x-codiscuss-entry'] === sign('entry', challenge)) {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+        cached: true, size: file.size, path: join(realpathSync(home), 'attachment-cache', file.id, file.file_name),
+      }));
+    } else res.writeHead(403, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: 'no handshake' }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); rmSync(home, { recursive: true, force: true }); });
+  const { port } = server.address();
+  mkdirSync(join(home, 'local'));
+  writeFileSync(join(home, 'local', 'site-key.json'), JSON.stringify({ key }));
+  writeFileSync(join(home, 'local-settings.json'), JSON.stringify({ port }));
+  const result = await download_cached_attachment({ api_home: home, site: `http://127.0.0.1:${port}`, room: 'fixture', token: 'fixture-token' }, file);
+  assert.equal(result.cached, true);
+  assert.deepEqual(requests, ['/_instance/hello', `/api/rooms/fixture/attachments/${file.id}/cache`]);
+});
+
+test('ordinary attachment stream resets its idle clock when bytes arrive and can be cancelled', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'codiscuss-attachment-idle-'));
+  const data = Buffer.from('abcdefg');
+  const file = { id: 'file', file_name: 'sample.txt', size: data.length, sha256: createHash('sha256').update(data).digest('hex') };
+  const server = http_server((req, res) => {
+    if (req.url.endsWith('/content')) {
+      res.writeHead(200, { 'Content-Length': data.length });
+      res.flushHeaders();
+      let index = 0;
+      const writes = setInterval(() => {
+        res.write(data.subarray(index, ++index));
+        if (index === data.length) res.end();
+      }, 80);
+      res.once('close', () => clearInterval(writes));
+    } else res.end(JSON.stringify({ attachments: [file] }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); rmSync(directory, { recursive: true, force: true }); });
+  const config = { site: 'http://127.0.0.1:' + server.address().port, room: 'fake', directory, token: 'fixture-token' };
+  const execution = { id: 1, requests: [{ message_id: 2 }] };
+  const [saved] = await request_attachments(config, execution, directory, false, { idle_ms: 350 });
+  assert.ok(saved.path, saved.error);
+  assert.deepEqual(readFileSync(saved.path), data);
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 175);
+  try {
+    const [stopped] = await request_attachments(config, { ...execution, id: 3 }, directory, false, { idle_ms: 350, signal: abort.signal });
+    assert.equal(stopped.path, '');
+    assert.ok(stopped.error);
+    assert.deepEqual(readdirSync(join(directory, 'free-3-files')), []);
+  } finally { clearTimeout(timer); }
+});
+
+test('ordinary wake attachment falls back through the cache worker on an older server returning 404', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'codiscuss-attachment-compat-'));
+  const bytes = Buffer.from('verified old-site attachment');
+  const file = { id: 'd'.repeat(32), file_name: 'old.txt', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  const config = { room: 'old', directory, api_home: directory, token: 'fixture-token' };
+  const lease = create_cache_lease(config, 'c'.repeat(32));
+  const requests = [];
+  const server = http_server((req, res) => {
+    requests.push(req.url);
+    if (req.url.endsWith('/cache')) {
+      res.writeHead(404, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: '地址不存在' }));
+    } else if (req.url.endsWith('/content')) {
+      res.writeHead(200, { 'Content-Length': bytes.length }).end(bytes);
+    } else res.end(JSON.stringify({ attachments: [file] }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); rmSync(directory, { recursive: true, force: true }); });
+  config.site = 'http://127.0.0.1:' + server.address().port;
+  const [entry] = await request_attachments(config, { id: 9, requests: [{ message_id: 2 }] }, directory, lease.lease);
+  assert.match(entry.path, /attachment-cache/);
+  assert.deepEqual(readFileSync(entry.path), bytes);
+  assert.deepEqual(requests.map(path => path.split('/').at(-1)), ['attachments?message_id=2', 'cache', 'content']);
+  assert.equal(existsSync(join(directory, 'free-9-files')), false);
+});
+
+test('open local files checks paths and file types before spawning the desktop launcher', async t => {
+  if (existsSync('/.dockerenv') || existsSync('/run/.containerenv')) return t.skip('desktop actions are disabled in containers');
+  if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+    const display = process.env.DISPLAY;
+    process.env.DISPLAY = ':99';
+    t.after(() => { if (display === undefined) delete process.env.DISPLAY; else process.env.DISPLAY = display; });
+  }
+  const f = await fixture(t);
+  const project = join(f.directory, 'project');
+  const folder = '资料 文件夹';
+  const file = folder + '/一 & 二.txt';
+  mkdirSync(join(project, folder), { recursive: true });
+  writeFileSync(join(project, file), 'text file');
+  writeFileSync(join(project, 'run.CmD'), '');
+  writeFileSync(join(project, folder + '.bat'), '');
+  writeFileSync(join(project, 'README'), '');
+  mkdirSync(join(project, 'Example.app'));
+  symlinkSync(f.directory, join(project, 'outside'), 'junction');
+  save_launch_projects(f.home, { projects: [{ path: project, name: '测试' }] });
+  const launched = await launch_discussion(f.home, { ...f.input, cwd: project }, f.options);
+  const config = load_config(launched.config_path);
+  const input = { site: f.site, room_id: config.room, token: config.token, path: file, action: 'open' };
+  const target = realpathSync(join(project, file));
+  const calls = [];
+  let exit_code = 0;
+  const spawn_process = (...call) => {
+    calls.push(call);
+    const child = new EventEmitter();
+    child.unref = () => {};
+    queueMicrotask(() => { child.emit('spawn'); child.emit('exit', exit_code); });
+    return child;
+  };
+  const run = (patch, platform = process.platform) => open_local_file(f.home, { ...input, ...patch }, { platform, spawn_process });
+  await assert.rejects(run({ path: '../elsewhere' }), { code: 'local_file_path' });
+  await assert.rejects(run({ path: 'outside' }), { code: 'local_file_path' });
+  await assert.rejects(run({ path: 'missing' }), { http_status: 404 });
+  await assert.rejects(run({ path: 'run.CmD' }), { code: 'local_file_executable' });
+  await assert.rejects(run({ path: 'Example.app' }, 'darwin'), { code: 'local_file_executable' });
+  await assert.rejects(run({ root: 99 }), { code: 'local_file_path' });
+  await assert.rejects(run({ path: 'README' }, 'win32'), { code: 'local_file_no_extension' });
+  for (const path of ['run.CmD.', 'run.CmD ', folder + './text.txt']) {
+    await assert.rejects(run({ path }, 'win32'), { code: 'local_file_path' });
+  }
+  await assert.rejects(run({ action: 'delete' }), { code: 'local_file_action' });
+  await assert.rejects(run({ token: config.members.Codex.token }), /403/);
+  if (process.platform !== 'win32') {
+    chmodSync(join(project, file), 0o700);
+    await assert.rejects(run({}), { code: 'local_file_executable' });
+    chmodSync(join(project, file), 0o600);
+  }
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await run({}, 'win32'), { ok: true, action: 'open' });
+  assert.equal(calls[0][0], 'powershell.exe');
+  assert.equal(Boolean(calls[0][2].detached), false);
+  assert.ok(!calls[0][1].join(' ').includes(target));
+  assert.equal(calls[0][2].env.CODISCUSS_OPEN_PATH, target);
+  await run({ action: 'reveal' }, 'win32');
+  assert.deepEqual(calls[1].slice(0, 2), ['explorer.exe', ['/select,"' + target + '"']]);
+  assert.equal(calls[1][2].windowsVerbatimArguments, true);
+  await run({ action: 'reveal', path: 'run.CmD' }, 'darwin');
+  assert.deepEqual(calls[2].slice(0, 2), ['open', ['-R', realpathSync(join(project, 'run.CmD'))]]);
+  await run({ root: account_roots(f.home)[0].id, path: '', action: 'open' }, 'darwin');
+  assert.deepEqual(calls[3].slice(0, 2), ['open', [realpathSync(project)]]);
+  await run({ action: 'reveal' }, 'linux');
+  assert.deepEqual(calls[4].slice(0, 2), ['xdg-open', [dirname(target)]]);
+  await run({ path: folder }, 'win32');
+  assert.deepEqual(calls[5].slice(0, 2), ['explorer.exe', ['"' + realpathSync(join(project, folder)) + '\\"']]);
+  exit_code = 1;
+  for (const platform of ['win32', 'darwin', 'linux']) {
+    await assert.rejects(run({}, platform), { code: 'local_file_launcher' });
+  }
+  assert.ok(calls.every(([, , options]) => options.shell === false));
+
+  // Exercise the real Python-to-Node route without ever opening a window.
+  const headers = { 'X-CoDiscuss-Local': '1' }, body = { room_id: config.room, action: 'open' };
+  assert.equal((await request(f.site, '/api/local/settings', undefined, headers)).body.local_open, true);
+  for (const [path, status, code] of [['run.CmD', 400, 'local_file_executable'], ['missing', 404, 'local_file_missing']]) {
+    const failure = await request(f.site, '/api/local/open-file', { ...body, path }, headers);
+    assert.equal(failure.status, status, JSON.stringify(failure.body));
+    assert.equal(failure.body.code, code);
+  }
+});
+
+test('open local files rejects remote and non-isolated hosted accounts', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'codiscuss-open-file-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const input = { action: 'open' };
+  await assert.rejects(open_local_file(home, input, { remote: true }), { http_status: 403 });
+  const isolated = process.env.CODISCUSS_ISOLATED_ACCOUNT;
+  try {
+    process.env.CODISCUSS_ISOLATED_ACCOUNT = '1';
+    await assert.rejects(open_local_file(home, input), { http_status: 403 });
+  } finally {
+    if (isolated === undefined) delete process.env.CODISCUSS_ISOLATED_ACCOUNT;
+    else process.env.CODISCUSS_ISOLATED_ACCOUNT = isolated;
+  }
+  writeFileSync(join(home, 'local-settings.json'), JSON.stringify({ projects_root: join(home, 'projects') }));
+  await assert.rejects(open_local_file(home, input), { http_status: 403 });
+  const { computer_command } = await import('../runner/relay_channel.mjs');
+  const { relayed_command } = await import('../runner/remote_launch.mjs');
+  assert.throws(() => computer_command(home, 'https://paired.test', 'open-file', input), /不能经其他设备执行/);
+  assert.throws(() => relayed_command('https://paired.test', 'open-file', input), /不能经其他设备执行/);
+});
+
+test('paired large videos wait for explicit load and large downloads use signed temporary links', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const calls = [], mib = 1024 * 1024;
+  let cloudFailure = false;
+  const state = { remote_rooms: true, object_threshold_mib: 20, object_storage: true };
+  const { attachment_markup, requested_attachment_url, attachment_range_reader } = runInNewContext(
+    section('function attachment_markup(', 'async function read_zip_directory(') +
+    section('function large_relay_attachment(', 'async function relay_room_range(') +
+    section('function relay_whole_file_limit(', '\n}') + '\n}' +
+    '({ attachment_markup, requested_attachment_url, attachment_range_reader })', {
+    state, SHARE: false, RELAY_CACHE_LIMIT: 200 * mib, OBJECT_MAX_BYTES: 2048 * mib,
+    relay_files: new Map(), files_by_blob: () => true, customElements: { get() {} },
+    escape_html: String, t: String, attachment_size: String, attachment_preview_attributes: () => '',
+    attachment_download_attributes: () => '', attachment_data_attributes: () => '', attachment_actions: () => '',
+    relay_file_url: async path => { calls.push(['relay', path]); return 'blob:relay'; },
+    relay_room_range: async (path, begin, end) => [path, begin, end],
+    request_json: async (path, body) => {
+      calls.push([path, body !== undefined]);
+      if (cloudFailure) throw Object.assign(new Error('cloud quota exceeded'), { status: 409 });
+      return body ? { status: 'completed', cloud_file: { id: 'temp' } } : { url: 'https://storage.example/signed' };
+    },
+  });
+  const file = { id: 'attachment', room_id: 'room', file_name: 'clip.mp4', content_type: 'video/mp4', size: 30 * mib };
+  const clip = attachment_markup([file]);
+  assert.match(clip, /data-attachment-load/);
+  assert.match(clip, /preload="none"/);
+  assert.doesNotMatch(clip, /data-relay-src|<video[^>]*\ssrc=/);
+  assert.match(attachment_markup([{ ...file, size: mib }]), /data-relay-src/);
+  assert.equal(calls.length, 0);
+  assert.equal(await requested_attachment_url(file, '/content', true), 'https://storage.example/signed');
+  assert.deepEqual(calls, [
+    ['/api/rooms/room/attachments/attachment/cloud-copy?purpose=outbound', true],
+    ['/api/rooms/room/cloud-files/temp/content?link=1&download=1', false],
+  ]);
+  state.object_storage = false;
+  assert.equal(await requested_attachment_url(file, '/content'), 'blob:relay');
+  assert.deepEqual(calls.at(-1), ['relay', '/content']);
+  await assert.rejects(requested_attachment_url({ ...file, size: 201 * mib }, '/content'), /本地网页下载/);
+  const pdf = attachment_range_reader({ ...file, content_type: 'application/pdf', size: 201 * mib });
+  assert.equal(pdf.length, 201 * mib);
+  assert.deepEqual(await pdf.read(0, 128), ['/api/rooms/room/attachments/attachment/content', 0, 128]);
+  state.object_storage = true;
+  cloudFailure = true;
+  assert.equal(await requested_attachment_url(file, '/content'), 'blob:relay');
+  assert.deepEqual(calls.slice(-2), [
+    ['/api/rooms/room/attachments/attachment/cloud-copy?purpose=outbound', true], ['relay', '/content'],
+  ]);
+  await assert.rejects(requested_attachment_url({ ...file, size: 2049 * mib }, '/content'), /本地网页下载/);
+});
+
+test('paired previews recover from blocked cloud fetches without relaying oversized files', async () => {
+  const app = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const preview = readFileSync(join(ROOT, 'frontend', 'file-preview.js'), 'utf8');
+  const main = app.slice(app.indexOf('async function attachment_url('), app.indexOf('const temporary_attachment_copies'));
+  const limiter = app.slice(app.indexOf('function relay_whole_file_limit(')).split('\n}')[0] + '\n}';
+  const reader = preview.slice(preview.indexOf('async function read_preview_bytes('), preview.indexOf('export async function read_attachment('));
+  const calls = [], mib = 1024 * 1024;
+  const { read_preview_bytes, attachment_relay_fallback } = runInNewContext(
+    main + limiter + '\n' + reader + '({ read_preview_bytes, attachment_relay_fallback })', {
+    state: { remote_rooms: true, object_threshold_mib: 20 }, SHARE: false, RELAY_CACHE_LIMIT: 200 * mib,
+    location: { origin: 'https://paired.example' }, URL, t: String, files_by_blob: () => true,
+    relay_file_url: async path => { calls.push(path); return 'blob:relay'; },
+    fetch: async url => {
+      calls.push(url);
+      if (url === 'https://storage.example/temporary') throw new TypeError('Failed to fetch');
+      return { ok: true, text: async () => 'contents' };
+    },
+  });
+  const storage = 'https://storage.example/temporary';
+  const file = { id: 'clip', room_id: 'room', size: 30 * mib };
+  const read = response => response.text();
+  assert.equal(await read_preview_bytes(storage, read, attachment_relay_fallback(file, storage)), 'contents');
+  assert.deepEqual(calls, [storage, '/api/rooms/room/attachments/clip/content', 'blob:relay']);
+  const oversized = { ...file, size: 201 * mib };
+  await assert.rejects(read_preview_bytes(storage, read, attachment_relay_fallback(oversized, storage)), /本地网页下载/);
+  assert.equal(calls.length, 4);
+  assert.equal(attachment_relay_fallback({ ...file, storage: 'object' }, storage), null);
+});
+
+test('paired large images without a thumbnail render an on-demand attachment card', () => {
+  const app = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const image = app.slice(app.indexOf('function attachment_image_markup('), app.indexOf('function attachment_markup('));
+  const mib = 1024 * 1024;
+  const markup = runInNewContext(image + 'attachment_image_markup', {
+    SHARE: false, escape_html: String, files_by_blob: () => true, relay_files: new Map(),
+    large_relay_attachment: file => file.size > 20 * mib, attachment_file_icon: () => '', attachment_size: String,
+    attachment_preview_attributes: () => 'data-preview-attachment="img"', attachment_thumbnail_route: () => '/thumb',
+    attachment_image_style: () => '', attachment_actions: () => '<span data-actions></span>',
+  });
+  const file = { id: 'img', room_id: 'room', file_name: 'large.gif', size: 30 * mib };
+  for (const inline of [false, true]) {
+    const card = markup(file, { inline });
+    assert.match(card, /attachment-file-main.*data-preview-attachment/);
+    assert.doesNotMatch(card, /data-relay-src/);
+    assert.equal(card.includes('data-actions'), !inline);
+    assert.match(markup({ ...file, thumbnail_url: '/thumb' }, { inline }), /data-relay-src="\/thumb"/);
+    assert.match(markup({ ...file, size: mib }, { inline }), /data-relay-src=/);
+  }
+});
+
+test('rewind and fork preserve only attachments that can safely use the selected transfer', async () => {
+  const app = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const block = name => app.slice(app.indexOf(name), app.indexOf('\n}', app.indexOf(name)) + 2);
+  const mib = 1024 * 1024, warnings = [], api = [], bytes = [];
+  let local = false;
+  const { local_attachments, copy_fork_files } = runInNewContext(
+    block('function local_attachments(') + '\n' + block('async function copy_fork_files(') + '\n({local_attachments, copy_fork_files})', {
+      state: { attachment_limit_mib: 50 }, RELAY_CACHE_LIMIT: 200 * mib, CLOUD_COPY_POLL_LIMIT_MS: 1000, CLOUD_COPY_POLL_MS: 1,
+      can_open_local: () => local, goes_to_object_storage: () => false, notify: (...args) => warnings.push(args),
+      t: String, setTimeout,
+      request_json: async (path, payload, token, _trace, _recording, options) => {
+        api.push([path, payload, token, options]);
+        if (path.includes('/new-big/') && payload) return { status: 'running' };
+        if (path.includes('/new-big/')) return { attachment: {} };
+        if (path.includes('/legacy')) throw Object.assign(new Error('附件内容与备份记录不一致'), { status: 400 });
+        if (path.includes('/wrong/')) throw Object.assign(new Error('附件内容与备份记录不一致'), { status: 409 });
+        return { attachment: {} };
+      },
+      read_room_file: async path => { bytes.push(path); return 'bytes'; },
+      post_room_file: async path => { bytes.push(path); },
+    });
+  const files = [{ id: 'small', size: 30 * mib }, { id: 'medium', size: 60 * mib }, { id: 'big', size: 201 * mib },
+    { id: 'cleared', size: 50, cleared_at: 'past' }];
+  assert.deepEqual(Array.from(local_attachments(files), file => file.id), ['small']);
+  local = true;
+  assert.deepEqual(Array.from(local_attachments(files), file => file.id), ['small', 'medium']);
+  assert.equal(warnings.length, 2);
+  assert.equal(await copy_fork_files('source', 'target', 'target-key',
+    { big: 'new-big', small: 'legacy-small', medium: 'wrong', huge: 'legacy-huge' }, 'source-key',
+    [...files, { id: 'huge', size: 201 * mib }]), 2);
+  assert.equal(api[0][1].source_room, 'source');
+  assert.equal(api[0][3].source_token, 'source-key');
+  assert.equal(api[1][1], undefined);
+  assert.deepEqual(bytes, ['/api/rooms/source/attachments/small/content', '/api/rooms/target/attachments/legacy-small/import']);
+
+  const relayed = [];
+  const { request_json } = runInNewContext(
+    block('async function request_json(') + '\n' + block('async function relay_room_request(') + '\n'
+    + block('async function relay_room_request_once(') + '\n({request_json})', {
+      SHARE: false, ROOM_READ_PATH: /^\/api\/rooms(?:\/[^/?]+)?$/, ROOM_RELAY_PATH: /^\/api\/rooms(?:\/|$)/,
+      COMPUTER_UNREACHABLE: 'offline', RELAY_READ_RETRY_MS: [], room_reads: new Map(),
+      state: { remote_rooms: true, admin: {} },
+      computer_rooms_only: () => true, take_prefetch: () => null, cache_room_entry: () => {},
+      meet_device_need: async () => false, server_text: (_t, fallback) => fallback, t: String,
+      relay_exchange: async (kind, body) => { relayed.push([kind, body]); return { status: 200, body: { ok: true } }; },
+      localize_server_value: value => value,
+    });
+  await request_json('/api/rooms/import', { version: 2 }, 'explicit-fork-token');
+  await request_json('/api/rooms');
+  assert.equal(relayed[0][1].token, 'explicit-fork-token');
+  assert.equal('token' in relayed[1][1], false);
+});
+
+test('oversized chat attachment checks count the pending bytes against both limits', async () => {
+  const { chat_attachment_fits, HOME_LIMIT } = await import('../runner/storage_guard.mjs');
+  const home = join(ROOT, 'nonexistent-fixture-home');
+  const destination = join(home, 'data', 'room.sqlite3.attachments');
+  const disk_free = () => ({ available_bytes: 1000, reserve_bytes: 100 });
+  const measure = async () => ({ total_bytes: HOME_LIMIT - 100 });
+  assert.equal(await chat_attachment_fits(home, destination, 100, { disk_free, measure }), true);
+  assert.equal(await chat_attachment_fits(home, destination, 101, { disk_free, measure }), false);
+  assert.equal(await chat_attachment_fits(home, destination, 100, {
+    measure, disk_free: () => ({ available_bytes: 199, reserve_bytes: 100 }),
+  }), false);
+});
+
+test('the local-open executable policy agrees with the browser menu', () => {
+  const runner = readFileSync(join(ROOT, 'runner', 'discussion_launch.mjs'), 'utf8');
+  const page = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const server_suffixes = [...runner.match(/const LOCAL_OPEN_BLOCKED = new Set\(\[([\s\S]+?)\]\)/)[1].matchAll(/'\.([\w-]+)'/g)].map(match => match[1]);
+  const browser_suffixes = page.match(/const LOCAL_OPEN_BLOCKED = .*?\(\?:([\w|-]+)\)/)[1].split('|');
+  assert.deepEqual(new Set(browser_suffixes), new Set(server_suffixes));
 });
 
 test('room files use the saved project and require the authenticated bridge and room owner', async t => {
@@ -1125,11 +1619,125 @@ test('new-room preferences persist separately from software defaults through loc
   assert.deepEqual(launch_settings(f.home).participants, { Codex: { ...f.input.participants.Codex, model: 'gpt-6-astra' } });
   assert.throws(() => save_launch_settings(f.home, { participant_choices: { 'Codex-2': { model: 'gpt-6-astra' } } }), /按平台保存/);
   const before =readFileSync(join(f.home, 'launch-settings.json'), 'utf8');
-  for (const invalid of [{ title: 'one room' }, { cwd: f.directory }, { participants: {} }, { host: 'Codex' },
+  for (const invalid of [{ title: 'one room' }, { cwd: f.directory }, { participants: {} }, { host: 'not-a-platform' },
     { session_id: 'session' }, { goal: 'room objective' }, { chain_rounds: 101 }, { max_minutes: 1441 }, { host_project_access: 'own' },
     { scheduler: { api_key: 'must-not-persist' } }, { scheduler: { api_key_ref: 'key-ref' } }]) {
     assert.throws(() => save_launch_settings(f.home, { create_preferences: invalid }), /建房偏好字段无效/);
     assert.equal(readFileSync(join(f.home, 'launch-settings.json'), 'utf8'), before);
+  }
+});
+
+test('image_generation preference persists through local and remote settings and rejects non-booleans', async t => {
+  const f = await fixture(t);
+  const saved = await request(f.site, '/api/local/settings', { create_preferences: { image_generation: true } }, { 'X-CoDiscuss-Local': '1' });
+  assert.equal(saved.status, 200, saved.body.error);
+  assert.equal(launch_settings(f.home).create_preferences.image_generation, true);
+  const remote = spawnSync(process.execPath, [join(ROOT, 'runner/discussion_launch.mjs'), 'settings', '--remote', '--stdin'], {
+    input: JSON.stringify({ create_preferences: { image_generation: false } }), encoding: 'utf8',
+    env: { ...process.env, DISCUSS_SERVICE_HOME: f.home }, windowsHide: true,
+  });
+  assert.equal(remote.status, 0, remote.stderr);
+  assert.equal(JSON.parse(remote.stdout).create_preferences.image_generation, false);
+  assert.equal(launch_settings(f.home).create_preferences.image_generation, false);
+  assert.throws(() => save_launch_settings(f.home, { create_preferences: { image_generation: 'yes' } }), /建房偏好字段无效：image_generation/);
+});
+
+test('expert preset speed survives writing and reloading the expert library', async t => {
+  const f = await fixture(t);
+  const preset = { name: 'Codex-speed', model: 'gpt-6.2-sol', service_tier: 'ultrafast' };
+  save_expert_presets(f.home, { presets: [preset] });
+  assert.equal(expert_presets(f.home).presets.find(item => item.name === preset.name)?.service_tier, 'ultrafast');
+});
+
+test('room templates roundtrip through HTTP, enforce an allowlist, and respect remote and hosted grants', async t => {
+  const f = await fixture(t);
+  const headers = { 'X-CoDiscuss-Local': '1' };
+  const write = payload => request(f.site, '/api/local/templates', payload, headers);
+  const remote = (home, payload, args = ['--remote']) => spawnSync(process.execPath,
+    [join(ROOT, 'runner/discussion_launch.mjs'), 'templates', ...args, '--stdin'], {
+      input: JSON.stringify(payload), encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: home }, windowsHide: true,
+    });
+  assert.deepEqual((await write({ action: 'list' })).body, { default_id: '', templates: [] });
+  const template = { members: [{ name: 'Codex', mode: 'cli', adapter: 'codex_cli', model: 'demo', service_tier: 'priority', project_access: 'read' }],
+    host: 'Codex', scheduler: { enabled: false, provider: '', model: '' }, chain_rounds: 0 };
+  const save = { action: 'save', name: '  日常  ', template, set_default: true };
+  const created = await write(save);
+  assert.equal(created.status, 200, created.body.error);
+  const { id, updated_at } = created.body.template;
+  assert.ok(updated_at);
+  assert.equal(created.body.template.members[0].service_tier, 'priority');
+  assert.equal(created.body.template.name, '日常');
+  const settings = await request(f.site, '/api/local/settings', undefined, headers);
+  assert.equal(settings.body.default_room_template_id, id);
+  assert.deepEqual(settings.body.room_templates, created.body.templates);
+  for (const illegal of [{ api_key: 'sk-example' }, { goal: 'not reusable' },
+    { members: [{ ...template.members[0], session_id: 'old' }] }, { members: [{ ...template.members[0], service_tier: 42 }] }, { scheduler: { ...template.scheduler, api_key_ref: 'saved' } }]) {
+    assert.notEqual((await write({ ...save, template: { ...template, ...illegal } })).status, 200);
+  }
+  const edited = await write({ ...save, id, name: 'Edited', template: { members: [], chain_rounds: 4 }, set_default: false });
+  assert.equal(edited.body.default_id, '');
+  assert.deepEqual(edited.body.template.members, []);
+  const rename = await write({ action: 'rename', id, name: 'Renamed' });
+  assert.equal(rename.body.template.name, 'Renamed');
+  assert.equal((await write({ action: 'set-default', id: '' })).body.default_id, '');
+  assert.equal((await write({ action: 'set-default', id })).body.default_id, id);
+  const project = join(f.directory, 'granted'), outside = join(f.directory, 'outside'), host_home = join(f.directory, 'account');
+  for (const dir of [project, outside, host_home]) mkdirSync(dir);
+  save_launch_projects(f.home, { projects: [{ name: 'Granted', path: project }] });
+  const with_paths = cwd => ({ ...save, template: { ...template, include_directories: true, cwd } });
+  assert.notEqual(remote(f.home, with_paths(outside)).status, 0);
+  const relayed = remote(f.home, with_paths(project));
+  assert.equal(relayed.status, 0, relayed.stderr);
+  assert.equal(JSON.parse(relayed.stdout).template.cwd, project);
+  const full = { ...save, template: { ...template, members: [{ ...template.members[0], project_access: 'full' }] } };
+  assert.notEqual(remote(f.home, full).status, 0);
+  const local_only = await write(full);
+  assert.equal(local_only.status, 200, local_only.body.error);
+  assert.equal((await write({ ...save, id, set_default: false })).body.default_id, local_only.body.template.id);
+  assert.notEqual(remote(f.home, { action: 'set-default', id: local_only.body.template.id }).status, 0);
+  const projects_root = join(f.directory, 'hosted-projects');
+  mkdirSync(join(projects_root, 'mine'), { recursive: true });
+  writeFileSync(join(host_home, 'local-settings.json'), JSON.stringify({ projects_root, workspace: join(host_home, 'workspace') }));
+  assert.deepEqual(JSON.parse(remote(host_home, {}, []).stdout), { default_id: '', templates: [] });
+  assert.notEqual(remote(host_home, with_paths(project), []).status, 0);
+  assert.equal(remote(host_home, with_paths(join(projects_root, 'mine')), []).status, 0);
+  const deleted = (await write({ action: 'delete', id: local_only.body.template.id })).body;
+  assert.equal(deleted.default_id, '');
+  assert.ok(!deleted.templates.some(item => item.id === local_only.body.template.id));
+});
+
+test('entry members cannot read room templates through settings or the dedicated route', async t => {
+  const key = 'ab'.repeat(32);
+  const f = await fixture(t, true, key);
+  const proof = createHmac('sha256', Buffer.from(key, 'hex')).update('browser|site').digest('hex');
+  const headers = { 'X-CoDiscuss-Local': '1', Cookie: `codiscuss_site_${new URL(f.site).port}=${proof}` };
+  const save = await request(f.site, '/api/local/templates', { action: 'save', name: 'Private', template: { members: [] }, set_default: true }, headers);
+  assert.equal(save.status, 200, save.body.error);
+  const member = { ...headers, 'X-Discussion-Token': randomUUID() };
+  const settings = await request(f.site, '/api/local/settings', undefined, member);
+  assert.equal(settings.status, 200);
+  assert.equal(Object.hasOwn(settings.body, 'room_templates'), false);
+  assert.equal(Object.hasOwn(settings.body, 'default_room_template_id'), false);
+  assert.equal((await request(f.site, '/api/local/templates', undefined, member)).status, 403);
+  writeFileSync(join(f.home, 'room-templates.json'), '{bad');
+  assert.equal((await request(f.site, '/api/local/settings', undefined, headers)).status, 200);
+  assert.notEqual((await request(f.site, '/api/local/templates', undefined, headers)).status, 200);
+});
+
+test('preset_order persists through local and remote settings and rejects duplicates or malformed entries', async t => {
+  const f = await fixture(t);
+  const preset_order = ['global:Codex-review', 'project:0123456789abcdef:Claude-arch'];
+  const saved = await request(f.site, '/api/local/settings', { create_preferences: { preset_order } }, { 'X-CoDiscuss-Local': '1' });
+  assert.equal(saved.status, 200, saved.body.error);
+  assert.deepEqual(launch_settings(f.home).create_preferences.preset_order, preset_order);
+  const remote = spawnSync(process.execPath, [join(ROOT, 'runner/discussion_launch.mjs'), 'settings', '--remote', '--stdin'], {
+    input: JSON.stringify({ create_preferences: { preset_order: [...preset_order].reverse() } }), encoding: 'utf8',
+    env: { ...process.env, DISCUSS_SERVICE_HOME: f.home }, windowsHide: true,
+  });
+  assert.equal(remote.status, 0, remote.stderr);
+  assert.deepEqual(JSON.parse(remote.stdout).create_preferences.preset_order, [...preset_order].reverse());
+  for (const invalid of [{ preset_order: ['global:dup', 'global:dup'] }, { preset_order: 'global:one' }, { preset_order: [123] }]) {
+    assert.throws(() => save_launch_settings(f.home, { create_preferences: invalid }), /建房偏好字段无效/);
   }
 });
 
@@ -1647,7 +2255,7 @@ test('only the host of a room whose owner allowed it adopts a workflow, inviting
   assert.deepEqual((await adopt_workflow(f.home, { access_file: host_access, workflow_id: 'ledger' })).members, { inventory: 'DeepSeek-inventory' });
   const ledger = load_config(launched.config_path).participants['DeepSeek-inventory'];
   const pick = ({ adapter, base_url, api_protocol, model, api_key_ref: ref, project_access, effort }) => JSON.parse(JSON.stringify({ adapter, base_url, api_protocol, model, api_key_ref: ref, project_access, effort }));
-  assert.deepEqual(pick(ledger), { adapter: 'api', base_url: API_PROVIDERS.DeepSeek.base_url, api_protocol: 'chat', model: API_PROVIDERS.DeepSeek.models[0], api_key_ref, project_access: 'write', effort: 'high' });
+  assert.deepEqual(pick(ledger), { adapter: 'api', base_url: API_PROVIDERS.DeepSeek.base_url, api_protocol: 'chat', model: API_PROVIDERS.DeepSeek.models[0], api_key_ref, project_access: 'full', effort: 'high' });
   // An API member's effort changes alone, keeping its model; a level Pi would clamp is refused.
   await room_member_model(f.home, { ...input, name: 'DeepSeek-inventory', effort: 'medium' });
   assert.deepEqual(pick(load_config(launched.config_path).participants['DeepSeek-inventory']), { ...pick(ledger), effort: 'medium' });
@@ -1684,8 +2292,27 @@ test('with full host control granted, only the host stops, grants any access and
   assert.equal(load_config(launched.config_path).participants[invited.member].project_access, 'read');
   await assert.rejects(host_control(f.home, 'remove', { access_file: host_access, member: 'Codex' }), /不能对自己/);
   await assert.rejects(host_control(f.home, 'stop', { access_file: host_access, member: 'Codex' }), /不能对自己/);
-  await host_control(f.home, 'model', { access_file: host_access, member: 'Codex', model: 'gpt-5' });
+  await host_control(f.home, 'model', { access_file: host_access, member: 'Codex', model: 'gpt-5', service_tier: 'priority' });
   assert.equal(load_config(launched.config_path).participants.Codex.model, 'gpt-5', 'the host may switch its own model');
+  assert.equal(load_config(launched.config_path).participants.Codex.service_tier, 'priority');
+  const speed_config = load_config(launched.config_path);
+  const speed_input = { site: f.site, room_id: speed_config.room, token: speed_config.token, name: 'Codex', model: 'gpt-5' };
+  await assert.rejects(room_member_model(f.home, { ...speed_input, service_tier: 'invalid' }), /速度档位|speed tier/);
+  const reported = await room_models(f.home, speed_input, {
+    read_defaults: async () => ({ service_tier: 'ultrafast' }),
+    read_session: () => ({ model: 'gpt-5', service_tier: 'default' }),
+  });
+  const speed = reported.participants.Codex;
+  assert.deepEqual([speed.service_tier, speed.default_service_tier, speed.actual_service_tier], ['priority', 'ultrafast', 'default']);
+  const cleared = await room_member_model(f.home, { ...speed_input, service_tier: '' });
+  assert.equal(cleared.service_tier, '');
+  const model_only = { ...speed_input, model: 'gpt-6-luna' };
+  await cached_software_models(f.home, speed_config.participants.Codex, { query: async () => ({ models: [{ id: model_only.model, service_tiers: ['priority'] }] }) });
+  assert.equal((await room_member_model(f.home, { ...speed_input, service_tier: ' ultrafast ' })).service_tier, 'ultrafast');
+  await assert.rejects(room_member_model(f.home, { ...model_only, service_tier: 'ultrafast' }), /速度档位|speed tier/);
+  await assert.rejects(room_member_model(f.home, { ...model_only, service_tier: null }), /速度档位|speed tier/);
+  assert.equal((await room_member_model(f.home, model_only)).service_tier, '');
+  assert.equal(load_config(launched.config_path).participants.Codex.service_tier, undefined);
   // The host may grant any level the software has (user 2026-11-25).
   await host_control(f.home, 'access', { access_file: host_access, member: invited.member, access: 'full' });
   assert.equal(load_config(launched.config_path).participants[invited.member].project_access, 'full');
@@ -1736,6 +2363,38 @@ test('MOSS delegates to a project host, receives the answer and can archive only
   await assert.rejects(control('archive-room', { room: unrelated.room }), { status: 403 });
   await control('archive-room', { room: child.room_id });
   assert.equal((await request(f.site, `/api/rooms/${child.room_id}`)).body.archived, true);
+});
+
+test('MOSS retries the original template after the website created the room but the runner did not register it', async t => {
+  const f = await fixture(t);
+  save_launch_settings(f.home, { participants: f.input.participants });
+  const moss = await launch_discussion(f.home, { site: f.site, entry: 'web', participants: f.input.participants,
+    room: { title: 'MOSS', mode: 'free', host: 'Codex', members: ['Codex'], system_kind: 'steward', submission_id: randomUUID() } }, f.options);
+  const parent = load_config(moss.config_path);
+  const access_file = join(f.directory, 'moss-access.json');
+  writeFileSync(access_file, JSON.stringify({ site: f.site, room: parent.room, token: parent.members.Codex.token }));
+  const save = (name, host, drive, rounds) => room_templates_command(f.home, { action: 'save', name, set_default: true,
+    template: { members: [{ name: host, mode: 'cli' }], host, drive, chain_rounds: rounds } });
+  save('Original', 'Codex', 'goal', 4);
+  const options = { title: 'Interrupted child', goal: 'Original objective', submission_id: randomUUID(), access_file };
+  await assert.rejects(host_control(f.home, 'create-room', options, {
+    start_service: async () => { throw new Error('interrupted before registration'); },
+  }), /interrupted before registration/);
+  assert.equal(read_registry(f.home).length, 1);
+  const before = (await request(f.site, '/api/rooms')).body.rooms.find(room => room.title === options.title);
+  assert.ok(before?.id);
+  assert.equal(load_config(moss.config_path).pending_spawn_launches[0].setup.host_name, 'Codex');
+  save('Replacement', 'Claude', 'discussion', 7);
+  await assert.rejects(host_control(f.home, 'create-room', { ...options, goal: 'Changed explicit input' }, f.options), /启动配置与原请求不同/);
+  const child = await host_control(f.home, 'create-room', options, f.options);
+  assert.equal(child.room_id, before.id);
+  assert.deepEqual(child.members, ['Codex']);
+  const { body: room } = await request(f.site, `/api/rooms/${child.room_id}`);
+  assert.equal(room.free.max_rounds, 4);
+  assert.equal(room.goal_state.goal.objective, 'Original objective');
+  assert.equal(room.session, null);
+  assert.deepEqual(load_config(moss.config_path).spawned_rooms, [{ room: child.room_id, submission_id: options.submission_id }]);
+  assert.equal(load_config(moss.config_path).pending_spawn_launches, undefined);
 });
 
 test('renewing MOSS keeps its room and message history and does not interrupt an active execution', async t => {
@@ -2547,25 +3206,38 @@ test('the relay channel reads and sends files in parts, and runs computer-room o
 
   // A file larger than one frame is read in parts.
   const file = Buffer.alloc(900 * 1024, 7);
-  const reader = async () => new Response(file, { headers: { 'Content-Type': 'image/png' } });
-  const path = '/api/rooms/abc123/attachments/f1/content';
+  const reader = async (url, options) => {
+    assert.equal(new URL(url).searchParams.get('download'), '1');
+    const [, first, requested_last] = /^bytes=(\d+)-(\d+)$/.exec(options.headers.Range).map(Number);
+    const last = Math.min(requested_last, file.length - 1);
+    return new Response(file.subarray(first, last + 1), { status: 206, headers: {
+      'Content-Type': 'image/png', 'Content-Range': `bytes ${first}-${last}/${file.length}`, 'Content-Length': last - first + 1 } });
+  };
+  const path = '/api/rooms/abc123/attachments/f1/content?download=1';
   const first = await room_api(home, 'https://site.test', { path }, { fetcher: reader });
   const rest = await room_api(home, 'https://site.test', { path, offset: Buffer.from(first.body_base64, 'base64').length }, { fetcher: reader });
   assert.equal(first.total, file.length);
   assert.ok(Buffer.concat([Buffer.from(first.body_base64, 'base64'), Buffer.from(rest.body_base64, 'base64')]).equals(file));
+  let cancelled = false;
+  await assert.rejects(room_api(home, 'https://site.test', { path }, { fetcher: async () => ({
+    status: 200, headers: new Headers({ 'Content-Length': String(3 * 1024 ** 3), 'Content-Type': 'application/octet-stream' }),
+    body: { async cancel() { cancelled = true; } },
+    async arrayBuffer() { assert.fail('must refuse an oversized whole body before reading it'); },
+  }) }));
+  assert.equal(cancelled, true);
 
   // A selected ZIP entry asks the computer for only its requested byte range.
   const archive_entry = '/api/rooms/abc123/attachments/f1/zip?entry=notes%2Etxt';
   const selected = await room_api(home, 'https://site.test', { path: archive_entry, offset: 5 }, { fetcher: async (url, options) => {
     assert.match(options.headers.Range, /^bytes=5-\d+$/);
-    return new Response('rest', { status: 206, headers: { 'Content-Type': 'application/octet-stream', 'Content-Range': 'bytes 5-8/9' } });
+    return new Response('rest', { status: 206, headers: { 'Content-Type': 'application/octet-stream', 'Content-Range': 'bytes 5-8/9', 'Content-Length': 4 } });
   } });
   assert.equal(selected.total, 9);
   assert.equal(Buffer.from(selected.body_base64, 'base64').toString(), 'rest');
   // An attachment's bytes are asked by range too; an empty file answers no bytes rather than an error.
   const piece = await room_api(home, 'https://site.test', { path, offset: 3 }, { fetcher: async (url, options) => {
     assert.match(options.headers.Range, /^bytes=3-\d+$/);
-    return new Response('def', { status: 206, headers: { 'Content-Type': 'application/pdf', 'Content-Range': 'bytes 3-5/6' } });
+    return new Response('def', { status: 206, headers: { 'Content-Type': 'application/pdf', 'Content-Range': 'bytes 3-5/6', 'Content-Length': 3 } });
   } });
   assert.deepEqual([piece.total, piece.content_type, Buffer.from(piece.body_base64, 'base64').toString()], [6, 'application/pdf', 'def']);
   const empty = await room_api(home, 'https://site.test', { path }, { fetcher: async () => new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */0' } }) });

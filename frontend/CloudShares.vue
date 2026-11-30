@@ -20,6 +20,8 @@ const DEFAULT_DAYS = 7, MAX_DAYS = 30;
 const shares = ref(null);
 const days = ref(DEFAULT_DAYS);
 const busy = ref("");
+const loading = ref(true);
+let read_version = 0;
 // The address of the link just made, shown until the list closes.
 const made = ref(null);
 
@@ -30,17 +32,30 @@ async function run(name, task) {
   catch (failure) { emit("failed", failure.message); }
   finally { busy.value = ""; }
 }
-const reload = () => run("list", async () => { shares.value = (await props.api.list(props.file)).shares || []; });
+async function reload() {
+  const version = ++read_version;
+  loading.value = true;
+  try {
+    const result = await props.api.list(props.file);
+    if (version === read_version) shares.value = result.shares || [];
+  } catch (failure) {
+    if (version === read_version && shares.value === null) emit("failed", failure.message);
+  } finally {
+    if (version === read_version) loading.value = false;
+  }
+}
 const create = () => run("create", async () => {
   const answer = await props.api.create(props.file, days.value, props.withCode && need_code.value);
   const share = { ...answer.share, ...(answer.code || answer.share?.code ? { code: answer.code || answer.share.code } : {}) };
   made.value = share;
   shares.value = [share, ...(shares.value || [])];
+  reload();
 });
 const revoke = (share) => run(share.id, async () => {
   const { share: changed } = await props.api.revoke(props.file, share);
   shares.value = shares.value.map((item) => item.id === share.id ? { ...item, ...changed } : item);
   if (made.value?.id === share.id) made.value = null;
+  reload();
 });
 async function copy(url) {
   try { await navigator.clipboard.writeText(url); }
@@ -72,9 +87,9 @@ onMounted(reload);
       </template>
       <button v-else type="button" class="cloud-shares-button" @click="copy(made.url)">{{ t("复制") }}</button>
     </p>
-    <p v-if="shares === null" class="cloud-shares-empty">{{ t("正在读取分享链接…") }}</p>
-    <p v-else-if="!shares.length" class="cloud-shares-empty">{{ t("还没有分享链接。拿到链接的人不用登录就能下载这个文件，到期或撤销后失效。") }}</p>
-    <ul v-else class="cloud-shares-list">
+    <p v-if="loading && shares === null" class="cloud-shares-empty">{{ t("正在读取分享链接…") }}</p>
+    <p v-else-if="shares && !shares.length" class="cloud-shares-empty">{{ t("还没有分享链接。拿到链接的人不用登录就能下载这个文件，到期或撤销后失效。") }}</p>
+    <ul v-else-if="shares" class="cloud-shares-list">
       <li v-for="share in shares" :key="share.id">
         <span :class="`is-${share.status}`">{{ STATES[share.status] || share.status }}</span>
         <small>{{ share.status === "revoked" ? t("撤销于 {time}", { time: expiry(share.revoked_at) }) : t("到期 {time}", { time: expiry(share.expires_at) }) }}</small>

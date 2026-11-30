@@ -57,11 +57,9 @@ const hover = (task) => `${KIND_LABELS[task.kind] || ""}：${task.title}`;
 </template>
 
 <style scoped>
-/* Takes the input box's place in the private chat's column (PrivateChat.vue), on a coloured rule as in Claude Code. The
-   `--term-*` values are that page's own. A long list scrolls inside, the page around it stays. */
-.bg-panel { flex: none; width: calc(100% - 2 * var(--term-gutter, 24px)); max-width: calc(var(--term-width, 960px) - 2 * var(--term-gutter, 24px));
-  max-height: min(60vh, 420px); margin: 0 auto; padding: 10px 2px 2px; overflow-y: auto; scrollbar-width: thin; outline: none;
-  border-top: 1px solid var(--term-blue, var(--ui-primary)); color: var(--term-text, var(--ui-text)); font-size: 13px; line-height: 20px; }
+/* Floats above the input box inside `.term-background-panel` (PrivateChat.vue), matching the input's left inset. The
+   outer frame owns the width, border, rounding and scrolling; `--term-*` values come from PrivateChat.vue. */
+.bg-panel { width: 100%; padding: 12px 14px; outline: none; color: var(--term-text, var(--ui-text)); font-size: 13px; line-height: 20px; }
 .bg-title { color: var(--term-blue, var(--ui-primary)); }
 .bg-sub { color: var(--term-dim, var(--ui-text-muted)); }
 .bg-group { margin-top: 14px; padding-left: 2ch; }

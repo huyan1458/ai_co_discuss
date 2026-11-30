@@ -75,6 +75,8 @@ const DOCUMENT = /\.(pdf|docx?|xlsx?|pptx?|md|txt|csv|json|html?)$/i;
 
 const files = ref([]);
 const loading = ref(true);
+const loaded = ref(false);
+let read_version = 0;
 const clearing = ref(false);
 const confirming = ref(false);
 const kind = ref("all");
@@ -120,14 +122,17 @@ function toggle_shown() {
 }
 
 async function reload() {
+  const version = ++read_version;
   loading.value = true;
   try {
     const result = await props.load();
+    if (version !== read_version) return;
     files.value = result.attachments || [];
+    loaded.value = true;
     usage.value = { used_bytes: Number(result.used_bytes) || 0, quota_mib: Number(result.quota_mib) || 0 };
   }
-  catch (failure) { emit("failed", failure.message); }
-  finally { loading.value = false; }
+  catch (failure) { if (version === read_version && !loaded.value) emit("failed", failure.message); }
+  finally { if (version === read_version) loading.value = false; }
 }
 
 async function clear_chosen() {
@@ -136,6 +141,8 @@ async function clear_chosen() {
   clearing.value = true;
   try {
     const result = await props.clear(ids);
+    read_version++;
+    loading.value = false;
     const done = new Set(result.cleared || []);
     const now = new Date().toISOString();
     // Show the outcome at once; the next room read brings the same state from the site.
@@ -160,7 +167,7 @@ defineExpose({ reload });
 <template>
   <div class="attachment-cleaner">
     <template v-if="cloud">
-      <p class="cleaner-usage"><template v-if="usage.quota_mib">{{ t("云空间已用 {used} / 上限 {quota}", { used: format_storage_bytes(usage.used_bytes), quota: format_storage_bytes(usage.quota_mib * MIB) }) }}</template><USkeleton v-else-if="loading" class="h-4 w-40" /></p>
+      <p class="cleaner-usage"><template v-if="usage.quota_mib">{{ t("云空间已用 {used} / 上限 {quota}", { used: format_storage_bytes(usage.used_bytes), quota: format_storage_bytes(usage.quota_mib * MIB) }) }}</template><USkeleton v-else-if="loading && !loaded" class="h-4 w-40" /></p>
       <p class="cleaner-note">{{ t("删除的云盘文件先进回收站，30 天内可以在文件页的“云空间”里还原；临时文件会立即彻底删除，消息仍在，附件卡片标“已删除”。") }}</p>
     </template>
     <p v-else class="cleaner-note">{{ t("清理后消息仍在，附件卡片保留文件名、大小和图片缩略图并标“已清理”，原文件无法再打开或下载，成员也读不到；此操作无法撤销。") }}</p>
@@ -179,7 +186,7 @@ defineExpose({ reload });
         <span>{{ t("全选当前 {count} 项", { count: shown.length }) }}</span>
       </label>
       <ul class="cleaner-list">
-        <li v-if="loading" class="cleaner-empty" role="status">{{ t("正在读取附件…") }}</li>
+        <li v-if="loading && !loaded" class="cleaner-empty" role="status">{{ t("正在读取附件…") }}</li>
         <li v-else-if="!shown.length" class="cleaner-empty">{{ kept.length ? t("没有符合条件的附件") : cloud ? t("云空间里没有文件") : t("本房间没有可清理的附件") }}</li>
         <template v-else><li v-for="file in shown" :key="file.id">
           <label class="cleaner-row">

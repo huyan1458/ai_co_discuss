@@ -284,8 +284,8 @@ async function copy_share_link() {
 const open_kinds = ref(new Set());
 const filters_open = ref(false);
 watch(() => share_draft.value?.room_id, () => { open_kinds.value = new Set(); });
-watch(() => share_draft.value?.files.included, included => {
-  filters_open.value = Boolean(included && share_draft.value.files.bytes > SHARE_SITE_FILES_MAX_BYTES);
+watch([() => share_draft.value?.files.included, () => share_draft.value?.files.bytes], ([included, bytes]) => {
+  filters_open.value = Boolean(included && bytes > SHARE_SITE_FILES_MAX_BYTES);
 });
 function preview(file) {
   if (file.project) file_preview.open?.(file.project.path, "", file.project.root, file);

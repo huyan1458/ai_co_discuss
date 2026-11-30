@@ -3,6 +3,7 @@
 import argparse
 import collections
 import copy
+import errno
 import hashlib
 import hmac
 import io
@@ -17,6 +18,7 @@ import sqlite3
 import stat
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -24,14 +26,14 @@ import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from .entry_guard import (BROWSER_COOKIE_SECONDS, HELLO_PATH, OPEN_PATH, PUBLIC_PATHS, EntryPolicy, answer_hello, browser_admitted,
+from .entry_guard import (BROWSER_COOKIE_SECONDS, ENTRY_HEADER, HELLO_PATH, OPEN_PATH, PUBLIC_PATHS, EntryPolicy, answer_hello, browser_admitted,
                           browser_cookie_name, open_link_key, proof, request_proven)
 from .analytics import moss_snapshot, seal_room, snapshot as analytics_snapshot
 from .texts import BoundaryError, ReadError, Text, error_body, incoming_text, load_texts, save_text, text_payload
@@ -42,11 +44,11 @@ from .remote_launch import (COMMAND_WAIT_MAX, claim_machine_commands, finish_mac
                             submit_remote_launch)
 from .free_room import (active_members, add_member, after_free_message, after_proactive, authorize_free_write, check_answer, execution_action, free_view,
                         inbox, interrupt_for_message, interrupt_member, member_action, member_capability, member_values, migrate_free_tables, reserve_execution,
-                        room_failure_wakes, room_quiet_checkins, save_room_access, view_execution, recent_executions, MAX_MESSAGE_ID)
+                        room_failure_wakes, room_quiet_checkins, save_room_access, view_execution, recent_executions, LAST_NOTE_SQL, MAX_MESSAGE_ID)
 from . import moss_channel_sends
 from .free_room import relay_provenance
 from .free_room import ROOM_FAILURE_RESET_SQL, ROOM_WAITING_SINCE_SQL, STEWARD_SESSION_TEMPLATE, convert_suggestion, message_suggestions, replace_steward_member, save_suggestions, sync_participants
-from .free_room import account_quotas, quota_usage, report_quota
+from .free_room import account_quotas, quota_plans, quota_usage, report_quota, save_quota_plan
 from .free_room import HOST_WITHDRAW_RESULT, OWNER_INTERRUPT_RESULT, OWNER_REWIND_RESULT, OWNER_STOP_RESULT, observed_host_versions
 from .free_room import adopt_recommendation, recommend_member, register_member, require_member
 from .private_chat import chat_action, member_chat
@@ -68,7 +70,7 @@ from .visual_fences import fold_message_visuals
 from .identity import MAX_ROOM_AGENTS, PARTICIPANTS, default_label, default_label_text, is_ai, is_participant
 from .message_queue import drain as drain_queue, enqueue, enqueue_share, queue_action, queue_split, queue_view
 from .room_import import import_room, imported_attachment
-from .object_storage import (OBJECT_MAX_BYTES, ObjectMissing, StorageUnavailable, configured_storage,
+from .object_storage import (DOWNLOAD_SECONDS, OBJECT_MAX_BYTES, ObjectMissing, StorageUnavailable, configured_storage,
                              object_storage_quota_mib, object_storage_retention_days, object_storage_threshold_mib,
                              storage_http_error)
 from .free_room import save_relay_receipt
@@ -89,9 +91,17 @@ DEFAULT_PORT = 8765
 UPDATE_HEARTBEAT_SECONDS = 15
 # Changes remembered for streams that fall behind; one further back is reported as a change to the whole site.
 UPDATE_LOG_SIZE = 256
+DIRECTORY_UPDATE = object()
 MAX_BODY_BYTES = 512 * 1024
 # The file page uploads to a project in parts of up to 3 MiB on the computer itself (base64 in JSON).
 MAX_FILE_PART_BODY_BYTES = 5 * 1024 * 1024
+UPLOAD_BLOCK_BYTES = 1024 * 1024
+EARLY_REFUSAL_DRAIN_BYTES = 256 * 1024
+EARLY_REFUSAL_DRAIN_SECONDS = 0.1
+ATTACHMENT_IMPORT_QUEUE_LIMIT = 32
+PROJECT_UPLOAD_PROOF_TTL = 5
+PROJECT_UPLOAD_PROOF_LIMIT = 128
+PROJECT_UPLOAD_PROOF_MUTATIONS = frozenset(("start", "room-config", "room-settings", "projects", "room-files", "room-restore", "room-fork"))
 MAX_IMPORT_BYTES = 32 * 1024 * 1024
 ATTACHMENT_POLICY = json.loads(Path(__file__).with_name("attachment_policy.json").read_text(encoding="utf-8"))
 
@@ -254,6 +264,7 @@ DISCUSSIONS_SELECT = """SELECT s.id,s.goal,s.status,s.started_message_id,s.ended
 MAX_DECISION_LABEL = 200
 ROUTING_VISIBLE_SECONDS = 120
 MAX_DECISION_DETAIL = 4000
+MAX_DECISION_DETAIL_ITEMS = 8
 MAX_DECISION_INPUT = 60000
 FEEDBACK_CASES_PAGE = 50
 SCHEDULER_PROVIDERS = ("jev", "decisions")
@@ -433,6 +444,7 @@ def room_read_view(connection, room, token=""):
         _hide_question(request, boundary, reader)
     for execution in free.get("executions", []):
         if reader is None or execution.get("member") != reader:
+            execution["last_note"] = ""
             summary = execution.get("change_summary") or {}
             summary.pop("changes", None)
             summary.pop("diff_stats", None)
@@ -442,6 +454,10 @@ def room_read_view(connection, room, token=""):
     executions_by_id = {execution.get("id"): execution for execution in free.get("executions", [])}
     for member in free.get("members", []):
         execution = member.get("execution") or {}
+        if execution and member.get("name") != reader:
+            execution["last_note"] = ""
+        if execution and executions_by_id.get(execution.get("id"), {}).get("delivered_files") is None:
+            execution["delivered_files"] = None
         _hide_execution_after_boundary(execution, boundary)
         sanitized = executions_by_id.get(execution.get("id"))
         if sanitized:
@@ -510,6 +526,7 @@ def _hide_execution_after_boundary(execution, boundary):
             pass
     if hidden_answer:
         execution["answer_id"] = None
+        execution["delivered_files"] = None
         if result.startswith("message:"):
             execution["result"] = ""
     if hidden_request:
@@ -707,6 +724,8 @@ def init_database(database, seed=True):
                 columns = {row[1] for row in connection.execute("PRAGMA table_info(member_executions)")}
                 if "changes" not in columns:
                     connection.execute("ALTER TABLE member_executions ADD COLUMN changes TEXT NOT NULL DEFAULT ''")
+                if "delivered_files" not in columns:
+                    connection.execute("ALTER TABLE member_executions ADD COLUMN delivered_files TEXT")
             # The goal-changed trigger in the schema reads these columns, so they must exist before it is created.
             if "room_goals" in tables:
                 columns = {row[1] for row in connection.execute("PRAGMA table_info(room_goals)")}
@@ -776,8 +795,15 @@ def init_database(database, seed=True):
                 connection.execute("ALTER TABLE moss_task_rooms ADD COLUMN source_window_id TEXT REFERENCES rooms(id) ON DELETE SET NULL")
             if "source_message_id" not in task_columns:
                 connection.execute("ALTER TABLE moss_task_rooms ADD COLUMN source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL")
-            if "directories" not in {row[1] for row in connection.execute("PRAGMA table_info(topic_folders)")}:
+            if "project_access" not in task_columns:
+                connection.execute("""ALTER TABLE moss_task_rooms ADD COLUMN project_access TEXT NOT NULL
+                    DEFAULT 'write' CHECK(project_access IN ('write','full'))""")
+            folder_columns = {row[1] for row in connection.execute("PRAGMA table_info(topic_folders)")}
+            if "directories" not in folder_columns:
                 connection.execute("ALTER TABLE topic_folders ADD COLUMN directories TEXT NOT NULL DEFAULT '[]'")
+            if "system_kind" not in folder_columns:
+                connection.execute("ALTER TABLE topic_folders ADD COLUMN system_kind TEXT NOT NULL DEFAULT ''")
+            connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS moss_topic_folder ON topic_folders(system_kind) WHERE system_kind='moss'")
             # Images stored before sizes were recorded keep NULL here and are measured when first read (with_image_sizes).
             attachment_columns = {row[1] for row in connection.execute("PRAGMA table_info(attachments)")}
             for name in ("width", "height"):
@@ -826,28 +852,72 @@ def steward_archived_at(connection, room_id):
     return row[0] if row else None
 
 
+# Keep a room marked running across the brief handoff/dispatch window after one turn finishes and the next runner-woken
+# turn (handoff, dispatch, sequence step) is already pending, so the sidebar never flashes idle or blue.
+ROOM_RUNNING_SQL = """(
+    EXISTS (SELECT 1 FROM member_executions e WHERE e.room_id=rooms.id
+        AND e.status IN ('dispatched','started') AND e.lease_until>:now)
+    OR EXISTS (SELECT 1 FROM member_requests r JOIN room_members m ON m.id=r.member_id
+        WHERE r.room_id=rooms.id AND r.status='pending' AND r.created_by='host'
+        AND m.status='active' AND m.access='runner'
+        AND NOT EXISTS (SELECT 1 FROM member_sessions s JOIN member_adopt_failures af
+            ON af.member_id=s.member_id AND af.session_id=s.session_id WHERE s.member_id=m.id))
+)"""
+
+
+def room_busy_seconds(connection, room_id, now):
+    """Return the seconds the room was busy: the union of its members' execution spans.
+
+    Overlapping executions count once; idle time and time waiting for the user are not in any span.
+    A live execution runs to now, or to its lease when the runner stopped renewing it.
+    """
+    spans = connection.execute("""SELECT created_at,
+        CASE WHEN finished_at>0 THEN finished_at WHEN status IN ('dispatched','started') THEN MIN(:now,lease_until)
+            ELSE created_at END AS ended_at
+        FROM member_executions WHERE room_id=:room ORDER BY created_at""", {"room": room_id, "now": now})
+    total, span_start, span_end = 0, None, None
+    for started, ended in spans:
+        if ended <= started:
+            continue
+        if span_end is None or started > span_end:
+            total += (span_end - span_start) if span_end is not None else 0
+            span_start, span_end = started, ended
+        else:
+            span_end = max(span_end, ended)
+    return total + ((span_end - span_start) if span_end is not None else 0)
+
+
 def require_room(connection, room_id):
     """Return a room and its current message count, or raise a lookup error."""
-    row = connection.execute(f"""SELECT rooms.*, ({PARENT_ROOM}) AS parent_room_id,
-        COALESCE(stats.message_count,0) AS message_count,COALESCE(stats.latest_id,0) AS latest_id
-        FROM rooms LEFT JOIN room_message_stats stats ON stats.room_id=rooms.id WHERE rooms.id=? GROUP BY rooms.id""", (room_id,)).fetchone()
+    now = int(time.time())
+    select_room = f"""SELECT rooms.*, ({PARENT_ROOM}) AS parent_room_id,
+        COALESCE(stats.message_count,0) AS message_count,COALESCE(stats.latest_id,0) AS latest_id,
+        {ROOM_RUNNING_SQL} AS running,
+        {ROOM_FAILURE_RESET_SQL} AS failure_reset_at,
+        COALESCE(reads.owner_read_until,stats.latest_id,0) AS owner_read_until,
+        COALESCE(reads.failure_dismissed_at,0) AS failure_dismissed_at,
+        {ROOM_WAITING_SINCE_SQL} AS waiting_user_since
+        FROM rooms LEFT JOIN room_message_stats stats ON stats.room_id=rooms.id
+        LEFT JOIN room_owner_reads reads ON reads.room_id=rooms.id WHERE rooms.id=:room_id GROUP BY rooms.id"""
+    row = connection.execute(select_room, {"room_id": room_id, "now": now}).fetchone()
     if row is None:
         raise LookupError(Text('房间不存在'))
     if enforce_session_limits(connection, room_id):
         connection.commit()
-        row = connection.execute(f"""SELECT rooms.*, ({PARENT_ROOM}) AS parent_room_id,
-            COALESCE(stats.message_count,0) AS message_count,COALESCE(stats.latest_id,0) AS latest_id
-            FROM rooms LEFT JOIN room_message_stats stats ON stats.room_id=rooms.id WHERE rooms.id=? GROUP BY rooms.id""", (room_id,)).fetchone()
+        row = connection.execute(select_room, {"room_id": room_id, "now": int(time.time())}).fetchone()
     room = dict(row)
     room["texts"] = room_display_texts(connection, room)
     directory = connection.execute("SELECT archived,detached,pinned,system_kind FROM room_directory WHERE room_id=?", (room_id,)).fetchone()
     room["archived"], room["detached"], room["pinned"] = bool(directory[0]), bool(directory[1]), bool(directory[2])
+    room["running"] = bool(room["running"])
+    room.update(room_list_attention(room, room["archived"]))
+    room.pop("failure_reset_at", None)
     room["system_kind"] = directory["system_kind"]
     if room["system_kind"] == moss_window_messages.GROUP_KIND:
         window = connection.execute("""SELECT channel,chat_id FROM moss_windows WHERE room_id=:room
             UNION ALL SELECT channel,chat_id FROM moss_window_clears WHERE previous_room_id=:room""", {"room": room_id}).fetchone()
         room["window"] = dict(window) if window else None
-    task = connection.execute("SELECT source_window_id,source_message_id FROM moss_task_rooms WHERE room_id=?", (room_id,)).fetchone()
+    task = connection.execute("SELECT source_window_id,source_message_id,project_access FROM moss_task_rooms WHERE room_id=?", (room_id,)).fetchone()
     room["preset"] = "task" if task else ""
     if task and task["source_window_id"]:
         room.update(dict(task))
@@ -862,6 +932,7 @@ def require_room(connection, room_id):
     # Bytes of this room's stored files (sent and not-yet-sent uploads), shown beside the draft meter on the room page.
     room["attachment_bytes"] = connection.execute(
         "SELECT COALESCE(SUM(size),0) FROM attachments WHERE room_id=? AND cleared_at IS NULL", (room_id,)).fetchone()[0]
+    room["busy_seconds"] = room_busy_seconds(connection, room_id, now)
     settings = connection.execute("SELECT host,background,boundaries,experts,focus FROM topic_settings WHERE room_id=?",
                                   (room_id,)).fetchone()
     room.update(dict(settings) if settings else topic_defaults())
@@ -1225,19 +1296,28 @@ def room_revisions(connection, params):
     return {"site": site, "rooms": {row["id"]: row["revision"] for row in rows}}
 
 
-def room_progress(connection, room_id):
+def room_progress(connection, room_id, token=""):
     """Read live execution progress and its room revision in one snapshot, without history or credentials."""
-    row = connection.execute("""SELECT COALESCE(v.revision,0) AS revision,
+    row = connection.execute(f"""SELECT COALESCE(v.revision,0) AS revision,
         (SELECT json_group_array(json_object('id',e.id,'member_id',e.member_id,'status',e.status,
             'lease_until',e.lease_until,'activity',e.activity,'activity_at',e.activity_at,
-            'notes',(SELECT COUNT(*) FROM execution_notes WHERE execution_id=e.id)))
+            'notes',(SELECT COUNT(*) FROM execution_notes WHERE execution_id=e.id),'last_note',{LAST_NOTE_SQL}))
             FROM member_executions e WHERE e.room_id=rooms.id AND e.status IN ('dispatched','started')) AS executions
         FROM rooms LEFT JOIN room_revisions v ON v.room_id=rooms.id WHERE rooms.id=?""", (room_id,)).fetchone()
     if row is None:
         raise LookupError(Text('房间不存在'))
     now = int(time.time())
+    executions = json.loads(row["executions"])
+    if session_read_boundary(connection, room_id, token) is not None:
+        try:
+            reader_id = require_member(connection, room_id, token)["id"]
+        except PermissionError:
+            reader_id = None
+        for execution in executions:
+            if execution["member_id"] != reader_id:
+                execution["last_note"] = ""
     return {"revision": row["revision"], "executions": [
-        {**execution, "stale": execution["lease_until"] <= now} for execution in json.loads(row["executions"])]}
+        {**execution, "stale": execution["lease_until"] <= now} for execution in executions]}
 
 
 def room_list_attention(row, archived):
@@ -1257,15 +1337,14 @@ def list_rooms(connection, params=None, *, include_group_windows=False, exclude_
     params = params or {}
     identifier = submission_value(params["submission_id"]) if "submission_id" in params else None
     where = "WHERE EXISTS (SELECT 1 FROM room_creations WHERE room_id=rooms.id AND submission_id=:submission_id)" if identifier else ""
-    rows = connection.execute(f"""SELECT rooms.*, ({PARENT_ROOM}) AS parent_room_id,
+    rows = connection.execute(f"""SELECT rooms.*, ({PARENT_ROOM}) AS parent_room_id, COALESCE(rev.revision,0) AS revision,
         COALESCE(stats.message_count,0) AS message_count,COALESCE(stats.latest_id,0) AS latest_id,
         (SELECT created_at FROM messages WHERE id=stats.latest_id) AS latest_at,
         (SELECT m.created_at FROM messages m WHERE m.room_id=rooms.id AND m.source<>'system'
             AND m.author NOT IN ('系统','系统任务')
             AND NOT EXISTS (SELECT 1 FROM message_withdrawals w WHERE w.message_id=m.id)
             ORDER BY m.id DESC LIMIT 1) AS latest_speech_at,
-        EXISTS (SELECT 1 FROM member_executions e WHERE e.room_id=rooms.id
-            AND e.status IN ('dispatched','started') AND e.lease_until>:now) AS running,
+        {ROOM_RUNNING_SQL} AS running,
         {ROOM_FAILURE_RESET_SQL} AS failure_reset_at,
         COALESCE(reads.owner_read_until,stats.latest_id,0) AS owner_read_until,
         COALESCE(reads.failure_dismissed_at,0) AS failure_dismissed_at,
@@ -1273,7 +1352,8 @@ def list_rooms(connection, params=None, *, include_group_windows=False, exclude_
         (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id=rooms.id AND rm.status IN ('active','away')) AS member_count,
         {ROOM_WAITING_SINCE_SQL} AS waiting_user_since
         FROM rooms LEFT JOIN room_message_stats stats ON stats.room_id=rooms.id
-        LEFT JOIN room_owner_reads reads ON reads.room_id=rooms.id {where}
+        LEFT JOIN room_owner_reads reads ON reads.room_id=rooms.id
+        LEFT JOIN room_revisions rev ON rev.room_id=rooms.id {where}
         GROUP BY rooms.id ORDER BY rooms.created_at, rooms.id""", {"now": int(time.time()), "submission_id": identifier})
     directory = {row["room_id"]: dict(row) for row in connection.execute("SELECT * FROM room_directory")}
     windows = ({row["room_id"]: {"channel": row["channel"], "chat_id": row["chat_id"]}
@@ -1622,12 +1702,21 @@ def _site_public_row(row, now_iso):
 
 
 def _stage_public_row(row):
+    files = _json_list(row["files_json"])
+    index = next((item for item in files if isinstance(item, dict) and item.get("path") == "index.html"), {})
+    entry = index.get("entry")
+    if not (isinstance(entry, dict) and type(entry.get("root")) is int and 0 <= entry["root"] < 2**31
+            and isinstance(entry.get("path"), str) and re.fullmatch(r"[^\\:\x00]+\.html?", entry["path"], re.I)
+            and len(entry["path"]) <= 500 and not any(part in ("", ".", "..") for part in entry["path"].split("/"))
+            and entry.get("html_kind") in ("single", "multi")):
+        entry = None
     return {
         "stage_id": row["id"], "room_id": row["room_id"], "execution_id": row["execution_id"],
         "message_id": row["message_id"], "member": row["member"], "title": row["title"],
         "directory": row["directory"], "kind": row["kind"], "file_count": row["file_count"],
         "bytes": row["bytes"], "ready": bool(row["ready"]), "site_id": row["site_id"] or None,
-        "files": _json_list(row["files_json"]), "spots": _json_list(row["spots_json"]),
+        "files": files, "entry": entry, "legacy_entry": bool(index and "entry" not in index),
+        "spots": _json_list(row["spots_json"]),
         "rejected_files": _json_list(row["rejected_json"]),
         "created_at": row["created_at"], "updated_at": row["updated_at"],
     }
@@ -1776,8 +1865,19 @@ def folder_record(row):
 def folder_directory(connection):
     """Return real folders and the virtual group's index (null keeps it last)."""
     settings = connection.execute("SELECT uncategorized_position FROM directory_settings WHERE id=1").fetchone()
-    rows = connection.execute("SELECT id,name,position,directories FROM topic_folders ORDER BY position,name,id")
+    rows = connection.execute("SELECT id,name,position,directories,system_kind FROM topic_folders ORDER BY position,name,id")
     return {"folders": [folder_record(row) for row in rows], "uncategorized_position": settings[0] if settings else None}
+
+
+def moss_topic_folder(connection, *, create=False):
+    """Find the dedicated folder by kind, creating it only within the caller's write transaction."""
+    existing = connection.execute("SELECT id FROM topic_folders WHERE system_kind='moss'").fetchone()
+    if existing or not create:
+        return existing["id"] if existing else None
+    folder_id = uuid.uuid4().hex
+    connection.execute("""INSERT INTO topic_folders (id,name,position,system_kind)
+        SELECT ?,?,COALESCE(MAX(position),0)+1,'moss' FROM topic_folders""", (folder_id, "MOSS 委托"))
+    return folder_id
 
 
 def same_path_key(path):
@@ -1821,11 +1921,14 @@ def rename_folder(connection, folder_id, payload):
     name = folder_name_value(payload)
     changes = {"name": name}
     if "directories" in payload:
-        changes["directories"] = json.dumps(folder_directories_value(payload), ensure_ascii=False)
+        directories = folder_directories_value(payload)
+        if directories and folder_id == moss_topic_folder(connection):
+            raise ValueError(Text("MOSS 委托文件夹不能绑定项目目录。"))
+        changes["directories"] = json.dumps(directories, ensure_ascii=False)
     assignments = ",".join(f"{column}=?" for column in changes)
     if connection.execute(f"UPDATE topic_folders SET {assignments} WHERE id=?", (*changes.values(), folder_id)).rowcount == 0:
         raise LookupError(Text('文件夹不存在'))
-    return folder_record(connection.execute("SELECT id,name,position,directories FROM topic_folders WHERE id=?", (folder_id,)).fetchone())
+    return folder_record(connection.execute("SELECT id,name,position,directories,system_kind FROM topic_folders WHERE id=?", (folder_id,)).fetchone())
 
 
 def delete_folder(connection, folder_id):
@@ -2356,7 +2459,7 @@ def destroy_expired_rooms(server):
                 logging.exception("Automatic destruction failed: %s", room_id)
                 continue
             finish_destruction_files(server.database, room_id)
-            server.hub.notify_update(None)
+            server.hub.notify_update(room_id)
 
 
 def auto_archive_due(connection, room):
@@ -2557,7 +2660,7 @@ def is_active_steward_member(connection, token):
     return bool(member and member["active"] and member["system_kind"] == "steward")
 
 
-def create_room(connection, payload, control_token="", *, delegation=None):
+def create_room(connection, payload, control_token="", *, delegation=None, moss_created=False):
     """Create a credential-protected collaboration room, binding retries to the original credentials."""
     if payload.get("mode", "free") != "free":
         raise ValueError(Text('房间模式只能为 free'))
@@ -2597,7 +2700,8 @@ def create_room(connection, payload, control_token="", *, delegation=None):
     request_text += ":access:" + token_hash(control_token) + ":" + json.dumps(
         [[member["name"], member["adapter"], member["access"], "",
           member["session_mode"], token_hash(member["token"])] for member in members], ensure_ascii=False)
-    if folder_id is not None:
+    # A group folder is a placement hint for a new room, not part of the delegation identity.
+    if folder_id is not None and not delegation:
         request_text += ":folder:" + json.dumps(folder_id, ensure_ascii=False)
     if system_kind:
         request_text += ":system_kind:" + system_kind
@@ -2605,13 +2709,18 @@ def create_room(connection, payload, control_token="", *, delegation=None):
         request_text += ":window:" + json.dumps(window, ensure_ascii=False, sort_keys=True)
     if preset:
         request_text += ":preset:" + preset
+    legacy_request_text = None
     if delegation:
+        if delegation["project_access"] == "write":
+            # Old delegated rooms were always writable; their original submissions predate this field.
+            legacy = {key: value for key, value in delegation.items() if key != "project_access"}
+            legacy_request_text = request_text + ":delegation:" + json.dumps(legacy, sort_keys=True, ensure_ascii=False)
         request_text += ":delegation:" + json.dumps(delegation, sort_keys=True, ensure_ascii=False)
     begin_write(connection)
     if identifier:
         previous = connection.execute("SELECT * FROM room_creations WHERE submission_id=?", (identifier,)).fetchone()
         if previous:
-            if previous["request_text"] != request_text:
+            if previous["request_text"] not in (request_text, legacy_request_text):
                 raise FileExistsError(Text('该建房提交编号已被其他内容使用'))
             return {**require_room(connection, previous["room_id"]), "duplicate": True, "submission_id": identifier}
     if system_kind == "steward_group":
@@ -2626,7 +2735,11 @@ def create_room(connection, payload, control_token="", *, delegation=None):
         require_no_active_steward(connection)
     if system_kind == "steward_private":
         require_no_active_steward_private(connection)
-    if folder_id is not None and connection.execute("SELECT 1 FROM topic_folders WHERE id=?", (folder_id,)).fetchone() is None:
+    if not system_kind and (moss_created or preset == "task"):
+        if delegation and folder_id is not None and folder_id != moss_topic_folder(connection):
+            raise ValueError(Text("群窗口只能在专用工作区创建委托任务房间"))
+        folder_id = moss_topic_folder(connection, create=True)
+    elif folder_id is not None and connection.execute("SELECT 1 FROM topic_folders WHERE id=?", (folder_id,)).fetchone() is None:
         raise ValueError(Text('文件夹不存在'))
     room_id = uuid.uuid4().hex[:12]
     connection.execute("INSERT INTO rooms (id,title,goal,created_at) VALUES (?,?,?,?)", (room_id, settings["title"], settings["goal"], utc_now()))
@@ -2636,9 +2749,10 @@ def create_room(connection, payload, control_token="", *, delegation=None):
         connection.execute("INSERT INTO moss_windows(room_id,channel,chat_id) VALUES(?,?,?)",
                            (room_id, window["channel"], window["chat_id"]))
     if preset:
-        connection.execute("INSERT INTO moss_task_rooms(room_id,source_window_id,source_message_id) VALUES(?,?,?)",
+        connection.execute("INSERT INTO moss_task_rooms(room_id,source_window_id,source_message_id,project_access) VALUES(?,?,?,?)",
                            (room_id, delegation["source_window_id"] if delegation else None,
-                            delegation["source_message_id"] if delegation else None))
+                            delegation["source_message_id"] if delegation else None,
+                            delegation["project_access"] if delegation else "write"))
     connection.execute("UPDATE room_folder_assignments SET folder_id=? WHERE room_id=?", (folder_id, room_id))
     if identifier:
         connection.execute("INSERT INTO room_creations (submission_id,room_id,request_text) VALUES (?,?,?)", (identifier, room_id, request_text))
@@ -3206,12 +3320,305 @@ def backfill_thumbnails(database, room_id):
         logging.info("Generated %d of %d missing PNG previews", generated, len(rows))
 
 
-def store_attachment(connection, database, room_id, metadata, data):
+def imported_attachment_matches(path, row):
+    """Verify an existing imported attachment file matches its recorded size and SHA-256."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        if path.stat().st_size != row["size"]:
+            return False
+        digest = hashlib.sha256()
+        with path.open("rb") as incoming:
+            for chunk in iter(lambda: incoming.read(UPLOAD_BLOCK_BYTES), b""):
+                digest.update(chunk)
+        return digest.hexdigest() == row["sha256"]
+    except OSError:
+        return False
+
+
+def local_chat_attachment_fits(home, destination, length):
+    """Use the runner's exact accounting and safety reserve, without reading the request body."""
+    module = (ROOT / "runner" / "storage_guard.mjs").as_uri()
+    program = (f"import {{chat_attachment_fits}} from {json.dumps(module)};"
+               "process.exitCode = await chat_attachment_fits(process.argv[1], process.argv[2], Number(process.argv[3])) ? 0 : 1;")
+    try:
+        result = subprocess.run(["node", "--input-type=module", "-e", program, str(home), str(destination), str(length)],
+                                capture_output=True, timeout=30,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def stream_upload(source, target, length, digest=None, *, write_chunk=None):
+    """Copy the declared body without loading a whole file, or accepting a truncated one."""
+    remaining = length
+    writer = (lambda chunk: write_chunk(target, chunk)) if write_chunk is not None else target.write
+    while remaining:
+        chunk = source.read(min(remaining, UPLOAD_BLOCK_BYTES))
+        if not chunk:
+            raise ValueError(Text('附件内容不完整'))
+        written = writer(chunk)
+        if written != len(chunk):
+            raise OSError("Incomplete attachment write")
+        if digest is not None:
+            digest.update(chunk)
+        remaining -= len(chunk)
+
+
+def upload_path_parts(value):
+    """Validate relative project paths using names portable to Windows."""
+    parts = value.replace("\\", "/").split("/") if value else []
+    for part in parts:
+        if (not part or part in (".", "..") or part.endswith((".", " ")) or len(part) > 255
+                or re.search(r'[\x00-\x1f\x7f-\x9f:<>|?*"]', part)
+                or re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])", part.split(".")[0].rstrip(), re.I)):
+            raise ValueError(Text('无法访问指定的项目文件或文件夹'))
+    return parts
+
+
+def project_upload_directory(root, directory, new_parts):
+    """Walk an existing directory and create child folders without following links."""
+    current = root
+    if current.resolve(strict=True) != current or not upload_directory_info(current.lstat()):
+        raise ValueError(Text('无法访问指定的项目文件或文件夹'))
+    for index, part in enumerate([*directory, *new_parts]):
+        current = current / part
+        if index >= len(directory):
+            current.mkdir(exist_ok=True)
+        info = current.lstat()
+        if not upload_directory_info(info):
+            raise ValueError(Text('无法访问指定的项目文件或文件夹'))
+    return current
+
+
+def upload_directory_info(info):
+    """Detect symlinks and Windows junctions without following them."""
+    return stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def project_proof_stamp(path, *, optional=False, directory=False):
+    """Track authority file replacement/edits, or only the upload directory identity."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise
+    if directory:
+        if not upload_directory_info(info) or path.resolve(strict=True) != path or not info.st_ino:
+            raise OSError("Cannot verify upload directory identity")
+        return info.st_dev, info.st_ino
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError("Cannot verify project authority file")
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+
+@contextmanager
+def project_upload_destination(root, directory, new_parts):
+    """Pin the upload directory while creating, publishing and removing its entries."""
+    if os.name == "nt":
+        with ExitStack() as held:
+            parts = [*directory, *new_parts]
+            current = root
+            held.enter_context(pin_windows_directory(current))
+            for index, part in enumerate(parts):
+                current = current / part
+                if index >= len(parts) - len(new_parts):
+                    current.mkdir(exist_ok=True)
+                held.enter_context(pin_windows_directory(current))
+            if not current.is_relative_to(root):
+                raise ValueError(Text('无法访问指定的项目文件或文件夹'))
+            yield current, None
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root.anchor, flags)
+    parts = [*root.parts[1:], *directory, *new_parts]
+    try:
+        for index, part in enumerate(parts):
+            if index >= len(parts) - len(new_parts):
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            next_fd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        yield root.joinpath(*directory, *new_parts), fd
+    finally:
+        os.close(fd)
+
+
+def upload_entry(folder, fd, name):
+    """Use the live descriptor on POSIX and the rechecked native path on Windows."""
+    return name if fd is not None else folder / name
+
+
+def staged_no_replace(source, target, fd):
+    """Publish a complete file without overwriting another writer's entry."""
+    if os.name == "nt":
+        os.rename(source, target)
+        return
+    try:
+        os.link(source, target, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+    except OSError as error:
+        if error.errno not in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM, errno.EXDEV):
+            raise
+        raise AtomicUploadUnsupported() from error
+
+
+class AtomicUploadUnsupported(Exception):
+    """The filesystem cannot publish without risking replacement."""
+
+
+def install_project_upload(temporary, folder, name, conflict, fd):
+    """Publish the completed file atomically and never overwrite on an implicit upload."""
+    stem, suffix = os.path.splitext(name)
+    index = 0
+    while True:
+        candidate = name if not index else f"{stem} ({index}){suffix}"
+        target = upload_entry(folder, fd, candidate)
+        try:
+            if conflict == "replace":
+                try:
+                    info = os.stat(target, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        raise ValueError(Text('无法访问指定的项目文件或文件夹'))
+                os.replace(temporary, target, src_dir_fd=fd, dst_dir_fd=fd)
+            else:
+                staged_no_replace(temporary, target, fd)
+            return {"ok": True, "name": candidate}
+        except FileExistsError:
+            if conflict != "keep_both":
+                return {"conflict": True, "name": name}
+            index += 1
+
+
+def windows_handle_path(handle, kernel):
+    """Resolve the directory named by a live Win32 handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    find = kernel.GetFinalPathNameByHandleW
+    find.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    find.restype = wintypes.DWORD
+    size = find(handle, None, 0, 0)
+    if size:
+        value = ctypes.create_unicode_buffer(size)
+        written = find(handle, value, size, 0)
+        if 0 < written < size:
+            native = value.value
+            if native.startswith("\\\\?\\UNC\\"):
+                native = "\\\\" + native[8:]
+            elif native.startswith("\\\\?\\"):
+                native = native[4:]
+            return Path(native)
+    return None
+
+
+@contextmanager
+def pin_windows_directory(path):
+    """Deny delete sharing, so the checked entry cannot move until the upload is finished."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_directory = kernel.CreateFileW
+    open_directory.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    open_directory.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    # Attribute-only opens do not enforce deletion sharing. Request directory read access as well.
+    read_directory, share_read_write, open_existing = 0x81, 0x3, 3
+    backup_semantics, open_reparse_point = 0x02000000, 0x00200000
+    handle = open_directory(str(path), read_directory, share_read_write, None, open_existing,
+                            backup_semantics | open_reparse_point, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ValueError(Text('无法访问指定的项目文件或文件夹'))
+    try:
+        if not upload_directory_info(path.lstat()) or windows_handle_path(handle, kernel) != path:
+            raise ValueError(Text('无法访问指定的项目文件或文件夹'))
+        yield
+    finally:
+        close(handle)
+
+
+def write_project_upload(source, length, location, name, conflict):
+    """Check for a conflict before reading the body, then publish complete bytes."""
+    root, path, parents = location
+    with project_upload_destination(root, path, parents) as (folder, fd):
+        identity = os.fstat(fd) if fd is not None else folder.lstat()
+        def verify():
+            checked = project_upload_directory(root, [*path, *parents], [])
+            if not os.path.samestat(identity, checked.lstat()):
+                raise ValueError(Text('无法访问指定的项目文件或文件夹'))
+
+        if not conflict:
+            try:
+                os.stat(upload_entry(folder, fd, name), dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                return {"conflict": True, "name": name}
+        verify()
+        temporary = upload_entry(folder, fd, ".codiscuss-upload-" + uuid.uuid4().hex)
+        staged = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600, dir_fd=fd)
+        with os.fdopen(staged, "wb") as target:
+            identity_file = os.fstat(target.fileno())
+            try:
+                stream_upload(source, target, length)
+                if fd is None:
+                    verify()
+                target.close()
+                verify()
+                return install_project_upload(temporary, folder, name, conflict, fd)
+            finally:
+                target.close()
+                try:
+                    if os.path.samestat(identity_file, os.stat(temporary, dir_fd=fd, follow_symlinks=False)):
+                        os.unlink(temporary, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+
+
+def authorize_attachment_upload(connection, room_id, token, metadata):
+    """Require the matching room owner or member before staging and again before saving."""
+    actor = authorize_free_write(connection, room_id, token, "attachments", {"author": metadata["actor"]})
+    if (actor == "用户") != (metadata["actor"] == "用户"):
+        raise PermissionError(Text('附件上传者须与凭据身份一致'))
+    require_room(connection, room_id)
+    return actor
+
+
+def store_attachment(connection, database, room_id, metadata, body, *, token, write_chunk=None):
+    """Stage a raw request on disk before taking the database write lock."""
+    source, length = body
+    root = attachment_path(database, {"id": ""})
+    root.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    with tempfile.TemporaryDirectory(dir=root, prefix=".upload-") as staging:
+        temporary = Path(staging) / "content"
+        with temporary.open("xb", buffering=0) as target:
+            stream_upload(source, target, length, digest, write_chunk=write_chunk)
+        with temporary.open("rb") as incoming:
+            content_type = attachment_content_type(incoming.read(max(128, SVG_SNIFF_BYTES)))
+            incoming.seek(0)
+            width, height = image_size(incoming) if content_type in SIZED_IMAGE_TYPES else (None, None)
+        info = {"size": length, "sha256": digest.hexdigest(), "content_type": content_type}
+        authorize_attachment_upload(connection, room_id, token, metadata)
+        return save_staged_attachment(connection, database, room_id, metadata, (temporary, info, width, height))
+
+
+def save_staged_attachment(connection, database, room_id, metadata, staged):
     """Persist one immutable upload; exact retries return the original file."""
+    temporary, info, width, height = staged
     begin_write(connection)
     require_room(connection, room_id)
-    expected = {**metadata, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-                "content_type": attachment_content_type(data)}
+    expected = {**metadata, **info}
     previous = connection.execute("SELECT * FROM attachments WHERE room_id=? AND submission_id=?",
                                   (room_id, metadata["submission_id"])).fetchone()
     if previous:
@@ -3220,13 +3627,11 @@ def store_attachment(connection, database, room_id, metadata, data):
         return {"attachment": attachment_view(connection, previous), "duplicate": True}
     prune_unsent_attachments(connection, database, room_id)
     # Kept out of `expected`: a retry of a file stored before sizes were recorded still matches it.
-    width, height = image_size(io.BytesIO(data)) if expected["content_type"] in SIZED_IMAGE_TYPES else (None, None)
     record = {"id": uuid.uuid4().hex, "room_id": room_id, **expected, "width": width, "height": height, "created_at": utc_now()}
     path = attachment_path(database, record)
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with path.open("xb") as target:
-            target.write(data)
+        temporary.replace(path)
         connection.execute("""INSERT INTO attachments
             (id,room_id,file_name,actor,submission_id,size,sha256,content_type,width,height,created_at)
             VALUES (:id,:room_id,:file_name,:actor,:submission_id,:size,:sha256,:content_type,:width,:height,:created_at)""", record)
@@ -3318,7 +3723,7 @@ def cloud_file_metadata(payload):
             or re.search(r"[\x00-\x1f\x7f]", source_ref)):
         raise ValueError(Text("云空间文件来源无效"))
     metadata = object_upload_metadata(payload, "用户")
-    if metadata["submission_id"].startswith(("cloud-copy-", "expired-outbound-")):
+    if metadata["submission_id"].startswith(("cloud-copy-", "relay-copy-", "expired-outbound-")):
         raise ValueError(Text("云空间文件来源无效"))
     return {**metadata, "source_kind": source_kind, "source_ref": source_ref,
             "purpose": purpose, "source_version": source_version}
@@ -3426,6 +3831,16 @@ def require_cloud_file_fresh(record):
     require_temporary_file_fresh(record["expires_at"], record["cleared_at"])
 
 
+def require_relay_attachment(connection, room_id, identifier):
+    """Ensure a relay copy still refers to a visible local original in this room."""
+    row = connection.execute("SELECT storage,message_id,cleared_at FROM attachments WHERE room_id=? AND id=?",
+                             (room_id, identifier)).fetchone()
+    if row is None or row["storage"] == "object" or not row["message_id"]:
+        raise LookupError(Text("附件不存在"))
+    if row["cleared_at"]:
+        raise AdminError(Text("已删除"), 410)
+
+
 def finish_cloud_file(connection, client, record):
     """Verify a cloud copy, then mark it stored if its reservation still exists."""
     require_cloud_file_fresh(record)
@@ -3521,7 +3936,7 @@ def object_download_result(connection, database, attachment, download=False):
     return stored_object_download(database, row, download)
 
 
-def stored_object_download(database, row, download=False):
+def stored_object_download(database, row, download=False, *, deadline=None):
     """Sign a stored object from either table using the configured cloud client."""
     cloud_drive.require_available(row)
     if "expires_at" in row.keys():
@@ -3537,14 +3952,46 @@ def stored_object_download(database, row, download=False):
     client = configured_storage(database)
     if not client:
         raise AdminError(Text("对象存储暂不可用"), 503)
+    arguments = {"file_name": row["file_name"]} if download else {}
+    if deadline is not None:
+        remaining = int((deadline - datetime.now(timezone.utc)).total_seconds())
+        if remaining < 1:
+            raise AdminError(Text("临时文件已过期"), 410)
+        if remaining < DOWNLOAD_SECONDS:
+            arguments["expires_in"] = remaining
     try:
-        link = (client.download(row["object_name"], file_name=row["file_name"]) if download
-                else client.download(row["object_name"]))
+        link = client.download(row["object_name"], **arguments)
+        if deadline is not None and not link_within_deadline(link, deadline):
+            raise StorageUnavailable()
     except ObjectMissing:
         raise AdminError(Text("文件已不在对象存储中"), 410) from None
+    except TypeError:
+        if "expires_in" not in arguments:
+            raise
+        raise AdminError(Text("对象存储暂不可用"), 503) from None
     except StorageUnavailable as error:
         raise storage_http_error(error) from None
     return {**link, "size": row["size"], "file_name": row["file_name"]}
+
+
+def sign_cloud_file_download(connection, database, row, download):
+    """Sign one cloud_files download, enforcing source attachment liveness and expiry cap for relay copies."""
+    if row["purpose"] == "outbound" and row["source_kind"] == "attachment":
+        require_relay_attachment(connection, row["room_id"], row["source_ref"])
+        deadline = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+        link = stored_object_download(database, row, download, deadline=deadline)
+        require_relay_attachment(connection, row["room_id"], row["source_ref"])
+        return link
+    return stored_object_download(database, row, download)
+
+
+def link_within_deadline(link, deadline):
+    """Do not expose an overlong URL if the provider ignored the requested lifetime."""
+    try:
+        expires_at = datetime.fromisoformat(link["expires_at"].replace("Z", "+00:00"))
+        return datetime.now(timezone.utc) < expires_at <= deadline
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def queued_attachment_ids(connection, room_id):
@@ -3865,18 +4312,21 @@ def awaiting_user_flag(payload, actor):
 
 
 def update_room_waits(connection, room_id, message_id, actor, payload):
-    """Close any replaced wait and store the optional new wait at the message timestamp."""
+    """Close open waits on any new message unless it opens a new wait of its own, and store optional new waits."""
     message_time = connection.execute("SELECT CAST(strftime('%s',created_at) AS INTEGER) FROM messages WHERE id=?", (message_id,)).fetchone()[0]
     if actor == "用户":
-        if not payload.get("relay"):
-            connection.execute("""UPDATE room_waits SET ended_at=?,end_message_id=?,end_reason='user'
-                WHERE room_id=? AND ended_at=0""", (message_time, message_id, room_id))
+        is_relay = bool(payload.get("relay"))
+        connection.execute("""UPDATE room_waits SET ended_at=?,end_message_id=?,end_reason=?
+            WHERE room_id=? AND ended_at=0""", (message_time, 0 if is_relay else message_id, "superseded" if is_relay else "user", room_id))
         return
-    connection.execute("""UPDATE room_waits SET ended_at=?,end_reason='superseded'
-        WHERE member_id=? AND ended_at=0""", (message_time, actor["id"]))
     if payload.get("awaiting_user"):
+        connection.execute("""UPDATE room_waits SET ended_at=?,end_reason='superseded'
+            WHERE member_id=? AND ended_at=0""", (message_time, actor["id"]))
         connection.execute("INSERT INTO room_waits(room_id,message_id,member_id,created_at) VALUES (?,?,?,?)",
                            (room_id, message_id, actor["id"], message_time))
+    else:
+        connection.execute("""UPDATE room_waits SET ended_at=?,end_reason='superseded'
+            WHERE room_id=? AND ended_at=0""", (message_time, room_id))
 
 
 def append_external_group_message(connection, room, payload):
@@ -3915,7 +4365,7 @@ def wake_group_window(connection, room_id, payload):
     message_id = payload.get("message_id")
     if type(message_id) is not int or not 0 < message_id <= 2**63 - 1:
         raise ValueError(Text("message_id 须为本房间的消息编号"))
-    source = connection.execute("""SELECT 1 FROM external_message_sources s
+    source = connection.execute("""SELECT s.owner FROM external_message_sources s
         LEFT JOIN message_withdrawals w ON w.message_id=s.message_id
         WHERE s.room_id=? AND s.message_id=? AND w.message_id IS NULL""", (room_id, message_id)).fetchone()
     if not source:
@@ -3930,7 +4380,23 @@ def wake_group_window(connection, room_id, payload):
                               (room_id,)).fetchone()
     if not host:
         raise ValueError(Text("群窗口没有可唤醒的成员"))
-    insert_request(connection, room_id, host["id"], message_id, message_id, "ask", "system")
+    chain_id = payload.get("owner_answer_to", message_id)
+    if "owner_answer_to" in payload:
+        if not source["owner"] or type(chain_id) is not int or not 0 < chain_id < message_id:
+            raise ValueError(Text("群委托来源须为本次执行中的群消息"))
+        origin = connection.execute("""WITH previous AS (
+                SELECT chain_id FROM member_requests WHERE room_id=?1 AND message_id=?2 AND chain_id>0 ORDER BY id LIMIT 1
+            )
+            SELECT root.message_id FROM external_message_sources s
+            JOIN external_message_sources root ON root.room_id=s.room_id AND
+                root.message_id=COALESCE((SELECT chain_id FROM previous),s.message_id)
+            WHERE s.room_id=?1 AND s.message_id=?2 AND NOT EXISTS (
+                SELECT 1 FROM message_withdrawals w WHERE w.message_id IN (s.message_id,root.message_id)
+            )""", (room_id, chain_id)).fetchone()
+        if not origin:
+            raise ValueError(Text("原群消息不存在或已撤回，无法继续确认"))
+        chain_id = origin["message_id"]
+    insert_request(connection, room_id, host["id"], message_id, chain_id, "ask", "system")
     request_id = connection.execute("SELECT id FROM member_requests WHERE message_id=? AND member_id=?",
                                     (message_id, host["id"])).fetchone()["id"]
     return {"request_id": request_id, "message_id": message_id, "duplicate": False}
@@ -4185,12 +4651,16 @@ def post_host_relay(connection, host, target, payload, execution_id):
     """Send a cross-room message and bind its local receipt when it answers this host's request."""
     incoming = payload["relay"]
     room_id = incoming["room_id"]
-    if execution_id is not None and type(execution_id) is not int:
+    if execution_id is not None and (type(execution_id) is not int or not 0 < execution_id <= 2**63 - 1):
         raise ValueError(Text("成员回答须关联本次执行编号 execution_id"))
     payload["text"] = message_values(payload)[1]
     begin_write(connection)
     source = connection.execute("SELECT system_kind FROM room_directory WHERE room_id=?", (room_id,)).fetchone()
     chain, origin = relay_provenance(connection, room_id, host["id"], execution_id)
+    if source["system_kind"] == moss_window_messages.GROUP_KIND:
+        # A relay back into its source chain is a report, even if the chain began with the owner.
+        moss_delegation.check_group_relay(connection, host, target, execution_id if target not in chain else None,
+                                         payload.get("interrupt") is True)
     # A project child may ask for a decision on its active delegation and receive the answer there.
     decision = source["system_kind"] == "" and incoming.get("expect") == "reply" and connection.execute("""
         SELECT 1 FROM member_requests q JOIN room_relay_sends s ON s.target_message_id=q.chain_id
@@ -4201,9 +4671,6 @@ def post_host_relay(connection, host, target, payload, execution_id):
     if target in chain:
         origin = "report"
     incoming.update(chain=[*chain, target], origin=origin)
-    if source["system_kind"] == moss_window_messages.GROUP_KIND and (
-            payload.get("interrupt") is True or not moss_delegation.may_post_to(connection, room_id, target)):
-        raise PermissionError(Text("群窗口只能给自己创建的委托房间传话，不能打断执行"))
     room = require_room(connection, target)
     if source["system_kind"] in ("steward", "steward_private"):
         if room["system_kind"] == "steward" and source["system_kind"] == "steward_private" and incoming.get("expect", "reply") != "reply" and not incoming.get("reply_to"):
@@ -4836,8 +5303,9 @@ def record_scheduler_decision(connection, room_id, token, payload):
     detail = payload.get("detail")
     if detail is not None:
         text = json.dumps(detail, ensure_ascii=False)
-        if not isinstance(detail, list) or len(detail) > 4 or len(text) > MAX_DECISION_DETAIL:
-            raise ValueError(Text('detail 须为最多 4 项、不超过 {value1} 字的列表', value1=MAX_DECISION_DETAIL))
+        if not isinstance(detail, list) or len(detail) > MAX_DECISION_DETAIL_ITEMS or len(text) > MAX_DECISION_DETAIL:
+            raise ValueError(Text('detail 须为最多 {items} 项、不超过 {value1} 字的列表',
+                                  items=MAX_DECISION_DETAIL_ITEMS, value1=MAX_DECISION_DETAIL))
         connection.execute("INSERT INTO scheduler_decision_details (decision_id,detail) VALUES (?,?)", (cursor.lastrowid, text))
     model_input = payload.get("input")
     if model_input is not None:
@@ -5403,9 +5871,9 @@ def protocol_text(room, language, limit):
     return "\n\n".join(read_text(paragraph, language) for paragraph in paragraphs)
 
 
-def update_frame(rooms):
-    """Encode a change event; `rooms` lists the changed rooms, and without it every room may have changed."""
-    return f"event: change\ndata: {json.dumps({'rooms': rooms} if rooms else {})}\n\n".encode("utf-8")
+def update_frame(change):
+    """Encode a change with optional room IDs or a directory-only marker."""
+    return f"event: change\ndata: {json.dumps(change)}\n\n".encode("utf-8")
 
 
 class CloudCopyJobs:
@@ -5544,11 +6012,22 @@ class DiscussionServer(ThreadingHTTPServer):
         self.analytics_cache = {}
         # The server whose update stream this one shares; a site's local and remote entries see the same changes.
         self.hub = hub or self
+        if hub is None:
+            self.attachment_imports = collections.OrderedDict()
+            self.attachment_import_lock = threading.Lock()
+            self.attachment_import_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="attachment-import")
+            self.attachment_budget_lock = threading.Lock()
+            self.pending_attachment_bytes = 0
+            self.oversized_uploads = 0
+            self.project_upload_proofs = collections.OrderedDict()
+            self.project_upload_proof_lock = threading.Lock()
+            self.project_upload_generation = 0
+            self.project_upload_mutations = 0
         self.cloud_copies = hub.cloud_copies if hub else CloudCopyJobs(self.database)
         self.destruction_wake = hub.destruction_wake if hub else threading.Event()
         self.updates = threading.Condition()
         self.update_version = 0
-        # Recent (version, room id or None) pairs, so a stream names the rooms that changed; None means the whole site.
+        # Recent (version, scope) pairs: room ID, directory marker, or None for a site-wide change.
         self.update_log = collections.deque(maxlen=UPDATE_LOG_SIZE)
         self.updates_closed = False
         if local_launch and (address[0] != "127.0.0.1" or hub):
@@ -5581,12 +6060,21 @@ class DiscussionServer(ThreadingHTTPServer):
             self.update_log.append((self.update_version, room_id))
             self.updates.notify_all()
 
-    def changed_rooms(self, version):
-        """Return the rooms changed after a version, or None when the site changed or the log no longer reaches it."""
+    def changes_since(self, version):
+        """Describe changes after a version, or invalidate everything if the log no longer reaches it."""
         entries = [room for number, room in self.update_log if number > version]
         if len(entries) < self.update_version - version or None in entries:
-            return None
-        return sorted(set(entries))
+            return {}
+        change = {"directory": True} if DIRECTORY_UPDATE in entries else {}
+        rooms = sorted(set(entries) - {DIRECTORY_UPDATE})
+        if rooms:
+            change["rooms"] = rooms
+        return change
+
+    def changed_rooms(self, version):
+        """Return named rooms, an empty list for a directory change, or None for a site-wide change."""
+        change = self.changes_since(version)
+        return change.get("rooms", []) if change else None
 
     def server_close(self):
         """Release streaming clients when the HTTP server stops."""
@@ -5595,6 +6083,7 @@ class DiscussionServer(ThreadingHTTPServer):
             self.hub.updates.notify_all()
         if self.hub is self:
             self.cloud_copies.workers.shutdown(wait=False, cancel_futures=True)
+            self.attachment_import_workers.shutdown(wait=False, cancel_futures=True)
         super().server_close()
 
 
@@ -5625,9 +6114,14 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         # Timeline segments are read by the timeline page on its own schedule, so they wake no other page.
         quiet_renewal = parts[3:4] == ["executions"] and action in ("renew", "segments")
         # Remembering the opened room changes nothing another page shows, so it wakes none of them.
-        if (self.command == "POST" and 200 <= status < 300 and parts[:2] in (["api", "rooms"], ["api", "folders"])
-                and not quiet_renewal and parts != ["api", "rooms", "last"]):
-            self.server.hub.notify_update(parts[2] if parts[:2] == ["api", "rooms"] and len(parts) > 3 else None)
+        if self.command == "POST" and 200 <= status < 300 and not quiet_renewal:
+            if parts[:2] == ["api", "folders"] or parts in (["api", "quota-pins"], ["api", "quota-plans"]):
+                self.server.hub.notify_update(DIRECTORY_UPDATE)
+            elif parts in (["api", "rooms"], ["api", "rooms", "import"]):
+                if isinstance(body, dict) and body.get("id"):
+                    self.server.hub.notify_update(body["id"])
+            elif parts[:2] == ["api", "rooms"] and len(parts) > 3:
+                self.server.hub.notify_update(parts[2])
         # Every room write, accepted or rejected, goes to the room's event log once the request's connection is closed.
         created = parts == ["api", "rooms"] and status == 201 and isinstance(body, dict) and body.get("id")
         if self.command in ("POST", "DELETE") and parts[:2] == ["api", "rooms"] and (len(parts) > 3 or created) and not quiet_renewal:
@@ -5724,6 +6218,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         self.api_record = None
         self.api_actor_override = None
         self.deferred_response = None
+        self.drain_after_response = False
         self.started_ms = int(time.time() * 1000)
         self.streaming = False
         started = time.perf_counter()
@@ -5741,6 +6236,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 self.api_record = None
             if self.deferred_response:
                 self.send_payload(*self.deferred_response)
+                if self.drain_after_response:
+                    self.finish_early_refusal()
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             if elapsed_ms >= SLOW_REQUEST_MS and not self.streaming:
                 logging.warning("slow request %s %s %d ms", method, cloud_shares.audit_path(parsed.path), elapsed_ms)
@@ -6091,11 +6588,11 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                     if hub.updates_closed or self.server.updates_closed:
                         return
                     changed = hub.update_version != version
-                    rooms = hub.changed_rooms(version) if changed else None
+                    change = hub.changes_since(version) if changed else None
                     version = hub.update_version
                 if policy.enabled and policy.key() != opened_key:
                     return
-                self.wfile.write(update_frame(rooms) if changed else b": keepalive\n\n")
+                self.wfile.write(update_frame(change) if changed else b": keepalive\n\n")
                 self.wfile.flush()
         except OSError:
             pass
@@ -6146,9 +6643,167 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             raise PermissionError(Text('本机连接已失效，请重新运行 codiscuss local connect 站点地址'))
         return origin
 
+    def can_open_local_files(self):
+        """Only the computer administrator's direct local page may start a desktop app."""
+        return ENTRY_HEADER not in self.headers and self.direct_local_files() and self.local_visitor()
+
+    def direct_local_files(self):
+        """Shared deployment boundary for local administrator and authenticated CLI file operations."""
+        return (self.server.local_launch and self.server.local_site and not hosted_instance()
+                and not Path("/.dockerenv").exists() and not Path("/run/.containerenv").exists()
+                and not self.bridged and not self.bridge_origin and self.client_address[0] in ("127.0.0.1", "::1")
+                and not self.forwarded_file_request()
+                and not self.hosted_projects_root())
+
+    def forwarded_file_request(self):
+        """Do not treat forwarded or delegated requests as direct local file operations."""
+        return (any(header.lower().startswith("x-forwarded-") for header in self.headers)
+                or any(header in self.headers for header in ("CF-Connecting-IP", "Forwarded", "X-Real-IP", "Via", ACTING_MEMBER_HEADER)))
+
+    def loopback_file_host(self):
+        """Match the loopback authority of this listener, including bracketed IPv6."""
+        host = self.headers.get("Host", "").lower()
+        allowed = {f"{name}:{self.server.server_port}" for name in ("127.0.0.1", "localhost", "[::1]")}
+        if self.server.server_port == 80:
+            allowed.update(("127.0.0.1", "localhost", "[::1]"))
+        return host in allowed
+
+    def local_cli_files(self):
+        """A direct caller with a room token uses the non-browser loopback entry."""
+        return (self.direct_local_files() and self.has_explicit_room_token and self.loopback_file_host()
+                and (ENTRY_HEADER not in self.headers or self.server.entry_policy.enabled and self.entry_key)
+                and "Origin" not in self.headers and "Sec-Fetch-Site" not in self.headers)
+
+    def hosted_projects_root(self):
+        """A non-isolated hosted account also has a dedicated project root."""
+        home = self.server.service_home or Path.home() / ".codiscuss"
+        try:
+            return bool(json.loads((home / "local-settings.json").read_text(encoding="utf-8")).get("projects_root"))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, AttributeError):
+            return True
+
+    def receive_project_upload(self, site):
+        """Authorize one raw upload, then stream straight into the checked project."""
+        if self.headers.get_content_type() != "application/octet-stream":
+            raise ValueError(Text('请求必须是二进制文件'))
+        params = dict(parse_qs(urlsplit(self.path).query, keep_blank_values=True))
+        room = params.get("room_id", [""])[0]
+        path = upload_path_parts(params.get("path", [""])[0])
+        names = upload_path_parts(params.get("name", [""])[0])
+        conflict = params.get("conflict", [""])[0]
+        raw_root = params.get("root", ["0"])[0]
+        root = int(raw_root) if re.fullmatch(r"\d{1,8}", raw_root) else raw_root
+        length = int(self.headers.get("Content-Length", "-1"))
+        if not names or length < 0 or conflict not in ("", "replace", "keep_both"):
+            raise ValueError(Text('无法访问指定的项目文件或文件夹'))
+        with closing(connect_db(self.server.database)) as connection:
+            self.admin_as_owner(connection, room)
+            token = self.headers.get("X-Discussion-Token", "")
+            require_owner(connection, room, token)
+        payload = {"site": site, "room_id": room, "root": root, "token": token}
+        status, info = self.project_upload_proof(payload)
+        if status != 200:
+            return self.respond(info, status)
+        try:
+            result = write_project_upload(self.rfile, length, (Path(info["directory"]), path, names[:-1]), names[-1], conflict)
+            if result.get("conflict"):
+                return self.close_early_refusal(result, 409)
+            return self.respond(result, 201)
+        except AtomicUploadUnsupported:
+            raise AdminError(Text('此文件系统不支持在不覆盖现有文件的情况下原子保存上传。'), 409)
+        except (FileNotFoundError, FileExistsError, NotADirectoryError):
+            raise ValueError(Text('无法访问指定的项目文件或文件夹'))
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                raise ValueError(Text('无法访问指定的项目文件或文件夹')) from error
+            raise
+
+    def project_upload_proof(self, payload):
+        """Reuse only successful recent path authorizations for this exact site, root and owner token."""
+        server = self.server.hub
+        key = (payload["site"], payload["room_id"], payload["root"], token_hash(payload["token"]))
+        with server.project_upload_proof_lock:
+            generation = server.project_upload_generation
+            cached = None if server.project_upload_mutations else server.project_upload_proofs.pop(key, None)
+            if cached and cached[0] > time.monotonic() and self.project_upload_proof_current(cached):
+                server.project_upload_proofs[key] = cached
+                return 200, cached[1]
+        authority = self.project_upload_authority(payload)
+        status, info = self.local_command_result("project-upload-root", payload)
+        if status == 200 and authority is not None:
+            proof = self.project_upload_proof_record(info, authority)
+            with server.project_upload_proof_lock:
+                if proof and not server.project_upload_mutations and generation == server.project_upload_generation:
+                    server.project_upload_proofs[key] = proof
+                    while len(server.project_upload_proofs) > PROJECT_UPLOAD_PROOF_LIMIT:
+                        server.project_upload_proofs.popitem(last=False)
+        return status, info
+
+    def project_upload_authority(self, payload):
+        """Snapshot the registry, selected room configuration and account project settings."""
+        home = self.server.service_home
+        if not home:
+            return None
+        registry = home / "rooms.json"
+        try:
+            versions = {registry: project_proof_stamp(registry)}
+            paths = json.loads(registry.read_text(encoding="utf-8"))["configs"]
+            matches = []
+            for value in paths:
+                path = Path(value)
+                try:
+                    version = project_proof_stamp(path)
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                    if record["room"] == payload["room_id"] and record["site"].rstrip("/") == payload["site"]:
+                        matches.append((path, version))
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    return None
+            if len(matches) != 1:
+                return None
+            versions.update(matches)
+            for name in ("local-settings.json", "launch-projects.json"):
+                path = home / name
+                versions[path] = project_proof_stamp(path, optional=True)
+            return versions
+        except (OSError, KeyError, ValueError, TypeError):
+            return None
+
+    def project_upload_proof_record(self, info, authority):
+        """Cache only an authorization whose authoritative files stayed unchanged during lookup."""
+        try:
+            directory = Path(info["directory"])
+            stamp = project_proof_stamp(directory, directory=True)
+            proof = (time.monotonic() + PROJECT_UPLOAD_PROOF_TTL, info, authority, stamp)
+            return proof if self.project_upload_proof_current(proof) else None
+        except (OSError, KeyError, TypeError):
+            return None
+
+    def project_upload_proof_current(self, proof):
+        """Detect remote changes even when they bypass this server's mutation routes."""
+        _, info, authority, directory_stamp = proof
+        try:
+            return (all(project_proof_stamp(path, optional=stamp is None) == stamp for path, stamp in authority.items())
+                    and project_proof_stamp(Path(info["directory"]), directory=True) == directory_stamp)
+        except OSError:
+            return False
+
+    def invalidate_project_upload_proofs(self, mutation_delta):
+        """Prevent a completed authorization from racing back into the cache after mutation."""
+        server = self.server.hub
+        with server.project_upload_proof_lock:
+            server.project_upload_mutations += mutation_delta
+            server.project_upload_generation += 1
+            server.project_upload_proofs.clear()
+
     def handle_local_launch(self, parts, method):
         """Forward authenticated browser requests to the shared Node entrypoint and pin their website."""
         route = parts[2:]
+        if route == ["project-upload"] and method == "POST":
+            if not self.can_open_local_files():
+                raise PermissionError(Text('仅限本机管理员本地网页直接上传项目文件'))
+            return self.receive_project_upload(self.local_request_site(method))
         if route[:2] == ["project-files", "cloud"]:
             return self.handle_local_project_cloud(route[2:], method)
         if route in (["project-files", "cloud-upload"], ["project-files", "cloud-land"]):
@@ -6159,9 +6814,11 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return self.handle_local_project_cloud([], method, status_alias=route[0] == "project-cloud-status")
         if route == ["share-job"] and method == "POST" and not self.server.local_launch:
             return self.respond({"enabled": False})
+        if route == ["open-file"] and method == "POST" and not self.can_open_local_files():
+            raise PermissionError(Text('仅限在本机管理员本地网页中打开本地文件'))
         site = self.local_request_site(method)
-        if method == "OPTIONS" and route in (["settings"], ["object-storage-settings"], ["launch"], ["wipe-histories"], ["room-models"], ["room-skills"], ["room-files"], ["share-job"], ["room-page"], ["room-media"], ["execution-details"], ["room-member"], ["room-member-access"], ["room-member-allow"], ["room-member-adapter"], ["room-member-model"], ["room-profiles"], ["room-restore"], ["room-fork"], ["models"], ["sessions"], ["api-key"], ["api-check"],
-                                             ["scheduler-check"], ["image-check"], ["image-settings"], ["tts-settings"], ["tts"], ["tts-release"], ["local-speech"], ["stt"], ["weixin"], ["notify"], ["pick-directory"], ["browse-directory"], ["projects"], ["presets"], ["workflows"], ["room-workflow"], ["room-settings"], ["machine-link"], ["device-pairing"], ["devices"]) or (method == "OPTIONS" and len(route) == 1 and route[0] in INVITE_COMMANDS + INVITED_COMMANDS + SITE_COMMANDS + STEWARD_COMMANDS):
+        if method == "OPTIONS" and route in (["settings"], ["object-storage-settings"], ["launch"], ["wipe-histories"], ["room-models"], ["room-skills"], ["room-files"], ["share-job"], ["room-page"], ["room-media"], ["execution-details"], ["room-member"], ["room-member-access"], ["room-member-adapter"], ["room-member-model"], ["room-profiles"], ["room-restore"], ["room-fork"], ["models"], ["sessions"], ["api-key"], ["api-check"],
+                                             ["scheduler-check"], ["image-check"], ["image-settings"], ["tts-settings"], ["tts"], ["tts-release"], ["local-speech"], ["stt"], ["weixin"], ["notify"], ["pick-directory"], ["browse-directory"], ["projects"], ["presets"], ["templates"], ["workflows"], ["room-workflow"], ["room-settings"], ["machine-link"], ["device-pairing"], ["devices"]) or (method == "OPTIONS" and len(route) == 1 and route[0] in INVITE_COMMANDS + INVITED_COMMANDS + SITE_COMMANDS + STEWARD_COMMANDS):
             return self.respond({"ok": True})
         if route in (["settings"], ["object-storage-settings"]) and method in ("GET", "POST"):
             command = route[0]
@@ -6188,9 +6845,11 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             command = "scheduler-check"
         elif route in (["image-check"], ["image-settings"], ["tts-settings"], ["tts"], ["tts-release"], ["local-speech"], ["stt"], ["weixin"], ["notify"]) and method == "POST":
             command = route[0]
-        elif route in (["room-member"], ["room-member-access"], ["room-member-allow"], ["room-member-adapter"], ["room-member-model"]) and method == "POST":
+        elif route in (["room-member"], ["room-member-access"], ["room-member-adapter"], ["room-member-model"]) and method == "POST":
             command = route[0]
         elif route in (["room-profiles"], ["room-skills"], ["room-files"], ["share-job"], ["room-page"], ["room-media"], ["execution-details"], ["room-restore"], ["room-fork"]) and method == "POST":
+            command = route[0]
+        elif route == ["open-file"] and method == "POST":
             command = route[0]
         elif route == ["pick-directory"] and method == "POST":
             command = "pick-directory"
@@ -6205,6 +6864,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             command = "projects"
         elif route == ["presets"] and method == "POST":
             command = "presets"
+        elif route == ["templates"] and method in ("GET", "POST"):
+            if self.entry_member_request():
+                raise PermissionError(Text('需要管理员登录'))
+            command = "templates"
         elif route == ["wipe-histories"] and method == "POST":
             command = "wipe-histories"
         elif route in (["workflows"], ["room-workflow"], ["room-settings"]) and method == "POST":
@@ -6224,11 +6887,13 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json":
                 raise ValueError(Text('本机操作须使用 application/json'))
             payload = self.read_payload(MAX_FILE_PART_BODY_BYTES if command == "room-files" else MAX_BODY_BYTES)
+            if command == "room-media" and payload.get("page") is True and not self.can_open_local_files():
+                raise PermissionError(Text('仅限在本机管理员本地网页中打开本地文件'))
             payload.pop("_moss_owner", None)
-            if command in ("start", "room-config", "room-models", "room-skills", "room-files", "share-job", "room-page", "room-media", "execution-details", "room-member", "room-member-access", "room-member-allow", "room-member-adapter", "room-member-model", "room-profiles", "room-restore", "room-fork", "room-workflow", "room-settings", "workflows") + SITE_COMMANDS:
+            if command in ("start", "room-config", "room-models", "room-skills", "room-files", "open-file", "share-job", "room-page", "room-media", "execution-details", "room-member", "room-member-access", "room-member-adapter", "room-member-model", "room-profiles", "room-restore", "room-fork", "room-workflow", "room-settings", "workflows") + SITE_COMMANDS:
                 payload.pop("access_file", None)
                 payload.update(site=site, entry="web")
-            if command in ("room-skills", "room-files", "share-job", "room-page", "room-media", "execution-details", "room-workflow", "room-settings", "room-member", "room-member-access", "room-member-allow", "room-member-model", "room-member-adapter") + SITE_COMMANDS and payload.get("room_id") and not payload.get("token") and not self.bridge_origin:
+            if command in ("room-skills", "room-files", "open-file", "share-job", "room-page", "room-media", "execution-details", "room-workflow", "room-settings", "room-member", "room-member-access", "room-member-model", "room-member-adapter") + SITE_COMMANDS and payload.get("room_id") and not payload.get("token") and not self.bridge_origin:
                 with closing(connect_db(self.server.database)) as connection:
                     if (command in ("room-member-access", "room-member-model", "room-member-adapter", "room-settings")
                             and not self.headers.get("X-Discussion-Token") and not self.headers.get(ACTING_MEMBER_HEADER)
@@ -6254,6 +6919,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 payload = {"site": site}
         if command == "room-config" and "participants" in payload:
             return self.save_local_room_configuration(command, payload)
+        if command == "room-media" and payload.get("page") is True:
+            return self.issue_page_ticket(payload)
         # The computer's own page plays a project media file straight from disk by a ticket, with ranges for seeking;
         # a thumbnail comes back whole, as to another device.
         if command == "room-media" and not self.bridge_origin and payload.get("thumbnail") is not True:
@@ -6266,8 +6933,6 @@ class DiscussionHandler(BaseHTTPRequestHandler):
 
         The page never learns the file's path; the ticket names one file as it was checked and expires.
         """
-        if payload.get("page") is True:
-            return self.issue_page_ticket(payload)
         status, result = self.local_command_result("room-media", payload)
         if status != 200:
             return self.respond(result, status)
@@ -6380,7 +7045,20 @@ class DiscussionHandler(BaseHTTPRequestHandler):
 
     def run_local_command(self, command, payload, configuration_locked=False, remote=False):
         """Run the fixed local Node entrypoint after the same-origin request checks, and answer with its result."""
-        status, result = self.local_command_result(command, payload, configuration_locked, remote)
+        invalidate = command in PROJECT_UPLOAD_PROOF_MUTATIONS and payload is not None
+        if invalidate:
+            self.invalidate_project_upload_proofs(1)
+        try:
+            status, result = self.local_command_result(command, payload, configuration_locked, remote)
+        finally:
+            if invalidate:
+                self.invalidate_project_upload_proofs(-1)
+        if command == "settings" and status == 200:
+            if not self.can_open_local_files():
+                result["local_open"] = False
+            if self.entry_member_request():
+                result.pop("room_templates", None)
+                result.pop("default_room_template_id", None)
         return self.respond(result, status)
 
     def handle_local_project_cloud(self, route, method, *, status_alias=False, command="project-cloud"):
@@ -6564,15 +7242,17 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         acting = self.headers.get(ACTING_MEMBER_HEADER, "")
         if not owner or not acting or child_token in (owner, acting) or self.read_only_request():
             raise PermissionError(Text("群委托须携带来源窗口的控制凭据和主持成员凭据"))
-        if (payload.get("preset") != "task" or payload.get("system_kind") or payload.get("folder_id") is not None
-                or payload.get("project_access") != "write" or payload.get("extra_directories")):
-            raise ValueError(Text("群窗口只能创建可写的群委托任务房间"))
+        if payload.get("preset") != "task" or payload.get("system_kind") or "extra_directories" in payload:
+            raise ValueError(Text("群窗口只能在专用工作区创建委托任务房间"))
         submission = submission_value(payload.get("submission_id"))
         begin_write(connection)
         source = moss_delegation.delegation_source(connection, payload, owner, acting)
+        access = payload.get("project_access")
+        if access not in (("write", "full") if source["owner"] else ("write",)):
+            raise ValueError(Text("群委托只能使用可写档，仅房主本人发起的委托可以使用全放开档"))
         cwd = moss_delegation.delegation_directory(self.server.service_home, source, submission, payload.get("cwd"))
         binding = {key: source[key] for key in ("source_window_id", "source_message_id")}
-        room = create_room(connection, payload, child_token, delegation={**binding, "cwd": cwd})
+        room = create_room(connection, payload, child_token, delegation={**binding, "cwd": cwd, "project_access": access})
         parent, child = source["source_window_id"], room["id"]
         if not room["duplicate"]:
             record_room_link(connection, parent, owner, {"relation": "child", "room_id": child, "host": source["host"]})
@@ -6599,7 +7279,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         project_cloud = parts[:3] == ["api", "local", "project-files"] and (
             len(parts) == 4 and parts[3] in {"cloud", "cloud-upload", "cloud-land"}
             or len(parts) == 5 and parts[3] == "cloud" and re.fullmatch(r"[a-f0-9]{32}", parts[4]))
-        if not project_cloud and parts not in (["api", "quota-usage"], ["api", "quota-pins"], ["api", "search"]) and (
+        if not project_cloud and parts not in (["api", "quota-usage"], ["api", "quota-pins"], ["api", "quota-plans"], ["api", "search"]) and (
                 parts[:1] != ["api"] or parts[1:2] not in (["rooms"], ["folders"], ["revisions"], ["sites"], ["analytics"])):
             raise PermissionError(Text('本机中转不允许访问该地址'))
         return True
@@ -6795,7 +7475,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 return self.respond(result)
         if parts == ["api", "attachment-limit"] and method == "GET":
             limit = attachment_limit_mib(self.server.database)
-            return self.respond({"limit_mib": limit, **object_storage_limits(connection, self.server.database, limit)})
+            return self.respond({"limit_mib": limit, "local_cli_upload": bool(self.local_cli_files()),
+                                 **object_storage_limits(connection, self.server.database, limit)})
         if parts == ["api", "health"] and method == "GET":
             return self.respond({"ok": True, "version": product_version()})
         if parts[:2] == ["api", "admin"]:
@@ -6813,6 +7494,19 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"(?:[1-9]|1[0-9]|2[0-6])", weeks):
                 raise ValueError(Text("{value1} 须为 {value2}–{value3} 的整数", value1="weeks", value2=1, value3=26))
             return self.respond(quota_usage(connection, int(weeks), int(time.time())))
+        if parts == ["api", "quota-plans"] and method == "POST":
+            if (self.headers.get("X-Discussion-Token") is not None
+                    or not self.can_list_group_windows(self.bridged or self.admin_session(connection))):
+                return self.respond({"code": "forbidden"}, 403)
+            payload = self.read_payload()
+            if "plan" not in payload:
+                return self.respond({"code": "invalid_quota_plan"}, 400)
+            try:
+                result = save_quota_plan(connection, payload.get("account"), payload["plan"])
+            except ValueError:
+                return self.respond({"code": "invalid_quota_plan"}, 400)
+            connection.commit()
+            return self.respond(result)
         if parts == ["api", "quota-pins"] and method == "POST":
             if not (self.bridged or self.admin_session(connection)):
                 raise PermissionError(Text('需要管理员身份'))
@@ -6825,7 +7519,6 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             connection.execute("INSERT INTO site_preferences (key,value) VALUES ('quota_pins',?) "
                                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(pins),))
             connection.commit()
-            self.server.hub.notify_update(None)
             return self.respond({"pins": pins})
         if parts == ["api", "scheduler-feedback"] and method == "GET":
             if not self.admin_session(connection):
@@ -6862,12 +7555,14 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if method == "GET":
                 limit = attachment_limit_mib(self.server.database)
                 manager = self.bridged or self.admin_session(connection)
-                group_manager = self.can_list_group_windows(manager)
-                return self.respond({**list_rooms(connection, params, include_group_windows=group_manager,
+                site_manager = (self.headers.get("X-Discussion-Token") is None
+                                and self.can_list_group_windows(manager))
+                return self.respond({**list_rooms(connection, params, include_group_windows=site_manager,
                                                   exclude_steward=self.private_window_credential(connection)), "participants": PARTICIPANTS, "attachment_limit_mib": limit, "last_room": last_room(connection),
                                      # Balances and plan use are the owner's: only the manager's page lists them.
-                                     "quotas": account_quotas(connection) if manager else {},
-                                     "quota_pins": quota_pins(connection) if manager else None,
+                                     "quotas": account_quotas(connection) if site_manager else {},
+                                     "quota_pins": quota_pins(connection) if site_manager else None,
+                                     "quota_plans": quota_plans(connection) if site_manager else None,
                                      "destructions": list_destructions(connection),
                                      **object_storage_limits(connection, self.server.database, limit)})
             payload = self.read_payload()
@@ -6875,9 +7570,11 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if "source_window_id" in payload or "source_message_id" in payload or self.headers.get(moss_delegation.WINDOW_TOKEN_HEADER):
                 room = self.create_group_delegation(connection, payload, token)
             else:
-                if payload.get("system_kind") in ("steward", "steward_private", "steward_group") or payload.get("preset") == "task":
+                moss_created = payload.get("moss_created") is True
+                if (payload.get("system_kind") in ("steward", "steward_private", "steward_group")
+                        or payload.get("preset") == "task" or moss_created):
                     self.require_steward_creator(connection, token)
-                room = create_room(connection, payload, token)
+                room = create_room(connection, payload, token, moss_created=moss_created)
             connection.commit()
             return self.respond(room, 200 if room["duplicate"] else 201)
         if parts == ["api", "rooms", "last"] and method == "POST":
@@ -6888,11 +7585,14 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             connection.commit()
             return self.respond(result)
         if parts == ["api", "rooms", "import"] and method == "POST":
+            # Folder rows are export metadata, not imported site state (including the MOSS system folder).
             result = import_room(connection, self.read_payload(MAX_IMPORT_BYTES), self.headers.get("X-Discussion-Token", ""))
             connection.commit()
             return self.respond(result, 200 if result.get("skipped") else 201)
         if parts == ["api", "folders"] and method == "POST":
             payload = self.read_payload()
+            if payload.get("system_kind", "") != "":
+                raise ValueError(Text("系统文件夹由程序自动创建。"))
             name = folder_name_value(payload)
             directories = folder_directories_value(payload)
             folder_id = uuid.uuid4().hex
@@ -6900,7 +7600,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             connection.execute("INSERT INTO topic_folders (id,name,position,directories) VALUES (?,?,?,?)",
                                (folder_id, name, position, json.dumps(directories, ensure_ascii=False)))
             connection.commit()
-            return self.respond({"id": folder_id, "name": name, "position": position, "directories": directories}, 201)
+            return self.respond({"id": folder_id, "name": name, "position": position, "directories": directories, "system_kind": ""}, 201)
         if len(parts) == 4 and parts[:2] == ["api", "folders"] and parts[3] == "move" and method == "POST":
             result = move_folder(connection, parts[2], self.read_payload())
             connection.commit()
@@ -6917,7 +7617,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             raise LookupError(Text('地址不存在'))
         room_id = parts[2]
         if parts[3:] == ["progress"] and method == "GET":
-            return self.respond(room_progress(connection, room_id))
+            return self.respond(room_progress(connection, room_id, self.headers.get("X-Discussion-Token", "")))
         if parts[3:] == ["destruction"]:
             # The room is gone: its runner reports under the old owner credential; the manager may retry the rest.
             if method == "GET":
@@ -6965,6 +7665,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             drain_room_queue(connection, room_id)
             connection.commit()
             return self.respond(result)
+        local_attachment = (method == "POST" and parts[3:] == ["attachments"]
+                            and self.headers.get("X-CoDiscuss-Local") == "1" and self.can_open_local_files())
         self.admin_as_owner(connection, room_id)
         token = self.headers.get("X-Discussion-Token", "")
         if method == "POST":
@@ -7178,7 +7880,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if parts[3:4] in (["inbox"], ["executions"], ["members"], ["chats"], ["suggestions"], ["recommendations"], ["stop"], ["dispatches"], ["host-checkin"], ["quotas"], ["room-link"], ["room-relay-sent"], ["host-actions"]):
             return self.handle_free_api(connection, parts, method)
         if parts[3:4] == ["attachments"]:
-            return self.handle_attachments(connection, parts, params, method)
+            return self.handle_attachments(connection, parts, params, method, local_attachment=local_attachment)
         if parts[3:4] == ["cloud-files"]:
             return self.handle_room_cloud_files(connection, room_id, parts[4:], method)
         if parts[3:4] in (["scheduler-decisions"], ["scheduler-routing"], ["dispatch-feedback"]):
@@ -7341,7 +8043,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             row = get_cloud_file(connection, route[0], room_id)
             if row["purpose"] != "keep":
                 self.authorize_cloud_write(connection, room_id)
-                return self.respond_cloud_link(stored_object_download(database, row, self.request_params.get("download") == "1"))
+                download = self.request_params.get("download") == "1"
+                return self.respond_cloud_link(sign_cloud_file_download(connection, database, row, download))
             token = self.headers.get("X-Discussion-Token", "")
             view = cloud_file_view(connection, row)
             cutoff = attachment_cutoff(connection, room_id, self.request_params, token, content=True)
@@ -7389,10 +8092,16 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         """Save the original room attachment to a separate cloud record."""
         self.authorize_cloud_write(connection, room_id)
         self.read_payload()
-        copy_id = f"cloud-copy-{identifier}"
+        purpose, copy_id = self.attachment_copy_scope(identifier)
+        if purpose == "outbound":
+            require_relay_attachment(connection, room_id, identifier)
+        now = utc_now()
         existing = connection.execute("""SELECT * FROM cloud_files
-            WHERE room_id=? AND submission_id=? AND cleared_at IS NULL""", (room_id, copy_id)).fetchone()
+            WHERE room_id=? AND submission_id=? AND cleared_at IS NULL
+            AND (expires_at IS NULL OR expires_at>?)""", (room_id, copy_id, now)).fetchone()
         if existing is not None:
+            if (existing["purpose"], existing["source_kind"], existing["source_ref"]) != (purpose, "attachment", identifier):
+                raise FileExistsError(Text("这个附件提交编号已被其他文件使用"))
             state = self.server.cloud_copies.status(connection, existing["id"])
             if state["status"] != "failed":
                 return self.respond(state, 202 if state["status"] == "running" else 200)
@@ -7412,7 +8121,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if path != path.resolve() or not path.is_file():
                 raise LookupError(Text('附件原文件缺失'))
         metadata = object_upload_metadata({**attachment, "submission_id": copy_id}, "用户")
-        metadata.update(source_kind="attachment", source_ref=identifier)
+        metadata.update(source_kind="attachment", source_ref=identifier, purpose=purpose)
         row = reserve_cloud_file(connection, database, room_id, metadata)
         connection.commit()
         state = self.server.cloud_copies.start(connection, row["id"])
@@ -7421,16 +8130,28 @@ class DiscussionHandler(BaseHTTPRequestHandler):
     def read_cloud_copy_job(self, connection, room_id, source_id, task_id=None):
         """Read the task bound to this room and source, optionally pinned to a task ID."""
         self.authorize_cloud_write(connection, room_id)
+        purpose, copy_id = self.attachment_copy_scope(source_id)
         if task_id is None:
             record = connection.execute("""SELECT * FROM cloud_files
-                WHERE room_id=? AND submission_id=? AND cleared_at IS NULL""", (room_id, f"cloud-copy-{source_id}")).fetchone()
+                WHERE room_id=? AND submission_id=? AND cleared_at IS NULL""", (room_id, copy_id)).fetchone()
         else:
             record = get_cloud_file(connection, task_id, room_id)
-        if not record or record["source_kind"] != "attachment" or record["source_ref"] != source_id:
+        if not record or record["source_kind"] != "attachment" or record["source_ref"] != source_id or record["purpose"] != purpose:
             raise LookupError(Text("附件不存在"))
+        if purpose == "outbound":
+            require_relay_attachment(connection, room_id, source_id)
+        require_cloud_file_fresh(record)
         return self.respond(self.server.cloud_copies.status(connection, record["id"]))
 
-    def handle_attachments(self, connection, parts, params, method):
+    def attachment_copy_scope(self, source_id):
+        """Separate a paired device's temporary download from a permanent cloud save."""
+        if self.request_params.get("purpose") != "outbound":
+            return "keep", f"cloud-copy-{source_id}"
+        if not self.bridged:
+            raise PermissionError(Text('需要管理员登录'))
+        return "outbound", f"relay-copy-{source_id}"
+
+    def handle_attachments(self, connection, parts, params, method, *, local_attachment=False):
         """Handle bounded upload, discovery, metadata, and binary download."""
         room_id = parts[2]
         if parts[4:] == ["usage"] and method == "GET":
@@ -7445,19 +8166,14 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 return self.respond(query_attachments(connection, room_id, params, self.headers.get("X-Discussion-Token", "")))
             metadata = attachment_metadata(params)
             token = self.headers.get("X-Discussion-Token", "")
-            actor = authorize_free_write(connection, room_id, token, "attachments", {"author": metadata["actor"]})
-            if (actor == "用户") != (metadata["actor"] == "用户"):
-                raise PermissionError(Text('附件上传者须与凭据身份一致'))
-            require_room(connection, room_id)
+            actor = authorize_attachment_upload(connection, room_id, token, metadata)
+            connection.commit()
             length = int(self.headers.get("Content-Length", "-1"))
             limit = attachment_limit_mib(self.server.database)
-            if not 0 <= length <= limit * 1024 * 1024:
-                return self.respond({"error": Text('单个附件最多 {limit} MiB，须提供 Content-Length', limit=limit)}, 413)
-            data = self.rfile.read(length)
-            if len(data) != length:
-                raise ValueError(Text('附件内容不完整'))
-            result = store_attachment(connection, self.server.database, room_id, metadata, data)
-            return self.respond(result, 200 if result["duplicate"] else 201)
+            if length < 0 or (length > limit * BYTES_PER_MIB and not (
+                    (actor == "用户" and local_attachment) or self.local_cli_files())):
+                return self.close_early_refusal({"error": Text('单个附件最多 {limit} MiB，须提供 Content-Length', limit=limit)}, 413)
+            return self.receive_room_attachment(connection, room_id, metadata, length, length > limit * BYTES_PER_MIB)
         if method == "POST" and parts[4:] == ["object"]:
             return self.start_object_upload(connection, room_id)
         if method == "POST" and len(parts) == 6 and parts[5] == "cloud-copy":
@@ -7468,8 +8184,11 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return self.complete_object_upload(connection, room_id, parts[4])
         if method == "POST" and len(parts) == 6 and parts[5] == "discard":
             return self.respond(discard_attachment(connection, self.server.database, room_id, parts[4], self.headers.get("X-Discussion-Token", "")))
-        if method == "POST" and len(parts) == 6 and parts[5] == "import":
-            return self.import_attachment(connection, room_id, parts[4])
+        if len(parts) == 6 and parts[5] == "import":
+            if method == "GET":
+                return self.attachment_import_status(connection, room_id, parts[4])
+            if method == "POST":
+                return self.import_attachment(connection, room_id, parts[4])
         if method == "POST" and len(parts) == 6 and parts[5] == "thumbnail":
             length = int(self.headers.get("Content-Length", "-1"))
             if not 0 < length <= MAX_THUMBNAIL_BYTES:
@@ -7516,15 +8235,87 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return self.send_file(None, "application/octet-stream", entry.split("/")[-1], "attachment", data=data)
         raise LookupError(Text('地址不存在'))
 
+    def close_early_refusal(self, body, status):
+        """Close an early refusal only after its response has actually been sent."""
+        self.close_connection = True
+        self.respond(body, status)
+        if self.deferred_response:
+            self.drain_after_response = True
+        else:
+            self.finish_early_refusal()
+
+    def finish_early_refusal(self):
+        """Flush the response, signal EOF, and absorb a bounded amount of already-sent data."""
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + EARLY_REFUSAL_DRAIN_SECONDS
+            left = EARLY_REFUSAL_DRAIN_BYTES
+            while left and (remaining := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(remaining)
+                part = self.connection.recv(min(left, 65536))
+                if not part:
+                    break
+                left -= len(part)
+        except OSError:
+            pass
+
+    @contextmanager
+    def attachment_upload_reservation(self, length, oversized):
+        """Share byte admission and disk-write accounting between room upload and local copy."""
+        hub = self.server.hub
+        database = self.server.database
+        with hub.attachment_budget_lock:
+            pending = hub.pending_attachment_bytes + length
+            accepted = True
+            if oversized or hub.oversized_uploads:
+                home = self.server.service_home or database.resolve().parent
+                accepted = local_chat_attachment_fits(home, attachment_path(database, {"id": ""}), pending)
+            if accepted:
+                hub.pending_attachment_bytes = pending
+                hub.oversized_uploads += int(oversized)
+        if not accepted:
+            yield None
+            return
+        remaining = length
+
+        def write_and_account(target, chunk):
+            nonlocal remaining
+            with hub.attachment_budget_lock:
+                written = target.write(chunk)
+                if written:
+                    remaining -= written
+                    hub.pending_attachment_bytes -= written
+                return written
+
+        try:
+            yield write_and_account
+        finally:
+            with hub.attachment_budget_lock:
+                hub.pending_attachment_bytes -= remaining
+                hub.oversized_uploads -= int(oversized)
+
+    def attachment_budget_error(self):
+        return Text('聊天附件计入 .codiscuss 的 10 GiB 上限，本机存储预算或磁盘安全余量不足。超大文件请改传“项目文件”，或在房间菜单“管理附件”清理旧附件。')
+
+    def receive_room_attachment(self, connection, room_id, metadata, length, oversized):
+        """Read and publish an admitted upload, with a clean early refusal when not admitted."""
+        with self.attachment_upload_reservation(length, oversized) as write_chunk:
+            if write_chunk is None:
+                return self.close_early_refusal({"error": self.attachment_budget_error()}, 413)
+            result = store_attachment(connection, self.server.database, room_id, metadata, (self.rfile, length),
+                                      token=self.headers.get("X-Discussion-Token", ""), write_chunk=write_chunk)
+        return self.respond(result, 200 if result["duplicate"] else 201)
+
     def cache_room_attachment(self, connection, parts, params):
         """Only programs on this computer can fill its cache. Normal attachment read authorization still applies."""
-        from runner.attachment_cache import TRANSFER_SECONDS, CacheError, cache_local_attachment, get_cached_attachment, source_key
+        from runner.attachment_cache import TRANSFER_SECONDS, CacheError, cache_local_attachment, get_cached_attachment, source_key, unredirected
         from runner.discuss import CliError, download_object_attachment
 
-        host = self.headers.get("Host", "")
-        if (not self.server.local_launch or not self.server.service_home or self.client_address[0] != "127.0.0.1"
-                or self.bridged or self.bridge_origin or self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site")
-                or host not in (f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}")):
+        host = self.headers.get("Host", "").lower()
+        if (not self.server.local_launch or not self.server.service_home or self.client_address[0] not in ("127.0.0.1", "::1")
+                or self.bridged or self.bridge_origin or "Origin" in self.headers or "Sec-Fetch-Site" in self.headers
+                or self.forwarded_file_request() or not self.loopback_file_host()):
             raise LookupError(Text("地址不存在"))
         lease = self.read_payload().get("lease")
         room_id, identifier = parts[2], parts[4]
@@ -7541,7 +8332,6 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if attachment.get("cleared_at"):
             raise AdminError(Text("已删除"), 410)
         database = self.server.database
-
         def download(destination):
             if attachment.get("storage") == "object":
                 link = object_download_result(connection, database, attachment)
@@ -7549,12 +8339,14 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                     raise CacheError("附件下载不完整或大小不符；未保存文件")
                 download_object_attachment(destination, link, 60)
                 return
-            cache_local_attachment(attachment_path(database, attachment), destination, attachment)
+            cache_local_attachment(original, destination, attachment)
 
         source = source_key("http://" + host, room_id, attachment)
         try:
+            original = (unredirected(attachment_path(database, attachment))
+                        if attachment.get("storage") != "object" else None)
             result = get_cached_attachment(self.server.service_home, (identifier, source), attachment, download,
-                                           lease=lease, timeout=TRANSFER_SECONDS)
+                                           lease=lease, timeout=TRANSFER_SECONDS, original=original)
             return self.respond(result)
         except CacheError as error:
             raise AdminError(Text(str(error)), 409) from error
@@ -7632,6 +8424,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
 
     def import_attachment(self, connection, room_id, attachment_id):
         """Store the original bytes of an attachment recorded by an import; an existing file is kept."""
+        if self.headers.get_content_type() == "application/json":
+            return self.import_attachment_from_room(connection, room_id, attachment_id)
         length = int(self.headers.get("Content-Length", "-1"))
         limit = attachment_limit_mib(self.server.database)
         if not 0 <= length <= limit * 1024 * 1024:
@@ -7639,10 +8433,140 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         data = self.rfile.read(length)
         attachment = imported_attachment(connection, room_id, attachment_id, self.headers.get("X-Discussion-Token", ""), data)
         path = attachment_path(self.server.database, attachment)
-        if not path.is_file():
+        if not imported_attachment_matches(path, attachment):
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+            with tempfile.TemporaryDirectory(dir=path.parent, prefix=".upload-") as directory:
+                temporary = Path(directory) / "content"
+                temporary.write_bytes(data)
+                temporary.replace(path)
         return self.respond({"attachment": attachment_view(connection, attachment)})
+
+    def import_attachment_record(self, connection, room_id, attachment_id, token):
+        """A target is writable only to its owner and must be a live local room attachment."""
+        require_owner(connection, room_id, token)
+        row = get_attachment(connection, room_id, attachment_id)
+        if row["cleared_at"] or row["storage"] == "object":
+            raise LookupError(Text('附件不存在'))
+        return row
+
+    def attachment_import_status(self, connection, room_id, attachment_id):
+        """Confirm publication without hashing large files synchronously inside a relay request."""
+        row = self.import_attachment_record(connection, room_id, attachment_id, self.headers.get("X-Discussion-Token", ""))
+        hub = self.server.hub
+        with hub.attachment_import_lock:
+            job = hub.attachment_imports.get(attachment_id)
+            if job is not None and job.done():
+                del hub.attachment_imports[attachment_id]
+        if job is not None and not job.done():
+            return self.respond({"status": "running"}, 202)
+        path = attachment_path(self.server.database, row)
+        if job is not None:
+            job.result()
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != row["size"]:
+                raise AdminError(Text('附件内容与备份记录不一致'), 409)
+            return self.respond({"attachment": row})
+        if path.is_symlink() or not path.is_file():
+            raise LookupError(Text('附件原文件缺失'))
+        if path.stat().st_size != row["size"]:
+            raise AdminError(Text('附件内容与备份记录不一致'), 409)
+        if self.bridged:
+            self.queue_attachment_import_task(attachment_id, self.verify_imported_attachment, path, row)
+            return self.respond({"status": "running"}, 202)
+        if not imported_attachment_matches(path, row):
+            raise AdminError(Text('附件内容与备份记录不一致'), 409)
+        return self.respond({"attachment": row})
+
+    def verify_imported_attachment(self, path, row):
+        """Verify an existing file on a background worker so relayed polls never block."""
+        if not imported_attachment_matches(path, row):
+            raise AdminError(Text('附件内容与备份记录不一致'), 409)
+
+    def import_attachment_from_room(self, connection, room_id, attachment_id):
+        """Authorize both rooms before copying on this machine; a paired device only waits for progress."""
+        payload = self.read_payload()
+        source_room, source_id = payload.get("source_room"), payload.get("source_id")
+        if not isinstance(source_room, str) or not isinstance(source_id, str):
+            raise LookupError(Text('附件不存在'))
+        token = self.headers.get("X-Discussion-Token", "")
+        target = self.import_attachment_record(connection, room_id, attachment_id, token)
+        source_token = self.headers.get("X-Source-Discussion-Token", "")
+        if self.headers.get(ACTING_MEMBER_HEADER):
+            raise PermissionError(Text('需要本房间的控制凭据'))
+        if source_token:
+            require_owner(connection, source_room, source_token)
+        elif not self.attachment_import_admin(connection):
+            raise PermissionError(Text('需要本房间的控制凭据'))
+        source = get_attachment(connection, source_room, source_id, token=source_token, content=True)
+        require_temporary_file_fresh(source.get("expires_at"), source["cleared_at"])
+        if source["cleared_at"] or source["storage"] == "object":
+            raise LookupError(Text('附件不存在'))
+        if (source["size"], source["sha256"]) != (target["size"], target["sha256"]):
+            raise AdminError(Text('附件内容与备份记录不一致'), 409)
+        if not self.bridged:
+            self.copy_imported_attachment(source, target, token)
+            return self.respond({"attachment": target})
+        self.queue_attachment_import(source, target, token)
+        return self.respond({"status": "running"}, 202)
+
+    def attachment_import_admin(self, connection):
+        """A relayed administrator, a login or a direct administrator browser may omit source credentials."""
+        return (self.bridged or session_valid(connection, self.admin_token()) or (
+                not self.forwarded_file_request() and (self.local_visitor() or (
+                    self.server.entry_policy.enabled and not self.entry_key
+                    and browser_admitted(self, self.server.entry_policy) and self.local_visitor(creating_room=True)))))
+
+    def queue_attachment_import(self, source, target, token):
+        """Keep slow local disk copies out of the short relay request window."""
+        self.queue_attachment_import_task(target["id"], self.copy_imported_attachment, source, target, token)
+
+    def queue_attachment_import_task(self, identifier, function, *args):
+        """Run a slow local import or digest check off the short relay request thread."""
+        hub = self.server.hub
+        with hub.attachment_import_lock:
+            current = hub.attachment_imports.get(identifier)
+            if current is not None and not current.done():
+                return
+            for key, job in list(hub.attachment_imports.items()):
+                if len(hub.attachment_imports) < ATTACHMENT_IMPORT_QUEUE_LIMIT:
+                    break
+                if job.done():
+                    del hub.attachment_imports[key]
+            if len(hub.attachment_imports) >= ATTACHMENT_IMPORT_QUEUE_LIMIT:
+                raise AdminError(Text('附件正在下载，请稍后重试'), 409)
+            hub.attachment_imports[identifier] = hub.attachment_import_workers.submit(function, *args)
+
+    def copy_imported_attachment(self, source, target, token):
+        """Stage and verify a streamed copy, then publish only while both room records still match."""
+        database = self.server.database
+        original, destination = (attachment_path(database, row) for row in (source, target))
+        if destination != destination.resolve():
+            raise LookupError(Text('附件原文件缺失'))
+        if imported_attachment_matches(destination, target):
+            return
+        if original != original.resolve() or not original.is_file():
+            raise LookupError(Text('附件原文件缺失'))
+        size = target["size"]
+        with self.attachment_upload_reservation(size, size > attachment_limit_mib(database) * BYTES_PER_MIB) as writer:
+            if writer is None:
+                raise AdminError(self.attachment_budget_error(), 413)
+            digest = hashlib.sha256()
+            with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".upload-") as directory:
+                temporary = Path(directory) / "content"
+                with original.open("rb") as incoming, temporary.open("xb", buffering=0) as output:
+                    stream_upload(incoming, output, size, digest, write_chunk=writer)
+                    if incoming.read(1) or digest.hexdigest() != target["sha256"]:
+                        raise AdminError(Text('附件内容与备份记录不一致'), 409)
+                with closing(connect_db(database)) as connection, connection:
+                    begin_write(connection)
+                    current = self.import_attachment_record(connection, target["room_id"], target["id"], token)
+                    original_record = get_attachment(connection, source["room_id"], source["id"])
+                    require_temporary_file_fresh(original_record.get("expires_at"), original_record["cleared_at"])
+                    if original_record["cleared_at"] or original_record["storage"] == "object":
+                        raise LookupError(Text('附件不存在'))
+                    expected = (size, digest.hexdigest())
+                    if (current["size"], current["sha256"]) != expected or (original_record["size"], original_record["sha256"]) != expected:
+                        raise AdminError(Text('附件内容与备份记录不一致'), 409)
+                    temporary.replace(destination)
 
     def respond_attachment(self, attachment, download):
         """Serve stored bytes with a safe disposition, never as executable HTML."""
@@ -7771,7 +8695,11 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                                             append_free_message, get_message)
             add_guest_question_origin(connection, room_id, result)
         elif len(parts) == 6 and parts[4].isdigit() and parts[5] == "answer":
-            result = questions.answer_question(connection, room_id, int(parts[4]), token, payload)
+            question_id = int(parts[4])
+            result = questions.answer_question(connection, room_id, question_id, token, payload)
+            if result["question"]["status"] == "answered" and require_room(connection, room_id)["system_kind"] == moss_window_messages.GROUP_KIND:
+                result["owner_origin"] = moss_delegation.question_owner_origin(
+                    connection, room_id, questions.load(connection, room_id, question_id))
         elif len(parts) == 6 and parts[4].isdigit() and parts[5] in ("recommend", "decide"):
             result = questions.host_reply(connection, require_room(connection, room_id), token, int(parts[4]), payload,
                                           append_free_message, parts[5] == "decide")

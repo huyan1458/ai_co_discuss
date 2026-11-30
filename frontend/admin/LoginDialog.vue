@@ -6,6 +6,7 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { call } from "./api.js";
+import { create_latest_guard } from "../latest-guard.js";
 import { t } from '../i18n.js';
 
 const props = defineProps({ open: Boolean, target: { type: String, default: "_" }, who: { type: String, default: "" }, cli: { type: Object, default: null }, methods: { type: Array, default: () => [] } });
@@ -45,58 +46,87 @@ const CLAUDE_PRESETS = [
 const choice = ref(""), values = ref({}), saving = ref(false);
 const job = ref(null), progress = ref({}), answer = ref(""), sending = ref(false);
 let poll = null;
+let starting = false;
+const login_seq = create_latest_guard();
 
 const method = computed(() => props.methods.find((item) => item.key === choice.value) || null);
 const hint = computed(() => HINTS[`${props.cli?.key}:${choice.value}`] || "");
 const field_label = (name) => (name === "key" && choice.value === "access_token" ? t('访问令牌') : name === "token" && choice.value === "third_party" ? t('密钥') : FIELDS[name].label);
 
 function stop_job() {
-  clearInterval(poll); poll = null;
+  login_seq.invalidate();
+  clearTimeout(poll); poll = null;
   if (job.value && !progress.value.ended) call(`login-jobs/${job.value}/cancel`, {}).catch(() => {});
   job.value = null; progress.value = {}; answer.value = "";
+  starting = false; saving.value = false; sending.value = false;
 }
 
 function choose(key) { stop_job(); choice.value = key; values.value = {}; }
-watch(() => props.open, (open) => { if (open) choose(props.methods[0]?.key || ""); else stop_job(); });
+watch(() => [props.open, props.target, props.cli?.key], ([open]) => {
+  if (open) choose(props.methods[0]?.key || "");
+  else stop_job();
+});
 onBeforeUnmount(stop_job);
 
 async function save() {
+  if (saving.value) return;
+  const seq = login_seq.next();
+  const cli = props.cli;
   saving.value = true;
   try {
-    await call(`logins/${props.target}/${props.cli.key}/apply`, { method: choice.value, ...values.value });
-    emit("done", t('{value1} 已配置', { value1: props.cli.label }));
+    await call(`logins/${props.target}/${cli.key}/apply`, { method: choice.value, ...values.value });
+    if (!login_seq.is_current(seq) || !props.open) return;
+    emit("done", t('{value1} 已配置', { value1: cli.label }));
     emit("update:open", false);
-  } catch (failure) { emit("done", failure.message, "error"); }
-  finally { saving.value = false; }
+  } catch (failure) { if (login_seq.is_current(seq)) emit("done", failure.message, "error"); }
+  finally { if (login_seq.is_current(seq)) saving.value = false; }
 }
 
-let starting = false;
+function is_current_job(seq, id) {
+  return props.open && login_seq.is_current(seq) && job.value === id;
+}
+
+async function poll_job(seq, id, cli) {
+  if (!is_current_job(seq, id)) return;
+  const result = await call(`login-jobs/${id}`).catch((failure) => {
+    // A missing job needs a new sign-in. Transport failures keep the last known progress.
+    return [400, 404, 410].includes(failure.status) ? { ...progress.value, ended: true, error: failure.message } : null;
+  });
+  if (!is_current_job(seq, id)) return;
+  if (result) progress.value = result;
+  if (!progress.value.ended) {
+    poll = setTimeout(() => poll_job(seq, id, cli), 1500);
+  } else if (progress.value.done) {
+    emit("done", t('{value1} 已登录', { value1: cli.label }));
+    emit("update:open", false);
+  }
+}
+
 async function start() {
   if (starting) return;
-  starting = true;
   stop_job();
+  const seq = login_seq.next();
+  const cli = props.cli;
+  starting = true;
   try {
-    const { id } = await call(`logins/${props.target}/${props.cli.key}/start`, { method: choice.value });
+    const { id } = await call(`logins/${props.target}/${cli.key}/start`, { method: choice.value });
+    if (!login_seq.is_current(seq) || !props.open) {
+      call(`login-jobs/${id}/cancel`, {}).catch(() => {});
+      return;
+    }
     job.value = id;
-    const timer = setInterval(async () => {
-      try {
-        progress.value = await call(`login-jobs/${id}`);
-        if (progress.value.ended) {
-          clearInterval(timer);
-          if (progress.value.done) { emit("done", t('{value1} 已登录', { value1: props.cli.label })); emit("update:open", false); }
-        }
-      } catch (failure) { clearInterval(timer); progress.value = { ended: true, error: failure.message }; }
-    }, 1500);
-    poll = timer;
-  } catch (failure) { emit("done", failure.message, "error"); }
-  finally { starting = false; }
+    poll_job(seq, id, cli);
+  } catch (failure) { if (login_seq.is_current(seq)) emit("done", failure.message, "error"); }
+  finally { if (login_seq.is_current(seq)) starting = false; }
 }
 
 async function send() {
+  const id = job.value;
+  const text = answer.value;
   sending.value = true;
-  try { await call(`login-jobs/${job.value}/submit`, { text: answer.value }); answer.value = ""; }
-  catch (failure) { progress.value = { ...progress.value, error: failure.message }; }
-  finally { sending.value = false; }
+  try { await call(`login-jobs/${id}/submit`, { text }); if (job.value === id && answer.value === text) answer.value = ""; }
+  catch (failure) { if (job.value === id) progress.value = { ...progress.value, error: failure.message }; }
+  finally { if (job.value === id) sending.value = false; }
 }
 
 async function copy(text) { try { await navigator.clipboard.writeText(text); } catch { /* the link stays selectable */ } }

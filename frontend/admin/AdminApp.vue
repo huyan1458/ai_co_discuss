@@ -10,6 +10,7 @@ import { useToast } from "@nuxt/ui/composables";
 import { en, zh_cn } from "@nuxt/ui/locale";
 import { locale, t } from "../i18n.js";
 import { call } from "./api.js";
+import { create_latest_guard } from "../latest-guard.js";
 import OverviewPage from "./OverviewPage.vue";
 import AccountsPage from "./AccountsPage.vue";
 import StoragePage from "./StoragePage.vue";
@@ -35,6 +36,12 @@ const storage_raw = ref(null);
 const storage_loading = ref(false);
 const storage_error = ref("");
 let storage_seq = 0;
+function accept_storage(result) {
+  storage_seq += 1;
+  storage_raw.value = result;
+  storage_loading.value = false;
+  storage_error.value = "";
+}
 const storage_snapshot = computed(() => normalize_storage_snapshot(storage_raw.value));
 const storage_warning = computed(() => Boolean(storage_snapshot.value?.warning || storage_snapshot.value?.over_limit || state.value.storage?.warning || state.value.service?.storage?.warning));
 const storage_warning_reason = computed(() => {
@@ -84,23 +91,46 @@ async function load_storage({ quiet = false } = {}) {
 // The state leaves out the entry's checks over the network (the relay can take seconds), so the page shows at once and
 // the entry's ways are filled in when their check answers; only the latest check is kept.
 let entry_check = 0;
-async function check_entry() {
+const state_seq = create_latest_guard();
+
+function entry_key(entry) {
+  return entry && JSON.stringify([entry.running, entry.port, entry.address, entry.public_url,
+    entry.relay_enabled, entry.tunnel_enabled, entry.relay?.site, entry.relay?.url, entry.relay?.link,
+    entry.tunnel?.host, entry.tunnel?.name]);
+}
+
+// Reachability belongs to the same configured entry, not merely the same panel.
+function merge_entry(fresh, previous) {
+  if (!fresh || fresh.checked || !previous?.checked) return fresh;
+  if (entry_key(fresh) !== entry_key(previous)) return fresh;
+  return { ...fresh, checked: true, relay: { ...previous.relay, ...fresh.relay },
+    tunnel: fresh.tunnel && { ...previous.tunnel, ...fresh.tunnel } };
+}
+async function check_entry({ quiet = false } = {}) {
   const check = ++entry_check;
-  try { const entry = await call("entry"); if (check === entry_check && entry) state.value = { ...state.value, entry }; }
-  catch (failure) { if (check === entry_check) notify("error", failure.message); }
+  try {
+    const entry = await call("entry");
+    if (check === entry_check && entry && state.value.entry) {
+      state.value = { ...state.value, entry: merge_entry({ ...state.value.entry, checked: false }, entry) };
+    }
+  }
+  catch (failure) { if (check === entry_check && !quiet) notify("error", failure.message); }
 }
 
 async function reload() {
+  const seq = state_seq.next();
   loading.value = true;
   try {
-    state.value = await call("state");
+    const fresh = await call("state");
+    if (!state_seq.is_current(seq)) return false;
+    state.value = { ...fresh, entry: merge_entry(fresh.entry, state.value.entry) };
     if (outdated(state.value.version)) { window.location.reload(); return true; }
     if (state.value.hosting) check_entry(); else entry_check += 1;
     load_storage({ quiet: true });
     return true;
   }
-  catch (failure) { notify("error", failure.message); return false; }
-  finally { loading.value = false; ready.value = true; }
+  catch (failure) { if (state_seq.is_current(seq)) notify("error", failure.message); return false; }
+  finally { if (state_seq.is_current(seq)) { loading.value = false; ready.value = true; } }
 }
 
 function choose(key) { chosen.value = key; history.replaceState(null, "", `#${key}`); }
@@ -127,24 +157,30 @@ const updating = ref(false);
 let syncing = false;
 async function sync() {
   if (syncing || loading.value || refreshing.value || updating.value || !ready.value || document.hidden) return;
+  const seq = state_seq.next();
   syncing = true;
   try {
     const fresh = await call("state");
-    if (updating.value || loading.value) return;
+    if (updating.value || !state_seq.is_current(seq)) return;
     if ((state.value.version && fresh.version && fresh.version !== state.value.version) || outdated(fresh.version)) { window.location.reload(); return; }
-    // The entry's network checks are not part of the state; the last answer stays until the next full reload.
-    if (JSON.stringify({ ...fresh, entry: undefined }) !== JSON.stringify({ ...state.value, entry: undefined })) state.value = { ...fresh, entry: fresh.entry ?? state.value.entry };
+    const previous = state.value.entry;
+    const snapshot = { ...fresh, entry: merge_entry(fresh.entry, previous) };
+    if (JSON.stringify(snapshot) !== JSON.stringify(state.value)) state.value = snapshot;
+    if (entry_key(fresh.entry) !== entry_key(previous)) {
+      if (fresh.entry) check_entry({ quiet: true });
+      else entry_check += 1;
+    }
     if (!storage_loading.value) load_storage({ quiet: true });
   } catch {
     // A previously healthy response cannot establish relay health while the panel is unreachable.
-    if (state.value.online_site) state.value = { ...state.value, relay_health: { state: 'unknown', reason: 'unavailable' } };
+    if (state_seq.is_current(seq) && !updating.value && state.value.online_site) state.value = { ...state.value, relay_health: { state: 'unknown', reason: 'unavailable' } };
   }
   finally { syncing = false; }
 }
 
 // Counts asks to bind the online site from elsewhere (the hosted relay card); "本机 → 自建中转" opens its dialog on each.
 const binding = ref(0);
-provide("panel", { state, reload, notify, refreshed, updating, binding, storage_raw, storage_loading, storage_error, load_storage });
+provide("panel", { state, reload, notify, refreshed, updating, binding, storage_raw, storage_loading, storage_error, load_storage, accept_storage });
 onMounted(reload);
 let sync_timer = 0;
 onMounted(() => {

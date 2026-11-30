@@ -223,17 +223,17 @@ class ResourceCenter:
             raise StorageUnavailable()
         return size
 
-    def download(self, name, file_name=None):
+    def download(self, name, file_name=None, *, expires_in=DOWNLOAD_SECONDS):
         """Request a short-lived URL for the stored object."""
-        data = self.download_request(name, file_name)
+        data = self.download_request(name, file_name, expires_in)
         if (not isinstance(data, dict) or not storage_url(data.get("url"), https_only=True)
                 or not isinstance(data.get("expiresAt"), str) or not data["expiresAt"]):
             raise StorageUnavailable()
         return {"url": data["url"], "expires_at": data["expiresAt"]}
 
-    def download_request(self, name, file_name=None):
+    def download_request(self, name, file_name=None, expires_in=DOWNLOAD_SECONDS):
         """Keep the resource center request unchanged for both preview and download."""
-        return self.request("GET", "/presigned-download-url", fileName=name, expiresIn=DOWNLOAD_SECONDS)
+        return self.request("GET", "/presigned-download-url", fileName=name, expiresIn=expires_in)
 
     def copy(self, source, target, size):
         """Request a same-provider copy without transferring bytes through Python."""
@@ -253,9 +253,9 @@ class AdministratorStorage(ResourceCenter):
     def __init__(self, credential_file):
         self.credential_file = credential_file
 
-    def download_request(self, name, file_name=None):
+    def download_request(self, name, file_name=None, expires_in=DOWNLOAD_SECONDS):
         """Pass the download filename to the administrator's provider signer."""
-        return self.request("GET", "/presigned-download-url", fileName=name, download_name=file_name)
+        return self.request("GET", "/presigned-download-url", fileName=name, download_name=file_name, expiresIn=expires_in)
 
     def copy(self, source, target, size):
         """Use the same qualified source and destination paths, with the requested quota size."""
@@ -365,9 +365,9 @@ class S3Storage:
         fields["x-amz-signature"] = hmac.new(self.signing_key(stamp[:8]), fields["policy"].encode(), hashlib.sha256).hexdigest()
         return {"url": self.base_url + "/" + self.bucket, "fields": fields}
 
-    def signed_url(self, method, name, file_name=None, copy_source=None):
-        """Sign an object URL with host binding and a ten minute lifetime."""
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    def signed_url(self, method, name, file_name=None, copy_source=None, *, expires_in=DOWNLOAD_SECONDS, signed_at=None):
+        """Sign an object URL with host binding and the requested lifetime."""
+        stamp = (signed_at or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
         scope = f"{stamp[:8]}/{self.region}/s3/aws4_request"
         url = self.base_url + "/" + self.bucket + "/" + quote(name, safe="/-_.~")
         parsed = urlsplit(url)
@@ -376,7 +376,7 @@ class S3Storage:
             headers["x-amz-copy-source"] = copy_source
         signed_headers = ";".join(headers)
         params = {"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": f"{self.access_key}/{scope}",
-                  "X-Amz-Date": stamp, "X-Amz-Expires": str(DOWNLOAD_SECONDS), "X-Amz-SignedHeaders": signed_headers}
+                  "X-Amz-Date": stamp, "X-Amz-Expires": str(expires_in), "X-Amz-SignedHeaders": signed_headers}
         if method == "GET" and file_name is not None:
             params["response-content-disposition"] = "attachment; filename*=UTF-8''" + quote(file_name, safe="")
         query = urlencode(sorted(params.items()), quote_via=quote, safe="~")
@@ -386,10 +386,11 @@ class S3Storage:
         signature = hmac.new(self.signing_key(stamp[:8]), message.encode(), hashlib.sha256).hexdigest()
         return url + "?" + query + "&X-Amz-Signature=" + signature
 
-    def download(self, name, file_name=None):
+    def download(self, name, file_name=None, *, expires_in=DOWNLOAD_SECONDS):
         """Return a temporary link, optionally forcing a named browser download."""
-        return {"url": self.signed_url("GET", name, file_name),
-                "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=DOWNLOAD_SECONDS)).isoformat()}
+        signed_at = datetime.now(timezone.utc).replace(microsecond=0)
+        return {"url": self.signed_url("GET", name, file_name, expires_in=expires_in, signed_at=signed_at),
+                "expires_at": (signed_at + timedelta(seconds=expires_in)).isoformat()}
 
     def request(self, method, name):
         """Execute metadata/deletion without redirects or exposing upstream errors."""

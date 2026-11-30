@@ -2,27 +2,22 @@
  * Pi extension loaded into the `pi --mode rpc` process of one model API execution (api_pi.mjs starts it). It registers
  * the member's provider and exactly the tools the old in-runner loop offered: room tools bound to this execution,
  * project file tools, registered commands and image tools (api.mjs, api_files.mjs, api_commands.mjs, api_images.mjs).
- * A writable member also has Pi's own read, bash, edit and write in place of our file tools and registered commands;
- * otherwise Pi's built-in tools are off, so the model has no shell and every path still goes through our checks.
+ * A native room run instead uses Pi's own read, bash, edit and write checked against the member's access tier.
  *
  * Input: `CODISCUSS_PI_CONTEXT` names the execution's private context file; `CODISCUSS_PI_KEY` holds the API key, which
  * the model never sees. Output to the runner: each tool result's `details.codiscuss` says whether it saved the answer
  * (`terminal`) or hit an uncertain write that must end the run (`fatal`).
  */
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TASK_SUBCOMMANDS } from '../expert_prompts.mjs';
 import { execute_tool, extension_context, participant_tools, wrap_up_note } from './api.mjs';
 import { PI_PROVIDER, pi_provider } from './api_pi.mjs';
 import { web_tools } from './api_web.mjs';
+import { allowed_command } from './claude_lockdown_hook.mjs';
 
 const NEVER = new AbortController().signal;
-
-// A read-only run's shell may only run the codiscuss subcommands, and only as one plain command: the same symbols a CLI
-// member's read-only run refuses (expert_prompts.mjs INLINE_BODY_RULE), so no command can be chained onto one.
-const SHELL_SYMBOLS = /[`()$;&|<>\r\n]/;
 
 // Pi's own tool path rules (dist/utils/paths.js normalizePath, as its tools call it): unicode spaces, a leading @,
 // Git Bash drive paths (/c/…, /mnt/c/…, /cygdrive/c/…), ~ for the home folder and file:// URLs.
@@ -48,57 +43,66 @@ export function pi_tool_path(given, cwd = process.cwd(), platform = process.plat
 
 /** A path with its links followed, through its nearest existing parent when it does not exist yet. */
 function real(path) {
-  try { return realpathSync.native(path); } catch { /* Not there yet. */ }
+  try { return realpathSync.native(path); }
+  catch (error) {
+    if (error.code !== 'ENOENT' || lstatSync(path, { throwIfNoEntry: false })) throw error;
+  }
   const parent = dirname(path);
   return parent === path ? path : join(real(parent), basename(path));
 }
 
-/** Whether an absolute path lies in one of the folders. */
+/** Whether a real path is inside one of the protected or authorized roots. */
 function inside(target, folders) {
-  return folders.some(folder => { const rest = relative(real(resolve(folder)), target); return !rest.startsWith('..') && !isAbsolute(rest); });
+  return folders.some(folder => {
+    const rest = relative(real(resolve(folder)), target);
+    return rest !== '..' && !rest.startsWith('..' + sep) && !isAbsolute(rest);
+  });
 }
 
-/**
- * Check the path a file tool would open and hand Pi that same absolute path, so the path checked and the path opened
- * are one string. Tools without a path (grep, find or ls in the working folder) are checked against the working folder.
- */
-function checked_path(input, folders) {
-  const field = Object.hasOwn(input, 'path') ? 'path' : Object.hasOwn(input, 'file_path') ? 'file_path' : '';
-  const target = pi_tool_path(field ? input[field] : '.');
-  if (!inside(target, folders)) return false;
-  if (field) input[field] = target;
-  return true;
-}
-
-/**
- * A read-only member (user 2026-11-25, as Claude's read-only level does with its permission rules): writes and edits only
- * in its draft and writable extra folders, its shell only `codiscuss <subcommand> …` without shell symbols; reading
- * stays free. A refused call goes back to the model with the reason.
- */
-// Pi's reading tools; a read-only run may use only these, the checked writes and shell, and the tools we register.
 const READ_TOOLS = new Set(['read', 'grep', 'find', 'ls']);
+const WRITE_TOOLS = new Set(['write', 'edit']);
 
-function confined_call(confine, event) {
+/** Check the real path and hand Pi that same absolute path. */
+function confined_file(confine, input, writing, cwd) {
+  const field = Object.hasOwn(input, 'path') ? 'path' : Object.hasOwn(input, 'file_path') ? 'file_path' : '';
+  try {
+    const target = pi_tool_path(field ? input[field] : '.', cwd);
+    if (target !== target.replace(UNICODE_SPACES, ' ')) return '无法安全解析文件路径 / Cannot safely resolve the file path';
+    const in_service = inside(target, [confine.service]);
+    if (writing) {
+      // A workflow skill tree may contain this member's explicitly writable knowledge directory.
+      const protected_skill = inside(target, confine.task_skills) && !inside(target, confine.knowledge);
+      if (protected_skill || inside(target, confine.denied) || (in_service && !inside(target, confine.owned))) {
+        return '该路径属于只读或服务受保护目录，禁止编辑 / Cannot edit a read-only or protected service path';
+      }
+      if (!confine.full && !inside(target, confine.writable)) {
+        return '项目文件只读或路径未授予写权限 / Path is not writable at this access level';
+      }
+    } else if (basename(target).toLowerCase().endsWith('.access.json') || inside(target, confine.private_files)
+      || (in_service && !inside(target, confine.service_readable)) || !inside(target, confine.readable)) {
+      return '当前权限档只能读取授权路径和本成员的非凭据运行文件 / Read access is limited to authorized paths';
+    }
+    if (field) input[field] = target;
+  } catch {
+    return '无法安全解析文件路径 / Cannot safely resolve the file path';
+  }
+}
+
+/** Return a refusal for a native Pi tool call that exceeds the member's access tier. */
+export function confined_call(confine, event, cwd = process.cwd()) {
   const input = event.input || {};
-  // Reading is held to what Claude's read-only level may read (claude_permissions): the project, the extra folders, its
-  // drafts and knowledge, the skills and its own runtime folder; never the service home with its keys and credentials.
-  if (READ_TOOLS.has(event.toolName)) {
-    return checked_path(input, confine.readable) ? undefined
-      : { block: true, reason: '只读时只能读取项目、额外目录、草稿、技能与本成员自己的运行目录' };
+  const writing = WRITE_TOOLS.has(event.toolName);
+  if (writing || (!confine.full && READ_TOOLS.has(event.toolName))) {
+    const reason = confined_file(confine, input, writing, cwd);
+    return reason ? { block: true, reason } : undefined;
   }
-  if (['write', 'edit'].includes(event.toolName)) {
-    return checked_path(input, confine.writable) ? undefined
-      : { block: true, reason: '项目文件只读：只能写草稿目录（draft_directory）和可写的额外目录' };
-  }
+  if (confine.full) return undefined;
   if (['bash', 'powershell'].includes(event.toolName)) {
-    const command = String(input.command || '').trim();
-    const words = command.split(/\s+/);
-    const allowed = words[0] === confine.cli && !SHELL_SYMBOLS.test(command)
-      && TASK_SUBCOMMANDS.some(sub => `${words.slice(1, 1 + sub.split(' ').length).join(' ')}` === sub);
-    return allowed ? undefined : { block: true, reason: `只读时命令只能是 ${confine.cli} 的 subcommands 子命令，且不能含反引号、英文括号、$、;、&、|、<、> 或换行；读文件用 read、grep、find、ls` };
+    return allowed_command(input.command) ? undefined
+      : { block: true, reason: '命令只能是单条 codiscuss 任务子命令，参数必须是字面值。正文含特殊符号时请通过 --body-file 提交 / Only one codiscuss task command with literal arguments is allowed. Use --body-file for text with special characters' };
   }
-  // Any other tool, such as one a later Pi adds, is refused unless it is one of ours: a new writing tool cannot slip through.
-  return confine.tools.includes(event.toolName) ? undefined : { block: true, reason: `只读时不能使用 ${event.toolName}` };
+  return confine.tools.includes(event.toolName) ? undefined
+    : { block: true, reason: '当前权限档不允许使用此工具 / This tool is not allowed at the current access level' };
 }
 
 /** The model-facing text of one tool result: file tools return text, the rest JSON. */
@@ -116,7 +120,7 @@ export default function codiscuss_room(pi) {
   pi.registerProvider(PI_PROVIDER, pi_provider(setup.profile, setup.base_url, key));
   // A native run reaches the room through codiscuss and works with Pi's own tools; only web reading is added.
   const definitions = setup.native ? web_tools(context) : participant_tools(context);
-  if (setup.confine) pi.on('tool_call', event => confined_call({ ...setup.confine, tools: definitions.map(item => item.name) }, event));
+  if (setup.confine) pi.on('tool_call', (event, ctx) => confined_call({ ...setup.confine, tools: definitions.map(item => item.name) }, event, ctx.cwd));
   for (const definition of definitions) {
     pi.registerTool({
       name: definition.name, label: definition.name, description: definition.description,

@@ -6,12 +6,11 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runs_commands } from '../expert_prompts.mjs';
 import { t } from '../i18n.mjs';
 import { bind_access, carve_protected, cli_max_run_ms, cli_timeout_reason, DENIAL_FIELD, EDIT_TOOLS, edge_entries, launch_directory, log_entries, marked, MAX_DENIALS, model_entry, json_line,
   clock_reset_at, newest_record, not_sent, page_sessions, preview_messages, project_directory, prompt_text, prompt_title, query_catalog,
@@ -181,36 +180,41 @@ export function claude_rule_path(directory) {
   return `/${path}`;
 }
 
-/**
- * Allow the listed codiscuss website subcommands and draft writes for this run; a writable member also edits its project
- * and runs any command. The room's other project directories (`task.extra_directories`) are added as working
- * directories, edited only where their access is write. User rules are added after. Claude Code on Windows may run
- * commands through its PowerShell tool instead of Bash, so both are listed.
- */
-export function claude_permissions(config, task) {
+/** Return both the installed skill paths and their canonical targets, including Windows junctions. */
+function claude_skill_directories(user_home = homedir()) {
+  const paths = new Set();
+  for (const name of ['.agents', '.claude']) {
+    const directory = join(user_home, name, 'skills');
+    try {
+      if (!statSync(directory).isDirectory()) continue;
+      paths.add(directory);
+      paths.add(realpathSync(directory));
+    } catch { /* Missing or unreadable skill directory. */ }
+  }
+  return [...paths];
+}
+
+/** Build headless permissions from the project tier; read/write admit only the room's codiscuss shell commands. */
+export function claude_permissions(config, task, user_home = homedir()) {
   const extras = task.extra_directories || [];
-  // Claude Code starts the MCP servers of the launch directory's `.mcp.json` only; those of a writable extra directory are
-  // passed in too, so its project tools (such as SSH) work as in that project. A read-only directory's servers stay off:
-  // they run commands from it.
-  const mcp_files = extras.filter(item => item.access === 'write').map(item => join(item.path, '.mcp.json')).filter(file => existsSync(file));
+  const writable_extras = extras.filter(item => item.access === 'write').map(item => item.path);
+  const { project_access } = config;
+  const project = project_directory(config);
+  const unrestricted_commands = ['own', 'auto', 'full'].includes(project_access);
+  const mcp_files = unrestricted_commands ? writable_extras.map(path => join(path, '.mcp.json')).filter(file => existsSync(file)) : [];
   const mcp = mcp_files.length ? ['--mcp-config', ...mcp_files] : [];
   // Only the member's own runtime folder: the runtime directory holds every member's credential (凭据文件隔离).
-  // The expert's own knowledge (`task.knowledge_directory`) is edited like its drafts, whatever its project access.
-  const added = [task.member_directory, task.draft_directory, task.knowledge_directory, ...task.skill_directories, ...extras.map(item => item.path)].filter(Boolean);
-  // A headless run cannot ask for approval: 自动 and a taken-over manual member use auto mode, as the original window
-  // does, and 全放开 skips every check; the website commands and drafts stay pre-approved either way.
-  if (['own', 'auto', 'full'].includes(config.project_access)) {
-    const commands = TASK_SUBCOMMANDS.flatMap(command => [`Bash(codiscuss ${command} *)`, `PowerShell(codiscuss ${command} *)`]);
-    return [...mcp, '--permission-mode', config.project_access === 'full' ? 'bypassPermissions' : 'auto', '--add-dir', ...added, '--allowedTools',
-      ...commands, ...[task.draft_directory, task.knowledge_directory].filter(Boolean).map(directory => `Edit(${claude_rule_path(directory)}/**)`),
-      ...(config.allowed_tools || []), ...edit_denial(task)];
-  }
-  const commands = runs_commands(config, extras) ? ['Bash', 'PowerShell']
-    : TASK_SUBCOMMANDS.flatMap(command => [`Bash(codiscuss ${command} *)`, `PowerShell(codiscuss ${command} *)`]);
-  const writable = [task.draft_directory, ...(task.knowledge_directory ? [task.knowledge_directory] : []), ...(runs_commands(config, extras)
-    ? [project_directory(config), ...extras.filter(item => item.access === 'write').map(item => item.path)].filter(Boolean) : [])];
-  return [...mcp, '--add-dir', ...added, '--allowedTools',
-    ...commands, ...writable.map(directory => `Edit(${claude_rule_path(directory)}/**)`), ...(config.allowed_tools || []), ...edit_denial(task)];
+  const protected_dirs = [...(task.skill_directories || []), ...claude_skill_directories(user_home), ...(task.attachment_directories || [])];
+  const added = new Set([task.member_directory, task.draft_directory, task.knowledge_directory, ...protected_dirs, ...extras.map(item => item.path)].filter(Boolean));
+  const mode = unrestricted_commands ? ['--permission-mode', project_access === 'full' ? 'bypassPermissions' : 'auto']
+    : ['--settings', command_hook_settings('--room-only')];
+  const commands = TASK_SUBCOMMANDS.flatMap(command => ['codiscuss', 'codiscuss.cmd'].flatMap(program =>
+    [`Bash(${program} ${command} *)`, `PowerShell(${program} ${command} *)`]));
+  const writable = [task.draft_directory, task.knowledge_directory, ...writable_extras, project_access === 'write' && project].filter(Boolean);
+  const project_skills = [project, ...writable_extras].filter(Boolean).flatMap(path => ['.agents', '.claude'].map(name => join(path, name, 'skills')));
+  const read_only_project = project_access === 'read' ? project : '';
+  return [...mcp, ...mode, '--add-dir', ...added, '--allowedTools', 'WebSearch', 'WebFetch', ...commands,
+    ...writable.map(directory => `Edit(${claude_rule_path(directory)}/**)`), ...edit_denial(task, [...protected_dirs, ...project_skills], read_only_project)];
 }
 
 /**
@@ -231,9 +235,13 @@ export function claude_permissions(config, task) {
  * commands and MCP by their own flags, the user's plugins and hooks by `--restricted` (measured 2026-11-27,
  * Ref_外部软件通信.md §2.11).
  */
-/** Settings for a confined run: our PreToolUse hook checks every Bash and PowerShell call (claude_lockdown_hook.mjs). */
-const LOCKDOWN_HOOK_SETTINGS = JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash|PowerShell', hooks: [{ type: 'command',
-  command: `"${process.execPath.replaceAll('\\', '/')}" "${fileURLToPath(new URL('./claude_lockdown_hook.mjs', import.meta.url)).replaceAll('\\', '/')}"` }] }] } });
+/** Install the shell guard, optionally ignoring command extensions reserved for external tasks. */
+function command_hook_settings(option = '') {
+  const node = process.execPath.replaceAll('\\', '/');
+  const hook = fileURLToPath(new URL('./claude_lockdown_hook.mjs', import.meta.url)).replaceAll('\\', '/');
+  const command = `"${node}" "${hook}"${option ? ` ${option}` : ''}`;
+  return JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash|PowerShell', hooks: [{ type: 'command', command }] }] } });
+}
 
 export function claude_lockdown(task) {
   // The protected level (an external user in the room) also reads the room's project directories, never writes them.
@@ -241,7 +249,7 @@ export function claude_lockdown(task) {
   const readable = [task.member_directory, task.draft_directory, ...(task.skill_directories || []), ...project].filter(Boolean);
   const commands = [...TASK_SUBCOMMANDS, ...(task.lockdown_commands || [])].flatMap(command => [`Bash(codiscuss ${command} *)`, `PowerShell(codiscuss ${command} *)`]);
   const tools = project.length ? 'Bash,PowerShell,Read,Write,Edit,Glob,Grep' : 'Bash,PowerShell,Read,Write,Edit';
-  return ['--restricted', '--settings', LOCKDOWN_HOOK_SETTINGS, '--tools', tools, '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
+  return ['--restricted', '--settings', command_hook_settings(), '--tools', tools, '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--disable-slash-commands', '--no-chrome', '--add-dir', ...readable,
     '--allowedTools', ...commands, ...readable.map(directory => `Read(${claude_rule_path(directory)}/**)`),
     `Edit(${claude_rule_path(task.draft_directory)}/**)`, '--disallowedTools', 'WebFetch', 'WebSearch'];
@@ -269,10 +277,11 @@ export function claude_lockdown_env(task, env = process.env, home = homedir()) {
  * other entry denied by itself, a folder with `/**` and a file by its path. This stops Claude's own edit tools only; a
  * command the member may run can still write there, and Windows has no native sandbox to prevent it.
  */
-function edit_denial(task) {
+function edit_denial(task, protected_dirs, read_only_project) {
   const read_only = (task.extra_directories || []).filter(item => item.access === 'read').map(item => item.path);
-  const denied = carve_protected([...task.skill_directories, ...read_only], task.knowledge_directory);
-  return ['--disallowedTools', ...denied.map(({ path, directory }) => `Edit(${claude_rule_path(path)}${directory ? '/**' : ''})`)];
+  const denied = carve_protected([...new Set([task.member_directory, ...protected_dirs, ...read_only, read_only_project].filter(Boolean))], task.knowledge_directory);
+  const rules = denied.map(({ path, directory }) => `Edit(${claude_rule_path(path)}${directory ? '/**' : ''})`);
+  return ['--disallowedTools', ...new Set(rules)];
 }
 
 /** What Claude's stream-json events say the agent is doing, which tool it starts, and text it wrote to the user. */
@@ -1063,7 +1072,7 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
   // The prompt goes in as the first stdin message and stdin stays open, so an interjection can follow while the turn runs.
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', ...fork,
     ...(config.model ? ['--model', config.model] : []), ...(config.effort ? ['--effort', config.effort] : []),
-    ...(task.tool_lockdown ? claude_lockdown(task) : claude_permissions(config, task)), ...system];
+    ...(task.tool_lockdown ? claude_lockdown(task) : claude_permissions(config, task, user_home)), ...system];
   let child;
   try {
     child = spawn_process(config.executable, args, {
@@ -1378,12 +1387,41 @@ function claude_model_limit(entries) {
   return null;
 }
 
+const auth_plan_cache = new Map();
+const AUTH_STATUS_TIMEOUT_MS = 1500;
+const AUTH_PLAN_CACHE_MS = 5 * 60 * 1000;
+const AUTH_PLAN_RETRY_MS = 60 * 1000;
+
+/** Read only the subscription tier from Claude's CLI, without retaining or reporting its auth output. */
+export function claude_auth_plan(executable, { env = process.env, home = homedir(), run = spawnSync } = {}) {
+  if (!executable) return '';
+  const config_dir = env.CLAUDE_CONFIG_DIR || join(home, '.claude');
+  const key = JSON.stringify([executable, config_dir]);
+  const cached = auth_plan_cache.get(key);
+  if (cached?.expires > Date.now()) return cached.plan;
+  let plan = '';
+  try {
+    const result = run(executable, ['auth', 'status', '--json'], {
+      env, encoding: 'utf8', timeout: AUTH_STATUS_TIMEOUT_MS, maxBuffer: 16 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+    });
+    if (!result.error && result.status === 0) {
+      const { loggedIn, authMethod, planTier, subscriptionType } = JSON.parse(result.stdout);
+      const tier = planTier || subscriptionType;
+      if (loggedIn === true && authMethod === 'claude.ai' && typeof tier === 'string'
+          && /^(?:free|pro|max(?:[ _-]?(?:5|20)x)?|ultra|team|enterprise)$/i.test(tier)) plan = tier;
+    }
+  } catch { /* Unsupported or unavailable. Never log auth output or errors. */ }
+  auth_plan_cache.set(key, { plan, expires: Date.now() + (plan ? AUTH_PLAN_CACHE_MS : AUTH_PLAN_RETRY_MS) });
+  return plan;
+}
+
 /**
  * The member's context after the turn, the plan limits and this turn's tokens, read from the turn's log in one pass (the
  * session file when there is no log). The context is the main agent's last call: a sub-agent's calls (with
  * `parent_tool_use_id`, or `isSidechain` in the session file) hold their own, smaller context, though they count in the turn.
  */
-function claude_usage(id, { env, home, log_path, profile } = {}) {
+function claude_usage(id, { env, home, log_path, profile, run_auth_status } = {}) {
   const entries = log_path && existsSync(log_path) ? log_entries(log_path) : [];
   const main = entry => entry.type === 'assistant' && entry.message?.usage && !entry.parent_tool_use_id && !entry.isSidechain;
   const stored = () => { try { return newest_record(session_path(id, env, home), 'assistant', entry => main(entry) && entry.message); } catch { return null; } };
@@ -1403,7 +1441,8 @@ function claude_usage(id, { env, home, log_path, profile } = {}) {
   // Claude's windows are 200K or 1M: a context past 200K can only be in the 1M one (seen 733K on a plain ID, #15675).
   const context = usage && { used, window: extended || used > CLAUDE_STANDARD_WINDOW ? CLAUDE_EXTENDED_WINDOW : 0 };
   const turn = entries.length ? claude_turn(entries) : null;
-  return context || windows.length || turn ? { context, account: { windows }, turn } : null;
+  const plan = windows.length ? claude_auth_plan(profile?.executable, { env, home, run: run_auth_status }) : '';
+  return context || windows.length || turn ? { context, account: { windows, ...(plan && { plan }) }, turn } : null;
 }
 
 /** Claude Code's behaviour; its static facts are in profiles.mjs. */

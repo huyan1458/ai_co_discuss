@@ -1,26 +1,74 @@
 <script>
-import { ref as module_ref } from "vue";
-// Kept across openings of the settings, so reopening shows the last list at once instead of loading and reflowing.
-const cached_devices = module_ref(null);
-const cached_audit = module_ref([]);
+// Kept per origin/machine/account across openings and page reloads, so Settings opens with the last device list in place instead of reflowing.
+const DEVICE_CACHE_STORAGE = "codiscuss.paired-devices.scoped";
+const DEVICE_CACHE_LIMIT = 6;
+const memory_cache = new Map();
+
+function read_storage_entries() {
+  try { return JSON.parse(localStorage.getItem(DEVICE_CACHE_STORAGE) || "{}") || {}; } catch { return {}; }
+}
+
+function read_cached_devices(scope) {
+  if (!scope) return null;
+  if (memory_cache.has(scope)) return memory_cache.get(scope);
+  const entry = read_storage_entries()[scope];
+  if (!Array.isArray(entry?.devices)) return null;
+  memory_cache.set(scope, entry);
+  return entry;
+}
+
+function write_cached_devices(scope, entry) {
+  if (!scope || !Array.isArray(entry?.devices)) return;
+  memory_cache.set(scope, entry);
+  const entries = read_storage_entries();
+  entries[scope] = entry;
+  for (const old of Object.keys(entries).sort((a, b) => (entries[a]?.at || 0) - (entries[b]?.at || 0)).slice(0, -DEVICE_CACHE_LIMIT)) {
+    delete entries[old];
+  }
+  try { localStorage.setItem(DEVICE_CACHE_STORAGE, JSON.stringify(entries)); } catch { /* Storage unavailable; memory cache stays active. */ }
+}
+
+function clear_cached_devices(scope) {
+  if (!scope) return;
+  memory_cache.delete(scope);
+  const entries = read_storage_entries();
+  if (!(scope in entries)) return;
+  delete entries[scope];
+  try { localStorage.setItem(DEVICE_CACHE_STORAGE, JSON.stringify(entries)); } catch { /* Ignore storage errors. */ }
+}
+
+function normalize_device_snapshot(result, at = Date.now()) {
+  if (!Array.isArray(result?.devices)) return null;
+  return {
+    devices: result.devices,
+    audit: Array.isArray(result.audit) ? result.audit : [],
+    origins: Array.isArray(result.origins) ? result.origins : [],
+    has_suffix: Boolean(result.rules ? result.rules.some(rule => rule.subdomains) : result.has_suffix),
+    at,
+  };
+}
 </script>
 
 <script setup>
 /** Paired devices: pair this browser with a code from a trusted screen, add another device by QR code, create or renew this
  * device's passkey, and revoke devices or their remote write grants. The paired computer decides; this only asks it. */
-import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, inject, onUnmounted, ref, watch } from "vue";
 import { renderSVG } from "uqr";
 import ConfirmDialog from "./ConfirmDialog.vue";
+import { cache_scope, create_latest_guard } from "./latest-guard.js";
 import { use_qr_camera } from "./qr-scan.js";
 import { locale, t } from './i18n.js';
 
 const { view, bridge } = inject("discussion");
+const source = computed(() => cache_scope(view.value));
 const local = computed(() => view.value.admin.local);
 // Another device reaches the computer through the relay; the computer's own page asks its local service.
 const remote = computed(() => !local.value && view.value.launch.available && view.value.launch.remote);
+const machine_key = computed(() => local.value ? "local" : view.value.launch.relay?.id || "");
 const device = computed(() => view.value.device);
-const devices = cached_devices;
-const audit = cached_audit;
+const reads = create_latest_guard();
+const devices = ref(null);
+const audit = ref([]);
 const audit_open = ref("");
 const busy = ref("");
 const code = ref("");
@@ -39,6 +87,36 @@ let invite_timer = null;
 
 watch(() => device.value.pairing_code, (value) => { if (value) code.value = value; }, { immediate: true });
 
+function apply_snapshot(snapshot, persist = false, scope = source.value) {
+  devices.value = snapshot.devices;
+  audit.value = snapshot.audit;
+  origins.value = snapshot.origins;
+  has_suffix.value = snapshot.has_suffix;
+  if (!(has_suffix.value && origin.value === 'custom') && !origins.value.includes(origin.value)) origin.value = origins.value[0] || '';
+  if (persist) write_cached_devices(scope, snapshot);
+}
+
+function preloaded_snapshot() {
+  const preloaded = device.value.list;
+  if (!preloaded || !machine_key.value || preloaded.machine !== machine_key.value) return null;
+  return normalize_device_snapshot(preloaded.data, preloaded.at || Date.now());
+}
+
+function restore_cached(scope) {
+  const stored = read_cached_devices(scope);
+  const preloaded = preloaded_snapshot();
+  if (preloaded && (!stored || preloaded.at >= (stored.at || 0))) {
+    apply_snapshot(preloaded, true, scope);
+  } else if (stored) {
+    apply_snapshot(stored, false, scope);
+  } else {
+    devices.value = null;
+    audit.value = [];
+    origins.value = [];
+    has_suffix.value = false;
+  }
+}
+
 async function run(name, task, success = "") {
   if (busy.value) return false;
   busy.value = name;
@@ -55,19 +133,32 @@ async function run(name, task, success = "") {
 /** Read the device list in the background, leaving the buttons usable; an unpaired browser learns here that it must pair first. */
 async function load() {
   if (!local.value && !remote.value) return;
+  const ticket = reads.next();
+  const target_scope = source.value;
   try {
     const result = await bridge.device.request("device-list");
-    devices.value = result.devices;
-    origins.value = result.origins || [];
-    has_suffix.value = result.rules?.some(rule => rule.subdomains) || false;
-    if (!(has_suffix.value && origin.value === 'custom') && !origins.value.includes(origin.value)) origin.value = origins.value[0] || '';
-    audit.value = result.audit || [];
+    if (!reads.is_current(ticket) || source.value !== target_scope) return;
+    const snapshot = normalize_device_snapshot(result);
+    if (snapshot) apply_snapshot(snapshot, true, target_scope);
   } catch (error) {
-    if (!error.cancelled && !error.need) bridge.notify("error", error.message);
+    if (!reads.is_current(ticket) || source.value !== target_scope) return;
+    if (!error.cancelled && !error.need && !devices.value) bridge.notify("error", error.message);
   }
 }
-onMounted(load);
-watch(remote, (value) => { if (value) load(); });
+
+watch([source, local, remote], ([current, is_local, is_remote], [previous] = []) => {
+  if (previous === undefined || current !== previous) {
+    reads.invalidate();
+    restore_cached(current);
+  }
+  if (is_local || is_remote) void load();
+}, { immediate: true, flush: "sync" });
+
+watch(() => device.value.list, () => {
+  if (devices.value !== null) return;
+  const preloaded = preloaded_snapshot();
+  if (preloaded) apply_snapshot(preloaded, true, source.value);
+});
 
 const current = computed(() => devices.value?.find((item) => item.current));
 // The computer said this browser is not paired (or no longer is): show the code form even before settings load.
@@ -110,9 +201,11 @@ function watch_invite(known) {
       return clearInterval(invite_timer);
     }
     try {
+      const target_scope = source.value;
       const result = await bridge.device.request("device-list");
-      devices.value = result.devices;
-      audit.value = result.audit || [];
+      if (source.value !== target_scope) return;
+      const snapshot = normalize_device_snapshot(result);
+      if (snapshot) apply_snapshot(snapshot, true, target_scope);
       if (result.devices.length > known) {
         invite.value = null;
         clearInterval(invite_timer);
@@ -121,7 +214,7 @@ function watch_invite(known) {
     } catch { /* The next tick tries again; the code expires on its own. */ }
   }, INVITE_POLL_MS);
 }
-onUnmounted(() => { clearInterval(invite_timer); stop_scan(); });
+onUnmounted(() => { reads.invalidate_all(); clearInterval(invite_timer); stop_scan(); });
 
 function ask_unbind(item) {
   unbinding.value = item;
@@ -134,7 +227,7 @@ const unbind_items = computed(() => unbinding.value?.current
 /** Revoke a device on the computer; the website drops it with the next signed device list, which is sent at once. */
 async function revoke(item) {
   const done = await run("revoke", () => bridge.device.request("device-revoke", { device_id: item.id }), item.current ? t('这台设备已解绑') : t('该设备已解绑'));
-  if (done && item.current) bridge.device.forget();
+  if (done && item.current) { clear_cached_devices(source.value); bridge.device.forget(); }
   else if (done) await load();
 }
 
@@ -162,20 +255,28 @@ const date = (time) => new Date(time).toLocaleString(locale, { month: "numeric",
 
 <template>
   <section v-if="local || remote || needs_pairing || device.needs" class="device-settings" aria-labelledby="device-heading">
-    <h4 id="device-heading">{{ t('已配对的设备') }}</h4>
+    <h4 id="device-heading">{{ needs_pairing ? t('配对这台设备') : t('已配对的设备') }}</h4>
+    <!-- One block: the way to scan beside the instruction, then labelled fields, the code sharing its line with "配对". -->
     <form v-if="needs_pairing" class="dialog-form device-pair" :aria-label="t('配对这台设备')" @submit.prevent="pair">
-      <p class="fine-print">{{ t('扫描电脑本机网页 设置 → 添加设备 的二维码，或输入配对码。') }}</p>
-      <div class="device-pair-row">
-        <UInput v-if="!device.pairing_machine" v-model="machineId" :placeholder="t('电脑编号')" :aria-label="t('电脑编号')" autocomplete="off" class="w-full" />
-        <UInput v-model="code" placeholder="XXXX-XXXX-XXXX" autocomplete="off" :maxlength="16" class="w-full" :aria-label="t('配对码')" />
-        <UButton icon="i-lucide-scan-line" color="neutral" variant="outline" class="pb-action" :aria-label="t('扫码')" :title="has_camera ? t('扫码') : t('这台设备没有相机，请输入配对码')" :disabled="Boolean(busy) || scanning || !has_camera" :loading="scanning && !camera_ready" @click="scan" />
+      <div class="device-pair-intro">
+        <p class="fine-print">{{ t('扫描电脑本机网页 设置 → 添加设备 的二维码，或输入配对码。') }}</p>
+        <UButton :label="t('扫码')" icon="i-lucide-scan-line" color="neutral" variant="outline" size="sm" class="pb-action" :title="has_camera ? t('扫码') : t('这台设备没有相机，请输入配对码')" :disabled="Boolean(busy) || scanning || !has_camera" :loading="scanning && !camera_ready" @click="scan" />
       </div>
       <div v-if="scanning" class="device-scan">
         <p v-if="!camera_ready" class="fine-print" role="status">{{ t('正在打开相机…') }}</p>
         <video ref="video" muted playsinline :aria-label="t('相机画面')" />
         <UButton :label="t('取消')" color="neutral" variant="soft" size="xs" @click="stop_scan" />
       </div>
-      <div class="account-actions"><UButton type="submit" :label="t('配对')" class="channel-primary-button" :loading="busy === 'pair'" :disabled="Boolean(busy) || !code.trim()" /></div>
+      <div class="device-pair-fields">
+        <!-- A scanned link already names the computer, so only the code is left to type. -->
+        <template v-if="!device.pairing_machine">
+          <label for="device-pair-machine">{{ t('电脑编号') }}</label>
+          <UInput id="device-pair-machine" v-model="machineId" autocomplete="off" spellcheck="false" class="device-pair-machine w-full" />
+        </template>
+        <label for="device-pair-code">{{ t('配对码') }}</label>
+        <UInput id="device-pair-code" v-model="code" placeholder="XXXX-XXXX-XXXX" autocomplete="off" spellcheck="false" :maxlength="16" class="w-full" />
+        <UButton type="submit" :label="t('配对')" class="channel-primary-button" :loading="busy === 'pair'" :disabled="Boolean(busy) || !code.trim()" />
+      </div>
     </form>
 
     <p v-else-if="device.needs === 'renew'" class="account-message is-error" role="status"> {{ t('这台设备的授权已到期。') }}<UButton :label="t('用通行密钥续期')" color="neutral" variant="soft" size="xs" :loading="busy === 'renew'" :disabled="Boolean(busy)" @click="run('renew', async () => { await bridge.device.renew(); await load(); })" />
@@ -233,6 +334,16 @@ const date = (time) => new Date(time).toLocaleString(locale, { month: "numeric",
           </div>
         </li>
       </ul>
+      <ul v-else-if="local || remote" class="account-device-list" role="status" :aria-label="t('正在读取已配对的设备…')">
+        <li class="device-loading" aria-hidden="true">
+          <div class="device-row">
+            <span>
+              <USkeleton class="h-3.5 w-32" />
+              <USkeleton class="mt-1 h-3 w-44" />
+            </span>
+          </div>
+        </li>
+      </ul>
       <ConfirmDialog v-model:open="unbinding_open" :title="unbinding?.current ? t('解绑这台设备') : t('解绑「{value1}」', { value1: unbinding?.label || '' })" :items="unbind_items"
         :confirm-label="t('解绑')" danger @confirm="revoke(unbinding)" />
     </template>
@@ -243,6 +354,8 @@ const date = (time) => new Date(time).toLocaleString(locale, { month: "numeric",
 .device-settings { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .device-settings h4 { margin: 0; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }
 .device-pair { width: 100%; }
+/* Tighter than other dialog forms: the pairing block reads as one unit. */
+.device-settings .device-pair.dialog-form { display: flex; flex-direction: column; gap: 10px; }
 .account-device-list { display: flex; flex-direction: column; gap: 4px; width: 100%; margin: 0; padding: 0; list-style: none; }
 .account-device-list > li { padding: 6px 8px; border: 1px solid var(--ui-border-muted); border-radius: 8px; }
 .device-row { display: flex; align-items: center; gap: 4px; min-height: 28px; }
@@ -261,7 +374,14 @@ const date = (time) => new Date(time).toLocaleString(locale, { month: "numeric",
 .device-invite { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 10px; border: 1px solid var(--ui-border); border-radius: 10px; }
 .device-invite p { margin: 0 0 4px; font-size: 12px; }
 .device-expired { opacity: 0.35; filter: grayscale(1); }
-.device-pair-row { display: flex; gap: 8px; align-items: center; }
+.device-pair-intro { display: flex; align-items: center; gap: 12px; }
+.device-pair-intro > p { flex: 1; min-width: 0; margin: 0; }
+.device-pair-intro > button { flex-shrink: 0; }
+/* Labels in one column, fields in the next; the computer's number spans to the edge, the code leaves room for "配对". */
+.device-pair-fields { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; align-items: center; gap: 8px 10px; }
+.device-pair-fields > label { color: var(--ui-text-toned); font-size: 12px; white-space: nowrap; }
+.device-pair-fields > .device-pair-machine { grid-column: 2 / -1; }
+.device-pair-fields :deep(input) { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: .02em; }
 .device-scan { display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .device-scan video { width: 100%; max-width: 320px; aspect-ratio: 1; object-fit: cover; border-radius: 10px; background: #000; }
 .device-code.device-expired { text-decoration: line-through; }

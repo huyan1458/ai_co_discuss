@@ -7,6 +7,7 @@
  */
 import { computed, inject, onBeforeUnmount, onMounted, ref } from "vue";
 import { renderSVG } from "uqr";
+import { create_latest_guard } from "./latest-guard.js";
 import { t } from './i18n.js';
 import { weixin_failure_text } from './weixin-failure.js';
 import BotChannelSettings from './BotChannelSettings.vue';
@@ -26,6 +27,8 @@ let polling = false;
 
 // Every channel in the owner's order, as `launch notify` lists them; an older local service lists none.
 const channels = ref([]);
+const channel_reads = create_latest_guard();
+let arranging = Promise.resolve(), order_version = 0, saved_order = [];
 const summary = computed(() => {
   if (unavailable.value) return t('需连接本机服务');
   if (!status.value) return t('读取中…');
@@ -42,8 +45,11 @@ async function run(action) {
 onMounted(async () => {
   try { status.value = await run("status"); }
   catch (error) { unavailable.value = error.message; return; }
-  try { channels.value = (await bridge.local_request("notify", {})).channels; }
-  catch { channels.value = []; }
+  const ticket = channel_reads.next();
+  try {
+    const result = await bridge.local_request("notify", {});
+    if (channel_reads.is_current(ticket)) saved_order = channels.value = result.channels || [];
+  } catch { /* An existing channel list stays usable. */ }
 });
 
 function update_bot(next) {
@@ -51,17 +57,30 @@ function update_bot(next) {
 }
 
 /** Show the new order and choice at once, save it, and put the previous one back if saving fails. */
-async function arrange(next) {
-  const previous = channels.value;
+function apply_order(order) {
+  const current = new Map(channels.value.map(item => [item.id, item]));
+  channels.value = order.map(item => ({
+    ...(current.get(item.id) || item), enabled: item.enabled, primary: item.primary,
+  }));
+}
+function arrange(next) {
+  channel_reads.invalidate();
+  const version = ++order_version;
   const enabled = next.filter(item => item.enabled);
-  channels.value = next.map(item => ({ ...item, primary: item === enabled[0] }));
-  try {
-    const result = await bridge.local_request("notify", { action: "arrange", order: next.map(item => item.id), enabled: enabled.map(item => item.id) });
-    channels.value = result.channels;
-  } catch (error) {
-    channels.value = previous;
-    bridge.notify("error", error.message);
-  }
+  apply_order(next.map(item => ({ ...item, primary: item === enabled[0] })));
+  const payload = { action: "arrange", order: next.map(item => item.id), enabled: enabled.map(item => item.id) };
+  arranging = arranging.then(async () => {
+    try {
+      const result = await bridge.local_request("notify", payload);
+      saved_order = result.channels;
+      if (version === order_version) apply_order(saved_order);
+    } catch (error) {
+      if (version === order_version) {
+        apply_order(saved_order);
+        bridge.notify("error", error.message);
+      }
+    }
+  });
 }
 
 function move(index, step) {

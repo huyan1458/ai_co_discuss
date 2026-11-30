@@ -19,7 +19,8 @@ END;
 -- `directories` is a JSON array of absolute paths: the first is the main project directory of rooms created in the
 -- folder, the rest their other project directories. Rooms keep their own copy; editing the folder only changes new rooms.
 CREATE TABLE IF NOT EXISTS topic_folders (
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0, directories TEXT NOT NULL DEFAULT '[]'
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0, directories TEXT NOT NULL DEFAULT '[]',
+    system_kind TEXT NOT NULL DEFAULT ''
 );
 -- A room's published share link on the official share site; the manage token lets the owner renew or revoke it from any
 -- device. Never part of a room backup.
@@ -200,7 +201,8 @@ CREATE INDEX IF NOT EXISTS moss_decision_delegation ON moss_decision_links(deleg
 CREATE TABLE IF NOT EXISTS moss_task_rooms (
     room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
     source_window_id TEXT REFERENCES rooms(id) ON DELETE SET NULL,
-    source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL
+    source_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+    project_access TEXT NOT NULL DEFAULT 'write' CHECK(project_access IN ('write','full'))
 );
 -- A MOSS group window is bound to one channel chat; restore its archived room before reusing it.
 CREATE TABLE IF NOT EXISTS moss_windows (
@@ -453,6 +455,7 @@ CREATE TABLE IF NOT EXISTS member_executions (
     finished_at INTEGER NOT NULL DEFAULT 0,
     result TEXT NOT NULL DEFAULT '',
     changes TEXT NOT NULL DEFAULT '',
+    delivered_files TEXT,
     -- 1 while `changes` is what had changed when the answer arrived; the report after the software exits replaces it.
     changes_provisional INTEGER NOT NULL DEFAULT 0,
     -- The changed files the member's own edit tools wrote; '' when its software could not tell (see possible_conflicts).
@@ -1584,8 +1587,10 @@ BEGIN
         WHERE NOT EXISTS (SELECT 1 FROM room_revisions WHERE room_id=NEW.room_id);
 END;
 -- Non-progress execution reports must invalidate full views even without SSE. Renewals/notes stay lightweight.
-CREATE TRIGGER IF NOT EXISTS revision_execution_report AFTER UPDATE OF changes,result,session_id ON member_executions
+DROP TRIGGER IF EXISTS revision_execution_report;
+CREATE TRIGGER revision_execution_report AFTER UPDATE OF changes,result,session_id,delivered_files ON member_executions
 WHEN OLD.changes IS NOT NEW.changes OR OLD.result IS NOT NEW.result OR OLD.session_id IS NOT NEW.session_id
+    OR OLD.delivered_files IS NOT NEW.delivered_files
 BEGIN
     UPDATE room_revisions SET revision=(SELECT MAX(revision)+1 FROM room_revisions) WHERE room_id=NEW.room_id;
     INSERT INTO room_revisions (room_id,revision) SELECT NEW.room_id,(SELECT COALESCE(MAX(revision),0)+1 FROM room_revisions)

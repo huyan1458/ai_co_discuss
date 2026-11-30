@@ -5,6 +5,11 @@
    element may match: every DOM change then restyles the whole page (measured ~1s per room refresh on long rooms). */
 @source not inline("group-has-focus-visible/changelog-version-image:scale-105 group-has-focus-visible/user:scale-115");
 
+/* Override @nuxt/ui scale-in/scale-out (.95 ↔ 1): non-integer CSS scale warps glyphs at 1x DPI and snaps text when the
+   compositor layer demotes at animation end (affects UModal, UPopover, UDropdownMenu, UContextMenu, USelect, UTooltip). */
+@keyframes scale-in { 0% { opacity: 0; } to { opacity: 1; } }
+@keyframes scale-out { 0% { opacity: 1; } to { opacity: 0; } }
+
 .message-mark { width: 32px; height: 32px; border-radius: 9px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; background: #272c2e; color: #c3cdcc; border: 1px solid #ffffff06; font-size: 10px; font-weight: 500; }
 .codex { background: #22332d; color: #a9cbb8; }
 .claude { background: #362c27; color: #d1b7a7; }
@@ -16,8 +21,8 @@
 /* Reserve the scrollbar's room on both sides, so switching between short and long views never shifts the centered content. */
 .content-page { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; padding: 38px clamp(24px, 5vw, 76px) 36px; }
 .content-page > * { max-width: 900px; margin-left: auto; margin-right: auto; }
-/* The private chat fills the page and scrolls inside itself, so the page has no scrollbar of its own around it. */
-.content-page.private-page { display: flex; flex-direction: column; }
+/* The private chat fills the page and scrolls inside itself, so the page has no scrollbar or gutter of its own around it. */
+.content-page.private-page { display: flex; flex-direction: column; overflow: hidden; scrollbar-gutter: auto; }
 /* The workflow page is an infinite canvas: it fills the area edge to edge and scrolls nothing itself. */
 /* The workflow panel: nearly the whole window (the whole of it on a phone), its body is the library edge to edge. */
 .page-heading { display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-bottom: 34px; }

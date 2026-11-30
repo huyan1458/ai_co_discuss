@@ -52,6 +52,11 @@ const previews = computed(() => !view.value.share);
 
 const section_key = computed(() => JSON.stringify([props.roomId, props.report.id]));
 const details_key = computed(() => JSON.stringify([section_key.value, Boolean(props.report.change_summary?.provisional)]));
+const provisional = computed(() => Boolean(props.report.change_summary?.provisional));
+const summary_version = computed(() => {
+  const { count, added, removed } = props.report.change_summary || {};
+  return provisional.value ? JSON.stringify([count, added, removed]) : "";
+});
 const loaded = shallowRef(null), list_loading = ref(false), list_error = ref("");
 const boundary = computed(() => Boolean(props.report.change_summary?.unavailable));
 const inline = computed(() => Array.isArray(props.report.change_summary?.changes) ? props.report.change_summary : null);
@@ -84,40 +89,45 @@ function toggle_section() {
   expanded.value = !expanded.value;
   remember_recent(opened_sections, section_key.value, expanded.value);
 }
-async function load_changes() {
+async function load_changes(refresh = false) {
   if (boundary.value || inline.value) return;
   list_error.value = "";
   const key = details_key.value;
   const section = section_key.value;
+  const version = summary_version.value;
+  const request_key = JSON.stringify([key, version]);
+  const wanted = () => key === details_key.value && version === summary_version.value;
   const cached = read_recent(loaded_changes, key);
-  if (cached) { loaded.value = { key, value: cached }; return; }
-  let request = loading_changes.get(key);
+  if (cached && !details.value) loaded.value = { key, value: cached };
+  if (cached && !refresh) return;
+  let request = loading_changes.get(request_key);
   if (!request) {
     request = bridge.request(`/api/rooms/${encodeURIComponent(props.roomId)}/executions/${props.report.id}/changes`);
-    loading_changes.set(key, request);
+    loading_changes.set(request_key, request);
   }
-  list_loading.value = true;
+  list_loading.value = !details.value;
   try {
     const value = await request;
+    if (!wanted()) return;
     const result_key = JSON.stringify([section, Boolean(value.provisional)]);
     remember_recent(loaded_changes, result_key, value);
-    if (key === details_key.value) loaded.value = { key, value };
+    loaded.value = { key, value };
   } catch (error) {
-    if (key !== details_key.value) return;
+    if (!wanted() || details.value) return;
     if (view.value.share && error.status === 404) {
       loaded.value = { key, value: { changes: [] } };
     } else {
       list_error.value = error.code === "reading_boundary" ? "reading_boundary" : error.message;
     }
   } finally {
-    if (loading_changes.get(key) === request) loading_changes.delete(key);
-    if (key === details_key.value) list_loading.value = false;
+    if (loading_changes.get(request_key) === request) loading_changes.delete(request_key);
+    if (wanted()) list_loading.value = false;
   }
 }
-watch([details_key, expanded, boundary, () => Boolean(inline.value)], ([key, shown], previous = []) => {
+watch([details_key, expanded, boundary, () => Boolean(inline.value), summary_version], ([key, shown], previous = []) => {
   if (key !== previous[0]) list_loading.value = false;
   list_error.value = "";
-  if (shown && props.report.change_summary?.count && !details.value) load_changes();
+  if (shown && props.report.change_summary?.count && (provisional.value || !details.value)) load_changes(provisional.value);
 }, { immediate: true });
 const patches = ref(null), loading = ref(false), failure = ref("");
 /** The patches of the whole execution, read once on first use. */

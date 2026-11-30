@@ -1,3 +1,8 @@
+<script>
+// Keep only active wizard sessions, including the pending password handoff, in memory.
+let pending_wizard = null;
+</script>
+
 <script setup>
 /**
  * Create a hosted account in one go: the account, its own Windows user, the shared programs it runs, its skills and
@@ -10,9 +15,11 @@ import { t } from '../i18n.js';
 
 const emit = defineEmits(["cancel", "done"]);
 const { state, reload, notify } = inject("panel");
-const name = ref(""), isolate = ref(state.value.platform === "win32"), start = ref(true);
-const steps = ref([]), running = ref(false), password = ref("");
-const project_data_root = ref("");
+const wizard = pending_wizard || {
+  name: ref(""), isolate: ref(state.value.platform === "win32"), start: ref(true),
+  steps: ref([]), running: ref(false), password: ref(""), project_data_root: ref(""),
+};
+const { name, isolate, start, steps, running, password, project_data_root } = wizard;
 const valid = computed(() => /^[a-z0-9][a-z0-9_-]{1,16}$/.test(name.value.trim()));
 
 function plan() {
@@ -36,21 +43,32 @@ async function run_step(step, account) {
 
 /** Run the remaining steps in order; a failed one stops the run and can be retried. */
 async function go() {
-  if (!steps.value.length) steps.value = plan();
+  if (running.value || finished.value) return;
+  if (!steps.value.length) {
+    pending_wizard = wizard;
+    steps.value = plan();
+  }
   running.value = true;
   const account = name.value.trim();
   for (const step of steps.value) {
     if (step.status === "done") continue;
     step.status = "running"; step.error = "";
     try { await run_step(step, account); step.status = "done"; }
-    catch (failure) { step.status = "failed"; step.error = failure.message; running.value = false; await reload(); return; }
+    catch (failure) { step.status = "failed"; step.error = failure.message; await reload(); running.value = false; return; }
   }
-  running.value = false;
   await reload();
+  running.value = false;
   notify("info", t('账号 {value1} 已建好', { value1: account }));
 }
 
 const finished = computed(() => steps.value.length && steps.value.every((step) => step.status === "done"));
+function leave(event) {
+  const account = name.value.trim();
+  pending_wizard = null;
+  password.value = "";
+  if (event === "done") emit("done", account);
+  else emit("cancel");
+}
 async function copy(text) { try { await navigator.clipboard.writeText(text); notify("info", t('已复制')); } catch { notify("error", t('复制失败，请手动选中复制')); } }
 const ICONS = { pending: "i-lucide-circle", running: "i-lucide-loader", done: "i-lucide-circle-check", failed: "i-lucide-circle-x" };
 </script>
@@ -95,11 +113,14 @@ const ICONS = { pending: "i-lucide-circle", running: "i-lucide-loader", done: "i
 
     <div class="panel-form-foot">
       <template v-if="!steps.length">
-        <button type="button" class="panel-button is-plain" @click="emit('cancel')">{{ t('取消') }}</button>
+        <button type="button" class="panel-button is-plain" @click="leave('cancel')">{{ t('取消') }}</button>
         <button type="button" class="panel-button is-primary" :disabled="!valid" @click="go"><UIcon name="i-lucide-plus" />{{ t('创建') }}</button>
       </template>
-      <button v-else-if="finished" type="button" class="panel-button is-primary" @click="emit('done', name.trim())">{{ isolate ? t('下一步：登录命令行') : t('前往账号页') }}<UIcon name="i-lucide-arrow-right" /></button>
-      <button v-else-if="!running" type="button" class="panel-button is-primary" @click="go"><UIcon name="i-lucide-rotate-cw" />{{ t('从失败的一步重试') }}</button>
+      <button v-else-if="finished && !running" type="button" class="panel-button is-primary" @click="leave('done')">{{ isolate ? t('下一步：登录命令行') : t('前往账号页') }}<UIcon name="i-lucide-arrow-right" /></button>
+      <template v-else-if="!running">
+        <button type="button" class="panel-button is-plain" @click="leave('cancel')">{{ t('取消') }}</button>
+        <button type="button" class="panel-button is-primary" @click="go"><UIcon name="i-lucide-rotate-cw" />{{ t('从失败的一步重试') }}</button>
+      </template>
     </div>
   </section>
 </template>

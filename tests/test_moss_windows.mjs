@@ -6,9 +6,10 @@ import { test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import { t as translate } from '../runner/i18n.mjs';
 import { measure } from '../runner/storage_guard.mjs';
 import { save_api_key } from '../runner/discussion_api.mjs';
-import { activate_steward_for_delivery, host_control, launch_settings, moss_group_command, room_member, room_member_access, room_member_adapter, room_member_allow, room_settings, save_launch_settings, steward_command, steward_task_memory } from '../runner/discussion_launch.mjs';
+import { activate_steward_for_delivery, host_control, launch_settings, moss_group_command, room_member, room_member_access, room_member_adapter, room_settings, save_launch_settings, steward_command, steward_task_memory } from '../runner/discussion_launch.mjs';
 import { api, DiscussionStore } from '../runner/discussion_runner.mjs';
 import { configuration_snapshot, DiscussionService, read_registry } from '../runner/discussion_service.mjs';
 import { FreeRoomRunner, free_task_files, member_drafts } from '../runner/free_runner.mjs';
@@ -17,6 +18,7 @@ import { flush_moss_group, moss_window_delegation, moss_window_habits, moss_wind
 import { group_public_text } from '../runner/channels.mjs';
 import { mark_question_public } from '../runner/question_weixin.mjs';
 import { relayed_command, run_launch_command } from '../runner/remote_launch.mjs';
+import { decide_group_message, SCHEDULER_PROVIDERS } from '../runner/scheduler.mjs';
 
 function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), 'moss-window-'));
@@ -66,12 +68,22 @@ test('group settings require a bound channel and tool lockdown, and introduction
   assert.deepEqual(sent, []);
   await command('group-disable');
   assert.equal((await command('groups')).groups[0].enabled, false);
+  const previous_language = process.env.CODISCUSS_LANG;
+  t.after(() => {
+    if (previous_language === undefined) delete process.env.CODISCUSS_LANG;
+    else process.env.CODISCUSS_LANG = previous_language;
+  });
+  delete process.env.CODISCUSS_LANG;
+  if (!Intl.DateTimeFormat().resolvedOptions().locale.startsWith('en')) process.env.CODISCUSS_LANG = 'en';
+  save_launch_settings(home, { channel_locale: 'zh-CN' });
+  save_launch_settings(home, { channel_locale: 'en', channel_locale_default: true });
   const reopened = await command('group-enable', { create }, { introduce: true });
   assert.equal(reopened.room_id, 'window');
   assert.equal(reopened.introduction_sent, true);
   await command('group-enable', { create }, { introduce: true });
   assert.equal(sent.length, 1);
-  assert.match(sent[0].text, /我是 MOSS|I’m MOSS/);
+  assert.match(translate('大家好，我是 MOSS。需要我帮忙时，可以在群里 @ 我。'), /I’m MOSS/);
+  assert.equal(sent[0].text, '大家好，我是 MOSS。需要我帮忙时，可以在群里 @ 我。');
   assert.equal(sent[0].options.reply_to, undefined);
   assert.equal(creates, 1);
 });
@@ -99,6 +111,73 @@ function configure_group_test_adapter(home) {
   const { api_key_ref } = save_api_key(home, { base_url, api_key: 'synthetic-not-used' });
   save_launch_settings(home, { participants: { DeepSeek: { adapter: 'api', base_url, api_key_ref,
     api_protocol: 'chat', model: 'deepseek-v4-pro', system_prompt: 'must not inherit' } } }, { adapter: 'api' });
+}
+
+test('group task access follows owner provenance and the selected adapter', async t => {
+  for (const [scenario, expected] of [['owner', 'full'], ['owner-api', 'full'], ['guest', 'write'], ['mixed', 'write'],
+    ['question-guest', 'write'], ['question-owner', 'full'], ['confirmation', 'write']]) {
+    await t.test(scenario, async subtest => {
+      const { home, channel, event } = fixture(subtest);
+      await moss_test_site(subtest, home);
+      configure_group_test_adapter(home);
+      const service = { start_service: async () => ({ running: true }) };
+      await moss_group_command(home, { action: 'group-enable', channel: channel.id, chat_id: '7' }, { channels: [channel], ...service });
+      if (scenario !== 'owner-api') save_launch_settings(home, {
+        participants: { Codex: { adapter: 'codex_cli', executable: process.execPath } }, create_preferences: { host: 'Codex' },
+      });
+      const { config } = configuration_snapshot(read_registry(home)[0]);
+      const ops = { config, channel, request: api, log: error => assert.fail(error) };
+      const route = (id, owner) => route_moss_group(home, ops, event(id, owner
+        ? { owner: true, sender: { id: 'owner', name: '房主' }, text: '可以继续' } : {}));
+      const member = (await api(config, '')).free.members[0];
+      const claim = () => api(config, '/executions', { member_id: member.id, client_id: `group-access-${scenario}` });
+      if (scenario === 'confirmation') {
+        ops.scheduler = { provider: 'jev' };
+        ops.decide = async () => ({ action: 'owner', visibility: 'group' });
+        await route('guest-request', false);
+        await route('owner-confirmation', true);
+      } else {
+        await route('request', ['owner', 'owner-api', 'question-owner', 'mixed'].includes(scenario));
+        if (scenario === 'mixed') {
+          await route('mixed-guest', false);
+          const { messages } = await api(config, '/messages');
+          const guest = messages.find(item => item.external?.message_id === 'mixed-guest');
+          await api(config, '/window-wake', { message_id: guest.id });
+        }
+      }
+      let execution = await claim();
+      if (scenario === 'mixed') assert.equal(execution.requests.length, 2);
+      if (scenario.startsWith('question-')) {
+        execution = await resume_group_question(home, ops, execution, member, () => route('owner-answer', true));
+      }
+      const task = free_task_files(config, member, execution, {});
+      const child = await host_control(home, 'create-room', {
+        title: 'Delegated access test', preset: 'task', access_file: task.access_path,
+        ...(scenario === 'owner' ? { text: 'Run this owner task' } : {}),
+      }, service);
+      const saved = read_registry(home).map(path => configuration_snapshot(path).config).find(item => item.room === child.room_id);
+      assert.equal(child.project_access, expected);
+      assert.equal(Object.values(saved.participants)[0].project_access, expected);
+      assert.equal((await api(saved, '')).project_access, expected);
+      if (scenario === 'owner') assert.ok(child.message_id);
+    });
+  }
+});
+
+async function resume_group_question(home, ops, execution, member, answer) {
+  const { config } = ops;
+  const question = await api(config, '/questions', { actor: member.name, execution_id: execution.id,
+    submission_id: 'group-access-question', contract: 'handoff', blocking: true, explanation: '请确认',
+    questions: [{ id: 'pick', prompt: '是否继续？', options: [{ id: 'yes', label: '同意' }, { id: 'no', label: '拒绝' }] }],
+  }, config.members[member.name].token);
+  const key = 'fake:7';
+  save_moss_window(home, key, { ...moss_windows(home)[key], pending_owner: {
+    question: { id: question.question_id, version: question.version }, platform_id: 'request',
+  } });
+  await answer();
+  const answered = await api(config, `/questions/${question.question_id}`);
+  assert.equal(answered.status, 'answered');
+  return api(config, '/executions', { member_id: member.id, client_id: 'group-access-question-followup' });
 }
 
 test('a group turns on only from the web page, the owner can stop it over the channel, and the room round-trips a backend wake', async t => {
@@ -313,7 +392,6 @@ test('MOSS room controls persist window settings and enforce group and private b
   await assert.rejects(room_member_adapter(home, { ...group_input, adapter: 'codex_cli' }), /收窄|restrictions/);
   await assert.rejects(room_member_access(home, { ...private_input, project_access: 'full' }), /自动档|automatic/);
   for (const action of ['add', 'rejoin', 'remove', 'away', 'role']) await assert.rejects(room_member(home, { ...group_input, action }), /成员名单|roster/);
-  await assert.rejects(room_member_allow(home, { ...group_input, rules: ['read'] }), /放行工具|additional tools/);
   await assert.rejects(room_settings(home, { ...private_input, cwd: home }), /工作目录固定|working folder is fixed/);
   await assert.rejects(room_settings(home, { ...group_input, extra_directories: [{ path: home, access: 'read' }] }), /互相包含|overlap/);
   const reference = join(home, 'reference');
@@ -474,6 +552,51 @@ test('Jev notes and over-limit messages are recorded without waking; an owner me
   assert.equal(judgments, 5);
   assert.equal(errors.filter(text => text.includes('rate limited')).length, 2);
   assert.equal(moss_windows(home)['fake:7'].usage, undefined);
+});
+
+test('a five-question decision is recorded and a recording failure does not stop a group wake', async t => {
+  for (const fail of [false, true]) {
+    await t.test(fail ? 'recording fails' : 'all five questions are recorded', async subtest => {
+      const { home, ops, event, enable, receipts, requests, errors } = fixture(subtest);
+      enable();
+      const { base_url } = SCHEDULER_PROVIDERS.jev;
+      ops.scheduler = { provider: 'jev', model: 'test', base_url, ...save_api_key(home, { base_url, api_key: 'synthetic' }) };
+      ops.decide = (...args) => decide_group_message(...args, async () => ({ ok: true, json: async () => ({ answers: {
+        group_reply: { type: 'choice', choice: 'respond', probabilities: { respond: 0.99 } },
+        ...Object.fromEntries(['requests_work', 'needs_ack', 'explicit_detail', 'costly'].map(key => [key, { type: 'noul', noul: 0.01 }])),
+      } }) }));
+      const request = ops.request, saved = [];
+      ops.request = async (config, path, body) => {
+        if (path === '/scheduler-decisions') {
+          if (fail) throw new Error('decision record unavailable');
+          saved.push(body);
+        }
+        return request(config, path, body);
+      };
+      await route_moss_group(home, ops, event('five-questions'));
+      assert.deepEqual(requests, [receipts.get('five-questions').id]);
+      if (fail) assert.match(errors.join('\n'), /decision record unavailable/);
+      else assert.deepEqual(saved.map(item => [item.label, item.detail.length]), [['respond', 5]]);
+    });
+  }
+});
+
+test('a group output decision is applied even if recording it fails', async t => {
+  const { home, ops, event, enable, sent, errors, requests } = fixture(t);
+  enable();
+  await route_moss_group(home, ops, event('first'));
+  await route_moss_group(home, ops, event('second'));
+  ops.scheduler = { provider: 'jev' };
+  ops.check_output = async () => ({ action: 'send', send: true });
+  const request = ops.request;
+  ops.request = async (config, path, body) => {
+    if (path === '/scheduler-decisions') throw new Error('output record unavailable');
+    if (path === '/messages/41') return { id: 41, text: '答案', channel_out: { channel: 'fake', state: 'pending' } };
+    return request(config, path, body);
+  };
+  await flush_moss_group(home, ops, { free: { requests: [{ message_id: requests[0], answer_id: 41 }] } });
+  assert.equal(sent.length, 1);
+  assert.match(errors.join('\n'), /output record unavailable/);
 });
 
 test('Jev failures wake mentions and the owner without bypassing the daily limit', async t => {

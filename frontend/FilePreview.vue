@@ -10,7 +10,7 @@ import PreviewLoading from "./PreviewLoading.vue";
 import ZipViewer from "./ZipViewer.vue";
 import Papa from "papaparse";
 import { gunzip } from "fflate";
-import { ATTACHMENT_TEXT_LIMIT, HTML_SANDBOX, add_excerpt as put_excerpt, crumbs_of, document_kind_of, excerpt_range, file_preview, file_size, file_type, hold_selection, html_document, inner_scroll_follower, media_of, project_markdown_images, modified_time, read_attachment, scrolled_out, subtitle_cues, text_kind_of, text_offset } from "./file-preview.js";
+import { ATTACHMENT_TEXT_LIMIT, HTML_SANDBOX, add_excerpt as put_excerpt, crumbs_of, document_kind_of, excerpt_range, file_preview, file_size, file_type, hold_selection, html_document, inner_scroll_follower, media_of, project_markdown_images, modified_time, read_attachment, read_preview_bytes, scrolled_out, subtitle_cues, text_kind_of, text_offset } from "./file-preview.js";
 import { t } from './i18n.js';
 import { expiry_of } from "./cloud-drive.js";
 import { INLINE_VISUAL_SANDBOX, RELAY_FRAME, relay_frame_loaded, inline_visual_document, inline_visual_theme, observe_visual_theme, open_html_preview_tab, send_visual_theme } from "./inline-visual.js";
@@ -147,10 +147,13 @@ const html_notice = computed(() => {
   if (!["markdown", "html"].includes(format.value) || media_kind.value || !tab.value || tab.value.loading || tab.value.visual) return "";
   if (format.value === "markdown" && tab.value.attachment) return "";
   if (tab.value.attachment) return t('附件没有所在目录，相对路径引用的样式、脚本与图片不会载入');
-  if (tab.value.page_error) return format.value === "markdown" ? t('引用的图片未能载入（{value1}）', { value1: tab.value.page_error }) : t('引用的文件未能载入（{value1}），只显示 HTML 本身', { value1: tab.value.page_error });
+  const partial = format.value === "html" && !tab.value.page?.url && tab.value.metadata?.html_kind === "multi"
+    ? t("线上预览可能缺少部分资源。请在电脑本机打开或部署为网站。") : "";
+  if (tab.value.page_error) return format.value === "markdown" ? t('引用的图片未能载入（{value1}）', { value1: tab.value.page_error }) : [t('引用的文件未能载入（{value1}），只显示 HTML 本身', { value1: tab.value.page_error }), partial].filter(Boolean).join(" ");
   const { missing = [], skipped = [] } = tab.value.page || {};
-  const parts = [missing.length ? t('{value1} 个不存在或在项目目录外', { value1: missing.length }) : "", skipped.length ? t('{value1} 个超出 8 MiB 上限', { value1: skipped.length }) : ""].filter(Boolean);
-  return parts.length ? t('引用的文件有 {value1}，未载入：{value2}', { value1: parts.join("、"), value2: [...missing, ...skipped].join("、") }) : "";
+  const parts = [missing.length ? t('{value1} 个不存在或在项目目录外', { value1: missing.length }) : "", skipped.length ? t('{value1} 个无法打包或超出预览上限', { value1: skipped.length }) : ""].filter(Boolean);
+  const details = parts.length ? t('引用的文件有 {value1}，未载入：{value2}', { value1: parts.join("、"), value2: [...missing, ...skipped].join("、") }) : "";
+  return [details, partial].filter(Boolean).join(" ");
 });
 
 /** Show the HTML file in a new tab: a page of ours holding only the sandboxed file, so it never runs as this site. */
@@ -262,9 +265,13 @@ const reader = use_read_aloud({ bridge, container: () => markdown_scroll.value, 
   voice_for: async () => { try { return (await speech_settings()).file_voice || ""; } catch { return ""; } },
   title: () => view.value.room?.title || "" });
 const can_read = computed(() => speech_ready.value && speech_switches.reading && format.value === "markdown" && !source.value && Boolean(preview.value?.text));
+const download_block = computed(() => tab.value?.metadata?.html_kind === "multi"
+  ? t("多文件网页含外部资源，请在“文件”页下载整个文件夹") : "");
+
 /** Read the entire archive only after a download is requested. */
 async function download_current_file() {
   const item = tab.value;
+  if (!item || download_block.value) return;
   try {
     if (!item.attachment) return await bridge.download_project_file(item.room_id, item.path, item.root ?? 0);
     const link = document.createElement("a");
@@ -300,6 +307,22 @@ function save_current_to_cloud() {
   cloud_tick.value++;
 }
 
+// "在本地打开" and "在文件夹中显示", on the administrator's local page only (user 2026-11-30, #17469). They stay in place for
+// every tab, greyed out with the reason for an attachment, an answer's page or a file this computer will not start.
+const local_open = computed(() => Boolean(view.value.launch?.local_open) && bridge.can_open_local());
+const local_block = computed(() => {
+  const item = tab.value;
+  if (!item || item.attachment || item.visual) return t('只有项目里的文件可以在本地打开');
+  return "";
+});
+const local_open_block = computed(() => local_block.value || (bridge.is_local_open_blocked(name_of(tab.value.path)) ? t('可执行文件不能直接打开，请在文件夹中查看') : ""));
+async function open_local(action) {
+  const item = tab.value;
+  if (local_block.value) return;
+  try { await bridge.open_project_local(item.room_id, { path: item.path, root: item.root ?? 0, action }); }
+  catch (error) { bridge.notify("error", error.message); }
+}
+
 /** Phones fold the file's actions into the head's "..." menu; font steps keep it open so taps can repeat. */
 const file_menu = computed(() => {
   const keep_open = (action) => (event) => { event.preventDefault(); action(); };
@@ -313,7 +336,11 @@ const file_menu = computed(() => {
   if (tab.value?.media?.preview) rest.push({ label: t("查看原图"), icon: tab.value.loading_original ? "i-lucide-loader-circle" : "i-lucide-image", disabled: tab.value.loading_original, onSelect: show_original });
   if (cloud_block.value !== null) rest.push({ label: t("转存到云盘"), icon: "i-lucide-cloud-upload", disabled: Boolean(cloud_block.value), onSelect: save_current_to_cloud });
   if (expiry.value) rest.push({ label: expiry.value.text, icon: "i-lucide-clock", disabled: true });
-  if (tab.value) rest.push({ label: t("下载"), icon: "i-lucide-download", onSelect: download_current_file });
+  if (tab.value) rest.push({ label: t("下载"), icon: "i-lucide-download", disabled: Boolean(download_block.value),
+    description: download_block.value || undefined, onSelect: download_current_file });
+  if (local_open.value) rest.push(
+    { label: t("在本地打开"), icon: "i-lucide-monitor", disabled: Boolean(local_open_block.value), onSelect: () => open_local("open") },
+    { label: t("在文件夹中显示"), icon: "i-lucide-folder-open", disabled: Boolean(local_block.value), onSelect: () => open_local("reveal") });
   if (showing_source.value) rest.push({ label: wrap.value ? t('关闭自动换行') : t('自动换行'), icon: "i-lucide-wrap-text", onSelect: () => { wrap.value = !wrap.value; } });
   if (can_edit.value) rest.push({ label: t('编辑'), icon: "i-lucide-pencil", disabled: tab.value.starting_edit, onSelect: () => start_edit() });
   if (can_read.value) rest.push(reader.state.reading ? { label: t('停止朗读'), icon: "i-lucide-square", onSelect: () => reader.stop() } : { label: t('朗读'), icon: "i-lucide-volume-2", onSelect: () => read_file() });
@@ -361,10 +388,11 @@ async function load(item) {
     // A PDF attachment through the relay is read in pieces as its pages are shown, not whole first.
     const pdf_range = item.attachment && !item.attachment.url && !item.archive && document_kind_of(item.path) === "pdf" ? bridge.attachment_range_reader(item.attachment) : null;
     if (item.attachment && !item.attachment.url && !item.archive && !pdf_range) item.attachment.url = await bridge.attachment_url(item.attachment);
+    const relay_fallback = bridge.attachment_relay_fallback(item.attachment, item.attachment?.url);
     // An Office attachment is read whole by its preview, never decoded as text.
     const binary = media_of(item.path) || document_kind_of(item.path);
     const result = binary ? { text: null, reason: "", size: item.attachment?.size ?? item.metadata?.size, modified_at: item.attachment?.created_at || item.metadata?.modified_at }
-      : item.attachment ? await read_attachment(item.attachment, /\.html?$/i.test(item.path)) : await bridge.read_room_files(item.room_id, item.path, 0, "", item.root || 0);
+      : item.attachment ? await read_attachment(item.attachment, /\.html?$/i.test(item.path), relay_fallback) : await bridge.read_room_files(item.room_id, item.path, 0, "", item.root || 0);
     if (item.request === request) {
       const { page, ...data } = result;
       item.data = data;
@@ -374,7 +402,7 @@ async function load(item) {
     // for Markdown it reads the images the file shows.
     await page_read;
     if (item.request === request && !item.attachment && (media_of(item.path) || document_kind_of(item.path))) await load_media(item, request);
-    if (item.request === request && item.attachment && binary) item.media = { url: item.attachment.url || "", blob: false, ...(pdf_range ? { range: pdf_range } : {}) };
+    if (item.request === request && item.attachment && binary) item.media = { url: item.attachment.url || "", blob: false, relay_fallback, ...(pdf_range ? { range: pdf_range } : {}) };
     if (item.request === request && document_kind_of(item.path) === "prproj" && item.media) await unpack_project(item, request);
   } catch (error) {
     if (item.request === request) item.error = error.message;
@@ -422,9 +450,7 @@ async function load_media(item, request, original = false) {
 /** A Premiere project is gzip-compressed XML: show that XML as the tab's text. */
 async function unpack_project(item, request) {
   try {
-    const response = await fetch(item.media.url);
-    if (!response.ok) throw new Error(t('文件读取失败（{value1}）', { value1: response.status }));
-    const compressed = new Uint8Array(await response.arrayBuffer());
+    const compressed = new Uint8Array(await read_preview_bytes(item.media.url, response => response.arrayBuffer(), item.media.relay_fallback));
     const bytes = await new Promise((resolve, reject) => gunzip(compressed, (error, data) => error ? reject(error) : resolve(data)));
     const truncated = bytes.length > ATTACHMENT_TEXT_LIMIT;
     const text = new TextDecoder("utf-8").decode(truncated ? bytes.subarray(0, ATTACHMENT_TEXT_LIMIT) : bytes);
@@ -1328,8 +1354,14 @@ onBeforeUnmount(() => {
           <span v-if="cloud_block !== null" class="project-editor-tool" :title="cloud_block || undefined">
             <UButton icon="i-lucide-cloud-upload" color="neutral" variant="ghost" size="sm" :title="cloud_block ? undefined : t('转存到云盘')" :aria-label="t('转存到云盘')" :disabled="Boolean(cloud_block)" @click="save_current_to_cloud" />
           </span>
-          <span class="project-editor-tool">
-            <UButton icon="i-lucide-download" color="neutral" variant="ghost" size="sm" :title="t('下载')" :aria-label="t('下载')" :disabled="!tab" @click="download_current_file" />
+          <span class="project-editor-tool" :title="download_block || undefined">
+            <UButton icon="i-lucide-download" color="neutral" variant="ghost" size="sm" :title="download_block ? undefined : t('下载')" :aria-label="t('下载')" :aria-description="download_block || undefined" :disabled="!tab || Boolean(download_block)" @click="download_current_file" />
+          </span>
+          <span v-if="local_open" class="project-editor-tool" :title="local_open_block || undefined">
+            <UButton icon="i-lucide-monitor" color="neutral" variant="ghost" size="sm" :title="local_open_block ? undefined : t('在本地打开')" :aria-label="t('在本地打开')" :disabled="Boolean(local_open_block)" @click="open_local('open')" />
+          </span>
+          <span v-if="local_open" class="project-editor-tool" :title="local_block || undefined">
+            <UButton icon="i-lucide-folder-open" color="neutral" variant="ghost" size="sm" :title="local_block ? undefined : t('在文件夹中显示')" :aria-label="t('在文件夹中显示')" :disabled="Boolean(local_block)" @click="open_local('reveal')" />
           </span>
           <span class="project-editor-tool" :title="can_edit ? undefined : t('当前预览方式不支持此操作')">
             <UButton icon="i-lucide-pencil" color="neutral" variant="ghost" size="sm" :title="t('编辑')" :aria-label="t('编辑此文件')" :loading="tab?.starting_edit" :disabled="!can_edit || tab?.starting_edit" @click="start_edit" />
@@ -1374,7 +1406,7 @@ onBeforeUnmount(() => {
         <UButton :label="t('放弃修改')" color="neutral" variant="ghost" size="xs" :disabled="tab.edit.saving" @click="cancel_edit" />
       </div>
       <p v-else-if="preview?.truncated && !awaiting_page && !(format === 'html' && tab?.page && !source) && !(media_kind && !source) && !office_kind" class="project-editor-banner"><UIcon name="i-lucide-info" />{{ t('文件较大，仅显示前 {value1}（共 {value2}）', { value1: file_size(preview.limit), value2: file_size(preview.size) }) }}<template v-if="format === 'html' && !tab?.page">{{ t('，HTML 不渲染不完整的内容') }}</template></p>
-      <p v-else-if="html_notice && !source" class="project-editor-banner" :title="html_notice"><UIcon name="i-lucide-info" /><span class="project-editor-banner-text">{{ html_notice }}</span></p>
+      <p v-else-if="html_notice && !source" class="project-editor-banner project-resource-notice" :title="html_notice"><UIcon name="i-lucide-info" /><span class="project-editor-banner-text">{{ html_notice }}</span></p>
 
       <div ref="editor_body" class="project-editor-body" :style="{ '--file-font-scale': font_scale }">
         <PreviewLoading v-if="tab?.loading && !preview" :label="tab?.attachment &amp;&amp; !tab.attachment.url ? t('正在读取附件…') : t('正在读取文件…')" />
@@ -1386,7 +1418,7 @@ onBeforeUnmount(() => {
         </template>
         <template v-else-if="office_kind">
           <div v-if="tab.media_error" class="project-editor-state"><UIcon name="i-lucide-circle-alert" /><p>{{ tab.media_error }}</p><UButton :label="t('重试')" color="neutral" variant="outline" class="pb-action" size="sm" @click="load(tab)" /></div>
-          <OfficeViewer v-else-if="tab.media" :kind="office_kind" :url="tab.media.url" :range="tab.media.range || null" :scale="font_scale" />
+          <OfficeViewer v-else-if="tab.media" :kind="office_kind" :url="tab.media.url" :range="tab.media.range || null" :relay-fallback="tab.media.relay_fallback || null" :scale="font_scale" />
           <PreviewLoading v-else :label="tab.media_progress ? t('正在经电脑读取… {value1}%', { value1: Math.round(tab.media_progress * 100) }) : t('正在打开…')" :progress="tab.media_progress || 0" />
         </template>
         <template v-else-if="document_kind === 'zip'">
@@ -1553,6 +1585,7 @@ onBeforeUnmount(() => {
 .project-code-text { flex: 1; padding-right: 32px !important; color: var(--ui-text); }
 .project-code-editor { display: block; width: 100%; height: 100%; padding: 12px 16px; border: 0; outline: none; resize: none; background: transparent; color: var(--ui-text);
   font: calc(13px * var(--file-font-scale, 1)) / 1.6 ui-monospace, Consolas, monospace; tab-size: 4; white-space: pre; overflow: auto; }
+.project-resource-notice > .project-editor-banner-text { white-space: normal; overflow-wrap: anywhere; }
 .project-editor-banner.is-editing { gap: 8px; }
 /* Wrapped: one row per source line keeps each number level with the first visual row of its line. */
 .project-code.is-wrapped { display: block; padding: 10px 0 24px; }

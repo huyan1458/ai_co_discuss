@@ -12,7 +12,7 @@ import SecretKeyInput from "../SecretKeyInput.vue";
 import { cloud_delete_notices, connection_test_notice, delete_cloud_files, object_storage_fields, object_storage_key_saved, object_storage_provider,
   object_storage_providers, object_storage_values, s3_connection_payload, setting_change_warning } from "../object-storage-fields.js";
 
-const { state, notify, refreshed, reload, storage_raw: raw, storage_loading: loading, storage_error: error, load_storage } = inject("panel");
+const { state, notify, refreshed, reload, storage_raw: raw, storage_loading: loading, storage_error: error, load_storage, accept_storage } = inject("panel");
 const preview = ref(null);
 const selected = ref(false);
 const repairing = ref(false);
@@ -83,7 +83,7 @@ async function clean_temp(room = null) {
     const freed = Number(result?.freed_bytes ?? result?.removed_bytes ?? 0) || 0;
     const skipped = Number(result?.skipped ?? result?.failed ?? 0) || 0;
     if (result?.storage) {
-      raw.value = result.storage;
+      accept_storage(result.storage);
     } else {
       await load_storage();
     }
@@ -127,7 +127,7 @@ async function clear_cache() {
   cache_clearing.value = true;
   try {
     const result = await call("storage/cache/clear", {});
-    if (result?.storage) raw.value = result.storage;
+    if (result?.storage) accept_storage(result.storage);
     else await load_storage();
     const skipped = Number(result?.skipped) || 0;
     notify(skipped ? "warning" : "info", t("已释放 {size}，跳过 {count} 项", { size: format_storage_bytes(Number(result?.freed_bytes) || 0), count: skipped }));
@@ -162,11 +162,30 @@ const object_provider = ref("resource_center");
 const object_s3 = ref({ region: "", bucket: "", access_key: "", secret_key: "" });
 // A stored key belongs to the kind and address it was saved for; another address needs its own.
 const object_key_saved = computed(() => object_storage_key_saved(object_storage.value, object_provider.value, object_url.value));
-function show_object_storage(result) {
+function saved_connection(result) {
+  return {
+    provider: object_storage_provider(result), url: result?.base_url || "",
+    s3: { region: result?.region || "", bucket: result?.bucket || "", access_key: "", secret_key: "" },
+  };
+}
+function connection_draft() {
+  return { provider: object_provider.value, url: object_url.value, s3: { ...object_s3.value } };
+}
+function show_object_storage(result, { connection = saved_connection(object_storage.value), fields = {} } = {}) {
+  const next = saved_connection(result);
+  if (JSON.stringify(connection_draft()) === JSON.stringify(connection)) {
+    object_provider.value = next.provider;
+    object_url.value = next.url;
+    object_s3.value = next.s3;
+  }
+  const previous = object_storage_values(object_fields.value, object_storage.value);
+  const values = object_storage_values(object_fields.value, result);
+  for (const key of Object.keys(values)) {
+    const baseline = Object.hasOwn(fields, key) ? fields[key] : previous[key];
+    if (Object.hasOwn(object_values.value, key) && object_values.value[key] !== baseline) values[key] = object_values.value[key];
+  }
+  object_values.value = values;
   object_storage.value = result;
-  object_provider.value = object_storage_provider(result);
-  object_url.value = result.base_url || "";
-  object_s3.value = { region: result.region || "", bucket: result.bucket || "", access_key: "", secret_key: "" };
 }
 /** Switch the form to another storage kind, showing what is saved for that kind or empty fields. */
 function choose_object_provider(provider) {
@@ -178,38 +197,47 @@ function choose_object_provider(provider) {
 }
 /** Save the S3 address, region, bucket and, when entered, a new key pair; both keys left empty keep the saved pair. */
 async function save_object_s3() {
+  const connection = connection_draft();
   const result = await object_action("s3", () => call(object_paths.value.config,
-    s3_connection_payload({ ...object_s3.value, base_url: object_url.value }, object_storage.value)));
-  if (result) { show_object_storage(result); notify("info", t("已保存")); }
+    s3_connection_payload({ ...connection.s3, base_url: connection.url }, object_storage.value)));
+  if (result) { show_object_storage(result, { connection }); notify("info", t("已保存")); }
 }
 let object_read = 0;
 async function load_object_storage() {
   const revision = ++object_read;
-  object_storage.value = null;
-  object_provider.value = "resource_center";
-  object_url.value = "";
-  object_s3.value = { region: "", bucket: "", access_key: "", secret_key: "" };
-  object_values.value = {};
+  const cached = Boolean(object_storage.value);
   try {
     const result = await call(object_paths.value.config);
     if (revision === object_read) show_object_storage(result);
-  } catch (failure) { if (revision === object_read) notify("error", failure.message); }
+  } catch (failure) { if (revision === object_read && !cached) notify("error", failure.message); }
+}
+function switch_object_account() {
+  object_storage.value = null;
+  object_provider.value = "resource_center";
+  object_url.value = "";
+  object_s3.value = saved_connection(null).s3;
+  object_values.value = {};
+  object_busy.value = "";
+  cloud_open.value = false;
+  load_object_storage();
 }
 /** Save a newly entered key for the address shown, then bind the configuration to it; SecretKeyInput reports failures. */
 async function save_object_key(api_key) {
   const { config, keys } = object_paths.value;
-  const revision = object_read;
-  const base_url = object_url.value.trim();
+  const connection = connection_draft();
+  const base_url = connection.url.trim();
   if (!base_url) throw new Error(t("请先填写资源中心地址"));
-  const { api_key_ref } = await call(keys, { base_url, api_key });
-  const result = await call(config, { provider: "resource_center", base_url, api_key_ref });
-  if (revision === object_read) show_object_storage(result);
-  notify("info", t("已保存"));
+  const revision = ++object_read;
+  object_busy.value = "key";
+  try {
+    const { api_key_ref } = await call(keys, { base_url, api_key });
+    const result = await call(config, { provider: "resource_center", base_url, api_key_ref });
+    if (revision === object_read) { show_object_storage(result, { connection }); notify("info", t("已保存")); }
+  } finally { if (revision === object_read) object_busy.value = ""; }
 }
 // The cloud space's number settings (retention days, quota, threshold), each saved on its own when its field is left.
 const object_fields = computed(() => object_storage_fields(attachment_mib.value || 50));
 const object_values = ref({});
-watch(object_storage, (result) => { if (result) object_values.value = object_storage_values(object_fields.value, result); });
 async function save_object_field(field) {
   const value = object_values.value[field.key];
   if (!Number.isInteger(value) || value < field.min || value > field.max) { notify("error", field.invalid); return; }
@@ -217,7 +245,7 @@ async function save_object_field(field) {
   const warning = setting_change_warning(field, value, object_storage.value?.[field.key]);
   if (warning && !window.confirm(warning)) { object_values.value = { ...object_values.value, [field.key]: object_storage.value[field.key] }; return; }
   const result = await object_action(field.key, () => call(object_paths.value.config, { [field.key]: value }));
-  if (result) { object_storage.value = result; notify("info", t("已保存")); }
+  if (result) { show_object_storage(result, { fields: { [field.key]: value } }); notify("info", t("已保存")); }
 }
 // The account's cloud space files, opened from the section; reread whenever it opens or the account changes.
 const cloud_open = ref(false);
@@ -243,23 +271,23 @@ function cloud_deleted(result) {
   for (const message of cloud_delete_notices(result, format_storage_bytes)) notify("info", message);
   if (result.error) notify("error", result.error);
 }
-watch(object_account, () => { cloud_open.value = false; });
 async function object_action(action, request) {
   if (object_busy.value) return;
-  const revision = object_read;
+  const revision = ++object_read;
   object_busy.value = action;
   try {
     const result = await request();
     if (revision === object_read) return result;
   }
-  catch (failure) { notify("error", failure.message); }
-  finally { object_busy.value = ""; }
+  catch (failure) { if (revision === object_read) notify("error", failure.message); }
+  finally { if (revision === object_read) object_busy.value = ""; }
 }
 // A hosted account can use the owner's own cloud space, signed for it by this computer, instead of a key of its own.
 const object_admin_mode = computed(() => Boolean(object_account.value) && object_storage.value?.mode === "admin");
 async function save_object_mode(admin) {
+  const connection = connection_draft();
   const result = await object_action("mode", () => call(object_paths.value.config, { mode: admin ? "admin" : "own" }));
-  if (result) { show_object_storage(result); notify("info", t("已保存")); }
+  if (result) { show_object_storage(result, { connection }); notify("info", t("已保存")); }
 }
 // The test checks what is saved, so it waits while another kind is picked but not yet saved.
 const object_testable = computed(() => Boolean(object_storage.value?.configured)
@@ -270,11 +298,12 @@ async function test_object_storage() {
 }
 async function clear_object_storage() {
   if (!window.confirm(t("清除后超过上限的文件将无法上传，临时文件和云盘文件也无法下载。确认清除？"))) return;
+  const connection = connection_draft();
   const result = await object_action("clear", () => call(`${object_paths.value.config}/clear`, {}));
-  if (result) { show_object_storage(result); notify("info", t("已清除")); }
+  if (result) { show_object_storage(result, { connection }); notify("info", t("已清除")); }
 }
 onMounted(load_object_storage);
-watch(object_account, load_object_storage);
+watch(object_account, switch_object_account, { flush: "sync" });
 // A removed hosted account falls back to the owner.
 watch(() => state.value.accounts, (accounts) => {
   if (object_account.value && !accounts.some(item => item.name === object_account.value)) object_account.value = "";
@@ -334,7 +363,7 @@ watch(refreshed, () => load_storage());
           <UInput v-model="object_s3.secret_key" type="password" autocomplete="new-password" spellcheck="false" data-1p-ignore data-lpignore="true" :aria-label="t('Secret Key')" :placeholder="object_key_saved ? t('已保存，留空不改') : 'Secret Key'" :disabled="object_admin_mode" size="sm" class="w-full" />
           <UButton type="submit" :label="t('保存')" :loading="object_busy === 's3'" :disabled="object_admin_mode || Boolean(object_busy)" color="neutral" variant="soft" size="sm" />
         </form>
-        <SecretKeyInput v-else :key="`${object_account}\u0000${object_storage?.api_key_ref || ''}\u0000${object_key_saved}`" :save="save_object_key" :saved="object_key_saved" :disabled="!object_storage || object_admin_mode || !object_url.trim()" :label="t('对象存储 Key')" :placeholder="t('填写 Key，失焦或回车保存')" size="sm" @error="(failure) => notify('error', failure.message)" />
+        <SecretKeyInput v-else :key="`${object_account}\u0000${object_storage?.api_key_ref || ''}\u0000${object_key_saved}`" :save="save_object_key" :saved="object_key_saved" :disabled="!object_storage || object_admin_mode || !object_url.trim() || (Boolean(object_busy) && object_busy !== 'key')" :label="t('对象存储 Key')" :placeholder="t('填写 Key，失焦或回车保存')" size="sm" @error="(failure) => notify('error', failure.message)" />
         <small v-if="state.hosting && state.accounts.length" :class="{ invisible: !object_account }">{{ t("对方界面不显示 Key，但对方账号里的 AI 成员能读到本账号的密钥文件；请给每个账号单独的 Key。") }}</small>
       </div>
       <label v-for="field in object_fields" :key="field.key" class="panel-field">{{ field.label }}

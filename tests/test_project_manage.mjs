@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
 
-import { project_zip } from '../runner/project_files.mjs';
+import { project_properties, project_zip } from '../runner/project_files.mjs';
 import { zip_store } from '../frontend/workflow-files.js';
 import { delete_entry, make_folder, paste_entry, read_text, rename_entry, save_text, upload_part } from '../runner/project_manage.mjs';
 
@@ -209,4 +209,38 @@ test('a recursive delete error reports the leftover instead of exposing a partly
   assert.ok(!existsSync(original));
   const [leftover] = readdirSync(f.root);
   assert.deepEqual(readdirSync(join(f.root, leftover, 'item')), ['在用.txt']);
+});
+
+test('project properties sums folder trees, skips links, bounds visits and rejects escapes', t => {
+  const f = fixture(t);
+  mkdirSync(join(f.root, '产出', '子目录'), { recursive: true });
+  writeFileSync(join(f.root, '产出', 'a.txt'), '12345');
+  writeFileSync(join(f.root, '产出', '子目录', 'b.txt'), 'abcdef');
+  writeFileSync(join(f.root, '单独.txt'), 'xy');
+  const file_info = project_properties(f.root, ['单独.txt']);
+  assert.equal(file_info.kind, 'file');
+  assert.equal(file_info.size, 2);
+  assert.equal(file_info.files, 1);
+  assert.equal(file_info.folders, 0);
+  const folder_info = project_properties(f.root, ['产出']);
+  assert.equal(folder_info.kind, 'directory');
+  assert.equal(folder_info.size, 11);
+  assert.equal(folder_info.files, 2);
+  assert.equal(folder_info.folders, 1);
+  assert.equal(folder_info.truncated, false);
+  const multi = project_properties(f.root, ['产出', '产出/子目录', '单独.txt']);
+  assert.equal(multi.kind, 'multiple');
+  assert.equal(multi.count, 2);
+  assert.equal(multi.size, 13);
+  assert.equal(multi.files, 3);
+  assert.equal(multi.folders, 2);
+  const limited = project_properties(f.root, ['产出'], { visit_limit: 1 });
+  assert.equal(limited.truncated, true);
+  assert.throws(() => project_properties(f.root, ['../secret.txt']), /相对路径/);
+  try {
+    symlinkSync(f.base, join(f.root, '产出', '外部链接'), 'junction');
+    const with_link = project_properties(f.root, ['产出']);
+    assert.equal(with_link.size, 11);
+    assert.equal(with_link.skipped_links, 1);
+  } catch { /* Symlinks/junctions may be unavailable on some platforms. */ }
 });

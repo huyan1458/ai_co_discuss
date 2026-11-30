@@ -1,5 +1,7 @@
 """Verify CLI contracts against isolated real HTTP storage and failure transports."""
 
+import errno
+import hashlib
 import io
 import json
 import os
@@ -9,9 +11,11 @@ import tempfile
 import threading
 import unittest
 import uuid
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -102,6 +106,41 @@ class CliTests(unittest.TestCase):
         with urlopen(request, timeout=10) as response:
             return json.loads(response.read())
 
+    def test_local_cli_attachment_streams_above_site_and_download_limits(self):
+        """The direct member upload skips advertised cloud storage and both local downloads verify the bytes."""
+        if self.external:
+            self.skipTest("Requires a configurable local site")
+        folder = Path(self.directory.name).resolve()
+        source = folder / "local-large-fixture.bin"
+        size = (discuss.ATTACHMENT_POLICY["max_mib"] + 1) * 1024 * 1024
+        with source.open("wb") as file:
+            file.write(b"local only")
+            file.truncate(size)
+        with source.open("rb") as file:
+            expected = hashlib.file_digest(file, "sha256").hexdigest()
+        service_home = folder / "service-home"
+        service_home.mkdir()
+        with patch.object(self.server, "local_launch", True), patch.object(self.server, "service_home", service_home), \
+                patch("backend.server.attachment_limit_mib", return_value=1), \
+                patch("backend.server.local_chat_attachment_fits", return_value=True), \
+                patch("backend.server.object_storage_limits", return_value={"object_storage_enabled": True, "object_storage_threshold_mib": 1}), \
+                patch("backend.server.DiscussionHandler.start_object_upload", side_effect=AssertionError("unexpected object upload")):
+            uploaded = self.cli("attachment", "upload", self.room, "--as", "Codex", "--file", source, "--submission-id", uuid.uuid4().hex)
+            received = uploaded["attachment"]
+            self.assertEqual((received["size"], received["sha256"]), (size, expected))
+            destination = folder / "local-large-download"
+            args = ("attachment", "download", self.room, received["id"])
+            cached = self.cli(*args)
+            with patch("backend.server.DiscussionHandler.cache_room_attachment", side_effect=FileExistsError("outside cache capacity")):
+                explicit = self.cli(*args, "--dest", destination)
+                rejected = self.rejected(list(args), 1)
+                self.assertEqual(rejected["http_status"], 409)
+        self.assertFalse((service_home / "attachment-downloads").exists())
+        for result in (cached, explicit):
+            self.assertEqual((result["size"], result["sha256"]), (size, expected))
+            with Path(result["path"]).open("rb") as file:
+                self.assertEqual(hashlib.file_digest(file, "sha256").hexdigest(), expected)
+
     def test_attachment_upload_recovery_files_only_message_and_verified_download(self):
         """Round-trip binary files with receipt recovery and no local overwrite."""
         source = Path(self.directory.name) / f"资料({uuid.uuid4().hex}).pdf"
@@ -160,13 +199,120 @@ class CliTests(unittest.TestCase):
             self.assertEqual(denied.exception.code, 403)
             denied.exception.close()
 
-    def invoke(self, arguments, stdin=None, environment=None):
+    def test_restricted_attachment_download_projects_verified_cache_file(self):
+        """The real CLI returns a readable execution path without copying the cache."""
+        root = Path(self.directory.name).resolve()
+        source = root / "projection.txt"
+        source.write_bytes(b"verified attachment")
+        upload = self.cli("attachment", "upload", self.room, "--as", "用户", "--file", source,
+                          "--submission-id", str(uuid.uuid4()))
+        identifier = upload["attachment"]["id"]
+        self.cli("message", "post", self.room, "--as", "用户", "--attachment", identifier,
+                 "--submission-id", str(uuid.uuid4()))
+        member = root / f"member-{self.room}"
+        member.mkdir()
+        project = root / f"project-{self.room}"
+        project.mkdir()
+        directory = member / "dl-7"
+        target = directory / identifier / source.name
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"stale contents")
+        access_file = member / "free-7.access.json"
+        access = json.loads(Path(self.room_access[self.room]["Codex"]).read_text(encoding="utf-8"))
+        access.update(attachment_directory=str(directory), file_scope={"read": [str(member), str(project)], "write": []})
+        args = ("attachment", "download", self.room, identifier, "--access-file", access_file)
+        cache = root / "service" / "attachment-cache" / identifier / source.name
+        for lockdown in (False, True):
+            with self.subTest(lockdown=lockdown):
+                access.update(tool_lockdown=lockdown, draft_directory=str(root / "drafts"))
+                access_file.write_text(json.dumps(access), encoding="utf-8")
+                fetched = self.cli(*args)
+                self.assertEqual(Path(fetched["path"]), target)
+                self.assertEqual(target.read_bytes(), source.read_bytes())
+                self.assertTrue(target.samefile(cache))
+                if lockdown:
+                    self.assertTrue(fetched["reused"])
+                self.rejected([*args, "--dest", member / "forbidden.txt"])
+                result = self.invoke(["--site", self.base, *args, "--dest", "-"], cwd=project)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse((project / "-").exists())
+
+    def test_default_attachment_download_uses_bound_task_scratch_or_cache(self):
+        """The same room download uses task-owned scratch only when a matching execution task exists."""
+        root = Path(self.directory.name).resolve()
+        source = root / "task-download.txt"
+        source.write_bytes(b"verified task download")
+        attachment = self.cli("attachment", "upload", self.room, "--as", "用户", "--file", source)["attachment"]
+        identifier = attachment["id"]
+        self.cli("message", "post", self.room, "--as", "用户", "--attachment", identifier)
+        runtime = root / f"runtime-{self.room}"
+        runtime.mkdir()
+        drafts = root / f"drafts-{self.room}"
+        scratch = drafts / ".scratch" / "7"
+        scratch.mkdir(parents=True)
+        access_file = runtime / "free-7.access.json"
+        access = json.loads(Path(self.room_access[self.room]["Codex"]).read_text(encoding="utf-8"))
+        access.update(execution_id=7, file_scope={"read": [str(drafts)], "write": [str(drafts)]})
+        access_file.write_text(json.dumps(access), encoding="utf-8")
+        args = ("attachment", "download", self.room, identifier, "--access-file", access_file)
+
+        cache = root / "service" / "attachment-cache" / identifier / source.name
+        self.assertEqual(Path(self.cli(*args)["path"]), cache)
+
+        task_file = runtime / "free-7.task.json"
+        task = {key: access[key] for key in ("execution_id", "room", "member")}
+        task.update(scratch_directory=str(scratch), draft_directory=str(drafts))
+        task_file.write_text(json.dumps(task), encoding="utf-8")
+        target = scratch / "attachments" / identifier / source.name
+        preview = self.cli(*args, "--dry-run")
+        self.assertEqual(Path(preview["destination"]).parent, target.parent)
+        reused = self.cli(*args)
+        self.assertEqual(Path(reused["path"]), target)
+        self.assertTrue(reused["reused"], "the first task-local copy reuses the previously verified cache")
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+        self.assertFalse(target.samefile(cache))
+        self.assertTrue(self.cli(*args)["reused"])
+
+        task["scratch_directory"] = str(runtime)
+        task_file.write_text(json.dumps(task), encoding="utf-8")
+        self.rejected(list(args))
+        self.assertFalse((runtime / "attachments").exists())
+
+    def test_large_bound_attachment_download_uses_runtime_cache_projection(self):
+        """A bound task does not copy above-cap attachments into its writable scratch."""
+        root = Path(self.directory.name).resolve()
+        source = root / "large-by-policy.txt"
+        source.write_bytes(b"verified bytes")
+        attachment = self.cli("attachment", "upload", self.room, "--as", "用户", "--file", source)["attachment"]
+        runtime, scratch = root / "dl-8", root / "drafts" / ".scratch" / "8"
+        runtime.mkdir()
+        scratch.mkdir(parents=True)
+        access_file = root / "free-8.access.json"
+        access = json.loads(Path(self.room_access[self.room]["Codex"]).read_text(encoding="utf-8"))
+        access.update(execution_id=8, attachment_directory=str(runtime),
+                      file_scope={"read": [str(root)], "write": [str(scratch)]})
+        access_file.write_text(json.dumps(access), encoding="utf-8")
+        task = {key: access[key] for key in ("execution_id", "room", "member")}
+        task.update(scratch_directory=str(scratch), draft_directory=str(scratch.parents[1]))
+        access_file.with_name("free-8.task.json").write_text(json.dumps(task), encoding="utf-8")
+        args, registry = discuss.build_parser()
+        invocation = args.parse_args(["--site", self.base, "attachment", "download", self.room, attachment["id"],
+                                      "--access-file", str(access_file)])
+        service = root / "test-large-cache"
+        with patch.object(discuss, "TASK_SCRATCH_MAX_BYTES", 5), patch.dict(os.environ, {"DISCUSS_SERVICE_HOME": str(service)}):
+            result = discuss.run(invocation, registry)["data"]
+        cache = service / "attachment-cache" / attachment["id"] / source.name
+        self.assertEqual(Path(result["path"]), runtime / attachment["id"] / source.name)
+        self.assertTrue(Path(result["path"]).samefile(cache))
+        self.assertEqual(cache.read_bytes(), source.read_bytes())
+        self.assertFalse((scratch / "attachments").exists())
+    def invoke(self, arguments, stdin=None, environment=None, cwd=None):
         """Run the actual entrypoint with UTF-8 streams and no inherited target."""
         env = {**os.environ, "DISCUSS_URL": "", "DISCUSS_ACCESS_FILE": "", "DISCUSS_ACCESS": "",
                "DISCUSS_SERVICE_HOME": str(Path(self.directory.name) / "service"), **(environment or {})}
         return subprocess.run([sys.executable, str(ROOT / "runner" / "discuss.py"), *map(str, arguments)],
                               input=stdin, capture_output=True, text=True, encoding="utf-8",
-                              env=env, timeout=10)
+                              env=env, cwd=cwd, timeout=10)
 
     def cli(self, *arguments, stdin=None):
         """Require a successful, clean machine-readable result."""
@@ -215,8 +361,12 @@ class CliTests(unittest.TestCase):
             for item in (project, drafts, member, outside):
                 item.mkdir()
             access = member / "free-1.access.json"
+            private = member / "private.json"
+            protected = drafts / "skills"
             access.write_text(json.dumps({"room": "r", "token": "t", "execution_id": 1,
-                                          "file_scope": {"read": [str(project), str(drafts), str(member)], "write": [str(drafts)]}}), encoding="utf-8")
+                                          "file_scope": {"read": [str(project), str(drafts), str(member)],
+                                                         "write": [str(drafts)], "deny_read": [str(private)],
+                                                         "deny_write": [str(protected)]}}), encoding="utf-8")
             check = lambda **values: discuss.check_lockdown_files(Namespace(access_file=str(access), **values))
             # Its own drafts and project files can be posted, and an attachment saved in its drafts.
             check(body_file=str(drafts / "answer.md"))
@@ -229,9 +379,14 @@ class CliTests(unittest.TestCase):
             with self.assertRaises(discuss.CliError):
                 check(file=str(project / ".." / "outside" / "key.json"))
             # Nor is an attachment written outside its drafts, not even into the read-only project.
-            for target in (outside / "a.png", project / "a.png"):
+            for target in (outside / "a.png", project / "a.png", protected / "a.png"):
                 with self.assertRaises(discuss.CliError):
                     check(dest=str(target))
+            check(body_file=str(member / "free-1.task.json"))
+            for target in (access, private, member / "other.ACCESS.JSON"):
+                with self.assertRaises(discuss.CliError) as denied:
+                    check(body_file=str(target))
+                self.assertEqual(denied.exception.code, 2)
             # A member without a scope (it may write or run any command) is not limited here.
             access.write_text(json.dumps({"room": "r", "token": "t", "execution_id": 1}), encoding="utf-8")
             check(body_file=str(outside / "key.json"))
@@ -422,7 +577,7 @@ class CliTests(unittest.TestCase):
         explicit = self.invoke(["message", "view", 187, "--dry-run"], environment=environment)
         self.assertIn("仅用于写入命令", explicit.stderr)
 
-    def test_process_bound_access_file_preserves_explicit_override_and_room_scope(self):
+    def test_process_bound_access_file_rejects_explicit_override_and_preserves_room_scope(self):
         """A spawned CLI reads its current credential file without exposing or copying the token."""
         path = self.room_access[self.room]["用户"]
         text = Path(path).read_text(encoding="utf-8")
@@ -439,10 +594,17 @@ class CliTests(unittest.TestCase):
         self.assertIn("凭据文件不属于", wrong_room.stderr)
         override = self.invoke(["room", "view", self.room, "--access-file", path],
                                environment={"DISCUSS_ACCESS_FILE": "missing-file"})
-        self.assertEqual(override.returncode, 0, override.stderr)
+        self.assertEqual(override.returncode, 2, override.stderr)
+        same = self.invoke(["room", "view", self.room, "--access-file", path], environment=env)
+        self.assertEqual(same.returncode, 0, same.stderr)
         missing = self.invoke(["room", "view", self.room],
                               environment={"DISCUSS_ACCESS_FILE": "missing-file", "DISCUSS_ACCESS": text})
-        self.assertNotEqual(missing.returncode, 0, "a broken binding must not fall back to a different credential")
+        self.assertEqual(missing.returncode, 2, "a broken binding must not fall back to a different credential")
+        broken = Path(self.directory.name) / "broken-bound.json"
+        broken.write_text("{invalid", encoding="utf-8")
+        dry_run = self.invoke(["room", "view", self.room, "--dry-run"],
+                              environment={"DISCUSS_ACCESS_FILE": str(broken), "DISCUSS_ACCESS": text})
+        self.assertEqual(dry_run.returncode, 2, dry_run.stderr)
 
     def test_access_text_in_environment_replaces_the_file_and_stays_room_scoped(self):
         """DISCUSS_ACCESS carries the same JSON as a file: it supplies the site, is hidden in previews and room-scoped."""
@@ -727,6 +889,217 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.cli("room", "list", "--submission-id", "unknown-room-request")["rooms"], [])
 
 class AttachmentCacheTests(unittest.TestCase):
+    def test_attachment_cache_copy_uses_a_short_stage_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, target = root / "source", root / ("x" * 255)
+            source.write_bytes(b"room bytes")
+            attachment_cache.cache_local_attachment(source, target, {
+                "size": 10, "sha256": hashlib.sha256(b"room bytes").hexdigest(),
+            })
+            self.assertEqual(target.read_bytes(), b"room bytes")
+            self.assertFalse(list(root.glob("*.part")))
+
+    def test_task_download_falls_back_when_cache_is_unavailable(self):
+        """Unavailable cache storage must not prevent a normal authorized download."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            identifier = "a" * 32
+            metadata = {"file_name": "file.txt", "size": 6, "sha256": hashlib.sha256(b"source").hexdigest()}
+            content = f"/api/rooms/r/attachments/{identifier}/content"
+            plan = discuss.RequestPlan(content, download_file="", task_attachment_directory=root)
+            expected = {"path": str(root / identifier / "file.txt"), "size": 6}
+            with (patch.object(discuss, "attachment_request", return_value=metadata),
+                  patch.object(discuss, "room_attachment_cache", side_effect=discuss.CacheError("cache unavailable")),
+                  patch.object(discuss, "send_prepared_request", return_value=expected) as download):
+                result = discuss.send_request(plan, "http://127.0.0.1" + content, 1)
+            self.assertEqual(result, expected)
+            download.assert_called_once()
+            self.assertEqual(plan.download_file, expected["path"])
+            self.assertEqual(plan.download_metadata, metadata)
+
+    def test_attachment_cache_disk_reserve_evicts_idle_and_charges_pending_remainders(self):
+        """Disk pressure may evict below the LRU limit but must count unfinished concurrent writes."""
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            root = home / "attachment-cache"
+            root.mkdir()
+            idle, active, incoming = ("a" * 32, "b" * 32, "c" * 32)
+            for identifier in (idle, active):
+                (root / identifier).mkdir()
+            old = root / idle / "old"
+            old.write_bytes(bytes(4))
+            (root / active / "pending.part").write_bytes(bytes(5))
+            with closing(attachment_cache.open_index(root)) as db, db:
+                db.executemany("INSERT INTO entries VALUES (?,?,?,?,?,?)", [
+                    (idle, "room", "old", 4, 1, 1),
+                    (active, "room", "pending", 10, 2, 0),
+                ])
+            reserve = attachment_cache.DISK_RESERVE_MIN
+            def disk(_root):
+                return SimpleNamespace(total=reserve * 2, free=reserve + (5 if old.exists() else 9))
+            with patch.object(attachment_cache.shutil, "disk_usage", side_effect=disk), attachment_cache.slot(root, active, 0):
+                with self.assertRaises(attachment_cache.CacheError):
+                    attachment_cache.get_cached_attachment(home, (incoming, "room"), {"file_name": "new", "size": 5},
+                                                           lambda _path: self.fail("must not write below the disk reserve"))
+                self.assertFalse(old.exists())
+                self.assertTrue((root / active / "pending.part").exists())
+                result = attachment_cache.get_cached_attachment(home, (incoming, "room"), {"file_name": "new", "size": 4},
+                                                                lambda path: path.write_bytes(bytes(4)))
+                self.assertEqual(Path(result["path"]).read_bytes(), bytes(4))
+
+    def test_attachment_cache_reuse_hash_does_not_block_another_writer(self):
+        """Attachment B finishes while attachment A is still hashing its cached bytes."""
+        with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(2) as workers:
+            home = Path(folder).resolve()
+            metadata = {"file_name": "item", "size": 4, "sha256": hashlib.sha256(b"body").hexdigest()}
+            hashing, resume = threading.Event(), threading.Event()
+            verify = attachment_cache.cache_matches
+
+            def put(identifier):
+                return attachment_cache.get_cached_attachment(home, (identifier, "room"), metadata,
+                                                                lambda path: path.write_bytes(b"body"))
+
+            def slow_verify(path, size, digest):
+                hashing.set()
+                if not resume.wait(5):
+                    raise TimeoutError("hash not resumed")
+                return verify(path, size, digest)
+
+            put("a" * 32)
+            with patch.object(attachment_cache, "cache_matches", side_effect=slow_verify):
+                first = workers.submit(put, "a" * 32)
+                try:
+                    self.assertTrue(hashing.wait(3))
+                    self.assertTrue(Path(workers.submit(put, "b" * 32).result(timeout=2)["path"]).is_file())
+                finally:
+                    resume.set()
+                self.assertTrue(first.result(timeout=2)["reused"])
+
+    def test_attachment_projection_edits_do_not_modify_room_original(self):
+        """A writable projection can dirty its cache inode, but not the room source."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            identifier, lease = "a" * 32, "b" * 32
+            original = root / "room-original"
+            original.write_bytes(b"source")
+            metadata = {"file_name": "file.txt", "size": 6, "sha256": hashlib.sha256(b"source").hexdigest()}
+            marker = root / "attachment-cache" / ".leases" / lease
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            def cache():
+                return attachment_cache.get_cached_attachment(
+                    root, (identifier, "room"), metadata,
+                    lambda destination: attachment_cache.cache_local_attachment(original, destination, metadata),
+                    lease=lease, original=original)
+            plan = discuss.RequestPlan(f"/api/rooms/room/attachments/{identifier}/content",
+                                       attachment_directory=str(root / "runtime"))
+            projection = Path(discuss.project_cached_attachment(plan, metadata, cache())["path"])
+            with projection.open("r+b") as member:
+                member.write(b"edited")
+            self.assertEqual(original.read_bytes(), b"source")
+            recovered = cache()
+            self.assertFalse(recovered["reused"])
+            clean = Path(discuss.project_cached_attachment(plan, metadata, recovered)["path"])
+            self.assertEqual(clean.read_bytes(), b"source")
+            self.assertFalse(clean.samefile(original))
+
+    def test_attachment_projection_falls_back_when_link_is_unavailable(self):
+        """A denied or cross-volume hard link leaves the verified result usable."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            identifier = "a" * 32
+            source = root / "cached.txt"
+            source.write_bytes(b"verified")
+            plan = discuss.RequestPlan(f"/api/rooms/room/attachments/{identifier}/content",
+                                       attachment_directory=str(root / "dl-7"))
+            result = {"path": str(source), "cached": True}
+            for error in (PermissionError(errno.EACCES, "denied"), OSError(errno.EXDEV, "cross-volume")):
+                with self.subTest(error=error), patch.object(discuss.os, "link", side_effect=error):
+                    for scope, lockdown, warned in ((None, False, True),
+                                                      ({"read": [str(root)]}, False, False),
+                                                      ({"read": []}, False, True),
+                                                      ({"read": [str(root)]}, True, True)):
+                        plan.attachment_read_scope, plan.attachment_lockdown = scope, lockdown
+                        fallback = discuss.project_cached_attachment(plan, {"file_name": "file.txt"}, result)
+                        self.assertEqual(fallback["path"], result["path"])
+                        self.assertEqual("--dest" in fallback.get("note", ""), warned)
+                    plan.attachment_read_scope, plan.attachment_lockdown = None, False
+            self.assertFalse((root / "dl-7" / identifier / "file.txt").exists())
+
+    def test_attachment_projection_reuses_a_concurrent_link(self):
+        """If another download wins the creation race, use its verified link."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            identifier = "a" * 32
+            source = root / "cached.txt"
+            source.write_bytes(b"verified")
+            plan = discuss.RequestPlan(f"/api/rooms/room/attachments/{identifier}/content",
+                                       attachment_directory=str(root / "dl-7"))
+            link = os.link
+
+            def concurrent_link(origin, destination):
+                link(origin, destination)
+                raise FileExistsError(errno.EEXIST, "already linked")
+
+            with patch.object(discuss.os, "link", side_effect=concurrent_link):
+                result = discuss.project_cached_attachment(plan, {"file_name": "file.txt"}, {"path": str(source)})
+            self.assertEqual(Path(result["path"]), root / "dl-7" / identifier / "file.txt")
+            self.assertTrue(Path(result["path"]).samefile(source))
+            self.assertTrue(result["reused"])
+
+    def test_attachment_projection_keeps_stale_link_if_atomic_replacement_fails(self):
+        """A failed replacement does not remove the old path or leak a temporary link."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            identifier = "a" * 32
+            source = root / "cached.txt"
+            source.write_bytes(b"verified")
+            plan = discuss.RequestPlan(f"/api/rooms/room/attachments/{identifier}/content",
+                                       attachment_directory=str(root / "dl-7"))
+            target = root / "dl-7" / identifier / "file.txt"
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b"stale")
+
+            def deny_replace(temporary, destination):
+                self.assertEqual(destination.read_bytes(), b"stale")
+                self.assertTrue(temporary.samefile(source))
+                raise PermissionError(errno.EACCES, "destination busy")
+
+            with patch.object(discuss.os, "replace", side_effect=deny_replace) as replace:
+                result = discuss.project_cached_attachment(plan, {"file_name": "file.txt"}, {"path": str(source)})
+            replace.assert_called_once()
+            self.assertEqual(result["path"], str(source))
+            self.assertEqual(target.read_bytes(), b"stale")
+            self.assertEqual(list(target.parent.iterdir()), [target])
+
+    def test_attachment_projection_does_not_follow_redirected_paths(self):
+        """Neither a redirected projection root nor its attachment subfolder can receive a link."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            identifier = "a" * 32
+            outside = root / "outside"
+            outside.mkdir()
+            source = root / "cached.txt"
+            source.write_bytes(b"verified")
+            result = {"path": str(source), "cached": True}
+            for path in (root / "dl-7", root / "dl-8" / identifier):
+                path.parent.mkdir(exist_ok=True)
+                try:
+                    path.symlink_to(outside, target_is_directory=True)
+                except OSError as error:
+                    if getattr(error, "winerror", None) != 1314:
+                        raise
+                    subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(path), str(outside)],
+                                   check=True, capture_output=True)
+                projection = path if path.parent == root else path.parent
+                plan = discuss.RequestPlan(f"/api/rooms/room/attachments/{identifier}/content",
+                                           attachment_directory=str(projection))
+                fallback = discuss.project_cached_attachment(plan, {"file_name": "file.txt"}, result)
+                self.assertEqual(fallback["path"], result["path"])
+                self.assertIn("--dest", fallback.get("note", ""))
+                self.assertEqual(list(outside.iterdir()), [])
+
     def test_attachment_cache_reloads_a_stale_site_address_or_port(self):
         """An ID is no longer reusable when the authorized source changes, but can be downloaded again."""
         with tempfile.TemporaryDirectory() as folder:
@@ -878,14 +1251,23 @@ class CliContractTests(unittest.TestCase):
                 discuss.external_send(plan, {}, 1)
         proxy.assert_not_called()
 
+    def test_object_attachment_long_name_uses_an_independent_temporary_file(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(discuss, "build_opener") as opener:
+            destination = Path(directory) / ("x" * 255)
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.side_effect = [b"download", b""]
+            result = discuss.download_object_attachment(destination, {"url": "https://cos.invalid/file", "size": 8}, 3)
+            self.assertEqual(result["size"], 8)
+            self.assertEqual(destination.read_bytes(), b"download")
+            self.assertEqual(list(destination.parent.iterdir()), [destination])
+
     def test_object_attachment_interruption_never_exposes_the_destination(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(discuss, "build_opener") as opener:
             dest = Path(directory) / "attachment.txt"
-            part = dest.with_name(dest.name + ".part")
             response = opener.return_value.open.return_value.__enter__.return_value
 
             def interrupted(_size):
-                self.assertTrue(part.is_file())
+                self.assertEqual(len(list(dest.parent.glob(".*.part"))), 1)
                 self.assertFalse(dest.exists())
                 if response.read.call_count == 1:
                     return b"first chunk"
@@ -895,7 +1277,7 @@ class CliContractTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 discuss.download_object_attachment(dest, {"url": "https://cos.invalid/file", "size": 20}, 3)
             self.assertFalse(dest.exists())
-            self.assertFalse(part.exists())
+            self.assertFalse(list(dest.parent.glob(".*.part")))
 
     def test_object_attachment_transfers_stream_to_cos_without_room_credentials(self):
         """Reserve/complete with the room credential, but send bytes only to the supplied COS endpoint."""
@@ -958,12 +1340,12 @@ class CliContractTests(unittest.TestCase):
             self.assertTrue(discuss.send_request(upload, base + path, 3, headers)["attachment"]["stored"])
             self.assertEqual(discuss.send_request(download, base + download.path, 3, headers)["sha256"], "")
             self.assertEqual(dest.read_bytes(), content)
-            self.assertFalse(stale.exists())
+            self.assertEqual(stale.read_bytes(), b"interrupted download")
             partial = dest.with_suffix(".partial")
             with self.assertRaises(discuss.CliError):
                 discuss.download_object_attachment(partial, {"url": base + "/short", "size": len(content)}, 3)
             self.assertFalse(partial.exists())
-            self.assertFalse(partial.with_name(partial.name + ".part").exists())
+            self.assertFalse(list(dest.parent.glob(".*.part")))
         self.assertEqual([token for _, token, _ in calls], [
             "fixture-token", "fixture-token", None, "fixture-token", "fixture-token", "fixture-token", None, None])
         self.assertEqual(json.loads(calls[1][2]), {"actor": "用户", "file_name": "source.txt",

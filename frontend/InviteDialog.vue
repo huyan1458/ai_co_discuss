@@ -81,13 +81,22 @@ const invite_choices = computed(() => {
   const rank = (name) => { const index = order.indexOf(name); return index < 0 ? Infinity : index; };
   return Object.keys(bridge.launch_clients).sort((first, second) => rank(first) - rank(second));
 });
-/** Save a dragged official order, keeping platforms this row did not show after it. */
+/** Save a dragged official or preset order, keeping items this row did not show after it. */
 function reorder_choices(order) {
+  if (order[0]?.startsWith(PRESET_PREFIX)) {
+    bridge.reorder_expert_presets?.(order.map((value) => `global:${value.slice(PRESET_PREFIX.length)}`));
+    return;
+  }
+  if (order[0]?.startsWith(PROJECT_PRESET_PREFIX)) {
+    bridge.reorder_expert_presets?.(order.map((value) => value.slice(PROJECT_PRESET_PREFIX.length)));
+    return;
+  }
   const saved = view.value.launch.create_preferences?.platform_order || [];
   bridge.write_create_preferences({ platform_order: [...order, ...saved.filter((name) => !order.includes(name))] });
 }
 const invite_presets = computed(() => view.value && bridge.expert_presets());
 const project_presets = computed(() => {
+  if (bridge.project_presets) return view.value && room.value?.id ? bridge.project_presets(room.value.id) : [];
   const models = view.value.launch.room_models;
   return models?.room_id === room.value?.id ? models.project_experts || [] : [];
 });
@@ -165,7 +174,7 @@ function configure_platform(value) {
 const library_items = computed(() => [...invite_choices.value.map((name) => ({ value: name, name: bridge.default_name(name), ...bridge.identities[name], sortable: true,
   title: invite_count(name) ? t("已在场 {count} 位 · 将添加新实例", { count: invite_count(name) }) : "", aria_label: t("添加 {name} 实例", { name }), ...unconfigured_chip(name) })),
   ...invite_presets.value.map((preset, index) => ({ value: PRESET_PREFIX + preset.name, name: preset.label || preset.name, ...bridge.identities[bridge.platform_of(preset.name)],
-    separated: index === 0, title: preset.description || t("专家预设"), aria_label: t("添加预设 {name}", { name: preset.label || preset.name }), removable: true, ...unconfigured_chip(preset.name) })),
+    separated: index === 0, sortable: true, title: preset.description || t("专家预设"), aria_label: t("添加预设 {name}", { name: preset.label || preset.name }), removable: true, ...unconfigured_chip(preset.name) })),
   ...project_presets.value.map((preset) => ({
     value: PROJECT_PRESET_PREFIX + bridge.preset_key(preset),
     name: preset.label || preset.name,
@@ -177,6 +186,7 @@ const library_items = computed(() => [...invite_choices.value.map((name) => ({ v
       preset.description || t("项目专家预设"),
     ].filter(Boolean).join(" · "),
     aria_label: t("添加项目预设 {name}", { name: preset.label || preset.name }),
+    sortable: true,
     removable: !preset.readonly,
     ...unconfigured_chip(preset.name),
   })),

@@ -1,12 +1,10 @@
 <script setup>
 /**
- * The websites an answer staged or published, as cards under its text: a directory a member staged
- * (`codiscuss site stage`) waits for the owner's "Deploy as website"; a published one shows its address, state and
- * what can be done with it. Matched by the answer's execution, or by the message a site was published from.
+ * Published websites under an answer, with their address, state and actions.
  */
 import { computed, inject, onMounted, ref } from "vue";
 import { locale, t } from "./i18n.js";
-import { load_room_sites, open_deploy, renew_items, site_command, sites_state } from "./sites.js";
+import { load_room_sites, renew_items, site_command, sites_state } from "./sites.js";
 
 const props = defineProps({
   message: { type: Object, required: true },
@@ -17,10 +15,6 @@ const { bridge } = inject("discussion");
 
 const record = computed(() => sites_state.rooms[props.roomId]);
 const sites = computed(() => (record.value?.sites || []).filter((site) => site.message_id === props.message.id || (props.executionId && site.execution_id === props.executionId)));
-const published = computed(() => new Set(sites.value.map((site) => site.site_id)));
-// A stage already published from this answer shows as its site, not again as waiting.
-// Once this answer published a site, its earlier stage (staged, then published with --dir) no longer waits either.
-const stages = computed(() => sites.value.length ? [] : (record.value?.stages || []).filter((stage) => props.executionId && stage.execution_id === props.executionId && !published.value.has(stage.site_id)));
 const busy = ref("");
 const copied = ref("");
 
@@ -53,28 +47,12 @@ const menu = (site) => [[
   ...(site.previous_version ? [{ label: t("回滚到上一版"), icon: "i-lucide-undo-2", disabled: site.status !== "active", onSelect: () => run(site, "rollback", { version: site.previous_version }) }] : []),
 ], [{ label: t("撤销网站"), icon: "i-lucide-link-2-off", color: "error", disabled: site.status !== "active", onSelect: () => run(site, "revoke") }]];
 
-const deploy_stage = (stage) => open_deploy(bridge, { room_id: props.roomId, message_id: props.message.id, execution_id: props.executionId, member: props.message.author, stage });
-
 onMounted(() => load_room_sites(bridge, props.roomId, props.message.id));
 </script>
 
 
 <template>
-  <div v-if="stages.length || sites.length" class="answer-sites">
-    <div v-for="stage in stages" :key="stage.stage_id" class="site-card is-staged">
-      <div class="site-card-chrome">
-        <span class="site-card-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-        <span class="site-card-address is-empty"><UIcon name="i-lucide-globe" />{{ t("尚未上线") }}</span>
-        <span class="site-card-badge is-staged">{{ t("待部署") }}</span>
-      </div>
-      <div class="site-card-body">
-        <div class="site-card-text">
-          <strong>{{ stage.title || stage.directory }}</strong>
-          <small>{{ t("{count} 个文件 · {size}", { count: stage.file_count, size: size_label(stage.bytes) }) }}</small>
-        </div>
-        <UButton :label="t('部署为网站')" icon="i-lucide-rocket" size="sm" color="primary" @click="deploy_stage(stage)" />
-      </div>
-    </div>
+  <div v-if="sites.length" class="answer-sites">
     <UContextMenu v-for="site in sites" :key="site.site_id" :disabled="busy === site.site_id" :items="menu(site)" :ui="{ content: 'channel-menu' }">
     <div class="site-card" :class="[`is-${site.status}`, { 'is-soon': site.status === 'active' && expires_soon(site) }]">
       <div class="site-card-chrome">
@@ -105,21 +83,19 @@ onMounted(() => load_room_sites(bridge, props.roomId, props.message.id));
 /* A website as a small browser window: the address bar on top, what it is and what to do with it below. */
 .site-card { position: relative; width: min(460px, 100%); border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-bg-elevated); overflow: hidden; transition: border-color .15s, box-shadow .15s; }
 .site-card:hover { border-color: var(--ui-border-accented); box-shadow: 0 2px 10px color-mix(in srgb, #000 10%, transparent); }
-.site-card.is-staged { border-style: dashed; background: transparent; }
 .site-card-chrome { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-bottom: 1px solid var(--ui-border-muted); background: color-mix(in srgb, var(--ui-text) 3%, transparent); }
 .site-card-dots { display: inline-flex; gap: 4px; flex-shrink: 0; }
 .site-card-dots i { width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--ui-text) 18%, transparent); }
 .site-card-address { flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: var(--ui-bg); color: var(--ui-text-toned); font: 12px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .site-card-address .iconify { flex-shrink: 0; width: 12px; height: 12px; color: var(--ui-success); }
 a.site-card-address:hover { color: var(--ui-text-highlighted); }
-.site-card-address.is-empty, .site-card-address.is-gone { color: var(--ui-text-dimmed); }
-.site-card-address.is-empty .iconify, .site-card-address.is-gone .iconify { color: var(--ui-text-dimmed); }
+.site-card-address.is-gone { color: var(--ui-text-dimmed); }
+.site-card-address.is-gone .iconify { color: var(--ui-text-dimmed); }
 .site-card-address.is-gone { text-decoration: line-through; }
 .site-card-badge { flex-shrink: 0; display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--ui-text-muted); background: color-mix(in srgb, var(--ui-text) 7%, transparent); }
 .site-card-badge i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .site-card-badge.is-active { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 12%, transparent); }
 .site-card-badge.is-active i { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-success) 22%, transparent); }
-.site-card-badge.is-staged { color: var(--ui-primary); background: color-mix(in srgb, var(--ui-primary) 12%, transparent); }
 .site-card-badge.is-taken_down { color: var(--ui-error); background: color-mix(in srgb, var(--ui-error) 12%, transparent); }
 .site-card-body { display: flex; align-items: center; gap: 12px; padding: 12px 12px 13px 14px; }
 .site-card-text { flex: 1; min-width: 0; display: grid; gap: 3px; }
@@ -127,7 +103,7 @@ a.site-card-address:hover { color: var(--ui-text-highlighted); }
 .site-card-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--ui-text-muted); }
 .site-card.is-soon .site-card-text small { color: var(--ui-warning); }
 .site-card-actions { flex-shrink: 0; display: inline-flex; align-items: center; gap: 2px; }
-.site-card:not(.is-active):not(.is-staged) .site-card-body { opacity: .7; }
+.site-card:not(.is-active) .site-card-body { opacity: .7; }
 /* How much of the seven-day lifetime is left, as a hairline along the bottom edge (as in the "Published" list). */
 .site-card-life { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; }
 .site-card-life i { display: block; height: 100%; background: color-mix(in srgb, var(--ui-success) 70%, transparent); }

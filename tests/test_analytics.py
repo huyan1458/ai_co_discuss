@@ -7,8 +7,9 @@ from time import time
 from unittest.mock import patch
 
 from backend.analytics import peak_concurrent, period
-from backend.analytics_issues import concurrency_series
+from backend.analytics_issues import concurrency_series, scheduler_failure_issue
 from backend.server import connect_db, destroy_expired_rooms
+from backend.texts import Text, save_text
 from tests.test_free_room import FreeRoomTests, HostRoomTests
 
 
@@ -246,6 +247,122 @@ class AnalyticsTests(HostRoomTests):
         self.assertEqual((section["ended"], group["chains"], group["dispatch_messages"], group["voided"]), (1, 1, 1, 1))
         self.assertEqual(group["voided_examples"], [{"room_id": self.room["id"], "message_id": dispatch}])
 
+    def scheduler_record(self, db, target, decision, context, questions=()):
+        """Write the persisted decision, context and per-question latency as the runner does."""
+        room, message, stamp = target
+        kind, label, confidence, applied = decision
+        record = db.execute("""INSERT INTO scheduler_decisions
+            (room_id,after_message_id,kind,label,confidence,applied,provider,created_at)
+            VALUES(?,?,?,?,?,?,'jev',?)""", (room, message, kind, label, confidence, applied, stamp)).lastrowid
+        if context is not None:
+            db.execute("INSERT INTO scheduler_decision_context VALUES(?,?)", (record, json.dumps(context)))
+        if questions:
+            db.execute("INSERT INTO scheduler_decision_details VALUES(?,?)", (record, json.dumps(questions)))
+        return record
+
+    def test_scheduler_groups_persisted_decisions_and_owner_overrides(self):
+        room = self.room["id"]
+        stopped = FreeRoomTests.say(self, "stop", to=["Codex", "Antigravity"])[1]["message"]["id"]
+        self.reserve_for("Codex")
+        self.reserve_for("Antigravity")
+        self.request(f"{self.path}/stop", {}, self.owner)
+        stamp, end = "2025-01-01T00:00:00+00:00", "2025-01-02T00:00:00+00:00"
+        route = {"model": "jev-latest", "mode": "guided", "prompt": 14, "threshold": .6, "wide_threshold": .8}
+        with closing(connect_db(self.database)) as db, db:
+            db.execute("INSERT INTO rooms(id,title,goal,created_at) VALUES('system','system','',?)", (stamp,))
+            db.execute("UPDATE room_directory SET system_kind='steward' WHERE room_id='system'")
+            withdrawn = self.metric_message(db, room, stamp, "user")
+            db.execute("INSERT INTO message_withdrawals VALUES(?,'retracted',unixepoch(?))", (withdrawn, stamp))
+            good = self.scheduler_record(db, (room, stopped, stamp), ("interjection", "applied", .9, 1), route,
+                                         [{"choice": "Codex", "duration_ms": 20}])
+            db.execute("INSERT INTO scheduler_feedback VALUES(?,'bad','','wrong target',?)", (good, stamp))
+            save_text(db, "decision", good, "label", Text("先请 {value1} 回应这条留言", value1="Codex"))
+            self.scheduler_record(db, (room, withdrawn, stamp), ("interjection", "applied", .9, 1), route)
+            self.scheduler_record(db, (room, 0, stamp), ("interjection", "timeout", None, 0),
+                                  {**route, "model_judgment": False})
+            self.scheduler_record(db, (room, 0, stamp), ("interjection", "wide fallback", .7, 0), route,
+                                  [{"choice": "__all__", "duration_ms": 40}])
+            self.scheduler_record(db, (room, 0, stamp), ("interjection", "host", .4, 0), {**route, "mode": "stable"},
+                                  [{"choice": "__host__"}])
+            self.scheduler_record(db, (room, 0, stamp), ("interjection", "goal fallback", .5, 1),
+                                  {**route, "scene": "goal", "threshold": .7},
+                                  [{"choice": "wait"}])
+            self.scheduler_record(db, (room, 0, stamp), ("interjection", "goal wakes host", .9, 1),
+                                  {**route, "scene": "goal", "threshold": .7}, [{"choice": "continue"}])
+            self.scheduler_record(db, (room, 0, stamp), ("round", "next", .95, 1), None,
+                                  [{"choice": "continue", "duration_ms": 100}, {"choice": "Codex", "duration_ms": 100}])
+            self.scheduler_record(db, (room, 0, end), ("interjection", "exclusive end", None, 0), route)
+            self.scheduler_record(db, ("system", 0, stamp), ("interjection", "system", None, 0), route)
+        report = self.report("&from=2025-01-01&to=2025-01-02")
+        self.assertIn("scheduler", report["scope"]["current_only"])
+        section = report["scheduler"]
+        summary = section["summary"]
+        self.assertEqual([summary[key] for key in ("calls", "applied", "failed", "low_confidence", "overridden")],
+                         [8, 5, 1, 2, 2])
+        outcomes = ("delegated", "to_host", "low_confidence", "failed")
+        self.assertEqual([summary[key] for key in outcomes], [3, 2, 2, 1])
+        for bucket in [summary, *section["groups"], *section["scenes"].values()]:
+            self.assertEqual(sum(bucket[key] for key in outcomes), bucket["calls"])
+        self.assertEqual(summary["duration_ms"], {"samples": 3, "p50": 40, "p90": 88, "max": 100, "approximate": False})
+        self.assertEqual(summary["feedback"], {"good": 0, "bad": 1})
+        self.assertEqual(summary["failed_examples"][0]["label"], "timeout")
+        self.assertEqual(summary["failed_examples"][0]["texts"], {})
+        self.assertIn({"decision_id": good, "room_id": room, "message_id": stopped,
+                       "label": "applied", "note": "wrong target",
+                       "texts": {"label": {"template": "先请 {value1} 回应这条留言",
+                                           "params": {"value1": "Codex"}}}}, summary["issue_examples"])
+        self.assertEqual({name: bucket["calls"] for name, bucket in section["scenes"].items()},
+                         {"route": 5, "goal": 2, "round": 1})
+        versions = {(group["scene"], group["mode"], group["prompt"]): group["calls"] for group in section["groups"]}
+        self.assertEqual(versions, {("route", "guided", 14): 4, ("route", "stable", 14): 1,
+                                    ("goal", "guided", 14): 2, ("round", "", None): 1})
+        self.assertTrue(any(group["model"] == "" and group["prompt"] is None for group in section["groups"]))
+        self.assertNotIn("scheduler_failure", {item["rule"] for item in report["issues"]})
+
+    def test_scheduler_does_not_attribute_stop_or_withdrawal_before_judgment(self):
+        room = self.room["id"]
+        stopped = FreeRoomTests.say(self, "stop", to=["Codex"])[1]["message"]["id"]
+        execution = self.reserve_for("Codex")[1]["id"]
+        self.request(f"{self.path}/stop", {}, self.owner)
+        before, stamp = "2025-01-01T00:00:00+00:00", "2025-01-01T01:00:00+00:00"
+        with closing(connect_db(self.database)) as db, db:
+            db.execute("UPDATE member_executions SET finished_at=unixepoch(?) WHERE id=?", (before, execution))
+            withdrawn = self.metric_message(db, room, before, "user")
+            db.execute("INSERT INTO message_withdrawals VALUES(?,'rewound',unixepoch(?))", (withdrawn, before))
+            for message in (stopped, withdrawn):
+                self.scheduler_record(db, (room, message, stamp), ("interjection", "applied", .9, 1), {"scene": "goal"})
+        summary = self.report("&from=2025-01-01&to=2025-01-02")["scheduler"]["summary"]
+        self.assertEqual((summary["applied"], summary["overridden"]), (2, 0))
+
+    def test_scheduler_failure_issue_thresholds_and_links(self):
+        stamp, before = "2025-01-02T00:00:00+00:00", "2025-01-01T00:00:00+00:00"
+        start = int(datetime.fromisoformat(stamp).timestamp())
+        previous = int(datetime.fromisoformat(before).timestamp())
+        room = self.room["id"]
+        with closing(connect_db(self.database)) as db, db:
+            message = self.metric_message(db, room, stamp, "user")
+            failure = ("interjection", "timeout", None, 0)
+            prior = ("interjection", "no model judgment", .8, 0)
+            self.scheduler_record(db, (room, message, before), prior, {"model_judgment": False})
+            previous_corrupt = self.scheduler_record(db, (room, message, before), prior, None)
+            db.execute("INSERT INTO scheduler_decision_context VALUES(?,'{')", (previous_corrupt,))
+            for context, detail in (("{", "["), ("[]", "{}"), ('{"scene":[],"prompt":{}}', '[{"choices":4}]')):
+                sample = self.scheduler_record(db, (room, message, stamp), failure, None)
+                db.execute("INSERT INTO scheduler_decision_context VALUES(?,?)", (sample, context))
+                db.execute("INSERT INTO scheduler_decision_details VALUES(?,?)", (sample, detail))
+                save_text(db, "decision", sample, "label", Text("没有模型判断：{value1}", value1="timeout"))
+            for _ in range(27):
+                self.scheduler_record(db, (room, message, stamp), ("interjection", "host", .9, 0), None)
+            for count, total, level in [(2, 2, None), (3, 61, None), (3, 60, "normal"), (3, 30, "high"), (6, 200, "high")]:
+                result = scheduler_failure_issue(db, {"failed": count, "calls": total, "failed_examples": []}, previous, start)
+                self.assertEqual(result["level"] if result else None, level)
+        report = self.report("&from=2025-01-02&to=2025-01-03")
+        issue = next(item for item in report["issues"] if item["rule"] == "scheduler_failure")
+        self.assertEqual((issue["count"], issue["previous"], issue["total"], issue["level"]), (3, 1, 30, "high"))
+        self.assertEqual({(item["room_id"], item["message_id"]) for item in issue["examples"]}, {(room, message)})
+        self.assertEqual(issue["examples"], report["scheduler"]["summary"]["failed_examples"])
+        self.assertTrue(all(item["texts"]["label"]["params"] == {"value1": "timeout"} for item in issue["examples"]))
+
     def test_live_view_lists_running_and_failed_work(self):
         """The live view shows who runs now and a failed request as waiting for the owner, minute by minute."""
         FreeRoomTests.say(self, "一", to=["Codex"])
@@ -399,6 +516,30 @@ class AnalyticsTests(HostRoomTests):
                         limited, = [item for item in self.report()["issues"] if item["rule"] == "stall"]
                     self.assertEqual(len(limited["events"]), 1)
                     self.assertFalse(limited["events"][0]["suspected"])
+
+    def test_rolling_24h_spans_midnight_and_compares_prior_24h(self):
+        """`range=24h` uses exact [now-24h, now) and [now-48h, now-24h) windows and keeps daily sums consistent."""
+        now = int(datetime(2026, 11, 30, 1, 30, tzinfo=timezone.utc).timestamp())
+        dates, (previous, start, end) = period({"tz": "UTC", "range": "24h"}, now)
+        self.assertEqual((previous, start, end), (now - 2 * 86400, now - 86400, now))
+        self.assertEqual((dates["start_at"], dates["end_at"], dates["previous_start_at"], dates["previous_end_at"]),
+                         (now - 86400, now, now - 2 * 86400, now - 86400))
+        with closing(connect_db(self.database)) as db, db:
+            # 25h ago (prior 24h), 5h ago (previous calendar day, inside 24h), 30m ago (today, inside 24h)
+            for label, offset, duration in (("prior", -25 * 3600, 120), ("prev-day", -5 * 3600, 180), ("today", -1800, 60)):
+                db.execute("""INSERT INTO member_executions(room_id,member_id,client_id,status,created_at,finished_at,model)
+                    SELECT room_id,id,?,'completed',?,?,'M' FROM room_members WHERE room_id=? AND name='Claude'""",
+                           (label, now + offset, now + offset + duration, self.room["id"]))
+        with patch("backend.server.time.time", return_value=now):
+            report = self.report("&range=24h")
+        self.assertEqual(report["time"]["execution_seconds"], 240)
+        self.assertEqual(report["previous"]["execution_seconds"], 120)
+        self.assertEqual(len(report["time"]["concurrency"]["points"]), 24)
+        self.assertEqual(report["time"]["concurrency"]["step"], 3600)
+        days = report["overview"]["daily"]
+        self.assertEqual([d["date"] for d in days], ["2026-11-29", "2026-11-30"])
+        self.assertEqual([d["execution_seconds"] for d in days], [180, 60])
+        self.assertEqual(sum(d["execution_seconds"] for d in days), report["time"]["execution_seconds"])
 
     def test_dst_and_concurrency(self):
         instant = datetime(2026, 3, 8, 12, tzinfo=timezone.utc).timestamp()

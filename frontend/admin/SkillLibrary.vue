@@ -11,6 +11,9 @@ import { t } from '../i18n.js';
 const { state, notify, refreshed } = inject("panel");
 const skills = ref([]), over = ref(false), importing = ref(""), removing = ref(null);
 const prompt = ref({ open: false, text: "", saved: "", saving: false });
+let prompt_loaded = false;
+let prompt_read = 0;
+let prompt_edit = 0;
 
 async function load() {
   try { skills.value = await call("skill-library"); } catch (failure) { notify("error", failure.message); }
@@ -79,13 +82,24 @@ async function remove() {
 
 async function open_prompt() {
   prompt.value.open = !prompt.value.open;
-  if (prompt.value.open && !prompt.value.saved) {
-    try { const { text } = await call("hosted-prompt"); prompt.value.text = text; prompt.value.saved = text; } catch (failure) { notify("error", failure.message); }
-  }
+  if (!prompt.value.open || prompt.value.saving) return;
+  const seq = ++prompt_read;
+  const edit = prompt_edit;
+  const dirty = prompt.value.text !== prompt.value.saved;
+  try {
+    const { text } = await call("hosted-prompt");
+    if (seq !== prompt_read) return;
+    if (!dirty && edit === prompt_edit) prompt.value.text = text;
+    prompt.value.saved = text;
+    prompt_loaded = true;
+  } catch (failure) { if (seq === prompt_read && !prompt_loaded) notify("error", failure.message); }
 }
 async function save_prompt() {
+  if (prompt.value.saving) return;
+  const text = prompt.value.text;
+  prompt_read += 1;
   prompt.value.saving = true;
-  try { await call("hosted-prompt", { text: prompt.value.text }); prompt.value.saved = prompt.value.text; notify("info", t('默认系统提示词已保存，之后初始化的账号会用它')); }
+  try { await call("hosted-prompt", { text }); prompt.value.saved = text; prompt_loaded = true; notify("info", t('默认系统提示词已保存，之后初始化的账号会用它')); }
   catch (failure) { notify("error", failure.message); }
   finally { prompt.value.saving = false; }
 }
@@ -110,7 +124,7 @@ const size = (bytes) => (bytes > 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` 
         <strong>{{ t('新账号的默认系统提示词') }}</strong><small>{{ t('初始化 AI 环境时，账号还没有系统提示词就用这一份；不会用你自己的') }}</small>
         <UIcon :name="prompt.open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" /></button>
       <template v-if="prompt.open">
-        <textarea v-model="prompt.text" class="panel-input library-area" spellcheck="false" />
+        <textarea v-model="prompt.text" @input="prompt_edit++" class="panel-input library-area" spellcheck="false" />
         <div class="library-actions"><button type="button" class="panel-button is-primary is-small" :disabled="prompt.text === prompt.saved || prompt.saving" @click="save_prompt">{{ t('保存') }}</button></div>
       </template>
     </div>

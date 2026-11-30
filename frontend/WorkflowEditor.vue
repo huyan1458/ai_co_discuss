@@ -7,10 +7,11 @@
  * file view (SkillFiles, as for an expert's skills) shows SKILL.md first and leads to the folder's list, where a saved
  * workflow's files are viewed, edited, created and deleted one at a time, outside the workflow's save.
  */
-import { computed, inject, nextTick, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import SkillFiles from "./SkillFiles.vue";
 import { use_workflow_library } from "./workflow-library.js";
 import { t } from "./i18n.js";
+import { create_latest_guard } from "./latest-guard.js";
 
 const workflow = defineModel("workflow", { type: Object, required: true });
 // An import's commands run on this computer when an API member calls them, so they are kept only once the user allows them.
@@ -35,6 +36,10 @@ const SKILL_FILE = "SKILL.md";
 // The panel's place in the shared file view (SkillFiles): SKILL.md first.
 const location = ref(SKILL_FILE);
 const library = use_workflow_library();
+const drafts = computed(() => library.reference_drafts_for(props.sub ? workflow.value.id : ""));
+const file_reads = create_latest_guard();
+let unmounted = false;
+onBeforeUnmount(() => { unmounted = true; file_reads.invalidate_all(); });
 // A saved part's files are read and written one at a time through the local service, like an expert's skills; an
 // unsaved workflow or sub-workflow shows the files it was opened with, read-only until it is saved.
 const disk_files = ref(null);
@@ -52,9 +57,12 @@ function file_request(action, input = {}) {
 }
 
 async function load_files() {
-  if (!props.saved) { disk_files.value = null; return; }
-  try { disk_files.value = (await file_request("files")).files; }
-  catch { disk_files.value = null; }
+  if (!props.saved || unmounted) return;
+  const token = file_reads.next();
+  try {
+    const result = await file_request("files");
+    if (file_reads.is_current(token)) disk_files.value = result.files;
+  } catch { /* Retain the last successful list. */ }
 }
 
 /** A write moves the workflow's revision; one made on the revision this page holds keeps the page's save going. */
@@ -64,8 +72,19 @@ function follow_revision(result) {
 }
 
 async function file_change(action, input) {
-  try { follow_revision(await file_request(action, input)); }
-  catch (error) {
+  const key = library.saved_key.value;
+  try {
+    const result = await file_request(action, input);
+    file_reads.invalidate();
+    library.invalidate_saved(key);
+    if (key === library.saved_key.value) follow_revision(result);
+    if (!unmounted && disk_files.value) {
+      const previous = disk_files.value.find((file) => file.path === input.path);
+      const files = disk_files.value.filter((file) => file.path !== input.path);
+      if (!result.deleted) files.push({ ...previous, path: input.path, text: input.text, digest: result.digest });
+      disk_files.value = files;
+    }
+  } catch (error) {
     bridge.notify(error.code === "file_changed" ? "warning" : "error", error.message);
     if (error.code === "file_changed") load_files();
     throw error;
@@ -108,7 +127,7 @@ watch([source, () => workflow.value.skill], () => nextTick(fit_source));
       <UButton v-if="!readonly && location === SKILL_FILE" :icon="editing ? 'i-lucide-eye' : 'i-lucide-pencil'" :label="editing ? t('预览') : t('编辑')" size="xs" color="neutral" variant="soft"
         @click="editing ? (editing = false) : edit()" />
     </header>
-    <SkillFiles v-model:location="location" class="workflow-skill-files" :files="files" :special="[SKILL_FILE]" :readonly="readonly || !live"
+    <SkillFiles v-model:location="location" :drafts="drafts" class="workflow-skill-files" :files="files" :special="[SKILL_FILE]" :readonly="readonly || !live"
       :readonly-note="readonly ? t('只读项目目录中的工作流不可修改') : t('保存工作流后可在这里修改')" :save="save_file" :remove="remove_file"
       :removable="(entry) => !entry.directory && entry.path !== SKILL_FILE && !entry.locked" :create="create_file">
       <template #special>

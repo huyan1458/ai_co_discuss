@@ -1,3 +1,7 @@
+<script>
+const recent_events = new Map();
+</script>
+
 <script setup>
 import { t } from './i18n.js';
 /**
@@ -8,11 +12,13 @@ import { t } from './i18n.js';
  * look inside the AI software: the execution waterfall shows phases. Owner only.
  */
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { cache_scope } from "./latest-guard.js";
 import { EVENT_GROUPS, EXECUTION_STATUS, PURPOSES, REQUEST_STATUS, event_entities, event_text, state_at } from "./timeline-model.js";
 
 const emit = defineEmits(["detail"]);
 const { view, bridge } = inject("discussion");
 const room_id = computed(() => view.value.room?.id);
+const cache_key = computed(() => JSON.stringify([cache_scope(view.value), room_id.value, Boolean(view.value.access?.can_manage)]));
 const events = ref([]);
 const members = ref({});
 const more = ref(false);
@@ -23,6 +29,8 @@ let selected_trigger = null;
 const filter = ref("");
 const reading = ref(false);
 let read_version = 0;
+const EVENT_PAGE_SIZE = 500;
+let follow_up = false, has_snapshot = false;
 onBeforeUnmount(() => { read_version++; });
 
 // Paging cursors are event ids; rows are shown by arrival time (`at`), since a write is stored after its effects.
@@ -32,32 +40,59 @@ const by_time = (left, right) => left.at - right.at || left.id - right.id;
 /** Read the newest page, or older (`before`) or newer (`after`) records, and merge them in time order. */
 async function load(mode = "reset") {
   const id = room_id.value;
-  if (!id || (reading.value && mode !== "reset")) return;
-  const version = ++read_version;
+  if (!id) return;
+  if (reading.value && mode !== "reset") {
+    if (mode === "newer") follow_up = true;
+    return;
+  }
+  const version = ++read_version, key = cache_key.value;
   const list = events.value;
-  const query = mode === "older" && list.length ? `?before=${cursor.first}` : mode === "newer" && list.length ? `?after=${cursor.last}` : "";
+  const query = mode === "older" && list.length ? `?before=${cursor.first}` : mode === "newer" && cursor.last ? `?after=${cursor.last}` : "";
   reading.value = true;
   try {
     const result = await bridge.request(`/api/rooms/${id}/events${query}`);
-    if (version !== read_version || id !== room_id.value) return;
+    if (version !== read_version || key !== cache_key.value) return;
     // Every room change asks for newer records; when there are none, keep the lists so the rows are not rebuilt.
-    if (mode === "newer" && !result.events.length) { error.value = ""; return; }
+    if (mode === "newer" && !result.events.length && result.last_id === cursor.last && has_snapshot) {
+      error.value = ""; return;
+    }
     members.value = result.members;
     if (mode === "reset" || !list.length) Object.assign(cursor, { first: result.first_id, last: result.last_id });
     else if (mode === "older") cursor.first = result.first_id || cursor.first;
     else cursor.last = Math.max(cursor.last, result.last_id);
-    if (mode !== "newer") more.value = result.more;
-    events.value = mode === "reset" ? result.events : [...list, ...result.events].sort(by_time);
+    if (mode !== "newer" || !query) more.value = result.more;
+    events.value = mode === "reset" ? result.events : [...new Map([...list, ...result.events].map((event) => [event.id, event])).values()].sort(by_time);
+    has_snapshot = true;
+    if (mode === "newer" && result.events.length === EVENT_PAGE_SIZE) follow_up = true;
+    if (mode !== "older") {
+      const recent = [...events.value].sort((left, right) => left.id - right.id).slice(-EVENT_PAGE_SIZE).sort(by_time);
+      recent_events.set(key, { events: recent, members: members.value, first: recent.length ? Math.min(...recent.map((event) => event.id)) : 0,
+        last: cursor.last, more: more.value || events.value.length > recent.length });
+    }
     error.value = "";
   } catch (failure) {
-    if (version === read_version) error.value = t('读取事件记录失败：{value1}', { value1: failure.message });
+    if (version === read_version && key === cache_key.value && (mode !== "newer" || !has_snapshot)) error.value = t('读取事件记录失败：{value1}', { value1: failure.message });
   } finally {
-    if (version === read_version) reading.value = false;
+    if (version === read_version && key === cache_key.value) {
+      reading.value = false;
+      if (follow_up) { follow_up = false; load("newer"); }
+    }
   }
 }
-watch(room_id, () => { events.value = []; selected.value = null; filter.value = ""; error.value = ""; load(); }, { immediate: true });
-// Every room change shows in the room view, so read what is new then instead of polling.
-watch(() => view.value.room, (room, previous) => { if (room?.id && room.id === previous?.id && events.value.length) load("newer"); });
+watch(cache_key, (key) => {
+  read_version++;
+  reading.value = follow_up = false;
+  const cached = recent_events.get(key);
+  has_snapshot = Boolean(cached);
+  events.value = cached?.events || [];
+  members.value = cached?.members || {};
+  more.value = cached?.more || false;
+  Object.assign(cursor, { first: cached?.first || 0, last: cached?.last || 0 });
+  selected.value = null; filter.value = ""; error.value = "";
+  load(cached ? "newer" : "reset");
+}, { immediate: true });
+// If a read is under way, remember this update and catch up once it finishes.
+watch(() => view.value.room, (room, previous) => { if (room?.id && room.id === previous?.id) load("newer"); });
 
 const name = (id) => (id && members.value[String(id)] ? bridge.display_name(members.value[String(id)]) : id ? t('成员 {value1}', { value1: id }) : "");
 const clock = (ms) => new Date(ms).toLocaleTimeString("zh-CN", { hour12: false }) + `.${String(ms % 1000).padStart(3, "0")}`;
@@ -131,7 +166,7 @@ function on_key(event) {
           <span class="ev-filter-slot"><button v-if="filter" type="button" class="ev-chip is-active" @click="filter = ''">{{ t('只看 {value1} ✕', { value1: entity_label(filter) }) }}</button></span>
           <UButton :label="t('加载更早')" color="neutral" variant="link" size="xs" :disabled="!more || Boolean(filter)" :loading="reading" @click="load('older')" />
         </header>
-        <div v-if="reading && !events.length" class="ev-rows" role="status" :aria-label="t('正在读取事件记录')"><div v-for="row in 8" :key="row" class="ev-row"><USkeleton class="h-5 w-14" /><USkeleton class="h-5 w-8" /><USkeleton class="h-5 w-2/3" /></div></div>
+        <div v-if="reading && !has_snapshot" class="ev-rows" role="status" :aria-label="t('正在读取事件记录')"><div v-for="row in 8" :key="row" class="ev-row"><USkeleton class="h-5 w-14" /><USkeleton class="h-5 w-8" /><USkeleton class="h-5 w-2/3" /></div></div>
         <p v-else-if="error" role="alert" class="fine-print ev-error">{{ error }}<UButton :label="t('重试')" color="neutral" variant="link" size="xs" :loading="reading" @click="load()" /></p>
         <p v-else-if="!events.length" class="fine-print ev-error">{{ t('还没有事件记录。此功能上线前的历史没有记录。') }}</p>
         <ol v-if="events.length" class="ev-rows" role="listbox" :aria-label="t('事件')">

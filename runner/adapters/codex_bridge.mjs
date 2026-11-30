@@ -297,7 +297,9 @@ async function start(task) {
 async function start_turn(input) {
   const task = task_options;
   const started = await request('turn/start', { threadId: thread_id, input,
-    ...(task.model ? { model: task.model } : {}), ...(task.effort ? { effort: task.effort } : {}) });
+    ...(task.model ? { model: task.model } : {}), ...(task.effort ? { effort: task.effort } : {}),
+    // A card overrides only its own turns; clearing it then inherits the thread's native setting again.
+    ...(task.service_tier ? { serviceTierForTurn: task.service_tier } : {}) });
   turn_id = started.turn.id;
   emit({ type: 'codiscuss.turn', thread_id, turn_id, rollout_path });
   for (const { text, id } of queued_steers.splice(0)) await steer(text, id);

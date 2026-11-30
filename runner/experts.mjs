@@ -8,7 +8,7 @@ import { expert_disk_key, expert_skills, parse_markdown, serialize_markdown } fr
 
 const ID = /^[a-zA-Z0-9_]{1,16}$/;
 // Project access is a member's setting in a room (the user or host gives it), never part of an expert's definition.
-const FIELDS = ['label', 'description', 'model', 'effort'];
+const FIELDS = ['label', 'description', 'model', 'effort', 'service_tier'];
 
 function checked(...paths) {
   for (const path of paths) {

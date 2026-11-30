@@ -1,3 +1,7 @@
+<script>
+const recent_timelines = new Map();
+</script>
+
 <script setup>
 import { t, locale } from './i18n.js';
 /**
@@ -15,6 +19,7 @@ import { t, locale } from './i18n.js';
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import { FOLD_GAP_MS, FOLLOW_AT, PHASE_KINDS, add_user_turns, has_phase_detail, is_user_row, PHASE_LABELS, STATE_LABELS, WAIT_WARN_MS, axis_ticks, execution_log, format_duration, handoff_lines, notes_between,
   pan_window, replay_follow_window, row_breakdown, row_status, snapshot_at, step_follow_window, task_digest, timeline_axis, timeline_rows, timeline_segments, recent_window, task_overview, requested_at, view_axis, zoom_window } from "./timeline-model.js";
+import { cache_scope } from "./latest-guard.js";
 import RealtimeView from "./RealtimeView.vue";
 import { touch_zoom } from "./touch-zoom.js";
 import ExecutionDiagnostics from "./ExecutionDiagnostics.vue";
@@ -63,6 +68,7 @@ let last_auto_top = null;
 let auto_scroll_until = 0;
 let size_observer = null;
 const room_id = computed(() => view.value.room?.id);
+const cache_key = computed(() => JSON.stringify([cache_scope(view.value), room_id.value, Boolean(view.value.share)]));
 const executions = ref(new Map());
 const limits = ref(null);
 // Whether the site has executions older than the oldest one read (`before` pages reach back to the first).
@@ -115,7 +121,7 @@ function adopt(item) {
   return known ? { ...item, segments: known } : { ...item, segments: [], segments_pending: true };
 }
 let phase_wanted = new Set();
-let phase_timer = 0;
+let phase_timer = 0, phase_generation = 0;
 // Phases are asked for in batches of at most this many executions, a moment after the rows that want them show.
 const PHASE_BATCH = 200;
 const PHASE_WAIT_MS = 40;
@@ -130,13 +136,13 @@ function want_phases(ids) {
 }
 async function read_phases() {
   phase_timer = 0;
-  const room = room_id.value;
+  const room = room_id.value, key = cache_key.value, generation = phase_generation;
   const ids = [...phase_wanted].slice(0, PHASE_BATCH);
   for (const id of ids) phase_wanted.delete(id);
   if (!room || !ids.length) return;
   try {
     const { segments } = await bridge.request(`/api/rooms/${room}/timeline/segments?ids=${ids.join(",")}`);
-    if (room !== room_id.value) return;
+    if (generation !== phase_generation || key !== cache_key.value) return;
     const next = new Map(executions.value);
     for (const [id, list] of Object.entries(segments)) {
       const phases = list.map(([phase, tool, start_ms, end_ms]) => ({ phase, tool, start_ms, end_ms }));
@@ -172,11 +178,11 @@ function observe_rows() {
   }, { rootMargin: PHASE_MARGIN });
   for (const node of wf_element.value.querySelectorAll(".wf-label[data-row]")) phase_observer.observe(node);
 }
-onBeforeUnmount(() => { phase_observer?.disconnect(); clearTimeout(phase_timer); });
+onBeforeUnmount(() => { phase_generation++; phase_observer?.disconnect(); clearTimeout(phase_timer); });
 
 /** Read the timeline: in full when asked or due, else only executions still running or ended since the last read. */
 async function load(full = false) {
-  const id = room_id.value;
+  const id = room_id.value, key = cache_key.value;
   if (!id) return;
   // A read asked for while another is in flight runs once that one ends, so a room switch is never dropped.
   if (reading.value && reading_room === id) { reload = reload === "full" || full ? "full" : "next"; return; }
@@ -186,7 +192,7 @@ async function load(full = false) {
   const after = full || !last_read || Date.now() - last_full >= FULL_REFRESH_MS ? 0 : last_read - OVERLAP_SECONDS;
   try {
     const result = await bridge.request(timeline_path(id, after ? `after=${after}` : ""));
-    if (version !== read_version || id !== room_id.value) return;
+    if (version !== read_version || key !== cache_key.value) return;
     const next = after ? new Map(executions.value) : new Map();
     for (const item of result.executions) next.set(`${item.source}:${item.id}`, adopt(item));
     // A full read rereads only the latest page; older pages already read stay, and so does what is known beyond them.
@@ -200,9 +206,10 @@ async function load(full = false) {
     read_at.value = Date.now();
     now.value = Date.now();
     if (!after) last_full = Date.now();
+    save_recent_timeline(key);
     error.value = "";
   } catch (failure) {
-    if (version === read_version) error.value = t('读取执行记录失败：{value1}', { value1: failure.message });
+    if (version === read_version && key === cache_key.value && !limits.value) error.value = t('读取执行记录失败：{value1}', { value1: failure.message });
   } finally {
     if (version === read_version) {
       reading.value = false;
@@ -213,23 +220,30 @@ async function load(full = false) {
   }
 }
 
+function save_recent_timeline(key) {
+  const recent = [...executions.value].sort(([, left], [, right]) => left.id - right.id).slice(-limits.value.execution_limit);
+  recent_timelines.set(key, { executions: new Map(recent), limits: limits.value, last_read, last_full,
+    earlier: earlier.value || executions.value.size > recent.length });
+}
+
 /** Read the page of executions older than the oldest one read, then show that many more rows. */
 async function load_earlier() {
-  const id = room_id.value;
+  const id = room_id.value, key = cache_key.value, generation = phase_generation;
+  const active = () => key === cache_key.value && generation === phase_generation;
   const oldest = Math.min(...[...executions.value.values()].map((item) => item.id));
   if (!id || !Number.isFinite(oldest) || loading_earlier.value) return;
   loading_earlier.value = true;
   try {
     const result = await bridge.request(timeline_path(id, `before=${oldest}`));
-    if (id !== room_id.value) return;
+    if (!active()) return;
     const next = new Map(executions.value);
     for (const item of result.executions) next.set(`${item.source}:${item.id}`, adopt(item));
     executions.value = next;
     earlier.value = Boolean(result.earlier);
   } catch (failure) {
-    bridge.notify("error", t('读取执行记录失败：{value1}', { value1: failure.message }));
+    if (active()) bridge.notify("error", t('读取执行记录失败：{value1}', { value1: failure.message }));
   } finally {
-    loading_earlier.value = false;
+    if (active()) loading_earlier.value = false;
   }
 }
 const loading_earlier = ref(false);
@@ -242,13 +256,19 @@ watch(running, (live) => {
   if (!live) return;
   refresh_timer = setInterval(() => { if (!document.hidden) load(); }, LIVE_REFRESH_MS);
 }, { immediate: true });
-watch(room_id, () => {
-  executions.value = new Map(); limits.value = null; earlier.value = false; collapsed.value = new Set(); note_texts.value = new Map(); opened.value = "";
+watch(cache_key, (key) => {
+  read_version++; phase_generation++;
+  const saved = recent_timelines.get(key);
+  executions.value = saved?.executions || new Map(); limits.value = saved?.limits || null; earlier.value = saved?.earlier || false;
+  collapsed.value = new Set(); note_texts.value = new Map(); opened.value = "";
   phase_cache.clear(); phase_wanted = new Set(); near_rows.value = new Set();
-  last_read = 0;
+  for (const item of executions.value.values()) if (!item.segments_pending && item.state !== "running") phase_cache.set(item.id, item.segments);
+  last_read = saved?.last_read || 0;
+  last_full = saved?.last_full || 0;
   error.value = "";
+  reading.value = loading_earlier.value = false;
   reload = "";
-  load(true);
+  load(!saved);
 }, { immediate: true });
 // A new execution, an answer or a failure changes the room; read at once instead of waiting for the next tick.
 watch(() => view.value.room, (room, previous) => { if (room?.id && room.id === previous?.id) load(); });
@@ -418,39 +438,43 @@ const tasks = computed(() => view_mode.value === "tasks" ? task_overview(segment
 const truncated = computed(() => earlier.value);
 /** Show more of the timeline: rows already read first, then the next page from the site. */
 async function show_earlier() {
+  const generation = phase_generation;
   if (earlier_count.value < WINDOW_STEP && earlier.value) await load_earlier();
-  window_count.value += WINDOW_STEP;
+  if (generation === phase_generation) window_count.value += WINDOW_STEP;
 }
 /**
  * Read every remaining page back to the room's first execution (#8102). The pages are gathered first
  * and put in at once: put in one by one, each redrew every row, and 600 executions took 18 seconds.
  */
 async function read_all() {
-  const id = room_id.value;
+  const id = room_id.value, key = cache_key.value, generation = phase_generation;
+  const active = () => key === cache_key.value && generation === phase_generation;
   if (!id || loading_earlier.value || !earlier.value) return;
   loading_earlier.value = true;
-  const gathered = new Map(executions.value);
+  const gathered = new Map();
+  let oldest = Math.min(...[...executions.value.values()].map((item) => item.id));
   let more = earlier.value;
   try {
     while (more) {
-      const oldest = Math.min(...[...gathered.values()].map((item) => item.id));
       const result = await bridge.request(timeline_path(id, `before=${oldest}`));
-      if (id !== room_id.value) return;
+      if (!active()) return;
       for (const item of result.executions) gathered.set(`${item.source}:${item.id}`, adopt(item));
       more = Boolean(result.earlier) && result.executions.length > 0;
+      oldest = Math.min(oldest, ...result.executions.map((item) => item.id));
     }
-    executions.value = gathered;
+    executions.value = new Map([...gathered, ...executions.value]);
     earlier.value = false;
   } catch (failure) {
-    bridge.notify("error", t('读取执行记录失败：{value1}', { value1: failure.message }));
+    if (active()) bridge.notify("error", t('读取执行记录失败：{value1}', { value1: failure.message }));
   } finally {
-    loading_earlier.value = false;
+    if (active()) loading_earlier.value = false;
   }
 }
 /** Show every execution on the timeline, reading the rest first. */
 async function show_all() {
+  const generation = phase_generation;
   await read_all();
-  window_count.value = Infinity;
+  if (generation === phase_generation) window_count.value = Infinity;
 }
 const partial = (task) => !task.opened && truncated.value;
 /** A task is named by the message that opened it; a short one ("全部同意", "继续") also shows the answer it got. */
@@ -789,8 +813,29 @@ const HOVER_OPEN_MS = 120;
  */
 const DWELL_MS = 300;
 const AIM_WAIT_MS = 180;
+const HOVER_DIR_THRESHOLD = 6;
 let hover_timer = 0;
 let shown_at = 0;
+let hover_dir = null;
+let hover_anchor_x = null;
+let hover_pointer_x = null;
+/** Track horizontal travel direction with hysteresis so the detail card trails behind scanning across bars or blocks. */
+function track_hover_direction(event) {
+  if (typeof event?.clientX !== "number") return;
+  if (detail_element.value?.contains(event.target)) return;
+  const x = event.clientX;
+  hover_pointer_x = x;
+  if (hover_anchor_x === null) { hover_anchor_x = x; return; }
+  const delta = x - hover_anchor_x;
+  if (delta >= HOVER_DIR_THRESHOLD) { hover_dir = "right"; hover_anchor_x = x; }
+  else if (delta <= -HOVER_DIR_THRESHOLD) { hover_dir = "left"; hover_anchor_x = x; }
+  else if ((hover_dir === "right" && delta > 0) || (hover_dir === "left" && delta < 0)) { hover_anchor_x = x; }
+}
+function reset_hover_direction() {
+  hover_dir = null;
+  hover_anchor_x = null;
+  hover_pointer_x = null;
+}
 /** Text being selected (a button held) or selected inside the card: the user is reading or copying it. */
 function card_held(event) {
   if (event?.buttons) return true;
@@ -799,6 +844,7 @@ function card_held(event) {
 }
 function hover_open(row, event, piece = null) {
   if (!hovering()) return;
+  track_hover_direction(event);
   if (opened.value && card_held(event)) return;
   clearTimeout(hover_timer);
   if (opened.value === row.key && (selected.value?.id || "") === (piece ? piece_id(row, piece) : "")) return;
@@ -820,6 +866,7 @@ onBeforeUnmount(() => clearTimeout(hover_timer));
 function open_row(row, event, piece = null) {
   // The click or tap that ends a pinch or a pan opens nothing.
   if (pan_moved || gesture.moved()) return;
+  track_hover_direction(event);
   const id = piece ? piece_id(row, piece) : "";
   if (hovering()) { clearTimeout(hover_timer); if (opened.value !== row.key || (selected.value?.id || "") !== id) show_detail(row, event.currentTarget, piece); return; }
   if (opened.value === row.key && (selected.value?.id || "") === id) { opened.value = ""; return; }
@@ -850,21 +897,30 @@ function show_detail(row, target, piece) {
   if (compact.value) return;
   // Anchored within the card (it scrolls with the page, so the anchor stays put) and never over the name column, so the
   // pointer can run down the names from one execution to the next (2026-11-21): beside a name, level with it, or under
-  // a bar piece.
+  // a bar piece. For bars and realtime blocks, align behind the pointer's horizontal travel (left when moving right,
+  // right when moving left) so upcoming targets stay uncovered while keeping the card fixed once opened.
   const box = target.getBoundingClientRect();
   const card = wf_element.value.getBoundingClientRect();
   const names_end = (wf_element.value.querySelector(".wf-label")?.getBoundingClientRect().right ?? card.left) - card.left + 4;
-  const width = Math.min(DETAIL_WIDTH_PX, card.width - names_end - 8);
-  const beside = target.classList.contains("wf-names");
+  const left_limit = Math.max(DETAIL_MARGIN_PX, names_end);
   const right_limit = card.width - DETAIL_MARGIN_PX;
+  const width = Math.min(DETAIL_WIDTH_PX, right_limit - left_limit);
+  const beside = target.classList.contains("wf-names");
   const start = box.left - card.left;
-  const left = start + width <= right_limit ? start : box.right - card.left - width;
+  const anchor_x = typeof hover_pointer_x === "number" ? Math.min(box.right, Math.max(box.left, hover_pointer_x)) - card.left : start;
+  const left = beside
+    ? left_limit
+    : hover_dir === "right"
+      ? anchor_x - width
+      : hover_dir === "left"
+        ? anchor_x
+        : (start + width <= right_limit ? start : box.right - card.left - width);
   const band = visible_band(wf_element.value);
   const below = band.bottom - box.bottom - 4;
   const above = box.top - 4 - band.top;
   const flip = !beside && below < Math.min(window.innerHeight * 0.7, 600) && above > below;
   const top = beside ? box.top : flip ? box.top - 4 : box.bottom + 4;
-  detail_anchor.value = { width, top: top - card.top, left: Math.max(names_end, Math.min(left, right_limit - width)),
+  detail_anchor.value = { width, top: top - card.top, left: Math.max(left_limit, Math.min(left, right_limit - width)),
     flip, max_height: beside ? Math.max(DETAIL_MIN_HEIGHT_PX, band.bottom - top) : Math.max(0, flip ? above : below) };
   if (beside) nextTick(() => keep_in_window(box, beside));
 }
@@ -990,10 +1046,11 @@ function row_label(row) {
 
 /** Read an execution's note texts once a hover needs them; read again when more notes arrived since. */
 async function note_texts_for(row) {
-  const id = row.item.id;
+  const id = row.item.id, generation = phase_generation;
   if (row.item.source !== "free" || !row.notes.length || (note_texts.value.get(id)?.length || 0) >= row.notes.length) return;
   try {
     const { notes } = await bridge.request(`/api/rooms/${room_id.value}/executions/${id}/notes`);
+    if (generation !== phase_generation || notes.length < (note_texts.value.get(id)?.length || 0)) return;
     note_texts.value = new Map(note_texts.value).set(id, notes.map((note) => note.text));
   } catch { /* The card says the notes could not be read. */ }
 }
@@ -1040,7 +1097,8 @@ const selected_notes = computed(() => {
   <section ref="section_element" class="merged-section execution-timeline" :aria-label="t('执行时间线')">
     <div v-if="!compact" class="page-heading"><div><h2>{{ t('执行时间线') }}</h2><p>{{ t('每次执行的时间花在哪、谁在等谁；点名字看详情。') }}</p></div></div>
     <div ref="wf_element" class="wf" :class="{ 'is-compact': compact }"
-      :style="{ '--wf-depth-px': `${compact ? COMPACT_DEPTH_PX : DEPTH_PX}px`, '--wf-controls-h': replaying && !overview ? `${controls_height}px` : '0px' }">
+      :style="{ '--wf-depth-px': `${compact ? COMPACT_DEPTH_PX : DEPTH_PX}px`, '--wf-controls-h': replaying && !overview ? `${controls_height}px` : '0px' }"
+      @mousemove="track_hover_direction" @mouseleave="reset_hover_direction">
       <header class="wf-head">
         <div class="wf-head-line">
           <span class="wf-modes" role="tablist" :aria-label="t('查看方式')">

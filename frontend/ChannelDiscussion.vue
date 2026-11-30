@@ -516,8 +516,9 @@ const preview_content = ref(null);
 const preview_left = ref(0);
 const preview_top = ref(0);
 const preview_size = ref(0);
-// Feel.words("snappy, precise"): m 1, 3.91 Hz, ζ 0.91; keep velocity when retargeting.
-const NAV_SPRING = { type: "spring", mass: 1, stiffness: 604.0197893466687, damping: 44.729801589453814 };
+// Critically damped (ζ 1, 3.91 Hz): same snappy pace without underdamped overshoot that snaps text across pixel bounds.
+const NAV_SPRING = { type: "spring", mass: 1, stiffness: 604.0197893466687, damping: 49.15362812028044 };
+const NAV_PX_SPRING = { ...NAV_SPRING, restDelta: 0.25, restSpeed: 2 };
 const PREVIEW_WIDTH = 320;
 const PREVIEW_PADDING = 34; // Two 16px paddings and two 1px borders.
 const PREVIEW_INSET = 12;
@@ -547,10 +548,9 @@ let suppress_navigation_click = false;
 const SEND_SPRING = { type: "spring", mass: 1, stiffness: 270.0323764138049, damping: 31.550710806760762 };
 // The sending card rises this far from the composer as it fades in.
 const SEND_RISE = 12;
-const preview_y = useSpring(0, NAV_SPRING);
-const preview_height = useSpring(0, NAV_SPRING);
+const preview_y = useSpring(0, NAV_PX_SPRING);
+const preview_height = useSpring(0, NAV_PX_SPRING);
 const preview_visibility = useSpring(0, NAV_SPRING);
-const preview_scale = useTransform(preview_visibility, [0, 1], [0.96, 1]);
 const preview_x = useTransform(preview_visibility, [0, 1], [-8, 0]);
 const preview_opacity = useTransform(preview_visibility, [0, 1], [0, 1]);
 // A group window's messages come from the group's people (`external`, #15906): each shows the name the group gave, the
@@ -809,7 +809,7 @@ const free_busy = computed(() => {
         text: execution.stale ? t('执行失联：网站已不再接受本次回答，软件停止未确认') : retry ? t('等待自动重试')
           : execution.paused_at ? t('已在私聊中暂停，等你补充后接着做') : ACTIVITY_LABELS[execution.activity] || t('正在处理'),
         paused: Boolean(execution.paused_at), working: !execution.stale && !retry, created_at: execution.created_at, adapter: member.adapter, capabilities: execution.capabilities,
-        activity: execution.activity, activity_at: execution.activity_at, model: execution.model || "", effort: execution.effort || "", notes: execution.notes || 0, steps: execution.steps || 0, tools: execution.tools || [],
+        activity: execution.activity, activity_at: execution.activity_at, model: execution.model || "", effort: execution.effort || "", notes: execution.notes || 0, last_note: execution.last_note || "", steps: execution.steps || 0, tools: execution.tools || [],
         background_tasks: execution.background_tasks || [],
         execution_id: execution.id, request_message_id: report?.request_message_id, work_message_id, layout_after: report?.layout_after,
         layout_at: report?.layout_at ?? execution.created_at, background: Boolean(report?.background),
@@ -824,7 +824,7 @@ const free_busy = computed(() => {
  * activity_at), so the transcript's cards leave them out and each card reads them through LiveClock: a report redraws that
  * card's status and tool counts instead of the whole transcript.
  */
-const PROGRESS_FIELDS = ["text", "activity", "activity_at", "notes", "steps", "tools"];
+const PROGRESS_FIELDS = ["text", "activity", "activity_at", "notes", "last_note", "steps", "tools"];
 const working_progress = computed(() => new Map(free_busy.value.map((item) =>
   [item.execution_id, Object.fromEntries(PROGRESS_FIELDS.map((field) => [field, item[field]]))])));
 function without_progress(item) {
@@ -840,7 +840,7 @@ function with_progress(message) {
  * The same reports in the room's member and execution lists, plus the runner's lease renewals, which nothing on the page
  * shows: the transcript's v-memo keys on the rest of the room.
  */
-const EXECUTION_PROGRESS_FIELDS = new Set(["activity", "activity_at", "notes", "steps", "tools", "lease_until"]);
+const EXECUTION_PROGRESS_FIELDS = new Set(["activity", "activity_at", "notes", "last_note", "steps", "tools", "lease_until"]);
 const execution_shape = (execution) => execution && Object.fromEntries(Object.entries(execution).filter(([key]) => !EXECUTION_PROGRESS_FIELDS.has(key)));
 const free_shape = stable_computed(() => {
   const free = room.value.free;
@@ -977,7 +977,9 @@ async function load_notes(execution_id) {
   note_preloads.delete(execution_id);
   try {
     const notes = await (early ? early.catch(() => read_note_texts(room_id, execution_id)) : read_note_texts(room_id, execution_id));
-    if (room.value.id === room_id) execution_notes.value = new Map(execution_notes.value).set(execution_id, notes);
+    if (room.value.id === room_id && notes.length >= (execution_notes.value.get(execution_id)?.length || 0)) {
+      execution_notes.value = new Map(execution_notes.value).set(execution_id, notes);
+    }
   } catch (error) { return error.message || t('过程说明读取失败'); }
 }
 // Reads of folded notes, by execution. Kept out of execution_notes until opened: that map redraws every card that reads
@@ -1012,9 +1014,15 @@ function toggle_working_notes(execution_id) {
   if (!open.delete(execution_id)) open.add(execution_id);
   open_working_notes.value = open;
 }
-watch(() => free_busy.value.map((item) => `${item.execution_id}:${item.notes}`).join(), () => {
-  for (const item of free_busy.value) {
-    if (item.working && item.notes > (execution_notes.value.get(item.execution_id)?.length || 0)) load_notes(item.execution_id);
+const wants_working_notes = item => item.retry || open_working_notes.value.has(item.execution_id);
+watch(() => free_busy.value.filter(wants_working_notes)
+  .map(item => `${item.execution_id}:${item.notes}`).join(), () => {
+  const room_id = room.value.id;
+  for (const item of free_busy.value.filter(wants_working_notes)) {
+    if (item.notes <= (execution_notes.value.get(item.execution_id)?.length || 0)) continue;
+    load_notes(item.execution_id).then(error => {
+      if (error && room.value.id === room_id && open_working_notes.value.has(item.execution_id)) bridge.notify("error", error);
+    });
   }
 }, { immediate: true });
 /** Sources nearly every card has; the header names only the rare ones (user 2026-11-21, #6448). */
@@ -2587,7 +2595,7 @@ const settled_window = stable_computed(() => {
   const margin = height * WINDOW_OVERSCAN;
   const start = Math.max(0, row_at(offsets, top - margin), (focus ?? count - 1) - Math.floor(WINDOW_MAX_ROWS / 2));
   const end = Math.min(count, Math.max(start + 1, row_at(offsets, top + height + margin) + 1), start + WINDOW_MAX_ROWS);
-  return { start, end, before: offsets[start], after: offsets[count] - offsets[end] };
+  return { start, end, before: Math.round(offsets[start]), after: Math.round(offsets[count] - offsets[end]) };
 });
 
 const render_window = computed(() => gesture_window.value?.range ?? settled_window.value);
@@ -2783,8 +2791,74 @@ let settle_timer = 0;
 // Follows to the end and position keeps that waited for the reader to stop.
 let follow_pending = false;
 let keep_pending = false;
-// The sub-pixel pad (px, 0 to 1) keeps manual WebKit scroll compensation in whole pixels.
+// The sub-pixel pad (px) keeps scroll compensation and visible cards on whole device pixels.
 let anchor_pad = 0;
+const SUBPIXEL_EPSILON = 0.002;
+/** Smallest whole CSS-pixel period whose device-pixel span is also whole (1 at 100%/200%, 2 at 150%, 4 at 125%/175%). */
+function pixel_quantum() {
+  const dpr = window.devicePixelRatio || 1;
+  for (const step of [1, 2, 4]) {
+    const scaled = step * dpr;
+    if (Math.abs(scaled - Math.round(scaled)) < 0.01) return step;
+  }
+  return 1;
+}
+/**
+ * Align the visible card's document offset to a whole device-pixel quantum via `--preload-pad` so fractional height
+ * changes above it add up to whole device pixels that `scrollHeight`/`scrollTop` cancel cleanly without text wobble.
+ */
+function align_subpixel(element) {
+  if (!element || !element.clientHeight || reader_busy() || glide.isAnimating() || toggle_hold) return;
+  if (element.scrollHeight <= element.clientHeight) {
+    if (anchor_pad) { anchor_pad = 0; element.style.removeProperty("--preload-pad"); }
+    return;
+  }
+  const rows = element.querySelectorAll("[data-transcript-row]");
+  if (!rows.length) return;
+  const target = follow_tail.value
+    ? rows[rows.length - 1]
+    : ([...rows].find((item) => item.getBoundingClientRect().bottom > reading_top(element)) ?? rows[rows.length - 1]);
+  const card = target.querySelector("[data-message-id]") ?? target;
+  const step = pixel_quantum();
+  const rect_top = card.getBoundingClientRect().top;
+  const doc_top = element.scrollTop + rect_top - element.getBoundingClientRect().top;
+  const phase = ((doc_top % step) + step) % step;
+  if (phase < SUBPIXEL_EPSILON || phase > step - SUBPIXEL_EPSILON) return;
+  const pad = (((anchor_pad - doc_top) % step) + step) % step;
+  if (Math.abs(pad - anchor_pad) < SUBPIXEL_EPSILON) return;
+  anchor_pad = pad;
+  element.style.setProperty("--preload-pad", `${pad}px`);
+  if (follow_tail.value) {
+    const bottom = follow_destination(element);
+    if (element.scrollTop !== bottom) {
+      element.scrollTop = bottom;
+      written_top = own_top = element.scrollTop;
+    }
+  } else {
+    const drift = card.getBoundingClientRect().top - Math.round(rect_top);
+    if (Math.abs(drift) >= 0.5) {
+      element.scrollTop += Math.round(drift);
+      written_top = own_top = element.scrollTop;
+    }
+  }
+}
+/** Absorb < 1px drift left behind by integer scroll anchoring while reading earlier cards on Blink/Gecko. */
+function absorb_anchor_subpixel(element) {
+  if (!element || !reading_position || reader_busy() || glide.isAnimating() || toggle_hold || element.scrollHeight <= element.clientHeight) return;
+  const drift = reading_position.drift();
+  if (drift == null || Math.abs(drift) < SUBPIXEL_EPSILON || Math.abs(drift) >= 2) return;
+  const step = pixel_quantum();
+  const pad = (((anchor_pad - drift) % step) + step) % step;
+  if (Math.abs(pad - anchor_pad) < SUBPIXEL_EPSILON) return;
+  anchor_pad = pad;
+  element.style.setProperty("--preload-pad", `${pad}px`);
+  // Re-read after `--preload-pad` updates: native scroll anchoring may already have shifted scrollTop by whole pixels.
+  const remaining = reading_position.drift();
+  if (remaining != null && Math.abs(remaining) >= 0.5 && Math.abs(remaining) < step + 1) {
+    element.scrollTop += Math.round(remaining);
+    written_top = own_top = element.scrollTop;
+  }
+}
 /** Whether the reader is scrolling the transcript (or has a finger on it): the page must not move it now. */
 function reader_busy() {
   const now = performance.now();
@@ -2794,9 +2868,10 @@ function reader_busy() {
  * Write the transcript's scroll position, marked as the page's own so its scroll event is not taken for the reader's,
  * and take the reading position there at once (a jump, a follow to the end, a kept position all start from it).
  */
-function write_scroll(element, top) {
+function write_scroll(element, top, { align = true } = {}) {
   element.scrollTop = top;
   written_top = own_top = element.scrollTop;
+  if (align && (SCROLL_ANCHORING || follow_tail.value)) align_subpixel(element);
   reading_position?.mark();
   debug_log?.("scroll-write", { target: top, actual: element.scrollTop, anchor: active_message.value,
     send: sent_position?.id, jump: jump_target.value, manual: moved_by_hand });
@@ -2889,7 +2964,7 @@ function scroll_by_drift(element, drift) {
   element.style.setProperty("--preload-pad", `${pad}px`);
   const top = element.scrollTop + Math.round(drift + pad - anchor_pad);
   anchor_pad = pad;
-  write_scroll(element, top);
+  write_scroll(element, top, { align: false });
 }
 /** Apply measurements after user scrolling, keeping spacer estimates stable during a gesture. */
 function apply_row_measurements() {
@@ -3145,13 +3220,14 @@ onBeforeUnmount(() => clearTimeout(settle_timer));
 
 // The transcript's scroll position while it glides to a newly sent message; a later retarget keeps its velocity.
 const glide = useSpring(0, SEND_SPRING);
-glide.on("change", (value) => { if (transcript.value) write_scroll(transcript.value, value); });
+glide.on("change", (value) => { if (transcript.value) write_scroll(transcript.value, value, { align: false }); });
 // The end can move while the glide runs (the scheduler's "analysing" card giving way to its decision, an image taking its
 // size); a glide that stopped short of it left the page above the end and turned following off (2026-11-20 recording).
 glide.on("animationComplete", () => {
   const element = transcript.value;
   const bottom = element && follow_destination(element);
   if (element && follow_tail.value && Math.abs(element.scrollTop - bottom) > 1) write_scroll(element, bottom);
+  else if (element && (SCROLL_ANCHORING || follow_tail.value)) { align_subpixel(element); reading_position?.mark(); }
   track_scroll();
 });
 
@@ -3277,6 +3353,8 @@ watch([() => view.value.room?.id, () => view.value.query, () => view.value.sourc
   awaiting_jump = awaiting_member_locate = null;
   settle_until = performance.now() + ROOM_SETTLE_MS;
   moved_by_hand = false;
+  anchor_pad = 0;
+  transcript.value?.style.removeProperty("--preload-pad");
   // Another room or filter opens its newest window without inheriting the previous scroll hold.
   release_reader();
 });
@@ -3714,7 +3792,7 @@ async function show_preview(item, event) {
   const nav = message_map.value.getBoundingClientRect();
   const width = Math.min(PREVIEW_WIDTH, innerWidth - PREVIEW_INSET * 2);
   const left = nav.right + PREVIEW_GAP;
-  preview_left.value = Math.max(PREVIEW_INSET, Math.min(left, innerWidth - width - PREVIEW_INSET));
+  preview_left.value = Math.round(Math.max(PREVIEW_INSET, Math.min(left, innerWidth - width - PREVIEW_INSET)));
   preview_message.value = message.id;
   // The card under the pointer is rendered now, so clicking it jumps at once.
   preview_entry.value = item.key;
@@ -3722,10 +3800,10 @@ async function show_preview(item, event) {
   preview_open.value = true;
   await nextTick();
   if (!preview_open.value || preview_entry.value !== item.key) return;
-  preview_size.value = preview_content.value.scrollHeight + PREVIEW_PADDING;
+  preview_size.value = Math.round(preview_content.value.scrollHeight + PREVIEW_PADDING);
   const midpoint = (Math.max(entry.top, nav.top + NAV_EDGE_INSET) + Math.min(entry.bottom, nav.bottom - NAV_EDGE_INSET)) / 2;
   const top = midpoint - preview_size.value / 2;
-  preview_top.value = Math.max(PREVIEW_INSET, Math.min(top, innerHeight - preview_size.value - PREVIEW_INSET));
+  preview_top.value = Math.round(Math.max(PREVIEW_INSET, Math.min(top, innerHeight - preview_size.value - PREVIEW_INSET)));
   const snap = preview_visibility.get() === 0;
   preview_y[snap ? "jump" : "set"](preview_top.value);
   preview_height[snap ? "jump" : "set"](preview_size.value);
@@ -3853,10 +3931,15 @@ const growth_observer = new ResizeObserver(() => {
   const element = transcript.value;
   if (!element || toggle_hold) return;
   if (glide.isAnimating()) { if (follow_tail.value) glide.set(follow_destination(element)); return; }
-  if (!follow_tail.value) { keep_reading(); return; }
+  if (!follow_tail.value) {
+    if (SCROLL_ANCHORING) absorb_anchor_subpixel(element);
+    else keep_reading();
+    return;
+  }
   if (reader_busy()) { follow_pending = true; arm_settle(); return; }
   const bottom = follow_destination(element);
   if (Math.abs(element.scrollTop - bottom) > 1) write_scroll(element, bottom);
+  else align_subpixel(element);
 });
 const group_observer = new MutationObserver(() => {
   growth_observer.disconnect();
@@ -4028,32 +4111,17 @@ function resend_failed(report) {
   const original = request_message(report);
   if (!original) return;
   const request = (room.value.free?.requests || []).find((item) => report.request_ids?.includes(item.id));
-  text.value = request?.purpose === "ask" && request.member ? `@${request.member} ${original.text}` : original.text;
+  const member = request
+    ? (request.purpose === "ask" ? request.member : "")
+    : (report.requests?.some((item) => item.purpose === "ask") ? report.member : "");
+  const label = member ? bridge.display_name(member) : "";
+  const names = new Set(free_members.value.map((item) => item.name));
+  if (member) names.add(member);
+  const addressed = label && bridge.mentioned_members(original.text, [...names]).has(member);
+  const rebuilt = label && !addressed ? `@${label} ${original.text}` : original.text;
+  const draft = text.value.trim();
+  text.value = draft && draft !== rebuilt.trim() ? `${text.value.trimEnd()}\n${rebuilt}` : rebuilt;
   prompt.value?.textareaRef?.focus();
-}
-
-/**
- * The member and the rules to allow its refused operations. Only Claude Code and agy report rules, and allowing goes
- * through the local service; the original message must be loaded so it can be sent again.
- */
-function denial_allowance(report) {
-  const name = (room.value.free?.members || []).find((member) => member.id === report.member_id)?.name;
-  const rules = [...new Set((report.denials || []).map((item) => item.rule).filter(Boolean))];
-  return name && rules.length && view.value.launch?.available && request_message(report) ? { name, rules } : null;
-}
-const allowing = ref(0);
-const allow_errors = ref({});
-/** Add the rules to the member, then put the original message back for the user to send, as 重发 does. */
-async function allow_and_resend(report) {
-  const allowance = denial_allowance(report);
-  if (!allowance || allowing.value) return;
-  allowing.value = report.id;
-  allow_errors.value = { ...allow_errors.value, [report.id]: "" };
-  try {
-    await bridge.allow_denials(allowance);
-    resend_failed(report);
-  } catch (error) { allow_errors.value = { ...allow_errors.value, [report.id]: error.message }; }
-  finally { allowing.value = 0; }
 }
 
 /** Reuse the existing original-record actions in the message overflow menu; where retract and edit take the toolbar, reply moves here. */
@@ -4145,9 +4213,10 @@ function message_card(message) {
     badges: request_badges.value.get(message.id) || NO_ITEMS, elapsed: message_elapsed(message), model: execution?.model || "", effort: execution?.effort || "", // Kept as text: the cards compare their inputs by identity, and a refreshed execution is a new object.
     usage: execution?.usage ? JSON.stringify(execution.usage) : "",
     recommendation: recommendations.value.get(message.id), adopting: adopting.value === message.id,
-    execution_id: execution?.id, execution_started_at: execution?.created_at, notes_count: execution?.notes, steps: execution?.steps,
-    reports: reports || NO_ITEMS, allowing: reports ? allowing.value : 0, allow_errors: reports ? allow_errors.value : null,
-    launch_available: reports ? view.value.launch?.available : null, report_messages: reports ? view.value.messages : null,
+    execution_id: execution?.id, execution_started_at: execution?.created_at, execution_finished_at: execution?.finished_at,
+    delivered_files: execution?.delivered_files, notes_count: execution?.notes, steps: execution?.steps,
+    reports: reports || NO_ITEMS,
+    report_messages: reports ? view.value.messages : null,
     armed: armed_cards.has(message.id), menu_open: menu_open_id.value === message.id, locate: view_source_filter.value,
     // Only the owner rates a host dispatch.
     rate_dispatch: Boolean(message.host_dispatch && view.value.access?.can_manage && !is_share.value),
@@ -4164,7 +4233,6 @@ function message_card(message) {
   card.report_rows = card.reports.map((report) => ({
     report,
     completed: report.status === "completed",
-    allowable: report.status !== "completed" && Boolean(denial_allowance(report)),
     failed: Boolean(failed_request_message(report)),
   }));
   return card;
@@ -4379,7 +4447,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       </div>
     </nav>
     <Teleport to="body">
-      <motion.div v-if="preview" id="channel-navigation-preview" class="channel-nav-preview" role="tooltip" :aria-hidden="!preview_open" :inert="!preview_open" :data-open="preview_open" :style="{ left: preview_left, y: preview_y, x: preview_x, opacity: preview_opacity, scale: preview_scale, height: preview_height, '--preview-gap': `${PREVIEW_GAP}px` }" @pointerleave="close_preview" @focusout="close_preview" @keydown.esc.stop="close_preview">
+      <motion.div v-if="preview" id="channel-navigation-preview" class="channel-nav-preview" role="tooltip" :aria-hidden="!preview_open" :inert="!preview_open" :data-open="preview_open" :style="{ left: preview_left, y: preview_y, x: preview_x, opacity: preview_opacity, height: preview_height, '--preview-gap': `${PREVIEW_GAP}px` }" @pointerleave="close_preview" @focusout="close_preview" @keydown.esc.stop="close_preview">
         <div ref="preview_content" class="channel-nav-preview-content">
           <h3 v-if="preview_is_round" class="channel-nav-preview-round">{{ preview_round }}</h3>
           <div class="channel-nav-preview-header">
@@ -4405,12 +4473,12 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
     <ExcerptEditCard v-if="mark_editing" :key="mark_editing.excerpt.id" :class="{ 'is-docked': mark_editing.touch }" :comment="mark_editing.excerpt.comment" :removable="!mark_editing.touch" :context="mark_editing.touch ? mark_context(mark_editing.excerpt) : ''" :style="mark_editing.touch ? docked_sheet_style() : { left: `${mark_editing.left}px`, top: `${mark_editing.top}px` }" @save="save_mark" @cancel="close_mark" @remove="remove_mark" />
     <!-- A locate far back waits for the earlier cards to render; the end of the room stays covered meanwhile so it is not taken for the result. -->
     <div v-if="locating !== null" class="channel-locating" role="status"><UIcon name="i-lucide-loader" class="animate-spin" />{{ locating_label || t('正在定位到 #{value1}…', { value1: locating }) }}</div>
-    <div ref="transcript" v-memo="transcript_memo([fold_area, expanded_rewinds.size, opened_folded, open_notice_groups, quiet_checkins, notice_runs, mounted_rows, render_window, top_topic_visible, view.has_earlier, view.loading_earlier, view.messages_loading, view.messages_failure, sending_previews, failed_sends, message_round_labels, free, session, can_manage, expanded_answers.size, reader.state.message_id, room.title, view.query, view.source_filter, view.authors, view.card_kinds, topic_anchor, end_anchor, request_badges, execution_reports, recommendations, adopting, mute_open, mute_sending, muted_answers.size, proactive_requests.size, scheduler_decisions, host_arrangements, is_running('rewind_and_send'), is_running('skip_turn'), is_running('pause_discussion'), is_running('retry_delivery'), open_working_notes, editing, rewound_runs, retracting_id, armed_cards.size, menu_open_id, stopping_member, allowing, allow_errors, late_answers, has_draft, view.sending_message, routing_messages, speaking_turn, free_shape, excerpt_marks])" class="channel-transcript" :aria-label="t('聊天记录')" @click.capture="keep_toggle_place" @click="open_message_ref" @scroll="schedule_track_scroll" @wheel.passive="resume_tracking($event); stop_following($event)" @touchstart.passive="resume_tracking" @touchmove.passive="stop_following" @touchend.passive="end_touch" @touchcancel.passive="end_touch" @pointerdown="stop_following" @keydown="resume_tracking($event); stop_following($event)">
+    <div ref="transcript" v-memo="transcript_memo([fold_area, expanded_rewinds.size, opened_folded, open_notice_groups, quiet_checkins, notice_runs, mounted_rows, render_window, top_topic_visible, view.has_earlier, view.loading_earlier, view.messages_loading, view.messages_failure, sending_previews, failed_sends, message_round_labels, free, session, can_manage, expanded_answers.size, reader.state.message_id, room.title, view.query, view.source_filter, view.authors, view.card_kinds, topic_anchor, end_anchor, request_badges, execution_reports, recommendations, adopting, mute_open, mute_sending, muted_answers.size, proactive_requests.size, scheduler_decisions, host_arrangements, is_running('rewind_and_send'), is_running('skip_turn'), is_running('pause_discussion'), is_running('retry_delivery'), open_working_notes, editing, rewound_runs, retracting_id, armed_cards.size, menu_open_id, stopping_member, late_answers, has_draft, view.sending_message, routing_messages, speaking_turn, free_shape, excerpt_marks])" class="channel-transcript" :aria-label="t('聊天记录')" @click.capture="keep_toggle_place" @click="open_message_ref" @scroll="schedule_track_scroll" @wheel.passive="resume_tracking($event); stop_following($event)" @touchstart.passive="resume_tracking" @touchmove.passive="stop_following" @touchend.passive="end_touch" @touchcancel.passive="end_touch" @pointerdown="stop_following" @keydown="resume_tracking($event); stop_following($event)">
       <div v-if="view.loading_earlier" class="channel-history-loading channel-loading-skeleton" role="status">
         <UIcon name="i-lucide-loader" class="animate-spin" aria-hidden="true" />
         {{ t('正在读取消息…') }}
       </div>
-      <div ref="before_window" aria-hidden="true" :style="{ height: render_window.before + 'px', overflowAnchor: 'none' }" />
+      <div ref="before_window" aria-hidden="true" :style="{ height: Math.round(render_window.before) + 'px', overflowAnchor: 'none' }" />
       <div v-if="top_topic_visible && !is_moss && !is_group_window" class="channel-message-group channel-topic-group"><TopicCard :ref="(card) => topic_card = card" @edit="emit('edit')" /></div>
       <div v-for="{ message, divider } in mounted_rows" :key="transcript_key(message)" v-measure-row :data-transcript-row="message.id" class="channel-message-group transcript-row" :class="{ 'transcript-row-windowed': !is_share }">
         <USeparator v-if="divider" :label="divider" class="channel-date-divider" />
@@ -4566,11 +4634,11 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <!-- Its digits turn like the tool counts beside it, so the line reads as one set (user 2026-11-26, #13175). -->
             <li v-if="background_running(message)" :title="t('后台还有 {value1} 项工作在运行，明细见私聊', { value1: background_running(message) })"><span>{{ t('后台') }} ×</span><span class="channel-working-tool-count" role="img" :aria-label="String(background_running(message))"><FlipDigit v-for="(digit, index) in String(background_running(message))" :key="String(background_running(message)).length - index" :digit="digit" /></span></li>
           </ul></LiveClock>
-          <LiveClock v-slot="{ note_map }"><div v-for="notes in [note_map.get(message.execution_id) || []].filter((list) => list.length)" :key="message.execution_id" class="channel-working-notes" :class="{ 'is-open': open_working_notes.has(message.execution_id), 'is-single': notes.length === 1 }">
-            <template v-if="open_working_notes.has(message.execution_id)"><p v-for="note in notes.slice(0, -1)" :key="note.seq">{{ note.text }}</p></template>
-            <p class="channel-working-latest" @click="notes.length === 1 || open_working_notes.has(message.execution_id) || toggle_working_notes(message.execution_id)">
-              <span class="channel-working-latest-text">{{ notes.at(-1).text }}</span>
-              <button v-if="notes.length > 1" type="button" class="channel-working-count" :aria-expanded="open_working_notes.has(message.execution_id)" :aria-label="open_working_notes.has(message.execution_id) ? t('收起过程说明') : t('展开全部 {value1} 段过程说明', { value1: notes.length })" @click.stop="toggle_working_notes(message.execution_id)">{{ t('{value1} 段', { value1: notes.length }) }}<UIcon name="i-lucide-chevron-down" /></button>
+          <LiveClock :message="message" v-slot="{ work, note_map }"><div v-if="work.last_note" class="channel-working-notes" :class="{ 'is-open': open_working_notes.has(message.execution_id), 'is-single': work.notes === 1 }">
+            <template v-if="open_working_notes.has(message.execution_id)"><p v-for="note in (note_map.get(message.execution_id) || []).slice(0, work.notes - 1)" :key="note.seq">{{ note.text }}</p></template>
+            <p class="channel-working-latest" @click="work.notes <= 1 || open_working_notes.has(message.execution_id) || toggle_working_notes(message.execution_id)">
+              <span class="channel-working-latest-text">{{ work.last_note }}</span>
+              <button v-if="work.notes > 1" type="button" class="channel-working-count" :aria-expanded="open_working_notes.has(message.execution_id)" :aria-label="open_working_notes.has(message.execution_id) ? t('收起过程说明') : t('展开全部 {value1} 段过程说明', { value1: work.notes })" @click.stop="toggle_working_notes(message.execution_id)">{{ t('{value1} 段', { value1: work.notes }) }}<UIcon name="i-lucide-chevron-down" /></button>
             </p>
           </div></LiveClock>
         </div>
@@ -4604,7 +4672,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               </div>
             </template>
             <!-- The same row the answer keeps folded after its result: open while working. -->
-            <LiveClock v-slot="{ note_map }"><ExecutionNotes v-if="note_map.get(message.execution_id)?.length" live :notes="note_map.get(message.execution_id)" /></LiveClock>
+            <LiveClock :message="message" v-slot="{ work, note_map }"><ExecutionNotes v-if="work.last_note" live :count="work.notes" :notes="note_map.get(message.execution_id)?.length >= work.notes ? note_map.get(message.execution_id) : [{ seq: work.notes, text: work.last_note }]" /></LiveClock>
           </template>
         </UChatMessage>
         <section v-else-if="message.failure" :id="message.id" class="channel-message channel-failed-execution" :class="message.marks?.edge" :data-author="bridge.identities[message.author]?.style" :aria-label="`${bridge.display_name(message.author)} ${message.undeliverable ? t('无法投递') : t('执行失败')}`">
@@ -4629,8 +4697,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
           <p v-if="message.failure.retried || message.failure.followed" class="channel-message-provenance channel-retried-note"><UIcon name="i-lucide-corner-down-right" />{{ message.failure.retried ? t('已重试，新的执行接在下方') : t('已自动唤醒处理，新的执行接在下方') }}</p>
           <p v-if="failure_advice(message.failure)" class="channel-message-text">{{ failure_advice(message.failure) }}</p>
           <LiveClock v-if="message.failure.notes || message.failure.steps || message.failure.elapsed_seconds != null" v-slot="{ note_map }"><ExecutionNotes :count="message.failure.notes || 0" :steps="message.failure.steps || 0" :notes="note_map.get(message.failure.id)" :load="() => load_notes(message.failure.id)" :preload="(near) => preload_notes(message.failure.id, near)"><span v-if="message.failure.elapsed_seconds != null" class="channel-message-elapsed channel-run-elapsed">{{ message.failure.notes || message.failure.steps ? t(' · 耗时 {value1}', { value1: format_elapsed(message.failure.elapsed_seconds) }) : t('耗时 {value1}', { value1: format_elapsed(message.failure.elapsed_seconds) }) }}</span></ExecutionNotes></LiveClock>
-          <ExecutionDenials v-if="message.failure.denials?.length" :denials="message.failure.denials" :allowable="Boolean(denial_allowance(message.failure))"
-            :busy="allowing === message.failure.id" :error="allow_errors[message.failure.id]" @allow="allow_and_resend(message.failure)" />
+          <ExecutionDenials v-if="message.failure.denials?.length" :denials="message.failure.denials" />
         </section>
         <div v-else-if="message.withdrawn" :id="String(message.id)" :data-message-id="message.id" class="channel-withdrawn" :data-author="bridge.identities[message.author]?.style">
           <div class="channel-withdrawn-head">
@@ -4686,13 +4753,13 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <!-- What the reader takes away (summary, attachments, delivered files), then the run's record as labelled rows:
                  notes and steps, changed files, what ended it, refused operations (user 2026-11-21, #6448). -->
             <div v-if="card.attachments?.length" v-html="bridge.attachment_markup(card.attachments)"></div>
-            <AnswerFiles v-if="card.execution_started_at" :message="message" :room-id="current_room_id" :started-at="card.execution_started_at" :attachments="card.attachments || []" />
+            <AnswerFiles v-if="!is_share" :staged-only="!card.execution_started_at" :message="message" :room-id="current_room_id" :started-at="card.execution_started_at" :finished-at="card.execution_finished_at" :delivered-files="card.delivered_files" :attachments="card.attachments || []" />
             <AnswerSites :message="message" :room-id="current_room_id" :execution-id="message.execution_id || 0" />
             <!-- How long it took sits with the run's other costs at the foot, not in the head (Fable #17111): on a phone the head's
                  second row then has room for the whole model name. -->
             <!-- The dispatch rating's 👍👎 end the process line rather than take a row of their own (#17214). -->
             <div v-if="card.notes_count || card.steps || card.elapsed !== null" class="channel-run-foot"><LiveClock v-slot="{ note_map }"><ExecutionNotes :count="card.notes_count || 0" :steps="card.steps || 0" :notes="note_map.get(card.execution_id)" :load="() => load_notes(card.execution_id)" :preload="(near) => preload_notes(card.execution_id, near)"><template v-if="card.usage"><span v-if="card.notes_count || card.steps" class="channel-run-separator"> · </span><TokenUsage :usage="JSON.parse(card.usage)" :title="t('本轮用量')" compact /></template><span v-if="card.elapsed !== null" class="channel-message-elapsed channel-run-elapsed">{{ card.notes_count || card.steps || card.usage ? t(' · 耗时 {value1}', { value1: format_elapsed(card.elapsed) }) : t('耗时 {value1}', { value1: format_elapsed(card.elapsed) }) }}</span></ExecutionNotes></LiveClock><DispatchFeedback v-if="card.rate_dispatch" :message="message" /></div>
-            <div v-for="{ report, completed, allowable, failed } in card.report_rows" :key="report.id" class="channel-execution-report" role="group" :aria-label="t('执行报告 #{value1}', { value1: report.id })">
+            <div v-for="{ report, completed, failed } in card.report_rows" :key="report.id" class="channel-execution-report" role="group" :aria-label="t('执行报告 #{value1}', { value1: report.id })">
               <div v-if="report.change_count || report.tallying" class="channel-answer-summary channel-execution-files">
                 <small>{{ t('文件改动') }}</small>
                 <div class="channel-message-text">
@@ -4707,8 +4774,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                   <UButton v-if="failed" :label="t('重发')" icon="i-lucide-rotate-ccw" size="xs" variant="soft" color="neutral" :aria-label="t('把执行 #{value1} 的原消息填回输入框重发', { value1: report.id })" @click="resend_failed(report)" />
                 </div>
               </div>
-              <ExecutionDenials v-if="report.denials?.length" :denials="report.denials" :allowable="allowable" :folded="completed"
-                :busy="card.allowing === report.id" :error="card.allow_errors?.[report.id]" @allow="allow_and_resend(report)" />
+              <ExecutionDenials v-if="report.denials?.length" :denials="report.denials" :folded="completed" />
             </div>
             <!-- Without a process line the tokens take a labelled row of their own, left-aligned like the rows above (#16077). -->
             <div v-if="card.usage && !card.notes_count && !card.steps && card.elapsed === null" class="channel-answer-summary">
@@ -4765,7 +4831,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
         <SchedulerDecision v-for="decision in scheduler_decisions.get(message.id) || []" :key="`decision-${decision.id}`" :decision="decision" :free="free" />
         </template>
       </div>
-      <div ref="after_window" aria-hidden="true" :style="{ height: render_window.after + 'px', overflowAnchor: 'none' }" />
+      <div ref="after_window" aria-hidden="true" :style="{ height: Math.round(render_window.after) + 'px', overflowAnchor: 'none' }" />
       <!-- Sends that failed stay as cards in their place, any number of them: each sends its message again or drops it.
            They are this page's own (no one else sees them), so a failed card works as a ready-to-send draft. -->
       <div v-for="card in view.failed_sends" :key="card.id" class="channel-message-group">

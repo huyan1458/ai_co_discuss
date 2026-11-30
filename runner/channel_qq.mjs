@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { atomic_json } from './files.mjs';
-import { t } from './i18n.mjs';
+import { channel_locale, t } from './i18n.mjs';
 import { C2C_INTENT } from './vendor/qqbot-nodejs/constants.mjs';
 import { GatewayConnection } from './vendor/qqbot-nodejs/gateway-connection.mjs';
 import { MessageApi, TokenManager } from './vendor/qqbot-nodejs/rest.mjs';
@@ -107,7 +107,7 @@ function bind_owner(home, account, message) {
   if (account.bind_until <= Date.now() || !account.bind_code || message.content !== account.bind_code) return '';
   const { bind_until, bind_code, ...credentials } = account;
   write_account(home, { ...credentials, owner_id: message.senderId, binding_message_id: message.messageId });
-  return t('QQ 通知已绑定。');
+  return t('QQ 通知已绑定。', undefined, channel_locale(home));
 }
 
 async function owner_message(home, generation, message, on_message) {

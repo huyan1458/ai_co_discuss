@@ -34,5 +34,5 @@ defineProps({ label: { type: String, default: t('正在打开…') }, progress: 
 .preview-loading-bar span { display: block; height: 100%; border-radius: inherit; background: var(--ui-primary); transition: width .2s ease-out; }
 @keyframes preview-loading-shimmer { from { background-position: 100% 0; } to { background-position: -200% 0; } }
 @keyframes preview-loading-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
-@keyframes preview-loading-in { from { opacity: 0; transform: scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes preview-loading-in { from { opacity: 0; } to { opacity: 1; } }
 </style>

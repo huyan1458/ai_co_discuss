@@ -7,6 +7,7 @@
  * The key goes only to the local private store and never comes back to the page.
  */
 import { computed, inject, nextTick, onMounted, reactive, ref, watch } from "vue";
+import { create_latest_guard } from "./latest-guard.js";
 import RosterAdd from "./RosterAdd.vue";
 import SettingToggleRow from "./SettingToggleRow.vue";
 import { t } from './i18n.js';
@@ -26,17 +27,28 @@ const status = computed(() => !settings.model ? { tone: "warn", text: t('未选�
 const SAVED_MARK = "••••••••••••";
 const editing = ref(false), api_key = ref(""), key_visible = ref(false), saving = ref(false), address = ref("");
 let opened_with = null;
+const writes = create_latest_guard();
 
 onMounted(async () => {
-  try { Object.assign(settings, await bridge.local_request("image-settings", {})); address.value = settings.base_url; }
-  catch (error) { unavailable.value = error.message; }
+  const ticket = writes.next();
+  const original_address = address.value;
+  try {
+    const result = await bridge.local_request("image-settings", {});
+    if (!writes.is_current(ticket)) return;
+    Object.assign(settings, result);
+    if (address.value === original_address) address.value = settings.base_url;
+    if (editing.value) opened_with = { base_url: settings.base_url, model: settings.model, api_key_ref: settings.api_key_ref };
+  } catch (error) { if (writes.is_current(ticket)) unavailable.value = error.message; }
 });
 
 /** Save the address, model and key reference as they stand; they are this computer's, shared by every room. */
 async function save() {
   const { base_url, model, api_key_ref } = settings;
-  try { Object.assign(settings, await bridge.local_request("image-settings", { base_url, model, api_key_ref })); }
-  catch (error) { bridge.notify("error", error.message); }
+  const ticket = writes.next();
+  try {
+    const result = await bridge.local_request("image-settings", { base_url, model, api_key_ref });
+    if (writes.is_current(ticket)) Object.assign(settings, result);
+  } catch (error) { if (writes.is_current(ticket)) bridge.notify("error", error.message); }
 }
 function open_settings() {
   opened_with = { base_url: settings.base_url, model: settings.model, api_key_ref: settings.api_key_ref };
@@ -64,14 +76,19 @@ function set_address() {
 function set_model(value) {
   settings.model = String(value || "").trim();
   if (settings.model) save();
+  else writes.invalidate();
 }
 /** Store a newly entered key privately, then keep only its reference. */
 async function save_key() {
-  const key = api_key.value.trim();
+  const entered = api_key.value;
+  const key = entered.trim();
   if (!key || saving.value) return;
   saving.value = true;
   try {
-    settings.api_key_ref = (await bridge.local_request("api-key", { base_url: settings.base_url, api_key: key })).api_key_ref;
+    const { base_url } = settings;
+    const { api_key_ref } = await bridge.local_request("api-key", { base_url, api_key: key });
+    if (settings.base_url !== base_url || address.value.trim() !== base_url || api_key.value !== entered) return;
+    settings.api_key_ref = api_key_ref;
     await save();
   } catch (error) { bridge.notify("error", error.message); }
   finally { saving.value = false; }

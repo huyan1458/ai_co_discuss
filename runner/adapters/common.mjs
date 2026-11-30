@@ -694,9 +694,10 @@ const MAX_OUTPUT_BYTES = 1024 * 1024;
 export const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]*$/;
 
 /** Return only model identifiers, display names and supported effort values. */
-export function model_entry(id, label, efforts) {
+export function model_entry(id, label, efforts, service_tiers) {
   if (typeof id !== 'string' || !MODEL_PATTERN.test(id)) return null;
   return { id, label: typeof label === 'string' && label.trim() ? label : id,
+    ...(Array.isArray(service_tiers) ? { service_tiers: [...new Set(service_tiers.filter(item => typeof item === 'string'))] } : {}),
     ...(Array.isArray(efforts) ? { efforts: [...new Set(efforts.filter(item => typeof item === 'string'))] } : {}) };
 }
 

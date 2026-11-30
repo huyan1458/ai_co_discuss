@@ -149,7 +149,7 @@ function event_handler(home, account, post, { on_message, log }, seen) {
     try {
       const receipt = await processing;
       if (seen.size > SEEN_EVENTS) seen.delete(seen.values().next().value);
-      if (receipt) void send_text(home, owner, system_text(receipt), post)
+      if (receipt) void send_text(home, owner, system_text(receipt, home), post)
         .catch(() => log(t('飞书未能发送回复回执')));
     } catch (error) {
       seen.delete(item.id);

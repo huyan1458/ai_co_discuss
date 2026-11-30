@@ -88,23 +88,30 @@ async function copy(text) {
   try { await navigator.clipboard.writeText(text); notify("info", t('已复制')); } catch { notify("error", t('复制失败，请手动选中复制')); }
 }
 const close = (open) => { if (!open) dialog.value = ""; };
+// The row keeps what is read or used often (region, reconnect); setup and unbinding wait behind "⋯".
+const more_items = computed(() => [
+  [{ label: t('其他访问地址'), icon: "i-lucide-globe", onSelect: show_origins },
+    { label: t('生成接入码'), icon: "i-lucide-ticket", description: t('在部署线上网站的电脑上，为其他电脑生成绑定用的接入码'), disabled: Boolean(busy.value), onSelect: start_making }],
+  [{ label: t('解绑'), icon: "i-lucide-unlink", color: "error", disabled: Boolean(busy.value), onSelect: () => { dialog.value = "unbind"; } }],
+]);
 </script>
 
 <template>
-  <div class="panel-row">
+  <div class="panel-row site-row">
     <div class="panel-tile"><UIcon name="i-lucide-cloud" /></div>
     <div class="panel-main">
       <div class="panel-title">{{ t('自建中转') }} <span class="panel-tag" :class="relay.tone">{{ relay.label }}</span></div>
       <span class="panel-sub"><template v-if="site">{{ site }} · </template>{{ usage }}</span>
-      <span class="panel-sub site-relay-detail" :title="relay.detail || undefined">{{ relay.detail }}</span>
+      <!-- Only a state worth reading has a line: connected says nothing, and a failure shows in full with its counts and cause. -->
+      <p v-if="relay.detail" class="site-relay-detail" :class="relay.tone" role="status">{{ relay.detail }}</p>
     </div>
     <div class="panel-side">
       <template v-if="site">
         <RelayRegion />
-        <button type="button" class="panel-button is-plain is-small" @click="show_origins">{{ t('其他访问地址') }}</button>
         <RelayReconnect :disabled="Boolean(busy)" />
-        <button type="button" class="panel-button is-plain is-small" :disabled="Boolean(busy)" :title="t('在部署线上网站的电脑上，为其他电脑生成绑定用的接入码')" @click="start_making"><UIcon name="i-lucide-ticket" />{{ t('生成接入码') }}</button>
-        <button type="button" class="panel-button is-plain is-small is-danger" :disabled="Boolean(busy)" @click="dialog = 'unbind'">{{ t('解绑') }}</button>
+        <UDropdownMenu :items="more_items" :content="{ align: 'end' }">
+          <button type="button" class="panel-icon-button" :title="t('更多操作')" :aria-label="t('更多操作')"><UIcon name="i-lucide-ellipsis" /></button>
+        </UDropdownMenu>
       </template>
       <button v-else type="button" class="panel-button is-primary is-small" @click="start_binding"><UIcon name="i-lucide-link" />{{ t('绑定') }}</button>
     </div>
@@ -166,7 +173,15 @@ const close = (open) => { if (!open) dialog.value = ""; };
 </template>
 
 <style scoped>
-.site-relay-detail { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; block-size: 2lh; }
+.site-relay-detail { margin: 0; color: var(--panel-faint); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.site-relay-detail.is-amber { color: var(--panel-amber); }
+/* Phones: the actions take their own line under the text instead of squeezing it into a narrow column. */
+@media (max-width: 640px) {
+  .site-row { flex-wrap: wrap; }
+  .site-row > .panel-main { flex-basis: calc(100% - 54px); }
+  .site-row > .panel-side { width: 100%; padding-left: 54px; }
+  .site-row > .panel-side > .relay-region { flex: 1; min-width: 0; }
+}
 .site-form { display: flex; flex-direction: column; gap: 12px; }
 .site-code { height: 72px; padding: 10px 14px; resize: none; font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
 .site-made { font-size: 12px; letter-spacing: 0; }

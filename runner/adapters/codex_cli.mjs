@@ -178,7 +178,7 @@ function invocation(config, binding, task) {
   // The bridge sets these only when it starts a thread; the runner sends the member's prompt only for a new one.
   const developer_instructions = [codex_developer_instructions(), task.system_text || ''].filter(Boolean).join('\n\n');
   const input = `${JSON.stringify({ prompt: task.prompt, ...(task.on_followup ? { background: true } : {}), thread_id: binding.session_id || '', cwd: launch_directory(config, task),
-    model: config.model || '', effort: config.effort || '', full, ...(developer_instructions ? { developer_instructions } : {}),
+    model: config.model || '', effort: config.effort || '', service_tier: config.service_tier || '', full, ...(developer_instructions ? { developer_instructions } : {}),
     ...(task.images?.length ? { images: task.images.map(image => image.path) } : {}) })}\n`;
   return { executable: process.execPath, args: [CODEX_BRIDGE, config.executable, ...(full ? [] : permissions.args)], input,
     steer: (text, interjection_id) => `${JSON.stringify({ steer: text, interjection_id })}\n`,
@@ -470,8 +470,13 @@ export function session_exists(session_id, { env = process.env, home = homedir()
 export function session_settings(session_id, { env = process.env, home = homedir() } = {}) {
   const file = session_path(session_id, env, home);
   if (!file) return null;
-  return newest_record(file, '"turn_context"', record => record.type === 'turn_context' && typeof record.payload?.model === 'string'
-    ? { model: record.payload.model, effort: String(record.payload.effort || record.payload.collaboration_mode?.settings?.reasoning_effort || '') } : null);
+  const settings = newest_record(file, '"turn_context"', record => record.type === 'turn_context' && typeof record.payload?.model === 'string'
+    ? { model: record.payload.model, effort: String(record.payload.effort || record.payload.collaboration_mode?.settings?.reasoning_effort || ''),
+      ...(typeof record.payload.service_tier === 'string' ? { service_tier: record.payload.service_tier } : {}) } : null);
+  if (!settings || settings.service_tier !== undefined) return settings;
+  const last = newest_record(file, '"thread_settings_applied"', record => record.type === 'event_msg' &&
+    record.payload?.type === 'thread_settings_applied' ? record.payload.thread_settings || {} : null);
+  return typeof last?.service_tier === 'string' ? { ...settings, service_tier: last.service_tier, service_tier_source: 'thread' } : settings;
 }
 
 /** Read the string keys of a TOML file by table; Codex settings need nothing richer. */
@@ -492,7 +497,7 @@ function defaults(profile, { env = process.env, home = homedir() } = {}) {
   try {
     const tables = toml_strings(readFileSync(join(env.CODEX_HOME || join(home, '.codex'), 'config.toml'), 'utf8'));
     const top = tables[''], chosen = top.profile ? tables[`profiles.${top.profile}`] || {} : {};
-    return { model: chosen.model || top.model || '', effort: chosen.model_reasoning_effort || top.model_reasoning_effort || '' };
+    return { model: chosen.model || top.model || '', effort: chosen.model_reasoning_effort || top.model_reasoning_effort || '', service_tier: chosen.service_tier || top.service_tier || '' };
   } catch { return { model: '', effort: '' }; }
 }
 
@@ -513,8 +518,11 @@ function models(profile, options) {
           return;
         }
         for (const model of reply.result?.data || []) {
-          if (!model.hidden) list.push(model_entry(model.model || model.id, model.displayName,
-            model.supportedReasoningEfforts?.map(item => item.reasoningEffort)));
+          if (model.hidden) continue;
+          const entry = model_entry(model.model || model.id, model.displayName,
+            model.supportedReasoningEfforts?.map(item => item.reasoningEffort),
+            Array.isArray(model.serviceTiers) ? model.serviceTiers.map(item => item?.id) : []);
+          if (entry) list.push(model.isDefault ? { ...entry, is_default: true } : entry);
         }
         const cursor = reply.result?.nextCursor;
         if (cursor) send({ id: ++request_id, method: 'model/list', params: { limit: 100, includeHidden: false, cursor } });

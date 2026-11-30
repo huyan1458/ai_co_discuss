@@ -537,9 +537,13 @@ test('a paired device reads, writes and uploads to a protected instance through 
   const stats = await room_api(home, paired, { method: 'GET', path: '/api/analytics?scope=current' });
   assert.equal(stats.status, 200);
   assert.equal(stats.body.scope.mode, 'current');
-  // Subscription use and its pins are read and written on the computer too (user #17089: a phone saw "读取失败").
+  // Subscription use and its pins/plans are read and written on the computer too (user #17089: a phone saw "读取失败").
   const quota = await room_api(home, paired, { method: 'GET', path: '/api/quota-usage?weeks=8' });
   assert.equal(quota.status, 200, JSON.stringify(quota.body));
+  const saved_plan = await room_api(home, paired, { method: 'POST', path: '/api/quota-plans', body: { account: 'Antigravity', plan: 'ultra_5x' } });
+  assert.equal(saved_plan.status, 200, JSON.stringify(saved_plan.body));
+  assert.deepEqual(saved_plan.body, { account: 'Antigravity', plan: 'ultra_5x' });
+  assert.equal((await room_api(home, paired, { method: 'GET', path: '/api/quota-plans' })).status, 400);
   const published_sites = await room_api(home, paired, { method: 'GET', path: '/api/sites' });
   assert.equal(published_sites.status, 200, JSON.stringify(published_sites.body));
   assert.ok(Array.isArray(published_sites.body.sites));

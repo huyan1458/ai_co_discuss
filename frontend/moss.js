@@ -1,7 +1,8 @@
 import moss_idle_src from "./moss-idle.png";
 import moss_running_src from "./moss-running.png";
 import moss_waiting_src from "./moss-waiting.png";
-import { reactive } from "vue";
+import { computed, effectScope, reactive, watch } from "vue";
+import { cache_scope, create_latest_guard } from "./latest-guard.js";
 import { locale, t } from "./i18n.js";
 
 /**
@@ -99,27 +100,156 @@ export const report_tone = (state) => REPORT_TONES[state] || "";
 /** A MOSS send card's state: its report once the program has one, else the work is under way. */
 export const delegation_state = (message) => message.relay_report_state || "running";
 
-/**
- * What this computer knows about MOSS's chat channels, kept for the page's life and shared by the window list and 加入群
- * (#17304, #17306): `channels` (whether one is bound, MOSS's account) and `groups`, every group MOSS's account is in with
- * its counts, waiting question and whether it is on (`channel`, `channel_label` added). Both stay `null` until the first
- * read; a later read replaces them in place, and a failed one keeps what was there and sets `error`.
- */
-export const moss_local = reactive({ channels: null, groups: null, error: "", loading: false });
-let moss_local_reading = null;
-/** Reads the channels and their groups again; a read already under way is shared. */
-export function load_moss_local(bridge) {
-  moss_local_reading ||= (async () => {
-    moss_local.loading = true;
+const local_empty = () => ({ channels: null, groups: null, error: "", loading: false });
+const steward_empty = () => ({ status: null, settings: null, error: "", loading: false });
+export const moss_local = reactive(local_empty());
+export const moss_steward = reactive(steward_empty());
+export const moss_scope_state = reactive({ key: "", generation: 0 });
+export const moss_work = reactive(new Map());
+const reads = create_latest_guard();
+const writes = create_latest_guard();
+const pending = new Map();
+let confirmed = null;
+let local_reading, steward_reading;
+let channel_identity = null;
+let observed_view, scope_effect;
+
+/** Keep only the current connection's snapshots and invalidate its predecessor's operations. */
+export function use_moss_scope(view) {
+  const scope = computed(() => cache_scope(view.value));
+  // The shared state can still be read after the drawer or tab that registered it unmounts.
+  if (observed_view !== view) {
+    scope_effect?.stop();
+    observed_view = view;
+    scope_effect = effectScope(true);
+    scope_effect.run(() => watch(scope, reset_moss_scope, { immediate: true, flush: "sync" }));
+  }
+  return scope;
+}
+
+function reset_moss_scope(key) {
+  if (key === moss_scope_state.key) return;
+  reads.invalidate_all();
+  writes.invalidate_all();
+  pending.clear();
+  confirmed = local_reading = steward_reading = channel_identity = null;
+  moss_work.clear();
+  Object.assign(moss_local, local_empty());
+  Object.assign(moss_steward, steward_empty());
+  moss_scope_state.key = key;
+  moss_scope_state.generation += 1;
+}
+
+/** Refresh the shared channel and group list without displaying groups from a replaced account. */
+export function load_moss_local(bridge, { fresh = false } = {}) {
+  if (local_reading && !fresh) return local_reading;
+  const key = "channels", token = reads.next(key);
+  moss_local.loading = true;
+  local_reading = Promise.resolve().then(async () => {
     try {
+      if (!reads.is_current(token, key)) return;
       const channels = (await bridge.local_request("notify", {})).channels || [];
+      if (!reads.is_current(token, key)) return;
+      const identity = JSON.stringify(channels.filter((item) => item.capabilities?.groups)
+        .map((item) => [item.id, item.account_id || "", Boolean(item.ready)]).sort());
+      if (channel_identity !== null && identity !== channel_identity) {
+        moss_local.groups = null;
+        moss_local.error = "";
+      }
+      channel_identity = identity;
+      moss_local.channels = channels;
       const lists = await Promise.all(channels.filter((item) => item.capabilities?.groups && item.ready).map(async (channel) =>
         ((await bridge.local_request("notify", { channel: channel.id, action: "groups" })).groups || [])
           .map((group) => ({ ...group, channel: channel.id, channel_label: channel.label }))));
-      Object.assign(moss_local, { channels, groups: lists.flat(), error: "" });
+      if (reads.is_current(token, key)) Object.assign(moss_local, { groups: lists.flat(), error: "" });
     } catch (error) {
-      Object.assign(moss_local, { channels: moss_local.channels || [], groups: moss_local.groups || [], error: error.message });
-    } finally { moss_local.loading = false; moss_local_reading = null; }
-  })();
-  return moss_local_reading;
+      if (reads.is_current(token, key)) moss_local.error = error.message;
+    } finally {
+      if (reads.is_current(token, key)) { moss_local.loading = false; local_reading = null; }
+    }
+  });
+  return local_reading;
+}
+
+function publish_settings() {
+  moss_steward.settings = [...pending.values()].reduce((settings, apply) => apply(settings || {}), confirmed);
+  if (moss_steward.status) moss_steward.status = { ...moss_steward.status, settings: moss_steward.settings };
+}
+
+function invalidate_steward_read() {
+  reads.invalidate("steward");
+  steward_reading = null;
+  moss_steward.loading = false;
+}
+
+/** Apply one window's fields without replacing other windows or rows. */
+export function patch_moss_window(settings, window, patch) {
+  if (window === "private") return { ...settings, private: { ...settings.private, ...patch } };
+  if (window) return { ...settings, windows: { ...settings.windows, [window]: { ...settings.windows?.[window], ...patch } } };
+  return { ...settings, ...patch };
+}
+
+/** Overlay a local change and settle only that operation, never a whole response snapshot. */
+export function begin_moss_change(key, apply) {
+  const token = writes.next(key);
+  invalidate_steward_read();
+  pending.delete(key);
+  pending.set(key, apply);
+  publish_settings();
+  return (ok) => {
+    if (!writes.is_current(token, key)) return false;
+    invalidate_steward_read();
+    if (ok) confirmed = apply(confirmed || {});
+    pending.delete(key);
+    publish_settings();
+    return true;
+  };
+}
+
+/** Read current status; discard responses that crossed a write or a connection switch. */
+export function load_moss_steward(bridge) {
+  if (steward_reading) return steward_reading;
+  const key = "steward", token = reads.next(key);
+  moss_steward.loading = true;
+  steward_reading = Promise.resolve().then(async () => {
+    try {
+      if (!reads.is_current(token, key)) return;
+      const status = await bridge.local_request("steward", {});
+      if (!reads.is_current(token, key)) return;
+      confirmed = status.settings || {};
+      moss_steward.status = status;
+      moss_steward.error = "";
+      publish_settings();
+    } catch (error) {
+      if (reads.is_current(token, key)) { moss_steward.error = error.message; throw error; }
+    } finally {
+      if (reads.is_current(token, key)) { moss_steward.loading = false; steward_reading = null; }
+    }
+  });
+  return steward_reading;
+}
+
+/** Refresh a room's delegated work, retaining its last snapshot on transient failure. */
+export function load_moss_work(bridge, room_id) {
+  const key = JSON.stringify([moss_scope_state.key, room_id]);
+  if (!moss_work.has(key)) moss_work.set(key, { items: null, unsupported: false, reading: null, again: false });
+  const entry = moss_work.get(key);
+  if (entry.unsupported) return null;
+  if (entry.reading) { entry.again = true; return entry.reading; }
+  const token = reads.next(key);
+  entry.reading = Promise.resolve().then(async () => {
+    try {
+      if (!reads.is_current(token, key)) return;
+      const { items } = await bridge.request(`/api/rooms/${encodeURIComponent(room_id)}/steward-work`);
+      if (reads.is_current(token, key) && Array.isArray(items)) entry.items = items;
+    } catch (error) {
+      if (reads.is_current(token, key) && [404, 405].includes(error.status)) entry.unsupported = true;
+    } finally {
+      if (reads.is_current(token, key)) {
+        entry.reading = null;
+        if (entry.again && !entry.unsupported) { entry.again = false; load_moss_work(bridge, room_id); }
+      }
+    }
+  });
+  return entry.reading;
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,9 +12,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { listen_local } from './local_port.mjs';
 import { API_PROVIDERS, api_base_url, api_check, api_generate, api_history, api_models, api_request, api_response, api_tool_results, read_api_key, save_api_key } from '../runner/discussion_api.mjs';
-import { api_lockdown, execute_tool, participant_tools, system_prompt } from '../runner/adapters/api.mjs';
+import { api_lockdown, execute_tool, native_pi_permissions, participant_tools, system_prompt } from '../runner/adapters/api.mjs';
 import { BASH_MISSING, find_bash, pi_delivery, session_fits, session_tools } from '../runner/adapters/api_pi.mjs';
-import { pi_tool_path } from '../runner/adapters/api_pi_extension.mjs';
+import { confined_call, pi_tool_path } from '../runner/adapters/api_pi_extension.mjs';
 import { fetch_page, html_text, is_private_address, run_web_tool, web_search_key } from '../runner/adapters/api_web.mjs';
 import { deliver_task, execution_details } from '../runner/adapters/index.mjs';
 import { draw_image, launch_discussion, room_settings, validate_preset } from '../runner/discussion_launch.mjs';
@@ -840,7 +840,7 @@ test('the runner captures a last remark only where the adapter declares capture 
   assert.equal(await capture('Api', 1, 'unknown'), true);
 });
 
-test('a writable API member works with Pi\'s own bash, and the file its command writes counts as its change', async t => {
+test('a full-access API member works with Pi\'s own bash, and the file its command writes counts as its change', async t => {
   const f = await site_fixture(t);
   const project = mkdtempSync(join(tmpdir(), 'codiscuss-pi-shell-'));
   // Execution changes are read from git status, so the project is a repository.
@@ -848,21 +848,26 @@ test('a writable API member works with Pi\'s own bash, and the file its command 
   t.after(() => rmSync(project, { recursive: true, force: true }));
   const mock = await model_fixture(t, (call, calls) => (calls.length === 1
     ? tool_reply(call, 'bash', { command: 'mkdir -p out && echo hi > out/note.txt && env > out/env.txt' }) : text_reply(call, '已写入')));
-  const participants = { DeepSeek: { ...profiles(f.home, mock.base_url).DeepSeek, project_access: 'write', cwd: project } };
+  const participants = { DeepSeek: { ...profiles(f.home, mock.base_url).DeepSeek, project_access: 'full', cwd: project } };
   const started = await launch_discussion(f.home, { site: f.site, entry: 'web', participants,
     room: { title: 'Pi 命令行', mode: 'free', host: '用户', members: ['DeepSeek'], submission_id: randomUUID() } }, { start_service: async () => ({ running: true }) });
   const config = load_config(started.config_path), store = new DiscussionStore(config.directory), runner = new FreeRoomRunner(config, store);
   f.cleanup.push(() => { runner.stop_children(); store.close(); });
   await api(config, '/messages', { author: '用户', text: '写个文件。', source: 'user', kind: 'chat', to: ['DeepSeek'], submission_id: randomUUID() });
-  await until(async () => (await api(config, '')).free.executions.some(item => item.changes.length), () => runner.tick());
+  let changes;
+  await until(async () => {
+    const execution = (await api(config, '')).free.executions.find(item => item.member === 'DeepSeek');
+    if (!execution) return false;
+    changes = await api(config, `/executions/${execution.id}/changes`);
+    return changes.changes.length && !changes.provisional;
+  }, () => runner.tick());
   const names = mock.calls[0].body.tools.map(item => item.function?.name);
   assert.ok(names.includes('bash') && !names.includes('glob') && !names.includes('submit_chat'), 'Pi\'s own tools, not ours');
   assert.equal(readFileSync(join(project, 'out', 'note.txt'), 'utf8').trim(), 'hi');
   // The model's shell never sees the API key, though Pi got it from the runner.
   assert.ok(!readFileSync(join(project, 'out', 'env.txt'), 'utf8').includes(SECRET), 'the key is not in the shell environment');
   // Changes are recorded when the process ends, after the answer was saved.
-  const execution = (await api(config, '')).free.executions.find(item => item.member === 'DeepSeek');
-  assert.deepEqual(execution.changes.sort(), ['out/env.txt', 'out/note.txt']);
+  assert.deepEqual(changes.changes.sort(), ['out/env.txt', 'out/note.txt']);
 });
 
 test('a read-only API member may read but its writes and non-codiscuss commands are refused by the extension, and the reason goes back to the model', async t => {
@@ -902,10 +907,57 @@ test('a read-only API member may read but its writes and non-codiscuss commands 
   await until(async () => mock.calls.length >= steps.length, () => runner.tick());
   for (const name of ['evil.txt', 'evil2.txt', 'evil3.txt']) assert.ok(!existsSync(join(project, name)), `${name} was not written`);
   assert.ok(!existsSync(join(f.home, 'evil-outside.txt')), 'an @ path does not write outside');
-  const sent = JSON.stringify(mock.calls.at(-1).body);
+  const sent = JSON.stringify(mock.calls.flatMap(call => call.body.messages.filter(message => message.role === 'tool')));
   assert.ok(sent.includes('hello'), 'reading stays free');
-  assert.ok(sent.includes('项目文件只读') && sent.includes('只读时命令只能是 codiscuss'), 'each refusal reaches the model with its reason');
-  assert.ok(sent.includes('只读时只能读取项目') && !sent.includes(SECRET), 'the service home is not read');
+  assert.ok(sent.includes('项目文件只读'), 'the write refusal reaches the model with its reason');
+  assert.ok(sent.includes('命令只能是单条 codiscuss'), 'the command refusal reaches the model with its reason');
+  assert.ok(sent.includes('当前权限档只能读取授权路径') && !sent.includes(SECRET), 'the service home is not read');
+});
+
+test('Pi access tiers protect read-only roots and service files while allowing owned drafts and knowledge', t => {
+  const home = mkdtempSync(join(tmpdir(), 'codiscuss-pi-access-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const service = join(home, '.codiscuss'), project = join(home, 'project'), outside = join(home, 'outside');
+  const writable = join(home, 'writable'), readonly = join(home, 'readonly'), member = join(service, 'runtime', 'member');
+  const global_skill = join(home, '.agents', 'skills'), project_skill = join(project, '.agents', 'skills');
+  const extra_skill = join(readonly, '.agents', 'skills'), attachments = join(service, 'attachments', '1');
+  const workflow = join(service, 'workflows', 'active');
+  const draft = join(service, 'drafts', 'room', 'member'), knowledge = join(workflow, 'knowledge', 'member');
+  for (const path of [project_skill, extra_skill, global_skill, writable, outside, member, attachments, draft, knowledge]) {
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'note.txt'), 'note');
+  }
+  const link = join(project, 'linked');
+  symlinkSync(readonly, link, process.platform === 'win32' ? 'junction' : 'dir');
+  const task = { id: 'free-1', directory: join(service, 'runtime'), member_directory: member,
+    access_path: join(member, 'free-1.access.json'), api_context: { home: service, cwd: project },
+    draft_directory: draft, knowledge_directory: knowledge, skill_directories: [project_skill, workflow],
+    attachment_directories: [attachments], extra_directories: [{ path: readonly, access: 'read' }, { path: writable, access: 'write' }] };
+  for (const access of ['read', 'write', 'full']) {
+    const { skill_directories, confine } = native_pi_permissions({ project_access: access }, task, project, home);
+    assert.deepEqual(skill_directories, [project_skill, workflow, extra_skill].map(path => realpathSync.native(path)));
+    const call = (toolName, input) => Boolean(confined_call({ ...confine, tools: [] }, { toolName, input }, project)?.block);
+    const file = (toolName, path) => call(toolName, { path });
+    for (const root of [draft, knowledge, writable]) assert.equal(file('write', join(root, 'new.txt')), false, access);
+    assert.equal(file('write', 'new.txt'), access === 'read', access);
+    assert.equal(file('write', join(outside, 'new.txt')), access !== 'full', access);
+    for (const path of [join(service, 'api-keys', 'new.json'), task.access_path, join(readonly, 'new.txt'),
+      join(link, 'new.txt'), join(global_skill, 'note.txt'), join(project_skill, 'note.txt'), join(workflow, 'new.txt'), join(attachments, 'note.txt')]) {
+      assert.equal(file('write', path), true, access + ' ' + path);
+      assert.equal(file('edit', path), true, access + ' ' + path);
+    }
+    for (const root of [global_skill, project_skill, extra_skill, member, attachments]) {
+      assert.equal(file('read', join(root, 'note.txt')), false, access);
+    }
+    assert.equal(file('read', task.access_path), access !== 'full', access);
+    assert.equal(file('read', join(outside, 'note.txt')), access !== 'full', access);
+    for (const tool of ['bash', 'powershell']) {
+      assert.equal(call(tool, { command: 'codiscuss room view' }), false, access);
+      assert.equal(call(tool, { command: 'codiscuss.cmd launch workflow-join' }), false, access);
+      assert.equal(call(tool, { command: 'echo hi' }), access !== 'full', access);
+      assert.equal(call(tool, { command: 'codiscuss room view; echo hi' }), access !== 'full', access);
+    }
+  }
 });
 
 test('Pi reports saved image edits from extension details and drops failed bash or copy-source paths', async t => {

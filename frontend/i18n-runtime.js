@@ -42,8 +42,17 @@ export function t(source, params) {
 /** Save the choice and reload, so every part of the page renders in the new language at once. */
 export function set_locale(code) {
   if (!SUPPORTED_LOCALES.some((item) => item.code === code) || code === locale) return;
-  try { localStorage.setItem(STORAGE_KEY, code); } catch { /* storage blocked: the choice lasts this page only */ }
+  try { localStorage.setItem(STORAGE_KEY, code); localStorage.setItem(STORAGE_KEY + ".pending", code); } catch { /* storage blocked: the choice lasts this page only */ }
   location.reload();
+}
+
+/** Seed a paired computer once, then update it only after an explicit language switch. */
+export async function sync_channel_locale(saved, save) {
+  let pending;
+  try { pending = localStorage.getItem(STORAGE_KEY + ".pending"); } catch { /* storage unavailable */ }
+  if (pending && pending !== locale) return;
+  if ((!saved || pending) && saved !== locale) await save({ channel_locale: locale, channel_locale_default: !pending });
+  if (pending && localStorage.getItem(STORAGE_KEY + ".pending") === pending) localStorage.removeItem(STORAGE_KEY + ".pending");
 }
 
 export const locales = SUPPORTED_LOCALES;

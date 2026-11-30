@@ -9,6 +9,7 @@
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { PENDING_JOIN_ID, invited_items, runner_message, use_invited_rooms, time_ms } from "./external-members.js";
 import { locale, t } from "./i18n.js";
+import { create_latest_guard } from "./latest-guard.js";
 
 const { bridge } = inject("discussion");
 const invited = use_invited_rooms();
@@ -31,19 +32,15 @@ const OUTCOMES = {
   ended: [t("成员资格已结束"), "neutral"],
 };
 // The record being read: a read crosses the relay and can outlast the refresh, so the next one waits for it to finish.
-let reading = "";
-let record_serial = 0;
-/**
- * Several records of this computer can sit in the same room (one per AI it lent), so what was read of the room is kept by
- * the room, not the record: switching between them shows the same latest messages; only each AI's own outcomes differ.
- */
-function room_key(id) {
-  const found = invited.records.value.find((item) => item.id === id);
-  return found ? `${found.site}|${found.room}` : id;
-}
-function show_messages(id, list) {
-  messages.value = list;
-  invited.room_messages.set(room_key(id), list);
+let reading = null;
+const reads = create_latest_guard();
+const room_key = computed(() => {
+  const item = record.value;
+  return invited.available.value && item
+    ? JSON.stringify([invited.scope.value, item.site, item.machine_fingerprint || item.machine, item.room, item.id]) : "";
+});
+function remember(key) {
+  invited.room_snapshots.set(key, { messages: messages.value, roster: roster.value, earlier: earlier.value });
 }
 /** The latest page replaces what it covers; earlier pages the reader already scrolled to stay above it. */
 function merge_latest(list) {
@@ -54,72 +51,81 @@ function merge_latest(list) {
 async function load() {
   const id = invited.selected_id.value;
   // Opened on a join still under way: the skeleton stays until the record arrives and the page moves on to it.
-  if (!id || id === PENDING_JOIN_ID || reading === id) return;
-  reading = id;
+  const key = room_key.value;
+  if (!key || reading) return;
+  const ticket = reads.next("latest");
+  reading = ticket;
+  const current = () => room_key.value === key && reads.is_current(ticket, "latest");
   try {
     const result = await invited.read_room(id);
-    if (invited.selected_id.value !== id) return;
+    if (!current()) return;
     const older_shown = messages.value.some((message) => !message.kept && result.messages?.length && message.id < result.messages[0].id);
     // The top-level `messages`: the other room's, or the texts this computer kept when it cannot be reached. During an
     // outage what is already shown stays rather than giving way to the kept texts.
     if (!result.error) {
-      show_messages(id, merge_latest(result.messages || []));
+      messages.value = merge_latest(result.messages || []);
       if (!older_shown) earlier.value = Boolean(result.earlier);
-    } else if (!messages.value.length && result.messages?.length) show_messages(id, result.messages);
+    } else if (!messages.value.length && result.messages?.length) messages.value = result.messages;
     if (result.room?.me) invited.room_me.value = { ...invited.room_me.value, [id]: result.room.me };
-    if (Array.isArray(result.room?.members)) { roster.value = result.room.members; invited.room_roster.set(room_key(id), result.room.members); }
+    if (Array.isArray(result.room?.members)) roster.value = result.room.members;
+    if (!result.error || messages.value.length) remember(key);
     error.value = runner_message(result.error_text, result.error || "");
     misses.value = result.error ? misses.value + 1 : 0;
     if (!result.error) reached.value = true;
     failure.value = "";
-  } catch (problem) { if (invited.selected_id.value === id) failure.value = runner_message(null, problem.message); }
+  } catch (problem) { if (current() && !messages.value.length) failure.value = runner_message(null, problem.message); }
   finally {
-    if (reading === id) reading = "";
-    if (invited.selected_id.value === id) loading.value = false;
+    if (reading === ticket) reading = null;
+    if (current()) loading.value = false;
   }
 }
 /** Read the page before the first message shown and put it above, keeping what the reader looks at in place. */
 async function load_older() {
   const id = invited.selected_id.value, first = messages.value[0];
   if (!earlier.value || loading_older.value || !first || first.kept) return;
-  const serial = record_serial;
+  const key = room_key.value;
+  const ticket = reads.next("older");
+  const current = () => room_key.value === key && reads.is_current(ticket, "older");
   loading_older.value = true;
   try {
     const result = await invited.read_room(id, { before: first.id });
-    if (serial !== record_serial || invited.selected_id.value !== id || result.error) return;
+    if (!current() || result.error) return;
     const known = new Set(messages.value.map((message) => message.id));
     const element = page.value, from_bottom = element ? element.scrollHeight - element.scrollTop : 0;
-    show_messages(id, [...(result.messages || []).filter((message) => !known.has(message.id)), ...messages.value]);
+    messages.value = [...(result.messages || []).filter((message) => !known.has(message.id)), ...messages.value];
     earlier.value = Boolean(result.earlier);
+    remember(key);
     await nextTick();
-    if (serial === record_serial && element) element.scrollTop = element.scrollHeight - from_bottom;
+    if (current() && element) element.scrollTop = element.scrollHeight - from_bottom;
   } catch { /* The next scroll to the top tries again. */ }
-  finally { if (serial === record_serial) loading_older.value = false; }
+  finally { if (current()) loading_older.value = false; }
 }
 /** Open a record: what is already known shows at once, and the other room is read behind it. */
-function open_record(id) {
-  record_serial++;
+function open_record([key, id]) {
+  reads.invalidate_all();
+  reading = null;
   loading_older.value = false;
-  messages.value = invited.room_messages.get(room_key(id)) || [];
-  roster.value = invited.room_roster.get(room_key(id)) || [];
+  const cached = invited.room_snapshots.get(key);
+  messages.value = cached?.messages || [];
+  roster.value = cached?.roster || [];
+  earlier.value = Boolean(cached?.earlier);
   error.value = failure.value = "";
   misses.value = 0;
   reached.value = false;
-  earlier.value = false;
-  loading.value = Boolean(id) && !messages.value.length;
-  if (id && id !== PENDING_JOIN_ID && !messages.value.length) {
+  loading.value = Boolean(key || (invited.available.value && id === PENDING_JOIN_ID)) && !cached;
+  if (key && !cached) {
+    const ticket = reads.next("kept");
     invited.read_room(id, { cached: true }).then((kept) => {
-      if (invited.selected_id.value === id && !messages.value.length && kept.messages?.length) messages.value = kept.messages;
+      if (reads.is_current(ticket, "kept") && !reached.value && !messages.value.length && kept.messages?.length) messages.value = kept.messages;
     }).catch(() => {});
   }
   load();
 }
-watch(() => invited.selected_id.value, open_record, { immediate: true });
+watch([room_key, () => invited.selected_id.value], open_record, { immediate: true, flush: "sync" });
 const timer = setInterval(() => { if (!record.value?.status || record.value.status === "active") load(); }, REFRESH_MS);
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => { clearInterval(timer); reads.invalidate_all(); });
 
-// An ended record shows the room as it was when it ended: later messages, read for another record of this computer in
-// the same room (they share what was read), are not its own (user 2026-11-20, #5826).
+// An ended record shows the room as it was when it ended (user #5826).
 const ended_at = computed(() => {
   if (!record.value?.status || record.value.status === "active") return 0;
   const noted = time_ms((record.value.history || []).findLast((entry) => ["ended", "left"].includes(entry.outcome))?.at || 0);

@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import test from 'node:test';
 
-import { activate_steward_for_delivery, host_control, launch_settings, room_member_adapter, room_settings, save_launch_projects, save_launch_settings, steward_command } from '../runner/discussion_launch.mjs';
+import { activate_steward_for_delivery, host_control, launch_discussion, launch_settings, room_member_adapter, room_settings, save_expert_presets, save_launch_projects, save_launch_settings, steward_command } from '../runner/discussion_launch.mjs';
+import { save_api_key } from '../runner/discussion_api.mjs';
+import { room_templates_command } from '../runner/room_templates.mjs';
+import { SCHEDULER_PROVIDERS } from '../runner/scheduler.mjs';
 import { DiscussionStore } from '../runner/discussion_runner.mjs';
 import { free_task_files, FreeRoomRunner, user_request_texts } from '../runner/free_runner.mjs';
 import { relayed_command, run_launch_command } from '../runner/remote_launch.mjs';
@@ -286,13 +290,14 @@ test('steward CLI lists archived conversations and requires confirmation before 
   assert.equal((await steward_cli(['ask', 'cloudflare-deploy', '--confirm'], dispatch))[1].confirmed, true);
 });
 
-async function steward_fixture(t, { replacement_blocked = false, selected = true, lost_switch_reply = false } = {}) {
+async function steward_fixture(t, { replacement_blocked = false, selected = true, lost_switch_reply = false, drive_failures = {}, reuse_creations = false } = {}) {
   const home = temp(t);
   const requests = [];
   const archives = [];
   const deletes = [];
   const controls = [];
   const rooms = new Map();
+  const creations = new Map();
   let next_room = 0;
   const server = createServer(async (request, response) => {
     const [, id, tail] = /^\/api\/rooms(?:\/([^/]+))?(?:\/(.*))?$/.exec(request.url) || [];
@@ -304,7 +309,9 @@ async function steward_fixture(t, { replacement_blocked = false, selected = true
     if (!id && request.method === 'POST') {
       requests.push(payload);
       const existing = [...rooms.values()].find(room => !room.archived && room.system_kind === 'steward');
-      if (existing && payload.system_kind === 'steward') {
+      if (reuse_creations && creations.has(payload.submission_id)) {
+        result = rooms.get(creations.get(payload.submission_id));
+      } else if (existing && payload.system_kind === 'steward') {
         response.statusCode = 409;
         result = { error: 'steward already exists', room_id: existing.id };
       } else if (replacement_blocked) {
@@ -316,6 +323,7 @@ async function steward_fixture(t, { replacement_blocked = false, selected = true
           system_kind: payload.system_kind, archived: false, members: payload.members };
         room.free = { members: room.members.map(member => ({ ...member, status: 'active', role: member.name === room.host ? 'host' : 'member' })) };
         rooms.set(room.id, room);
+        if (reuse_creations) creations.set(payload.submission_id, room.id);
         result = room;
       }
     } else if (!id && request.method === 'GET') {
@@ -349,8 +357,19 @@ async function steward_fixture(t, { replacement_blocked = false, selected = true
       result = { message: { id: requests.length } };
     } else if (room && /^messages\/\d+$/.test(tail || '')) {
       result = room.messages?.[tail.split('/')[1]] || {};
-    } else if (room && ['host-room-post', 'room-relay-sent', 'room-link', 'budget'].includes(tail)) {
+    } else if (room && ['discussion', 'goal'].includes(tail)) {
+      controls.push({ id, tail, payload, method: request.method });
+      const field = tail === 'goal' ? 'goal' : 'session';
+      const failure = request.method === 'POST' ? drive_failures[tail] : null;
+      if (request.method === 'POST' && failure !== 'before') room[field] = { status: 'active', start_submission_id: payload.submission_id };
+      if (failure) {
+        delete drive_failures[tail];
+        response.statusCode = 503;
+        result = { error: 'temporary drive failure' };
+      } else result = { revision: 'created-room-drive', [field]: room[field] || null };
+    } else if (room && ['host-room-post', 'room-relay-sent', 'room-link', 'budget', 'labels', 'descriptions'].includes(tail)) {
       controls.push({ id, tail, payload, acting: request.headers['x-acting-member-token'] });
+      if (tail === 'budget') room.free.max_rounds = payload.max_rounds;
       result = tail === 'host-room-post' ? { message: { id: controls.length } } : {};
     } else if (room && !tail && room.unreadable) {
       response.statusCode = 503;
@@ -389,7 +408,9 @@ test('MOSS uses saved project defaults and an isolated task preset, with no chil
   save_launch_settings(home, { create_preferences: { members: ['Codex', 'Claude'], host: 'Claude' } });
   const draft = { title: 'Project work', submission_id: 'project-room-001', host: 'Unknown', members: 'Unknown', access: 'full' };
   await assert.rejects(run('create-room', { ...draft, cwd: home }), /已保存|saved/);
-  const child = await run('create-room', { ...draft, cwd: saved_dir });
+  const child = await run('create-room', { ...draft, cwd: saved_dir, folder: 'legacy-folder' });
+  assert.equal(requests.at(-1).moss_created, true);
+  assert.equal(requests.at(-1).folder_id, undefined, 'legacy folder selection cannot override MOSS categorization');
   assert.equal(child.cwd, saved_dir);
   assert.equal(child.host, 'Claude');
   assert.deepEqual(child.members, ['Codex', 'Claude']);
@@ -412,6 +433,7 @@ test('MOSS uses saved project defaults and an isolated task preset, with no chil
   assert.ok(scratch.cwd && scratch.cwd !== source.cwd && scratch.cwd !== saved_dir);
   const task = await run('create-room', { title: 'Third', submission_id: 'project-room-003', preset: 'task', cwd: saved_dir,
     access: 'full', host: 'Claude', members: 'Claude,Codex', host_model: 'ignore-model' });
+  assert.equal(requests.at(-1).moss_created, true);
   assert.deepEqual([task.host, task.members, task.project_access, task.preset], ['Codex', ['Codex'], 'write', 'task']);
   assert.ok(task.cwd !== source.cwd && task.cwd !== saved_dir && task.cwd !== scratch.cwd);
   assert.equal(scratch.preset, null);
@@ -429,19 +451,30 @@ test('MOSS uses saved project defaults and an isolated task preset, with no chil
   assert.equal(requests.length, 5, 'a fourth child can be created with the first three still open');
   await run('archive-room', { room: child.room_id });
   assert.equal(archives.at(-1).token, token, 'archive never borrows the target room owner token');
+  save_api_key(home, { base_url: SCHEDULER_PROVIDERS.jev.base_url, api_key: 'sk-jev-test-key' });
   save_launch_settings(home, { create_preferences: { host_project_access: 'auto',
-    host_permissions: { items: ['execution', 'roster', 'create_rooms'] } } });
+    host_permissions: { items: ['execution', 'roster', 'create_rooms'] },
+    scheduler: { enabled: true, provider: 'jev', model: 'jev-latest' },
+    image_generation: true, api_max_requests: 0, chain_rounds: 0 } });
   const next = await run('create-room', { title: 'After archive', submission_id: 'project-room-005', access: 'full' });
   assert.equal(next.project_access, 'write');
   const config_for = id => read_registry(home).map(path => JSON.parse(readFileSync(path, 'utf8'))).find(config => config.room === id);
   const next_config = config_for(next.room_id);
   assert.ok(Object.values(next_config.participants).every(profile => profile.project_access === 'write'));
   assert.deepEqual(next_config.host_permissions.items, ['execution', 'roster']);
+  assert.equal(next_config.scheduler?.provider, 'jev');
+  assert.equal(next_config.scheduler?.model, 'jev-latest');
+  assert.equal(next_config.image_generation, true);
+  assert.equal(next_config.api_max_requests, 0);
+  assert.deepEqual(controls.find(item => item.id === next.room_id && item.tail === 'budget')?.payload, { max_rounds: 0 });
   assert.ok(!config_for(opened.room_id).spawned_rooms.some(item => item.room === child.room_id), 'prune an archived child');
   rooms.delete(scratch.room_id);
   rooms.get(task.room_id).unreadable = true;
-  save_launch_settings(home, { create_preferences: { host_project_access: 'full' } });
-  assert.equal((await run('create-room', { title: 'After deletion', submission_id: 'project-room-006' })).project_access, 'write');
+  save_launch_settings(home, { create_preferences: { host_project_access: 'full', scheduler: { enabled: false, provider: 'jev', model: 'jev-latest' }, image_generation: false } });
+  const after_deletion = await run('create-room', { title: 'After deletion', submission_id: 'project-room-006' });
+  assert.equal(after_deletion.project_access, 'write');
+  assert.equal(config_for(after_deletion.room_id).scheduler, undefined);
+  assert.equal(config_for(after_deletion.room_id).image_generation, undefined);
   const tracked = config_for(opened.room_id).spawned_rooms.map(item => item.room);
   assert.ok(!tracked.includes(scratch.room_id), 'prune a confirmed missing child');
   assert.ok(tracked.includes(task.room_id), 'retain a child on read failure');
@@ -449,6 +482,137 @@ test('MOSS uses saved project defaults and an isolated task preset, with no chil
   assert.equal((await steward_command(home, 'steward')).settings.create_rooms, false);
   await assert.rejects(run('create-room', { title: 'Off' }), /新建房间|create rooms/i);
   await assert.rejects(run('room-post', { room: next.room_id, text: 'Off' }), /新建房间|create rooms/i);
+});
+
+test('MOSS resumes a pre-grouping launch journal without accepting other changes', async t => {
+  const { home, options, requests, rooms } = await steward_fixture(t, { reuse_creations: true });
+  const opened = await steward_command(home, 'steward', { open: true }, options);
+  const source = JSON.parse(readFileSync(read_registry(home)[0], 'utf8'));
+  const access_file = join(home, 'old-journal-access.json');
+  writeFileSync(access_file, JSON.stringify({ site: source.site, room: opened.room_id, token: Object.values(source.members)[0].token, execution_id: 1 }));
+  const submission_id = 'moss-pre-grouping-journal';
+  const request = { access_file, title: 'Original MOSS work', submission_id };
+  await assert.rejects(host_control(home, 'create-room', request, { ...options, start_service: async () => ({ running: false }) }),
+    /服务未就绪/);
+  const key = createHash('sha256').update(`${source.site}/${submission_id}`).digest('hex');
+  const path = join(home, 'launches', key, 'launch.json');
+  const journal = JSON.parse(readFileSync(path, 'utf8'));
+  assert.ok(journal.room_id && !journal.finished);
+  const input = JSON.parse(journal.request_signature);
+  assert.equal(input.room.moss_created, true);
+  // Reproduce the old writer's request signature in the persisted, unregistered launch.
+  const { moss_created, ...old_room } = input.room;
+  assert.equal(JSON.stringify(input), journal.request_signature);
+  writeFileSync(path, JSON.stringify({ ...journal, request_signature: JSON.stringify({ ...input, room: old_room }) }));
+  const sent = requests.length;
+  await assert.rejects(launch_discussion(home, { ...input, room: { ...input.room, title: 'Changed work' } }, options), /启动配置与原请求不同/);
+  assert.equal(requests.length, sent);
+  const found = await host_control(home, 'create-room', request, options);
+  assert.equal(found.room_id, journal.room_id);
+  assert.equal(rooms.size, 2);
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).finished, true);
+});
+
+test('the MOSS private window marks new project and task rooms for automatic grouping', async t => {
+  const { home, options, requests } = await steward_fixture(t);
+  await steward_command(home, 'steward-settings', { window: 'private', adapter: 'codex_cli' });
+  const opened = await steward_command(home, 'steward', { window: 'private', open: true }, options);
+  const source = read_registry(home).map(path => JSON.parse(readFileSync(path, 'utf8'))).find(room => room.room === opened.room_id);
+  const access_file = join(home, 'private-access.json');
+  writeFileSync(access_file, JSON.stringify({ site: source.site, room: source.room, token: Object.values(source.members)[0].token, execution_id: 1 }));
+  for (const preset of [undefined, 'task']) {
+    await host_control(home, 'create-room', { access_file, title: 'Private work', preset, folder: 'legacy-folder' }, options);
+    const created = requests.at(-1);
+    assert.equal(created.moss_created, true);
+    assert.equal(created.folder_id, undefined);
+  }
+});
+
+test('MOSS applies default room templates without inheriting full access or changing task rooms', async t => {
+  const { home, options, controls, rooms } = await steward_fixture(t);
+  const opened = await steward_command(home, 'steward', { open: true }, options);
+  const source = JSON.parse(readFileSync(read_registry(home)[0], 'utf8'));
+  const access_file = join(home, 'steward-access.json');
+  writeFileSync(access_file, JSON.stringify({ site: source.site, room: opened.room_id, token: Object.values(source.members)[0].token, execution_id: 1 }));
+  const spawn = (id, fields = {}) => host_control(home, 'create-room', { ...fields, access_file, title: 'Test work', submission_id: `template-room-${id}` }, options);
+  save_launch_settings(home, { create_preferences: { host: 'Claude', members: ['Claude'], image_generation: true, chain_rounds: 6 } });
+  save_api_key(home, { base_url: SCHEDULER_PROVIDERS.jev.base_url, api_key: 'sk-jev-test-key' });
+  room_templates_command(home, { action: 'save', name: 'Template', set_default: true, template: {
+    host: 'Codex', members: [{ name: 'Codex', mode: 'cli', project_access: 'full', model: 'template-model' }, { name: 'Claude', mode: 'manual' }],
+    scheduler: { enabled: true, provider: 'jev', model: 'jev-latest' }, image_generation: false, chain_rounds: 4, api_max_requests: 0,
+    host_workflows: true, host_permissions: { items: ['execution', 'create_rooms'] }, drive: 'goal', goal_max_continues: 2,
+  } });
+  const created = await spawn('default', { goal: 'New goal text' });
+  const config = read_registry(home).map(path => JSON.parse(readFileSync(path, 'utf8'))).find(item => item.room === created.room_id);
+  assert.equal(created.host, 'Codex');
+  assert.deepEqual(rooms.get(created.room_id).members.map(({ name, access }) => [name, access]), [['Codex', 'runner'], ['Claude', 'manual']]);
+  const config_path = read_registry(home).find(path => JSON.parse(readFileSync(path, 'utf8')).room === created.room_id);
+  const manual = JSON.parse(readFileSync(join(dirname(config_path), 'manual-Claude.access.json'), 'utf8'));
+  assert.ok(manual.token.length >= 32);
+  assert.equal(manual.token, rooms.get(created.room_id).members.find(item => item.name === 'Claude').token);
+  assert.doesNotMatch(JSON.stringify(created), new RegExp(manual.token));
+  assert.equal(config.participants.Codex.model, 'template-model');
+  assert.equal(config.participants.Codex.project_access, 'write');
+  assert.deepEqual(config.host_permissions.items, ['execution']);
+  assert.equal(config.scheduler.provider, 'jev');
+  assert.notEqual(config.image_generation, true);
+  assert.equal(config.api_max_requests, 0);
+  assert.deepEqual(controls.find(item => item.id === created.room_id && item.tail === 'budget').payload, { max_rounds: 4 });
+  const drive = controls.filter(item => item.id === created.room_id && item.tail === 'goal');
+  assert.deepEqual(drive.map(item => item.method), ['GET', 'POST']);
+  assert.equal(drive[1].payload.revision, 'created-room-drive');
+  assert.equal(drive[1].payload.objective, 'New goal text');
+  assert.equal(drive[1].payload.max_continues, 2);
+  const task_room = await spawn('task', { preset: 'task' });
+  assert.deepEqual(task_room.members, ['Codex']);
+  assert.ok(!controls.some(item => item.id === task_room.room_id && item.tail === 'goal'));
+  room_templates_command(home, { action: 'save', name: 'Just settings', set_default: true,
+    template: { members: [], chain_rounds: 2, drive: 'free' } });
+  const settings_only = await spawn('empty');
+  assert.equal(settings_only.host, 'Claude');
+  assert.deepEqual(controls.find(item => item.id === settings_only.room_id && item.tail === 'budget').payload, { max_rounds: 2 });
+  room_templates_command(home, { action: 'save', name: 'Manual', set_default: true,
+    template: { members: [{ name: 'Claude', mode: 'manual' }], drive: 'free' } });
+  const manual_room = await spawn('manual');
+  assert.deepEqual(manual_room.members, ['Claude']);
+  assert.equal(rooms.get(manual_room.room_id).members[0].access, 'manual');
+  room_templates_command(home, { action: 'set-default', id: '' });
+  const fallback = await spawn('fallback');
+  assert.equal(fallback.host, 'Claude');
+  assert.deepEqual(controls.find(item => item.id === fallback.room_id && item.tail === 'budget').payload, { max_rounds: 6 });
+});
+
+test('MOSS retries only unfinished template setup and applies the saved global role', async t => {
+  const { home, options, controls, rooms } = await steward_fixture(t, { drive_failures: { discussion: 'before', goal: 'after' } });
+  const opened = await steward_command(home, 'steward', { open: true }, options);
+  const source = JSON.parse(readFileSync(read_registry(home)[0], 'utf8'));
+  const access_file = join(home, 'steward-access.json');
+  writeFileSync(access_file, JSON.stringify({ site: source.site, room: opened.room_id, token: Object.values(source.members)[0].token, execution_id: 1 }));
+  save_expert_presets(home, { presets: [{ name: 'Codex-review', label: 'Reviewer', description: 'Review the handoff', system_prompt: 'Review carefully.' }] });
+  const members = [{ name: 'Codex-review', mode: 'cli', preset_key: 'global:Codex-review' }];
+  const base = { name: 'Retryable', set_default: true, action: 'save' };
+  for (const drive of ['discussion', 'goal']) {
+    room_templates_command(home, { ...base, template: { members, host: members[0].name, drive, chain_rounds: 5 } });
+    const input = { access_file, title: drive, submission_id: `retry-template-${drive}` };
+    await assert.rejects(host_control(home, 'create-room', input, options), /temporary drive failure/);
+    room_templates_command(home, { action: 'set-default', id: '' });
+    const created = await host_control(home, 'create-room', input, options);
+    const child = read_registry(home).map(path => JSON.parse(readFileSync(path, 'utf8'))).find(item => item.room === created.room_id);
+    assert.equal(child.participants['Codex-review'].system_prompt, 'Review carefully.');
+    assert.equal(child.participants['Codex-review'].preset_scope, 'global');
+    assert.equal(child.api_max_requests, 300);
+    const events = controls.filter(item => item.id === created.room_id);
+    assert.deepEqual(events.filter(item => item.tail === 'labels').map(item => item.payload.labels), [{ 'Codex-review': 'Reviewer' }]);
+    assert.deepEqual(events.filter(item => item.tail === 'descriptions').map(item => item.payload.descriptions), [{ 'Codex-review': 'Review the handoff' }]);
+    assert.deepEqual(events.filter(item => item.tail === 'budget').map(item => item.payload.max_rounds), [5]);
+    assert.deepEqual(events.filter(item => item.tail === drive).map(item => item.method),
+      drive === 'goal' ? ['GET', 'POST', 'GET'] : ['GET', 'POST', 'GET', 'POST']);
+  }
+  room_templates_command(home, { ...base, template: { members: [{ ...members[0], preset_key: 'global:missing' }], host: members[0].name } });
+  await assert.rejects(host_control(home, 'create-room', { access_file, title: 'Missing' }, options), /missing/);
+  room_templates_command(home, { ...base, template: { members: [{ ...members[0], preset_key: 'project:one:Codex-review' }], host: members[0].name } });
+  await assert.rejects(host_control(home, 'create-room', { access_file, title: 'Project preset' }, options), /不支持模板中的项目预设|project presets/);
+  assert.equal(rooms.size, 3);
 });
 
 test('the MOSS review task includes the original outbound instruction and its child room link', async t => {

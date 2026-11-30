@@ -1,6 +1,7 @@
 <script setup>
-import { inject, onMounted, ref } from "vue";
+import { inject, ref, watch } from "vue";
 import MossSoftwareCard from "./MossSoftwareCard.vue";
+import { begin_moss_change, load_moss_steward, moss_scope_state, moss_steward, patch_moss_window, use_moss_scope } from "./moss.js";
 import { locale, t } from "./i18n.js";
 
 /**
@@ -10,30 +11,58 @@ import { locale, t } from "./i18n.js";
  * `steward.private` (access stays read-only) and 开始对话 opens its window (#17292).
  */
 const props = defineProps({ window: { type: String, default: "" } });
-const { bridge } = inject("discussion");
-const scope = props.window ? { window: props.window } : {};
+const { bridge, view } = inject("discussion");
+const scope = use_moss_scope(view);
+const window_params = () => props.window ? { window: props.window } : {};
 const saved = ref(null);
 const draft = ref({});
 const saving = ref(false);
 
-onMounted(async () => {
-  try {
-    const status = await bridge.local_request("steward", scope);
-    saved.value = { ...status.settings, ...(status.configured === false ? { adapter: "" } : {}) };
-    draft.value = { adapter: saved.value.adapter || "", model: saved.value.model || "", effort: saved.value.effort || "" };
-  } catch (error) { bridge.notify("error", error.message); }
-});
+const touched = new Set();
+function update_draft(patch) {
+  for (const key of Object.keys(patch)) touched.add(key);
+  draft.value = { ...draft.value, ...patch };
+}
+function apply_settings(settings) {
+  if (!settings) return;
+  const choice = props.window === "private" ? settings.private || {} : settings;
+  saved.value = choice;
+  draft.value = Object.fromEntries(["adapter", "model", "effort"].map((key) =>
+    [key, touched.has(key) ? draft.value[key] : choice[key] || ""]));
+}
+watch(() => [scope.value, props.window], async () => {
+  const connection = moss_scope_state.generation, window = props.window;
+  touched.clear();
+  saved.value = null;
+  draft.value = {};
+  apply_settings(moss_steward.settings);
+  try { await load_moss_steward(bridge); }
+  catch (error) { if (!saved.value && moss_scope_state.generation === connection && props.window === window) bridge.notify("error", error.message); }
+}, { immediate: true });
+watch(() => moss_steward.settings, apply_settings);
 
 async function submit() {
   if (!draft.value.adapter || saving.value) return;
   saving.value = true;
+  const connection = moss_scope_state.generation, params = window_params(), patch = { ...draft.value };
+  const window = params.window || "";
+  const settle = begin_moss_change(`software:${window}`, (settings) => patch_moss_window(settings, window, patch));
   try {
-    const status = await bridge.local_request("steward-settings", { ...scope, ...draft.value });
+    let status;
+    try { status = await bridge.local_request("steward-settings", { ...params, ...patch }); }
+    catch (error) { settle(false); throw error; }
+    if (!settle(true)) return;
     if (status?.busy) bridge.notify("warning", t("MOSS 正在工作，换软件会在它空闲后生效"));
-    if (!props.window) await bridge.open_steward();
-    else await bridge.show_steward_room((await bridge.local_request("steward", { ...scope, open: true, lang: locale })).room_id);
-  } catch (error) { bridge.notify("error", error.message); }
-  finally { saving.value = false; }
+    if (!params.window) await bridge.open_steward();
+    else {
+      const { room_id } = await bridge.local_request("steward", { ...params, open: true, lang: locale });
+      if (moss_scope_state.generation === connection) await bridge.show_steward_room(room_id);
+    }
+  } catch (error) { if (moss_scope_state.generation === connection) bridge.notify("error", error.message); }
+  finally {
+    if (moss_scope_state.generation === connection) load_moss_steward(bridge).catch(() => {});
+    saving.value = false;
+  }
 }
 </script>
 
@@ -42,7 +71,7 @@ async function submit() {
     <div class="steward-settings-body is-choosing">
       <form v-if="saved" class="steward-settings-form" @submit.prevent="submit">
         <section class="steward-group">
-          <MossSoftwareCard :value="draft" choosing @update="draft = { ...draft, ...$event }" />
+          <MossSoftwareCard :value="draft" choosing @update="update_draft" />
         </section>
         <div class="steward-settings-actions">
           <UButton type="submit" :label="t('开始对话')" :loading="saving" :disabled="!draft.adapter" />

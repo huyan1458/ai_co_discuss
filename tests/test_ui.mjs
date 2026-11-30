@@ -14,6 +14,7 @@ import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import { slash_insertion } from "../runner/slash_names.mjs";
 import { format_duration, replay_follow_window, snapshot_at, step_follow_window, timeline_axis, timeline_rows, timeline_segments, timeline_summary } from "../frontend/timeline-model.js";
 import { t } from "../frontend/i18n.js";
+import { answer_stages, close_deploy, deploy_source, legacy_stage_entry, merge_answer_files, open_deploy, sites_state } from "../frontend/sites.js";
 import { compare_versions, version_mismatch_notice } from "../frontend/version-notice.js";
 import { member_protection } from "../frontend/external-guests.js";
 import { profile_quota, quota_peak, quota_text, quota_title } from "../frontend/quota.js";
@@ -70,9 +71,99 @@ test("one offline notice per outage until the computer replies", () => {
   assert.equal(notices.length, 3);
 });
 
+test("offline notices name the computer when known and read as a whole sentence before pairing", () => {
+  const notices = [];
+  const context = vm.createContext({ document: { dispatchEvent: event => notices.push(event.detail) },
+    CustomEvent: class { constructor(type, { detail }) { this.detail = detail; } } });
+  vm.runInContext(source.slice(source.indexOf("const offline_notices"), source.indexOf("/** Show a rethrown error")), context);
+  assert.equal(context.offline_error({ id: "named", name: "Office" }).message, "电脑「Office」不在线，请确认它开机并运行 codiscuss");
+  // The anonymous key read used before pairing has no name; the notice must not show "undefined".
+  const unnamed = { id: "unnamed", public_key: "k" };
+  const message = context.offline_error(unnamed).message;
+  assert.equal(message, "这台电脑不在线，请确认它开机并运行 codiscuss");
+  context.notify("error", message);
+  context.relay_recovered(unnamed);
+  assert.equal(notices.at(-1).message, "这台电脑已恢复连接");
+  assert.ok(notices.every(notice => !String(notice.message).includes("undefined")));
+});
+
 // Line endings as in the repository (LF): a checkout may give the file CRLF, and the slices below look for "\n".
 const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8").replace(/\r\n/g, "\n").replace(/\nrestore_theme\(\);[\s\S]*$/, "");
 const discussion_source = readFileSync(new URL("../frontend/ChannelDiscussion.vue", import.meta.url), "utf8");
+
+test("project HTML preview uses a local ticket only on this computer and reads the bundled page elsewhere", async () => {
+  const calls = [], url = "http://p0123456789abcdef.localhost:8765/api/local/page/ticket/index.html";
+  const html = "<p>preview</p>";
+  const state = { admin: { local: true }, launch: {}, entry_account: "", remote_rooms: false };
+  const location = { hostname: "127.0.0.1" };
+  const context = vm.createContext({
+    state, location, SHARE: false, local_connection: null, relay_machine: null, TextDecoder,
+    localStorage: { getItem: () => null },
+    base64_to_bytes: data => Buffer.from(data, "base64"),
+    async local_launch_request(action, payload) {
+      calls.push(action);
+      if (payload.page) {
+        if (context.refuse) throw Object.assign(new Error("not direct"), { status: 403 });
+        return { url };
+      }
+      return { data: Buffer.from(html).toString("base64"), total: Buffer.byteLength(html) };
+    },
+    selection_bridge: () => "",
+  });
+  const component = name => readFileSync(new URL(`../frontend/${name}.vue`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  for (const [script, name] of [[source, "opened_on_this_computer"], [source, "local_page_url"],
+    [source, "read_room_page"], [component("FilePreview"), "load_page"], [component("AnswerFiles"), "open_tab"]]) {
+    const start = script.indexOf(`function ${name}(`);
+    const declaration = script.slice(start - 6, start) === "async " ? start - 6 : start;
+    vm.runInContext(script.slice(declaration, script.indexOf("\n}", start) + 2), context);
+  }
+  context.bridge = { local_page_url: context.local_page_url, read_room_page: context.read_room_page };
+  async function preview_html(expected_calls) {
+    calls.length = 0;
+    const item = { room_id: "room", path: "index.html", request: 1 };
+    await context.load_page(item, 1);
+    assert.deepEqual(calls, expected_calls);
+    assert.equal(item.page_error, "");
+    return item.page;
+  }
+  for (const hostname of ["127.0.0.1", "localhost"]) {
+    location.hostname = hostname;
+    assert.equal((await preview_html(["room-media"])).url, url);
+  }
+  for (const [object, field, value] of [[location, "hostname", "vega.example"], [state, "entry_account", "alice"],
+    [state.launch, "projects_restricted", true], [state, "remote_rooms", true], [context, "SHARE", true],
+    [context, "local_connection", {}], [context, "relay_machine", {}]]) {
+    const original = object[field];
+    object[field] = value;
+    assert.equal(await context.local_page_url("room", "index.html"), null);
+    assert.equal((await preview_html(["room-page"])).text, html);
+    object[field] = original;
+  }
+  context.refuse = true;
+  assert.equal((await preview_html(["room-media", "room-page"])).text, html);
+
+  location.hostname = "vega.example";
+  calls.length = 0;
+  const target = { document: { body: {} } };
+  context.window = { open: () => target };
+  context.props = { roomId: "room" };
+  context.open_html_preview_tab = (...args) => calls.push(args);
+  const file = { name: "index.html", path: "index.html", root: 0 };
+  context.bridge.notify = (level, message) => calls.push([level, message]);
+  await context.open_tab(file);
+  assert.deepEqual(calls, ["room-page", ["index.html", html, null, false, target]]);
+  calls.length = 0;
+  await context.open_tab({ ...file, html_kind: "multi" });
+  assert.equal(calls[0], "room-page");
+  assert.equal(calls[1][0], "warning");
+  assert.match(calls[1][1], /部署为网站/);
+  location.hostname = "localhost";
+  context.refuse = false;
+  target.location = { replace: value => calls.push(value) };
+  calls.length = 0;
+  await context.open_tab({ ...file, html_kind: "multi" });
+  assert.deepEqual(calls, ["room-media", url]);
+});
 
 function send_scroll_fixture() {
   const view = { value: { sending_preview: { id: "send" }, messages: [] } };
@@ -179,8 +270,8 @@ test('API project access is chosen like a CLI, and switching software drops a le
   f.storage.set('discuss-access:one', 'owner-secret');
   await f.context.invite_member({ name: 'Codex', access: 'runner', project_access: 'write' });
   assert.equal(calls[0].participants.Codex.project_access, 'write');
-  assert.doesNotMatch(f.context.access_options('', '沿用本次设置', 'api'), /value="(write|read)"\s+disabled/);
-  assert.match(f.context.access_options('', '沿用本次设置', 'api'), /value="full"\s+disabled/);
+  assert.doesNotMatch(f.context.access_options('', '沿用本次设置', 'api'), /value="(write|read|full)"\s+disabled/);
+  assert.match(f.context.access_options('', '沿用本次设置', 'api'), /value="auto"\s+disabled/);
 });
 
 /** Exercise the real autocomplete against a native-editor stub and reactive room membership. */
@@ -1048,13 +1139,18 @@ test("the file page's selection bar greys out what does not apply and a batch ke
   const { selection_blocks } = await import("../frontend/cloud-drive.js");
   const { run_each } = await import("../frontend/transfers.js");
   const files = (count, item = {}) => Array.from({ length: count }, (_, index) => ({ id: `f${index}`, ...item }));
-  assert.deepEqual(selection_blocks({ files: files(2), folders: [] }), { first: "", move: "", last: "" }, "files of a project folder allow everything");
+  assert.deepEqual(selection_blocks({ files: files(2), folders: [] }), { cloud_save: "", first: "", move: "", last: "" }, "files of a project folder allow everything");
+  assert.equal(selection_blocks({ files: [], folders: [{ id: "d" }] }).cloud_save, "", "project folders can be kept in the cloud drive");
   assert.match(selection_blocks({ files: files(1), folders: [{ id: "d" }] }).first, /文件夹不能批量下载/);
   assert.match(selection_blocks({ files: files(21), folders: [] }).first, /一次最多下载 20 个文件/);
   assert.equal(selection_blocks({ files: files(20), folders: [] }).first, "");
+  assert.equal(selection_blocks({ files: files(1, { kind: "attachment" }), folders: [], cloud: true }).cloud_save, "", "temporary attachments in cloud space can be kept in the cloud drive");
+  assert.match(selection_blocks({ files: files(1), folders: [], cloud: true }).cloud_save, /已在云盘中/);
+  assert.match(selection_blocks({ files: [], folders: [{ id: "d" }], cloud: true }).cloud_save, /文件夹不能转存到云盘/);
   assert.match(selection_blocks({ files: files(1, { kind: "attachment" }), folders: [], cloud: true }).move, /只读文件夹里的文件不能移动/);
-  assert.deepEqual(selection_blocks({ files: files(1), folders: [{ id: "d" }], cloud: true, in_trash: true }), { first: "", move: "回收站里不能移动", last: "" },
-    "the recycle bin restores and deletes for good, and does not move");
+  assert.deepEqual(selection_blocks({ files: files(1), folders: [{ id: "d" }], cloud: true, in_trash: true }),
+    { cloud_save: "回收站里的文件不能转存到云盘", first: "", move: "回收站里不能移动", last: "" },
+    "the recycle bin restores and deletes for good, and does not move or keep");
   const done = [], shares = [];
   const failed = await run_each(["a", "b", "c"], async (item) => { if (item === "b") throw new Error("busy"); done.push(item); }, (share) => shares.push(share));
   assert.deepEqual(done, ["a", "c"], "one failing does not stop the rest");
@@ -1838,6 +1934,45 @@ test('online connection removes its URL secret, survives reload and sends privat
   assert.equal(JSON.parse(launch.options.body).room.title, '新讨论');
 });
 
+test('template settings reload syncs the inter-room relay limit even with a template applied', async () => {
+  const connection = { site: 'https://discussion.example', endpoint: 'http://127.0.0.1:8765', token: 'a'.repeat(64) };
+  const { context } = connection_fixture(connection);
+  vm.runInContext("active_room_template_id = 'applied'; state.create_relay_rounds = 5", context);
+  context.local_launch_request = async () => ({ participants: {}, create_preferences: { relay_rounds: 18 } });
+  await context.load_launch_settings();
+  assert.equal(context.test_state.launch.available, true);
+  assert.equal(context.test_state.create_relay_rounds, 18);
+  // A pending local relay_rounds edit survives a stale settings reload until flushed.
+  vm.runInContext("create_preferences_pending = { relay_rounds: 24 }", context);
+  context.local_launch_request = async (action) => action === 'settings' ? { participants: {}, create_preferences: { relay_rounds: 18 } } : {};
+  await context.load_launch_settings();
+  assert.equal(context.test_state.create_relay_rounds, 24);
+});
+
+test('create form re-ensures host after async template refill clears host on runnable members', () => {
+  const create_source = readFileSync(new URL('../frontend/CreateDiscussion.vue', import.meta.url), 'utf8');
+  const writes = [];
+  let host_value = 'Codex';
+  const host_options = reactive(['Codex', 'Claude']);
+  const host = { get value() { return host_value; } };
+  const watches = [];
+  const context = vm.createContext({
+    host_options: { get value() { return host_options; } },
+    host,
+    field_id: key => key,
+    bridge: { write_field: (id, value, options) => { writes.push([id, value, options]); host_value = value; } },
+    watch: (sources, callback) => watches.push([sources, callback]),
+  });
+  const start = create_source.indexOf('function ensure_host()');
+  const end = create_source.indexOf('onMounted(', start);
+  vm.runInContext(create_source.slice(start, end), context);
+  assert.equal(watches.length, 1);
+  // Simulate background default-template refill clearing host while runnable members stay present.
+  host_value = '';
+  watches[0][1]();
+  assert.deepEqual(JSON.parse(JSON.stringify(writes)), [['host', 'Codex', { user: false }]]);
+});
+
 test('browser rejects connection links for another site, remote endpoints, URL credentials or malformed tokens', async () => {
   const connection = { site: 'https://discussion.example', endpoint: 'http://127.0.0.1:8765', token: 'b'.repeat(64) };
   for (const override of [{ site: 'https://unrelated.example' }, { endpoint: 'https://unrelated.example' },
@@ -2128,6 +2263,7 @@ test('new-room choices survive cancellation and reload while room text, project 
   assert.equal(state.launch.scheduler.enabled, true, 'first use still offers the configured scheduler');
   context.write_scheduler('enabled', false);
   context.write_create_host_workflows(true);
+  context.write_create_image_generation(true);
   context.write_named_followup(true);
   context.write_create_chain_rounds(7);
   context.write_view_field('new-room-limit-max_rounds', '6');
@@ -2150,6 +2286,7 @@ test('new-room choices survive cancellation and reload while room text, project 
   assert.equal(reloaded.state.launch.scheduler.enabled, false);
   assert.equal(reloaded.state.launch.scheduler.api_key_ref, 'saved-key-ref');
   assert.equal(reloaded.state.create_host_workflows, true);
+  assert.equal(reloaded.state.create_image_generation, true);
   assert.equal(reloaded.state.create_chain_rounds, 7);
   assert.equal(reloaded.state.named_followup, true);
   assert.equal(reloaded.nodes.get('new-room-limit-max_rounds').value, '6');
@@ -2161,6 +2298,313 @@ test('new-room choices survive cancellation and reload while room text, project 
   reloaded.context.write_create_goal({});
   assert.equal(reloaded.state.create_goal.max_continues, 9, 'switching modes keeps the last Goal budget');
   await reloaded.context.flush_create_preferences();
+});
+
+test('room template drafts are reusable, keep the folder directory, and never update remembered collaboration choices', async () => {
+  const store = { saved: { chain_rounds: 9 } };
+  const { context, state, nodes, roster } = create_preferences_fixture(store);
+  const input = { id: 'template-1', name: 'Work', host: 'Codex', members: [{ name: 'Codex', mode: 'cli', adapter: 'codex_cli', model: 'saved', service_tier: 'priority' }],
+    include_directories: true, cwd: '/template', chain_rounds: 3, drive: 'discussion', max_rounds: 2, max_minutes: 60 };
+  state.launch.room_templates = [input];
+  state.launch.default_room_template_id = input.id;
+  Object.assign(context, {
+    structuredClone,
+    render_host_options(id, names, selected) { nodes.get(id).value = selected; },
+    read_expert_inputs(id) { return roster[id] || {}; },
+  });
+  await context.reset_create_form({ directories: ['/folder'] });
+  assert.equal(state.launch.workspace.cwd, '/folder');
+  assert.equal(nodes.get('new-room-host').value, 'Codex');
+  assert.equal(state.launch.profiles.Codex.model, 'saved');
+  assert.equal(state.launch.profiles.Codex.service_tier, 'priority');
+  assert.equal(state.create_discussion, true);
+  context.write_create_chain_rounds(7);
+  nodes.get('new-room-title').value = 'Do not save';
+  nodes.get('new-room-goal').value = 'Do not save either';
+  Object.assign(state.launch.profiles.Codex, { session_id: 'old-session', api_key_ref: 'stored-secret', executable: '/private/tool' });
+  const draft = context.capture_create_template_draft({ include_directories: true });
+  assert.equal(draft.cwd, '/folder');
+  assert.equal(draft.chain_rounds, 7);
+  assert.equal(draft.members[0].service_tier, 'priority');
+  assert.doesNotMatch(JSON.stringify(draft), /Do not save|old-session|stored-secret|private\/tool/);
+  assert.equal(input.chain_rounds, 3);
+  assert.equal(store.saved.chain_rounds, 9);
+  await context.reset_create_form();
+  assert.equal(state.launch.workspace.cwd, '/template');
+  assert.equal(state.create_chain_rounds, 3);
+  state.room = { id: 'existing', host: 'Codex', limits: { max_rounds: 5, max_minutes: 30 },
+    free: { max_rounds: 8, members: [{ name: 'Codex', access: 'runner' }, { name: 'Claude', access: 'manual' },
+      { name: 'Custom', access: 'runner', status: 'removed' }, { name: 'Qwen', access: 'external' }] },
+    goal_state: { goal: { status: 'paused', objective: 'Do not save', max_continues: 3, max_minutes: 40, idle_seconds: 60 } } };
+  state.launch.room_models = { room_id: 'existing', project_directory: '/current', extra_directory_entries: [{ path: '/extra', access: 'write' }],
+    participants: { Codex: { adapter: 'codex_cli', model: 'current', service_tier: '', session_id: 'old-session' } }, scheduler: { provider: 'jev', model: 'jev-latest', api_key_ref: 'stored-secret' } };
+  const existing = await context.capture_room_template_draft({ include_directories: true });
+  assert.equal(existing.drive, 'goal');
+  assert.equal(existing.goal_max_continues, 3);
+  assert.equal(existing.chain_rounds, 8);
+  assert.equal(existing.cwd, '/current');
+  assert.equal(existing.extra_directories[0].access, 'write');
+  assert.equal(existing.members[0].service_tier, '');
+  assert.equal(existing.members.map(item => `${item.name}:${item.mode}`).join(','), 'Codex:cli,Claude:manual');
+  assert.doesNotMatch(JSON.stringify(existing), /Do not save|old-session|stored-secret/);
+  state.launch.default_room_template_id = '';
+  await context.reset_create_form();
+  assert.equal(state.create_chain_rounds, 9);
+  assert.equal(state.launch.workspace.cwd, undefined);
+});
+
+test('the welcome composer uses the template host, falls back only for an empty roster, and refuses an unavailable configured member', async () => {
+  const { context, state, nodes, roster } = create_preferences_fixture({ saved: {} });
+  nodes.set('message-input', { value: '' });
+  state.launch.saved_profiles.Codex.executable = '/codex';
+  state.launch.saved_profiles.Claude = { adapter: 'claude', executable: '/claude' };
+  state.launch.default_room_template_id = 'default';
+  const template = { id: 'default', host: 'Claude', members: [{ name: 'Claude', mode: 'cli' }] };
+  state.launch.room_templates = [template];
+  const created = [];
+  Object.assign(context, {
+    structuredClone,
+    render_host_options(id, names, selected) { nodes.get(id).value = selected; },
+    read_expert_inputs(id) { return roster[id] || {}; },
+    write_view_expert(id, name, mode) { roster[id] = { [name]: mode }; },
+    write_view_field(id, value) { nodes.get(id).value = value; },
+    submit_room() { created.push({ ...roster['new-expert-modes'] }); state.room = { id: 'created' }; },
+    render_attachment_drafts() {},
+    send_message() {},
+  });
+  await context.quick_create_room('Draft a plan');
+  assert.deepEqual(created[0], { Claude: 'cli' });
+  assert.equal(nodes.get('new-room-host').value, 'Claude');
+  assert.equal(nodes.get('message-input').value, 'Draft a plan');
+  state.room = null;
+  delete state.launch.saved_profiles.Claude.executable;
+  await assert.rejects(context.quick_create_room('Do not choose another host'), /直接唤醒|wake/);
+  assert.equal(created.length, 1);
+  template.members = [];
+  template.host = '';
+  await context.quick_create_room('Use a ready default');
+  assert.deepEqual(created[1], { Codex: 'cli' });
+});
+
+test('template refresh updates an untouched form and preserves edits while independent settings still save', async () => {
+  const store = { saved: { chain_rounds: 9, relay_rounds: 5 } };
+  const f = create_preferences_fixture(store), { context, state, nodes } = f;
+  const pending = [], writes = [];
+  Object.assign(context, { structuredClone, local_launch_request: async (action, input) => {
+    if (input) { writes.push(input); return {}; }
+    return new Promise(resolve => pending.push(resolve));
+  } });
+  const original = { id: 'x', name: 'Work', members: [], chain_rounds: 3, include_directories: true, cwd: '/before' };
+  Object.assign(state.launch, { create_preferences: { ...store.saved }, room_templates: [original], default_room_template_id: 'x' });
+  const open = async () => { const done = context.reset_create_form(); await Promise.resolve(); return { done, answer: pending.shift() }; };
+  let refresh = await open();
+  assert.equal(state.create_relay_rounds, 5);
+  nodes.get('new-room-host').options = [{ value: 'Codex' }];
+  context.write_view_field('new-room-host', '', { user: false });
+  context.write_view_field('new-room-host', 'Codex', { user: false });
+  refresh.answer({ create_preferences: store.saved, room_templates: [{ ...original, cwd: '/new', chain_rounds: 6 }], default_room_template_id: 'x' });
+  await refresh.done;
+  assert.equal(state.create_chain_rounds, 6);
+  assert.equal(state.launch.workspace.cwd, '/new');
+  refresh = await open();
+  nodes.set('create-discussion-form', {});
+  context.render_launch_summaries = () => {};
+  context.write_launch_field('workspace', 'cwd', '/user-edit');
+  context.write_create_chain_rounds(7);
+  refresh.answer({ create_preferences: store.saved, room_templates: [], default_room_template_id: '' });
+  await refresh.done;
+  assert.equal(state.launch.workspace.cwd, '/user-edit');
+  assert.equal(state.create_chain_rounds, 7);
+  nodes.delete('create-discussion-form');
+  context.write_create_preferences({ host_project_access: 'write' });
+  context.write_create_relay_rounds(8);
+  context.write_create_preferences({ members: ['Codex'] }, { persisted: true });
+  state.launch.profiles.Codex = { adapter: 'codex_cli', model: 'invite-model' };
+  context.remember_participant_choice('Codex', 'model', 'invite-model');
+  await context.flush_create_preferences();
+  assert.deepEqual(Array.from(state.launch.create_preferences.members), ['Codex']);
+  assert.ok(writes.some(input => input.create_preferences?.host_project_access === 'write'));
+  assert.ok(writes.some(input => input.create_preferences?.relay_rounds === 8));
+  assert.ok(writes.some(input => input.participant_choices?.Codex?.model === 'invite-model'));
+  refresh = await open();
+  context.write_view_field('new-room-host', '', { user: false });
+  refresh.answer({ create_preferences: store.saved, room_templates: [], default_room_template_id: '' });
+  await refresh.done;
+  assert.equal(state.create_chain_rounds, 9);
+  assert.equal(state.launch.workspace.cwd, undefined);
+});
+
+test('template mutations are optimistic and roll back only the refused operation', async () => {
+  const { context, state } = create_preferences_fixture({ saved: {} });
+  const first = { id: 'first', name: 'First', members: [] }, second = { id: 'second', name: 'Second', members: [] };
+  Object.assign(state.launch, { room_templates: [first, second], default_room_template_id: first.id });
+  const pending = {};
+  context.local_launch_request = (action, input) => new Promise((resolve, reject) => { pending[input.action] = { resolve, reject }; });
+  const rename = vm.runInContext("rename_room_template('first', 'Changed')", context);
+  const remove = vm.runInContext("delete_room_template('second')", context);
+  assert.equal(context.room_template_view().templates.map(item => item.name).join(','), 'Changed');
+  await Promise.resolve();
+  pending.delete.resolve({ default_id: first.id, templates: [first], template: null });
+  pending.rename.reject(new Error('refused'));
+  await remove;
+  await assert.rejects(rename, /refused/);
+  assert.equal(context.room_template_view().templates.map(item => item.name).join(','), 'First');
+  const unset = vm.runInContext("set_default_room_template('')", context);
+  assert.equal(context.room_template_view().default_id, '');
+  await Promise.resolve();
+  pending['set-default'].reject(new Error('refused'));
+  await assert.rejects(unset, /refused/);
+  assert.equal(context.room_template_view().default_id, 'first');
+  const unset_with_save = vm.runInContext("save_room_template({ id: 'first', name: 'First', template: { members: [] }, set_default: false })", context);
+  assert.equal(context.room_template_view().default_id, '');
+  await Promise.resolve();
+  pending.save.reject(new Error('refused'));
+  await assert.rejects(unset_with_save, /refused/);
+  assert.equal(context.room_template_view().default_id, 'first');
+  state.launch.default_room_template_id = 'second';
+  const set_with_save = vm.runInContext("save_room_template({ id: 'first', name: 'First', template: { members: [] }, set_default: true })", context);
+  assert.equal(context.room_template_view().default_id, 'first');
+  await Promise.resolve();
+  pending.save.resolve({ default_id: 'first', template: first });
+  await set_with_save;
+  assert.equal(context.room_template_view().default_id, 'first');
+});
+
+test('room template capture uses the locked room and requires a registered profile snapshot', async () => {
+  const { context, state } = create_preferences_fixture({ saved: {} });
+  state.room = { id: 'current' };
+  assert.equal(await context.capture_room_template_draft({ room_id: 'previous' }), null);
+  state.launch.room_models = { room_id: 'current', registered: false };
+  assert.equal(await context.capture_room_template_draft({ room_id: 'current' }), null);
+  state.launch.room_models = null;
+  state.launch.available = false;
+  assert.equal(await context.capture_room_template_draft({ room_id: 'current' }), null);
+  state.launch.available = true;
+  let resolve_models;
+  context.local_launch_request = () => new Promise(resolve => { resolve_models = resolve; });
+  const capture = context.capture_room_template_draft({ room_id: 'current' });
+  state.room = { id: 'next' };
+  resolve_models({ registered: true, participants: {} });
+  assert.equal(await capture, null);
+});
+
+test('room collaboration settings apply only to the current room without changing create_preferences', async () => {
+  const store = { saved: { host_workflows: false, chain_rounds: 10, api_max_requests: 300, image_generation: false } };
+  const f = create_preferences_fixture(store), { context, state } = f;
+  state.room = { id: 'room-1', system_kind: '' };
+  state.launch.room_models = { room_id: 'room-1', registered: true, participants: {}, host_workflows: false, host_permissions: { items: [], room_limit: 0 }, api_max_requests: 300, image_generation: false };
+  Object.assign(context, {
+    refresh_room: async () => {},
+    reload_room_models: async () => {},
+    request_json: async () => ({ max_rounds: 0 }),
+    local_launch_request: async (route, input) => {
+      if (route === 'settings') {
+        if (input) store.saved = { ...store.saved, ...JSON.parse(JSON.stringify(input.create_preferences)) };
+        return { create_preferences: JSON.parse(JSON.stringify(store.saved)) };
+      }
+      if (route === 'room-workflow') return { room_id: input.room_id, host_workflows: input.permissions.items.length > 0, host_permissions: input.permissions };
+      if (route === 'room-settings') return { room_id: input.room_id, ...input };
+      throw new Error(`unexpected route ${route}`);
+    },
+  });
+  await context.set_room_host_workflows({ room_id: 'room-1', permissions: { items: ['execution', 'workflows'], room_limit: 0 } });
+  await context.set_chain_rounds(0);
+  await context.set_room_api_max_requests(0);
+  await context.set_room_image_generation(true);
+  await context.flush_create_preferences();
+  assert.deepEqual(store.saved, { host_workflows: false, chain_rounds: 10, api_max_requests: 300, image_generation: false });
+});
+
+test('expert presets reorder across global and project scopes, prune deleted keys, and require confirmation before removal', async () => {
+  const store = { saved: {} }, f = create_preferences_fixture(store), { context, state } = f;
+  state.launch.presets = [
+    { scope: 'global', name: 'Antigravity-old', label: '老头子程序员' },
+    { scope: 'global', name: 'Claude-fable', label: 'Fable大神' },
+    { scope: 'global', name: 'Codex-model', label: '建模大师' },
+  ];
+  state.launch.project_presets = [
+    { scope: 'project', project_id: '0123456789abcdef', name: 'Codex-a', label: 'A' },
+    { scope: 'project', project_id: '0123456789abcdef', name: 'Claude-b', label: 'B' },
+  ];
+  context.reorder_expert_presets(['global:Codex-model', 'global:Antigravity-old', 'global:Claude-fable']);
+  assert.deepEqual(Array.from(context.expert_presets(), item => item.name), ['Codex-model', 'Antigravity-old', 'Claude-fable']);
+  context.reorder_expert_presets(['project:0123456789abcdef:Claude-b', 'project:0123456789abcdef:Codex-a']);
+  assert.deepEqual(Array.from(context.project_presets(), item => item.name), ['Claude-b', 'Codex-a']);
+  assert.deepEqual(Array.from(context.expert_presets(), item => item.name), ['Codex-model', 'Antigravity-old', 'Claude-fable'], 'project reorder keeps global preset order');
+  await context.flush_create_preferences();
+  assert.deepEqual(store.saved.preset_order, [
+    'project:0123456789abcdef:Claude-b', 'project:0123456789abcdef:Codex-a',
+    'global:Codex-model', 'global:Antigravity-old', 'global:Claude-fable',
+  ]);
+  context.show_toast = () => {};
+  context.local_launch_request = async (route, input) => {
+    if (route === 'presets') return { presets: state.launch.presets.filter(item => item.name !== input.name) };
+    if (input?.create_preferences) store.saved = { ...store.saved, ...input.create_preferences };
+    return { create_preferences: store.saved };
+  };
+  await context.delete_expert_preset('Antigravity-old');
+  await context.flush_create_preferences();
+  assert.ok(!store.saved.preset_order.includes('global:Antigravity-old'));
+
+  const events = [];
+  const props = { label: '添加 AI', primaryLabel: '官方', items: [
+    { value: 'Codex', name: 'Codex', sortable: true },
+    { value: 'preset:Codex-model', name: '建模大师', separated: true, sortable: true, removable: true },
+  ] };
+  const roster_vm = vm.createContext({ computed, ref, watch, t: text => text, defineProps: () => props,
+    defineEmits: () => (type, payload) => events.push([type, payload]), defineExpose: () => {}, document: { elementFromPoint: () => null } });
+  const roster_src = readFileSync(new URL('../frontend/RosterAdd.vue', import.meta.url), 'utf8');
+  vm.runInContext(roster_src.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*;$/gm, ''), roster_vm);
+  roster_vm.toggle_manage('预设');
+  const item = vm.runInContext('groups.value[1].items[0]', roster_vm);
+  let captured = false;
+  roster_vm.press(vm.runInContext('groups.value[1]', roster_vm), item, { button: 0, pointerId: 1, target: { closest: selector => selector === '.roster-add-remove' ? {} : null }, currentTarget: { setPointerCapture: () => { captured = true; } } });
+  assert.equal(captured, false, 'pressing the delete button never captures the pointer for drag');
+  vm.runInContext('removing.value = groups.value[1].items[0]', roster_vm);
+  assert.equal(events.length, 0, 'opening confirmation does not delete immediately');
+  vm.runInContext('removing.value = null', roster_vm);
+  assert.equal(events.length, 0);
+  vm.runInContext('removing.value = groups.value[1].items[0]', roster_vm);
+  roster_vm.confirm_remove();
+  assert.deepEqual(events, [['remove', 'preset:Codex-model']]);
+});
+
+test('updating an expert preset saves edited display names without leaking second-copy suffixes', async () => {
+  const store = { saved: {} }, f = create_preferences_fixture(store), { context, state } = f;
+  context.structuredClone = structuredClone;
+  state.launch.presets = [{ scope: 'global', name: 'Codex-preset1', label: '建模大师', description: '' }];
+  const saved_payloads = [];
+  context.show_toast = () => {};
+  context.local_launch_request = async (route, input) => {
+    if (route === 'presets' && input?.action === 'save') {
+      saved_payloads.push(structuredClone(input.preset));
+      const next = { scope: 'global', ...input.preset };
+      const list = state.launch.presets.filter(item => item.name !== next.name);
+      list.push(next);
+      return { presets: list };
+    }
+    return {};
+  };
+
+  context.apply_expert_preset('Codex-preset1', state.launch.presets[0]);
+  context.write_label_draft('Codex-preset1', '老辈子');
+  assert.equal(await context.save_expert_preset('Codex-preset1'), true);
+  assert.equal(saved_payloads.at(-1).label, '老辈子');
+  assert.equal(state.launch.presets[0].label, '老辈子');
+
+  context.apply_expert_preset('Codex-preset12', state.launch.presets[0]);
+  assert.equal(context.label_draft('Codex-preset12'), '老辈子2');
+  assert.equal(await context.save_expert_preset('Codex-preset12'), true);
+  assert.equal(saved_payloads.at(-1).label, '老辈子', 'second copy auto-suffix is not written back');
+
+  context.write_label_draft('Codex-preset1', '');
+  assert.equal(await context.save_expert_preset('Codex-preset1'), true);
+  assert.equal(saved_payloads.at(-1).label, undefined, 'clearing the card name clears the preset label');
+
+  assert.equal(await context.save_expert_preset('Codex', '评审官'), true);
+  assert.equal(saved_payloads.at(-1).label, '评审官');
+  assert.equal(await context.save_expert_preset('Codex'), true);
+  assert.equal(saved_payloads.at(-1).label, '评审官', 'updating after save-as keeps the saved preset label');
 });
 
 /** Invite dialog fixture for the shared member board. */
@@ -2283,6 +2727,28 @@ test("model discovery shares executable catalogs without leaking a late response
   assert.equal(f.context.launch_model_state("Codex-2").items[1].value, "second-model");
 });
 
+test("model discovery keeps speed segments fixed while disabling unsupported tiers", () => {
+  const { context } = theme_fixture();
+  context.window.discuss_backup = { adapter_profile };
+  const profile = { adapter: "codex_cli", executable: "first.exe", model: "demo" };
+  const key = JSON.stringify([profile.adapter, profile.executable]);
+  const model_state = (models, portable, current = profile) => context.launch_model_state("Codex",
+    { available: true, model_catalogs: { [key]: { models } } }, current, portable);
+  const values = result => Array.from(result.service_tier_items, item => item.value);
+  const old = [{ id: "demo" }];
+  const cold = model_state(old, false);
+  assert.deepEqual(values(cold), ["__default__", "default", "priority", "ultrafast"]);
+  assert.deepEqual(values(model_state(old, true)), values(cold));
+  assert.equal(cold.service_tier_items.at(-1).disabled, false);
+  const fast_only = model_state([{ id: "demo", service_tiers: ["priority"] }], true);
+  assert.deepEqual(values(fast_only), values(cold));
+  assert.equal(fast_only.service_tier_items.at(-1).disabled, true);
+  assert.ok(fast_only.service_tier_items.at(-1).hint);
+  const stored = model_state([{ id: "demo", service_tiers: [] }], false, { ...profile, service_tier: "ultrafast" });
+  assert.deepEqual(Array.from(stored.service_tier_items.filter(item => item.disabled), item => item.value), ["priority", "ultrafast"]);
+  assert.deepEqual(values(model_state(old, false, { ...profile, adapter: "claude" })), []);
+});
+
 /** Evaluate the unified execution card and transcript slot calculations with reactive room snapshots. */
 function free_card_fixture({ messages = [], members = [], executions = [], requests = [], failure_wakes = [], routing_messages = new Set(), scheduler_decisions = new Map(), query = "", source_filter = false, now = 1000 } = {}) {
   const timers = new Map();
@@ -2311,9 +2777,36 @@ function execution_member(id, name = "Codex", status = "dispatched", extra = {})
     execution: { id, status, stale: false, created_at: 1000, activity_at: 1000, ...extra } };
 }
 
+test("retry cards read full notes without a prior expansion and report errors on an explicit expansion", async () => {
+  const f = free_card_fixture({ members: [execution_member(9, "Codex", "started", { notes: 2, last_note: "Latest" })] });
+  const reads = [], errors = [];
+  let failure = "";
+  Object.assign(f.context, {
+    open_working_notes: ref(new Set()), execution_notes: ref(new Map()),
+    bridge: { notify: (...args) => errors.push(args) },
+    load_notes: async id => { reads.push(id); return failure; },
+  });
+  const start = discussion_source.indexOf("const wants_working_notes");
+  vm.runInContext(discussion_source.slice(start, discussion_source.indexOf("/** Sources", start)), f.context);
+  assert.deepEqual(reads, [], "ordinary folded working cards use their snapshot");
+  f.room.free.members[0].execution.retry = { retry_at: 1200, attempt: 1 };
+  await nextTick();
+  assert.deepEqual(reads, [9]);
+  assert.equal(f.cards.working.value[0].last_note, "Latest");
+  f.room.free.members[0].execution.retry = null;
+  await nextTick();
+  failure = "Read failed";
+  f.context.open_working_notes.value = new Set([9]);
+  await nextTick();
+  await Promise.resolve();
+  assert.deepEqual(errors, [["error", "Read failed"]]);
+});
+
 test("free execution cards show live member work and hide inactive executions", async () => {
-  const member = execution_member(9), execution = { id: 9, member_id: 9, member: "Codex", status: "dispatched", request_message_id: 1, layout_after: 1, created_at: 1000 };
+  const member = execution_member(9, 'Codex', 'dispatched', { notes: 2, last_note: '已读取' });
+  const execution = { id: 9, member_id: 9, member: "Codex", status: "dispatched", request_message_id: 1, layout_after: 1, created_at: 1000 };
   const f = free_card_fixture({ messages: [{ id: 1, author: "用户", created_at: 1000 }], members: [member], executions: [execution] });
+  assert.equal(f.cards.working.value[0].last_note, '已读取', 'the working card has note text before any note request');
   const diagnostics = [];
   f.context.debug_log = (event, data) => diagnostics.push([event, data]);
   assert.deepEqual(f.cards.working.value.map(item => [item.id, item.author, item.text, item.working]), [["free-9", "Codex", "正在处理", true]]);
@@ -2553,7 +3046,7 @@ test("rooms not on screen stay cached while working or after they change", async
     const history = fixture.context.cached_message_history(id);
     return history ? Array.from(history.messages, message => message.id) : undefined;
   };
-  const directory = (idle_latest) => [{ id: "working", latest_id: 1, running: true }, { id: "idle", latest_id: idle_latest, running: false }, { id: "open", latest_id: 3, running: true }];
+  const directory = (idle_latest, revision = 1) => [{ id: "working", latest_id: 1, running: true }, { id: "idle", latest_id: idle_latest, running: false, revision }, { id: "open", latest_id: 3, running: true }];
 
   await fixture.context.sync_background_rooms(directory(2));
   assert.deepEqual(cached("working"), [1]);
@@ -2564,6 +3057,9 @@ test("rooms not on screen stay cached while working or after they change", async
   records.push({ id: 4, room: "idle", text: "新消息" });
   await fixture.context.sync_background_rooms(directory(4));
   assert.deepEqual(cached("idle"), [2, 4]);
+  const previous = vm.runInContext("room_views.get('idle')", fixture.context);
+  await fixture.context.sync_background_rooms(directory(4, 2));
+  assert.notEqual(vm.runInContext("room_views.get('idle')", fixture.context), previous, 'a late metadata report refreshes an idle room');
 });
 
 /** Hold real controller requests so UI state can be inspected before server replies. */
@@ -2703,6 +3199,43 @@ for (const interaction of ["navigation", "classic draft input"]) test(`room crea
   if (interaction === "classic draft input") assert.equal(fixture.draft.value, "创建期间继续编辑");
   assert.equal(selections, 0);
   assert.equal(resets, 1);
+});
+
+test("new room opens from its creation receipt when quick settings time out, and then reads the first message", async () => {
+  const { context, state, requests } = folder_fixture();
+  const selections = [];
+  let expire;
+  const room = { id: "created", title: "新讨论", message_count: 0, experts: {}, free: { max_rounds: 12 } };
+  Object.assign(context, {
+    room_creation_payload: () => ({ title: room.title, mode: "free", host: "用户", experts: {}, folder_id: null }),
+    creation_launch_options: () => ({}), new_submission_id: () => "create-test-id", crypto: { randomUUID: () => "local-token" },
+    element: () => ({ close() {}, reset() {} }), render_expert_inputs() {}, default_experts: () => ({}),
+    run_action: callback => callback(), local_launch_request: () => new Promise(() => {}),
+    setTimeout: callback => { expire = callback; }, clearTimeout() {},
+    select_room: async id => {
+      state.navigation_version++;
+      state.room = state.rooms.find(item => item.id === id);
+      selections.push([id, id ? context.cached_message_history(id)?.total : null]);
+    },
+  });
+  state.launch.available = true;
+  state.create_chain_rounds = 7;
+  const creating = context.submit_room({ preventDefault() {} }, null, { accepted() {} });
+  assert.equal(state.creating_room.title, room.title);
+  requests[0].resolve(room);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests[1]?.path, "/api/rooms/created/budget");
+  requests[1].resolve({ max_rounds: 7 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(vm.runInContext("room_views.get('created').free.max_rounds", context), 7);
+  assert.equal(requests.length, 2, "creation must not await any room or transcript GET");
+  expire(null);
+  await creating;
+  assert.deepEqual(selections, [[null, null], ["created", 0]]);
+  const reading = context.read_message_history("created", "", () => true);
+  assert.match(requests[2].path, /[?&]after=0(&|$)/);
+  requests[2].resolve({ messages: [{ id: 23, text: "第一条消息" }] });
+  assert.equal((await reading).messages[0].id, 23);
 });
 
 test("folder ordering saves once, preserves drafts and recovers after a failed write", async () => {
@@ -3702,7 +4235,7 @@ test("share preparation batches delivered file locations and sorts attachments b
   const { context } = theme_fixture(), calls = [];
   const messages = [1, 2].map(id => ({ id, author_label: 'Editor', created_at: '2026-11-23', execution_id: 1,
     text: '`report.pdf`', attachments: [{ room_id: 'one', id: 'file' + id, file_name: 'photo.png', size: 9 - id }] }));
-  const responses = { '/api/rooms/one': { free: { executions: [{ id: 1, created_at: 1 }] } }, '/api/rooms/one/messages?after=0': { messages } };
+  const responses = { '/api/rooms/one': { free: { executions: [{ id: 1, created_at: 1, finished_at: Date.parse('2026-11-23') / 1000 }] } }, '/api/rooms/one/messages?after=0': { messages } };
   context.manage_room_files = async (room, request) => {
     calls.push(request); return { items: [null, { kind: 'file', modified_at: '2026-11-23', size: 120 }] };
   };
@@ -3712,6 +4245,189 @@ test("share preparation batches delivered file locations and sorts attachments b
   assert.equal(delivered.size, 2);
   const photos = context.share_file_kinds({ files: context.share_files(responses, 'one') }).find(kind => kind.kind === 'image');
   assert.deepEqual(Array.from(photos.files, item => [item.message_id, item.author, item.created_at]), [[2,'Editor','2026-11-23'],[1,'Editor','2026-11-23']]);
+});
+
+test("a pending stage merges with its delivered entry and retains its directory deployment", async () => {
+  const message = { id: 10, execution_id: 20 };
+  const file = { root: 1, path: "dist/index.html", html_kind: "multi" };
+  const stage = { stage_id: "stage-1", execution_id: 20, entry: file, file_count: 2, bytes: 100 };
+  const record = { sites: [], stages: [stage] };
+  const cards = merge_answer_files([file, { ...file, root: 0 }], answer_stages(record, message));
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].stage, stage);
+  assert.equal(cards[1].stage, undefined);
+  await open_deploy({}, { room_id: "room", message_id: message.id, execution_id: message.execution_id, stage: cards[0].stage });
+  assert.equal(sites_state.dialog.phase, "confirm");
+  assert.equal(sites_state.dialog.stage.stage_id, "stage-1");
+  close_deploy();
+  assert.deepEqual(deploy_source(cards[0]), { root: 1, dir: "dist", entry_name: "index.html" });
+  assert.deepEqual(deploy_source({ ...file, html_kind: "single" }), { root: 1, path: "dist/index.html" });
+  assert.throws(() => deploy_source({ ...file, path: "index.html" }), /独立子目录/);
+  const first = { ...stage, directory: "dist" };
+  const second = { ...stage, stage_id: "stage-2", directory: "other" };
+  const site = { site_id: "site-one", message_id: 10, directory: "dist/" };
+  assert.deepEqual(answer_stages({ stages: [first, second], sites: [site] }, message), [second]);
+  const same_directory = { ...second, directory: "dist", entry: { ...file, root: 0 } };
+  assert.deepEqual(answer_stages({ stages: [{ ...first, site_id: site.site_id }, same_directory], sites: [site] }, message),
+    [same_directory], "an explicit binding cannot hide a second stage with the same relative directory");
+  assert.deepEqual(answer_stages({ stages: [first, second], sites: [{ ...site, directory: ".\\dist\\" }] }, message), [second]);
+  assert.deepEqual(answer_stages({ stages: [first, second], sites: [{ ...site, message_id: 99 }] }, message), [first, second]);
+  assert.deepEqual(answer_stages({ stages: [first, same_directory], sites: [site] }, message), [first, same_directory]);
+});
+
+test("skipped HTML frames are reported even when a preview opens without delivery metadata", () => {
+  const component = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
+  const start = component.indexOf("const html_notice = computed(");
+  const stop = component.indexOf("const can_open_html", start + 1);
+  const declaration = component.slice(start, stop < 0 ? component.indexOf("/** Show the HTML file", start) : stop);
+  const tab = ref({ page: { skipped: ["nested/sub.html"] } });
+  const notice = vm.runInNewContext(declaration + "\nhtml_notice", {
+    computed, t, tab, format: ref("html"), media_kind: ref(""),
+  });
+  assert.match(notice.value, /无法打包.*nested\/sub.html/);
+  assert.doesNotMatch(notice.value, /8 MiB/);
+});
+
+test("legacy stages cannot open the matching main-root file or the deployment dialog", async () => {
+  const file = { path: "dist/index.html", name: "index.html", root: 0, html_kind: "multi" };
+  const stage = { stage_id: "old", entry: file, directory: "dist", files: [{ path: "index.html" }] };
+  assert.ok(legacy_stage_entry({ ...stage, entry: null, legacy_entry: true }));
+  assert.ok(!legacy_stage_entry({ ...stage, entry: null, files: [{ path: "index.html", entry: null }] }));
+  const [unrelated, old] = merge_answer_files([file], [stage]);
+  assert.equal(unrelated, file);
+  assert.equal(old.path, undefined);
+  const notifications = [];
+  const bridge = { notify: (...args) => notifications.push(args) };
+  const file_preview = { open: () => assert.fail("must not open another root") };
+  const component = readFileSync(new URL("../frontend/AnswerFiles.vue", import.meta.url), "utf8");
+  const start = component.indexOf("function open_file(file)");
+  const open = vm.runInNewContext("(" + component.slice(start, component.indexOf("// \"在本地打开\"", start)) + ")", {
+    t, bridge, file_preview, legacy_stage_entry,
+  });
+  open(old);
+  close_deploy();
+  await open_deploy(bridge, { room_id: "room", stage });
+  assert.equal(sites_state.dialog, null);
+  assert.equal(notifications.length, 2);
+  assert.ok(notifications.every(([level, reason]) => level === "warning" && /重新登记/.test(reason)));
+});
+
+test("multi-file HTML preview keeps download disabled with a reason", async () => {
+  const component = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
+  const forms = [
+    component.slice(component.indexOf("const download_block ="), component.indexOf('// "转存到云盘" in the head')),
+    component.slice(component.indexOf("const file_menu ="), component.indexOf("/**\n * Check whether this computer", component.indexOf("const file_menu ="))),
+  ];
+  const tab = ref({ metadata: { html_kind: "multi" }, room_id: "room", path: "dist/index.html", root: 0 });
+  const downloads = [];
+  const values = Object.fromEntries(["can_scale", "cloud_block", "expiry", "local_open", "showing_source", "can_edit",
+    "can_read", "can_open_html", "can_render", "narrow"].map(key => [key, ref(false)]));
+  const context = { t, computed, tab, ...values, cloud_block: ref(null), bridge: { download_project_file: (...args) => downloads.push(args) } };
+  const state = vm.runInNewContext(forms.join("\n") + "\n({ download_block, download_current_file, file_menu })", context);
+  const menu_download = () => state.file_menu.value.flat().find(item => item.label === "下载");
+  assert.match(state.download_block.value, /整个文件夹/);
+  assert.equal(menu_download().disabled, true);
+  assert.equal(menu_download().description, state.download_block.value);
+  await menu_download().onSelect();
+  assert.deepEqual(downloads, []);
+  tab.value = { ...tab.value, metadata: { html_kind: "single" } };
+  assert.equal(menu_download().disabled, false);
+  await menu_download().onSelect();
+  assert.deepEqual(downloads, [["room", "dist/index.html", 0]]);
+});
+
+test("legacy HTML cards do not claim to be single-file without metadata", () => {
+  const component = readFileSync(new URL("../frontend/AnswerFiles.vue", import.meta.url), "utf8");
+  const source = component.split(/\r?\n/).find(line => line.startsWith("const html_label"));
+  const label = vm.runInNewContext(source + "\nhtml_label", { t });
+  assert.equal(label({ name: "old.html" }), "");
+  assert.equal(label({ html_kind: "single" }), "单文件 HTML");
+  assert.equal(label({ html_kind: "multi" }), "多文件 HTML");
+});
+
+test("file cards render finalized results immediately and scope cached legacy lookups to their computer", async () => {
+  const component = readFileSync(new URL("../frontend/AnswerFiles.vue", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const { context: core } = theme_fixture();
+  const storage = new Map(), calls = [];
+  const file = { root: 0, path: "report.pdf", name: "report.pdf" };
+  const context = vm.createContext({ computed, ref, watch, named_deliverable_paths: core.share_named_paths,
+    DELIVERED_GRACE_SECONDS: 10, answer_stages, merge_answer_files, sites_state: { rooms: {} },
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    bridge: { manage_room_files: async (_room, request) => {
+      calls.push(request);
+      return { items: [{ kind: "file", modified_at: new Date(21_000).toISOString() }] };
+    } } });
+  vm.runInContext(component.split("<script>")[1].split("</script>")[0], context);
+  const setup = component.slice(component.indexOf("const directories = computed"), component.indexOf("// A page the answer delivered"));
+  const mount = (deliveredFiles, scope, project_access = "write") => {
+    const props = { message: { id: 1, author: "Codex", text: '`report.pdf`' }, roomId: "one", startedAt: 1, finishedAt: 10, deliveredFiles, attachments: [] };
+    const view = ref({ file_cache_scope: scope, launch: { room_models: { room_id: "one", project_directory: "/repo", participants: { Codex: { project_access } } } } });
+    const instance = vm.runInContext(`(props, view) => { ${setup}; return { shown_files, nearby }; }`, context)(props, view);
+    const first_frame = Array.from(instance.shown_files.value);
+    instance.nearby.value = true;
+    return { ...instance, first_frame };
+  };
+  assert.deepEqual(mount([file], 'site:computer-A').first_frame, [file]);
+  assert.deepEqual(mount([], 'site:computer-A').first_frame, []);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 0);
+  const legacy = mount(null, 'site:computer-A');
+  assert.deepEqual(legacy.first_frame, []);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(Array.from(legacy.shown_files.value), [], 'a file modified after the execution is not delivered');
+  mount(null, 'site:computer-A');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 1, 'an empty cached result is authoritative');
+  mount(null, 'site:computer-B');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 2, 'a different computer does not reuse the old entry');
+  assert.equal(storage.size, 2);
+  mount(null, 'site:computer-C', 'read');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 3, 'current member access does not rewrite legacy execution history');
+});
+
+test("share packaging uses the finalized list, including empty, and rejects legacy files beyond the time window", async () => {
+  const { context } = theme_fixture();
+  const messages = [1, 2, 3].map(id => ({ id, execution_id: id, text: '`late.md`' }));
+  const executions = [
+    { id: 1, delivered_files: [{ root: 1, path: "final.md", name: "final.md", size: 10 }] },
+    { id: 2, delivered_files: [] },
+    { id: 3, created_at: 1, finished_at: 10 },
+  ];
+  const responses = { "/api/rooms/one": { free: { executions } }, "/api/rooms/one/messages?after=0": { messages } };
+  const delivered = await context.share_find_delivered(responses, "one", ["main", "extra"], items => {
+    assert.equal(items.length, 2);
+    assert.ok(items.every(item => item.path === "late.md"));
+    return [null, { kind: "file", size: 100, modified_at: new Date(21_000).toISOString() }];
+  });
+  assert.deepEqual(Array.from(delivered.values(), item => [item.root, item.path]), [[1, "final.md"]]);
+  assert.equal(messages[1].attachments, undefined);
+  assert.equal(messages[2].attachments, undefined);
+});
+
+test("a paged execution delivers through a private manifest while every public share payload drops live metadata", async () => {
+  const { context } = theme_fixture();
+  context.structuredClone = structuredClone;
+  const base = "/api/rooms/one", page = base + "/messages?cards=1";
+  const file = { root: 1, path: "private-folder/final.md", name: "final.md", size: 10 };
+  const raw = {
+    [base]: { free: { executions: [], members: [{ execution: { delivered_files: [file] } }] } },
+    [page]: { messages: [{ id: 1, execution_id: 101, text: "Ready" }, { id: 2, execution_id: 102, text: '`other.md`' }],
+      cards: { executions: [{ id: 101, delivered_files: [file] }, { id: 102, delivered_files: [] }] } },
+  };
+  const with_files = context.share_payload(raw, "one", ["main", "extra"], { attachments: true });
+  const delivered = await context.share_find_delivered(with_files, "one", ["main", "extra"], () => assert.fail("final lists are authoritative"));
+  assert.deepEqual(Array.from(delivered.values(), item => [item.root, item.path]), [[1, file.path]]);
+  assert.equal(with_files[page].messages[0].attachments[0].file_name, "final.md");
+  assert.equal(with_files[page].messages[1].attachments, undefined);
+  const without_files = context.share_payload(raw, "one");
+  const excluded = context.share_responses({ responses: without_files, responses_with_files: with_files,
+    include_files: true, files: context.share_files(with_files, "one"), left_files: new Set(delivered.keys()) }, false);
+  assert.equal(excluded[page].messages[0].attachments.length, 0);
+  for (const payload of [with_files, without_files, excluded]) {
+    assert.doesNotMatch(JSON.stringify(payload), /delivered_files|private-folder|"root":/);
+  }
 });
 
 test("text scans and older runners use up to six reads and retain each file's association", async () => {
@@ -3739,7 +4455,7 @@ test("text scans and older runners use up to six reads and retain each file's as
   context.manage_room_files = async () => { batches++; throw new Error("unknown operation"); };
   context.read_room_files = async () => { await read(); return { kind: "file", modified_at: "2026-11-23", size: 4 }; };
   const messages = names.map((file_name, id) => ({ id: id + 1, text: "`" + file_name + "`", execution_id: 1 }));
-  const responses = { "/api/rooms/one": { free: { executions: [{ id: 1, created_at: 1 }] } }, "/api/rooms/one/messages?after=0": { messages } };
+  const responses = { "/api/rooms/one": { free: { executions: [{ id: 1, created_at: 1, finished_at: Date.parse('2026-11-23') / 1000 }] } }, "/api/rooms/one/messages?after=0": { messages } };
   const delivered = await context.share_delivered_files(responses, "one", ["main"]);
   assert.equal(batches, 1);
   assert.equal(peak, 6);

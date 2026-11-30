@@ -138,6 +138,64 @@ class SingleMemberTests(FreeRoomTests):
         shown = next(item for item in self.request(f"{self.path}/messages?after=0")[1]["messages"] if item["id"] == saved["message"]["id"])
         self.assertEqual((shown["execution_id"], shown["layout_after"]), (execution["id"], later), f"not under #{first}")
 
+    def test_delivered_files_finalize_only_an_answered_execution(self):
+        self.say("写一段")
+        execution = self.reserve()[1]
+        url = f"{self.path}/executions/{execution['id']}"
+
+        def report(files, **extra):
+            return self.request(url, {"action": "report", "delivered_files": files, **extra}, self.owner)[0]
+
+        def snapshot():
+            return self.request(self.path)[1]["free"]["executions"][0]["delivered_files"]
+
+        def revision():
+            return self.request(self.path + "/progress")[1]["revision"]
+
+        self.assertIsNone(snapshot())
+        self.assertEqual(report([]), 409)
+        self.assertEqual(self.answer(execution["id"])[0], 201)
+        self.assertEqual(report([], provisional=True), 409)
+        file = {"root": 0, "path": "docs/out.pdf", "name": "out.pdf", "size": 12,
+                "modified_at": "2026-11-29T00:00:00.000Z"}
+        single = {**file, "path": "docs/demo.HTM", "name": "demo.HTM", "html_kind": "single"}
+        multi = {**file, "path": "docs/index.html", "name": "index.html", "html_kind": "multi"}
+        for files in (None, [file] * 7, [{**file, "html_kind": "multi"}],
+                      [{**multi, "html_kind": None}], [{**multi, "html_kind": "other"}], [{**file, "root": True}], [{**file, "path": "../out.pdf"}],
+                      [{**file, "name": "bogus"}], [{**file, "size": -1}], [{**file, "extra": True}],
+                      [{**file, "modified_at": "yesterday"}]):
+            self.assertEqual(report(files), 400, files)
+        self.assertIsNone(snapshot())
+        before = revision()
+        self.assertEqual(report([file, single, multi]), 200)
+        self.assertEqual(snapshot(), [file, single, multi])
+        self.assertGreater(revision(), before)
+        self.assertEqual(report([]), 409)
+        finalized = revision()
+        self.assertEqual(report([dict(reversed(list(file.items()))), single, multi]), 200)
+        self.assertEqual(revision(), finalized)
+        self.say("不用文件")
+        second = self.reserve()[1]
+        self.assertEqual(self.answer(second["id"])[0], 201)
+        self.assertEqual(self.request(f"{self.path}/executions/{second['id']}",
+                                      {"action": "report", "delivered_files": []}, self.member)[0], 403)
+        self.assertEqual(self.request(f"{self.path}/executions/{second['id']}",
+                                      {"action": "report", "delivered_files": []}, self.owner)[0], 200)
+        self.assertEqual(snapshot(), [])
+
+    def test_working_snapshot_and_progress_carry_the_latest_note(self):
+        self.say("执行")
+        execution = self.reserve()[1]
+        path = f"{self.path}/executions/{execution['id']}"
+        self.assertEqual(self.request(self.path + "/progress")[1]["executions"][0]["last_note"], "")
+        self.assertEqual(self.request(path, {"action": "renew", "notes": [
+            {"seq": 1, "text": "先读"}, {"seq": 2, "text": "再做"},
+        ]}, self.owner)[0], 200)
+        free = self.request(self.path)[1]["free"]
+        for row in (free["members"][0]["execution"], free["executions"][0],
+                    self.request(self.path + "/progress")[1]["executions"][0]):
+            self.assertEqual((row["notes"], row["last_note"]), (2, "再做"))
+
     def test_execution_keeps_the_model_the_runner_reports(self):
         """The chosen model on delivery, then what the session log says after the answer; an empty field keeps the last."""
         self.say("写一段", to=["Claude"])
@@ -179,6 +237,63 @@ class SingleMemberTests(FreeRoomTests):
         self.assertEqual(self.request("/api/rooms")[1]["quota_pins"], [])
         self.server.local_site = False
         self.assertIsNone(self.request("/api/rooms")[1]["quota_pins"])
+
+    def test_quota_plans_are_private_and_paired_devices_share_them(self):
+        """Manage one manual tier per account and prefer an observed tier in analytics."""
+        path = "/api/quota-plans"
+        change = {"account": "Antigravity", "plan": "ultra_5x"}
+        self.assertEqual(self.request(path, change, self.owner)[0], 403)
+        self.assertIsNone(self.request("/api/rooms")[1]["quota_plans"])
+        self.server.local_site = True
+        self.assertEqual(self.request(path, change, self.owner)[0], 403)
+        self.assertEqual(self.request(path, change), (200, change))
+        for invalid in ({"account": "Antigravity"}, {**change, "account": "bad/account"},
+                        {**change, "account": "x" * 121}, {**change, "plan": "x" * 65},
+                        {**change, "plan": "a b"}, {**change, "plan": []}):
+            self.assertEqual(self.request(path, invalid)[0], 400)
+        self.assertEqual(self.request("/api/rooms")[1]["quota_plans"], {"Antigravity": "ultra_5x"})
+        room_token_view = self.request("/api/rooms", token=self.owner)[1]
+        self.assertEqual(room_token_view["quotas"], {})
+        self.assertIsNone(room_token_view["quota_pins"])
+        self.assertIsNone(room_token_view["quota_plans"])
+        now = int(time.time())
+        quota = {"windows": [{"kind": "seven_day", "minutes": 10080, "group": "Gemini Models",
+                              "used": 0.3, "resets_at": now + 3600}]}
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.row_factory = sqlite3.Row
+            free_room.save_account_quota(connection, "Antigravity", quota, now)
+            connection.commit()
+            self.assertEqual(self.request("/api/quota-usage")[1]["accounts"][0]["plan"], "ultra_5x")
+            free_room.save_account_quota(connection, "Antigravity", {**quota, "plan": "pro"}, now)
+            connection.commit()
+        self.assertEqual(self.request("/api/quota-usage")[1]["accounts"][0]["plan"], "pro")
+        self.assertEqual(self.request(path, {**change, "plan": ""})[0], 200)
+        self.assertEqual(self.request("/api/rooms")[1]["quota_plans"], {})
+        bridge_key = "b" * 64
+        site = "https://paired.example"
+        connections = Path(self.directory.name) / "connections.json"
+        connections.write_text(json.dumps({"sites": {site: {"bridge_hash": hashlib.sha256(bridge_key.encode()).hexdigest()}}}),
+                               encoding="utf-8")
+        self.server.connections_file = connections
+        headers = {"X-CoDiscuss-Bridge": bridge_key, "X-CoDiscuss-Bridge-Site": site, "Content-Type": "application/json",
+                   "Sec-Fetch-Site": "cross-site"}
+        with urlopen(Request(self.base + path, data=json.dumps(change).encode(), headers=headers), timeout=10) as response:
+            self.assertEqual(json.load(response), change)
+        with urlopen(Request(self.base + "/api/rooms", headers=headers), timeout=10) as response:
+            self.assertEqual(json.load(response)["quota_plans"], {"Antigravity": "ultra_5x"})
+        bridged_token_headers = {**headers, "X-Discussion-Token": self.owner}
+        with urlopen(Request(self.base + "/api/rooms", headers=bridged_token_headers), timeout=10) as response:
+            bridged_token_view = json.load(response)
+            self.assertEqual(bridged_token_view["quotas"], {})
+            self.assertIsNone(bridged_token_view["quota_pins"])
+            self.assertIsNone(bridged_token_view["quota_plans"])
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(Request(self.base + path, data=json.dumps(change).encode(), headers=bridged_token_headers), timeout=10)
+        self.assertEqual(denied.exception.code, 403)
+        with urlopen(Request(self.base + path, data=json.dumps({**change, "plan": None}).encode(), headers=headers), timeout=10) as response:
+            self.assertEqual(json.load(response)["plan"], None)
+        self.server.local_site = False
+        self.assertIsNone(self.request("/api/rooms")[1]["quota_plans"])
 
     def test_quota_usage_tracks_changed_windows_and_retains_early_reset_demand(self):
         """The admin gets a grouped summary with distinct cap hits and reset usage restored."""
@@ -1579,6 +1694,15 @@ class MultiMemberTests(FreeRoomTests):
         self.assertEqual(self.request(execution_path, {"action": "renew", "notes": [
             {"seq": 1, "text": "不可公开的执行过程"},
         ]}, self.owner)[0], 200)
+        self.assertTrue(all(not item['last_note'] for item in self.request(self.path + '/progress')[1]['executions']))
+        self.assertNotIn('不可公开的执行过程', json.dumps(self.request(self.path)[1], ensure_ascii=False))
+        for token, wanted in ((self.member, "不可公开的执行过程"), (gemini_token, "")):
+            free = self.request(self.path, token=token)[1]["free"]
+            member_run = next(item["execution"] for item in free["members"] if item["name"] == "Claude")
+            room_run = next(item for item in free["executions"] if item["id"] == execution["id"])
+            progress_run = next(item for item in self.request(self.path + "/progress", token=token)[1]["executions"]
+                                if item["id"] == execution["id"])
+            self.assertEqual([row["last_note"] for row in (member_run, room_run, progress_run)], [wanted] * 3)
         status, answer = self.answer(execution["id"], "不可公开的独立观点答复")
         self.assertEqual(status, 201, answer)
         self.assertEqual(self.request(f"{self.path}/state", {
@@ -1951,6 +2075,7 @@ class MultiMemberTests(FreeRoomTests):
         self.assertEqual(self.request(url, {"message_id": last, "unread": True}, self.owner), (200, saved))
         room = next(row for row in self.request("/api/rooms")[1]["rooms"] if row["id"] == self.room["id"])
         self.assertEqual({key: room[key] for key in saved}, saved)
+        self.assertEqual(self.request(self.path)[1]["owner_read_until"], saved["owner_read_until"])
 
     def test_quota_failure_is_classified_held_and_retry_warns(self):
         """必 9: a usage-limit failure tells the host it is lasting with the reset time, holds deliveries, and retry warns."""
@@ -2392,6 +2517,26 @@ class HostTests(HostRoomTests):
         self.assert_wait_closed(first, "superseded")
 
         self.work_proactive_wait(awaiting_user=False)
+        self.assertEqual(self.request(self.path)[1]["free"]["waits"], [])
+        self.assert_wait_closed(second, "superseded")
+
+    def test_wait_closed_on_any_new_message_from_other_member_or_relay(self):
+        self.say("Please proceed")
+        execution = self.reserve_for("Claude")[1]["id"]
+        first = self.answer(execution, awaiting_user=True)[1]["message"]["id"]
+        # Another member posting a plain message clears Claude's open wait.
+        status, other = self.request(f"{self.path}/messages", {
+            "author": "Codex", "text": "补充进展", "proactive": True, "submission_id": uuid.uuid4().hex,
+        }, self.tokens["Codex"])
+        self.assertEqual(status, 201, other)
+        self.assertEqual(self.request(self.path)[1]["free"]["waits"], [])
+        self.assert_wait_closed(first, "superseded")
+
+        # A cross-room relay message also clears open waits without recording a direct user reply.
+        second = self.work_proactive_wait()
+        parent = self.request("/api/rooms", {"title": "父房", "members": [{"name": "Codex", "token": uuid.uuid4().hex}]}, self.owner)[1]["id"]
+        status, relayed = self.say("同步通知", relay={"room_id": parent, "host": "主持", "expect": "none"})
+        self.assertEqual(status, 201, relayed)
         self.assertEqual(self.request(self.path)[1]["free"]["waits"], [])
         self.assert_wait_closed(second, "superseded")
 
@@ -4799,13 +4944,20 @@ class MigrationTests(unittest.TestCase):
                 connection.execute("CREATE TABLE member_executions (id INTEGER PRIMARY KEY, room_id TEXT, member_id INTEGER, "
                                    "client_id TEXT, status TEXT, session_id TEXT, lease_until INTEGER, created_at INTEGER, "
                                    "finished_at INTEGER, result TEXT)")
+                connection.executemany("INSERT INTO member_executions (id) VALUES (?)", [(1,), (2,)])
             init_database(database, seed=False)
+            with closing(sqlite3.connect(database)) as connection, connection:
+                self.assertIsNone(connection.execute("SELECT delivered_files FROM member_executions WHERE id=1").fetchone()[0])
+                connection.execute("UPDATE member_executions SET delivered_files='[]' WHERE id=2")
             init_database(database, seed=False)
+            with closing(sqlite3.connect(database)) as connection:
+                self.assertEqual(connection.execute("SELECT delivered_files FROM member_executions ORDER BY id").fetchall(),
+                                 [(None,), ("[]",)])
             with closing(sqlite3.connect(database)) as connection:
                 members = {row[1] for row in connection.execute("PRAGMA table_info(room_members)")}
                 executions = {row[1] for row in connection.execute("PRAGMA table_info(member_executions)")}
             self.assertTrue({"access", "session_mode"} <= members)
-            self.assertTrue({"changes", "cwd"} <= executions)
+            self.assertTrue({"changes", "cwd", "delivered_files"} <= executions)
 
     def test_failure_classes_widen_and_keep_recorded_quota_failures(self):
         """Both old constraints retain every row, accept new classes, and still reject unknown ones."""

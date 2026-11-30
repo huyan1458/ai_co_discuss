@@ -258,13 +258,8 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
   const session_id = existing ? binding.session_id : randomUUID();
   // The member loses what that session held, so its card says why rather than leaving it to look forgetful.
   if (found && !existing) task.on_note?.(room_text('旧会话与当前运行方式不兼容，已改用新会话'));
-  // A writable member works as Claude Code or Codex do: Pi's own read, bash, edit and write in the project (user
-  // 2026-11-17: Pi is a coding agent like them, do not treat it differently). Read-only keeps our confined file tools:
-  // Pi has no sandbox, so its bash could not be held to reading.
-  // `native` (user 2026-11-25: a model API member is Pi, not a special case): Pi keeps its own system prompt, tools,
-  // context files and skills, the room's skills are added with --skill, the owner's prompts are appended, and the room
-  // is reached through codiscuss in its shell as a CLI member does. Otherwise (a confined external member) the old
-  // confined run: our system prompt, our tools only.
+  // Native runs keep Pi's tools at every access tier, with the extension checking each tool call. Add room and
+  // project skills via --skill and append the owner's prompt. Confined external runs keep our own prompt and tools.
   const resources = native ? [...skill_directories.flatMap(path => ['--skill', path]), ...(system_file ? ['--append-system-prompt', system_file] : [])]
     : [...(native_shell ? [] : ['--no-builtin-tools']), '--no-context-files', '--no-skills', '--no-prompt-templates', '--no-mcp'];
   const args = [cli, '--mode', 'rpc', ...resources, '--no-themes', '--no-approve', '-e', EXTENSION, '--session-dir', dirs.sessions,

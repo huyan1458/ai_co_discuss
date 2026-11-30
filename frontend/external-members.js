@@ -9,6 +9,7 @@
  */
 import { computed, effectScope, inject, ref, shallowRef, watch } from "vue";
 import { locale, t } from "./i18n.js";
+import { cache_scope } from "./latest-guard.js";
 import { adapter_profile, API_PROVIDERS, lockdown_support } from "../runner/adapters/profiles.mjs";
 import runner_english from "../runner/i18n_en.mjs";
 
@@ -327,7 +328,11 @@ export function invited_items(record, messages = []) {
 }
 
 function create_invited({ view, bridge }) {
-  const available = computed(() => Boolean(view.value.launch.available || view.value.launch.remote));
+  const available = computed(() => Boolean(view.value.launch.available || view.value.launch.remote)
+    && !(view.value.room_source?.computer && view.value.room_source.online === false));
+  const scope = computed(() => JSON.stringify([
+    cache_scope(view.value), view.value.admin?.logged_in ? view.value.admin.profile?.username || "signed-in" : "",
+  ]));
   const records = ref([]), loaded = ref(false), failure = ref("");
   // Whether the middle shows an invited room in place of a room, and which one.
   const page_open = ref(false), selected_id = ref("");
@@ -337,10 +342,7 @@ function create_invited({ view, bridge }) {
   // What the other room says about this member now (`invited-room` → `room.me`), by record: its scope and end follow
   // the owner's later changes, which the record learns only on its next pull.
   const room_me = ref({});
-  // The texts last read for each record, shown at once when it is opened again.
-  const room_messages = new Map();
-  // The other room's roster last read (`/view` members), by room as messages are.
-  const room_roster = new Map();
+  const room_snapshots = new Map();
   // The invitation being accepted, listed in the sidebar while its answer crosses the relay: `{ room_title, known }`,
   // `known` being the record ids before it, so the joined record is recognised however it first arrives.
   const pending_join = ref(null);
@@ -348,12 +350,12 @@ function create_invited({ view, bridge }) {
   const hidden = new Set();
   const busy = ref("");
   const announced = new Set();
-  let timer = 0, list_serial = 0, writes_pending = 0;
+  let timer = 0, list_serial = 0, list_reading = 0, scope_epoch = 0, writes_pending = 0;
 
   /** Read the records; newly waiting default-level requests raise a notice once each. */
   async function load() {
-    if (!available.value || writes_pending) return;
-    const serial = list_serial;
+    if (!available.value || writes_pending || (list_reading && list_reading === list_serial)) return;
+    const serial = list_reading = ++list_serial;
     try {
       const result = await bridge.local_request(OPERATIONS.invited_list, {});
       if (serial !== list_serial) return;
@@ -372,14 +374,26 @@ function create_invited({ view, bridge }) {
         }
       }
     } catch (error) { if (serial === list_serial) failure.value = runner_text(error.message); }
-    finally { if (serial === list_serial) loaded.value = true; }
+    finally {
+      if (serial === list_reading) list_reading = 0;
+      if (serial === list_serial) loaded.value = true;
+    }
   }
-  watch(available, (ready) => {
+  watch([available, scope], ([ready]) => {
     clearInterval(timer);
+    list_serial++;
+    scope_epoch++;
+    records.value = [];
+    room_me.value = {};
+    room_snapshots.clear();
+    announced.clear();
+    pending_join.value = null;
+    loaded.value = false;
+    failure.value = "";
     if (!ready) return;
     load();
     timer = setInterval(load, INVITED_POLL_MS);
-  }, { immediate: true });
+  }, { immediate: true, flush: "sync" });
 
   /** Show a write's outcome before the computer has confirmed it; `load` puts the truth back if it fails. */
   function patch_record(id, change) {
@@ -389,10 +403,12 @@ function create_invited({ view, bridge }) {
   async function run(name, operation, payload, success = "") {
     if (busy.value) { load(); return null; }
     busy.value = name;
+    const epoch = scope_epoch;
     list_serial++;
     writes_pending++;
     try {
       const result = await bridge.local_request(operation, payload);
+      if (epoch !== scope_epoch) return null;
       if (success) bridge.notify("info", success);
       return result || {};
     } catch (error) {
@@ -414,10 +430,12 @@ function create_invited({ view, bridge }) {
   }
   /** Join, then apply the chosen settings. */
   async function join({ trust, room_title = "", ...payload }) {
+    const epoch = scope_epoch;
     list_serial++;
     pending_join.value = { room_title, known: new Set(records.value.map((record) => record.id)) };
     try {
       const result = await bridge.local_request(OPERATIONS.invited_join, payload);
+      if (epoch !== scope_epoch) return null;
       if (result?.record) settle_join(result.record);
       if (result?.record && trust) {
         list_serial++;
@@ -432,7 +450,7 @@ function create_invited({ view, bridge }) {
       bridge.notify("error", runner_text(error.message));
       if (selected_id.value === PENDING_JOIN_ID) page_open.value = false;
       return null;
-    } finally { pending_join.value = null; }
+    } finally { if (epoch === scope_epoch) pending_join.value = null; }
   }
   const trust_payload = (id, { wake, confined }) => ({ id, wake, confined });
   /** `trust`: { wake, confined }. */
@@ -499,7 +517,7 @@ function create_invited({ view, bridge }) {
   /** Open the join dialog, optionally filled with a link or code. */
   function start_join(text = "") { join_text.value = text; joining.value = true; }
 
-  return { available, records, loaded, failure, page_open, selected_id, selected, joining, join_text, busy, room_me, room_messages, room_roster, pending_join,
+  return { available, records, loaded, failure, page_open, selected_id, selected, joining, join_text, busy, scope, room_me, room_snapshots, pending_join,
     load, open, close, join, set_trust, set_paused, lend, approve, refuse, leave, remove, read_room, start_join };
 }
 

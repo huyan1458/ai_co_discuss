@@ -26,7 +26,7 @@ import { promisify } from 'node:util';
 import { listen_local } from './local_port.mjs';
 import { DiscussionStore, load_config, service_drafts, validate_config } from '../runner/discussion_runner.mjs';
 import { slash_insertion } from '../runner/slash_names.mjs';
-import { cwd_key, edited_changes, expert_prompt_delivery, free_task_files, FreeRoomRunner, process_started, named_workflows, request_attachments, member_drafts, member_extra_directories, member_folders, review_capability_version, room_goal, user_request_texts, workspace_snapshot } from '../runner/free_runner.mjs';
+import { cwd_key, edited_changes, expert_prompt_delivery, free_task_files, FreeRoomRunner, process_started, named_workflows, request_attachments, member_drafts, member_extra_directories, member_folders, review_capability_version, room_goal, user_request_texts, WAIT_COOLDOWN_MS, WAIT_NOTICE_MS, workspace_snapshot } from '../runner/free_runner.mjs';
 import { host_skill_digest } from '../runner/discussion_skills.mjs';
 import { SessionDriver } from '../runner/session_driver.mjs';
 import { capture_base } from '../runner/file_diff.mjs';
@@ -62,9 +62,10 @@ test('a new host takes over the previous host access only as far as its own soft
   const take = (adapter, project_access, from_adapter, from_access) =>
     inherited_access({ adapter, project_access }, { adapter: from_adapter, project_access: from_access });
   assert.equal(take('claude', 'read', 'claude', 'full'), 'full');
-  // agy offers no 自动 and an API member nothing above 可写: each lands on the nearest level beneath.
+  // agy and API members offer no 自动 (both offer 全放开): 自动 lands on 可写 while 全放开 carries over.
   assert.equal(take('antigravity_cli', 'read', 'claude', 'auto'), 'write');
-  assert.equal(take('api', 'read', 'codex_cli', 'full'), 'write');
+  assert.equal(take('api', 'read', 'claude', 'auto'), 'write');
+  assert.equal(take('api', 'read', 'codex_cli', 'full'), 'full');
   assert.equal(take('claude', 'full', 'claude', 'read'), 'full', 'a lower previous host lowers nothing');
   // Access the runner does not set is neither given nor taken: an App, a taken-over session.
   assert.equal(take('codex', 'read', 'claude', 'full'), 'read');
@@ -73,8 +74,8 @@ test('a new host takes over the previous host access only as far as its own soft
   assert.equal(take('claude', 'read', 'claude', 'own'), 'read');
 });
 import { read_only_enforced } from '../runner/project_files.mjs';
-import { adopted_fork, claude_api_error, claude_input, claude_permissions, claude_exit_error, claude_inbox_ready, claude_rule_path, post_inbox, standalone_claude_env, watch_window_turn } from '../runner/adapters/claude.mjs';
-import { codex_developer_instructions, codex_permissions, codex_sandbox_missing, codex_sandbox_refusal } from '../runner/adapters/codex_cli.mjs';
+import { adopted_fork, claude_api_error, claude_auth_plan, claude_input, claude_lockdown, claude_permissions, claude_exit_error, claude_inbox_ready, claude_rule_path, post_inbox, standalone_claude_env, watch_window_turn } from '../runner/adapters/claude.mjs';
+import { session_settings as codex_session_settings, codex_developer_instructions, codex_permissions, codex_sandbox_missing, codex_sandbox_refusal } from '../runner/adapters/codex_cli.mjs';
 import { agy_rule, prepare_agy_project, remove_agy_projects, sweep_legacy_agy_projects } from '../runner/adapters/antigravity_cli.mjs';
 import { kill_process_tree, run_program, shell_written_paths, TASK_SUBCOMMANDS, watch_events } from '../runner/adapters/common.mjs';
 import { cli_delivery } from '../runner/adapters/cli.mjs';
@@ -82,6 +83,30 @@ import { cli_delivery } from '../runner/adapters/cli.mjs';
 // The service and setup install Pi from npm unless one is given; tests never download it.
 process.env.CODISCUSS_PI_CLI ??= 'pi-not-needed-in-this-test';
 // Codex's permission tests must not depend on whether this computer's own Codex has a Windows sandbox set up.
+test('Claude auth status caches only safe subscription tiers by executable and config directory', () => {
+  const subscription = { loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'pro' };
+  let calls = 0;
+  const options = result => ({ env: { CLAUDE_CONFIG_DIR: 'config-a' }, run: (_exe, args, opts) => {
+    calls++;
+    assert.deepEqual(args, ['auth', 'status', '--json']);
+    assert.ok(opts.timeout > 0 && opts.timeout <= 2000);
+    return result;
+  } });
+  const output = fields => options({ status: 0, stdout: JSON.stringify(fields) });
+  assert.equal(claude_auth_plan('auth-fixture', output(subscription)), 'pro');
+  assert.equal(claude_auth_plan('auth-fixture', options({ status: 1 })), 'pro');
+  assert.equal(calls, 1);
+  const denied = output({ ...subscription, authMethod: 'api_key' });
+  denied.env.CLAUDE_CONFIG_DIR = 'config-b';
+  assert.equal(claude_auth_plan('auth-fixture', denied), '');
+  assert.equal(claude_auth_plan('signed-out-fixture', output({ ...subscription, loggedIn: false })), '');
+  assert.equal(claude_auth_plan('unsafe-tier-fixture', output({ ...subscription, planTier: 'person@example.test' })), '');
+  assert.equal(claude_auth_plan('failed-fixture', options({ status: null, error: Error('timed out') })), '');
+  assert.equal(claude_auth_plan('failed-fixture', output(subscription)), '');
+  assert.equal(claude_auth_plan('bad-json-fixture', options({ status: 0, stdout: '{' })), '');
+  assert.equal(calls, 6);
+});
+
 test('Claude, Codex and Pi report the latest input context and observed limits', async t => {
   const home = mkdtempSync(join(tmpdir(), 'member-usage-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -94,10 +119,14 @@ test('Claude, Codex and Pi report the latest input context and observed limits',
   const sub_agent = { ...assistant('c', 5, 1), parent_tool_use_id: 'toolu_1' };
   writeFileSync(log, [assistant('a', 777, 12), assistant('b', 100, 2), assistant('b', 100, 4), sub_agent, { type: 'rate_limit_event', rate_limit_info: { unifiedWindows: {
     seven_day: { utilization: 0.99, resetsAt: 1234 }, seven_day_overage_included: { utilization: 1 } } } }].map(x => JSON.stringify(x)).join('\n'));
-  const claude = session_usage('claude', id, { home, log_path: log });
+  const claude = session_usage('claude', id, { home, log_path: log, profile: { executable: 'claude-usage-fixture' },
+    run_auth_status: () => ({ status: 0, stdout: JSON.stringify({
+      loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max', planTier: 'max_20x',
+      email: 'person@example.test', orgId: 'private-id', orgName: 'private-name', configDir: '/private/path',
+    }) }) });
   assert.deepEqual(claude.context, { used: 123, window: 1000000 });
   assert.deepEqual(claude.turn, { input: 882, cache_read: 60, cache_write: 9, output: 17 });
-  assert.deepEqual(claude.account.windows, [{ kind: 'seven_day', minutes: 10080, used: 0.99, resets_at: 1234, group: '', models: [] }]);
+  assert.deepEqual(claude.account, { plan: 'max_20x', windows: [{ kind: 'seven_day', minutes: 10080, used: 0.99, resets_at: 1234, group: '', models: [] }] });
   const sessions = join(home, 'sessions');
   mkdirSync(sessions);
   const payload = { type: 'token_count', info: { last_token_usage: { input_tokens: 540 }, model_context_window: 16000 },
@@ -176,16 +205,24 @@ const with_members = config => ({ ...config, members: Object.fromEntries(Object.
 /** The folded record of what the provider was asked is checked on its own. */
 const without_detail = ({ detail, input, ...plan }) => (assert.ok(Array.isArray(detail) && detail[0].choices.length && input.state && input.questions[0].instructions), plan);
 
-test('review capability excludes borrowed access, additional grants and writable project drafts', () => {
-  const member = { access: 'runner', session_mode: 'new', adapter: 'codex_cli' };
+test('review capability excludes borrowed access, writable extra directories and writable project drafts', t => {
+  const f = task_fixture(t);
+  const extra_write = join(f.config.directory, 'extra-write');
+  mkdirSync(extra_write, { recursive: true });
+  const member = { name: 'Codex', access: 'runner', session_mode: 'new', adapter: 'codex_cli' };
   const profile = { adapter: 'codex_cli', project_access: 'read', cwd: resolve('review-project') };
   const config = { directory: resolve('review-runtime'), draft_directory: resolve('review-drafts') };
   const version = review_capability_version(profile, member, config);
   assert.match(version, /^[a-f0-9]{64}$/);
   for (const extra of [{ project_access: 'write' }, { project_access: 'own' }, { adapter: 'api' }, { adapter: 'claude' },
-    { adapter: 'antigravity_cli' }, { allowed_tools: ['Bash(*)'] }]) {
+    { adapter: 'antigravity_cli' }]) {
     assert.equal(review_capability_version({ ...profile, ...extra }, { ...member, adapter: extra.adapter || member.adapter }, config), '');
   }
+  assert.equal(review_capability_version({ ...profile, allowed_tools: ['Bash(*)'] }, member, config), version, 'retired legacy allowed_tools no longer disqualifies');
+  assert.equal(review_capability_version(profile, member, { ...config, cwd: profile.cwd, extra_directories: [{ path: extra_write, access: 'write' }] }), '',
+    'an explicit writable extra directory disqualifies pure read-only review');
+  assert.equal(review_capability_version(profile, member, { ...config, cwd: profile.cwd, extra_directories: [extra_write] }), version,
+    'a legacy string extra directory follows read access and stays eligible');
   assert.equal(review_capability_version(profile, { ...member, session_mode: 'borrowed' }, config), '');
   assert.equal(review_capability_version(profile, member, { ...config, draft_directory: join(profile.cwd, 'drafts') }), '');
   assert.notEqual(review_capability_version({ ...profile, cwd: resolve('another-project') }, member, config), version);
@@ -369,7 +406,7 @@ test('the occasional skill page is listed only when a request carries a relay or
   assert.ok(read(relay).some(path => path.endsWith('discuss-participant/references/situations.md')));
 });
 
-test("a read-only member's credential names the folders its codiscuss file arguments may use; a writable one has none", () => {
+test("a member without arbitrary shell access gets codiscuss file_scope; command-running levels have none", () => {
   const project = mkdtempSync(join(tmpdir(), 'scope-project-'));
   const config = { site: 'http://127.0.0.1:1', room: 'r', directory: mkdtempSync(join(tmpdir(), 'scope-')), project: resolve('.'),
     members: { Claude: { token: 'c'.repeat(32) } }, participants: { Claude: { adapter: 'claude', project_access: 'read', cwd: project } } };
@@ -379,7 +416,10 @@ test("a read-only member's credential names the folders its codiscuss file argum
   assert.ok(scope.read.includes(project) && scope.read.some(path => path.endsWith(join('.agents', 'skills'))));
   assert.ok(!scope.write.includes(project), 'the read-only project is not a download target');
   config.participants.Claude.project_access = 'write';
-  assert.equal(access(free_task_files(config, { name: 'Claude', role: 'member' }, execution(2), {}, {})).file_scope, undefined);
+  const write_scope = access(free_task_files(config, { name: 'Claude', role: 'member' }, execution(2), {}, {})).file_scope;
+  assert.ok(write_scope.read.includes(project) && write_scope.write.includes(project));
+  config.participants.Claude.project_access = 'auto';
+  assert.equal(access(free_task_files(config, { name: 'Claude', role: 'member' }, execution(3), {}, {})).file_scope, undefined);
 });
 
 test('a workflow or sub-workflow the "/" menu inserts reaches the host task as named_workflows', () => {
@@ -483,6 +523,8 @@ test('woken messages bring their attachments: local copies by placeholder, image
   const server = createServer((request, response) => {
     const url = new URL(request.url, 'http://local');
     if (url.pathname.endsWith('/attachments')) return response.end(JSON.stringify({ attachments: url.searchParams.get('message_id') === '9' ? files : [] }));
+    const metadata = files.find(file => url.pathname.endsWith(`/attachments/${file.id}`));
+    if (metadata) return response.end(JSON.stringify({ attachment: metadata }));
     requested.push(url.pathname);
     if (url.pathname === '/cos') {
       assert.equal(request.headers['x-discussion-token'], undefined);
@@ -507,9 +549,12 @@ test('woken messages bring their attachments: local copies by placeholder, image
   const attachments = await request_attachments(config, execution);
   assert.deepEqual(attachments.map(item => [item.placeholder, Boolean(item.path), Boolean(item.error)]),
     [['[图片 #1]', true, false], ['[文件 #2]', false, true], ['[图片 #3]', true, false], ['[文件 #4]', false, true]]);
-  assert.equal(requested.length, 4);
+  assert.equal(requested.filter(path => path.endsWith(`/${files[0].id}/content`)).length, 1);
   assert.deepEqual(readFileSync(attachments[0].path), image);
   assert.deepEqual(readFileSync(attachments[2].path), image);
+  const cache_root = join(config.api_home, 'attachment-cache');
+  const ordinary_cache = dirname(attachments[0].path);
+  assert.equal(relative(cache_root, ordinary_cache), files[0].id);
   const task = name => free_task_files(config, { name }, execution, {}, { attachments });
   const claude = task('Claude'), agy = task('Agy');
   assert.match(claude.prompt, /#9 \[图片 #1\] shot\.png：本机副本 .+shot\.png/);
@@ -517,6 +562,18 @@ test('woken messages bring their attachments: local copies by placeholder, image
   assert.match(claude.prompt, /large\.png：本机副本 .+attachment-cache/);
   assert.match(claude.prompt, /oversize\.zip.+2 GiB.+attachment download/);
   assert.ok(claude.extra_directories.some(entry => entry.access === 'read' && entry.path === dirname(attachments[2].path)));
+  const protected_task = free_task_files(config, { name: 'Claude' }, execution, {}, { attachments, protection: 'conservative' });
+  for (const delivered of [claude, protected_task]) {
+    const access = JSON.parse(readFileSync(delivered.access_path, 'utf8'));
+    assert.equal(access.attachment_directory, join(delivered.member_directory, 'dl-4'));
+    assert.ok(delivered.extra_directories.some(entry => entry.path === ordinary_cache && entry.access === 'read'));
+    assert.ok(!delivered.extra_directories.some(entry => entry.path === cache_root));
+    assert.ok(access.file_scope.read.includes(ordinary_cache) && !access.file_scope.read.includes(cache_root));
+    assert.ok(access.file_scope.read.includes(delivered.member_directory));
+    assert.ok(!access.file_scope.write.includes(delivered.member_directory) && !access.file_scope.write.includes(ordinary_cache));
+  }
+  assert.ok(protected_task.lockdown_read_directories.includes(ordinary_cache));
+  assert.ok(!protected_task.lockdown_read_directories.includes(cache_root));
   const command = JSON.parse(readFileSync(claude.task_path, 'utf8')).attachments[3].download_command;
   assert.match(command, /attachment download room d{32}/);
   assert.doesNotMatch(command, /--dest/);
@@ -537,6 +594,73 @@ test('woken messages bring their attachments: local copies by placeholder, image
   const reused = free_task_files(config, { name: 'Claude' }, execution, {}, { attachments: next });
   assert.match(reused.prompt, /large\.png：已在 .+large\.png/);
   assert.equal(reused.images.length, 1, 'the reused cloud copy is not inlined into the model prompt');
+});
+
+test('attachment projections are readable in restricted adapters but not writable by their file tools', t => {
+  const { config } = task_fixture(t);
+  const home = join(config.directory, 'user');
+  mkdirSync(join(home, '.gemini', 'config', 'projects'), { recursive: true });
+  let id = 0;
+  for (const [adapter, levels] of [['antigravity_cli', ['read', 'write', 'conservative']], ['claude', ['read', 'write', 'auto', 'conservative']]]) {
+    for (const level of levels) {
+      const profile = { adapter, project_access: level === 'conservative' ? 'write' : level };
+      config.participants.Codex = profile;
+      const task = free_task_files(config, { name: 'Codex' },
+        { id: ++id, read_until: 0, requests: [{ id, message_id: 9 }] }, {}, { protection: level });
+      const folder = task.member_directory;
+      if (adapter === 'claude') {
+        const args = task.tool_lockdown ? claude_lockdown(task) : claude_permissions(task.profile, task);
+        assert.ok(args.slice(args.indexOf('--add-dir') + 1, args.indexOf('--allowedTools')).includes(folder));
+        const rule = `Edit(${claude_rule_path(folder)}/**)`;
+        assert.ok(!args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--disallowedTools')).includes(rule));
+        if (!task.tool_lockdown) assert.ok(args.slice(args.indexOf('--disallowedTools') + 1).includes(rule));
+      } else {
+        const { settings_path } = prepare_agy_project(task.profile, {}, task, home);
+        const { permissions } = JSON.parse(readFileSync(settings_path, 'utf8'));
+        const rule = task.tool_lockdown ? folder : task.directory;
+        assert.ok(permissions.deny.includes(`write_file(${resolve(rule).replaceAll('\\', '/')})`));
+        assert.ok(!permissions.allow.includes(`write_file(${resolve(folder).replaceAll('\\', '/')})`));
+      }
+    }
+  }
+});
+
+test('attachment sweep keeps live projections and removes finished ones', async t => {
+  const { config, store } = await fixture(t);
+  const runner = new FreeRoomRunner(config, store);
+  const task = session_task(config);
+  for (const name of ['free-1-files', 'free-2-files', 'dl-1', 'dl-2']) mkdirSync(join(task.member_directory, name));
+  runner.save('Codex', { execution_id: 1, status: 'running' });
+  runner.sweep_attachments();
+  for (const name of ['free-1-files', 'dl-1']) assert.ok(existsSync(join(task.member_directory, name)));
+  for (const name of ['free-2-files', 'dl-2']) assert.ok(!existsSync(join(task.member_directory, name)));
+});
+
+test('attachment sweep preserves an execution source chain until lingering work closes', async t => {
+  const { config, store, finish_execution, executions } = await fixture(t);
+  const runner = new FreeRoomRunner(config, store);
+  const task = session_task(config);
+  const paths = ['free-1-files', 'dl-1', 'dl-2'].map(name => join(task.member_directory, name));
+  paths.forEach(path => mkdirSync(path));
+  runner.save('Codex', { execution_id: 1, status: 'running' });
+  await runner.carry_on('Codex', 1, 2);
+  await runner.carry_on('Codex', 2, 3);
+  new FreeRoomRunner(config, store).sweep_attachments();
+  assert.ok(paths.every(existsSync), 'source chain survives a runner restart');
+
+  const handle = Object.assign(new EventEmitter(), { lingers: () => true, linger: () => true });
+  executions.set(3, { id: 3, status: 'completed' });
+  finish_execution(3);
+  runner.members.set('Codex', new Set([handle]));
+  runner.execution_processes.set(3, new Set([handle]));
+  runner.save('Codex', { status: 'idle' });
+  await runner.release_member('Codex', 3);
+  assert.ok(runner.lingering.get('Codex')?.has(handle));
+  runner.sweep_attachments();
+  assert.ok(paths.every(existsSync));
+  handle.emit('close');
+  runner.sweep_attachments();
+  assert.ok(paths.every(path => !existsSync(path)));
 });
 
 test('hosted wake-up and CLI use the instance Python even when it is not on PATH', async t => {
@@ -791,8 +915,9 @@ test('API profiles need a bound key and no software, and take only the access th
   assert.equal(config.participants.Grok.project_access, 'write');
   assert.equal(config.participants.Grok.cwd, home);
   assert.equal(config.participants.Grok.executable, undefined);
-  // Pi has no approvals: 可写 already runs commands, so 自动 and 全放开 are refused.
-  assert.throws(() => validate_config({ ...input, participants: { Grok: { ...input.participants.Grok, project_access: 'full' } } }, home), /没有需要软件审批的操作/);
+  // Pi offers read/write/full, and refuses 自动 because it has no command safety classifier or OS sandbox.
+  assert.equal(validate_config({ ...input, participants: { Grok: { ...input.participants.Grok, project_access: 'full' } } }, home).participants.Grok.project_access, 'full');
+  assert.throws(() => validate_config({ ...input, participants: { Grok: { ...input.participants.Grok, project_access: 'auto' } } }, home), /不支持自动审批档位/);
   assert.throws(() => validate_config({ ...input, participants: { Grok: { ...input.participants.Grok, base_url: 'https://api.x.ai/v1' } } }, home), /重新填写/);
   assert.deepEqual(saved_api_keys(home), { [base_url]: key.api_key_ref });
 });
@@ -1033,6 +1158,24 @@ test('execution diagnostics distinguish adapter progress, a synthetic pulse, and
   assert.doesNotMatch(JSON.stringify(report), /private debug prompt/);
 });
 
+test('Codex rollout reports thread speed when the latest turn lacks a tier', t => {
+  const home = mkdtempSync(join(tmpdir(), 'codex-settings-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const id = '019ffa5b-9022-7450-b9e0-3c058026dd94', sessions = join(home, 'sessions');
+  mkdirSync(sessions);
+  const file = join(sessions, `rollout-2026-11-30T01-06-43-${id}.jsonl`);
+  const event = service_tier => ({ type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: { service_tier } } });
+  const turn = payload => ({ type: 'turn_context', payload: { model: 'gpt-6.2-sol', effort: 'high', ...payload } });
+  const write = (...rows) => writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n'));
+  const read = () => codex_session_settings(id, { env: { CODEX_HOME: home } });
+  write(event('priority'), event('ultrafast'), turn());
+  assert.deepEqual(read(), { model: 'gpt-6.2-sol', effort: 'high', service_tier: 'ultrafast', service_tier_source: 'thread' });
+  write(event('priority'), turn({ service_tier: 'default' }));
+  assert.equal(read().service_tier, 'default');
+  write(event('priority'), event(null), turn());
+  assert.equal(read().service_tier, undefined);
+});
+
 test('Codex bridge confirms an interjection only on the matching completed user item', { timeout: 10000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'codex-steer-receipt-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -1045,6 +1188,7 @@ test('Codex bridge confirms an interjection only on the matching completed user 
       const result = method === 'thread/start' ? { thread: { id: 'thread' } }
         : method === 'turn/start' ? { turn: { id: 'turn' } } : {};
       send({ id, result });
+      if (method === 'turn/start' && params.serviceTierForTurn !== 'priority') process.exit(2);
       if (method === 'turn/steer') {
         const item = { id: 'user-item', type: 'userMessage', content: params.input };
         notify('item/started', { item });
@@ -1058,7 +1202,7 @@ test('Codex bridge confirms an interjection only on the matching completed user 
   const bridge = spawn(process.execPath, [fileURLToPath(new URL('../runner/adapters/codex_bridge.mjs', import.meta.url)), process.execPath],
     { cwd: directory, stdio: ['pipe', 'pipe', 'pipe'] });
   t.after(() => { if (bridge.exitCode === null) bridge.kill(); });
-  bridge.stdin.write(`${JSON.stringify({ prompt: 'start', cwd: directory })}\n`);
+  bridge.stdin.write(`${JSON.stringify({ prompt: 'start', cwd: directory, service_tier: 'priority' })}\n`);
   let output = '';
   let requested = false;
   bridge.stdout.on('data', chunk => {
@@ -2209,13 +2353,21 @@ test('extra project directories follow the member access, and stay read-only for
   const room = { cwd: main, extra_directories: [docs] };
   assert.deepEqual(member_extra_directories(room, { adapter: 'claude', cwd: main, project_access: 'write' }), [{ path: docs, access: 'write' }]);
   assert.deepEqual(member_extra_directories(room, { adapter: 'claude', cwd: main, project_access: 'read' }), [{ path: docs, access: 'read' }]);
+  const explicit_room = { cwd: main, extra_directories: [{ path: docs, access: 'write' }] };
+  for (const adapter of ['claude', 'codex_cli', 'antigravity_cli', 'api']) {
+    assert.deepEqual(member_extra_directories(explicit_room, { adapter, cwd: main, project_access: 'read' }), [{ path: docs, access: 'write' }],
+      `${adapter} read keeps an explicit writable extra directory (P5)`);
+  }
+  assert.deepEqual(member_extra_directories(explicit_room, { adapter: 'claude', cwd: elsewhere, project_access: 'read' }),
+    [{ path: main, access: 'read' }, { path: docs, access: 'read' }], 'working outside the room still clamps everything to read');
   assert.deepEqual(member_extra_directories(room, { adapter: 'claude', cwd: elsewhere, project_access: 'write' }),
     [{ path: main, access: 'read' }, { path: docs, access: 'read' }], 'a member working elsewhere only reads the room');
   assert.deepEqual(member_extra_directories(room, { adapter: 'codex', cwd: main, project_access: 'write' }).length, 1);
   assert.deepEqual(member_extra_directories(room, { adapter: 'claude', cwd: '', project_access: 'write' }),
     [{ path: main, access: 'write' }, { path: docs, access: 'write' }], 'a member from before the room had a project reaches it at its own access');
   const pinned = claude_permissions({ cwd: '', project_access: 'write' }, { ...session_task(f.config), extra_directories: [{ path: main, access: 'write' }] });
-  assert.ok(pinned.includes('Bash') && pinned.includes(`Edit(${claude_rule_path(main)}/**)`), 'writing a room directory lets it run commands');
+  assert.ok(!pinned.includes('Bash') && pinned.includes('Bash(codiscuss room *)') && pinned.includes(`Edit(${claude_rule_path(main)}/**)`),
+    'write edits the writable extra directory while restricting shell to codiscuss');
 
   const extra_directories = [{ path: docs, access: 'write' }, { path: main, access: 'read' }];
   const task = { ...session_task(f.config), extra_directories };
@@ -2227,9 +2379,11 @@ test('extra project directories follow the member access, and stay read-only for
   assert.ok(claude_permissions({ cwd: elsewhere, project_access: 'auto' }, task).slice(-2).includes(`Edit(${claude_rule_path(main)}/**)`));
   assert.ok(!claude.includes('--mcp-config'), 'no extra MCP servers without a .mcp.json');
   for (const path of [docs, main]) writeFileSync(join(path, '.mcp.json'), '{"mcpServers":{}}');
-  for (const access of ['write', 'auto']) {
+  assert.ok(!claude_permissions({ cwd: elsewhere, project_access: 'write' }, task).includes('--mcp-config'),
+    'write does not start arbitrary extra-directory MCP subprocesses');
+  for (const access of ['auto', 'full']) {
     const args = claude_permissions({ cwd: elsewhere, project_access: access }, task);
-    assert.equal(args[args.indexOf('--mcp-config') + 1], join(docs, '.mcp.json'), "a writable directory's MCP servers start");
+    assert.equal(args[args.indexOf('--mcp-config') + 1], join(docs, '.mcp.json'), "a writable directory's MCP servers start at auto/full");
     assert.ok(!args.includes(join(main, '.mcp.json')), 'a read-only directory starts none of its MCP servers');
   }
 
@@ -2294,7 +2448,7 @@ test('agy separates native project permissions from the selected project and pre
   assert.ok(write.allow.includes(rule(source_dir)));
   assert.ok(!write.deny.includes(rule(source_dir)));
   assert.ok(write.deny.includes(rule(task.directory)));
-  assert.ok(write.allow.includes('command(*)') && !read.allow.includes('command(*)'));
+  assert.ok(!write.allow.includes('command(*)') && !read.allow.includes('command(*)'));
   assert.ok(!write.allow.includes('unsandboxed_command(*)') && write.deny.includes('mcp(*)'));
   prepare_agy_project({ ...config, project_access: 'full' }, { session_id: 'real-session' }, task, user_home);
   const full = JSON.parse(readFileSync(resumed.settings_path, 'utf8')).permissions;
@@ -2370,22 +2524,28 @@ test('agy refuses inherited shell bypasses before invoking a model and leaves se
   assert.equal(prepare_agy_project({}, {}, task, user_home).project_id, 'outside-of-project');
 });
 
-test('claude allows only codiscuss website subcommands and draft writes, then user rules', async t => {
+test('claude allows only codiscuss website subcommands, web search and draft writes at read/write, ignoring legacy allowed_tools', async t => {
   const f = await cli_delivery_fixture(t, 'claude', { events: [{ type: 'result', is_error: false, result: '完成' }],
     config: { allowed_tools: ['Read(//d/materials/**)'] } });
   const args = f.calls[0].args;
   assert.deepEqual(f.errors, []);
   assert.ok(!args.some(arg => arg.startsWith('--dangerously') || arg === '--permission-mode'));
+  assert.ok(args.includes('--settings') && args[args.indexOf('--settings') + 1].includes('--room-only'));
   const directories = args.indexOf('--add-dir');
   // Only the member's own runtime folder is added, never the runtime directory holding every member's credential.
   assert.deepEqual(args.slice(directories + 1, directories + 4), [f.task.member_directory, f.task.draft_directory, f.task.skill_directories[0]]);
   assert.ok(!args.includes(f.directory));
-  assert.deepEqual(args.slice(args.indexOf('--disallowedTools') + 1), [`Edit(${claude_rule_path(f.task.skill_directories[0])}/**)`]);
+  const disallowed = args.slice(args.indexOf('--disallowedTools') + 1);
+  assert.ok(disallowed.includes(`Edit(${claude_rule_path(f.task.member_directory)}/**)`)
+    && disallowed.includes(`Edit(${claude_rule_path(f.task.skill_directories[0])}/**)`));
   assert.deepEqual(args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--disallowedTools')),
-    [...TASK_SUBCOMMANDS.flatMap(command => [`Bash(codiscuss ${command} *)`, `PowerShell(codiscuss ${command} *)`]),
-    `Edit(${claude_rule_path(f.task.draft_directory)}/**)`, 'Read(//d/materials/**)']);
+    ['WebSearch', 'WebFetch',
+      ...TASK_SUBCOMMANDS.flatMap(command => ['codiscuss', 'codiscuss.cmd'].flatMap(program =>
+        [`Bash(${program} ${command} *)`, `PowerShell(${program} ${command} *)`])),
+      `Edit(${claude_rule_path(f.task.draft_directory)}/**)`]);
+  assert.ok(!args.includes('Read(//d/materials/**)'));
   assert.ok(!args.includes(`Edit(${claude_rule_path(f.directory)}/**)`));
-  assert.ok(!args.some(arg => /(Bash|PowerShell)\(codiscuss (service|launch (?!(workflow-(adopt|join|leave)|host-control|image) )|run|api|setup|install|local)/.test(arg)));
+  assert.ok(!args.some(arg => /(Bash|PowerShell)\(codiscuss (service|launch (?!(workflow-(adopt|promote|join|leave)|host-control|image) )|run|api|setup|install|local)/.test(arg)));
   // The prompt is the first stream-json message on stdin, which stays open for interjections.
   assert.ok(args.includes('--input-format') && !args.includes(f.task.prompt));
   assert.equal(JSON.parse(f.calls[0].input).message.content[0].text, f.task.prompt);
@@ -2636,16 +2796,21 @@ test('a stopped process tree is ended with taskkill on Windows and falls back to
   assert.equal(posix.plain, 1);
 });
 
-test('claude edits a project and runs any command only when the launch grants write access', async t => {
+test('claude edits a project at write access and runs general commands only at auto or full', async t => {
   const project = mkdtempSync(join(tmpdir(), 'discussion-cwd-')); t.after(() => rmSync(project, { recursive: true, force: true }));
   const result = [{ type: 'result', is_error: false, result: '完成' }];
   for (const project_access of ['read', 'write']) {
     const f = await cli_delivery_fixture(t, 'claude', { events: result, config: { cwd: project, project_access } });
     const call = f.calls[0];
     assert.equal(call.settings.cwd, project);
-    assert.equal(call.args.includes(`Edit(${claude_rule_path(project)}/**)`), project_access === 'write');
-    assert.equal(call.args.includes('Bash') && call.args.includes('PowerShell'), project_access === 'write');
-    assert.equal(call.args.includes('Bash(codiscuss room *)'), project_access === 'read');
+    const allowed = call.args.slice(call.args.indexOf('--allowedTools') + 1, call.args.indexOf('--disallowedTools'));
+    const disallowed = call.args.slice(call.args.indexOf('--disallowedTools') + 1);
+    const project_edit = `Edit(${claude_rule_path(project)}/**)`;
+    assert.equal(allowed.includes(project_edit), project_access === 'write');
+    assert.equal(disallowed.includes(project_edit), project_access === 'read');
+    assert.ok(disallowed.includes(`Edit(${claude_rule_path(join(project, '.agents', 'skills'))}/**)`));
+    assert.ok(!call.args.includes('Bash') && !call.args.includes('PowerShell'));
+    assert.ok(call.args.includes('Bash(codiscuss room *)') && call.args.includes('--settings'));
   }
   // A taken-over manual member runs in auto mode as its own window does, without the room's file or command limits.
   const own = await cli_delivery_fixture(t, 'claude', { events: result, config: { cwd: project, project_access: 'own' } });
@@ -3238,6 +3403,49 @@ test('a slow room never holds up the other rooms between service polls', async t
   assert.deepEqual(ticks.filter(room => room === 'slow').length, 2);
 });
 
+test('SSE bulk wake is bounded while named changes bypass the queue and directory changes wake none', async t => {
+  let stream;
+  const server = createServer((_request, response) => {
+    stream = response;
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write('event: change\ndata: {"directory":true}\n\nevent: change\ndata: {"rooms":["named"]}\n\n');
+  });
+  await listen_local(server);
+  const site = `http://127.0.0.1:${server.address().port}`;
+  const home = mkdtempSync(join(tmpdir(), 'discussion-bulk-wake-'));
+  const service = new DiscussionService(home);
+  const runs = [];
+  const gates = new Map();
+  service.tick_worker = async path => {
+    runs.push(path);
+    if (path !== 'named') await new Promise(resolve => gates.set(path, resolve));
+  };
+  const names = [...Array.from({ length: 20 }, (_, index) => `room-${index}`), 'named'];
+  for (const room of names) service.workers.set(room, { state: { site, room }, close() {} });
+  t.after(async () => {
+    const closing = service.close();
+    for (const release of gates.values()) release();
+    await closing;
+    await new Promise(done => server.close(done));
+    rmSync(home, { recursive: true, force: true });
+  });
+  service.watch(site);
+  const wait_for = async predicate => {
+    for (let attempt = 0; attempt < 100 && !predicate(); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(predicate());
+  };
+  await wait_for(() => runs.includes('named'));
+  assert.deepEqual(runs, ['named']);
+  stream.write('event: ready\ndata: {}\n\n');
+  await wait_for(() => gates.size === 8);
+  stream.write('event: change\ndata: {"rooms":["room-19"]}\n\n');
+  await wait_for(() => gates.has('room-19'));
+  assert.equal(gates.has('room-8'), false);
+  assert.equal(gates.size, 9);
+  gates.get('room-0')();
+  await wait_for(() => gates.has('room-8'));
+});
+
 test('a room failure is reported without stopping the other rooms', async t => {
   const f = await fixture(t);
   const home = mkdtempSync(join(tmpdir(), 'discussion-service-'));
@@ -3647,6 +3855,7 @@ async function free_fixture(t) {
       result = execution;
     } else if (url.startsWith('/executions/')) {
       const execution = state.executions.find(item => item.id === Number(url.split('/')[2]));
+      if (!execution) { response.writeHead(404); response.end('{}'); return; }
       if (body?.action === 'fail') {
         if (state.before_fail && !(await state.before_fail(execution))) {
           response.writeHead(execution.status === 'completed' ? 409 : 503); response.end('{}'); return;
@@ -3658,7 +3867,14 @@ async function free_fixture(t) {
       }
       if (body?.action === 'release') { execution.status = 'cancelled'; state.pending = execution.requests; }
       if (body?.action === 'quiet') execution.status = 'completed';
-      if (body?.action === 'report') state.reports[execution.id] = body.changes;
+      if (body?.action === 'report') {
+        if (body.delivered_files !== undefined && state.reject_delivered_report) {
+          state.rejected_delivered_files = body.delivered_files;
+          response.writeHead(state.reject_delivered_report); response.end('{"error":"report unavailable"}'); return;
+        }
+        state.reports[execution.id] = body.changes;
+        if (body.delivered_files !== undefined) (state.delivered_files ||= {})[execution.id] = body.delivered_files;
+      }
       if (body?.action === 'delivery') execution.capabilities = { stoppable: body.stoppable, progress: body.progress };
       // Like the site, only a voided execution takes a stop result.
       if (body?.action === 'stopped' && execution.status !== 'cancelled') {
@@ -4296,12 +4512,13 @@ for (const [answer, posted] of [[{ choice: 'wait', probabilities: { wait: 0.9, c
   });
 }
 
-test('an answer wait notifies once after the delay if still open, without page activity data', async t => {
+test('an answer wait notifies once after the delay if unread and past cooldown, without page activity data', async t => {
   const { state, store, config } = await free_fixture(t);
   state.pending = [];
   const wait = { id: 17, message_id: 12, member: 'Claude', created_at: Math.floor(Date.now() / 1000) };
   state.room.free = { waits: [wait, { ...wait, id: 18 }] };
   state.room.latest_id = 13;
+  state.room.owner_read_until = 0;
   state.messages = [
     { id: 12, text: '请确认这个方案。\r\n\r\n第一项\r\n第二项\r\n不要摘录第四行' },
     { id: 13, text: '更新的无关消息' },
@@ -4314,7 +4531,15 @@ test('an answer wait notifies once after the delay if still open, without page a
   assert.equal(runner.idle(), false);
   assert.equal(sent.length, 0);
 
-  state.room.free.waits = [{ ...wait, created_at: wait.created_at - 181 }]; // The second wait is already closed.
+  // If the owner already read the waiting message on the web page, no channel reminder is sent.
+  state.room.free.waits = [{ ...wait, created_at: wait.created_at - WAIT_NOTICE_MS / 1000 - 1 }];
+  state.room.owner_read_until = 12;
+  await runner.tick();
+  assert.equal(sent.length, 0);
+  assert.equal(runner.idle(), true);
+
+  // Once unread and past WAIT_NOTICE_MS, it sends once and survives restart without resending.
+  state.room.owner_read_until = 11;
   await runner.tick();
   const restarted = new FreeRoomRunner(config, store);
   restarted.notifier = { ...runner.notifier, sent: () => false }; // The old notice is no longer in channel history.
@@ -4324,8 +4549,13 @@ test('an answer wait notifies once after the delay if still open, without page a
   assert.deepEqual(sent[0].room, { site: config.site, room: config.room, title: state.room.title });
   assert.equal(restarted.idle(), true);
 
+  // A new wait inside the per-room cooldown does not notify immediately; once cooled down it notifies.
   state.messages[0].summary = '  请决定是否上线。  ';
   state.room.free.waits = [{ ...state.room.free.waits[0], id: 19 }];
+  await restarted.tick();
+  assert.equal(sent.length, 1);
+  assert.equal(restarted.idle(), false);
+  store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run('wait_notice_last_at', String(Date.now() - WAIT_COOLDOWN_MS - 1000));
   await restarted.tick();
   assert.deepEqual(sent[1].paragraphs.slice(1), ['请决定是否上线。']);
 });
@@ -5042,7 +5272,10 @@ test("a member's own prompt goes into the system prompt of a new session where p
 test('the agy command limit comes from the runner, so clearing the expert prompt cannot drop it', () => {
   assert.match(software_rules({ adapter: 'antigravity_cli' }, 'codiscuss'), /run_command 只能运行 codiscuss/);
   assert.equal(software_rules({ adapter: 'codex_cli' }, 'codiscuss'), '');
-  assert.doesNotMatch(software_rules({ adapter: 'antigravity_cli', cwd: 'D:/project', project_access: 'write' }, 'codiscuss'), /run_command/, 'a writable agy runs any command');
+  assert.match(software_rules({ adapter: 'antigravity_cli', cwd: 'D:/project', project_access: 'write' }, 'codiscuss'), /run_command 只能运行 codiscuss/,
+    'a writable agy still restricts shell to codiscuss');
+  assert.doesNotMatch(software_rules({ adapter: 'antigravity_cli', cwd: 'D:/project', project_access: 'full' }, 'codiscuss'), /run_command/,
+    'full agy runs any command');
   // agy shows no thinking, so writing progress is a fixed rule for it in every task, beside the skill's general note.
   const agy = { cli: 'codiscuss', messages: '#3', task_path: 'free-7.task.json', name: 'Antigravity', profile: { adapter: 'antigravity_cli', project_access: 'write', cwd: 'D:/project' } };
   assert.match(free_task_text(agy).instructions, /转入新的一段工作时.*先用一句话说明再继续/);
@@ -5472,6 +5705,79 @@ test('changed files in a Git working tree are reported after the member exits', 
   child.emit('close');
   await runner.tick();
   assert.equal(state.reports[read_only.id], undefined, 'a read-only member cannot have written the changes it would observe');
+});
+
+test('final reports deliver non-Git files in the execution window, keeping root indices and excluding attachments', async t => {
+  const { state, store, config } = await free_fixture(t);
+  const primary = join(config.directory, 'primary');
+  const extra = join(config.directory, 'extra');
+  mkdirSync(primary); mkdirSync(extra);
+  config.cwd = primary;
+  config.extra_directories = [extra];
+  const start = 1_790_000_000, finish = start + 20;
+  for (const [root, file, time] of [[extra, 'deliver.pdf', finish + 10], [primary, 'late.md', finish + 11],
+    [primary, 'attached.md', start], [primary, 'too-old.txt', start - 1], [primary, 'main.txt', start],
+    [extra, 'Page.HTM', finish]]) {
+    const path = join(root, file);
+    writeFileSync(path, file === 'Page.HTM' ? '<img src="photo.png">' : 'test'); utimesSync(path, time, time);
+  }
+  const page_spelling = existsSync(join(extra, 'page.htm')) ? 'page.htm' : 'Page.HTM';
+  state.messages.push({ id: 90, text: '`deliver.pdf` `late.md` `attached.md` `too-old.txt` `main.txt` '+ '`' + page_spelling + '`',
+    attachments: [{ file_name: 'ATTACHED.MD' }] });
+  const runner = new FreeRoomRunner(config, store, async () => ({ status: 'accepted' }));
+  for (const [id, access] of [[1, 'write'], [2, 'read']]) {
+    state.executions.push({ id, status: 'completed', created_at: start, finished_at: finish,
+      delivery: { last_submission: { message_id: 90 } } });
+    runner.snapshots.set(id, { member: 'Claude', directory: primary, project_access: access });
+  }
+  runner.execution_processes.set(1, new Set([{}]));
+  await runner.report_finished(new Set());
+  assert.equal(state.delivered_files[1], undefined, 'provisional reports do not finalize');
+  runner.execution_processes.delete(1);
+  await runner.report_finished(new Set());
+  assert.deepEqual(state.delivered_files[1].map(({ root, path, size, html_kind }) => [root, path, size, html_kind]),
+    [[1, 'deliver.pdf', 4, undefined], [0, 'main.txt', 4, undefined], [1, 'Page.HTM', 21, 'multi']]);
+  assert.deepEqual(state.delivered_files[2], []);
+  assert.equal(state.reports[1], undefined, 'file delivery does not pretend Git changes were observed');
+});
+
+test('a rejected delivery list preserves Git changes and the same tick still reserves another request', async t => {
+  const { state, store, config } = await free_fixture(t);
+  const project = join(config.directory, 'report-git');
+  mkdirSync(project);
+  const git = (...args) => spawnSync('git', ['-C', project, ...args]);
+  if (git('init').status !== 0) return t.skip('git unavailable');
+  config.cwd = project;
+  config.participants.Claude.cwd = project;
+  const before = workspace_snapshot(project);
+  const start = Math.floor(Date.now() / 1000);
+  writeFileSync(join(project, 'valid.pdf'), 'ok');
+  const text = '`' + 'x'.repeat(300) + '.pdf` `valid.pdf`' + (process.platform === 'win32' ? ' `VALID.PDF`' : '');
+  state.messages.push({ id: 90, text });
+  state.executions.push({ id: 1, status: 'completed', created_at: start, finished_at: start,
+    delivery: { last_submission: { message_id: 90 } } });
+  state.reject_delivered_report = 400;
+  const runner = new FreeRoomRunner(config, store, async () => ({ status: 'accepted' }));
+  runner.snapshots.set(1, { member: 'Claude', directory: project, before, project_access: 'write' });
+  await runner.tick();
+  assert.deepEqual(state.reports[1], ['valid.pdf']);
+  assert.deepEqual(state.rejected_delivered_files.map(file => file.path.toLowerCase()), ['valid.pdf']);
+  assert.equal(runner.snapshots.has(1), false);
+  assert.equal(state.executions.length, 2, 'another request was delivered in the same tick');
+  assert.equal(state.calls.filter(call => call === 'POST /executions/1 report').length, 2);
+});
+
+test('transient delivery reports retry at most three ticks without breaking polling', async t => {
+  const { state, store, config } = await free_fixture(t);
+  state.pending = [];
+  state.executions.push({ id: 1, status: 'completed', created_at: 100, finished_at: 110,
+    delivery: { last_submission: { message_id: 90 } } });
+  state.reject_delivered_report = 503;
+  const runner = new FreeRoomRunner(config, store, async () => ({ status: 'accepted' }));
+  runner.snapshots.set(1, { member: 'Claude', project_access: 'read' });
+  for (let tick = 0; tick < 4; tick++) await runner.tick();
+  assert.equal(state.calls.filter(call => call === 'POST /executions/1 report').length, 3);
+  assert.equal(runner.snapshots.has(1), false);
 });
 
 test('two instances of one platform keep separate sessions and credentials', async t => {

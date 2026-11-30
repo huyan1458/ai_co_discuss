@@ -1,6 +1,22 @@
-import { computed, reactive, watch } from "vue";
-import { MOSS_KINDS, WINDOW_DEFAULTS, moss_window_key, read_directories_of } from "./moss.js";
+import { computed, inject, reactive, ref, watch } from "vue";
+import { MOSS_KINDS, WINDOW_DEFAULTS, begin_moss_change, load_moss_local, load_moss_steward, moss_local, moss_scope_state, moss_steward, moss_window_key, patch_moss_window, read_directories_of, use_moss_scope } from "./moss.js";
+import { create_latest_guard } from "./latest-guard.js";
 import { t } from "./i18n.js";
+
+/** The room whose memory editor should open after switching tabs. */
+export const memory_editor_room = ref("");
+
+export function can_clear_window(view) {
+  return MOSS_KINDS.includes(view.room?.system_kind) && !view.room.archived && view.access?.can_manage && view.launch?.available;
+}
+
+/** Archive this specific window and open its replacement through the existing local operation. */
+export async function clear_window(bridge, room) {
+  const window = room.system_kind === "steward_group" ? moss_window_key(room) : room.system_kind === "steward_private" ? "private" : "main";
+  const result = await bridge.local_request("steward-window-clear", { window, room_id: room.id });
+  await bridge.show_steward_room(result.room_id);
+  bridge.notify("info", t("已开始新对话，原来的对话在“旧对话”里"));
+}
 
 /**
  * MOSS's own settings for one of its windows, as rows of the 房间 page's 协作设置 (#16948): what is saved for this
@@ -12,110 +28,166 @@ import { t } from "./i18n.js";
  * @param {() => object} room_of The open room.
  */
 export function use_moss_room_settings(bridge, room_of) {
-  const state = reactive({ loaded: false, settings: null, skills: [], group_skills: [], duty_runs: {}, group: null, channels: [], groups: [], memory: null, history: null, saving: new Set() });
+  const { view } = inject("discussion");
+  const scope = use_moss_scope(view);
+  const guard = create_latest_guard();
+  const windows = reactive(new Map());
+  const group_edits = reactive(new Map());
+  const group_writes = create_latest_guard();
   const kind = computed(() => room_of()?.system_kind || "");
   const group_key = computed(() => kind.value === "steward_group" ? moss_window_key(room_of()) : "");
-  const window_param = computed(() => kind.value === "steward_private" ? { window: "private" } : group_key.value ? { window: group_key.value } : {});
+  const window = computed(() => kind.value === "steward_private" ? "private" : group_key.value);
+  const key = computed(() => JSON.stringify([scope.value, window.value, room_of()?.id]));
+  const details = computed(() => windows.get(key.value));
+  const group_id = (entry) => JSON.stringify([entry.channel, entry.id,
+    moss_local.channels?.find((item) => item.id === entry.channel)?.account_id]);
+  const state = {
+    get settings() { return moss_steward.settings; },
+    get skills() { return moss_steward.status?.skills || []; },
+    get group_skills() { return moss_steward.status?.group_skills || []; },
+    get duty_runs() { return moss_steward.status?.duty_runs || {}; },
+    get group() {
+      const entry = group_key.value && moss_local.groups?.find((item) => `${item.channel}:${item.id}` === group_key.value);
+      if (!entry) return null;
+      const enabled = group_edits.get(group_id(entry));
+      return enabled === undefined ? entry : { ...entry, enabled };
+    },
+    get memory() { return details.value?.memory ?? null; },
+    get history() {
+      const entry = details.value;
+      return entry?.history?.filter((item) => !entry.deleting.has(item.room_id)) ?? null;
+    },
+  };
 
-  async function load_groups() {
-    try { state.channels = ((await bridge.local_request("notify", {})).channels || []).filter((item) => item.capabilities?.groups && item.ready); }
-    catch { state.channels = []; return; }
-    const lists = await Promise.all(state.channels.map(async (channel) => {
-      try { return ((await bridge.local_request("notify", { channel: channel.id, action: "groups" })).groups || []).map((group) => ({ ...group, channel: channel.id })); }
-      catch { return []; }
-    }));
-    state.groups = lists.flat();
-    if (group_key.value) state.group = state.groups.find((group) => `${group.channel}:${group.id}` === group_key.value) || null;
-  }
-  async function load_memory() {
+  function window_params() { return window.value ? { window: window.value } : {}; }
+
+  async function load_detail(name, entry, params, target) {
+    if (name === "memory" ? entry.saving_memory : entry.deleting.size) return;
+    const read_key = `${name}:${target}`, token = guard.next(read_key);
     try {
-      const result = await bridge.local_request("steward-memory", { action: "view", ...window_param.value });
-      state.memory = { text: result.text || "", limit: result.limit || 20 * 1024, error: "" };
-    } catch (error) { state.memory = { text: "", limit: 20 * 1024, error: error.message }; }
+      const result = await bridge.local_request(`steward-${name}`, params);
+      if (!guard.is_current(token, read_key)) return;
+      entry[name] = name === "memory" ? { text: result.text || "", limit: result.limit || 20 * 1024, error: "" } : result.rooms || [];
+      if (name === "memory") entry.saved_memory = entry.memory;
+    } catch (error) {
+      if (!guard.is_current(token, read_key) || entry[name] !== null) return;
+      entry[name] = name === "memory" ? { text: "", limit: 20 * 1024, error: error.message } : [];
+    }
   }
-  async function load_history() {
-    try { state.history = (await bridge.local_request("steward-history", window_param.value)).rooms || []; }
-    catch { state.history = []; }
-  }
-  async function load() {
+
+  watch(scope, () => {
+    guard.invalidate_all();
+    group_writes.invalidate_all();
+    windows.clear();
+    group_edits.clear();
+  }, { flush: "sync" });
+  watch(key, (target) => {
     if (!MOSS_KINDS.includes(kind.value)) return;
-    try {
-      const status = await bridge.local_request("steward", {});
-      state.settings = status.settings || {};
-      state.skills = status.skills || [];
-      state.group_skills = status.group_skills || [];
-      state.duty_runs = status.duty_runs || {};
-    } catch (error) { bridge.notify("error", error.message); }
-    state.loaded = true;
-    load_groups(); load_memory(); load_history();
-  }
-  watch(() => room_of()?.id, load, { immediate: true });
+    if (!windows.has(target)) windows.set(target, { memory: null, history: null, saving_memory: false, deleting: new Set() });
+    const entry = windows.get(target), params = window_params(), connection = moss_scope_state.generation;
+    load_moss_steward(bridge).catch((error) => {
+      if (moss_scope_state.generation === connection && key.value === target && !state.settings) bridge.notify("error", error.message);
+    });
+    load_moss_local(bridge);
+    load_detail("memory", entry, { action: "view", ...params }, target);
+    load_detail("history", entry, params, target);
+  }, { immediate: true });
 
-  /** Show `local` at once, send `request`, keep the computer's answer; on a refusal put back `undo` and say why. */
-  async function save(field, local, request, undo) {
-    state.saving.add(field);
-    local();
+  async function save(field, apply, request) {
+    const settle = begin_moss_change(field, apply), connection = moss_scope_state.generation;
     try {
-      const result = await request();
-      if (result?.settings) state.settings = result.settings;
+      await request();
+      if (!settle(true)) return false;
       bridge.notify("info", t("已保存"));
       return true;
-    } catch (error) { undo(); bridge.notify("error", error.message); return false; }
-    finally { state.saving.delete(field); }
+    } catch (error) {
+      if (settle(false)) bridge.notify("error", error.message);
+      return false;
+    } finally {
+      if (moss_scope_state.generation === connection) load_moss_steward(bridge).catch(() => {});
+    }
   }
-  const snapshot = () => JSON.parse(JSON.stringify(state.settings || {}));
-  /** 主理人's own fields, or the private chat's (`{private: …}`), through `steward-settings`. */
+
+  /** Save the top-level or private settings without overwriting other in-flight fields. */
   function save_steward(field, patch) {
-    const before = snapshot();
-    const merged = { ...before, ...patch, ...(patch.private ? { private: { ...(before.private || {}), ...patch.private } } : {}) };
-    return save(field, () => { state.settings = merged; }, () => bridge.local_request("steward-settings", patch), () => { state.settings = before; });
+    const private_patch = patch.private;
+    const habit = field === "private_habit" ? "private" : field === "group_default_habit" ? "group" : "";
+    const apply = (settings) => private_patch ? patch_moss_window(settings, "private", private_patch)
+      : habit ? { ...settings, habits: { ...settings.habits, [habit]: patch.habits[habit] } }
+        : patch.proactive ? { ...settings, proactive: { ...settings.proactive, ...patch.proactive } }
+          : { ...settings, ...patch };
+    return save(`${private_patch ? "private" : "main"}:${field}`, apply, () => bridge.local_request("steward-settings", patch));
   }
-  /** One field of this group's settings through `group-settings`. */
+
   function save_group(field, patch) {
-    const before = snapshot();
-    const [channel, chat_id] = group_key.value.split(":");
-    const windows = { ...(before.windows || {}), [group_key.value]: { ...(before.windows?.[group_key.value] || {}), ...patch } };
-    return save(field, () => { state.settings = { ...before, windows }; }, () => bridge.local_request("notify", { action: "group-settings", channel, chat_id, settings: patch }), () => { state.settings = before; });
+    const group = group_key.value, [channel, chat_id] = group.split(":");
+    return save(`${group}:${field}`, (settings) => patch_moss_window(settings, group, patch),
+      () => bridge.local_request("notify", { action: "group-settings", channel, chat_id, settings: patch }));
   }
   const group_value = computed(() => ({ ...WINDOW_DEFAULTS, ...(state.settings?.windows?.[group_key.value] || {}), read_directories: read_directories_of(state.settings?.windows?.[group_key.value]) }));
 
   async function save_memory(text) {
-    const before = state.memory?.text ?? "";
-    return save("memory", () => { state.memory = { ...state.memory, text }; },
-      () => bridge.local_request("steward-memory", { action: "replace", text, ...window_param.value }), () => { state.memory = { ...state.memory, text: before }; });
+    const entry = details.value;
+    if (!entry) return false;
+    const target = key.value, read_key = `memory:${target}`, token = guard.next(read_key);
+    const params = window_params(), before = entry.memory, connection = moss_scope_state.generation;
+    entry.saving_memory = true;
+    entry.memory = { ...before, text };
+    try {
+      await bridge.local_request("steward-memory", { action: "replace", text, ...params });
+      if (!guard.is_current(token, read_key)) return false;
+      entry.saved_memory = entry.memory;
+      bridge.notify("info", t("已保存"));
+      return true;
+    } catch (error) {
+      if (guard.is_current(token, read_key)) { entry.memory = entry.saved_memory ?? before; bridge.notify("error", error.message); }
+      return false;
+    } finally {
+      if (guard.is_current(token, read_key)) entry.saving_memory = false;
+      if (moss_scope_state.generation === connection) load_detail("memory", entry, { action: "view", ...params }, target);
+    }
   }
-  /** 主理人's 聊天窗口: turn a group on or off at once (`group-enable` / `group-disable`). */
+
   async function set_group_enabled(group, on) {
-    const before = group.enabled;
-    return save(`group:${group.channel}:${group.id}`, () => { group.enabled = on; },
-      () => bridge.local_request("notify", { channel: group.channel, action: on ? "group-enable" : "group-disable", chat_id: group.id }), () => { group.enabled = before; });
+    const id = group_id(group), token = group_writes.next(id);
+    const current = () => group_writes.is_current(token, id) && group_id(group) === id;
+    group_edits.set(id, on);
+    try {
+      await bridge.local_request("notify", { channel: group.channel, action: on ? "group-enable" : "group-disable", chat_id: group.id });
+      if (current()) {
+        const entry = moss_local.groups?.find((item) => item.channel === group.channel && item.id === group.id);
+        if (entry) entry.enabled = on;
+        load_moss_local(bridge, { fresh: true });
+        bridge.notify("info", t("已保存"));
+      }
+    } catch (error) { if (current()) bridge.notify("error", error.message); }
+    finally { if (group_writes.is_current(token, id)) group_edits.delete(id); }
   }
-  /** A recorded duty or a muted reminder, removed on the computer (`steward-duty` / `steward-mute`). */
-  async function remove_listed(list, action, id) {
-    const before = snapshot();
-    const proactive = { ...(before.proactive || {}), [list]: (before.proactive?.[list] || []).filter((item) => item.id !== id) };
-    return save(`${list}:${id}`, () => { state.settings = { ...before, proactive }; }, () => bridge.local_request(action, { action: "remove", id }), () => { state.settings = before; });
+
+  function remove_listed(list, action, id) {
+    const apply = (settings) => ({ ...settings, proactive: { ...settings.proactive,
+      [list]: (settings.proactive?.[list] || []).filter((item) => item.id !== id) } });
+    return save(`${list}:${id}`, apply, () => bridge.local_request(action, { action: "remove", id }));
   }
-  /** Who joins the rooms MOSS creates, kept in this computer's new-room preferences. */
+
   async function save_roster(roster) {
     const ok = await save_steward("roster", { create_preferences: roster });
     if (ok) bridge.write_create_preferences(roster, { persisted: true });
     return ok;
   }
-  /** 清空对话: this window's conversation goes to 旧对话 and a new one opens; settings, folders and memory stay. */
-  async function clear_window() {
-    try {
-      const result = await bridge.local_request("steward-window-clear", window_param.value);
-      if (result?.room_id) await bridge.show_steward_room(result.room_id);
-      bridge.notify("info", t("已开始新对话，原来的对话在“旧对话”里"));
-    } catch (error) { bridge.notify("error", error.message); }
-  }
+
   async function delete_history(room_id) {
-    const before = state.history;
-    state.history = (state.history || []).filter((item) => item.room_id !== room_id);
-    try { await bridge.local_request("steward-delete", { room_id, ...window_param.value }); }
-    catch (error) { state.history = before; bridge.notify("error", error.message); }
+    const entry = details.value;
+    if (!entry || entry.deleting.has(room_id)) return;
+    const read_key = `history:${key.value}`, params = window_params(), connection = moss_scope_state.generation;
+    guard.invalidate(read_key);
+    entry.deleting.add(room_id);
+    try {
+      await bridge.local_request("steward-delete", { room_id, ...params });
+      entry.history = (entry.history || []).filter((item) => item.room_id !== room_id);
+    } catch (error) { if (moss_scope_state.generation === connection) bridge.notify("error", error.message); }
+    finally { entry.deleting.delete(room_id); }
   }
 
-  return { state, kind, group_key, group_value, save_steward, save_group, save_memory, set_group_enabled, remove_listed, save_roster, clear_window, delete_history };
+  return { state, kind, group_key, group_value, save_steward, save_group, save_memory, set_group_enabled, remove_listed, save_roster, delete_history };
 }

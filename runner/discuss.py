@@ -23,12 +23,12 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 if __package__:
-    from .attachment_cache import TRANSFER_SECONDS, CacheError, get_cached_attachment, source_key
+    from .attachment_cache import TRANSFER_SECONDS, CacheError, checked_path, get_cached_attachment, source_key, unredirected
 else:
-    from attachment_cache import TRANSFER_SECONDS, CacheError, get_cached_attachment, source_key
+    from attachment_cache import TRANSFER_SECONDS, CacheError, checked_path, get_cached_attachment, source_key, unredirected
 
 VERSION = "0.2.0"
 DEFAULT_TIMEOUT = 20
@@ -37,19 +37,22 @@ REFUSED_RETRY_SECONDS = 10
 REFUSED_RETRY_INTERVAL = 1.0
 MAX_BODY_BYTES = 512 * 1024
 ATTACHMENT_POLICY = json.loads((Path(__file__).resolve().parents[1] / "backend" / "attachment_policy.json").read_text(encoding="utf-8"))
+TASK_SCRATCH_MAX_BYTES = 50 * 1024 * 1024
 FILE_CHUNK_BYTES = 1024 * 1024
 MAX_OBJECT_BYTES = 2 * 1024 * 1024 * 1024
+ATTACHMENT_PROJECTION_NOTE = "附件未能链接到本次运行目录，已保存在共享缓存。若无法读取，请用 --dest 下载到草稿目录。"
 OBJECT_TRANSFER_ERRORS = {
+    ATTACHMENT_PROJECTION_NOTE: "The attachment could not be linked into this run's folder and is in the shared cache. If you cannot read it, use --dest to download it to your drafts folder.",
     "对象存储凭证响应无效": "Invalid object storage credential response",
     "对象存储上传未完成；请沿用原提交编号重试": "Object upload did not complete. Retry with the original submission ID",
     "对象存储下载不完整或无法写入；未保存文件": "The object download was incomplete or could not be written. No file was saved",
     "已删除": "Deleted",
     "临时文件已过期": "The temporary file has expired",
     "外部成员不支持上传或下载附件": "External members cannot upload or download attachments",
-    "下载附件，默认保存到项目收件箱，已下载的文件直接复用": "Download an attachment to the project inbox by default, reusing an existing verified copy",
+    "下载附件，已下载的文件直接复用": "Download an attachment and reuse an existing verified file.",
     "已有文件与附件不符，不会覆盖": "The existing file does not match the attachment and will not be overwritten",
     "默认附件路径不安全，请明确指定 --dest": "The default attachment path is unsafe. Specify --dest explicitly",
-    "可选保存路径，父目录须已存在；默认保存至附件缓存": "Optional destination. Its parent must exist. By default, save to the attachment cache.",
+    "可选保存路径，父目录须已存在；默认保存至本次任务暂存目录，无任务时使用附件缓存": "Optional destination. Its parent must exist. By default, save to the task scratch directory or to the attachment cache outside a task.",
     "单个附件不能超过 2 GiB": "An attachment cannot exceed 2 GiB",
     "附件缓存空间不足，正在使用的附件不会清理": "The attachment cache is full. Attachments in use are not removed.",
     "附件正在下载，请稍后重试": "The attachment is still downloading. Try again later.",
@@ -150,8 +153,14 @@ class RequestPlan:
     upload_file: str | None = None
     download_file: str | None = None
     title_query: str | None = None
-    limit_mib: int = 0
+    limit_mib: int | None = 0
+    upload_size: int | None = None
+    download_metadata: dict | None = None
     cache_lease: str | None = None
+    attachment_directory: str | None = None
+    task_attachment_directory: Path | None = None
+    attachment_read_scope: dict | None = None
+    attachment_lockdown: bool = False
 
 
 class JoinPreviousStep(argparse.Action):
@@ -499,9 +508,9 @@ def attachment_commands(subcommands, registry):
     upload = add_leaf(subcommands, registry, "attachment upload", "上传原文件；之后用 message post --attachment 关联消息", True)
     upload.add_argument("--file", required=True, help="本地原文件路径；大小遵循站点设置")
     upload.add_argument("--submission-id", type=submission_id, help="上传唯一编号；省略时按命令与内容自动生成，同样内容重试得到同一编号")
-    download = add_leaf(subcommands, registry, "attachment download", attachment_text("下载附件，默认保存到项目收件箱，已下载的文件直接复用"), True)
+    download = add_leaf(subcommands, registry, "attachment download", attachment_text("下载附件，已下载的文件直接复用"), True)
     download.add_argument("id", type=attachment_id)
-    download.add_argument("--dest", help=attachment_text("可选保存路径，父目录须已存在；默认保存至附件缓存"))
+    download.add_argument("--dest", help=attachment_text("可选保存路径，父目录须已存在；默认保存至本次任务暂存目录，无任务时使用附件缓存"))
 
 
 def turn_commands(subcommands, registry):
@@ -746,29 +755,66 @@ LOCKDOWN_ACCESS_ERROR = ("本次运行已收窄，只能使用本次任务绑定
                          "This run is restricted to the credential bound to its task (DISCUSS_ACCESS_FILE); another file, an empty credential or DISCUSS_ACCESS is refused")
 
 
+def valid_bound_identity(access, *, strict_token=False):
+    """Return whether a bound credential carries a usable local token or external record."""
+    if access.get("transport") == "external":
+        record = access.get("record")
+        return isinstance(record, str) and bool(record.strip())
+    token = access.get("token")
+    if not isinstance(token, str) or not token:
+        return False
+    return 32 <= len(token) <= 256 if strict_token else True
+
+
 def lockdown_access(args):
-    """In a restricted run, only the credential file its process was started with, holding a valid token.
+    """In a restricted run, only the credential file its process was started with, holding a valid identity.
 
     A restricted member can write its draft folder, so without this it could name an empty file there with
     ``--access-file``: the CLI would then send no credential, and the local website takes such a request from this
     computer as its administrator (#14924 item 1). Inline ``DISCUSS_ACCESS`` is refused for the same reason.
     """
-    bound = os.getenv("DISCUSS_ACCESS_FILE", "").strip()
-    explicit = getattr(args, "access_file", None)
-    if os.getenv("DISCUSS_ACCESS", "").strip() or not bound or (explicit and Path(explicit).resolve() != Path(bound).resolve()):
+    bound = bound_access_path(args)
+    if os.getenv("DISCUSS_ACCESS", "").strip() or not bound:
         raise CliError(LOCKDOWN_ACCESS_ERROR, 2)
     access = read_object(bound)
-    token = access.get("token")
-    if not isinstance(token, str) or not 32 <= len(token) <= 256:
+    if not valid_bound_identity(access, strict_token=True):
+        raise CliError(LOCKDOWN_ACCESS_ERROR, 2)
+    return access
+
+
+def bound_access_path(args):
+    """Resolve the process credential and refuse a different explicit credential."""
+    bound = os.getenv("DISCUSS_ACCESS_FILE", "").strip()
+    if not bound:
+        return None
+    explicit = getattr(args, "access_file", None)
+    try:
+        if bound == "-" or explicit == "-":
+            raise CliError(LOCKDOWN_ACCESS_ERROR, 2)
+        path = Path(bound).resolve()
+        if explicit and Path(explicit).resolve() != path:
+            raise CliError(LOCKDOWN_ACCESS_ERROR, 2)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise CliError(LOCKDOWN_ACCESS_ERROR, 2) from error
+    return path
+
+
+def read_bound_access(bound):
+    """Read and validate the process-bound credential, ignoring any ambient DISCUSS_ACCESS."""
+    access = read_object(bound)
+    if not valid_bound_identity(access):
         raise CliError(LOCKDOWN_ACCESS_ERROR, 2)
     return access
 
 
 def load_access(args):
-    """Read an explicit file, a process-bound file, or inline credentials, in that order; a restricted run only its own."""
+    """Use the bound credential where present, otherwise accept the manual file or inline credentials."""
     if os.getenv("CODISCUSS_TOOL_LOCKDOWN") == "1":
         return lockdown_access(args)
-    path = getattr(args, "access_file", None) or os.getenv("DISCUSS_ACCESS_FILE", "").strip()
+    bound = bound_access_path(args)
+    if bound:
+        return read_bound_access(bound)
+    path = getattr(args, "access_file", None)
     if path:
         return read_object(path)
     text = os.getenv("DISCUSS_ACCESS", "").strip()
@@ -1360,7 +1406,7 @@ def resolve_site(args):
 def decode_response(response, plan):
     """Decode the expected payload while identifying uncertain write responses."""
     if plan.download_file is not None:
-        return save_attachment_response(response, plan.download_file, plan.limit_mib)
+        return save_attachment_response(response, plan.download_file, plan.limit_mib, plan.download_metadata)
     try:
         text = response.read().decode("utf-8-sig")
         if plan.path.startswith("/r/") and plan.method == "GET":
@@ -1376,32 +1422,67 @@ def decode_response(response, plan):
                        outcome="unknown" if plan.method == "POST" else "unavailable") from error
 
 
-def save_attachment_response(response, destination, limit_mib):
-    """Validate a complete bounded response before creating an exclusive local file."""
-    maximum = limit_mib * 1024 * 1024
-    data = response.read(maximum + 1)
-    size_header = response.headers.get("Content-Length")
-    if len(data) > maximum or (size_header and len(data) != int(size_header)):
-        raise CliError(attachment_text("附件下载不完整或超过 {limit} MiB；未保存文件", limit=limit_mib), 3, outcome="unavailable")
-    digest = hashlib.sha256(data).hexdigest()
-    if response.headers.get("X-Content-SHA256", digest) != digest:
-        raise CliError("附件校验失败；未保存文件", 3, outcome="unavailable")
+def save_attachment_response(response, destination, limit_mib, metadata=None):
+    """Validate chunks of the response before publishing an exclusive local file."""
+    maximum = None if limit_mib is None else limit_mib * FILE_CHUNK_BYTES
+    metadata = metadata or {}
+    headers = getattr(response, "headers", {})
+    length = headers.get("Content-Length")
+    expected = metadata.get("sha256") or headers.get("X-Content-SHA256")
+    size, digest = 0, hashlib.sha256()
     path = Path(destination)
-    created = False
+    temporary = None
     try:
-        with path.open("xb") as target:
-            created = True
-            target.write(data)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as target:
+            temporary = Path(target.name)
+            for chunk in iter(lambda: response.read(FILE_CHUNK_BYTES), b""):
+                size += len(chunk)
+                if maximum is not None and size > maximum:
+                    raise CliError(attachment_text("附件下载不完整或超过 {limit} MiB；未保存文件", limit=limit_mib), 3, outcome="unavailable")
+                if size > metadata.get("size", size):
+                    raise CliError(attachment_text("附件下载不完整或大小不符；未保存文件"), 3, outcome="unavailable")
+                digest.update(chunk)
+                target.write(chunk)
+        sha256 = digest.hexdigest()
+        if (size != metadata.get("size", size) or length is not None and size != int(length)
+                or expected and expected != sha256):
+            raise CliError(attachment_text("附件下载不完整或大小不符；未保存文件"), 3, outcome="unavailable")
+        if os.name == "nt":
+            temporary.rename(path)
+        else:
+            os.link(temporary, path)
     except OSError as error:
-        if created:
-            path.unlink(missing_ok=True)
         raise CliError(f"无法保存附件；不会覆盖已有文件: {error}") from error
-    return {"path": str(path.resolve()), "size": len(data), "sha256": digest}
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return {"path": str(path.resolve()), "size": size, "sha256": sha256}
+
+
+def loopback_site(url):
+    """Use direct transport only for explicit loopback hosts."""
+    return urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1")
+
+
+def local_upload_chunks(path, size):
+    """Open and read at most the size advertised for one transport attempt."""
+    with Path(path).open("rb") as source:
+        if os.fstat(source.fileno()).st_size != size:
+            raise OSError("Attachment changed before uploading")
+        remaining = size
+        while remaining:
+            chunk = source.read(min(FILE_CHUNK_BYTES, remaining))
+            if not chunk:
+                raise OSError("Attachment changed while uploading")
+            remaining -= len(chunk)
+            yield chunk
 
 
 def request_data(plan):
     """Load a bounded file for binary upload, or encode ordinary JSON requests."""
     if plan.upload_file is not None:
+        if plan.upload_size is not None:
+            return local_upload_chunks(plan.upload_file, plan.upload_size)
         try:
             with Path(plan.upload_file).open("rb") as source:
                 data = source.read(plan.limit_mib * 1024 * 1024 + 1)
@@ -1508,12 +1589,11 @@ def download_object_attachment(destination, link, timeout):
     if type(size) is not int or not 0 <= size <= MAX_OBJECT_BYTES:
         raise CliError(attachment_text("对象存储凭证响应无效"), 3, outcome="unavailable")
     path = Path(destination)
-    partial = path.with_name(path.name + ".part")
+    partial = path.with_name(f".{uuid.uuid4().hex}.part")
     verified = partial.with_name(f".codiscuss-{uuid.uuid4().hex}.part")
     identity = None
     deadline = time.monotonic() + TRANSFER_SECONDS
     try:
-        partial.unlink(missing_ok=True)
         with build_opener(NoRedirect()).open(Request(url), timeout=timeout) as response, partial.open("xb") as target:
             identity = os.fstat(target.fileno())
             remaining = size
@@ -1581,10 +1661,12 @@ def cached_from_room(plan, url, timeout, headers, attachment, home):
                 raise CacheError("附件下载不完整或大小不符；未保存文件")
             download_object_attachment(destination, link, timeout)
         else:
-            partial = destination.with_name(destination.name + ".part")
+            partial = destination.with_name(f".{uuid.uuid4().hex}.part")
             try:
-                explicit = RequestPlan(plan.path, params=plan.params, download_file=str(partial))
-                result = send_request(explicit, url, timeout, headers)
+                explicit = RequestPlan(plan.path, params=plan.params, download_file=str(partial),
+                                       limit_mib=None if loopback_site(url) else ATTACHMENT_POLICY["max_mib"],
+                                       download_metadata=attachment)
+                result = send_prepared_request(explicit, url, timeout, headers)
                 if result["sha256"] != attachment.get("sha256") or result["size"] != attachment["size"]:
                     raise CacheError("附件下载不完整或大小不符；未保存文件")
                 partial.replace(destination)
@@ -1615,8 +1697,13 @@ def require_object_download_available(attachment):
 
 def default_cached_download(plan, url, timeout, headers, attachment):
     """Let the local service write its own cache when the calling member may not."""
+    return project_cached_attachment(plan, attachment, room_attachment_cache(plan, url, timeout, headers, attachment))
+
+
+def room_attachment_cache(plan, url, timeout, headers, attachment):
+    """Get the verified cache result before projecting it into a task or download directory."""
     origin = urlsplit(url)
-    if origin.scheme == "http" and origin.hostname in ("127.0.0.1", "localhost"):
+    if origin.scheme == "http" and loopback_site(url):
         try:
             cache = RequestPlan(plan.path.removesuffix("/content") + "/cache", "POST", body={"lease": plan.cache_lease})
             result = attachment_request(cache, url, max(timeout, TRANSFER_SECONDS), headers)
@@ -1627,9 +1714,72 @@ def default_cached_download(plan, url, timeout, headers, attachment):
                 raise
     home = os.getenv("DISCUSS_SERVICE_HOME") or Path.home() / ".codiscuss"
     try:
-        return cached_from_room(plan, url, timeout, headers, attachment, home)
+        result = cached_from_room(plan, url, timeout, headers, attachment, home)
     except CacheError as error:
         raise CliError(attachment_text(str(error)), 3, outcome="unavailable") from error
+    return result
+
+
+def copy_cached_task_attachment(plan, url, timeout, headers, attachment):
+    """Copy the cache into a writable task folder without sharing the cache inode."""
+    try:
+        cached = room_attachment_cache(plan, url, timeout, headers, attachment)
+        path = unredirected(Path(cached["path"]))
+        with path.open("rb") as source:
+            result = save_attachment_response(source, plan.download_file, None, attachment)
+        return {**result, "reused": cached.get("reused", False)}
+    except CliError as error:
+        if error.details.get("http_status") in (401, 403, 410):
+            raise
+    except (CacheError, KeyError, OSError, RuntimeError, TypeError):
+        pass
+    return None
+
+
+def project_cached_attachment(plan, attachment, result):
+    """Expose a verified cache file inside this execution's readable runtime folder."""
+    if not isinstance(plan.attachment_directory, str) or not plan.attachment_directory:
+        return result
+    root = Path(plan.attachment_directory)
+    identifier = plan.path.split("/")[-2]
+    source = Path(result["path"])
+    try:
+        unredirected(source)
+        destination = checked_path(root, identifier, attachment["file_name"])
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        unredirected(destination)
+        try:
+            os.link(source, destination)
+        except FileExistsError:
+            unredirected(destination)
+            if destination.exists() and destination.samefile(source):
+                return {**result, "path": str(destination), "reused": True}
+            replace_attachment_link(source, destination)
+    except (CacheError, OSError, RuntimeError):
+        return attachment_projection_fallback(plan, source, result)
+    return {**result, "path": str(destination)}
+
+
+def replace_attachment_link(source, destination):
+    """Replace a stale projection only after a fresh link was created beside it."""
+    temporary = unredirected(destination.with_name(f".{uuid.uuid4().hex}.link"))
+    os.link(source, temporary)
+    try:
+        os.replace(temporary, unredirected(destination))
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def attachment_projection_fallback(plan, source, result):
+    """Keep the cache result and flag it when the member may not be able to read it."""
+    if not plan.attachment_lockdown and isinstance(plan.attachment_read_scope, dict):
+        try:
+            roots = file_scope_roots(plan.attachment_read_scope, "read")
+            if within(source.resolve(), roots):
+                return result
+        except (OSError, RuntimeError):
+            pass
+    return {**result, "note": attachment_text(ATTACHMENT_PROJECTION_NOTE)}
 
 
 def http_error(error, plan):
@@ -1777,6 +1927,9 @@ def prepare_attachment_upload(plan, url, timeout, headers):
         size = Path(plan.upload_file).stat().st_size
     except OSError as error:
         raise CliError(f"无法读取上传文件: {error}") from error
+    if loopback_site(url) and policy.get("local_cli_upload") is True:
+        plan.upload_size = size
+        return None
     threshold = policy.get("object_storage_threshold_mib")
     if type(threshold) is not int or not ATTACHMENT_POLICY["min_mib"] <= threshold <= limit:
         threshold = limit  # Older sites only accept an object above the ordinary attachment cap.
@@ -1792,34 +1945,55 @@ def send_request(plan, url, timeout, headers=None):
     if plan.download_file is not None:
         attachment = attachment_request(RequestPlan(plan.path.removesuffix("/content")), url, timeout, headers)
         require_object_download_available(attachment)
+        task_default = plan.download_file == "" and plan.task_attachment_directory is not None
         if plan.download_file == "":
-            return default_cached_download(plan, url, timeout, headers, attachment)
+            if plan.task_attachment_directory is None or attachment.get("size", 0) > TASK_SCRATCH_MAX_BYTES:
+                return default_cached_download(plan, url, timeout, headers, attachment)
+            try:
+                target = checked_path(plan.task_attachment_directory, plan.path.split("/")[-2], attachment["file_name"])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                plan.download_file = str(unredirected(target))
+            except (CacheError, OSError, RuntimeError) as error:
+                raise CliError(attachment_text("默认附件路径不安全，请明确指定 --dest"), 2) from error
         reused = reuse_attachment(Path(plan.download_file), attachment)
         if reused is not None:
             return reused
+        if task_default:
+            cached = copy_cached_task_attachment(plan, url, timeout, headers, attachment)
+            if cached is not None:
+                return cached
         if attachment.get("storage") == "object":
             link = attachment_request(RequestPlan(plan.path, params={"link": "1"}), url, timeout, headers)
             return download_object_attachment(plan.download_file, link, timeout)
-        plan.limit_mib = ATTACHMENT_POLICY["max_mib"]
+        plan.limit_mib = None if loopback_site(url) else ATTACHMENT_POLICY["max_mib"]
+        plan.download_metadata = attachment
     if plan.upload_file:
         object_result = prepare_attachment_upload(plan, url, timeout, headers)
         if object_result is not None:
             return object_result
-    data = request_data(plan)
+    return send_prepared_request(plan, url, timeout, headers)
+
+
+def send_prepared_request(plan, url, timeout, headers):
+    """Transfer a prepared body without replaying writes after an uncertain response."""
     content_type = "application/octet-stream" if plan.upload_file is not None else "application/json"
     fields = {"Content-Type": content_type, "Accept": "*/*" if plan.download_file else "application/json, text/plain",
               "User-Agent": f"AI-CoDiscuss-CLI/{VERSION}", **(headers or {})}
-    request = Request(url, data=data, method=plan.method, headers=fields)
+    if plan.upload_size is not None:
+        fields["Content-Length"] = str(plan.upload_size)
     # A protected instance on this computer is reached only through the handshake; nothing falls back to a plain request.
     key = entry_key(url)
     deadline = time.monotonic() + REFUSED_RETRY_SECONDS
     while True:
         try:
+            data = request_data(plan)
             if key:
                 response = open_protected(url, plan.method, data, fields, timeout, key)
                 with response:
                     return decode_response(response, plan)
-            with build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+            request = Request(url, data=data, method=plan.method, headers=fields)
+            opener = build_opener(NoRedirect(), ProxyHandler({})) if loopback_site(url) else build_opener(NoRedirect())
+            with opener.open(request, timeout=timeout) as response:
                 return decode_response(response, plan)
         except HTTPError as error:
             with error:
@@ -2132,9 +2306,12 @@ def check_lockdown_files(args):
     the AI cannot write (子Task5 CONTRACT §5). Otherwise a file argument could carry this computer's files into a room.
     """
     # Only an access file that already exists is an input here: `room create` names one it is about to write.
-    path = getattr(args, "access_file", None) or os.getenv("DISCUSS_ACCESS_FILE", "").strip()
+    bound = bound_access_path(args)
+    path = getattr(args, "access_file", None)
     access = {}
-    if path and path != "-" and Path(path).is_file():
+    if bound:
+        access = read_bound_access(bound)
+    elif path and path != "-" and Path(path).is_file():
         try:
             access = read_object(path)
         except CliError:
@@ -2144,14 +2321,20 @@ def check_lockdown_files(args):
         return
     folder = os.getenv("CODISCUSS_LOCKDOWN_DIRECTORY") or access.get("draft_directory") or ""
     root = Path(folder).resolve() if folder else None
+    scope = access.get("file_scope") or {}
+    denied_read, denied_write = (file_scope_roots(scope, name) for name in ("deny_read", "deny_write"))
     for name, value in vars(args).items():
-        if not isinstance(value, str) or not (name.endswith("_file") or name in ("file", "input")):
+        if not isinstance(value, str) or not (name.endswith("_file") or name in ("file", "input", "dest")):
             continue
         if value == "-":
             raise CliError(LOCKDOWN_STDIN_ERROR, 2)
         if name == "access_file":
             continue
-        target = Path(value).resolve()
+        target = scoped_file_path(value)
+        check_credential_path(target, denied_read)
+        if name == "dest" and within(target, denied_write):
+            raise CliError("目录权限限制：附件只能下载到本次任务获准写入的目录 / "
+                           "Attachments can be saved only in directories this task may write", 2)
         if root is None or (target != root and root not in target.parents):
             raise CliError(f"本次运行已收窄，只能读取草稿目录 {folder or '（未指定）'} 里的文件 / "
                            f"This run is restricted and can read files only in its draft folder {folder or '(not set)'}", 2)
@@ -2162,29 +2345,85 @@ def within(target, roots):
     return any(target == root or root in target.parents for root in roots)
 
 
-def check_file_scope(args, scope):
-    """A read-only member's file arguments stay where its software may read and write (``file_scope`` in its credential).
+def file_scope_roots(scope, access):
+    """Resolve the roots declared for one kind of file access."""
+    return [Path(item).resolve() for item in scope.get(access) or [] if isinstance(item, str) and item]
 
-    The local service writes the scope into the credential file of a task whose project is read-only
-    (runner/free_runner.mjs ``file_scope``): files it posts or uploads come from its project, extra folders, drafts,
-    knowledge, the skills or its own runtime folder, and a downloaded attachment goes only to its drafts, knowledge or a
-    writable extra folder. Without it, an allowed command could carry any file of this computer into the room.
-    """
+
+def scoped_file_path(value):
+    """Accept scoped arguments only if they reach their own resolved path."""
+    try:
+        return unredirected(Path(value).absolute()).resolve()
+    except (CacheError, OSError, RuntimeError, ValueError) as error:
+        raise CliError("目录权限限制：不允许重定向的路径 / Redirected paths are not allowed in this task", 2) from error
+
+
+def check_credential_path(target, denied):
+    """Keep task credentials out of ordinary CLI file arguments."""
+    if target.name.casefold().endswith(".access.json") or within(target, denied):
+        raise CliError("目录权限限制：不能将凭据文件用作普通文件参数 / Credential files cannot be used as ordinary file arguments", 2)
+
+
+def check_file_scope(args, scope):
+    """Check the readable and writable roots recorded for members whose commands are restricted."""
     if not isinstance(scope, dict):
         return
-    readable = [Path(item).resolve() for item in scope.get("read") or [] if isinstance(item, str) and item]
-    writable = [Path(item).resolve() for item in scope.get("write") or [] if isinstance(item, str) and item]
+    readable = file_scope_roots(scope, "read")
+    writable = file_scope_roots(scope, "write")
+    allowed_write = file_scope_roots(scope, "allow_write")
+    denied_read = file_scope_roots(scope, "deny_read")
+    denied_write = file_scope_roots(scope, "deny_write")
     for name, value in vars(args).items():
-        if not isinstance(value, str) or value == "-" or name == "access_file":
+        if not isinstance(value, str) or name == "access_file":
             continue
         if name == "dest":
-            if not within(Path(value).resolve(), writable):
-                raise CliError("项目只读：附件只能下载到草稿目录、知识目录或可写的额外目录 / "
-                               "The project is read-only: attachments can be saved only in the draft, knowledge or a writable extra folder", 2)
+            target = scoped_file_path(value)
+            check_credential_path(target, denied_read)
+            if not within(target, writable) or (within(target, denied_write) and not within(target, allowed_write)):
+                raise CliError("目录权限限制：附件只能下载到本次任务获准写入的目录 / "
+                               "Attachments can be saved only in directories this task may write", 2)
         elif name.endswith("_file") or name in ("file", "input"):
-            if not within(Path(value).resolve(), readable):
-                raise CliError(f"项目只读：{value} 不在项目、额外目录、草稿、知识目录、技能或本成员运行目录内，不能读取 / "
-                               f"The project is read-only: {value} is outside the project, extra folders, drafts, knowledge, skills and this member's folder", 2)
+            if value == "-" and (name != "file" or getattr(args, "resource", None) == "question"):
+                continue
+            target = scoped_file_path(value)
+            check_credential_path(target, denied_read)
+            if not within(target, readable):
+                raise CliError(f"目录权限限制：{value} 不在本次任务获准读取的目录内 / "
+                               f"This task cannot read {value} because it is outside its readable directories", 2)
+
+
+def task_download_directory(args, access):
+    """Find the default download location in the task paired with this execution's credential."""
+    source = bound_access_path(args) or getattr(args, "access_file", None)
+    execution = access.get("execution_id")
+    if not source or type(execution) is not int or execution <= 0:
+        return None
+    credential = Path(source).resolve()
+    if credential.name != f"free-{execution}.access.json":
+        return None
+    task_file = credential.with_name(f"free-{execution}.task.json")
+    if not task_file.exists():
+        return None
+    task = read_object(task_file)
+    if any(task.get(key) != access.get(key) for key in ("execution_id", "room", "member")):
+        raise CliError(attachment_text("默认附件路径不安全，请明确指定 --dest"), 2)
+    folder = task.get("scratch_directory") or task.get("draft_directory")
+    root = Path(folder) if isinstance(folder, str) and folder else None
+    scope = access.get("file_scope")
+    lockdown = os.getenv("CODISCUSS_TOOL_LOCKDOWN") == "1" or access.get("tool_lockdown")
+    draft = os.getenv("CODISCUSS_LOCKDOWN_DIRECTORY") or access.get("draft_directory") or task.get("draft_directory")
+    try:
+        if not root or not root.is_absolute() or not unredirected(root).is_dir():
+            raise CacheError("默认附件路径不安全，请明确指定 --dest")
+        destination = unredirected(root / "attachments")
+        if isinstance(scope, dict) and (not within(destination, file_scope_roots(scope, "write"))
+                                       or within(destination, file_scope_roots(scope, "deny_write"))):
+            raise CacheError("默认附件路径不安全，请明确指定 --dest")
+        if lockdown and (not draft or not within(destination, [Path(draft).resolve()])):
+            raise CacheError("默认附件路径不安全，请明确指定 --dest")
+    except (CacheError, OSError, RuntimeError) as error:
+        raise CliError(attachment_text("默认附件路径不安全，请明确指定 --dest"), 2) from error
+    return destination
 
 
 def external_send(plan, access, timeout):
@@ -2229,6 +2468,16 @@ def preview_body(value):
     return value
 
 
+def attachment_destination_preview(args, plan):
+    """Show the default directory without fetching the attachment metadata."""
+    if plan.download_file is None:
+        return {}
+    if plan.download_file:
+        return {"destination": plan.download_file}
+    root = task_download_directory(args, load_access(args)) or Path("attachment-cache")
+    return {"destination": str(root / plan.path.split("/")[-2] / "<原文件名>")}
+
+
 def run(args, registry):
     """Execute a parsed command, with schema and previews remaining offline."""
     if args.resource == "schema":
@@ -2247,14 +2496,18 @@ def run(args, registry):
     if getattr(args, "dry_run", False):
         return {"ok": True, "data": {"method": plan.method, "url": url, "body": preview_body(plan.body),
                                    **({"file": plan.upload_file} if plan.upload_file else {}),
-                                   **({"destination": plan.download_file or f"attachment-cache/{plan.path.split('/')[-2]}/<原文件名>"}
-                                      if plan.download_file is not None else {})},
+                                   **attachment_destination_preview(args, plan)},
                 "meta": {**meta, "dry_run": True, "validation": "仅本地参数；未验证房间、身份或服务端状态"}}
     try:
         prepare_creation_access(args, site, plan)
         # A member started outside the service's environment learns its instance's key file from the task's access file.
         access = load_access(args)
         plan.cache_lease = access.get("attachment_cache_lease")
+        plan.attachment_directory = access.get("attachment_directory")
+        if plan.download_file == "" and access.get("transport") != "external":
+            plan.task_attachment_directory = task_download_directory(args, access)
+        plan.attachment_read_scope = access.get("file_scope")
+        plan.attachment_lockdown = os.getenv("CODISCUSS_TOOL_LOCKDOWN") == "1" or bool(access.get("tool_lockdown"))
         key_file = access.get("entry_key_file")
         if isinstance(key_file, str) and key_file and not os.getenv(ENTRY_KEY_VARIABLE):
             os.environ[ENTRY_KEY_VARIABLE] = key_file

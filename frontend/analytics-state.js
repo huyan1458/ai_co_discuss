@@ -13,10 +13,13 @@ export function use_analytics_page() {
   };
 }
 
-// The last report per period, scope and time zone, kept in this browser so the page opens on it at once while a fresh
-// one is computed (user #17166). Only the few latest are kept: a report can run to a few hundred KB.
-const REPORT_CACHE_STORAGE = "codiscuss.analytics-cache";
+// The last report per preset period, scope and time zone, kept in this browser so the page opens on it at once while a
+// fresh one is computed (user #17166). Only the few latest are kept: a report can run to a few hundred KB. Custom date
+// ranges are never stored, so a one-off range cannot push out the presets that are opened every day (#18335).
+const REPORT_CACHE_STORAGE = "codiscuss.analytics-cache.scoped";
 const REPORT_CACHE_LIMIT = 6;
+/** The preset periods of the range report, in display order. */
+export const RANGE_PRESETS = ["24h", "7d", "30d", "all"];
 let report_cache = null;
 
 function report_cache_entries() {
@@ -26,13 +29,16 @@ function report_cache_entries() {
 }
 
 /** The cache key for one report. */
-export const report_cache_key = (preset, scope, tz) => `${preset}|${scope}|${tz}`;
+export const report_cache_key = (source, preset, scope, tz) => `${source}|${preset}|${scope}|${tz}`;
 
 /** The cached `{ data, at }` for a key, or null. */
 export function read_report_cache(key) {
   const entry = report_cache_entries()[key];
   return entry?.data && entry.at ? entry : null;
 }
+
+/** Whether a period is one of the cached presets (custom `{ from, to }` ranges are not). */
+export const is_cached_period = (period) => RANGE_PRESETS.includes(period);
 
 /** Keep a fresh report, dropping the oldest beyond the limit; a full storage keeps it for this page only. */
 export function write_report_cache(key, data, at) {
@@ -59,10 +65,40 @@ function shift_iso_date(iso, days) {
   return date.toISOString().slice(0, 10);
 }
 
-/** Build the `/api/analytics` query string for today, 7d, 30d or all in the browser timezone and room scope. */
-export function analytics_query(preset, tz = browser_timezone(), scope = "all") {
+/** Today's calendar date (YYYY-MM-DD) in a time zone. */
+export function today_in_zone(tz = browser_timezone()) {
+  return date_in_zone(Date.now() / 1000, tz);
+}
+
+/** The local calendar date (YYYY-MM-DD) of a Unix timestamp in seconds, in a time zone. */
+export function date_in_zone(epoch_seconds, tz = browser_timezone()) {
+  const moment = new Date(epoch_seconds * 1000);
+  try {
+    return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(moment);
+  } catch {
+    return moment.toISOString().slice(0, 10);
+  }
+}
+
+/** Shift a YYYY-MM-DD date by whole days. */
+export const add_days = (iso, days) => shift_iso_date(iso, days);
+
+/** A stable string for a period: the preset name, or `from~to` for an inclusive custom range. */
+export const period_key = (period) => (typeof period === "string" ? period : `${period?.from || ""}~${period?.to || ""}`);
+
+/**
+ * Build the `/api/analytics` query string in the browser timezone and room scope. `period` is a preset (24h, 7d, 30d,
+ * all) or an inclusive custom range of whole days `{ from, to }`; the backend's range is half-open, so `to` is sent as the
+ * day after the last day.
+ */
+export function analytics_query(period, tz = browser_timezone(), scope = "all") {
   const params = new URLSearchParams();
-  params.set("range", ["today", "7d", "30d", "all"].includes(preset) ? preset : "7d");
+  if (period && typeof period === "object") {
+    params.set("from", period.from);
+    params.set("to", shift_iso_date(period.to, 1));
+  } else {
+    params.set("range", RANGE_PRESETS.includes(period) ? period : "7d");
+  }
   params.set("tz", tz);
   if (scope === "current") params.set("scope", "current");
   return `/api/analytics?${params.toString()}`;
@@ -75,6 +111,41 @@ export function inclusive_date_range(from, to) {
   if (!last_day || last_day < from) return from;
   if (last_day === from) return from;
   return t("{from} 至 {to}", { from, to: last_day });
+}
+
+/** Format a report's active window: exact timestamps for rolling-hour periods, inclusive dates otherwise. */
+export function format_report_range(range) {
+  if (!range) return "";
+  if (range.start_at != null && range.end_at != null) {
+    return t("{from} 至 {to}", { from: format_timestamp(range.start_at, range.tz), to: format_timestamp(range.end_at, range.tz) });
+  }
+  return inclusive_date_range(range.from, range.to);
+}
+
+/** Format a report's previous window for comparison, or an empty string when none exists. */
+export function format_previous_range(range) {
+  if (!range) return "";
+  if (range.previous_start_at != null && range.previous_end_at != null) {
+    return range.previous_start_at < range.previous_end_at
+      ? t("{from} 至 {to}", { from: format_timestamp(range.previous_start_at, range.tz), to: format_timestamp(range.previous_end_at, range.tz) })
+      : "";
+  }
+  return range.previous_from < range.previous_to ? inclusive_date_range(range.previous_from, range.previous_to) : "";
+}
+
+/** Format a Unix timestamp in seconds as HH:MM in the report timezone. */
+export function format_clock(epoch_seconds, tz) {
+  if (!epoch_seconds) return "";
+  try {
+    return new Date(epoch_seconds * 1000).toLocaleTimeString(locale, {
+      timeZone: tz || undefined,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  } catch {
+    return new Date(epoch_seconds * 1000).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hour12: false });
+  }
 }
 
 /**
@@ -94,6 +165,13 @@ export function format_duration(seconds) {
   const hours = Math.floor(total / 3600);
   const minutes = Math.floor((total % 3600) / 60);
   return t("{hours} 小时 {minutes} 分", { hours, minutes });
+}
+
+/** Keep sub-ten-second model calls distinguishable in the scheduler report. */
+export function format_scheduler_duration(milliseconds) {
+  if (!Number.isFinite(milliseconds)) return "—";
+  const seconds = milliseconds / 1000;
+  return t("{duration} 秒", { duration: seconds < 10 ? seconds.toFixed(1) : Math.round(seconds) });
 }
 
 /** Format a Unix timestamp in seconds using the browser locale and report timezone. */

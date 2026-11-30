@@ -7,7 +7,7 @@
  * caller turns the group on and shows its card at once. Emits `notify-settings` when a chat channel has to be bound first.
  */
 import { computed, inject, ref, watch } from "vue";
-import { load_moss_local, moss_local, window_changes } from "./moss.js";
+import { load_moss_local, moss_local, use_moss_scope, window_changes } from "./moss.js";
 import { t } from "./i18n.js";
 
 const open = defineModel("open", { type: Boolean, default: false });
@@ -21,7 +21,9 @@ const step = ref(1);
 // in place each time the dialog opens; the skeleton only before the very first read.
 const channels = computed(() => moss_local.channels);
 const groups = computed(() => moss_local.groups);
-const load_error = computed(() => moss_local.error);
+const scope = use_moss_scope(view);
+const manual_refresh = ref(false);
+const load_error = computed(() => (!groups.value || manual_refresh.value) ? moss_local.error : "");
 const query = ref("");
 const chosen = ref(null);
 const draft = ref({});
@@ -37,11 +39,14 @@ const scheduler_ready = computed(() => {
 });
 
 /** Read the channels and every group MOSS's account is in again. */
-function load() { load_moss_local(bridge); }
-watch(open, (value) => {
+function load() { manual_refresh.value = true; load_moss_local(bridge); }
+const identity = computed(() => JSON.stringify([scope.value, ...bound_channels.value.map((item) => [item.id, item.account_id || ""]).sort()]));
+watch(identity, () => { step.value = 1; chosen.value = null; draft.value = {}; introduce.value = false; }, { flush: "sync" });
+watch(() => [open.value, scope.value], ([value]) => {
   if (!value) return;
   step.value = 1; chosen.value = null; query.value = ""; introduce.value = false; draft.value = {};
-  load();
+  manual_refresh.value = false;
+  load_moss_local(bridge);
 }, { immediate: true });
 
 const shown = computed(() => {
@@ -88,7 +93,7 @@ function set_draft(patch) {
               <UButton icon="i-lucide-refresh-cw" size="sm" color="neutral" variant="soft" :label="t('刷新')" :loading="moss_local.loading" @click="load" />
             </div>
             <ul class="moss-join-groups" :aria-busy="groups === null || undefined">
-              <template v-if="groups === null"><li v-for="row in SKELETON_ROWS" :key="row" class="moss-join-group" aria-hidden="true"><USkeleton class="h-4 w-44" /></li></template>
+              <template v-if="groups === null && !load_error"><li v-for="row in SKELETON_ROWS" :key="row" class="moss-join-group" aria-hidden="true"><USkeleton class="h-4 w-44" /></li></template>
               <template v-else>
                 <li v-for="group in shown" :key="`${group.channel}:${group.id}`">
                   <button type="button" class="moss-join-group" :disabled="group.enabled" :title="group.enabled ? t('已开启；在左侧窗口列表里查看') : undefined" @click="choose(group)">

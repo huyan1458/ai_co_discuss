@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto';
 
 const CHUNK_BYTES = 3_500;
 // Messages name their source first, as coder_notifier's do (`💬 Codex（…）：`), since one chat may get both.
+import { channel_locale, t } from './i18n.mjs';
+
 const SOURCE = 'CoDiscuss';
 
 /**
@@ -42,8 +44,8 @@ export function format_notice(title, paragraphs) {
 }
 
 /** A reply the receiver writes itself, not from a room. */
-export function system_text(text) {
-  return `🔔 ${SOURCE} 系统通知：\n\n${text}`;
+export function system_text(text, home) {
+  return `🔔 ${t('CoDiscuss 系统通知：', undefined, channel_locale(home))}\n\n${text}`;
 }
 
 /** Split text on code points so each chunk stays under iLink's payload size. */

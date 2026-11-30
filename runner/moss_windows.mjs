@@ -257,13 +257,13 @@ export async function answer_moss_group_question(home, ops, reply, in_group = fa
   const question = await request(config, `/questions/${reply.question_id}`);
   const pick = match_reply(question, reply.text);
   const submission_id = `moss-answer-${createHash('sha256').update(JSON.stringify([reply.question_id, reply.version, reply.text])).digest('hex')}`;
-  const { message_id: followup } = await request(config, `/questions/${reply.question_id}/answer`, {
+  const { message_id: followup, owner_origin } = await request(config, `/questions/${reply.question_id}/answer`, {
     version: reply.version, submission_id,
     ...(pick ? { action: 'answer', answers: pick.answers } : { action: 'other', text: external_text(reply.text) }),
   });
   if (Number.isInteger(followup)) update_window(home, key, saved => ({ ...saved,
     pending_owner: same_pending(saved.pending_owner, pending) ? null : saved.pending_owner,
-    pending: { ...saved.pending, [followup]: { platform_id: pending.platform_id, owner: true, waiting: false } } }));
+    pending: { ...saved.pending, [followup]: { platform_id: pending.platform_id, owner: true, owner_origin: owner_origin === true, waiting: false } } }));
   ops.wake?.();
   return in_group ? '' : t('已记录你对问题 #{id} 的答复。', { id: reply.question_id });
 }
@@ -328,7 +328,8 @@ async function wake_group_message(home, key, ops, args) {
     return;
   }
   update_window(home, key, current => ({ ...current, pending: { ...current.pending,
-    [message.id]: { platform_id: item.message_id, reply: decision.reply, owner: item.owner, sender: item.sender.name, sender_id: item.sender.id, waiting: true } } }));
+    [message.id]: { platform_id: item.message_id, reply: decision.reply, owner: item.owner,
+      owner_origin: item.owner === true && !decision.reply?.owner_answer_to, sender: item.sender.name, sender_id: item.sender.id, waiting: true } } }));
   await start_next_group_request(home, key, ops);
 }
 
@@ -348,9 +349,12 @@ async function start_next_group_request(home, key, ops) {
 
 async function deliver_group_wake(home, key, ops, id) {
   const window = moss_windows(home)[key];
-  if (!window?.enabled || !window.pending?.[id]) return;
+  const route = window?.pending?.[id];
+  if (!window?.enabled || !route) return;
   try {
-    await ops.request(ops.config, '/window-wake', { message_id: Number(id) });
+    const owner_answer_to = route.reply?.owner_answer_to;
+    await ops.request(ops.config, '/window-wake', { message_id: Number(id),
+      ...(Number.isInteger(owner_answer_to) ? { owner_answer_to } : {}) });
     update_window(home, key, saved => ({ ...saved, pending: { ...saved.pending, [id]: { ...saved.pending[id], waking: false } } }));
     ops.wake?.();
   } catch (error) {
@@ -373,8 +377,7 @@ async function group_decision(home, ops, input, preferences) {
   }
   if (judged.error) {
     moss_group_failure(home, key, new Error(judged.error), ops.log);
-    try { await record_group_decision(ops, input.message.id, { ...judged, action: 'note' }, 'group_reply'); }
-    catch (error) { ops.log(`MOSS group ${key}: ${error.message}`); }
+    await record_group_decision(ops, input.message.id, { ...judged, action: 'note' }, 'group_reply');
     const { mentioned, owner } = input.message.external;
     return { action: mentioned || owner ? 'respond' : 'note', fallback: true };
   }
@@ -386,11 +389,16 @@ async function group_decision(home, ops, input, preferences) {
 }
 
 async function record_group_decision(ops, id, result, scene) {
-  await ops.request(ops.config, '/scheduler-decisions', { kind: 'interjection', provider: ops.scheduler.provider,
-    label: result.action, applied: result.action !== 'note', confidence: result.confidence ?? null,
-    after_message_id: id, detail: result.detail, input: result.input,
-    context: { scene, version: result.prompt_version, costly_version: result.costly_prompt_version,
-      thresholds: result.thresholds, error: result.error } });
+  try {
+    await ops.request(ops.config, '/scheduler-decisions', { kind: 'interjection', provider: ops.scheduler.provider,
+      label: result.action, applied: result.action !== 'note', confidence: result.confidence ?? null,
+      after_message_id: id, detail: result.detail, input: result.input,
+      context: { scene, version: result.prompt_version, costly_version: result.costly_prompt_version,
+        thresholds: result.thresholds, error: result.error } });
+  } catch (error) {
+    const { channel, chat_id } = ops.config.moss_window;
+    ops.log(`MOSS group ${moss_window_key(channel, chat_id)}: ${error.message}`);
+  }
 }
 
 /** Store each event before any effects, then apply limits, routing, and owner identity rules. */

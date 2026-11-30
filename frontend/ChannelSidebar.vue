@@ -108,6 +108,8 @@ const account_status = computed(() => {
 @media (hover: hover) { .channel-nav-item:hover:not(:disabled) { background: var(--channel-ghost-hover); color: var(--ui-text-highlighted); } }
 .channel-nav-item.active { background: var(--channel-ghost-active); color: var(--ui-text-highlighted); font-weight: 600; }
 .channel-nav-item:disabled { opacity: .55; }
+/* Phone: the entries pair up in two columns so the room list below gets their height back (user #18578). */
+@media (max-width: 700px) { .channel-fixed-tools { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px 4px; } }
 .channel-nav-item:focus-visible { box-shadow: inset 0 0 0 1px var(--ui-border-accented); }
 /* Something in the workflow page wants a look (stopped, broken): a small dot at the row's end. */
 .channel-nav-dot { flex-shrink: 0; width: var(--status-dot); height: var(--status-dot); border-radius: 50%; background: var(--status-waiting); }

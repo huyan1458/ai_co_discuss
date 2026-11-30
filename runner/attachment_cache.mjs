@@ -48,7 +48,7 @@ export function drop_cache_lease({ path }) {
 function cache_worker(request, timeout, executable) {
   return new Promise((done, fail) => {
     const child = spawn(executable, [worker], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
-      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', ...(request.home ? { DISCUSS_SERVICE_HOME: request.home } : {}) } });
     // An executable that cannot start emits close without exit, so clear the deadline on close.
     const deadline = setTimeout(() => child.kill(), timeout).unref();
     const invalid = () => new Error(t('附件缓存写入失败，请稍后重试'));
@@ -64,7 +64,9 @@ function cache_worker(request, timeout, executable) {
       if (status !== 0) return fail(invalid());
       try {
         const result = JSON.parse(stdout);
-        if (result.error) return fail(new Error(t(result.error)));
+        if (result.error) return fail(Object.assign(new Error(t(result.error)), {
+          http_status: result.http_status, cache_rejected: result.cache_rejected === true,
+        }));
         return done(result);
       } catch { return fail(invalid()); }
     });
@@ -74,7 +76,11 @@ function cache_worker(request, timeout, executable) {
 
 /** Strictly bound worker output. Fetching file bytes and eviction both happen in the shared cache implementation. */
 export async function download_cached_attachment(config, file, lease) {
-  if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > ATTACHMENT_MAX_BYTES) throw new Error(t('单个附件不能超过 2 GiB'));
+  const object = file.storage === 'object';
+  if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > (object ? ATTACHMENT_MAX_BYTES : CACHE_LIMIT_BYTES)) {
+    throw Object.assign(new Error(object ? t('单个附件不能超过 2 GiB') : t('附件缓存空间不足，正在使用的附件不会清理')),
+      { cache_rejected: true });
+  }
   const home = cache_home(config);
   const executable = website_python(config.api_home);
   const result = await cache_worker({ home, site: config.site, room: config.room, id: file.id, metadata: file,

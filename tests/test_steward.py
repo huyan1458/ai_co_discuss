@@ -483,6 +483,72 @@ class StewardRoomTests(unittest.TestCase):
         self.assertEqual(status, 201, handled)
         self.assertEqual(self.attention(room_id), "")
 
+    def test_room_attention_clears_handled_sequence_quota_failure_and_matches_room_view(self):
+        room_id = self.create()[1]["id"]
+        base = f"/api/rooms/{room_id}"
+        agy_token, claude_token = uuid.uuid4().hex, uuid.uuid4().hex
+        self.assertEqual(self.request(base + "/members", {"name": "Antigravity", "token": agy_token}, self.owner)[0], 200)
+        self.assertEqual(self.request(base + "/members", {"name": "Claude", "token": claude_token}, self.owner)[0], 200)
+        host_run = self.reserve_named_request(base, "Codex")
+        status, dispatch = self.request(base + "/messages", {
+            "author": "Codex", "text": "依次交给 Antigravity 和 Claude", "to": ["Antigravity", "Claude"], "sequential": True,
+            "execution_id": host_run, "submission_id": uuid.uuid4().hex,
+        }, self.member)
+        self.assertEqual(status, 201, dispatch)
+        members = {m["name"]: m["id"] for m in self.request(base)[1]["free"]["members"]}
+        status, agy_run = self.request(base + "/executions", {"member_id": members["Antigravity"], "client_id": uuid.uuid4().hex}, self.owner)
+        self.assertEqual(status, 200, agy_run)
+        status, step1 = self.request(base + "/messages", {
+            "author": "Antigravity", "text": "第一棒完成", "execution_id": agy_run["id"], "submission_id": uuid.uuid4().hex,
+        }, agy_token)
+        self.assertEqual(status, 201, step1)
+
+        status, claude_run = self.request(base + "/executions", {"member_id": members["Claude"], "client_id": uuid.uuid4().hex}, self.owner)
+        self.assertEqual(status, 200, claude_run)
+        reset_at = int(time.time()) + 7200
+        self.assertEqual(self.request(f"{base}/executions/{claude_run['id']}", {
+            "action": "fail", "reason": "额度已用尽", "failure_class": "quota", "reset_at": reset_at,
+        }, self.owner)[0], 200)
+        self.assertEqual(self.attention(room_id), "quota")
+        self.assertEqual(self.request(base)[1]["attention"], "quota")
+        self.assertEqual(self.request(base)[1]["quota_resets_at"], reset_at)
+
+        status, wake = self.request(base + "/executions", {"member_id": members["Codex"], "client_id": uuid.uuid4().hex}, self.owner)
+        self.assertEqual(status, 200, wake)
+        status, handled = self.request(base + "/messages", {
+            "author": "Codex", "text": "接力失败已由主持人收口交付", "execution_id": wake["id"], "submission_id": uuid.uuid4().hex,
+        }, self.member)
+        self.assertEqual(status, 201, handled)
+        self.assertEqual(self.attention(room_id), "")
+        self.assertEqual(self.request(base)[1]["attention"], "")
+        self.assertIsNone(self.request(base)[1]["quota_resets_at"])
+
+    def test_room_stays_running_across_handoff_pending_gap(self):
+        room_id = self.create()[1]["id"]
+        base = f"/api/rooms/{room_id}"
+        claude_token = uuid.uuid4().hex
+        self.assertEqual(self.request(base + "/members", {"name": "Claude", "token": claude_token}, self.owner)[0], 200)
+        host_run = self.reserve_named_request(base, "Codex")
+        status, dispatch = self.request(base + "/messages", {
+            "author": "Codex", "text": "交给 Claude 处理", "to": ["Claude"],
+            "execution_id": host_run, "submission_id": uuid.uuid4().hex,
+        }, self.member)
+        self.assertEqual(status, 201, dispatch)
+        # Host finished and Claude's ask is still pending (runner has not dispatched it yet): room must stay running.
+        self.assertEqual(self.attention(room_id), "running")
+        self.assertTrue(self.request(base)[1]["running"])
+
+        members = {m["name"]: m["id"] for m in self.request(base)[1]["free"]["members"]}
+        status, claude_run = self.request(base + "/executions", {"member_id": members["Claude"], "client_id": uuid.uuid4().hex}, self.owner)
+        self.assertEqual(status, 200, claude_run)
+        status, reply = self.request(base + "/messages", {
+            "author": "Claude", "text": "已完成，交回主持人", "execution_id": claude_run["id"], "submission_id": uuid.uuid4().hex,
+        }, claude_token)
+        self.assertEqual(status, 201, reply)
+        # Claude finished and handoff to host is pending before runner creates the host's execution: must not flash idle/blue.
+        self.assertEqual(self.attention(room_id), "running")
+        self.assertTrue(self.request(base)[1]["running"])
+
     def test_room_attention_clears_failure_when_user_posts_new_message(self):
         room_id = self.create()[1]["id"]
         base = f"/api/rooms/{room_id}"

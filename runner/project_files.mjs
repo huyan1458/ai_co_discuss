@@ -1,7 +1,7 @@
 /** Read-only directory and text previews, confined to a room's saved project directories; changes are `project_manage.mjs`. */
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, posix, relative, resolve } from 'node:path';
+import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { basename, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { crc32, inflateRawSync } from 'node:zlib';
 import { t } from './i18n.mjs';
 import { adapter_capabilities, adapter_profile } from './adapters/profiles.mjs';
@@ -282,10 +282,14 @@ const PAGE_TYPES = {
   mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', mp4: 'video/mp4', webm: 'video/webm',
 };
 // Script and style bodies are kept apart so only real tags are rewritten; comments are left alone.
-const PAGE_PARTS = /(<script\b[^>]*>)([\s\S]*?)(<\/script\s*>)|(<style\b[^>]*>)([\s\S]*?)(<\/style\s*>)|(<!--[\s\S]*?-->)|(<[a-zA-Z][^>]*>)/gi;
-const TAG_ATTRIBUTE = /(\s)(src|poster|href|style)(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+const PAGE_PARTS = /(<script(?=\s|>)(?:"[^"]*"|'[^']*'|[^"'>])*>)([\s\S]*?)(<\/script\s*>)|(<style(?=\s|>)(?:"[^"]*"|'[^']*'|[^"'>])*>)([\s\S]*?)(<\/style\s*>)|(<!--[\s\S]*?-->)|(<[a-zA-Z](?:"[^"]*"|'[^']*'|[^"'>])*>)/gi;
+const TAG_ATTRIBUTE = /(\s+)([^\s/"'<=>]+)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gi;
 const CSS_URL = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
 const CSS_IMPORT = /@import\s+(['"])([^'"]+)\1/gi;
+// Strip JS comments to lexical whitespace while keeping string and template literals intact.
+const SCRIPT_COMMENTS = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g;
+// Consume string literals before looking for declarations, not textual examples.
+const SCRIPT_IMPORT = /(?:^|[^\w$.])(?:import\s*(?:\(\s*|(?:[\w$,*{}\s]+\bfrom\s*)?)|export\s*(?:\{[^}]*\}|\*(?:\s+as\s+[\w$]+)?)\s*from\s*)(["'])(\.{1,2}\/[^"'\r\n]+)\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g;
 
 /** The project path a reference in the file at `base` (a folder) names, or null for other URLs (schemes, fragments). */
 function page_reference(base, reference) {
@@ -309,7 +313,7 @@ function page_resource(path, state, depth) {
     if (!statSync(target).isFile()) throw new Error('not a file');
     bytes = readFileSync(target);
   } catch { state.missing.add(path); return null; }
-  if (type === 'text/css' && depth < 4) bytes = Buffer.from(page_css(bytes.toString('utf8'), posix.dirname(path), state, depth + 1));
+  if (type === 'text/css' && depth < 4) bytes = Buffer.from(page_css(bytes.toString('utf8'), posix.dirname(path), path => page_resource(path, state, depth + 1)));
   const url = `data:${type};base64,${bytes.toString('base64')}`;
   if (url.length > state.budget) { state.skipped.add(path); return null; }
   state.budget -= url.length;
@@ -318,38 +322,87 @@ function page_resource(path, state, depth) {
 }
 
 /** Inline the files a style sheet refers to; `base` is the folder its relative URLs start from. */
-function page_css(css, base, state, depth) {
+function page_css(css, base, resource) {
   return css.replace(CSS_IMPORT, (whole, quote, reference) => {
-    const url = page_resource(page_reference(base, reference), state, depth);
+    const url = resource(page_reference(base, reference));
     return url ? `@import url(${url})` : whole;
   }).replace(CSS_URL, (whole, quote, reference) => {
-    const url = page_resource(page_reference(base, reference), state, depth);
+    const url = resource(page_reference(base, reference));
     return url ? `url(${url})` : whole;
   });
 }
 
+/** Inspect the URLs in a srcset without treating commas inside data URLs as candidate separators. */
+function page_srcset(value, base, resource) {
+  let rest = value;
+  while (rest) {
+    const [, url, next] = /^[\s,]*(\S+)([\s\S]*)$/.exec(rest) || [];
+    if (!url) return;
+    resource(page_reference(base, url.replace(/,+$/, '')));
+    rest = url.endsWith(',') ? next : next.slice((next.indexOf(',') + 1) || next.length);
+  }
+}
+
 /** Inline the files one tag refers to: `src`/`poster` of any tag, `href` of style sheets and icons, URLs in `style`. */
-function page_tag(tag, base, state) {
+function page_tag(tag, base, resource, classify) {
   const name = /^<([a-zA-Z][\w-]*)/.exec(tag)[1].toLowerCase();
-  const linked = name === 'link' && /\brel\s*=\s*["']?[^"'>]*\b(stylesheet|icon)\b/i.test(tag);
+  const rel = name === 'link' ? [...tag.matchAll(TAG_ATTRIBUTE)].find(match => match[2].toLowerCase() === 'rel') : null;
+  const linked = (rel?.[4] ?? rel?.[5] ?? rel?.[6] ?? '').toLowerCase().split(/\s+/)
+    .some(kind => ['stylesheet', 'icon'].includes(kind) || (classify && ['modulepreload', 'preload', 'manifest'].includes(kind)));
   return tag.replace(TAG_ATTRIBUTE, (whole, space, attribute, equals, double, single, bare) => {
     const value = double ?? single ?? bare;
     const key = attribute.toLowerCase();
+    if (value === undefined) return whole;
+    if (key === 'srcset' && classify) page_srcset(value, base, resource);
     if (key === 'style') {
-      const css = page_css(value, base, state, 0);
+      const css = page_css(value, base, resource);
       return css === value ? whole : `${space}${attribute}${equals}"${css.replace(/"/g, '&quot;')}"`;
     }
-    if (key === 'href' && !linked) return whole;
-    const url = page_resource(page_reference(base, value), state, 0);
+    if (classify && (name === 'use' || name === 'image') && (key === 'href' || key === 'xlink:href')) {
+      resource(page_reference(base, value));
+      return whole;
+    }
+    if (key !== 'src' && key !== 'poster' && (key !== 'href' || !linked)) return whole;
+    const url = resource(page_reference(base, value), name === 'iframe' && key === 'src');
     return url ? `${space}${attribute}${equals}"${url}"` : whole;
   });
+}
+
+function rewrite_page(html, base, resource, classify = false) {
+  return html.replace(PAGE_PARTS, (whole, script_open, script_body, script_close, style_open, style_body, style_close, comment, tag) => {
+    if (script_open) {
+      if (classify) {
+        const script = script_body.replace(SCRIPT_COMMENTS, token => (token[0] === '/' ? ' ' : token));
+        for (const match of script.matchAll(SCRIPT_IMPORT)) {
+          if (match[2]) resource(page_reference(base, match[2]));
+        }
+      }
+      return page_tag(script_open, base, resource, classify) + script_body + script_close;
+    }
+    if (style_open) return style_open + page_css(style_body, base, resource) + style_close;
+    return comment ?? page_tag(tag, base, resource, classify);
+  });
+}
+
+/** Classify a local HTML file without reading its dependencies. Large or unreadable pages are treated as multi-file. */
+export function project_html_kind(file) {
+  try {
+    if (statSync(file).size > PAGE_FILE_MAX_BYTES) return 'multi';
+    let kind = 'single';
+    rewrite_page(readFileSync(file, 'utf8'), '.', path => {
+      if (path !== null) kind = 'multi';
+      return null;
+    }, true);
+    return kind;
+  } catch { return 'multi'; }
 }
 
 /**
  * One HTML file of a project with the style sheets, scripts, images, fonts and media it refers to by relative path
  * inlined as data URLs, so it shows in full where only its text can be sent (another device, through the relay).
  * Only files inside the project directory are read; references that are missing, outside it or past the size limit
- * are left as written and listed. Resources a script asks for while running are not included.
+ * are listed. Relative HTML iframes are replaced with a blank document instead of requesting the host website.
+ * Resources a script asks for while running are not included.
  */
 export function bundle_project_page(cwd, path) {
   const root = project_root(cwd);
@@ -361,10 +414,12 @@ export function bundle_project_page(cwd, path) {
   const normalized = path.replaceAll('\\', '/').split('/').filter(part => part && part !== '.').join('/');
   const base = posix.dirname(normalized);
   const state = { root, budget: Math.max(0, PAGE_MAX_BYTES - info.size), inlined: new Map(), missing: new Set(), skipped: new Set() };
-  const html = readFileSync(target, 'utf8').replace(PAGE_PARTS, (whole, script_open, script_body, script_close, style_open, style_body, style_close, comment, tag) => {
-    if (script_open) return page_tag(script_open, base, state) + script_body + script_close;
-    if (style_open) return style_open + page_css(style_body, base, state, 0) + style_close;
-    return comment ?? page_tag(tag, base, state);
+  const html = rewrite_page(readFileSync(target, 'utf8'), base, (reference, iframe) => {
+    if (iframe && reference !== null && /\.html?$/i.test(reference)) {
+      state.skipped.add(reference);
+      return 'about:blank';
+    }
+    return page_resource(reference, state, 0);
   });
   const bytes = Buffer.from(html, 'utf8');
   return { path: normalized, bytes, version: createHash('sha256').update(bytes).digest('hex').slice(0, 16), modified_at: info.mtime.toISOString(),
@@ -538,6 +593,98 @@ export function project_zip(directory, input, relayed = false) {
     const part = relayed ? bytes.subarray(offset, offset + ZIP_PART_BYTES) : bytes.subarray(offset);
     return { total: bytes.length, offset, version, data: part.toString('base64') };
   } finally { closeSync(fd); }
+}
+
+const PROPERTIES_MAX_PATHS = 500;
+const PROPERTIES_VISIT_LIMIT = 100000;
+const PROPERTIES_TIME_LIMIT_MS = 3000;
+
+const valid_iso = ms => Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null;
+
+/** Accumulate recursive byte size and entry counts inside one directory without following links. */
+function walk_folder_properties(folder, state) {
+  const stack = [folder];
+  while (stack.length) {
+    const current = stack.pop();
+    let children;
+    try { children = readdirSync(current, { withFileTypes: true }); }
+    catch { state.unreadable += 1; continue; }
+    for (const child of children) {
+      if (state.visited >= state.visit_limit || Date.now() > state.deadline) {
+        state.truncated = true;
+        return;
+      }
+      state.visited += 1;
+      const target = join(current, child.name);
+      let info;
+      try { info = lstatSync(target); }
+      catch { state.unreadable += 1; continue; }
+      if (info.isSymbolicLink()) { state.skipped_links += 1; continue; }
+      if (info.isDirectory()) {
+        state.folders += 1;
+        stack.push(target);
+      } else if (info.isFile()) {
+        state.files += 1;
+        state.size += info.size;
+      }
+    }
+  }
+}
+
+/** Return size, counts and timestamps for one or more project entries, bounded in time and visits. */
+export function project_properties(cwd, paths, options = {}) {
+  const list = Array.isArray(paths) ? paths : [paths ?? ''];
+  if (!list.length || list.length > PROPERTIES_MAX_PATHS) {
+    throw new Error(t('属性查询一次最多支持 {limit} 项', { limit: PROPERTIES_MAX_PATHS }));
+  }
+  const root = project_root(cwd);
+  const seen = new Map();
+  for (const raw of list) {
+    if (typeof raw !== 'string') throw new Error('只能读取项目目录内的相对路径');
+    const normalized = raw.replaceAll('\\', '/').split('/').filter(part => part && part !== '.').join('/');
+    const target = project_path(root, normalized);
+    if (seen.has(target)) continue;
+    const info = statSync(target);
+    if (!info.isFile() && !info.isDirectory()) throw new Error('只能查看普通文件或文件夹的属性');
+    seen.set(target, { normalized, target, info });
+  }
+  const entries = [...seen.values()];
+  const state = {
+    size: 0, files: 0, folders: 0, visited: 0, unreadable: 0, skipped_links: 0, truncated: false,
+    visit_limit: options.visit_limit ?? PROPERTIES_VISIT_LIMIT,
+    deadline: Date.now() + (options.time_limit_ms ?? PROPERTIES_TIME_LIMIT_MS),
+  };
+  if (entries.length === 1) {
+    const { normalized, target, info } = entries[0];
+    const name = posix.basename(normalized) || basename(target);
+    if (info.isFile()) {
+      return { kind: 'file', name, path: normalized, size: info.size, files: 1, folders: 0,
+        modified_at: info.mtime.toISOString(), created_at: valid_iso(info.birthtimeMs),
+        truncated: false, unreadable: 0, skipped_links: 0 };
+    }
+    walk_folder_properties(target, state);
+    return { kind: 'directory', name, path: normalized, size: state.size, files: state.files, folders: state.folders,
+      modified_at: info.mtime.toISOString(), created_at: valid_iso(info.birthtimeMs),
+      truncated: state.truncated, unreadable: state.unreadable, skipped_links: state.skipped_links };
+  }
+  const dirs = entries.filter(item => item.info.isDirectory()).map(item => item.target);
+  const inside_dir = (parent, child) => {
+    const rest = relative(parent, child);
+    return Boolean(rest) && !rest.startsWith('..') && !isAbsolute(rest);
+  };
+  const top = entries.filter(item => !dirs.some(dir => dir !== item.target && inside_dir(dir, item.target)));
+  for (const item of top) {
+    if (item.info.isDirectory()) {
+      state.folders += 1;
+      walk_folder_properties(item.target, state);
+    } else {
+      state.files += 1;
+      state.size += item.info.size;
+    }
+    if (state.truncated) break;
+  }
+  return { kind: 'multiple', count: top.length, size: state.size, files: state.files, folders: state.folders,
+    truncated: state.truncated, unreadable: state.unreadable, skipped_links: state.skipped_links };
 }
 
 /** Search names under every directory of a room at once; each entry's `root` is the index of its directory. */

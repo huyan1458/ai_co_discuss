@@ -298,7 +298,7 @@ export const weixin_channel = {
           const reply = await on_message(item);
           const context_token = read_state(home).context_token;
           if (!reply || !context_token) continue;
-          try { await client.send({ peer_id: account.owner_id, client_id: randomUUID(), context_token, text: system_text(reply) }); }
+          try { await client.send({ peer_id: account.owner_id, client_id: randomUUID(), context_token, text: system_text(reply, home) }); }
           catch (error) { log(`微信回执发送失败：${error.message}`); }
         }
       } catch (error) {

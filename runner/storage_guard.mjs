@@ -2,8 +2,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { statfsSync, statSync } from 'node:fs';
 import { lstat, readdir, realpath } from 'node:fs/promises';
-import { basename, dirname, join, relative, resolve } from 'node:path';
-import { account_space } from './account_space.mjs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { account_space, drafts_root } from './account_space.mjs';
 import { t } from './i18n.mjs';
 import { speech_model_directories } from './speech_directories.mjs';
 
@@ -128,12 +128,43 @@ function build_scratch_lookup(scratch, logical_root, real_root) {
   return map;
 }
 
+/** Collect inodes of multi-linked files in `attachment-cache/<id>/` on the same device so runtime projections are not double-counted. */
+async function collect_cached_links(real_root, home_dev, config) {
+  const links = new Set();
+  const root = join(real_root, ATTACHMENT_CACHE_DIR);
+  let cache_stat;
+  try { cache_stat = await config.lstat(root, { bigint: true }); } catch { return links; }
+  if (!cache_stat?.isDirectory() || cache_stat.isSymbolicLink() || cache_stat.dev !== home_dev) return links;
+  let folders;
+  try { folders = await config.readdir(root, { withFileTypes: true }); } catch { return links; }
+  for (const folder of folders) {
+    if (folder.isSymbolicLink() || !/^[0-9a-f]{32}$/i.test(folder.name)) continue;
+    const folder_path = join(root, folder.name);
+    let folder_stat, files;
+    try {
+      folder_stat = await config.lstat(folder_path, { bigint: true });
+      if (!folder_stat?.isDirectory() || folder_stat.isSymbolicLink() || folder_stat.dev !== home_dev) continue;
+      files = await config.readdir(folder_path, { withFileTypes: true });
+    } catch { continue; }
+    for (const file of files) {
+      if (file.isSymbolicLink()) continue;
+      try {
+        const info = await config.lstat(join(folder_path, file.name), { bigint: true });
+        if (info?.isFile() && !info.isSymbolicLink() && info.dev === home_dev && info.nlink > 1n && info.ino !== 0n) {
+          links.add(`${info.dev}:${info.ino}`);
+        }
+      } catch { /* Ignore vanished or unreadable cache entries during projection deduplication. */ }
+    }
+  }
+  return links;
+}
+
 /** Record one regular file into total, local, draft and room byte totals without double-counting hard links. */
 function record_file(stat, room_key, in_drafts, in_local, state) {
   const size = Number(stat.size);
   const linked = stat.nlink > 1n && stat.ino !== 0n;
   const id = linked ? `${stat.dev}:${stat.ino}` : '';
-  if (!linked || !state.seen_total.has(id)) {
+  if (!linked || (!state.seen_total.has(id) && (in_drafts || in_local || !state.cached_links.has(id)))) {
     if (linked) state.seen_total.add(id);
     state.total_bytes += size;
   }
@@ -239,6 +270,7 @@ export async function measure(home, options = {}) {
     files: 0,
     groups: options.members && directory_breakdown.getStore(),
     seen_total: new Set(),
+    cached_links: new Set(),
     seen_local: new Set(),
     seen_draft: new Set(),
     seen_rooms: new Map(),
@@ -260,6 +292,7 @@ export async function measure(home, options = {}) {
     excluded_names: new Set([...model_dirs, ATTACHMENT_CACHE_DIR].map(path_key)),
     excluded_paths: await build_excluded_paths(logical_root, real_root, options, state, realpath_fn),
   };
+  if (!options.room_key) state.cached_links = await collect_cached_links(real_root, root_stat.dev, config);
   const queue = [{ path: real_root, depth: options.room_key ? 2 : 0, in_drafts: Boolean(options.room_key),
     in_local: false, room_key: options.room_key || '' }];
   if (options.drafts_root && relative(join(logical_root, DRAFTS_DIR), options.drafts_root)) {
@@ -340,6 +373,19 @@ export function storage_disk(home, drafts, check = disk_free, device = path => s
   return { ...tightest, volumes: [service.available_bytes, project.available_bytes], service, project };
 }
 
+/** Check an attachment's full staged size against the service budget and the actual destination volume. */
+export async function chat_attachment_fits(home, destination, size, options = {}) {
+  const scan = options.measure || measure;
+  const local = await scan(home, { members: true, drafts_root: drafts_root(home) });
+  const inside = relative(home, destination);
+  const attached = inside === '..' || inside.startsWith('..' + sep) || isAbsolute(inside)
+    ? await scan(destination) : null;
+  const disk = (options.disk_free || disk_free)(destination);
+  return !local.truncated && !attached?.truncated
+    && local.total_bytes + (attached?.total_bytes || 0) + size <= (options.home_limit ?? HOME_LIMIT)
+    && disk.available_bytes - size >= disk.reserve_bytes;
+}
+
 /**
  * Return an empty string when storage and disk free space are within limits, or a localized blocking reason containing
  * measured usage, limit and out-of-room cleanup entry.
@@ -380,7 +426,7 @@ export function block_reason(snapshot, room_key = '', disk = null, options = {})
   if (Number(snapshot.total_bytes || 0) > home_limit) {
     const local_bytes = Number(snapshot.local_bytes || 0);
     if (local_bytes > 0) {
-      return t('本机 .codiscuss 数据占用 {used}（草稿 {draft}，房间记录与附件 {local}），超过 {limit} 上限，已停止派活。房间记录与附件不会自动删除，请先销毁不需要的旧房间，也可在管理面板“存储”页清理临时文件。',
+      return t('本机 .codiscuss 数据占用 {used}（草稿 {draft}，房间记录与附件 {local}），超过 {limit} 上限，已停止派活。房间记录与附件不会自动删除。可在房间菜单“管理附件”清理旧附件，或销毁不需要的旧房间；可在管理面板“存储”页清理临时文件。',
         { used: format_bytes(snapshot.total_bytes), draft: format_bytes(snapshot.draft_bytes), local: format_bytes(local_bytes), limit: format_bytes(home_limit) }, locale);
     }
     return t('本机 .codiscuss 数据占用 {used}（草稿 {draft}），超过 {limit} 上限，已停止派活。请在管理面板“存储”页清理临时文件。若由房间记录与附件占满，请销毁不需要的旧房间。',

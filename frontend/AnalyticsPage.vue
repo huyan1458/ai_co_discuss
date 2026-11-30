@@ -2,16 +2,24 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   adapter_display_label,
+  add_days,
   analytics_query,
   browser_timezone,
+  date_in_zone,
   failure_class_label,
+  format_clock,
   format_duration,
+  format_previous_range,
   format_ratio,
+  format_report_range,
+  format_scheduler_duration,
   format_timestamp,
   group_model_rows,
-  inclusive_date_range,
+  is_cached_period,
+  period_key,
   read_report_cache,
   report_cache_key,
+  today_in_zone,
   write_report_cache,
 } from "./analytics-state.js";
 import { analytics_card_blob, draw_analytics_card } from "./analytics-card.js";
@@ -20,14 +28,24 @@ import { entrance, use_spring, wave } from "./analytics-motion.js";
 import { use_workflow_library } from "./workflow-library.js";
 import MossAnalytics from "./MossAnalytics.vue";
 import SubscriptionUsage from "./SubscriptionUsage.vue";
-import { t } from "./i18n.js";
+import { locale, t } from "./i18n.js";
+import { cache_scope, create_latest_guard } from "./latest-guard.js";
 
 const emit = defineEmits(["open-room", "open-message"]);
 const { view, bridge } = inject("discussion");
+const source = computed(() => {
+  const { admin, entry_account } = view.value;
+  const account = admin?.logged_in ? admin.profile?.username || "signed-in" : "";
+  return `${cache_scope(view.value)}|${JSON.stringify([account, Boolean(admin?.local || admin?.logged_in || entry_account)])}`;
+});
 
+// Two top-level tabs (user #18314, #18337): the live monitor polls every 10 s, the range report is a cached snapshot.
+const TABS = [
+  { value: "live", label: t("实时监控"), icon: "i-lucide-activity" },
+  { value: "range", label: t("统计报告"), icon: "i-lucide-chart-column" },
+];
 const PRESETS = [
-  { value: "live", label: t("实时") },
-  { value: "today", label: t("今日") },
+  { value: "24h", label: t("近 24 小时") },
   { value: "7d", label: t("近 7 天") },
   { value: "30d", label: t("近 30 天") },
   { value: "all", label: t("全部时间") },
@@ -40,7 +58,12 @@ const AXIS_LABELS = 8;
 const FOLDER_SLOTS = 6;
 const MEMBER_PREVIEW = 8;
 
+const tab = ref("range");
+// A preset name, or "custom" with the inclusive whole-day range in `custom_range` (no hours or minutes, #18335).
 const preset = ref("7d");
+const custom_range = ref(null);
+const period = computed(() => (preset.value === "custom" && custom_range.value ? custom_range.value : preset.value));
+const period_id = computed(() => period_key(period.value));
 const scope = ref("all");
 const can_analyze_dispatch = ref(false);
 let steward_read = 0;
@@ -72,7 +95,8 @@ const hovered_slot = ref(-1);
 const share_open = ref(false);
 const share_canvas = ref(null);
 const copied_image = ref(false);
-let request_serial = 0;
+const report_guard = create_latest_guard();
+onBeforeUnmount(() => report_guard.invalidate_all());
 let report_key = "";
 let regrow = true;
 
@@ -89,17 +113,82 @@ const peak_members = use_spring(0);
 const execution_total = use_spring(0);
 const block_style = (index) => ({ opacity: entrance(enter.value.value, index).opacity });
 
-const report_heading = computed(() => PRESETS.find((item) => item.value === preset.value)?.label || "");
-const date_range_label = computed(() => inclusive_date_range(report.value?.range?.from, report.value?.range?.to));
-const prev_range_label = computed(() => {
-  const range = report.value?.range;
-  return range && range.previous_from < range.previous_to ? inclusive_date_range(range.previous_from, range.previous_to) : "";
+const report_heading = computed(() => {
+  if (is_live.value) return t("实时监控");
+  if (preset.value === "custom") return t("自定义范围");
+  return PRESETS.find((item) => item.value === preset.value)?.label || "";
+});
+const date_range_label = computed(() => format_report_range(report.value?.range));
+const prev_range_label = computed(() => format_previous_range(report.value?.range));
+
+// Custom range picker: a popover over the toolbar, so choosing dates never adds a row that pushes the page down (#18335).
+const custom_open = ref(false);
+const custom_from = ref("");
+const custom_to = ref("");
+const today = ref(today_in_zone(tz));
+const custom_valid = computed(() => Boolean(custom_from.value && custom_to.value && custom_from.value <= custom_to.value && custom_to.value <= today.value));
+/** The inclusive local days a report covers. A rolling window (24h) carries exact timestamps; its `from`/`to` only align
+ * the sealed day, so its days come from `start_at` and `end_at - 1` in the report's zone. */
+function report_days(range) {
+  if (!range) return null;
+  if (range.start_at != null && range.end_at != null) {
+    const zone = range.tz || tz;
+    return { from: date_in_zone(range.start_at, zone), to: date_in_zone(Math.max(range.start_at, range.end_at - 1), zone) };
+  }
+  return range.from && range.to ? { from: range.from, to: add_days(range.to, -1) } : null;
+}
+/** Open the picker on the range in use: the applied custom one, else the dates the shown report covers, else 7 days. */
+function prepare_custom(open) {
+  if (!open) return;
+  today.value = today_in_zone(tz);
+  const shown = report_days(report.value?.range);
+  const applied = preset.value === "custom" ? custom_range.value : null;
+  const start = applied?.from || (shown && shown.to >= shown.from ? shown.from : add_days(today.value, -6));
+  const end = applied?.to || (shown?.to && shown.to <= today.value ? shown.to : today.value);
+  custom_from.value = start;
+  custom_to.value = end;
+}
+watch(custom_open, prepare_custom);
+function apply_custom() {
+  if (!custom_valid.value) return;
+  custom_range.value = { from: custom_from.value, to: custom_to.value };
+  preset.value = "custom";
+  custom_open.value = false;
+}
+const custom_days = computed(() => {
+  if (!custom_valid.value) return 0;
+  return Math.round((Date.parse(`${custom_to.value}T00:00:00Z`) - Date.parse(`${custom_from.value}T00:00:00Z`)) / 86400000) + 1;
+});
+/** One fixed line under the date fields: the span to be counted, or what keeps “应用” disabled. */
+const custom_hint = computed(() => {
+  if (!custom_from.value || !custom_to.value) return t("请选择开始和结束日期");
+  if (custom_from.value > custom_to.value) return t("开始日期不能晚于结束日期");
+  if (custom_to.value > today.value) return t("结束日期不能晚于今天");
+  return t("共 {count} 天，按自然日统计，含首尾两天", { count: custom_days.value });
 });
 
-// The live view has its own data and polling (analytics-live.js); the periods keep the last report underneath.
+/** Arrow keys, Home and End move between the two top-level tabs and focus the chosen one (WAI-ARIA tabs pattern). */
+function tab_keydown(event) {
+  const index = TABS.findIndex((item) => item.value === tab.value);
+  const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: TABS.length - 1 }[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  const target = TABS[(next + TABS.length) % TABS.length].value;
+  tab.value = target;
+  nextTick(() => document.getElementById(`analytics-tab-${target}`)?.focus());
+}
+
+// The live view has its own data and polling (analytics-live.js); the range tab keeps its last report underneath.
 const { live, loading: live_loading, error: live_error, load: load_live, set_active: set_live_active } = use_live_analytics(bridge);
-const is_live = computed(() => preset.value === "live");
-watch(is_live, (value) => set_live_active(value), { immediate: true });
+const is_live = computed(() => tab.value === "live");
+watch([is_live, source], ([value, current], previous) => {
+  if (previous?.length && previous[1] !== current) {
+    set_live_active(false);
+    live.value = null;
+    live_error.value = "";
+  }
+  set_live_active(value);
+}, { immediate: true, flush: "sync" });
 const live_rooms = computed(() => {
   const rooms = new Map();
   for (const run of live.value?.running || []) {
@@ -150,41 +239,49 @@ function live_room_summary(room) {
 const live_clock = (stamp) => new Date(stamp * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 const report_time = computed(() => (report_at.value ? format_timestamp(report_at.value / 1000, tz) : ""));
 const live_updated = computed(() => (live.value ? new Date(live.value.at * 1000).toLocaleTimeString() : ""));
+// On a phone the “computed at” stamp leaves the subtitle (it would take a third line) and is read from the refresh button.
+const refresh_label = computed(() => (!is_live.value && report_time.value ? t("刷新统计（{time} 统计）", { time: report_time.value }) : t("刷新统计")));
+const live_note = computed(() => (live_updated.value ? t("每 10 秒自动刷新 · 更新于 {time}", { time: live_updated.value }) : t("每 10 秒自动刷新")));
 function refresh(manual) {
   if (is_live.value) load_live(manual);
   else load(manual);
 }
 
 /** Load the analytics snapshot for the active period and room scope; stale responses are dropped. The last report for
- * the same period shows at once from the cache and is replaced when the new one arrives. */
+ * the same preset shows at once from the cache and is replaced when the new one arrives; custom ranges are not cached. */
 async function load(manual = false) {
-  if (preset.value === "live") return;
-  const serial = ++request_serial;
-  const key = report_cache_key(preset.value, scope.value, tz);
-  const cached = read_report_cache(key);
+  const ticket = report_guard.next();
+  if (is_live.value) return;
+  const key = report_cache_key(source.value, period_id.value, scope.value, tz);
+  const may_restore = (view.value.admin?.local || view.value.admin?.logged_in || view.value.entry_account) && is_cached_period(period.value);
+  const cached = may_restore ? read_report_cache(key) : null;
   if (cached) { report.value = cached.data; report_at.value = cached.at; }
   else if (report_key !== key) { report.value = null; report_at.value = 0; }
   report_key = key;
   loading.value = true;
   error.value = "";
   try {
-    const data = await bridge.request(analytics_query(preset.value, tz, scope.value));
-    if (serial !== request_serial) return;
+    const data = await bridge.request(analytics_query(period.value, tz, scope.value));
+    if (!report_guard.is_current(ticket)) return;
     report.value = data;
     report_at.value = Date.now();
-    write_report_cache(key, data, report_at.value);
+    if (may_restore) write_report_cache(key, data, report_at.value);
   } catch (problem) {
-    if (serial !== request_serial) return;
+    if (!report_guard.is_current(ticket)) return;
     const message = problem?.message || t("读取统计失败");
     error.value = message;
-    if (manual || report.value) bridge.notify("error", message);
+    if (manual) bridge.notify("error", message);
   } finally {
-    if (serial === request_serial) loading.value = false;
+    if (report_guard.is_current(ticket)) loading.value = false;
   }
 }
 
-onMounted(() => load(false));
-watch([preset, scope], () => { members_expanded.value = false; issues_expanded.value = false; stalls_expanded.value = false; open_issues.value = new Set(); regrow = true; load(false); });
+watch([tab, period_id, scope, source], () => {
+  members_expanded.value = issues_expanded.value = stalls_expanded.value = false;
+  open_issues.value = new Set();
+  regrow = true;
+  load(false);
+}, { immediate: true, flush: "sync" });
 
 const overview = computed(() => report.value?.overview || null);
 const unassisted = computed(() => format_ratio(overview.value?.unassisted, overview.value?.ended));
@@ -234,18 +331,19 @@ watch(report, (data, before) => {
 const conclusion = computed(() => {
   const params = { tasks: overview.value?.initiated || 0, hours: format_duration(execution_seconds.value), experts: peak.value.members || 0 };
   return {
-    today: t("今天，AI 替你推进了 {tasks} 个任务，累计工作 {hours}，最多 {experts} 位专家同时在跑。", params),
+    "24h": t("近 24 小时，AI 替你推进了 {tasks} 个任务，累计工作 {hours}，最多 {experts} 位专家同时在跑。", params),
     "7d": t("这 7 天，AI 替你推进了 {tasks} 个任务，累计工作 {hours}，最多 {experts} 位专家同时在跑。", params),
     "30d": t("这 30 天，AI 替你推进了 {tasks} 个任务，累计工作 {hours}，最多 {experts} 位专家同时在跑。", params),
     all: t("至今，AI 替你推进了 {tasks} 个任务，累计工作 {hours}，最多 {experts} 位专家同时在跑。", params),
+    custom: t("{dates}，AI 替你推进了 {tasks} 个任务，累计工作 {hours}，最多 {experts} 位专家同时在跑。", { ...params, dates: date_range_label.value }),
   }[preset.value];
 });
 const previous = computed(() => report.value?.previous || null);
-const comparable = computed(() => Boolean(prev_range_label.value) && preset.value !== "today");
+const comparable = computed(() => Boolean(prev_range_label.value));
 
 /**
- * The change against the previous period as `{ diff, text }`; null without a previous period or for today (still
- * running). `phrase(diff)` returns the whole translated sentence for this figure's unit.
+ * The change against the previous period as `{ diff, text }`; null without a previous period.
+ * `phrase(diff)` returns the whole translated sentence for this figure's unit.
  */
 function change(now, before, phrase = (diff) => t("较上期 {diff}", { diff })) {
   if (!comparable.value || before === null || before === undefined) return null;
@@ -303,6 +401,19 @@ const timeline = computed(() => {
       labels: points.map((_, index) => index).filter((index) => index % live_info.label_every === 0)
         .map((index) => ({ x: (index / points.length) * 100, text: live_info.clock(index) })) };
   }
+  if (report.value.range?.start_at != null) {
+    const start_at = Number(report.value.range.start_at);
+    const zone = report.value.range.tz || tz;
+    const label_every = Math.max(1, Math.ceil(points.length / 6));
+    return {
+      ...shared,
+      at: (index) => start_at + (index + 0.5) * series.step,
+      index_at: (stamp) => Math.floor((stamp - start_at) / series.step),
+      labels: points.map((_, index) => index).filter((index) => index % label_every === 0)
+        .map((index) => ({ x: (index / points.length) * 100, text: format_clock(start_at + index * series.step, zone) })),
+      when: (index) => format_timestamp(start_at + index * series.step, zone),
+    };
+  }
   const [year, month, day] = String(report.value.range.from).split("-").map(Number);
   const origin = Date.UTC(year, month - 1, day);
   const stamp = (index) => new Date(origin + index * series.step * 1000);
@@ -320,7 +431,21 @@ const timeline = computed(() => {
 });
 // Hovering only previews a step: the rooms panel lets the pointer through, so it never blocks moving across the chart
 // (#17085). A click pins the step, and only a pinned panel takes the pointer so its rooms can be opened.
+// Place the panel behind the pointer's horizontal travel (left when moving right, right when moving left) so it stays
+// out of the way of the curve ahead, flipping only when that side has no room for the panel.
+const PANEL_FIT_WIDTH = 272;
+const PANEL_MAX_HEIGHT = 480;
+const PANEL_MIN_MAX_HEIGHT = 200;
+const PANEL_VIEWPORT_GAP = 16;
+const PANEL_UP_THRESHOLD = 320;
+const HOVER_DIR_THRESHOLD = 6;
+const hover_dir = ref(null);
+const plot_width = ref(0);
+const panel_max_height = ref(0);
+const panel_flip_up = ref(false);
+let hover_anchor_x = null;
 const pinned_at = ref(null);
+const pinned_panel_left = ref(null);
 const pinned_slot = computed(() => {
   if (pinned_at.value == null || !timeline.value) return -1;
   const index = timeline.value.index_at(pinned_at.value);
@@ -328,24 +453,86 @@ const pinned_slot = computed(() => {
 });
 const readout_slot = computed(() => (hovered_slot.value >= 0 ? hovered_slot.value : pinned_slot.value));
 const panel_slot = computed(() => (pinned_slot.value >= 0 ? pinned_slot.value : hovered_slot.value));
-watch([preset, scope], () => { pinned_at.value = null; });
+function clear_pin() {
+  pinned_at.value = null;
+  pinned_panel_left.value = null;
+}
+watch([tab, period_id, scope], clear_pin);
+/** Track horizontal travel direction with hysteresis so tiny hand jitter does not flip the panel. */
+function update_hover_direction(client_x) {
+  if (hover_anchor_x === null) {
+    hover_anchor_x = client_x;
+    return;
+  }
+  const delta = client_x - hover_anchor_x;
+  if (delta >= HOVER_DIR_THRESHOLD) {
+    hover_dir.value = "right";
+    hover_anchor_x = client_x;
+  } else if (delta <= -HOVER_DIR_THRESHOLD) {
+    hover_dir.value = "left";
+    hover_anchor_x = client_x;
+  } else if ((hover_dir.value === "right" && delta > 0) || (hover_dir.value === "left" && delta < 0)) {
+    hover_anchor_x = client_x;
+  }
+}
+/** Whether the rooms panel for a slot sits on its left: trails pointer travel unless that side cannot fit it. */
+function compute_panel_on_left(slot) {
+  const count = timeline.value?.points.length || 0;
+  if (!count || slot < 0) return false;
+  const ratio = (slot + 0.5) / count;
+  const want_left = hover_dir.value === "right" ? true : hover_dir.value === "left" ? false : ratio > 0.5;
+  if (!plot_width.value) return want_left;
+  const left_space = ratio * plot_width.value;
+  const right_space = plot_width.value - left_space;
+  if (want_left) return left_space >= PANEL_FIT_WIDTH || left_space > right_space;
+  return right_space < PANEL_FIT_WIDTH && left_space > right_space;
+}
+const panel_on_left = computed(() => (pinned_slot.value >= 0 && pinned_panel_left.value !== null ? pinned_panel_left.value : compute_panel_on_left(panel_slot.value)));
+const panel_style = computed(() => {
+  const count = timeline.value?.points.length || 1;
+  return {
+    left: `${((panel_slot.value + 0.5) / count) * 100}%`,
+    ...(panel_max_height.value ? { maxHeight: `${panel_max_height.value}px` } : {}),
+  };
+});
+/** Size the rooms panel dynamically to fit its items without a scrollbar up to a viewport-safe height cap. */
+function update_panel_vertical(box) {
+  const below = window.innerHeight - box.top - PANEL_VIEWPORT_GAP;
+  const above = box.bottom - PANEL_VIEWPORT_GAP;
+  const up = below < PANEL_UP_THRESHOLD && above > below;
+  panel_flip_up.value = up;
+  const available = up ? above : below;
+  panel_max_height.value = Math.round(Math.max(PANEL_MIN_MAX_HEIGHT, Math.min(PANEL_MAX_HEIGHT, available)));
+}
 /** Which time step the pointer is over, from its position across the chart. */
 function hover_timeline(event) {
   const box = event.currentTarget.getBoundingClientRect();
+  plot_width.value = box.width;
+  update_panel_vertical(box);
+  update_hover_direction(event.clientX);
   const count = timeline.value?.points.length || 0;
   hovered_slot.value = count ? Math.min(count - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * count))) : -1;
 }
-function leave_timeline() { hovered_slot.value = -1; }
+function leave_timeline() {
+  hovered_slot.value = -1;
+  hover_anchor_x = null;
+  hover_dir.value = null;
+}
 /** Pin the pointed step's rooms panel; clicking the pinned step again unpins it. */
 function pin_timeline() {
   const slot = hovered_slot.value;
   const has_rooms = slot >= 0 && timeline.value?.rooms?.[slot]?.rooms.length;
-  pinned_at.value = !has_rooms || slot === pinned_slot.value ? null : timeline.value.at(slot);
+  if (!has_rooms || slot === pinned_slot.value) {
+    clear_pin();
+    return;
+  }
+  pinned_panel_left.value = compute_panel_on_left(slot);
+  pinned_at.value = timeline.value.at(slot);
 }
 function unpin_outside(event) {
-  if (pinned_at.value != null && !event.target.closest?.(".analytics-timeline-plot")) pinned_at.value = null;
+  if (pinned_at.value != null && !event.target.closest?.(".analytics-timeline-plot")) clear_pin();
 }
-function unpin_on_escape(event) { if (event.key === "Escape") pinned_at.value = null; }
+function unpin_on_escape(event) { if (event.key === "Escape") clear_pin(); }
 onMounted(() => {
   document.addEventListener("pointerdown", unpin_outside);
   document.addEventListener("keydown", unpin_on_escape);
@@ -381,6 +568,7 @@ function issue_title(item) {
     case "late_recovery": return t("{who} 有 {count} 次先被判失败、后来又交回了回答", { who, count });
     case "unknown_model": return t("{software} 有 {count} 次运行没有记录模型", { software: who, count });
     case "scheduler": return t("「{room}」的智能调度收到 {count} 个差评", { room: item.params.title || item.params.room_id, count });
+    case "scheduler_failure": return t("智能调度有 {count} 次故障或超时", { count });
     case "stall": return t("{count} 次停等", { count });
     default: return t("{rule}：{count} 次", { rule: item.rule, count });
   }
@@ -400,7 +588,11 @@ function issue_meta(item) {
     const to = format_timestamp(item.last_at, report.value.range?.tz);
     parts.push(from === to ? from : t("{from} 至 {to}", { from, to }));
   }
-  if (item.total) parts.push(t("占相关 {total} 次运行的 {share}", { total: item.total, share: share_text((item.count / item.total) * 100) }));
+  if (item.total) {
+    const values = { total: item.total, share: share_text((item.count / item.total) * 100) };
+    parts.push(item.rule === "scheduler_failure"
+      ? t("占已记录的 {total} 次智能调度调用的 {share}", values) : t("占相关 {total} 次运行的 {share}", values));
+  }
   if (comparable.value && item.previous) parts.push(t("上期 {count} 次", { count: item.previous }));
   return parts.join(" · ");
 }
@@ -408,6 +600,7 @@ function issue_meta(item) {
 const ISSUE_ICONS = {
   not_finished: "i-lucide-circle-x", not_finished_group: "i-lucide-circle-x", interrupted: "i-lucide-hand", permission: "i-lucide-shield-alert",
   late_recovery: "i-lucide-clock-alert", unknown_model: "i-lucide-circle-help", scheduler: "i-lucide-thumbs-down", stall: "i-lucide-hourglass",
+  scheduler_failure: "i-lucide-circle-x",
 };
 const issue_level = (item) => ({ high: "is-critical", normal: "is-normal", info: "is-info" })[item.level] || "is-normal";
 const toggle_issue = (key) => toggle_set(open_issues, key);
@@ -536,7 +729,7 @@ async function load_dispatch() {
   dispatch_loading.value = true;
   dispatch_error.value = "";
   try {
-    const data = await bridge.request(`${analytics_query(preset.value, tz, scope.value)}&dispatch=1`);
+    const data = await bridge.request(`${analytics_query(period.value, tz, scope.value)}&dispatch=1`);
     if (serial === dispatch_serial) dispatch_report.value = data.dispatch_quality || null;
   } catch (problem) {
     if (serial === dispatch_serial) dispatch_error.value = problem?.message || t("读取统计失败");
@@ -550,7 +743,13 @@ function toggle_dispatch(event) {
   refresh_steward_skills();
   if (!dispatch_report.value && !dispatch_loading.value) load_dispatch();
 }
-watch([preset, scope], () => { dispatch_report.value = null; if (dispatch_open.value) load_dispatch(); });
+watch([period_id, scope, source], () => {
+  dispatch_serial++;
+  dispatch_report.value = null;
+  dispatch_loading.value = false;
+  dispatch_error.value = "";
+  if (dispatch_open.value && !is_live.value) load_dispatch();
+}, { flush: "sync" });
 
 /** A rate from the dispatch section: under 20 chains only the counts are shown, never a percentage. */
 function dispatch_rate(count, total, chains) {
@@ -568,6 +767,52 @@ function dispatch_who(group) {
 const open_dispatch_rows = ref(new Set());
 const dispatch_row_key = (group) => [group.kind, group.model, group.package_version, group.prompt_hash, group.skill_hash].join("|");
 const toggle_dispatch_row = (key) => toggle_set(open_dispatch_rows, key);
+
+const SCHEDULER_PREVIEW = 6;
+const scheduler_view = ref("scene");
+const scheduler_show_all = ref(false);
+const scheduler_open_rows = ref(new Set());
+const scheduler = computed(() => report.value?.scheduler);
+const scheduler_summary = computed(() => scheduler.value?.summary);
+const scheduler_groups = computed(() => scheduler.value?.groups || []);
+const scheduler_rows = computed(() => scheduler_view.value === "scene"
+  ? Object.entries(scheduler.value?.scenes || {}).map(([scene, counts]) => ({ scene, ...counts })).sort((a, b) => b.calls - a.calls)
+  : scheduler_show_all.value ? scheduler_groups.value : scheduler_groups.value.slice(0, SCHEDULER_PREVIEW));
+const scheduler_row_key = (row) => JSON.stringify([row.scene, row.provider, row.model, row.mode, row.prompt]);
+const toggle_scheduler_row = (row) => toggle_set(scheduler_open_rows, scheduler_row_key(row));
+
+/** Describe the recorded scene without exposing internal codes for known scenes. */
+function scheduler_scene(scene) {
+  return { route: t("未点名消息路由"), sequence: t("循环接力检查点"), goal: t("Goal 空闲唤醒"),
+    review: t("评审交接"), round: t("讨论轮次"), interjection: t("讨论留言") }[scene] || scene;
+}
+
+/** A version number belongs to one scene and one prompt mode. */
+function scheduler_version(row) {
+  const mode = { guided: t("引导"), stable: t("稳定") }[row.mode] || row.mode;
+  const prompt = row.prompt == null ? t("版本未记录") : t("v{version}", { version: row.prompt });
+  return [scheduler_scene(row.scene), mode, prompt].filter(Boolean).join(" · ");
+}
+
+function scheduler_model(row) {
+  const provider = { jev: "TypeSafe Jev", decisions: "OpenAI Decisions" }[row.provider] || row.provider;
+  return [provider, row.model || t("未知模型")].filter(Boolean).join(" · ");
+}
+
+function scheduler_outcomes(row) {
+  return t("直接代办 {delegated} · 判交主持人 {host} · 把握不足退回 {low} · 故障或超时 {failed}", {
+    delegated: row.delegated, host: row.to_host, low: row.low_confidence, failed: row.failed,
+  });
+}
+
+function scheduler_failure_text(row) {
+  if (row.calls < 10) return row.failed;
+  return t("{count} 次 · {share}", { count: row.failed, share: share_text(row.failed / row.calls * 100) });
+}
+
+function scheduler_example_label(item) {
+  return [item.message_id ? `#${item.message_id}` : "", room_label(item.room_id), item.label, item.note].filter(Boolean).join(" · ");
+}
 
 // Workflows: the backend reports IDs// Workflows: the backend reports IDs; names come from this computer's workflow library when it has the workflow.
 const workflow_library = use_workflow_library();
@@ -671,9 +916,27 @@ async function copy_share_card() {
 </script>
 
 <template>
-  <div v-keep-reading class="content-page analytics-page" role="region" :aria-label="t('统计')">
+  <div v-keep-reading class="content-page analytics-page" role="region" :aria-label="t('统计')" :data-locale="locale">
     <div class="analytics-wrap">
       <header class="analytics-head">
+        <!-- Top-level tabs come first so switching them never moves the switcher itself (#18337). The tab's actions sit
+             at the row's end; refresh is last in both tabs, so it keeps its place when the tab changes. -->
+        <div class="analytics-tabbar">
+          <div class="analytics-tabs" role="tablist" :aria-label="t('统计视图')" @keydown="tab_keydown">
+            <button v-for="item in TABS" :id="`analytics-tab-${item.value}`" :key="item.value" type="button" role="tab"
+                    :aria-selected="tab === item.value" :aria-controls="`analytics-panel-${item.value}`" :tabindex="tab === item.value ? 0 : -1" @click="tab = item.value">
+              <UIcon :name="item.icon" /><span>{{ item.label }}</span>
+            </button>
+          </div>
+          <div class="analytics-actions">
+            <button v-if="!is_live" type="button" class="analytics-share-button" :title="t('生成分享图')" :aria-label="t('生成分享图')" :disabled="!report" @click="share_open = true">
+              <UIcon name="i-lucide-image" /><span>{{ t("生成分享图") }}</span>
+            </button>
+            <UTooltip :text="refresh_label">
+              <UButton icon="i-lucide-refresh-cw" size="sm" color="neutral" variant="ghost" :aria-label="refresh_label" :loading="is_live ? live_loading && Boolean(live) : loading && Boolean(report)" @click="refresh(true)" />
+            </UTooltip>
+          </div>
+        </div>
         <div class="analytics-title">
           <h1>{{ report_heading }}</h1>
           <p>
@@ -684,43 +947,59 @@ async function copy_share_card() {
           </p>
         </div>
         <div class="analytics-controls">
-          <div class="analytics-segmented" role="group" :aria-label="t('统计周期')">
+          <!-- Presets and “自定义” never change width: the chosen dates show in the title, and the picker is a popover,
+               so moving between them leaves the header and the opening blocks where they are (#18335). The live tab
+               fills the same row with its refresh note, so on a phone the opening blocks stay put across tabs. -->
+          <p v-if="is_live" class="analytics-live-note">{{ live_note }}</p>
+          <div v-else class="analytics-segmented" role="group" :aria-label="t('统计周期')">
             <button v-for="item in PRESETS" :key="item.value" type="button" :aria-pressed="preset === item.value" @click="preset = item.value">{{ item.label }}</button>
+            <UPopover v-model:open="custom_open" :content="{ side: 'bottom', align: 'end', sideOffset: 6 }">
+              <button type="button" class="analytics-custom-trigger" :aria-pressed="preset === 'custom'" :title="t('按天选择起止日期')">
+                <UIcon name="i-lucide-calendar-range" /><span>{{ t("自定义") }}</span>
+              </button>
+              <template #content>
+                <form class="analytics-custom" @submit.prevent="apply_custom">
+                  <label>
+                    <span>{{ t("开始日期") }}</span>
+                    <input v-model="custom_from" type="date" required :max="custom_to || today">
+                  </label>
+                  <label>
+                    <span>{{ t("结束日期") }}</span>
+                    <input v-model="custom_to" type="date" required :min="custom_from" :max="today">
+                  </label>
+                  <p class="analytics-custom-note">{{ custom_hint }}</p>
+                  <UButton type="submit" :label="t('应用')" size="sm" color="neutral" block class="channel-primary-button" :disabled="!custom_valid" />
+                </form>
+              </template>
+            </UPopover>
           </div>
-          <UTooltip :text="t('刷新统计')">
-            <UButton icon="i-lucide-refresh-cw" size="sm" color="neutral" variant="ghost" :aria-label="t('刷新统计')" :loading="is_live ? live_loading && Boolean(live) : loading && Boolean(report)" @click="refresh(true)" />
-          </UTooltip>
-          <!-- Stays in place on “实时”, only disabled: switching periods must not move the controls (#15747). -->
-          <button type="button" class="analytics-share-button" :title="is_live ? t('实时状态不生成分享图，请切到一个时间段') : t('生成分享图')" :aria-label="t('生成分享图')" :disabled="!report || is_live" @click="share_open = true">
-            <UIcon name="i-lucide-image" /><span>{{ t("生成分享图") }}</span>
-          </button>
         </div>
       </header>
 
-      <!-- One skeleton for every period and the live view, built from the opening's own blocks so nothing moves when the
-           data arrives (#15751): caption line, four figures, timeline. -->
-      <section v-if="is_live ? !live && !live_error : loading && !report" class="analytics-overview" role="status" :aria-label="t('正在加载统计…')">
-        <p class="analytics-caption"><USkeleton class="analytics-skeleton-line w-1/2" /></p>
-        <div class="analytics-figures">
-          <article v-for="slot in 4" :key="slot" class="analytics-figure">
-            <span class="analytics-figure-label"><USkeleton class="analytics-skeleton-line w-16" /></span>
-            <strong class="analytics-figure-value"><USkeleton class="analytics-skeleton-line is-value w-24" /></strong>
-            <span class="analytics-figure-foot" />
-          </article>
-        </div>
-        <div class="analytics-timeline">
-          <div class="analytics-timeline-head" />
-          <div class="analytics-timeline-plot"><USkeleton class="h-full w-full rounded-lg" /></div>
-        </div>
-      </section>
-
-      <template v-else-if="is_live">
-        <section v-if="!live" class="analytics-error" role="alert">
-          <UIcon name="i-lucide-circle-alert" />
-          <p>{{ live_error }}</p>
-          <UButton :label="t('重试')" size="xs" color="neutral" variant="soft" @click="load_live(true)" />
-        </section>
-        <template v-else>
+      <div id="analytics-panel-live" class="analytics-tabpanel" role="tabpanel" aria-labelledby="analytics-tab-live" :hidden="!is_live">
+        <template v-if="is_live">
+          <!-- One skeleton for every period and the live view, built from the opening's own blocks so nothing moves when the
+               data arrives (#15751): caption line, four figures, timeline. -->
+          <section v-if="!live && !live_error" class="analytics-overview" role="status" :aria-label="t('正在加载统计…')">
+            <p class="analytics-caption"><USkeleton class="analytics-skeleton-line w-1/2" /></p>
+            <div class="analytics-figures">
+              <article v-for="slot in 4" :key="slot" class="analytics-figure">
+                <span class="analytics-figure-label"><USkeleton class="analytics-skeleton-line w-16" /></span>
+                <strong class="analytics-figure-value"><USkeleton class="analytics-skeleton-line is-value w-24" /></strong>
+                <span class="analytics-figure-foot" />
+              </article>
+            </div>
+            <div class="analytics-timeline">
+              <div class="analytics-timeline-head" />
+              <div class="analytics-timeline-plot"><USkeleton class="h-full w-full rounded-lg" /></div>
+            </div>
+          </section>
+          <section v-else-if="!live" class="analytics-error" role="alert">
+            <UIcon name="i-lucide-circle-alert" />
+            <p>{{ live_error }}</p>
+            <UButton :label="t('重试')" size="xs" color="neutral" variant="soft" @click="load_live(true)" />
+          </section>
+          <template v-else>
           <section class="analytics-overview">
             <p class="analytics-caption">{{ live_caption }}</p>
             <div class="analytics-figures">
@@ -755,7 +1034,7 @@ async function copy_share_card() {
                 <span v-for="label in timeline.labels" :key="label.x" class="analytics-axis-label" :style="{ left: `${label.x}%` }">{{ label.text }}</span>
                 <!-- Which rooms ran in the pointed step (#15959): a hover preview lets the pointer through, a click pins it so its rooms open. -->
                 <div v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length" class="analytics-timeline-panel"
-                  :class="{ 'is-left': panel_slot > timeline.points.length / 2, 'is-pinned': pinned_slot >= 0 }" :style="{ left: `${((panel_slot + 0.5) / timeline.points.length) * 100}%` }" @click.stop>
+                  :class="{ 'is-left': panel_on_left, 'is-up': panel_flip_up, 'is-pinned': pinned_slot >= 0 }" :style="panel_style" @click.stop>
                   <strong>{{ t("{when} 在跑的房间", { when: timeline.when(panel_slot) }) }}</strong>
                   <button v-for="room in timeline.rooms[panel_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
                     <span>{{ room_label(room.room_id) }}</span><small>{{ room.members.join(" · ") }}</small>
@@ -821,9 +1100,26 @@ async function copy_share_card() {
           </section>
 
           <p v-if="!live.running.length && !live.waiting.length && !live.rooms?.length" class="analytics-calm"><UIcon name="i-lucide-circle-check" />{{ t("现在很安静：没有在跑的专家，也没有等你处理的事。") }}</p>
-          <footer class="analytics-foot"><span>{{ t("每 10 秒自动刷新 · 更新于 {time}", { time: live_updated }) }}</span></footer>
         </template>
-      </template>
+        </template>
+      </div>
+
+      <div id="analytics-panel-range" class="analytics-tabpanel" role="tabpanel" aria-labelledby="analytics-tab-range" :hidden="is_live">
+      <template v-if="!is_live">
+      <section v-if="loading && !report" class="analytics-overview" role="status" :aria-label="t('正在加载统计…')">
+        <p class="analytics-caption"><USkeleton class="analytics-skeleton-line w-1/2" /></p>
+        <div class="analytics-figures">
+          <article v-for="slot in 4" :key="slot" class="analytics-figure">
+            <span class="analytics-figure-label"><USkeleton class="analytics-skeleton-line w-16" /></span>
+            <strong class="analytics-figure-value"><USkeleton class="analytics-skeleton-line is-value w-24" /></strong>
+            <span class="analytics-figure-foot" />
+          </article>
+        </div>
+        <div class="analytics-timeline">
+          <div class="analytics-timeline-head" />
+          <div class="analytics-timeline-plot"><USkeleton class="h-full w-full rounded-lg" /></div>
+        </div>
+      </section>
 
       <section v-else-if="error && !report" class="analytics-error" role="alert">
         <UIcon name="i-lucide-circle-alert" />
@@ -870,7 +1166,7 @@ async function copy_share_card() {
               <span v-for="label in timeline.labels" :key="label.x" class="analytics-axis-label" :style="{ left: `${label.x}%` }">{{ label.text }}</span>
                 <!-- Which rooms ran in the pointed step (#15959): a hover preview lets the pointer through, a click pins it so its rooms open. -->
                 <div v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length" class="analytics-timeline-panel"
-                  :class="{ 'is-left': panel_slot > timeline.points.length / 2, 'is-pinned': pinned_slot >= 0 }" :style="{ left: `${((panel_slot + 0.5) / timeline.points.length) * 100}%` }" @click.stop>
+                  :class="{ 'is-left': panel_on_left, 'is-up': panel_flip_up, 'is-pinned': pinned_slot >= 0 }" :style="panel_style" @click.stop>
                   <strong>{{ t("{when} 在跑的房间", { when: timeline.when(panel_slot) }) }}</strong>
                   <button v-for="room in timeline.rooms[panel_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
                     <span>{{ room_label(room.room_id) }}</span><small>{{ room.members.join(" · ") }}</small>
@@ -961,6 +1257,10 @@ async function copy_share_card() {
               </div>
               <div v-else-if="open_issues.has(issue_key(item))" class="analytics-issue-body">
                 <p v-if="issue_meta(item)" class="analytics-issue-meta">{{ issue_meta(item) }}</p>
+                <div v-if="item.examples?.length" class="analytics-dispatch-examples">
+                  <button v-for="example in item.examples" :key="example.decision_id" type="button" class="analytics-chip analytics-scheduler-chip"
+                    :title="scheduler_example_label(example)" @click="open_run(example)">{{ scheduler_example_label(example) }}</button>
+                </div>
                 <ul v-if="item.runs?.length" class="analytics-runs">
                   <li v-for="run in item.runs" :key="run.execution_id">
                     <button type="button" class="analytics-run" :title="t('打开房间')" @click="open_run(run)">
@@ -1105,7 +1405,7 @@ async function copy_share_card() {
         <details class="analytics-detail analytics-dispatch" :style="block_style(5)" @toggle="toggle_dispatch">
           <summary>
             <h2><UIcon name="i-lucide-chevron-right" class="analytics-detail-chevron" />{{ t("主持人调度得怎样") }}</h2>
-            <span class="analytics-dim">{{ dispatch_report ? t("{count} 条主持人派过活的已结束任务链", { count: dispatch_report.ended }) : t("展开后计算") }}</span>
+            <span class="analytics-dim">{{ dispatch_report ? t("{count} 条主持人派过活的已结束任务链", { count: dispatch_report.ended }) : dispatch_loading ? t("计算中…") : dispatch_error ? t("读取失败") : t("展开后计算") }}</span>
           </summary>
           <div class="analytics-dispatch-action">
             <span :title="can_analyze_dispatch ? undefined : t('主理人的派活分析技能未获准或暂不可用')">
@@ -1157,6 +1457,102 @@ async function copy_share_card() {
             </table>
           </div>
           <p v-else-if="dispatch_report" class="analytics-calm analytics-calm-plain"><UIcon name="i-lucide-network" />{{ t("这段时间主持人没有派过活。") }}</p>
+        </details>
+
+        <details class="analytics-detail analytics-scheduler" :style="block_style(6)">
+          <summary>
+            <h2><UIcon name="i-lucide-chevron-right" class="analytics-detail-chevron" />{{ t("智能调度帮上忙了吗") }}</h2>
+            <span class="analytics-dim">{{ scheduler_summary?.calls
+              ? t("{calls} 次调用 · 直接代办 {delegated} 次 · 故障或超时 {failed} 次", scheduler_summary)
+              : t("这段时间没有智能调度记录") }}</span>
+          </summary>
+          <template v-if="scheduler_summary?.calls">
+            <p class="analytics-detail-note">
+              {{ t("看智能调度替主持人直接处理了多少次，以及每次判断要等多久。") }}
+              <UPopover :content="{ side: 'top' }">
+                <button type="button" class="analytics-info" :aria-label="t('智能调度统计口径')"><UIcon name="i-lucide-info" /></button>
+                <template #content><p class="analytics-popover">{{ t("直接代办是调度自行处理或推进。判交主持人包括交回主持人、无需动作及未能执行的判断。把握不足退回指原本倾向自动处理，但没达到该动作的阈值。故障或超时是没有得到模型判断。除未点名路由外，目前不记录故障与超时。横线表示没有已记录的故障，不能当作零。撤停包括你停止、撤回或回退了关联的运行，不等于判断错误。只统计现存房间。") }}</p></template>
+              </UPopover>
+            </p>
+            <div class="analytics-scheduler-tools">
+              <div class="analytics-segmented" role="group" :aria-label="t('智能调度分组')">
+                <button type="button" :aria-pressed="scheduler_view === 'scene'" @click="scheduler_view = 'scene'">{{ t("按场景") }}</button>
+                <button type="button" :aria-pressed="scheduler_view === 'version'" @click="scheduler_view = 'version'">{{ t("按模型与版本") }}</button>
+              </div>
+              <div class="analytics-scheduler-legend">
+                <span><i class="is-done" />{{ t("直接代办") }}</span>
+                <span><i class="is-host" />{{ t("判交主持人") }}</span>
+                <span><i class="is-stopped" />{{ t("把握不足退回") }}</span>
+                <span><i class="is-failed" />{{ t("故障 / 超时") }}</span>
+              </div>
+            </div>
+            <div class="analytics-panel analytics-table-wrap">
+              <table class="analytics-table is-scheduler">
+                <colgroup><col /><col /><col /><col /><col /><col /><col /></colgroup>
+                <thead><tr>
+                  <th>{{ t("场景 / 模型与版本") }}</th>
+                  <th class="num">{{ t("调用") }}</th>
+                  <th><span class="analytics-scheduler-desktop">{{ t("去向") }}</span><span class="analytics-scheduler-phone">{{ t("代办") }}</span></th>
+                  <th class="num analytics-scheduler-desktop">{{ t("耗时（通常 · 较慢）") }}</th>
+                  <th class="num">{{ t("故障 / 超时") }}</th>
+                  <th class="num analytics-scheduler-desktop">{{ t("差评 / 撤停") }}</th>
+                  <th />
+                </tr></thead>
+                <tbody v-for="row in scheduler_rows" :key="scheduler_row_key(row)">
+                  <tr class="analytics-dispatch-row" @click="toggle_scheduler_row(row)">
+                    <td><div class="analytics-who">
+                      <strong>{{ scheduler_view === 'scene' ? scheduler_scene(row.scene) : scheduler_model(row) }}</strong>
+                      <span v-if="scheduler_view === 'version'">{{ scheduler_version(row) }}</span>
+                    </div></td>
+                    <td class="num">{{ row.calls }}</td>
+                    <td>
+                      <div class="analytics-scheduler-outcome" :title="scheduler_outcomes(row)">
+                        <div class="analytics-outcome analytics-scheduler-desktop" role="img" :aria-label="scheduler_outcomes(row)">
+                          <i v-if="row.delegated" class="is-done" :style="{ flexGrow: row.delegated }" />
+                          <i v-if="row.to_host" class="is-host" :style="{ flexGrow: row.to_host }" />
+                          <i v-if="row.low_confidence" class="is-stopped" :style="{ flexGrow: row.low_confidence }" />
+                          <i v-if="row.failed" class="is-failed" :style="{ flexGrow: row.failed }" />
+                        </div>
+                        <span class="num">{{ row.delegated }}</span>
+                      </div>
+                    </td>
+                    <td class="num analytics-scheduler-desktop">{{ format_scheduler_duration(row.duration_ms.p50) }} · {{ format_scheduler_duration(row.duration_ms.p90) }}</td>
+                    <td class="num">
+                      <span v-if="row.scene !== 'route' && !row.failed" class="analytics-dim" :title="t('除未点名路由外，目前不记录故障与超时。')">—</span>
+                      <span v-else :class="{ 'analytics-scheduler-error': row.calls >= 10 && row.failed / row.calls >= 0.1 }">{{ scheduler_failure_text(row) }}</span>
+                    </td>
+                    <td class="num analytics-scheduler-desktop">{{ row.feedback.bad }} / {{ row.overridden }}</td>
+                    <td class="analytics-dispatch-chevron">
+                      <button type="button" class="analytics-scheduler-toggle" :aria-label="t('查看调度样本')" :aria-expanded="scheduler_open_rows.has(scheduler_row_key(row))">
+                        <UIcon :name="scheduler_open_rows.has(scheduler_row_key(row)) ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" />
+                      </button>
+                    </td>
+                  </tr>
+                  <tr v-if="scheduler_open_rows.has(scheduler_row_key(row))" class="analytics-dispatch-detail">
+                    <td colspan="7">
+                      <div v-if="row.failed_examples.length" class="analytics-dispatch-examples">
+                        <span class="analytics-dim">{{ t("故障 / 超时") }}</span>
+                        <button v-for="item in row.failed_examples" :key="item.decision_id" type="button" class="analytics-chip analytics-scheduler-chip"
+                          :title="scheduler_example_label(item)" @click="open_run(item)">{{ scheduler_example_label(item) }}</button>
+                      </div>
+                      <div v-if="row.issue_examples.length" class="analytics-dispatch-examples">
+                        <span class="analytics-dim">{{ t("退回、差评或撤停") }}</span>
+                        <button v-for="item in row.issue_examples" :key="item.decision_id" type="button" class="analytics-chip analytics-scheduler-chip"
+                          :title="scheduler_example_label(item)" @click="open_run(item)">{{ scheduler_example_label(item) }}</button>
+                      </div>
+                      <p v-if="!row.failed_examples.length && !row.issue_examples.length" class="analytics-dim analytics-small">{{ t("这一组没有问题样本。") }}</p>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+              <button v-if="scheduler_view === 'version' && scheduler_groups.length > SCHEDULER_PREVIEW" type="button" class="analytics-more"
+                :aria-expanded="scheduler_show_all" @click="scheduler_show_all = !scheduler_show_all">
+                {{ scheduler_show_all ? t("收起") : t("显示全部 {count} 组", { count: scheduler_groups.length }) }}
+                <UIcon :name="scheduler_show_all ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" />
+              </button>
+            </div>
+          </template>
+          <p v-else class="analytics-calm analytics-calm-plain"><UIcon name="i-lucide-network" />{{ t("这段时间没有智能调度记录") }}</p>
         </details>
 
         <details class="analytics-detail" :style="block_style(6)">
@@ -1212,14 +1608,14 @@ async function copy_share_card() {
 
         <!-- Each plan's use across weeks, for choosing a plan next cycle (#15788); not bound to the period picked above. -->
         <details class="analytics-detail" :style="block_style(7)">
-          <summary><h2><UIcon name="i-lucide-chevron-right" class="analytics-detail-chevron" />{{ t("订阅利用") }}</h2><span class="analytics-dim">{{ t("近 8 周") }}</span></summary>
+          <summary><h2><UIcon name="i-lucide-chevron-right" class="analytics-detail-chevron" />{{ t("订阅利用") }}</h2><span class="analytics-dim">{{ t("固定近 8 周") }}</span></summary>
           <SubscriptionUsage />
         </details>
 
         <!-- MOSS's own room is left out of the figures above; its routing has a section of its own (#15623). -->
         <details class="analytics-detail" :style="block_style(7)">
           <summary><h2><UIcon name="i-lucide-chevron-right" class="analytics-detail-chevron" />{{ t("MOSS") }}</h2><span class="analytics-dim">{{ t("分出去的工作") }}</span></summary>
-          <MossAnalytics :preset="preset" :tz="tz" />
+          <MossAnalytics :period="period" :tz="tz" />
         </details>
 
         <details class="analytics-detail" :style="block_style(7)">
@@ -1270,6 +1666,8 @@ async function copy_share_card() {
           <span v-if="report.scope?.mode === 'all' && report.scope?.sealed_rooms">{{ t("问题清单、并行峰值、文件夹、成员、工作流只含现存房间") }}</span>
         </footer>
       </template>
+      </template>
+      </div>
     </div>
 
     <UModal
@@ -1315,8 +1713,17 @@ async function copy_share_card() {
 .analytics-hint { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline dotted color-mix(in srgb, var(--ui-text) 35%, transparent); text-underline-offset: 3px; cursor: help; }
 .analytics-popover { max-width: 280px; margin: 0; padding: 8px 11px; font-size: 12px; line-height: 1.55; color: var(--ui-text); }
 
-/* Header */
+/* Header: tab row (tabs + the tab's actions), then title with the period picker on its right. */
 .analytics-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 14px 20px; }
+.analytics-tabbar { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; border-bottom: 1px solid var(--ui-border-muted); }
+.analytics-tabs { display: flex; align-self: stretch; gap: 4px; }
+.analytics-tabs button { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border: 0; background: none; color: var(--ui-text-muted); font-size: 14px; font-weight: 550; white-space: nowrap; }
+.analytics-tabs button :deep([class*="icon"]) { width: 15px; height: 15px; }
+.analytics-tabs button:hover { color: var(--ui-text-highlighted); }
+.analytics-tabs button:focus-visible { outline: 2px solid var(--channel-accent); outline-offset: -2px; border-radius: 6px; }
+.analytics-tabs button[aria-selected="true"] { color: var(--ui-text-highlighted); }
+.analytics-tabs button[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 6px -1px; height: 2px; border-radius: 2px; background: var(--channel-accent); }
+.analytics-actions { display: flex; align-items: center; gap: 6px; }
 @container (max-width: 760px) { .analytics-head { grid-template-columns: minmax(0, 1fr); } }
 .analytics-title h1 { margin: 0; font-size: 24px; line-height: 1.25; font-weight: 650; letter-spacing: -.01em; color: var(--ui-text-highlighted); }
 .analytics-title p { block-size: calc(3em + 4px); line-height: 1.5; display: flex; flex-wrap: wrap; align-content: start; gap: 4px 14px; margin: 6px 0 0; font-size: 13px; color: var(--ui-text-toned); font-variant-numeric: tabular-nums; }
@@ -1325,11 +1732,42 @@ async function copy_share_card() {
 .analytics-stamp-spin { width: 12px; height: 12px; visibility: hidden; }
 .analytics-stamp-spin.is-on { visibility: visible; animation: analytics-stamp-turn 1s linear infinite; }
 @keyframes analytics-stamp-turn { to { transform: rotate(360deg); } }
-.analytics-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.analytics-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-block-size: 34px; }
+/* The live tab's note takes the picker's row, at the picker's height. */
+.analytics-live-note { min-width: 0; margin: 0; overflow: hidden; font-size: 12px; line-height: 34px; white-space: nowrap; text-overflow: ellipsis; color: var(--ui-text-dimmed); font-variant-numeric: tabular-nums; }
+.analytics-tabpanel { display: grid; gap: 28px; min-width: 0; }
+.analytics-tabpanel[hidden] { display: none; }
 .analytics-segmented { display: inline-flex; padding: 2px; border: 1px solid var(--ui-border-muted); border-radius: 8px; background: var(--ui-bg-muted); }
-.analytics-segmented button { padding: 4px 11px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text-muted); font-size: 12.5px; line-height: 20px; }
+.analytics-segmented button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 4px 11px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text-muted); font-size: 12.5px; line-height: 20px; white-space: nowrap; }
 .analytics-segmented button:hover { color: var(--ui-text-highlighted); }
 .analytics-segmented button[aria-pressed="true"] { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); box-shadow: 0 1px 2px #0000001f, 0 0 0 1px var(--ui-border-muted); }
+.analytics-custom-trigger :deep([class*="icon"]) { width: 14px; height: 14px; }
+.analytics-custom-trigger[data-state="open"] { color: var(--ui-text-highlighted); }
+/* On a phone the picker takes the full width under the title; buttons share it evenly so all five fit one row. The
+   “computed at” stamp would push the subtitle to a third line under the picker, so it moves to the refresh button's
+   label and the subtitle keeps two lines: dates, then the previous period. */
+@container (max-width: 760px) {
+  .analytics-controls { flex-wrap: nowrap; }
+  .analytics-segmented { flex: 1 1 auto; display: flex; width: 100%; }
+  .analytics-segmented button { flex: 1 1 auto; padding: 4px 6px; font-size: 12px; }
+  .analytics-stamp { display: none; }
+}
+@container (max-width: 480px) {
+  .analytics-share-button { width: 30px; padding: 0; justify-content: center; }
+  .analytics-share-button span { display: none; }
+}
+/* English captions run about a third longer than Chinese; on a phone they get three lines, the same for every period. */
+@container (max-width: 520px) {
+  .analytics-page[data-locale="en"] .analytics-caption { block-size: 4.8em; -webkit-line-clamp: 3; }
+}
+/* The custom range popover: two whole-day fields, one fixed hint line, apply. */
+.analytics-custom { display: grid; gap: 10px; width: 240px; padding: 12px; }
+.analytics-custom label { display: grid; gap: 4px; font-size: 12px; color: var(--ui-text-muted); }
+/* The native calendar icon follows color-scheme, so it follows the app theme rather than the system one. */
+.analytics-custom input { height: 32px; padding: 0 8px; border: 1px solid var(--ui-border); border-radius: 7px; background: var(--ui-bg); color: var(--ui-text-highlighted); font: inherit; font-size: 13px; font-variant-numeric: tabular-nums; color-scheme: dark; }
+:global(:root[data-theme="channel-light"]) .analytics-custom input { color-scheme: light; }
+.analytics-custom input:focus-visible { outline: 2px solid var(--channel-accent); outline-offset: -1px; }
+.analytics-custom-note { margin: 0; min-height: 3em; font-size: 12px; line-height: 1.5; color: var(--ui-text-dimmed); }
 
 .analytics-share-button { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border: 1px solid var(--ui-border); border-radius: 7px; background: transparent; color: var(--ui-text-highlighted); font-size: 12.5px; }
 .analytics-share-button:hover:not(:disabled) { background: color-mix(in srgb, var(--ui-text) 6%, transparent); }
@@ -1345,7 +1783,7 @@ async function copy_share_card() {
 .analytics-meter i { display: block; height: 100%; border-radius: 999px; background: var(--channel-accent); }
 
 /* Overview: figures and the timeline lead the page (Fable #14109); the sentence above them is a caption. */
-.analytics-overview { display: grid; gap: 16px; }
+.analytics-overview { position: relative; z-index: 2; display: grid; gap: 16px; }
 .analytics-caption { margin: -6px 0 0; block-size: 3.2em; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 13.5px; line-height: 1.6; color: var(--ui-text-toned); }
 .analytics-figures { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--ui-border-muted); border-radius: 14px; background: var(--ui-bg-elevated); overflow: hidden; }
 .analytics-figure { display: grid; align-content: start; gap: 6px; padding: 18px 20px 16px; min-width: 0; }
@@ -1374,7 +1812,8 @@ async function copy_share_card() {
 .analytics-key.is-fail { background: var(--ui-error); }
 .analytics-key.is-room { height: 2px; border-radius: 0; background: var(--viz-4); }
 .analytics-timeline-plot { position: relative; height: 180px; cursor: crosshair; }
-.analytics-timeline-panel { position: absolute; top: 4px; z-index: 5; display: grid; gap: 2px; width: 260px; max-height: 170px; overflow-y: auto; padding: 8px; transform: translateX(6px); border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-bg-elevated); box-shadow: 0 8px 24px rgb(0 0 0 / .35); cursor: default; }
+.analytics-timeline-panel { position: absolute; top: 4px; z-index: 20; display: grid; gap: 2px; width: 260px; max-height: min(480px, 60vh); overflow-y: auto; padding: 8px; transform: translateX(6px); border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-bg-elevated); box-shadow: 0 8px 24px rgb(0 0 0 / .35); cursor: default; }
+.analytics-timeline-panel.is-up { top: auto; bottom: 4px; }
 .analytics-timeline-panel.is-left { transform: translateX(calc(-100% - 6px)); }
 .analytics-timeline-panel:not(.is-pinned) { pointer-events: none; }
 .analytics-timeline-panel.is-pinned { border-color: var(--channel-accent); }
@@ -1486,6 +1925,28 @@ async function copy_share_card() {
 .analytics-dispatch-examples { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 2px 0; font-size: 12px; }
 .analytics-dispatch-examples .analytics-chip { border: 0; cursor: pointer; }
 .analytics-dispatch-examples .analytics-chip:hover { color: var(--ui-text-highlighted); }
+.analytics-scheduler-tools { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.analytics-scheduler-legend { display: flex; flex-wrap: wrap; gap: 6px 12px; color: var(--ui-text-muted); font-size: 11px; }
+.analytics-scheduler-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.analytics-scheduler-legend i { width: 7px; height: 7px; border-radius: 50%; }
+.analytics-scheduler-legend .is-done { background: var(--channel-accent); }
+.analytics-scheduler-legend .is-host { background: var(--viz-other); }
+.analytics-scheduler-legend .is-stopped { background: var(--ui-warning); }
+.analytics-scheduler-legend .is-failed { background: var(--ui-error); }
+.analytics-table.is-scheduler { table-layout: fixed; }
+.is-scheduler col:nth-child(2) { width: 9%; }
+.is-scheduler col:nth-child(3) { width: 21%; }
+.is-scheduler col:nth-child(4) { width: 21%; }
+.is-scheduler col:nth-child(5) { width: 16%; }
+.is-scheduler col:nth-child(6) { width: 12%; }
+.is-scheduler col:nth-child(7) { width: 42px; }
+.analytics-table.is-scheduler th { white-space: normal; }
+.analytics-scheduler-outcome { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) 3ch; gap: 6px; text-align: end; }
+.analytics-outcome .is-host { background: var(--viz-other); }
+.analytics-scheduler-error { color: var(--ui-error); }
+.analytics-scheduler-phone { display: none; }
+.analytics-scheduler-toggle { display: inline-grid; place-items: center; padding: 0; border: 0; background: none; }
+.analytics-dispatch-examples .analytics-scheduler-chip { display: inline-block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .analytics-live-list { display: grid; padding: 4px 0; }
 .analytics-live-run { display: grid; grid-template-columns: 18px 190px minmax(0, 1fr) 200px; align-items: center; gap: 12px; padding: 7px 18px; border: 0; background: none; text-align: left; cursor: pointer; }
 .analytics-live-run:hover { background: color-mix(in srgb, var(--ui-text) 4%, transparent); }
@@ -1637,8 +2098,10 @@ async function copy_share_card() {
   .analytics-friction { padding: 14px; }
   /* Phones: period switch, refresh and share sit on one row; the share button keeps only its icon (#13468). */
   .analytics-controls { flex-wrap: nowrap; gap: 4px; width: 100%; }
-  .analytics-segmented button { padding: 4px 8px; }
-  .analytics-share-button { width: 32px; padding: 0; justify-content: center; margin-left: auto; }
+  .analytics-segmented { min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .analytics-segmented::-webkit-scrollbar { display: none; }
+  .analytics-segmented button { padding: 4px 6px; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+  .analytics-share-button { width: 32px; padding: 0; justify-content: center; margin-left: auto; flex-shrink: 0; }
   .analytics-share-button span { display: none; }
   /* Phones: tables keep the columns needed to compare at a glance instead of scrolling sideways (2026-11-26 #13416).
      Member scorecard keeps member, runs, share and completion; workflows keep name, runs, completion and cards;
@@ -1657,10 +2120,19 @@ async function copy_share_card() {
   .analytics-rate { grid-template-columns: auto; min-width: 0; }
   .analytics-rate .analytics-meter { display: none; }
   .analytics-rate .num { grid-column: 1; text-align: right; }
-  .analytics-table:not(.is-workflow, .is-dispatch) :is(th, td):nth-child(n+5) { display: none; }
+  .analytics-table:not(.is-workflow, .is-dispatch, .is-scheduler) :is(th, td):nth-child(n+5) { display: none; }
   .analytics-table.is-workflow :is(th, td):is(:nth-child(3), :nth-child(5), :nth-child(6)) { display: none; }
   .analytics-table.is-workflow td:last-child { white-space: normal; }
   .analytics-table.is-dispatch :is(th, td):nth-child(4) { display: none; }
+  .is-scheduler .analytics-scheduler-desktop, .is-scheduler col:is(:nth-child(4), :nth-child(6)) { display: none; }
+  .is-scheduler col:nth-child(2) { width: 14%; }
+  .is-scheduler col:nth-child(3) { width: 14%; }
+  .is-scheduler col:nth-child(5) { width: 25%; }
+  .is-scheduler col:nth-child(7) { width: 32px; }
+  .is-scheduler .analytics-who strong, .is-scheduler .analytics-who span { white-space: normal; overflow-wrap: anywhere; }
+  .analytics-scheduler-outcome { display: block; text-align: start; }
+  .analytics-scheduler-phone { display: inline; }
+  .analytics-scheduler-legend { display: none; }
   .analytics-live-run { grid-template-columns: 16px minmax(0, 1fr) auto; gap: 4px 10px; padding: 8px 14px; }
   .analytics-live-run .analytics-live-where { grid-column: 2 / 4; grid-row: 2; }
   .analytics-live-room-row { grid-template-columns: 16px minmax(0, 1fr) auto; gap: 4px 10px; padding: 8px 14px; }

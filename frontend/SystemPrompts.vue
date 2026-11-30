@@ -101,8 +101,8 @@ async function save() {
 .prompts-header span { min-width: 0; margin-left: auto; overflow: hidden; color: var(--ui-text-dimmed); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 480px) { .prompts-header small { display: none; } }
 .prompts-header > :last-child { align-self: center; color: var(--ui-text-dimmed); }
-/* The 62px header already leaves room below its title, so the list starts close under it and keeps the space at its end instead. */
-.prompts-settings { display: grid; gap: 6px; margin-top: -12px; padding-bottom: 14px; }
+/* The 62px header already leaves room below its title, so the list needs no top padding (and no negative top margin, which UCollapsible's overflow-hidden animation clips) and keeps the space at its end instead. */
+.prompts-settings { display: grid; gap: 6px; padding-bottom: 14px; }
 .prompts-settings .fine-print { margin: 0 0 4px; }
 .prompts-row { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; align-items: center; gap: 10px; color: var(--ui-text-dimmed); font-size: 12px; }
 .prompts-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

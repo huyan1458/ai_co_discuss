@@ -71,6 +71,8 @@ const TABS = computed(() => [
   { value: "files", label: t("文件"), icon: "i-lucide-folder", disabled: guest.value?.scope !== "project", hint: t("房主只开放了聊天") },
 ]);
 const tab = ref("messages");
+const current_tab = computed(() => TABS.value.find((item) => item.value === tab.value));
+const visit_key = computed(() => JSON.stringify([guest.value?.id, guest.value?.key_id, guest.value?.scope, guest.value?.private_chat]));
 const END_TEXTS = {
   expired: t("时间到了，本次访问已结束。"),
   invite_expired: t("等待入场时邀请已过期，本次访问已结束。"),
@@ -138,12 +140,13 @@ const END_TEXTS = {
       </nav>
       <p v-if="visit.offline.value" class="guest-offline" role="status">{{ t("暂时连不上对方电脑，正在重试；倒计时照常进行。") }}</p>
       <section class="guest-panel" role="tabpanel">
-        <p v-if="TABS.find((item) => item.value === tab)?.disabled" class="guest-locked"><UIcon name="i-lucide-lock" />{{ TABS.find((item) => item.value === tab).hint }}</p>
-        <GuestMessages v-else-if="tab === 'messages'" :visit="visit" />
-        <GuestList v-else-if="tab === 'private'" :visit="visit" kind="private" />
-        <GuestList v-else-if="tab === 'executions'" :visit="visit" kind="executions" />
-        <GuestList v-else-if="tab === 'room'" :visit="visit" kind="room" />
-        <GuestFiles v-else-if="tab === 'files'" :visit="visit" />
+        <p v-if="current_tab?.disabled" class="guest-locked"><UIcon name="i-lucide-lock" />{{ current_tab.hint }}</p>
+        <KeepAlive :key="visit_key">
+          <GuestMessages v-if="tab === 'messages'" :visit="visit" />
+          <GuestFiles v-else-if="tab === 'files' && !current_tab?.disabled" :visit="visit" />
+        </KeepAlive>
+        <GuestList v-if="['private', 'executions', 'room'].includes(tab) && !current_tab?.disabled"
+          :key="`${visit_key}:${tab}`" :visit="visit" :kind="tab" />
       </section>
     </div>
   </div>

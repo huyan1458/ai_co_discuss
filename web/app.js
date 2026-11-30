@@ -52,7 +52,7 @@ const SHARE_SITE_AS_TEXT = /\.(?:js|mjs|cjs|ps1|bat|cmd|vbs)$/i;
 // on the room and its members, the decision model's choices, messages still queued, attachments and refused commands.
 const SHARE_DROPPED_FIELDS = new Set(["cwd", "session_id", "reported_session", "reported_client", "client_id", "submission_id",
   "lease_until", "adopt_error", "token", "access_token", "descriptions", "extra_directories", "project_directory", "resets",
-  "dispatch_feedback"]);
+  "dispatch_feedback", "delivered_files"]);
 const SHARE_ZEROED_FIELDS = ["quota_until", "held_until"];
 const SHARE_EMPTIED_FIELDS = new Set(["scheduler_decisions", "scheduler_routing", "recommendations", "denials", "queued_messages",
   "ended_externals", "attachments"]);
@@ -107,6 +107,15 @@ async function share_fingerprint(responses, responses_with_files) {
   const hash = await crypto.subtle.digest('SHA-256', data);
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2,'0')).join('');
 }
+
+/** Extract deliverable paths named in inline code or links, excluding fenced examples. */
+function named_deliverable_paths(text) {
+  const prose = String(text || "").replace(/```[\s\S]*?```/g, "");
+  const named = [...prose.matchAll(/`([^`\n]+)`|\]\(([^)\n]+)\)/g)].map(match => (match[1] || match[2]).trim());
+  return [...new Set(named)].filter(path => SHARE_DELIVERABLE.test(path) && !/^[a-z][a-z0-9+.-]+:\/\//i.test(path)).slice(0, SHARE_DELIVERED_MAX);
+}
+
+const DELIVERED_GRACE_SECONDS = 10;
 
 function create_share_core({ t, display_name, collapse_visual_fences, is_text_attachment }) {
   const server_text = (value, fallback) => value?.template ? t(value.template, value.params) : fallback;
@@ -305,13 +314,6 @@ function create_share_core({ t, display_name, collapse_visual_fences, is_text_at
     return responses;
   }
 
-  /** The paths an answer names in inline code or links, outside code blocks (AnswerFiles.vue `named_paths`). */
-  function share_named_paths(text) {
-    const prose = String(text || "").replace(/```[\s\S]*?```/g, "");
-    const named = [...prose.matchAll(/`([^`\n]+)`|\]\(([^)\n]+)\)/g)].map(match => (match[1] || match[2]).trim());
-    return [...new Set(named)].filter(path => SHARE_DELIVERABLE.test(path) && !/^[a-z][a-z0-9+.-]+:\/\//i.test(path)).slice(0, SHARE_DELIVERED_MAX);
-  }
-
   /** A folder of this computer as a pattern for any spelling of it in text: either slash, any letter case, with the separator after it. */
   function share_folder_pattern(folder) {
     const parts = String(folder).split(/[\\/]+/).filter(Boolean).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
@@ -328,6 +330,8 @@ function create_share_core({ t, display_name, collapse_visual_fences, is_text_at
    * back, none of the fields only this computer and its owner should see, and the room's project folders written as paths
    * inside the project. `folders` adds folders the page knows beyond those its runs worked in.
    */
+  const delivery_sources = new WeakMap();
+
   function share_payload(raw, room_id, folders = [], { attachments = false } = {}) {
     const known = new Set(folders.filter(Boolean));
     JSON.stringify(raw, (key, item) => { if (key === "cwd" && typeof item === "string" && item) known.add(item); return item; });
@@ -379,6 +383,7 @@ function create_share_core({ t, display_name, collapse_visual_fences, is_text_at
       else if (run?.[2] === "changes") kept = { ...body, cwd: execution_cwds.get(Number(run[1])) };
       responses[path] = strip(share_clean(without_runs(kept), attachments));
     }
+    if (attachments) delivery_sources.set(responses, share_delivery_executions(raw, room_id));
     return responses;
   }
 
@@ -467,19 +472,53 @@ function create_share_core({ t, display_name, collapse_visual_fences, is_text_at
       batch => keep(`${base}/executions/changes?ids=${batch.join(",")}`).catch(() => null));
     return runs.size;
   }
+  /** Read both execution windows, preferring known final lists to missing lists. */
+  function share_delivery_executions(raw, room_id) {
+    const index = new Map();
+    const base = `/api/rooms/${room_id}`;
+    for (const [path, body] of Object.entries(raw)) {
+      if (!path.startsWith(base + "/messages?")) continue;
+      for (const run of body.cards?.executions || []) add(run);
+    }
+    for (const run of raw[base]?.free?.executions || []) add(run);
+    return index;
+
+    function add(run) {
+      const { id, created_at, finished_at, delivered_files } = run;
+      index.set(id, { created_at, finished_at, delivered_files: delivered_files ?? index.get(id)?.delivered_files });
+    }
+  }
+
+  /** Remove live metadata even for callers that supply an unclean snapshot directly. */
+  function share_drop_delivery_metadata(value) {
+    if (!value || typeof value !== "object") return;
+    if (!Array.isArray(value)) delete value.delivered_files;
+    for (const child of Object.values(value)) share_drop_delivery_metadata(child);
+  }
+
   async function share_find_delivered(responses, room_id, folders, stat) {
     const delivered = new Map();
-    const executions = responses[`/api/rooms/${room_id}`]?.free?.executions || [];
-    const started = new Map(executions.map(execution => [execution.id, execution.created_at]));
+    const by_execution = delivery_sources.get(responses) || share_delivery_executions(responses, room_id);
+    share_drop_delivery_metadata(responses);
     const roots = folders.filter(Boolean).length || 1;
     const candidates = [], locations = new Map();
     for (const [path, body] of Object.entries(responses)) {
       if (!/\/messages\?/.test(path)) continue;
       for (const message of body.messages || []) {
-        if (!started.has(message.execution_id)) continue;
-        for (const named of share_named_paths(message.text)) {
+        const execution = by_execution.get(message.execution_id);
+        if (!execution) continue;
+        if (Array.isArray(execution.delivered_files)) {
+          for (const file of execution.delivered_files) {
+            if (Number.isInteger(file.root) && file.root >= 0 && file.root < roots && share_safe_delivery_path(file.path)) {
+              share_add_delivered(delivered, room_id, message, file);
+            }
+          }
+          continue;
+        }
+        if (!execution.finished_at) continue;
+        for (const named of named_deliverable_paths(message.text)) {
           const relative = named.replaceAll("\\", "/").replace(/^\.\//, "");
-          if (/^([a-z]:)?\//i.test(relative) || relative.split("/").includes("..")) continue;
+          if (!share_safe_delivery_path(relative)) continue;
           // An answer attaching a file of the same name shows only the attachment, as in the room (user 2026-11-22).
           const name = relative.split("/").at(-1).toLowerCase();
           if ((message.attachments || []).some(file => String(file.file_name).toLowerCase() === name)) continue;
@@ -489,7 +528,7 @@ function create_share_core({ t, display_name, collapse_visual_fences, is_text_at
             locations.set(key, { root, path: relative });
             keys.push(key);
           }
-          candidates.push({ message, relative, keys });
+          candidates.push({ message, execution, keys });
         }
       }
     }
@@ -497,17 +536,30 @@ function create_share_core({ t, display_name, collapse_visual_fences, is_text_at
     const items = [...locations.values()];
     const stats = await stat(items);
     const by_location = new Map([...locations.keys()].map((key, index) => [key, stats[index]]));
-    for (const { message, relative, keys } of candidates) {
-      const key = keys.find(key => by_location.get(key)?.kind === "file" && Date.parse(by_location.get(key).modified_at) >= started.get(message.execution_id) * 1000);
-      if (!key) continue;
-      const file_name = relative.split("/").at(-1);
-      if (message.attachments?.some(file => file.file_name.toLowerCase() === file_name.toLowerCase())) continue;
-      const file = { room_id, id: `delivered-${message.id}-${delivered.size}`, file_name, size: by_location.get(key).size,
-        content_type: share_site_file(relative).site_type || "application/octet-stream" };
-      message.attachments = [...message.attachments || [], file];
-      delivered.set(share_file_route(file), locations.get(key));
+    for (const { message, execution, keys } of candidates) {
+      const key = keys.find(key => {
+        const entry = by_location.get(key);
+        const modified = Date.parse(entry?.modified_at);
+        return entry?.kind === "file" && modified >= execution.created_at * 1000
+          && modified <= (execution.finished_at + DELIVERED_GRACE_SECONDS) * 1000;
+      });
+      if (key) share_add_delivered(delivered, room_id, message, { ...locations.get(key), size: by_location.get(key).size });
     }
     return delivered;
+  }
+
+  function share_safe_delivery_path(path) {
+    return typeof path === "string" && !/[\\:\0]/.test(path)
+      && path.split("/").every(part => part && part !== "." && part !== "..");
+  }
+
+  function share_add_delivered(delivered, room_id, message, { root, path, size }) {
+    const file_name = path.split("/").at(-1);
+    if (message.attachments?.some(file => String(file.file_name).toLowerCase() === file_name.toLowerCase())) return;
+    const file = { room_id, id: `delivered-${message.id}-${delivered.size}`, file_name, size,
+      content_type: share_site_file(path).site_type || "application/octet-stream" };
+    message.attachments = [...message.attachments || [], file];
+    delivered.set(share_file_route(file), { root, path });
   }
   async function share_scan_files(files, read) {
     const candidates = files.filter(file => is_text_attachment(file) && !SHARE_PACKED_TEXT.test(file.file_name) && file.size <= SHARE_SCAN_BYTES);
@@ -519,7 +571,7 @@ function create_share_core({ t, display_name, collapse_visual_fences, is_text_at
     const extra = scanned.filter(item => item.texts), unread = scanned.filter(item => !item.texts);
     return [...share_sensitive_spots({}, extra), ...unread];
   }
-  return { share_path, share_clean, share_parallel, share_batch, share_strings, share_sensitive_spots, share_files, share_file_route, share_site_file, share_carried_files, share_file_kind, share_file_kinds, share_responses, share_named_paths, share_folder_pattern, share_payload, share_plain, share_card, share_card_materials_info, share_collect_reads, share_find_delivered, share_scan_files };
+  return { share_path, share_clean, share_parallel, share_batch, share_strings, share_sensitive_spots, share_files, share_file_route, share_site_file, share_carried_files, share_file_kind, share_file_kinds, share_responses, share_named_paths: named_deliverable_paths, share_folder_pattern, share_payload, share_plain, share_card, share_card_materials_info, share_collect_reads, share_find_delivered, share_scan_files };
 }
 // END generated share core
 var { share_path, share_clean, share_parallel, share_batch, share_strings, share_sensitive_spots, share_files, share_file_route, share_site_file, share_carried_files, share_file_kind, share_file_kinds, share_responses, share_named_paths, share_folder_pattern, share_payload, share_plain, share_card, share_card_materials_info, share_collect_reads, share_find_delivered, share_scan_files } = create_share_core({ t, display_name: name => display_name(name),
@@ -648,7 +700,7 @@ const RELAY_CIPHER_INFO = "codiscuss-relay-v1";
 // The rooms kept on the paired computer are read and written through its relay connection; only room routes go there.
 const RELAY_PROTOCOL = "codiscuss-relay";
 const RELAY_PING_MS = 25000;
-const ROOM_RELAY_PATH = /^\/api\/(rooms|folders|revisions|sites|analytics|search|quota-usage|quota-pins)(\/|\?|$)/;
+const ROOM_RELAY_PATH = /^\/api\/(rooms|folders|revisions|sites|analytics|search|quota-usage|quota-pins|quota-plans)(\/|\?|$)/;
 // One part is base64-encoded, encrypted and base64-encoded again (about 16/9 of its size), and the sealed request
 // must stay inside the hosted site's 512 KiB request limit (backend/worker.mjs MAX_BODY_BYTES). Parts stay small enough
 // for a slow phone network to carry one well inside its wait: 256 KiB parts took 3.4 s each on a phone, and one that ran
@@ -766,6 +818,7 @@ const state = { attachment_limit_mib: 20, object_storage: false, rooms: [], fold
   named_followup: false, create_discussion: false, create_goal: null,
   archive_view: false, directory_sort: "manual", management: null, dragged_room: null, folder_moves: new Map(), folder_version: 0,
   reply_to: null, tab: "discussion", refresh_version: 0, context_dirty: false, topic_dirty: false,
+  context_edit_version: 0, topic_edit_version: 0,
   snapshot_id: 0, pending_room: null, toast_timer: null, queued_taken: 0, composer_restored: 0,
   // When live room data stopped (page hidden, connection lost); null while it is current. Silence is judged only up to here.
   observed_until: null,
@@ -795,6 +848,8 @@ const room_views = new Map();
 // Member settings read for a new room before it opens, used once by its first load_room_models.
 const preloaded_room_models = new Map();
 const recent_room_models = new Map();
+const room_config_versions = new Map();
+const room_config_version = room_id => room_config_versions.get(room_id) || 0;
 const ROOM_MODELS_FRESH_MS = 30000;
 // How long a new room's placeholder waits for the room's content before opening it anyway.
 const ROOM_PRELOAD_LIMIT_MS = 4000;
@@ -882,8 +937,8 @@ state.directory_version = 0;
 state.navigation_version = 0;
 state.admin = { loaded: false, local: false, registered: false, setup_available: false, logged_in: false, profile: null, identity_version: 0 };
 // needs: "" | "pairing" | "renew"; pairing_code arrives from a scanned link (#pair=CODE); prompt waits for the user's tap.
-state.device = { id: "", needs: "", pairing_code: "", pairing_fp: "", pairing_machine: "", prompt: null };
-state.launch = { available: false, remote: false, relay: null, connect_command: "", computer_version: "", profiles: {}, projects: [], presets: [], project_presets: [], create_project_roots: [], builtin_presets: [], hidden_builtins: [], skilled_presets: [], skilled_project_presets: [], workflows: [], project_workflows: [], project_roots: [], description_templates: {}, workspace: {}, scheduler: {}, create_preferences: {}, storage: null, storage_loading: false, storage_error: "", storage_read_at: 0, storage_cleaning: [], error: "", recoveries: [] };
+state.device = { id: "", needs: "", pairing_code: "", pairing_fp: "", pairing_machine: "", list: null, prompt: null };
+state.launch = { available: false, remote: false, local_open: false, relay: null, connect_command: "", computer_version: "", profiles: {}, projects: [], presets: [], project_presets: [], create_project_roots: [], builtin_presets: [], hidden_builtins: [], skilled_presets: [], skilled_project_presets: [], workflows: [], project_workflows: [], project_roots: [], description_templates: {}, workspace: {}, scheduler: {}, create_preferences: {}, storage: null, storage_loading: false, storage_error: "", storage_read_at: 0, storage_cleaning: [], error: "", recoveries: [] };
 state.create_host_workflows = false;
 state.create_host_permissions = null;
 // Mirrors DEFAULT_API_MAX_REQUESTS in runner/adapters/profiles.mjs; this classic script cannot import it.
@@ -892,6 +947,11 @@ state.create_api_max_requests = DEFAULT_API_MAX_REQUESTS;
 // Whether the new room lets its members draw with this computer's image service; chosen per room, never remembered.
 state.create_image_generation = false;
 let create_preferences_pending = {}, create_preferences_saving = null, create_preferences_version = 0;
+let active_room_template_id = "", create_template_folder = null, room_templates_version = 0;
+const template_writes = new Map();
+const template_overlays = new Set();
+let create_form_epoch = 0, create_form_edited = false;
+Object.assign(state.launch, { room_templates: [], default_room_template_id: "" });
 let participant_choices_pending = {}, participant_choices_saving = null;
 const PLATFORM_CLIENTS = { Claude: [{ value: "claude", label: "Claude Code CLI" }],
   Codex: [{ value: "codex_cli", label: "Codex CLI" }, { value: "codex", label: "Codex App" }],
@@ -966,7 +1026,9 @@ const offline_notices = new Map();
 
 /** Remember an outage until this computer answers another relay request. */
 function offline_error(machine) {
-  const message = t('电脑「{value1}」不在线，请确认它开机并运行 codiscuss', { value1: machine.name });
+  // Before pairing, the computer's key comes from an anonymous read that leaves out its name.
+  const message = machine.name ? t('电脑「{value1}」不在线，请确认它开机并运行 codiscuss', { value1: machine.name })
+    : t('这台电脑不在线，请确认它开机并运行 codiscuss');
   if (!offline_notices.has(machine.id)) offline_notices.set(machine.id, { message, shown: false });
   return Object.assign(new Error(message), { offline: true });
 }
@@ -974,7 +1036,9 @@ function offline_error(machine) {
 function relay_recovered(machine) {
   const outage = offline_notices.get(machine.id);
   offline_notices.delete(machine.id);
-  if (outage?.shown) notify("info", t('电脑「{name}」已恢复连接', { name: machine.name }), { id: `offline:${machine.id}` });
+  if (!outage?.shown) return;
+  const message = machine.name ? t('电脑「{name}」已恢复连接', { name: machine.name }) : t('这台电脑已恢复连接');
+  notify("info", message, { id: `offline:${machine.id}` });
 }
 
 /** Show a transient notice in the channel's toaster; level is "error", "warning", or "info". */
@@ -1012,6 +1076,38 @@ async function save_quota_pins(pins) {
   }
 }
 
+const quota_plan_writes = new Map();
+const quota_plan_saved_at = new Map();
+
+/** Show an account's selection immediately; serialize only writes to that same account. */
+function save_quota_plan(account, plan) {
+  const previous = quota_plan_writes.get(account);
+  const write = { plan };
+  write.done = (previous?.done || Promise.resolve()).then(async () => {
+    try {
+      await request_json("/api/quota-plans", { account, plan });
+      state.quota_plans = { ...state.quota_plans, [account]: plan };
+      quota_plan_saved_at.set(account, state.rooms_read_seq || 0);
+    } catch {
+      if (quota_plan_writes.get(account) === write) notify("error", t("订阅套餐未能保存"));
+    } finally {
+      if (quota_plan_writes.get(account) === write) quota_plan_writes.delete(account);
+      publish_view();
+    }
+  });
+  quota_plan_writes.set(account, write);
+  publish_view();
+}
+
+function set_quota_plans(plans, read_seq) {
+  const next = { ...plans };
+  for (const [account, saved_at] of quota_plan_saved_at) {
+    if (plans && read_seq <= saved_at) next[account] = state.quota_plans[account];
+    else quota_plan_saved_at.delete(account);
+  }
+  state.quota_plans = next;
+}
+
 function notify_failure(error, message) {
   notify("error", message);
   error.notified = true;
@@ -1040,7 +1136,7 @@ function take_prefetch(path) {
 }
 
 /** Request JSON from the local or remotely hosted discussion service. */
-async function request_json(path, payload, access_token, trace, recording = null) {
+async function request_json(path, payload, access_token, trace, recording = null, { source_token } = {}) {
   // Only backend-owned fields with explicit templates are localized; original objects and user content stay intact.
   function localize(value) {
     if (Array.isArray(value)) return value.map(localize);
@@ -1073,8 +1169,8 @@ async function request_json(path, payload, access_token, trace, recording = null
   };
   if (computer_rooms_only() && ROOM_RELAY_PATH.test(path)) {
     if (!state.remote_rooms) throw Object.assign(new Error(COMPUTER_UNREACHABLE), { preflight: true });
-    const early = payload === undefined && !recording && take_prefetch(path);
-    const answer = await (early || relay_room_request(path, payload, cached?.etag, trace));
+    const early = payload === undefined && !recording && !access_token && take_prefetch(path);
+    const answer = await (early || relay_room_request(path, payload, cached?.etag, trace, access_token));
     if (early && trace && answer.timing) {
       Object.assign(trace, answer.timing);
       trace.log("started", 0);
@@ -1090,6 +1186,7 @@ async function request_json(path, payload, access_token, trace, recording = null
   const target_room = path.match(/^\/api\/rooms\/([^/?]+)/)?.[1];
   const token = access_token || (target_room ? localStorage.getItem(`discuss-access:${target_room}`) : null);
   options.headers = token ? { "X-Discussion-Token": token } : {};
+  if (source_token) options.headers["X-Source-Discussion-Token"] = source_token;
   if (cached) options.headers["If-None-Match"] = cached.etag;
   // The online website has no accounts: a paired device signs its requests with its own non-exportable key.
   if ((state.admin.devices || paired_record()) && /^\/api\/(machines|admin\/profile|admin$)/.test(path)) {
@@ -1991,7 +2088,7 @@ async function rename_folder({ id, name, directories }) {
   const folder = state.folders.find(item => item.id === id);
   if (!folder || folder.pending || !name.trim()) return;
   const display = (value, paths) => { state.folders = state.folders.map(item => item.id === id ? { ...item, name: value, directories: paths } : item); };
-  return update_directory({ key: `folder-name:${id}`, label: t('文件夹「{value1}」保存', { value1: folder.name }),
+  return update_directory({ key: `folder-name:${id}`, label: t('文件夹「{value1}」保存', { value1: folder_display(folder).display_name }),
     apply: () => display(name.trim(), directories), rollback: () => display(folder.name, folder.directories),
     save: () => request_json(`/api/folders/${encodeURIComponent(id)}/rename`, { name: name.trim(), directories }),
     commit: saved => display(saved.name, saved.directories) });
@@ -2009,7 +2106,7 @@ async function delete_folder(id) {
   members.forEach(room_id => state.folder_moves.set(room_id, null));
   state.folder_version++;
   try {
-    return await update_directory({ key: "folder-order", removed_folder: id, label: t('文件夹「{value1}」移除', { value1: folder.name }),
+    return await update_directory({ key: "folder-order", removed_folder: id, label: t('文件夹「{value1}」移除', { value1: folder_display(folder).display_name }),
       apply: () => {
         state.folders = state.folders.filter(item => item.id !== id);
         if (position != null) {
@@ -2038,9 +2135,13 @@ function set_folder_directory(directory) {
 }
 
 /** Include the virtual group in ordering while keeping its room assignment empty. */
+function folder_display(folder) {
+  return { ...folder, display_name: folder.system_kind === "moss" && folder.name === "MOSS 委托" ? t("MOSS 委托") : folder.name };
+}
+
 function ordered_folders() {
-  const groups = state.folders.map((folder) => ({ ...folder, order_id: folder.id }));
-  groups.splice(state.uncategorized_position ?? groups.length, 0, { id: "", order_id: "__uncategorized__", name: t('未归类') });
+  const groups = state.folders.map((folder) => ({ ...folder_display(folder), order_id: folder.id }));
+  groups.splice(state.uncategorized_position ?? groups.length, 0, { id: "", order_id: "__uncategorized__", name: t('未归类'), display_name: t('未归类') });
   return groups;
 }
 
@@ -2403,15 +2504,16 @@ function reset_background_reads() {
 function sync_background_rooms(rooms) {
   const { marks, read_at, queue } = background_reads;
   const now = Date.now();
+  const mark_for = room => `${room.latest_id}:${Boolean(room.running)}:${room.revision ?? 0}`;
   const wanted = rooms.filter((room) => {
     if (room.id === state.room?.id) return false;
-    const mark = `${room.latest_id}:${Boolean(room.running)}`;
+    const mark = mark_for(room);
     const known = marks.get(room.id);
     if (known === undefined && !room.running) { marks.set(room.id, mark); return false; }
     return known !== mark || (room.running && now - (read_at.get(room.id) || 0) >= BACKGROUND_PROGRESS_INTERVAL_MS);
   });
   wanted.sort((first, second) => second.latest_id - first.latest_id);
-  for (const room of wanted.slice(0, BACKGROUND_ROOM_LIMIT)) queue.set(room.id, `${room.latest_id}:${Boolean(room.running)}`);
+  for (const room of wanted.slice(0, BACKGROUND_ROOM_LIMIT)) queue.set(room.id, mark_for(room));
   return run_background_reads();
 }
 
@@ -2439,8 +2541,9 @@ async function read_background_room(room_id, mark) {
     cache_room_entry(room_views, room_id, room);
     background_reads.marks.set(room_id, mark);
     if (state.launch.available && !recent_room_models.has(room_id) && !preloaded_room_models.has(room_id)) {
+      const version = room_config_version(room_id);
       const models = await local_launch_request("room-models", { room_id, quick: true });
-      if (wanted() && models.room_id === room_id) {
+      if (wanted() && models.room_id === room_id && version === room_config_version(room_id)) {
         cache_room_entry(recent_room_models, room_id, { ...room_models_fields(models), room_id, revision: "", loading: false });
       }
     }
@@ -2456,8 +2559,16 @@ function cached_message_history(room_id) {
   return message_history_for(message_history_key(room_id));
 }
 
+/** A known empty transcript can render immediately while the first read checks for new messages. */
+function seed_empty_history(room) {
+  if (room?.message_count === 0 && !cached_message_history(room.id)) {
+    return cache_message_history(message_history_key(room.id), { messages: [] });
+  }
+  return null;
+}
+
 /** Publish room details and history together, independently of the directory read. */
-async function refresh_room_content(room_id, version, versions) {
+async function refresh_room_content(room_id, version, versions, quiet_history = false) {
   const current = () => version === state.refresh_version && state.room?.id === room_id;
   const traces = [];
   const start_trace = ROOM_TIMING_ENABLED ? route => {
@@ -2502,8 +2613,10 @@ async function refresh_room_content(room_id, version, versions) {
     // relay blip put a full-width error under the cards every few minutes).
     if (current()) {
       state.messages_loading = false;
-      if (!state.messages.length) state.messages_failure = error.message;
-      else set_connection(false);
+      if (!quiet_history) {
+        if (!state.messages.length) state.messages_failure = error.message;
+        else set_connection(false);
+      }
       publish_view();
     }
     throw error;
@@ -2524,8 +2637,9 @@ function apply_room_read(room, versions, confirmed_members, receipts) {
 }
 
 /** Refresh a room with version guards so slower requests cannot change the active view. */
-async function refresh_room({ room: read_room = true } = {}) {
+async function refresh_room({ room: read_room = true, quiet_history = false } = {}) {
   if (state.dragged_room) return;
+  const rooms_read_seq = state.rooms_read_seq = (state.rooms_read_seq || 0) + 1;
   if (computer_rooms_only() && !state.remote_rooms) {
     state.rooms = [];
     set_folder_directory({});
@@ -2533,7 +2647,7 @@ async function refresh_room({ room: read_room = true } = {}) {
     set_connection(true);
     return;
   }
-  const version = ++state.refresh_version;
+  const version = read_room ? ++state.refresh_version : state.refresh_version;
   const folder_version = state.folder_version;
   const archive_version = state.archive_version;
   const directory_version = state.directory_version;
@@ -2543,47 +2657,55 @@ async function refresh_room({ room: read_room = true } = {}) {
   const directory_read = request_json("/api/rooms");
   // A room being destroyed is gone from the website; its open conversation stays as it was until it dissolves.
   const reading = state.room && read_room && !state.destroying.has(room_id) ? room_id : null;
-  const content_read = reading ? refresh_room_content(room_id, version, { folder: folder_version, archive: archive_version, directory: directory_version }) : null;
+  const content_read = reading ? refresh_room_content(room_id, version, { folder: folder_version, archive: archive_version, directory: directory_version }, quiet_history) : null;
   // A room removed meanwhile answers 404; the directory decides what is shown, so such answers may go unread.
   content_read?.catch(() => {});
   if (reading) live_updates.refreshed_at = Date.now();
   const directory = await directory_read;
-  if (version !== state.refresh_version) return;
-  state.attachment_limit_mib = directory.attachment_limit_mib || 20; // Older sites enforce 20 MiB.
-  state.object_storage = directory.object_storage_enabled === true;
-  // 0 keeps files until someone deletes them; an older site without the field set no threshold below the limit.
-  state.object_retention_days = Number.isInteger(directory.object_storage_retention_days) ? directory.object_storage_retention_days : 0;
-  state.object_threshold_mib = Number(directory.object_storage_threshold_mib) || state.attachment_limit_mib;
-  sync_background_rooms(directory.rooms);
-  announce_idle_rooms(directory.rooms);
-  if (!state.directory_pending.size && directory_version === state.directory_version) {
-    const previous = state.rooms;
-    state.rooms = with_destroying(directory.rooms.map((room) => merge_room_folder(room, folder_version, archive_version, directory_version)));
-    confirm_share_directory(directory.rooms, links_at_read);
-    if (directory.destructions) announce_auto_destroyed(previous, state.rooms, directory.destructions);
-    set_folder_directory(directory);
-  }
-  if (directory.destructions) state.destructions = directory.destructions;
-  // Account quotas this site keeps, shared by every room: the new-room cards show them for each software.
-  if (directory.quotas) state.quotas = directory.quotas;
-  // Which account lines stay under the message box, one setting for the whole site; a save in flight is not overwritten.
-  if ("quota_pins" in directory && !state.quota_pins_saving) state.quota_pins = directory.quota_pins;
-  settle_destructions();
-  warn_expiring_rooms();
-  render_rooms();
-  publish_view();
-  if (directory.last_room !== undefined && !state.room) state.last_room = directory.last_room;
-  // A room being destroyed leaves on its own once it has dissolved; a refresh meanwhile does not switch away under it.
-  if (state.room && !state.rooms.some((item) => item.id === state.room.id) && !state.destroying.has(state.room.id)) return select_room(visible_rooms()[0]?.id);
-  if (!state.room || !read_room) {
-    if (!state.room && !state.welcome) {
-      const room_id = opening_room();
-      if (room_id) return select_room(room_id);
+  if (rooms_read_seq === state.rooms_read_seq) {
+    state.attachment_limit_mib = directory.attachment_limit_mib || 20; // Older sites enforce 20 MiB.
+    state.object_storage = directory.object_storage_enabled === true;
+    // 0 keeps files until someone deletes them; an older site without the field set no threshold below the limit.
+    state.object_retention_days = Number.isInteger(directory.object_storage_retention_days) ? directory.object_storage_retention_days : 0;
+    state.object_threshold_mib = Number(directory.object_storage_threshold_mib) || state.attachment_limit_mib;
+    sync_background_rooms(directory.rooms);
+    announce_idle_rooms(directory.rooms);
+    if (!state.directory_pending.size && directory_version === state.directory_version) {
+      const previous = state.rooms;
+      state.rooms = with_destroying(directory.rooms.map((room) => ({ ...merge_room_folder(room, folder_version, archive_version, directory_version), _read_seq: rooms_read_seq })));
+      confirm_share_directory(directory.rooms, links_at_read);
+      if (directory.destructions) announce_auto_destroyed(previous, state.rooms, directory.destructions);
+      set_folder_directory(directory);
     }
+    if (directory.destructions) state.destructions = directory.destructions;
+    // Account quotas this site keeps, shared by every room: the new-room cards show them for each software.
+    if (directory.quotas) state.quotas = directory.quotas;
+    // Which account lines stay under the message box, one setting for the whole site; a save in flight is not overwritten.
+    if ("quota_pins" in directory && !state.quota_pins_saving) state.quota_pins = directory.quota_pins;
+    if ("quota_plans" in directory) {
+      state.can_set_quota_plan = directory.quota_plans != null;
+      set_quota_plans(directory.quota_plans, rooms_read_seq);
+    }
+    settle_destructions();
+    warn_expiring_rooms();
     render_rooms();
-    set_connection(true);
+    publish_view();
+    if (directory.last_room !== undefined && !state.room) state.last_room = directory.last_room;
+    // A room being destroyed leaves on its own once it has dissolved; a refresh meanwhile does not switch away under it.
+    if (state.room && !state.rooms.some((item) => item.id === state.room.id) && !state.destroying.has(state.room.id)) return select_room(visible_rooms()[0]?.id);
+    if (!state.room || !read_room) {
+      if (!state.room && !state.welcome) {
+        const room_id = opening_room();
+        if (room_id) return select_room(room_id);
+      }
+      render_rooms();
+      set_connection(true);
+      return;
+    }
+  } else if (!reading) {
     return;
   }
+  if (!reading || version !== state.refresh_version) return;
   await content_read;
   if (version !== state.refresh_version || state.room?.id !== room_id) return;
   render_rooms();
@@ -2689,6 +2811,8 @@ async function select_room(room_id) {
   state.card_kinds = [];
   state.context_dirty = false;
   state.topic_dirty = false;
+  state.context_edit_version++;
+  state.topic_edit_version++;
   clear_attachment_drafts();
   for (const stashed of state.stashed_drafts) release_files(stashed.drafts);
   state.stashed_drafts = [];
@@ -2723,7 +2847,7 @@ async function select_room(room_id) {
     element("message-count").textContent = "0";
     element("latest-id").textContent = "#0";
   }
-  const cached_history = cached && cached_message_history(room_id);
+  const cached_history = state.room && (cached_message_history(room_id) || seed_empty_history(state.room));
   state.messages_loading = Boolean(state.room) && !cached_history;
   state.messages_failure = "";
   render_rooms();
@@ -2731,9 +2855,14 @@ async function select_room(room_id) {
   if (preloaded_room_models.has(room_id)) load_room_models();
   if (cached_history) render_messages(cached_history);
   publish_view();
-  const reading = state.opening = refresh_room();
+  const reading = state.opening = refresh_room({ quiet_history: Boolean(cached_history) });
   try { await reading; }
-  catch (error) { if (state.room?.id === room_id && !state.messages.length) state.messages_failure = error.message; throw error; }
+  catch (error) {
+    if (!cached_history) {
+      if (state.room?.id === room_id && !state.messages.length) state.messages_failure = error.message;
+      throw error;
+    }
+  }
   finally {
     const opened = state.opening === reading;
     if (opened) state.opening = null;
@@ -2873,17 +3002,29 @@ function mentioned(text, name) {
 
 /** Clear this room's text, project and roster, then restore the user's last reusable choices. */
 function reset_create_form(folder = null) {
+  create_form_epoch++;
+  create_form_edited = false;
+  create_template_folder = folder;
+  restore_create_defaults();
+  return refresh_create_preferences();
+}
+
+/** Refill an untouched form from the current library and remembered choices. */
+function restore_create_defaults() {
+  active_room_template_id = "";
   element("room-form").reset();
   render_expert_inputs("new-expert-modes", default_experts());
   render_host_options("new-room-host", [], "");
-  state.launch.workspace = folder_workspace(folder);
+  state.launch.workspace = folder_workspace(create_template_folder);
   state.create_goal = null;
-  apply_create_preferences();
   state.launch.profiles = JSON.parse(JSON.stringify(state.launch.saved_profiles || {}));
   Object.values(state.launch.profiles).forEach(fill_api_key);
-  render_launch_settings();
+  state.create_relay_rounds = state.launch.create_preferences?.relay_rounds ?? 0;
+  if (!apply_room_template(room_template_view().default_id, { automatic: true })) {
+    apply_create_preferences();
+    render_launch_settings();
+  }
   publish_view();
-  return refresh_create_preferences();
 }
 
 /** A room created in a folder starts in the folder's project paths: the first is its main directory, the rest its other
@@ -2895,11 +3036,11 @@ function folder_workspace(folder) {
 }
 
 /** Restore choices without touching the new room's title, project, members, host or goal text. */
-function apply_create_preferences() {
-  const preferences = state.launch.create_preferences || {};
+function apply_create_preferences(preferences = state.launch.create_preferences || {}, templated = false) {
   const scheduler = preferences.scheduler;
   const base_url = state.launch.scheduler_providers?.[scheduler?.provider]?.base_url;
-  state.launch.scheduler = scheduler ? { ...scheduler, api_key_ref: state.launch.api_keys?.[base_url] || "" } : default_scheduler();
+  state.launch.scheduler = scheduler ? { ...scheduler, api_key_ref: state.launch.api_keys?.[base_url] || "" }
+    : templated ? { enabled: false, provider: "", model: "", api_key_ref: "" } : default_scheduler();
   state.named_followup = preferences.named_followup ?? false;
   state.create_discussion = preferences.drive === "discussion";
   state.create_goal = preferences.drive === "goal" ? { objective: state.create_goal?.objective || "",
@@ -2909,10 +3050,11 @@ function apply_create_preferences() {
   state.create_host_workflows = preferences.host_workflows ?? false;
   state.create_host_permissions = preferences.host_permissions ?? null;
   state.create_api_max_requests = preferences.api_max_requests ?? DEFAULT_API_MAX_REQUESTS;
-  state.create_relay_rounds = preferences.relay_rounds ?? 0;
+  state.create_image_generation = preferences.image_generation ?? false;
+  if (!templated) state.create_relay_rounds = preferences.relay_rounds ?? 0;
   for (const field of ["max_rounds", "max_minutes"]) {
     const control = element(`new-room-limit-${field}`);
-    if (control && preferences[field] !== undefined) control.value = String(preferences[field]);
+    if (control && (templated || preferences[field] !== undefined)) control.value = String(preferences[field] ?? 0);
   }
 }
 
@@ -2926,6 +3068,12 @@ function write_create_preferences(patch, { persisted = false } = {}) {
   create_preferences_version++;
   flush_create_preferences();
   publish_view();
+}
+
+function write_form_preferences(patch) {
+  create_form_edited = true;
+  if (active_room_template_id || room_template_view().default_id) publish_view();
+  else write_create_preferences(patch);
 }
 
 /** Serialize preference patches so a slower earlier save cannot overwrite the latest operation. */
@@ -2949,18 +3097,187 @@ function flush_create_preferences() {
 async function refresh_create_preferences() {
   if (!state.launch.available) return;
   const version = create_preferences_version;
+  const template_version = room_templates_version;
+  const epoch = create_form_epoch;
   await flush_create_preferences();
   try {
     const settings = await local_launch_request("settings");
-    if (version !== create_preferences_version) return;
+    if (epoch !== create_form_epoch) return;
+    const template_changed = template_version === room_templates_version && read_room_template_settings(settings);
     for (const field of ["api_keys", "scheduler_providers", "workflows"]) {
       if (settings[field] !== undefined) state.launch[field] = settings[field];
     }
-    state.launch.create_preferences = { ...settings.create_preferences, ...create_preferences_pending };
-    apply_create_preferences();
+    if (version === create_preferences_version) state.launch.create_preferences = { ...settings.create_preferences, ...create_preferences_pending };
+    if (!create_form_edited && (template_changed || !active_room_template_id)) restore_create_defaults();
     publish_view();
   } catch (error) { notify("error", t('建房偏好未读取：{value1}', { value1: error.message })); }
 }
+
+/** Cache the library from the same settings response as the rest of the creation form. */
+function read_room_template_settings(settings) {
+  if (!Array.isArray(settings.room_templates)) return false;
+  state.launch.room_templates = settings.room_templates;
+  state.launch.default_room_template_id = settings.default_room_template_id || "";
+  return true;
+}
+
+/** Apply saved choices to the draft only. A template without directories leaves the workspace alone. */
+function apply_room_template(id, { automatic = false } = {}) {
+  const template = room_template_view().templates.find(item => item.id === id);
+  if (!template) return false;
+  const edited = create_form_edited || !automatic;
+  active_room_template_id = id;
+  const folder = folder_workspace(create_template_folder);
+  if (folder.cwd) state.launch.workspace = folder;
+  else if (template.include_directories) state.launch.workspace = { cwd: template.cwd || "", extra_directories: structuredClone(template.extra_directories || []) };
+  state.launch.profiles = structuredClone(state.launch.saved_profiles || {});
+  const roster = {};
+  for (const member of template.members) {
+    const { name, mode, preset_key: source, ...choice } = member;
+    roster[name] = mode;
+    delete preset_origins[name];
+    delete label_drafts[name];
+    delete description_drafts[name];
+    if (mode !== "cli") continue;
+    const platform = platform_of(name);
+    if (!state.launch.profiles[platform]?.adapter) default_launch_entry(platform);
+    const preset = source && [...expert_presets(), ...(state.launch.project_presets || [])].find(item => preset_key(item) === source);
+    if (preset) apply_expert_preset(name, preset);
+    const base = (preset ? state.launch.profiles[name] : state.launch.profiles[platform]) || {};
+    const profile = { ...base, ...choice };
+    for (const key of ["session_id", "source_thread_id", "cwd", "project_name", "project_id"]) delete profile[key];
+    fill_api_key(profile);
+    state.launch.profiles[name] = profile;
+  }
+  render_expert_inputs("new-expert-modes", roster);
+  render_host_options("new-room-host", Object.keys(roster).filter(name => roster[name] === "cli"), template.host);
+  apply_create_preferences(structuredClone(template), true);
+  render_launch_settings();
+  create_form_edited = edited;
+  publish_view();
+  return true;
+}
+
+/** Pick only reusable fields; the template API rejects surprising fields as well. */
+function template_member(name, mode, profile, source) {
+  const member = { name, mode };
+  if (source) member.preset_key = source;
+  for (const key of ["adapter", "model", "effort", "service_tier", "project_access"]) {
+    if (typeof profile?.[key] === "string" && (profile[key] || ["model", "effort", "service_tier"].includes(key))
+      && !(key === "project_access" && profile[key] === "own")) member[key] = profile[key];
+  }
+  return member;
+}
+
+function template_directories(workspace, include_directories) {
+  const cwd = workspace?.cwd || "";
+  const extras = include_directories && cwd ? normalized_extra_directories(workspace.extra_directories)
+    .map(item => typeof item === "string" ? item : { path: item.path, access: item.access }) : [];
+  return include_directories ? { include_directories: true, cwd, extra_directories: extras }
+    : { include_directories: false };
+}
+
+function template_scheduler(choice) {
+  return { enabled: Boolean(choice?.enabled ?? choice?.provider), provider: choice?.provider || "", model: choice?.model || "" };
+}
+
+function template_permissions(permissions) {
+  return permissions ? { host_permissions: { items: [...permissions.items], room_limit: permissions.room_limit ?? 0 } } : {};
+}
+
+/** Synchronously capture the create form, without text, credentials, or session data. */
+function capture_create_template_draft({ include_directories = false } = {}) {
+  const experts = read_expert_inputs("new-expert-modes");
+  const host = element("new-room-host").value;
+  const goal = state.create_goal;
+  return { members: Object.entries(experts).map(([name, mode]) => template_member(name, mode, mode === "cli" ? state.launch.profiles[name] : null, preset_key(preset_origins[name]))),
+    host: experts[host] === "cli" ? host : "", ...template_directories(state.launch.workspace, include_directories),
+    scheduler: template_scheduler(state.launch.scheduler), image_generation: Boolean(state.create_image_generation),
+    drive: goal ? "goal" : state.create_discussion ? "discussion" : "free", ...read_limits("new-room"), named_followup: Boolean(state.named_followup),
+    goal_max_continues: goal?.max_continues ?? 0, goal_max_minutes: goal?.max_minutes ?? 0, goal_idle_seconds: goal?.idle_seconds ?? GOAL_IDLE_SECONDS,
+    host_workflows: Boolean(state.create_host_workflows), ...template_permissions(state.create_host_permissions),
+    chain_rounds: state.create_chain_rounds, api_max_requests: state.create_api_max_requests };
+}
+
+/** Capture current room settings; when the room changes during a read, return no draft. */
+async function capture_room_template_draft({ include_directories = false, room_id = "" } = {}) {
+  const room = state.room;
+  if (!room || (room_id && room_id !== room.id)) return null;
+  const models = state.launch.room_models;
+  const snapshot = models?.room_id === room.id && (models.participants || models.registered === false) ? models
+    : state.launch.available ? await local_launch_request("room-models", { room_id: room.id, quick: true }) : null;
+  if (!snapshot || snapshot.registered === false || state.room?.id !== room.id) return null;
+  const current = state.room;
+  const latest = shown_launch().room_models;
+  const profiles = latest?.room_id === room.id ? latest.participants || snapshot.participants : snapshot.participants;
+  const members = (current.free?.members || current.members || []).filter(item => item.status !== "removed" && ["runner", "manual"].includes(item.access))
+    .map(item => template_member(item.name, item.access === "runner" ? "cli" : "manual", profiles?.[item.name]));
+  const goal = current.goal_state?.goal;
+  const drive = ["active", "paused"].includes(goal?.status) ? "goal"
+    : ["active", "paused"].includes(current.session?.status) ? "discussion" : "free";
+  return { members, host: members.some(item => item.name === current.host && item.mode === "cli") ? current.host : "",
+    ...template_directories({ cwd: snapshot.project_directory, extra_directories: snapshot.extra_directory_entries || snapshot.extra_directories }, include_directories),
+    scheduler: template_scheduler(snapshot.scheduler), image_generation: Boolean(snapshot.image_generation), drive,
+    max_rounds: current.limits?.max_rounds ?? 0, max_minutes: current.limits?.max_minutes ?? 0, named_followup: Boolean(current.named_followup),
+    goal_max_continues: goal?.max_continues ?? 0, goal_max_minutes: goal?.max_minutes ?? 0, goal_idle_seconds: goal?.idle_seconds ?? GOAL_IDLE_SECONDS,
+    host_workflows: Boolean(snapshot.host_workflows), ...template_permissions(snapshot.host_permissions),
+    chain_rounds: current.free?.max_rounds ?? DEFAULT_CHAIN_ROUNDS, api_max_requests: snapshot.api_max_requests ?? DEFAULT_API_MAX_REQUESTS };
+}
+
+/** Keep writes to the same template or default in order without blocking unrelated templates. */
+function write_room_template(input) {
+  const changes_default = typeof input.set_default === "boolean" || ["set-default", "delete"].includes(input.action);
+  const keys = [input.id && `template:${input.id}`, changes_default ? "default" : ""].filter(Boolean);
+  const prior = keys.map(key => template_writes.get(key)).filter(Boolean);
+  if (input.action !== "save" || (input.id && changes_default)) {
+    template_overlays.add(input);
+    publish_view();
+  }
+  const pending = (async () => {
+    try {
+      await Promise.allSettled(prior);
+      const result = await local_launch_request("templates", input);
+      room_templates_version++;
+      const id = result.template?.id || input.id;
+      if (result.template) {
+        const position = state.launch.room_templates.findIndex(item => item.id === id);
+        if (position < 0) state.launch.room_templates.push(result.template);
+        else state.launch.room_templates.splice(position, 1, result.template);
+      } else if (input.action === "delete") {
+        state.launch.room_templates = state.launch.room_templates.filter(item => item.id !== id);
+        if (active_room_template_id === id) active_room_template_id = "";
+      }
+      if (changes_default) state.launch.default_room_template_id = result.default_id;
+      return result;
+    } finally {
+      template_overlays.delete(input);
+      publish_view();
+    }
+  })();
+  for (const key of keys) template_writes.set(key, pending);
+  const clear = () => { for (const key of keys) if (template_writes.get(key) === pending) template_writes.delete(key); };
+  pending.then(clear, clear);
+  return pending;
+}
+
+/** Overlay only in-flight operations, so a refusal cannot undo another template's changes. */
+function room_template_view() {
+  let templates = state.launch.room_templates, default_id = state.launch.default_room_template_id;
+  for (const { action, id, name, set_default } of template_overlays) {
+    if (action === "rename" && typeof name === "string") templates = templates.map(item => item.id === id ? { ...item, name: name.trim() } : item);
+    else if (action === "delete") {
+      templates = templates.filter(item => item.id !== id);
+      if (default_id === id) default_id = "";
+    } else if (action === "set-default" || (action === "save" && set_default === true)) default_id = id;
+    else if (action === "save" && set_default === false && default_id === id) default_id = "";
+  }
+  return { templates, default_id };
+}
+
+const save_room_template = ({ id, name, template, set_default }) => write_room_template({ id, name, template, set_default, action: "save" });
+const rename_room_template = (id, name) => write_room_template({ action: "rename", id, name });
+const delete_room_template = id => write_room_template({ action: "delete", id });
+const set_default_room_template = id => write_room_template({ action: "set-default", id });
 
 /** Persist a member mutation before transmission and reuse its credential after an uncertain response. */
 function prepare_member_request(room_id, operation, member, options = {}) {
@@ -3086,13 +3403,34 @@ function clear_project_presets() {
   publish_view();
 }
 
+const MAX_PRESET_ORDER = 200;
+
+/** Sort presets by the user's saved preset_order while preserving natural order for newly added ones. */
+function sort_presets_by_order(list) {
+  const order = state.launch.create_preferences?.preset_order || [];
+  if (!order.length) return [...list];
+  const rank = item => {
+    const index = order.indexOf(preset_key(item));
+    return index < 0 ? order.length : index;
+  };
+  return [...list].sort((first, second) => rank(first) - rank(second));
+}
+
+/** Save a dragged preset order (global or project keys), keeping presets from other rows in their relative order. */
+function reorder_expert_presets(keys) {
+  const unique = [...new Set((keys || []).filter(Boolean))];
+  if (!unique.length) return;
+  const saved = state.launch.create_preferences?.preset_order || [];
+  write_create_preferences({ preset_order: [...unique, ...saved.filter(key => !unique.includes(key))].slice(0, MAX_PRESET_ORDER) });
+}
+
 /** Project presets for the active context: the room's project experts, or the create form's project presets. */
 function project_presets(room_id = "") {
   if (room_id) {
     const models = state.launch.room_models?.room_id === room_id ? state.launch.room_models : null;
-    return models?.project_experts || [];
+    return sort_presets_by_order(models?.project_experts || []);
   }
-  return state.launch.project_presets || [];
+  return sort_presets_by_order(state.launch.project_presets || []);
 }
 
 /** Whether a preset (global or project) has its own skills directory. */
@@ -3141,10 +3479,12 @@ async function save_presets(input, context = {}) {
 
 // Expert presets: a named instance with its description, prompt and project access, added in one click.
 // The user's own preset replaces a built-in one of the same name.
-/** Every global preset the add row offers: built-in ones first, then the user's. */
+/** Every global preset the add row offers: built-in ones first, then the user's, ordered by preset_order when set. */
 function expert_presets() {
   const own = new Set(state.launch.presets.map(preset => preset.name));
-  return [...state.launch.builtin_presets.filter(preset => !own.has(preset.name)), ...state.launch.presets];
+  const list = [...state.launch.builtin_presets.filter(preset => !own.has(preset.name)), ...state.launch.presets]
+    .map(preset => preset.scope ? preset : { scope: "global", ...preset });
+  return sort_presets_by_order(list);
 }
 
 /** A free instance name from a base: Claude → Claude-2, Codex-review → Codex-review2. */
@@ -3159,7 +3499,7 @@ function unique_instance(base, taken) {
 function apply_expert_preset(name, preset) {
   const { session_id, system_prompt, ...base } = state.launch.profiles[platform_of(name)] || {};
   const profile = { ...structuredClone(base), project_access: full_only_hint(base.adapter) ? "full" : preset.project_access || "read" };
-  for (const field of ["model", "effort", "system_prompt"]) if (Object.hasOwn(preset, field)) profile[field] = preset[field];
+  for (const field of ["model", "effort", "service_tier", "system_prompt"]) if (Object.hasOwn(preset, field)) profile[field] = preset[field];
   if (!preset._from_workflow && preset.scope === "project") {
     profile.preset_scope = "project";
     if (preset.project_id) profile.preset_project_id = preset.project_id;
@@ -3172,6 +3512,7 @@ function apply_expert_preset(name, preset) {
   description_drafts[name] = preset.description || "";
   // A second copy of a preset keeps the number its instance name got: 评审官 → 评审官2.
   if (preset.label) label_drafts[name] = preset.label + name.slice(preset.name.length);
+  else delete label_drafts[name];
   // A workflow's card is built for that workflow alone and never updates a saved preset.
   const is_saved = !preset._from_workflow && (preset.scope === "project" || expert_presets().some(item => item.name === preset.name));
   if (is_saved) {
@@ -3203,8 +3544,10 @@ function preset_origin_info(name) {
 
 /** Rename one card before the room or invitation is submitted; empty goes back to its default name. */
 function write_label_draft(name, text) {
-  if (text) label_drafts[name] = text;
-  else delete label_drafts[name];
+  if (editing_create_launch()) create_form_edited = true;
+  const trimmed = String(text || "").trim();
+  if (trimmed) label_drafts[name] = trimmed;
+  else if (Object.hasOwn(label_drafts, name)) label_drafts[name] = "";
   publish_view();
 }
 
@@ -3243,6 +3586,15 @@ function add_preset_instance(container_id, preset, value) {
   return name;
 }
 
+/** Display name saved when updating a preset in place: honor edits, but drop the auto-numbered suffix of a second copy. */
+function preset_saved_label(name, id, existing) {
+  const saved = existing?.label || "";
+  if (!Object.hasOwn(label_drafts, name)) return saved;
+  const draft = label_drafts[name].trim();
+  const suffix = name.startsWith(id) ? name.slice(id.length) : "";
+  return saved && draft === saved + suffix ? saved : draft;
+}
+
 /** Save one card as a global or project preset, under a new display label or updating its own origin preset. */
 async function save_expert_preset(name, label, options = {}) {
   const profile = state.launch.profiles[name] || {};
@@ -3255,11 +3607,11 @@ async function save_expert_preset(name, label, options = {}) {
     ? (room_id ? project_presets(room_id) : state.launch.project_presets).filter(item => !project_id || item.project_id === project_id)
     : expert_presets();
   const id = label === undefined ? origin?.name || name : preset_identity(name, label, pool);
-  const shown = label === undefined ? (pool.find(item => item.name === id)?.label || label_drafts[name] || "") : label.trim();
+  const shown = label === undefined ? preset_saved_label(name, id, pool.find(item => item.name === id)) : label.trim();
   const preset = { name: id, ...shown && shown !== id ? { label: shown } : {}, description: description_draft(name).trim() };
   // Model and effort are always kept, "" meaning the software's own default, so a card added from the preset never
   // takes whatever the platform's card was last set to.
-  for (const field of ["model", "effort"]) preset[field] = profile[field] || "";
+  for (const field of ["model", "effort", "service_tier"]) preset[field] = profile[field] || "";
   if (Object.hasOwn(profile, "system_prompt") && profile.system_prompt !== "") preset.system_prompt = profile.system_prompt;
   try {
     const payload = { action: "save", scope, ...(project_id ? { project_id } : {}), ...(room_id ? { room_id } : {}),
@@ -3304,6 +3656,11 @@ async function delete_expert_preset(target, options = {}) {
     const payload = { action: "delete", scope, ...(project_id ? { project_id } : {}), ...(room_id ? { room_id } : {}),
       ...(cwd ? { cwd } : {}), ...(spec.id || matched?.id ? { id: spec.id || matched?.id } : {}), name: spec.name };
     await save_presets(payload, { room_id });
+    const removed_key = preset_key({ scope, project_id, name: spec.name });
+    const current_order = state.launch.create_preferences?.preset_order;
+    if (Array.isArray(current_order) && current_order.includes(removed_key)) {
+      write_create_preferences({ preset_order: current_order.filter(key => key !== removed_key) });
+    }
     if (scope === "project" && room_id && state.room?.id === room_id) await reload_room_models().catch(() => {});
     show_toast(t('已删除预设「{value1}」', { value1: shown }));
   } catch (error) { show_toast(t('预设未删除：{value1}', { value1: error.message }), true); }
@@ -3323,6 +3680,7 @@ function clear_card_drafts(name) {
 
 /** Change one card's description before the room or invitation is submitted. */
 function write_description_draft(name, text) {
+  if (editing_create_launch()) create_form_edited = true;
   description_drafts[name] = text;
   publish_view();
 }
@@ -3331,7 +3689,7 @@ function write_description_draft(name, text) {
 async function send_descriptions(room_id, token, descriptions) {
   const filled = Object.fromEntries(Object.entries(descriptions).filter(([, text]) => text?.trim()));
   if (!room_id || !Object.keys(filled).length) return;
-  try { await request_json(`/api/rooms/${room_id}/descriptions`, { descriptions: filled }, token); }
+  try { return await request_json(`/api/rooms/${room_id}/descriptions`, { descriptions: filled }, token); }
   catch (error) { notify("warning", t('成员描述未保存：{value1}，可在发言顺序的成员菜单里重新填写。', { value1: error.message })); }
 }
 
@@ -3339,14 +3697,14 @@ async function send_descriptions(room_id, token, descriptions) {
 async function send_labels(room_id, token, labels) {
   const filled = Object.fromEntries(Object.entries(labels).filter(([, text]) => text?.trim()));
   if (!room_id || !Object.keys(filled).length) return;
-  try { await request_json(`/api/rooms/${room_id}/labels`, { labels: filled }, token); }
+  try { return await request_json(`/api/rooms/${room_id}/labels`, { labels: filled }, token); }
   catch (error) { notify("warning", t('成员显示名未保存：{value1}，房间里按成员名显示。', { value1: error.message })); }
 }
 
 /** Save the new room's round limit with the room credential; a failure leaves the room on the default. */
 async function send_chain_rounds(room_id, token, max_rounds) {
   if (!room_id || !token || max_rounds === DEFAULT_CHAIN_ROUNDS) return;
-  try { await request_json(`/api/rooms/${room_id}/budget`, { max_rounds }, token); }
+  try { return await request_json(`/api/rooms/${room_id}/budget`, { max_rounds }, token); }
   catch (error) { notify("warning", t('推进轮数未保存：{value1}，房间沿用默认 {value2} 轮，可在房间页修改。', { value1: error.message, value2: DEFAULT_CHAIN_ROUNDS })); }
 }
 
@@ -3387,12 +3745,6 @@ async function continue_chain(chain_id, rounds) {
   } catch (error) { notify("error", error.message); throw error; }
 }
 
-/** Allow operations a woken member's software refused; the local service passes the rules from its next run. */
-async function allow_denials({ name, rules }) {
-  const room_id = state.room.id;
-  await local_launch_request("room-member-allow", { room_id, token: localStorage.getItem(`discuss-access:${room_id}`), name, rules });
-}
-
 /**
  * Save one choice of a woken member (project files, model and effort, App or CLI) on this computer. The page shows
  * the new choice at once and the save runs behind it; a refused save puts the old choice back and throws.
@@ -3406,6 +3758,9 @@ const member_choice_writes = new Map();
 /** Overlay the latest choices on the last profile read from the computer. */
 function shown_launch() {
   const launch = structuredClone(state.launch);
+  const templates = room_template_view();
+  launch.room_templates = structuredClone(templates.templates);
+  launch.default_room_template_id = templates.default_id;
   const models = launch.room_models;
   for (const entry of member_choices.values()) {
     if (models?.room_id === entry.room_id && models.participants?.[entry.name]) {
@@ -3455,8 +3810,8 @@ function set_member_access({ name, project_access }) {
 }
 
 /** Change a woken CLI member's model and effort; the local service applies them from its next run and keeps its session. */
-function set_member_model({ name, model, effort }) {
-  return save_member_choice("room-member-model", name, { model, effort });
+function set_member_model({ name, model, effort, service_tier }) {
+  return save_member_choice("room-member-model", name, { model, effort, ...(service_tier === undefined ? {} : { service_tier }) });
 }
 
 /** Change a woken member's own prompt in this room; the local service sends it from its next run on. */
@@ -4149,8 +4504,8 @@ function add_attachments(files, target = null) {
   if (state.room?.archived) return;
   const selected = Array.from(files);
   if (state.attachment_drafts.length + selected.length > MAX_MESSAGE_ATTACHMENTS) notify("warning", t('每条消息最多 10 个附件'));
-  else if (selected.some(file => file.size > OBJECT_MAX_BYTES && state.object_storage)) notify("warning", t('单个附件最多 2 GiB'));
-  else if (selected.some(file => file.size > (state.attachment_limit_mib * 1024 * 1024) && !can_compress_video(file) && !goes_to_object_storage(file))) {
+  else if (!can_open_local() && selected.some(file => file.size > OBJECT_MAX_BYTES && state.object_storage)) notify("warning", t('单个附件最多 2 GiB'));
+  else if (!can_open_local() && selected.some(file => file.size > (state.attachment_limit_mib * 1024 * 1024) && !can_compress_video(file) && !goes_to_object_storage(file))) {
     notify("warning", t('单个附件最多 {limit} MiB；管理员可配置对象存储以发送更大的文件', { limit: state.attachment_limit_mib }));
   } else {
     const added = selected.map(file => measure_draft_image({ id: new_submission_id(), file,
@@ -4286,7 +4641,7 @@ function can_compress_video(file) {
 /** A video is shrunk when the relay has to carry it, or when the site would not take it as it is. */
 function wants_compression(file) {
   // A video for the cloud space goes up as it is, keeping its quality: it neither passes the relay nor meets the limit.
-  if (goes_to_object_storage(file)) return false;
+  if (can_open_local() || goes_to_object_storage(file)) return false;
   return can_compress_video(file) && (file.size > (state.attachment_limit_mib * 1024 * 1024) || (state.remote_rooms && file.size >= VIDEO_COMPRESS_MIN_BYTES));
 }
 
@@ -4348,8 +4703,12 @@ async function upload_draft(room_id, actor, item) {
   if (goes_to_object_storage(item.file)) return upload_object_draft(room_id, actor, item);
   const params = new URLSearchParams({ file_name: item.file.name, actor, submission_id: item.upload_submission });
   // 100% is kept for the site having the file: every part can be in while the computer is still handing it over.
-  const result = await post_room_file(`/api/rooms/${room_id}/attachments?${params}`, item.file, localStorage.getItem(`discuss-access:${room_id}`),
-    (share) => report_upload_percent(item, Math.min(UPLOAD_PERCENT_BEFORE_SAVED, Math.floor(share * 100))))
+  const direct = actor === "用户" && can_open_local();
+  const request = new AbortController();
+  item.upload_request = request;
+  const result = await post_room_file(`/api/rooms/${room_id}/attachments?${params}`, item.file, direct ? null : localStorage.getItem(`discuss-access:${room_id}`),
+    (share) => report_upload_percent(item, Math.min(UPLOAD_PERCENT_BEFORE_SAVED, Math.floor(share * 100))), { direct, signal: request.signal })
+    .finally(() => { if (item.upload_request === request) item.upload_request = null; })
     .catch((error) => { report_upload_percent(item, null); throw error; });
   item.uploaded = result.attachment.id;
   if (item.upload_percent != null) report_upload_percent(item, 100);
@@ -4401,6 +4760,7 @@ function opened_on_this_computer() {
  * limit), within 2 GiB, with the space set up.
  */
 function goes_to_object_storage(file) {
+  if (can_open_local()) return false;
   const floor_mib = opened_on_this_computer() ? state.attachment_limit_mib : (state.object_threshold_mib || state.attachment_limit_mib);
   return state.object_storage && file.size > floor_mib * 1024 * 1024 && file.size <= OBJECT_MAX_BYTES;
 }
@@ -4487,7 +4847,7 @@ function preupload_drafts(items) {
   if (!room || room.archived) return;
   for (const item of items) {
     // A file waiting its turn shows 0% rather than nothing, which reads as already in; only the relay measures a percent.
-    if (state.remote_rooms && !item.uploaded) report_upload_percent(item, 0);
+    if ((state.remote_rooms || can_open_local()) && !item.uploaded) report_upload_percent(item, 0);
     item.uploading = preupload_chain = preupload_chain.then(() => item.removed || item.uploaded ? null : upload_draft(room.id, "用户", item))
       .catch((error) => { if (error.video_too_large) notify("warning", error.message); })
       .finally(() => { item.uploading = null; if (item.removed) discard_draft_upload(item); });
@@ -4499,6 +4859,7 @@ function discard_draft_upload(item) {
   item.removed = true;
   item.compression?.abort();
   item.object_request?.abort();
+  item.upload_request?.abort();
   // An object storage file stopped part way has its attachment on the site, though not yet `uploaded`.
   const uploaded = item.uploaded || item.pending_object;
   if (item.uploading || !uploaded || !item.room_id) return;
@@ -4568,7 +4929,8 @@ function attachment_preview_attributes(file) {
 /** A download link's attributes; files of the computer's rooms are read through the relay. */
 function attachment_download_link(file) {
   const url = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
-  return files_by_blob() ? { href: "#", "data-relay-href": url, "data-file-name": file.file_name } : { href: `${url}?download=1` };
+  return files_by_blob() ? { href: "#", "data-relay-href": url, "data-file-name": file.file_name, "data-attachment-room": file.room_id,
+    "data-attachment-id": file.id, "data-file-size": Number(file.size) || 0 } : { href: `${url}?download=1` };
 }
 
 function attachment_download_attributes(file) {
@@ -5084,9 +5446,10 @@ function attachment_action(event) {
   }
   if (action === "download") {
     run_action(async () => {
-      const link = attachment_download_link({ room_id, id, file_name });
+      const file = { room_id, id, file_name, size: Number(control.dataset.fileSize) || 0 };
+      const link = attachment_download_link(file);
       const anchor = document.createElement("a");
-      anchor.href = link["data-relay-href"] ? await relay_file_url(link["data-relay-href"]) : link.href;
+      anchor.href = link["data-relay-href"] ? await requested_attachment_url(file, link["data-relay-href"], true) : link.href;
       anchor.download = file_name || "";
       anchor.click();
     });
@@ -5101,13 +5464,18 @@ function attachment_image_markup(file, { inline = false, badge = "" } = {}) {
   if (file.cleared_at) return cleared_attachment_markup(file);
   if (file.storage === "object") return object_attachment_markup(file);
   const original = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
+  const inline_attr = inline ? ` data-inline-image="${escape_html(file.id)}"` : "";
+  const badge_attr = badge ? ` data-image-badge="${escape_html(badge)}"` : "";
+  if (!SHARE && !file.thumbnail_url && large_relay_attachment(file) && !file.local_url && !relay_files.get(original)) {
+    const name = escape_html(file.file_name);
+    return `<div class="attachment-file"><button type="button" class="attachment-file-main" ${attachment_preview_attributes(file)}${inline_attr}${badge_attr}>
+      ${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${attachment_size(file.size)}</small></span></button>${inline ? "" : attachment_actions(file)}</div>`;
+  }
   // The smaller copy, where the image has one, unless the original is already here (a share page carries originals only).
   const url = file.thumbnail_url && !SHARE && !relay_files.own?.has(original) ? attachment_thumbnail_route(file) : original;
   // `local_url`: this page's own copy of a file still being sent (the sending card).
   const local_preview = file.local_url || relay_files.get(url);
   const source = typeof local_preview === "string" ? `src="${escape_html(local_preview)}"` : files_by_blob() ? `data-relay-src="${url}"` : `src="${url}"`;
-  const inline_attr = inline ? ` data-inline-image="${escape_html(file.id)}"` : "";
-  const badge_attr = badge ? ` data-image-badge="${escape_html(badge)}"` : "";
   // Nothing lies over the picture (user 2026-11-28, #16458): saving and copying are in the image viewer's toolbar.
   return `<button type="button" class="attachment-image" ${attachment_preview_attributes(file)}${inline_attr}${badge_attr}${attachment_image_style(file)}>
       <img ${source} alt="${escape_html(file.file_name)}" loading="lazy"></button>`;
@@ -5133,10 +5501,12 @@ function attachment_markup(files = []) {
       const skinned = Boolean(customElements.get(`${tag}-player`));
       // A transparent poster lets the themed surface show before the browser decodes the first frame.
       const poster = tag === "video" ? 'poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" ' : "";
-      const media = `<${tag} ${source} ${poster}${skinned ? "" : "controls "}preload="metadata" playsinline aria-label="${name}"></${tag}>`;
+      const manual = large_relay_attachment(file);
+      const media = `<${tag} ${manual ? "" : source} ${poster}${skinned ? "" : "controls "}preload="${manual ? "none" : "metadata"}" playsinline aria-label="${name}"></${tag}>`;
+      const load = manual ? `<button type="button" class="attachment-media-name" data-attachment-load ${attachment_data_attributes(file)}>${escape_html(t("点击加载媒体"))}<small>${attachment_size(file.size)}</small></button>` : "";
       return `<div class="attachment-media attachment-${tag}">${skinned ? `<${tag}-player><${tag}-skin class="attachment-player">${media}</${tag}-skin></${tag}-player>` : media}
         <span class="attachment-media-failed">${escape_html(t("浏览器无法播放这个文件的格式，请点下面的文件名下载后用本机软件打开。"))}</span>
-        <div class="attachment-media-bar"><a class="attachment-media-name" ${download} download title="${escape_html(t("下载 {name}", { name: file.file_name }))}">${name}<small>${attachment_size(file.size)}</small></a>${attachment_actions(file)}</div></div>`;
+        <div class="attachment-media-bar">${load}<a class="attachment-media-name" ${download} download title="${escape_html(t("下载 {name}", { name: file.file_name }))}">${name}<small>${attachment_size(file.size)}</small></a>${attachment_actions(file)}</div></div>`;
     }
     const content = `${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${attachment_kind(file.file_name)[0]} · ${attachment_size(file.size)}</small></span>`;
     const previewable = file.content_type === "application/pdf" || is_text_attachment(file);
@@ -5193,11 +5563,73 @@ function close_attachment_preview() {
  * An attachment's address for reading its bytes: its route on this website, or, for the computer's rooms, a Blob URL
  * read through the relay (cached, so a thumbnail already shown costs nothing).
  */
-async function attachment_url(file) {
+async function attachment_url(file, { relay_only = false } = {}) {
   // A cloud space file is read straight from the storage through a link the site signs when it is opened.
   if (file.cloud_preview) return cloud_link(file);
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
-  return files_by_blob() ? relay_file_url(path, { urgent: true, size: Number(file.size) }) : path;
+  if (relay_only && files_by_blob()) {
+    if (Number(file.size) > relay_whole_file_limit()) {
+      throw new Error(t('附件过大，无法通过中转整包读取，请在电脑的本地网页下载'));
+    }
+    return relay_file_url(path, { urgent: true, size: Number(file.size) });
+  }
+  return files_by_blob() ? requested_attachment_url(file, path) : path;
+}
+
+function attachment_relay_fallback(file, url) {
+  if (!file || !large_relay_attachment(file) || !/^https?:\/\//i.test(url)
+      || new URL(url).origin === location.origin) return null;
+  return () => attachment_url(file, { relay_only: true });
+}
+
+function large_relay_attachment(file) {
+  const limit = (state.object_threshold_mib || 20) * 1024 * 1024;
+  return Boolean(state.remote_rooms && !SHARE && file.storage !== "object" && Number(file.size) > limit);
+}
+
+const temporary_attachment_copies = new Map();
+
+/** Keep only the in-flight copy shared; the site reuses its temporary copy and signs each download afresh. */
+async function requested_attachment_url(file, path, download = false) {
+  const size = Number(file.size);
+  const relay = () => relay_file_url(path, { urgent: true, size });
+  if (!large_relay_attachment(file)) return relay();
+  if (state.object_storage && size <= OBJECT_MAX_BYTES) {
+    try {
+      return await temporary_attachment_url(file, download);
+    } catch {
+      // Use the same whole-file relay that was available before the cloud copy.
+    }
+  }
+  if (size > relay_whole_file_limit()) {
+    throw new Error(t('附件过大，无法通过中转整包读取，请在电脑的本地网页下载'));
+  }
+  return relay();
+}
+
+async function temporary_attachment_url(file, download) {
+  const room = encodeURIComponent(file.room_id), id = encodeURIComponent(file.id);
+  const route = `/api/rooms/${room}/attachments/${id}/cloud-copy?purpose=outbound`;
+  let copy = temporary_attachment_copies.get(route);
+  if (!copy) {
+    copy = wait_for_attachment_copy(route).finally(() => temporary_attachment_copies.delete(route));
+    temporary_attachment_copies.set(route, copy);
+  }
+  const cloud_file = await copy;
+  const status = await request_json(`/api/rooms/${room}/cloud-files/${encodeURIComponent(cloud_file.id)}/content?link=1&download=${download ? 1 : 0}`);
+  return status.url;
+}
+
+async function wait_for_attachment_copy(route) {
+  const started = Date.now();
+  let result = await request_json(route, {});
+  while (result.status !== "completed" || !result.cloud_file) {
+    if (result.status === "failed") throw new Error(server_text(result.error_text, result.error) || t('转存到云盘失败'));
+    if (Date.now() - started > CLOUD_COPY_POLL_LIMIT_MS) throw new Error(t('附件临时中转超时，请重试'));
+    await new Promise(resolve => setTimeout(resolve, CLOUD_COPY_POLL_MS));
+    result = await request_json(route);
+  }
+  return result.cloud_file;
 }
 
 /**
@@ -5212,7 +5644,7 @@ function attachment_range_reader(file) {
 
 /** Read bytes `begin` up to `end` of a room file through the relay, in as many parts as the relay's frame needs. */
 async function relay_room_range(path, begin, end) {
-  const scope = RELAY_ATTACHMENT_PATH.test(path) && attachment_cache_scope();
+  const scope = relay_attachment_path(path) && attachment_cache_scope();
   if (scope && !removed_attachment_path(path)) {
     const cached = await lookup_cached_attachment(scope, path);
     if (scope !== attachment_cache_scope() || removed_attachment_path(path)) throw new Error(t('附件读取失败'));
@@ -5486,20 +5918,20 @@ function prepare_room_request(signature) {
   return state.pending_room;
 }
 
-/**
- * Read a new room's details, transcript and member settings together while its placeholder shows, so the room then opens
- * complete in one step. Answers the room's details, or null when they are slow or fail and the room opens the usual way.
- */
-async function preload_room(room_id) {
+/** Warm only the quick member settings before switching out of the creation view. */
+async function preload_room_models(room_id) {
+  if (!state.launch.available) return;
   const generation = background_reads.generation;
-  const reads = Promise.all([request_json(`/api/rooms/${room_id}`), read_message_history(room_id, "", () => generation === background_reads.generation),
-    state.launch.available ? local_launch_request("room-models", { room_id, quick: true }).catch(() => null) : null]).catch(() => null);
-  const loaded = await Promise.race([reads, new Promise(resolve => setTimeout(resolve, ROOM_PRELOAD_LIMIT_MS, null))]);
-  if (!loaded || generation !== background_reads.generation) return null;
-  const [room, , models] = loaded;
-  cache_room_entry(room_views, room_id, room);
-  if (models) preloaded_room_models.set(room_id, models);
-  return room;
+  const version = room_config_version(room_id);
+  let timeout;
+  try {
+    const models = await Promise.race([local_launch_request("room-models", { room_id, quick: true }),
+      new Promise(resolve => { timeout = setTimeout(resolve, ROOM_PRELOAD_LIMIT_MS, null); })]);
+    if (models && generation === background_reads.generation && version === room_config_version(room_id)) {
+      cache_room_entry(preloaded_room_models, room_id, models);
+    }
+  } catch { /* The room opens with its creation data even if settings are unavailable. */ }
+  finally { clearTimeout(timeout); }
 }
 
 /**
@@ -5533,7 +5965,6 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
   const signed = (current_payload, current_draft) => JSON.stringify(discussion ? { payload: current_payload, launch_draft: current_draft, discussion }
     : goal ? { payload: current_payload, launch_draft: current_draft, goal } : { payload: current_payload, launch_draft: current_draft });
   const signature = signed(payload, launch_draft);
-  const navigation = state.navigation_version;
   if (!launching) element("room-dialog").close();
   const pending = prepare_room_request(signature);
   const previous_room = state.room?.id;
@@ -5543,6 +5974,9 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
     state.welcome = true;
     run_action(() => select_room(null));
   }
+  const navigation = state.navigation_version;
+  const generation = background_reads.generation;
+  const still_creating = () => accepted && !state.room && state.navigation_version === navigation;
   const token = pending.token;
   pending.members ||= creation_members(payload.experts);
   // The website tracks the capability cli; a manual expert is a local reader and writer whose delivery lives in its member record.
@@ -5557,18 +5991,22 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
       rollback: () => {
         state.creating_room = null;
         // Someone who moved on to another room stays there.
-        if (accepted && !state.room && previous_room) run_action(() => select_room(previous_room));
+        if (still_creating() && previous_room) run_action(() => select_room(previous_room));
       },
       save: async () => {
         const created = (await submit_local_launch(input, payload.title, !launching, signature, max_rounds)).room;
-        // Only a placeholder still on screen waits: someone who moved on to another room is not opened into this one.
-        return accepted && !state.room ? { ...created, ...await preload_room(created.id) } : created;
+        if (generation === background_reads.generation) {
+          if (!room_views.has(created.id)) cache_room_entry(room_views, created.id, created);
+          seed_empty_history(created);
+          if (still_creating()) await preload_room_models(created.id);
+        }
+        return created;
       },
       commit: saved => {
         state.creating_room = null;
         if (!state.rooms.some(existing => existing.id === saved.id)) state.rooms.push(saved);
         // The panel's room opens in the same update that ends its placeholder; a discussion or goal then starts in it.
-        if (accepted && !state.room) opening = open_created(saved.id);
+        if (still_creating()) opening = open_created(saved.id);
       } });
   } catch (error) {
     if (accepted && state.room?.id === previous_room && !localStorage.getItem(LAUNCH_PENDING_PREFIX + pending.id)) rejected?.();
@@ -5628,11 +6066,20 @@ async function quick_create_room(text) {
   state.attachment_drafts = [];
   try {
     const folder = state.welcome_folder;
-    await reset_create_form(folder);
-    const name = Object.keys(IDENTITIES).find(item => item !== "用户" && LAUNCH_CLIENTS[item] && (default_launch_entry(item), launch_ready(item)));
-    if (!name) throw new Error(t('还没有可直接唤醒的 AI：请先配置本机 AI 的接入'));
-    write_view_expert("new-expert-modes", name, "cli");
-    write_view_field("new-room-host", name, { publish: false });
+    const refresh = reset_create_form(folder);
+    const epoch = create_form_epoch;
+    await refresh;
+    if (epoch !== create_form_epoch || create_form_edited) return;
+    const roster = read_expert_inputs("new-expert-modes");
+    if (Object.keys(roster).length) {
+      if (Object.entries(roster).some(([name, mode]) => mode === "cli" && !launch_ready(name)))
+        throw new Error(t('还没有可直接唤醒的 AI：请先配置本机 AI 的接入'));
+    } else {
+      const name = Object.keys(IDENTITIES).find(item => item !== "用户" && LAUNCH_CLIENTS[item] && (default_launch_entry(item), launch_ready(item)));
+      if (!name) throw new Error(t('还没有可直接唤醒的 AI：请先配置本机 AI 的接入'));
+      write_view_expert("new-expert-modes", name, "cli");
+      write_view_field("new-room-host", name, { publish: false });
+    }
     const title = text.split("\n")[0] || drafts[0].file.name;
     write_view_field("new-room-title", title.slice(0, ROOM_TITLE_MAX_LENGTH), { publish: false });
     if (state.create_discussion) write_view_field("new-room-goal", (text || title).slice(0, ROOM_GOAL_MAX_LENGTH), { publish: false });
@@ -5921,8 +6368,40 @@ async function device_credential(method, path) {
   return `${record.machine_id}.${device.id}.${time}.${bytes_to_b64url(signature)}`;
 }
 
+let paired_devices_seq = 0;
+let paired_devices_inflight = null;
+
+function paired_devices_machine() {
+  return state.admin.local ? "local" : relay_machine?.id || "";
+}
+
+function remember_paired_devices(machine, result) {
+  if (!machine || !Array.isArray(result?.devices)) return;
+  state.device.list = { machine, data: result, at: Date.now() };
+  publish_view();
+}
+
+/** Quietly preload paired devices after launch settings connect so opening Settings does not reflow. */
+function preload_paired_devices() {
+  if (SHARE || state.launch.projects_restricted) return null;
+  const machine = paired_devices_machine();
+  if (!machine || (!state.admin.local && state.device.needs)) return null;
+  const seq = ++paired_devices_seq;
+  const request = (state.admin.local ? local_launch_request("devices", {}) : relay_command_once("device-list", {}))
+    .then((result) => {
+      if (seq === paired_devices_seq && machine === paired_devices_machine()) remember_paired_devices(machine, result);
+      return result;
+    });
+  paired_devices_inflight = { seq, machine, promise: request };
+  request.catch(() => {}).finally(() => { if (paired_devices_inflight?.seq === seq) paired_devices_inflight = null; });
+  return request;
+}
+
 /** This browser no longer counts as paired: the computer revoked it, or it is being unpaired here. */
 function forget_pairing() {
+  paired_devices_seq += 1;
+  paired_devices_inflight = null;
+  state.device.list = null;
   recent_relay_times.length = relay_time_reports.length = 0;
   const clearing = purge_cached_attachments(pairing_scope());
   clear_relay_memory();
@@ -5935,8 +6414,18 @@ function forget_pairing() {
 
 /** Run a device action on the paired computer, or on this computer's own service from its local page. */
 async function device_request(action, payload = {}) {
+  const machine = paired_devices_machine();
+  if (action === "device-list" && paired_devices_inflight && paired_devices_inflight.machine === machine) {
+    try { return await paired_devices_inflight.promise; } catch { /* Fall through to foreground read. */ }
+  }
+  if (action === "device-list") {
+    const seq = ++paired_devices_seq;
+    const result = relay_machine && !state.admin.local ? await relay_command(action, payload) : await local_launch_request("devices", {});
+    if (seq === paired_devices_seq && machine === paired_devices_machine()) remember_paired_devices(machine, result);
+    return result;
+  }
+  if (action === "device-revoke") paired_devices_seq += 1;
   if (relay_machine && !state.admin.local) return relay_command(action, payload);
-  if (action === "device-list") return local_launch_request("devices", {});
   if (action === "device-revoke") return local_launch_request("devices", { revoke: payload.device_id });
   throw new Error(t('请在已配对的设备上操作'));
 }
@@ -6285,19 +6774,19 @@ async function relay_command_once(action, payload) {
 }
 
 /** Read or write one room route on the paired computer's local website, as its owner, and answer as request_json would. */
-async function relay_room_request(path, payload, etag, trace) {
-  try { return await relay_room_request_once(path, payload, etag, trace); }
+async function relay_room_request(path, payload, etag, trace, token = null) {
+  try { return await relay_room_request_once(path, payload, etag, trace, token); }
   catch (error) {
-    if (await meet_device_need(error)) return relay_room_request_once(path, payload, etag, trace);
+    if (await meet_device_need(error)) return relay_room_request_once(path, payload, etag, trace, token);
     throw error;
   }
 }
 
 /** Read or write one room route on the paired computer once; a read with `etag` may answer 304 without a body. */
-async function relay_room_request_once(path, payload, etag, trace) {
+async function relay_room_request_once(path, payload, etag, trace, token = null) {
   let answer;
   for (let attempt = 0; ; attempt += 1) {
-    try { answer = await relay_exchange("room-api", { method: payload === undefined ? "GET" : "POST", path, body: payload, ...(etag ? { etag } : {}) }, undefined, trace); break; }
+    try { answer = await relay_exchange("room-api", { method: payload === undefined ? "GET" : "POST", path, body: payload, ...(etag ? { etag } : {}), ...(token ? { token } : {}) }, undefined, trace); break; }
     catch (error) {
       // Only reads are asked again: a write whose outcome is unconfirmed must not be sent twice.
       const transient = error.unconfirmed || error.offline || error instanceof TypeError;
@@ -6354,14 +6843,20 @@ async function relay_room_bytes(path, { parallel = 1, size = 0 } = {}) {
     if (typeof answer.body_base64 !== "string") throw new Error(t('文件读取失败'));
     return { bytes: base64_to_bytes(answer.body_base64), total: answer.total, type: answer.content_type };
   };
+  const attachment = relay_attachment_path(path);
+  const limit = relay_whole_file_limit();
   const first_read = read_part(0);
   const ahead = new Map();
-  if (parallel > 1 && Number.isSafeInteger(size)) {
+  if (parallel > 1 && Number.isSafeInteger(size) && (!attachment || size <= limit)) {
     for (let offset = RELAY_EXPECTED_PART_BYTES; offset < size && ahead.size < RELAY_FIRST_PARTS - 1; offset += RELAY_EXPECTED_PART_BYTES) {
       ahead.set(offset, read_part(offset).then(part => ({ part }), error => ({ error })));
     }
   }
   const first = await first_read, step = first.bytes.length;
+  // Whole-file relay reads hold a Blob in this browser. Range-capable previews use their own reader.
+  if (attachment && first.total > limit) {
+    throw new Error(t('附件过大，无法通过中转整包读取，请在电脑的本地网页下载'));
+  }
   // A previous runner may return a different part size. Drop speculative offsets outside its grid.
   if (ahead.size && (step !== RELAY_EXPECTED_PART_BYTES || size !== first.total)) {
     await Promise.all(ahead.values());
@@ -6503,19 +6998,35 @@ function thumbnail_from_shown_image(event) {
 if (typeof document !== "undefined" && document.addEventListener) document.addEventListener("load", thumbnail_from_shown_image, true);
 
 /** Send file bytes to a room route on this website, or on the paired computer while its rooms are shown. */
-async function post_room_file(path, body, token, on_progress) {
+async function post_room_file(path, body, token, on_progress, { direct = false, signal } = {}) {
   if (state.remote_rooms) return relay_upload(path, body, on_progress);
-  const response = await fetch(path, { method: "POST",
-    headers: { "Content-Type": "application/octet-stream", ...(token ? { "X-Discussion-Token": token } : {}) }, body });
-  const result = await response.json();
-  if (!response.ok) throw new Error(server_text(result.error_text, result.error) || t('附件上传失败'));
-  return result;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
+    const xhr = new XMLHttpRequest();
+    const abort = () => xhr.abort();
+    xhr.open("POST", path);
+    xhr.responseType = "json";
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    if (token) xhr.setRequestHeader("X-Discussion-Token", token);
+    if (direct) xhr.setRequestHeader("X-CoDiscuss-Local", "1");
+    xhr.upload.onprogress = event => { if (event.lengthComputable && event.total) on_progress?.(event.loaded / event.total); };
+    xhr.onloadend = () => signal?.removeEventListener("abort", abort);
+    xhr.onabort = () => reject(signal?.reason || new DOMException("Aborted", "AbortError"));
+    xhr.onerror = () => reject(new Error(t('附件上传失败')));
+    xhr.onload = () => {
+      const result = xhr.response;
+      if (xhr.status >= 200 && xhr.status < 300 && result) resolve(result);
+      else reject(new Error(server_text(result?.error_text, result?.error) || t('附件上传失败')));
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    xhr.send(body);
+  });
 }
 
 /** Read the bytes of a room file from this website, or from the paired computer while its rooms are shown. */
 async function read_room_file(path) {
   if (files_by_blob()) {
-    if (RELAY_ATTACHMENT_PATH.test(path) && attachment_cache_scope()) {
+    if (relay_attachment_path(path) && attachment_cache_scope()) {
       const scope = attachment_cache_scope();
       const existing = relay_files.get(path);
       if (existing) {
@@ -6539,7 +7050,11 @@ async function read_room_file(path) {
 
 // IndexedDB is origin-isolated. Keep Blob bodies separate from small LRU records so a hit only updates metadata.
 const RELAY_ATTACHMENT_PATH = /^\/api\/rooms\/[^/?#]+\/attachments\/[^/?#]+\/(?:content|thumbnail)$/;
+const relay_attachment_path = path => RELAY_ATTACHMENT_PATH.test(new URL(path, location.origin).pathname);
 const RELAY_CACHE_LIMIT = 200 * 1024 * 1024;
+function relay_whole_file_limit() {
+  return Math.max(RELAY_CACHE_LIMIT, (Number(state.attachment_limit_mib) || 0) * 1024 * 1024);
+}
 const RELAY_CACHE_FILE_LIMIT = 20 * 1024 * 1024;
 const relay_cache_checks = new Map();
 const relay_removed_paths = new Set();
@@ -6760,7 +7275,7 @@ async function read_project_media(path) {
 /** Read once, sharing both in-flight reads and completed object URLs with the viewer. */
 function relay_file_url(path, { urgent = false, size = 0, box = null } = {}) {
   if (!relay_files.has(path)) {
-    const scope = RELAY_ATTACHMENT_PATH.test(path) ? attachment_cache_scope() : "";
+    const scope = relay_attachment_path(path) ? attachment_cache_scope() : "";
     const cacheable = scope && !removed_attachment_path(path);
     const interest = { urgent, size, boxes: new Set(box ? [box] : []), pinned: !box };
     const read_network = () => queue_relay_file(path, (parallel, promoted_size) => PROJECT_MEDIA_PATH.test(path) ? read_project_media(path)
@@ -6790,7 +7305,7 @@ function relay_file_url(path, { urgent = false, size = 0, box = null } = {}) {
     }).catch(error => { if (relay_files.get(path) === pending) relay_files.delete(path); throw error; });
     relay_files.set(path, pending);
   } else {
-    if (typeof relay_files.get(path) === "string" && !relay_files.own?.has(path) && RELAY_ATTACHMENT_PATH.test(path)) {
+    if (typeof relay_files.get(path) === "string" && !relay_files.own?.has(path) && relay_attachment_path(path)) {
       const scope = attachment_cache_scope();
       if (scope) cached_attachment(scope, path, true);
     }
@@ -6865,7 +7380,12 @@ function transcript_settled(scroller) {
 /** Give one relayed image or media element its file; one that cannot be read keeps its name. */
 function load_relay_media(media) {
   if (!media.isConnected || media.getAttribute("src")) return;
-  const mark_failed = () => { if (!media.getAttribute("src")) media.dataset.relayFailed = "1"; };
+  const mark_failed = () => {
+    if (!media.getAttribute("src")) {
+      media.dataset.relayFailed = "1";
+      if (media.tagName !== "IMG") show_attachment_media_error(media, t("媒体加载失败，请重试或下载。"));
+    }
+  };
   const deadline = setTimeout(mark_failed, RELAY_MEDIA_TIMEOUT_MS);
   relay_file_url(media.dataset.relaySrc, { box: relay_media_box(media) }).then(async url => {
     if (!url) return;
@@ -6916,8 +7436,50 @@ function show_relay_images(records) {
  */
 function mark_failed_media(event) {
   if (!["VIDEO", "AUDIO"].includes(event.target?.tagName)) return;
-  const box = event.target.closest(".attachment-media");
-  if (box) box.dataset.failed = "1";
+  const media = event.target;
+  const error = media.error;
+  if (error?.code === 1) return;
+  const message = error?.code === 2 ? t("媒体加载失败，请重试或下载。")
+    : media.readyState < HTMLMediaElement.HAVE_METADATA ? t("媒体加载失败或格式不支持，请重试或下载。")
+    : t("浏览器无法播放这个文件的格式，请点下面的文件名下载后用本机软件打开。");
+  show_attachment_media_error(media, message);
+}
+
+function show_attachment_media_error(media, message) {
+  const box = media.closest(".attachment-media");
+  if (!box) return;
+  const label = box.querySelector(".attachment-media-failed");
+  if (label) label.textContent = message;
+  box.dataset.failed = "1";
+  const load = box.querySelector("[data-attachment-load]");
+  if (load) load.hidden = false;
+}
+
+function load_requested_attachment_media(event) {
+  const button = event.target.closest?.("[data-attachment-load]");
+  if (!button || button.disabled) return;
+  const box = button.closest(".attachment-media");
+  const media = box?.querySelector("audio, video");
+  if (!media) return;
+  event.preventDefault();
+  const file = attachment_link_file(button);
+  button.disabled = true;
+  const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
+  requested_attachment_url(file, path).then(url => {
+    if (!media.isConnected) return;
+    delete box.dataset.failed;
+    button.hidden = true;
+    media.preload = "metadata";
+    media.src = url;
+    media.load();
+  }).catch(error => {
+    show_attachment_media_error(media, error.message || t("媒体加载失败，请重试或下载。"));
+  }).finally(() => { button.disabled = false; });
+}
+
+function attachment_link_file(control) {
+  const data = control.dataset;
+  return { room_id: data.attachmentRoom, id: data.attachmentId, size: Number(data.fileSize) || 0, file_name: data.fileName, storage: data.storage };
 }
 
 /** Download a file of the computer's rooms through the relay instead of from this website. */
@@ -6928,7 +7490,7 @@ function download_relay_file(event) {
   event.stopPropagation();
   run_action(async () => {
     const anchor = document.createElement("a");
-    anchor.href = await relay_file_url(link.dataset.relayHref);
+    anchor.href = await requested_attachment_url(attachment_link_file(link), link.dataset.relayHref, true);
     anchor.download = link.dataset.fileName || "";
     anchor.click();
   });
@@ -7110,10 +7672,17 @@ async function submit_local_launch(input, title, direct = false, signature, max_
     localStorage.removeItem(key);
     refresh_launch_recoveries();
     const names = [...(record.input.room?.members || []).map(member => member.name), ...Object.keys(result.room?.experts || {})];
-    await send_descriptions(result.room?.id, record.input.token, Object.fromEntries(names.map(name => [name, description_draft(name)])));
-    await send_labels(result.room?.id, record.input.token, Object.fromEntries(names.map(name => [name, label_drafts[name]])));
+    const [descriptions, labels, budget] = await Promise.all([
+      send_descriptions(result.room?.id, record.input.token, Object.fromEntries(names.map(name => [name, description_draft(name)]))),
+      send_labels(result.room?.id, record.input.token, Object.fromEntries(names.map(name => [name, label_drafts[name]]))),
+      send_chain_rounds(result.room?.id, record.input.token, max_rounds),
+    ]);
+    if (result.room) {
+      if (descriptions?.descriptions) result.room.descriptions = { ...result.room.descriptions, ...descriptions.descriptions };
+      if (labels?.labels) result.room.labels = { ...result.room.labels, ...labels.labels };
+      if (budget?.max_rounds !== undefined) result.room.free = { ...result.room.free, max_rounds: budget.max_rounds };
+    }
     for (const name of names) { delete description_drafts[name]; delete label_drafts[name]; }
-    await send_chain_rounds(result.room?.id, record.input.token, max_rounds);
     return result;
   } catch (error) {
     const stage = error.launch?.stage || (record.direct && error.preflight ? "not_started" : undefined);
@@ -7201,24 +7770,33 @@ async function load_launch_settings({ relay_known = () => {} } = {}) {
       state.launch.remote = true;
     }
     relay_known();
+    const template_version = room_templates_version;
     const settings = await local_launch_request("settings");
+    await window.codiscuss_i18n?.sync_channel_locale?.(settings.channel_locale, patch => local_launch_request("settings", patch))
+      .catch(error => notify("error", error.message));
     // Software this computer can run only without its sandbox starts every new card at the one level it offers.
     state.launch.full_access_only = settings.full_access_only || [];
     for (const profile of Object.values(settings.participants || {})) if (full_only_hint(profile.adapter)) profile.project_access = "full";
     // Keep the saved machine defaults so every new form can start from them again.
     state.launch.saved_profiles = JSON.parse(JSON.stringify(settings.participants || {}));
     state.launch.create_preferences = { ...settings.create_preferences, ...create_preferences_pending };
-    Object.assign(state.launch, { available: true, profiles: settings.participants, projects: settings.projects || [], projects_restricted: settings.projects_restricted === true, user_home: settings.user_home || "", api_providers: settings.api_providers || {}, api_keys: settings.api_keys || {}, managed_api_keys: settings.managed_api_keys || [],
+    state.create_relay_rounds = state.launch.create_preferences.relay_rounds ?? 0;
+    if (template_version === room_templates_version) read_room_template_settings({ room_templates: [], default_room_template_id: "", ...settings });
+    const create_open = editing_create_launch();
+    Object.assign(state.launch, { available: true, profiles: create_open && create_form_edited ? state.launch.profiles : settings.participants, projects: settings.projects || [], projects_restricted: settings.projects_restricted === true, local_open: settings.local_open === true, user_home: settings.user_home || "", api_providers: settings.api_providers || {}, api_keys: settings.api_keys || {}, managed_api_keys: settings.managed_api_keys || [],
       presets: (settings.presets || []).map(item => ({ scope: "global", ...item })), builtin_presets: settings.builtin_presets || [], hidden_builtins: settings.hidden_builtins || [], skilled_presets: settings.skilled_presets || [], skilled_project_presets: settings.skilled_project_presets || [], workflows: (settings.workflows || []).map(item => ({ scope: "global", ...item })), card_platforms: settings.platforms || [], description_templates: settings.description_templates || {},
       scheduler_providers: settings.scheduler_providers || {}, invite_site: settings.invite_site || null, error: "",
       notice: relay_machine ? t('经电脑「{value1}」执行本机操作', { value1: relay_machine.name }) : local_connection ? t('已连接本机服务，讨论保存在当前网站') : "" });
     state.launch.computer_version = self_hosted_computer_version(settings);
     Object.values(state.launch.profiles).forEach(fill_api_key);
     move_browser_description_templates();
-    apply_create_preferences();
+    if (create_open) {
+      if (!create_form_edited) restore_create_defaults();
+    } else if (!active_room_template_id) apply_create_preferences();
     flush_create_preferences();
     load_room_models();
     load_storage();
+    preload_paired_devices();
   } catch (error) {
     // An unpaired or expired device keeps its way to the computer: pairing and renewal go through it.
     // A website without rooms of its own reaches the computer only through the relay, so one failed request keeps it.
@@ -7297,7 +7875,7 @@ function room_models_fields(result) {
   const extra_directory_entries = result.extra_directories || [];
   return { participants: result.participants, registered: result.registered,
     scheduler: result.scheduler || null, project_directory: result.project_directory || "",
-    extra_directory_entries, extra_directories: extra_directory_entries.map(extra_directory_path),
+    extra_directory_entries, extra_directories: extra_directory_entries.map(extra_directory_path), read_only_roots: result.read_only_roots || [],
     workflow: result.workflow || null,
     project_workflows: (result.project_workflows || []).map(item => ({ scope: "project", ...item })),
     project_experts: (result.project_experts || []).map(item => ({ scope: "project", ...item })),
@@ -7312,6 +7890,7 @@ async function load_room_models(force = false) {
   // The saved project directory also applies to rooms containing only manual members.
   const woken = (room?.members || []).filter(member => member.access === "runner").map(member => member.name);
   if (!state.launch.available || !room) return;
+  const version = room_config_version(room.id);
   // The woken names are part of the key; each new execution may run another model, which only its session log tells, so the latest executions are too.
   const executions = (room.free?.members || []).map(member => member.execution?.id || 0).join(",");
   const revision = `${woken.join(",")}:${executions}`;
@@ -7328,7 +7907,8 @@ async function load_room_models(force = false) {
   state.launch.project_workflows = current.project_workflows || [];
   state.launch.project_roots = current.project_roots || [];
   publish_view();
-  const live = () => state.launch.room_models === current && state.room?.id === room.id;
+  const active = () => state.launch.room_models === current && state.room?.id === room.id;
+  const live = () => active() && version === room_config_version(room.id);
   // agy is run to name its default model, which takes seconds; everything else is shown first and agy follows.
   try {
     const result = preloaded || await local_launch_request("room-models", { room_id: room.id, quick: true });
@@ -7349,10 +7929,10 @@ async function load_room_models(force = false) {
     }
   } catch (error) {
     // Unavailable or older bridges leave the model unknown; the failure is kept so the page can say so, and the next refresh retries.
-    Object.assign(current, { revision: "", error: error.message || t('读取失败') });
+    if (live()) Object.assign(current, { revision: "", error: error.message || t('读取失败') });
   } finally {
     current.loading = false;
-    if (live()) publish_view();
+    if (active()) publish_view();
   }
   const pending = Object.entries(current.participants || {}).filter(([, profile]) => profile.defaults_pending).map(([name]) => name);
   if (!pending.length || !live()) return;
@@ -7361,7 +7941,7 @@ async function load_room_models(force = false) {
     if (live() && result.room_id === room.id) current.participants = result.participants;
   } catch {
     // A slow agy that fails to answer keeps its model unknown rather than guessed.
-    for (const name of pending) current.participants[name] = { ...current.participants[name], defaults_pending: false, defaults_failed: true };
+    if (live()) for (const name of pending) current.participants[name] = { ...current.participants[name], defaults_pending: false, defaults_failed: true };
   } finally { if (live()) publish_view(); }
 }
 
@@ -7490,6 +8070,34 @@ async function clean_storage(target = {}) {
 /** Read a directory or file from the room's saved project through the authenticated local connection. */
 function read_room_files(room_id, path = "", offset = 0, query = "", root = 0, folders = null) {
   return local_launch_request("room-files", { room_id, path, offset, ...(query ? { query } : { root }), ...(folders ? { folders } : {}), token: localStorage.getItem(`discuss-access:${room_id}`) });
+}
+
+// Files "在本地打开" refuses to start, the same list the computer checks (runner/discussion_launch.mjs): opening one would
+// run it. "在文件夹中显示" works for every file.
+const LOCAL_OPEN_BLOCKED = /\.(?:exe|msi|msp|msu|com|scr|pif|bat|cmd|ps1|psm1|psd1|vbs|vbe|js|jse|wsf|wsh|hta|cpl|msc|reg|lnk|url|inf|jar|sh|bash|zsh|command|csh|ksh|app|apk|dmg|pkg|deb|rpm|appimage|py|pyw|pyz|appref-ms|application|msix|msixbundle|appx|appxbundle|scf|settingcontent-ms|ws|wsc|sct|jnlp|xll|chm|tool|terminal|workflow|fileloc)$/i;
+
+/**
+ * Whether this page may open the room's files with the computer's own programs: the administrator's local page on the
+ * computer itself (not a container, a hosted account, an account entry, the relay or a share page), as the computer
+ * reports in its settings (`local_open`).
+ */
+function can_open_local() {
+  return Boolean(opened_on_this_computer() && !SHARE && !state.entry_account && !local_connection && !relay_machine
+    && state.launch.available && state.launch.local_open === true && !state.launch.projects_restricted);
+}
+
+/** Whether "在本地打开" is refused for this file name because opening it would run it. */
+function is_local_open_blocked(name) {
+  return LOCAL_OPEN_BLOCKED.test(String(name || ""));
+}
+
+/**
+ * Open one file or folder of the room's projects on this computer: `action` "open" with its default program, "reveal"
+ * in the file manager with it selected. `root` is an index of the room's directories or an account folder's id.
+ */
+async function open_project_local(room_id, { path = "", root = 0, action = "open" } = {}) {
+  if (!can_open_local()) throw new Error(t('仅限在本机管理员本地网页中打开本地文件'));
+  return local_launch_request("open-file", { room_id, path, root, action, token: localStorage.getItem(`discuss-access:${room_id}`) });
 }
 
 /**
@@ -7651,6 +8259,32 @@ async function upload_project_file(room_id, { root, path, file, conflict, on_pro
   return answer;
 }
 
+/** Send one raw file to the local computer, with native byte progress and cancellation. */
+function upload_project_file_local(room_id, { root, path, file, relative_path = file.name, conflict, on_progress, signal }) {
+  if (!can_open_local()) return Promise.reject(new Error(t('仅限本机管理员本地网页直接上传项目文件')));
+  const query = new URLSearchParams({ room_id, root, path, name: relative_path, ...(conflict ? { conflict } : {}) });
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
+    const xhr = new XMLHttpRequest();
+    const abort = () => xhr.abort();
+    xhr.open("POST", `/api/local/project-upload?${query}`);
+    xhr.responseType = "json";
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("X-CoDiscuss-Local", "1");
+    xhr.upload.onprogress = (event) => { if (event.lengthComputable && event.total) on_progress?.(event.loaded / event.total); };
+    xhr.onloadend = () => signal?.removeEventListener("abort", abort);
+    xhr.onabort = () => reject(signal?.reason || new DOMException("Aborted", "AbortError"));
+    xhr.onerror = () => reject(new Error(t('附件上传失败')));
+    xhr.onload = () => {
+      const result = xhr.response;
+      if (xhr.status === 201 && result?.ok || xhr.status === 409 && result?.conflict) resolve(result);
+      else reject(new Error(server_text(result?.error_text, result?.error) || t('附件上传失败')));
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    xhr.send(file);
+  });
+}
+
 /** Save one file of the room's projects to this device: a download address on the computer, else the whole file through the relay. */
 async function download_project_file(room_id, path, root = 0) {
   const media = await read_room_media(room_id, path, root, () => {}, true);
@@ -7789,8 +8423,15 @@ async function read_media_parts(first, input, on_progress) {
  * connected website), which reads the page through `read_room_page` instead (user 2026-11-26, #12397).
  */
 async function local_page_url(room_id, path, root = 0, inject = "") {
-  if (state.remote_rooms || SHARE) return null;
-  const answer = await local_launch_request("room-media", { room_id, path, root, page: true, ...(inject ? { inject } : {}), token: localStorage.getItem(`discuss-access:${room_id}`) });
+  if (!opened_on_this_computer() || SHARE || state.entry_account || state.launch.projects_restricted || local_connection || relay_machine) return null;
+  let answer;
+  try {
+    answer = await local_launch_request("room-media", { room_id, path, root, page: true, ...(inject ? { inject } : {}), token: localStorage.getItem(`discuss-access:${room_id}`) });
+  } catch (error) {
+    // A loopback address can still be a proxy. Let both preview callers fall back if the server refuses the ticket.
+    if (error.status === 403) return null;
+    throw error;
+  }
   // The computer's website names the page on its own origin (a *.localhost host), so it is opened as given.
   return /^http:\/\/p[0-9a-f]{16}\.localhost:\d+\/api\/local\/page\//.test(answer.url || "") ? answer.url : null;
 }
@@ -7868,20 +8509,31 @@ function participant_model(name, room, saved, brief = false) {
   // agy's default effort belongs to its default model, so any other model keeps its own default instead.
   const default_effort = profile.adapter === "antigravity_cli" && model !== profile.default_model ? "" : profile.default_effort;
   const effort = (app ? profile.actual_effort : profile.actual_effort || profile.effort || default_effort) || t('默认');
-  const shown = model === t('默认') && effort === t('默认') ? t('默认') : `${model} · ${effort}`;
+  const supports_speed = window.discuss_backup?.adapter_profile(profile.adapter)?.service_tiers;
+  // A thread setting cannot confirm or override the known per-turn choice.
+  const current_tier = profile.actual_service_tier_source === 'thread' && !profile.model_pending && profile.service_tier
+    ? profile.service_tier : profile.actual_service_tier ?? (profile.service_tier || profile.default_service_tier);
+  const tier = supports_speed ? service_tier_label(brief && profile.model_pending ? profile.service_tier : current_tier) : "";
+  const shown = model === t('默认') && effort === t('默认') && !tier ? t('默认') : [model, effort, tier].filter(Boolean).join(" · ");
   if (brief || app || !profile.actual_model) return shown;
   // A change not yet started with is named with when it applies, whether or not it can be told from what last ran.
   if (profile.model_pending) {
     const setting = `${profile.model || (profile.default_model ? t('软件默认 · {value1}', { value1: profile.default_model }) : t('软件默认模型'))} · ${profile.effort || default_effort || t('默认')}`;
+    const target = [setting, supports_speed ? service_tier_label(profile.service_tier) : ""].filter(Boolean).join(" · ");
     return profile.model_pending === "window"
-      ? t('{shown}（设置为 {model}，它自己的窗口关闭后生效）', { shown, model: setting })
-      : t('{shown}（设置为 {model}，下次生效）', { shown, model: setting });
+      ? t('{shown}（设置为 {model}，它自己的窗口关闭后生效）', { shown, model: target })
+      : t('{shown}（设置为 {model}，下次生效）', { shown, model: target });
   }
   if (profile.model) return profile.model !== profile.actual_model ? t('{shown}（设置为 {model}）', { shown, model: profile.model }) : shown;
   // Left to the software's default: only a default read as a model ID (by asking the software) can be told from what last ran.
   const follows = window.discuss_backup?.adapter_profile(profile.adapter)?.defaults_by_query && profile.default_model;
   return follows && profile.default_model !== profile.actual_model
     ? t('{shown}（设置为 {model}）', { shown, model: t('软件默认 · {value1}', { value1: profile.default_model }) }) : shown;
+}
+
+/** Display an explicit speed tier, not a guessed effective one. */
+function service_tier_label(tier) {
+  return { default: t("标准"), priority: "Fast", ultrafast: "Ultrafast" }[tier] || "";
 }
 
 /** A woken member's project files as 只读 / 可写; empty when the site does not decide them (App, its own agy project, a taken-over manual member, unread settings). */
@@ -7935,8 +8587,8 @@ const MODEL_SOURCE_LABELS = { "codex-app-server": t('来自 Codex CLI 模型列�
 const MODEL_CATALOG_STORE = "codiscuss.model_catalogs";
 const MODEL_CATALOG_STORE_LIMIT = 12;
 
-/** Where this browser keeps one software's list: the computer it was read from, then the software. */
-const stored_catalog_key = (key) => `${state.launch.relay?.id || "local"}|${key}`;
+/** Where this browser keeps one software's list: its computer, account and catalog. */
+const stored_catalog_key = (key) => JSON.stringify([state.launch.relay?.id || "local", state.entry_account || state.admin?.user?.id || state.admin?.profile?.username || "", key]);
 
 /** Every list kept in this browser; empty when storage is blocked or holds something unreadable. */
 function stored_catalogs() {
@@ -7945,7 +8597,7 @@ function stored_catalogs() {
 
 /** Keep a software's fresh list for the next visit, dropping the lists unused the longest. */
 function store_catalog(key, { models, source, efforts, defaults }) {
-  const kept = { ...stored_catalogs(), [stored_catalog_key(key)]: { at: Date.now(), models, source, efforts, defaults } };
+  const kept = { ...stored_catalogs(), [key]: { at: Date.now(), models, source, efforts, defaults } };
   const newest = Object.entries(kept).sort(([, first], [, second]) => second.at - first.at).slice(0, MODEL_CATALOG_STORE_LIMIT);
   try { localStorage.setItem(MODEL_CATALOG_STORE, JSON.stringify(Object.fromEntries(newest))); } catch { /* The list is read again next time. */ }
 }
@@ -7974,7 +8626,7 @@ async function check_launch_api(name) {
 }
 
 /** Provide selectable software results without turning an unavailable list into a text field. */
-function launch_model_state(name, launch = state.launch, profile = launch.profiles[name] || {}) {
+function launch_model_state(name, launch = state.launch, profile = launch.profiles[name] || {}, portable = false) {
   if (profile.adapter === "api") {
     const catalog = launch.model_catalogs?.[model_catalog_key(profile)];
     const preset = launch.api_providers?.[platform_of(name)];
@@ -7997,9 +8649,19 @@ function launch_model_state(name, launch = state.launch, profile = launch.profil
   const unknown = Boolean(profile.model && !selected && models.length && !catalog?.error && !open);
   const loading = Boolean(catalog?.loading && !models.length);
   // "Software default" offers the levels of the model the software's own settings name, when the list has it.
-  const effective = selected || (!profile.model && models.find(model => model.id === defaults.model));
+  const effective = selected || (!profile.model && models.find(model => defaults.model ? model.id === defaults.model : model.is_default));
+  const tiers = window.discuss_backup?.adapter_profile(profile.adapter)?.service_tiers || [];
+  const speed_known = Array.isArray(effective?.service_tiers);
+  const faster = speed_known ? tiers.filter(tier => tier !== "default" && effective.service_tiers.includes(tier)) : [];
+  const service_tiers = portable && !speed_known ? tiers
+    : faster.length || (profile.service_tier && tiers.includes(profile.service_tier)) ? ["default", ...faster] : [];
+  // Keep the software's layout before and after the model catalog arrives. Only availability changes.
+  const service_tier_items = tiers.length ? [{ label: t("默认"), value: "__default__" }, ...tiers.map(value => {
+    const disabled = speed_known && value !== "default" && !faster.includes(value);
+    return { label: service_tier_label(value), value, disabled, ...(disabled ? { hint: t("所选模型不支持该速度档位") } : {}) };
+  })] : [];
   return { supported: MODEL_CLIENTS.includes(profile.adapter), items, defaults, loading, refreshing: Boolean(catalog?.loading), unknown,
-    efforts: effective?.efforts, source: MODEL_SOURCE_LABELS[catalog?.source] || catalog?.source || "",
+    efforts: effective?.efforts, speed_known, service_tiers, service_tier_items, source: MODEL_SOURCE_LABELS[catalog?.source] || catalog?.source || "",
     effort_note: !effective
       ? t('选择模型后显示可用思考强度；默认值由软件决定。') : t('所选模型不提供单独思考强度。'),
     error: catalog?.error || (!launch.available ? t('连接本机服务后读取模型列表') : !catalog ? t('尚未读取此软件的模型列表') : "") };
@@ -8012,7 +8674,8 @@ async function load_launch_models(name, force = false, profile = state.launch.pr
   const catalogs = state.launch.model_catalogs ||= {}, key = model_catalog_key(profile);
   if (catalogs[key]?.loading || (!force && catalogs[key])) return;
   const fallback = profile.adapter === "antigravity_cli" ? catalogs[model_catalog_key({ ...profile, model: "" })] : null;
-  const stored = profile.adapter === "api" ? null : stored_catalogs()[stored_catalog_key(key)];
+  const storage_key = stored_catalog_key(key);
+  const stored = profile.adapter === "api" ? null : stored_catalogs()[storage_key];
   // What is on screen stays while the computer answers, so a refresh never empties the list.
   const previous = catalogs[key];
   const shown = [previous, fallback, stored].find(item => item?.models?.length);
@@ -8036,7 +8699,7 @@ async function load_launch_models(name, force = false, profile = state.launch.pr
       current.effort_error = result.effort_error || "";
       current.error = result.error || (!current.models.length ? t('软件未返回可用模型，可使用默认模型') : "");
     }
-    if (result.models?.length && profile.adapter !== "api" && !result.error) store_catalog(key, current);
+    if (result.models?.length && profile.adapter !== "api" && !result.error) store_catalog(storage_key, current);
   } catch (error) { failure = error.message; if (!current.models.length) current.error = failure; }
   finally {
     current.loading = false;
@@ -8053,8 +8716,10 @@ async function load_launch_models(name, force = false, profile = state.launch.pr
 function write_launch_model(name, value) {
   const model = value === "__default__" ? "" : value;
   write_launch_field(name, "model", model);
-  const levels = launch_model_state(name).efforts;
-  if (!levels?.includes(state.launch.profiles[name].effort)) write_launch_field(name, "effort", "");
+  const { efforts, speed_known, service_tiers } = launch_model_state(name);
+  if (!efforts?.includes(state.launch.profiles[name].effort)) write_launch_field(name, "effort", "");
+  const tier = state.launch.profiles[name].service_tier;
+  if (tier && tier !== "default" && speed_known && !service_tiers.includes(tier)) write_launch_field(name, "service_tier", "");
   if (state.launch.profiles[name].adapter === "antigravity_cli") load_launch_models(name);
 }
 
@@ -8101,6 +8766,7 @@ function platform_configured(name) {
 /** A platform card's model and effort are usage preferences: remember them as that software's default, like other form
  * choices. Instances from presets and a card switched to another entry than the saved one keep theirs to this room. */
 function remember_participant_choice(name, field, value) {
+  if (editing_create_launch() && (active_room_template_id || room_template_view().default_id)) return;
   const saved = state.launch.saved_profiles?.[name];
   if (!state.launch.available || platform_of(name) !== name || !saved || saved.adapter !== state.launch.profiles[name].adapter) return;
   if ((saved[field] || "") === value) return;
@@ -8120,23 +8786,28 @@ function flush_participant_choices() {
 }
 
 /** Keep software drafts separate from shared room records and from discussion advancement mode. */
+function editing_create_launch() {
+  return Boolean(element("room-dialog")?.open || element("create-discussion-form"))
+    && !document.querySelector?.('.pb-invite-modal[data-state="open"]');
+}
+
 function write_launch_field(name, field, value) {
+  if (editing_create_launch()) create_form_edited = true;
   if (name === "workspace") state.launch.workspace[field] = value;
   else {
     state.launch.profiles[name] ||= {};
-    if (field === "allowed_tools") value = value.split("\n").map(item => item.trim()).filter(Boolean);
-    if (["model", "effort"].includes(field)) value = value.trim();
+    if (["model", "effort", "service_tier"].includes(field)) value = value.trim();
     // Null removes the field, so an expert prompt follows its software's preset again.
     if (value === null) delete state.launch.profiles[name][field];
     else state.launch.profiles[name][field] = value;
     if (field === "adapter" && value === "api") {
       const profile = state.launch.profiles[name], preset = state.launch.api_providers?.[platform_of(name)];
       if (preset && !profile.base_url) Object.assign(profile, { base_url: preset.base_url, api_protocol: preset.api_protocol, model: preset.models[0] || "" });
-      for (const key of ["effort", "session_id", "project_access", "project_id", "executable", "source_thread_id", "ipc_directory", "allowed_tools"]) delete profile[key];
+      for (const key of ["effort", "service_tier", "session_id", "project_access", "project_id", "executable", "source_thread_id", "ipc_directory", "allowed_tools"]) delete profile[key];
     }
     if (field === "base_url") delete state.launch.profiles[name].api_key_ref;
     fill_api_key(state.launch.profiles[name]);
-    if (["model", "effort"].includes(field)) remember_participant_choice(name, field, value);
+    if (["model", "effort", "service_tier"].includes(field)) remember_participant_choice(name, field, value);
   }
   if (field === "adapter") render_launch_settings();
   else render_launch_summaries();
@@ -8145,6 +8816,7 @@ function write_launch_field(name, field, value) {
 
 /** Put one instance's draft back exactly as it was, including fields that were never set. */
 function restore_launch_profile(name, profile) {
+  if (editing_create_launch()) create_form_edited = true;
   state.launch.profiles[name] = JSON.parse(JSON.stringify(profile));
   render_launch_settings();
   publish_view();
@@ -8172,6 +8844,7 @@ function creation_launch_options() {
 /** Whether the new room lets its members draw with this computer's image service. */
 function write_create_image_generation(value) {
   state.create_image_generation = Boolean(value);
+  write_form_preferences({ image_generation: state.create_image_generation });
   publish_view();
 }
 
@@ -8191,7 +8864,7 @@ function write_create_auto_destroy(value) {
 /** How many model requests one execution of the new room's API members may make (0 = no limit). */
 function write_create_api_max_requests(value) {
   state.create_api_max_requests = value;
-  write_create_preferences({ api_max_requests: value });
+  write_form_preferences({ api_max_requests: value });
   publish_view();
 }
 
@@ -8208,12 +8881,24 @@ function warn_outside_members(before, after) {
   }
 }
 
+/** Invalidate any model snapshot started before this successful configuration write. */
+async function write_room_configuration(action, payload) {
+  const { room_id } = payload;
+  const result = await local_launch_request(action, payload);
+  room_config_versions.set(room_id, room_config_version(room_id) + 1);
+  preloaded_room_models.delete(room_id);
+  recent_room_models.delete(room_id);
+  const current = state.launch.room_models;
+  if (current?.room_id === room_id) current.revision = "";
+  return result;
+}
+
 /** Give a room created without a project its main directory (set once; MOSS 主理人's working folder can be moved). */
 async function set_room_project_directory(cwd) {
   const room_id = state.room.id;
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
   let result;
-  try { result = await local_launch_request("room-settings", { room_id, token, cwd }); }
+  try { result = await write_room_configuration("room-settings", { room_id, token, cwd }); }
   catch (error) { notify("error", error.message); throw error; }
   // MOSS 主理人's working folder takes its MEMORY.md along; say so when it could not (`memory_move`, #16648).
   if (result?.memory_move === "target_exists") notify("warning", t("工作目录已换，新目录里原本就有 MEMORY.md，两份都保留，旧目录的记忆没有搬过去。"));
@@ -8238,7 +8923,7 @@ function normalized_extra_directories(directories = []) {
 async function set_room_extra_directories(directories) {
   const room_id = state.room.id;
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
-  try { await local_launch_request("room-settings", { room_id, token, extra_directories: normalized_extra_directories(directories) }); }
+  try { await write_room_configuration("room-settings", { room_id, token, extra_directories: normalized_extra_directories(directories) }); }
   catch (error) { notify("error", error.message); throw error; }
   await reload_room_models();
   reload_workflows().catch(() => {});
@@ -8248,7 +8933,7 @@ async function set_room_extra_directories(directories) {
 async function set_room_api_max_requests(value) {
   const room_id = state.room.id;
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
-  try { await local_launch_request("room-settings", { room_id, token, api_max_requests: value }); }
+  try { await write_room_configuration("room-settings", { room_id, token, api_max_requests: value }); }
   catch (error) { notify("error", error.message); throw error; }
   await reload_room_models();
 }
@@ -8258,7 +8943,7 @@ async function set_room_image_generation(enabled) {
   const room_id = state.room.id;
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
   let result;
-  try { result = await local_launch_request("room-settings", { room_id, token, image_generation: Boolean(enabled) }); }
+  try { result = await write_room_configuration("room-settings", { room_id, token, image_generation: Boolean(enabled) }); }
   catch (error) { notify("error", error.message); throw error; }
   update_room_models(room_id, { image_generation: Boolean(result.image_generation) });
 }
@@ -8271,7 +8956,7 @@ async function set_room_scheduler(scheduler) {
   const room_id = state.room.id;
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
   const value = scheduler && { provider: scheduler.provider, model: scheduler.model, api_key_ref: scheduler.api_key_ref };
-  const result = await local_launch_request("room-settings", { room_id, token, scheduler: value });
+  const result = await write_room_configuration("room-settings", { room_id, token, scheduler: value });
   update_room_models(room_id, { scheduler: result.scheduler || null });
 }
 
@@ -8287,7 +8972,7 @@ function write_create_host_workflows(value) {
   const permissions = value && typeof value === "object" ? value : null;
   state.create_host_permissions = permissions;
   state.create_host_workflows = permissions ? permissions.items.length > 0 : Boolean(value);
-  write_create_preferences({ host_workflows: state.create_host_workflows, ...(permissions ? { host_permissions: permissions } : {}) });
+  write_form_preferences({ host_workflows: state.create_host_workflows, ...(permissions ? { host_permissions: permissions } : {}) });
   publish_view();
 }
 
@@ -8295,7 +8980,7 @@ function write_create_host_workflows(value) {
 async function set_room_host_workflows({ room_id, permissions }) {
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
   let result;
-  try { result = await local_launch_request("room-workflow", { room_id, token, action: "host", permissions }); }
+  try { result = await write_room_configuration("room-workflow", { room_id, token, action: "host", permissions }); }
   catch (error) {
     // A timed-out save may still have reached the computer, so the control falls back to what it actually holds.
     if (state.room?.id === room_id) await reload_room_models().catch(() => {});
@@ -8338,7 +9023,7 @@ async function enable_room_workflow({ id, scope = "", project_id = "", members }
   const room_id = state.room.id;
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
   const wf = { id, ...(scope ? { scope } : {}), ...(project_id ? { project_id } : {}), members };
-  await local_launch_request("room-workflow", { room_id, token, action: "enable", workflow: wf });
+  await write_room_configuration("room-workflow", { room_id, token, action: "enable", workflow: wf });
   notify("info", t('工作流已启用，主持人下一次任务起按它组织工作'));
   await reload_room_models();
   reload_workflows().catch(() => {});
@@ -8351,7 +9036,7 @@ async function enable_room_workflow({ id, scope = "", project_id = "", members }
 async function move_workflow_members(action) {
   const room_id = state.room.id;
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
-  await local_launch_request("room-workflow", { room_id, token, action });
+  await write_room_configuration("room-workflow", { room_id, token, action });
   notify("info", action === "away" ? t('工作流已结束，它带来的成员已离开；打 / 选它可请回原成员') : t('工作流成员已请回，接着原来的会话工作'));
   await refresh_room();
   await reload_room_models();
@@ -8364,7 +9049,7 @@ async function move_workflow_members(action) {
 async function sync_room_workflow() {
   const room_id = state.room.id;
   const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
-  await local_launch_request("room-workflow", { room_id, token, action: "sync" });
+  await write_room_configuration("room-workflow", { room_id, token, action: "sync" });
   notify("info", t('工作流已刷新，成员按最新卡片补齐'));
   await refresh_room();
   await reload_room_models();
@@ -8373,7 +9058,7 @@ async function sync_room_workflow() {
 /** Choose whether the new discussion's host writes named follow-ups for each expert between rounds. */
 function write_named_followup(value) {
   state.named_followup = Boolean(value);
-  write_create_preferences({ named_followup: state.named_followup });
+  write_form_preferences({ named_followup: state.named_followup });
   publish_view();
 }
 
@@ -8384,7 +9069,7 @@ state.create_chain_rounds = DEFAULT_CHAIN_ROUNDS;
 /** Change the new room's round limit; it is saved right after the room is created. */
 function write_create_chain_rounds(value) {
   state.create_chain_rounds = value;
-  write_create_preferences({ chain_rounds: value });
+  write_form_preferences({ chain_rounds: value });
   publish_view();
 }
 
@@ -8392,7 +9077,7 @@ function write_create_chain_rounds(value) {
 function write_create_discussion(value) {
   state.create_discussion = Boolean(value);
   if (state.create_discussion) state.create_goal = null;
-  write_create_preferences({ drive: state.create_discussion ? "discussion" : state.create_goal ? "goal" : "free" });
+  write_form_preferences({ drive: state.create_discussion ? "discussion" : state.create_goal ? "goal" : "free" });
   publish_view();
 }
 
@@ -8402,7 +9087,7 @@ function write_create_goal(patch) {
   state.create_goal = patch === null ? null : { objective: "", max_continues: preferences.goal_max_continues ?? 0,
     max_minutes: preferences.goal_max_minutes ?? 0, idle_seconds: preferences.goal_idle_seconds ?? GOAL_IDLE_SECONDS, ...(state.create_goal || {}), ...patch };
   if (state.create_goal) state.create_discussion = false;
-  write_create_preferences({ drive: state.create_goal ? "goal" : state.create_discussion ? "discussion" : "free",
+  write_form_preferences({ drive: state.create_goal ? "goal" : state.create_discussion ? "discussion" : "free",
     ...(state.create_goal ? { goal_max_continues: state.create_goal.max_continues, goal_max_minutes: state.create_goal.max_minutes,
       goal_idle_seconds: state.create_goal.idle_seconds } : {}) });
   publish_view();
@@ -8428,7 +9113,7 @@ function write_scheduler(field, value) {
     scheduler.api_key_ref = preset ? state.launch.api_keys?.[preset.base_url] || "" : "";
   }
   const { enabled = false, provider = "", model = "" } = scheduler;
-  write_create_preferences({ scheduler: { enabled, provider, model } });
+  write_form_preferences({ scheduler: { enabled, provider, model } });
   publish_view();
 }
 
@@ -8464,7 +9149,7 @@ function launch_summary(name) {
   if (profile.adapter === "api") {
     const directory = profile.cwd || state.launch.workspace.cwd;
     return { client: `API · ${profile.model || t('待选择模型')}`, session: t('按房间记录接续'), cwd: display_path(directory) || t('未指定，只读写房间消息'),
-      project: t('房间上下文'), access: directory ? t('项目{value1}（文件工具，无命令行）', { value1: ACCESS_LABELS[launch_access(name)] || t('只读') }) : t('无项目目录') };
+      project: t('房间上下文'), access: !directory ? t('无项目目录') : launch_access(name) === "full" ? t('项目{value1}', { value1: ACCESS_LABELS.full }) : t('项目{value1}（文件工具，无命令行）', { value1: ACCESS_LABELS[launch_access(name)] || t('只读') }) };
   }
   if (!profile.adapter) return { client: t('尚未选择客户端'), session: t('尚未配置'),
     cwd: t('选择客户端后确定'), project: t('选择客户端后确定') };
@@ -8481,7 +9166,7 @@ function launch_summary(name) {
   const access = !cli_directory ? t('按 App 权限') : !directory ? t('无项目目录')
     : t('项目{value1}', { value1: ACCESS_LABELS[launch_access(name)] || t('只读') });
   const label = LAUNCH_CLIENTS[name]?.find(item => item.value === profile.adapter)?.label || t('尚未选择客户端');
-  const choice = [profile.model, profile.effort && t('{value1} 档', { value1: profile.effort })].filter(Boolean).join(" · ");
+  const choice = [profile.model, profile.effort && t('{value1} 档', { value1: profile.effort }), service_tier_label(profile.service_tier)].filter(Boolean).join(" · ");
   return { client: cli_directory && choice ? `${label} · ${choice}` : label,
     session: profile.session_id ? t('复用指定会话') : t('新建会话'),
     cwd: !cli_directory && profile.session_id ? t('沿用指定会话的目录')
@@ -8504,14 +9189,13 @@ function full_only_hint(adapter) {
 }
 
 /** Classic select options; an empty value inherits the launch-wide setting. */
-const ACCESS_LABELS = { read: t('只读'), write: t('可写'), auto: t('自动'), full: t('完全放开') };
+const ACCESS_LABELS = { read: t('只读'), write: t('可写'), auto: t('自动'), full: t('全放开') };
 
-// Mirrors access_options in runner/expert_prompts.mjs; agy shows 自动 disabled (no headless auto), API shows 自动 and 全放开
-// disabled (no commands), and the shared setting stays 只读 / 可写.
+// Mirrors access_options in runner/expert_prompts.mjs; agy and API show 自动 disabled, and the shared setting stays 只读 / 可写.
 function access_options(value = "", inherit = "", adapter = "") {
   const levels = !inherit ? [["read", t('只读')], ["write", t('可写')]] : [["read", t('只读')], ["write", t('可写')], ["auto", t('自动')], ["full", t('全放开')]];
   const options = [...(inherit ? [["", inherit]] : []), ...levels];
-  const disabled = key => (key === "auto" && adapter === "antigravity_cli") || (["auto", "full"].includes(key) && adapter === "api");
+  const disabled = key => key === "auto" && ["antigravity_cli", "api"].includes(adapter);
   return options.map(([key, label]) => `<option value="${key}" ${(value || (inherit ? "" : "read")) === key ? "selected" : ""}${disabled(key) ? " disabled" : ""}>${label}</option>`).join("");
 }
 
@@ -8680,12 +9364,11 @@ function render_launch_settings() {
       const fields = profile.adapter === "antigravity" ? [["ipc_directory", t('Sidecar IPC 目录')]]
         : [["executable", t('原生可执行文件路径')]];
       if (profile.adapter === "codex") fields.push(["source_thread_id", t('来源聊天 ID（新建会话时使用）')]);
-      if (profile.adapter === "claude") fields.push(["allowed_tools", t('允许的工具（每行一项，可选）')]);
       fields.push(["session_id", t('复用会话 ID（仅本次，可选）')], ["cwd", t('此 AI 的工作目录（可选）')], ["project_name", t('此 AI 的项目（可选）')]);
       if (["codex", "antigravity", "antigravity_cli"].includes(profile.adapter)) fields.push(["project_id", t('软件中的项目 ID（可选）')]);
       const summary = launch_summary(name);
       const permission = launch_can_set_access(name) ? `<label>${escape_html(t("此 AI 的项目文件"))}<select data-launch-name="${name}" data-launch-field="project_access">${access_options(profile.project_access, t('沿用本次设置'), profile.adapter)}</select></label>` : "";
-      return `<fieldset><legend>${name}</legend><p class="local-note" data-launch-summary="${name}">${escape_html(t("{session} · 工作目录：{cwd}（{access}） · 项目：{project}", { session: summary.session, cwd: summary.cwd, access: summary.access, project: summary.project }))}</p><label>${escape_html(t("执行客户端"))}<select data-launch-name="${name}" data-launch-field="adapter"><option value="">${escape_html(t("选择 CLI / App"))}</option>${clients.map(client => `<option value="${client.value}" ${profile.adapter === client.value ? "selected" : ""}>${client.label}</option>`).join("")}</select></label>${render_launch_model_fields(name)}${fields.map(([field, label]) => `<label>${label}<textarea rows="${field === "allowed_tools" ? 2 : 1}" data-launch-name="${name}" data-launch-field="${field}">${escape_html(Array.isArray(profile[field]) ? profile[field].join("\n") : profile[field] || "")}</textarea></label>`).join("")}${permission}</fieldset>`;
+      return `<fieldset><legend>${name}</legend><p class="local-note" data-launch-summary="${name}">${escape_html(t("{session} · 工作目录：{cwd}（{access}） · 项目：{project}", { session: summary.session, cwd: summary.cwd, access: summary.access, project: summary.project }))}</p><label>${escape_html(t("执行客户端"))}<select data-launch-name="${name}" data-launch-field="adapter"><option value="">${escape_html(t("选择 CLI / App"))}</option>${clients.map(client => `<option value="${client.value}" ${profile.adapter === client.value ? "selected" : ""}>${client.label}</option>`).join("")}</select></label>${render_launch_model_fields(name)}${fields.map(([field, label]) => `<label>${label}<textarea rows="1" data-launch-name="${name}" data-launch-field="${field}">${escape_html(Array.isArray(profile[field]) ? profile[field].join("\n") : profile[field] || "")}</textarea></label>`).join("")}${permission}</fieldset>`;
     }).join("") + (Object.keys(state.launch.profiles).some(name => launch_can_set_access(name)) ? `<label>${escape_html(t("本次 CLI 项目文件"))}<select data-launch-name="workspace" data-launch-field="project_access">${access_options(state.launch.workspace.project_access)}</select></label>` : "")
       + `<label>${escape_html(t("本次工作目录（可选）"))}<input data-launch-name="workspace" data-launch-field="cwd" value="${escape_html(state.launch.workspace.cwd || "")}"></label><label>${escape_html(t("本次 AI 项目（可选）"))}<input data-launch-name="workspace" data-launch-field="discussion_project" value="${escape_html(state.launch.workspace.discussion_project || "")}"></label>`;
   }
@@ -8699,9 +9382,12 @@ function render_launch_settings() {
 /** Persist a manually edited summary with the snapshot it was based on. */
 async function save_context(event) {
   event.preventDefault();
-  await request_json(`/api/rooms/${state.room.id}/state`, { actor: "用户", text: element("state-input").value, brief: element("brief-input").value, until: state.snapshot_id });
-  state.context_dirty = false;
-  await refresh_room();
+  const room_id = state.room.id, version = state.context_edit_version;
+  await request_json(`/api/rooms/${room_id}/state`, { actor: "用户", text: element("state-input").value, brief: element("brief-input").value, until: state.snapshot_id });
+  if (state.room?.id === room_id) {
+    if (version === state.context_edit_version) state.context_dirty = false;
+    await refresh_room();
+  }
   show_toast(t('讨论状态已保存，原始记录保持不变'));
 }
 
@@ -8972,7 +9658,9 @@ async function retract_message(message_id) {
  * be gigabytes, and its bytes are not on the site), so it is left out and the sender is told to add it again.
  */
 function local_attachments(files) {
-  const kept = files.filter(file => file.storage !== "object");
+  const limit = (state.attachment_limit_mib || 50) * 1024 * 1024;
+  const kept = files.filter(file => file.storage !== "object" && !file.cleared_at && Number(file.size) <= RELAY_CACHE_LIMIT
+    && (can_open_local() || Number(file.size) <= limit || goes_to_object_storage(file)));
   if (kept.length < files.length) notify("warning", t('大附件未带回，需要重新添加'));
   return kept;
 }
@@ -9180,12 +9868,27 @@ function fork_snapshot(snapshot, message_id, room_id, now = new Date().toISOStri
 }
 
 /** Copy the fork's attachment files from the source room to their new IDs; returns how many could not be copied. */
-async function copy_fork_files(source_id, room_id, token, mapping) {
+async function copy_fork_files(source_id, room_id, token, mapping, source_token, files) {
   let missing = 0;
+  const sizes = new Map(files.map(file => [file.id, Number(file.size)]));
   for (const [old_id, new_id] of Object.entries(mapping)) {
+    const destination = `/api/rooms/${encodeURIComponent(room_id)}/attachments/${encodeURIComponent(new_id)}/import`;
     try {
-      const original = await read_room_file(`/api/rooms/${encodeURIComponent(source_id)}/attachments/${encodeURIComponent(old_id)}/content`);
-      await post_room_file(`/api/rooms/${encodeURIComponent(room_id)}/attachments/${encodeURIComponent(new_id)}/import`, original, token);
+      try {
+        let result = await request_json(destination, { source_room: source_id, source_id: old_id }, token, undefined, null, { source_token });
+        const deadline = Date.now() + CLOUD_COPY_POLL_LIMIT_MS;
+        while (result.status === "running") {
+          if (Date.now() >= deadline) throw new Error(t('附件临时中转超时，请重试'));
+          await new Promise(resolve => setTimeout(resolve, CLOUD_COPY_POLL_MS));
+          result = await request_json(destination, undefined, token);
+        }
+      } catch (error) {
+        const legacy = [415, 501].includes(error.status) ||
+          (error.status === 400 && error.message === t('附件内容与备份记录不一致'));
+        if (!legacy || !(sizes.get(old_id) <= RELAY_CACHE_LIMIT)) throw error;
+        const original = await read_room_file(`/api/rooms/${encodeURIComponent(source_id)}/attachments/${encodeURIComponent(old_id)}/content`);
+        await post_room_file(destination, original, token);
+      }
     } catch { missing++; }
   }
   return missing;
@@ -9208,7 +9911,7 @@ async function fork_room(message_id) {
   const result = await request_json("/api/rooms/import", body, token);
   save_room_credentials({ id: result.id }, token);
   const problems = [];
-  const missing = await copy_fork_files(source.id, result.id, token, result.attachments);
+  const missing = await copy_fork_files(source.id, result.id, token, result.attachments, source_token, body.tables.attachments || []);
   if (missing) problems.push(t('{value1} 个附件未能复制', { value1: missing }));
   if (source.folder_id) await request_json(`/api/rooms/${result.id}/folder`, { actor: "用户", folder_id: source.folder_id })
     .catch(error => problems.push(t('未放入原文件夹：{value1}', { value1: error.message })));
@@ -9345,12 +10048,15 @@ function turn_guidance(turn, room) {
 /** Save owner-edited topic data; the host and members change only through member management. */
 async function save_topic(event) {
   event.preventDefault();
-  const room = state.room;
+  const room = state.room, version = state.topic_edit_version;
   const payload = { actor: "用户" };
   if (!["active", "paused"].includes(room.session?.status)) payload.limits = read_limits("topic");
   for (const field of ["title", "goal", "focus", "user_request", "background", "boundaries"]) payload[field] = element(`topic-${field}-input`).value;
   await request_json(`/api/rooms/${room.id}/topic`, payload);
-  if (state.room?.id === room.id) { state.topic_dirty = false; await refresh_room(); }
+  if (state.room?.id === room.id) {
+    if (version === state.topic_edit_version) state.topic_dirty = false;
+    await refresh_room();
+  }
   show_toast(t('话题资料已保存'));
 }
 
@@ -9359,7 +10065,7 @@ function bind_host_controls() {
   element("edit-host-brief").addEventListener("click", () => select_tab("discussion"));
   element("new-local-launch-save").addEventListener("click", () => run_action(save_launch_defaults));
   element("topic-form").addEventListener("submit", (event) => run_action(() => save_topic(event)));
-  element("topic-form").addEventListener("input", () => { state.topic_dirty = true; });
+  element("topic-form").addEventListener("input", () => { state.topic_dirty = true; state.topic_edit_version++; });
 }
 
 /** Run a UI operation and surface its failure to the user. */
@@ -9524,7 +10230,7 @@ function render_directory_drag_preview(drag, event) {
   if (!drag.preview) {
     drag.preview = document.createElement("div");
     drag.preview.className = "channel-drag-preview";
-    drag.preview.textContent = drag.kind === "folder" ? ordered_folders().find((folder) => folder.order_id === drag.id)?.name : state.rooms.find((room) => room.id === drag.id)?.title;
+    drag.preview.textContent = drag.kind === "folder" ? ordered_folders().find((folder) => folder.order_id === drag.id)?.display_name : state.rooms.find((room) => room.id === drag.id)?.title;
     drag.preview.setAttribute("aria-hidden", "true");
     document.body.append(drag.preview);
     drag.row.classList.add("drag-source");
@@ -9664,8 +10370,9 @@ function bind_controls() {
     element("mention-filter").textContent = `@ ${element("author-select").value === "用户" ? t('提到我') : element("author-select").value}`;
     if (state.mention_only) { state.page = 1; run_action(refresh_room); }
   });
-  element("state-input").addEventListener("input", () => { state.context_dirty = true; });
-  element("brief-input").addEventListener("input", () => { state.context_dirty = true; });
+  const edit_context = () => { state.context_dirty = true; state.context_edit_version++; };
+  element("state-input").addEventListener("input", edit_context);
+  element("brief-input").addEventListener("input", edit_context);
   element("message-input").addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); element("message-form").requestSubmit(); }
   });
@@ -9873,6 +10580,7 @@ async function initialize() {
     if (event.target.dataset?.launchField === "model") load_launch_models(event.target.dataset.launchName);
   });
   document.addEventListener("input", event => {
+    if (event.isTrusted && event.target.form?.id === "room-form") create_form_edited = true;
     const { launchName: name, launchField: field } = event.target.dataset || {};
     if (name && field === "model") write_launch_model(name, event.target.value);
     else if (name) write_launch_field(name, field, event.target.type === "checkbox" ? event.target.checked : event.target.value);
@@ -9973,14 +10681,17 @@ function view_snapshot() {
     .map((control) => [control.id, control.value]));
   const experts = Object.fromEntries(["new-expert-modes"].map((id) =>
     [id, element(id) ? read_expert_inputs(id) : {}]));
+  const launch = shown_launch();
   const sending_previews = room_sending_previews();
   const transcript = !state.query && state.room && state.message_history?.key === message_history_key(state.room.id) ? state.message_history : null;
   return { room_source: { computer: computer_rooms_only(), signed_in: state.admin.logged_in, remote: state.remote_rooms, online: state.remote_online },
-    room_site: room_site(), rooms: ordered_rooms(), folders: state.folders, folder_groups: ordered_folders(), room: shown_room(), archive_view: state.archive_view, directory_sort: state.directory_sort, messages: receipt_messages(), history_cards: state.history_cards, total: state.message_total,
+    room_site: room_site(), rooms: ordered_rooms(), folders: state.folders.map(folder_display), folder_groups: ordered_folders(), room: shown_room(), archive_view: state.archive_view, directory_sort: state.directory_sort, messages: receipt_messages(), history_cards: state.history_cards, total: state.message_total,
     recipient_previews: [...recipient_previews.values()].filter(item => item.room_id === state.room?.id),
     archive_pending: [...state.archive_changes.keys()], import_progress: structuredClone(state.import_progress),
     directory_pending: [...state.directory_pending.keys()], folder_pending: [...state.folder_moves.keys()], creating_room: state.creating_room,
     destroying: [...state.destroying.keys()], dissolving: [...state.dissolving], destructions: state.destructions, quotas: state.quotas || {}, quota_pins: state.quota_pins ?? null,
+    can_set_quota_plan: Boolean(state.can_set_quota_plan),
+    quota_plans: { ...state.quota_plans, ...Object.fromEntries([...quota_plan_writes].map(([account, write]) => [account, write.plan])) },
     connected: state.connected, reconnecting: state.reconnecting, rooms_loading: state.rooms_loading, observed_until: state.observed_until, resuming: state.resuming, backup_pending: Boolean(state.backup_pending), page: state.page, pages: state.pages, query: state.query,
     attachment_limit_mib: state.attachment_limit_mib, object_storage: state.object_storage, object_threshold_mib: state.object_threshold_mib || state.attachment_limit_mib,
     attachment_drafts: state.attachment_drafts.map(item => ({ id: item.id, file_name: item.file.name, size: item.file.size, preview_url: item.preview_url, placeholder: item.placeholder || "", cloud: goes_to_object_storage(item.file) })),
@@ -9990,7 +10701,9 @@ function view_snapshot() {
     source_filter: state.mention_only || state.host_only || state.authors.length > 0 || state.card_kinds.length > 0, messages_loading: Boolean(state.messages_loading), opening: Boolean(state.opening), messages_failure: state.messages_failure || "", reply_to: state.reply_to, queued_taken: state.queued_taken, composer_restored: state.composer_restored,
     has_earlier: Boolean(transcript?.has_earlier), loading_earlier: Boolean(transcript && earlier_read?.key === transcript.key),
     access: access_snapshot(), admin: admin_snapshot(), entry_account: state.entry_account || "",
+    file_cache_scope: JSON.stringify([location.origin, relay_machine?.id || local_connection?.endpoint || "local", state.entry_account || state.admin?.user?.id || ""]),
     device: { pairing_machine: state.device.pairing_machine, id: state.device.id, needs: state.device.needs, pairing_code: state.device.pairing_code,
+      list: state.device.list,
       prompt: state.device.prompt ? { title: state.device.prompt.title, description: state.device.prompt.description, confirm_label: state.device.prompt.confirm_label } : null },
     share: SHARE ? { exported_at: SHARE.exported_at, home: SHARE_HOME } : null,
     managed_share_jobs: shown_share_jobs().sort((a,b) => b.created_at.localeCompare(a.created_at)),
@@ -10005,13 +10718,14 @@ function view_snapshot() {
       days: share_draft.days || SHARE_DEFAULT_DAYS, linked: Boolean(share_draft.linked || share_link(share_draft.room_id)), link: share_draft.link || null, cover_images: share_draft.cover_images || [], sites: share_draft.sites || [], card_defaults: share_draft.card_defaults || null, upload: share_draft.upload ? { ...share_draft.upload } : null } : null,
     share_links: SHARE ? {} : share_links(), share_days: SHARE_DAYS,
     tab: state.tab, snapshot_id: state.snapshot_id, context_dirty: state.context_dirty,
-    theme: document.documentElement.dataset.theme, fields, experts, launch: shown_launch(), named_followup: state.named_followup, create_discussion: state.create_discussion, create_goal: state.create_goal, create_chain_rounds: state.create_chain_rounds, create_host_workflows: state.create_host_workflows, create_host_permissions: state.create_host_permissions, create_api_max_requests: state.create_api_max_requests, create_auto_destroy: state.create_auto_destroy || 0, create_relay_rounds: state.create_relay_rounds ?? 0, create_image_generation: state.create_image_generation };
+    theme: document.documentElement.dataset.theme, fields, experts, launch, active_room_template_id: launch.room_templates.some(item => item.id === active_room_template_id) ? active_room_template_id : "", named_followup: state.named_followup, create_discussion: state.create_discussion, create_goal: state.create_goal, create_chain_rounds: state.create_chain_rounds, create_host_workflows: state.create_host_workflows, create_host_permissions: state.create_host_permissions, create_api_max_requests: state.create_api_max_requests, create_auto_destroy: state.create_auto_destroy || 0, create_relay_rounds: state.create_relay_rounds ?? 0, create_image_generation: state.create_image_generation };
 }
 
 /** Update a shared draft using the same input events as the original controls; `publish: false` leaves the views to keep their own copy. */
-function write_view_field(id, value, { publish = true } = {}) {
+function write_view_field(id, value, { publish = true, user = true } = {}) {
   const control = element(id);
   if (!control || !control.matches("input, textarea, select")) return;
+  if (user !== false && id.startsWith("new-room-")) create_form_edited = true;
   state.navigation_version++;
   if (id === "new-room-host" && platform_of(value)
       && !Array.from(control.options).some(option => option.value === value)) {
@@ -10020,8 +10734,8 @@ function write_view_field(id, value, { publish = true } = {}) {
   control.value = value ?? "";
   control.dispatchEvent(new Event("input", { bubbles: true }));
   control.dispatchEvent(new Event("change", { bubbles: true }));
-  if (["new-room-limit-max_rounds", "new-room-limit-max_minutes"].includes(id)) {
-    write_create_preferences({ [id.slice("new-room-limit-".length)]: Number(control.value) });
+  if (user !== false && ["new-room-limit-max_rounds", "new-room-limit-max_minutes"].includes(id)) {
+    write_form_preferences({ [id.slice("new-room-limit-".length)]: Number(control.value) });
   }
   if (publish) publish_view();
 }
@@ -10052,6 +10766,7 @@ function add_view_instance(container_id, platform, value) {
 function write_view_expert(container_id, name, value) {
   const control = expert_control(container_id, name);
   if (!control) return;
+  if (container_id === "new-expert-modes") create_form_edited = true;
   control.value = value;
   control.dispatchEvent(new Event("input", { bubbles: true }));
   publish_view();
@@ -10091,15 +10806,17 @@ async function filter_view({ query = state.query, options = state.query_options,
     return;
   }
   state.page = page;
-  state.messages_loading = true;
+  const cached = state.room && message_history_for(message_history_key(state.room.id, state.query));
+  state.messages_loading = !cached;
   state.messages_failure = "";
   element("search-input").value = state.query;
   element("mention-filter").setAttribute("aria-pressed", String(mention));
-  // The filter control changes at once; the filtered transcript follows when the site answers.
+  if (cached) render_messages(cached);
   publish_view();
-  const reading = refresh_room(), version = state.refresh_version;
+  const reading = refresh_room({ quiet_history: Boolean(cached) }), version = state.refresh_version;
   try { await reading; }
   catch (error) {
+    if (cached) return;
     if (version === state.refresh_version) {
       state.messages_loading = false;
       state.messages_failure = error.message;
@@ -10107,7 +10824,7 @@ async function filter_view({ query = state.query, options = state.query_options,
     }
     throw error;
   }
-  if (needs_history) await load_source_filter_history(filter);
+  if (needs_history && version === state.refresh_version) await load_source_filter_history(filter);
 }
 
 /** Open the attachment a clicked image, file card or `[图片 #n]` tag names. */
@@ -10119,6 +10836,7 @@ function preview_clicked_attachment(event) {
 /** Show and download room files read as bytes (the computer's rooms, a share page), and mark media the browser cannot play. */
 function watch_room_files() {
   document.addEventListener("click", download_relay_file, true);
+  document.addEventListener("click", load_requested_attachment_media, true);
   document.addEventListener("click", download_object_file, true);
   // Captured first, so an icon over an image does not also open the image.
   document.addEventListener("click", attachment_action, true);
@@ -10436,27 +11154,38 @@ async function share_job_refresh() {
   } catch { /* A disconnected device resumes on focus or during the next active poll. */ }
   finally { share_job_read = null; schedule_share_jobs(); }
 }
+function share_job_draft(job) {
+  if (!job.summary) return null;
+  return { ...job.summary, title: job.summary.title || job.room_title, room_id: job.room_id, managed_id: job.id,
+    phase: job.phase === "publishing" ? "publishing" : "ready",
+    upload: job.phase === "publishing" || (job.phase === "failed" && job.progress?.revision) ? job.progress : null,
+    link: job.result, days: job.selection?.days,
+    include_files: job.selection?.include_files, left_files: new Set(job.selection?.left_files) };
+}
+
 async function open_share_job(job) {
   if (job.phase === "published") return open_share_card(job.room_id, job.result);
-  const loading = { room_id: job.room_id, managed_id: job.id, title: job.room_title, phase: "preparing" };
-  share_draft = loading;
+  const cached = share_tasks.get(job.room_id);
+  const warm = cached?.managed_id === job.id && cached.phase !== "preparing" ? cached : share_job_draft(job);
+  const shown = warm || { room_id: job.room_id, managed_id: job.id, title: job.room_title, phase: "preparing" };
+  const selection = warm && JSON.stringify(managed_selection(shown));
+  share_draft = shown;
   publish_view();
   try {
     await Promise.all([selection_write, share_job_changes.get(job.id)?.write]);
-    if (share_draft !== loading) return;
+    if (share_draft !== shown) return;
     const { job: fresh } = await share_job_request("get", job);
-    if (share_draft !== loading) return;
+    if (share_draft !== shown || (warm && (shown.phase === "checking" || selection !== JSON.stringify(managed_selection(shown))))) return;
     remember_share_job(fresh, false);
-    if (fresh.phase === "published") return open_share_card(fresh.room_id, fresh.result);
-    if (!fresh.summary && fresh.phase !== "published") { share_draft = null; return; }
-    share_draft = { ...fresh.summary, title: fresh.summary?.title || fresh.room_title, room_id: fresh.room_id, managed_id: fresh.id,
-      phase: fresh.phase === "publishing" ? "publishing" : "ready",
-      upload: fresh.phase === "publishing" || (fresh.phase === "failed" && fresh.progress?.revision) ? fresh.progress : null,
-      link: fresh.result, days: fresh.selection.days,
-      include_files: fresh.selection.include_files, left_files: new Set(fresh.selection.left_files) };
-    share_tasks.set(fresh.room_id, share_draft);
+    const latest = managed_share_jobs.get(job.id);
+    if (latest.phase === "published") return open_share_card(latest.room_id, latest.result);
+    const ready = share_job_draft(latest);
+    if (ready) {
+      share_tasks.set(latest.room_id, ready);
+      share_draft = ready;
+    } else if (!warm) share_draft = null;
   } catch (error) {
-    if (share_draft === loading) { share_draft = null; notify("error", error.message); }
+    if (share_draft === shown && !warm) { share_draft = null; notify("error", error.message); }
   } finally { publish_view(); }
 }
 
@@ -10538,21 +11267,32 @@ function share_card_text_delay(draft, field) {
 /** Both the directory and a publication notification open the same saved card. */
 async function open_share_card(room_id, fallback) {
   const title = state.rooms.find(room => room.id === room_id)?.title || fallback?.card?.title || "";
-  const loading = { room_id, title, phase: "preparing" };
-  share_draft = loading;
+  const warm = fallback?.url && fallback.card;
+  const fields = ["question", "outcome", "cover", "copy"];
+  const shown = { room_id, title, phase: warm ? "published" : "preparing", link: warm ? { ...fallback } : null };
+  share_draft = shown;
   publish_view();
   try {
-    await Promise.allSettled(["question", "outcome", "cover", "copy"].map(field => share_card_writes.get(room_id + "/" + field)));
+    await Promise.allSettled(fields.map(field => share_card_writes.get(room_id + "/" + field)));
+    if (share_draft !== shown) return;
+    const versions = { ...shown.card_versions };
+    const pending = new Set(fields.filter(field => share_card_writes.has(room_id + "/" + field)));
     const saved = await request_json(`/api/rooms/${encodeURIComponent(room_id)}/share-card`);
-    if (share_draft !== loading) return;
+    if (share_draft !== shown) return;
     const job = shown_share_jobs().find(item => item.result?.url === saved.url);
     const previous = fallback?.url === saved.url ? fallback : job?.result;
     const card = { title, members: [], stats: "", question: "", outcome: "", copy: "", ...previous?.card, ...saved.card };
+    const same_link = Boolean(shown.link && shown.link.share_id === saved.share_id);
+    if (same_link) for (const field of fields) {
+      if (pending.has(field) || versions[field] !== shown.card_versions?.[field]) card[field] = shown.link.card[field];
+      else if (shown.saved_card) shown.saved_card[field] = card[field];
+    }
     const link = { ...previous, url: saved.url, expires_at: saved.expires_at, share_id: saved.share_id, card };
-    share_draft = { room_id, title: card.title, phase: "published", link, cover_images: saved.images,
+    const details = { room_id, title: card.title, phase: "published", link, cover_images: saved.images,
       sites: saved.sites || [], card_defaults: saved.defaults || null };
+    share_draft = same_link ? Object.assign(shown, details) : details;
   } catch (error) {
-    if (share_draft === loading) { share_draft = null; notify("error", error.message); }
+    if (share_draft === shown && !warm) { share_draft = null; notify("error", error.message); }
   } finally { publish_view(); }
 }
 
@@ -11114,11 +11854,12 @@ function change_view_theme(theme) {
 }
 
 window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, rate_dispatch, load_dispatch_case, feedback_software, send_feedback, upload_feedback_file, upload_progress,
-  write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
-  save_quota_pins, launch_model_state, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
+  apply_room_template, capture_create_template_draft, capture_room_template_draft, save_room_template, rename_room_template, delete_room_template, set_default_room_template,
+  write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, reorder_expert_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
+  save_quota_pins, save_quota_plan, launch_model_state, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,
   attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
-  save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
+  save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_relay_fallback, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
   write_expert: write_view_expert, add_instance: add_view_instance, add_preset: add_preset_instance, platform_of, execute: execute_view_action, theme: change_view_theme,
   reload_workflows, save_card_preset, import_expert, workflow_preset, write_create_host_workflows, write_create_api_max_requests, write_create_auto_destroy, write_create_image_generation, set_room_api_max_requests, set_room_image_generation, set_room_scheduler, set_room_extra_directories, set_room_project_directory,
   admin: { register: register_admin, login: login_admin, logout: logout_admin,
@@ -11127,8 +11868,9 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   device: { recent_timings: () => recent_relay_times.slice(), request: device_request, pair: pair_this_device, take_scanned: take_scanned_pairing, invite: invite_device, renew: renew_this_device, forget: forget_pairing,
     label: device_label, prompt_confirm: () => state.device.prompt?.run(), prompt_cancel: () => state.device.prompt?.cancel() },
   request: request_json, rewind_plan, load_earlier_messages, load_messages_until, can_retract_message, identities: IDENTITIES, platform_identity: name => PLATFORM_IDENTITIES[name], display_name, mention_handles, mentioned_members, render_room_markdown, sources: SOURCE_LABELS,
-  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, allow_denials, set_member_adapter, reload_room_models, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, upload_project_file, download_project_file, download_project_folder, room_title, read_room_page, local_page_url, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
-  turn_label, turn_guidance, round_groups, limit_rounds, progress_speaker, brief_meta, max_message_length: MAX_MESSAGE_LENGTH, provenance: message_provenance, format_time };
+  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, service_tier_label, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_url, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
+  turn_label, turn_guidance, round_groups, limit_rounds, progress_speaker, brief_meta, max_message_length: MAX_MESSAGE_LENGTH, provenance: message_provenance, format_time,
+  rooms_read_seq: () => state.rooms_read_seq || 0 };
 
 restore_theme();
 restore_directory_sort();

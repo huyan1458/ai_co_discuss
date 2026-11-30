@@ -44,7 +44,7 @@ export const SHARE_SITE_AS_TEXT = /\.(?:js|mjs|cjs|ps1|bat|cmd|vbs)$/i;
 // on the room and its members, the decision model's choices, messages still queued, attachments and refused commands.
 export const SHARE_DROPPED_FIELDS = new Set(["cwd", "session_id", "reported_session", "reported_client", "client_id", "submission_id",
   "lease_until", "adopt_error", "token", "access_token", "descriptions", "extra_directories", "project_directory", "resets",
-  "dispatch_feedback"]);
+  "dispatch_feedback", "delivered_files"]);
 export const SHARE_ZEROED_FIELDS = ["quota_until", "held_until"];
 export const SHARE_EMPTIED_FIELDS = new Set(["scheduler_decisions", "scheduler_routing", "recommendations", "denials", "queued_messages",
   "ended_externals", "attachments"]);
@@ -99,6 +99,15 @@ export async function share_fingerprint(responses, responses_with_files) {
   const hash = await crypto.subtle.digest('SHA-256', data);
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2,'0')).join('');
 }
+
+/** Extract deliverable paths named in inline code or links, excluding fenced examples. */
+export function named_deliverable_paths(text) {
+  const prose = String(text || "").replace(/```[\s\S]*?```/g, "");
+  const named = [...prose.matchAll(/`([^`\n]+)`|\]\(([^)\n]+)\)/g)].map(match => (match[1] || match[2]).trim());
+  return [...new Set(named)].filter(path => SHARE_DELIVERABLE.test(path) && !/^[a-z][a-z0-9+.-]+:\/\//i.test(path)).slice(0, SHARE_DELIVERED_MAX);
+}
+
+export const DELIVERED_GRACE_SECONDS = 10;
 
 export function create_share_core({ t, display_name, collapse_visual_fences, is_text_attachment }) {
   const server_text = (value, fallback) => value?.template ? t(value.template, value.params) : fallback;
@@ -297,13 +306,6 @@ export function create_share_core({ t, display_name, collapse_visual_fences, is_
     return responses;
   }
 
-  /** The paths an answer names in inline code or links, outside code blocks (AnswerFiles.vue `named_paths`). */
-  function share_named_paths(text) {
-    const prose = String(text || "").replace(/```[\s\S]*?```/g, "");
-    const named = [...prose.matchAll(/`([^`\n]+)`|\]\(([^)\n]+)\)/g)].map(match => (match[1] || match[2]).trim());
-    return [...new Set(named)].filter(path => SHARE_DELIVERABLE.test(path) && !/^[a-z][a-z0-9+.-]+:\/\//i.test(path)).slice(0, SHARE_DELIVERED_MAX);
-  }
-
   /** A folder of this computer as a pattern for any spelling of it in text: either slash, any letter case, with the separator after it. */
   function share_folder_pattern(folder) {
     const parts = String(folder).split(/[\\/]+/).filter(Boolean).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
@@ -320,6 +322,8 @@ export function create_share_core({ t, display_name, collapse_visual_fences, is_
    * back, none of the fields only this computer and its owner should see, and the room's project folders written as paths
    * inside the project. `folders` adds folders the page knows beyond those its runs worked in.
    */
+  const delivery_sources = new WeakMap();
+
   function share_payload(raw, room_id, folders = [], { attachments = false } = {}) {
     const known = new Set(folders.filter(Boolean));
     JSON.stringify(raw, (key, item) => { if (key === "cwd" && typeof item === "string" && item) known.add(item); return item; });
@@ -371,6 +375,7 @@ export function create_share_core({ t, display_name, collapse_visual_fences, is_
       else if (run?.[2] === "changes") kept = { ...body, cwd: execution_cwds.get(Number(run[1])) };
       responses[path] = strip(share_clean(without_runs(kept), attachments));
     }
+    if (attachments) delivery_sources.set(responses, share_delivery_executions(raw, room_id));
     return responses;
   }
 
@@ -459,19 +464,53 @@ export function create_share_core({ t, display_name, collapse_visual_fences, is_
       batch => keep(`${base}/executions/changes?ids=${batch.join(",")}`).catch(() => null));
     return runs.size;
   }
+  /** Read both execution windows, preferring known final lists to missing lists. */
+  function share_delivery_executions(raw, room_id) {
+    const index = new Map();
+    const base = `/api/rooms/${room_id}`;
+    for (const [path, body] of Object.entries(raw)) {
+      if (!path.startsWith(base + "/messages?")) continue;
+      for (const run of body.cards?.executions || []) add(run);
+    }
+    for (const run of raw[base]?.free?.executions || []) add(run);
+    return index;
+
+    function add(run) {
+      const { id, created_at, finished_at, delivered_files } = run;
+      index.set(id, { created_at, finished_at, delivered_files: delivered_files ?? index.get(id)?.delivered_files });
+    }
+  }
+
+  /** Remove live metadata even for callers that supply an unclean snapshot directly. */
+  function share_drop_delivery_metadata(value) {
+    if (!value || typeof value !== "object") return;
+    if (!Array.isArray(value)) delete value.delivered_files;
+    for (const child of Object.values(value)) share_drop_delivery_metadata(child);
+  }
+
   async function share_find_delivered(responses, room_id, folders, stat) {
     const delivered = new Map();
-    const executions = responses[`/api/rooms/${room_id}`]?.free?.executions || [];
-    const started = new Map(executions.map(execution => [execution.id, execution.created_at]));
+    const by_execution = delivery_sources.get(responses) || share_delivery_executions(responses, room_id);
+    share_drop_delivery_metadata(responses);
     const roots = folders.filter(Boolean).length || 1;
     const candidates = [], locations = new Map();
     for (const [path, body] of Object.entries(responses)) {
       if (!/\/messages\?/.test(path)) continue;
       for (const message of body.messages || []) {
-        if (!started.has(message.execution_id)) continue;
-        for (const named of share_named_paths(message.text)) {
+        const execution = by_execution.get(message.execution_id);
+        if (!execution) continue;
+        if (Array.isArray(execution.delivered_files)) {
+          for (const file of execution.delivered_files) {
+            if (Number.isInteger(file.root) && file.root >= 0 && file.root < roots && share_safe_delivery_path(file.path)) {
+              share_add_delivered(delivered, room_id, message, file);
+            }
+          }
+          continue;
+        }
+        if (!execution.finished_at) continue;
+        for (const named of named_deliverable_paths(message.text)) {
           const relative = named.replaceAll("\\", "/").replace(/^\.\//, "");
-          if (/^([a-z]:)?\//i.test(relative) || relative.split("/").includes("..")) continue;
+          if (!share_safe_delivery_path(relative)) continue;
           // An answer attaching a file of the same name shows only the attachment, as in the room (user 2026-11-22).
           const name = relative.split("/").at(-1).toLowerCase();
           if ((message.attachments || []).some(file => String(file.file_name).toLowerCase() === name)) continue;
@@ -481,7 +520,7 @@ export function create_share_core({ t, display_name, collapse_visual_fences, is_
             locations.set(key, { root, path: relative });
             keys.push(key);
           }
-          candidates.push({ message, relative, keys });
+          candidates.push({ message, execution, keys });
         }
       }
     }
@@ -489,17 +528,30 @@ export function create_share_core({ t, display_name, collapse_visual_fences, is_
     const items = [...locations.values()];
     const stats = await stat(items);
     const by_location = new Map([...locations.keys()].map((key, index) => [key, stats[index]]));
-    for (const { message, relative, keys } of candidates) {
-      const key = keys.find(key => by_location.get(key)?.kind === "file" && Date.parse(by_location.get(key).modified_at) >= started.get(message.execution_id) * 1000);
-      if (!key) continue;
-      const file_name = relative.split("/").at(-1);
-      if (message.attachments?.some(file => file.file_name.toLowerCase() === file_name.toLowerCase())) continue;
-      const file = { room_id, id: `delivered-${message.id}-${delivered.size}`, file_name, size: by_location.get(key).size,
-        content_type: share_site_file(relative).site_type || "application/octet-stream" };
-      message.attachments = [...message.attachments || [], file];
-      delivered.set(share_file_route(file), locations.get(key));
+    for (const { message, execution, keys } of candidates) {
+      const key = keys.find(key => {
+        const entry = by_location.get(key);
+        const modified = Date.parse(entry?.modified_at);
+        return entry?.kind === "file" && modified >= execution.created_at * 1000
+          && modified <= (execution.finished_at + DELIVERED_GRACE_SECONDS) * 1000;
+      });
+      if (key) share_add_delivered(delivered, room_id, message, { ...locations.get(key), size: by_location.get(key).size });
     }
     return delivered;
+  }
+
+  function share_safe_delivery_path(path) {
+    return typeof path === "string" && !/[\\:\0]/.test(path)
+      && path.split("/").every(part => part && part !== "." && part !== "..");
+  }
+
+  function share_add_delivered(delivered, room_id, message, { root, path, size }) {
+    const file_name = path.split("/").at(-1);
+    if (message.attachments?.some(file => String(file.file_name).toLowerCase() === file_name.toLowerCase())) return;
+    const file = { room_id, id: `delivered-${message.id}-${delivered.size}`, file_name, size,
+      content_type: share_site_file(path).site_type || "application/octet-stream" };
+    message.attachments = [...message.attachments || [], file];
+    delivered.set(share_file_route(file), { root, path });
   }
   async function share_scan_files(files, read) {
     const candidates = files.filter(file => is_text_attachment(file) && !SHARE_PACKED_TEXT.test(file.file_name) && file.size <= SHARE_SCAN_BYTES);
@@ -511,5 +563,5 @@ export function create_share_core({ t, display_name, collapse_visual_fences, is_
     const extra = scanned.filter(item => item.texts), unread = scanned.filter(item => !item.texts);
     return [...share_sensitive_spots({}, extra), ...unread];
   }
-  return { share_path, share_clean, share_parallel, share_batch, share_strings, share_sensitive_spots, share_files, share_file_route, share_site_file, share_carried_files, share_file_kind, share_file_kinds, share_responses, share_named_paths, share_folder_pattern, share_payload, share_plain, share_card, share_card_materials_info, share_collect_reads, share_find_delivered, share_scan_files };
+  return { share_path, share_clean, share_parallel, share_batch, share_strings, share_sensitive_spots, share_files, share_file_route, share_site_file, share_carried_files, share_file_kind, share_file_kinds, share_responses, share_named_paths: named_deliverable_paths, share_folder_pattern, share_payload, share_plain, share_card, share_card_materials_info, share_collect_reads, share_find_delivered, share_scan_files };
 }

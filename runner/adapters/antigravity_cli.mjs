@@ -10,6 +10,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { atomic_json } from '../files.mjs';
+import { allowed_command } from './claude_lockdown_hook.mjs';
 import { cli_delivery } from './cli.mjs';
 import { BackgroundTasks, carve_protected, DENIAL_FIELD, EDIT_TOOLS, json_line, launch_directory, MAX_DENIALS, model_entry, MODEL_PATTERN, not_sent, page_sessions, project_directory,
   prompt_title, query_catalog, read_json, remove_session_files, same_path, shell_written_paths, TASK_SUBCOMMANDS, trim_preview } from './common.mjs';
@@ -26,7 +27,7 @@ const PREVIEW_STEP_LIMIT = 200;
  * agy names the check that failed: a sandboxed or unsandboxed command, a file write, or (1.5.3+) a file read outside
  * the project folders.
  */
-export function agy_denial(step) {
+export function agy_denial(step, { lockdown = false } = {}) {
   const message = step.tool_info?.error?.message || '';
   if (!/permission check failed/.test(message)) return null;
   const parameters = step.tool_info.parameters || {};
@@ -35,12 +36,19 @@ export function agy_denial(step) {
   if (!kind) return null;
   if (kind === 'write_file' || kind === 'read_file') {
     const path = String(parameters.Path || parameters.TargetFile || message.match(new RegExp(`${kind}\\(([^)]+)\\)`))?.[1] || '');
-    return { tool: kind, detail: path.slice(0, DENIAL_FIELD), rule: path ? `${kind}(${resolve(dirname(path)).replaceAll('\\', '/')})` : '' };
+    const retry_hint = lockdown ? '' : kind === 'read_file'
+      ? '该文件路径不在本次授权可读目录内。请核对路径（特别是草稿或临时目录的哈希），只读取本次授权目录内的文件，不要重试未授权路径。'
+      : '当前权限档位禁止写入该路径。请只在草稿目录或本次授权可写的项目目录内写文件，不要重试只读路径。';
+    return { tool: kind, detail: path.slice(0, DENIAL_FIELD), rule: path ? `${kind}(${resolve(dirname(path)).replaceAll('\\', '/')})` : '',
+      ...(retry_hint ? { retry_hint } : {}) };
   }
   const command = String(parameters.CommandLine || '');
-  const rule = `${kind === 'unsandboxed' ? 'unsandboxed_command' : 'command'}(${command})`;
+  const unsandboxed = kind === 'unsandboxed' || kind === 'unsandboxed_command';
+  const rule = `${unsandboxed ? 'unsandboxed_command' : 'command'}(${command})`;
+  const hint = symbol_hint(command).retry_hint || (!lockdown && command && (kind === 'command' || unsandboxed)
+    ? '当前权限档位下只可尝试白名单内、不含 shell 特殊符号的 codiscuss 房间子命令。列目录、搜索或读写文件请使用原生文件工具，不要重试被拒的命令。' : '');
   return { tool: step.tool_name || 'run_command', detail: command.slice(0, DENIAL_FIELD), rule: command && rule.length <= DENIAL_FIELD ? rule : '',
-    ...symbol_hint(command) };
+    ...(hint ? { retry_hint: hint } : {}) };
 }
 
 // What `agy_rule` refuses inside a codiscuss command: shell separators and expressions, and line breaks.
@@ -71,17 +79,16 @@ function check_agy_shell(user_home) {
   const outside = read_json(join(user_home, '.gemini', 'config', 'projects', `${AGY_OUTSIDE_PROJECT}.json`));
   const grants = [...(cli.permissions?.allow || []), ...(shared.userSettings?.globalPermissionGrants?.allow || []),
     ...(outside.permissionGrants?.permissionGrants?.allow || [])];
-  if (grants.some(rule => rule === '*' || /^(?:command|unsandboxed|unsandboxed_command)\((?:\*|regex:\.\*)\)$/.test(rule))) {
-    throw new Error('agy 全局或项目外（Outside of Project）设置放行了所有命令，会绕过讨论权限；请移除 command(*) / unsandboxed(*) 通配放行，具体命令的放行不受影响（本工具旧版写入的规则可运行 codiscuss setup 清理），未交付讨论任务');
+  if (grants.some(rule => rule === '*' || /^(?:command|unsandboxed|unsandboxed_command|write_file)\((?:\*|regex:\.\*)\)$/.test(rule))) {
+    throw new Error('agy 全局或项目外（Outside of Project）设置放行了所有命令或文件写入，会绕过讨论权限；请移除 command(*) / unsandboxed(*) / write_file(*) 通配放行，具体规则不受影响（本工具旧版写入的规则可运行 codiscuss setup 清理），未交付讨论任务');
   }
 }
 
-/** Whether a saved allow rule only runs codiscuss: `command(codiscuss …)`, optionally after this tool's old access prefix. */
-function codiscuss_only(rule) {
-  const body = /^command\((.*)\)$/s.exec(String(rule))?.[1];
-  if (!body) return false;
-  const text = body.replace(/^regex:\^?/, '').replace(/^\(\\\$env:DISCUSS_ACCESS[^)]*\)\?/, '').replace(/^\$env:DISCUSS_ACCESS\s*=\s*'[^']*';\s*/, '');
-  return /^codiscuss/.test(text);
+/** Whether a saved rule is this task's generated rule or a literal room command. */
+function codiscuss_only(rule, extra_commands) {
+  if (rule === agy_rule() || rule === agy_rule(extra_commands)) return true;
+  const body = /^command\(([^\r\n]*)\)$/.exec(rule)?.[1];
+  return Boolean(body && allowed_command(body));
 }
 
 /**
@@ -89,12 +96,42 @@ function codiscuss_only(rule) {
  * task (`tool_lockdown`) denies each of them in its own session, since a deny rule wins over an allow (agy's documented
  * order: deny > ask > allow); the user's settings are left as they are.
  */
-function agy_saved_grants(user_home) {
+function agy_saved_grants(user_home, extra_commands = []) {
   const cli = read_json(join(user_home, '.gemini', 'antigravity-cli', 'settings.json'));
   const shared = read_json(join(user_home, '.gemini', 'config', 'config.json'));
   const outside = read_json(join(user_home, '.gemini', 'config', 'projects', `${AGY_OUTSIDE_PROJECT}.json`));
   return [...(cli.permissions?.allow || []), ...(shared.userSettings?.globalPermissionGrants?.allow || []),
-    ...(outside.permissionGrants?.permissionGrants?.allow || [])].filter(rule => typeof rule === 'string' && !codiscuss_only(rule));
+    ...(outside.permissionGrants?.permissionGrants?.allow || [])].filter(rule => typeof rule === 'string' && !codiscuss_only(rule, extra_commands));
+}
+
+/** Carve an ancestor directory around writable roots so sibling entries are denied without blocking writable descendants. */
+function carve_writable_ancestor(directory, writable) {
+  const inside_writable = writable.filter(root => within_directory(directory, root));
+  if (!inside_writable.length) return [directory];
+  if (inside_writable.some(root => same_path(directory, root))) return [];
+  let entries;
+  try { entries = readdirSync(directory, { withFileTypes: true }); }
+  catch { return [directory]; }
+  return entries.flatMap(entry => carve_writable_ancestor(join(directory, entry.name), inside_writable));
+}
+
+/** Deny inherited shell and MCP grants, plus writes not explicitly allowed for this task. */
+function agy_saved_denials(user_home, writable, denied, protected_skills, knowledge_directory) {
+  const write_rule = directory => `write_file(${resolve(directory).replaceAll('\\', '/')})`;
+  return agy_saved_grants(user_home).flatMap(rule => {
+    if (/^(?:command|unsandboxed|unsandboxed_command|mcp)\(/.test(rule)) return [rule];
+    if (!rule.startsWith('write_file(')) return [];
+    const path = /^write_file\(([^()*?\[\]\r\n]+)\)$/.exec(rule)?.[1];
+    if (!path || !isAbsolute(path)) return [rule];
+    if (writable.some(root => within_directory(path, root) && !same_path(path, root))) {
+      return carve_writable_ancestor(path, writable).map(write_rule);
+    }
+    const blocked = !writable.some(root => within_directory(root, path))
+      || denied.some(root => within_directory(root, path))
+      || (protected_skills.some(root => within_directory(root, path))
+        && !(knowledge_directory && within_directory(knowledge_directory, path)));
+    return blocked ? [rule] : [];
+  });
 }
 
 /**
@@ -241,11 +278,15 @@ function agy_folders(config, task, root) {
 function agy_project_grants(config, task, folders, user_home) {
   if (task.tool_lockdown) return agy_lockdown_grants(task, user_home);
   const read_only = (task.extra_directories || []).filter(item => item.access === 'read').map(item => item.path);
-  const projects = [...new Set([project_directory(config), ...folders].filter(directory => directory && !same_path(directory, task.draft_directory)
-    && !read_only.some(path => same_path(path, directory))))];
+  const writable_extras = (task.extra_directories || []).filter(item => item.access === 'write').map(item => item.path);
+  const projects = unique_paths([project_directory(config), ...folders]).filter(directory => !same_path(directory, task.draft_directory)
+    && ![...read_only, ...writable_extras].some(path => same_path(path, directory)));
+  const attachments = task.attachment_directories || [];
+  const read_only_project = config.project_access === 'read';
+  const project_skills = unique_paths([...projects, ...writable_extras]).map(directory => join(directory, '.agents', 'skills'));
   const protected_paths = [task.directory, ...task.skill_directories, ...agy_skill_directories(user_home), join(user_home, '.gemini'),
-    ...(config.project_access === 'read' ? projects : []), ...read_only];
-  if (protected_paths.some(directory => within_directory(directory, task.draft_directory))) {
+    ...project_skills, ...(read_only_project ? projects : []), ...read_only];
+  if ([...protected_paths, ...attachments].some(directory => within_directory(directory, task.draft_directory))) {
     throw new Error('agy 草稿目录不能位于只读项目、运行目录、技能或 .gemini 配置目录中，未交付讨论任务');
   }
   const write_rule = directory => `write_file(${resolve(directory).replaceAll('\\', '/')})`;
@@ -253,15 +294,14 @@ function agy_project_grants(config, task, folders, user_home) {
   const full = config.project_access === 'full';
   // The expert's own knowledge is written like its drafts, whatever its project access: a protected folder holding it
   // (its workflow) is denied entry by entry around it, since agy's deny wins over allow.
-  const denied = carve_protected(protected_paths, task.knowledge_directory).map(item => item.path);
+  const denied = [...carve_protected(protected_paths, task.knowledge_directory).map(item => item.path), ...attachments];
   if (task.knowledge_directory && denied.some(directory => within_directory(directory, task.knowledge_directory))) {
     throw new Error('agy 知识库目录不能位于只读项目、运行目录、技能或 .gemini 配置目录中，未交付讨论任务');
   }
-  return { allow: [agy_rule(), write_rule(task.draft_directory), ...(task.knowledge_directory ? [write_rule(task.knowledge_directory)] : []),
-    ...(config.project_access === 'read' ? [] : [...projects.map(write_rule), 'command(*)']), ...(full ? ['unsandboxed_command(*)'] : []),
-    // Grants the owner allowed from a refused operation on the page.
-    ...(config.allowed_tools || [])],
-  deny: [...new Set(denied.map(write_rule)), ...(full ? [] : ['mcp(*)'])] };
+  const writable = unique_paths([task.draft_directory, task.knowledge_directory, ...writable_extras, ...(read_only_project ? [] : projects)]);
+  const saved_denials = full ? [] : agy_saved_denials(user_home, writable, denied, project_skills, task.knowledge_directory);
+  return { allow: [agy_rule(), ...writable.map(write_rule), ...(full ? ['command(*)', 'unsandboxed_command(*)'] : [])],
+    deny: [...new Set([...denied.map(write_rule), ...(full ? [] : ['mcp(*)']), ...saved_denials])] };
 }
 
 /**
@@ -276,12 +316,12 @@ function agy_lockdown_grants(task, user_home) {
   const write_rule = directory => `write_file(${resolve(directory).replaceAll('\\', '/')})`;
   // The protected level's project directories (`lockdown_read_directories`) are added to the workspace and never written.
   const protected_paths = [task.member_directory, ...task.skill_directories, ...agy_skill_directories(user_home), join(user_home, '.gemini'),
-    ...(task.lockdown_read_directories || [])];
+    ...(task.lockdown_read_directories || []), ...(task.attachment_directories || [])];
   if (protected_paths.some(directory => within_directory(directory, task.draft_directory))) {
     throw new Error('agy 草稿目录不能位于运行目录、项目、技能或 .gemini 配置目录中，未交付任务');
   }
   return { allow: [agy_rule(task.lockdown_commands), write_rule(task.draft_directory)],
-    deny: [...new Set([...protected_paths.map(write_rule), 'mcp(*)', 'read_url(*)', ...agy_saved_grants(user_home)])] };
+    deny: [...new Set([...protected_paths.map(write_rule), 'mcp(*)', 'read_url(*)', ...agy_saved_grants(user_home, task.lockdown_commands)])] };
 }
 
 /** Initialize Antigravity's hidden placeholder project once on CLI-only setups; never overwrite an existing file. */
@@ -354,8 +394,9 @@ function invocation(config, binding, task, user_home) {
   const extra = (project ? project.directories : (task.extra_directories || []).map(item => item.path))
     .filter(directory => !same_path(directory, cwd));
   // Only the member's own runtime folder: the runtime directory holds every member's credential (凭据文件隔离).
-  const added = unique_paths([task.member_directory, task.draft_directory, task.tool_lockdown ? '' : task.knowledge_directory, ...task.skill_directories,
-    ...agy_skill_directories(user_home), ...extra, ...(task.tool_lockdown ? task.lockdown_read_directories || [] : [])]);
+  const added = unique_paths([task.member_directory, task.draft_directory, ...task.skill_directories, ...extra,
+    ...(task.tool_lockdown ? task.lockdown_read_directories || []
+      : [task.knowledge_directory, ...agy_skill_directories(user_home), ...(task.attachment_directories || [])])]);
   const args = ['--output-format', 'stream-json', '--print-timeout', '0',
     ...added.flatMap(directory => ['--add-dir', directory])];
   // Headless agy refuses `--mode auto` ("not available for this account", 1.4.10–1.4.11) though its interactive window
@@ -471,8 +512,8 @@ function lifecycle(state, event, task, bind) {
   track_background(state, event, task);
   if (event.event === 'init') bind(event.conversation_id);
   const step = event.step_update;
-  // Headless agy ends its turn when an operation needs approval; remember which ones so the page can name and allow them.
-  const denied = step?.state === 'ERROR' ? agy_denial(step) : null;
+  // Headless agy ends its turn when approval is needed; keep the denial for display and bounded correction.
+  const denied = step?.state === 'ERROR' ? agy_denial(step, { lockdown: Boolean(task.tool_lockdown) }) : null;
   if (denied) {
     if (!state.denials.some(item => item.detail === denied.detail) && state.denials.length < MAX_DENIALS) state.denials.push(denied);
     const action = { write_file: '写入了未授权的文件', read_file: '读取了未授权的文件' }[denied.tool] || '运行了未授权的命令';

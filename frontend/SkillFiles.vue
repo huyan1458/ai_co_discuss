@@ -17,6 +17,7 @@ import { t } from "./i18n.js";
 
 const props = defineProps({
   files: { type: Array, default: () => [] },
+  drafts: { type: Object, default: null },
   folders: { type: Array, default: () => [] },
   notes: { type: Object, default: () => ({}) },
   rootLabel: { type: String, default: "" },
@@ -35,7 +36,8 @@ const FILE_NAME = /^[^./\\:*?"<>|\x00-\x1f][^/\\:*?"<>|\x00-\x1f]{0,99}$/;
 const encoder = new TextEncoder();
 
 // Unsaved text by path: it survives moving around the folder, and a row with one is marked.
-const drafts = reactive({});
+const local_drafts = reactive(Object.create(null));
+const drafts = computed(() => props.drafts || local_drafts);
 const editing = ref(false), saving = ref(false), armed = ref(""), creating = ref(false), new_name = ref("");
 // A long path scrolls in its own strip, its end (where the user is) in view; the file's buttons stay beside it.
 const crumb_bar = ref(null);
@@ -68,25 +70,33 @@ const entries = computed(() => {
 const current = computed(() => is_folder.value ? null : by_path.value.get(location.value) || null);
 const writable = computed(() => Boolean(current.value && props.save && !props.readonly && current.value.text !== null && !current.value.locked));
 const text = computed({
-  get: () => drafts[location.value] ?? current.value?.text ?? "",
-  set: (value) => { drafts[location.value] = value; },
+  get: () => drafts.value[location.value] ?? current.value?.text ?? "",
+  set(value) {
+    if (!saving.value && current.value?.text === value) delete drafts.value[location.value];
+    else drafts.value[location.value] = value;
+  },
 });
-const edited = computed(() => Boolean(current.value) && Object.hasOwn(drafts, location.value) && drafts[location.value] !== current.value.text);
+const edited = computed(() => Boolean(current.value) && Object.hasOwn(drafts.value, location.value) && drafts.value[location.value] !== current.value.text);
 const rendered = computed(() => current.value && !editing.value && MARKDOWN.test(location.value) ? window.discuss_markdown.render_markdown(text.value) : "");
 
 /** Markdown opens as its rendered text (or as the edit left unsaved); other text opens in the editor when it can be changed. */
 watch(location, () => {
-  editing.value = writable.value && (!MARKDOWN.test(location.value) || Object.hasOwn(drafts, location.value));
+  editing.value = writable.value && (!MARKDOWN.test(location.value) || Object.hasOwn(drafts.value, location.value));
   armed.value = ""; creating.value = false;
 }, { immediate: true });
-// A file read again with the draft's text, or gone, has no unsaved text left.
-watch(() => props.files, () => {
-  for (const path of Object.keys(drafts)) if (by_path.value.get(path)?.text === drafts[path] || !by_path.value.has(path)) delete drafts[path];
+watch(writable, (enabled) => {
+  if (props.drafts && enabled && (!MARKDOWN.test(location.value) || Object.hasOwn(drafts.value, location.value))) editing.value = true;
 });
+// A matching snapshot confirms the draft. Shared drafts must also survive incomplete lists.
+watch(() => props.files, () => {
+  for (const path of Object.keys(drafts.value)) {
+    if (by_path.value.get(path)?.text === drafts.value[path] || (!props.drafts && !by_path.value.has(path))) delete drafts.value[path];
+  }
+}, { immediate: true });
 
 function size_of(entry) {
   if (entry.directory) return t("{value1} 项", { value1: entry.count });
-  return entry.text === null ? "" : file_size(encoder.encode(drafts[entry.path] ?? entry.text).length);
+  return entry.text === null ? "" : file_size(encoder.encode(drafts.value[entry.path] ?? entry.text).length);
 }
 
 /**
@@ -111,9 +121,12 @@ const entries_below = (path) => props.files.some((item) => item.path.startsWith(
 
 async function save_current() {
   if (!edited.value || saving.value) return;
-  const path = location.value, value = drafts[path];
+  const path = location.value, pending = drafts.value, value = pending[path];
   saving.value = true;
-  try { await props.save(path, value); }
+  try {
+    await props.save(path, value);
+    if (props.drafts && pending[path] === value) delete pending[path];
+  }
   catch { /* the caller told the user why; the text stays unsaved */ }
   finally { saving.value = false; }
 }
@@ -122,7 +135,11 @@ async function save_current() {
 async function remove_entry(entry) {
   if (armed.value !== entry.path) { armed.value = entry.path; return; }
   armed.value = "";
-  try { await props.remove(entry); } catch { /* told already */ }
+  const pending = drafts.value, value = pending[entry.path];
+  try {
+    await props.remove(entry);
+    if (props.drafts && pending[entry.path] === value) delete pending[entry.path];
+  } catch { /* told already */ }
 }
 
 async function create_file() {

@@ -2,6 +2,17 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.58 (2026-11-30 03:28)
+
+- New: Save a room's members and collaboration settings with "Save as template" to apply in one click; a default template also applies to quick-create and MOSS rooms.
+- New: Analytics splits into "Live" and "Reports" tabs, adding "Last 24h", "Custom" date ranges, and "Did smart scheduling help?" with jump links to sample messages.
+- New: Project folders on the local web page stream large files and support "Upload folder" (or drag-and-drop), plus "Open locally" and "Show in folder" for files and answer cards.
+- New: Project folders and cloud space add "Properties" for total size and item counts, and multi-select adds "Properties" and bulk "Keep in cloud drive".
+- New: Software with speed tiers (such as Codex) adds a "Speed" setting; model APIs add "Full access", while read-only and writable tiers now block unrelated commands.
+- Changed: Rooms created by MOSS go into a dedicated "MOSS Delegations" folder; "Clear conversation" now confirms in two steps with a memory reminder, and owner group delegations can use "Full access".
+- Changed: Account quotas show each account's subscription plan (with manual selection when unavailable), role presets can be dragged to reorder, and child rooms under "Recent activity" show 5 first.
+- Changed: Switching views and dialogs shows cached data immediately while refreshing in the background; channel reminders for waiting rooms wait 10 unread minutes, and any new message clears the wait.
+
 ## 0.5.57 (2026-11-29 09:53)
 
 - New: You can give MOSS scheduled duties, such as "report yesterday's status every day at 9:00". The Main window runs them on time and shows the result as a "Scheduled report" card, also sent to you when a message channel is bound.

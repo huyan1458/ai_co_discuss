@@ -139,6 +139,9 @@ MAX_MEMBER_DESCRIPTION = 500
 MAX_MEMBER_LABEL = 32
 MAX_MEMBER_NAME = 80
 MAX_PATH_LENGTH = 500
+MAX_DELIVERED_FILES = 6
+LAST_NOTE_SQL = """COALESCE((SELECT n.text FROM execution_notes n
+    WHERE n.execution_id=e.id ORDER BY n.seq DESC LIMIT 1),'')"""
 # Refused operations one execution may report, and the length of each field.
 MAX_DENIALS = 20
 MAX_DENIAL_FIELD = 300
@@ -653,7 +656,10 @@ def sync_participants(connection, room_id):
 
 def public_execution(row):
     """Return execution state without any credential material."""
-    return {key: row[key] for key in EXECUTION_FIELDS} if row else None
+    if not row:
+        return None
+    return {**{key: row[key] for key in EXECUTION_FIELDS},
+            "delivered_files": json.loads(row["delivered_files"]) if row["delivered_files"] is not None else None}
 
 
 def held_until(connection, member_id):
@@ -687,6 +693,30 @@ MAX_QUOTA_WINDOWS = 8
 QUOTA_HISTORY_SECONDS = 180 * 86400
 MAX_RESET_CREDITS = 10_000
 MAX_ACCOUNT_LENGTH = 120
+QUOTA_PLAN_LENGTH = 64
+
+
+def quota_plans(connection):
+    """Read the site's manual subscription tiers keyed by quota account."""
+    row = connection.execute("SELECT value FROM site_preferences WHERE key='quota_plans'").fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def save_quota_plan(connection, account, plan):
+    """Set or clear a single account's manual tier without losing concurrent changes to other accounts."""
+    if (not isinstance(account, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", account)
+            or len(account) > MAX_ACCOUNT_LENGTH or plan is not None and (
+                not isinstance(plan, str) or len(plan) > QUOTA_PLAN_LENGTH or not re.fullmatch(r"[a-z0-9_]*", plan))):
+        raise ValueError("invalid_quota_plan")
+    begin_write(connection)
+    plans = quota_plans(connection)
+    if plan:
+        plans[account] = plan
+    else:
+        plans.pop(account, None)
+    connection.execute("INSERT INTO site_preferences (key,value) VALUES ('quota_plans',?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(plans),))
+    return {"account": account, "plan": plan or None}
 
 
 def checked_account(value):
@@ -910,6 +940,7 @@ def quota_usage(connection, weeks, now):
                                   (now - QUOTA_HISTORY_SECONDS, now)):
         readings.setdefault((row["account"], row["group_name"]), {}).setdefault(row["kind"], []).append(row)
     latest = account_quotas(connection)
+    manual_plans = quota_plans(connection)
     for account, quota in latest.items():
         for window in quota["windows"]:
             readings.setdefault((account, window["group"]), {})
@@ -921,7 +952,7 @@ def quota_usage(connection, weeks, now):
         verdict, weeks_needed = quota_verdict(recent, five_hour["hits"])
         quota = latest.get(account, {})
         accounts.append({"account": account, "group": group, "label": f"{account} · {group}" if group else account,
-                         "plan": quota.get("plan", ""), "weeks": recent, "five_hour": five_hour,
+                         "plan": quota.get("plan") or manual_plans.get(account, ""), "weeks": recent, "five_hour": five_hour,
                          "reset_credits": quota.get("reset_credits", {}), "verdict": verdict,
                          "weeks_needed": weeks_needed})
     return {"generated_at": now, "accounts": accounts}
@@ -1354,6 +1385,7 @@ def recent_executions(connection, room_id, span=None):
             LIMIT 1) AS replaces_execution_id,
         e.created_at AS layout_at,
         (SELECT COUNT(*) FROM execution_notes WHERE execution_id=e.id) AS note_count,
+        CASE WHEN e.status IN ('dispatched','started') THEN {LAST_NOTE_SQL} ELSE '' END AS last_note,
         (SELECT COUNT(*) FROM execution_segments WHERE source='free' AND execution_id=e.id
             AND phase IN ('command','tool','editing')) AS step_count,
         (SELECT COUNT(*) FROM execution_segments WHERE source='free' AND execution_id=e.id AND phase='command') AS command_count,
@@ -1386,7 +1418,7 @@ def recent_executions(connection, room_id, span=None):
             line = line or line_of(connection, request, positions)
             request_data = {key: request[key] for key in ("id", "message_id", "purpose", "status", "answer_id")}
             requests.append({**request_data, **session_request_source(connection, request["id"], request["message_id"])})
-        executions.append({**public_execution(row), "texts": execution_texts(connection, row["id"]), "member": row["member"], "cwd": row["cwd"],
+        executions.append({**public_execution(row), "texts": execution_texts(connection, row["id"]), "member": row["member"], "cwd": row["cwd"], "last_note": row["last_note"],
             "changes_recorded": bool(row["changes"]), "request_ids": json.loads(row["request_ids"]),
             "change_summary": execution_change_summary(row),
             "answer_id": row["answer_id"], "request_message_id": row["request_message_id"],
@@ -1578,7 +1610,11 @@ ROOM_FAILURE_RESET_SQL = """(
         AND NOT EXISTS(SELECT 1 FROM message_withdrawals w WHERE w.message_id=r.message_id)
         AND NOT EXISTS(SELECT 1 FROM free_host_wakes w JOIN member_requests handled
             ON handled.room_id=w.room_id AND handled.message_id=w.message_id
-            WHERE w.room_id=r.room_id AND w.key IN ('failed:' || e.id, 'host_failed:' || e.id)
+            WHERE w.room_id=r.room_id
+            AND (w.key IN ('failed:' || e.id, 'host_failed:' || e.id, 'group:' || r.message_id)
+                OR (r.batch_id>0 AND (w.key='handoff:' || r.batch_id
+                    OR w.key LIKE 'retried:' || r.batch_id || ':%'
+                    OR w.key LIKE 'sequence:%:' || r.batch_id || ':%')))
             AND handled.status='completed' AND handled.execution_id>e.id)
         AND NOT EXISTS(SELECT 1 FROM member_requests handoff WHERE r.batch_id>0 AND handoff.room_id=r.room_id
             AND handoff.message_id=r.batch_id AND handoff.purpose='handoff' AND handoff.status='completed'
@@ -1605,7 +1641,7 @@ def free_view(connection, room_id):
         failure = connection.execute("SELECT reason FROM member_adopt_failures WHERE member_id=? AND session_id=?",
                                      (row["id"], member["reported_session"])).fetchone() if reported else None
         member["adopt_error"] = failure["reason"] if failure else ""
-        latest = connection.execute(f"SELECT e.*,{CAPABILITY_COLUMNS} FROM member_executions e WHERE member_id=? ORDER BY id DESC LIMIT 1",
+        latest = connection.execute(f"SELECT e.*,{CAPABILITY_COLUMNS},{LAST_NOTE_SQL} AS last_note FROM member_executions e WHERE member_id=? ORDER BY id DESC LIMIT 1",
                                     (row["id"],)).fetchone()
         member["execution"] = public_execution(latest)
         if latest:
@@ -1614,7 +1650,7 @@ def free_view(connection, room_id):
                                        background_tasks=background_tasks(connection, latest["id"]))
         if latest and latest["status"] in ACTIVE:
             member["execution"]["stale"] = latest["lease_until"] <= now
-            member["execution"]["notes"] = note_count(connection, latest["id"])
+            member["execution"].update(notes=note_count(connection, latest["id"]), last_note=latest["last_note"])
             member["execution"]["steps"] = step_count(connection, latest["id"])
             member["execution"]["tools"] = tool_counts(connection, latest["id"])
             member["execution"]["retry"] = execution_retry(connection, latest["id"])
@@ -4250,6 +4286,29 @@ def view_execution(connection, room_id, execution_id, token):
             "diagnostics": diagnostic_detail(connection, row, owner)}
 
 
+def validated_delivered_files(files):
+    """Validate the final list of room-relative files and its metadata."""
+    fields = {"root", "path", "name", "size", "modified_at"}
+    if not isinstance(files, list) or len(files) > MAX_DELIVERED_FILES:
+        raise ValueError("Invalid delivered_files")
+    for item in files:
+        if not isinstance(item, dict) or set(item) - {"html_kind"} != fields:
+            raise ValueError("Invalid delivered_files")
+        path, name, modified = item["path"], item["name"], item["modified_at"]
+        if (type(item["root"]) is not int or not 0 <= item["root"] < 2**31
+                or type(item["size"]) is not int or not 0 <= item["size"] < 2**53
+                or not isinstance(path, str) or not 0 < len(path) <= MAX_PATH_LENGTH
+                or any(part in ("", ".", "..") for part in path.split("/"))
+                or any(char in path for char in ("\\", ":", "\x00"))
+                or name != path.rsplit("/", 1)[-1]
+                or ("html_kind" in item and (item["html_kind"] not in ("single", "multi")
+                                             or not path.lower().endswith((".html", ".htm"))))
+                or not isinstance(modified, str)
+                or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", modified)):
+            raise ValueError("Invalid delivered_files")
+    return json.dumps(files, ensure_ascii=False)
+
+
 def changed_files(payload):
     """Validate the runner's observed file list; paths are relative to the execution's cwd."""
     files = payload.get("changes")
@@ -4515,6 +4574,11 @@ def execution_interjections(connection, execution_id, execution_status):
 
 def observed_host_versions(connection, execution_ids):
     """Find each execution's own version, or the nearest version on its parent turn."""
+    ids = list(execution_ids)
+    if not ids:
+        return []
+    # CROSS JOIN forces SQLite to drive from the small CTE and look up member_executions by primary key
+    # instead of full-scanning the table to satisfy ORDER BY.
     rows = connection.execute("""WITH RECURSIVE lineage(root,id,depth) AS (
             SELECT value,value,0 FROM json_each(?)
             UNION ALL SELECT l.root,COALESCE(c.execution_id,f.source_id,s.source_id),l.depth+1
@@ -4525,8 +4589,8 @@ def observed_host_versions(connection, execution_ids):
             ROW_NUMBER() OVER(PARTITION BY l.root ORDER BY l.depth) AS priority
             FROM lineage l JOIN host_execution_versions v ON v.execution_id=l.id)
         SELECT v.execution_id,v.package_version,v.prompt_hash,v.skill_hash,e.model,e.effort
-        FROM versions v JOIN member_executions e ON e.id=v.execution_id WHERE v.priority=1 ORDER BY e.id""",
-                              (json.dumps(list(execution_ids)),))
+        FROM versions v CROSS JOIN member_executions e ON e.id=v.execution_id WHERE v.priority=1 ORDER BY v.execution_id""",
+                              (json.dumps(ids),))
     return [dict(row) for row in rows]
 
 
@@ -4542,6 +4606,11 @@ def record_host_execution_version(connection, row, version):
     if connection.execute("SELECT 1 FROM room_members WHERE id=? AND role='host'", (row["member_id"],)).fetchone():
         connection.execute("INSERT OR IGNORE INTO host_execution_versions VALUES (?,?,?,?)",
                            (row["id"], package_version, prompt_hash, skill_hash))
+
+
+def bump_room_revision(connection, room_id):
+    """Invalidate cached room snapshots after a late execution metadata report."""
+    connection.execute("UPDATE room_revisions SET revision=(SELECT MAX(revision)+1 FROM room_revisions) WHERE room_id=?", (room_id,))
 
 
 def execution_action(connection, room_id, execution_id, token, payload, member=None):
@@ -4571,11 +4640,21 @@ def execution_action(connection, room_id, execution_id, token, payload, member=N
         # Observed after the process ends, so the execution may already be complete; recorded once. A provisional report
         # (what had changed when the answer arrived, the software still closing its turn) is replaced by that final one.
         provisional = payload.get("provisional") is True
-        if row["changes"] and (provisional or not row["changes_provisional"]):
-            raise FileExistsError(Text("本次执行的改动已记录"))
-        changes = changed_files(payload)
-        connection.execute("UPDATE member_executions SET changes=?,edited=?,diffs=?,changes_provisional=? WHERE id=?",
-                           (json.dumps(changes, ensure_ascii=False), edited_files(payload, changes), file_diffs(payload, changes), int(provisional), execution_id))
+        if "delivered_files" in payload:
+            files = validated_delivered_files(payload["delivered_files"])
+            if (provisional or row["status"] != "completed" or not row["finished_at"]
+                    or execution_delivery(connection, room_id, row)["outcome"] != "accepted"):
+                raise FileExistsError("Cannot finalize delivered_files before execution completes")
+            if row["delivered_files"] is None:
+                connection.execute("UPDATE member_executions SET delivered_files=? WHERE id=?", (files, execution_id))
+            elif json.loads(row["delivered_files"]) != payload["delivered_files"]:
+                raise FileExistsError("delivered_files already finalized")
+        if "changes" in payload or "delivered_files" not in payload:
+            if row["changes"] and (provisional or not row["changes_provisional"]):
+                raise FileExistsError(Text("本次执行的改动已记录"))
+            changes = changed_files(payload)
+            connection.execute("UPDATE member_executions SET changes=?,edited=?,diffs=?,changes_provisional=? WHERE id=?",
+                               (json.dumps(changes, ensure_ascii=False), edited_files(payload, changes), file_diffs(payload, changes), int(provisional), execution_id))
     elif action == "model":
         # What the runner's adapter says this execution ran with: the chosen model on delivery, then the session log's
         # after it ends, so a finished execution may still report. An empty field keeps what was reported before.
@@ -4584,12 +4663,15 @@ def execution_action(connection, room_id, execution_id, token, payload, member=N
             raise ValueError(Text("model 与 effort 须为字符串"))
         if member is None and "host_version" in payload:
             record_host_execution_version(connection, row, payload["host_version"])
-        for field, value in values.items():
-            if value.strip():
-                connection.execute(f"UPDATE member_executions SET {field}=? WHERE id=?", (value.strip()[:MAX_MODEL_LENGTH], execution_id))
+        model, effort = (value.strip()[:MAX_MODEL_LENGTH] or row[field] for field, value in values.items())
+        if (model, effort) != (row["model"], row["effort"]):
+            connection.execute("UPDATE member_executions SET model=?,effort=? WHERE id=?", (model, effort, execution_id))
+            bump_room_revision(connection, room_id)
     elif action == "usage":
         # Read from the software after its turn, like the model, so a finished execution may still report.
         record_usage(connection, room_id, row, payload, now)
+        if payload.get("turn") is not None:
+            bump_room_revision(connection, room_id)
     elif action == "denials":
         # Like file changes, read from the software's output once its process ends; recorded once.
         saved = connection.execute("INSERT OR IGNORE INTO execution_denials (execution_id,room_id,denials) VALUES (?,?,?)",
@@ -5373,22 +5455,73 @@ def check_relay(connection, room_id, relay):
     return host
 
 
-def relay_provenance(connection, room_id, member_id, execution_id):
-    """Combine the roots served by this execution without elevating a mixed-origin chain."""
-    rows = connection.execute("""SELECT m.author,m.source,r.chain,r.origin,e.owner,t.template,q.purpose,q.message_id,q.chain_id
-        FROM member_requests q JOIN messages m ON m.id=CASE WHEN q.chain_id>0 THEN q.chain_id ELSE q.message_id END
-        LEFT JOIN message_relays r ON r.message_id=m.id LEFT JOIN external_message_sources e ON e.message_id=m.id
+def relay_execution_roots(connection, room_id, member_id, execution_id):
+    """Resolve each request through its question history, so an answer never starts a new owner root."""
+    return connection.execute("""WITH RECURSIVE
+        question_messages(question_id,message_id,host_reply) AS (
+            SELECT q.id,m.value,m.key=2 OR (m.key=0 AND json_extract(NULLIF(q.answer,''),'$.action')='decided')
+            FROM room_questions q
+            JOIN json_each(json_array(q.answer_message_id,q.request_message_id,q.recommendation_message_id)) m
+            WHERE q.room_id=:room AND m.value>0
+            UNION
+            SELECT q.id,json_extract(e.detail,'$.message_id'),e.kind IN ('recommended','decided') FROM room_questions q
+            JOIN question_events e ON e.question_id=q.id
+            WHERE q.room_id=:room AND json_type(e.detail,'$.message_id')='integer'
+        ),
+        question_requests(question_id,message_id,request_id) AS (
+            SELECT qm.question_id,qm.message_id,ids.value FROM question_messages qm
+            JOIN room_questions q ON q.id=qm.question_id JOIN json_each(q.request_ids) ids
+            UNION
+            SELECT qm.question_id,qm.message_id,r.id FROM question_messages qm
+            LEFT JOIN member_requests answered ON answered.room_id=:room AND answered.answer_id=qm.message_id
+            LEFT JOIN member_requests r ON r.room_id=:room AND (r.execution_id=answered.execution_id OR r.id=answered.id)
+            WHERE qm.host_reply
+        ),
+        questions AS (
+            SELECT qr.message_id,
+                   COALESCE(NULLIF(r.chain_id,0),r.message_id,0) AS root,
+                   r.id IS NULL OR r.purpose IN ('followup','keep_working') OR (r.purpose='notice' AND r.message_id!=r.chain_id)
+                   OR EXISTS (SELECT 1 FROM message_withdrawals w
+                       WHERE w.message_id IN (q.message_id,qr.message_id,q.answer_message_id,q.request_message_id,r.message_id)) AS report
+            FROM question_requests qr JOIN room_questions q ON q.id=qr.question_id
+            LEFT JOIN member_requests r ON r.id=qr.request_id AND r.room_id=q.room_id
+                AND COALESCE(NULLIF(r.chain_id,0),r.message_id)<qr.message_id
+        ),
+        lineage(id,root,report) AS (
+            SELECT id,COALESCE(NULLIF(chain_id,0),message_id),
+                   purpose IN ('followup','keep_working') OR (purpose='notice' AND message_id!=chain_id)
+            FROM member_requests WHERE room_id=:room AND member_id=:member AND execution_id=:execution
+            UNION
+            SELECT l.id,q.root,l.report OR q.report FROM lineage l JOIN questions q
+                ON l.root=q.message_id AND q.root<l.root
+        )
+        SELECT r.message_id,r.status,l.root,m.author,m.source,relay.chain,relay.origin,
+               l.report OR EXISTS (SELECT 1 FROM question_messages qm WHERE qm.message_id=l.root) AS report,
+               d.system_kind AS relay_kind,s.owner AS external_owner,t.template,
+               EXISTS (SELECT 1 FROM message_withdrawals w WHERE w.message_id IN (l.root,r.message_id)) AS withdrawn
+        FROM lineage l JOIN member_requests r ON r.id=l.id
+        LEFT JOIN messages m ON m.id=l.root AND m.room_id=:room
+        LEFT JOIN message_relays relay ON relay.message_id=m.id
+        LEFT JOIN room_directory d ON d.room_id=relay.source_room_id
+        LEFT JOIN external_message_sources s ON s.room_id=:room AND s.message_id=m.id
         LEFT JOIN stored_texts t ON t.owner='message' AND t.owner_id=m.id AND t.field='trigger'
-        WHERE q.room_id=? AND q.member_id=? AND q.execution_id=? ORDER BY q.id""", (room_id, member_id, execution_id))
+        WHERE NOT EXISTS (SELECT 1 FROM questions q WHERE l.root=q.message_id AND q.root<l.root)
+        ORDER BY r.id,l.root DESC""",
+        {"room": room_id, "member": member_id, "execution": execution_id}).fetchall()
+
+
+def relay_provenance(connection, room_id, member_id, execution_id, roots=None):
+    """Combine roots across requests, without elevating mixed work, background follow-ups or returned reports."""
+    rows = relay_execution_roots(connection, room_id, member_id, execution_id) if roots is None else roots
     chain, origins = [], set()
     for row in rows:
-        if row["purpose"] == "notice" and row["message_id"] != row["chain_id"]:
+        if row["report"] or row["withdrawn"]:
             origins.add("report")
         if row["origin"]:
             chain.extend(json.loads(row["chain"]))
             origins.add(row["origin"])
-        elif row["owner"] is not None:
-            origins.add("owner" if row["owner"] else "external")
+        elif row["external_owner"] is not None:
+            origins.add("owner" if row["external_owner"] else "external")
         elif row["template"] in ("steward_scheduled", "steward_proactive"):
             origins.add(row["template"].removeprefix("steward_"))
         else:

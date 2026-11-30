@@ -3,29 +3,49 @@
  * The guest's file tab, only when the owner opened the project (API.md §3 G/files): the opened roots, a folder's
  * entries, and a text file's content. Paths are relative to a root; the computer decides what may be read.
  */
-import { computed, onMounted, ref, shallowRef } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { t } from "../i18n.js";
+import { create_latest_guard } from "../latest-guard.js";
 
 const props = defineProps({ visit: { type: Object, required: true } });
 const roots = shallowRef([]);
 const root = ref(null), path = ref("");
 const entries = shallowRef([]);
-const file = shallowRef(null);
+const file = shallowRef(null), target_file = shallowRef(null);
+const navigation = create_latest_guard();
+onBeforeUnmount(() => navigation.invalidate_all());
 const loading = ref(false), failure = ref("");
 const ERRORS = { guest_forbidden: t("房主没有开放项目文件。"), not_found: t("文件不存在或已被移动。") };
 
 async function call(query, apply) {
+  const ticket = navigation.next();
+  const current = () => navigation.is_current(ticket) && !props.visit.ended();
   loading.value = true;
   failure.value = "";
   try {
     const data = await props.visit.request("GET", query.content ? "/files/content" : "/files", { query: query.params });
-    if (!props.visit.ended()) apply(data);
-  } catch (error) { failure.value = ERRORS[error.code] || t("读取失败，可以再试一次。"); }
-  finally { loading.value = false; }
+    if (current()) apply(data);
+  } catch (error) { if (current()) failure.value = ERRORS[error.code] || t("读取失败，可以再试一次。"); }
+  finally { if (current()) loading.value = false; }
 }
-const list_roots = () => call({ params: {} }, (data) => { roots.value = data.roots || []; root.value = null; path.value = ""; file.value = null; });
-const open_dir = (root_id, dir = "") => call({ params: { root: root_id, path: dir } }, (data) => { root.value = root_id; path.value = dir; entries.value = data.items || []; file.value = null; });
-const open_file = (item) => call({ content: true, params: { root: root.value, path: item.path } }, (data) => { file.value = data; });
+function list_roots() {
+  root.value = null;
+  path.value = "";
+  file.value = target_file.value = null;
+  return call({ params: {} }, (data) => { roots.value = data.roots || []; });
+}
+function open_dir(root_id, dir = "") {
+  root.value = root_id;
+  path.value = dir;
+  entries.value = [];
+  file.value = target_file.value = null;
+  return call({ params: { root: root_id, path: dir } }, (data) => { entries.value = data.items || []; });
+}
+function open_file(item) {
+  target_file.value = item;
+  file.value = null;
+  return call({ content: true, params: { root: root.value, path: item.path } }, (data) => { file.value = data; });
+}
 onMounted(list_roots);
 
 const root_name = computed(() => roots.value.find((item) => item.id === root.value)?.name || "");
@@ -40,7 +60,7 @@ const size = (bytes) => bytes == null ? "" : bytes < 1024 ? `${bytes} B` : bytes
       <button type="button" @click="list_roots">{{ t("开放目录") }}</button>
       <template v-if="root !== null"><span>/</span><button type="button" @click="open_dir(root)">{{ root_name }}</button></template>
       <template v-for="crumb in crumbs" :key="crumb.path"><span>/</span><button type="button" @click="open_dir(root, crumb.path)">{{ crumb.name }}</button></template>
-      <template v-if="file"><span>/</span><b>{{ file.path.split("/").pop() }}</b></template>
+      <template v-if="target_file"><span>/</span><b>{{ target_file.name }}</b><small v-if="target_file.size_bytes != null">{{ size(target_file.size_bytes) }}</small></template>
     </nav>
     <p v-if="failure" class="guest-empty" role="alert">{{ failure }}</p>
     <p v-else-if="loading" class="guest-empty">{{ t("正在读取…") }}</p>

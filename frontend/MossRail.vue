@@ -1,10 +1,10 @@
 <script setup>
-import { computed, inject, onMounted, reactive, ref, watch } from "vue";
+import { computed, inject, reactive, ref, watch } from "vue";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import ContextMeter from "./ContextMeter.vue";
 import MossSoftwareDialog from "./MossSoftwareDialog.vue";
-import { delegation_state, moss_running, moss_window_key, report_state_label, report_tone, room_attention } from "./moss.js";
+import { delegation_state, load_moss_steward, load_moss_work, moss_running, moss_scope_state, moss_steward, moss_window_key, moss_work, report_state_label, report_tone, room_attention, use_moss_scope } from "./moss.js";
 import { member_usage } from "./quota.js";
 import { t } from "./i18n.js";
 
@@ -16,7 +16,8 @@ import { t } from "./i18n.js";
  */
 const { view, bridge, act } = inject("discussion");
 const emit = defineEmits(["open-room"]);
-const settings = ref(null);
+const scope = use_moss_scope(view);
+const settings = computed(() => moss_steward.settings);
 
 // MOSS's own member in its room: its context in use is the same ring as on any member's row (#15623).
 const moss_member = computed(() => (view.value.room?.free?.members || []).find((member) => member.status !== "removed"));
@@ -36,10 +37,11 @@ const settings_window = computed(() => kind.value === "steward_private" ? "priva
 const choosing = ref(false);
 
 async function load() {
-  try { settings.value = (await bridge.local_request("steward", {})).settings; }
-  catch (error) { bridge.notify("error", error.message); }
+  const connection = moss_scope_state.generation;
+  try { await load_moss_steward(bridge); }
+  catch (error) { if (moss_scope_state.generation === connection && !moss_steward.settings) bridge.notify("error", error.message); }
 }
-onMounted(load);
+watch(scope, load, { immediate: true });
 
 // This window's software: the private chat's own, a group's own or else 主理人's, 主理人's.
 const window_software = computed(() => {
@@ -67,7 +69,7 @@ const software = computed(() => {
 const ORDER = { waiting_user: 0, unreported: 1, failed: 1, waiting: 2, running: 3, cancelled: 4, completed: 5 };
 const ATTENTION_STATE = { waiting_user: "waiting_user", failed: "failed", running: "running" };
 const by_order = (left, right) => (ORDER[left.state] ?? 4) - (ORDER[right.state] ?? 4);
-const listed = ref(null);
+const listed = computed(() => moss_work.get(JSON.stringify([scope.value, view.value.room?.id]))?.items ?? null);
 // Rooms archived from here leave the list at once; one the site refuses comes back (the directory says why).
 const archiving = reactive(new Set());
 const archive_target = ref(null);
@@ -75,26 +77,20 @@ async function archive_room() {
   const item = archive_target.value;
   archive_target.value = null;
   if (!item || archiving.has(item.id)) return;
+  const connection = moss_scope_state.generation;
   archiving.add(item.id);
   try { await act("manage_channel", { id: item.id, action: "archive" }); } catch { /* Reported by the directory's own rollback. */ }
+  if (moss_scope_state.generation !== connection) return;
   if (!view.value.rooms.find((room) => room.id === item.id)?.archived) archiving.delete(item.id);
   else load_work();
 }
 const show_archived = ref(false);
-let work_read = 0;
-// An older site answers this path with an error: the rail falls back and stops asking while this room is shown.
-let work_unsupported = false;
-async function load_work() {
+watch(scope, () => { archiving.clear(); archive_target.value = null; });
+function load_work() {
   const room_id = view.value.room?.id;
-  if (!room_id || work_unsupported) return;
-  const reading = ++work_read;
-  try {
-    const { items } = await bridge.request(`/api/rooms/${encodeURIComponent(room_id)}/steward-work`);
-    if (reading === work_read && Array.isArray(items)) listed.value = items;
-  } catch { if (reading === work_read) { listed.value = null; work_unsupported = true; } }
+  if (room_id) load_moss_work(bridge, room_id);
 }
-// Read again whenever the room moves on (a new message, a report written back) or a room is archived or restored.
-watch(() => [view.value.room?.id, view.value.room?.latest_id, view.value.rooms.filter((room) => room.parent_room_id === view.value.room?.id && room.archived).length],
+watch(() => [scope.value, view.value.room?.id, view.value.room?.latest_id, view.value.rooms.filter((room) => room.parent_room_id === view.value.room?.id && room.archived).length],
   load_work, { immediate: true });
 const listed_rows = computed(() => (listed.value || []).map((item) => ({ id: item.room_id, title: item.title, state: item.state || "running",
   task: item.preset === "task", archived: Boolean(item.archived) || archiving.has(item.room_id) })).sort(by_order));
@@ -160,7 +156,7 @@ const loaded_work = computed(() => {
     </section>
     <ConfirmDialog :open="Boolean(archive_target)" :title="t('存档「{name}」', { name: archive_target?.title || '' })" :description="t('存档后房间移入已存档列表，记录保留，可随时恢复。')"
       :confirm-label="t('存档')" @update:open="!$event && (archive_target = null)" @confirm="archive_room" />
-    <MossSoftwareDialog v-model:open="choosing" @saved="load" />
+    <MossSoftwareDialog v-model:open="choosing" />
   </div>
 </template>
 

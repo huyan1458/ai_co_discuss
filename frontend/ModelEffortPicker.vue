@@ -1,3 +1,37 @@
+<script>
+import { defineComponent, h } from "vue";
+
+/** The same speed segments in expert cards, room cards, and model settings. */
+export const SpeedTierSwitch = defineComponent({
+  props: { items: { type: Array, required: true }, value: String, label: { type: String, required: true }, locked: Boolean },
+  emits: ["change"],
+  setup(props, { emit }) {
+    const selected = item => item.value === (props.value || "__default__");
+    const disabled = item => props.locked || item.disabled;
+    const select = item => emit("change", item.value === "__default__" ? "" : item.value);
+    function on_key(event) {
+      const forward = ["ArrowRight", "ArrowDown"].includes(event.key);
+      if (!forward && !["ArrowLeft", "ArrowUp"].includes(event.key)) return;
+      const buttons = [...event.currentTarget.querySelectorAll("button:enabled")];
+      if (!buttons.length) return;
+      event.preventDefault();
+      const current = buttons.indexOf(event.target);
+      const next = current < 0 ? 0 : (current + (forward ? 1 : -1) + buttons.length) % buttons.length;
+      buttons[next].focus();
+      buttons[next].click();
+    }
+    return () => {
+      const tabbable = props.items.find(item => selected(item) && !disabled(item)) || props.items.find(item => !disabled(item));
+      return h("div", { class: ["expert-card-modes", "speed-tier-switch", { "is-locked": props.locked }],
+        role: "radiogroup", "aria-label": props.label, onKeydown: on_key }, props.items.map(item =>
+        h("button", { key: item.value, type: "button", role: "radio", "aria-checked": selected(item),
+          tabindex: item === tabbable ? 0 : -1, disabled: disabled(item), title: item.hint,
+          onClick: () => { if (!selected(item)) select(item); } }, item.label)));
+    };
+  },
+});
+</script>
+
 <script setup>
 /**
  * Model and strength for one member, the controls on the back of an expert card (#15717): the software's model list
@@ -16,11 +50,11 @@ import EffortSlider from "./EffortSlider.vue";
 import ModelRefresh from "./ModelRefresh.vue";
 import { t } from "./i18n.js";
 
-const props = defineProps({ name: { type: String, required: true }, profile: { type: Object, required: true }, portable: Boolean });
-const emit = defineEmits(["model", "effort", "reset"]);
+const props = defineProps({ name: { type: String, required: true }, profile: { type: Object, required: true }, portable: Boolean, hideSpeed: Boolean });
+const emit = defineEmits(["model", "effort", "service-tier", "reset"]);
 const { view, bridge } = inject("discussion");
 
-const models = computed(() => bridge.launch_model_state(props.name, view.value.launch, props.profile));
+const models = computed(() => bridge.launch_model_state(props.name, view.value.launch, props.profile, props.portable));
 // A portable card for software that lists no models (a model API) takes the model typed in.
 const model_input = computed(() => props.portable && !adapter_profile(props.profile.adapter)?.models);
 const EFFORT_LABELS = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", ultra: "Ultra" };
@@ -47,23 +81,26 @@ defineExpose({ load_models, models });
       <UInput v-if="model_input" :model-value="profile.model || ''" :placeholder="t('留空使用默认模型')" :aria-label="t('{value1} 使用的模型', { value1: name })" size="xs" class="w-full" @update:model-value="emit('model', $event)" />
       <div v-else class="model-picker"><USelect :model-value="profile.model || '__default__'" :items="models.items" :title="models.source" :ui="{ base: 'model-select', content: 'model-select-menu' }" :aria-label="t('{value1} 使用的模型', { value1: name })" size="xs" class="w-full" @update:model-value="emit('model', $event)" /><ModelRefresh :loading="models.refreshing" :disabled="!view.launch.available" @refresh="load_models(true)" /></div>
     </div>
-    <div class="expert-card-catalog model-catalog-slot">
+    <div v-if="models.loading || models.error" class="expert-card-catalog model-catalog-slot">
       <span :title="models.error">{{ models.loading ? t('正在读取软件模型列表…') : models.error }}</span>
-      <button type="button" :class="{ invisible: models.loading || !models.error || !view.launch.available }"
-        :disabled="models.loading || !models.error || !view.launch.available" @click="load_models(true)">{{ t('重试') }}</button>
+      <button v-if="!models.loading && models.error && view.launch.available" type="button" @click="load_models(true)">{{ t('重试') }}</button>
     </div>
     <div class="expert-card-effort model-effort-slot">
       <EffortSlider v-if="effort_items" :caption="t('强度')" :items="effort_items" :model-value="profile.effort || ''" :label="t('{value1} 的思考强度', { value1: name })" @update:model-value="emit('effort', $event)" />
       <p v-else class="model-effort-note" :title="models.effort_note">{{ models.effort_note }}</p>
     </div>
-    <button type="button" class="expert-card-defaults" :title="t('留空使用 CLI 默认值')" :aria-label="t('恢复 {value1} 的默认模型与强度', { value1: name })" :disabled="!profile.model && !profile.effort" @click="emit('reset')">{{ t('恢复默认') }}</button>
+    <div v-if="models.service_tier_items?.length && !hideSpeed" class="expert-card-field model-speed-slot">
+      <span>{{ t('速度') }}</span>
+      <SpeedTierSwitch :value="profile.service_tier" :items="models.service_tier_items" :label="t('速度')" @change="emit('service-tier', $event)" />
+    </div>
+    <button type="button" class="expert-card-defaults" :title="t('留空使用 CLI 默认值')" :aria-label="t('恢复 {value1} 的默认模型与强度', { value1: name })" :disabled="!profile.model && !profile.effort && (hideSpeed || !profile.service_tier)" @click="emit('reset')">{{ t('恢复默认') }}</button>
   </div>
 </template>
 
 <style scoped>
 .model-effort-picker { display: contents; }
-.model-catalog-slot { display: flex; align-items: center; gap: 8px; block-size: 1.5em; }
+.model-catalog-slot { display: flex; align-items: center; gap: 8px; min-block-size: 1.5em; }
 .model-catalog-slot > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.model-effort-slot { display: grid; align-items: center; min-width: 0; block-size: 48px; }
+.model-effort-slot { display: grid; align-items: center; min-width: 0; block-size: 46px; }
 .model-effort-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin: 0; color: var(--ui-text-muted); font-size: 11px; line-height: 1.6; }
 </style>

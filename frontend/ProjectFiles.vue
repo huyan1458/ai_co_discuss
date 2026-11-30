@@ -1,7 +1,8 @@
 <script setup>
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { file_preview, file_size, file_type, folder_listings, modified_time, shown_folders, tile_icon } from "./file-preview.js";
+import { file_preview, file_size, file_type, folder_listing_scope, folder_listings, modified_time, shown_folders, tile_icon } from "./file-preview.js";
 import { t } from './i18n.js';
+import { cache_scope, create_latest_guard } from "./latest-guard.js";
 import ProjectFileThumbnail from "./ProjectFileThumbnail.vue";
 import CloudShares from "./CloudShares.vue";
 import { cloud_folder_label, expiry_of, name_problem, selection_blocks, use_cloud_drive, walk_dropped } from "./cloud-drive.js";
@@ -10,13 +11,16 @@ import TransferList from "./TransferList.vue";
 import { clear_transfer, run_each, transfer } from "./transfers.js";
 import { cloud_space_visible } from "./object-storage-fields.js";
 import { moves_sideways, side_swipe } from "./side-swipe.js";
+import { format_storage_bytes } from "./storage-format.js";
 
 // The room's project directories, the main one first; with more than one, a switch above the list picks which is shown.
 // Above them, "项目" lists the account's projects and drafts (runner `account_roots`), each opened by its id.
 const props = defineProps({ directories: { type: Array, required: true } });
 const { view, bridge } = inject("discussion");
 const room_id = view.value.room.id;
-const shown = shown_folders.get(room_id);
+const scope = computed(() => cache_scope(view.value));
+const room_key = () => JSON.stringify([scope.value, room_id]);
+const shown = shown_folders.get(room_key());
 /** The folder shown: one of the room's directories by index, or an account folder by id (`{ id, name }`). */
 const account_root = ref(shown?.account || null);
 const root = ref(account_root.value ? account_root.value.id : Math.max(0, props.directories.indexOf(shown?.directory)));
@@ -43,10 +47,12 @@ const dialog = ref(null);
 const clipboard = ref(null);
 // Transfers (uploads, copies, landings, download preparation) show in TransferList, shared with the cloud space view.
 const file_input = ref(null);
+const project_folder_input = ref(null);
 // A question about a name already taken: `{ name, many, resolve }`, answered "replace", "keep_both" or null (skip).
 const asking = ref(null);
 const ask_all = ref(false);
-let listing_request = 0;
+let listing_request = 0, point_key = null;
+const directory_reads = create_latest_guard();
 // The whole project's listings are kept current behind the page, top folders first: each pass asks only whether a folder
 // changed, so an unchanged project costs a few small requests. Generated folders are read when they are opened.
 const SWEEP_BATCH = 100, SWEEP_FOLDER_LIMIT = 10000, SWEEP_SETTLE_MS = 3000;
@@ -59,7 +65,8 @@ const layout = ref(localStorage.getItem(LAYOUT_KEY) === "icons" ? "icons" : "lis
 watch(layout, (value) => localStorage.setItem(LAYOUT_KEY, value));
 const key_in = (top, path) => `${top}
 ${path}`;
-const cache_key = (path) => key_in(directory.value, path);
+const scoped_directory = () => folder_listing_scope(scope.value, directory.value);
+const cache_key = (path) => key_in(scoped_directory(), path);
 
 /** Pick the row icon and tint for one listing entry. */
 function entry_icon(entry) {
@@ -80,15 +87,19 @@ watch([breadcrumbs, mode], async () => {
 
 /** Remember where the list is, for coming back to this room's files. */
 function remember() {
-  shown_folders.set(room_id, { mode: mode.value, directory: directory.value, account: account_root.value, path: current_path.value });
+  shown_folders.set(room_key(), { mode: mode.value, directory: directory.value, account: account_root.value, path: current_path.value });
 }
 
 /** Show a folder of the current project from its saved listings, then bring the project's listings up to date. */
 async function open_project(path) {
   const request = ++listing_request;
+  sweep_run++;
+  point_key = null;
   mode.value = "folder";
+  current_path.value = path;
+  listing.value = folder_listings.get(cache_key(path)) || null;
   loading.value = true;
-  try { await folder_listings.load(directory.value); }
+  try { if (!listing.value) await folder_listings.load(scoped_directory()); }
   catch { /* Read from the computer even when the local cache is unavailable. */ }
   if (request !== listing_request) return;
   read_directory(path);
@@ -136,11 +147,28 @@ const show_roots = () => read_section("roots");
 // which actions each item allows, and the controls it does not allow are left out.
 const cloud_visible = computed(() => cloud_space_visible(view.value));
 const cloud = use_cloud_drive(bridge, { confirm: ask_confirm });
+watch(scope, () => {
+  listing_request++;
+  sweep_run++;
+  directory_reads.invalidate_all();
+  point_key = null;
+  roots.value = null;
+  account_root.value = null;
+  root.value = 0;
+  clearTimeout(cloud_search_timer);
+  properties_request++;
+  properties_modal.value = null;
+  cloud.reset();
+  if (mode.value === "cloud" && cloud_visible.value) show_cloud("root");
+  else if (mode.value === "roots") show_roots();
+  else open_project("");
+}, { flush: "sync" });
 /** Show a place of the cloud space: "root", a folder's ID, or one of "rooms", "transfers", "trash". */
 function show_cloud(place = cloud.place.value) {
   if (left_page) return;
   listing_request++;
   sweep_run++;
+  clearTimeout(cloud_search_timer);
   section_failure.value = "";
   loading.value = false;
   mode.value = "cloud";
@@ -149,9 +177,9 @@ function show_cloud(place = cloud.place.value) {
 // The cloud space taken away (its settings cleared) leaves the tab for the projects.
 watch(cloud_visible, (visible) => { if (!visible && mode.value === "cloud") show_roots(); });
 const cloud_files_input = ref(null), cloud_folder_input = ref(null);
-const cloud_upload_items = computed(() => [[
-  { label: t("上传文件"), icon: "i-lucide-file-up", onSelect: () => cloud_files_input.value?.click() },
-  { label: t("上传文件夹"), icon: "i-lucide-folder-up", onSelect: () => cloud_folder_input.value?.click() },
+const upload_items = computed(() => [[
+  { label: t("上传文件"), icon: "i-lucide-file-up", onSelect: () => (mode.value === "cloud" ? cloud_files_input : file_input).value?.click() },
+  { label: t("上传文件夹"), icon: "i-lucide-folder-up", onSelect: () => (mode.value === "cloud" ? cloud_folder_input : project_folder_input).value?.click() },
 ]]);
 function cloud_pick_files(list) {
   cloud.upload([...list].map((file) => ({ file, dir: "" })));
@@ -164,18 +192,31 @@ function cloud_pick_folder(list) {
 }
 /** Files and folders dropped on the cloud space go into the folder shown, with their structure. */
 async function cloud_drop(event) {
-  if (mode.value !== "cloud" || !event.dataTransfer?.types.includes("Files")) return;
+  const cloud_mode = mode.value === "cloud";
+  if (!event.dataTransfer?.types.includes("Files")) return;
+  if (mode.value === "folder" && project_readonly.value) {
+    event.preventDefault();
+    if (event.type === "drop") bridge.notify("error", t("项目目录只读"));
+    return;
+  }
+  if (!cloud_mode && !project_upload_available.value) return;
   event.preventDefault();
-  if (event.type !== "drop" || cloud.special.value) return;
+  if (event.type !== "drop" || (cloud_mode && cloud.special.value)) return;
+  const target = { root: root.value, path: current_path.value }, key = cache_key(target.path);
   const entries = [...event.dataTransfer.items].map((item) => item.webkitGetAsEntry?.()).filter(Boolean);
-  try { cloud.upload(entries.length ? await walk_dropped(entries) : [...event.dataTransfer.files].map((file) => ({ file, dir: "" }))); }
+  try {
+    const files = entries.length ? await walk_dropped(entries) : [...event.dataTransfer.files].map((file) => ({ file, dir: "" }));
+    if (cloud_mode) cloud.upload(files);
+    else await upload_local_files(files, target, key);
+  }
   catch (error) { bridge.notify("error", error.message); }
 }
 /** The "…" menu of a cloud space file, with only the actions it allows where it is. */
 function cloud_file_menu(file) {
   const can = cloud.can(file);
+  const info = [{ label: t("属性"), icon: "i-lucide-info", onSelect: () => open_cloud_properties([file], []) }];
   if (cloud.in_trash.value) return [[{ label: t("还原"), icon: "i-lucide-undo-2", onSelect: () => cloud.restore([file.id], []) },
-    { label: t("彻底删除"), icon: "i-lucide-trash-2", color: "error", onSelect: () => cloud.remove([file], [], true) }]];
+    { label: t("彻底删除"), icon: "i-lucide-trash-2", color: "error", onSelect: () => cloud.remove([file], [], true) }], info];
   return [[
     ...(can.download ? [{ label: t("下载"), icon: "i-lucide-download", onSelect: () => cloud.download([file]) }] : []),
     ...(can.rename ? [{ label: t("重命名"), icon: "i-lucide-pencil", onSelect: () => start_naming("cloud-rename", file) }] : []),
@@ -184,18 +225,20 @@ function cloud_file_menu(file) {
     ...(can.keep ? [{ label: t("转存到云盘"), icon: "i-lucide-cloud-upload", onSelect: () => keep_in_drive(file) }] : []),
     ...(can.share ? [{ label: t("分享"), icon: "i-lucide-link", onSelect: () => { cloud_sharing.value = file; } }] : []),
     ...(can.keep ? [{ label: t("转存到云盘并分享"), icon: "i-lucide-link", onSelect: () => keep_in_drive(file, true) }] : []),
-  ]];
+  ], info];
 }
-/** The "…" menu of a cloud space folder; a read-only place has none. */
+/** The "…" menu of a cloud space folder; read-only folders still expose properties. */
 function cloud_folder_menu(folder) {
+  const info = [{ label: t("属性"), icon: "i-lucide-info", onSelect: () => open_cloud_properties([], [folder]) }];
   if (cloud.in_trash.value) return [[{ label: t("还原"), icon: "i-lucide-undo-2", onSelect: () => cloud.restore([], [folder.id]) },
-    { label: t("彻底删除"), icon: "i-lucide-trash-2", color: "error", onSelect: () => cloud.remove([], [folder], true) }]];
+    { label: t("彻底删除"), icon: "i-lucide-trash-2", color: "error", onSelect: () => cloud.remove([], [folder], true) }], info];
   const can = cloud.can(folder, true);
-  return [[
+  const actions = [
     ...(can.rename ? [{ label: t("重命名"), icon: "i-lucide-pencil", onSelect: () => start_naming("cloud-rename-folder", folder) }] : []),
     ...(can.move ? [{ label: t("移动"), icon: "i-lucide-folder-input", onSelect: () => open_cloud_move([], [folder]) }] : []),
     ...(can.delete ? [{ label: t("删除"), icon: "i-lucide-trash-2", color: "error", onSelect: () => cloud.remove([], [folder]) }] : []),
-  ]];
+  ];
+  return actions.length ? [actions, info] : [info];
 }
 /** Open a cloud file: what a viewer shows is previewed, anything else is downloaded. */
 function open_cloud_file(file) {
@@ -235,8 +278,10 @@ async function browse_cloud_move(id) {
 // The search box reads the whole cloud space again a moment after typing stops.
 const CLOUD_SEARCH_DELAY_MS = 300;
 let cloud_search_timer = 0;
-function cloud_search() {
+function cloud_search(event) {
+  cloud.query.value = event.target.value;
   clearTimeout(cloud_search_timer);
+  cloud.select_listing();
   cloud_search_timer = setTimeout(() => cloud.reload(), CLOUD_SEARCH_DELAY_MS);
 }
 function finish_cloud_move() {
@@ -280,34 +325,46 @@ onBeforeUnmount(() => {
   sweep_run++;
   answer_conflict(null);
   clearTimeout(sweep_timer);
+  clearTimeout(cloud_search_timer);
+  properties_request++;
+  properties_modal.value = null;
+  cloud.reset();
   document.removeEventListener("visibilitychange", sweep_when_visible);
 });
 
 /** Save one folder's answer from the computer; the folder on screen shows it unless the user is reading it again. */
-function keep_answer(top, item) {
+function keep_answer(top, item, token) {
   const key = key_in(top, item.path);
-  if (item.missing) folder_listings.delete(key);
-  else if (!item.unchanged) {
-    folder_listings.set(key, item);
-    if (top === directory.value && item.path === current_path.value && !loading.value) listing.value = item;
+  if (directory_reads.is_current(token, key)) {
+    if (item.missing) folder_listings.delete(key);
+    else if (!item.unchanged && !folder_listings.get(key)?.appended) {
+      folder_listings.set(key, item);
+      if (top === scoped_directory() && item.path === current_path.value && !loading.value) listing.value = item;
+    }
   }
-  return (folder_listings.get(key)?.entries || []).filter((entry) => entry.kind === "directory" && !SWEEP_SKIPPED.has(entry.name)).map((entry) => entry.path);
+  // The point read owns this cache entry, but the sweep can still discover its children.
+  const entries = (token === null ? item.entries : null) || folder_listings.get(key)?.entries || [];
+  return entries.filter((entry) => entry.kind === "directory" && !SWEEP_SKIPPED.has(entry.name)).map((entry) => entry.path);
 }
 
 /** Walk the project from its top, asking the computer about many folders at a time; a newer pass or leaving the page stops it. */
 async function sweep_folders() {
   if (left_page || mode.value !== "folder") return;
-  const run = ++sweep_run, index = root.value, top = directory.value;
+  const run = ++sweep_run, index = root.value, top = scoped_directory();
   const queue = [""], seen = new Set(queue);
   while (queue.length && run === sweep_run) {
     const folders = queue.slice(0, SWEEP_BATCH).map((path) => ({ path, modified_at: folder_listings.get(key_in(top, path))?.modified_at || "" }));
+    const tokens = new Map(folders.map(({ path }) => {
+      const key = key_in(top, path);
+      return [path, key === point_key ? null : directory_reads.next(key)];
+    }));
     let answer;
     try { answer = await bridge.read_room_files(room_id, "", 0, "", index, folders); } catch { return; }
     // A computer not yet updated answers without `folders`: the list then reads each folder as it is opened.
     if (run !== sweep_run || !answer.folders?.length) return;
     queue.splice(0, answer.folders.length);
     for (const item of answer.folders) {
-      for (const path of keep_answer(top, item)) {
+      for (const path of keep_answer(top, item, tokens.get(item.path))) {
         if (!seen.has(path) && seen.size < SWEEP_FOLDER_LIMIT) { seen.add(path); queue.push(path); }
       }
     }
@@ -316,29 +373,45 @@ async function sweep_folders() {
 
 /** Show one folder at once (from the cache when it is there) and read it again; a failed refresh keeps what is shown. */
 async function read_directory(path = "", append = false) {
+  if (left_page) return;
   const request = ++listing_request;
+  const key = cache_key(path), token = directory_reads.next(key);
+  point_key = key;
   if (!append) {
     mode.value = "folder";
-      current_path.value = path;
+    current_path.value = path;
     remember();
-    listing.value = folder_listings.get(cache_key(path)) || null;
+    listing.value = folder_listings.get(key) || null;
   }
   loading.value = true;
   try {
     const result = await bridge.read_room_files(room_id, path, append ? listing.value.next_offset : 0, "", root.value);
-    if (request !== listing_request) return;
-    listing.value = { ...result, entries: append ? [...listing.value.entries, ...result.entries] : result.entries };
-    folder_listings.set(cache_key(path), listing.value);
+    if (request !== listing_request || !directory_reads.is_current(token, key)) return;
+    listing.value = { ...result, appended: append, entries: append ? [...listing.value.entries, ...result.entries] : result.entries };
+    folder_listings.set(key, listing.value);
   } catch (error) {
-    if (request === listing_request) bridge.notify("error", t('读取目录失败，{value1}', { value1: error.message }));
-  } finally { if (request === listing_request) loading.value = false; }
+    if (request === listing_request && directory_reads.is_current(token, key) && (append || !listing.value)) {
+      bridge.notify("error", t('读取目录失败，{value1}', { value1: error.message }));
+    }
+  } finally {
+    if (request === listing_request) { point_key = null; loading.value = false; }
+  }
+}
+
+/** Cancel pre-write reads, then refresh this folder if the user is still there. */
+function refresh_written_folder(key, path) {
+  directory_reads.invalidate(key);
+  sweep_run++;
+  if (!left_page && mode.value === "folder" && cache_key(current_path.value) === key) read_directory(path);
 }
 
 /** Run one change and show the folder again; the computer's message is shown when it is refused. */
 async function change(payload, done_message = "") {
+  const path = current_path.value, key = cache_key(path);
   busy.value = true;
   try {
     const answer = await bridge.manage_room_files(room_id, { root: root.value, ...payload });
+    if (!answer?.conflict) refresh_written_folder(key, path);
     if (done_message) bridge.notify("info", done_message);
     return answer;
   } catch (error) {
@@ -346,7 +419,6 @@ async function change(payload, done_message = "") {
     return null;
   } finally {
     busy.value = false;
-    if (mode.value === "folder") read_directory(current_path.value);
   }
 }
 
@@ -399,8 +471,9 @@ async function apply_name(kind, entry, name) {
       await bridge.manage_room_files(room_id, { op: "new-project", name });
       await show_roots();
     } else {
+      const path = current_path.value, key = cache_key(path);
       await bridge.manage_room_files(room_id, kind === "mkdir" ? { root: root.value, op: "mkdir", path: current_path.value, name } : { root: root.value, op: "rename", path: entry.path, name });
-      if (mode.value === "folder") read_directory(current_path.value);
+      refresh_written_folder(key, path);
     }
     return "";
   } catch (error) { return error.message; }
@@ -437,8 +510,14 @@ function take_many(entries, kind) {
 }
 
 /** Ask what to do with a name already taken; resolves "replace", "keep_both" or null. */
-function ask_conflict(name, many = false) {
-  return new Promise((resolve) => { asking.value = { name, many, resolve }; });
+function ask_conflict(name, many = false, signal = null) {
+  return new Promise((resolve) => {
+    const cancel = () => { if (asking.value?.resolve === done) answer_conflict(null); };
+    const done = (choice) => { signal?.removeEventListener("abort", cancel); resolve(choice); };
+    if (signal?.aborted) { resolve(null); return; }
+    asking.value = { name, many, resolve: done };
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
 }
 function answer_conflict(choice) {
   const item = asking.value;
@@ -475,6 +554,8 @@ async function upload_files(files) {
   if (!list.length) return;
   const taken = new Set((listing.value?.entries || []).map((entry) => entry.name));
   const target = { root: root.value, path: current_path.value };
+  const target_key = cache_key(target.path);
+  if (project_upload_available.value) return upload_local_files(list.map(file => ({ file, dir: "" })), target, target_key);
   let for_all = null;
   ask_all.value = false;
   const plans = [];
@@ -509,8 +590,75 @@ async function upload_files(files) {
   const uploaded = results.filter((item) => item.ok).length;
   if (uploaded) {
     bridge.notify("info", t('已上传 {value1} 个文件', { value1: uploaded }));
-    if (!left_page && mode.value === "folder" && root.value === target.root && current_path.value === target.path) read_directory(current_path.value);
+    refresh_written_folder(target_key, target.path);
   }
+}
+
+const project_readonly = computed(() => (view.value.launch?.room_models?.read_only_roots || []).includes(root.value));
+const project_upload_available = computed(() => local_open.value && mode.value === "folder" && !project_readonly.value);
+const PROJECT_UPLOAD_IGNORED = new Set([".ds_store", "thumbs.db", "desktop.ini", "._.ds_store"]);
+const PROJECT_UPLOAD_STAT_BATCH = 2000;
+let project_upload_conflicts = Promise.resolve();
+
+function pick_project_folder(input) {
+  const files = [...input.files].map(file => ({ file, dir: (file.webkitRelativePath || "").split("/").slice(0, -1).join("/") }));
+  input.value = "";
+  const target = { root: root.value, path: current_path.value };
+  return upload_local_files(files, target, cache_key(target.path));
+}
+
+/** Send raw files and serialize only same-name decisions, not the transfers. */
+async function upload_local_files(files, target, target_key) {
+  const list = files.filter(({ file }) => !PROJECT_UPLOAD_IGNORED.has(file.name.toLowerCase()) && !file.name.startsWith("._"))
+    .map(({ file, dir }) => ({ file, relative_path: dir ? `${dir}/${file.name}` : file.name }));
+  let conflicts;
+  try { conflicts = await project_upload_matches(list, target); }
+  catch (error) { bridge.notify("error", error.message); return; }
+  let for_all = null;
+  const decide = (name, signal) => {
+    const next = project_upload_conflicts.then(async () => {
+      if (left_page || signal?.aborted) return null;
+      if (for_all) return for_all;
+      ask_all.value = false;
+      const choice = await ask_conflict(name, list.length > 1, signal);
+      if (choice && ask_all.value) for_all = choice;
+      return choice;
+    });
+    project_upload_conflicts = next;
+    return next;
+  };
+  const planned = [];
+  for (const [index, entry] of list.entries()) {
+    if (left_page) return;
+    const conflict = conflicts[index] ? await decide(entry.relative_path) : null;
+    if (!conflicts[index] || conflict) planned.push({ ...entry, conflict });
+  }
+  const results = await Promise.all(planned.map(({ file, relative_path, conflict }) => transfer(file.name, "project", async ({ signal, progress }) => {
+    const options = { ...target, file, relative_path, signal, on_progress: progress };
+    const result = await bridge.upload_project_file_local(room_id, { ...options, conflict });
+    if (!result.conflict) return result;
+    const retry = await decide(relative_path, signal);
+    if (!retry) throw Object.assign(new Error(), { cancelled: true });
+    return bridge.upload_project_file_local(room_id, { ...options, conflict: retry });
+  }, { parallel: true, retries: 0, browser: true, cancellable: true, size: file.size })));
+  const count = results.filter(item => item.result?.ok).length;
+  if (count) {
+    bridge.notify("info", t('已上传 {value1} 个文件', { value1: count }));
+    refresh_written_folder(target_key, target.path);
+  }
+}
+
+/** Check the complete target paths, independent of the listing page or the selected root's ID type. */
+async function project_upload_matches(list, { root, path }) {
+  const matches = [];
+  for (let index = 0; index < list.length; index += PROJECT_UPLOAD_STAT_BATCH) {
+    const items = list.slice(index, index + PROJECT_UPLOAD_STAT_BATCH)
+      .map(({ relative_path }) => ({ root, path: path ? `${path}/${relative_path}` : relative_path }));
+    const result = await bridge.manage_room_files(room_id, { op: "stat-batch", include_entries: true, items });
+    if (result.items?.length !== items.length) throw new Error(t("文件读取失败"));
+    matches.push(...result.items);
+  }
+  return matches;
 }
 
 /**
@@ -573,9 +721,9 @@ async function follow_cloud_task(task_id, on_progress = () => {}) {
  * Copy one file, or one folder packed as a ZIP, into the account's cloud space; the local file stays. The computer does
  * the work and answers a task, whose progress shows in the upload list until it is done.
  */
-async function save_to_cloud(entry) {
+async function save_to_cloud(entry, from = root.value) {
   const outcome = await transfer(entry.name, "copy", async ({ progress, task }) => {
-    const { task_id } = await bridge.save_project_to_cloud(room_id, { path: entry.path, root: root.value, kind: entry.kind === "directory" ? "folder" : "file" });
+    const { task_id } = await bridge.save_project_to_cloud(room_id, { path: entry.path, root: from, kind: entry.kind === "directory" ? "folder" : "file" });
     task(task_id);
     return follow_cloud_task(task_id, progress);
   }, { size: entry.kind === "directory" ? 0 : entry.size });
@@ -602,6 +750,16 @@ async function remove_root(item) {
   finally { busy.value = false; }
 }
 
+// "在本地打开" and "在文件夹中显示" only on the administrator's local page (user 2026-11-30, #17469); `view` is read so the
+// menu follows the settings.
+const local_open = computed(() => Boolean(view.value.launch?.local_open) && bridge.can_open_local());
+
+/** Open a file or folder with this computer's program, or show it in its folder. */
+async function open_local(entry, action) {
+  try { await bridge.open_project_local(room_id, { path: entry.path, root: root.value, action }); }
+  catch (error) { bridge.notify("error", error.message); }
+}
+
 /** The menu of one row. */
 function entry_menu(entry) {
   const items = [];
@@ -611,11 +769,17 @@ function entry_menu(entry) {
   }
   if (entry.kind === "file") items.push({ label: t('下载'), icon: "i-lucide-download", onSelect: () => download(entry) });
   if (entry.kind === "directory") items.push({ label: t('下载文件夹'), icon: "i-lucide-download", onSelect: () => download_folder(entry) });
+  if (local_open.value && ["file", "directory"].includes(entry.kind)) items.push(
+    { label: t('在本地打开'), icon: "i-lucide-monitor", disabled: entry.kind === "file" ? bridge.is_local_open_blocked(entry.name) : /\.app$/i.test(entry.name), onSelect: () => open_local(entry, "open") },
+    { label: t('在文件夹中显示'), icon: "i-lucide-folder-open", onSelect: () => open_local(entry, "reveal") });
   items.push({ label: t('重命名'), icon: "i-lucide-pencil", onSelect: () => start_naming("rename", entry) });
   items.push({ label: t('复制'), icon: "i-lucide-copy", onSelect: () => take(entry, "copy") });
   items.push({ label: t('剪切'), icon: "i-lucide-scissors", onSelect: () => take(entry, "move") });
   items.push({ label: t('删除'), icon: "i-lucide-trash-2", color: "error", onSelect: () => remove(entry) });
-  return [items, [{ label: t('多选'), icon: "i-lucide-list-checks", onSelect: () => { choosing.value = true; toggle_chosen(project_key(entry)); } }]];
+  return [items, [
+    { label: t('属性'), icon: "i-lucide-info", onSelect: () => open_project_properties([entry]) },
+    { label: t('多选'), icon: "i-lucide-list-checks", onSelect: () => { choosing.value = true; toggle_chosen(project_key(entry)); } },
+  ]];
 }
 
 /** Why a project or draft cannot be deleted here, or "" when it can. */
@@ -694,7 +858,7 @@ function slide_list(dx, ms = 0, opacity = "") {
 const section = ref(null);
 let swipe_area = null;
 const list_swipe = side_swipe({
-  start: (event) => !dialog.value && !moves_sideways(event.target, swipe_area),
+  start: (event) => !dialog.value && !properties_modal.value && !moves_sideways(event.target, swipe_area),
   move: (dx) => slide_list((dx > 0 ? visited.value.length : ahead.value.length) ? dx : dx * SWIPE_RESIST),
   end(dx, passed) {
     const back = dx > 0;
@@ -764,6 +928,7 @@ const tool_blocks = computed(() => {
     };
   }
   if (mode.value === "roots") return { upload: t("先打开一个项目或草稿再上传"), create: roots.value?.can_create_project ? "" : t("这里不能新建项目"), layout: t("这里只有列表视图") };
+  if (project_readonly.value) return { upload: t("项目目录只读"), create: t("项目目录只读"), layout: "" };
   return { upload: "", create: "", layout: "" };
 });
 
@@ -779,7 +944,7 @@ const selecting = computed(() => choosing.value || selected.value.size > 0);
 const TOUCH_SCREEN = typeof matchMedia === "function" && matchMedia("(hover: none)").matches;
 const tap_chooses = computed(() => TOUCH_SCREEN && selecting.value);
 function end_choosing() { selected.value = new Set(); choosing.value = false; }
-watch([mode, current_path, root, () => cloud.place.value], end_choosing);
+watch([scope, mode, current_path, root, cloud.place, cloud.query], end_choosing);
 const project_key = (entry) => `p:${entry.path}`;
 const cloud_key = (item, folder = false) => `${folder ? "d" : "f"}:${item.id}`;
 /** The entries of the folder shown that can be chosen: read-only places and unreadable entries cannot. */
@@ -802,8 +967,179 @@ const chosen = computed(() => {
   if (mode.value === "cloud") return { files: cloud.files.value.filter((item) => selected.value.has(cloud_key(item))), folders: cloud.folders.value.filter((item) => selected.value.has(cloud_key(item, true))) };
   return { files: [], folders: [] };
 });
-const nothing_chosen = () => { const reason = t("先勾选文件或文件夹"); return { first: reason, move: reason, last: reason }; };
-const blocks = computed(() => selected.value.size ? selection_blocks({ ...chosen.value, cloud: mode.value === "cloud", in_trash: cloud.in_trash.value }) : nothing_chosen());
+const nothing_chosen = () => { const reason = t("先勾选文件或文件夹"); return { info: reason, cloud_save: reason, first: reason, move: reason, last: reason }; };
+const blocks = computed(() => selected.value.size
+  ? { info: "", ...selection_blocks({ ...chosen.value, cloud: mode.value === "cloud", in_trash: cloud.in_trash.value }) }
+  : nothing_chosen());
+
+// ---- entry & selection properties dialog ----
+const properties_modal = ref(null);
+let properties_request = 0;
+
+function close_properties() {
+  properties_request++;
+  properties_modal.value = null;
+}
+
+/** Human-readable size plus exact byte count once at least 1 KiB. */
+function format_exact_size(bytes) {
+  if (bytes == null) return "";
+  const formatted = format_storage_bytes(bytes);
+  return bytes >= 1024 ? t("{size}（{bytes} 字节）", { size: formatted, bytes: Number(bytes).toLocaleString() }) : formatted;
+}
+
+/** Build the notes shown under a folder's count when traversal hit a limit or skipped entries. */
+function properties_notes(info) {
+  if (!info) return [];
+  const notes = [];
+  if (info.truncated) notes.push(t("目录项过多，仅统计已扫描部分"));
+  if (info.skipped_links) notes.push(t("已跳过 {count} 个链接", { count: info.skipped_links }));
+  if (info.unreadable) notes.push(t("有 {count} 项无法读取", { count: info.unreadable }));
+  return notes;
+}
+
+const project_location = () => [root_name.value, ...current_path.value.split("/").filter(Boolean)].join(" / ");
+const cloud_location = () => [t("云空间"), ...cloud.path.value.map((part) => part.name)].join(" / ");
+const cloud_source_label = (file) => file.room_title
+  ? (file.source_kind === "attachment" ? t("房间附件 · {room}", { room: file.room_title }) : file.room_title) : "";
+
+/** Open the properties dialog for one or more project entries and load recursive stats from the computer. */
+async function open_project_properties(entries) {
+  if (!entries.length) return;
+  const mine = ++properties_request;
+  const single = entries.length === 1 ? entries[0] : null;
+  const is_folder = !single || single.kind === "directory";
+  const [icon, icon_class] = single ? entry_icon(single) : ["i-lucide-files", "is-folder"];
+  properties_modal.value = {
+    name: single ? single.name : t("已选 {count} 项", { count: entries.length }),
+    icon,
+    icon_class,
+    type_label: !single ? t("多个项目") : single.kind === "directory" ? t("文件夹") : file_type(single.name)[0],
+    location: project_location(),
+    loading: true,
+    error: "",
+    size: single && single.kind === "file" ? single.size : null,
+    files: single && single.kind === "file" ? 1 : null,
+    folders: single && single.kind === "file" ? 0 : null,
+    modified_at: single?.modified_at || null,
+    created_at: null,
+    expires_at: null,
+    source_label: "",
+    truncated: false,
+    unreadable: 0,
+    skipped_links: 0,
+    is_folder,
+    is_multiple: !single,
+    show_created: Boolean(single),
+  };
+  try {
+    const answer = await bridge.manage_room_files(room_id, { op: "properties", root: root.value, paths: entries.map((item) => item.path) });
+    if (mine !== properties_request || !properties_modal.value) return;
+    Object.assign(properties_modal.value, {
+      loading: false,
+      size: answer.size,
+      files: answer.files,
+      folders: answer.folders,
+      modified_at: answer.modified_at ?? properties_modal.value.modified_at,
+      created_at: answer.created_at ?? null,
+      truncated: Boolean(answer.truncated),
+      unreadable: Number(answer.unreadable) || 0,
+      skipped_links: Number(answer.skipped_links) || 0,
+    });
+  } catch (error) {
+    if (mine !== properties_request || !properties_modal.value) return;
+    properties_modal.value.loading = false;
+    bridge.notify("error", error.message);
+  }
+}
+
+/** Open the properties dialog for one or more cloud space entries; folders query recursive totals from the site. */
+async function open_cloud_properties(files, folders) {
+  const total = files.length + folders.length;
+  if (!total) return;
+  const mine = ++properties_request;
+  const single_file = total === 1 && files.length === 1 ? files[0] : null;
+  const single_folder = total === 1 && folders.length === 1 ? folders[0] : null;
+  const needs_fetch = folders.length > 0;
+  const label = single_folder ? cloud_folder_label(single_folder).name : single_file ? single_file.file_name : t("已选 {count} 项", { count: total });
+  const [icon, icon_class] = single_folder
+    ? [single_folder.id === "temp" ? "i-lucide-folder-clock" : "i-lucide-folder", "is-folder"]
+    : single_file ? file_type(single_file.file_name).slice(1) : ["i-lucide-files", "is-folder"];
+  properties_modal.value = {
+    name: label,
+    icon,
+    icon_class,
+    type_label: single_folder ? t("文件夹") : single_file ? file_type(single_file.file_name)[0] : t("多个项目"),
+    location: cloud_location(),
+    loading: needs_fetch,
+    size: needs_fetch ? null : files.reduce((sum, item) => sum + (Number(item.size) || 0), 0),
+    files: needs_fetch ? null : files.length,
+    folders: needs_fetch ? null : 0,
+    modified_at: single_file ? (single_file.trashed_at || single_file.updated_at || single_file.created_at) : (single_folder?.trashed_at || null),
+    created_at: single_file?.created_at || single_folder?.created_at || null,
+    expires_at: single_file?.expires_at || null,
+    source_label: single_file ? cloud_source_label(single_file) : "",
+    truncated: false,
+    unreadable: 0,
+    skipped_links: 0,
+    is_folder: Boolean(single_folder) || total > 1,
+    is_multiple: total > 1,
+    show_created: Boolean(single_file || (single_folder && !single_folder.readonly)),
+  };
+  if (!needs_fetch) return;
+  try {
+    const answer = await cloud.properties(files.map((item) => item.id), folders.map((item) => item.id));
+    if (mine !== properties_request || !properties_modal.value) return;
+    Object.assign(properties_modal.value, {
+      loading: false,
+      size: answer.size,
+      files: answer.files,
+      folders: answer.folders,
+      created_at: answer.created_at ?? properties_modal.value.created_at,
+    });
+  } catch (error) {
+    if (mine !== properties_request || !properties_modal.value) return;
+    properties_modal.value.loading = false;
+    bridge.notify("error", error.message);
+  }
+}
+
+function open_chosen_properties() {
+  const { files, folders } = chosen.value;
+  if (!files.length && !folders.length) return;
+  if (mode.value === "cloud") open_cloud_properties(files, folders);
+  else open_project_properties([...folders, ...files]);
+}
+
+/** Save the chosen entries to the cloud drive: project entries via the computer, temporary cloud attachments on the site. */
+async function save_chosen_to_cloud() {
+  const { files, folders } = chosen.value;
+  if (mode.value === "cloud") {
+    end_choosing();
+    if (files.length === 1) return keep_in_drive(files[0]);
+    const failed = await run_batch(t("转存 {count} 个文件", { count: files.length }), "copy", files, async (item) => {
+      await bridge.save_attachment_to_cloud({ room_id: item.room_id, id: item.id, file_name: item.file_name });
+    });
+    cloud.reload();
+    if (!failed.length) bridge.notify("info", t("已将 {count} 项转存到云盘", { count: files.length }));
+    return;
+  }
+  const entries = [...folders, ...files], from = root.value;
+  end_choosing();
+  if (entries.length === 1) return save_to_cloud(entries[0], from);
+  const outcomes = await Promise.all(entries.map((entry) => transfer(entry.name, "copy", async ({ progress, task }) => {
+    const { task_id } = await bridge.save_project_to_cloud(room_id, { path: entry.path, root: from, kind: entry.kind === "directory" ? "folder" : "file" });
+    task(task_id);
+    return follow_cloud_task(task_id, progress);
+  }, { parallel: true, retries: 0, size: entry.kind === "directory" ? 0 : entry.size })));
+  const failed = outcomes.map((outcome, index) => ({ item: entries[index], outcome })).filter(({ outcome }) => !outcome.ok);
+  if (!failed.length) bridge.notify("info", t("已将 {count} 项转存到云盘", { count: entries.length }));
+  else bridge.notify("warning", t("{done} 项完成，{failed} 项失败：{names}", {
+    done: entries.length - failed.length,
+    failed: failed.length,
+    names: failed.slice(0, 3).map(({ item, outcome }) => `${item.name}（${outcome.error?.message || t("转存到云盘失败")}）`).join(", "),
+  }));
+}
 
 /**
  * Run one action over several entries as a row of the transfer list (the computer takes one entry per request), the
@@ -842,13 +1178,14 @@ async function delete_chosen(permanent = false) {
   const { files, folders } = chosen.value;
   if (mode.value === "cloud") { end_choosing(); return cloud.remove(files, folders, permanent || cloud.in_trash.value); }
   const entries = [...folders, ...files], from = root.value, folder = current_path.value;
+  const key = cache_key(folder);
   // Cancelling the confirmation keeps what was chosen (Fable #17244).
   if (!await ask_confirm({ title: t("删除 {count} 项", { count: entries.length }), description: t("删除后无法恢复。"), confirm_label: t("删除") })) return;
   end_choosing();
   const failed = await run_batch(t("删除 {count} 项", { count: entries.length }), "delete", entries,
     async (entry) => { await bridge.manage_room_files(room_id, { root: from, op: "delete", path: entry.path }); });
   if (!failed.length) bridge.notify("info", t("已删除 {name}", { name: t('{count} 项', { count: entries.length }) }));
-  if (root.value === from && current_path.value === folder) read_directory(folder);
+  if (failed.length < entries.length) refresh_written_folder(key, folder);
 }
 
 function restore_chosen() {
@@ -918,8 +1255,8 @@ function open_entry(entry) {
              a new folder, how they are shown, the transfer list, the recycle bin, then "更多操作" (refreshing, the recycle area). One that does not apply
              is greyed out in place, its wrapper saying why (a disabled button shows no tooltip of its own). -->
         <UButton v-if="clipboard && mode === 'folder'" icon="i-lucide-clipboard-paste" color="neutral" variant="soft" size="sm" :label="t('粘贴')" :title="t('粘贴 {value1}', { value1: clipboard.name })" :disabled="busy" @click="paste" />
-        <span class="project-files-tool" :title="tool_blocks.upload || (mode === 'cloud' ? t('上传文件或文件夹（单个不超过 2 GiB）') : view.object_storage ? t('上传文件（单个不超过 2 GiB）') : t('上传文件（单个不超过 {limit} MiB）', { limit: view.attachment_limit_mib }))">
-          <UDropdownMenu v-if="mode === 'cloud' && !tool_blocks.upload" :items="cloud_upload_items" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
+        <span class="project-files-tool" :title="tool_blocks.upload || (mode === 'cloud' ? t('上传文件或文件夹（单个不超过 2 GiB）') : project_upload_available ? t('上传文件或文件夹') : view.object_storage ? t('上传文件（单个不超过 2 GiB）') : t('上传文件（单个不超过 {limit} MiB）', { limit: view.attachment_limit_mib }))">
+          <UDropdownMenu v-if="(mode === 'cloud' || project_upload_available) && !tool_blocks.upload" :items="upload_items" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
             <UButton icon="i-lucide-upload" color="neutral" variant="ghost" size="sm" :aria-label="t('上传')" />
           </UDropdownMenu>
           <UButton v-else icon="i-lucide-upload" color="neutral" variant="ghost" size="sm" :aria-label="t('上传文件')" :disabled="Boolean(tool_blocks.upload) || busy" @click="file_input?.click()" />
@@ -933,6 +1270,7 @@ function open_entry(entry) {
             :aria-label="layout === 'icons' ? t('列表视图') : t('图标视图')" :disabled="Boolean(tool_blocks.layout)" @click="layout = layout === 'icons' ? 'list' : 'icons'" />
         </span>
         <input ref="file_input" type="file" multiple hidden @change="upload_files($event.target.files)" />
+        <input ref="project_folder_input" type="file" multiple webkitdirectory hidden @change="pick_project_folder($event.target)" />
         <input ref="cloud_files_input" type="file" multiple hidden @change="cloud_pick_files($event.target.files)" />
         <input ref="cloud_folder_input" type="file" multiple webkitdirectory hidden @change="cloud_pick_folder($event.target.files)" />
         <!-- Always here, before "更多操作": its badge counts what is going and turns red on a failure (#15875). -->
@@ -979,17 +1317,23 @@ function open_entry(entry) {
            actions keep fixed places and the ones that do not apply are greyed out with the reason. -->
       <div v-if="selecting" class="project-explorer-bar project-selection-bar" role="toolbar" :aria-label="t('所选项目的操作')">
         <span class="project-selection-count">{{ t('已选 {count} 项', { count: selected.size }) }}</span>
-        <span class="project-files-tool" :title="blocks.first">
-          <UButton v-if="mode === 'cloud' && cloud.in_trash.value" icon="i-lucide-undo-2" :label="t('还原')" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.first)" @click="restore_chosen" />
-          <UButton v-else icon="i-lucide-download" :label="t('下载')" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.first)" @click="download_chosen" />
+        <span class="project-files-tool" :title="blocks.info || t('属性')">
+          <UButton icon="i-lucide-info" :label="t('属性')" :aria-label="t('属性')" :ui="{ label: 'project-selection-label' }" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.info)" @click="open_chosen_properties" />
         </span>
-        <span class="project-files-tool" :title="blocks.move">
-          <UButton icon="i-lucide-folder-input" :label="t('移动')" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.move)" @click="move_chosen" />
+        <span v-if="view.object_storage" class="project-files-tool" :title="blocks.cloud_save || t('转存到云盘')">
+          <UButton icon="i-lucide-cloud-upload" :label="t('转存到云盘')" :aria-label="t('转存到云盘')" :ui="{ label: 'project-selection-label' }" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.cloud_save)" @click="save_chosen_to_cloud" />
         </span>
-        <span class="project-files-tool" :title="blocks.last">
-          <UButton icon="i-lucide-trash-2" :label="mode === 'cloud' && cloud.in_trash.value ? t('彻底删除') : t('删除')" color="error" variant="ghost" size="sm" :disabled="Boolean(blocks.last)" @click="delete_chosen()" />
+        <span class="project-files-tool" :title="blocks.first || (mode === 'cloud' && cloud.in_trash.value ? t('还原') : t('下载'))">
+          <UButton v-if="mode === 'cloud' && cloud.in_trash.value" icon="i-lucide-undo-2" :label="t('还原')" :aria-label="t('还原')" :ui="{ label: 'project-selection-label' }" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.first)" @click="restore_chosen" />
+          <UButton v-else icon="i-lucide-download" :label="t('下载')" :aria-label="t('下载')" :ui="{ label: 'project-selection-label' }" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.first)" @click="download_chosen" />
         </span>
-        <UButton icon="i-lucide-x" :label="t('退出多选')" color="neutral" variant="ghost" size="sm" @click="end_choosing" />
+        <span class="project-files-tool" :title="blocks.move || t('移动')">
+          <UButton icon="i-lucide-folder-input" :label="t('移动')" :aria-label="t('移动')" :ui="{ label: 'project-selection-label' }" color="neutral" variant="ghost" size="sm" :disabled="Boolean(blocks.move)" @click="move_chosen" />
+        </span>
+        <span class="project-files-tool" :title="blocks.last || (mode === 'cloud' && cloud.in_trash.value ? t('彻底删除') : t('删除'))">
+          <UButton icon="i-lucide-trash-2" :label="mode === 'cloud' && cloud.in_trash.value ? t('彻底删除') : t('删除')" :aria-label="mode === 'cloud' && cloud.in_trash.value ? t('彻底删除') : t('删除')" :ui="{ label: 'project-selection-label' }" color="error" variant="ghost" size="sm" :disabled="Boolean(blocks.last)" @click="delete_chosen()" />
+        </span>
+        <UButton icon="i-lucide-x" :label="t('退出多选')" :aria-label="t('退出多选')" :title="t('退出多选')" :ui="{ label: 'project-selection-label' }" color="neutral" variant="ghost" size="sm" @click="end_choosing" />
       </div>
       <!-- Back and forward stay in place beside the path, which scrolls to its end on a narrow screen (user #13910). -->
       <div v-else class="project-explorer-bar">
@@ -1008,7 +1352,7 @@ function open_entry(entry) {
       </nav>
       <div v-if="mode === 'cloud'" class="project-cloud-side">
         <span class="project-cloud-usage" :title="cloud.usage.value">{{ cloud.usage.value }}</span>
-        <input v-model="cloud.query.value" type="search" class="project-cloud-search" :placeholder="t('搜索云空间')" :aria-label="t('在整个云空间里按名称搜索')" @input="cloud_search">
+        <input :value="cloud.query.value" type="search" class="project-cloud-search" :placeholder="t('搜索云空间')" :aria-label="t('在整个云空间里按名称搜索')" @input="cloud_search">
       </div>
       <nav v-else ref="path_nav" class="project-explorer-path" :aria-label="t('文件路径')">
         <button type="button" :aria-current="mode === 'roots' ? 'location' : undefined" :disabled="mode === 'roots'" :title="t('所有项目与草稿')" @click="navigate(show_roots)">
@@ -1137,7 +1481,7 @@ function open_entry(entry) {
       <template v-else-if="mode === 'folder'">
         <div v-if="layout === 'list'" class="project-files-columns"><span class="project-file-check"><input type="checkbox" :checked="all_chosen" :disabled="!choosable.length" :aria-label="t('全选')" @change="toggle_all_chosen"></span><span aria-hidden="true">{{ t('名称') }}</span><span aria-hidden="true">{{ t('大小') }}</span><span aria-hidden="true">{{ t('修改时间') }}</span></div>
         <!-- Tiles change only with the listing; each loads its own thumbnail once it scrolls into view. -->
-        <div v-if="layout === 'icons' && listing?.entries.length" v-memo="[listing, directory, root, busy, menu_epoch, selected, tap_chooses]" class="project-files-tiles">
+        <div v-if="layout === 'icons' && listing?.entries.length" v-memo="[listing, directory, root, busy, menu_epoch, selected, tap_chooses, local_open, view.object_storage]" class="project-files-tiles">
           <UContextMenu v-for="entry in listing.entries" :key="`${entry.path}#${menu_epoch}`" :disabled="entry.kind === 'unavailable' || busy" :items="entry_menu(entry)" :ui="{ content: 'channel-menu project-file-menu' }">
           <div class="project-file-tile" :class="{ 'is-hidden': entry.name.startsWith('.'), 'is-unavailable': entry.kind === 'unavailable', 'is-chosen': selected.has(project_key(entry)) }">
             <input v-if="entry.kind !== 'unavailable'" type="checkbox" class="project-tile-check" :checked="selected.has(project_key(entry))" :aria-label="t('选择 {name}', { name: entry.name })" @change="toggle_chosen(project_key(entry))">
@@ -1155,7 +1499,7 @@ function open_entry(entry) {
           </UContextMenu>
         </div>
         <!-- Rows change only with the listing; the room's directories arrive as a new array on every view publish. -->
-        <div v-memo="[listing, loading, directory, root, busy, layout, menu_epoch, selected, tap_chooses]" class="project-files-rows">
+        <div v-memo="[listing, loading, directory, root, busy, layout, menu_epoch, selected, tap_chooses, local_open, view.object_storage]" class="project-files-rows">
           <template v-if="layout === 'list'">
           <UContextMenu v-for="entry in listing?.entries || []" :key="`${entry.path}#${menu_epoch}`" :disabled="entry.kind === 'unavailable' || busy" :items="entry_menu(entry)" :ui="{ content: 'channel-menu project-file-menu' }">
           <div class="project-file-row" :class="{ 'is-hidden': entry.name.startsWith('.'), 'is-unavailable': entry.kind === 'unavailable', 'is-chosen': selected.has(project_key(entry)) }">
@@ -1210,6 +1554,60 @@ function open_entry(entry) {
         </div>
       </template>
     </UModal>
+    <UModal :open="Boolean(properties_modal)" :title="t('属性')" :ui="{ content: 'glass-panel studio-modal channel-folder-modal channel-manage-modal', body: 'dialog-body' }" @update:open="(open) => !open && close_properties()">
+      <template #body>
+        <div v-if="properties_modal" class="project-properties">
+          <div class="project-properties-head">
+            <UIcon :name="properties_modal.icon" class="project-file-icon project-properties-icon" :class="properties_modal.icon_class" />
+            <span class="project-properties-name">{{ properties_modal.name }}</span>
+          </div>
+          <dl class="project-properties-grid">
+            <dt>{{ t('类型') }}</dt>
+            <dd>{{ properties_modal.type_label }}</dd>
+            <dt>{{ t('位置') }}</dt>
+            <dd>{{ properties_modal.location }}</dd>
+            <dt>{{ t('大小') }}</dt>
+            <dd>
+              <USkeleton v-if="properties_modal.loading && properties_modal.size == null" class="h-4 w-32" />
+              <span v-else-if="properties_modal.size == null">—</span>
+              <span v-else-if="properties_modal.truncated">{{ t('至少 {size}', { size: format_exact_size(properties_modal.size) }) }}</span>
+              <span v-else>{{ format_exact_size(properties_modal.size) }}</span>
+            </dd>
+            <template v-if="properties_modal.is_folder">
+              <dt>{{ t('包含') }}</dt>
+              <dd>
+                <USkeleton v-if="properties_modal.loading" class="h-4 w-36" />
+                <span v-else-if="properties_modal.files == null">—</span>
+                <span v-else>{{ t('{files} 个文件，{folders} 个文件夹', { files: properties_modal.files, folders: properties_modal.folders }) }}</span>
+                <p v-for="note in properties_notes(properties_modal)" :key="note" class="project-properties-note">{{ note }}</p>
+              </dd>
+            </template>
+            <template v-if="!properties_modal.is_multiple && properties_modal.modified_at">
+              <dt>{{ t('修改时间') }}</dt>
+              <dd>{{ modified_time(properties_modal.modified_at) }}</dd>
+            </template>
+            <template v-if="properties_modal.show_created">
+              <dt>{{ t('创建时间') }}</dt>
+              <dd>
+                <USkeleton v-if="properties_modal.loading && !properties_modal.created_at" class="h-4 w-28" />
+                <span v-else>{{ properties_modal.created_at ? modified_time(properties_modal.created_at) : '—' }}</span>
+              </dd>
+            </template>
+            <template v-if="properties_modal.expires_at">
+              <dt>{{ t('过期时间') }}</dt>
+              <dd>{{ modified_time(properties_modal.expires_at) }}<template v-if="expiry_of(properties_modal.expires_at)"> · {{ expiry_of(properties_modal.expires_at).text }}</template></dd>
+            </template>
+            <template v-if="properties_modal.source_label">
+              <dt>{{ t('来源') }}</dt>
+              <dd>{{ properties_modal.source_label }}</dd>
+            </template>
+          </dl>
+          <div class="project-cloud-move-foot">
+            <UButton :label="t('关闭')" color="neutral" variant="soft" size="sm" @click="close_properties" />
+          </div>
+        </div>
+      </template>
+    </UModal>
   </section>
 
 </template>
@@ -1256,6 +1654,14 @@ function open_entry(entry) {
 .project-cloud-move-row { padding: 6px; border-radius: 6px; }
 .project-cloud-move-row:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
 .project-cloud-move-foot { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+.project-properties { display: flex; flex-direction: column; gap: 12px; font-size: 13px; }
+.project-properties-head { display: flex; align-items: center; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--ui-border); }
+.project-properties-icon { flex-shrink: 0; width: 22px; height: 22px; }
+.project-properties-name { font-weight: 600; overflow-wrap: anywhere; }
+.project-properties-grid { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; margin: 0; align-items: baseline; }
+.project-properties-grid dt { color: var(--ui-text-muted); white-space: nowrap; }
+.project-properties-grid dd { margin: 0; min-height: 20px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.project-properties-note { margin: 4px 0 0; color: var(--ui-text-muted); font-size: 12px; }
 @media (max-width: 700px) {
   .project-cloud-search { width: 110px; }
   .project-cloud-usage { display: none; }
@@ -1341,6 +1747,7 @@ function open_entry(entry) {
   .project-explorer-path button { padding: 3px 4px; }
   .project-files-columns, .project-file-row { grid-template-columns: 16px minmax(0, 1fr) 64px auto; gap: 8px; }
   .project-selection-bar { min-height: 37px; padding-left: 10px; }
+  .project-selection-bar :deep(.project-selection-label) { display: none; }
   .project-files-columns > :last-child, .project-file-row time, .project-file-date { display: none; }
   /* Four to a row on a phone, the name right under its picture (user 2026-11-27, #15002: three loose tiles a screen). */
   .project-files-tiles { grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); gap: 2px; padding: 4px; }

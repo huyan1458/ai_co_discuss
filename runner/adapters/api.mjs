@@ -6,13 +6,13 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { api_base_url, api_generate, api_history, api_tool_results, read_api_key } from '../discussion_api.mjs';
-import { access_label, expert_prompt, runs_commands } from '../expert_prompts.mjs';
+import { access_label, expert_prompt } from '../expert_prompts.mjs';
 import { command_tools, is_command_tool, run_command, runs_write_commands } from './api_commands.mjs';
 import { file_tools, is_file_tool, open_project, run_file_tool, WRITE_TOOLS } from './api_files.mjs';
 import { forget_sent_images, image_tools, is_image_tool, MAX_MESSAGE_ATTACHMENTS, run_image_tool, unsent_images } from './api_images.mjs';
@@ -820,14 +820,49 @@ export async function api_delivery(profile, binding, task, spawn_process) {
     project_root: context.project?.root || '', native_shell: context.native_shell, service_home: task.api_context.home, ...(spawn_process ? { spawn_process } : {}) });
 }
 
+/** Collect existing skill folders by real path so aliases do not load the same skills twice. */
+function existing_skill_directories(paths) {
+  return [...new Set(paths.flatMap(path => {
+    try {
+      const actual = realpathSync.native(path);
+      return statSync(actual).isDirectory() ? [actual] : [];
+    } catch { return []; }
+  }))];
+}
+
+/** Build Pi's skill arguments and native tool permissions for the requested access tier. */
+export function native_pi_permissions(profile, task, project_root, user_home = homedir()) {
+  const access = profile.project_access;
+  const extras = task.extra_directories || [];
+  const extra_paths = extras.map(item => item.path);
+  const owned = [task.draft_directory, task.knowledge_directory].filter(Boolean);
+  const task_skills = task.skill_directories || [];
+  const local_skills = existing_skill_directories([project_root, ...extra_paths].filter(Boolean).map(path => join(path, '.agents', 'skills')));
+  const skill_directories = existing_skill_directories([...task_skills, ...local_skills]);
+  const global_skills = existing_skill_directories(['.agents', '.claude', '.codex'].map(path => join(user_home, path, 'skills')));
+  const read_only_resources = [...local_skills, ...global_skills, ...(task.attachment_directories || [])];
+  const resources = [...task_skills, ...read_only_resources];
+  const denied = [task.directory, task.member_directory, ...read_only_resources,
+    ...extras.filter(item => item.access === 'read').map(item => item.path)].filter(Boolean);
+  return { skill_directories, confine: {
+    full: access === 'full', service: task.api_context.home, owned, denied, task_skills,
+    knowledge: task.knowledge_directory ? [task.knowledge_directory] : [],
+    private_files: [task.access_path, join(task.directory, `${task.id}-pi-context.json`)].filter(Boolean),
+    service_readable: [...owned, task.member_directory, ...resources].filter(Boolean),
+    readable: [project_root, task.member_directory, ...owned, ...resources, ...extra_paths].filter(Boolean),
+    writable: [...owned, access === 'write' && task.api_context.cwd && project_root,
+      ...extras.filter(item => item.access === 'write').map(item => item.path)].filter(Boolean),
+  } };
+}
+
 /**
  * A model API member run as Pi itself, the way a CLI member runs its software (user 2026-11-25: no special treatment):
  * Pi's own system prompt, tools (read, bash, edit, write), context files and skills, plus the room's skills and the
  * owner's prompts (`task.system_text`, appended). It gets the same task text as a CLI member and reaches the room with
  * codiscuss in its shell, the credential bound through DISCUSS_ACCESS_FILE; the runner then looks for its submitted
  * answer or takes its last remark. A private chat (`task.chat`) is a turn of the same session, its reply the last
- * remark. Pi has no sandbox; a read-only member is held by the extension's tool_call check (writes only in its drafts,
- * commands only codiscuss subcommands). Only web reading is added as tools.
+ * remark. Pi has no sandbox; the extension checks file access and limits shell commands below full access.
+ * Only web reading is added as tools.
  */
 async function native_delivery(profile, binding, task, spawn_process) {
   let key, cli, project_root = '';
@@ -841,14 +876,9 @@ async function native_delivery(profile, binding, task, spawn_process) {
     const message = String(error.message || error);
     throw not_sent(new Error(key ? message.replaceAll(key, '[已隐藏]') : message));
   }
-  // Read-only is enforced in the extension, as Claude's read-only level is by its permission rules (user 2026-11-25).
-  const extras = task.extra_directories || [];
-  const confine = runs_commands(profile, extras) ? null : { cli: 'codiscuss',
-    readable: [project_root, task.member_directory, task.draft_directory, task.knowledge_directory, ...(task.skill_directories || []),
-      ...extras.map(item => item.path)].filter(Boolean),
-    writable: [task.draft_directory, task.knowledge_directory, ...extras.filter(item => item.access === 'write').map(item => item.path)].filter(Boolean) };
+  const { confine, skill_directories } = native_pi_permissions(profile, task, project_root);
   const setup = { ...task.api_context, participant: task.participant, directory: task.directory, task_id: task.id, native: true,
-    ...(confine ? { confine } : {}),
+    confine,
     base_url: api_base_url(profile.base_url), profile: Object.fromEntries(PROFILE_FIELDS.filter(field => profile[field] !== undefined).map(field => [field, profile[field]])) };
   const context_file = join(task.directory, `${task.id}-pi-context.json`);
   writeFileSync(context_file, JSON.stringify(setup), { mode: 0o600 });
@@ -862,7 +892,7 @@ async function native_delivery(profile, binding, task, spawn_process) {
   // Its write and edit calls are tracked by path and its shell commands by the paths they write, as Claude's are.
   if (project_root) task.on_edits?.([]);
   return pi_delivery({ cli, profile, key, binding, task, context_file, system_file, prompt: task.prompt, images, native: true,
-    max_requests: max_requests(task.api_context), project_root, skill_directories: task.skill_directories || [],
+    max_requests: max_requests(task.api_context), project_root, skill_directories,
     service_home: task.api_context.home, ...(spawn_process ? { spawn_process } : {}) });
 }
 

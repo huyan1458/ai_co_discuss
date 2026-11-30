@@ -133,10 +133,11 @@ const folder_name = ref("");
 // The folder's project paths, edited as the new-room form does: a main directory, then other directories.
 const folder_main = ref("");
 const folder_extras = ref([]);
+const moss_folder = computed(() => rendered_mode.value === "rename-folder" && props.targetFolder?.system_kind === "moss");
 watch(() => [mode.value, props.targetFolder?.id], () => {
   const editing = mode.value === "rename-folder";
   const [main = "", ...extras] = editing ? props.targetFolder?.directories || [] : [];
-  folder_name.value = editing ? props.targetFolder?.name || "" : "";
+  folder_name.value = editing ? props.targetFolder?.display_name || props.targetFolder?.name || "" : "";
   folder_main.value = main;
   folder_extras.value = extras;
 });
@@ -221,11 +222,12 @@ function remove_folder_main() {
 
 /** Capture the folder edit and release the dialog before saving. */
 async function save_folder() {
-  const name = folder_name.value.trim();
+  const entered = folder_name.value.trim();
+  const name = moss_folder.value && entered === props.targetFolder.display_name ? props.targetFolder.name : entered;
   if (!name) return;
   const renaming = mode.value === "rename-folder";
   const main = folder_main.value.trim();
-  const directories = main ? [main, ...folder_extras.value.map(path => path.trim()).filter(Boolean)] : [];
+  const directories = !moss_folder.value && main ? [main, ...folder_extras.value.map(path => path.trim()).filter(Boolean)] : [];
   const request = renaming ? { id: props.targetFolder.id, name, directories } : { name, directories };
   mode.value = "";
   await act(renaming ? "rename_folder" : "create_folder", request);
@@ -336,17 +338,18 @@ const keep_open = (event) => event.preventDefault();
         <div class="dialog-actions"><UButton :label="t('销毁全部房间')" icon="i-lucide-flame" color="error" variant="soft" :disabled="Boolean(view.destroying.length)" @click="destroy_all_open = true" /></div>
       </section>
       <form v-else-if="rendered_mode === 'delete-folder'" class="dialog-form" @submit.prevent="remove_folder(false)">
-        <p class="fine-print">{{ t("仅移除「{name}」时，房间变为未分组，所有消息和存档状态都会保留。", { name: targetFolder?.name }) }}</p>
+        <p class="fine-print">{{ t("仅移除「{name}」时，房间变为未分组，所有消息和存档状态都会保留。", { name: targetFolder?.display_name || targetFolder?.name }) }}</p>
         <p v-if="folder_rooms.length" class="fine-print">{{ t("也可以连同其中的 {count} 个房间一起销毁（项目文件保留），无法恢复。", { count: folder_rooms.length }) }}</p>
         <div class="dialog-actions"><UButton :label="t('取消')" color="neutral" variant="ghost" @click="mode = ''" /><UButton v-if="folder_rooms.length" :label="t('连同 {count} 个房间销毁', { count: folder_rooms.length })" color="error" variant="soft" @click="ask_final(folder_rooms.length, () => remove_folder(true))" /><UButton type="submit" :label="t('仅移除文件夹')" color="neutral" variant="solid" /></div>
       </form>
       <form v-else-if="rendered_mode === 'archive-folder'" class="dialog-form" @submit.prevent="archive_folder">
-        <p class="fine-print">{{ t("存档「{name}」中的 {count} 个房间，文件夹保留。存档后可在侧栏「已存档」中查阅与恢复；尚未收束的讨论会暂停。", { name: targetFolder?.name, count: folder_rooms.length }) }}</p>
+        <p class="fine-print">{{ t("存档「{name}」中的 {count} 个房间，文件夹保留。存档后可在侧栏「已存档」中查阅与恢复；尚未收束的讨论会暂停。", { name: targetFolder?.display_name || targetFolder?.name, count: folder_rooms.length }) }}</p>
         <div class="dialog-actions"><UButton :label="t('取消')" color="neutral" variant="ghost" @click="mode = ''" /><UButton type="submit" :label="t('存档全部房间')" color="primary" /></div>
       </form>
       <form v-else-if="folder_dialog" class="dialog-form" @submit.prevent="save_folder">
         <UInput v-model="folder_name" icon="i-lucide-folder" :aria-label="rendered_mode === 'folder' ? t('新文件夹名称') : t('文件夹名称')" :placeholder="t('文件夹名称')" autofocus required :maxlength="40" class="w-full" autocomplete="off" @keydown.enter.prevent="!$event.isComposing && save_folder()" />
-        <UFormField v-if="['folder', 'rename-folder'].includes(rendered_mode)" :label="t('项目路径（可选）')" :description="t('在此文件夹中新建房间时自动带入，已有房间不受影响。')">
+        <p v-if="moss_folder" class="fine-print">{{ t("MOSS 委托文件夹不能绑定项目目录。") }}</p>
+        <UFormField v-else :label="t('项目路径（可选）')" :description="t('在此文件夹中新建房间时自动带入，已有房间不受影响。')">
           <div v-if="view.launch.available" class="channel-folder-directories">
             <ProjectDirectoryField v-model="folder_main" compact :placeholder="view.launch.remote ? t('从常用项目中选择') : t('粘贴或输入临时路径')">
               <template v-if="folder_main.trim()" #badge><span class="channel-folder-primary">{{ t("主目录") }}</span></template>

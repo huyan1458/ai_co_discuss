@@ -274,7 +274,27 @@ def judge(count, previous, total, rule):
     return True, "high" if share >= SERIOUS_SHARE or rose else "normal"
 
 
-def issues(connection, current, earlier, revived, timing):
+def scheduler_failure_issue(connection, summary, previous, start):
+    """Surface persisted scheduler failures with message links and the previous-period count."""
+    count, total = summary["failed"], summary["calls"]
+    if count < MIN_COUNT:
+        return None
+    before = connection.execute("""SELECT COUNT(*) FROM scheduler_decisions d
+        JOIN room_directory room ON room.room_id=d.room_id AND room.system_kind=''
+        LEFT JOIN scheduler_decision_context c ON c.decision_id=d.id
+        WHERE unixepoch(d.created_at)>=? AND unixepoch(d.created_at)<?
+          AND (d.confidence IS NULL OR
+               CASE WHEN json_valid(c.context) THEN json_type(c.context,'$.model_judgment') END='false')""",
+        (previous, start)).fetchone()[0]
+    listed, level = judge(count, before, total, "scheduler_failure")
+    if listed:
+        return {"rule": "scheduler_failure", "params": {}, "level": level, "count": count,
+                "previous": before, "total": total, "score": WEIGHTS["scheduler"] * count, "members": [],
+                "first_at": None, "last_at": None, "runs": [], "examples": summary["failed_examples"]}
+    return None
+
+
+def issues(connection, current, earlier, revived, timing, scheduler):
     """Issues of the period, serious ones first, each with its previous-period count, affected members and runs.
 
     `current` and `earlier` are execution rows created in this period and in the previous one; `bounds` holds the
@@ -315,6 +335,9 @@ def issues(connection, current, earlier, revived, timing):
                            "level": "normal", "count": bad, "previous": earlier_bad.get(room, 0), "total": None,
                            "score": WEIGHTS["scheduler"] * bad, "members": [], "first_at": None, "last_at": None,
                            "runs": []})
+    scheduler_failure = scheduler_failure_issue(connection, scheduler, previous, start)
+    if scheduler_failure:
+        result.append(scheduler_failure)
     stall = stall_issue(connection, (previous, start, end), now)
     if stall:
         result.append(stall)

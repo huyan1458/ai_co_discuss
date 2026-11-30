@@ -17,6 +17,7 @@ import WebSearchSettings from "./WebSearchSettings.vue";
 import HostWorkflowSwitch from "./HostWorkflowSwitch.vue";
 import ExternalExpertCard from "./ExternalExpertCard.vue";
 import PlatformConfigDialog from "./PlatformConfigDialog.vue";
+import RoomTemplateBar from "./RoomTemplateBar.vue";
 import { invite_after_creation } from "./external-members.js";
 import { download_expert, expert_files_from_folder, expert_files_from_md, expert_files_from_zip } from "./workflow-files.js";
 import { access_options } from "../runner/expert_prompts.mjs";
@@ -32,8 +33,16 @@ const experts = computed(() => {
   const rank = (name) => { const index = experts_order.value.indexOf(name); return index < 0 ? Infinity : index; };
   return [...platforms].sort((first, second) => rank(first) - rank(second));
 });
-/** Save a dragged official order, keeping platforms the row did not show in their place after it. */
+/** Save a dragged official or preset order, keeping items not shown in their relative order. */
 function reorder_experts(order) {
+  if (order[0]?.startsWith(PRESET_PREFIX)) {
+    bridge.reorder_expert_presets?.(order.map((value) => `global:${value.slice(PRESET_PREFIX.length)}`));
+    return;
+  }
+  if (order[0]?.startsWith(PROJECT_PRESET_PREFIX)) {
+    bridge.reorder_expert_presets?.(order.map((value) => value.slice(PROJECT_PRESET_PREFIX.length)));
+    return;
+  }
   bridge.write_create_preferences({ platform_order: [...order, ...experts.value.filter((name) => !order.includes(name))] });
 }
 const field_id = (key) => `new-room-${key}`;
@@ -107,8 +116,13 @@ const submit_disabled = computed(() => !room_ready.value || Boolean(blocker.valu
 
 /** Keep the host inside the selected members that answer by themselves. */
 function ensure_host() {
-  if (!host_options.value.includes(host.value)) write("host", host_options.value[0] || "");
+  if (host_options.value.includes(host.value)) return;
+  const next = host_options.value[0] || "";
+  // A host picked by the program is not the user's edit, so a newer default template may still refill the form.
+  if (host.value !== next) bridge.write_field(field_id("host"), next, { user: false });
 }
+// Keep the host valid after async default-template refills or template switches that omit host.
+watch([host_options, host], ensure_host);
 onMounted(() => {
   ensure_host();
   // The user connects in another window, so detect it here instead of asking them to recheck.
@@ -161,7 +175,7 @@ function library_description(name) {
 // Presets follow the platforms, after a divider; each adds a named instance already set up for its job.
 const PRESET_PREFIX = "preset:";
 const PROJECT_PRESET_PREFIX = "project-preset:";
-const project_presets = computed(() => view.value.launch.project_presets || []);
+const project_presets = computed(() => (bridge.project_presets ? view.value && bridge.project_presets() : view.value.launch.project_presets) || []);
 const project_roots = computed(() => view.value.launch.create_project_roots || []);
 const writable_project_roots = computed(() => project_roots.value.filter((root) => !root.readonly));
 const multi_project_roots = computed(() => project_roots.value.length > 1);
@@ -308,7 +322,7 @@ function configure_platform(value) {
 const library_items = computed(() => [...experts.value.map((name) => ({ value: name, name: bridge.default_name(name), ...bridge.identities[name], sortable: true,
   disabled: !bridge.launch_clients[name], title: library_description(name), aria_label: t("添加 {name} 实例", { name }), ...unconfigured_chip(name) })),
   ...view.value && bridge.expert_presets().map((preset, index) => ({ value: PRESET_PREFIX + preset.name, name: preset.label || preset.name, ...bridge.identities[bridge.platform_of(preset.name)],
-    separated: index === 0, title: preset.description || t("专家预设"), aria_label: t("添加预设 {name}", { name: preset.label || preset.name }), removable: true, ...unconfigured_chip(preset.name) })),
+    separated: index === 0, sortable: true, title: preset.description || t("专家预设"), aria_label: t("添加预设 {name}", { name: preset.label || preset.name }), removable: true, ...unconfigured_chip(preset.name) })),
   ...project_presets.value.map((preset) => ({
     value: PROJECT_PRESET_PREFIX + bridge.preset_key(preset),
     name: preset.label || preset.name,
@@ -321,6 +335,7 @@ const library_items = computed(() => [...experts.value.map((name) => ({ value: n
       preset.description || t("项目专家预设"),
     ].filter(Boolean).join(" · "),
     aria_label: t("添加项目预设 {name}", { name: preset.label || preset.name }),
+    sortable: true,
     removable: !preset.readonly,
     ...unconfigured_chip(preset.name),
   })),
@@ -442,6 +457,7 @@ const summary = computed(() => {
 <template>
   <div class="create-discussion">
     <form id="create-discussion-form" v-keep-reading class="create-scroll dialog-form" @submit.prevent="submit">
+      <RoomTemplateBar v-if="view.launch.available || view.launch.remote" class="create-templates" />
       <section class="create-section">
         <h3><span>1</span>{{ t("这次做什么") }}</h3>
         <UFormField class="create-title-field" :label="t('话题名称')" required><UInput :model-value="value('title')" :maxlength="80" required autofocus size="lg" :placeholder="t('这次要一起做什么？')" class="w-full" @update:model-value="write('title', $event)" /></UFormField>
@@ -513,7 +529,7 @@ const summary = computed(() => {
         <ChainRoundsField :title="t('连续派活上限')" class="create-advanced-field" :model-value="view.create_chain_rounds" @update:model-value="bridge.write_create_chain_rounds($event)" />
         <ApiRequestsField v-if="view.launch.available || view.launch.remote" :title="t('API 请求上限')" class="create-advanced-field" :model-value="view.create_api_max_requests" @update:model-value="bridge.write_create_api_max_requests($event)" />
         <AutoDestroyField :title="t('自动销毁')" class="create-advanced-field" :model-value="view.create_auto_destroy" @update:model-value="bridge.write_create_auto_destroy($event)" />
-        <p class="create-advanced-note">{{ t("建房后可在房间页修改。") }}</p>
+        <p class="create-advanced-note">{{ t("建房后可在房间页修改。除“自动销毁”外，这些设置会存进模板，或作为建房偏好记住。") }}</p>
       </details>
     </form>
     <footer class="create-footer">
@@ -544,6 +560,8 @@ const summary = computed(() => {
 .create-drive-hint { margin: -4px 0 0; }
 .create-scroll { overflow-y: auto; scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: var(--ui-border-accented) transparent; padding: 20px 26px 24px; gap: 26px !important; }
 .create-section { display: flex; flex-direction: column; gap: 14px; }
+/* The template bar sits above step 1 and keeps the same divider rhythm as the sections. */
+.create-templates { padding-bottom: 16px; margin-bottom: -10px; border-bottom: 1px solid var(--ui-border-muted); }
 .create-extra-directories { margin-top: 6px; }
 .create-section + .create-section { padding-top: 22px; border-top: 1px solid var(--ui-border-muted); }
 .create-section h3 { display: flex; align-items: center; gap: 9px; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }
@@ -600,6 +618,7 @@ const summary = computed(() => {
   .create-scroll { padding: 10px 14px 12px; gap: 12px !important; }
   .create-section { gap: 8px; }
   .create-section + .create-section { padding-top: 12px; }
+  .create-templates { padding-bottom: 10px; margin-bottom: 0; }
   .create-project-field :deep([data-slot="description"]) { display: none; }
   .create-extra-directories { margin-top: 2px; }
   .create-section :deep(.roster-add) { gap: 4px 6px; }

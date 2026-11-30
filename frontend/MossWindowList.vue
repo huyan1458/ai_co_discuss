@@ -1,6 +1,7 @@
 <script>
-import { reactive } from "vue";
-import { load_moss_local, moss_local } from "./moss.js";
+import { reactive, watch as watch_cache } from "vue";
+import { load_moss_local, moss_local, moss_scope_state } from "./moss.js";
+import { create_latest_guard } from "./latest-guard.js";
 
 // What the list shows is kept for the page's life and read as soon as the site opens (`preload_moss_windows`), so
 // opening MOSS shows the last known cards at once and refreshes them in place (#17304); the list itself mounts afresh
@@ -8,14 +9,24 @@ import { load_moss_local, moss_local } from "./moss.js";
 // message in one line, read by its id when it changes (the room list carries only the id).
 const EXCERPT_CHARS = 80;
 const excerpts = reactive({});
+const excerpt_reads = create_latest_guard();
+const reading_excerpts = new Map();
+watch_cache(() => moss_scope_state.key, () => {
+  excerpt_reads.invalidate_all();
+  reading_excerpts.clear();
+  for (const room_id of Object.keys(excerpts)) delete excerpts[room_id];
+}, { flush: "sync" });
+
 async function load_excerpt(bridge, room) {
-  const latest = room.latest_id;
-  if (!latest || excerpts[room.id]?.id === latest) return;
-  excerpts[room.id] = { id: latest, text: excerpts[room.id]?.text || "" };
+  const latest = room.latest_id, room_id = room.id;
+  if (!latest || excerpts[room_id]?.id === latest || reading_excerpts.get(room_id) === latest) return;
+  const read = excerpt_reads.next(room_id);
+  reading_excerpts.set(room_id, latest);
   try {
-    const message = await bridge.request(`/api/rooms/${encodeURIComponent(room.id)}/messages/${latest}?limit=${EXCERPT_CHARS}`);
-    if (excerpts[room.id]?.id === latest) excerpts[room.id] = { id: latest, text: String(message.text || "").replace(/[#>*_`~[\]]+/g, "").replace(/\s+/g, " ").trim() };
-  } catch { /* An unreadable message leaves the line empty. */ }
+    const message = await bridge.request(`/api/rooms/${encodeURIComponent(room_id)}/messages/${latest}?limit=${EXCERPT_CHARS}`);
+    if (excerpt_reads.is_current(read, room_id)) excerpts[room_id] = { id: latest, text: String(message.text || "").replace(/[#>*_`~[\]]+/g, "").replace(/\s+/g, " ").trim() };
+  } catch { /* Keep the last readable excerpt and retry at the next refresh. */ }
+  finally { if (excerpt_reads.is_current(read, room_id)) reading_excerpts.delete(room_id); }
 }
 /** Reads the MOSS windows' channels and groups once and the given MOSS rooms' last lines, before the list is first opened. */
 export function preload_moss_windows(bridge, rooms) {
@@ -32,9 +43,9 @@ export function preload_moss_windows(bridge, rooms) {
  * waits on the owner. Docked as a column left of the conversation on a wide screen; in a drawer on a phone (`drawer`).
  * Emits `open-room` with a room id and `notify-settings` when the owner should bind a chat channel first.
  */
-import { computed, inject, nextTick, onMounted, ref, watch } from "vue";
+import { computed, inject, nextTick, ref, watch } from "vue";
 import MossJoinGroup from "./MossJoinGroup.vue";
-import { moss_avatar, moss_running, moss_window_key, room_attention } from "./moss.js";
+import { load_moss_steward, moss_avatar, moss_running, moss_steward, moss_window_key, room_attention, use_moss_scope } from "./moss.js";
 import { locale, t } from "./i18n.js";
 
 // `tabs`: a narrow screen's top bar (Fable #16822, #16829): the same windows in the same order as one row of tabs, name
@@ -45,6 +56,7 @@ const props = defineProps({ drawer: Boolean, tabs: Boolean, rail: Boolean, setup
 const is_current = (card) => props.setup ? card.kind === props.setup : Boolean(card.room && card.room.id === view.value.room?.id);
 const emit = defineEmits(["open-room", "notify-settings", "all", "toggle"]);
 const { view, bridge } = inject("discussion");
+const scope = use_moss_scope(view);
 
 const DEFAULT_DAILY_LIMIT = 30;
 const live = (kind) => view.value.rooms.filter((room) => room.system_kind === kind && !room.archived);
@@ -53,7 +65,7 @@ const private_room = computed(() => live("steward_private")[0] || null);
 const activity = (room) => Date.parse(room?.latest_speech_at || room?.latest_at || room?.created_at || 0) || 0;
 
 // Refreshed each time the list appears; until the first read finishes the cards show placeholders.
-onMounted(() => load_moss_local(bridge));
+watch(scope, () => load_moss_local(bridge), { immediate: true });
 const channels = computed(() => moss_local.channels);
 const group_state = computed(() => Object.fromEntries((moss_local.groups || []).map((group) => [`${group.channel}:${group.id}`, group])));
 const channel_bound = computed(() => channels.value === null ? null : channels.value.some((item) => item.enabled !== false && item.ready));
@@ -61,7 +73,7 @@ const channel_bound = computed(() => channels.value === null ? null : channels.v
 const groups = computed(() => live("steward_group").map((room) => ({ room, state: group_state.value[moss_window_key(room)] || null }))
   .sort((left, right) => Number(Boolean(right.state?.pending_owner)) - Number(Boolean(left.state?.pending_owner)) || activity(right.room) - activity(left.room)));
 
-watch(() => [main_room.value, private_room.value, ...groups.value.map((item) => item.room)].filter(Boolean).map((room) => `${room.id}:${room.latest_id}`).join(","),
+watch(() => [scope.value, ...[main_room.value, private_room.value, ...groups.value.map((item) => item.room)].filter(Boolean).map((room) => `${room.id}:${room.latest_id}`)].join(","),
   () => { for (const room of [main_room.value, private_room.value, ...groups.value.map((item) => item.room)]) if (room) load_excerpt(bridge, room); }, { immediate: true });
 
 const STATES = { running: () => t("工作中"), awaiting: () => t("等你回答"), waiting_user: () => t("等你回答"), failed: () => t("执行失败") };
@@ -81,6 +93,7 @@ function time_of(room) {
     : date.toLocaleDateString(locale, { month: "numeric", day: "numeric" });
 }
 
+const joining = reactive(new Map());
 const cards = computed(() => [
   { key: "main", kind: "main", room: main_room.value, name: t("主理人"), icon: moss_avatar(main_room.value).src },
   { key: "private", kind: "private", room: private_room.value, name: t("私信"), icon: "i-lucide-message-circle",
@@ -100,10 +113,13 @@ async function choose(card) {
   if (card.room) { if (props.setup || card.room.id !== view.value.room?.id) emit("open-room", card.room.id); }
   else if (card.kind === "main") bridge.open_steward();
   else if (card.kind === "private") {
+    const connection = moss_scope_state.generation;
     try {
-      const status = await bridge.local_request("steward", { window: "private" });
-      if (status.configured === false) { document.dispatchEvent(new CustomEvent("discuss:steward-setup", { detail: "private" })); return; }
-    } catch (error) { bridge.notify("error", error.message); return; }
+      if (!moss_steward.settings?.private) await load_moss_steward(bridge);
+      if (moss_scope_state.generation !== connection || !moss_steward.settings?.private) return;
+      if (!moss_steward.settings.private.adapter) { document.dispatchEvent(new CustomEvent("discuss:steward-setup", { detail: "private" })); return; }
+      load_moss_steward(bridge).catch(() => {});
+    } catch (error) { if (moss_scope_state.generation === connection) bridge.notify("error", error.message); return; }
     private_help.value = true;
   }
 }
@@ -126,19 +142,21 @@ function tab_click(card) {
   choose(card);
 }
 watch(() => [props.tabs, view.value.room?.id, cards.value.length], () => nextTick(() => strip.value?.querySelector(".is-current")?.scrollIntoView({ inline: "nearest", block: "nearest" })), { immediate: true });
-const joining = reactive(new Map());
+watch(scope, () => { joining.clear(); private_help.value = false; });
 async function join({ channel, group, settings, introduce }) {
   const key = `${channel}:${group.id}`;
   if (joining.has(key)) return;
+  const connection = moss_scope_state.generation;
   joining.set(key, { title: group.title || group.id, limit: settings.daily_limit ?? DEFAULT_DAILY_LIMIT });
   try {
     const result = await bridge.local_request("notify", { action: "group-enable", channel, chat_id: group.id,
       ...(Object.keys(settings).length ? { settings } : {}), ...(introduce ? { introduce: true } : {}) });
     const room_id = result?.room_id || result?.group?.room;
-    await load_moss_local(bridge);
-    if (room_id) await bridge.show_steward_room(room_id);
-  } catch (error) { bridge.notify("error", t("没能让 MOSS 进入「{name}」：{error}", { name: group.title || group.id, error: error.message })); }
-  finally { joining.delete(key); }
+    if (moss_scope_state.generation !== connection) return;
+    await load_moss_local(bridge, { fresh: true });
+    if (room_id && moss_scope_state.generation === connection) await bridge.show_steward_room(room_id);
+  } catch (error) { if (moss_scope_state.generation === connection) bridge.notify("error", t("没能让 MOSS 进入「{name}」：{error}", { name: group.title || group.id, error: error.message })); }
+  finally { if (moss_scope_state.generation === connection) joining.delete(key); }
 }
 </script>
 

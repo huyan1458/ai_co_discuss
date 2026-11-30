@@ -8,10 +8,13 @@
 import { computed, inject, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
 import { request_tts, take_speech_switches } from "./read-aloud.js";
+import { create_latest_guard } from "./latest-guard.js";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import { t } from './i18n.js';
 
 const { bridge } = inject("discussion");
+const updates = create_latest_guard();
+const service_reads = create_latest_guard();
 const SAVED_MARK = "••••••••••••";
 const PREVIEW_TEXT = "你好，我会用这个声音为你朗读房间里的消息。";
 const rates = [{ value: -20, label: "0.8×" }, { value: 0, label: "1×" }, { value: 20, label: "1.2×" }, { value: 50, label: "1.5×" }, { value: 100, label: "2×" }];
@@ -41,8 +44,14 @@ const stt_service = computed(() => settings.stt_catalog.find((item) => item.id =
 const input_service = computed(() => settings.provider === settings.stt_provider ? null : settings.catalog.find((item) => item.id === settings.stt_provider));
 
 onMounted(async () => {
-  try { Object.assign(settings, await bridge.local_request("tts-settings", {})); take_speech_switches(settings); loaded.value = true; }
-  catch (error) { unavailable.value = error.message; }
+  const ticket = updates.next();
+  try {
+    const result = await bridge.local_request("tts-settings", {});
+    if (!updates.is_current(ticket)) return;
+    Object.assign(settings, result);
+    take_speech_switches(settings);
+    loaded.value = true;
+  } catch (error) { if (updates.is_current(ticket)) unavailable.value = error.message; }
 });
 
 // The local read-aloud and voice-input services' processes, so one left running after a crash can be seen and ended.
@@ -59,7 +68,12 @@ function confirm_install() {
 let services_timer = 0;
 /** Read whether the local services run; a failed read keeps the last state. */
 async function load_services() {
-  try { services.value = await bridge.local_request("local-speech", {}); } catch { /* Shown again at the next read. */ }
+  if (busy.value.startsWith("stop:")) return;
+  const ticket = service_reads.next();
+  try {
+    const result = await bridge.local_request("local-speech", {});
+    if (service_reads.is_current(ticket)) services.value = result;
+  } catch { /* Shown again at the next read. */ }
 }
 watch([open, loaded], ([shown, ready]) => {
   clearInterval(services_timer);
@@ -67,7 +81,11 @@ watch([open, loaded], ([shown, ready]) => {
   load_services();
   services_timer = setInterval(load_services, SERVICES_POLL_MS);
 });
-onBeforeUnmount(() => clearInterval(services_timer));
+onBeforeUnmount(() => {
+  clearInterval(services_timer);
+  updates.invalidate_all();
+  service_reads.invalidate_all();
+});
 /** The state line of one local service. */
 function service_label(id) {
   const item = services.value[id];
@@ -80,6 +98,7 @@ function service_label(id) {
 async function stop_service(id) {
   if (busy.value) return;
   busy.value = `stop:${id}`;
+  service_reads.invalidate();
   try { services.value = await bridge.local_request("local-speech", { stop: id }); }
   catch (error) { bridge.notify("error", error.message); }
   finally { busy.value = ""; }
@@ -89,21 +108,31 @@ async function stop_service(id) {
  * Save the rate and every service's part, with `chosen` holding a service the user just picked. Services are sent only
  * then, so until the user picks one the default keeps following what is installed on this computer.
  */
-async function save_with(chosen) {
+async function save_with(chosen, rollback = "") {
+  const ticket = updates.next();
   const { speech_rate, providers } = settings;
-  try { Object.assign(settings, await bridge.local_request("tts-settings", { speech_rate, providers, ...chosen })); }
-  catch (error) { bridge.notify("error", error.message); }
+  const payload = { speech_rate, providers: JSON.parse(JSON.stringify(providers)), ...chosen };
+  try {
+    const result = await bridge.local_request("tts-settings", payload);
+    if (updates.is_current(ticket)) Object.assign(settings, result);
+  } catch (error) {
+    if (updates.is_current(ticket)) {
+      if (rollback) settings[rollback] = !chosen[rollback];
+      bridge.notify("error", error.message);
+    }
+  }
   take_speech_switches(settings);
 }
 const save = () => save_with({});
+function edit_provider(field, value) {
+  updates.invalidate();
+  own.value[field] = value;
+}
 /** Turn read-aloud or voice input on or off for every device; shown at once, put back if the save fails. */
-async function switch_service(field, on) {
+function switch_service(field, on) {
   settings[field] = on;
   take_speech_switches(settings);
-  const { speech_rate, providers } = settings;
-  try { Object.assign(settings, await bridge.local_request("tts-settings", { speech_rate, providers, [field]: on })); }
-  catch (error) { settings[field] = !on; bridge.notify("error", error.message); }
-  take_speech_switches(settings);
+  return save_with({ [field]: on }, field);
 }
 
 /** Switch the voice-input service. */
@@ -156,11 +185,13 @@ function set_voice(platform, id) {
 
 /** Store a newly entered key of one service privately, then remember only its reference. */
 async function save_key(item) {
-  const api_key = String(typed_keys[item.id] || "").trim();
+  const entered = typed_keys[item.id];
+  const api_key = String(entered || "").trim();
   if (!api_key || busy.value) return;
   busy.value = `key:${item.id}`;
   try {
     const { api_key_ref } = await bridge.local_request("api-key", { base_url: item.key_base_url, api_key });
+    if (typed_keys[item.id] !== entered || !settings.providers[item.id]) return;
     settings.providers[item.id].api_key_ref = api_key_ref;
     typed_keys[item.id] = "";
     await save();
@@ -226,7 +257,7 @@ onBeforeUnmount(stop_preview);
             </div>
             <!-- Rows a service does not use stay in place, disabled, so switching services never moves the rows below. -->
             <div class="speech-row"><span>{{ t('区域') }}</span>
-              <UInput v-if="service.region" v-model="own.region" :placeholder="t('语音资源所在区域，如 eastasia')" :aria-label="t('Azure 区域')" size="sm" class="w-full" @change="save" />
+              <UInput v-if="service.region" :model-value="own.region" @update:model-value="edit_provider('region', $event)" :placeholder="t('语音资源所在区域，如 eastasia')" :aria-label="t('Azure 区域')" size="sm" class="w-full" @change="save" />
               <UInput v-else disabled :placeholder="t('此服务无需区域')" :aria-label="t('区域')" size="sm" class="w-full" />
             </div>
             <div class="speech-row"><span>{{ t('通用') }}</span>
@@ -265,7 +296,7 @@ onBeforeUnmount(stop_preview);
               <div class="speech-rates" role="group" :aria-label="t('朗读语速')" :title="service.rate === false ? t('当前接入不支持调节语速') : undefined"><UButton v-for="rate in rates" :key="rate.value" :label="rate.label" color="neutral" variant="ghost" size="xs" :disabled="service.rate === false" :class="{ chosen: settings.speech_rate === rate.value }" :aria-pressed="settings.speech_rate === rate.value" @click="settings.speech_rate = rate.value; save()" /></div>
             </div>
             <div class="speech-row"><span>{{ t('语气') }}</span>
-              <UTextarea v-if="service.context" v-model="own.context" :maxlength="200" :rows="1" autoresize :maxrows="4" :placeholder="t('可选，如：像朋友聊天一样自然地读')" :aria-label="t('朗读语气提示')" size="sm" class="w-full" @change="save" />
+              <UTextarea v-if="service.context" :model-value="own.context" @update:model-value="edit_provider('context', $event)" :maxlength="200" :rows="1" autoresize :maxrows="4" :placeholder="t('可选，如：像朋友聊天一样自然地读')" :aria-label="t('朗读语气提示')" size="sm" class="w-full" @change="save" />
               <UInput v-else disabled :placeholder="t('当前接入不支持自定义语气')" :aria-label="t('朗读语气提示')" size="sm" class="w-full" />
             </div>
             <p class="fine-print speech-note">{{ t('输入框右下角的播报按钮自动读新回复摘要') }}</p>

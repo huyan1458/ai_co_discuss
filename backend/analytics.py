@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .analytics_dispatch import dispatch_quality
 from .analytics_live import live_snapshot
+from .analytics_scheduler import scheduler_quality
 from .moss_results import DELEGATED_SENDS
 from .analytics_issues import bucket_rooms, concurrency_series, issues as attention_issues, unfinished_series
 from .texts import Text
@@ -56,36 +57,52 @@ def report_zone(name):
         raise
 
 
+def local_date(stamp, zone, name):
+    """Return the local calendar date of a Unix timestamp, falling back to ICU when needed."""
+    return (datetime.fromtimestamp(stamp, zone).date() if zone is not None
+            else date.fromisoformat(node_calendar(name, str(int(stamp) // 60))))
+
+
 ROLLING_DAYS = {"today": 1, "7d": 7, "30d": 30}
 
 
 def period(params, now, earliest=None):
-    """Return local calendar boundaries and their UTC timestamps.
+    """Return local period boundaries and their UTC timestamps.
 
-    `today`, `7d` and `30d` end tomorrow and compare with the same number of days before; `all` starts on the local
-    date of `earliest` (the oldest recorded activity, Unix seconds) and has an empty previous period.
+    `24h` is a rolling 24-hour window ending at `now` and compares with the preceding 24 hours; `today`, `7d` and
+    `30d` end tomorrow and compare with the same number of days before; `all` starts on the local date of `earliest`
+    (the oldest recorded activity, Unix seconds) and has an empty previous period.
     """
     name = params.get("tz", "UTC")
     try:
         zone = report_zone(name)
-        today = (datetime.fromtimestamp(now, zone).date() if zone is not None
-                 else date.fromisoformat(node_calendar(name, str(int(now)//60))))
+        today = local_date(now, zone, name)
         mode = params.get("range", "7d")
-        if mode not in ("week", "month", "all", *ROLLING_DAYS):
+        if mode not in ("24h", "week", "month", "all", *ROLLING_DAYS):
             raise ValueError
         if "from" in params or "to" in params:
             start, end = (date.fromisoformat(params[key]) for key in ("from", "to"))
             previous = start - (end - start)
             if start.day == end.day == 1 and (end - start).days <= 31:
                 previous = (start - timedelta(days=1)).replace(day=1)
+        elif mode == "24h":
+            end_ts = int(now)
+            start_ts = end_ts - DAY_SECONDS
+            prev_ts = start_ts - DAY_SECONDS
+            end_day = local_date(end_ts - 1, zone, name)
+            return {
+                "tz": name, "from": str(end_day), "to": str(end_day + timedelta(days=1)),
+                "previous_from": str(end_day - timedelta(days=1)), "previous_to": str(end_day),
+                "start_at": start_ts, "end_at": end_ts,
+                "previous_start_at": prev_ts, "previous_end_at": start_ts,
+            }, (prev_ts, start_ts, end_ts)
         elif mode in ROLLING_DAYS:
             end = today + timedelta(days=1)
             start = end - timedelta(days=ROLLING_DAYS[mode])
             previous = start - timedelta(days=ROLLING_DAYS[mode])
         elif mode == "all":
             end = today + timedelta(days=1)
-            first = (datetime.fromtimestamp(earliest, zone).date() if zone is not None and earliest
-                     else date.fromisoformat(node_calendar(name, str(int(earliest) // 60))) if earliest else today)
+            first = local_date(earliest, zone, name) if earliest else today
             start = previous = min(first, today)
         elif mode == "month":
             start = today.replace(day=1)
@@ -522,11 +539,17 @@ def sealed_periods(connection, mode, rooms, dates):
     return periods, len(retained), daily
 
 
-def daily_overview(dates, facts, executions, sealed_days, now):
+def daily_overview(dates, facts, executions, sealed_days, now, window=None):
     """Split running intervals at local midnight, including 23- and 25-hour days."""
-    first, end = map(date.fromisoformat, (dates["from"], dates["to"]))
-    days = [first + timedelta(days=i) for i in range((end-first).days + 1)]
     zone = report_zone(dates["tz"])
+    if window is not None and "start_at" in dates:
+        win_start, win_end = window
+        first = local_date(win_start, zone, dates["tz"])
+        end = local_date(win_end - 1, zone, dates["tz"]) + timedelta(days=1)
+    else:
+        first, end = map(date.fromisoformat, (dates["from"], dates["to"]))
+        win_start = win_end = None
+    days = [first + timedelta(days=i) for i in range((end-first).days + 1)]
     if zone is not None:
         bounds = [int(datetime.combine(day, time.min, zone).timestamp()) for day in days]
     else:
@@ -534,17 +557,21 @@ def daily_overview(dates, facts, executions, sealed_days, now):
         bounds = []
         for offset in range(0, len(days), 100):
             bounds.extend(node_calendar(dates["tz"], *map(str, days[offset:offset+100])))
+    lo = max(bounds[0], win_start) if win_start is not None else bounds[0]
+    hi = min(bounds[-1], win_end) if win_end is not None else bounds[-1]
     rows = []
     for day in days[:-1]:
         label = str(day)
         counts = sealed_days.get(label, {})
         rows.append({"date": label, **{k: counts.get(k, 0) for k in ("initiated", "ended", "unassisted", "execution_seconds")}})
     for stamp, key, value in facts:
-        if key in ("initiated", "ended", "unassisted") and bounds[0] <= stamp < bounds[-1]:
+        if key in ("initiated", "ended", "unassisted") and lo <= stamp < hi:
             rows[bisect_right(bounds, stamp)-1][key] += value
     for row in executions:
-        left = max(bounds[0], row["created_at"])
-        right = min(bounds[-1], row["finished_at"] or now, now)
+        left = max(lo, row["created_at"])
+        right = min(hi, row["finished_at"] or now, now)
+        if left >= right:
+            continue
         index = bisect_right(bounds, left)-1
         while left < right:
             boundary = min(right, bounds[index+1])
@@ -628,7 +655,9 @@ def snapshot(connection, params, cache, now):
         first_wait = connection.execute("""SELECT MIN(w.created_at) FROM room_waits w
             JOIN room_directory d ON d.room_id=w.room_id AND d.system_kind=''""").fetchone()[0]
         sealed_first = connection.execute("SELECT MIN(day) FROM analytics_sealed_days").fetchone()[0]
-        candidates = [int(stamp) for stamp in (first, first_wait) if stamp]
+        first_decision = connection.execute("""SELECT MIN(unixepoch(s.created_at)) FROM scheduler_decisions s
+            JOIN room_directory d ON d.room_id=s.room_id AND d.system_kind=''""").fetchone()[0]
+        candidates = [int(stamp) for stamp in (first, first_wait, first_decision) if stamp]
         if sealed_first:
             candidates.append(int(datetime.combine(date.fromisoformat(sealed_first), time.min, timezone.utc).timestamp()))
         earliest = min(candidates) if candidates else None
@@ -643,7 +672,8 @@ def snapshot(connection, params, cache, now):
     connection.execute("BEGIN")
     rooms = tuple(r[0] for r in connection.execute("SELECT room_id FROM room_directory WHERE system_kind='' ORDER BY room_id"))
     revision = connection.execute("SELECT value FROM site_preferences WHERE key='analytics_revision'").fetchone()
-    key = (tuple(dates.values()), rooms, mode, revision[0] if revision else None)
+    date_key = ("24h", dates["tz"], int(now) // CACHE_SECONDS) if "start_at" in dates else tuple(dates.values())
+    key = (date_key, rooms, mode, revision[0] if revision else None)
     hit = cache.get(key)
     if hit and monotonic() < hit[0]:
         return hit[1]
@@ -665,14 +695,16 @@ def snapshot(connection, params, cache, now):
     scope = {"mode": mode, "rooms": len(rooms), "sealed_rooms": retained, "included_rooms": len(rooms) + retained,
              "includes_archived": True, "sealed_day_tz": "UTC", "sealed_counts": SEALED_COUNTS,
              "sealed_distributions": SEALED_DISTRIBUTIONS,
-             "current_only": ["folders", "rooms", "peak", "concurrency", "issues", "queue", "affected_requests", "members", "models", "workflows", "insights"]}
+             "current_only": ["folders", "rooms", "peak", "concurrency", "issues", "queue", "affected_requests", "members", "models", "workflows", "insights", "scheduler"]}
+    scheduler = scheduler_quality(connection, start, end, distribution)
     result = dict(range=dates, scope=scope,
                   overview=overview(facts, start, end, sealed), previous=overview(facts, previous, start, prior),
                   time={**time_stats(connection, requests, executions, (start, end), now, sealed), **activity},
                   members=members, models=models, workflows=workflow_stats(connection, attempts),
-                  issues=attention_issues(connection, attempts, earlier_attempts, revived, (previous, start, end, now)),
+                  scheduler=scheduler,
+                  issues=attention_issues(connection, attempts, earlier_attempts, revived, (previous, start, end, now), scheduler["summary"]),
                   insights=insights(connection, members, start, end))
-    result["overview"]["daily"] = daily_overview(dates, facts, executions, sealed_days, now)
+    result["overview"]["daily"] = daily_overview(dates, facts, executions, sealed_days, now, (start, end))
     result["time"]["concurrency"]["unfinished"] = unfinished_series(attempts, start, end)
     result["previous"].update(previous_work(earlier_attempts, previous, start, now))
     if len(cache) >= CACHE_ENTRIES:

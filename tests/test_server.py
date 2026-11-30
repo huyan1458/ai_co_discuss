@@ -1,6 +1,7 @@
 """Test CLI writes, read-only online instructions, and context provenance."""
 
 import base64
+import errno
 import hashlib
 import io
 import json
@@ -20,6 +21,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPResponse
 from pathlib import Path
 from socket import create_connection
 from urllib.error import HTTPError
@@ -27,6 +29,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from unittest.mock import patch
 
+from backend.entry_guard import browser_cookie_name, proof
 from backend.object_storage import DEFAULT_RETENTION_DAYS, QUOTA_NAME, SETTINGS_NAME, ManagedStorageOffline, configured_storage
 from backend.server import ATTACHMENT_POLICY, DiscussionServer, attachment_path, page_host, connect_db, create_room, expired_rooms, image_size, init_database, require_room, sweep_attachments
 from backend.texts import Text, incoming_text, load_texts, save_text
@@ -69,6 +72,25 @@ class DiscussionTests(unittest.TestCase):
             self.thread.start()
             self.base = f"http://127.0.0.1:{self.server.server_port}"
         self.room = self.request("/api/rooms", {"title": "测试议题", "goal": "保持完整记录"})[1]
+
+    def test_site_stage_exposes_numbered_entry_and_reads_legacy_manifest(self):
+        path = f"/api/rooms/{self.room['id']}/sites"
+        index = {"path": "index.html", "bytes": 10}
+        entry = {"root": 1, "path": "dist/demo.htm", "html_kind": "multi"}
+        for stage_id, manifest in (("a1b2c3d4e5f6", {**index, "entry": entry}), ("b1b2c3d4e5f6", index)):
+            status, _ = self.request(path, {
+                "action": "stage", "stage_id": stage_id, "directory": "dist",
+                "file_count": 2, "files": [manifest, {"path": "asset.css"}],
+            })
+            self.assertEqual(status, 200)
+        status, data = self.request(path)
+        self.assertEqual(status, 200)
+        entries = {stage["stage_id"]: stage["entry"] for stage in data["stages"]}
+        self.assertEqual(entries["a1b2c3d4e5f6"], entry)
+        self.assertIsNone(entries["b1b2c3d4e5f6"])
+        by_id = {stage["stage_id"]: stage for stage in data["stages"]}
+        self.assertFalse(by_id["a1b2c3d4e5f6"]["legacy_entry"])
+        self.assertTrue(by_id["b1b2c3d4e5f6"]["legacy_entry"])
 
     def test_reading_pages_and_retired_publish_follow_accept_language(self):
         """Fixed reader labels localize while an author's original message stays intact."""
@@ -188,6 +210,17 @@ class DiscussionTests(unittest.TestCase):
             self.assertEqual(load_texts(connection, "message", imported_message["id"]),
                              {"text": {"template": "消息 {count}", "params": {"count": 3}}})
             self.assertEqual(load_texts(connection, "message", 987654)["text"]["template"], "另一房间私密内容")
+
+    def test_scheduler_decision_accepts_five_details_and_rejects_more_than_eight(self):
+        """Record every group routing question without dropping the item cap."""
+        url = f"/api/rooms/{self.room['id']}/scheduler-decisions"
+        detail = [{"question": f"Question {index}", "choices": ["yes", "no"], "choice": "yes"}
+                  for index in range(5)]
+        decision = {"kind": "interjection", "label": "respond", "provider": "jev", "applied": True}
+        status, result = self.request(url, {**decision, "detail": detail})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.request(f"{url}/{result['id']}")[1]["detail"], detail)
+        self.assertEqual(self.request(url, {**decision, "detail": detail + detail[:4]})[0], 400)
 
     def test_runner_text_metadata_http_storage_and_rejection_are_atomic(self):
         """Runner templates persist on their records, and invalid templates leave no partial writes."""
@@ -587,10 +620,23 @@ class DiscussionTests(unittest.TestCase):
                 self.assertEqual(stream.readline(), b"event: change\n")
                 self.assertEqual(stream.readline(), f'data: {{"rooms": ["{self.room["id"]}"]}}\n'.encode())
                 self.assertEqual(stream.readline(), b"\n")
-            self.assertEqual(self.request("/api/rooms", {"title": "另一议题"})[0], 201)
+            status, created = self.request("/api/rooms", {"title": "另一议题"})
+            self.assertEqual(status, 201)
             for stream in (first, second):
                 self.assertEqual(stream.readline(), b"event: change\n")
-                self.assertEqual(stream.readline(), b"data: {}\n", "a write outside one room names no room")
+                self.assertEqual(stream.readline(), f'data: {{"rooms": ["{created["id"]}"]}}\n'.encode())
+                self.assertEqual(stream.readline(), b"\n")
+            self.assertEqual(self.request("/api/folders", {"name": "目录新增"})[0], 201)
+            for stream in (first, second):
+                self.assertEqual(stream.readline(), b"event: change\n")
+                self.assertEqual(stream.readline(), b'data: {"directory": true}\n')
+                self.assertEqual(stream.readline(), b"\n")
+            backup = self.request(f"/api/rooms/{created['id']}/backup")[1]
+            backup = json.loads(json.dumps(backup).replace(created["id"], "streamimport"))
+            self.assertEqual(self.request("/api/rooms/import", backup)[0], 201)
+            for stream in (first, second):
+                self.assertEqual(stream.readline(), b"event: change\n")
+                self.assertEqual(stream.readline(), b'data: {"rooms": ["streamimport"]}\n')
                 self.assertEqual(stream.readline(), b"\n")
             self.assertEqual(self.request(f"/api/rooms/{self.room['id']}/messages/{saved['message']['id']}")[1]["text"],
                              "立即出现")
@@ -1172,7 +1218,8 @@ class DiscussionTests(unittest.TestCase):
             if path == "/file-info":
                 return {"succeed": True, "data": {"size": objects[name]}}
             self.assertEqual((path, params["expiresIn"]), ("/presigned-download-url", ["600"]))
-            return {"succeed": True, "data": {"url": "https://cos.example/read", "expiresAt": "2026-12-01T00:10:00Z"}}
+            expires = datetime.now(timezone.utc) + timedelta(seconds=600)
+            return {"succeed": True, "data": {"url": "https://cos.example/read", "expiresAt": expires.isoformat()}}
         self.mock_resource_center(resource)
 
     def test_cloud_transfer_reservation_and_release_are_room_bound_and_idempotent(self):
@@ -1185,6 +1232,7 @@ class DiscussionTests(unittest.TestCase):
                    "source_kind": "project_file", "source_ref": "0:assets/素材.zip",
                    "purpose": "inbound", "source_version": "10-12345", "submission_id": "inbound-draft"}
         self.assertEqual(self.request(route, {**payload, "purpose": "invalid"})[0], 400)
+        self.assertEqual(self.request(route, {**payload, "submission_id": "relay-copy-reserved"})[0], 400)
         status, result = self.request(route, payload)
         self.assertEqual(status, 200, result)
         row = result["cloud_file"]
@@ -1280,6 +1328,547 @@ class DiscussionTests(unittest.TestCase):
         with closing(connect_db(self.database)) as connection:
             row = connection.execute("SELECT purpose,expires_at,source_version,size FROM cloud_files WHERE id='legacy'").fetchone()
         self.assertEqual(tuple(row), ("keep", None, None, 32))
+
+    def test_attachment_stream_hash_retry_and_local_cap(self):
+        """Only the direct owner page bypasses the attachment limit, without changing retry semantics."""
+        if self.external:
+            self.skipTest("Requires the Python local launch entry")
+        self.server.local_launch = self.server.local_site = True
+        self.server.service_home = self.database.with_name("service")
+        self.server.service_home.mkdir()
+        base = f"/api/rooms/{self.room['id']}/attachments"
+        params = urlencode({"actor": "用户", "file_name": "大文件.bin", "submission_id": "streamed-file"})
+        body = bytes(1024 * 1024 + 13)
+        headers = {"X-CoDiscuss-Local": "1"}
+        with patch("backend.server.attachment_limit_mib", return_value=1), patch("backend.server.Path.exists", return_value=False):
+            self.assertEqual(self.attachment_request(f"{base}?{params}", body, {"Sec-Fetch-Site": "same-origin"})[0], 413)
+            self.assertEqual(self.attachment_request(f"{base}?{params}", body, {**headers, "Forwarded": "for=192.0.2.1"})[0], 413)
+            (self.server.service_home / "local-settings.json").write_text('{"projects_root":"hosted-projects"}', encoding="utf-8")
+            self.assertEqual(self.attachment_request(f"{base}?{params}", body, headers)[0], 413)
+            (self.server.service_home / "local-settings.json").unlink()
+            status, _, response = self.attachment_request(f"{base}?{params}", body, headers)
+            self.assertEqual(status, 201)
+            record = json.loads(response)["attachment"]
+            self.assertEqual(record["sha256"], hashlib.sha256(body).hexdigest())
+            status, _, response = self.attachment_request(f"{base}?{params}", body, headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(response)["attachment"]["id"], record["id"])
+            host = urlsplit(self.base).netloc
+            incomplete = params.replace("streamed-file", "incomplete-file")
+            with create_connection(("127.0.0.1", self.server.server_port), timeout=5) as client:
+                client.sendall((f"POST {base}?{incomplete} HTTP/1.0\r\nHost: {host}\r\n"
+                                "X-CoDiscuss-Local: 1\r\nContent-Length: 10\r\n\r\n").encode() + b"partial")
+                client.shutdown(1)
+                self.assertIn(b" 400 ", client.makefile("rb").readline())
+        path = attachment_path(self.database, record)
+        self.assertEqual(path.read_bytes(), body)
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_slow_attachment_upload_does_not_hold_sqlite_write_lock(self):
+        """An unrelated write must complete while the upload is stalled after its first byte."""
+        if self.external:
+            self.skipTest("Requires isolated server upload transport")
+        other = self.request("/api/rooms", {"title": "Other", "goal": "Independent writes"})[1]["id"]
+        route = f"/api/rooms/{self.room['id']}/attachments?" + urlencode(
+            {"actor": "用户", "file_name": "slow.txt", "submission_id": "slow-upload"})
+        paused, resume, written = threading.Event(), threading.Event(), threading.Event()
+        uploads, writes = [], []
+        from backend.server import stream_upload
+
+        def stall(source, target, length, digest=None, *, write_chunk=None):
+            stream_upload(source, target, 1, digest, write_chunk=write_chunk)
+            paused.set()
+            if not resume.wait(6):
+                raise TimeoutError("test upload was not resumed")
+            stream_upload(source, target, length - 1, digest, write_chunk=write_chunk)
+
+        def write_elsewhere():
+            writes.append(self.request(f"/api/rooms/{other}/messages", {
+                "author": "用户", "text": "unrelated write", "submission_id": "while-uploading",
+            })[0])
+            written.set()
+
+        upload = threading.Thread(target=lambda: uploads.append(self.attachment_request(route, b"slow bytes")[0]))
+        writer = threading.Thread(target=write_elsewhere)
+        with patch("backend.server.stream_upload", side_effect=stall):
+            upload.start()
+            try:
+                self.assertTrue(paused.wait(3))
+                writer.start()
+                self.assertTrue(written.wait(2), "an unrelated room write waited for the upload")
+            finally:
+                resume.set()
+                upload.join(6)
+                if writer.ident is not None:
+                    writer.join(6)
+        self.assertEqual(uploads, [201])
+        self.assertEqual(writes, [201])
+
+    def test_local_cli_attachment_cap_keeps_hosted_members_bounded(self):
+        """A real member token does not lift the cap on a hosted site or copied proxy request."""
+        if self.external:
+            self.skipTest("Requires the Python local launch entry")
+        self.server.local_launch = self.server.local_site = True
+        self.server.service_home = self.database.with_name("service")
+        self.server.service_home.mkdir()
+        base = f"/api/rooms/{self.room['id']}/attachments"
+        body = bytes(1024 * 1024 + 3)
+        def send(**headers):
+            params = urlencode({"actor": "Codex", "file_name": "local.bin", "submission_id": uuid.uuid4().hex})
+            return self.attachment_request(base + "?" + params, body, headers)[0]
+        with patch("backend.server.attachment_limit_mib", return_value=1), patch("backend.server.Path.exists", return_value=False), \
+                patch("backend.server.local_chat_attachment_fits", return_value=True):
+            self.assertEqual(send(), 201)
+            self.assertEqual(send(**{"X-CoDiscuss-Entry": "forged"}), 413)
+            self.assertEqual(send(Origin=self.base), 413)
+            self.assertEqual(send(**{"X-Forwarded-Proto": "http"}), 413)
+            with patch("backend.server.hosted_instance", return_value=True):
+                self.assertEqual(send(), 413)
+            (self.server.service_home / "local-settings.json").write_text('{"projects_root":"hosted"}', encoding="utf-8")
+            self.assertEqual(send(), 413)
+
+    def test_protected_local_cli_attachment_upload_and_open_boundary(self):
+        """A real entry handshake lifts only the local member upload cap, not open-file permission."""
+        if self.external:
+            self.skipTest("Requires a local protected instance")
+        from runner.discuss import open_protected
+        self.server.local_launch = self.server.local_site = True
+        key = "e" * 64
+        key_file = self.database.with_name("site-key.json")
+        key_file.write_text(json.dumps({"key": key}), encoding="utf-8")
+        headers = {"X-Discussion-Token": self.member_tokens["Codex"]}
+        size = 51 * 1024 * 1024
+        query = urlencode({"actor": "Codex", "file_name": "protected.bin", "submission_id": "protected-upload"})
+        with patch.object(self.server.entry_policy, "path", key_file), \
+                patch("backend.server.Path.exists", return_value=False), \
+                patch("backend.server.local_chat_attachment_fits", return_value=True):
+            with open_protected(self.base + "/api/attachment-limit", "GET", None, headers, 10, key) as response:
+                self.assertTrue(json.load(response)["local_cli_upload"])
+            cookie = f"{browser_cookie_name(self.server.server_port)}={proof(key, 'browser', 'site')}"
+            browser = Request(self.base + "/api/attachment-limit", headers={
+                **headers, "Cookie": cookie, "X-CoDiscuss-Entry": "forged",
+            })
+            with urlopen(browser, timeout=5) as response:
+                self.assertFalse(json.load(response)["local_cli_upload"])
+            chunk = bytes(1024 * 1024)
+            upload_headers = {**headers, "Content-Type": "application/octet-stream", "Content-Length": str(size)}
+            with open_protected(f"{self.base}/api/rooms/{self.room['id']}/attachments?{query}", "POST",
+                                (chunk for _ in range(51)), upload_headers, 10, key) as response:
+                self.assertEqual(response.status, 201)
+                self.assertEqual(json.load(response)["attachment"]["size"], size)
+            with self.assertRaises(HTTPError) as denied:
+                open_protected(self.base + "/api/local/open-file", "POST", b"{}", {
+                    "Content-Type": "application/json", "X-CoDiscuss-Local": "1",
+                }, 10, key)
+            with denied.exception as response:
+                self.assertEqual(response.code, 403)
+            with patch("backend.server.hosted_instance", return_value=True):
+                with open_protected(self.base + "/api/attachment-limit", "GET", None, headers, 10, key) as response:
+                    self.assertFalse(json.load(response)["local_cli_upload"])
+
+    def test_local_attachment_budget_refuses_before_staging(self):
+        """An oversized local body must not be consumed when the budget disallows it."""
+        if self.external:
+            self.skipTest("Requires a direct local instance")
+        self.server.local_launch = self.server.local_site = True
+        query = urlencode({"actor": "Codex", "file_name": "budget.bin", "submission_id": "over-budget"})
+        with patch("backend.server.attachment_limit_mib", return_value=0), \
+                patch("backend.server.Path.exists", return_value=False), \
+                patch("backend.server.local_chat_attachment_fits", return_value=False), \
+                patch("backend.server.store_attachment", side_effect=AssertionError("would stage the refused upload")):
+            status, _, body = self.attachment_request(f"/api/rooms/{self.room['id']}/attachments?{query}", b"body")
+        self.assertEqual(status, 413)
+        self.assertIn("10 GiB", json.loads(body)["error"])
+
+    def test_oversized_local_attachment_cache_isolates_and_repairs_original(self):
+        """Even a legacy source link is broken before publishing a leased cache file to a member."""
+        if self.external:
+            self.skipTest("Requires a local cache")
+        self.server.local_launch = self.server.local_site = True
+        self.server.service_home = self.database.parent
+        query = urlencode({"actor": "Codex", "file_name": "linked.bin", "submission_id": "linked-cache"})
+        route = f"/api/rooms/{self.room['id']}/attachments"
+        _, _, body = self.attachment_request(route + "?" + query, b"verified large bytes")
+        attachment = json.loads(body)["attachment"]
+        identifier = attachment["id"]
+        cache_root = self.database.parent / "attachment-cache"
+        legacy = cache_root / identifier / attachment["file_name"]
+        marker = cache_root / ".leases" / ("1" * 32)
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        def read():
+            return self.request(route + f"/{identifier}/cache", {"lease": marker.name}, token=self.member_tokens["Codex"])
+        with patch("runner.attachment_cache.MAX_ATTACHMENT_BYTES", 8):
+            status, first = read()
+            self.assertEqual(status, 200, first)
+            original = attachment_path(self.database, attachment)
+            self.assertFalse(legacy.samefile(original))
+            self.assertTrue(read()[1]["reused"])
+            legacy.unlink()
+            os.link(original, legacy)
+            self.assertFalse(read()[1]["reused"])
+            self.assertFalse(legacy.samefile(original))
+            with legacy.open("r+b") as member:
+                member.write(b"changed!")
+            self.assertEqual(self.attachment_request(attachment["url"])[2], b"verified large bytes")
+            with closing(connect_db(self.database)) as db:
+                self.assertEqual(db.execute("SELECT sha256 FROM attachments WHERE id=?", (identifier,)).fetchone()[0],
+                                 hashlib.sha256(b"verified large bytes").hexdigest())
+            self.assertFalse(read()[1]["reused"])
+            self.assertEqual(legacy.read_bytes(), b"verified large bytes")
+
+    def test_attachment_budget_combines_concurrent_uploads_in_both_orders(self):
+        """Every in-flight body counts once at admission, and rejected uploads leave no reservation."""
+        if self.external:
+            self.skipTest("Requires a direct local instance")
+        from backend.server import store_attachment
+        self.server.local_launch = self.server.local_site = True
+        small, big = bytes(16), bytes(1024 * 1024 + 1)
+        for first, second in ((small, big), (big, small), (big, big)):
+            with self.subTest(first=len(first), second=len(second)):
+                started, resume = threading.Event(), threading.Event()
+                statuses = []
+                def hold(*args, **kwargs):
+                    started.set()
+                    if not resume.wait(6):
+                        raise TimeoutError("upload not resumed")
+                    return store_attachment(*args, **kwargs)
+                def send(data):
+                    query = urlencode({"actor": "Codex", "file_name": "pending.bin", "submission_id": uuid.uuid4().hex})
+                    return self.attachment_request(f"/api/rooms/{self.room['id']}/attachments?{query}", data)[0]
+                with patch("backend.server.attachment_limit_mib", return_value=1), \
+                        patch("backend.server.Path.exists", return_value=False), \
+                        patch("backend.server.local_chat_attachment_fits", side_effect=lambda _h, _p, count: count <= len(big)) as fits, \
+                        patch("backend.server.store_attachment", side_effect=hold):
+                    worker = threading.Thread(target=lambda: statuses.append(send(first)))
+                    worker.start()
+                    try:
+                        self.assertTrue(started.wait(3))
+                        self.assertEqual(self.server.pending_attachment_bytes, len(first))
+                        self.assertEqual(send(second), 413)
+                        self.assertEqual(fits.call_args.args[-1], len(first) + len(second))
+                    finally:
+                        resume.set()
+                        worker.join(6)
+                    self.assertEqual(statuses, [201])
+                    self.assertEqual((self.server.pending_attachment_bytes, self.server.oversized_uploads), (0, 0))
+
+    def test_attachment_budget_counts_only_unwritten_bytes_of_concurrent_upload(self):
+        """The next upload sees staged bytes in the directory and only the remainder in the reservation."""
+        if self.external:
+            self.skipTest("Requires a direct local instance")
+        from backend.server import stream_upload
+        self.server.local_launch = self.server.local_site = True
+        directory = attachment_path(self.database, {"id": ""})
+        directory.mkdir()
+        (directory / "existing").write_bytes(bytes(60))
+        started, resume_write, resume_second = threading.Event(), threading.Event(), threading.Event()
+        completed = []
+        observed = []
+
+        def stream(source, target, length, digest=None, *, write_chunk=None):
+            if length == 30:
+                class PausingTarget:
+                    def __init__(self, wrapped):
+                        self.wrapped = wrapped
+                    def write(self, chunk):
+                        written = self.wrapped.write(chunk)
+                        if written == 15:
+                            started.set()
+                            if not resume_write.wait(5):
+                                raise TimeoutError("write not resumed")
+                        return written
+                stream_upload(source, PausingTarget(target), 15, digest, write_chunk=write_chunk)
+                if not resume_second.wait(5):
+                    raise TimeoutError("second chunk not resumed")
+                length -= 15
+            stream_upload(source, target, length, digest, write_chunk=write_chunk)
+
+        def fits(_home, destination, pending):
+            measured = sum(item.stat().st_size for item in destination.rglob("*") if item.is_file())
+            observed.append((measured, pending))
+            return measured + pending <= 100
+
+        def send(length):
+            params = urlencode({"actor": "Codex", "file_name": "budget.bin", "submission_id": uuid.uuid4().hex})
+            return self.attachment_request(f"/api/rooms/{self.room['id']}/attachments?{params}", bytes(length))[0]
+
+        with patch("backend.server.attachment_limit_mib", return_value=1), \
+                patch("backend.server.BYTES_PER_MIB", 20), \
+                patch("backend.server.Path.exists", return_value=False), \
+                patch("backend.server.local_chat_attachment_fits", side_effect=fits), \
+                patch("backend.server.stream_upload", side_effect=stream):
+            thread = threading.Thread(target=lambda: completed.append(send(30)))
+            thread.start()
+            second_results = []
+            second_thread = None
+            try:
+                self.assertTrue(started.wait(3))
+                second_thread = threading.Thread(target=lambda: (second_results.append(send(11)), second_results.append(send(5))))
+                second_thread.start()
+                time.sleep(0.05)
+                self.assertEqual(second_results, [])
+                resume_write.set()
+                second_thread.join(6)
+                self.assertEqual(second_results, [413, 201])
+            finally:
+                resume_write.set()
+                resume_second.set()
+                if second_thread is not None:
+                    second_thread.join(6)
+                thread.join(6)
+        self.assertEqual(completed, [201])
+        self.assertEqual(observed, [(60, 30), (75, 26), (75, 20)])
+        self.assertEqual(sum(item.stat().st_size for item in directory.iterdir()), 95)
+        self.assertEqual((self.server.pending_attachment_bytes, self.server.oversized_uploads), (0, 0))
+
+    def test_streamed_upload_early_refusal_delivers_status_and_complete_json(self):
+        """Unread request bytes must not reset the project conflict or attachment budget response."""
+        if self.external:
+            self.skipTest("Requires a direct local instance")
+        self.server.local_launch = self.server.local_site = True
+        folder = self.database.with_name("project")
+        folder.mkdir()
+        (folder / "existing.txt").write_text("keep", encoding="utf-8")
+        project = "/api/local/project-upload?" + urlencode({"room_id": self.room["id"], "name": "existing.txt"})
+        room = f"/api/rooms/{self.room['id']}/attachments?" + urlencode(
+            {"actor": "用户", "file_name": "big.txt", "submission_id": "early-over-budget"})
+        with patch("backend.server.DiscussionHandler.project_upload_proof", return_value=(200, {"directory": str(folder)})), \
+                patch("backend.server.local_chat_attachment_fits", return_value=False), \
+                patch("backend.server.attachment_limit_mib", return_value=1), \
+                patch("backend.server.Path.exists", return_value=False):
+            for route, status, field in ((project, 409, "conflict"), (room, 413, "error")):
+                with self.subTest(status=status), create_connection(("127.0.0.1", self.server.server_port), timeout=5) as client:
+                    head = (f"POST {route} HTTP/1.1\r\nHost: 127.0.0.1:{self.server.server_port}\r\n"
+                            f"X-CoDiscuss-Local: 1\r\nX-Discussion-Token: {self.owner}\r\n"
+                            "Content-Type: application/octet-stream\r\nContent-Length: 4194304\r\n\r\n")
+                    client.sendall(head.encode("ascii") + bytes(65536))
+                    with HTTPResponse(client) as response:
+                        response.begin()
+                        self.assertEqual(response.status, status)
+                        self.assertTrue(json.load(response)[field])
+                    self.assertEqual(client.recv(1), b"")
+
+    def test_attachment_cache_rejects_forwarded_headers_and_accepts_ipv6(self):
+        if self.external:
+            self.skipTest("Requires a local cache")
+        from backend.server import ACTING_MEMBER_HEADER
+        self.server.local_launch = self.server.local_site = True
+        self.server.service_home = self.database.parent
+        route = f"/api/rooms/{self.room['id']}/attachments"
+        query = urlencode({"actor": "用户", "file_name": "ipv6.txt", "submission_id": "ipv6-cache"})
+        attachment = json.loads(self.attachment_request(route + "?" + query, b"IPv6")[2])["attachment"]
+        path = route + f"/{attachment['id']}/cache"
+        for header in ("X-Forwarded-Port", "CF-Connecting-IP", "Forwarded", "X-Real-IP", "Via", ACTING_MEMBER_HEADER):
+            with self.subTest(header=header):
+                self.assertEqual(self.attachment_request(path, b"{}", {header: "test", "Content-Type": "application/json"})[0], 404)
+        # Exercise the route's IPv6 peer/Host pair even in sandboxes that deny IPv6 sockets.
+        from backend.server import DiscussionHandler
+        setup = DiscussionHandler.setup
+        def simulate_ipv6(handler):
+            setup(handler)
+            handler.client_address = ("::1", handler.client_address[1], 0, 0)
+        with patch.object(DiscussionHandler, "setup", simulate_ipv6):
+            status, _, response = self.attachment_request(path, b"{}", {
+                "Host": f"[::1]:{self.server.server_port}", "Content-Type": "application/json",
+            })
+        self.assertEqual(status, 200, response)
+        self.assertTrue(json.loads(response)["cached"])
+
+    def test_project_upload_caches_proof_and_invalidates_on_project_settings(self):
+        """Two authenticated files share proof, but use a new root after configuration changes."""
+        if self.external:
+            self.skipTest("Requires the Python local launch entry")
+        self.server.local_launch = self.server.local_site = True
+        self.server.service_home = self.database.parent
+        config = self.database.with_name("config.json")
+        config.write_text(json.dumps({"room": self.room["id"], "site": self.base}), encoding="utf-8")
+        self.database.with_name("rooms.json").write_text(json.dumps({"configs": [str(config)]}), encoding="utf-8")
+        first, second = (self.database.with_name(name) for name in ("first", "second"))
+        first.mkdir()
+        second.mkdir()
+        paths = iter((first, second))
+        def launch(command, *_args):
+            if command != "project-upload-root":
+                return 200, {}
+            if json.loads(config.read_text(encoding="utf-8")).get("read_only"):
+                return 403, {"error": "read only"}
+            return 200, {"directory": str(next(paths))}
+        def call(path, body, kind="application/octet-stream"):
+            request = Request(self.base + "/api/local/" + path, body, {"X-CoDiscuss-Local": "1", "Content-Type": kind})
+            try:
+                response = urlopen(request, timeout=5)
+            except HTTPError as error:
+                response = error
+            with response:
+                return response.status, json.load(response)
+        def upload(name):
+            return call("project-upload?" + urlencode({"room_id": self.room["id"], "name": name}), b"test")
+        with patch("backend.server.Path.exists", return_value=False), \
+                patch("backend.server.DiscussionHandler.local_command_result", side_effect=launch) as invoked:
+            self.assertEqual(upload("one.txt")[0], 201)
+            self.assertEqual(upload("two.txt")[0], 201)
+            invoked.assert_called_once()
+            self.assertEqual(call("projects", b"{}", "application/json")[0], 200)
+            self.assertEqual(upload("three.txt")[0], 201)
+            self.assertEqual((first / "two.txt").read_bytes(), b"test")
+            self.assertEqual((second / "three.txt").read_bytes(), b"test")
+            from backend.server import AtomicUploadUnsupported
+            with patch("backend.server.write_project_upload", side_effect=AtomicUploadUnsupported):
+                status, error = upload("not-supported.txt")
+            self.assertEqual(status, 409)
+            self.assertEqual(error["error_text"]["template"], error["error"])
+            # The paired-device launcher edits this file outside the Python update route.
+            changed = self.database.with_name("config-new.json")
+            changed.write_text(json.dumps({"room": self.room["id"], "site": self.base, "read_only": True}), encoding="utf-8")
+            changed.replace(config)
+            self.assertEqual(upload("revoked.txt")[0], 403)
+            self.assertFalse((second / "revoked.txt").is_file())
+
+    def test_project_upload_staging_behaviour(self):
+        """Reject collisions before reading and remove unfinished or redirected uploads."""
+        if self.external:
+            self.skipTest("Requires a local upload directory")
+        from backend.server import AtomicUploadUnsupported, project_upload_directory, staged_no_replace, write_project_upload
+        root = Path(self.directory.name).resolve()
+        folder = root / "target"
+        folder.mkdir()
+        (folder / "existing").write_bytes(b"original")
+        payload = (root, ["target"], [])
+        with patch("backend.server.stream_upload", side_effect=AssertionError("body read")):
+            self.assertTrue(write_project_upload(io.BytesIO(b"new"), 3, payload, "existing", "")["conflict"])
+        with self.assertRaises(ValueError):
+            write_project_upload(io.BytesIO(b"short"), 6, payload, "new", "")
+        decoy = root / "decoy"
+        decoy.mkdir()
+        checks = 0
+        def displaced(*args):
+            nonlocal checks
+            checks += 1
+            return decoy if checks == 2 else project_upload_directory(*args)
+        with patch("backend.server.project_upload_directory", side_effect=displaced), self.assertRaises(ValueError):
+            write_project_upload(io.BytesIO(b"new"), 3, payload, "new", "")
+        self.assertEqual([item.name for item in folder.iterdir()], ["existing"])
+        self.assertEqual(list(decoy.iterdir()), [])
+        staged, target = folder / "staged", folder / "published"
+        staged.write_bytes(b"complete")
+        with patch("backend.server.os", wraps=os) as filesystem:
+            filesystem.name = "posix"
+            filesystem.link.side_effect = OSError(errno.EOPNOTSUPP, "hard links unavailable")
+            with self.assertRaises(AtomicUploadUnsupported):
+                staged_no_replace(staged, target, None)
+            self.assertFalse(target.exists())
+            self.assertEqual(staged.read_bytes(), b"complete")
+
+    @unittest.skipUnless(os.name == "nt", "Win32 directory sharing semantics")
+    def test_project_upload_windows_pins_parent_until_publish(self):
+        """A held directory chain allows file publication, but not directory renames."""
+        if self.external:
+            self.skipTest("Requires a local upload directory")
+        from backend.server import project_upload_destination, staged_no_replace
+        outer = Path(self.directory.name).resolve() / "outer"
+        base = outer / "upload-root"
+        ancestor, moved = base / "ancestor", base / "moved"
+        folder = ancestor / "target"
+        folder.mkdir(parents=True)
+        with project_upload_destination(base, ["ancestor", "target"], []) as (pinned, fd):
+            self.assertEqual(pinned, folder)
+            staged, result = pinned / "staged", pinned / "result"
+            staged.write_bytes(b"complete")
+            staged_no_replace(staged, result, fd)
+            self.assertEqual(result.read_bytes(), b"complete")
+            staged.write_bytes(b"second")
+            with self.assertRaises(FileExistsError):
+                staged_no_replace(staged, result, fd)
+            with self.assertRaises(PermissionError):
+                folder.rename(ancestor / "unlinked")
+            with self.assertRaises(PermissionError):
+                ancestor.rename(moved)
+            with self.assertRaises(PermissionError):
+                base.rename(base.with_name(base.name + "-moved"))
+            with self.assertRaises(PermissionError):
+                outer.rename(outer.with_name("outer-moved"))
+        released = folder.rename(ancestor / "released")
+        self.assertEqual(released.name, "released")
+        ancestor.rename(moved)
+        self.assertEqual((moved / "released" / "result").read_bytes(), b"complete")
+        renamed_root = base.rename(base.with_name("released-root"))
+        self.assertTrue((renamed_root / "moved" / "released" / "result").is_file())
+        outer.rename(outer.with_name("outer-released"))
+
+    def test_open_file_is_local_only(self):
+        """Only a direct local administrator can forward the desktop action."""
+        if self.external:
+            self.skipTest("Requires the Python local launch entry")
+        self.server.local_launch = self.server.local_site = True
+        route = "/api/local/open-file"
+        body = {"room_id": self.room["id"], "action": "reveal", "site": "https://ignored.example", "access_file": "ignored"}
+        headers = {"Content-Type": "application/json", "X-CoDiscuss-Local": "1"}
+
+        def request(path=route, *, method="POST", extra_headers=None):
+            data = json.dumps(body).encode() if method == "POST" else None
+            try:
+                response = urlopen(Request(self.base + path, data, {**headers, **(extra_headers or {})}, method=method), timeout=5)
+            except HTTPError as error:
+                response = error
+            with response:
+                return response.status, json.load(response)
+
+        def launch(command, *_args):
+            return (200, {"local_open": True}) if command == "settings" else (200, {"ok": True, "action": "reveal"})
+
+        website, token = "https://connected.example", "a" * 64
+        self.server.connections_file = self.database.with_name("site-connections.json")
+        self.server.connections_file.write_text(json.dumps({"sites": {website: {
+            "token_hash": hashlib.sha256(token.encode()).hexdigest(),
+            "bridge_hash": hashlib.sha256(token.encode()).hexdigest(),
+        }, "https://legacy.example": {
+            "token_hash": hashlib.sha256(token.encode()).hexdigest(),
+        }}}), encoding="utf-8")
+        connected = {"Origin": "https://legacy.example", "X-CoDiscuss-Connection": token}
+        path_exists = Path.exists
+        def no_container(path):
+            return False if path in (Path("/.dockerenv"), Path("/run/.containerenv")) else path_exists(path)
+
+        with patch("backend.server.Path.exists", no_container), patch("backend.server.hosted_instance", return_value=False), \
+                patch("backend.server.DiscussionHandler.local_command_result", side_effect=launch) as invoke:
+            self.assertEqual(request("/api/local/settings", method="GET"), (200, {"local_open": True}))
+            self.assertEqual(request(), (200, {"ok": True, "action": "reveal"}))
+            command, forwarded, _, remote = invoke.call_args.args
+            self.assertEqual(command, "open-file")
+            self.assertTrue(forwarded.pop("token"))
+            self.assertFalse(remote)
+            self.assertEqual(forwarded, {"room_id": self.room["id"], "action": "reveal", "site": self.base, "entry": "web"})
+            self.assertEqual(request(extra_headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+            self.assertEqual(request(extra_headers={"X-Acting-Member-Token": self.member_tokens["Codex"]})[0], 403)
+            self.assertEqual(request(extra_headers={"X-CoDiscuss-Bridge": token, "X-CoDiscuss-Bridge-Site": website})[0], 403)
+            for header in ("X-Forwarded-For", "CF-Connecting-IP", "Forwarded", "x-forwarded-proto", "X-Forwarded-Host", "X-Real-IP", "Via"):
+                proxy = {header: "192.0.2.1"}
+                self.assertEqual(request(extra_headers=proxy)[0], 403)
+                self.assertEqual(request("/api/local/settings", method="GET", extra_headers=proxy), (200, {"local_open": False}))
+            self.assertEqual(request(extra_headers=connected)[0], 403)
+            preflight = {**connected, "Access-Control-Request-Method": "POST",
+                         "Access-Control-Request-Headers": "x-codiscuss-local,x-codiscuss-connection"}
+            self.assertEqual(request(method="OPTIONS", extra_headers=preflight)[0], 404)
+            self.assertEqual(request("/api/local/settings", method="GET", extra_headers=connected), (200, {"local_open": False}))
+            with patch("backend.server.hosted_instance", return_value=True):
+                self.assertEqual(request()[0], 403)
+                self.assertEqual(request("/api/local/settings", method="GET"), (200, {"local_open": False}))
+            with patch("backend.server.Path.exists", return_value=True):
+                self.assertEqual(request()[0], 403)
+                self.assertEqual(request("/api/local/settings", method="GET"), (200, {"local_open": False}))
+            entry_key = self.database.with_name("entry.json")
+            entry_key.write_text(json.dumps({"key": token}), encoding="utf-8")
+            with patch.object(self.server.entry_policy, "path", entry_key):
+                local_admin = {"Cookie": f"{browser_cookie_name(self.server.server_port)}={proof(token, 'browser', 'site')}"}
+                self.assertEqual(request("/api/local/settings", method="GET", extra_headers=local_admin), (200, {"local_open": True}))
+                self.assertEqual(request(extra_headers={**local_admin, "X-Discussion-Token": self.member_tokens["Codex"]})[0], 403)
+                with patch("backend.server.hosted_instance", return_value=True):
+                    self.assertEqual(request("/api/local/settings", method="GET", extra_headers=local_admin), (200, {"local_open": False}))
+            self.server.local_site = False
+            self.assertEqual(request()[0], 403)
+            self.server.local_launch = False
+            self.assertEqual(request()[0], 403)
 
     def test_cloud_file_local_transfer_routes_forward_only_expected_fields(self):
         """Both URL forms forward the same action, with the destination site pinned to the server."""
@@ -1453,6 +2042,27 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(self.account_drive_request(account + "/move", {"file_ids": [first, uuid.uuid4().hex], "target_id": child})[0], 404)
         self.assertEqual(self.account_drive_request(account + "/delete", {"ids": [first] * 501})[0], 400)
         self.assertEqual([row["id"] for row in self.account_drive_request(account + "?folder=root")[1]["files"]], [first])
+
+    def test_cloud_drive_properties_summarizes_folders_and_selections(self):
+        """Properties endpoint reports recursive folder size and item counts for active and trashed folders."""
+        account, objects, _ = self.prepare_cloud_drive()
+        top = self.account_drive_request(account + "/folders", {"name": "项目"})[1]["folder"]["id"]
+        sub = self.account_drive_request(account + "/folders", {"parent_id": top, "name": "子目录"})[1]["folder"]["id"]
+        first, _ = self.put_drive_file(account, objects, "a.bin", "cloud-prop-a", folder_id=top)
+        self.put_drive_file(account, objects, "b.bin", "cloud-prop-b", folder_id=sub)
+        root_file, _ = self.put_drive_file(account, objects, "c.bin", "cloud-prop-c")
+        status, info = self.account_drive_request(account + "/properties", {"folder_ids": [top]})
+        self.assertEqual(status, 200)
+        self.assertEqual((info["kind"], info["size"], info["files"], info["folders"]), ("directory", 200, 2, 1))
+        status, multi = self.account_drive_request(account + "/properties", {"ids": [root_file], "folder_ids": [top]})
+        self.assertEqual(status, 200)
+        self.assertEqual((multi["kind"], multi["count"], multi["size"], multi["files"], multi["folders"]), ("multiple", 2, 300, 3, 2))
+        self.assertEqual(self.account_drive_request(account + "/delete", {"folder_ids": [top]})[0], 200)
+        status, trashed = self.account_drive_request(account + "/properties", {"folder_ids": [top]})
+        self.assertEqual(status, 200)
+        self.assertEqual((trashed["size"], trashed["files"], trashed["folders"]), (200, 2, 1))
+        self.assertEqual(self.account_drive_request(account + "/properties", {"ids": [], "folder_ids": []})[0], 400)
+        self.assertEqual(self.account_drive_request(account + "/properties", {"ids": [first], "folder_ids": [123]})[0], 400)
 
     def test_cloud_drive_recycle_tree_merges_and_file_restores_to_root(self):
         """A recycled tree keeps its bytes and merges into directories with the same name when restored."""
@@ -1907,6 +2517,95 @@ class DiscussionTests(unittest.TestCase):
         })
         self.assertEqual(self.request(base + f"/attachments/{remote['attachment']['id']}/cloud-copy", {})[0], 404)
 
+    def test_paired_attachment_download_uses_temporary_cloud_copy(self):
+        """Only a paired request opens an outbound copy of a published local attachment."""
+        if self.external:
+            self.skipTest("Requires simulated local pairing")
+        base = f"/api/rooms/{self.room['id']}"
+        params = urlencode({"actor": "用户", "file_name": "clip.mp4", "submission_id": "relay-source"})
+        original = b"local video bytes"
+        source = json.loads(self.attachment_request(base + "/attachments?" + params, original)[2])["attachment"]
+        self.assertLess(self.request(base + "/messages", {"author": "用户", "text": "",
+                        "attachment_ids": [source["id"]], "submission_id": "relay-message"})[0], 300)
+        path = base + f"/attachments/{source['id']}/cloud-copy"
+        route = path + "?purpose=outbound"
+        self.server.local_site = True
+        website, proof = "https://paired.example", "a" * 64
+        self.server.connections_file = self.database.with_name("site-connections.json")
+        self.server.connections_file.write_text(json.dumps({"sites": {website: {
+            "bridge_hash": hashlib.sha256(proof.encode()).hexdigest(),
+        }}}), encoding="utf-8")
+        headers = {"X-CoDiscuss-Bridge": proof, "X-CoDiscuss-Bridge-Site": website,
+                   "Content-Type": "application/json"}
+        self.assertEqual(self.attachment_request(route, b"{}")[0], 403)
+        with patch("backend.server.configured_storage", return_value=None):
+            self.assertEqual(self.attachment_request(route, b"{}", headers)[0], 409)
+        objects, attempts = {}, []
+        self.mock_cloud_files(objects, attempts)
+        with patch("backend.server.HTTPSConnection") as https:
+            transport = https.return_value
+            def upload(method, url, chunks, headers):
+                self.assertIn(original, b"".join(chunks))
+                objects[attempts[-1][1]] = len(original)
+            transport.request.side_effect = upload
+            transport.getresponse.return_value.__enter__.return_value.status = 204
+            self.assertEqual(self.attachment_request(route, b"{}", headers)[0], 202)
+            for _ in range(100):
+                result = json.loads(self.attachment_request(route, headers=headers)[2])
+                if result["status"] != "running":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(result["status"], "completed", result)
+            copied = result["cloud_file"]
+            self.assertEqual((copied["purpose"], copied["source_ref"]), ("outbound", source["id"]))
+            self.assertEqual((datetime.fromisoformat(copied["expires_at"]) -
+                              datetime.fromisoformat(copied["created_at"])).total_seconds(), 86400)
+            status, _, signed = self.attachment_request(copied["url"] + "?link=1&download=1", headers=headers)
+            self.assertEqual((status, json.loads(signed)["url"]), (200, "https://cos.example/read"))
+            self.assertEqual(self.attachment_request(route, b"{}", headers)[0], 200)
+            transport.request.assert_called_once()
+        self.assertEqual(self.attachment_request(path)[0], 404)
+        self.assertEqual(self.attachment_request(source["url"])[2], original)
+        with closing(connect_db(self.database)) as db, db:
+            db.execute("UPDATE cloud_files SET source_kind='project_file' WHERE id=?", (copied["id"],))
+        self.assertEqual(self.attachment_request(route, b"{}", headers)[0], 409)
+        self.assertEqual(self.attachment_request(route, headers=headers)[0], 404)
+        deadline = datetime.now(timezone.utc) + timedelta(seconds=90)
+        with closing(connect_db(self.database)) as db, db:
+            db.execute("UPDATE cloud_files SET source_kind='attachment',expires_at=? WHERE id=?",
+                       (deadline.isoformat(), copied["id"]))
+        def sign(_name, **arguments):
+            lifetime = arguments["expires_in"]
+            self.assertLessEqual(lifetime, 90)
+            self.assertGreater(lifetime, 0)
+            expiry = datetime.now(timezone.utc) + timedelta(seconds=lifetime)
+            return {"url": "https://cos.example/short", "expires_at": expiry.isoformat()}
+        signed_route = copied["url"] + "?link=1&download=1"
+        drive_route = f"/api/rooms/cloud-attachments/{copied['id']}/content?link=1&download=1"
+        def drive_status():
+            try:
+                response = urlopen(Request(self.base + drive_route), timeout=10)
+            except HTTPError as error:
+                response = error
+            with response:
+                return response.status
+        with patch("backend.server.configured_storage") as client:
+            client.return_value.download.side_effect = sign
+            self.assertEqual(self.attachment_request(signed_route, headers=headers)[0], 200)
+            self.assertEqual(drive_status(), 200)
+            client.return_value.download.side_effect = None
+            client.return_value.download.return_value = {
+                "url": "https://cos.example/overlong", "expires_at": (deadline + timedelta(minutes=10)).isoformat(),
+            }
+            self.assertEqual(self.attachment_request(signed_route, headers=headers)[0], 503)
+            self.assertEqual(drive_status(), 503)
+        with closing(connect_db(self.database)) as db, db:
+            db.execute("UPDATE attachments SET cleared_at=? WHERE id=?", (datetime.now(timezone.utc).isoformat(), source["id"]))
+        self.assertEqual(self.attachment_request(route, b"{}", headers)[0], 410)
+        self.assertEqual(self.attachment_request(route, headers=headers)[0], 410)
+        self.assertEqual(self.attachment_request(signed_route, headers=headers)[0], 410)
+        self.assertEqual(drive_status(), 410)
+
     def test_attachment_cloud_copy_failure_can_retry_same_task(self):
         """A COS failure is visible by polling, and the next POST reuses the quota reservation."""
         objects, attempts = {}, []
@@ -2320,6 +3019,60 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(self.request(base + f"/attachments/{file['id']}/discard", {"actor": "用户"})[0], 200)
         if not self.external:
             self.assertEqual(list(Path(str(self.database) + ".attachments").iterdir()), [])
+
+    def test_page_ticket_issuance_requires_a_direct_loopback_browser(self):
+        """Account and proxy requests cannot get a local page URL, but ordinary media keeps its relative URL."""
+        if self.external:
+            self.skipTest("page tickets belong to the Python local launch entry")
+        self.server.local_launch = self.server.local_site = True
+        self.server.service_home = self.database.parent
+        root = self.database.parent
+        page = root / "index.html"
+        page.write_text("<p>preview</p>", encoding="utf-8")
+        result = {"file": str(page), "directory": str(root), "content_type": "text/html"}
+        headers = {"Content-Type": "application/json", "X-CoDiscuss-Local": "1"}
+
+        def request(extra_headers=None, *, page_ticket=True):
+            body = json.dumps({"room_id": self.room["id"], "path": page.name, "page": page_ticket}).encode()
+            req = Request(self.base + "/api/local/room-media", body, {**headers, **(extra_headers or {})})
+            try:
+                response = urlopen(req, timeout=5)
+            except HTTPError as error:
+                response = error
+            with response:
+                return response.status, json.load(response)
+
+        def non_loopback(handler, _parts):
+            handler.client_address = ("192.0.2.1", 12345)
+            return False
+
+        path_exists = Path.exists
+        container_markers = (Path("/.dockerenv"), Path("/run/.containerenv"))
+        with patch.object(Path, "exists", lambda path: path not in container_markers and path_exists(path)), \
+                patch("backend.server.hosted_instance", return_value=False) as hosted, \
+                patch("backend.server.DiscussionHandler.local_command_result", side_effect=lambda *_: (200, result.copy())) as run:
+            for hostname in ("127.0.0.1", "localhost"):
+                status, body = request({"Host": f"{hostname}:{self.server.server_port}"})
+                self.assertEqual(status, 200, body)
+                self.assertRegex(body["url"], r"^http://p[0-9a-f]{16}\.localhost:\d+/api/local/page/.+/index\.html$")
+            run.reset_mock()
+            for header in ("X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Port", "CF-Connecting-IP",
+                           "Forwarded", "X-Real-IP", "Via", "X-CoDiscuss-Entry"):
+                with self.subTest(header=header):
+                    self.assertEqual(request({header: "proxy"})[0], 403)
+            hosted.return_value = True
+            self.assertEqual(request()[0], 403)
+            hosted.return_value = False
+            with patch("backend.server.DiscussionHandler.relay_bridge", non_loopback):
+                self.assertEqual(request()[0], 403)
+            with patch.object(Path, "exists", lambda path: path in container_markers or path_exists(path)):
+                self.assertEqual(request()[0], 403)
+            (root / "local-settings.json").write_text(json.dumps({"projects_root": str(root)}), encoding="utf-8")
+            self.assertEqual(request()[0], 403)
+            run.assert_not_called()
+            status, body = request({"X-Forwarded-Proto": "https"}, page_ticket=False)
+            self.assertEqual(status, 200, body)
+            self.assertTrue(body["url"].startswith("/api/local/media/"))
 
     def test_page_ticket_serves_its_folder_on_its_own_origin_and_nothing_else(self):
         """A project page opened in a tab reads the files beside it on its folder's own origin; that origin reaches no
@@ -2791,6 +3544,95 @@ class DiscussionTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
         self.assertEqual(self.attachment_request(path + "/content")[2], data)
 
+    def test_room_attachment_import_streams_local_file_only_with_both_room_permissions(self):
+        """A fork carries bytes beyond the ordinary upload cap and never trusts mismatched metadata."""
+        if self.external:
+            self.skipTest("Requires a local file store")
+        base = f"/api/rooms/{self.room['id']}"
+        data = bytes(1024 * 1024 + 1)
+        query = urlencode({"actor": "用户", "file_name": "original.bin", "submission_id": "fork-original"})
+        item = json.loads(self.attachment_request(base + "/attachments?" + query, data)[2])["attachment"]
+        self.request(base + "/messages", {"author": "用户", "text": "", "attachment_ids": [item["id"]],
+                                         "submission_id": "fork-attachment-message"})
+        backup = self.request(base + "/backup")[1]
+        backup["tables"]["rooms"][0]["id"] = "forklocal"
+        owner = uuid.uuid4().hex
+        status, created = self.request("/api/rooms/import", backup, token=owner)
+        self.assertEqual(status, 201, created)
+        target = created["attachments"][item["id"]]
+        route = f"/api/rooms/forklocal/attachments/{target}"
+        payload = json.dumps({"source_room": self.room["id"], "source_id": item["id"]}).encode()
+        headers = {"Content-Type": "application/json", "X-Discussion-Token": owner}
+        self.assertEqual(self.attachment_request(route + "/import", payload, headers)[0], 403)
+        self.assertEqual(self.attachment_request(route + "/import", payload, {
+            **headers, "X-Discussion-Token": self.owner, "X-Source-Discussion-Token": self.owner})[0], 403)
+        headers["X-Source-Discussion-Token"] = self.owner
+        with closing(connect_db(self.database)) as db, db:
+            db.execute("UPDATE attachments SET sha256=? WHERE id=?", ("0" * 64, target))
+        self.assertEqual(self.attachment_request(route + "/import", payload, headers)[0], 409)
+        with closing(connect_db(self.database)) as db, db:
+            db.execute("UPDATE attachments SET sha256=? WHERE id=?", (item["sha256"], target))
+        with patch("backend.server.attachment_limit_mib", return_value=1), \
+                patch("backend.server.local_chat_attachment_fits", return_value=False):
+            self.assertEqual(self.attachment_request(route + "/import", payload, headers)[0], 413)
+        from backend.server import stream_upload
+        with patch("backend.server.attachment_limit_mib", return_value=1), \
+                patch("backend.server.local_chat_attachment_fits", return_value=True) as budget, \
+                patch("backend.server.stream_upload", wraps=stream_upload) as streamed:
+            self.assertEqual(self.attachment_request(route + "/import", payload, headers)[0], 200)
+            self.assertEqual(budget.call_args.args[-1], len(data))
+            self.assertEqual(streamed.call_args.args[2], len(data))
+        self.assertEqual(self.attachment_request(route + "/content", headers={"X-Discussion-Token": owner})[2], data)
+        target_file = attachment_path(self.database, {"id": target})
+        self.assertFalse(target_file.samefile(attachment_path(self.database, item)))
+        self.assertEqual(self.server.pending_attachment_bytes, 0)
+        # A truncated target file must fail status checks and be rebuilt atomically on re-import.
+        target_file.write_bytes(b"x")
+        self.assertEqual(self.attachment_request(route + "/import", headers={"X-Discussion-Token": owner})[0], 409)
+        with patch("backend.server.attachment_limit_mib", return_value=1), \
+                patch("backend.server.local_chat_attachment_fits", return_value=True):
+            self.assertEqual(self.attachment_request(route + "/import", payload, headers)[0], 200)
+        self.assertEqual(target_file.read_bytes(), data)
+        self.assertEqual(self.attachment_request(route + "/import", headers={"X-Discussion-Token": owner})[0], 200)
+
+        # A paired request has an eight-second local relay deadline, so the copy answers asynchronously.
+        attachment_path(self.database, {"id": target}).unlink()
+        self.server.local_site = True
+        bridge_site, bridge_token = "https://paired.example", "d" * 64
+        self.server.connections_file = self.database.with_name("site-connections.json")
+        self.server.connections_file.write_text(json.dumps({"sites": {bridge_site: {
+            "bridge_hash": hashlib.sha256(bridge_token.encode()).hexdigest(),
+        }}}), encoding="utf-8")
+        paired = {"Content-Type": "application/json",
+                  "X-CoDiscuss-Bridge": bridge_token, "X-CoDiscuss-Bridge-Site": bridge_site}
+        def paired_call(suffix, data=None):
+            request = Request(self.base + route + suffix, data=data, headers=paired)
+            try:
+                result = urlopen(request, timeout=5)
+            except HTTPError as error:
+                result = error
+            with result:
+                return result.status, result.read()
+        status, response = paired_call("/import", payload)
+        self.assertEqual(status, 202, response)
+        for _ in range(100):
+            status, response = paired_call("/import")
+            if status != 202:
+                break
+            time.sleep(0.01)
+        self.assertEqual(status, 200, response)
+        self.assertEqual(paired_call("/content")[1], data)
+        # Relayed status polls verify an uncached same-size file in the background instead of hashing synchronously.
+        target_file.write_bytes(b"x" * len(data))
+        status, response = paired_call("/import")
+        self.assertEqual(status, 202, response)
+        for _ in range(100):
+            status, response = paired_call("/import")
+            if status != 202:
+                break
+            time.sleep(0.01)
+        self.assertEqual(status, 409, response)
+
     def test_room_backup_v2_imports_sessions_as_read_only_history(self):
         """Session history and task provenance are remapped without importing executable work."""
         self.runner_members.add("Antigravity")
@@ -3118,6 +3960,103 @@ class DiscussionTests(unittest.TestCase):
         self.assertIsNone(created["folder_id"])
         self.assertEqual(self.request("/api/rooms", {**ungrouped, "folder_id": None})[1]["id"], created["id"])
 
+    def test_moss_folder_only_groups_new_rooms_and_never_inherits_directories(self):
+        """Rename keeps the system identity; moving or importing a room does not reapply it."""
+        if self.external:
+            self.skipTest("MOSS folder migration uses a local SQLite site")
+        self.server.local_site = True
+        route = "/api/folders"
+        path = str(Path(self.database).resolve().parent)
+        normal = self.request(route, {"name": "MOSS 委托", "directories": [path]})[1]
+        self.assertEqual(normal["system_kind"], "")
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("DROP INDEX moss_topic_folder")
+            connection.execute("ALTER TABLE topic_folders DROP COLUMN system_kind")
+        init_database(self.database, seed=False)
+        init_database(self.database, seed=False)
+        self.assertIn(normal, self.request("/api/rooms")[1]["folders"])
+        self.assertEqual(self.request(route, {"name": "Fake", "system_kind": "moss", "directories": [path]})[0], 400)
+        payload = {"title": "New work", "moss_created": True, "submission_id": uuid.uuid4().hex}
+        self.assertEqual(self.request("/api/rooms", payload, token=self.member_tokens["Codex"])[0], 403)
+        status, first = self.request("/api/rooms", payload)
+        self.assertEqual(status, 201, first)
+        folder_id = first["folder_id"]
+        self.assertNotEqual(folder_id, normal["id"])
+        rename = f"{route}/{folder_id}/rename"
+        self.assertEqual(self.request(rename, {"name": "Renamed", "directories": [path]})[0], 400)
+        renamed = self.request(rename, {"name": "Renamed", "directories": []})[1]
+        self.assertEqual((renamed["name"], renamed["system_kind"], renamed["directories"]), ("Renamed", "moss", []))
+        second = self.request("/api/rooms", {**payload, "submission_id": uuid.uuid4().hex})[1]
+        self.assertEqual(second["folder_id"], folder_id)
+        self.assertIsNone(self.request(f"/api/rooms/{self.room['id']}")[1]["folder_id"])
+        base = f"/api/rooms/{first['id']}"
+        backup = self.request(base + "/backup")[1]
+        self.assertEqual(backup["tables"]["topic_folders"], [{**renamed, "directories": "[]"}])
+        backup["tables"]["rooms"][0]["id"] = uuid.uuid4().hex[:12]
+        status, imported = self.request("/api/rooms/import", backup)
+        self.assertEqual(status, 201, imported)
+        self.assertIsNone(self.request(f"/api/rooms/{imported['id']}")[1]["folder_id"])
+        self.assertEqual(self.request(base + "/folder", {"actor": "用户", "folder_id": normal["id"]})[0], 200)
+        self.assertEqual(self.request("/api/rooms", payload)[1]["folder_id"], normal["id"])
+        self.assertEqual(self.request(f"{route}/{folder_id}/delete", {})[0], 200)
+        third = self.request("/api/rooms", {**payload, "submission_id": uuid.uuid4().hex})[1]
+        self.assertNotEqual(third["folder_id"], folder_id)
+        moss = [folder for folder in self.request("/api/rooms")[1]["folders"] if folder["system_kind"] == "moss"]
+        self.assertEqual([(folder["id"], folder["name"], folder["directories"]) for folder in moss],
+                         [(third["folder_id"], "MOSS 委托", [])])
+
+    def test_group_delegation_only_accepts_the_moss_folder_and_no_extra_directories(self):
+        """Exercise group credentials, source execution and folder restrictions through HTTP."""
+        if self.external:
+            self.skipTest("Group delegations require a local workspace")
+        self.server.local_site = True
+        self.server.service_home = Path(self.directory.name)
+        owner, member, child = (uuid.uuid4().hex for _ in range(3))
+        members = [{"name": "Codex", "token": member, "access": "runner"}]
+        status, group = self.request("/api/rooms", {"title": "Group", "host": "Codex", "members": members,
+            "system_kind": "steward_group", "window": {"channel": "test", "chat_id": "123"}}, token=owner)
+        self.assertEqual(status, 201, group)
+        base = f"/api/rooms/{group['id']}"
+        status, result = self.request(base + "/messages", {"author": "用户", "text": "Run test work",
+            "source": "external", "submission_id": "group-folder-event",
+            "external": {"sender_id": "guest", "sender_name": "Guest", "message_id": "123",
+                         "mentioned": True, "owner": False}}, token=owner)
+        self.assertEqual(status, 201, result)
+        message = result["message"]["id"]
+        self.assertEqual(self.request(base + "/window-wake", {"message_id": message}, token=owner)[0], 200)
+        member_id = self.request(base, token=owner)[1]["free"]["members"][0]["id"]
+        status, execution = self.request(base + "/executions", {"member_id": member_id, "client_id": "group-folder"},
+                                         token=owner)
+        self.assertEqual(status, 200, execution)
+        payload = {"title": "Delegation", "preset": "task", "host": "Codex", "members": [
+            {"name": "Codex", "token": uuid.uuid4().hex, "access": "runner"}], "project_access": "write",
+            "source_window_id": group["id"], "source_message_id": message, "execution_id": execution["id"],
+            "submission_id": "group-folder-task"}
+        headers = {"Content-Type": "application/json", "X-Discussion-Token": child,
+                   "X-Discussion-Window-Token": owner, "X-Acting-Member-Token": member}
+        def create(fields):
+            status, _, raw = self.attachment_request("/api/rooms", json.dumps({**payload, **fields}).encode(), headers)
+            return status, json.loads(raw)
+
+        normal = self.request("/api/folders", {"name": "Regular"})[1]["id"]
+        self.assertEqual(create({"folder_id": normal})[0], 400)
+        self.assertEqual(create({"extra_directories": [self.directory.name]})[0], 400)
+        status, task = create({})
+        self.assertEqual(status, 201, task)
+        moss = next(folder for folder in self.request("/api/rooms")[1]["folders"] if folder["system_kind"] == "moss")
+        self.assertEqual((task["folder_id"], moss["directories"]), (moss["id"], []))
+        status, retry = create({"folder_id": moss["id"]})
+        self.assertEqual((status, retry.get("id")), (200, task["id"]), retry)
+        explicit = {"folder_id": moss["id"], "submission_id": "group-explicit-folder"}
+        status, placed = create(explicit)
+        self.assertEqual((status, placed["folder_id"]), (201, moss["id"]), placed)
+        self.assertEqual(self.request(f"/api/folders/{moss['id']}/delete", {})[0], 200)
+        status, replay = create(explicit)
+        self.assertEqual((status, replay["id"], replay["folder_id"]), (200, placed["id"], None), replay)
+        self.assertEqual(create({**explicit, "title": "Changed request"})[0], 409)
+        self.assertEqual(create({**explicit, "submission_id": "group-deleted-folder"})[0], 400)
+        self.assertFalse(any(folder["system_kind"] == "moss" for folder in self.request("/api/rooms")[1]["folders"]))
+
     def test_room_list_latest_speech_follows_the_owner_and_members(self):
         """The recent-activity order moves on the owner's messages and on a member's reply."""
         def latest_speech():
@@ -3147,6 +4086,8 @@ class DiscussionTests(unittest.TestCase):
         before = revisions()
         self.assertEqual(set(before["rooms"]), {self.room["id"], other["id"]}, "a missing room is left out")
         self.assertEqual(revisions(), before, "reading changes nothing")
+        listed = {room['id']: room['revision'] for room in self.request('/api/rooms')[1]['rooms']}
+        self.assertEqual({room: listed[room] for room in before['rooms']}, before['rooms'])
         self.post("新消息", uuid.uuid4().hex)
         after = revisions()
         self.assertGreater(after["rooms"][self.room["id"]], before["rooms"][self.room["id"]])

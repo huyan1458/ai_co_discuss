@@ -100,18 +100,26 @@ export function assert_share_card_allowed(access = {}, env = process.env) {
 }
 
 function read_access_file(explicit_path = '', env = process.env) {
-  const path = explicit_path || env.DISCUSS_ACCESS_FILE || '';
+  const bound = env.DISCUSS_ACCESS_FILE || '';
+  if (bound && explicit_path && resolve(explicit_path) !== resolve(bound)) {
+    throw new ShareCardError(t('本次运行已收窄，只能使用本次任务绑定的凭据（DISCUSS_ACCESS_FILE），不能改用其他凭据文件、空凭据或 DISCUSS_ACCESS'), { code: 'auth' });
+  }
+  const path = bound || explicit_path;
   if (path) {
     if (!existsSync(path)) {
       throw new ShareCardError(t('凭据文件不存在：{path}', { path }), { code: 'auth' });
     }
+    let value;
     try {
-      const value = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+      value = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
       if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('not object');
-      return value;
     } catch {
       throw new ShareCardError(t('凭据文件不是有效的 JSON 对象'), { code: 'auth' });
     }
+    if (bound && !(typeof value.token === 'string' && value.token || value.transport === 'external' && typeof value.record === 'string' && value.record.trim())) {
+      throw new ShareCardError(t('本次运行已收窄，只能使用本次任务绑定的凭据（DISCUSS_ACCESS_FILE），不能改用其他凭据文件、空凭据或 DISCUSS_ACCESS'), { code: 'auth' });
+    }
+    return value;
   }
   const inline = String(env.DISCUSS_ACCESS || '').trim();
   if (!inline) return {};

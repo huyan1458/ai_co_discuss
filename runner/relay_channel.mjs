@@ -140,9 +140,9 @@ function log_relay_read(home, site, timing, status, buffered_bytes) {
 export async function room_api(home, site, payload, { fetcher = site_fetch, device, timing } = {}) {
   const { method = 'GET', path, body, token, offset = 0, etag } = payload || {};
   const cloud = typeof path === 'string' && path.startsWith('/api/local/') ? project_cloud_method(path.slice('/api/local/'.length)) : '';
-  const quota_pins = method === 'POST' && path === '/api/quota-pins';
+  const quota_write = method === 'POST' && (path === '/api/quota-pins' || path === '/api/quota-plans');
   const search = method === 'GET' && typeof path === 'string' && SEARCH_API_PATH.test(path);
-  if (!['GET', 'POST'].includes(method) || typeof path !== 'string' || !(ROOM_API_PATH.test(path) || search || cloud === method || quota_pins) || path.split('?', 1)[0].includes('..')
+  if (!['GET', 'POST'].includes(method) || typeof path !== 'string' || !(ROOM_API_PATH.test(path) || search || cloud === method || quota_write) || path.split('?', 1)[0].includes('..')
       || !Number.isSafeInteger(offset) || offset < 0) {
     return { status: 400, body: { error: '中转请求地址无效' } };
   }
@@ -155,7 +155,9 @@ export async function room_api(home, site, payload, { fetcher = site_fetch, devi
   if (method === 'GET' && typeof etag === 'string' && /^"[0-9a-f]{1,64}"$/.test(etag)) headers['If-None-Match'] = etag;
   // An attachment's bytes and a zip entry are asked from the local website for the part needed alone, not whole for
   // every part (a 20 MB PDF read in pieces would read 20 MB per piece).
-  const ranged = method === 'GET' && /^\/api\/rooms\/[\w-]+\/attachments\/[\w-]+\/(zip\?entry=|(content|thumbnail)$)/.test(path);
+  const target = new URL(path, local_origin(home));
+  const ranged = method === 'GET' && (/^\/api\/rooms\/[\w-]+\/attachments\/[\w-]+\/(?:content|thumbnail)$/.test(target.pathname)
+    || (/^\/api\/rooms\/[\w-]+\/attachments\/[\w-]+\/zip$/.test(target.pathname) && target.searchParams.has('entry')));
   if (ranged) headers.Range = 'bytes=' + offset + '-' + (offset + RESPONSE_MAX_BYTES - 1);
   const on_request = timing?.route ? () => { timing.local_request_at = performance.now(); } : undefined;
   if (on_request) headers['X-CoDiscuss-Relay-Request-Id'] = timing.id;
@@ -165,25 +167,54 @@ export async function room_api(home, site, payload, { fetcher = site_fetch, devi
   if (response.status === 304) return { status: 304, etag: tag || etag };
   const type = response.headers.get('Content-Type') || '';
   if (type.startsWith('application/json')) {
+    const length = Number(response.headers.get('Content-Length') ?? NaN);
+    if (ranged && (!Number.isSafeInteger(length) || length < 0 || length > RESPONSE_MAX_BYTES)) {
+      await response.body?.cancel();
+      throw invalid_attachment_range();
+    }
     const result = await response.json();
     const mutation = method === 'POST' && /^\/api\/rooms\/([\w-]+)\/guest\/(?:extend|disconnect|admit)$/.exec(path);
     if (mutation && response.ok && result?.ok && await refresh_guest_entries(home, { rooms: [mutation[1]], fetcher })) await sync_remote_launches(home);
     return { status: response.status, body: result, ...(tag ? { etag: tag } : {}) };
   }
   // A file larger than one frame comes back in parts; the device asks again from where the previous part ended.
-  const bytes = Buffer.from(await response.arrayBuffer());
   // Asked from past the end (an empty file): no bytes, and the size the website gives.
   if (ranged && response.status === 416) {
+    await response.body?.cancel();
     return { status: 200, content_type: type, offset, total: Number(/\/(\d+)$/.exec(response.headers.get('Content-Range') || '')?.[1] || 0), body_base64: '' };
   }
-  if (ranged && response.status === 206) {
-    const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') || '');
-    if (!range || Number(range[1]) !== offset || Number(range[2]) - offset + 1 !== bytes.length
-        || Number(range[3]) <= Number(range[2])) throw new Error(t('无法读取这个压缩包条目'));
-    return { status: 206, content_type: type, offset, total: Number(range[3]), body_base64: bytes.toString('base64') };
-  }
+  if (ranged) return ranged_attachment(response, type, offset);
+  const bytes = Buffer.from(await response.arrayBuffer());
   return { status: response.status, content_type: type, offset, total: bytes.length,
     body_base64: bytes.subarray(offset, offset + RESPONSE_MAX_BYTES).toString('base64') };
+}
+
+function invalid_attachment_range() {
+  const template = '附件分段响应无效';
+  return Object.assign(new Error(t(template)), { error_text: { template, params: {} } });
+}
+
+async function ranged_attachment(response, type, offset) {
+  const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') || '');
+  const [, first, last, total] = range ? range.map(Number) : [];
+  const length = Number(response.headers.get('Content-Length') ?? NaN);
+  const valid_size = Number.isSafeInteger(length) && length >= 0 && length <= RESPONSE_MAX_BYTES;
+  const valid_range = response.status === 206 && first === offset && Number.isSafeInteger(total) && total > last
+    && length === last - first + 1 && length > 0;
+  if (!valid_size || !(valid_range || (response.status === 200 && offset === 0))) {
+    await response.body?.cancel();
+    throw invalid_attachment_range();
+  }
+  const chunks = [];
+  let seen = 0;
+  for await (const chunk of response.body || []) {
+    seen += chunk.length;
+    if (seen > length) throw invalid_attachment_range();
+    chunks.push(chunk);
+  }
+  if (seen !== length) throw invalid_attachment_range();
+  return { status: response.status, content_type: type, offset, total: valid_range ? total : length,
+    body_base64: Buffer.concat(chunks, seen).toString('base64') };
 }
 
 /**

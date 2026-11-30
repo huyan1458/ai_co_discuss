@@ -69,7 +69,7 @@ const back = ref(false), visible_back = ref(false);
 const turning = ref(false);
 const profile = computed(() => preset.value ? {
   ...view.value.launch.profiles[bridge.platform_of(props.name)],
-  model: "", effort: "", system_prompt: "", project_access: "read", ...preset.value,
+  model: "", effort: "", service_tier: "", system_prompt: "", project_access: "read", ...preset.value,
 } : view.value.launch.profiles[props.name] || {});
 const member_label = computed(() => preset.value ? preset.value.label || bridge.default_name(props.name) : view.value && bridge.member_label(props.name));
 const entry_items = computed(() => bridge.launch_clients[props.name] || []);
@@ -141,7 +141,7 @@ watch(() => profile.value.adapter, (next, previous) => {
 // 专家配置, and its description and prompt from the front.
 const can_flip = computed(() => props.settingsOnly || !preset.value && automatic.value && entry_items.value.length > 0 && !(view.value.launch.relay && !view.value.launch.available));
 const card_label = computed(() => preset.value ? t('编辑 {value1} 的卡片', { value1: props.name }) : t('配置 {value1} 的启动方式', { value1: props.name }));
-const models = computed(() => bridge.launch_model_state(props.name, view.value.launch, profile.value));
+const models = computed(() => bridge.launch_model_state(props.name, view.value.launch, profile.value, Boolean(preset.value)));
 const configurable = computed(() => Boolean(preset.value || automatic.value && models.value.supported));
 const configuration_note = computed(() => configurable.value && connection.value.length ? t('补齐上方连接后，可在这里选择模型与思考强度。')
   : profile.value.adapter ? t('模型与思考强度在 App 原聊天中选择，本页不覆盖 App 设置。') : t('先选择软件入口。支持启动参数的 CLI 可在这里设置模型与强度。'));
@@ -149,6 +149,12 @@ const EFFORT_LABELS = { low: "Low", medium: "Medium", high: "High", xhigh: "Extr
 // An empty choice shows what the software's own settings select; only when they say nothing does the software decide.
 // agy's default effort belongs to its default model, so a chosen model keeps its own default instead.
 const default_effort = computed(() => profile.value.adapter === "antigravity_cli" && profile.value.model ? "" : models.value.defaults?.effort);
+const speed_fact = computed(() => {
+  if (!models.value.service_tiers?.length) return [];
+  const tier = profile.value.service_tier || models.value.defaults?.service_tier;
+  const label = bridge.service_tier_label(tier);
+  return label && (profile.value.service_tier || tier !== "default") ? [{ label: t("速度"), value: label }] : [];
+});
 const effort_label = computed(() => profile.value.effort ? EFFORT_LABELS[profile.value.effort] || profile.value.effort
   : default_effort.value ? EFFORT_LABELS[default_effort.value] || default_effort.value
   : t('默认'));
@@ -176,6 +182,7 @@ const facts = computed(() => preset.value ? [
   models.value.unknown ? { label: t('模型'), value: t('本机没有 {value1}，不能调用；在背面改模型', { value1: profile.value.model }), tone: "warn" }
     : { label: t('模型'), value: profile.value.model || t('软件默认模型') },
   ...profile.value.effort ? [{ label: t('强度'), value: effort_label.value }] : [],
+  ...speed_fact.value,
   { label: t('项目'), value: access_label(access.value), ...(access.value !== "read" ? { tone: "warn" } : {}) },
 ] : [
   ...automatic.value ? [{ label: t('状态'), value: props.status.text, tone: props.status.tone }] : [],
@@ -187,6 +194,7 @@ const facts = computed(() => preset.value ? [
   ...configurable.value ? [models.value.unknown ? { label: t('模型'), value: t('本机没有 {value1}，不能调用；在背面改模型', { value1: profile.value.model }), tone: "warn" }
     : { label: t('模型'), value: profile.value.model || models.value.defaults?.model || t('软件默认模型') }] : [],
   ...configurable.value && (profile.value.adapter !== "api" || profile.value.effort) ? [{ label: t('强度'), value: effort_label.value }] : [],
+  ...configurable.value ? speed_fact.value : [],
   // A workflow card that may change files is pointed out before it joins.
   ...sets_access.value && !props.joining ? [{ label: t('项目'), value: access_label(access.value), ...(props.workflow && access.value !== "read" ? { tone: "warn" } : {}) }] : [],
   // The crown already offers hosting and the badge names the host, so only the refusal needs a row.
@@ -475,6 +483,7 @@ function write_model(value) {
   if (!preset.value) return bridge.write_launch_model(props.name, value);
   write_setting("model", value === "__default__" ? "" : value);
   write_setting("effort", "");
+  if (profile.value.service_tier && models.value.speed_known && !models.value.service_tiers?.includes(profile.value.service_tier)) write_setting("service_tier", "");
 }
 
 /** Read a catalog with this card's effective profile without saving it to room settings. */
@@ -486,6 +495,7 @@ function load_models(force = false) {
 function reset_model() {
   write_setting("model", "");
   write_setting("effort", "");
+  if (profile.value.service_tier) write_setting("service_tier", "");
 }
 
 /** Switch this card's delivery; every dialog showing the card shares this one rule. */
@@ -629,14 +639,14 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
         </template>
         <div v-if="sets_access && !joining" class="expert-card-field">
           <span>{{ t('项目') }}</span>
-          <div class="expert-card-modes" role="radiogroup" :aria-label="t('{value1} 的项目文件权限', { value1: name })">
-            <button v-for="option in access_options(profile.adapter, full_only)" :key="option.value" type="button" role="radio" :title="option.hint"
-              :disabled="access_locked || option.disabled" :aria-checked="access === option.value" @click="write_setting('project_access', option.value)">{{ option.label }}</button>
+          <div class="expert-card-modes expert-card-project-modes" role="radiogroup" :aria-label="t('{value1} 的项目文件权限', { value1: name })">
+            <button v-for="option in access_options(profile.adapter, full_only)" :key="option.value" type="button" role="radio" :title="option.hint ? t(option.hint) : undefined"
+              :disabled="access_locked || option.disabled" :aria-checked="access === option.value" @click="write_setting('project_access', option.value)">{{ t(option.label) }}</button>
           </div>
         </div>
         <ApiSettings v-if="api_mode" :name="name" />
         <template v-else-if="configurable && !connection.length">
-          <ModelEffortPicker :name="name" :profile="profile" :portable="Boolean(preset)" @model="write_model" @effort="write_setting('effort', $event)" @reset="reset_model" />
+          <ModelEffortPicker :name="name" :profile="profile" :portable="Boolean(preset)" @model="write_model" @effort="write_setting('effort', $event)" @service-tier="write_setting('service_tier', $event)" @reset="reset_model" />
         </template>
         <p v-else class="expert-card-note"><UIcon name="i-lucide-monitor" />{{ configuration_note }}</p>
         </div>
@@ -657,14 +667,14 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
       :note="workflow ? t('只读') : prompt_note" :source="prompt_source" :fixed="prompt_fixed" :changed="prompt_changed" @save="save_prompt">
     </MemberTextDialog>
     <WorkflowExperts v-if="skills_preset_info" v-model:open="advanced_open" :preset="{ ...skills_preset_info, label: member_label }" />
-    <UModal :content="{ onInteractOutside: (event) => event.preventDefault() }" v-model:open="naming" :title="t('存为专家预设')" :description="t('存下描述、提示词、项目权限、模型与强度，之后在“预设”或“项目预设”行一键加入。')" :ui="{ content: 'glass-panel studio-modal', body: 'dialog-body' }">
+    <UModal :content="{ onInteractOutside: (event) => event.preventDefault() }" v-model:open="naming" :title="t('存为专家预设')" :description="t('存下描述、提示词、项目权限、模型与强度，之后在“预设”或“项目预设”行一键加入。')" :ui="{ content: 'glass-panel studio-modal expert-naming-modal', body: 'dialog-body' }">
       <template #body>
         <form class="expert-card-naming" @submit.prevent="save_named_preset">
           <div v-if="writable_projects.length" class="expert-card-naming-scope">
             <span>{{ t('保存位置') }}</span>
             <div class="expert-card-modes" role="radiogroup" :aria-label="t('预设保存位置')">
-              <button type="button" role="radio" :aria-checked="naming_scope === 'project'" @click="naming_scope = 'project'; if (!naming_project_id) naming_project_id = writable_projects[0].id">{{ t('当前项目') }}</button>
               <button type="button" role="radio" :aria-checked="naming_scope === 'global'" @click="naming_scope = 'global'">{{ t('全局') }}</button>
+              <button type="button" role="radio" :aria-checked="naming_scope === 'project'" @click="naming_scope = 'project'; if (!naming_project_id) naming_project_id = writable_projects[0].id">{{ t('项目') }}</button>
             </div>
           </div>
           <USelect v-if="naming_scope === 'project' && writable_projects.length > 1" v-model="naming_project_id" :items="naming_project_items" :aria-label="t('目标项目')" size="sm" class="w-full" />
@@ -693,7 +703,8 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
 .expert-card-back { position: relative; display: flex; flex-direction: column; gap: 4px; padding: 10px 12px 8px; transform: rotateY(180deg); }
 /* At rest the card lies flat: both rotations cancel out, and dropping them keeps text out of a 3D layer. */
 .expert-card:not(.is-turning) .expert-card-turn, .expert-card:not(.is-turning) .expert-card-back { transform: none !important; }
-.expert-card-back-body { display: flex; flex: 1; flex-direction: column; gap: 8px; min-height: 0; padding: 2px; overflow-y: auto; scrollbar-width: thin; }
+.expert-card-back-body { display: flex; flex: 1; flex-direction: column; gap: 10px; min-height: 0; padding: 2px; overflow-y: auto; scrollbar-width: thin; }
+.expert-card-project-modes button:lang(en) { padding: 0 3px; font-size: 10px; line-height: 1; white-space: nowrap; }
 .expert-card:hover .expert-card-face { border-color: var(--ui-border-accented); }
 .expert-card-open { display: flex; flex: 1; flex-direction: column; gap: 10px; width: 100%; min-width: 0; padding: 12px 12px 48px; text-align: left; border-radius: inherit; outline: none; }
 .expert-card-open.is-static { cursor: default; padding-bottom: 12px; }
@@ -752,7 +763,7 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
 .expert-card-heading strong { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; color: var(--ui-text-highlighted); font-size: 12px; font-weight: 600; white-space: nowrap; }
 .expert-card-heading strong > span { font-size: 10px; font-weight: 400; color: var(--ui-text-muted); }
 .expert-card :deep(.expert-card-field) { display: grid; grid-template-columns: 26px minmax(0, 1fr); align-items: center; gap: 8px; color: var(--ui-text-dimmed); font-size: 11px; }
-.expert-card :deep(.expert-card-catalog) { display: flex; align-items: baseline; gap: 8px; margin: -5px 0 0 34px; color: var(--ui-text-dimmed); font-size: 10px; overflow-wrap: anywhere; }
+.expert-card :deep(.expert-card-catalog) { display: flex; align-items: baseline; gap: 8px; margin: -6px 0 0 34px; color: var(--ui-text-dimmed); font-size: 10px; overflow-wrap: anywhere; }
 .expert-card :deep(.expert-card-catalog > span) { flex: 1; }
 .expert-card :deep(.expert-card-catalog > button) { flex-shrink: 0; color: var(--channel-accent); }
 .expert-card :deep(.expert-card-defaults) { position: absolute; left: 8px; bottom: 8px; min-height: 22px; padding: 2px 4px; border-radius: 4px; color: var(--ui-text-muted); font-size: 11px; }
@@ -767,6 +778,8 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
 .expert-card-back-tool:hover { background: var(--ui-bg-accented); color: var(--ui-text-highlighted); }
 .expert-card-naming { display: grid; gap: 8px; }
 .expert-card-naming-scope { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--ui-text-muted); }
+.expert-card-naming-scope .expert-card-modes { flex-shrink: 0; }
+.expert-card-naming-scope .expert-card-modes button { flex: none; padding: 0 8px; white-space: nowrap; }
 .expert-card-naming > p { margin: -2px 0 0; color: var(--ui-text-dimmed); font-size: 11px; }
 .expert-card-naming-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 .expert-card :deep(.expert-card-note) { display: flex; gap: 6px; margin: 0; color: var(--ui-text-muted); font-size: 11px; line-height: 1.7; }

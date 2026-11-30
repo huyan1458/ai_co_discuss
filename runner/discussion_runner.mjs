@@ -15,6 +15,7 @@ import { access_levels, PROJECT_ACCESS, READ_RULE } from './expert_prompts.mjs';
 import { validate_scheduler } from './scheduler.mjs';
 import { bind_room_workflow } from './workflows.mjs';
 import { site_fetch } from './entry_client.mjs';
+import { t } from './i18n.mjs';
 
 const POLL_MS = 2000;
 // A room's members work in its main project directory and at most this many extra ones.
@@ -82,7 +83,8 @@ export function validate_config(input, base_directory) {
     // `own` is set only when the service takes over a manual member: it keeps its own session's permissions.
     if (![...PROJECT_ACCESS, 'own'].includes(participant.project_access)) throw new Error('project_access 只能为 read、write、auto 或 full');
     if (participant.project_access !== 'own' && !access_levels(participant.adapter).includes(participant.project_access)) {
-      throw new Error(adapter_profile(participant.adapter)?.unsupported_hints?.[participant.project_access] || '该软件不支持此项目权限档位');
+      const hint = adapter_profile(participant.adapter)?.unsupported_hints?.[participant.project_access];
+      throw new Error(hint ? t(hint) : t('该软件不支持此项目权限档位'));
     }
     if (participant.cwd && !statSync(participant.cwd).isDirectory()) throw new Error('cwd 必须是已有本机目录');
     if (!api) validate_participant(participant);

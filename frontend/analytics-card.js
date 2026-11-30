@@ -5,7 +5,7 @@
  * Draws only aggregate numbers, the date range and the statistical scope: never member names, room titles, folder
  * names or message text.
  */
-import { format_ratio, inclusive_date_range } from "./analytics-state.js";
+import { format_ratio, format_report_range } from "./analytics-state.js";
 import { t } from "./i18n.js";
 
 const WIDTH = 750;
@@ -96,7 +96,7 @@ function paint(ctx, report, heading, scope_text, height) {
   ctx.textAlign = "right";
   ctx.fillStyle = COLORS.muted;
   ctx.font = `500 20px ${FONT}`;
-  ctx.fillText(`${heading} · ${inclusive_date_range(report.range?.from, report.range?.to)}`, WIDTH - PAD, y + 4);
+  ctx.fillText(`${heading} · ${format_report_range(report.range)}`, WIDTH - PAD, y + 4, INNER - 230);
   ctx.textAlign = "left";
   y += 92;
 

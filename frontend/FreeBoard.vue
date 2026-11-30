@@ -29,6 +29,8 @@ import ExternalMemberDialog from "./ExternalMemberDialog.vue";
 import { copy_seat_link, declined, external_of, external_tag, revoke_member } from "./external-members.js";
 import GuestPresence from "./GuestPresence.vue";
 import { member_protection, use_guest_state } from "./external-guests.js";
+import { room_attention } from "./moss.js";
+import { failure_dismissed, wait_ended } from "./room-seen.js";
 
 
 const { view, bridge, act, is_running } = inject("discussion");
@@ -236,10 +238,20 @@ const status = computed(() => {
     asked_rounds: halted.asked_rounds, detail: t('申请再给 {value1} 轮：{value2}。批准即发出暂存的派活；发新消息则重新开始', { value1: halted.asked_rounds, value2: halted.asked_reason }) };
   if (halted?.reason === "budget") return { tone: "warning", title: t('任务链已停'), continue_chain: latest_chain,
     detail: t('任务链轮数已用完。继续可增加轮数，并发出暂存的派活（如有）。发新消息则重新开始') };
-  if (halted) return { tone: "warning", title: t('任务链已停'), detail: t('派出的成员都失败了；发新消息即重新开始') };
+  if (halted) return { tone: "error", title: t('任务链已停'), detail: t('派出的成员都失败了；发新消息即重新开始') };
   if (!(free.value.members || []).length) return { tone: "neutral", title: t('暂无成员'), detail: t('在下方邀请 AI 加入') };
-  return { tone: "neutral", title: t('空闲'), detail: host.value
-    ? t('消息默认交给 {value1}；@ 其他成员让它们发言', { value1: bridge.display_name(host.value.name) }) : t('没有主持人：消息只作留言') };
+  const idle_detail = host.value
+    ? t('消息默认交给 {value1}；@ 其他成员让它们发言', { value1: bridge.display_name(host.value.name) }) : t('没有主持人：消息只作留言');
+  const entry = Object.hasOwn(room.value || {}, "attention")
+    ? room.value : (view.value.rooms || []).find((item) => item.id === room.value?.id) || room.value;
+  const own = entry && room_attention(entry, false);
+  if ((own?.kind === "awaiting" && !wait_ended(entry)) || own?.kind === "waiting_user") {
+    return { tone: "warning", title: own.label, detail: idle_detail };
+  }
+  if (own?.kind === "failed" && !failure_dismissed(entry)) {
+    return { tone: "error", title: t('执行失败'), detail: idle_detail };
+  }
+  return { tone: "neutral", title: t('空闲'), detail: idle_detail };
 });
 
 /** Requests on messages the user has not retracted or rewound; the rest no longer count as work. */

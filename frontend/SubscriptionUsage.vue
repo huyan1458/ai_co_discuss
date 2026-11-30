@@ -1,5 +1,6 @@
 <script setup>
 import { computed, inject, ref } from "vue";
+import { format_plan_label } from "../runner/adapters/profiles.mjs";
 import { t } from "./i18n.js";
 
 /**
@@ -57,7 +58,7 @@ const complete_weeks = (item) => item.weeks.filter((week) => week.complete).leng
       <article v-for="item in accounts" :key="`${item.account}|${item.group}`" class="subscription-card">
         <header>
           <strong>{{ item.label }}</strong>
-          <small v-if="item.plan" class="analytics-dim">{{ item.plan }}</small>
+          <small v-if="item.plan" class="analytics-dim">{{ format_plan_label(item.account, item.plan) }}</small>
           <span class="subscription-verdict" :class="item.verdict.tone && `is-${item.verdict.tone}`">{{ item.verdict === VERDICTS.insufficient && item.weeks_needed ? t("数据不足，还需要 {value1} 周", { value1: item.weeks_needed }) : item.verdict.label }}</span>
         </header>
         <!-- One bar per weekly window, oldest first; the line marks the plan's room at the chosen multiple. -->

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Unified entrypoint for the local service and the discussion website client. */
 import { spawnSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -157,10 +157,17 @@ Ctrl+C 停止服务
  * commands check the same again and also refuse an empty credential (runner/discuss.py `lockdown_access`). Throws.
  */
 export function lockdown_access_guard(args, env = process.env) {
-  if (env.CODISCUSS_TOOL_LOCKDOWN !== '1') return;
-  const refuse = () => { throw new Error(t('本次运行已收窄，只能使用本次任务绑定的凭据（DISCUSS_ACCESS_FILE），不能改用其他凭据文件、空凭据或 DISCUSS_ACCESS')); };
+  const lockdown = env.CODISCUSS_TOOL_LOCKDOWN === '1';
   const bound = env.DISCUSS_ACCESS_FILE || '';
-  if (env.DISCUSS_ACCESS || !bound) refuse();
+  if (!lockdown && !bound) return;
+  const refuse = () => { throw new Error(t('本次运行已收窄，只能使用本次任务绑定的凭据（DISCUSS_ACCESS_FILE），不能改用其他凭据文件、空凭据或 DISCUSS_ACCESS')); };
+  if ((lockdown && env.DISCUSS_ACCESS) || !bound) refuse();
+  try {
+    const parsed = JSON.parse(readFileSync(bound, 'utf8').replace(/^\uFEFF/, ''));
+    const valid = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      && (typeof parsed.token === 'string' && parsed.token || parsed.transport === 'external' && typeof parsed.record === 'string' && parsed.record.trim());
+    if (!valid) refuse();
+  } catch { refuse(); }
   const same = value => { try { return realpathSync(value) === realpathSync(bound); } catch { return false; } };
   args.forEach((arg, index) => {
     const [flag, inline] = arg.split(/=(.*)/s);
@@ -204,9 +211,9 @@ async function moss_window_guard(args) {
 /** Keep startup convenient while separating local service management from website operations. */
 async function main(args = process.argv.slice(2)) {
   const [command] = args;
+  if (['--help', '-h', 'help'].includes(command)) return process.stdout.write(HELP + '\n  ' + t('analytics  查看全房间协作统计') + '\n  ' + t('steward  查看、配置或请求MOSS') + '\n  ' + t('search  搜索单个或全部房间') + '\n');
   lockdown_access_guard(args);
   await moss_window_guard(args);
-  if (['--help', '-h', 'help'].includes(command)) return process.stdout.write(HELP + '\n  ' + t('analytics  查看全房间协作统计') + '\n  ' + t('steward  查看、配置或请求MOSS') + '\n  ' + t('search  搜索单个或全部房间') + '\n');
   if (command === 'service') return service_cli(args.slice(1));
   if (command === 'launch') {
     // A restricted run (子Task5 CONTRACT §5) may not read local files through launch commands.

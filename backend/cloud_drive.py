@@ -687,9 +687,109 @@ def upload(handler, connection, route):
     return handler.start_cloud_file_upload(connection, None, metadata)
 
 
+def recycled_folder_tree(connection, root, trash_root):
+    """Walk one recycled subtree with depth zero at its root."""
+    return connection.execute("""WITH RECURSIVE tree(id, depth) AS (
+        SELECT ?, 0 UNION ALL
+        SELECT f.id, tree.depth+1 FROM cloud_folders f JOIN tree ON f.parent_id=tree.id
+            WHERE f.trashed_at IS NOT NULL AND f.trash_root=?
+        ) SELECT id, depth FROM tree""", (root, trash_root)).fetchall()
+
+
+def folder_properties(connection, identifier, language="zh"):
+    """Summarize total bytes and item counts for one live, recycled or virtual cloud folder."""
+    from .server import LIVE_CLOUD_ATTACHMENTS, read_text
+
+    if identifier == TEMPORARY:
+        rooms = temporary_rooms(connection, language)
+        att_count, att_size = connection.execute(f"""SELECT COUNT(*), COALESCE(SUM(size), 0) FROM attachments
+            WHERE {LIVE_CLOUD_ATTACHMENTS} AND message_id IS NOT NULL AND stored_at IS NOT NULL""").fetchone()
+        cf_count, cf_size = connection.execute("""SELECT COUNT(*), COALESCE(SUM(size), 0) FROM cloud_files
+            WHERE purpose!='keep' AND stored_at IS NOT NULL AND cleared_at IS NULL AND trashed_at IS NULL""").fetchone()
+        return {"id": TEMPORARY, "name": read_text(Text("临时文件"), language), "size": att_size + cf_size,
+                "files": att_count + cf_count, "folders": len(rooms), "created_at": None, "trashed_at": None}
+    if isinstance(identifier, str) and identifier.startswith(TEMPORARY_ROOM_PREFIX):
+        suffix = identifier[len(TEMPORARY_ROOM_PREFIX):]
+        room_id = None if suffix == ORPHANED else suffix
+        room = connection.execute("SELECT title FROM rooms WHERE id=?", (room_id,)).fetchone() if room_id else None
+        att_count, att_size = connection.execute(f"""SELECT COUNT(*), COALESCE(SUM(size), 0) FROM attachments
+            WHERE {LIVE_CLOUD_ATTACHMENTS} AND message_id IS NOT NULL AND stored_at IS NOT NULL AND room_id IS ?""",
+            (room_id,)).fetchone()
+        cf_count, cf_size = connection.execute("""SELECT COUNT(*), COALESCE(SUM(size), 0) FROM cloud_files
+            WHERE purpose!='keep' AND stored_at IS NOT NULL AND cleared_at IS NULL AND trashed_at IS NULL
+            AND room_id IS ?""", (room_id,)).fetchone()
+        if not (att_count + cf_count):
+            raise LookupError(Text("找不到云盘文件夹 {id}", id=identifier))
+        name = room["title"] if room else read_text(Text("已销毁的房间"), language)
+        return {"id": identifier, "name": name, "size": att_size + cf_size,
+                "files": att_count + cf_count, "folders": 0, "created_at": None, "trashed_at": None}
+    row = connection.execute("SELECT * FROM cloud_folders WHERE id=?", (record_id(identifier),)).fetchone()
+    if row is None:
+        raise LookupError(Text("找不到云盘文件夹 {id}", id=identifier))
+    if row["trashed_at"] is None:
+        tree_ids = [item["id"] for item in folder_tree(connection, row["id"])]
+        marks = ",".join("?" * len(tree_ids))
+        count, size = connection.execute(f"""SELECT COUNT(*), COALESCE(SUM(size), 0) FROM cloud_files
+            WHERE folder_id IN ({marks}) AND cleared_at IS NULL AND trashed_at IS NULL
+            AND stored_at IS NOT NULL AND purpose='keep'""", tree_ids).fetchone()
+    else:
+        tree_ids = [item["id"] for item in recycled_folder_tree(connection, row["id"], row["trash_root"])]
+        marks = ",".join("?" * len(tree_ids))
+        count, size = connection.execute(f"""SELECT COUNT(*), COALESCE(SUM(size), 0) FROM cloud_files
+            WHERE folder_id IN ({marks}) AND cleared_at IS NULL AND trash_root=?""",
+            [*tree_ids, row["trash_root"]]).fetchone()
+    return {"id": row["id"], "name": row["name"], "size": size, "files": count, "folders": len(tree_ids) - 1,
+            "created_at": row["created_at"], "trashed_at": row["trashed_at"]}
+
+
+def file_properties(connection, identifier):
+    """Look up size and timestamps for one cloud file or stored object attachment."""
+    from .server import LIVE_CLOUD_ATTACHMENTS
+
+    ident = record_id(identifier)
+    row = connection.execute("SELECT * FROM cloud_files WHERE id=? AND cleared_at IS NULL", (ident,)).fetchone()
+    if row is not None:
+        return {"id": row["id"], "name": row["file_name"], "size": row["size"], "files": 1, "folders": 0,
+                "created_at": row["created_at"], "expires_at": row["expires_at"], "trashed_at": row["trashed_at"]}
+    att = connection.execute(f"SELECT * FROM attachments WHERE id=? AND {LIVE_CLOUD_ATTACHMENTS}", (ident,)).fetchone()
+    if att is None:
+        raise LookupError(Text("找不到可操作的云盘文件 {id}", id=ident))
+    return {"id": att["id"], "name": att["file_name"], "size": att["size"], "files": 1, "folders": 0,
+            "created_at": att["created_at"], "expires_at": att["expires_at"], "trashed_at": None}
+
+
+def properties(connection, payload, language="zh"):
+    """Return recursive size and item counts for one or more cloud folders or files."""
+    raw_files = payload.get("ids", [])
+    raw_folders = payload.get("folder_ids", [])
+    if (not isinstance(raw_files, list) or not isinstance(raw_folders, list)
+            or not 0 < len(raw_files) + len(raw_folders) <= MAX_BATCH):
+        raise ValueError(Text("每次云盘操作须选择 1 至 {limit} 项", limit=MAX_BATCH))
+    if any(not isinstance(item, str) for item in raw_folders):
+        raise ValueError(Text("附件编号无效"))
+    file_ids = list(dict.fromkeys(record_id(item) for item in raw_files))
+    folder_ids = list(dict.fromkeys(raw_folders))
+    if len(folder_ids) == 1 and not file_ids:
+        return {"kind": "directory", **folder_properties(connection, folder_ids[0], language)}
+    if len(file_ids) == 1 and not folder_ids:
+        return {"kind": "file", **file_properties(connection, file_ids[0])}
+    total_size = total_files = total_folders = 0
+    for fid in folder_ids:
+        info = folder_properties(connection, fid, language)
+        total_size += info["size"]
+        total_files += info["files"]
+        total_folders += 1 + info["folders"]
+    for fid in file_ids:
+        info = file_properties(connection, fid)
+        total_size += info["size"]
+        total_files += 1
+    return {"kind": "multiple", "count": len(file_ids) + len(folder_ids),
+            "size": total_size, "files": total_files, "folders": total_folders}
+
+
 def handle(handler, connection, route, method):
     """Dispatch the account-only drive routes while leaving shares on their existing handler."""
-    from .server import get_cloud_file, stored_object_download
+    from .server import get_cloud_file, sign_cloud_file_download, stored_object_download
 
     handler.require_cloud_account(connection)
     database = handler.server.database
@@ -699,15 +799,18 @@ def handle(handler, connection, route, method):
         return thumbnail(handler, connection, method, route[0])
     if method == "GET" and len(route) == 2 and route[1] == "content":
         identifier = record_id(route[0])
+        download = handler.request_params.get("download") == "1"
         row = connection.execute("SELECT * FROM attachments WHERE id=? AND storage='object' AND object_name IS NOT NULL",
                                  (identifier,)).fetchone()
-        return handler.respond_cloud_link(stored_object_download(database, row if row is not None
-                                                                 else get_cloud_file(connection, identifier),
-                                                                 handler.request_params.get("download") == "1"))
+        link = (stored_object_download(database, row, download) if row is not None
+                else sign_cloud_file_download(connection, database, get_cloud_file(connection, identifier), download))
+        return handler.respond_cloud_link(link)
     if method != "POST":
         raise LookupError(Text("地址不存在"))
     if route == ["upload"] or len(route) == 2 and route[1] == "complete":
         return upload(handler, connection, route)
+    if route == ["properties"]:
+        return handler.respond(properties(connection, handler.read_payload(), handler.headers.get("Accept-Language")))
     payload = ({} if route == ["trash", "empty"] and not int(handler.headers.get("Content-Length", "0"))
                else handler.read_payload())
     begin_write(connection)

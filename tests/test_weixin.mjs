@@ -12,6 +12,7 @@ const ACCOUNT = { account_id: 'bot@im.bot', owner_id: 'owner@im.wechat', token: 
 function fixture(t, updates = []) {
   const home = mkdtempSync(join(tmpdir(), 'codiscuss-weixin-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ channel_locale: 'zh-CN' }));
   mkdirSync(join(home, 'weixin'));
   writeFileSync(join(home, 'weixin', 'account.json'), JSON.stringify(ACCOUNT));
   const sent = [];

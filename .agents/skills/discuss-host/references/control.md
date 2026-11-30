@@ -32,7 +32,7 @@
 
 ## 调整成员与推进
 
-`invite` 只用本机已配置的软件（项目权限默认只读，返回的新成员本次执行里就能点名）；`away` / `remove` / `back`、`access`、`label`（`--label` 改显示名，`--description` 改分工描述）调整成员。`order`、`discussion`、`goal` 都先不带参数读取状态和 `revision`，再带 `--revision` 提交；讨论上限与 Goal 预算用房主默认值，你不能改。Goal 只在任务需要房间空闲时持续推进、且目标和完成标准明确时开。
+`invite` 只用本机已配置的软件（项目权限默认只读，同平台可重复邀请，返回的新成员本次执行里就能点名）；换职责时新邀成员，不改已有成员的 `model`（会续接原会话，混入上下文并使缓存失效）。`away` / `remove` / `back`、`access`、`label`（`--label` 改显示名，`--description` 改分工描述）调整成员。`order`、`discussion`、`goal` 都先不带参数读取状态和 `revision`，再带 `--revision` 提交；讨论上限与 Goal 预算用房主默认值，你不能改。Goal 只在任务需要房间空闲时持续推进、且目标和完成标准明确时开。
 
 ### 按需配置权限
 

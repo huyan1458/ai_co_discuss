@@ -5,6 +5,7 @@
  * through the relay the same way.
  */
 import { reactive } from "vue";
+import { create_latest_guard } from "./latest-guard.js";
 import { locale, t } from "./i18n.js";
 
 export const sites_state = reactive({
@@ -19,35 +20,62 @@ export const sites_state = reactive({
   dialog: null,
 });
 
-// Reads in flight by room, and the newest message each must cover: the answers of a room mount together and ask once.
+// Answer cards share an in-flight read. A newer message may need a follow-up read.
 const reading = new Map();
-const wanted = new Map();
+const room_reads = create_latest_guard();
+const all_reads = create_latest_guard();
+let all_reading = null;
 const access_token = (room_id) => localStorage.getItem(`discuss-access:${room_id}`) || "";
 
 /** Read a room's sites and staged directories again when `message_id` is newer than the last read covered. */
-export function load_room_sites(bridge, room_id, message_id = 0) {
+export async function load_room_sites(bridge, room_id, message_id = 0) {
   const known = sites_state.rooms[room_id];
-  if (known && known.read_for >= message_id) return Promise.resolve(known);
-  wanted.set(room_id, Math.max(message_id, wanted.get(room_id) || 0));
-  if (reading.has(room_id)) return reading.get(room_id);
+  if (known && known.read_for >= message_id) return known;
+  const preceding = reading.get(room_id);
+  if (preceding) {
+    preceding.wanted = Math.max(message_id, preceding.wanted);
+    await preceding.promise;
+    if (message_id > preceding.read_for) return load_room_sites(bridge, room_id, preceding.wanted);
+    return sites_state.rooms[room_id];
+  }
+  const token = room_reads.next(room_id);
   const promise = bridge.request(`/api/rooms/${encodeURIComponent(room_id)}/sites`)
-    .then((result) => { sites_state.rooms[room_id] = { sites: result.sites || [], stages: result.stages || [], read_for: wanted.get(room_id) || 0 }; return sites_state.rooms[room_id]; })
-    // Not asked again for the same messages: a site that cannot answer (a share page, an older computer) stays quiet.
-    .catch(() => (sites_state.rooms[room_id] = { sites: known?.sites || [], stages: known?.stages || [], read_for: wanted.get(room_id) || 0 }))
-    .finally(() => { reading.delete(room_id); wanted.delete(room_id); });
-  reading.set(room_id, promise);
-  return promise;
+    .then((result) => {
+      if (room_reads.is_current(token, room_id)) {
+        sites_state.rooms[room_id] = { sites: result.sites || [], stages: result.stages || [], read_for: message_id };
+      }
+    })
+    .catch(() => { /* An unsuccessful read covers no messages. */ })
+    .finally(() => { if (reading.get(room_id)?.promise === promise) reading.delete(room_id); });
+  reading.set(room_id, { promise, read_for: message_id, wanted: message_id });
+  await promise;
+  return sites_state.rooms[room_id];
 }
 
 /** Read every published site, for the "published" list. */
-export async function load_all_sites(bridge) {
-  try { sites_state.all = (await bridge.request("/api/sites")).sites || []; } catch { /* Keep what was shown. */ }
-  return sites_state.all;
+export function load_all_sites(bridge) {
+  if (all_reading) return all_reading;
+  const token = all_reads.next();
+  const promise = bridge.request("/api/sites").then((result) => {
+    if (all_reads.is_current(token)) sites_state.all = result.sites || [];
+  }).catch(() => { /* Keep what was shown. */ }).finally(() => {
+    if (all_reading === promise) all_reading = null;
+  }).then(() => sites_state.all);
+  all_reading = promise;
+  return promise;
 }
 
 async function refresh(bridge, room_id) {
-  if (room_id && sites_state.rooms[room_id]) sites_state.rooms[room_id].read_for = -1;
-  await Promise.all([room_id ? load_room_sites(bridge, room_id) : null, sites_state.all ? load_all_sites(bridge) : null]);
+  const boundary = room_id ? Math.max(0, sites_state.rooms[room_id]?.read_for ?? 0, reading.get(room_id)?.wanted ?? 0) : 0;
+  if (room_id) {
+    room_reads.invalidate(room_id);
+    reading.delete(room_id);
+    if (sites_state.rooms[room_id]) sites_state.rooms[room_id].read_for = -1;
+  }
+  const refresh_all = sites_state.all !== null || Boolean(all_reading);
+  all_reads.invalidate();
+  all_reading = null;
+  await Promise.all([room_id ? load_room_sites(bridge, room_id, boundary) : null, refresh_all ? load_all_sites(bridge) : null]);
 }
 
 /** An expired share link or site is kept until the operator purges it, and renewing brings it back. */
@@ -65,17 +93,84 @@ export async function site_command(bridge, action, room_id, payload) {
   finally { await refresh(bridge, room_id); }
 }
 
+/** Compare canonical relative directories, including older records with backslashes or a trailing slash. */
+function site_directory_key(directory) {
+  return typeof directory === "string" && directory
+    ? directory.replaceAll("\\", "/").split("/").filter(part => part && part !== ".").join("/")
+    : null;
+}
+
+/** Pending sources for this answer, separate from the published website cards. */
+export function answer_stages(record, message) {
+  const matches = item => item.message_id === message.id
+    || Boolean(message.execution_id && item.execution_id === message.execution_id);
+  const sites = (record?.sites || []).filter(matches);
+  const stages = record?.stages || [];
+  const candidates = stages.filter(matches);
+  const directory_counts = new Map();
+  for (const stage of candidates) {
+    if (stage.site_id) continue;
+    const key = site_directory_key(stage.directory);
+    if (key !== null) directory_counts.set(key, (directory_counts.get(key) || 0) + 1);
+  }
+  const published = new Set(sites.map(site => site.site_id));
+  const bound = new Set(stages.filter(stage => stage.site_id).map(stage => stage.site_id));
+  const direct = new Set(sites.filter(site => !bound.has(site.site_id))
+    .map(site => site_directory_key(site.directory)).filter(key => key !== null));
+  return candidates.filter(stage => {
+    if (stage.site_id) return !published.has(stage.site_id);
+    const key = site_directory_key(stage.directory);
+    return !direct.has(key) || directory_counts.get(key) !== 1;
+  });
+}
+
+/** Old servers may supply a guessed entry even though the manifest has no recorded location. */
+export function legacy_stage_entry(stage) {
+  return Boolean(stage?.legacy_entry || stage?.files?.some(file => file?.path === "index.html" && !Object.hasOwn(file, "entry")));
+}
+
+/** Stable identity for a card as stage metadata arrives. */
+export const answer_file_key = file => file.stage && !file.path ? file.stage.stage_id : JSON.stringify([file.root, file.path]);
+
+/** Keep the delivered file's position while adding the matching stage's details. */
+export function merge_answer_files(files, stages) {
+  if (!stages.length) return files;
+  const cards = new Map(files.map(file => [answer_file_key(file), file]));
+  for (const stage of stages) {
+    const entry = legacy_stage_entry(stage) ? null : stage.entry;
+    const key = entry ? answer_file_key(entry) : stage.stage_id;
+    if (cards.get(key)?.stage) continue;
+    const file = cards.get(key);
+    cards.set(key, { ...file, ...entry, stage,
+      name: entry?.path.split("/").at(-1) || stage.title || stage.directory,
+      html_kind: file?.html_kind === "multi" ? "multi" : entry?.html_kind || (stage.kind === "file" ? "single" : "multi") });
+  }
+  return [...cards.values()];
+}
+
+/** Build preflight input without scanning a whole project root from an answer card. */
+export function deploy_source(file) {
+  if (file.html_kind !== "multi") return { path: file.path, root: file.root };
+  const slash = file.path.lastIndexOf("/");
+  if (slash < 0) throw new Error(t("请把多文件 HTML 和资源放在独立子目录，再部署为网站"));
+  return { dir: file.path.slice(0, slash), root: file.root, entry_name: file.path.slice(slash + 1) };
+}
+
 /**
  * Open the deploy dialog for a project file (`{ path, root }`) the answer delivered, or for a directory a member staged
  * (`stage`). A file is checked first (`site-stage`), so the owner sees what goes public before confirming.
  */
 export async function open_deploy(bridge, { room_id, message_id, execution_id, member = "", file = null, stage = null }) {
+  if (legacy_stage_entry(stage)) {
+    bridge.notify("warning", t("旧待部署记录缺少目录归属，请重新登记后再预览或部署"));
+    return;
+  }
   sites_state.dialog = { phase: stage ? "confirm" : "checking", room_id, message_id, execution_id, member, stage, site: null, error: "", files: [], exclude: [] };
   if (stage) return;
   const dialog = sites_state.dialog;
   try {
     // A preview: it stays on this computer, so only a confirmed deploy leaves a card under the answer.
-    dialog.stage = await site_command(bridge, "stage", room_id, { path: file.path, root: file.root, message_id, execution_id, member, preview: true });
+    dialog.stage = await site_command(bridge, "stage", room_id, { ...deploy_source(file), message_id, execution_id, member, preview: true });
     dialog.phase = "confirm";
   } catch (error) { Object.assign(dialog, { phase: "error", error: error.message, files: error.files || [] }); }
 }

@@ -4,7 +4,7 @@
  * system_prompt, even an empty one, replaces its preset. They add guidance and never widen permissions.
  */
 // Plain data with no imports of its own, so this module stays loadable by the web page.
-import { adapter_profile } from './adapters/profiles.mjs';
+import { adapter_capabilities, adapter_profile } from './adapters/profiles.mjs';
 
 export const MAX_EXPERT_PROMPT = 4000;
 
@@ -73,6 +73,7 @@ export function system_text(profile, layers = {}, platform = '', platform_label 
  * automatic approval) and 全放开 (no approval or sandbox). A manual member the service took over is `own`.
  */
 export const PROJECT_ACCESS = ['read', 'write', 'auto', 'full'];
+const t = text => text;
 
 const ACCESS_LABELS = { read: '只读', write: '可写', auto: '自动', full: '全放开' };
 
@@ -89,7 +90,7 @@ export function access_levels(adapter) {
 export function access_options(adapter, full_only_hint = '') {
   const levels = access_levels(adapter), profile = adapter_profile(adapter);
   return PROJECT_ACCESS.map(value => {
-    if (!levels.includes(value)) return { value, label: ACCESS_LABELS[value], hint: profile?.unsupported_hints?.[value] || '该软件不支持此档位', disabled: true };
+    if (!levels.includes(value)) return { value, label: ACCESS_LABELS[value], hint: profile?.unsupported_hints?.[value] || t('该软件不支持此档位'), disabled: true };
     if (full_only_hint && value !== 'full') return { value, label: ACCESS_LABELS[value], hint: full_only_hint, disabled: true };
     return { value, label: ACCESS_LABELS[value], hint: profile?.access_hints?.[value] || '' };
   });
@@ -134,9 +135,9 @@ export function restart_resume_prompt(execution_id, cause = 'restart') {
  * execution, oldest first, each with what to change, and how many corrections are left.
  */
 export function refusal_retry_prompt(execution_id, refusals, attempt = 1) {
-  const listed = refusals.map((item, index) => `${index + 1}. 命令「${item.command}」被拒：${item.hint}`).join('\n');
+  const listed = refusals.map((item, index) => `${index + 1}. 操作「${item.command}」被拒：${item.hint}`).join('\n');
   const left = MAX_REFUSAL_RETRIES - attempt;
-  return `你在这次房间任务（执行 #${execution_id}，仍在进行）里的命令被本机安全规则拒绝，回答还没有提交（第 ${attempt} 次提醒，`
+  return `你在这次房间任务（执行 #${execution_id}，仍在进行）里的操作被本机权限规则拒绝，回答还没有提交（第 ${attempt} 次提醒，`
     + `${left ? `之后还有 ${left} 次改正机会` : '这是最后一次改正机会'}）：\n\n${listed}\n\n`
     + '按上面改正后接着完成，已经做完的部分不必重做，最后提交这次执行的回答。';
 }
@@ -162,13 +163,13 @@ export function external_task_text({ name, messages, requests = [], cli, access_
 }
 
 /**
- * Whether a member may run commands beyond the codiscuss subcommands: every level but 只读, and 可写 only with a project
- * (its own, or one of the room's directories it may write, `extra_directories`). A taken-over manual member (`own`)
- * keeps its own session's permissions, so the room's limits do not apply.
+ * Whether a member may run commands beyond the codiscuss subcommands. 可写 needs a command sandbox and a writable
+ * project (its own or a writable extra directory). A taken-over manual member (`own`) keeps its session's permissions.
  */
 export function runs_commands(config, extra_directories = []) {
   const access = config.project_access;
   return ['own', 'auto', 'full'].includes(access) || (access === 'write'
+    && Boolean(adapter_capabilities(config.adapter).sandbox_commands)
     && Boolean(config.cwd || config.workdir || extra_directories.some(item => item.access === 'write')));
 }
 
@@ -180,10 +181,16 @@ export function project_rule(profile, purpose, extra_directories = []) {
   if (profile.project_access === 'own') return '项目文件与命令权限沿用你自己会话的软件设置。';
   if (profile.project_access === 'auto') return `由软件自动审批：可${purpose}修改项目文件并运行所需命令；被沙箱或审批拦下时按软件方式申请放行（Codex 申请提权），仍被拒绝就在回答中说明。`;
   if (profile.project_access === 'full') return `已跳过软件审批与沙箱，可${purpose}修改文件并运行所需命令。`;
-  if (!profile.cwd && extra_directories.length) return runs_commands(profile, extra_directories)
-    ? `用户允许${purpose}修改项目文件并运行所需命令。` : '项目文件只读，不修改。';
+  const writable_extra = extra_directories.some(item => item.access === 'write');
+  if (!profile.cwd && extra_directories.length) {
+    if (!writable_extra && profile.project_access !== 'write') return '项目文件只读，不修改。';
+    return runs_commands(profile, extra_directories)
+      ? `用户允许${purpose}修改可写项目文件并运行所需命令。` : `用户允许${purpose}修改可写项目文件。`;
+  }
   if (!profile.cwd) return '未指定项目目录。';
-  return profile.project_access === 'write' ? `用户允许${purpose}修改 cwd 中的项目文件并运行所需命令。` : 'cwd 中的项目文件只读，不修改。';
+  if (profile.project_access === 'write') return runs_commands(profile, extra_directories)
+    ? `用户允许${purpose}修改 cwd 中的项目文件并运行所需命令。` : `用户允许${purpose}修改 cwd 中的项目文件。`;
+  return writable_extra ? 'cwd 中的主项目文件只读，不修改；可修改 access 为 write 的额外目录。' : 'cwd 中的项目文件只读，不修改。';
 }
 
 /** The fixed rules one software needs in every task, from its adapter profile; no member prompt can drop them. */

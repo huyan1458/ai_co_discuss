@@ -3,7 +3,7 @@
  * The guest's message tab: the room's messages (API.md §3 G/messages), earlier pages on demand, new ones by polling,
  * and the one thing a guest may write: a message naming members, which the guest may withdraw until it is handled.
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef } from "vue";
 import { render_markdown } from "../markdown.mjs";
 import { ENTER_SENDS } from "../enter-sends.js";
 import { t } from "../i18n.js";
@@ -21,12 +21,16 @@ const text = ref("");
 const outgoing = ref([]);
 const list = ref(null);
 const KIND_LABELS = { owner: t("房主"), member: t("成员"), guest: t("外部用户"), system: t("系统") };
-let timer = 0, alive = true;
+let timer = 0, active = false, generation = 0;
+const withdrawn_ids = new Set();
 
 const last_id = () => items.value.at(-1)?.id || 0;
 function merge(incoming) {
   const by_id = new Map(items.value.map((item) => [item.id, item]));
-  for (const item of incoming) by_id.set(item.id, item);
+  for (const item of incoming) {
+    if (item.withdrawn) withdrawn_ids.add(item.id);
+    if (!withdrawn_ids.has(item.id) || item.withdrawn) by_id.set(item.id, item);
+  }
   items.value = [...by_id.values()].sort((left, right) => left.id - right.id);
 }
 const near_bottom = () => !list.value || list.value.scrollHeight - list.value.scrollTop - list.value.clientHeight < 80;
@@ -34,11 +38,13 @@ async function to_bottom() { await nextTick(); if (list.value) list.value.scroll
 
 async function poll() {
   clearTimeout(timer);
-  if (!alive || props.visit.ended()) return;
+  const asked = generation;
+  const current = () => active && asked === generation && !props.visit.ended();
+  if (!current()) return;
   try {
     const follow = near_bottom();
     const data = await props.visit.request("GET", "/messages", { query: last_id() ? { after: last_id(), limit: PAGE } : { limit: PAGE } });
-    if (!alive || props.visit.ended()) return;
+    if (!current()) return;
     if (!last_id()) has_more.value = data.has_more;
     merge(data.items || []);
     if (follow && data.items?.length) to_bottom();
@@ -46,13 +52,13 @@ async function poll() {
     const open = items.value.find((item) => item.can_withdraw && !item.withdrawn);
     if (open) {
       const fresh = await props.visit.request("GET", "/messages", { query: { after: open.id - 1, limit: PAGE } });
-      if (!alive || props.visit.ended()) return;
+      if (!current()) return;
       merge(fresh.items || []);
     }
     const runs = await props.visit.request("GET", "/executions", { query: { limit: WORKING_LIMIT } });
-    if (alive && !props.visit.ended()) working.value = [...new Set((runs.items || []).filter((item) => LIVE.includes(item.status)).map((item) => item.member_label))];
+    if (current()) working.value = [...new Set((runs.items || []).filter((item) => LIVE.includes(item.status)).map((item) => item.member_label))];
   } catch { /* Offline is shown by the page; the next poll retries. */ }
-  if (alive) timer = setTimeout(poll, POLL_MS);
+  if (current()) timer = setTimeout(poll, POLL_MS);
 }
 async function load_earlier() {
   if (loading_earlier.value || !items.value.length) return;
@@ -64,12 +70,25 @@ async function load_earlier() {
     merge(data.items || []);
   } catch { /* Shown by the page. */ } finally { loading_earlier.value = false; }
 }
-async function read_members() {
-  try { const room = await props.visit.request("GET", "/room"); if (alive) members.value = (room.members || []).filter((member) => member.status === "active"); }
-  catch { /* The picker stays empty; typing @name still works for the backend's own matching. */ }
+async function read_members(asked) {
+  try {
+    const room = await props.visit.request("GET", "/room");
+    if (active && asked === generation && !props.visit.ended()) members.value = (room.members || []).filter((member) => member.status === "active");
+  } catch { /* Keep the last picker options. */ }
 }
-onMounted(async () => { await Promise.all([poll(), read_members()]); to_bottom(); });
-onBeforeUnmount(() => { alive = false; clearTimeout(timer); });
+function pause() {
+  active = false;
+  generation++;
+  clearTimeout(timer);
+}
+onActivated(() => {
+  active = true;
+  generation++;
+  poll();
+  read_members(generation);
+});
+onDeactivated(pause);
+onBeforeUnmount(pause);
 
 /** Insert "@名称 " at the end of the draft. */
 function mention(member) {

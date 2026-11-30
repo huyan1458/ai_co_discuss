@@ -29,10 +29,23 @@ export function html_document(text, extra = "") {
  * most ATTACHMENT_TEXT_LIMIT; a larger HTML file is already downloaded whole, so its full text is returned as `page`
  * for rendering and opening in a new tab.
  */
-export async function read_attachment(attachment, html = false) {
-  const response = await fetch(attachment.url);
-  if (!response.ok) throw new Error(t('附件读取失败（{value1}）', { value1: response.status }));
-  const blob = await response.blob();
+/** Retry a failed cross-origin attachment read once over the bounded relay, before parsing its bytes. */
+export async function read_preview_bytes(url, read, relay_fallback = null) {
+  const receive = async address => {
+    const response = await fetch(address);
+    if (!response.ok) throw new Error(t('文件读取失败（{value1}）', { value1: response.status }));
+    return read(response);
+  };
+  try {
+    return await receive(url);
+  } catch (error) {
+    if (!relay_fallback) throw error;
+    return receive(await relay_fallback());
+  }
+}
+
+export async function read_attachment(attachment, html = false, relay_fallback = null) {
+  const blob = await read_preview_bytes(attachment.url, response => response.blob(), relay_fallback);
   const truncated = blob.size > ATTACHMENT_TEXT_LIMIT;
   const text = new TextDecoder("utf-8").decode(await (truncated ? blob.slice(0, ATTACHMENT_TEXT_LIMIT) : blob).arrayBuffer());
   const page = truncated && html ? { text: new TextDecoder("utf-8").decode(await blob.arrayBuffer()) } : null;
@@ -212,6 +225,8 @@ async function read_saved_listings(directory) {
     keys.forEach((key, index) => { if (!listings.has(key)) listings.set(key, values[index]); });
   } catch { /* Starts empty. */ }
 }
+
+export const folder_listing_scope = (scope, directory) => `scope:${JSON.stringify([scope, directory])}`;
 
 export const folder_listings = {
   get: (key) => listings.get(key),

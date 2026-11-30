@@ -53,7 +53,7 @@ function choose(adapter) {
       <div class="steward-software-name"><UAvatar :src="chosen.icon" :text="chosen.initials" size="sm" class="channel-avatar" :class="chosen.style" /><strong>{{ chosen.name }}</strong>
         <small v-if="!value.adapter && fallback" class="steward-software-follow">{{ t("跟主理人相同") }}</small></div>
       <!-- The expert card's own model list, refresh and strength (#15717): one way to choose a model across the site. -->
-      <ModelEffortPicker v-if="platform" :key="current" :name="platform" :profile="profile" portable
+      <ModelEffortPicker v-if="platform" :key="current" :name="platform" :profile="profile" portable hide-speed
         @model="emit('update', { model: $event === '__default__' ? '' : String($event || '').trim(), effort: '' })"
         @effort="emit('update', { effort: $event })" @reset="emit('update', { model: '', effort: '' })" />
     </div>

@@ -6,6 +6,7 @@ import TopicPanel from "./TopicPanel.vue";
 import WorkspaceDialogs from "./WorkspaceDialogs.vue";
 import { active_transfers, resume_transfers } from "./transfers.js";
 import ShareDialog from "./ShareDialog.vue";
+import SiteDeployDialog from "./SiteDeployDialog.vue";
 import ChannelSidebar from "./ChannelSidebar.vue";
 import FreeBoard from "./FreeBoard.vue";
 import TopicCard from "./TopicCard.vue";
@@ -15,8 +16,8 @@ import StewardSettings from "./StewardSettings.vue";
 import MossRail from "./MossRail.vue";
 import MossWindowList, { preload_moss_windows } from "./MossWindowList.vue";
 import WorkflowOverview from "./WorkflowOverview.vue";
-import { is_moss_room, moss_avatar, moss_running, room_attention } from "./moss.js";
-import { failure_dismissed } from "./room-seen.js";
+import { is_moss_room, moss_avatar, moss_running, room_attention, use_moss_scope } from "./moss.js";
+import { failure_dismissed, wait_ended } from "./room-seen.js";
 import ExecutionTimeline from "./ExecutionTimeline.vue";
 import EventLog from "./EventLog.vue";
 import ProjectFiles from "./ProjectFiles.vue";
@@ -66,7 +67,14 @@ const created_label = computed(() => {
   const date = new Date(room.value?.created_at || "");
   if (Number.isNaN(date.getTime())) return "";
   const options = date.getFullYear() === new Date().getFullYear() ? { month: "long", day: "numeric" } : { year: "numeric", month: "long", day: "numeric" };
-  return t("创建于 {date}", { date: date.toLocaleDateString(locale, options) });
+  return t("创建于 {date}", { date: date.toLocaleString(locale, { ...options, hour: "2-digit", minute: "2-digit", hour12: false }) });
+});
+// Minutes the room was busy (union of member executions; idle and waiting excluded), from the room view.
+const busy_label = computed(() => {
+  const seconds = room.value?.busy_seconds;
+  if (typeof seconds !== "number") return "";
+  const minutes = Math.ceil(seconds / 60);
+  return minutes >= 60 ? t("已执行 {hours} 小时 {minutes} 分", { hours: Math.floor(minutes / 60), minutes: minutes % 60 }) : t("已执行 {minutes} 分", { minutes });
 });
 // The 执行 channel shows the execution waterfall or the room event log.
 const TIMELINE_VIEWS = [{ value: "waterfall", label: t("瀑布") }, { value: "events", label: t("事件") }];
@@ -77,6 +85,8 @@ const steward_setup = ref(false);
 const steward_setup_window = ref("");
 // MOSS's three windows (§12.1) are all MOSS pages: 主理人, the private chat every channel comes into, and one per group.
 const steward_room = computed(() => is_moss_room(room.value) && !room.value.archived);
+// Register MOSS's connection scope before preloading so opening MOSS does not wipe its own preloaded snapshots.
+use_moss_scope(view);
 // The window list's cards are read before MOSS is first opened, so it does not open on placeholders (#17304).
 const moss_rooms = computed(() => share.value ? [] : view.value.rooms.filter((item) => is_moss_room(item) && !item.archived));
 watch(() => moss_rooms.value.map((item) => `${item.id}:${item.latest_id}`).join(","), (key) => { if (key) preload_moss_windows(bridge, moss_rooms.value); }, { immediate: true });
@@ -168,31 +178,36 @@ const nav_docked = computed(() => rail_inline.value && !nav_collapsed.value);
 // The rail and channel tools stay in place without a room so the layout never jumps; room-only controls are disabled.
 // A file preview docked beside the messages takes the rail's place until it closes; the rail's own setting is kept.
 const show_rail = computed(() => (invited_page.value || !workflow_page.value && !analytics_page.value && !steward_setup.value && view.value.tab === "discussion") && !rail_collapsed.value && !file_preview.dock_width);
-const reserve_rail = computed(() => show_rail.value || (!middle_page.value && Boolean(room.value) && !rail_collapsed.value && !file_preview.dock_width));
 const message_tools = computed(() => Boolean(room.value) && view.value.tab === "discussion");
 const rail_toggles = computed(() => rail_inline.value && !file_preview.dock_width);
 const info_label = computed(() => rail_toggles.value && (invited_page.value || view.value.tab === "discussion") ? (rail_collapsed.value ? t("展开房间概览") : t("收起房间概览")) : steward_room.value ? t("派出的工作") : t("讨论进度"));
 const LIVE_EXECUTION = ["dispatched", "started"];
 const STATUS_AVATARS = 4;
-/** Who is working right now, always shown in the title bar; same rule as the rail's 处理中. */
+/** Who is working right now, or why the idle room wants the user; lamp colour always matches the label. */
 const work_status = computed(() => {
   // A room shown from its directory entry until its full view arrives: the entry says only whether anyone is working.
   if (room.value && !room.value.free && room.value.running) return { tone: "primary", text: t("执行中"), members: [], title: t("执行中") };
   const working = (room.value?.free?.members || []).filter(busy);
-  const state = (member) => member.execution?.stale ? t("执行失联") : LIVE_EXECUTION.includes(member.execution?.status) ? t("执行中") : t("待投递");
-  if (!working.length) return { tone: "neutral", text: t("空闲"), members: [], title: t("空闲") };
-  const tone = working.some((member) => member.execution?.stale) ? "error" : "primary";
+  const state = (member) => member.execution?.stale ? t("执行失联")
+    : member.pending && member.adopt_error && !LIVE_EXECUTION.includes(member.execution?.status) ? t("无法投递")
+    : LIVE_EXECUTION.includes(member.execution?.status) ? t("执行中") : t("待投递");
+  if (!working.length) {
+    const entry = room.value?.free && Object.hasOwn(room.value, "attention")
+      ? room.value : (view.value.rooms || []).find((item) => item.id === room.value?.id) || room.value;
+    const own = entry && room_attention(entry, false);
+    if ((own?.kind === "awaiting" && !wait_ended(entry)) || own?.kind === "waiting_user") {
+      return { tone: "warning", text: own.label, members: [], title: own.label };
+    }
+    if (own?.kind === "failed" && !failure_dismissed(entry)) {
+      return { tone: "error", text: t("执行失败"), members: [], title: t("执行失败") };
+    }
+    return { tone: "neutral", text: t("空闲"), members: [], title: t("空闲") };
+  }
+  const has_error = working.some((member) => member.execution?.stale
+    || (member.pending && member.adopt_error && !LIVE_EXECUTION.includes(member.execution?.status)));
+  const tone = has_error ? "error" : "primary";
   const text = working.length === 1 ? `${bridge.display_name(working[0].name)} ${state(working[0])}` : t("{count} 位执行中", { count: working.length });
   return { tone, text, members: working.slice(0, STATUS_AVATARS), title: working.map((member) => `${bridge.display_name(member.name)} ${state(member)}`).join("\n") };
-});
-// The header shows the open room's lamp as the room list does (Fable #16196): amber when it waits for the user, red when
-// its last run failed, otherwise the work status's own colour; the work status keeps the breathing while anyone runs.
-const header_lamp = computed(() => {
-  const entry = (view.value.rooms || []).find((item) => item.id === room.value?.id) || room.value;
-  const own = entry && room_attention(entry, false);
-  if (own?.kind === "awaiting" || own?.kind === "waiting_user") return "waiting";
-  if (own?.kind === "failed" && !failure_dismissed(entry)) return "failed";
-  return undefined;
 });
 /** Card kinds the transcript filter offers; ChannelDiscussion recognises each value. */
 const CARD_FILTERS = [
@@ -203,7 +218,7 @@ const CARD_FILTERS = [
   { value: "arrangement", label: t("主持人安排"), icon: "i-lucide-list-ordered" },
   { value: "changes", label: t("文件变化"), icon: "i-lucide-file-diff" },
 ];
-/** Transcript source filter: any checked source shows (host view, the user, @user, each member); the menu stays open while ticking. */
+/** Transcript source filter: any checked source shows (the user, host view, each member); the menu stays open while ticking. */
 const source_filter_items = computed(() => {
   const keep_open = (event) => event.preventDefault();
   const toggle_author = (name, checked) => act("filter", { authors: checked ? [...view.value.authors, name] : view.value.authors.filter((item) => item !== name) });
@@ -213,9 +228,8 @@ const source_filter_items = computed(() => {
     onUpdateChecked: (checked) => toggle_author(member.name, checked), onSelect: keep_open,
   }));
   const groups = [[
-    { type: "checkbox", label: t("主持人"), icon: "i-lucide-crown", checked: view.value.host_only, onUpdateChecked: (checked) => act("filter", { host: checked }), onSelect: keep_open },
     { type: "checkbox", label: t("用户"), icon: "i-lucide-user", checked: view.value.authors.includes("用户"), onUpdateChecked: (checked) => toggle_author("用户", checked), onSelect: keep_open },
-    { type: "checkbox", label: `@${bridge.display_name("用户")}`, icon: "i-lucide-at-sign", checked: view.value.mention_only, onUpdateChecked: (checked) => act("filter", { mention: checked }), onSelect: keep_open },
+    { type: "checkbox", label: t("主持人"), icon: "i-lucide-crown", checked: view.value.host_only, onUpdateChecked: (checked) => act("filter", { host: checked }), onSelect: keep_open },
   ]];
   // Phones have no search button in the title row (#17101): the find bar opens from here, above the filters.
   if (narrow.value) groups.unshift([{ label: t("搜索消息"), icon: "i-lucide-search", onSelect: () => find_bar.value?.open_bar() }]);
@@ -299,8 +313,8 @@ const project_directories = computed((previous) => {
 // On a share page only 消息 and 执行 hold the room; the other tabs open sample pages and are shown dimmed (user 2026-11-22).
 const tabs = computed(() => [
   { value: "discussion", label: t("消息"), icon: "i-lucide-messages-square" },
-  { value: "timeline", label: t("执行"), icon: "i-lucide-chart-gantt" },
   { value: "private", label: t("私聊"), icon: "i-lucide-message-square", ui: { linkLeadingIcon: "is-private-icon" } },
+  { value: "timeline", label: t("执行"), icon: "i-lucide-chart-gantt" },
   { value: "overview", label: t("房间"), icon: "i-lucide-sliders-horizontal" },
   // The file page's transfers still going show as a count on its tab, so they are seen from the other tabs too.
   { value: "files", label: t("文件"), icon: "i-lucide-files", title: project_directory.value || "", ...(active_transfers() ? { badge: active_transfers() } : {}) },
@@ -681,7 +695,7 @@ function resize_nav_by_key(event) {
 </script>
 
 <template>
-  <div class="channel-shell" :class="{ 'channel-share': share, 'channel-resizing': rail_drag || nav_drag, 'channel-nav-collapsed': !nav_docked, 'channel-has-rail': reserve_rail }" :style="layout_style">
+  <div class="channel-shell" :class="{ 'channel-share': share, 'channel-resizing': rail_drag || nav_drag, 'channel-nav-collapsed': !nav_docked, 'channel-has-rail': show_rail }" :style="layout_style">
     <ChannelSidebar v-if="nav_docked"  :steward-setup="steward_setup" :inert="share ? true : undefined" @select="choose_room" @manage="manage_room" @create="create_channel" @create-folder="create_folder" @manage-folder="edit_folder" @delete-folder="remove_folder" @archive-folder="archive_folder" @archives="open_archives" @destructions="nav_open = false; modal = 'destructions'" @workflows="open_workflows" @invited="open_invited" @analytics="open_analytics" @settings="open_settings" />
     <div v-if="nav_docked" class="channel-nav-resizer" role="separator" tabindex="0" :aria-label="t('调整房间栏宽度')" aria-orientation="vertical" aria-controls="channel-sidebar" :aria-valuemin="NAV_MIN" :aria-valuemax="nav_max" :aria-valuenow="effective_nav_width" :aria-valuetext="t('{count} 像素', { count: effective_nav_width })" :title="t('拖动调整房间栏宽度，也可使用方向键')" @pointerdown="start_nav_resize" @pointermove="resize_nav" @pointerup="finish_nav_resize" @pointercancel="finish_nav_resize" @lostpointercapture="finish_nav_resize" @keydown="resize_nav_by_key"></div>
 
@@ -722,12 +736,12 @@ function resize_nav_by_key(event) {
             <span class="channel-title-icon"><img v-if="room?.system_kind?.startsWith('steward')" class="channel-moss-title moss-avatar" :class="`is-${moss_title.state}`" :src="moss_title.src" :title="moss_title.title" :alt="moss_title.title" /><UIcon v-else name="i-lucide-hash" /></span>
             <div class="channel-title"><div class="channel-title-copy"><h1 :title="room?.system_kind?.startsWith('steward') ? moss_page_title : room?.title || creating_title">{{ room?.system_kind?.startsWith('steward') ? moss_page_title : room?.title || creating_title || t('共议') }}</h1></div><UBadge v-if="room?.archived" color="neutral" variant="subtle" size="sm">{{ t("已存档") }}</UBadge></div>
           </template>
-          <span v-if="room && !middle_page && !steward_room" class="channel-header-context">{{ tabs.find((item) => item.value === view.tab)?.label }}<span>·</span>{{ t("{count} 条记录", { count: room.message_count }) }}<template v-if="created_label"><span>·</span><time :datetime="room.created_at" :title="new Date(room.created_at).toLocaleString(locale, { hour12: false })">{{ created_label }}</time></template></span>
+          <span v-if="room && !middle_page && !steward_room" class="channel-header-context">{{ tabs.find((item) => item.value === view.tab)?.label }}<span>·</span>{{ t("{count} 条记录", { count: room.message_count }) }}<template v-if="created_label"><span>·</span><time :datetime="room.created_at" :title="new Date(room.created_at).toLocaleString(locale, { hour12: false })">{{ created_label }}</time></template><template v-if="busy_label"><span>·</span><span :title="t('房间忙碌的累计时间：成员执行时段合并计算，不含空闲与等待')">{{ busy_label }}</span></template></span>
           <span v-else-if="creating_preview && !middle_page" class="channel-header-context">{{ t("消息") }}<span>·</span>{{ t("正在创建") }}</span>
           <div class="channel-header-actions">
             <span v-if="show_work_status && !moss_tabs" class="channel-work-status" :class="`is-${work_status.tone}`" :title="work_status.title">
               <span v-if="work_status.members.length" class="channel-work-avatars"><UAvatar v-for="member in work_status.members" :key="member.id" :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="2xs" class="channel-avatar" :class="bridge.identities[member.name]?.style" /></span>
-              <span class="pb-dot" :data-lamp="header_lamp"></span><span class="channel-work-text" role="status">{{ work_status.text }}</span>
+              <span class="pb-dot"></span><span class="channel-work-text" role="status">{{ work_status.text }}</span>
             </span>
             <RoomFindBar v-if="!share && !middle_page" ref="find_bar" :room-id="room?.id || ''" :disabled="!message_tools" @locate="show_find_match" @open-room="open_find_room" />
             <!-- Not modal: a modal menu blocks taps outside it, so on phones the filter icon could not close it again (user 2026-11-25, #10412). -->
@@ -868,6 +882,7 @@ function resize_nav_by_key(event) {
     </aside>
 
     <ShareDialog />
+    <SiteDeployDialog />
     <USlideover v-model:open="nav_open" side="left" :title="t('房间导航')" :ui="{ overlay: 'channel-drawer-overlay', content: 'channel-navigation-drawer' }">
       <template #content><ChannelSidebar  :steward-setup="steward_setup" :inert="share ? true : undefined" @select="choose_room" @manage="manage_room" @create="create_channel" @create-folder="create_folder" @manage-folder="edit_folder" @delete-folder="remove_folder" @archive-folder="archive_folder" @archives="open_archives" @destructions="nav_open = false; modal = 'destructions'" @workflows="open_workflows" @invited="open_invited" @analytics="open_analytics" @settings="open_settings" /></template>
     </USlideover>

@@ -2,6 +2,7 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { clear_matches, paint_matches, search_params, search_pattern, snippet_parts } from "./search.js";
 import { locale, t } from "./i18n.js";
+import { create_latest_guard } from "./latest-guard.js";
 
 /**
  * The room's find bar, in VSCode's shape (Ctrl+F): case, whole word and regex switches inside the box, a match count,
@@ -29,11 +30,12 @@ const bar_open = ref(false);
 const PHONE_QUERY = "(max-width: 700px)";
 const input = ref(null);
 const panel = ref(null);
-let timer = null, serial = 0;
+let timer = null;
+const searches = create_latest_guard();
 
 const filtering = computed(() => Boolean(view.value.query));
 const has_query = computed(() => Boolean(query.value));
-const current = computed(() => result.matches[index.value] || null);
+const current = computed(() => result.searched === key() ? result.matches[index.value] || null : null);
 const show_panel = computed(() => all_rooms.value && has_query.value && !panel_hidden.value && !props.disabled);
 const count_text = computed(() => {
   if (!has_query.value) return "";
@@ -50,7 +52,8 @@ function key() { return `${all_rooms.value ? "*" : props.roomId}\n${query.value}
 /** Ask the site for this room's or every room's matches; only the latest answer is kept. */
 async function run_search() {
   clearTimeout(timer);
-  const asked = key(), mine = ++serial;
+  const asked = key(), mine = searches.next();
+  const wanted = () => searches.is_current(mine) && asked === key();
   if (!query.value || (!all_rooms.value && !props.roomId)) {
     Object.assign(result, { matches: [], rooms: [], total: 0, truncated: false, loading: false, error: "", searched: asked });
     index.value = -1;
@@ -61,7 +64,7 @@ async function run_search() {
   try {
     if (all_rooms.value) {
       const data = await bridge.request(`/api/search?${search_params(query.value, options, { archived: "1" })}`);
-      if (mine !== serial) return;
+      if (!wanted()) return;
       const rooms = data.rooms || [];
       const matches = rooms.flatMap((room) => (room.matches || []).map((match) => ({ ...match, room_id: room.room_id })));
       Object.assign(result, { matches, rooms, total: data.total || 0, truncated: Boolean(data.truncated), loading: false, error: "", searched: asked });
@@ -71,14 +74,14 @@ async function run_search() {
       if (here >= 0) emit("locate", matches[here].anchor_message_id);
     } else {
       const data = await bridge.request(`/api/rooms/${props.roomId}/search?${search_params(query.value, options)}`);
-      if (mine !== serial) return;
+      if (!wanted()) return;
       const matches = (data.matches || []).map((match) => ({ ...match, room_id: props.roomId }));
       Object.assign(result, { matches, rooms: [], total: data.total || matches.length, truncated: Boolean(data.truncated), loading: false, error: "", searched: asked });
       // The newest match, nearest where reading usually is.
       go(matches.length - 1);
     }
   } catch (error) {
-    if (mine !== serial) return;
+    if (!wanted()) return;
     Object.assign(result, { matches: [], rooms: [], total: 0, truncated: false, loading: false, error: error.message, searched: asked });
     index.value = -1;
   }
@@ -87,6 +90,7 @@ async function run_search() {
 }
 
 function schedule_search() {
+  searches.invalidate();
   clearTimeout(timer);
   panel_hidden.value = false;
   result.loading = Boolean(query.value);
@@ -114,7 +118,7 @@ function pick(at) {
 }
 
 function step(delta) {
-  if (!result.matches.length) return;
+  if (result.searched !== key() || !result.matches.length) return;
   const count = result.matches.length;
   go(((index.value < 0 ? (delta > 0 ? -1 : 0) : index.value) + delta + count) % count);
 }
@@ -148,12 +152,10 @@ function on_keydown(event) {
 
 function toggle(name) {
   options[name] = !options[name];
-  schedule_search();
 }
 
 function toggle_scope() {
   all_rooms.value = !all_rooms.value;
-  schedule_search();
 }
 
 // A room whose results were cut: the next room change keeps the words and searches that room in full.
@@ -163,6 +165,8 @@ function open_cut_room(room_id) {
   if (room_id === props.roomId) { schedule_search(); return; }
   keep_words_for = room_id;
   emit("open-room", { room_id, anchor_message_id: null });
+  clearTimeout(timer);
+  searches.invalidate();
 }
 
 /** A press outside folds the all-rooms panel, and the bar when it is empty or on a phone; the words and marks stay. */
@@ -175,7 +179,7 @@ function on_outside_press(event) {
 /** Back in the box after Esc closed the panel: show it again. */
 function reopen_panel() { panel_hidden.value = false; }
 
-watch(query, schedule_search);
+watch([query, all_rooms, () => options.case, () => options.word, () => options.regex], schedule_search, { flush: "sync" });
 // Another room starts with an empty bar in this room's scope; over every room the search and position carry on.
 let refocus = false;
 watch(() => props.roomId, (room_id) => {

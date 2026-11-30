@@ -52,7 +52,7 @@ import { autostart_enabled, launcher_path, set_autostart } from './launcher.mjs'
 import { show_tray } from './tray.mjs';
 import { OPERATOR_EVENTS_FILE } from './account_space.mjs';
 import { can_notify, send_notice } from './channels.mjs';
-import { resolve_locale, t } from './i18n.mjs';
+import { resolve_locale, t, with_channel_locale } from './i18n.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const WEB = join(ROOT, 'web');
@@ -1739,9 +1739,9 @@ export async function relay_operator_events(data, send = send_notice, ready = ca
       let result = null;
       try {
         // Keyed by the last failure it reports, so a later notice is never mistaken for an earlier one.
-        result = await send(data, { key: `operator-${name}-${events.at(-1).id}`, room: { title: t('托管账号 {value1}', { value1: name }) },
+        result = await with_channel_locale(data, () => send(data, { key: `operator-${name}-${events.at(-1).id}`, room: { title: t('托管账号 {value1}', { value1: name }) },
           paragraphs: [t('{value1} 次执行失败{value2}：', { value1: events.length, value2: events.length > RELAY_LISTED ? t('，最近 {value1} 次', { value1: RELAY_LISTED }) : '' }), ...listed,
-            t('客户那边看到的是失败卡片和重试按钮；登录失效、额度用完这类问题要你在管理面板处理。')] });
+            t('客户那边看到的是失败卡片和重试按钮；登录失效、额度用完这类问题要你在管理面板处理。')] }));
       } catch { result = null; }
       // Not sent (no reply context yet, or a network error): read again next time.
       if (!['sent', 'duplicate'].includes(result?.status)) continue;

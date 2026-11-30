@@ -2,9 +2,10 @@
 
 import hashlib
 import json
+import time
 from pathlib import Path
 
-from .free_room import require_member
+from .free_room import lease_expired, relay_execution_roots, relay_provenance, require_member
 from .runtime import require_owner
 from .texts import Text
 
@@ -34,6 +35,35 @@ def delegation_directory(home, window, submission, requested):
     raise PermissionError(Text("群委托工作目录须在本任务的专用目录内"))
 
 
+def execution_roots(connection, room_id, member_id, execution_id):
+    """Resolve each execution request to verified roots, following question answers back to the work they resume."""
+    roots = []
+    for row in relay_execution_roots(connection, room_id, member_id, execution_id):
+        owner = row["external_owner"]
+        if owner is None and row["relay_kind"] in ("steward", "steward_private"):
+            owner = int(row["origin"] == "owner")
+        if row["withdrawn"]:
+            owner = None
+        elif owner is not None and row["report"]:
+            owner = 0
+        roots.append({**row, "owner": owner})
+    return sorted(roots, key=lambda item: (item["root"], item["message_id"]), reverse=True)
+
+
+def owner_execution(connection, room_id, member_id, execution_id, roots):
+    """Require every source to be verified owner work, and exclude mixed chains or returned notices."""
+    return bool(roots and all(root["owner"] == 1 for root in roots)
+                and relay_provenance(connection, room_id, member_id, execution_id, roots)[1] == "owner")
+
+
+def question_owner_origin(connection, room_id, question):
+    """A group question reply inherits ownership from the execution that asked, not the account that answered."""
+    if not question["execution_id"]:
+        return False
+    asker, execution = question["asker_id"], question["execution_id"]
+    return owner_execution(connection, room_id, asker, execution, execution_roots(connection, room_id, asker, execution))
+
+
 def delegation_source(connection, payload, owner, acting):
     """Bind the child to a group host and a real external message in its execution."""
     room_id, execution = payload.get("source_window_id"), payload.get("execution_id")
@@ -48,32 +78,48 @@ def delegation_source(connection, payload, owner, acting):
         WHERE w.room_id=? AND d.system_kind='steward_group' AND d.archived=0""", (room_id,)).fetchone()
     if not window or host["role"] != "host":
         raise PermissionError(Text("只有活动群窗口的主持人可以委托"))
-    origin = connection.execute("""SELECT s.message_id FROM member_requests r
-        JOIN external_message_sources s ON s.room_id=r.room_id AND s.message_id IN (r.message_id,r.chain_id)
-        JOIN member_executions e ON e.id=r.execution_id AND e.member_id=r.member_id
-        LEFT JOIN message_withdrawals w ON w.message_id=s.message_id
-        WHERE r.room_id=? AND r.member_id=? AND r.execution_id=? AND r.status='delivering'
-          AND e.status IN ('dispatched','started') AND w.message_id IS NULL
-          AND (? IS NULL OR s.message_id=?) ORDER BY s.message_id DESC LIMIT 1""",
-                                (room_id, host["id"], execution, message, message)).fetchone()
-    if not origin:
-        origin = connection.execute("""SELECT s.message_id FROM member_requests r
-            JOIN member_executions e ON e.id=r.execution_id AND e.member_id=r.member_id
-            JOIN message_relays s ON s.message_id IN (r.message_id,r.chain_id)
-            JOIN room_directory d ON d.room_id=s.source_room_id
-            LEFT JOIN message_withdrawals w ON w.message_id=s.message_id
-            WHERE r.room_id=? AND r.member_id=? AND r.execution_id=? AND r.status='delivering'
-              AND e.status IN ('dispatched','started') AND w.message_id IS NULL
-              AND d.system_kind IN ('steward','steward_private') AND (? IS NULL OR s.message_id=?)
-            ORDER BY s.message_id DESC LIMIT 1""", (room_id, host["id"], execution, message, message)).fetchone()
+    roots = execution_roots(connection, room_id, host["id"], execution) if active_execution(connection, host, execution) else []
+    origin = next((root for root in roots if root["status"] == "delivering" and root["owner"] is not None
+                   and (message is None or message in (root["root"], root["message_id"]))), None)
     if not origin:
         raise PermissionError(Text("群委托来源须为本次执行中的群消息"))
-    return {"source_window_id": room_id, "source_message_id": origin["message_id"], **dict(window), "host": host["name"]}
+    return {"source_window_id": room_id, "source_message_id": message or origin["root"], **dict(window),
+            "host": host["name"], "owner": origin["owner"] == 1 and owner_execution(connection, room_id, host["id"], execution, roots)}
+
+
+def active_execution(connection, host, execution):
+    """Confirm that the execution still belongs to this host and can act."""
+    if type(execution) is not int or not 0 < execution <= 2**63 - 1:
+        return False
+    row = connection.execute("""SELECT e.lease_until FROM member_executions e WHERE e.id=? AND e.room_id=? AND e.member_id=?
+        AND e.status IN ('dispatched','started') AND EXISTS (SELECT 1 FROM member_requests r
+            WHERE r.execution_id=e.id AND r.member_id=e.member_id AND r.status='delivering')""",
+        (execution, host["room_id"], host["id"])).fetchone()
+    return bool(row and not lease_expired(row["lease_until"], int(time.time())))
+
+
+def task_access(connection, source, target):
+    """Read the immutable delegation binding and the access approved at creation."""
+    if not isinstance(target, str):
+        return None
+    return connection.execute("""SELECT t.project_access FROM moss_task_rooms t JOIN room_directory d ON d.room_id=t.room_id
+        WHERE t.room_id=? AND t.source_window_id=? AND d.system_kind='' AND d.archived=0""", (target, source)).fetchone()
 
 
 def may_post_to(connection, source, target):
-    """The immutable source binding, not an editable room link, confers relay permission."""
-    if not isinstance(target, str):
-        return False
-    return connection.execute("""SELECT 1 FROM moss_task_rooms t JOIN room_directory d ON d.room_id=t.room_id
-        WHERE t.room_id=? AND t.source_window_id=? AND d.system_kind='' AND d.archived=0""", (target, source)).fetchone() is not None
+    """Whether the target is an active child of this group (used for metadata operations)."""
+    return task_access(connection, source, target) is not None
+
+
+def check_group_relay(connection, host, target, execution, interrupt):
+    """Authorize the delivery before it can write or enter the target's queue."""
+    room_id, member_id = host["room_id"], host["id"]
+    task = task_access(connection, room_id, target)
+    if interrupt or not task:
+        raise PermissionError(Text("群窗口只能给自己创建的委托房间传话，不能打断执行"))
+    if task["project_access"] == "write":
+        return
+    if (not active_execution(connection, host, execution)
+            or not owner_execution(connection, room_id, member_id, execution,
+                                   execution_roots(connection, room_id, member_id, execution))):
+        raise PermissionError(Text("只有房主本人发起且仍在执行的任务可以向全放开档的群委托房间传话"))

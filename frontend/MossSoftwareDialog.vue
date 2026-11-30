@@ -7,14 +7,17 @@
  */
 import { computed, inject, ref, watch } from "vue";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
+import MossClearDialog from "./MossClearDialog.vue";
+import { can_clear_window } from "./moss-room-settings.js";
 import MossSoftwareCard from "./MossSoftwareCard.vue";
-import { moss_window_key } from "./moss.js";
+import { MOSS_KINDS, begin_moss_change, load_moss_steward, moss_scope_state, moss_steward, moss_window_key, patch_moss_window, use_moss_scope } from "./moss.js";
 import { t } from "./i18n.js";
 
 const open = defineModel("open", { type: Boolean, default: false });
 const emit = defineEmits(["saved"]);
 const { view, bridge } = inject("discussion");
 
+const scope = use_moss_scope(view);
 const kind = computed(() => view.value.room?.system_kind);
 const window_key = computed(() => kind.value === "steward_private" ? "private" : kind.value === "steward_group" ? moss_window_key(view.value.room) : "");
 const group = computed(() => kind.value === "steward_group");
@@ -23,24 +26,45 @@ const group = computed(() => kind.value === "steward_group");
 const original = ref(null);
 const fallback = ref("");
 const draft = ref({});
-async function load() {
-  original.value = null;
-  try {
-    const settings = (await bridge.local_request("steward", {})).settings || {};
-    const own = kind.value === "steward_private" ? settings.private || {} : group.value ? settings.windows?.[window_key.value] || {} : settings;
-    fallback.value = group.value ? settings.adapter || "" : "";
-    original.value = { adapter: own.adapter || "", model: own.model || "", effort: own.effort || "" };
-    draft.value = { ...original.value };
-  } catch (error) { bridge.notify("error", error.message); open.value = false; }
+const touched = new Set();
+let load_seq = 0;
+
+function apply_settings(settings) {
+  const own = kind.value === "steward_private" ? settings.private || {} : group.value ? settings.windows?.[window_key.value] || {} : settings;
+  fallback.value = group.value ? settings.adapter || "" : "";
+  original.value = { adapter: own.adapter || "", model: own.model || "", effort: own.effort || "" };
+  draft.value = Object.fromEntries(Object.entries(original.value).map(([key, value]) =>
+    [key, touched.has(key) ? draft.value[key] : value]));
 }
-watch(open, (value) => { if (value) load(); });
+
+function update_draft(patch) {
+  for (const key of Object.keys(patch)) touched.add(key);
+  draft.value = { ...draft.value, ...patch };
+}
+
+async function load() {
+  const seq = ++load_seq;
+  touched.clear();
+  original.value = null;
+  fallback.value = "";
+  draft.value = {};
+  if (moss_steward.settings) apply_settings(moss_steward.settings);
+  try { await load_moss_steward(bridge); }
+  catch (error) {
+    if (open.value && seq === load_seq && !original.value) { bridge.notify("error", error.message); open.value = false; }
+  }
+}
+watch(() => [open.value, scope.value, view.value.room?.id], ([value]) => {
+  if (value) load();
+  else load_seq += 1;
+}, { immediate: true });
+watch(() => moss_steward.settings, (settings) => { if (open.value && settings) apply_settings(settings); });
 
 const adapter_of = (choice) => choice.adapter || fallback.value;
-// Only what the user changed is sent, so a group keeps following 主理人 where it did.
 const changes = computed(() => {
   if (!original.value) return {};
   const differs = (key) => key === "adapter" ? adapter_of(draft.value) !== adapter_of(original.value) : (draft.value[key] || "") !== (original.value[key] || "");
-  return Object.fromEntries(["adapter", "model", "effort"].filter(differs).map((key) => [key, draft.value[key] || ""]));
+  return Object.fromEntries(["adapter", "model", "effort"].filter((key) => touched.has(key) && differs(key)).map((key) => [key, draft.value[key] || ""]));
 });
 const changed = computed(() => Object.keys(changes.value).length > 0);
 const software_changed = computed(() => original.value && adapter_of(draft.value) !== adapter_of(original.value));
@@ -52,38 +76,36 @@ const note = computed(() => software_changed.value
     : t("“新开对话”清掉当前会话的上下文；对话记录、职责、配置和记忆都保留。"));
 
 const sending = ref(false);
-/** Save the choice for this window and keep the conversation going. */
-async function switch_choice() {
-  const patch = changes.value;
-  if (!changed.value || sending.value) return;
+const clearing = ref(false);
+/** Save software choices for the captured window, optionally starting a new session. */
+async function save_choice(renew) {
+  if (sending.value || (!renew && !changed.value)) return;
+  const patch = changes.value, has_changes = Object.keys(patch).length > 0;
+  const window = window_key.value, is_group = group.value, original_scope = moss_scope_state.generation;
+  const changed_software = software_changed.value, target_name = software_name.value;
+  const settle = has_changes ? begin_moss_change(`software:${window}`, (settings) => patch_moss_window(settings, window, patch)) : null;
   sending.value = true;
   open.value = false;
+  const [channel, chat_id] = window.split(":");
   try {
-    let status;
-    if (group.value) {
-      const [channel, chat_id] = window_key.value.split(":");
-      status = await bridge.local_request("notify", { action: "group-settings", channel, chat_id, settings: patch });
-    } else status = await bridge.local_request("steward-settings", window_key.value ? { private: patch } : patch);
-    bridge.notify(status?.busy ? "warning" : "info", status?.busy ? t("MOSS 正在工作，切换会在它这一轮做完后生效")
-      : software_changed.value ? t("已改用 {name}，下一次对话起生效", { name: software_name.value }) : t("已切换，下一次对话起生效，保留当前会话"));
+    const status = renew
+      ? await bridge.local_request("steward-renew", { ...(window ? { window } : {}), ...patch })
+      : is_group
+        ? await bridge.local_request("notify", { action: "group-settings", channel, chat_id, settings: patch })
+        : await bridge.local_request("steward-settings", window ? { private: patch } : patch);
+    if (moss_scope_state.generation !== original_scope || (settle && !settle(true))) return;
+    bridge.notify(status?.busy ? "warning" : "info", renew
+      ? status?.busy ? t("已排队，MOSS 这一轮做完后开始新对话") : t("MOSS 已开始新对话")
+      : status?.busy ? t("MOSS 正在工作，切换会在它这一轮做完后生效")
+        : changed_software ? t("已改用 {name}，下一次对话起生效", { name: target_name }) : t("已切换，下一次对话起生效，保留当前会话"));
     emit("saved");
-    await bridge.reload_room_models?.();
-  } catch (error) { bridge.notify("error", error.message); }
-  finally { sending.value = false; }
-}
-/** Start a fresh session on the chosen software and model; while MOSS works it waits for the turn to end. */
-async function renew() {
-  if (sending.value) return;
-  sending.value = true;
-  const patch = changes.value;
-  open.value = false;
-  try {
-    const status = await bridge.local_request("steward-renew", { ...(window_key.value ? { window: window_key.value } : {}), ...patch });
-    bridge.notify(status?.busy ? "warning" : "info", status?.busy ? t("已排队，MOSS 这一轮做完后开始新对话") : t("MOSS 已开始新对话"));
-    emit("saved");
-    if (changed.value) await bridge.reload_room_models?.();
-  } catch (error) { bridge.notify("error", error.message); }
-  finally { sending.value = false; }
+    if (has_changes) bridge.reload_room_models?.()?.catch(() => {});
+  } catch (error) {
+    if (moss_scope_state.generation === original_scope && (!settle || settle(false))) bridge.notify("error", error.message);
+  } finally {
+    if (has_changes && moss_scope_state.generation === original_scope) load_moss_steward(bridge).catch(() => {});
+    sending.value = false;
+  }
 }
 </script>
 
@@ -91,17 +113,22 @@ async function renew() {
   <UModal v-model:open="open" :title="t('软件与模型')" :content="{ onInteractOutside: (event) => event.preventDefault() }" :ui="{ content: 'glass-panel studio-modal', body: 'dialog-body' }">
     <template #body>
       <div class="moss-software-dialog">
-        <MossSoftwareCard v-if="original" :value="draft" :fallback="fallback" :lockdown="group" changing @update="draft = { ...draft, ...$event }" />
+        <MossSoftwareCard v-if="original" :value="draft" :fallback="fallback" :lockdown="group" changing @update="update_draft" />
         <USkeleton v-else class="h-40 w-full" :aria-label="t('正在读取…')" />
         <p class="moss-software-note">{{ note }}</p>
         <div class="moss-software-actions">
           <UButton :label="t('取消')" color="neutral" variant="ghost" @click="open = false" />
-          <UButton :label="t('切换')" color="neutral" variant="outline" :disabled="!changed || sending" :title="changed ? undefined : t('没有改动软件、模型或强度')" @click="switch_choice" />
-          <UButton :label="t('新开对话')" class="channel-primary-button" :disabled="!original || sending" @click="renew" />
+          <UButton :label="t('切换')" color="neutral" variant="outline" :disabled="!changed || sending" :title="changed ? undefined : t('没有改动软件、模型或强度')" @click="save_choice(false)" />
+          <UButton :label="t('新开对话')" class="channel-primary-button" :disabled="!original || sending" @click="save_choice(true)" />
+        </div>
+        <div v-if="MOSS_KINDS.includes(kind)" class="clear-action">
+          <p>{{ t("新开对话保留消息；清空对话会把本窗口的消息移入“旧对话”。") }}</p>
+          <UButton :label="t('清空对话')" icon="i-lucide-eraser" variant="outline" color="error" :disabled="!can_clear_window(view) || sending" @click="open = false; clearing = true" />
         </div>
       </div>
     </template>
   </UModal>
+  <MossClearDialog v-model:open="clearing" />
 </template>
 
 <style scoped>
@@ -109,4 +136,7 @@ async function renew() {
 .moss-software-dialog :deep(.steward-software-card) { width: 100%; }
 .moss-software-note { margin: 0; min-height: calc(1.6em * 3); color: var(--ui-text-muted); font-size: 12px; line-height: 1.6; }
 .moss-software-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.clear-action { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--ui-border); padding-top: 12px; }
+.clear-action p { margin: 0; font-size: 12px; color: var(--ui-text-muted); }
+.clear-action button { flex-shrink: 0; }
 </style>

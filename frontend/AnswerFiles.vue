@@ -3,21 +3,21 @@
 const found_files = new Map();
 // Each answer's result also outlives a reload: otherwise every answer naming a file it did not change showed a
 // placeholder that vanished a moment later, moving the transcript twice (#16963).
-const SAVED_KEY = "answer-files";
 const SAVED_LIMIT = 300;
-let saved_files = null;
-function saved() {
-  if (!saved_files) {
-    try { saved_files = new Map(JSON.parse(localStorage.getItem(SAVED_KEY) || "[]")); } catch { saved_files = new Map(); }
+const saved_scopes = new Map();
+function saved(scope) {
+  if (!saved_scopes.has(scope)) {
+    try { saved_scopes.set(scope, new Map(JSON.parse(localStorage.getItem(scope) || "[]"))); }
+    catch { saved_scopes.set(scope, new Map()); }
   }
-  return saved_files;
+  return saved_scopes.get(scope);
 }
-function save(key, files) {
-  const entries = saved();
+function save(scope, key, files) {
+  const entries = saved(scope);
   entries.delete(key);
   entries.set(key, files);
   while (entries.size > SAVED_LIMIT) entries.delete(entries.keys().next().value);
-  try { localStorage.setItem(SAVED_KEY, JSON.stringify([...entries])); } catch { /* storage full or blocked: this page only */ }
+  try { localStorage.setItem(scope, JSON.stringify([...entries])); } catch { /* storage full or blocked: this page only */ }
 }
 </script>
 <script setup>
@@ -30,12 +30,10 @@ function save(key, files) {
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { t } from "./i18n.js";
 import { file_preview } from "./file-preview.js";
-import { open_deploy } from "./sites.js";
+import { answer_file_key, answer_stages, legacy_stage_entry, merge_answer_files, open_deploy, sites_state } from "./sites.js";
 import { open_html_preview_tab } from "./inline-visual.js";
 
-// What counts as a deliverable: documents, tables, slides, pages and media, not source code.
-const DELIVERABLE = /\.(docx?|xlsx?|ods|csv|tsv|pptx?|pdf|md|txt|html?|png|jpe?g|gif|webp|svg|mp3|wav|m4a|mp4|webm|mov|srt|vtt)$/i;
-const MAX_FILES = 6;
+import { DELIVERED_GRACE_SECONDS, named_deliverable_paths } from "../runner/share_shared.mjs";
 // Start reading well before the card scrolls into view, measured against the transcript that scrolls it: against the
 // window the transcript clips the card, so reading began only once it showed and the cards popped in under the reader,
 // moving the cards below (user 2026-11-21).
@@ -45,7 +43,10 @@ const props = defineProps({
   message: { type: Object, required: true },
   roomId: { type: String, required: true },
   /** When the answer's execution began, in seconds. */
-  startedAt: { type: Number, required: true },
+  startedAt: Number,
+  finishedAt: Number,
+  deliveredFiles: Array,
+  stagedOnly: Boolean,
   /** The answer's attachments; a file of the same name is not shown again. */
   attachments: { type: Array, default: () => [] },
 });
@@ -55,38 +56,28 @@ const directories = computed(() => {
   const models = view.value.launch?.room_models;
   return models?.room_id === props.roomId ? [models.project_directory, ...(models.extra_directories || [])].filter(Boolean) : [];
 });
-const candidates = computed(() => named_paths(props.message.text));
+const scope = computed(() => `answer-files:v2:${view.value.file_cache_scope}`);
+const legacy = computed(() => !props.stagedOnly && !Array.isArray(props.deliveredFiles) && props.finishedAt > 0);
+const candidates = computed(() => legacy.value ? named_deliverable_paths(props.message.text) : []);
 const lookup_key = computed(() => {
   const models = view.value.launch?.room_models;
   if (!candidates.value.length || models?.room_id !== props.roomId) return "";
   if (!directories.value.length && (models.loading || models.error)) return "";
-  return JSON.stringify([props.roomId, props.message.id, props.startedAt, candidates.value, directories.value]);
+  return JSON.stringify([message_key.value, directories.value]);
 });
 // The same answer without its directories: right after a room switch they are not read yet, so the cards found on the
 // last visit show at once instead of popping in half a second later and moving the cards below (user 2026-11-24).
-const message_key = computed(() => JSON.stringify([props.roomId, props.message.id, props.startedAt, candidates.value]));
+const message_key = computed(() => JSON.stringify([scope.value, props.roomId, props.message.id, props.startedAt, props.finishedAt, candidates.value]));
 const files = ref([]);
 const nearby = ref(false);
-const settled_key = ref("");
 const shown_files = computed(() => {
   const attached = new Set(props.attachments.map((file) => String(file.file_name).toLowerCase()));
-  return files.value.filter((file) => !attached.has(file.name.toLowerCase()));
+  const delivered = props.stagedOnly ? [] : (props.deliveredFiles ?? (legacy.value ? files.value : []));
+  return merge_answer_files(delivered.filter(file => !attached.has(file.name.toLowerCase())),
+    answer_stages(sites_state.rooms[props.roomId], props.message));
 });
-const awaiting_paths = computed(() => {
-  if (!lookup_key.value || settled_key.value === lookup_key.value || files.value.length) return [];
-  const attached = new Set(props.attachments.map((file) => String(file.file_name).toLowerCase()));
-  return candidates.value.filter((path) => !attached.has(leaf_name(path).toLowerCase()));
-});
-const leaf_name = (path) => path.split(/[/\\]/).at(-1);
 const anchor = ref(null);
 let observer = null;
-
-/** The paths an answer names in inline code or links, leaving out code blocks. */
-function named_paths(text) {
-  const prose = String(text || "").replace(/```[\s\S]*?```/g, "");
-  const named = [...prose.matchAll(/`([^`\n]+)`|\]\(([^)\n]+)\)/g)].map((match) => (match[1] || match[2]).trim());
-  return [...new Set(named)].filter((path) => DELIVERABLE.test(path) && !/^[a-z][a-z0-9+.-]+:\/\//i.test(path)).slice(0, MAX_FILES);
-}
 
 /** Where a named path may lie, as `{ path, root }` relative to the room's project directories. */
 function locations(named) {
@@ -112,7 +103,8 @@ async function delivered(named_list) {
   let index = 0;
   return places.map((list) => {
     const found = list.map((place) => ({ place, stat: stats[index++] }))
-      .find(({ stat }) => stat?.kind === "file" && Date.parse(stat.modified_at) >= props.startedAt * 1000);
+      .find(({ stat }) => stat?.kind === "file" && Date.parse(stat.modified_at) >= props.startedAt * 1000
+        && Date.parse(stat.modified_at) <= (props.finishedAt + DELIVERED_GRACE_SECONDS) * 1000);
     if (!found) return null;
     const { place: { path, root }, stat } = found;
     return { path, root, name: path.split("/").at(-1), kind: "file", size: stat.size, modified_at: stat.modified_at };
@@ -120,42 +112,64 @@ async function delivered(named_list) {
 }
 
 // A completed lookup is reused; a failed request must retry on the next visit.
-watch([lookup_key, nearby], async ([key, visible], _, on_cleanup) => {
-  const cached = found_files.get(key);
-  // A result from an earlier visit counts as settled: it shows at once and is refreshed below without a placeholder.
-  const known = found_files.get(message_key.value) ?? saved().get(message_key.value);
-  settled_key.value = cached || known ? key : "";
-  files.value = cached ?? known ?? [];
-  if (!key || cached || !visible) return;
+watch([legacy, message_key, lookup_key, nearby], async ([old_execution, answer_key, key, visible], _, on_cleanup) => {
+  if (!old_execution) { files.value = []; return; }
+  const cache_scope = scope.value;
+  const known = found_files.get(answer_key) ?? saved(cache_scope).get(answer_key);
+  files.value = known ?? [];
+  if (!key || known !== undefined || !visible) return;
   let active = true;
   on_cleanup(() => { active = false; });
   let results;
   try { results = await delivered(candidates.value); }
-  catch { if (active) settled_key.value = key; return; }
+  catch { return; }
   if (!active) return;
-  settled_key.value = key;
   files.value = results.filter(Boolean);
-  found_files.set(key, files.value);
-  found_files.set(message_key.value, files.value);
-  save(message_key.value, files.value);
+  found_files.set(answer_key, files.value);
+  save(cache_scope, answer_key, files.value);
 }, { immediate: true });
 
 // A page the answer delivered can go public as a website, after the owner confirms what it holds.
-const deployable = (file) => /\.html?$/i.test(file.name);
-const deploy_file = (file) => open_deploy(bridge, { room_id: props.roomId, message_id: props.message.id, execution_id: props.message.execution_id || 0, member: props.message.author, file });
-const open_file = (file) => file_preview.open?.(file.path, directories.value[file.root] || "", file.root, file);
+const deployable = (file) => Boolean(file.stage) || /\.html?$/i.test(file.name);
+const size_label = bytes => bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(bytes / 1024)) + " KB";
+const html_label = file => file.html_kind === "multi" ? t("多文件 HTML") : file.html_kind === "single" ? t("单文件 HTML") : "";
+const deploy_file = (file) => open_deploy(bridge, { room_id: props.roomId, message_id: props.message.id, execution_id: props.message.execution_id || 0, member: props.message.author, file, stage: file.stage });
+function open_file(file) {
+  if (!file.path) {
+    bridge.notify("warning", legacy_stage_entry(file.stage)
+      ? t("旧待部署记录缺少目录归属，请重新登记后再预览或部署")
+      : t("此待部署记录没有可预览的项目入口"));
+    return;
+  }
+  file_preview.open?.(file.path, directories.value[file.root] || "", file.root, { ...file, room_id: props.roomId });
+}
+// "在本地打开" and "在文件夹中显示" only on the administrator's local page; `view` is read so the menu follows the settings.
+const local_open = computed(() => Boolean(view.value.launch?.local_open) && bridge.can_open_local());
 /**
  * The card's "⋯" menu, as on a message attachment's card (user 2026-11-28, #16463, #16487): preview, download, and for a
- * page a new tab. Publishing a page keeps its own button beside the "⋯".
+ * page a new tab; on the administrator's local page also open locally and show in folder (user 2026-11-30, #17469).
+ * Publishing a page keeps its own button beside the "⋯".
  */
 const file_menu = (file) => [[
   { label: t("预览"), icon: "i-lucide-eye", onSelect: () => open_file(file) },
-  { label: t("下载"), icon: "i-lucide-download", onSelect: () => download_file(file) },
-  ...(/\.html?$/i.test(file.name) ? [{ label: t("在新标签页打开"), icon: "i-lucide-square-arrow-out-up-right", onSelect: () => open_tab(file) }] : []),
-]];
+  ...(file.path ? [{ label: t("下载"), icon: "i-lucide-download", disabled: file.html_kind === "multi",
+    description: file.html_kind === "multi" ? t("多文件网页含外部资源，请在“文件”页下载整个文件夹") : undefined,
+    onSelect: () => download_file(file) }] : []),
+  ...(file.path && deployable(file) ? [{ label: t("在新标签页打开"), icon: "i-lucide-square-arrow-out-up-right", onSelect: () => open_tab(file) }] : []),
+], ...(local_open.value && file.path ? [[
+  { label: t("在本地打开"), icon: "i-lucide-monitor", disabled: bridge.is_local_open_blocked(file.name), onSelect: () => open_local(file, "open") },
+  { label: t("在文件夹中显示"), icon: "i-lucide-folder-open", onSelect: () => open_local(file, "reveal") },
+]] : [])];
+
+/** Open the file with this computer's program, or show it in its folder; only on the administrator's local page. */
+async function open_local(file, action) {
+  try { await bridge.open_project_local(props.roomId, { path: file.path, root: file.root, action }); }
+  catch (error) { bridge.notify("error", error.message); }
+}
 
 /** Save the file to this device as the file page does (away from the computer, a large one through the cloud space). */
 async function download_file(file) {
+  if (file.html_kind === "multi") return;
   try { await bridge.download_project_entry(props.roomId, file); }
   catch (error) { bridge.notify("error", t('下载失败：{value1}', { value1: error.message })); }
 }
@@ -179,6 +193,9 @@ async function open_tab(file) {
       return;
     }
     const page = await bridge.read_room_page(props.roomId, file.path, file.root);
+    if (file.html_kind === "multi" || page.missing?.length || page.skipped?.length) {
+      bridge.notify("warning", t("线上预览可能缺少部分资源。请在电脑本机打开或部署为网站。"));
+    }
     open_html_preview_tab(file.name, page.text, null, false, target);
   } catch (error) {
     target?.close();
@@ -187,6 +204,7 @@ async function open_tab(file) {
 }
 
 onMounted(() => {
+  if (props.stagedOnly || Array.isArray(props.deliveredFiles)) return;
   observer = new IntersectionObserver((entries) => {
     if (!entries.some((entry) => entry.isIntersecting)) return;
     observer.disconnect();
@@ -198,17 +216,14 @@ onBeforeUnmount(() => observer?.disconnect());
 </script>
 
 <template>
-  <div ref="anchor" class="answer-files" :aria-busy="awaiting_paths.length > 0">
-    <div v-for="path in awaiting_paths" :key="path" class="attachment-file answer-file answer-file-placeholder" aria-hidden="true">
-      <USkeleton class="size-8 shrink-0" />
-      <USkeleton class="h-4 w-1/2" />
-    </div>
-    <div v-for="file in shown_files" :key="`${file.root}/${file.path}`" class="attachment-file answer-file">
+  <div ref="anchor" class="answer-files">
+    <div v-for="file in shown_files" :key="answer_file_key(file)" class="attachment-file answer-file">
       <button type="button" class="attachment-file-main" :title="file.path" :aria-label="t('打开文件 {value1}', { value1: file.name })" @click="open_file(file)">
         <span class="answer-file-icon" v-html="bridge.attachment_file_icon(file.name)"></span>
         <span class="attachment-name">
-          <span>{{ file.name }}</span>
-          <small>{{ t('项目文件 · {path}', { path: file.path }) }}</small>
+          <span>{{ file.stage?.title || file.name }}</span>
+          <small v-if="html_label(file)">{{ html_label(file) }} · {{ file.stage ? t('{count} 个文件 · {size}', { count: file.stage.file_count, size: size_label(file.stage.bytes) }) : file.path }}</small>
+          <small v-else>{{ t('项目文件 · {path}', { path: file.path }) }}</small>
         </span>
       </button>
       <!-- Publishing a page keeps its own button; everything else is in the "⋯", at the right as on an attachment card. -->
@@ -229,7 +244,6 @@ onBeforeUnmount(() => observer?.disconnect());
 .answer-files:not(:empty) { margin-top: 10px; }
 .answer-file-icon { display: contents; }
 .answer-file { background: transparent; border-color: color-mix(in srgb, currentColor 14%, transparent); }
-.answer-file-placeholder { gap: 10px; padding: 12px; }
 .answer-file:hover { background: color-mix(in srgb, currentColor 4%, transparent); }
 .answer-file .attachment-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .answer-file-actions { display: flex; flex: none; align-items: center; gap: 2px; }

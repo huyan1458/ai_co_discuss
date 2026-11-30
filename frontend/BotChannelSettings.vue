@@ -5,6 +5,7 @@
  * Credentials go to the local service only; the page never reads them back.
  */
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { create_latest_guard } from "./latest-guard.js";
 import { t } from './i18n.js';
 
 const BIND_POLL_MS = 3_000;
@@ -16,7 +17,8 @@ const values = ref({}), busy = ref("");
 // (#16309): the page only takes what the channel needs.
 const expanded = ref(props.embedded);
 const show_form = computed(() => !props.channel.bound || (waiting_bind.value && !props.channel.bind_code));
-let timer = null;
+let timer = null, reading = null;
+const status_guard = create_latest_guard();
 
 const waiting_bind = computed(() => props.channel.bound && !props.channel.owner_bound);
 const state_text = computed(() => props.channel.ready ? t('已绑定') : waiting_bind.value ? t('等你发送绑定码') : t('未配置'));
@@ -32,23 +34,37 @@ async function copy_code() {
 
 async function act(action, message, extra) {
   busy.value = action;
+  status_guard.invalidate();
+  const channel = props.channel.id;
+  const submitted = { ...values.value };
   try {
     const status = await run(action, extra);
+    if (props.channel.id !== channel) return;
     emit("update", { ...props.channel, ...status });
-    if (action === "configure") values.value = {};
+    if (action === "configure" && Object.values(values.value).length === Object.values(submitted).length && Object.keys(values.value).every(key => values.value[key] === submitted[key])) values.value = {};
     if (message) props.bridge.notify("info", message);
   } catch (error) { props.bridge.notify("error", error.message); }
   finally { busy.value = ""; }
 }
 
 // While the bind code waits to be sent, read the state now and then so the binding shows without a manual refresh.
-watch(waiting_bind, (waiting) => {
+async function refresh_binding() {
+  if (busy.value || reading) return;
+  const ticket = status_guard.next();
+  reading = ticket;
+  try {
+    const status = await run("status");
+    if (status_guard.is_current(ticket)) emit("update", { ...props.channel, ...status });
+  } catch { /* The next tick retries. */ }
+  finally { if (reading === ticket) reading = null; }
+}
+watch([waiting_bind, () => props.channel.id, () => props.channel.bind_code], ([waiting]) => {
+  status_guard.invalidate();
+  reading = null;
   clearInterval(timer);
-  timer = waiting ? setInterval(async () => {
-    try { emit("update", { ...props.channel, ...await run("status") }); } catch { /* the next tick retries */ }
-  }, BIND_POLL_MS) : null;
-}, { immediate: true });
-onBeforeUnmount(() => clearInterval(timer));
+  timer = waiting ? setInterval(refresh_binding, BIND_POLL_MS) : null;
+}, { immediate: true, flush: "sync" });
+onBeforeUnmount(() => { clearInterval(timer); status_guard.invalidate_all(); });
 </script>
 
 <template>

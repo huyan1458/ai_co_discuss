@@ -4,7 +4,8 @@ import { LEVELS, LEVEL_SHORT, awaiting_member, copy_seat_link, external_ai, exte
  * Everything about who is in the room and how it is set up, laid out in full: the rail's member menu is only the quick
  * entry to the same actions, so nothing here hides behind a menu.
  */
-import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
+import { cache_scope, create_latest_guard } from "./latest-guard.js";
 import { find_room_storage, format_storage_bytes, normalize_storage_snapshot, storage_ratio, storage_tone } from "./storage-format.js";
 import ApiRequestsField from "./ApiRequestsField.vue";
 import AttachmentCleaner from "./AttachmentCleaner.vue";
@@ -15,6 +16,7 @@ import WebSearchSettings from "./WebSearchSettings.vue";
 import ChainRoundsField from "./ChainRoundsField.vue";
 import EffortSlider from "./EffortSlider.vue";
 import ModelRefresh from "./ModelRefresh.vue";
+import { SpeedTierSwitch } from "./ModelEffortPicker.vue";
 import ExtraDirectoriesField from "./ExtraDirectoriesField.vue";
 import ProjectDirectoryField from "./ProjectDirectoryField.vue";
 import HostWorkflowSwitch from "./HostWorkflowSwitch.vue";
@@ -32,13 +34,15 @@ import ContextMeter from "./ContextMeter.vue";
 import { access_label, access_options, MAX_EXPERT_PROMPT } from "../runner/expert_prompts.mjs";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import ConfirmDialog from "./ConfirmDialog.vue";
+import RoomTemplateDialog from "./RoomTemplateDialog.vue";
 import MossSoftwareDialog from "./MossSoftwareDialog.vue";
 import RosterAdd from "./RosterAdd.vue";
 import SettingChecklistRow from "./SettingChecklistRow.vue";
 import SettingSummaryRow from "./SettingSummaryRow.vue";
 import SettingToggleRow from "./SettingToggleRow.vue";
 import { MOSS_KINDS, duty_schedule_label, moss_window_key } from "./moss.js";
-import { use_moss_room_settings } from "./moss-room-settings.js";
+import MossClearDialog from "./MossClearDialog.vue";
+import { can_clear_window, memory_editor_room, use_moss_room_settings } from "./moss-room-settings.js";
 import { is_platform_skill, skill_label } from "./moss-skills.js";
 import { locale, t } from "./i18n.js";
 import { member_protection, use_guest_state } from "./external-guests.js";
@@ -68,6 +72,9 @@ function access_choices(member) {
 }
 // 软件与模型 on MOSS's card opens the same dialog as its rail (#17383).
 const software_dialog = ref(false);
+// Saving this room's settings as a template does not change the room; MOSS windows have no template.
+const template_saving = ref(false);
+const can_save_template = computed(() => !moss.value && Boolean(saved.value?.registered) && Boolean(view.value.access?.can_manage));
 
 // MOSS's own settings as rows of 协作设置 (#16948), each saved on its own as soon as it changes.
 const moss_rows = use_moss_room_settings(bridge, () => room.value);
@@ -75,6 +82,16 @@ const moss_state = moss_rows.state;
 const moss_settings = computed(() => moss_state.settings || {});
 const moss_editable = computed(() => Boolean(view.value.access?.can_manage) && !room.value.archived && Boolean(moss_state.settings));
 const clear_confirm = ref(false);
+const editing_memory = ref(false);
+const memory_section = ref(null);
+watch(() => [memory_editor_room.value, room.value.id, moss_editable.value, moss_state.memory, memory_section.value], async () => {
+  if (memory_editor_room.value !== room.value.id || !moss_editable.value || !moss_state.memory || !memory_section.value) return;
+  memory_editor_room.value = "";
+  editing_memory.value = true;
+  await nextTick();
+  memory_section.value?.scrollIntoView({ block: "center" });
+  memory_section.value?.querySelector("textarea")?.focus({ preventScroll: true });
+}, { flush: "post" });
 const history_target = ref(null);
 const MEMORY_LIMIT_FALLBACK = 20 * 1024;
 const kilobytes = (bytes) => (bytes / 1024).toFixed(bytes < 10240 ? 1 : 0);
@@ -200,27 +217,54 @@ watch(() => saved.value?.api_max_requests, (value) => { requests_shown.value = v
 // ones, saved as a whole; blank rows are dropped when saving.
 const saving_directories = ref(false), directories_draft = ref([]), main_draft = ref("");
 const saved_extra_directories = computed(() => saved.value?.extra_directory_entries || saved.value?.extra_directories || []);
-// Each published snapshot is a fresh clone, so only a change in the saved list itself may replace the draft being edited.
-watch(() => JSON.stringify(saved_extra_directories.value), () => { directories_draft.value = [...saved_extra_directories.value]; }, { immediate: true });
-watch(() => saved.value?.project_directory, () => { main_draft.value = ""; });
-const directories_changed = computed(() => Boolean(main_draft.value.trim())
-  || JSON.stringify(directories_draft.value) !== JSON.stringify(saved_extra_directories.value));
+const scope = computed(() => cache_scope(view.value));
+const directory_key = computed(() => JSON.stringify([scope.value, room.value.id]));
+const main_dirty = ref(false), extras_dirty = ref(false), directory_known = ref(false);
+let directory_epoch = 0;
+watch(directory_key, () => {
+  directory_epoch++;
+  reset_directories();
+  saving_directories.value = directory_known.value = false;
+}, { flush: "sync" });
+watch([directory_key, saved], ([, snapshot]) => {
+  if (!snapshot) return;
+  if (snapshot.participants || (!snapshot.loading && !snapshot.error)) directory_known.value = true;
+  if (!extras_dirty.value && directory_known.value) directories_draft.value = [...saved_extra_directories.value];
+}, { immediate: true });
+const directories_changed = computed(() => main_dirty.value || extras_dirty.value);
+function edit_main(value) {
+  main_draft.value = value;
+  main_dirty.value = value !== (saved.value?.project_directory || "");
+}
+function edit_extras(value) {
+  directories_draft.value = value;
+  extras_dirty.value = JSON.stringify(value) !== JSON.stringify(saved_extra_directories.value);
+}
 const directories_editable = computed(() => view.value.access?.can_manage && !room.value.archived && view.value.launch.available);
 
 /** Save the room's main project directory (once) or its extra ones; members work with them from their next execution. */
 async function save_directories() {
+  const epoch = directory_epoch, main = main_dirty.value ? main_draft.value.trim() : "";
+  const extras = extras_dirty.value ? JSON.parse(JSON.stringify(directories_draft.value)) : null;
   saving_directories.value = true;
   try {
-    // MOSS 主理人 can change its working folder and its other folders together; any other room sets its main one once.
-    const extras_changed = JSON.stringify(directories_draft.value) !== JSON.stringify(saved_extra_directories.value);
-    if (main_draft.value.trim()) await bridge.set_room_project_directory(main_draft.value.trim());
-    if (extras_changed || !main_draft.value.trim()) await bridge.set_room_extra_directories(directories_draft.value);
+    if (main) {
+      await bridge.set_room_project_directory(main);
+      if (epoch !== directory_epoch) return;
+      main_dirty.value = false;
+      main_draft.value = "";
+    }
+    if (extras) await bridge.set_room_extra_directories(extras);
+    if (epoch !== directory_epoch) return;
+    reset_directories();
     bridge.notify("info", t("项目目录已保存，从各成员下一次执行起生效"));
-  } catch { /* The error is shown; the draft stays for another try. */ } finally { saving_directories.value = false; }
+  } catch { /* The error is shown; the unsaved draft stays for another try. */ }
+  finally { if (epoch === directory_epoch) saving_directories.value = false; }
 }
 
 /** Put the directories back as saved. */
 function reset_directories() {
+  main_dirty.value = extras_dirty.value = false;
   main_draft.value = "";
   directories_draft.value = [...saved_extra_directories.value];
 }
@@ -249,11 +293,12 @@ const member_groups = computed(() => drag.value?.groups ?? [
   { away: true, members: members.value.filter(member => member.status === "away") },
 ].filter(group => group.members.length));
 const folded_away_rooms = ref(new Set());
-const reorderable = computed(() => Boolean(view.value.access?.can_manage) && !room.value.archived
-  && order.value.kind === "default" && order.value.movable.length > 1);
+const has_order_grip = computed(() => !moss.value && Boolean(view.value.access?.can_manage) && !room.value.archived
+  && members.value.filter(member => member.status !== "away").length > 1);
+const reorderable = computed(() => has_order_grip.value && order.value.kind === "default" && order.value.movable.length > 1);
 const movable_names = computed(() => drag.value?.names ?? (reorderable.value ? order.value.movable : []));
 function start_drag(member, event) {
-  if (drag.value || event.button !== 0 || !event.isPrimary) return;
+  if (drag.value || !movable_names.value.includes(member.name) || event.button !== 0 || !event.isPrimary) return;
   event.preventDefault();
   const grip = event.currentTarget;
   grip.setPointerCapture(event.pointerId);
@@ -375,6 +420,14 @@ function model_editable(member) {
     && !waiting(member.name) && view.value.access?.can_manage && view.value.launch.available;
 }
 
+/** Model metadata for a room member, sharing the catalog already loaded for its software. */
+function member_catalog_profile(name) {
+  const profile = saved.value?.participants?.[name];
+  if (!profile) return null;
+  const configured = view.value.launch.saved_profiles?.[bridge.platform_of(name)];
+  return { ...profile, executable: profile.executable || (configured?.adapter === profile.adapter ? configured.executable : undefined) };
+}
+
 // The member whose model is being changed, with the draft the dialog edits.
 const model_edit = ref(null);
 const model_state = computed(() => model_edit.value && bridge.launch_model_state(model_edit.value.name, view.value.launch, model_edit.value.draft));
@@ -387,8 +440,8 @@ const model_efforts = computed(() => {
 
 /** Open the dialog on the member's saved choices and read its software's model list. */
 function edit_model(member) {
-  const { adapter, model, effort } = saved.value.participants[member.name];
-  model_edit.value = { name: member.name, draft: { adapter, model: model || "", effort: effort || "" } };
+  const { adapter, executable, model, effort, service_tier } = member_catalog_profile(member.name);
+  model_edit.value = { name: member.name, draft: { adapter, executable, model: model || "", effort: effort || "", service_tier } };
   if (!model_typed.value) bridge.load_launch_models(member.name, false, model_edit.value.draft);
 }
 
@@ -399,6 +452,7 @@ function pick_model(value) {
   // agy reads its effort levels per model.
   if (draft.adapter === "antigravity_cli") bridge.load_launch_models(model_edit.value.name, false, draft);
   if (!model_state.value?.efforts?.includes(draft.effort)) draft.effort = "";
+  if (draft.service_tier && model_state.value?.speed_known && !model_state.value.service_tiers.includes(draft.service_tier)) draft.service_tier = "";
 }
 
 /**
@@ -409,7 +463,7 @@ async function save_model() {
   const { name, draft } = model_edit.value;
   model_edit.value = null;
   try {
-    if (!await bridge.set_member_model({ name, model: draft.model, effort: draft.effort })) return;
+    if (!await bridge.set_member_model({ name, model: draft.model, effort: draft.effort, service_tier: draft.service_tier })) return;
     // A member working in its own open window runs with that window's model until the window is closed.
     const in_window = saved.value?.participants?.[name]?.model_pending === "window";
     bridge.notify(in_window ? "warning" : "info", in_window
@@ -446,7 +500,7 @@ function actions(member) {
 function card_key(member) {
   const identity = bridge.identities[member.name];
   return JSON.stringify([member, live(member), saved.value?.participants?.[member.name], view.value.access, view.value.launch.available, free.value,
-    movable_names.value.indexOf(member.name), drag_class(member.name), in_workflow(member.name) && workflow.value.label, room.value.descriptions?.[member.name],
+    has_order_grip.value, movable_names.value.indexOf(member.name), drag_class(member.name), in_workflow(member.name) && workflow.value.label, room.value.descriptions?.[member.name],
     identity?.icon, identity?.initials, identity?.style, bridge.display_name(member.name), bridge.participant_model(member.name, room.value, saved.value),
     bridge.participant_access(member.name, room.value), room.value.session?.status]);
 }
@@ -501,20 +555,43 @@ function prompt_tools(member) {
 }
 // The owner's prompt for whoever hosts a room, the same text as in the settings; read when its editor opens.
 const host_prompt_open = ref(false), host_prompt_draft = ref(""), host_prompt_saved = ref(""), host_prompt_saving = ref(false);
+const host_prompt_guard = create_latest_guard();
+const host_prompt_known = ref(false), host_prompt_touched = ref(false);
+watch(scope, () => {
+  host_prompt_guard.invalidate();
+  host_prompt_open.value = host_prompt_saving.value = host_prompt_known.value = false;
+  host_prompt_saved.value = "";
+}, { flush: "sync" });
 async function edit_host_prompt() {
-  try { host_prompt_saved.value = (await bridge.read_system_prompts()).host || ""; }
-  catch (error) { bridge.notify("error", error.message); return; }
+  if (host_prompt_saving.value) return;
+  const token = host_prompt_guard.next();
+  host_prompt_touched.value = false;
   host_prompt_draft.value = host_prompt_saved.value;
   host_prompt_open.value = true;
+  try {
+    const { host } = await bridge.read_system_prompts();
+    if (!host_prompt_guard.is_current(token)) return;
+    host_prompt_saved.value = host || "";
+    host_prompt_known.value = true;
+    if (host_prompt_open.value && !host_prompt_touched.value) host_prompt_draft.value = host_prompt_saved.value;
+  } catch (error) {
+    if (host_prompt_guard.is_current(token) && host_prompt_open.value && !host_prompt_known.value) bridge.notify("error", error.message);
+  }
 }
 async function save_host_prompt() {
-  const host = host_prompt_draft.value.trim();
+  const token = host_prompt_guard.next(), host = host_prompt_draft.value.trim();
   host_prompt_open.value = false;
   host_prompt_saving.value = true;
-  try { host_prompt_saved.value = (await bridge.save_system_prompts({ host })).host || ""; }
-  catch (error) { bridge.notify("error", error.message); }
-  finally { host_prompt_saving.value = false; }
+  try {
+    const result = await bridge.save_system_prompts({ host });
+    if (host_prompt_guard.is_current(token)) {
+      host_prompt_saved.value = result.host || "";
+      host_prompt_known.value = true;
+    }
+  } catch (error) { if (host_prompt_guard.is_current(token)) bridge.notify("error", error.message); }
+  finally { if (host_prompt_guard.is_current(token)) host_prompt_saving.value = false; }
 }
+onBeforeUnmount(() => { directory_epoch++; host_prompt_guard.invalidate(); });
 /** Closes at once; the bridge shows the new text until the local service confirms, and a refusal is told and undone. */
 async function save_prompt() {
   const name = prompting.value, system_prompt = prompt_draft.value.trim();
@@ -608,15 +685,15 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
       <div v-if="saved?.registered" class="overview-directories">
         <template v-if="saved.project_directory">
           <!-- MOSS 主理人's working folder can be moved (its MEMORY.md moves with it); every other room's main folder is set once. -->
-          <ProjectDirectoryField v-if="room.system_kind === 'steward' && directories_editable" :model-value="main_draft || saved.project_directory" compact :disabled="saving_directories"
-            @update:model-value="main_draft = $event === saved.project_directory ? '' : $event" />
+          <ProjectDirectoryField v-if="(room.system_kind === 'steward' || main_dirty) && directories_editable" :model-value="main_dirty ? main_draft : saved.project_directory" compact :disabled="saving_directories"
+            @update:model-value="edit_main" />
           <!-- Shaped like the extra directory rows below, but locked: the lock replaces the project picker, copy replaces removal. -->
           <div v-else class="overview-main-box" :title="t('主目录，设置后不能更改')"><span class="overview-main-prefix"><UIcon name="i-lucide-lock" /></span>
             <span class="overview-main-path">{{ bridge.display_path(saved.project_directory) }}</span><span class="overview-main-tag">{{ t("主目录") }}</span>
             <UButton v-if="!view.launch.projects_restricted" icon="i-lucide-copy" color="neutral" variant="ghost" size="xs" class="self-center" :aria-label="t('复制项目目录')" :title="t('复制路径')" @click="act('copy', saved.project_directory)" /></div>
-          <ExtraDirectoriesField v-model="directories_draft" :disabled="!directories_editable || saving_directories" />
+          <ExtraDirectoriesField :model-value="directories_draft" :disabled="!directories_editable || saving_directories" @update:model-value="edit_extras" />
         </template>
-        <ProjectDirectoryField v-else-if="directories_editable" v-model="main_draft" compact :placeholder="t('为本房间设置项目目录的完整路径')" :disabled="saving_directories" />
+        <ProjectDirectoryField v-else-if="directories_editable" :model-value="main_draft" compact :placeholder="t('为本房间设置项目目录的完整路径')" :disabled="saving_directories" @update:model-value="edit_main" />
         <span v-else class="overview-muted">{{ t("未指定") }}</span>
         <div v-if="directories_editable && directories_changed" class="overview-directories-actions">
           <UButton :label="t('取消')" color="neutral" variant="ghost" size="xs" :disabled="saving_directories" @click="reset_directories" />
@@ -624,7 +701,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
         </div>
       </div>
       <div v-else class="overview-directories">
-        <USkeleton v-if="view.launch.available && (!saved || saved.loading)" class="h-9 w-full" aria-hidden="true" />
+        <USkeleton v-if="view.launch.available && !directory_known && (!saved || saved.loading)" class="h-9 w-full" aria-hidden="true" />
         <span v-else class="overview-muted">{{ t("未指定") }}</span>
       </div>
     </section>
@@ -640,9 +717,9 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
         <MemoBlock v-for="member in group.members" :key="member.name" :deps="[card_key(member)]">
         <li class="member-card" :class="[drag_class(member.name), { 'is-away': group.away }]" :data-movable="!group.away && movable_names.includes(member.name) ? '' : undefined">
           <header class="member-card-head">
-            <button v-if="!group.away && movable_names.includes(member.name)" type="button" class="member-card-grip"
-              :aria-label="t('{value1}，第 {value2} 位；拖动或用上下方向键调整发言顺序', { value1: bridge.display_name(member.name), value2: movable_names.indexOf(member.name) + 1 })"
-              :title="t('拖动调整成员顺序，右栏发言顺序与 @全体依次 同步')" @pointerdown="start_drag(member, $event)" @pointermove="move_drag" @pointerup="finish_drag"
+            <button v-if="!group.away && has_order_grip" type="button" class="member-card-grip" :disabled="!movable_names.includes(member.name)"
+              :aria-label="movable_names.includes(member.name) ? t('{value1}，第 {value2} 位；拖动或用上下方向键调整发言顺序', { value1: bridge.display_name(member.name), value2: movable_names.indexOf(member.name) + 1 }) : t('{value1}；讨论或依次回答进行中，请在右栏调整发言顺序', { value1: bridge.display_name(member.name) })"
+              :title="movable_names.includes(member.name) ? t('拖动调整成员顺序，右栏发言顺序与 @全体依次 同步') : t('讨论或依次回答进行中，请在右栏调整发言顺序')" @pointerdown="start_drag(member, $event)" @pointermove="move_drag" @pointerup="finish_drag"
               @pointercancel="finish_drag($event, true)" @lostpointercapture="finish_drag($event, true)"
               @keydown.up.prevent="commit_move(member.name, movable_names.indexOf(member.name) - 1)" @keydown.down.prevent="commit_move(member.name, movable_names.indexOf(member.name) + 1)"><UIcon name="i-lucide-grip-vertical" /></button>
             <UAvatar :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="md" class="channel-avatar" :class="bridge.identities[member.name]?.style" />
@@ -656,9 +733,9 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
           </header>
           <dl class="member-card-facts">
             <template v-if="external_of(live(member))">
-              <div><dt>{{ t("接入") }}</dt><dd>{{ [t("外部"), external_of(live(member)).computer].filter(Boolean).join(" · ") }}</dd></div>
-              <div><dt>{{ t("模型") }}</dt><dd class="overview-model"><span>{{ external_ai(live(member)) || t("对方未说明") }}</span></dd></div>
-              <div><dt>{{ t("对方能看到") }}</dt><dd>
+              <div class="overview-entry"><dt>{{ t("接入") }}</dt><dd>{{ [t("外部"), external_of(live(member)).computer].filter(Boolean).join(" · ") }}</dd></div>
+              <div class="overview-model-field"><dt>{{ t("模型") }}</dt><dd class="overview-model"><span>{{ external_ai(live(member)) || t("对方未说明") }}</span></dd></div>
+              <div class="overview-files"><dt>{{ t("对方能看到") }}</dt><dd>
                 <div class="expert-card-modes overview-switch" :class="{ 'is-locked': !view.access?.can_manage || external_of(live(member)).level !== 'read' }" role="radiogroup"
                   :aria-label="t('{name} 能看到的内容', { name: member.name })" :title="external_of(live(member)).level === 'read' ? t('可改为只看消息；再开放项目须重新邀请') : t('再开放项目须重新邀请')">
                   <button v-for="option in LEVELS" :key="option.value" type="button" role="radio" :aria-checked="external_of(live(member)).level === option.value" :title="option.description"
@@ -669,7 +746,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
               <div v-if="external_of(live(member)).level === 'read' && external_of(live(member)).directories.length"><dt>{{ t("开放目录") }}</dt><dd>{{ external_of(live(member)).directories.join("、") }}</dd></div>
             </template>
             <template v-else>
-            <div><dt>{{ t("接入") }}</dt><dd>
+            <div class="overview-entry"><dt>{{ t("接入") }}</dt><dd>
               <div v-if="access(live(member)).value" class="expert-card-modes overview-switch" :class="{ 'is-locked': !access(live(member)).editable }" role="radiogroup" :aria-label="t('{name} 的接入方式', { name: member.name })" :title="access(live(member)).hint">
                 <button v-for="option in CODEX_OPTIONS" :key="option.value" type="button" role="radio" :aria-checked="access(live(member)).value === option.value"
                   :disabled="!access(live(member)).editable" @click="switch_adapter(member, option.value)">{{ option.label }}</button>
@@ -677,17 +754,17 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
               <span v-else>{{ access(member).text }}</span>
               <span v-if="adopted(member)" class="overview-muted" :title="t('从这台电脑上已有的会话接入，续接时沿用该会话的上下文与软件权限')"> · {{ t("接管已有会话") }}</span>
             </dd></div>
-            <div><dt>{{ t("模型") }}</dt><dd class="overview-model" :class="{ 'overview-muted': waiting(member.name) }" :title="bridge.participant_model(member.name, room, saved) || undefined"><span>{{ member.access === 'runner' ? bridge.participant_model(member.name, room, saved) || '—' : t('在它自己的会话里设置') }}</span>
+            <div class="overview-model-field"><dt>{{ t("模型") }}</dt><dd class="overview-model" :class="{ 'overview-muted': waiting(member.name) }" :title="bridge.participant_model(member.name, room, saved) || undefined"><span>{{ member.access === 'runner' ? bridge.participant_model(member.name, room, saved) || '—' : t('在它自己的会话里设置') }}</span>
               <UButton v-if="model_editable(member)" icon="i-lucide-pencil" size="xs" variant="ghost" color="neutral" :aria-label="t('更改 {name} 的模型与强度', { name: member.name })" :title="t('更改模型与思考强度')" @click="edit_model(member)" /></dd></div>
-            <div><dt>{{ t("项目文件") }}</dt><dd>
+            <div class="overview-files"><dt>{{ t("项目文件") }}</dt><dd>
               <div v-if="files(member).value" class="expert-card-modes overview-switch" :class="{ 'is-locked': !files(member).editable }" role="radiogroup" :aria-label="t('{name} 的项目文件权限', { name: member.name })" :title="files(member).hint || undefined">
-                <button v-for="option in access_choices(member)" :key="option.value" type="button" role="radio" :aria-checked="files(member).value === option.value" :title="option.hint"
-                  :disabled="option.disabled || !files(member).editable" @click="switch_access(member, option.value)">{{ option.label }}</button>
+                <button v-for="option in access_choices(member)" :key="option.value" type="button" role="radio" :aria-checked="files(member).value === option.value" :title="option.hint ? t(option.hint) : undefined"
+                  :disabled="option.disabled || !files(member).editable" @click="switch_access(member, option.value)">{{ t(option.label) }}</button>
               </div>
               <span v-else class="overview-muted" :title="files(member).hint">{{ files(member).text }}</span>
             </dd></div>
             <!-- The context at the card's end, always; it moves up beside the name only once it runs low (#15303). -->
-            <div v-if="member_usage(view, member.name)?.context_used"><dt>{{ t("上下文") }}</dt><dd><ContextMeter :usage="member_usage(view, member.name)" mode="full" /></dd></div>
+            <div v-if="member_usage(view, member.name)?.context_used" class="overview-context"><dt>{{ t("上下文") }}</dt><dd><ContextMeter :usage="member_usage(view, member.name)" mode="full" /></dd></div>
             </template>
             <div v-if="saved?.participants?.[member.name]?.outside_directory" class="overview-outside" :title="bridge.display_path(saved.participants[member.name].outside_directory)">
               <UIcon name="i-lucide-triangle-alert" /><span>{{ t('在 {path} 工作，房间目录{access}', { path: bridge.display_path(saved.participants[member.name].outside_directory), access: saved.participants[member.name].outside_enforced ? t('只读') : t('只读（仅任务要求，程序拦不住）') }) }}</span></div>
@@ -700,7 +777,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
           <!-- MOSS's card: 软件与模型 where a card's tools sit, 清空对话 where 离开 / 移除 sit (#16948). -->
           <footer v-if="moss" class="member-card-actions" :aria-label="t('MOSS 的操作')">
             <div><UButton icon="i-lucide-arrow-left-right" :label="t('软件与模型')" size="xs" variant="ghost" color="neutral" :disabled="!view.access?.can_manage || room.archived || !view.launch.available" @click="software_dialog = true" /></div>
-            <div><UButton icon="i-lucide-eraser" :label="t('清空对话')" size="xs" variant="ghost" color="neutral" :disabled="!view.access?.can_manage || room.archived" @click="clear_confirm = true" /></div>
+            <div><UButton icon="i-lucide-eraser" :label="t('清空对话')" size="xs" variant="ghost" color="neutral" :disabled="!can_clear_window(view)" @click="clear_confirm = true" /></div>
           </footer>
           <footer v-else class="member-card-actions" :aria-label="t('{name} 的操作', { name: member.name })">
             <div><UButton v-for="item in [...actions(member).taking_part, ...prompt_tools(member)]" :key="item.label" class="member-card-tool" :icon="item.icon" :label="item.label" size="xs" variant="ghost" color="neutral" :disabled="item.disabled" :title="item.title" @click="item.onSelect()" />
@@ -723,7 +800,9 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
       <p v-if="!moss" class="overview-result">{{ t("复制说明或下载配置不代表 AI 已接入，以实际回答和运行记录为准。") }}</p>
     </section>
     <section class="overview-section">
-      <h3>{{ t("协作设置") }}</h3>
+      <header v-if="can_save_template" class="overview-settings-head"><h3>{{ t("协作设置") }}</h3>
+        <UButton icon="i-lucide-bookmark-plus" :label="t('存为模板')" size="xs" color="neutral" variant="ghost" :title="t('把成员与协作设置存成模板，新建房间时一键套用；不改变这个房间')" @click="template_saving = true" /></header>
+      <h3 v-else>{{ t("协作设置") }}</h3>
       <!-- MOSS's window (#16948, #16957; order unified by #17380): first the rows an ordinary room has too, under the same
            names (主持人权限, 联网搜索, API 请求上限), then the rows every MOSS window has in one order (说话方式, 可用的技能),
            then what only this kind of window needs, and last 记忆 and 旧对话. -->
@@ -814,8 +893,8 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
               <span class="overview-muted">{{ t("用完后当天不再回应其他人、改为先问你；你本人的请求不计入。") }}</span>
             </SettingSummaryRow></dd></div>
         </template>
-        <div><dt>{{ t("记忆") }}</dt><dd>
-          <SettingSummaryRow :summary="memory_summary" :disabled="!moss_editable || !moss_state.memory || Boolean(moss_state.memory.error)" :label="t('记忆')">
+        <div ref="memory_section"><dt>{{ t("记忆") }}</dt><dd>
+          <SettingSummaryRow v-model:editing="editing_memory" :summary="memory_summary" :disabled="!moss_editable || !moss_state.memory || Boolean(moss_state.memory.error)" :label="t('记忆')">
             <UTextarea :model-value="moss_state.memory?.text || ''" :rows="4" autoresize :maxrows="14" class="w-full" :placeholder="t('还没有记忆。MOSS 会把需要长期记住的事写在这里，你也可以直接写。')" :aria-label="t('记忆')" @change="save_text('memory', $event.target.value)" />
             <span class="overview-muted">{{ room.system_kind === "steward_group" ? t("群里只有你本人的消息能让 MOSS 写入记忆。换脑、清空、换软件都不影响它。") : t("MOSS 需要时读取；换脑、清空、换软件都不影响它。") }}</span>
           </SettingSummaryRow></dd></div>
@@ -913,6 +992,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
           <p v-if="!model_typed && (model_state.loading || model_state.error)" class="overview-muted" role="status">{{ model_state.loading ? t('正在读取软件模型列表…') : model_state.error }}</p>
           <EffortSlider v-if="model_efforts" :caption="t('强度')" :items="model_efforts" :model-value="model_edit.draft.effort" :label="t('{name} 的思考强度', { name: model_edit.name })" @update:model-value="model_edit.draft.effort = $event" />
           <p v-else class="overview-muted">{{ model_state.effort_note }}</p>
+          <div v-if="model_state.service_tier_items?.length" class="overview-model-speed"><span>{{ t('速度') }}</span><SpeedTierSwitch class="overview-switch" :value="model_edit.draft.service_tier" :items="model_state.service_tier_items" :label="t('速度')" @change="model_edit.draft.service_tier = $event" /></div>
           <div class="overview-model-actions">
             <UButton :label="t('取消')" color="neutral" variant="ghost" @click="model_edit = null" />
             <UButton type="submit" :label="t('保存')" class="channel-primary-button" />
@@ -920,12 +1000,13 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
         </form>
       </template>
     </UModal>
-    <ConfirmDialog v-model:open="clear_confirm" :title="t('清空对话')" :description="t('这个窗口的对话会移入“旧对话”，MOSS 换一个新会话重新开始；设置、目录和记忆都保留。旧对话可以在“旧对话”里打开或彻底删除。')" :confirm-label="t('清空')" @confirm="moss_rows.clear_window()" />
+    <MossClearDialog v-if="moss" v-model:open="clear_confirm" />
     <ConfirmDialog :open="Boolean(history_target)" :title="t('删除 MOSS 旧对话')" :description="t('这会永久删除该对话的历史记录，不能撤销。')" :confirm-label="t('删除')" danger
       @update:open="!$event && (history_target = null)" @confirm="moss_rows.delete_history(history_target.room_id); history_target = null" />
     <MossSoftwareDialog v-if="moss" v-model:open="software_dialog" />
+    <RoomTemplateDialog v-if="can_save_template" v-model:open="template_saving" source="room" :directory="saved?.project_directory || ''" />
     <ExternalMemberDialog v-model:open="external_open" :member="external_member" :reinvite="external_reinvite" />
-    <MemberTextDialog v-model:open="host_prompt_open" v-model:draft="host_prompt_draft" :title="t('主持人提示词')"
+    <MemberTextDialog v-model:open="host_prompt_open" :draft="host_prompt_draft" @update:draft="host_prompt_draft = $event; host_prompt_touched = true" :title="t('主持人提示词')"
       :description="t('所有房间的主持人都会收到，和“设置 → 系统提示词 → 主持人”是同一份；写你派活、选人的偏好，比如哪家额度多、谁擅长什么。')"
       :label="t('主持人提示词')" :max="MAX_EXPERT_PROMPT" :rows="8" :note="host_prompt_draft.trim() ? t('Ctrl + Enter 保存') : t('留空表示不使用')"
       :changed="host_prompt_draft.trim() !== host_prompt_saved" :saving="host_prompt_saving" @save="save_host_prompt" />
@@ -947,6 +1028,10 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .room-overview :is(.member-card, .member-card-facts > div, .member-card-facts dd, .overview-settings > div) { min-width: 0; }
 .overview-section { margin-bottom: 28px; }
 .overview-section h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; color: var(--ui-text-highlighted); }
+/* The title and its "save as template" button share one line, so the rows below do not move. */
+.overview-settings-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.overview-settings-head h3 { margin: 0 !important; }
+.overview-settings-head :deep(button) { margin: -4px 0; }
 /* One card per member: who it is, three aligned facts, then its actions in a footer. */
 .member-cards { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .member-card { position: relative; border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-bg-elevated); }
@@ -965,16 +1050,23 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
   color: var(--ui-text-dimmed); cursor: grab; opacity: 0; transition: opacity .12s, background-color .12s; }
 .member-card-grip > * { width: 16px; height: 16px; }
 .member-card:hover .member-card-grip, .member-card-grip:focus-visible { opacity: 1; }
-.member-card-grip:hover { color: var(--ui-text-highlighted); background: color-mix(in srgb, currentColor 10%, transparent); }
+.member-card-grip:disabled { cursor: default; }
+.member-card:hover .member-card-grip:disabled, .member-card-grip:disabled:focus-visible { opacity: .35; }
+.member-card-grip:not(:disabled):hover { color: var(--ui-text-highlighted); background: color-mix(in srgb, currentColor 10%, transparent); }
+@media (hover: none) {
+  .member-card-grip { opacity: 1; }
+  .member-card-grip:disabled { opacity: .35; }
+}
 .member-card-name { display: grid; flex: 1; min-width: 0; }
 .member-card-name strong { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-text-highlighted); font-size: 14px; font-weight: 600; }
 .member-card-host.is-current { display: inline-flex; flex-shrink: 0; align-items: center; gap: 6px; padding: 0 8px; color: var(--ui-warning, #e5b54a); font-size: 12px; }
 .member-card-host.is-current > [class*="icon"] { width: 16px; height: 16px; }
 .member-card-name small { overflow: hidden; color: var(--ui-text-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .member-card-facts { display: grid; grid-template-columns: 120px minmax(0, 1fr) 210px; gap: 16px; margin: 0; padding: 12px 16px 14px 60px; font-size: 13px; }
+.member-card-facts > .overview-context { grid-column: 1 / -1; }
 .member-card-facts dt { margin-bottom: 4px; color: var(--ui-text-muted); font-size: 12px; }
 .member-card-facts dd { display: flex; align-items: center; min-height: 28px; margin: 0; color: var(--ui-text); }
-.overview-model { gap: 2px; min-width: 0; }
+.overview-model { gap: 4px; min-width: 0; }
 /* An external member's second row: how long it is lent takes the first two columns, its open directories the third. */
 .member-card-facts > .overview-span { grid-column: 1 / span 2; }
 /* External members that ended, under the cards: one quiet line each, with a way to invite them back. */
@@ -986,12 +1078,13 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .overview-archive-select { min-width: 96px; }
 .overview-destroy { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .overview-model > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.overview-model > button { padding: 2px; color: var(--ui-text-muted); }
+.overview-model > button { flex: none; padding: 2px; color: var(--ui-text-muted); }
 .overview-model > button :deep(svg), .overview-model > button :deep(.iconify) { width: 12px; height: 12px; }
 .overview-model-form { display: flex; flex-direction: column; gap: 12px; }
 /* minmax(0, 1fr): a long saved model name is cut inside the select instead of widening the dialog past the screen. */
 .overview-model-form label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; color: var(--ui-text-muted); font-size: 12px; }
 .overview-model-form p { margin: 0; font-size: 12px; }
+.overview-model-speed { display: grid; gap: 6px; color: var(--ui-text-muted); font-size: 12px; }
 .overview-model-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .overview-muted { color: var(--ui-text-muted); }
 .overview-switch { width: max-content; max-width: 100%; }
@@ -1054,18 +1147,19 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
   /* The name needs the head row's width on a phone, so 设为主持人 keeps only its crown. */
   .member-card-head { gap: 8px; padding: 8px 10px 0; }
   .member-card-head :deep(.channel-avatar) { width: 26px; height: 26px; }
-  /* The card's left padding is too narrow for the grip here, and a phone has no hover: it takes its own place at the row's end. */
-  .member-card-grip { position: static; order: 1; flex-shrink: 0; width: 28px; height: 28px; margin-right: -4px; border-radius: 4px; opacity: 1; }
+  /* A phone has no hover and narrower left padding, so the grip takes its own place before the avatar. */
+  .member-card-grip { position: static; flex-shrink: 0; width: 28px; height: 28px; margin: 0 -6px; border-radius: 4px; opacity: 1; }
+  .member-card-grip:disabled, .member-card:hover .member-card-grip:disabled { opacity: .35; }
   .member-card-host :deep([data-slot="label"]) { display: none; }
   /* 接入 keeps its width and the model takes the rest of the line; a long model name is cut with an ellipsis. */
   .member-card-facts { grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; padding: 6px 10px; }
   .member-card-facts > div { display: flex; align-items: center; gap: 6px; min-width: 0; }
-  .member-card-facts > div:nth-child(n + 3) { grid-column: 1 / -1; }
+  .member-card-facts > div:not(.overview-entry, .overview-model-field) { grid-column: 1 / -1; }
   .member-card-facts dt { flex: none; margin-bottom: 0; }
   .member-card-facts dd { flex: 1; }
   /* The permission switch drops under its label only when the two do not fit on one line (a very narrow phone in English). */
-  .member-card-facts > div:nth-child(3) { flex-wrap: wrap; }
-  .member-card-facts > div:nth-child(3) dd { flex: 1 1 auto; }
+  .member-card-facts > .overview-files { flex-wrap: wrap; }
+  .member-card-facts > .overview-files dd { flex: 1 1 auto; }
   .overview-switch button { padding: 0 8px; }
   .overview-outside { margin-top: 0; }
   .member-card-actions { flex-wrap: nowrap; align-items: center; gap: 4px; padding: 2px 6px; }

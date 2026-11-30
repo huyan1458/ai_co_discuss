@@ -10,13 +10,14 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import PreviewLoading from "./PreviewLoading.vue";
 import { attach_pinch_zoom } from "./pinch-zoom.js";
+import { read_preview_bytes } from "./file-preview.js";
 import { t } from './i18n.js';
 
 // `scale` is the preview's size step for Word and Excel (1 = Word fitted to the width, Excel at its normal size).
 // `range` ({ length, read(begin, end) }) reads a PDF piece by piece instead of from `url` whole: the pages first shown
 // need only their own parts, so a large PDF through the relay opens without waiting for all of it (2026-11-26).
 const props = defineProps({ kind: { type: String, required: true }, url: { type: String, required: true }, scale: { type: Number, default: 1 },
-  range: { type: Object, default: null } });
+  range: { type: Object, default: null }, relayFallback: { type: Function, default: null } });
 const MODULES = { docx: "/office/docx.js", sheet: "/office/xlsx.js", slides: "/office/pptx.js", pdf: "/pdfjs/pdf.min.mjs" };
 const LABELS = { docx: t('正在排版 Word 文档…'), sheet: t('正在读取表格…'), slides: t('正在绘制幻灯片…'), pdf: t('正在打开 PDF…') };
 // The Word frame may be reached from this page to lay the document out, but runs no scripts of its own.
@@ -44,9 +45,7 @@ let sheet_worker = null, cancel_sheet = null, pinch_zoom = 1, slides_fit = 1, de
 
 /** The file's bytes, for the renderers that take them rather than a URL. */
 async function file_bytes() {
-  const response = await fetch(props.url);
-  if (!response.ok) throw new Error(t('文件读取失败（{value1}）', { value1: response.status }));
-  return response.arrayBuffer();
+  return read_preview_bytes(props.url, response => response.arrayBuffer(), props.relayFallback);
 }
 
 /** Parse workbook bytes and build its tables in a worker, leaving the preview controls responsive. */
@@ -186,9 +185,9 @@ function pdf_range_source(module) {
 }
 
 /** Draw a deck's slides in one scrolling view; it fits the slides to the container's width itself. */
-async function show_slides(module, run) {
+async function show_slides(module, run, data) {
   await nextTick();
-  const mounted = await module.mount_pptx(slides_host.value, props.url);
+  const mounted = await module.mount_pptx(slides_host.value, data ?? props.url);
   if (run !== version) { mounted.destroy(); return; }
   viewer = mounted;
 }
@@ -220,11 +219,12 @@ async function render() {
       return;
     }
     // The renderer and the file come in parallel; the deck viewer reads its URL itself.
-    const [module, data] = await Promise.all([import(/* @vite-ignore */ MODULES[props.kind]), props.kind === "slides" || (props.kind === "pdf" && props.range) ? null : file_bytes()]);
+    const reads_url = (props.kind === "slides" && !props.relayFallback) || (props.kind === "pdf" && props.range);
+    const [module, data] = await Promise.all([import(/* @vite-ignore */ MODULES[props.kind]), reads_url ? null : file_bytes()]);
     if (run !== version) return;
     if (props.kind === "docx") await show_docx(module, data, run);
     else if (props.kind === "pdf") await show_pdf(module, data, run);
-    else await show_slides(module, run);
+    else await show_slides(module, run, data);
     if (run === version) state.value = "ready";
   } catch (failure) {
     if (run !== version) return;
@@ -233,7 +233,7 @@ async function render() {
   }
 }
 
-watch(() => [props.kind, props.url, props.range], render, { immediate: true });
+watch(() => [props.kind, props.url, props.range, props.relayFallback], render, { immediate: true });
 watch(() => props.scale, () => (props.kind === "docx" ? fit_docx() : scale_sheet()));
 onMounted(() => {
   detach_pinch = attach_pinch_zoom(root.value, { scroller: pinch_scroller, get_zoom: () => pinch_zoom, max_zoom: MAX_PINCH_ZOOM,

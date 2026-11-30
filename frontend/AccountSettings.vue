@@ -1,5 +1,6 @@
 <script setup>
 import { computed, inject, reactive, ref, watch } from "vue";
+import { cache_scope, create_latest_guard } from "./latest-guard.js";
 import DeviceSettings from "./DeviceSettings.vue";
 import SecretKeyInput from "./SecretKeyInput.vue";
 import { connection_test_notice, setting_change_warning, object_storage_fields, object_storage_key_saved, object_storage_provider, object_storage_providers, object_storage_values,
@@ -7,6 +8,8 @@ import { connection_test_notice, setting_change_warning, object_storage_fields, 
 import { locale, t } from './i18n.js';
 
 const { view, bridge } = inject("discussion");
+const source = computed(() => cache_scope(view.value));
+const storage_guard = create_latest_guard();
 const account = computed(() => view.value.admin);
 const profile = computed(() => account.value.profile);
 // The online website has no accounts: a device is either paired with the computer or not. Self-hosted sites keep a login.
@@ -30,20 +33,29 @@ const storage_s3 = ref({ region: "", bucket: "", access_key: "", secret_key: "" 
 const saved_storage_key = computed(() => Boolean(storage.value?.configured) && object_storage_key_saved(storage.value, storage_provider.value, storage_url.value));
 const storage_request = (payload = {}) => bridge.local_request("object-storage-settings", payload);
 function normalized_storage_url() { return storage_url.value.trim().replace(/\/+$/, ""); }
-function show_storage(settings) {
+function show_storage(settings, keep_connection_draft = false) {
   storage.value = settings;
+  if (keep_connection_draft) return;
   storage_provider.value = object_storage_provider(settings);
   storage_url.value = settings.base_url;
   storage_s3.value = { region: settings.region || "", bucket: settings.bucket || "", access_key: "", secret_key: "" };
 }
-watch(can_set_storage, async (available) => {
-  if (!available) { storage.value = null; return; }
+function connection_dirty() {
+  const saved = storage.value;
+  return saved && (storage_provider.value !== object_storage_provider(saved) || storage_url.value !== saved.base_url
+    || storage_s3.value.region !== (saved.region || "") || storage_s3.value.bucket !== (saved.bucket || "")
+    || Boolean(storage_s3.value.access_key || storage_s3.value.secret_key));
+}
+watch([can_set_storage, source], async ([available, current], [, previous]) => {
+  const ticket = storage_guard.next();
+  if (current !== previous) storage.value = null;
+  if (!available) return;
   try {
     const settings = await storage_request();
-    if (!can_set_storage.value) return;
-    show_storage(settings);
-  } catch (error) { bridge.notify("error", error.message); }
-}, { immediate: true });
+    if (!storage_guard.is_current(ticket)) return;
+    show_storage(settings, connection_dirty());
+  } catch (error) { if (storage_guard.is_current(ticket) && !storage.value) bridge.notify("error", error.message); }
+}, { immediate: true, flush: "sync" });
 /** Switch the form to another storage kind, showing what is saved for that kind or empty fields. */
 function choose_storage_provider(provider) {
   if (provider === storage_provider.value) return;
@@ -55,10 +67,15 @@ function choose_storage_provider(provider) {
 
 async function save_storage_key(api_key) {
   const base_url = normalized_storage_url();
+  if (storage_busy.value) return;
+  const ticket = storage_guard.next();
   storage_busy.value = "save";
   try {
     const { api_key_ref } = await bridge.local_request("api-key", { base_url, api_key });
-    show_storage(await storage_request({ provider: "resource_center", base_url, api_key_ref }));
+    if (!storage_guard.is_current(ticket)) return;
+    const result = await storage_request({ provider: "resource_center", base_url, api_key_ref });
+    if (!storage_guard.is_current(ticket)) return;
+    show_storage(result);
     bridge.notify("info", t("已保存"));
     void bridge.execute("refresh", { room: false });
   } finally { storage_busy.value = ""; }
@@ -66,9 +83,12 @@ async function save_storage_key(api_key) {
 /** Save the S3 address, region, bucket and, when entered, a new key pair; both keys left empty keep the saved pair. */
 async function save_storage_s3() {
   if (storage_busy.value) return;
+  const ticket = storage_guard.next();
   storage_busy.value = "s3";
   try {
-    show_storage(await storage_request(s3_connection_payload({ ...storage_s3.value, base_url: storage_url.value }, storage.value)));
+    const result = await storage_request(s3_connection_payload({ ...storage_s3.value, base_url: storage_url.value }, storage.value));
+    if (!storage_guard.is_current(ticket)) return;
+    show_storage(result);
     bridge.notify("info", t("已保存"));
     void bridge.execute("refresh", { room: false });
   } catch (error) { bridge.notify("error", error.message); }
@@ -77,16 +97,28 @@ async function save_storage_s3() {
 // The cloud space's number settings (retention days, quota, threshold), each saved on its own when its field is left.
 const storage_fields = computed(() => object_storage_fields(view.value.attachment_limit_mib));
 const storage_values = ref({});
-watch(storage, (settings) => { if (settings) storage_values.value = object_storage_values(storage_fields.value, settings); });
+watch(storage, (settings, previous) => {
+  if (!settings) { storage_values.value = {}; return; }
+  const next = object_storage_values(storage_fields.value, settings);
+  const saved = previous ? object_storage_values(storage_fields.value, previous) : {};
+  for (const key of Object.keys(next)) {
+    if (previous && storage_values.value[key] !== saved[key]) next[key] = storage_values.value[key];
+  }
+  storage_values.value = next;
+}, { flush: "sync" });
 async function save_storage_field(field) {
   const value = storage_values.value[field.key];
   if (!Number.isInteger(value) || value < field.min || value > field.max) { bridge.notify("error", field.invalid); return; }
   if (value === storage.value?.[field.key] || storage_busy.value) return;
   const warning = setting_change_warning(field, value, storage.value?.[field.key]);
   if (warning && !window.confirm(warning)) { storage_values.value = { ...storage_values.value, [field.key]: storage.value[field.key] }; return; }
+  const ticket = storage_guard.next();
   storage_busy.value = field.key;
   try {
-    storage.value = await storage_request({ [field.key]: value });
+    const result = await storage_request({ [field.key]: value });
+    if (!storage_guard.is_current(ticket)) return;
+    storage.value = result;
+    if (storage_values.value[field.key] === value) storage_values.value[field.key] = result[field.key] ?? value;
     bridge.notify("info", t("已保存"));
     void bridge.execute("refresh", { room: false });
   } catch (error) { bridge.notify("error", error.message); }
@@ -97,9 +129,12 @@ async function save_storage_field(field) {
 const uses_admin_storage = computed(() => storage.value?.mode === "admin");
 async function manage_storage(action) {
   if (action === "clear" && !window.confirm(t("清除后超过上限的文件将无法上传，临时文件和云盘文件也无法下载。确认清除？"))) return;
+  if (storage_busy.value) return;
+  const ticket = storage_guard.next();
   storage_busy.value = action;
   try {
     const result = await storage_request({ action });
+    if (!storage_guard.is_current(ticket)) return;
     if (action === "clear") {
       show_storage(result);
       void bridge.execute("refresh", { room: false });
@@ -112,7 +147,10 @@ async function manage_storage(action) {
   finally { storage_busy.value = ""; }
 }
 
-watch(() => profile.value?.username, (value) => { display_name.value = value || ""; }, { immediate: true });
+let submitted_name;
+watch([source, state_key, () => profile.value?.username], ([current, state, value], [previous, old_state, old_name]) => {
+  if (current !== previous || state !== old_state || display_name.value === (old_name || "") || display_name.value === submitted_name) display_name.value = value || "";
+}, { immediate: true, flush: "sync" });
 watch(state_key, () => { Object.assign(auth_form, { password: "", confirm: "", setup_key: "" }); });
 
 /** Run one account request with a single in-flight guard; the result shows as a toast. */
@@ -138,9 +176,11 @@ function submit_auth() {
 }
 
 /** Save only the name when it changed. */
-function save_name() {
-  if (!name_changed.value) return;
-  return run("name", () => bridge.admin.update_profile({ username: display_name.value }), t('名称已更新。'));
+async function save_name() {
+  if (!name_changed.value || busy.value) return;
+  submitted_name = display_name.value;
+  try { await run("name", () => bridge.admin.update_profile({ username: submitted_name }), t('名称已更新。')); }
+  finally { submitted_name = undefined; }
 }
 
 /** Upload a picked image after it is resized to a small square. */
@@ -182,8 +222,9 @@ function seen(seconds) {
 
 const password_form = reactive({ current_password: "", password: "", confirm: "" });
 async function save_password() {
-  if (await run("password", () => bridge.admin.change_password({ ...password_form }), t('密码已更改，其他设备已退出登录。'))) {
-    Object.assign(password_form, { current_password: "", password: "", confirm: "" });
+  const submitted = { ...password_form };
+  if (await run("password", () => bridge.admin.change_password(submitted), t('密码已更改，其他设备已退出登录。'))) {
+    for (const field of Object.keys(submitted)) if (password_form[field] === submitted[field]) password_form[field] = "";
     if (sessions.value) await load_sessions();
   }
 }

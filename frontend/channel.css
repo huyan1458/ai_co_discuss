@@ -86,11 +86,11 @@ html[data-theme^="channel"] .channel-panel-toggle { flex-shrink: 0; }
 .channel-section-toggle { display: flex; align-items: center; gap: 5px; padding: 4px 0; color: inherit; cursor: pointer; }
 .channel-section-toggle:hover { color: var(--ui-text-highlighted); }
 .channel-directory-heading [class*="icon"] { width: 12px; height: 12px; }
-/* New folder, new room and "…" always show (#17023): dimmed at rest, the usual grey while the heading is hovered.
+/* New folder, new room and "…" show on heading hover, keyboard focus, or while a menu is open (#17991); touch and narrow screens keep them shown.
    New room sits second from the right, the same column as each folder row's plus, so "…" lines up too. */
-.channel-directory-actions { display: flex; align-items: center; gap: 0; }
-.channel-directory-actions button:not(:hover, [data-state="open"]) { color: var(--ui-text-dimmed); }
-.channel-directory-heading:is(:hover, :focus-within) .channel-directory-actions button:not(:hover, [data-state="open"]) { color: color-mix(in srgb, var(--ui-text-muted) 75%, transparent); }
+.channel-directory-actions { display: flex; align-items: center; gap: 0; opacity: 0; pointer-events: none; }
+.channel-directory-heading:is(:hover, :has(:focus-visible)) .channel-directory-actions,
+.channel-directory-heading:has(.channel-directory-actions :is([data-state="open"], [aria-expanded="true"])) .channel-directory-actions { opacity: 1; pointer-events: auto; }
 .channel-archive-toggle { display: flex; justify-content: flex-start; gap: 6px; width: 100%; min-height: 30px; padding: 5px 10px 5px 13px; border-radius: 5px; color: var(--ui-text-dimmed); font-size: 12px; font-weight: 400; }
 /* Right padding offsets the icon (14px + 6px gap) so the label itself sits on the centre line. */
 html[data-theme^="channel"] .channel-new-conversation { display: flex; justify-content: center; width: 100%; min-height: 34px; margin: 2px 0 10px; padding: 6px 32px 6px 12px; gap: 6px; border-radius: 8px; font-weight: 500; letter-spacing: .02em; }
@@ -209,11 +209,9 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-room-name > .channel-room-expiring { flex-shrink: 0; align-self: center; width: 11px; height: 11px; min-width: 11px; margin-left: 4px; color: var(--ui-text-dimmed); }
 .channel-room-name > .channel-room-pin { flex-shrink: 0; align-self: center; width: 12px; height: 12px; min-width: 12px; margin-left: 4px; color: var(--ui-text-dimmed); transform: rotate(45deg); }
 .channel-room-count { flex-shrink: 0; margin-left: .45em; color: var(--ui-text-dimmed); opacity: .55; font-weight: 400; font-size: .75em; font-variant-numeric: tabular-nums; }
-/* A room MOSS opened leads its name with MOSS's small picture; a task room with a task glyph instead, its words on hover.
-   The end of the row is left to the time or state, so the name keeps its room (#15598). */
-.channel-room-name > .channel-room-mark { flex-shrink: 0; align-self: center; width: 14px; height: 14px; min-width: 14px; margin-right: 6px; }
-.channel-room-name > img.channel-room-mark { object-fit: contain; opacity: .85; }
-.channel-room-name > .channel-room-task { color: var(--channel-accent); }
+/* MOSS and task room marks follow the message count like pin/expiring, uncoloured so titles stay aligned and colour means state (#17918). */
+.channel-room-name > .channel-room-mark { flex-shrink: 0; align-self: center; width: 12px; height: 12px; min-width: 12px; margin-left: 4px; color: var(--ui-text-dimmed); }
+.channel-room-name > img.channel-room-mark { object-fit: contain; filter: grayscale(1); opacity: .7; }
 .channel-directory-count, .channel-room-time { flex-shrink: 0; margin-left: auto; padding-left: 6px; color: var(--ui-text-dimmed); font-size: var(--channel-nav-meta); font-weight: 400; font-variant-numeric: tabular-nums; }.channel-room-actions, .channel-folder-actions { display: flex; align-items: center; justify-content: flex-end; min-width: 48px; opacity: 0; pointer-events: none; }
 :is(.channel-directory-actions, .channel-room-actions, .channel-folder-actions) button { display: grid; place-items: center; width: 24px; height: 26px; padding: 5px; border-radius: 4px; color: color-mix(in srgb, var(--ui-text-muted) 75%, transparent); background: transparent; box-shadow: none; }
 :is(.channel-directory-actions, .channel-room-actions, .channel-folder-actions) button:hover, :is(.channel-directory-actions, .channel-room-actions, .channel-folder-actions) button[data-state="open"] { color: var(--ui-text-toned); background: color-mix(in srgb, var(--ui-text) 7%, transparent); }
@@ -256,7 +254,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 /* The newest room leads this order, so one still being created already stands where it will land. */
 .channel-room-list.is-recent :is(.channel-folder-rooms, .channel-root-rooms) { display: flex; flex-direction: column; }
 .channel-room-list.is-recent .channel-room-creating { order: -1; }
-.channel-room-more { display: flex; align-items: center; width: 100%; padding: 6px 8px; border-radius: 8px; color: var(--ui-text-dimmed); font-size: var(--channel-nav-meta); text-align: left; cursor: pointer; }
+.channel-room-more { display: flex; align-items: center; margin-bottom: 2px; padding: 6px 12px 6px 8px; border-radius: 8px; color: var(--ui-text-dimmed); font-size: var(--channel-nav-meta); text-align: left; cursor: pointer; }
 @media (hover: hover) { .channel-room-more:hover { color: var(--ui-text-toned); background: var(--channel-ghost-hover); } }
 .channel-root-rooms { padding-left: 20px; }
 /* Align the room toggle's center with the folder icon, 30px from the section edge. */
@@ -576,8 +574,11 @@ html[data-theme^="channel"] .pb-end:hover { border-color: color-mix(in srgb, #f0
 .pb-member-status { display: flex; align-items: center; gap: 6px; color: var(--ui-text-muted); font-size: 12px; }
 /* The member's context and its account's most used window, at the right end of its status line (#15613). */
 .pb-member-status .pb-member-usage { margin-left: auto; }
-/* The account's state, never its figures: those are shown once per account (#15754). */
-.pb-member-quota { flex: none; color: var(--ui-text-dimmed); font-size: 11px; white-space: nowrap; }
+/* Touch keeps the meter's 32px target but lets it overlap the row's padding, so the status line stays one text line tall (#18563). */
+@media (pointer: coarse) { .pb-member-status > .pb-member-usage.context-meter { margin-block: -8px; } }
+/* The account's state, never its figures: those are shown once per account (#15754). It truncates rather than widening
+   the row, so the rail and drawer never scroll sideways (#18563). */
+.pb-member-quota { flex: 0 100 auto; min-width: 0; overflow: hidden; color: var(--ui-text-dimmed); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .pb-member-quota::before { content: "·"; margin-right: 6px; }
 .pb-member-status-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pb-member-status small { color: var(--ui-text-dimmed); font-size: 11px; }
@@ -594,7 +595,7 @@ html[data-theme^="channel"] .pb-end:hover { border-color: color-mix(in srgb, #f0
 .pb-free-note.is-error { color: #f05252; }
 .pb-free-invite { display: flex; flex-wrap: wrap; gap: 6px; }
 .progress-drawer { max-width: min(420px, 100vw); }
-.progress-drawer-body { display: flex; flex-direction: column; padding: 0; scrollbar-gutter: stable; }
+.progress-drawer-body { display: flex; flex-direction: column; padding: 0; overflow-x: hidden; scrollbar-gutter: stable; }
 /* The drawer's one header line carries the room and its host, so the board's own header steps aside. */
 .progress-drawer [data-slot="header"] { align-items: center; min-height: 44px; padding: 6px 44px 6px 12px; }
 .progress-drawer [data-slot="wrapper"] { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
@@ -611,7 +612,8 @@ html[data-theme^="channel"] .pb-end:hover { border-color: color-mix(in srgb, #f0
    makes every DOM change restyle the whole page. */
 body.progress-drawer-open .file-float { pointer-events: auto; }
 @media (max-width: 700px) {
-  .progress-drawer { max-width: 310px; }
+  /* Phones: wide enough that names and models rarely truncate, with a strip of the page left to tap closed (#18570). */
+  .progress-drawer { max-width: min(360px, calc(100vw - 32px)); }
 }
 @media (hover: none) { .pb-member-more { opacity: 1; } }
 .progress-ending { display: grid; gap: 10px; }
@@ -719,7 +721,7 @@ html[data-motion="off"] .channel-working-jump .channel-jump-tick { opacity: .6; 
 .channel-message-jump[data-author="gemini"] { --navigation-tick-fill: linear-gradient(to right, #4285f4 0 25%, #34a853 25% 50%, #fbbc05 50% 75%, #ea4335 75% 100%); }
 .channel-message-jump[data-author="deepseek"] { --navigation-tick-fill: linear-gradient(to right, #4d6bfe 0 50%, #fff 50% 100%); }
 .channel-message-jump[data-author="qwen"] { --navigation-tick-fill: linear-gradient(to right, #6336e7 0 50%, #fff 50% 100%); }
-html[data-theme^="channel"] .channel-nav-preview { position: fixed; top: 0; z-index: 30; box-sizing: border-box; width: min(320px, calc(100vw - 24px)); padding: 16px; border: 1px solid #ffffff1f; border-radius: 12px; background: #25272c; color: #d8dce3; box-shadow: 0 12px 36px #0005, 0 2px 7px #0003, inset 0 1px #ffffff05; transform-origin: left center; }
+html[data-theme^="channel"] .channel-nav-preview { position: fixed; top: 0; z-index: 30; box-sizing: border-box; width: min(320px, calc(100vw - 24px)); padding: 16px; border: 1px solid #ffffff1f; border-radius: 12px; background: #25272c; color: #d8dce3; box-shadow: 0 12px 36px #0005, 0 2px 7px #0003, inset 0 1px #ffffff05; will-change: transform, opacity; }
 .channel-nav-preview::before { content: ""; position: absolute; inset: 0 100% 0 auto; width: var(--preview-gap); }
 .channel-nav-preview-content { max-height: 100%; overflow: hidden; }
 .channel-nav-preview[data-open="false"] { pointer-events: none; }
@@ -801,7 +803,7 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-session-divider::before, .channel-session-divider::after { content: ""; flex: 1; height: 1px; background: var(--ui-border); }
 .channel-session-divider > span { flex-shrink: 0; max-width: 80%; text-align: center; }
 /* A relayed task's result as the program reports it: a state chip on the send card, the conclusion just below it. */
-.channel-relay-report { flex-shrink: 0; padding: 0 7px; border-radius: 999px; background: color-mix(in srgb, var(--ui-text) 7%, transparent); color: var(--ui-text-muted); font-size: 11px; line-height: 18px; white-space: nowrap; }
+.channel-relay-report { display: inline-flex; align-items: center; flex-shrink: 0; height: 18px; padding: 0 7px; border-radius: 999px; background: color-mix(in srgb, var(--ui-text) 7%, transparent); color: var(--ui-text-muted); font-size: 11px; line-height: 1; white-space: nowrap; }
 .channel-relay-report[data-state="completed"] { background: color-mix(in srgb, var(--ui-success) 16%, transparent); color: var(--ui-success); }
 /* Amber only when the child room waits on the user, as 等你回答 in the room list; a decision MOSS owes takes the accent. */
 .channel-relay-report[data-state="waiting_user"] { background: color-mix(in srgb, var(--ui-warning) 16%, transparent); color: var(--ui-warning); }
@@ -1231,6 +1233,16 @@ html[data-theme^="channel"] .channel-topic-menu [data-slot="separator"] { height
 html[data-theme^="channel"] .channel-topic-tooltip { padding: 7px 10px; border: 1px solid #ffffff0d; border-radius: 8px; background: #17181b; color: #f0f1f4; font-size: 12px; box-shadow: 0 3px 10px #0004; }
 .channel-navigation-drawer { max-width: 310px; }
 .channel-navigation-drawer > .channel-sidebar { flex: 1; border-right: 0; }
+/* Phone: the room list gets the width (user #18578): the drawer as wide as the phone progress drawer, leaving a 32px strip
+   to tap closed, and the side padding around rows trimmed by half (user #18592); root rooms keep their grips 28px from the edge-swipe zone. */
+@media (max-width: 700px) {
+  .channel-navigation-drawer { max-width: min(360px, calc(100vw - 32px)); }
+  .channel-navigation-drawer .channel-sidebar-content { padding-inline: 6px 5px; }
+  .channel-navigation-drawer .channel-room-list { padding: 0 5px 0 6px; }
+  .channel-navigation-drawer .channel-directory-heading { padding: 0 10px 0 6px; }
+  .channel-navigation-drawer :is(.channel-room-row, .channel-folder-row) { padding-right: 5px; }
+  .channel-navigation-drawer .channel-root-rooms { padding-left: 16px; }
+}
 html[data-theme^="channel"] :is(.channel-navigation-drawer, .progress-drawer, .glass-panel) { background: #25272df5 !important; backdrop-filter: blur(28px); border: 1px solid #ffffff19; box-shadow: 0 20px 64px #0006, inset 0 1px #ffffff08; }
 html[data-theme^="channel"] .studio-modal { max-width: 540px; border-radius: 15px; }
 html[data-theme^="channel"] .studio-modal [data-slot="header"] { padding: 23px 25px 20px; border-bottom-color: #ffffff0a; }
@@ -1278,6 +1290,7 @@ html[data-theme^="channel"] .studio-modal.channel-create-modal { width: calc(100
 html[data-theme^="channel"] .studio-modal.pb-invite-modal { width: calc(100vw - 32px); max-width: 920px; }
 /* Top-anchored instead of centered: the body grows with the picked cards, and a centered dialog would move the pickers up on every add. */
 html[data-theme^="channel"] .studio-modal.pb-invite-modal { top: max(16px, 8dvh); --tw-translate-y: 0; }
+html[data-theme^="channel"] .studio-modal.expert-naming-modal { top: max(16px, calc(50dvh - 150px)) !important; bottom: auto !important; translate: -50% 0 !important; }
 html[data-theme^="channel"] .studio-modal.session-browser-modal { width: calc(100vw - 32px); max-width: 920px; }
 @media (max-width: 720px) {
   html[data-theme^="channel"] .studio-modal.session-browser-modal { width: calc(100vw - 24px); height: calc(100dvh - 32px); }
@@ -1561,7 +1574,7 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-quota-ring { display: inline-flex; }
   html[data-theme^="channel"] .content-page { padding: 24px 18px; }
 }
-@media (hover: none) {
+@media (hover: none), (pointer: coarse) {
   .channel-directory-actions, .channel-folder-actions, .channel-room-actions { opacity: 1; pointer-events: auto; }
 }
 @media (max-width: 700px) {
@@ -1944,7 +1957,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 .channel-relay-sent .channel-schedule-detail .markdown-body { color: var(--ui-text); }
 .channel-relay-sent .channel-schedule-detail .markdown-body p { display: block; margin: 0 0 .55em; }
 .channel-relay-sent .channel-schedule-detail .markdown-body p:last-child { margin-bottom: 0; }
-.channel-schedule-actions { display: inline-flex; gap: 2px; }
+.channel-schedule-actions { display: inline-flex; align-items: center; gap: 2px; }
 /* No fold toggle on room links; keep "打开房间" in the same column as on the sent-message card beside it. */
 .channel-room-link .channel-schedule-actions { margin-right: 28px; }
 .channel-schedule-rate { display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--ui-text-dimmed); cursor: pointer; }
@@ -2161,6 +2174,8 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 .expert-card-modes button { flex: 1; min-height: 22px; border-radius: 4px; color: var(--ui-text-muted); font-size: 11px; }
 .expert-card-modes button:disabled { cursor: not-allowed; opacity: 0.4; }
 .expert-card-modes button[aria-checked="true"] { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); box-shadow: var(--channel-shadow-control); }
+.speed-tier-switch { width: max-content; max-width: 100%; }
+.speed-tier-switch button { flex: 1 0 auto; padding: 0 7px; white-space: nowrap; }
 
 /* Merged tool pages stack their sections; a rule separates one from the next. */
 .merged-section + .merged-section { margin-top: 36px; padding-top: 30px; border-top: 1px solid var(--ui-border-muted); }

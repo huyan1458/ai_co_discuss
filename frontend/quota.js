@@ -1,5 +1,5 @@
 import { locale, t } from './i18n.js';
-import { API_PROVIDERS, quota_account } from '../runner/adapters/profiles.mjs';
+import { API_PROVIDERS, account_plan_options, quota_account } from '../runner/adapters/profiles.mjs';
 /**
  * How full a member's session context is, how much of its account's usage limits is gone and the tokens its runs took,
  * for the context meter, the token usage pill and the member cards. The runner reports both after each turn (account quotas also on their own for
@@ -235,13 +235,18 @@ export function quota_lines(view) {
     const quota = account_quota(view, account);
     const name = account_label(view, account);
     if (!quota) return [];
-    if (!quota.windows?.length) return quota.balance ? [{ key: `${account}|`, account, name, group: '', five: null, seven: null, balance: quota.balance, updated_at: quota.updated_at, level: '' }] : [];
+    if (quota.balance) return [{ key: `${account}|`, account, name, group: '', five: null, seven: null, balance: quota.balance,
+      auto_plan: '', plan: '', plan_options: [], updated_at: quota.updated_at, level: '' }];
+    const auto_plan = quota.plan || '';
+    const plan_options = auto_plan ? [] : account_plan_options(account);
+    const plan = auto_plan || view?.quota_plans?.[account] || '';
     return groups(quota).map(([group, items]) => {
       const pick = (kind) => items.find((item) => item.kind === kind) || null;
       const seven = pick('seven_day');
       const five = pick('five_hour') || (seven ? { open: true } : null);
       const used = Math.max(0, ...items.map((item) => item.used || 0));
-      return { key: `${account}|${group || ''}`, account, name, group: group || '', five, seven, balance: null, updated_at: quota.updated_at, level: used_level(used) };
+      return { key: `${account}|${group || ''}`, account, name, group: group || '', five, seven, balance: null,
+        auto_plan, plan, plan_options, updated_at: quota.updated_at, level: used_level(used) };
     });
   });
   // A group for another vendor's models inside one account (agy's "Claude and GPT models") is left out where that vendor

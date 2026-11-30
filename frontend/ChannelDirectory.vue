@@ -10,10 +10,11 @@ let known_children = null;
 const rooms_open = module_ref(true);
 // The room whose folder was last opened for it, so mounting the drawer again is not taken for opening that room.
 let revealed_for = "";
-// Sorted by recent activity, each folder first lists this many rooms, and each "show more" reveals this many again. How far
-// the user has opened each folder survives the phone drawer being mounted anew, as open_folders does.
+// Sorted by recent activity, each folder and expanded parent first lists this many rooms, and each "show more" reveals
+// this many again. How far the user has opened each list survives the phone drawer being mounted anew, as open_folders does.
 const ROOM_BATCH_COUNT = 5;
 const listed_counts = module_ref(new Map());
+const child_listed_counts = module_ref(new Map());
 </script>
 
 <script setup>
@@ -25,7 +26,8 @@ import MemoBlock from "./memo-block.js";
 import { use_workflow_library } from "./workflow-library.js";
 import { use_invited_rooms } from "./external-members.js";
 import { use_analytics_page } from "./analytics-state.js";
-import { end_wait, failure_dismissed, is_unread, mark_read, mark_unread, wait_ended } from "./room-seen.js";
+import { failure_dismissed, is_unread, mark_read, mark_unread, wait_ended } from "./room-seen.js";
+import { busy } from "./member-actions.js";
 import { locale, t } from "./i18n.js";
 import { expired_label } from "./sites.js";
 import moss_mark from "./moss-idle.png";
@@ -63,30 +65,39 @@ const children = computed(() => {
   return groups;
 });
 const mounted = computed(() => new Set([...children.value.values()].flat().map(room => room.id)));
-const open_room_running = computed(() => (view.value.room?.free?.members || [])
-  .some((member) => ["dispatched", "started"].includes(member.execution?.status)));
+const LIVE_EXECUTION = ["dispatched", "started"];
+const open_room_working = computed(() => (view.value.room?.free?.members || []).filter(busy));
+const open_room_error = computed(() => open_room_working.value.some((member) => member.execution?.stale
+  || (member.pending && member.adopt_error && !LIVE_EXECUTION.includes(member.execution?.status))));
+const open_room_running = computed(() => open_room_working.value.length > 0 && !open_room_error.value);
+/** Live room state when this row is the open room and its full view has loaded; else the directory entry. */
+function live_entry(room) {
+  return room.id === view.value.room?.id && view.value.room?.free ? view.value.room : room;
+}
 // Read by `branches` during setup (its watcher is immediate), so defined before it.
 const ATTENTION_RANK = { awaiting: 4, waiting_user: 3, failed: 2, new: 1.8, quota: 1.5, running: 1 };
 /**
- * A row's state: the room's own attention, a dismissed failure hidden, and otherwise "有新结果" when the room has
- * messages after the last one seen on this device and is not the open room (#15998, #16003).
+ * A row's state: live work errors show red, active execution shows green (matching the header and right rail),
+ * and when idle shows waiting, undismissed failure, unread results, or pending quota reset.
  */
 function row_attention(room) {
-  const running = room_running(room) || (room.attention === "running" && room.id !== view.value.room?.id);
-  // The colour says what wants the user; running only makes the dot breathe, so new results are not hidden by work
-  // still going (Fable #16196). Green is left for a room that is running with nothing to look at.
-  const own = room_attention(room, false);
-  const asks = own?.kind === "running" || (own?.kind === "failed" && failure_dismissed(room))
-    || (own?.kind === "awaiting" && wait_ended(room)) ? null : own;
-  if (asks) return { ...asks, running };
+  const is_open = room.id === view.value.room?.id;
+  const entry = live_entry(room);
+  if (is_open && open_room_error.value) return { kind: "failed", label: t("执行失败"), running: false };
+  const running = room_running(room) || (entry.attention === "running" && !is_open);
+  if (running) return { kind: "running", label: t("进行中"), running: true };
+  const own = room_attention(entry, false);
+  const asks = own?.kind === "running" || (own?.kind === "failed" && failure_dismissed(entry))
+    || (own?.kind === "awaiting" && wait_ended(entry)) ? null : own;
+  if (asks) return { ...asks, running: false };
   // Blue means finished with results to read; while members still run the room stays green (user #16836).
-  if (!running && is_unread(room) && room.id !== view.value.room?.id) return { kind: "new", label: t("有新结果"), running };
+  if (!is_open && is_unread(room)) return { kind: "new", label: t("有新结果"), running: false };
   // A failure that only waits for a usage limit to reset clears by itself: a hollow ring, not a red dot (#15998).
-  if (room.attention === "quota" && room.quota_resets_at * 1000 > Date.now()) {
-    const time = new Date(room.quota_resets_at * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-    return { kind: "quota", label: t("额度用完，{time} 恢复", { time }), running };
+  if (entry.attention === "quota" && entry.quota_resets_at * 1000 > Date.now() && !failure_dismissed(entry)) {
+    const time = new Date(entry.quota_resets_at * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    return { kind: "quota", label: t("额度用完，{time} 恢复", { time }), running: false };
   }
-  return running ? { kind: "running", label: t("进行中"), running } : null;
+  return null;
 }
 // Every state in the time column is a dot after the time, in a slot every row reserves (#15907, Fable #15923, #16181): red for
 // failed, amber for waiting on the owner (the room name brightened), blue for new results, a hollow grey ring for a used-up
@@ -123,7 +134,7 @@ watch([children, branches, held_directory], () => {
     if (folded_parents.has(parent)) continue;
     if (held) {
       const previous = held.children.get(parent);
-      if (group.some(room => !previous?.includes(room.id))) open_parents.value.add(parent);
+      if (group.some(room => !previous?.ids.has(room.id))) open_parents.value.add(parent);
       continue;
     }
     if (group.some(room => branches.value.get(room.id)?.running || branches.value.get(room.id)?.selected
@@ -131,9 +142,26 @@ watch([children, branches, held_directory], () => {
   }
   if (!held && (rooms.value.length || known_children)) known_children = mounted.value;
 }, { immediate: true });
+/** Fold expanded child lists back to the first batch for these parents and any nested parents under them. */
+function reset_child_counts(ids) {
+  if (!child_listed_counts.value.size) return;
+  const next = new Map(child_listed_counts.value);
+  let changed = false;
+  const drop = (id) => {
+    if (next.delete(id)) changed = true;
+    for (const kid of children.value.get(id) || []) drop(kid.id);
+  };
+  ids.forEach(drop);
+  if (changed) child_listed_counts.value = next;
+}
 function toggle_parent(id) {
-  if (open_parents.value.delete(id)) folded_parents.add(id);
-  else { folded_parents.delete(id); open_parents.value.add(id); }
+  if (open_parents.value.delete(id)) {
+    folded_parents.add(id);
+    reset_child_counts([id]);
+  } else {
+    folded_parents.delete(id);
+    open_parents.value.add(id);
+  }
 }
 const folders = computed(() => (view.value.folder_groups || []).map((folder) => ({ ...folder,
   rooms: rooms.value.filter((room) => (room.folder_id || "") === folder.id) })));
@@ -262,37 +290,56 @@ function room_row(room, index, count) {
     attention: row_attention(room), destroying: view.value.destroying.includes(room.id), archive_hint: archive_hint(room) };
 }
 
-/** Whether a room is at work; the open room's own live state is the fresher one. */
+/** Whether a room is at work; the open room's own live state is the fresher one once loaded. */
 function room_running(room) {
-  return room.id === view.value.room?.id ? open_room_running.value : Boolean(room.running);
+  return room.id === view.value.room?.id && view.value.room?.free ? open_room_running.value : Boolean(room.running);
 }
-/** How many of a folder's latest rooms are listed now. */
-function listed_count(id) {
-  return listed_counts.value.get(id) || ROOM_BATCH_COUNT;
+/** How many of a folder's or parent's latest rooms are listed now. */
+function listed_count(id, store = listed_counts) {
+  return store.value.get(id) || ROOM_BATCH_COUNT;
 }
 /**
- * Whether a room stays listed past the folder's count: it is at work or open. A room waiting for the user is not pinned;
- * it takes its place by time like any other (#16131).
+ * Whether a room stays listed past the folder's or parent's count: it is at work or open. A room waiting for the user
+ * is not pinned; it takes its place by time like any other (#16131).
  */
 function pinned_room(room) {
   const branch = branches.value.get(room.id);
   return branch.running || branch.selected;
 }
+/** Newly visible rooms do not consume the previous list's quota while it is held. */
+function added_item_count(held, list) {
+  if (!held_directory.value) return 0;
+  return held ? list.filter(room => !held.ids.has(room.id)).length : list.length;
+}
+/** List recent rooms in one folder or under one parent, keeping branches that are at work or open visible. */
+function visible_items(list, id, held, store = listed_counts) {
+  if (manual_order.value) return list;
+  const limit = listed_count(id, store) + added_item_count(held, list);
+  return list.filter((room, index) => index < limit
+    || (held_directory.value ? held?.pinned.has(room.id) : pinned_room(room)));
+}
 /** List recent rooms and keep branches that are at work or open visible. */
 function visible_rooms(folder) {
-  const roots = top_rooms(folder);
-  if (manual_order.value) return roots;
-  const held = held_directory.value?.folders.get(folder.id);
-  const limit = listed_count(folder.id) + added_root_count(folder, roots);
-  return roots.filter((room, index) => index < limit
-    || (held_directory.value ? held?.pinned.has(room.id) : pinned_room(room)));
+  return visible_items(top_rooms(folder), folder.id, held_directory.value?.folders.get(folder.id), listed_counts);
 }
 function top_rooms(folder) {
   const roots = folder.rooms.filter(room => !mounted.value.has(room.id));
   const held = held_directory.value?.folders.get(folder.id);
   if (manual_order.value) return roots;
-  roots.sort((a,b) => branches.value.get(b.id).time - branches.value.get(a.id).time);
+  roots.sort((a, b) => branches.value.get(b.id).time - branches.value.get(a.id).time);
   return held ? ordered_snapshot(held.order, roots) : roots;
+}
+/** Direct child rooms of a parent, ordered by branch activity in recent mode and held while hovering. */
+function child_rooms(parent_id) {
+  const kids = [...(children.value.get(parent_id) || [])];
+  const held = held_directory.value?.children.get(parent_id);
+  if (manual_order.value) return kids;
+  kids.sort((a, b) => branches.value.get(b.id).time - branches.value.get(a.id).time);
+  return held ? ordered_snapshot(held.order, kids) : kids;
+}
+/** Visible child rooms of an expanded parent under the same batch and pin rules as a folder. */
+function visible_children(parent_id, kids = child_rooms(parent_id)) {
+  return visible_items(kids, parent_id, held_directory.value?.children.get(parent_id), child_listed_counts);
 }
 
 /** Put newcomers first and keep the previous order of rooms already in the group. */
@@ -304,13 +351,6 @@ function ordered_snapshot(ids, live_rooms) {
     return room ? [room] : [];
   });
   return [...by_id.values(), ...existing];
-}
-
-/** Newly visible rooms do not consume the previous list's quota while it is held. */
-function added_root_count(folder, roots) {
-  if (!held_directory.value) return 0;
-  const held = held_directory.value.folders.get(folder.id);
-  return held ? roots.filter(room => !held.ids.has(room.id)).length : roots.length;
 }
 
 /** Defer automatic reordering and expansion while a pointer or focus is in the directory. */
@@ -327,7 +367,12 @@ watch([directory_hovered, directory_focused, manual_order], ([hovered, focused, 
         const pinned = new Set(roots.filter(pinned_room).map(room => room.id));
         return [folder.id, { order, ids: new Set(order), pinned }];
       })),
-      children: new Map([...children.value].map(([id, group]) => [id, group.map(room => room.id)])),
+      children: new Map([...children.value].map(([id]) => {
+        const kids = child_rooms(id);
+        const order = kids.map(room => room.id);
+        const pinned = new Set(kids.filter(pinned_room).map(room => room.id));
+        return [id, { order, ids: new Set(order), pinned }];
+      })),
     };
   }
 }, { flush: "sync" });
@@ -343,29 +388,42 @@ function directory_rows(folder) {
   const rows = [];
   function append(group, depth) {
     group.forEach((room, index) => {
-      const live_kids = children.value.get(room.id) || [];
-      const kids = held_directory.value ? ordered_snapshot(held_directory.value.children.get(room.id) || [], live_kids) : live_kids;
+      const kids = child_rooms(room.id);
       const expanded = open_parents.value.has(room.id);
       const label = kids.length && (expanded ? t("收起子房间") : t("展开 {count} 个子房间", { count: kids.length }));
       const folded = kids.length && !expanded;
-      rows.push({ room, index, count: group.length, depth, expanded, label,
+      rows.push({ key: room.id, room, index, count: group.length, depth, expanded, label,
         highlight: folded && !middle_page.value && branches.value.get(room.id).selected,
-        rollup: folded_rollup(branches.value.get(room.id)) });
-      if (expanded) append(kids, depth + 1);
+        rollup: folded ? folded_rollup(branches.value.get(room.id)) : null });
+      if (expanded) {
+        const shown = visible_children(room.id, kids);
+        append(shown, depth + 1);
+        const more = toggle_label_for(kids, shown, listed_count(room.id, child_listed_counts));
+        if (more) {
+          rows.push({ key: `more:${room.id}`, toggle: true, parent_id: room.id, depth: depth + 1,
+            label: more, waiting: hidden_waiting_in(kids, shown), lamp: hidden_lamp_in(kids, shown) });
+        }
+      }
     });
   }
   append(visible_rooms(folder), 0);
   return rows;
+}
+/** Count rooms waiting for the user in one room and its descendants. */
+function waiting_in_branch(room) {
+  return (room.waiting_user_since > 0 ? 1 : 0) + (children.value.get(room.id) || []).reduce((sum, kid) => sum + waiting_in_branch(kid), 0);
 }
 /**
  * Rooms waiting for the user that "show more" hides, children included. A waiting room is marked on whatever hides it:
  * its own row when listed, this control when folded behind it, the folder heading when the folder is closed, and the
  * directory heading when the whole list is closed (#16140, Fable #16142).
  */
+function hidden_waiting_in(all_rooms, visible_list) {
+  const visible = new Set(visible_list);
+  return all_rooms.filter((room) => !visible.has(room)).reduce((sum, room) => sum + waiting_in_branch(room), 0);
+}
 function hidden_waiting(folder) {
-  const count = (room) => (room.waiting_user_since > 0 ? 1 : 0) + (children.value.get(room.id) || []).reduce((sum, kid) => sum + count(kid), 0);
-  const visible = new Set(visible_rooms(folder));
-  return top_rooms(folder).filter((room) => !visible.has(room)).reduce((sum, room) => sum + count(room), 0);
+  return hidden_waiting_in(top_rooms(folder), visible_rooms(folder));
 }
 /**
  * The lamp for rooms a closed folder or "show more" hides, children included: the most pressing state among them, as on a
@@ -385,26 +443,39 @@ function hidden_lamp(list) {
   if (!best) return running ? { kind: "running", label: t("进行中"), running } : null;
   return { ...best, running };
 }
-/** The lamp on a folder's show-more control, null when nothing is folded behind it. */
-function hidden_list_lamp(folder) {
-  const visible = new Set(visible_rooms(folder));
-  return hidden_lamp(top_rooms(folder).filter((room) => !visible.has(room)));
+/** The lamp on a show-more control, null when nothing is folded behind it. */
+function hidden_lamp_in(all_rooms, visible_list) {
+  const visible = new Set(visible_list);
+  return hidden_lamp(all_rooms.filter((room) => !visible.has(room)));
 }
-/** The label of a folder's show-more control, empty when the folder has nothing to fold. */
+function hidden_list_lamp(folder) {
+  return hidden_lamp_in(top_rooms(folder), visible_rooms(folder));
+}
+/** The label of a folder's or parent's show-more control, empty when the list has nothing to fold. */
+function toggle_label_for(all_rooms, visible_list, count) {
+  if (manual_order.value || all_rooms.length <= ROOM_BATCH_COUNT) return "";
+  if (all_rooms.length > visible_list.length) return t("显示更多");
+  return count > ROOM_BATCH_COUNT ? t("收起") : "";
+}
 function list_toggle_label(folder) {
-  if (manual_order.value || top_rooms(folder).length <= ROOM_BATCH_COUNT) return "";
-  if (top_rooms(folder).length > visible_rooms(folder).length) return t("显示更多");
-  return listed_count(folder.id) > ROOM_BATCH_COUNT ? t("收起") : "";
+  return toggle_label_for(top_rooms(folder), visible_rooms(folder), listed_count(folder.id));
 }
 /** Reveal the next batch of hidden rooms, or fold back to the first batch once none are hidden. */
+function toggle_list(store, id, list, visible_list, held) {
+  const next = new Map(store.value);
+  const visible = new Set(visible_list);
+  const hidden = list.flatMap((room, index) => (visible.has(room) ? [] : [index]));
+  if (hidden.length) next.set(id, hidden[Math.min(ROOM_BATCH_COUNT, hidden.length) - 1] + 1 - added_item_count(held, list));
+  else next.delete(id);
+  store.value = next;
+}
 function toggle_room_list(folder) {
-  const next = new Map(listed_counts.value);
-  const visible = new Set(visible_rooms(folder));
   const roots = top_rooms(folder);
-  const hidden = roots.flatMap((room, index) => (visible.has(room) ? [] : [index]));
-  if (hidden.length) next.set(folder.id, hidden[Math.min(ROOM_BATCH_COUNT, hidden.length) - 1] + 1 - added_root_count(folder, roots));
-  else next.delete(folder.id);
-  listed_counts.value = next;
+  toggle_list(listed_counts, folder.id, roots, visible_rooms(folder), held_directory.value?.folders.get(folder.id));
+}
+function toggle_child_list(parent_id) {
+  const kids = child_rooms(parent_id);
+  toggle_list(child_listed_counts, parent_id, kids, visible_children(parent_id, kids), held_directory.value?.children.get(parent_id));
 }
 /** Plain values for one folder's heading row, and the key it re-renders on; read here for the same reason as room_row. */
 function folder_head(folder, index) {
@@ -454,10 +525,10 @@ function folder_actions(folder, index) {
 function folder_export(folder) {
   const ids = project_rooms.value.filter((room) => (room.folder_id || "") === folder.id).map((room) => room.id);
   return { label: t("导出文件夹"), icon: "i-lucide-upload", disabled: view.value.backup_pending || !ids.length,
-    onSelect: () => act("backup_rooms", { ids, name: folder.name || t("未分组") }) };
+    onSelect: () => act("backup_rooms", { ids, name: folder.display_name || folder.name || t("未分组") }) };
 }
 
-/** Open or close one folder for this page load; closing it also folds its list back to the first batch. */
+/** Open or close one folder for this page load; closing it also folds its lists back to the first batch. */
 function toggle_folder(id) {
   const next = new Set(expanded.value);
   if (folder_open(id)) {
@@ -465,6 +536,7 @@ function toggle_folder(id) {
     const counts = new Map(listed_counts.value);
     counts.delete(id);
     listed_counts.value = counts;
+    reset_child_counts(rooms.value.filter(room => (room.folder_id || "") === id).map(room => room.id));
   } else next.add(id);
   expanded.value = next;
 }
@@ -574,12 +646,10 @@ function with_descendants(room) {
 function actions(room) {
   const state = row_attention(room)?.kind;
   const unread_tree = children.value.has(room.id)
-    ? with_descendants(room).filter(item => ["new", "failed"].includes(row_attention(item)?.kind)) : [];
+    ? with_descendants(room).filter(item => ["new", "failed", "quota"].includes(row_attention(item)?.kind)) : [];
   return [[
     ...(unread_tree.length ? [{ label: t("标为已读（含子房间）"), icon: "i-lucide-check-check", onSelect: () => unread_tree.forEach(item => mark_read(bridge, item, true)) }] : []),
-    ...(state === "new" || state === "failed" ? [{ label: t("标为已读"), icon: "i-lucide-check-check", onSelect: () => mark_read(bridge, room, true) }] : []),
-    // Kept apart from 标为已读 so a real wait is not cleared in passing (Fable #16215).
-    ...(state === "awaiting" ? [{ label: t("不用等我"), icon: "i-lucide-hourglass", onSelect: () => end_wait(bridge, room) }] : []),
+    ...(["new", "failed", "quota", "awaiting"].includes(state) ? [{ label: t("标为已读"), icon: "i-lucide-check-check", onSelect: () => mark_read(bridge, room, true, state === "awaiting") }] : []),
     ...(state !== "new" && !WAITING_KINDS.has(state) && room.latest_id ? [{ label: t("标为未读"), icon: "i-lucide-mail", onSelect: () => mark_unread(bridge, room) }] : []),
     { label: t("重命名"), icon: "i-lucide-pencil", disabled: !can_rename(room), onSelect: () => start_rename(room) },
     { label: t("分享"), icon: "i-lucide-share-2", children: [
@@ -592,7 +662,7 @@ function actions(room) {
   ], [
     { label: t("移至文件夹"), icon: "i-lucide-folder-input", disabled: (!room.folder_id && !view.value.folders?.length), children: [
       { label: t("移出文件夹"), icon: "i-lucide-folder-minus", disabled: !room.folder_id, onSelect: () => act("manage_channel", { id: room.id, action: "folder", folder_id: null }) },
-      ...(view.value.folders || []).map((folder) => ({ label: folder.name, icon: "i-lucide-folder", disabled: folder.pending || room.folder_id === folder.id, onSelect: () => act("manage_channel", { id: room.id, action: "folder", folder_id: folder.id }) })),
+      ...(view.value.folders || []).map((folder) => ({ label: folder.display_name || folder.name, icon: "i-lucide-folder", disabled: folder.pending || room.folder_id === folder.id, onSelect: () => act("manage_channel", { id: room.id, action: "folder", folder_id: folder.id }) })),
     ] },
     ...(room.parent_room_id && !moss_rooms.value.has(room.parent_room_id) ? [room.detached
       ? { label: t("放回父房间"), icon: "i-lucide-corner-down-right", onSelect: () => act("manage_channel", { id: room.id, action: "detach", detached: false }) }
@@ -639,23 +709,26 @@ function actions(room) {
        <MemoBlock v-if="folder.id" :deps="[head.key]">
        <UContextMenu :items="head.items" :ui="{ content: 'channel-menu channel-topic-menu' }">
        <div class="channel-folder-row" :class="{ active: head.collapsed && head.active }">
-       <button class="channel-folder-heading" data-drop-folder data-drag-handle type="button" :disabled="folder.pending" :aria-label="folder.name" :aria-expanded="!head.collapsed" :title="t('拖动文件夹排序；上下方向键移动')" @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_folder', { id: folder.order_id, direction: -1 })" @keydown.down.prevent="act('move_folder', { id: folder.order_id, direction: 1 })" @click="toggle_folder(folder.id)"><UIcon :name="head.collapsed ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'" /><UIcon name="i-lucide-folder" /><span class="channel-folder-name">{{ folder.name }}</span><small v-if="head.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: head.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: head.waiting }) }}</span><span aria-hidden="true">{{ head.waiting }}</span></small><small v-if="head.lamp && !folder.pending" class="channel-directory-count channel-room-attention" :data-attention="head.lamp.kind" :data-running="head.lamp.running || undefined" :title="head.lamp.label"><span class="sr-only">{{ head.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else-if="folder.pending" class="channel-directory-count" aria-hidden="true">{{ t('保存中') }}</small></button>
+       <button class="channel-folder-heading" data-drop-folder data-drag-handle type="button" :disabled="folder.pending" :aria-label="folder.display_name || folder.name" :aria-expanded="!head.collapsed" :title="t('拖动文件夹排序；上下方向键移动')" @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_folder', { id: folder.order_id, direction: -1 })" @keydown.down.prevent="act('move_folder', { id: folder.order_id, direction: 1 })" @click="toggle_folder(folder.id)"><UIcon :name="head.collapsed ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'" /><UIcon name="i-lucide-folder" /><span class="channel-folder-name">{{ folder.display_name || folder.name }}</span><small v-if="head.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: head.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: head.waiting }) }}</span><span aria-hidden="true">{{ head.waiting }}</span></small><small v-if="head.lamp && !folder.pending" class="channel-directory-count channel-room-attention" :data-attention="head.lamp.kind" :data-running="head.lamp.running || undefined" :title="head.lamp.label"><span class="sr-only">{{ head.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else-if="folder.pending" class="channel-directory-count" aria-hidden="true">{{ t('保存中') }}</small></button>
         <div class="channel-folder-actions">
-          <UTooltip :text="t('在{name}中新建房间', { name: folder.name })"><UButton icon="i-lucide-plus" :aria-label="t('在{name}中新建房间', { name: folder.name })" :disabled="folder.pending || head.creating" size="xs" color="neutral" variant="ghost" @click="emit('create', folder.id ? folder : null)" /></UTooltip>
-          <UDropdownMenu :items="head.items" :content="{ align: 'start', side: 'bottom', sideOffset: 6 }" :ui="{ content: 'channel-menu channel-topic-menu' }"><UButton icon="i-lucide-ellipsis" :aria-label="t('管理文件夹 {name}', { name: folder.name })" :title="t('文件夹选项')" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
+          <UTooltip :text="t('在{name}中新建房间', { name: folder.display_name || folder.name })"><UButton icon="i-lucide-plus" :aria-label="t('在{name}中新建房间', { name: folder.display_name || folder.name })" :disabled="folder.pending || head.creating" size="xs" color="neutral" variant="ghost" @click="emit('create', folder.id ? folder : null)" /></UTooltip>
+          <UDropdownMenu :items="head.items" :content="{ align: 'start', side: 'bottom', sideOffset: 6 }" :ui="{ content: 'channel-menu channel-topic-menu' }"><UButton icon="i-lucide-ellipsis" :aria-label="t('管理文件夹 {name}', { name: folder.display_name || folder.name })" :title="t('文件夹选项')" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
         </div>
        </div>
        </UContextMenu>
        </MemoBlock>
        </template>
        <div v-if="folder_open(folder.id)" :class="folder.id ? 'channel-folder-rooms' : 'channel-root-rooms'" :data-drop-folder="folder.id ? undefined : ''">
-      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in directory_rows(folder)" :key="room.id" :deps="[JSON.stringify(room), index, count, depth, expanded, label, highlight, rollup?.kind, rollup?.running, row_attention(room)?.kind, row_attention(room)?.running, by_moss(room), row_state, room_time(room), Boolean(share_link(room)), renaming_id === room.id]">
+      <template v-for="entry in directory_rows(folder)" :key="entry.key">
+      <button v-if="entry.toggle" type="button" class="channel-room-more" :style="{ marginInlineStart: `calc(${entry.depth} * var(--channel-nav-text, 13px))` }" @click="toggle_child_list(entry.parent_id)">{{ entry.label }}<small v-if="entry.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: entry.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: entry.waiting }) }}</span><span aria-hidden="true">{{ entry.waiting }}</span></small><small v-if="entry.lamp" class="channel-room-time channel-room-attention" :data-attention="entry.lamp.kind" :data-running="entry.lamp.running || undefined" :title="entry.lamp.label"><span class="sr-only">{{ entry.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small></button>
+      <template v-else>
+      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in [entry]" :key="room.id" :deps="[JSON.stringify(room), index, count, depth, expanded, label, highlight, rollup?.kind, rollup?.running, row_attention(room)?.kind, row_attention(room)?.running, by_moss(room), row_state, room_time(room), Boolean(share_link(room)), renaming_id === room.id]">
       <template v-for="row in [room_row(room, index, count)]" :key="room.id">
       <UContextMenu :items="row.items" :content="{ onCloseAutoFocus: keep_rename_focus }" :ui="{ content: 'channel-menu channel-topic-menu' }">
         <div class="channel-room-row" :class="{ active: row.active || highlight, 'is-destroying': row.destroying}" :style="{ marginInlineStart: depth ? `calc(${depth} * var(--channel-nav-text, 13px))` : undefined }" :data-drag-room="room.id" :inert="row.destroying || undefined">
           <button class="channel-room-grip" data-drag-handle :aria-label="t('拖动 {name}', { name: room.title })" :title="t('拖动排序；上下方向键移动')"  @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_channel', { id: room.id, direction: -1, folder_id: room.folder_id || null })" @keydown.down.prevent="act('move_channel', { id: room.id, direction: 1, folder_id: room.folder_id || null })"><UIcon name="i-lucide-grip-vertical" /></button>
           <div class="channel-room-content"><UTooltip v-if="label" :text="label" :ui="{ content: 'channel-topic-tooltip' }"><button class="channel-child-toggle" type="button" :aria-expanded="expanded" :aria-label="label" @click.stop="toggle_parent(room.id)"><UIcon :name="expanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" /></button></UTooltip><span v-if="renaming_id === room.id" class="channel-room-rename"><input :ref="set_rename_input" v-model="rename_text" :maxlength="ROOM_TITLE_MAX" :aria-label="t('{name} 的新名称', { name: room.title })" autocomplete="off"
-            @keydown.enter="rename_enter($event, room)" @keydown.esc.prevent.stop="renaming_id = ''" @blur="commit_rename(room)" @click.stop @dblclick.stop @contextmenu.stop /></span><button v-else class="channel-room-select" data-drag-title :data-waiting="WAITING_KINDS.has((rollup || row.attention)?.kind) || (rollup || row.attention)?.kind === 'new' || undefined" :title="row.title" :aria-label="row.attention ? undefined : room.title" :aria-current="row.active ? 'page' : undefined" @pointerdown="bridge.start_drag($event)" @click="select_room($event, room)"><span class="channel-room-name"><UIcon v-if="room.preset === 'task'" name="i-lucide-clipboard-check" class="channel-room-mark channel-room-task" :title="t('任务房间：一位成员独立完成一件事，做完由程序回报')" :aria-label="t('任务房间')" /><img v-else-if="by_moss(room)" class="channel-room-mark channel-room-moss" :src="moss_mark" :title="t('由 MOSS 新建')" :alt="t('由 MOSS 新建')" /><span>{{ room.title }}</span><small class="channel-room-count">{{ room.message_count ?? 0 }}</small><UIcon v-if="room.pinned" name="i-lucide-pin" class="channel-room-pin" :aria-label="t('已固定')" /><UIcon v-else-if="row.archive_hint" name="i-lucide-hourglass" class="channel-room-expiring" :title="row.archive_hint" :aria-label="row.archive_hint" /></span><small v-if="rollup || row.attention" class="channel-room-time channel-room-attention" :data-attention="(rollup || row.attention).kind" :data-running="(rollup || row.attention).running || undefined" :title="(rollup || row.attention).label"><span class="sr-only">{{ (rollup || row.attention).label }}</span><span aria-hidden="true">{{ row.time }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else class="channel-room-time channel-room-attention" aria-hidden="true"><span>{{ row.time }}</span><span class="channel-room-dot" /></small></button></div>
+            @keydown.enter="rename_enter($event, room)" @keydown.esc.prevent.stop="renaming_id = ''" @blur="commit_rename(room)" @click.stop @dblclick.stop @contextmenu.stop /></span><button v-else class="channel-room-select" data-drag-title :data-waiting="WAITING_KINDS.has((rollup || row.attention)?.kind) || (rollup || row.attention)?.kind === 'new' || undefined" :title="row.title" :aria-label="row.attention ? undefined : room.title" :aria-current="row.active ? 'page' : undefined" @pointerdown="bridge.start_drag($event)" @click="select_room($event, room)"><span class="channel-room-name"><span>{{ room.title }}</span><small class="channel-room-count">{{ room.message_count ?? 0 }}</small><UIcon v-if="room.preset === 'task'" name="i-lucide-clipboard-check" class="channel-room-mark channel-room-task" :title="t('任务房间：一位成员独立完成一件事，做完由程序回报')" :aria-label="t('任务房间')" /><img v-else-if="by_moss(room)" class="channel-room-mark channel-room-moss" :src="moss_mark" :title="t('由 MOSS 新建')" :alt="t('由 MOSS 新建')" /><UIcon v-if="room.pinned" name="i-lucide-pin" class="channel-room-pin" :aria-label="t('已固定')" /><UIcon v-else-if="row.archive_hint" name="i-lucide-hourglass" class="channel-room-expiring" :title="row.archive_hint" :aria-label="row.archive_hint" /></span><small v-if="rollup || row.attention" class="channel-room-time channel-room-attention" :data-attention="(rollup || row.attention).kind" :data-running="(rollup || row.attention).running || undefined" :title="(rollup || row.attention).label"><span class="sr-only">{{ (rollup || row.attention).label }}</span><span aria-hidden="true">{{ row.time }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else class="channel-room-time channel-room-attention" aria-hidden="true"><span>{{ row.time }}</span><span class="channel-room-dot" /></small></button></div>
           <div class="channel-room-actions">
             <UTooltip :text="room.archived ? t('恢复房间') : room.pinned ? t('已固定的房间不能存档') : t('存档房间')" :ui="{ content: 'channel-topic-tooltip' }">
               <UButton :icon="room.archived ? 'i-lucide-archive-restore' : 'i-lucide-archive'" :aria-label="room.archived ? t('恢复 {name}', { name: room.title }) : t('存档 {name}', { name: room.title })" class="channel-room-archive" :class="{ 'is-restore': room.archived }" size="xs" color="neutral" variant="ghost" :disabled="row.archiving || (!room.archived && room.pinned)" @click="emit('manage', { room, action: room.archived ? 'restore' : 'archive' })" />
@@ -666,6 +739,8 @@ function actions(room) {
       </UContextMenu>
       </template>
       </MemoBlock>
+      </template>
+      </template>
       <button v-if="list_toggle_label(folder)" type="button" class="channel-room-more" @click="toggle_room_list(folder)">{{ list_toggle_label(folder) }}<small v-for="count in [hidden_waiting(folder)]" v-show="count" :key="count" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count })"><span class="sr-only">{{ t("{count} 个房间在等你", { count }) }}</span><span aria-hidden="true">{{ count }}</span></small><small v-for="lamp in [hidden_list_lamp(folder)]" v-show="lamp" :key="lamp?.kind" class="channel-room-time channel-room-attention" :data-attention="lamp?.kind" :data-running="lamp?.running || undefined" :title="lamp?.label"><span class="sr-only">{{ lamp?.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small></button>
       <div v-if="view.creating_room && (view.creating_room.folder_id || '') === folder.id" class="channel-room-row channel-room-creating" :class="{ active: view.creating_room.opened && !view.room?.id }" role="status" :aria-label="t('正在创建：{name}', { name: view.creating_room.title })">
         <span aria-hidden="true"></span>

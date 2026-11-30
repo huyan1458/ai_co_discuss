@@ -3,6 +3,10 @@
 @import "../markdown.css";
 @source "./";
 
+/* Override @nuxt/ui scale-in/scale-out (.95 ↔ 1) to avoid glyph distortion and end-of-animation snap at 1x DPI. */
+@keyframes scale-in { 0% { opacity: 0; } to { opacity: 1; } }
+@keyframes scale-out { 0% { opacity: 1; } to { opacity: 0; } }
+
 /* The site's channel colors (frontend/channel.css), so the guest page looks like the room it comes from; main.js sets
    data-theme to "channel" (dark) or "channel-light", which markdown.css also keys on. */
 :root[data-theme="channel"] {

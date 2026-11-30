@@ -7,6 +7,7 @@ import { computed, effectScope, inject, nextTick, ref, watch } from "vue";
 import { download_file, workflow_files_from_folder, workflow_files_from_zip, zip_store } from "./workflow-files.js";
 import { flow_in_use } from "../runner/workflow_flow.mjs";
 import { t } from "./i18n.js";
+import { create_latest_guard } from "./latest-guard.js";
 
 const COMMANDS_FILE = "commands.json";
 const STACKED_QUERY = "(max-width: 760px), (pointer: coarse) and (orientation: portrait)";
@@ -169,6 +170,8 @@ function create_library({ view, bridge }) {
   const loading = ref(""), failure = ref("");
   const pending_items = ref(new Set());
   let read_version = 0, retry_read = null;
+  const saved_reads = create_latest_guard();
+  const saved_reading = new Map();
   // Workflows as last read, keyed by composite key: switching shows the copy at once and checks it afterwards.
   // `cache_tick` counts its changes, so a card's thumbnail (`flow_of`) is drawn as soon as its workflow has been read.
   const cache_tick = ref(0);
@@ -200,8 +203,17 @@ function create_library({ view, bridge }) {
   stacked_media?.addEventListener("change", (event) => { stacked.value = event.matches; });
   // While a freshly mounted canvas fills itself in, nothing counts as unsaved.
   const settling = ref(false);
-  const dirty = computed(() => Boolean(draft.value) && !draft_readonly.value && !(saved_id.value && settling.value)
-    && (!saved_id.value || JSON.stringify(payload(draft.value)) !== snapshot.value));
+  const reference_drafts = ref(Object.create(null));
+  const reference_key = computed(() => saved_key.value || draft.value?.id || "");
+  const reference_drafts_for = (part) => {
+    const group = reference_drafts.value[reference_key.value] ??= Object.create(null);
+    return group[part] ??= Object.create(null);
+  };
+  const reference_dirty = computed(() =>
+    Object.values(reference_drafts.value[reference_key.value] || {}).some((files) => Object.keys(files).length));
+  const dirty = computed(() => Boolean(draft.value) && !draft_readonly.value
+    && !(saved_id.value && settling.value) && (!saved_id.value || JSON.stringify(payload(draft.value)) !== snapshot.value));
+  const has_unsaved = computed(() => dirty.value || reference_dirty.value);
 
   /** Build the scope query/body parameters for a workflow item or composite key. */
   function scope_params(item) {
@@ -235,7 +247,7 @@ function create_library({ view, bridge }) {
     try {
       const result = await bridge.local_request("workflows", { action: "list", all_projects: true });
       if (reading === all_read) all_list.value = { workflows: result.workflows || [], project_workflows: result.project_workflows || [], project_roots: result.project_roots || [] };
-    } catch { if (reading === all_read) all_list.value = null; }
+    } catch { /* Keep the previous library listing on a failed refresh. */ }
   }
 
   /** Choose where an unsaved draft will be written when saved. */
@@ -300,13 +312,29 @@ function create_library({ view, bridge }) {
   }
 
   /** Read a saved workflow from the local service and remember it under its composite key. */
-  async function read_saved(item) {
+  function read_saved(item) {
     const parsed = parse_key(item);
     const key = workflow_key(parsed);
-    const value = await bridge.local_request("workflows", { action: "get", id: parsed.id, ...scope_params(parsed) });
-    const normalized = { scope: parsed.scope, ...(parsed.project_id ? { project_id: parsed.project_id } : {}), ...value };
-    read_cache.set(key, JSON.stringify(normalized));
-    return normalized;
+    if (saved_reading.has(key)) return saved_reading.get(key);
+    const token = saved_reads.next(key);
+    const pending = bridge.local_request("workflows", { action: "get", id: parsed.id, ...scope_params(parsed) })
+      .then((value) => {
+        if (!saved_reads.is_current(token, key)) return null;
+        const normalized = { scope: parsed.scope, ...(parsed.project_id ? { project_id: parsed.project_id } : {}), ...value };
+        read_cache.set(key, JSON.stringify(normalized));
+        return normalized;
+      }).catch((error) => {
+        if (saved_reads.is_current(token, key)) throw error;
+        return null;
+      }).finally(() => { if (saved_reading.get(key) === pending) saved_reading.delete(key); });
+    saved_reading.set(key, pending);
+    return pending;
+  }
+
+  function invalidate_saved(key) {
+    saved_reads.invalidate(key);
+    saved_reading.delete(key);
+    read_cache.delete(key);
   }
 
   /** Open a saved workflow (a copy read before shows at once, then is checked); a broken one shows its error instead. */
@@ -329,7 +357,7 @@ function create_library({ view, bridge }) {
     retry_read = () => open_saved(parsed);
     try {
       const value = await read_saved(parsed);
-      if (version !== read_version) return;
+      if (!value || version !== read_version || read_cache.get(key) !== JSON.stringify(value)) return;
       // A copy that changed on disk meanwhile is replaced, unless the user already started editing it: then they are told.
       if (!cached || (read_cache.get(key) !== cached && !dirty.value)) show(value, parsed);
       else if (read_cache.get(key) !== cached && draft.value?.revision !== value.revision) conflict.value = "changed";
@@ -347,13 +375,14 @@ function create_library({ view, bridge }) {
 
   /** Run an action that replaces the canvas or leaves the page, asking first when it holds unsaved changes. */
   function guard(action) {
-    if (dirty.value) leaving.value = action;
+    if (has_unsaved.value) leaving.value = action;
     else action();
   }
 
   function discard() {
     const action = leaving.value;
     leaving.value = null;
+    if (action) delete reference_drafts.value[reference_key.value];
     action?.();
   }
 
@@ -425,7 +454,9 @@ function create_library({ view, bridge }) {
 
   // Keep a valid selection when the library changes, and open the first workflow when the page opens empty.
   watch([workflows, page_open], ([list, open]) => {
-    if (saved_key.value && !list.some((item) => workflow_key(item) === saved_key.value)) open_saved(open ? list[0] || "" : "");
+    if (saved_key.value && !list.some((item) => workflow_key(item) === saved_key.value)) {
+      if (!has_unsaved.value && !busy.value) open_saved(open ? list[0] || "" : "");
+    }
     else if (open && !overview.value && !draft.value && !loading.value && !failure.value && list.length) open_saved(saved_key.value || list[0]);
     if (open) prefetch(list);
   });
@@ -597,6 +628,7 @@ function create_library({ view, bridge }) {
       const meta = { id: result.id, scope: result.scope || target_scope, project_id: result.project_id || target_project_id };
       const key = workflow_key(meta);
       const normalized = { ...meta, ...result };
+      invalidate_saved(key);
       read_cache.set(key, JSON.stringify(normalized));
       if (draft.value === saving) {
         if (JSON.stringify(payload(saving)) === saved_snapshot) show(normalized, meta);
@@ -621,7 +653,7 @@ function create_library({ view, bridge }) {
   function reload() {
     const key = saved_key.value;
     if (!key) return;
-    guard(() => { conflict.value = ""; read_cache.delete(key); open_saved(key); });
+    guard(() => { conflict.value = ""; invalidate_saved(key); open_saved(key); });
   }
 
   /** Delete the workflow the user confirmed; when it was the open one, the page moves to the first left. */
@@ -634,7 +666,7 @@ function create_library({ view, bridge }) {
     try {
       await bridge.local_request("workflows", { action: "delete", id: parsed.id, ...scope_params(parsed) });
       bridge.notify("info", t("已删除「{value1}」", { value1: label }));
-      read_cache.delete(key);
+      invalidate_saved(key);
       if (key === saved_key.value) {
         read_version++;
         draft.value = null;
@@ -660,7 +692,7 @@ function create_library({ view, bridge }) {
         id: item.id,
         ...transfer_params(item, target_scope, target_project_id),
       });
-      read_cache.delete(key);
+      invalidate_saved(key);
       const next_meta = { id: result.id || item.id, scope: result.scope || target_scope, project_id: result.project_id || target_project_id };
       await bridge.reload_workflows();
       if (result.room_updated || current_room_id.value) bridge.reload_room_models?.().catch(() => {});
@@ -755,7 +787,8 @@ function create_library({ view, bridge }) {
     pending_items.value.add(key);
     try {
       await bridge.local_request("workflows", { action: "rename", id: parsed.id, label, ...scope_params(parsed) });
-      read_saved(parsed).catch(() => read_cache.delete(key));
+      invalidate_saved(key);
+      read_saved(parsed).catch(() => {});
       if (key === saved_key.value && draft.value) {
         draft.value.label = label;
         snapshot.value = JSON.stringify({ ...JSON.parse(snapshot.value), label });
@@ -795,7 +828,7 @@ function create_library({ view, bridge }) {
     canvas_key, scope, subs, current, reserved, open_scope, enter_sub, add_sub, remove_sub,
     commands_allowed, busy, loading, failure, pending_items, retry: () => retry_read?.(),
     deleting, deleting_label, leaving, renaming, rename_text, inputs,
-    skill_request, stacked, dirty, add_items,
+    skill_request, stacked, dirty, add_items, reference_drafts_for, invalidate_saved,
     guard, discard, select, create_blank, close_page, on_zip, on_folder, save,
     remove, move_workflow, copy_workflow, item_menu, start_rename, commit_rename,
   };

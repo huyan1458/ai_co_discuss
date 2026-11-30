@@ -600,13 +600,22 @@ test('the external task text points the AI at repo and its own access file', () 
   assert.match(prompt, /codiscuss room view --access-file/, 'names a room command that exists');
 });
 
-test('agy names a codiscuss command refused for its shell symbols, with what to change', () => {
-  const refused = command => agy_denial({ state: 'ERROR', tool_name: 'run_command', tool_info: { parameters: { CommandLine: command },
-    error: { message: `permission check failed for unsandboxed "${command}": user denied permission to run command` } } });
-  const inline = refused('codiscuss.cmd message post --body "可以看 `ai_co_discuss` (只读)" --access-file C:\\x\\a.json');
+test('agy names refused commands and out-of-bounds file accesses with actionable retry_hint outside lockdown only', () => {
+  const refused = (command, options) => agy_denial({ state: 'ERROR', tool_name: 'run_command', tool_info: { parameters: { CommandLine: command },
+    error: { message: `permission check failed for unsandboxed "${command}": user denied permission to run command` } } }, options);
+  const inline = refused('codiscuss.cmd message post --body "可以看 `ai_co_discuss` (只读)" --access-file C:\\x\\a.json', { lockdown: true });
   assert.match(inline.retry_hint, /命令含有 ` \( \)/);
   assert.match(inline.retry_hint, /--body-file/);
-  assert.equal(refused('powershell Get-Content secret.txt').retry_hint, undefined, 'other commands are refused for what they are');
+  assert.equal(refused('powershell Get-Content secret.txt', { lockdown: true }).retry_hint, undefined, 'confined tasks do not retry non-codiscuss commands');
+  assert.match(refused('powershell Get-Content secret.txt').retry_hint, /codiscuss 房间子命令[\s\S]*原生文件工具/);
+  const bad_read = (options) => agy_denial({ state: 'ERROR', tool_name: 'read_file', tool_info: { parameters: { Path: 'C:/outside/secret.txt' },
+    error: { message: 'permission check failed for read_file(C:/outside/secret.txt)' } } }, options);
+  assert.match(bad_read().retry_hint, /不在本次授权可读目录内/);
+  assert.equal(bad_read({ lockdown: true }).retry_hint, undefined);
+  const bad_write = (options) => agy_denial({ state: 'ERROR', tool_name: 'write_file', tool_info: { parameters: { Path: 'C:/readonly/file.txt' },
+    error: { message: 'permission check failed for write_file(C:/readonly/file.txt)' } } }, options);
+  assert.match(bad_write().retry_hint, /禁止写入该路径/);
+  assert.equal(bad_write({ lockdown: true }).retry_hint, undefined);
 });
 
 test('a run refused for shell symbols resumes its session up to three times with what to change, then fails as before', async t => {
@@ -684,6 +693,18 @@ test('discuss.py sends an external task\'s requests through the local entry, and
   // The execution from the credential goes along, as for any member.
   assert.equal(JSON.parse(viewed.stdout).data.path, `/api/external/rooms/${ROOM}/messages/40?execution_id=100`);
   assert.ok(!viewed.stdout.includes(TOKEN));
+  // Real external restricted runs pass CODISCUSS_TOOL_LOCKDOWN=1 + DISCUSS_ACCESS_FILE (carrying record, no token).
+  const locked_env = { CODISCUSS_TOOL_LOCKDOWN: '1', DISCUSS_ACCESS_FILE: access, CODISCUSS_LOCKDOWN_DIRECTORY: drafts };
+  const locked_py = await run_cli(home, ['message', 'view', '40'], locked_env);
+  assert.equal(locked_py.status, 0, locked_py.stderr || locked_py.stdout);
+  const locked_node = await run_cli(home, ['message', 'view', '40'], locked_env, [join(ROOT, 'runner', 'codiscuss.mjs')], process.execPath);
+  assert.equal(locked_node.status, 0, locked_node.stderr || locked_node.stdout);
+  const help_node = await run_cli(home, ['--help'], { CODISCUSS_TOOL_LOCKDOWN: '1', DISCUSS_ACCESS_FILE: '' }, [join(ROOT, 'runner', 'codiscuss.mjs')], process.execPath);
+  assert.equal(help_node.status, 0, help_node.stderr || help_node.stdout);
+  const empty_bound = join(drafts, 'empty.access.json');
+  writeFileSync(empty_bound, '{}');
+  const refused_empty = await run_cli(home, ['message', 'view', '40'], { CODISCUSS_TOOL_LOCKDOWN: '1', DISCUSS_ACCESS_FILE: empty_bound }, [join(ROOT, 'runner', 'codiscuss.mjs')], process.execPath);
+  assert.notEqual(refused_empty.status, 0);
   const outside = join(home, 'invited-copy.json');
   writeFileSync(outside, 'secret');
   const blocked = await run_cli(home, ['--access-file', access, 'message', 'post', '--body-file', outside]);

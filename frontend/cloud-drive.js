@@ -88,15 +88,20 @@ export function cloud_can(item, { in_trash = false, folder = false } = {}) {
 
 /**
  * Why each action of the file page's selection bar does not apply to what is chosen, or "" when it does. The bar keeps
- * download, move, delete in fixed places (in the cloud recycle bin: restore, move, delete for good), greyed out with this
- * as the reason. `cloud`: the choice is in the cloud space (else a project folder); `in_trash`: in its recycle bin.
+ * cloud save (when object storage is configured), download, move, delete in fixed places (in the cloud recycle bin:
+ * restore, move, delete for good), greyed out with this as the reason. `cloud`: the choice is in the cloud space
+ * (else a project folder); `in_trash`: in its recycle bin.
  */
 export function selection_blocks({ files, folders, cloud = false, in_trash = false }) {
-  if (cloud && in_trash) return { first: "", move: t("回收站里不能移动"), last: "" };
+  if (cloud && in_trash) return { cloud_save: t("回收站里的文件不能转存到云盘"), first: "", move: t("回收站里不能移动"), last: "" };
+  const cloud_save = !cloud ? ""
+    : folders.length ? t("文件夹不能转存到云盘")
+      : files.every((file) => cloud_category(file) === "drive") ? t("已在云盘中")
+        : files.some((file) => !cloud_can(file).keep) ? t("只有临时附件可以转存到云盘") : "";
   const first = folders.length ? t("文件夹不能批量下载")
     : files.length > MAX_BATCH_DOWNLOAD ? t("一次最多下载 {count} 个文件", { count: MAX_BATCH_DOWNLOAD }) : "";
   const move = cloud && files.some((file) => !cloud_can(file).move) ? t("只读文件夹里的文件不能移动") : "";
-  return { first, move, last: "" };
+  return { cloud_save, first, move, last: "" };
 }
 
 // What a file or folder name may not be, on a computer and in the cloud space alike.
@@ -223,13 +228,33 @@ export function use_cloud_drive(bridge, { confirm = ({ description }) => Promise
   const thumbnails = reactive({});
   // Whether "传输暂存" holds nothing, so the top hides it.
   const transfers_empty = ref(false);
-  let serial = 0;
+  let serial = 0, scope_version = 0;
+  const listings = new Map();
+  const listing_key = () => JSON.stringify([place.value, query.value.trim()]);
+
+  function select_listing() {
+    serial++;
+    listing.value = listings.get(listing_key()) || null;
+    loading.value = !listing.value;
+  }
+
+  function reset() {
+    scope_version++;
+    listings.clear();
+    for (const key of Object.keys(thumbnails)) delete thumbnails[key];
+    place.value = "root";
+    query.value = "";
+    trash_count.value = 0;
+    transfers_empty.value = false;
+    select_listing();
+  }
 
   const in_trash = computed(() => place.value === "trash");
   const trash_count = ref(0);
   function count_trash() {
+    const scope = scope_version;
     bridge.request(`${BASE}?${new URLSearchParams({ folder: "trash" })}`)
-      .then((bin) => { trash_count.value = (bin.folders || []).length + (bin.files || []).length; }).catch(() => {});
+      .then((bin) => { if (scope === scope_version) trash_count.value = (bin.folders || []).length + (bin.files || []).length; }).catch(() => {});
   }
   const special = computed(() => SPECIAL_PLACES.includes(place.value) || temporary_place(place.value));
   const in_temp = computed(() => temporary_place(place.value));
@@ -252,25 +277,31 @@ export function use_cloud_drive(bridge, { confirm = ({ description }) => Promise
   const can = (item, folder = false) => cloud_can(item, { in_trash: in_trash.value, folder });
 
   async function load_thumbnails(list) {
+    const scope = scope_version;
     for (const file of list) {
+      if (scope !== scope_version) return;
       if (!(file.thumbnail_type || file.has_thumbnail) || thumbnails[file.id]) continue;
-      try { thumbnails[file.id] = await bridge.cloud_thumbnail_url(file.id); } catch { /* The type icon stays. */ }
+      try {
+        const url = await bridge.cloud_thumbnail_url(file.id);
+        if (scope === scope_version) thumbnails[file.id] = url;
+      } catch { /* The type icon stays. */ }
     }
   }
 
   async function reload() {
-    const mine = ++serial;
+    const mine = ++serial, key = listing_key();
     loading.value = true;
     try {
       const params = new URLSearchParams({ folder: place.value });
       if (searching.value) params.set("q", query.value.trim());
       const answer = await bridge.request(`${BASE}?${params}`);
       if (mine !== serial) return;
+      listings.set(key, answer);
       listing.value = answer;
       load_thumbnails(answer.files || []);
       if (place.value === "root" && !searching.value) {
         bridge.request(`${BASE}?${new URLSearchParams({ folder: "transfers" })}`)
-          .then((transfers) => { transfers_empty.value = !(transfers.files || []).length; }).catch(() => {});
+          .then((transfers) => { if (mine === serial) transfers_empty.value = !(transfers.files || []).length; }).catch(() => {});
       }
       // The recycle bin icon's number: what is in the bin, counted again whenever a listing is read (a change reads one).
       if (place.value === "trash" && !searching.value) trash_count.value = (answer.folders || []).length + (answer.files || []).length;
@@ -278,14 +309,18 @@ export function use_cloud_drive(bridge, { confirm = ({ description }) => Promise
     } catch (error) {
       if (mine !== serial) return;
       // A folder gone meanwhile leaves for the top.
-      if (error.status === 404 && place.value !== "root") { place.value = "root"; return reload(); }
-      bridge.notify("error", error.message);
+      if (error.status === 404 && place.value !== "root") {
+        listings.delete(key);
+        return open("root");
+      }
+      if (!listing.value) bridge.notify("error", error.message);
     } finally { if (mine === serial) loading.value = false; }
   }
 
   function open(id) {
     place.value = id;
     query.value = "";
+    select_listing();
     return reload();
   }
 
@@ -413,6 +448,8 @@ export function use_cloud_drive(bridge, { confirm = ({ description }) => Promise
     revoke: (file, share) => bridge.request(`${share_route(file)}/${encodeURIComponent(share.id)}/revoke`, {}),
   };
 
+  const properties = (file_ids, folder_ids) => bridge.request(`${BASE}/properties`, { ids: file_ids, folder_ids });
+
   return { place, listing, loading, query, thumbnails, transfers_empty, path, folders, files, in_trash, in_temp, trash_count, count_trash, special, searching, usage, can,
-    reload, open, upload, mkdir, rename, move, remove, restore, empty_trash, download, save_one, preview, child_folders, share_api };
+    reload, open, reset, select_listing, upload, mkdir, rename, move, remove, restore, empty_trash, download, save_one, preview, child_folders, properties, share_api };
 }

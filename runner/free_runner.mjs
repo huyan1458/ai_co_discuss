@@ -1,8 +1,13 @@
 /** Free-room delivery: one live execution per member, carrying all of that member's open requests. */
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, posix, relative, resolve, win32 } from 'node:path';
+import { appendFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { get as http_get } from 'node:http';
+import { get as https_get } from 'node:https';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { API_PROVIDERS, quota_account } from './adapters/profiles.mjs';
 import { account_quota, adapter_of, BRANCHABLE_ADAPTERS, lockdown_support, branch_session, capabilities_of, chosen_settings, cleanup_room, deliver_task, delivery_receipt, preflight_stoppable, reads_quota, recover_turn, session_exists, session_settings, session_usage, stored_delivery, takes_images } from './adapters/index.mjs';
 import { api as raw_api, overlapping_directories, read_rule, room_draft_key } from './discussion_runner.mjs';
@@ -10,12 +15,13 @@ import { SegmentLog } from './execution_progress.mjs';
 import { capture_base, file_diffs } from './file_diff.mjs';
 import { correctable_refusals, free_task_text, MAX_REFUSAL_RETRIES, PROMPTS_REPLACED, PROMPTS_REVOKED, refusal_retry_prompt, restart_resume_prompt, runs_commands, system_text, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
 import { host_skill_digest } from './discussion_skills.mjs';
-import { entry_access, site_fetch } from './entry_client.mjs';
-import { CACHE_HEARTBEAT_MS, create_cache_lease, download_cached_attachment, drop_cache_lease, touch_cache_lease } from './attachment_cache.mjs';
+import { entry_access, owner_key_file, site_fetch } from './entry_client.mjs';
+import { ATTACHMENT_MAX_BYTES, CACHE_HEARTBEAT_MS, create_cache_lease, download_cached_attachment, drop_cache_lease, touch_cache_lease } from './attachment_cache.mjs';
 import { atomic_json } from './files.mjs';
-import { t } from './i18n.mjs';
+import { t, with_channel_locale } from './i18n.mjs';
 import { image_settings } from './image_service.mjs';
-import { outside_directory, room_directories, room_directory_entries } from './project_files.mjs';
+import { outside_directory, project_html_kind, room_directories, room_directory_entries } from './project_files.mjs';
+import { DELIVERED_GRACE_SECONDS, named_deliverable_paths } from './share_shared.mjs';
 import { SessionDriver } from './session_driver.mjs';
 import { parse_slash_workflow, slash_names } from './slash_names.mjs';
 import { effective_profile, load_room_workflow, member_knowledge, workflow_directory, workflow_execution_binding, workflow_in_use, workflow_task_field } from './workflows.mjs';
@@ -42,6 +48,9 @@ const MAX_CAPTURED_REPLY = 32000;
 export const GOAL_IDLE_MS = 120_000;
 // Give the owner time to reply in the room before sending a notice.
 export const PENDING_NOTICE_MS = 3 * 60_000;
+// Reply-level waits (--awaiting-user) notify more conservatively: 10 minutes unread, at most once per 30 minutes per room.
+export const WAIT_NOTICE_MS = 10 * 60_000;
+export const WAIT_COOLDOWN_MS = 30 * 60_000;
 // A failed Weixin notice is tried again after this long instead of on every tick.
 const NOTICE_RETRY_MS = 60_000;
 // Background reports one follow-up (续报) carries at most (MAX_FOLLOWUP_REPORTS in backend/free_room.py), and the report
@@ -59,6 +68,7 @@ const WAIT_EXCERPT_LINES = 3;
 // A manual member's session that refuses a delivery is retried in the same execution, after a wait the owner can cut short.
 const MAX_DELIVERY_RETRIES = 3;
 const MAX_DIAGNOSTIC_RETRIES = 30;
+const MAX_FINISHED_REPORT_ATTEMPTS = 3;
 const RETRY_DELAY_SECONDS = 60;
 const NETWORK_RETRY_SECONDS = [10, 30, 60];
 // How long a voided turn the runner cannot stop is still watched for its end: a little past the site's 600-second hold.
@@ -87,7 +97,8 @@ const ROOM_GOAL_CHARS = 500;
 export function review_capability_version(profile, member, config) {
   if (!profile || profile.project_access !== 'read' || member.access !== 'runner' || member.session_mode !== 'new'
     || !capabilities_of(profile.adapter).enforces_read_only || profile.adapter !== member.adapter
-    || !profile.cwd || profile.allowed_tools?.length) return '';
+    || !profile.cwd) return '';
+  if (member_extra_directories(config, profile).some(item => item.access === 'write')) return '';
   const project = cwd_key(profile.cwd), drafts = cwd_key(member_drafts(config, member.name));
   if (drafts === project || drafts.startsWith(`${project}/`)) return '';
   const facts = [1, profile.adapter, profile.executable || '', cwd_key(profile.cwd), cwd_key(profile.workdir),
@@ -241,16 +252,59 @@ export function edited_changes(changes, claimed, directory, platform = process.p
 
 /**
  * The room's project directories a member works with besides its own cwd, each `{path, access}`: a member working in
- * the room's project gets the others at its own project access (read or write); a member working outside them gets
- * them all read-only. Software without project files gets none, and a folder gone from this computer is left out.
+ * the room's project keeps explicit room grants. Legacy path strings follow the member's main project access.
+ * A member working outside the room's projects or in conservative protection gets all extra directories read-only.
  */
-export function member_extra_directories(config, profile) {
+export function member_extra_directories(config, profile, protection) {
   if (!profile || !capabilities_of(profile.adapter).project) return [];
   // '' marks a member that joined before the room had a project: it reaches every room directory at its own access.
   const cwd = profile.cwd ?? config.cwd;
-  const access = outside_directory(config, profile) || profile.project_access === 'read' ? 'read' : 'write';
-  return room_directory_entries(config).filter(({ path }) => !(cwd && overlapping_directories(path, cwd)) && existsSync(path))
-    .map(item => ({ path: item.path, access: item.access === 'read' ? 'read' : access }));
+  const read_only = protection === 'conservative' || Boolean(outside_directory(config, profile));
+  const legacy_access = profile.project_access === 'read' ? 'read' : 'write';
+  return [config.cwd, ...(config.extra_directories || [])].filter(Boolean)
+    .map(item => typeof item === 'string' ? { path: item, access: legacy_access } : item)
+    .filter(({ path }) => !(cwd && overlapping_directories(path, cwd)) && existsSync(path))
+    .map(item => ({ path: item.path, access: !read_only && item.access === 'write' ? 'write' : 'read' }));
+}
+
+/** Verify files named in an answer against the writable room roots and execution time window. */
+export function stat_delivered_files(answer, execution, directory, roots) {
+  const attached = new Set((answer.attachments || []).map(file => String(file.file_name).toLowerCase()));
+  const delivered = new Map();
+  for (const named of named_deliverable_paths(answer.text)) {
+    const spelling = named.replaceAll("\\", "/");
+    if (spelling.split("/").includes("..")) continue;
+    const name = posix.basename(spelling);
+    if (attached.has(name.toLowerCase())) continue;
+    const candidates = isAbsolute(spelling) ? [spelling] : [resolve(directory, spelling), ...roots.map(item => resolve(item.path, spelling))];
+    for (const candidate of candidates) {
+      const root = roots.findIndex(item => item.access !== 'read' && project_relative(item.path, candidate));
+      if (root < 0) continue;
+      try {
+        const target = realpathSync.native(candidate);
+        const path = project_relative(realpathSync.native(roots[root].path), target);
+        if (!path) continue;
+        const stat = statSync(target);
+        if (!stat.isFile() || stat.mtimeMs < execution.created_at * 1000
+          || stat.mtimeMs > (execution.finished_at + DELIVERED_GRACE_SECONDS) * 1000) continue;
+        delivered.set(JSON.stringify([root, process.platform === 'win32' ? path.toLowerCase() : path]), { root, path, name: posix.basename(path), size: stat.size, modified_at: stat.mtime.toISOString(),
+          ...(/\.html?$/i.test(path) ? { html_kind: project_html_kind(target) } : {}) });
+        break;
+      } catch { /* An answer is prose: one unreadable candidate must not block the others. */ }
+    }
+  }
+  return [...delivered.values()];
+}
+
+/** Retry transient final-report transport failures a bounded number of times. */
+function retryable_finished_report(error) {
+  return error.status >= 500 || error.name === 'TimeoutError' || error.name === 'AbortError'
+    || (error instanceof TypeError && error.message === 'fetch failed');
+}
+
+function project_relative(root, file) {
+  const path = relative(root, file).split(sep).join('/');
+  return path && path.length <= 500 && !isAbsolute(path) && !path.includes(':') && !path.split('/').includes('..') ? path : '';
 }
 
 /**
@@ -405,14 +459,16 @@ function library_has(config, id, target) {
  * @returns {Promise<Array<{message_id: number, number: number, placeholder: string, file_name: string,
  *   content_type: string, size: number, id: string, path: string, error?: string}>>}
  */
-export async function request_attachments(config, execution, member_directory = config.directory, lease = undefined) {
+export async function request_attachments(config, execution, member_directory = config.directory, lease = undefined, options = {}) {
   const message_ids = [...new Set((execution.requests || []).map(item => item.message_id).filter(Number.isInteger))];
   const result = [];
   for (const message_id of message_ids) {
+    options.signal?.throwIfAborted();
     let files = [];
     try { files = (await api(config, `/attachments?message_id=${message_id}`)).attachments || []; }
     catch { continue; }
     for (const [index, file] of files.slice(0, MAX_MESSAGE_FILES).entries()) {
+      options.signal?.throwIfAborted();
       const number = Number.isInteger(file.number) ? file.number : index + 1;
       const entry = { message_id, number, placeholder: attachment_placeholder(file, number), file_name: file.file_name,
         content_type: file.content_type, size: file.size, id: file.id, path: '' };
@@ -424,7 +480,19 @@ export async function request_attachments(config, execution, member_directory = 
           if (lease === false) throw new Error(t('附件缓存目录不可用'));
           const local = await download_cached_attachment(config, file, lease);
           Object.assign(entry, { path: local.path, reused: local.reused });
-        } else entry.path = await save_attachment(config, member_directory, execution.id, message_id, entry, file.sha256);
+        } else if (Number(file.size) > ATTACHMENT_MAX_BYTES) {
+          if (lease === false) throw new Error(t('附件缓存目录不可用'));
+          const local = await download_cached_attachment(config, file, lease);
+          Object.assign(entry, { path: local.path, reused: local.reused });
+        } else {
+          const local = lease !== false && attachment_on_loopback(new URL(config.site))
+            ? await download_cached_attachment(config, file, lease).catch(error => {
+                if (error?.cache_rejected || error?.http_status === 409) throw error;
+                return null;
+              }) : null;
+          if (local) Object.assign(entry, { path: local.path, reused: local.reused });
+          else entry.path = await save_attachment(config, member_directory, { execution_id: execution.id, entry, sha256: file.sha256 }, options);
+        }
       } catch (error) { entry.error = error.message; }
       result.push(entry);
     }
@@ -432,17 +500,60 @@ export async function request_attachments(config, execution, member_directory = 
   return result;
 }
 
-async function save_attachment(config, directory, execution_id, message_id, entry, sha256) {
-  const response = await site_fetch(`${config.site}/api/rooms/${config.room}/attachments/${entry.id}/content`, {
-    redirect: 'error', signal: AbortSignal.timeout(ATTACHMENT_TIMEOUT_MS), headers: { 'X-Discussion-Token': config.token } });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const data = Buffer.from(await response.arrayBuffer());
-  if (createHash('sha256').update(data).digest('hex') !== sha256) throw new Error('下载内容与 SHA-256 不符');
+function attachment_on_loopback(url) {
+  return ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+}
+
+/** Use the signed entry for protected loopback sites, otherwise a native stream that handles HTTP/1.0 EOF. */
+async function attachment_body(config, entry, signal) {
+  const url = new URL(`${config.site}/api/rooms/${config.room}/attachments/${entry.id}/content`);
+  const options = { signal, headers: { 'X-Discussion-Token': config.token } };
+  const home = process.env.DISCUSS_SERVICE_HOME || join(homedir(), '.codiscuss');
+  if (attachment_on_loopback(url) && (entry_access().entry_key_file || existsSync(owner_key_file(home)))) {
+    const response = await site_fetch(url, { ...options, redirect: 'error' });
+    if (!response.ok) { await response.body?.cancel(); throw new Error(`HTTP ${response.status}`); }
+    return Readable.fromWeb(response.body);
+  }
+  return new Promise((resolve, reject) => {
+    const get = url.protocol === 'https:' ? https_get : http_get;
+    get(url, options, response => {
+      if (response.statusCode !== 200) {
+        response.destroy();
+        reject(new Error(`HTTP ${response.statusCode}`));
+      } else resolve(response);
+    }).once('error', reject);
+  });
+}
+
+async function save_attachment(config, directory, { execution_id, entry, sha256 }, { signal, idle_ms = ATTACHMENT_TIMEOUT_MS }) {
   const folder = join(directory, `free-${execution_id}-files`);
   mkdirSync(folder, { recursive: true });
   const safe_name = basename(entry.file_name).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(-120) || 'file';
-  const path = join(folder, `${message_id}-${entry.number}-${safe_name}`);
-  writeFileSync(path, data, { mode: 0o600 });
+  const path = join(folder, `${entry.message_id}-${entry.number}-${safe_name}`);
+  const temporary = `${path}.${randomUUID()}.part`;
+  const hash = createHash('sha256');
+  let size = 0;
+  const idle = new AbortController();
+  const combined = signal ? AbortSignal.any([signal, idle.signal]) : idle.signal;
+  const timer = setTimeout(() => idle.abort(), idle_ms).unref();
+  try {
+    const verify = new Transform({
+      transform(chunk, encoding, done) {
+        timer.refresh();
+        size += chunk.length;
+        if (size > entry.size) return done(new Error(t('附件下载不完整或大小不符；未保存文件')));
+        hash.update(chunk);
+        done(null, chunk);
+      },
+    });
+    await pipeline(await attachment_body(config, entry, combined), verify,
+      createWriteStream(temporary, { flags: 'wx', mode: 0o600 }), { signal: combined });
+    if (size !== entry.size || hash.digest('hex') !== sha256) throw new Error(t('附件下载不完整或大小不符；未保存文件'));
+    renameSync(temporary, path);
+  } finally {
+    clearTimeout(timer);
+    rmSync(temporary, { force: true });
+  }
   return path;
 }
 
@@ -451,9 +562,14 @@ async function save_attachment(config, directory, execution_id, message_id, entr
  * room is for (COVERAGE 3③): the owner's goal, the original request, and the owner's first message to read when neither
  * says it. Null when the room view has none of them.
  */
+/** The user-facing name of an explicit speed override. */
+function service_tier_label(tier) {
+  return { default: t('标准速度'), priority: 'Fast', ultrafast: 'Ultrafast' }[tier] || '';
+}
+
 /** How a member's configured model and effort read in a change notice: "默认" stands for the software's own choice. */
 export function model_label(profile) {
-  return [profile.model || '默认', profile.effort].filter(Boolean).join(' · ');
+  return [profile.model || '默认', profile.effort, service_tier_label(profile.service_tier)].filter(Boolean).join(' · ');
 }
 
 export function room_goal(room) {
@@ -502,9 +618,15 @@ export function free_task_files(config, member, execution, binding, { session = 
   // The host sees the workflow only while its members are here: sending them away ends it.
   const host_workflow = member.role === 'host' && workflow && !workflow.error && workflow_in_use(workflow, room_members) ? workflow : null;
   const adapter = adapter_of(profile.adapter);
-  const extra_directories = member_extra_directories(config, profile);
-  // Name only the cache entries authorized for this execution, not the shared cache root.
-  const attachment_directories = [...new Set(attachments.filter(item => item.storage === 'object' && item.path).map(item => dirname(item.path)))];
+  const extra_directories = member_extra_directories(config, profile, protection);
+  // Grant only verified cache entries and this execution's own fallback folder.
+  const fallback_directory = resolve(member_directory, `${id}-files`);
+  const attachment_directories = [...new Set(attachments.filter(item => item.path).flatMap(item => {
+    const folder = dirname(resolve(item.path));
+    const cache_entry = basename(dirname(folder)).toLowerCase() === 'attachment-cache'
+      && basename(folder) === item.id;
+    return cache_entry || folder === fallback_directory ? [folder] : [];
+  }))];
   const readable_directories = [...extra_directories, ...attachment_directories.map(path => ({ path, access: 'read' }))];
   const group_key = config.moss_window && moss_window_key(config.moss_window.channel, config.moss_window.chat_id);
   const read_directories = group_key ? moss_window_habits(moss_task_settings(config.api_home), group_key).read_directories : [];
@@ -515,13 +637,15 @@ export function free_task_files(config, member, execution, binding, { session = 
     : protection === 'conservative' ? protected_task_fields(config, profile, readable_directories) : null;
   // The expert this member plays keeps its own knowledge, which only it may write (its project access stays as set).
   const knowledge_directory = member_knowledge(config.api_home, member.name, workflow, room_directories(config), profile);
+  const readonly_knowledge = read_only_knowledge(config, knowledge_directory);
   atomic_json(access_path, { ...entry_access(), site: config.site, room: config.room, member: member.name, token: config.members[member.name].token,
     ...(config.steward ? { steward: true } : {}),
     ...(config.steward_private ? { window: 'private' } : config.moss_window ? { window: 'group' } : {}),
     session_id: binding.session_id || '', execution_id: execution.id, attachment_cache_lease,
-    ...file_scope(config, profile, { member_directory, draft_directory, knowledge_directory, extra_directories: readable_directories }) });
-  const readonly_knowledge = knowledge_directory && (config.extra_directories || []).some(item =>
-    item.access === 'read' && overlapping_directories(item.path, knowledge_directory));
+    attachment_directory: join(member_directory, `dl-${execution.id}`),
+    ...file_scope(config, profile, { member_directory, draft_directory, access_path, readonly_knowledge,
+      workflow_directory: workflow && !workflow.error ? workflow.directory : '',
+      knowledge_directory: readonly_knowledge ? '' : knowledge_directory, extra_directories: readable_directories }) });
   const cli = process.platform === 'win32' ? adapter?.windows_command || 'codiscuss.cmd' : 'codiscuss';
   const inbox = Boolean(adapter?.into_window?.(profile, binding));
   const bound_access = process_access && !inbox && Boolean(adapter?.capabilities.access_env);
@@ -643,7 +767,7 @@ export function free_task_files(config, member, execution, binding, { session = 
     ...(!config.moss_window && adapter?.capabilities.capture && !(config.steward && requests.some(request => request.steward_proactive)
       && requests.every(request => request.purpose === 'notice')) ? { answer_capture: '正常结束且本次没有提交时，你最后一段文字收为本次回答（标自动收录，不派活）；已提交或被拒则不收录' } : {}),
     read_after: execution.read_until, cwd: profile.cwd || null, project_access: profile.project_access, draft_directory,
-    scratch_directory,
+    scratch_directory, attachment_directories,
     ...(config.moss_window ? lockdown : lockdown ? { protection: { level: protection, note: PROTECTED_NOTE } } : {}),
     ...(knowledge_directory ? { knowledge_directory } : {}),
     ...(extra_directories.length ? { extra_directories } : {}),
@@ -657,7 +781,7 @@ export function free_task_files(config, member, execution, binding, { session = 
       : config.steward || config.steward_private ? [...TASK_SUBCOMMANDS, 'channel send', 'room dispatches', 'launch host-control create-room', 'launch host-control room-post', ...memory_commands] : TASK_SUBCOMMANDS,
     ...(bound_access ? { access_env: 'DISCUSS_ACCESS_FILE' } : { access_file: access_path }), instructions });
   return { id, participant: member.name, directory: config.directory, member_directory, task_path, draft_directory, scratch_directory, scratch_created,
-    extra_directories: readable_directories,
+    extra_directories: readable_directories, attachment_directories,
     ...lockdown, ...(member.role === 'host' ? { skill_hash: host_skill_digest(skills_directory) } : {}),
     ...(knowledge_directory && !readonly_knowledge ? { knowledge_directory } : {}), ...(goal_field ? { goal: goal_field } : {}),
     ...(goal_of_room ? { room_goal: goal_of_room } : {}),
@@ -713,20 +837,30 @@ export function expert_prompt_delivery(prompt, profile, adapter, binding, inbox,
 }
 
 /**
- * The folders a read-only member's codiscuss commands may name in file arguments (`file_scope` in its credential file,
- * checked by runner/discuss.py): read from the project, the extra folders, its drafts, knowledge, the skills and its own
- * runtime folder, as its software may; write only to its drafts, knowledge and writable extra folders. Without it a
- * read-only member could post any file of this computer (`--body-file`) or save an attachment anywhere (`--dest`).
- * A member that may write the project or run any command has no scope: its software reaches those files anyway.
+ * Scope CLI file arguments when the member cannot run arbitrary commands. The write tier also
+ * permits its project, while preloaded attachments are readable through the supplied extra directories.
  */
-function file_scope(config, profile, { member_directory, draft_directory, knowledge_directory, extra_directories }) {
-  if (profile.project_access !== 'read' || runs_commands(profile, extra_directories)) return {};
+function file_scope(config, profile, { member_directory, draft_directory, knowledge_directory, extra_directories, access_path, readonly_knowledge, workflow_directory = '' }) {
+  if (!['read', 'write'].includes(profile.project_access) || runs_commands(profile, extra_directories)) return {};
   const directory = profile.cwd || config.cwd || '';
+  const global_skills = join(homedir(), '.agents', 'skills');
+  const writable_extras = extra_directories.filter(item => item.access === 'write').map(item => item.path);
+  const protected_skills = [directory, ...writable_extras].filter(Boolean)
+    .flatMap(path => ['.agents', '.claude'].map(folder => join(path, folder, 'skills')));
   return { file_scope: {
-    read: [directory, member_directory, draft_directory, knowledge_directory, join(config.project, '.agents', 'skills'),
-      ...extra_directories.map(item => item.path)].filter(Boolean),
-    write: [draft_directory, knowledge_directory, ...extra_directories.filter(item => item.access === 'write').map(item => item.path)].filter(Boolean),
+    read: [directory, member_directory, draft_directory, knowledge_directory, readonly_knowledge, workflow_directory, join(config.project, '.agents', 'skills'),
+      existsSync(global_skills) && global_skills, ...extra_directories.map(item => item.path)].filter(Boolean),
+    write: [profile.project_access === 'write' && directory, draft_directory, knowledge_directory, ...writable_extras].filter(Boolean),
+    allow_write: [knowledge_directory].filter(Boolean),
+    deny_read: [access_path].filter(Boolean),
+    deny_write: [...protected_skills, workflow_directory, readonly_knowledge, ...extra_directories.filter(item => item.access === 'read').map(item => item.path)].filter(Boolean),
   } };
+}
+
+/** Return the knowledge directory only if it overlaps a room folder granted read access. */
+function read_only_knowledge(config, directory) {
+  return directory && (config.extra_directories || []).some(item =>
+    item.access === 'read' && overlapping_directories(item.path, directory)) ? directory : '';
 }
 
 /** An API host cannot open files outside the project, so its sub-workflows carry their text instead of a path. */
@@ -774,20 +908,25 @@ export function chat_task_files(config, member, chat, binding, { protection = ''
   const profile = group ? { ...effective, project_access: 'read' } : protected_profile(effective, protection);
   if (group) { delete profile.session_id; delete profile.source_thread_id; }
   const directories = group ? moss_window_habits(moss_task_settings(config.api_home), moss_window_key(group.channel, group.chat_id)).read_directories : [];
-  const extra_directories = group ? directories.map(path => ({ path, access: 'read' })) : member_extra_directories(config, profile);
+  const extra_directories = group ? directories.map(path => ({ path, access: 'read' })) : member_extra_directories(config, profile, protection);
   const lockdown = group ? { tool_lockdown: true, lockdown_read_directories: directories }
     : protection === 'conservative' ? protected_task_fields(config, profile, extra_directories) : null;
+  const workflow = group ? null : load_room_workflow(config);
+  const workflow_dir = workflow && !workflow.error ? workflow.directory : '';
+  const knowledge_directory = group ? '' : member_knowledge(config.api_home, member.name, workflow, room_directories(config), profile);
+  const readonly_knowledge = read_only_knowledge(config, knowledge_directory);
   atomic_json(access_path, { ...entry_access(), site: config.site, room: config.room, member: member.name, token: config.members[member.name].token,
     session_id: binding.session_id || '', ...(group ? { window: 'group', private_chat: true, file_scope: { read: directories, write: [] } }
-      : {}), ...(!group ? file_scope(config, profile, { member_directory, draft_directory,
-      knowledge_directory: member_knowledge(config.api_home, member.name, null, room_directories(config), profile),
-      extra_directories }) : {}) });
+      : {}), ...(!group ? file_scope(config, profile, { member_directory, draft_directory, access_path, readonly_knowledge,
+      workflow_directory: workflow_dir,
+      knowledge_directory: readonly_knowledge ? '' : knowledge_directory, extra_directories }) : {}) });
   // A chat turn runs in the member's session too: software taking a system prompt is given the current text again, or a
   // launch without it would read as the prompts being removed (Pi records the change in the session).
   const relaunched = !group && Boolean(adapter_of(profile.adapter)?.capabilities.system_prompt) && profile.project_access !== 'own';
   const prompts = relaunched ? system_text(profile, prompt_layers(config.api_home), member_platform(member.name), PLATFORM_LABELS[member_platform(member.name)], member.role) : '';
   return { id, participant: member.name, directory: config.directory, member_directory, draft_directory, extra_directories, ...lockdown,
-    skill_directories: group ? [] : [join(config.project, '.agents', 'skills')], access_path,
+    ...(knowledge_directory && !readonly_knowledge ? { knowledge_directory } : {}),
+    skill_directories: group ? [] : [join(config.project, '.agents', 'skills'), ...(readonly_knowledge ? [knowledge_directory] : []), ...(workflow_dir ? [workflow_dir] : [])], access_path,
     prompt: `${group ? group_chat_preamble() : CHAT_PREAMBLE}${!group && lockdown ? `\n\n${PROTECTED_NOTE}` : ''}\n\n${chat.text}`, inbox: false, profile,
     ...(prompts ? { system_text: prompts } : {}) };
 }
@@ -903,6 +1042,7 @@ export class FreeRoomRunner {
     // Per member, software handles kept after an execution completed only because background work it left still runs
     // (`handle.linger()`); and per execution, the delivery capabilities it reported, which a follow-up reports again.
     this.lingering = new Map();
+    this.lingering_execution = new WeakMap();
     this.delivery_caps = new Map();
     this.context_errors = new Map();
     this.adopt(config);
@@ -1000,8 +1140,8 @@ export class FreeRoomRunner {
     if (!inbox.archived) this.arrange_groups(inbox);
     this.room_title = room.title;
     this.room = room;
-    if (!inbox.archived) await this.notify_waits(room);
-    if (!inbox.archived) await this.notify_questions(room);
+    if (!inbox.archived) await with_channel_locale(this.notifier?.home || this.config.api_home, () => this.notify_waits(room));
+    if (!inbox.archived) await with_channel_locale(this.notifier?.home || this.config.api_home, () => this.notify_questions(room));
     if (!inbox.archived) await this.continue_goal(room);
     this.inbox = inbox;
     const active = new Map(inbox.executions.map(item => [item.id, item]));
@@ -1243,7 +1383,7 @@ export class FreeRoomRunner {
    */
   async continue_goal(room) {
     const view = room.goal_state;
-    await this.notify_pending(room);
+    await with_channel_locale(this.notifier?.home || this.config.api_home, () => this.notify_pending(room));
     if (!view?.goal?.idle) { this.goal_idle = null; return; }
     if (this.goal_idle?.revision !== view.revision) { this.goal_idle = { revision: view.revision, since: Date.now() }; return; }
     const grace = this.config.goal_idle_ms ?? (view.goal.idle_seconds ? view.goal.idle_seconds * 1000 : GOAL_IDLE_MS);
@@ -1283,8 +1423,8 @@ export class FreeRoomRunner {
     if (!this.notifier.ready() || this.notifier.sent(notice.key)) return;
     try {
       // Weixin folds single line breaks, so each part is its own paragraph.
-      const question = notice.goal.phase_note ? ['主持人在等你确认：', notice.goal.phase_note] : await this.latest_excerpt(room);
-      const paragraphs = [...question, `目标：${notice.goal.objective}`, '直接回复这条消息，会作为你的发言发回这个房间。'];
+      const question = notice.goal.phase_note ? [t('主持人在等你确认：'), notice.goal.phase_note] : await this.latest_excerpt(room);
+      const paragraphs = [...question, t('目标：{goal}', { goal: notice.goal.objective }), t('直接回复这条消息，会作为你的发言发回这个房间。')];
       const result = await this.notifier.send({ key: notice.key, room: { site: this.config.site, room: this.config.room, title: room.title }, paragraphs });
       if (result.status === 'sent') this.log(`Goal 待确认已发微信通知 #${result.number}`);
     } catch (error) {
@@ -1320,16 +1460,26 @@ export class FreeRoomRunner {
       }
     }
   }
-  /** Each open answer wait has its own persistent key, shared with analytics. */
+  /** Last timestamp (ms) an answer-wait notice was sent for this room, or 0. */
+  wait_notice_last_at() {
+    const row = this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get('wait_notice_last_at');
+    return Number(row?.value) || 0;
+  }
+  /** Each unread open answer wait has its own persistent key, delayed by grace and per-room cooldown. */
   wait_notices(room) {
-    return (room?.free?.waits || []).map(wait => ({ key: `${this.config.site}/${this.config.room}/wait:${wait.id}`,
-      due: wait.created_at * 1000 + PENDING_NOTICE_MS, message_id: wait.message_id }));
+    const read_until = Number(room?.owner_read_until) || 0;
+    const last_at = this.wait_notice_last_at();
+    const cooldown_until = last_at ? last_at + WAIT_COOLDOWN_MS : 0;
+    return (room?.free?.waits || [])
+      .filter(wait => !read_until || wait.message_id > read_until)
+      .map(wait => ({ key: `${this.config.site}/${this.config.room}/wait:${wait.id}`,
+        due: Math.max(wait.created_at * 1000 + WAIT_NOTICE_MS, cooldown_until), message_id: wait.message_id }));
   }
   /** Keep the deduplication marker even after the channel's recent-notice history rolls over. */
   wait_notice_sent(key) {
     return Boolean(this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(key));
   }
-  /** Notify once when the answer wait is still open after the grace period. */
+  /** Notify once when an unread answer wait stays open past grace and cooldown. */
   async notify_waits(room) {
     if (!this.notifier?.ready() || Date.now() - (this.wait_notice_failed_at ?? 0) < NOTICE_RETRY_MS) return;
     for (const notice of this.wait_notices(room)) {
@@ -1342,7 +1492,9 @@ export class FreeRoomRunner {
         const result = await this.notifier.send({ key: notice.key, room: { site: this.config.site, room: this.config.room, title: room.title },
           paragraphs: [t('这个房间在等你回复。直接回复这条通知，内容会发回房间。'), ...lines] });
         if (result.status === 'sent' || result.status === 'duplicate') {
-          this.store.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run(notice.key, String(Date.now()));
+          const sent_at = String(Date.now());
+          this.store.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run(notice.key, sent_at);
+          this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run('wait_notice_last_at', sent_at);
         }
         if (result.status === 'sent') this.log(t('停等提醒已发送 #{number}', { number: result.number }));
       } catch (error) {
@@ -1356,9 +1508,9 @@ export class FreeRoomRunner {
   async latest_excerpt(room) {
     const page = await api(this.config, `/messages?before=${room.latest_id ? room.latest_id + 1 : 0}&limit=5`);
     const latest = (page.messages || []).filter(message => message.author !== '系统').at(-1);
-    if (!latest) return ['房间在等你的决定或补充信息，详情见房间。'];
+    if (!latest) return [t('房间在等你的决定或补充信息，详情见房间。')];
     const text = latest.text.length > NOTICE_EXCERPT ? `${latest.text.slice(0, NOTICE_EXCERPT)}…` : latest.text;
-    return [`房间在等你回复。最近一条是 ${latest.author} 说：`, text];
+    return [t('房间在等你回复。最近一条是 {author} 说：', { author: latest.author }), text];
   }
   /** Ask the decision model whether the idle goal room needs its host, from the latest messages and who is in it. */
   async judge_goal(room, goal) {
@@ -1570,14 +1722,14 @@ export class FreeRoomRunner {
     // A read-only member's software cannot write the project, so files changing meanwhile were written by someone else.
     const before = adapter.project_access === 'read' ? null : workspace_snapshot(directory);
     // The room's other directories this member may write are watched as well; their changes are reported with full paths.
-    const extras = member_extra_directories(this.config, adapter).filter(item => item.access === 'write')
+    const extras = member_extra_directories(this.config, adapter, protection).filter(item => item.access === 'write')
       .map(item => extra_snapshot(item.path)).filter(item => item.before);
     // A resumed execution keeps the snapshot of its first delivery, so changes made before the pause are reported too.
     // One with nothing to watch (read-only, no git) is still tracked, so its end reports an empty list and the page stops
     // waiting for one (user 2026-11-20, #5956).
     if (!this.snapshots.has(execution.id)) {
       // The text of files already changed, so the card's line counts cover only what this execution did to them.
-      this.snapshots.set(execution.id, { member: member.name, directory, before, extras, base: capture_base(directory, before) });
+      this.snapshots.set(execution.id, { member: member.name, directory, project_access: adapter.project_access, before, extras, base: capture_base(directory, before) });
     }
     const generation = (this.generations.get(execution.id) || 0) + 1;
     this.generations.set(execution.id, generation);
@@ -2010,7 +2162,7 @@ export class FreeRoomRunner {
     if (this.failure_classes.has(old)) { this.failure_classes.set(id, this.failure_classes.get(old)); this.failure_classes.delete(old); }
     const snapshot = this.snapshots.get(old);
     const moved_before = snapshot?.before ? workspace_snapshot(snapshot.directory) : null;
-    if (snapshot) this.snapshots.set(id, { member: snapshot.member, directory: snapshot.directory,
+    if (snapshot) this.snapshots.set(id, { member: snapshot.member, directory: snapshot.directory, project_access: snapshot.project_access,
       before: moved_before, base: capture_base(snapshot.directory, moved_before),
       extras: (snapshot.extras || []).map(item => extra_snapshot(item.directory)),
       ...(snapshot.edited ? { edited: new Set() } : {}) });
@@ -2046,6 +2198,7 @@ export class FreeRoomRunner {
       if (!this.lingering.has(name)) this.lingering.set(name, new Set());
       const kept = this.lingering.get(name);
       kept.add(child);
+      this.lingering_execution.set(child, execution_id);
       const key = Number.isInteger(child.pid) ? `lingering:${child.pid}` : '';
       // With its start time, so a later runner ends this process and never another that reused its pid.
       if (key) this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)')
@@ -2194,7 +2347,7 @@ export class FreeRoomRunner {
     const before = adapter.project_access === 'read' ? null : workspace_snapshot(directory);
     const extras = member_extra_directories(this.config, adapter).filter(item => item.access === 'write')
       .map(item => extra_snapshot(item.path)).filter(item => item.before);
-    this.snapshots.set(execution_id, { member: name, directory, before, extras, base: capture_base(directory, before) });
+    this.snapshots.set(execution_id, { member: name, directory, project_access: adapter.project_access, before, extras, base: capture_base(directory, before) });
   }
   /**
    * An execution the owner paused from the private chat, or that takes an interjection only by a pause: stop its
@@ -2466,56 +2619,108 @@ export class FreeRoomRunner {
       return false;
     }
   }
+  /** Resolve the accepted answer's room files after the software finishes. */
+  async final_delivered_files(execution_id, snapshot) {
+    const execution = await api(this.config, `/executions/${execution_id}`);
+    const receipt = execution.delivery?.last_submission;
+    if (execution.status !== 'completed' || !execution.finished_at || !receipt?.message_id) return undefined;
+    const profile = this.config.participants[snapshot.member];
+    if (!snapshot.directory || (snapshot.project_access ?? profile?.project_access) === 'read'
+      || outside_directory(this.config, { cwd: snapshot.directory })) return [];
+    const answer = await api(this.config, `/messages/${receipt.message_id}`);
+    return stat_delivered_files(answer, execution, snapshot.directory, room_directory_entries(this.config));
+  }
+
   /**
-   * Report observed file changes once an execution has ended. Its software is often still closing its turn then (the
-   * answer is posted from inside it), so what has changed so far is reported at once as provisional, for the answer's
-   * card to list without the wait (user 2026-11-19, #5669); the report after its processes have exited replaces it.
+   * Report observed changes provisionally if the answer ended the execution before the software exited.
+   * Once the process has exited, replace the changed files and finalize delivered files.
    */
   async report_finished(active) {
-    await this.finish_scratch(active);
+    try { await this.finish_scratch(active); }
+    catch (error) { this.log(`清理执行临时文件失败：${error.message}`); }
     for (const [execution_id, snapshot] of this.snapshots) {
       if (active.has(execution_id)) continue;
       const running = this.execution_processes.get(execution_id)?.size > 0;
       if (running && snapshot.reported_early) continue;
       if (running) snapshot.reported_early = true;
-      else {
-        this.snapshots.delete(execution_id);
-        // Once the turn is over the software's session log says what really ran (a default model, or one the App chose).
-        const profile = this.config.participants[snapshot.member];
-        if (profile) this.report_model(execution_id, session_settings(profile.adapter, this.store.binding(snapshot.member).session_id));
-        if (profile) this.report_usage(execution_id, profile, this.store.binding(snapshot.member).session_id);
+      try {
+        await this.report_finished_snapshot(execution_id, snapshot, running);
+        if (!running) this.snapshots.delete(execution_id);
+      } catch (error) {
+        this.log(`执行 #${execution_id} 上报未完成：${error.message}`);
+        if (running) continue;
+        snapshot.report_attempts = (snapshot.report_attempts || 0) + 1;
+        if (!retryable_finished_report(error) || snapshot.report_attempts >= MAX_FINISHED_REPORT_ATTEMPTS) this.snapshots.delete(execution_id);
       }
-      const after = snapshot.before ? workspace_snapshot(snapshot.directory) : null;
-      let workspace_observed = Boolean(after);
-      const extra = (snapshot.extras || []).flatMap(item => {
-        const current = workspace_snapshot(item.directory);
-        if (current) workspace_observed = true;
-        return current ? changed_between(item.before, current).map(path => extra_change(item.directory, path)) : [];
-      });
-      if (!workspace_observed) continue;
-      const own = after ? changed_between(snapshot.before, after) : [];
-      const observed = [...new Set([...own, ...extra])];
-      const attributed = new Set(edited_changes(observed, snapshot.edited || [], snapshot.directory));
-      const changes = [...attributed, ...observed.filter(path => !attributed.has(path))].slice(0, 200);
-      // `edited` is sent only when the adapter tracked edits; without it the site cannot tell who wrote a shared file.
-      const edited = snapshot.edited ? { edited: changes.filter(path => attributed.has(path)) } : {};
-      const diagnostics = { ...(this.diagnostics.get(execution_id) || snapshot.diagnostics),
-        file_attribution: { tracked: Boolean(snapshot.edited), provisional: running,
-          omitted: Math.max(0, own.length + extra.length - changes.length) } };
-      // Line counts and patches of the files in the member's own working tree, for the card's "edited N files".
-      let diffs = [];
-      const files = edited.edited || [];
-      for (const tree of [snapshot, ...(snapshot.extras || [])]) {
-        const prefix = tree === snapshot ? '' : extra_change(tree.directory, '');
-        const paths = files.filter(path => prefix ? path.startsWith(prefix) : own.includes(path)).map(path => path.slice(prefix.length));
-        try {
-          diffs.push(...file_diffs(tree.directory, paths, tree.base).map(item => ({ ...item, path: prefix + item.path })));
-        } catch { /* The card then lists names only. */ }
-      }
-      try { await api(this.config, `/executions/${execution_id}`, { action: 'report', ...(running ? { provisional: true } : {}),
-        changes, ...edited, ...(diffs.length ? { diffs } : {}), diagnostics }); }
-      catch (error) { if (!/HTTP (404|409)/.test(error.message)) throw error; }
     }
+  }
+
+  /** Send a final report, keeping Git changes independent of optional delivery metadata. */
+  async report_finished_snapshot(execution_id, snapshot, running) {
+    if (!running && !snapshot.report_attempts) {
+      const profile = this.config.participants[snapshot.member];
+      if (profile) {
+        const session = this.store.binding(snapshot.member).session_id;
+        this.report_model(execution_id, session_settings(profile.adapter, session));
+        this.report_usage(execution_id, profile, session);
+      }
+    }
+    let lookup_error;
+    if (!running && !Object.hasOwn(snapshot, 'delivered_files')) {
+      try { snapshot.delivered_files = await this.final_delivered_files(execution_id, snapshot); }
+      catch (error) {
+        this.log(`执行 #${execution_id} 未能读取交付文件：${error.message}`);
+        if (retryable_finished_report(error)) lookup_error = error;
+        else snapshot.delivered_files = undefined;
+      }
+    }
+    const changes = !snapshot.changes_reported && this.finished_workspace_changes(execution_id, snapshot, running);
+    const delivered_files = running ? undefined : snapshot.delivered_files;
+    if (changes || delivered_files !== undefined) {
+      const report = fields => api(this.config, `/executions/${execution_id}`, { action: 'report', ...(running ? { provisional: true } : {}), ...fields });
+      try { await report({ ...changes, delivered_files }); }
+      catch (error) {
+        if (error.status === 400 && delivered_files !== undefined) {
+          this.log(`执行 #${execution_id} 的交付文件未被接受：${error.message}`);
+          snapshot.delivered_files = undefined;
+          if (changes) await report(changes);
+        } else if (![404, 409].includes(error.status)) throw error;
+      }
+      if (changes && !running) snapshot.changes_reported = true;
+    }
+    if (lookup_error) throw lookup_error;
+  }
+
+  /** Compute the final/provisional Git payload, or null if no Git workspace was observed. */
+  finished_workspace_changes(execution_id, snapshot, running) {
+    const after = snapshot.before ? workspace_snapshot(snapshot.directory) : null;
+    let workspace_observed = Boolean(after);
+    const extra = (snapshot.extras || []).flatMap(item => {
+      const current = workspace_snapshot(item.directory);
+      if (current) workspace_observed = true;
+      return current ? changed_between(item.before, current).map(path => extra_change(item.directory, path)) : [];
+    });
+    if (!workspace_observed) return null;
+    const own = after ? changed_between(snapshot.before, after) : [];
+    const observed = [...new Set([...own, ...extra])];
+    const attributed = new Set(edited_changes(observed, snapshot.edited || [], snapshot.directory));
+    const changes = [...attributed, ...observed.filter(path => !attributed.has(path))].slice(0, 200);
+    // `edited` is sent only when the adapter tracked edits; without it the site cannot tell who wrote a shared file.
+    const edited = snapshot.edited ? { edited: changes.filter(path => attributed.has(path)) } : {};
+    const diagnostics = { ...(this.diagnostics.get(execution_id) || snapshot.diagnostics),
+      file_attribution: { tracked: Boolean(snapshot.edited), provisional: running,
+        omitted: Math.max(0, own.length + extra.length - changes.length) } };
+    // Line counts and patches of the files in the member's own working tree, for the card's "edited N files".
+    let diffs = [];
+    const files = edited.edited || [];
+    for (const tree of [snapshot, ...(snapshot.extras || [])]) {
+      const prefix = tree === snapshot ? '' : extra_change(tree.directory, '');
+      const paths = files.filter(path => prefix ? path.startsWith(prefix) : own.includes(path)).map(path => path.slice(prefix.length));
+      try {
+        diffs.push(...file_diffs(tree.directory, paths, tree.base).map(item => ({ ...item, path: prefix + item.path })));
+      } catch { /* The card then lists names only. */ }
+    }
+    return { changes, ...edited, ...(diffs.length ? { diffs } : {}), diagnostics };
   }
   /**
    * Check the website before reading local evidence. Recovery never sends the task again or schedules a retry; a turn
@@ -2707,14 +2912,39 @@ export class FreeRoomRunner {
    * Hand the owner's pending interjections to the software running each execution, in order, through the steer handle
    * its delivery returned; report each as delivered or failed. A handle is dropped once its execution is no longer live.
    */
-  /** Remove the attachment copies of executions that are no longer live; a live one may still be reading them. */
+  /** Keep source directories and cache leases while a continued or background turn can still read them. */
+  attachment_executions() {
+    const active = new Set(this.store.db.prepare('SELECT execution_id,status FROM free_deliveries').all()
+      .filter(row => LIVE.includes(row.status)).map(row => row.execution_id));
+    for (const [id, handles] of this.execution_processes) if (handles.size) active.add(id);
+    for (const kept of this.lingering.values()) {
+      for (const child of kept) {
+        const id = this.lingering_execution.get(child);
+        if (id) active.add(id);
+      }
+    }
+    const source = this.store.db.prepare('SELECT value FROM metadata WHERE key=?');
+    for (const id of active) {
+      const prior = Number(source.get(`execution-source:${id}`)?.value);
+      if (Number.isSafeInteger(prior) && prior > 0) active.add(prior);
+    }
+    return active;
+  }
+  /** Remove attachment copies and projections that no active turn can still read. */
   sweep_attachments() {
     // Copies sit in each member's runtime folder (older versions put them in the runtime directory itself).
     const folders = [this.config.directory, ...member_folders(this.config.directory)];
-    const names = folders.flatMap(folder => { try { return readdirSync(folder).filter(name => /^free-\d+-files$/.test(name)).map(name => [folder, name]); } catch { return []; } });
-    const live = new Set(this.store.db.prepare('SELECT * FROM free_deliveries').all()
-      .filter(row => LIVE.includes(row.status)).map(row => row.execution_id));
-    for (const [folder, name] of names) if (!live.has(Number(name.split('-')[1]))) rmSync(join(folder, name), { recursive: true, force: true });
+    const names = folders.flatMap(folder => {
+      try { return readdirSync(folder).filter(name => /^(?:free-\d+-files|dl-\d+)$/.test(name)).map(name => [folder, name]); }
+      catch { return []; }
+    });
+    const live = this.attachment_executions();
+    for (const [folder, name] of names) {
+      const id = Number(name.split('-')[1]);
+      if (live.has(id)) continue;
+      try { rmSync(join(folder, name), { recursive: true, force: true }); }
+      catch { /* An open file can prevent removal on Windows. Retry on the next sweep. */ }
+    }
     this.sweep_attachment_leases(live);
   }
   /** Keeps cache entries pinned for active deliveries, including after a service reload. */
@@ -2724,7 +2954,7 @@ export class FreeRoomRunner {
       const id = Number(row.key.split(':')[1]);
       try {
         const marker = create_cache_lease(this.config, row.value);
-        if (live.has(id) || this.execution_processes.get(id)?.size) touch_cache_lease(marker);
+        if (live.has(id)) touch_cache_lease(marker);
         else {
           drop_cache_lease(marker);
           this.store.db.prepare('DELETE FROM metadata WHERE key=?').run(row.key);
@@ -2747,14 +2977,18 @@ export class FreeRoomRunner {
     }
     const timer = setInterval(() => {
       if (this.store.db.isOpen === false || this.row(member.name)?.execution_id !== execution.id) return;
-      this.sweep_attachment_leases(new Set(this.store.db.prepare('SELECT execution_id,status FROM free_deliveries').all()
-        .filter(row => LIVE.includes(row.status)).map(row => row.execution_id)));
+      this.sweep_attachment_leases(this.attachment_executions());
       api(this.config, `/executions/${execution.id}`, { action: 'renew' }).catch(() => {});
     }, Math.min(RENEW_MS, CACHE_HEARTBEAT_MS)).unref();
+    const abort = new AbortController();
+    const cancellation = setInterval(() => {
+      const current = this.store.db.isOpen === false ? null : this.row(member.name);
+      if (current?.execution_id !== execution.id || !LIVE.includes(current.status)) abort.abort();
+    }, 1000).unref();
     try {
-      const attachments = await request_attachments(this.config, execution, member_runtime(this.config, member.name), attachment_cache_lease);
+      const attachments = await request_attachments(this.config, execution, member_runtime(this.config, member.name), attachment_cache_lease, { signal: abort.signal });
       return { attachments, attachment_cache_lease: attachment_cache_lease || undefined };
-    } finally { clearInterval(timer); }
+    } finally { clearInterval(timer); clearInterval(cancellation); }
   }
   /**
    * A request that queued for a member while it works is pointed out to it once, through the same channel as an
