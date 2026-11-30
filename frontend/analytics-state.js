@@ -89,9 +89,10 @@ export const period_key = (period) => (typeof period === "string" ? period : `${
 /**
  * Build the `/api/analytics` query string in the browser timezone and room scope. `period` is a preset (24h, 7d, 30d,
  * all) or an inclusive custom range of whole days `{ from, to }`; the backend's range is half-open, so `to` is sent as the
- * day after the last day.
+ * day after the last day. `compact` asks for the page's report without the per-room `members` and `insights` it never
+ * reads (older backends ignore it); the MOSS and dispatch requests leave it off.
  */
-export function analytics_query(period, tz = browser_timezone(), scope = "all") {
+export function analytics_query(period, tz = browser_timezone(), scope = "all", { compact = false } = {}) {
   const params = new URLSearchParams();
   if (period && typeof period === "object") {
     params.set("from", period.from);
@@ -101,36 +102,41 @@ export function analytics_query(period, tz = browser_timezone(), scope = "all") 
   }
   params.set("tz", tz);
   if (scope === "current") params.set("scope", "current");
+  if (compact) params.set("compact", "1");
   return `/api/analytics?${params.toString()}`;
 }
 
-/** Format an exclusive [from, to) calendar range as inclusive display text. */
-export function inclusive_date_range(from, to) {
+/** A date without its year when it falls in the current year, for the page's one-line summary. */
+function short_date(iso, short) {
+  return short && String(iso).slice(0, 4) === String(new Date().getFullYear()) ? String(iso).slice(5) : iso;
+}
+
+/** Format an exclusive [from, to) calendar range as inclusive display text; `short` drops the current year. */
+export function inclusive_date_range(from, to, short = false) {
   if (!from || !to) return "";
   const last_day = shift_iso_date(to, -1);
-  if (!last_day || last_day < from) return from;
-  if (last_day === from) return from;
-  return t("{from} 至 {to}", { from, to: last_day });
+  if (!last_day || last_day <= from) return short_date(from, short);
+  return t("{from} 至 {to}", { from: short_date(from, short), to: short_date(last_day, short) });
 }
 
 /** Format a report's active window: exact timestamps for rolling-hour periods, inclusive dates otherwise. */
-export function format_report_range(range) {
+export function format_report_range(range, short = false) {
   if (!range) return "";
   if (range.start_at != null && range.end_at != null) {
     return t("{from} 至 {to}", { from: format_timestamp(range.start_at, range.tz), to: format_timestamp(range.end_at, range.tz) });
   }
-  return inclusive_date_range(range.from, range.to);
+  return inclusive_date_range(range.from, range.to, short);
 }
 
 /** Format a report's previous window for comparison, or an empty string when none exists. */
-export function format_previous_range(range) {
+export function format_previous_range(range, short = false) {
   if (!range) return "";
   if (range.previous_start_at != null && range.previous_end_at != null) {
     return range.previous_start_at < range.previous_end_at
       ? t("{from} 至 {to}", { from: format_timestamp(range.previous_start_at, range.tz), to: format_timestamp(range.previous_end_at, range.tz) })
       : "";
   }
-  return range.previous_from < range.previous_to ? inclusive_date_range(range.previous_from, range.previous_to) : "";
+  return range.previous_from < range.previous_to ? inclusive_date_range(range.previous_from, range.previous_to, short) : "";
 }
 
 /** Format a Unix timestamp in seconds as HH:MM in the report timezone. */

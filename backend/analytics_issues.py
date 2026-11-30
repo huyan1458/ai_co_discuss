@@ -70,9 +70,12 @@ SUSPECTED_STALLS = """
           WHERE q.room_id=g.room_id AND q.created_at<g.end AND (
               q.created_at>g.start OR q.status IN ('pending','delivering') OR
               coalesce(CAST(strftime('%s',a.created_at) AS INTEGER),
-                  (SELECT max(v.at)/1000 FROM room_events v WHERE v.room_id=q.room_id AND v.kind='request.changed'
-                   AND json_extract(v.data,'$.request_id')=q.id AND json_extract(v.data,'$.status') IN
-                       ('completed','failed','cancelled')),nullif(e.finished_at,0),g.end)>g.start))
+                  (SELECT v.at/1000 FROM room_events v
+                   WHERE v.room_id=q.room_id AND v.kind='request.changed'
+                   AND CAST(CASE WHEN json_valid(v.data) THEN json_extract(v.data,'$.request_id') END AS NUMERIC)=q.id
+                   AND CASE WHEN json_valid(v.data) THEN json_extract(v.data,'$.request_id') END=q.id
+                   AND CASE WHEN json_valid(v.data) THEN json_extract(v.data,'$.status') END IN
+                       ('completed','failed','cancelled') ORDER BY v.at DESC LIMIT 1),nullif(e.finished_at,0),g.end)>g.start))
 """
 
 

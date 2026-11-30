@@ -588,6 +588,7 @@ function read_layout() {
 /** Preserve the existing responsive navigation width on first use. */
 function default_nav_width() {
   if (typeof window === "undefined") return NAV_DEFAULT;
+  if (window.matchMedia?.("(pointer: coarse)").matches) return 320;
   return window.innerWidth >= 1900 ? 280 : window.innerWidth <= 980 ? 220 : NAV_DEFAULT;
 }
 

@@ -3,14 +3,15 @@
 // website are stand-ins, so the official service code (codiscuss_site) is not needed here.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { drafts_root } from "../runner/account_space.mjs";
 import { relayed_command } from "../runner/remote_launch.mjs";
 import { bundle_project_page, project_html_kind } from "../runner/project_files.mjs";
-import { site_command } from "../runner/site_deploy.mjs";
+import { site_cli, site_command } from "../runner/site_deploy.mjs";
 import { t as runner_text } from "../runner/i18n.mjs";
 
 const ROOM = "room0001";
@@ -20,7 +21,8 @@ const ORIGIN = "https://sites.test";
 function setup() {
   const base = mkdtempSync(join(tmpdir(), "site-deploy-"));
   const home = join(base, "home"), project = join(base, "project"), runtime = join(base, "runtime");
-  for (const dir of [home, join(project, "dist", "assets"), runtime]) mkdirSync(dir, { recursive: true });
+  const draft_directory = join(drafts_root(home), "this-room");
+  for (const dir of [home, join(project, "dist", "assets"), runtime, draft_directory]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(project, "dist", "index.html"), "<!doctype html><title>demo</title><script src=\"/assets/app.js\"></script>");
   writeFileSync(join(project, "dist", "assets", "app.js"), "console.log(1);");
   writeFileSync(join(runtime, "task.json"), "{}");
@@ -31,21 +33,24 @@ function setup() {
   writeFileSync(join(extra, "custom", "demo.htm"), '<link rel="stylesheet" href="theme.css">');
   writeFileSync(join(extra, "custom", "theme.css"), "body { color: red; }");
   const config = join(base, "launch.json");
-  writeFileSync(config, JSON.stringify({ room: ROOM, site: SITE, token: "owner-token", cwd: project, directory: runtime, extra_directories: [{ path: extra, access: "write" }],
+  writeFileSync(config, JSON.stringify({ room: ROOM, site: SITE, token: "owner-token", cwd: project, directory: runtime, draft_directory, extra_directories: [{ path: extra, access: "write" }],
     participants: { Claude: { label: "Opus", project_access: "write" } } }));
   writeFileSync(join(home, "rooms.json"), JSON.stringify({ configs: [config] }));
-  return { base, home, project, runtime, extra };
+  return { base, home, project, runtime, extra, draft_directory, config };
 }
 
 /** Stand-ins for the site service and the room website, recording what reached each. */
-function fake_network() {
+function fake_network({ guest_phase = "" } = {}) {
   const calls = [];
   const files = new Map();
   const reply = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   const fetcher = async (url, init = {}) => {
     const { origin, pathname } = new URL(url);
     calls.push({ origin, method: init.method || "GET", path: pathname, headers: init.headers || {} });
-    if (origin === SITE) return reply(pathname.endsWith("/sites") && init.method === "POST" ? { ok: true, stage_id: JSON.parse(init.body).stage_id } : { sites: [], stages: [] });
+    if (origin === SITE) {
+      if (guest_phase && pathname.endsWith("/guest")) return reply({ ok: true, data: { phase: guest_phase } });
+      return reply(pathname.endsWith("/sites") && init.method === "POST" ? { ok: true, stage_id: JSON.parse(init.body).stage_id } : { sites: [], stages: [] });
+    }
     if (pathname === "/api/devices") return reply({ device_id: "dev_1", device_token: "secret-device-token" });
     if (pathname === "/api/sites") return reply({ id: "abcdefghij", url: "https://abcdefghij.sites.test" });
     if (/\/versions$/.test(pathname)) return reply({ version: 1 });
@@ -74,6 +79,78 @@ test("a member stages and publishes a built folder of its room", async () => {
     // The launch's runtime folder (task files, credentials) is not something a member can publish.
     await assert.rejects(site_command(home, "site-stage", { room_id: ROOM, dir: runtime, member: "Claude" }, options));
   } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test("revoked actors cannot scan or restore stages, but their byline does not block the room owner", async t => {
+  const { base, home, config, draft_directory, runtime } = setup();
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const net = fake_network();
+  const command = (action, payload, options = {}) => site_command(home, action,
+    { room_id: ROOM, ...payload }, { fetcher: net.fetcher, sites_origin: ORIGIN, ...options });
+  const { stage_id } = await command("site-stage", { dir: "dist", actor: "Claude", member: "Opus", preview: true });
+  const profile = JSON.parse(readFileSync(config, "utf8"));
+  profile.participants.Claude.project_access = "none";
+  writeFileSync(config, JSON.stringify(profile));
+  const no_access = { code: "auth", http_status: 403 };
+  await assert.rejects(command("site-stage", { dir: "nonexistent", member: "Opus" }), no_access);
+  await assert.rejects(command("site-publish", { dir: "nonexistent", actor: "Claude", member: "Other" }), no_access);
+  await assert.rejects(command("site-publish", { stage_id, actor: "Claude" }), no_access);
+  await assert.rejects(command("site-stage", { stage_id, resolve: true, actor: "Claude" }), no_access);
+  assert.equal(net.calls.length, 0);
+  const owner_stage = await command("site-stage", { dir: "dist", member: "Claude", entry: "web", preview: true });
+  assert.equal(owner_stage.ready, true);
+  await command("site-publish", { stage_id, member: "Claude", entry: "web" });
+  assert.ok(net.files.has("index.html"));
+
+  const own = join(draft_directory, "own.html");
+  const sibling = join(drafts_root(home), "other-room");
+  mkdirSync(sibling);
+  writeFileSync(own, "<h1>Own draft</h1>");
+  writeFileSync(join(sibling, "other.html"), "<h1>Other draft</h1>");
+  const owner = { entry: "web", member: "Claude" };
+  const own_stage = await command("site-stage", { ...owner, file: own, preview: true });
+  await command("site-publish", { ...owner, stage_id: own_stage.stage_id });
+  assert.equal(String(net.files.get("index.html")), "<h1>Own draft</h1>");
+  await assert.rejects(command("site-stage", { ...owner, file: join(sibling, "other.html") }), no_access);
+  const legacy = join(home, "site-stages.json");
+  const rows = JSON.parse(readFileSync(legacy, "utf8"));
+  rows["other-draft"] = { room_id: ROOM, kind: "file", local_path: join(sibling, "other.html") };
+  writeFileSync(legacy, JSON.stringify(rows));
+  await assert.rejects(command("site-publish", { ...owner, stage_id: "other-draft" }), no_access);
+  delete profile.draft_directory;
+  writeFileSync(config, JSON.stringify(profile));
+  const fallback = runtime + "-drafts";
+  mkdirSync(fallback);
+  writeFileSync(join(fallback, "fallback.html"), "<h1>Fallback</h1>");
+  assert.equal((await command("site-stage", { ...owner, file: join(fallback, "fallback.html"), preview: true })).ready, true);
+});
+
+test("every site CLI command rejects explicit bindings outside its credential without contacting a server", async t => {
+  const { base, home, config } = setup();
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const file = join(base, "access.json");
+  const blocked = [];
+  t.mock.method(process.stderr, "write", chunk => { blocked.push(JSON.parse(chunk)); return true; });
+  const exit = process.exitCode;
+  const fetcher = async () => assert.fail("binding violations must not send network requests");
+  try {
+    for (const sub of ["stage", "publish", "list", "diagnose", "renew", "rollback", "revoke"]) {
+      for (const [binding, override] of [[{room: ROOM}, ["--room", "other-room"]], [{site: SITE}, ["--url", "https://other.test"]]]) {
+        writeFileSync(file, JSON.stringify({ ...binding, token: "fixture" }));
+        await site_cli([sub, "--access-file", file, ...override], { home, fetcher });
+        assert.equal(blocked.at(-1).error.code, "auth", sub);
+        assert.equal(blocked.at(-1).error.http_status, 403, sub);
+      }
+    }
+    assert.equal(blocked.length, 14);
+    const profile = JSON.parse(readFileSync(config, "utf8"));
+    profile.participants.Claude.project_access = "none";
+    writeFileSync(config, JSON.stringify(profile));
+    writeFileSync(file, JSON.stringify({ room: ROOM, site: SITE, member: "Claude", token: "fixture" }));
+    await site_cli(["publish", "--access-file", file, "--url", SITE + "/", "--dir", "nonexistent"], { home, fetcher });
+    assert.equal(blocked.at(-1).error.http_status, 403);
+    assert.match(blocked.at(-1).error.message, /Claude/);
+  } finally { process.exitCode = exit; }
 });
 
 test("the deploy dialog's preview stage leaves no waiting card in the room until it is published", async () => {
@@ -155,17 +232,50 @@ test("SVG use and commented module re-exports route through classification into 
   }
 });
 
-test("an old local stage without a recorded root cannot publish by stage id", async t => {
-  const { base, home, extra } = setup();
+test("legacy stages resolve their real project root, reject out-of-room paths, and can still publish", async t => {
+  const { base, home, project, extra, runtime, draft_directory: drafts } = setup();
   t.after(() => rmSync(base, { recursive: true, force: true }));
-  const id = "older0000001";
-  writeFileSync(join(home, "site-stages.json"), JSON.stringify({
-    [id]: { room_id: ROOM, local_path: join(extra, "dist"), kind: "directory", directory: "dist" },
+  writeFileSync(join(drafts, "draft.html"), "<h1>Draft</h1>");
+  writeFileSync(join(extra, "page.html"), "<h1>Extra file</h1>");
+  const old = (local_path, kind = "directory") => ({ room_id: ROOM, local_path, kind, directory: "dist" });
+  const stages_path = join(home, "site-stages.json");
+  writeFileSync(stages_path, JSON.stringify({
+    "old-extra": old(join(extra, "dist")),
+    "old-direct": old(join(extra, "dist")),
+    "old-file": old(join(extra, "page.html"), "file"),
+    "old-draft": old(join(drafts, "draft.html"), "file"),
+    "old-missing": old(join(project, "gone")),
+    "old-runtime": old(runtime),
+    "old-other-room": { ...old(join(extra, "dist")), room_id: "different-room" },
+    "old-no-entry": old(join(extra, "custom")),
   }));
   const net = fake_network();
-  await assert.rejects(site_command(home, "site-publish", { room_id: ROOM, stage_id: id },
-    { fetcher: net.fetcher, sites_origin: ORIGIN }), { code: "missing" });
-  assert.equal(net.files.size, 0);
+  const command = (action, stage_id, input = {}) => site_command(home, action, { room_id: ROOM, stage_id, ...input },
+    { fetcher: net.fetcher, sites_origin: ORIGIN });
+  const resolve = id => command("site-stage", id, { resolve: true });
+  const relayed = relayed_command(SITE, "site-stage", { room_id: ROOM, stage_id: "old-extra", resolve: true });
+  const result = await site_command(home, relayed.command, relayed.input, { fetcher: net.fetcher, sites_origin: ORIGIN });
+  assert.deepEqual(result, { stage_id: "old-extra", previewable: true, entry: { root: 1, path: "dist/index.html", html_kind: "multi" } });
+  assert.deepEqual(await resolve("old-file"), { stage_id: "old-file", previewable: true,
+    entry: { root: 1, path: "page.html", html_kind: "single" } });
+  assert.deepEqual(await resolve("old-draft"), { stage_id: "old-draft", previewable: false, entry: null, reason: "outside_project" });
+  for (const id of ["old-missing", "unknown", "old-no-entry"]) await assert.rejects(resolve(id), { http_status: 404 });
+  for (const id of ["old-runtime", "old-other-room"]) await assert.rejects(resolve(id), { http_status: 403 });
+  assert.equal(net.calls.length, 0, "lookup does not contact the room or hosting service");
+  const saved = JSON.parse(readFileSync(stages_path, "utf8"));
+  assert.equal(saved["old-extra"].root, 1);
+  assert.equal(saved["old-extra"].entry_name, "index.html");
+  assert.equal(saved["old-file"].entry_name, "page.html");
+  assert.deepEqual(await resolve("old-extra"), result);
+  await assert.rejects(command("site-publish", "old-runtime"), { http_status: 403 });
+  await command("site-publish", "old-direct");
+  assert.match(String(net.files.get("index.html")), /other\.html/);
+  await command("site-publish", "old-extra");
+  assert.match(String(net.files.get("index.html")), /other\.html/);
+  await command("site-publish", "old-file");
+  assert.equal(String(net.files.get("index.html")), "<h1>Extra file</h1>");
+  await command("site-publish", "old-draft");
+  assert.equal(String(net.files.get("index.html")), "<h1>Draft</h1>");
 });
 
 test("bundled preview lists relative HTML iframes and replaces their src without touching external frames", t => {
@@ -187,6 +297,8 @@ test("deployment input errors have their own CLI localization", () => {
   const messages = ["请把多文件 HTML 和资源放在独立子目录，再部署为网站", "找不到要部署的 HTML 入口",
     "目录已有其他 index.html，请将这份网页放在独立子目录后部署"];
   for (const text of messages) assert.match(runner_text(text, {}, "en"), /^(Move|The|This) /);
+  assert.equal(runner_text("待部署的网页入口已不存在", {}, "en"), "The staged website entry no longer exists");
+  assert.equal(runner_text("网站部署命令须使用凭据绑定的房间和网站", {}, "en"), "Website deployment commands must use the room and server bound to the credential");
 });
 
 test("extra roots and a named entry survive stage and publish, while a project root cannot be scanned implicitly", async t => {
@@ -306,4 +418,30 @@ test("diagnostics preserve room scope and report unavailable manifest evidence f
   assert.equal(report.probes.asset, null);
   assert.equal(report.last_confirmed_stage, "room_registered");
   assert.equal(relayed_command(SITE, "site-diagnose", { room_id: ROOM, site: "https://external.test" }).input.site, SITE);
+});
+
+test("while a guest is waiting or active, owner browser deploy with member byline succeeds and member publish is refused", async t => {
+  for (const guest_phase of ["waiting", "active"]) {
+    const { base, home } = setup();
+    t.after(() => rmSync(base, { recursive: true, force: true }));
+    const net = fake_network({ guest_phase });
+    const options = { fetcher: net.fetcher, sites_origin: ORIGIN };
+    const staged = await site_command(home, "site-stage", { room_id: ROOM, dir: "dist", actor: "Claude", member: "Claude", preview: true }, options);
+    await assert.rejects(
+      site_command(home, "site-publish", { room_id: ROOM, stage_id: staged.stage_id, actor: "Claude", member: "Claude" }, options),
+      { code: "guest_present", http_status: 403 },
+    );
+    await assert.rejects(
+      site_command(home, "site-publish", { room_id: ROOM, dir: "dist", actor: "Claude" }, options),
+      { code: "guest_present", http_status: 403 },
+    );
+    await assert.rejects(
+      site_command(home, "site-publish", { room_id: ROOM, stage_id: staged.stage_id, member: "Claude", entry: "web", token: "member-token" }, options),
+      { code: "guest_present", http_status: 403 },
+    );
+    const published = await site_command(home, "site-publish",
+      { room_id: ROOM, stage_id: staged.stage_id, member: "Claude", entry: "web", token: "owner-token" }, options);
+    assert.equal(published.url, "https://abcdefghij.sites.test");
+    assert.ok(net.files.has("index.html"));
+  }
 });

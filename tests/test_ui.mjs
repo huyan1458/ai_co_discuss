@@ -14,7 +14,7 @@ import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import { slash_insertion } from "../runner/slash_names.mjs";
 import { format_duration, replay_follow_window, snapshot_at, step_follow_window, timeline_axis, timeline_rows, timeline_segments, timeline_summary } from "../frontend/timeline-model.js";
 import { t } from "../frontend/i18n.js";
-import { answer_stages, close_deploy, deploy_source, legacy_stage_entry, merge_answer_files, open_deploy, sites_state } from "../frontend/sites.js";
+import { answer_stages, close_deploy, deploy_source, legacy_stage_entry, load_room_sites, merge_answer_files, open_deploy, resolve_staged_entry, sites_state } from "../frontend/sites.js";
 import { compare_versions, version_mismatch_notice } from "../frontend/version-notice.js";
 import { member_protection } from "../frontend/external-guests.js";
 import { profile_quota, quota_peak, quota_text, quota_title } from "../frontend/quota.js";
@@ -4288,28 +4288,80 @@ test("skipped HTML frames are reported even when a preview opens without deliver
   assert.doesNotMatch(notice.value, /8 MiB/);
 });
 
-test("legacy stages cannot open the matching main-root file or the deployment dialog", async () => {
+test("legacy stages confirm deployment immediately and recover previews and menus from the owning computer", async context => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => "fixture" } });
+  context.after(() => {
+    if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+    else delete globalThis.localStorage;
+    delete sites_state.rooms.room;
+    close_deploy();
+  });
   const file = { path: "dist/index.html", name: "index.html", root: 0, html_kind: "multi" };
   const stage = { stage_id: "old", entry: file, directory: "dist", files: [{ path: "index.html" }] };
-  assert.ok(legacy_stage_entry({ ...stage, entry: null, legacy_entry: true }));
-  assert.ok(!legacy_stage_entry({ ...stage, entry: null, files: [{ path: "index.html", entry: null }] }));
   const [unrelated, old] = merge_answer_files([file], [stage]);
   assert.equal(unrelated, file);
   assert.equal(old.path, undefined);
-  const notifications = [];
-  const bridge = { notify: (...args) => notifications.push(args) };
-  const file_preview = { open: () => assert.fail("must not open another root") };
+  const notifications = [], opened = [], requests = [], actions = [];
+  const pending = Promise.withResolvers();
+  const bridge = {
+    notify: (...args) => notifications.push(args),
+    local_request: (command, payload) => { requests.push([command, payload]); return pending.promise; },
+    is_local_open_blocked: () => false,
+    local_page_url: async (_room, path, root) => { actions.push(["tab", root, path]); return "about:blank#extra"; },
+    request: async () => ({ stages: [{ ...stage, entry: null, legacy_entry: true }] }),
+  };
+  const popup = { document: { body: {} }, location: { replace: url => actions.push(["popup", url]) } };
+  const file_preview = { open: (...args) => opened.push(args) };
   const component = readFileSync(new URL("../frontend/AnswerFiles.vue", import.meta.url), "utf8");
-  const start = component.indexOf("function open_file(file)");
-  const open = vm.runInNewContext("(" + component.slice(start, component.indexOf("// \"在本地打开\"", start)) + ")", {
-    t, bridge, file_preview, legacy_stage_entry,
+  const start = component.indexOf("async function preview_file(");
+  const stop = component.indexOf('// "在本地打开"', start);
+  const menu_start = component.indexOf("const file_menu =");
+  const menu_stop = component.indexOf("/** Open the file", menu_start);
+  const tab_start = component.indexOf("async function open_tab(");
+  const tab_stop = component.indexOf("onMounted(", tab_start);
+  const state = vm.runInNewContext(component.slice(start, stop) + component.slice(menu_start, menu_stop)
+    + component.slice(tab_start, tab_stop)
+    + "\n({open_file,file_menu})", {
+    t, bridge, file_preview, legacy_stage_entry, resolve_staged_entry, props: { roomId: "room" },
+    directories: { value: ["main", "extra"] }, local_open: { value: true }, deployable: () => true,
+    window: { open: () => { actions.push(["opening"]); return popup; } },
+    open_local: (entry, action) => actions.push([action, entry.root, entry.path]),
   });
-  open(old);
-  close_deploy();
   await open_deploy(bridge, { room_id: "room", stage });
-  assert.equal(sites_state.dialog, null);
-  assert.equal(notifications.length, 2);
-  assert.ok(notifications.every(([level, reason]) => level === "warning" && /重新登记/.test(reason)));
+  assert.equal(sites_state.dialog.phase, "confirm");
+  assert.equal(requests.length, 0);
+  const one = state.open_file(old);
+  const two = state.file_menu(old).flat().find(item => item.label === "在新标签页打开").onSelect();
+  assert.deepEqual(actions, [["opening"]]);
+  assert.deepEqual(requests, [["site-stage", { room_id: "room", token: "fixture", stage_id: "old", resolve: true }]]);
+  assert.deepEqual(opened, []);
+  pending.resolve({ previewable: true, entry: { ...file, root: 1 } });
+  await Promise.all([one, two]);
+  assert.deepEqual(opened[0].slice(0, 3), ["dist/index.html", "extra", 1]);
+  assert.equal(legacy_stage_entry(stage), false);
+  const fresh = await load_room_sites(bridge, "room", 42);
+  const card = merge_answer_files([file], fresh.stages)[1];
+  assert.equal(card.root, 1, "a refreshed historical row must keep the resolved entry");
+  const menus = state.file_menu(card).flat();
+  assert.ok(menus.some(item => item.label === "在新标签页打开"));
+  for (const name of ["在本地打开", "在文件夹中显示"]) menus.find(item => item.label === name).onSelect();
+  assert.deepEqual(actions, [["opening"], ["tab", 1, file.path], ["popup", "about:blank#extra"],
+    ["open", 1, file.path], ["reveal", 1, file.path]]);
+  const recorded = { ...file, root: 2 };
+  bridge.request = async () => ({ stages: [{ ...stage, entry: recorded, files: [{ path: "index.html", entry: recorded }] }] });
+  const updated = await load_room_sites(bridge, "room", 43);
+  assert.equal(updated.stages[0].entry.root, 2, "fresh recorded entries take precedence");
+  bridge.local_request = async () => ({ previewable: false, reason: "outside_project", entry: null });
+  const unlocated = { ...old, stage: { ...stage, legacy_entry: true, entry: null } };
+  await state.open_file(unlocated);
+  assert.match(notifications.at(-1)[1], /火箭/);
+  for (const error of [{ status: 404 }, { status: 400, code: "missing" }]) {
+    bridge.local_request = async () => { throw Object.assign(new Error("目录已不存在"), error); };
+    await state.open_file(unlocated);
+    assert.match(notifications.at(-1)[1], /目录已不存在.*重新登记/);
+  }
+  assert.equal(opened.length, 1);
 });
 
 test("multi-file HTML preview keeps download disabled with a reason", async () => {

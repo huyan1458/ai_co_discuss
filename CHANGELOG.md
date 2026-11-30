@@ -2,6 +2,13 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.60 (2026-11-30 06:04)
+
+- Changed: The Analytics header uses a more compact layout and reports load faster.
+- Changed: On phones, the four sidebar shortcuts arrange into a 2×2 tile grid, leaving more space for the room list below.
+- Fixed: Older staged web page cards could not be previewed or opened in a new tab; pages outside project folders now explain why and can still be deployed with the rocket button.
+- Fixed: Using "Mark as read" on a waiting or unread room could leave the sidebar waiting count and state out of sync.
+
 ## 0.5.59 (2026-11-30 04:40)
 
 - New: When viewing a local attachment on another device is slow or fails, the image viewer, file preview, and media fallback add "Load via cloud drive" to transfer it through a temporary cloud copy.

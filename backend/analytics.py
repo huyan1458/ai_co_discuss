@@ -152,18 +152,12 @@ def distribution(values, histogram=None):
 REQUESTS = """
 WITH prior AS (SELECT rr.request_id,min(e.created_at) AS dispatched
     FROM retried_requests rr JOIN member_executions e ON e.id=rr.execution_id GROUP BY rr.request_id)
-SELECT r.room_id,r.message_id,r.chain_id,r.created_at,r.status,mbr.name,mbr.adapter,
+SELECT r.id,r.room_id,r.message_id,r.chain_id,r.created_at,r.status,mbr.name,mbr.adapter,
        coalesce(l.label,mbr.name) AS label,coalesce(e.model,'') AS model,coalesce(e.effort,'') AS effort,
        (m.author='用户' AND NOT EXISTS(SELECT 1 FROM message_relays l WHERE l.message_id=m.id)
          AND NOT EXISTS(SELECT 1 FROM internal_task_messages i WHERE i.message_id=m.id)) AS initiated,
        CAST(strftime('%s',m.created_at) AS INTEGER) AS sent,CAST(strftime('%s',a.created_at) AS INTEGER) AS answered,
-       coalesce(w.kind,aw.kind) AS withdrawal,e.result,c.reason,coalesce(prior.dispatched,e.created_at) AS dispatched,
-       CASE WHEN c.reason='user_stop' AND e.id IS NULL THEN EXISTS(
-         SELECT 1 FROM room_events stop JOIN room_events cancelled ON cancelled.room_id=stop.room_id
-           AND cancelled.kind='request.cancel_reason'
-           AND cancelled.at BETWEEN stop.at AND stop.at+json_extract(stop.data,'$.elapsed_ms')+1
-         WHERE stop.room_id=r.room_id AND stop.kind='api.write' AND json_extract(stop.data,'$.path')='/stop'
-           AND json_extract(cancelled.data,'$.request_id')=r.id) END AS stopped_pending
+       coalesce(w.kind,aw.kind) AS withdrawal,e.result,c.reason,coalesce(prior.dispatched,e.created_at) AS dispatched
 FROM member_requests r LEFT JOIN prior ON prior.request_id=r.id JOIN messages m ON m.id=r.message_id
 JOIN room_directory d ON d.room_id=r.room_id AND d.system_kind=''
 JOIN room_members mbr ON mbr.id=r.member_id LEFT JOIN member_labels l ON l.room_id=r.room_id AND l.name=mbr.name
@@ -173,12 +167,30 @@ LEFT JOIN message_withdrawals w ON w.message_id=m.id LEFT JOIN message_withdrawa
 """
 
 
-def user_stopped(row):
+def stopped_pending(connection, room_id=None):
+    """Match owner stop calls to pending requests by the cancellation event's time."""
+    query = """SELECT DISTINCT r.id FROM room_events stop INDEXED BY room_events_owner_stop
+        CROSS JOIN room_events cancelled ON cancelled.room_id=stop.room_id
+            AND cancelled.kind='request.cancel_reason'
+            AND cancelled.at BETWEEN stop.at AND stop.at+CASE WHEN json_valid(stop.data)
+                THEN json_extract(stop.data,'$.elapsed_ms') END+1
+        JOIN member_requests r ON r.id=CASE WHEN json_valid(cancelled.data)
+            THEN json_extract(cancelled.data,'$.request_id') END AND r.room_id=stop.room_id
+        JOIN request_cancel_reasons c ON c.request_id=r.id AND c.reason='user_stop'
+        LEFT JOIN member_executions e ON e.id=r.execution_id
+        WHERE stop.kind='api.write' AND CASE WHEN json_valid(stop.data)
+            THEN json_extract(stop.data,'$.path') END='/stop' AND e.id IS NULL"""
+    if room_id is not None:
+        query += " AND stop.room_id=?"
+    return {row[0] for row in connection.execute(query, () if room_id is None else (room_id,))}
+
+
+def user_stopped(row, pending):
     """Separate owner interventions from host cancellations and send-now follow-ups."""
-    return row["reason"] == "user_stop" and (row["stopped_pending"] or row["result"] in ("用户打断", "用户停止全部", "用户回退了对话"))
+    return row["reason"] == "user_stop" and (row["id"] in pending or row["result"] in ("用户打断", "用户停止全部", "用户回退了对话"))
 
 
-def overview_facts(rows):
+def overview_facts(rows, pending):
     """Yield additive facts with their original message or chain cohort timestamp."""
     messages, chains = defaultdict(list), defaultdict(list)
     for row in rows:
@@ -195,7 +207,7 @@ def overview_facts(rows):
             continue
         first = min(row["created_at"] for row in group)
         yield first, "ended", 1
-        if not any(r["withdrawal"] or user_stopped(r) for r in group):
+        if not any(r["withdrawal"] or user_stopped(r, pending) for r in group):
             yield first, "unassisted", 1
         answers = [r["answered"] for r in group if r["answered"] is not None]
         if answers and all(r["status"] == "completed" for r in group):
@@ -431,12 +443,14 @@ def actions(connection, start, end):
     retract = count("""SELECT count(*) FROM message_withdrawals w JOIN messages m ON m.id=w.message_id
         JOIN room_directory d ON d.room_id=m.room_id AND d.system_kind=''
         WHERE w.kind='retracted' AND w.created_at>=? AND w.created_at<?""")
-    stops = count("""SELECT count(*) FROM room_events e JOIN room_directory d ON d.room_id=e.room_id AND d.system_kind=''
+    stops = count("""SELECT count(*) FROM room_events e INDEXED BY room_events_owner_stop
+        JOIN room_directory d ON d.room_id=e.room_id AND d.system_kind=''
         WHERE at>=?*1000 AND at<?*1000 AND kind='api.write'
-        AND json_extract(data,'$.path')='/stop'""")
+        AND CASE WHEN json_valid(e.data) THEN json_extract(e.data,'$.path') END='/stop'""")
     stops += count("""SELECT count(*) FROM room_events e JOIN room_directory d ON d.room_id=e.room_id AND d.system_kind=''
         WHERE at>=?*1000 AND at<?*1000 AND kind='execution.changed'
-        AND json_extract(data,'$.status')='cancelled' AND json_extract(data,'$.result')='用户打断'""")
+        AND CASE WHEN json_valid(e.data) THEN
+            json_extract(e.data,'$.status')='cancelled' AND json_extract(e.data,'$.result')='用户打断' END""")
     extra = count("""SELECT count(*) FROM execution_interjections i LEFT JOIN interjection_authors a ON a.interjection_id=i.id
         JOIN room_directory d ON d.room_id=i.room_id AND d.system_kind=''
         WHERE a.interjection_id IS NULL AND i.created_at>=? AND i.created_at<?""")
@@ -481,8 +495,9 @@ UNION ALL SELECT w.created_at,'withdrawals',1 FROM message_withdrawals w JOIN me
 UNION ALL SELECT i.created_at,'interjections',1 FROM execution_interjections i
     LEFT JOIN interjection_authors a ON a.interjection_id=i.id WHERE i.room_id=:room AND a.interjection_id IS NULL
 UNION ALL SELECT at/1000,'stops',1 FROM room_events WHERE room_id=:room AND
-    ((kind='api.write' AND json_extract(data,'$.path')='/stop') OR (kind='execution.changed'
-    AND json_extract(data,'$.status')='cancelled' AND json_extract(data,'$.result')='用户打断'))
+    CASE WHEN json_valid(data) THEN
+        (kind='api.write' AND json_extract(data,'$.path')='/stop') OR (kind='execution.changed'
+        AND json_extract(data,'$.status')='cancelled' AND json_extract(data,'$.result')='用户打断') END
 """
 
 
@@ -493,7 +508,7 @@ def seal_room(connection, room_id, now):
     key = archive_key(room_id, secret)
     rows = connection.execute(REQUESTS + " WHERE r.room_id=?", (room_id,)).fetchall()
     days = defaultdict(lambda: (Counter(), defaultdict(Counter)))
-    for facts in (overview_facts(rows), room_time_facts(connection, room_id, rows, now),
+    for facts in (overview_facts(rows, stopped_pending(connection, room_id)), room_time_facts(connection, room_id, rows, now),
                   connection.execute(ARCHIVE_ACTIONS, {"room": room_id})):
         for stamp, metric, value in facts:
             if stamp is None:
@@ -672,22 +687,24 @@ def snapshot(connection, params, cache, now):
     connection.execute("BEGIN")
     rooms = tuple(r[0] for r in connection.execute("SELECT room_id FROM room_directory WHERE system_kind='' ORDER BY room_id"))
     revision = connection.execute("SELECT value FROM site_preferences WHERE key='analytics_revision'").fetchone()
+    compact = params.get("compact") == "1"
     date_key = ("24h", dates["tz"], int(now) // CACHE_SECONDS) if "start_at" in dates else tuple(dates.values())
-    key = (date_key, rooms, mode, revision[0] if revision else None)
+    key = (date_key, rooms, mode, compact, revision[0] if revision else None)
     hit = cache.get(key)
     if hit and monotonic() < hit[0]:
         return hit[1]
     requests = connection.execute(REQUESTS).fetchall()
     executions = connection.execute(EXECUTIONS, (end, start, start)).fetchall()
     revived = {r[0] for r in connection.execute("""SELECT DISTINCT json_extract(data,'$.execution_id') FROM room_events
-        WHERE kind='execution.changed' AND json_extract(data,'$.from_status')='failed' AND json_extract(data,'$.status')='started'""")}
+        WHERE kind='execution.changed' AND CASE WHEN json_valid(data) THEN
+            json_extract(data,'$.from_status')='failed' AND json_extract(data,'$.status')='started' END""")}
     attempts = [r for r in executions if r["created_at"] >= start]
     earlier_attempts = [r for r in connection.execute(EXECUTIONS, (start, previous, previous)) if r["created_at"] >= previous]
     assigned = [r for r in requests if start <= r["created_at"] < end]
-    members = member_stats(attempts, assigned, revived)
+    members = [] if compact else member_stats(attempts, assigned, revived)
     models = member_stats(attempts, assigned, revived, by_model=True)
     (prior, sealed), retained, sealed_days = sealed_periods(connection, mode, rooms, dates)
-    facts = list(overview_facts(requests))
+    facts = list(overview_facts(requests, stopped_pending(connection)))
     activity = actions(connection, start, end)
     for group in activity.values():
         for name in group:
@@ -703,7 +720,7 @@ def snapshot(connection, params, cache, now):
                   members=members, models=models, workflows=workflow_stats(connection, attempts),
                   scheduler=scheduler,
                   issues=attention_issues(connection, attempts, earlier_attempts, revived, (previous, start, end, now), scheduler["summary"]),
-                  insights=insights(connection, members, start, end))
+                  insights=[] if compact else insights(connection, members, start, end))
     result["overview"]["daily"] = daily_overview(dates, facts, executions, sealed_days, now, (start, end))
     result["time"]["concurrency"]["unfinished"] = unfinished_series(attempts, start, end)
     result["previous"].update(previous_work(earlier_attempts, previous, start, now))

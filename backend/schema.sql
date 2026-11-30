@@ -1994,6 +1994,14 @@ CREATE TABLE IF NOT EXISTS stored_texts (
     PRIMARY KEY (owner, owner_id, field)
 );
 CREATE INDEX IF NOT EXISTS room_events_room ON room_events(room_id,id);
+CREATE INDEX IF NOT EXISTS room_events_kind_at ON room_events(kind,at);
+-- Stop analytics names this index so it does not scan every api.write event.
+CREATE INDEX IF NOT EXISTS room_events_owner_stop ON room_events(at,room_id)
+    WHERE kind='api.write' AND CASE WHEN json_valid(data) THEN json_extract(data,'$.path') END='/stop';
+CREATE INDEX IF NOT EXISTS room_events_request_terminal ON room_events(
+    room_id,CAST(CASE WHEN json_valid(data) THEN json_extract(data,'$.request_id') END AS NUMERIC),at)
+    WHERE kind='request.changed' AND CASE WHEN json_valid(data) THEN json_extract(data,'$.status') END
+        IN ('completed','failed','cancelled');
 -- Anonymous UTC-day contributions; the key is site-private and never returned by an API.
 CREATE TABLE IF NOT EXISTS analytics_sealed_days (
     archive_key TEXT NOT NULL, day TEXT NOT NULL, counts TEXT NOT NULL, histograms TEXT NOT NULL,

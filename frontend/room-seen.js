@@ -64,7 +64,7 @@ async function send(bridge, room, payload, next) {
     const saved_after_seq = typeof bridge.rooms_read_seq === "function" ? bridge.rooms_read_seq() : undefined;
     Object.assign(entry, { saved: true, saved_after_seq, read: saved.owner_read_until, dismissed: saved.failure_dismissed_at, before: null });
     if (overrides.value[id] === entry) replace_override(id, entry);
-    void bridge.execute?.("refresh", { room: false });
+    void bridge.execute?.("refresh", { room: Boolean(payload.end_wait || payload.dismiss_failure) });
   } catch (problem) {
     entry.failed = true;
     if (!writes.is_current(version, id)) return;

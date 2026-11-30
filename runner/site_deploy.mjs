@@ -224,9 +224,28 @@ function room_allowed_roots(config, home) {
     for (const directory of site_project_roots(config)) add(directory);
     // Not `config.directory`: that is the launch's runtime folder, holding task files and member credentials.
   }
-  // Draft directory for member-generated HTML files
-  add(drafts_root(home));
+  // Only this room's member drafts, not the whole account's draft tree.
+  add(config ? config.draft_directory || (config.directory ? config.directory + '-drafts' : '') : drafts_root(home));
   return roots;
+}
+
+/** The authenticated member acting on this request, or empty for owner browser operations. */
+function site_actor(input) {
+  // Browser requests are owner operations; their member is only the answer's byline. Older
+  // in-process callers used member as their identity, so keep that behavior outside web mode.
+  return input.actor || (input.entry !== 'web' ? input.member : '');
+}
+
+/** Apply the same project access check before either resolving a direct path or restoring a stage. */
+function check_site_actor(config, input) {
+  const actor = site_actor(input);
+  if (!actor) return;
+  const participants = config?.participants || {};
+  const profile = Object.hasOwn(participants, actor) ? participants[actor]
+    : !input.actor ? Object.values(participants).find(item => item?.label === actor) : null;
+  if (profile?.project_access === 'none' || (input.actor && !profile)) {
+    throw new SiteCommandError(t('成员 {member} 无权读取该项目目录', { member: actor }), { code: 'auth', http_status: 403 });
+  }
 }
 
 function resolve_target_path(home, config, input) {
@@ -256,19 +275,8 @@ function resolve_target_path(home, config, input) {
     throw new SiteCommandError(t('目标目录或文件不存在：{path}', { path: raw }), { code: 'missing', http_status: 404 });
   }
 
-  // Enforce room directory boundary when a room config is present (and verify member read permission).
-  if (config) {
-    if (input.member) {
-      // `participants` is an object keyed by member name in launch configs.
-      const member_cfg = Object.entries(config.participants || {})
-        .find(([name, p]) => name === input.member || p?.label === input.member)?.[1];
-      if (member_cfg && member_cfg.project_access === 'none') {
-        throw new SiteCommandError(t('成员 {member} 无权读取该项目目录', { member: input.member }), { code: 'auth', http_status: 403 });
-      }
-    }
-    if (!roots.some((root) => inside_directory(root, real_target))) {
-      throw new SiteCommandError(t('目标路径超出本房间允许的项目目录范围'), { code: 'auth', http_status: 403 });
-    }
+  if (config && !roots.some(root => inside_directory(root, real_target))) {
+    throw new SiteCommandError(t('目标路径超出本房间允许的项目目录范围'), { code: 'auth', http_status: 403 });
   }
 
   const stat = statSync(real_target);
@@ -451,7 +459,7 @@ function save_local_stage(home, stage_id, record) {
 
 function load_local_stage(home, stage_id) {
   const store = read_json_file(join(home, STAGES_FILE), {});
-  return store[stage_id] || null;
+  return Object.hasOwn(store, stage_id) ? store[stage_id] : null;
 }
 
 async function room_api_request(site, path, { method = 'GET', token = '', body = undefined, fetcher = fetch, signal } = {}) {
@@ -666,7 +674,7 @@ async function diagnose_site(home, conn, site_id, { origin, token, fetcher }) {
  * that cannot be read refuses too; a site without guest support (404) has no external users.
  */
 async function refuse_publish_with_guest(conn, input, fetcher) {
-  const by_member = Boolean(input.member) || Boolean(input.token && input.token !== conn.config?.token);
+  const by_member = Boolean(site_actor(input)) || Boolean(input.token && input.token !== conn.config?.token);
   if (!by_member || !conn.room_id || !conn.site) return;
   let state;
   try {
@@ -701,12 +709,65 @@ function site_entry_name(target, name) {
   return actual_name;
 }
 
+/** Recover a stage from its actual path, using the room's current project and drafts boundaries. */
+function resolve_local_stage(home, conn, stage_id) {
+  const staged = load_local_stage(home, stage_id);
+  if (!staged) throw new SiteCommandError(t('待部署记录不存在或已失效，请重新生成'), { code: 'missing', http_status: 404 });
+  if ((staged.room_id || '') !== conn.room_id) {
+    throw new SiteCommandError(t('待部署记录不属于当前房间'), { code: 'auth', http_status: 403 });
+  }
+  if (typeof staged.local_path !== 'string' || !isAbsolute(staged.local_path)) {
+    throw new SiteCommandError(t('待部署记录不存在或已失效，请重新生成'), { code: 'missing', http_status: 404 });
+  }
+  let target;
+  try {
+    target = resolve_target_path(home, conn.config, { path: staged.local_path, root: staged.root });
+  } catch (error) {
+    if (error.code !== 'missing') throw error;
+    throw new SiteCommandError(t('待部署的本地目录或文件已不存在'), { code: 'missing', http_status: 404 });
+  }
+  if (!conn.config && !room_allowed_roots(null, home).some(root => inside_directory(root, target.real_target))) {
+    throw new SiteCommandError(t('目标路径超出本房间允许的项目目录范围'), { code: 'auth', http_status: 403 });
+  }
+  if (target.kind !== staged.kind) {
+    throw new SiteCommandError(t('待部署记录不存在或已失效，请重新生成'), { code: 'missing', http_status: 404 });
+  }
+  if (target.kind === 'directory' && !staged.default_entry) target.entry_name = site_entry_name(target, staged.entry_name);
+  return { staged, target };
+}
+
+/** Resolve just the recorded entry, without scanning the directory or contacting the site service. */
+function resolve_stage_preview(home, conn, stage_id) {
+  const { staged, target } = resolve_local_stage(home, conn, stage_id);
+  const { root, kind, real_target, display_dir, entry_name } = target;
+  if (root === null) return { stage_id, previewable: false, entry: null, reason: 'outside_project' };
+  const name = entry_name || 'index.html';
+  const path = kind === 'file' ? display_dir : (display_dir === '.' ? name : display_dir + '/' + name);
+  let file;
+  try {
+    file = kind === 'file' ? real_target : realpathSync.native(join(real_target, name));
+    if (!/\.html?$/i.test(path) || !inside_directory(real_target, file) || !statSync(file).isFile()) throw new Error();
+    if (kind === 'directory' && !entry_name && !readdirSync(real_target).includes(name)) throw new Error();
+  } catch {
+    throw new SiteCommandError(t('待部署的网页入口已不存在'), { code: 'missing', http_status: 404 });
+  }
+  const recorded_name = kind === 'file' ? basename(real_target) : name;
+  const default_entry = kind === 'directory' && !entry_name;
+  if (staged.root !== root || staged.entry_name !== recorded_name || staged.default_entry !== default_entry) {
+    // Keep the default entry distinct from an explicitly selected homepage when publishing later.
+    save_local_stage(home, stage_id, { ...staged, root, entry_name: recorded_name, default_entry });
+  }
+  return { stage_id, previewable: true, entry: { root, path, html_kind: kind === 'directory' ? 'multi' : project_html_kind(file) } };
+}
+
 /** Execute a local site command. */
 export async function site_command(home, command, input = {}, { fetcher = fetch, sites_origin: origin_override = '' } = {}) {
   const origin = sites_origin(origin_override || input.sites_origin || '');
   const conn = resolve_room_connection(home, input);
+  if (command === 'site-stage' || command === 'site-publish') check_site_actor(conn.config, input);
 
   if (command === 'site-stage') {
+    if (input.resolve === true) return resolve_stage_preview(home, conn, input.stage_id);
     const target = resolve_target_path(home, conn.config, input);
     target.entry_name = site_entry_name(target, input.entry_name);
     const scan = scan_site_source(target.real_target, target.kind, input.exclude, target.entry_name);
@@ -719,16 +780,9 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
     let effective_exclude = Array.isArray(input.exclude) ? input.exclude : [];
     let effective_title = input.title || '';
     if (input.stage_id) {
-      const staged = load_local_stage(home, input.stage_id);
-      if (!staged || !Object.hasOwn(staged, 'root')) throw new SiteCommandError(t('待部署记录不存在或已失效，请重新生成'), { code: 'missing', http_status: 404 });
-      if (conn.room_id && staged.room_id && staged.room_id !== conn.room_id) {
-        throw new SiteCommandError(t('待部署记录不属于当前房间'), { code: 'auth', http_status: 403 });
-      }
-      if (!existsSync(staged.local_path)) {
-        throw new SiteCommandError(t('待部署的本地目录或文件已不存在'), { code: 'missing', http_status: 404 });
-      }
-      target = { real_target: staged.local_path, kind: staged.kind, display_dir: staged.directory, root: staged.root };
-      target.entry_name = site_entry_name(target, staged.entry_name);
+      const resolved = resolve_local_stage(home, conn, input.stage_id);
+      const { staged } = resolved;
+      target = resolved.target;
       if (!effective_exclude.length && Array.isArray(staged.exclude)) effective_exclude = staged.exclude;
       if (!effective_title) effective_title = staged.title;
     } else {
@@ -1088,6 +1142,7 @@ export async function site_cli(args, { home = service_home(), fetcher = fetch } 
     room_id: values.room || access.room || '',
     site: values.url || access.site || process.env.DISCUSS_URL || '',
     token: access.token || '',
+    actor: access.member || '',
     member: access.member || '',
     execution_id: access.execution_id ?? null,
     dir: values.dir || undefined,
@@ -1101,9 +1156,9 @@ export async function site_cli(args, { home = service_home(), fetcher = fetch } 
     sites_origin: values['sites-origin'] || undefined,
   };
   try {
-    if (sub === 'diagnose' && access.room && (input.room_id !== access.room
-        || (values.url && values.url.replace(/\/+$/, '') !== access.site?.replace(/\/+$/, '')))) {
-      throw new SiteCommandError(t('站点诊断须使用凭据绑定的房间和网站'), { code: 'auth', http_status: 403 });
+    if ((access.room && values.room !== undefined && values.room !== access.room)
+        || (access.site && values.url !== undefined && values.url.replace(/\/+$/, '') !== access.site.replace(/\/+$/, ''))) {
+      throw new SiteCommandError(t('网站部署命令须使用凭据绑定的房间和网站'), { code: 'auth', http_status: 403 });
     }
     const result = await site_command(home, command, input, { fetcher });
     process.stdout.write(`${JSON.stringify({ ok: true, data: result }, null, 2)}\n`);
@@ -1113,6 +1168,7 @@ export async function site_cli(args, { home = service_home(), fetcher = fetch } 
       error: {
         message: error.message,
         code: error.code || 'error',
+        ...(Number.isInteger(error.http_status) ? { http_status: error.http_status } : {}),
         ...(error.details || {}),
       },
     };

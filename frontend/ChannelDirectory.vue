@@ -51,7 +51,8 @@ const project_rooms = computed(() => view.value.rooms.filter((room) => !room.sys
 const moss_rooms = computed(() => new Set(view.value.rooms.filter((room) => room.system_kind === "steward").map((room) => room.id)));
 const by_moss = (room) => moss_rooms.value.has(room.parent_room_id);
 const rooms = computed(() => project_rooms.value.filter((room) => !room.archived));
-const waiting_count = computed(() => rooms.value.filter(room => room.waiting_user_since > 0).length);
+const is_waiting = (room) => room.waiting_user_since > 0 && !wait_ended(room);
+const waiting_count = computed(() => rooms.value.filter(is_waiting).length);
 const archived_count = computed(() => project_rooms.value.filter((room) => room.archived).length);
 const children = computed(() => {
   const by_id = new Map(rooms.value.map(room => [room.id, room]));
@@ -70,9 +71,10 @@ const open_room_working = computed(() => (view.value.room?.free?.members || []).
 const open_room_error = computed(() => open_room_working.value.some((member) => member.execution?.stale
   || (member.pending && member.adopt_error && !LIVE_EXECUTION.includes(member.execution?.status))));
 const open_room_running = computed(() => open_room_working.value.length > 0 && !open_room_error.value);
-/** Live room state when this row is the open room and its full view has loaded; else the directory entry. */
+/** Live room state when this row is the open room and its full view carries attention fields; else the directory entry. */
 function live_entry(room) {
-  return room.id === view.value.room?.id && view.value.room?.free ? view.value.room : room;
+  return room.id === view.value.room?.id && view.value.room?.free && Object.hasOwn(view.value.room, "attention")
+    ? view.value.room : room;
 }
 // Read by `branches` during setup (its watcher is immediate), so defined before it.
 const ATTENTION_RANK = { awaiting: 4, waiting_user: 3, failed: 2, new: 1.8, quota: 1.5, running: 1 };
@@ -411,7 +413,7 @@ function directory_rows(folder) {
 }
 /** Count rooms waiting for the user in one room and its descendants. */
 function waiting_in_branch(room) {
-  return (room.waiting_user_since > 0 ? 1 : 0) + (children.value.get(room.id) || []).reduce((sum, kid) => sum + waiting_in_branch(kid), 0);
+  return (is_waiting(room) ? 1 : 0) + (children.value.get(room.id) || []).reduce((sum, kid) => sum + waiting_in_branch(kid), 0);
 }
 /**
  * Rooms waiting for the user that "show more" hides, children included. A waiting room is marked on whatever hides it:
@@ -482,7 +484,7 @@ function folder_head(folder, index) {
   const items = folder.id ? folder_actions(folder, index) : [];
   const head = { items, collapsed: !folder_open(folder.id), active: view.value.room?.folder_id === folder.id,
     creating: view.value.directory_pending.includes("create-room"), lamp: folder_open(folder.id) ? null : hidden_lamp(top_rooms(folder)),
-    waiting: folder_open(folder.id) ? 0 : folder.rooms.filter((room) => room.waiting_user_since > 0).length };
+    waiting: folder_open(folder.id) ? 0 : folder.rooms.filter(is_waiting).length };
   head.key = JSON.stringify([folder, head.collapsed, head.active, head.creating, head.lamp, head.waiting, items.map((group) => group.map((item) => [item.label, item.disabled]))]);
   return head;
 }
@@ -645,12 +647,14 @@ function with_descendants(room) {
 /** Keep actions targeted to the clicked channel without changing the open draft. */
 function actions(room) {
   const state = row_attention(room)?.kind;
+  const unread = is_unread(room);
+  const waiting = WAITING_KINDS.has(state);
   const unread_tree = children.value.has(room.id)
     ? with_descendants(room).filter(item => ["new", "failed", "quota"].includes(row_attention(item)?.kind)) : [];
   return [[
     ...(unread_tree.length ? [{ label: t("标为已读（含子房间）"), icon: "i-lucide-check-check", onSelect: () => unread_tree.forEach(item => mark_read(bridge, item, true)) }] : []),
-    ...(["new", "failed", "quota", "awaiting"].includes(state) ? [{ label: t("标为已读"), icon: "i-lucide-check-check", onSelect: () => mark_read(bridge, room, true, state === "awaiting") }] : []),
-    ...(state !== "new" && !WAITING_KINDS.has(state) && room.latest_id ? [{ label: t("标为未读"), icon: "i-lucide-mail", onSelect: () => mark_unread(bridge, room) }] : []),
+    ...(unread || ["new", "failed", "quota"].includes(state) || waiting ? [{ label: t("标为已读"), icon: "i-lucide-check-check", onSelect: () => mark_read(bridge, room, true, waiting) }] : []),
+    ...(!unread && state !== "new" && !waiting && room.latest_id ? [{ label: t("标为未读"), icon: "i-lucide-mail", onSelect: () => mark_unread(bridge, room) }] : []),
     { label: t("重命名"), icon: "i-lucide-pencil", disabled: !can_rename(room), onSelect: () => start_rename(room) },
     { label: t("分享"), icon: "i-lucide-share-2", children: [
       { label: t("分享房间"), icon: "i-lucide-share-2", onSelect: () => emit("manage", { room, action: "share_prepare" }) },
@@ -722,7 +726,7 @@ function actions(room) {
       <template v-for="entry in directory_rows(folder)" :key="entry.key">
       <button v-if="entry.toggle" type="button" class="channel-room-more" :style="{ marginInlineStart: `calc(${entry.depth} * var(--channel-nav-text, 13px))` }" @click="toggle_child_list(entry.parent_id)">{{ entry.label }}<small v-if="entry.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: entry.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: entry.waiting }) }}</span><span aria-hidden="true">{{ entry.waiting }}</span></small><small v-if="entry.lamp" class="channel-room-time channel-room-attention" :data-attention="entry.lamp.kind" :data-running="entry.lamp.running || undefined" :title="entry.lamp.label"><span class="sr-only">{{ entry.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small></button>
       <template v-else>
-      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in [entry]" :key="room.id" :deps="[JSON.stringify(room), index, count, depth, expanded, label, highlight, rollup?.kind, rollup?.running, row_attention(room)?.kind, row_attention(room)?.running, by_moss(room), row_state, room_time(room), Boolean(share_link(room)), renaming_id === room.id]">
+      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in [entry]" :key="room.id" :deps="[JSON.stringify(room), index, count, depth, expanded, label, highlight, rollup?.kind, rollup?.running, row_attention(room)?.kind, row_attention(room)?.running, is_unread(room), by_moss(room), row_state, room_time(room), Boolean(share_link(room)), renaming_id === room.id]">
       <template v-for="row in [room_row(room, index, count)]" :key="room.id">
       <UContextMenu :items="row.items" :content="{ onCloseAutoFocus: keep_rename_focus }" :ui="{ content: 'channel-menu channel-topic-menu' }">
         <div class="channel-room-row" :class="{ active: row.active || highlight, 'is-destroying': row.destroying}" :style="{ marginInlineStart: depth ? `calc(${depth} * var(--channel-nav-text, 13px))` : undefined }" :data-drag-room="room.id" :inert="row.destroying || undefined">

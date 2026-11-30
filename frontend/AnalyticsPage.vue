@@ -120,6 +120,10 @@ const report_heading = computed(() => {
 });
 const date_range_label = computed(() => format_report_range(report.value?.range));
 const prev_range_label = computed(() => format_previous_range(report.value?.range));
+// The one-line summary under the tabs: dates without the current year, so dates and the previous period fit a phone row.
+const short_range_label = computed(() => format_report_range(report.value?.range, true));
+const short_prev_label = computed(() => format_previous_range(report.value?.range, true));
+const meta_title = computed(() => [report_heading.value, date_range_label.value, prev_range_label.value && t("对比上期：{range}", { range: prev_range_label.value })].filter(Boolean).join(" · "));
 
 // Custom range picker: a popover over the toolbar, so choosing dates never adds a row that pushes the page down (#18335).
 const custom_open = ref(false);
@@ -261,7 +265,7 @@ async function load(manual = false) {
   loading.value = true;
   error.value = "";
   try {
-    const data = await bridge.request(analytics_query(period.value, tz, scope.value));
+    const data = await bridge.request(analytics_query(period.value, tz, scope.value, { compact: true }));
     if (!report_guard.is_current(ticket)) return;
     report.value = data;
     report_at.value = Date.now();
@@ -937,15 +941,18 @@ async function copy_share_card() {
             </UTooltip>
           </div>
         </div>
-        <div class="analytics-title">
-          <h1>{{ report_heading }}</h1>
-          <p>
-            <span v-if="is_live">{{ t("此刻 AI 在做什么、有什么在等你") }}</span>
-            <span v-if="date_range_label && !is_live">{{ date_range_label }}</span>
-            <span v-if="prev_range_label && !is_live" class="analytics-dim">{{ t("对比上期：{range}", { range: prev_range_label }) }}</span>
-            <span v-if="report_time && !is_live" class="analytics-dim analytics-stamp" :aria-busy="loading">{{ t("{time} 统计", { time: report_time }) }}<UIcon name="i-lucide-loader-circle" class="analytics-stamp-spin" :class="{ 'is-on': loading }" :aria-label="loading ? t('正在更新') : undefined" /></span>
-          </p>
-        </div>
+        <!-- The tab and the highlighted preset already name the view, so the heading is for screen readers only and the
+             dates sit in one short line (#18704: a 24px heading and a fixed two-line subtitle left a hole on phones). -->
+        <h1 class="sr-only">{{ report_heading }}</h1>
+        <p class="analytics-meta" :title="is_live ? undefined : meta_title">
+          <span v-if="is_live">{{ t("此刻 AI 在做什么、有什么在等你") }}</span>
+          <template v-else-if="report">
+            <span>{{ short_range_label }}</span>
+            <span v-if="short_prev_label" class="analytics-dim">{{ t("对比上期：{range}", { range: short_prev_label }) }}</span>
+            <span v-if="report_time" class="analytics-dim analytics-stamp" :aria-busy="loading">{{ t("{time} 统计", { time: report_time }) }}<UIcon name="i-lucide-loader-circle" class="analytics-stamp-spin" :class="{ 'is-on': loading }" :aria-label="loading ? t('正在更新') : undefined" /></span>
+          </template>
+          <span v-else class="analytics-dim">{{ report_heading }}</span>
+        </p>
         <div class="analytics-controls">
           <!-- Presets and “自定义” never change width: the chosen dates show in the title, and the picker is a popover,
                so moving between them leaves the header and the opening blocks where they are (#18335). The live tab
@@ -1702,7 +1709,7 @@ async function copy_share_card() {
   --viz-1: #257de0; --viz-2: #f47230; --viz-3: #00b894; --viz-4: #f2a600; --viz-5: #ee7fac; --viz-6: #008a17; --viz-other: #a3a7ae;
   --viz-up: #1a7f4b; --viz-down: #c2413f;
 }
-.analytics-wrap { display: grid; gap: 28px; max-width: 1080px !important; margin: 0 auto; padding-bottom: 24px; }
+.analytics-wrap { display: grid; gap: 16px; max-width: 1080px !important; margin: 0 auto; padding-bottom: 24px; }
 .num { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
 .analytics-dim { color: var(--ui-text-dimmed); }
 .analytics-small { font-size: 12px; margin: 0; }
@@ -1713,8 +1720,9 @@ async function copy_share_card() {
 .analytics-hint { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline dotted color-mix(in srgb, var(--ui-text) 35%, transparent); text-underline-offset: 3px; cursor: help; }
 .analytics-popover { max-width: 280px; margin: 0; padding: 8px 11px; font-size: 12px; line-height: 1.55; color: var(--ui-text); }
 
-/* Header: tab row (tabs + the tab's actions), then title with the period picker on its right. */
-.analytics-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 14px 20px; }
+/* Header: tab row (tabs + the tab's actions); under it one row with the summary line on the left and the period picker
+   (or the live refresh note) on the right. On a phone the picker comes first and the summary line follows it. */
+.analytics-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px 20px; }
 .analytics-tabbar { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; border-bottom: 1px solid var(--ui-border-muted); }
 .analytics-tabs { display: flex; align-self: stretch; gap: 4px; }
 .analytics-tabs button { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border: 0; background: none; color: var(--ui-text-muted); font-size: 14px; font-weight: 550; white-space: nowrap; }
@@ -1724,9 +1732,16 @@ async function copy_share_card() {
 .analytics-tabs button[aria-selected="true"] { color: var(--ui-text-highlighted); }
 .analytics-tabs button[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 6px -1px; height: 2px; border-radius: 2px; background: var(--channel-accent); }
 .analytics-actions { display: flex; align-items: center; gap: 6px; }
-@container (max-width: 760px) { .analytics-head { grid-template-columns: minmax(0, 1fr); } }
-.analytics-title h1 { margin: 0; font-size: 24px; line-height: 1.25; font-weight: 650; letter-spacing: -.01em; color: var(--ui-text-highlighted); }
-.analytics-title p { block-size: calc(3em + 4px); line-height: 1.5; display: flex; flex-wrap: wrap; align-content: start; gap: 4px 14px; margin: 6px 0 0; font-size: 13px; color: var(--ui-text-toned); font-variant-numeric: tabular-nums; }
+/* One line, always: the full text is in the title; items after the first give way with an ellipsis. */
+.analytics-meta { grid-column: 1; grid-row: 2; display: flex; align-items: center; gap: 0 14px; min-width: 0; block-size: 20px; margin: 0; overflow: hidden; white-space: nowrap; font-size: 12.5px; line-height: 20px; color: var(--ui-text-toned); font-variant-numeric: tabular-nums; }
+.analytics-meta > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.analytics-meta > span:first-child { flex-shrink: 0; }
+.analytics-controls { grid-column: 2; grid-row: 2; }
+@container (max-width: 760px) {
+  .analytics-head { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .analytics-controls { grid-column: 1; grid-row: 2; }
+  .analytics-meta { grid-row: 3; }
+}
 /* When the shown figures were computed; the spinner turns while newer ones are computed, in a slot that never moves the text. */
 .analytics-stamp { display: inline-flex; align-items: center; gap: 4px; }
 .analytics-stamp-spin { width: 12px; height: 12px; visibility: hidden; }
@@ -1735,7 +1750,7 @@ async function copy_share_card() {
 .analytics-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-block-size: 34px; }
 /* The live tab's note takes the picker's row, at the picker's height. */
 .analytics-live-note { min-width: 0; margin: 0; overflow: hidden; font-size: 12px; line-height: 34px; white-space: nowrap; text-overflow: ellipsis; color: var(--ui-text-dimmed); font-variant-numeric: tabular-nums; }
-.analytics-tabpanel { display: grid; gap: 28px; min-width: 0; }
+.analytics-tabpanel { display: grid; gap: 22px; min-width: 0; }
 .analytics-tabpanel[hidden] { display: none; }
 .analytics-segmented { display: inline-flex; padding: 2px; border: 1px solid var(--ui-border-muted); border-radius: 8px; background: var(--ui-bg-muted); }
 .analytics-segmented button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; padding: 4px 11px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text-muted); font-size: 12.5px; line-height: 20px; white-space: nowrap; }
@@ -1758,7 +1773,7 @@ async function copy_share_card() {
 }
 /* English captions run about a third longer than Chinese; on a phone they get three lines, the same for every period. */
 @container (max-width: 520px) {
-  .analytics-page[data-locale="en"] .analytics-caption { block-size: 4.8em; -webkit-line-clamp: 3; }
+  .analytics-page[data-locale="en"] .analytics-caption { block-size: 4.5em; -webkit-line-clamp: 3; }
 }
 /* The custom range popover: two whole-day fields, one fixed hint line, apply. */
 .analytics-custom { display: grid; gap: 10px; width: 240px; padding: 12px; }
@@ -1782,26 +1797,32 @@ async function copy_share_card() {
 .analytics-meter { height: 4px; border-radius: 999px; background: color-mix(in srgb, var(--ui-text) 9%, transparent); overflow: hidden; }
 .analytics-meter i { display: block; height: 100%; border-radius: 999px; background: var(--channel-accent); }
 
-/* Overview: figures and the timeline lead the page (Fable #14109); the sentence above them is a caption. */
-.analytics-overview { position: relative; z-index: 2; display: grid; gap: 16px; }
-.analytics-caption { margin: -6px 0 0; block-size: 3.2em; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 13.5px; line-height: 1.6; color: var(--ui-text-toned); }
+/* Overview: figures and the timeline lead the page (Fable #14109); the sentence above them is a caption. Heights come
+   from the content, not from reserved blank lines (#18704); only the parts whose text varies by period keep a fixed
+   number of lines, so switching periods moves nothing. */
+.analytics-overview { position: relative; z-index: 2; display: grid; gap: 12px; }
+.analytics-caption { margin: 0; block-size: 3em; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 13px; line-height: 1.5; color: var(--ui-text-toned); }
 .analytics-figures { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--ui-border-muted); border-radius: 14px; background: var(--ui-bg-elevated); overflow: hidden; }
-.analytics-figure { display: grid; align-content: start; gap: 6px; padding: 18px 20px 16px; min-width: 0; }
+.analytics-figure { display: grid; align-content: start; gap: 4px; padding: 14px 18px 12px; min-width: 0; }
 .analytics-figure + .analytics-figure { border-left: 1px solid var(--ui-border-muted); }
-.analytics-figure-label { block-size: 3em; line-height: 1.5; font-size: 12px; font-weight: 500; color: var(--ui-text-muted); }
-.analytics-figure-value { font-size: 30px; line-height: 1.1; font-weight: 700; letter-spacing: -.02em; color: var(--ui-text-highlighted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.analytics-figure-label { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 1.4; font-size: 12px; font-weight: 500; color: var(--ui-text-muted); }
+.analytics-figure-value { font-size: 28px; line-height: 1.1; font-weight: 700; letter-spacing: -.02em; color: var(--ui-text-highlighted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .analytics-figure:first-child .analytics-figure-value { color: var(--channel-accent); }
-.analytics-figure-foot { display: flex; flex-wrap: wrap; align-content: start; gap: 2px 10px; block-size: 38px; overflow: hidden; font-size: 12px; font-variant-numeric: tabular-nums; }
+/* Change and note, one line each: two fixed lines whatever the period's numbers are. */
+.analytics-figure-foot { display: grid; grid-auto-rows: 16px; gap: 2px; block-size: 34px; overflow: hidden; font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; }
+.analytics-figure-foot > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .analytics-change { color: var(--ui-text-toned); }
 .analytics-change.is-up { color: var(--viz-up); }
 .analytics-change.is-down { color: var(--viz-down); }
 .analytics-figure:last-child .analytics-change.is-up { color: var(--viz-up); }
 
-.analytics-timeline { display: grid; gap: 8px; padding: 16px 20px 26px; border: 1px solid var(--ui-border-muted); border-radius: 14px; background: var(--ui-bg-elevated); }
-.analytics-timeline-head { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: start; gap: 6px 12px; block-size: 3em; line-height: 1.5; font-size: 12px; color: var(--ui-text-muted); }
+.analytics-timeline { display: grid; gap: 6px; padding: 12px 18px 24px; border: 1px solid var(--ui-border-muted); border-radius: 14px; background: var(--ui-bg-elevated); }
+/* Legend and the pointed step's readout share one line; on a phone each gets its own line. */
+.analytics-timeline-head { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 2px 12px; block-size: 18px; overflow: hidden; line-height: 18px; font-size: 12px; color: var(--ui-text-muted); }
+.analytics-timeline-head > * { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .analytics-timeline-head > :last-child { justify-self: end; }
 @container (max-width: 640px) {
-  .analytics-timeline-head { grid-template-columns: minmax(0, 1fr); block-size: calc(6em + 6px); }
+  .analytics-timeline-head { grid-template-columns: minmax(0, 1fr); block-size: 38px; }
   .analytics-timeline-head > :last-child { justify-self: start; }
 }
 .analytics-timeline-readout { color: var(--ui-text-highlighted); font-variant-numeric: tabular-nums; }
@@ -2084,10 +2105,16 @@ async function copy_share_card() {
   .analytics-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .analytics-figure:nth-child(3) { border-left: 0; }
   .analytics-figure:nth-child(n+3) { border-top: 1px solid var(--ui-border-muted); }
-  .analytics-figure { padding: 14px 14px 12px; }
-  .analytics-figure-value { font-size: 22px; }
-  .analytics-timeline { padding: 12px 12px 24px; }
-  .analytics-timeline-plot { height: 140px; }
+  /* Phones (#18704): tabs, picker, summary, four figures and the whole timeline fit one iPhone screen (~660px). */
+  .analytics-wrap { gap: 10px; }
+  .analytics-tabpanel { gap: 16px; }
+  .analytics-overview { gap: 8px; }
+  .analytics-tabbar { min-height: 38px; }
+  .analytics-figure { gap: 3px; padding: 9px 12px 8px; }
+  .analytics-figure-value { font-size: 20px; }
+  .analytics-timeline { gap: 6px; padding: 10px 12px 24px; }
+  .analytics-timeline-plot { height: 110px; }
+  .analytics-legend-inline { gap: 10px; font-size: 11.5px; }
   .analytics-issue-head { padding: 10px 12px; gap: 10px; }
   .analytics-issue-main strong { white-space: normal; }
   .analytics-issue-body { padding: 2px 12px 12px; }

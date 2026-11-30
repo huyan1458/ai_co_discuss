@@ -22,6 +22,8 @@ export const sites_state = reactive({
 
 // Answer cards share an in-flight read. A newer message may need a follow-up read.
 const reading = new Map();
+const resolved_stage_entries = new Map();
+const stage_key = (room_id, stage_id) => JSON.stringify([room_id, stage_id]);
 const room_reads = create_latest_guard();
 const all_reads = create_latest_guard();
 let all_reading = null;
@@ -42,7 +44,17 @@ export async function load_room_sites(bridge, room_id, message_id = 0) {
   const promise = bridge.request(`/api/rooms/${encodeURIComponent(room_id)}/sites`)
     .then((result) => {
       if (room_reads.is_current(token, room_id)) {
-        sites_state.rooms[room_id] = { sites: result.sites || [], stages: result.stages || [], read_for: message_id };
+        const stages = (result.stages || []).map(stage => {
+          const key = stage_key(room_id, stage.stage_id);
+          // A fresh recorded entry wins over our local repair of a historical row.
+          if (!legacy_stage_entry(stage)) {
+            resolved_stage_entries.delete(key);
+            return stage;
+          }
+          const entry = resolved_stage_entries.get(key);
+          return entry ? { ...stage, entry, legacy_entry: false } : stage;
+        });
+        sites_state.rooms[room_id] = { sites: result.sites || [], stages, read_for: message_id };
       }
     })
     .catch(() => { /* An unsuccessful read covers no messages. */ })
@@ -126,7 +138,31 @@ export function answer_stages(record, message) {
 
 /** Old servers may supply a guessed entry even though the manifest has no recorded location. */
 export function legacy_stage_entry(stage) {
+  if (stage?.legacy_entry === false) return false;
   return Boolean(stage?.legacy_entry || stage?.files?.some(file => file?.path === "index.html" && !Object.hasOwn(file, "entry")));
+}
+
+const resolving_stages = new Map();
+
+/** Resolve a historical stage on its owning computer without refreshing its still-legacy public row. */
+export async function resolve_staged_entry(bridge, room_id, stage) {
+  const key = stage_key(room_id, stage.stage_id);
+  let pending = resolving_stages.get(key);
+  if (!pending) {
+    pending = bridge.local_request("site-stage", { room_id, token: access_token(room_id), stage_id: stage.stage_id, resolve: true })
+      .finally(() => resolving_stages.delete(key));
+    resolving_stages.set(key, pending);
+  }
+  const result = await pending;
+  if (result.previewable && result.entry) {
+    resolved_stage_entries.set(key, result.entry);
+    Object.assign(stage, { entry: result.entry, legacy_entry: false });
+    const current = sites_state.rooms[room_id]?.stages?.find(item => item.stage_id === stage.stage_id);
+    if (current && current !== stage && legacy_stage_entry(current)) {
+      Object.assign(current, { entry: result.entry, legacy_entry: false });
+    }
+  }
+  return result;
 }
 
 /** Stable identity for a card as stage metadata arrives. */
@@ -161,10 +197,6 @@ export function deploy_source(file) {
  * (`stage`). A file is checked first (`site-stage`), so the owner sees what goes public before confirming.
  */
 export async function open_deploy(bridge, { room_id, message_id, execution_id, member = "", file = null, stage = null }) {
-  if (legacy_stage_entry(stage)) {
-    bridge.notify("warning", t("旧待部署记录缺少目录归属，请重新登记后再预览或部署"));
-    return;
-  }
   sites_state.dialog = { phase: stage ? "confirm" : "checking", room_id, message_id, execution_id, member, stage, site: null, error: "", files: [], exclude: [] };
   if (stage) return;
   const dialog = sites_state.dialog;

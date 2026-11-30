@@ -264,11 +264,11 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 }
 /* Sorted by recent activity a row has no grip, so a filed room's name starts where its folder's name does (42px), with or
    without a toggle; the toggle keeps its center under the folder icon, 30px in (user 2026-11-25, #11361). */
-@media (max-width: 700px), (hover: hover) and (pointer: fine) {
-  .channel-room-list.is-recent .channel-folder-rooms { padding-left: 34px; }
-  .channel-room-list.is-recent .channel-folder-rooms .channel-child-toggle { left: -13px; --channel-child-toggle-overlap: 5px; }
+.channel-room-list.is-recent .channel-folder-rooms { padding-left: 34px; }
+.channel-room-list.is-recent .channel-folder-rooms .channel-child-toggle { left: -13px; --channel-child-toggle-overlap: 5px; }
+@media (max-width: 700px), (hover: none), (pointer: coarse) {
+  .channel-room-list.is-recent .channel-folder-rooms .channel-child-toggle { left: -15px; --channel-child-toggle-overlap: 7px; }
 }
-@media (max-width: 700px) { .channel-room-list.is-recent .channel-folder-rooms .channel-child-toggle { left: -15px; --channel-child-toggle-overlap: 7px; } }
 .channel-folder-heading { display: flex; width: 100%; min-width: 0; align-items: center; gap: 5px; padding: 7px 4px; color: var(--ui-text-muted); font-size: var(--channel-nav-text); text-align: left; user-select: none; }
 .channel-folder-heading[data-drag-handle] { cursor: grab; touch-action: pan-y; -webkit-user-select: none; -webkit-touch-callout: none; }
 .channel-folder-section.drop-before::before, .channel-folder-section.drop-after::after { content: ''; position: absolute; left: 0; right: 0; height: 2px; background: var(--channel-accent); pointer-events: none; }
@@ -612,8 +612,8 @@ html[data-theme^="channel"] .pb-end:hover { border-color: color-mix(in srgb, #f0
    makes every DOM change restyle the whole page. */
 body.progress-drawer-open .file-float { pointer-events: auto; }
 @media (max-width: 700px) {
-  /* Phones: wide enough that names and models rarely truncate, with a strip of the page left to tap closed (#18570). */
-  .progress-drawer { max-width: min(360px, calc(100vw - 32px)); }
+  /* Phones: leave a clear strip of the page to tap closed while keeping names and models legible (#18570). */
+  .progress-drawer { max-width: min(336px, calc(100vw - 56px)); }
 }
 @media (hover: none) { .pb-member-more { opacity: 1; } }
 .progress-ending { display: grid; gap: 10px; }
@@ -1231,12 +1231,13 @@ html[data-theme^="channel"] .channel-topic-menu [data-slot="item"] { min-height:
 html[data-theme^="channel"] .channel-topic-menu [data-slot="itemLeadingIcon"] { width: 15px; height: 15px; color: #b1b7c2; }
 html[data-theme^="channel"] .channel-topic-menu [data-slot="separator"] { height: 1px; margin: 5px -6px; background: #ffffff12; }
 html[data-theme^="channel"] .channel-topic-tooltip { padding: 7px 10px; border: 1px solid #ffffff0d; border-radius: 8px; background: #17181b; color: #f0f1f4; font-size: 12px; box-shadow: 0 3px 10px #0004; }
-.channel-navigation-drawer { max-width: 310px; }
+/* Tablets and narrow desktop windows (< 1200px): match the progress drawer's width so room titles fit beside always-on touch actions (#18683). */
+.channel-navigation-drawer { max-width: min(420px, calc(100vw - 64px)); }
 .channel-navigation-drawer > .channel-sidebar { flex: 1; border-right: 0; }
-/* Phone: the room list gets the width (user #18578): the drawer as wide as the phone progress drawer, leaving a 32px strip
-   to tap closed, and the side padding around rows trimmed by half (user #18592); root rooms keep their grips 28px from the edge-swipe zone. */
+/* Phone: keep a clear strip on the right to tap closed, matching the phone progress drawer; side padding around rows stays
+   trimmed by half (#18578, #18592), and root rooms keep their grips 28px from the edge-swipe zone. */
 @media (max-width: 700px) {
-  .channel-navigation-drawer { max-width: min(360px, calc(100vw - 32px)); }
+  .channel-navigation-drawer { max-width: min(336px, calc(100vw - 56px)); }
   .channel-navigation-drawer .channel-sidebar-content { padding-inline: 6px 5px; }
   .channel-navigation-drawer .channel-room-list { padding: 0 5px 0 6px; }
   .channel-navigation-drawer .channel-directory-heading { padding: 0 10px 0 6px; }

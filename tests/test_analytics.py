@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from backend.analytics import peak_concurrent, period
 from backend.analytics_issues import concurrency_series, scheduler_failure_issue
-from backend.server import connect_db, destroy_expired_rooms
+from backend.server import connect_db, destroy_expired_rooms, init_database
 from backend.texts import Text, save_text
 from tests.test_free_room import FreeRoomTests, HostRoomTests
 
@@ -43,6 +43,36 @@ class AnalyticsTests(HostRoomTests):
         self.assertEqual(self.request("/api/analytics")[0], 403)
         self.server.local_site = True
         self.assertEqual(self.request("/api/analytics", token=self.tokens["Codex"])[0], 403)
+
+    def test_compact_report_keeps_full_report_cache_separate(self):
+        """Compact reports omit member-only fields without changing the other fields."""
+        self.say("请汇报")
+        self.work("Claude")
+        compact = self.report("&compact=1")
+        full = self.report()
+        self.assertTrue(full["members"])
+        self.assertEqual(compact, {**full, "members": [], "insights": []})
+        self.assertEqual(self.report("&compact=1"), compact)
+        self.assertEqual(self.report("&compact=0"), full)
+
+    def test_analytics_indexes_can_upgrade_a_database_with_malformed_events(self):
+        """Reopening a database preserves malformed events without counting them as stops."""
+        FreeRoomTests.say(self, "请两位回应", to=["Codex", "Antigravity"])
+        self.assertEqual(self.request(f"{self.path}/stop", {}, self.owner)[0], 200)
+        room = self.room["id"]
+        malformed = "not JSON"
+        with closing(connect_db(self.database)) as db, db:
+            for index in ("room_events_kind_at", "room_events_owner_stop", "room_events_request_terminal"):
+                db.execute(f"DROP INDEX IF EXISTS {index}")
+            at = db.execute("SELECT MAX(at) FROM room_events WHERE kind='request.cancel_reason'").fetchone()[0]
+            for kind in ("api.write", "request.changed", "request.cancel_reason", "execution.changed"):
+                db.execute("INSERT INTO room_events(room_id,at,kind,data) VALUES(?,?,?,?)", (room, at, kind, malformed))
+        init_database(self.database, seed=False)
+        report = self.report()
+        self.assertEqual(report["time"]["corrections"]["stops"], 1)
+        self.assertEqual(report["overview"]["unassisted"], 0)
+        with closing(connect_db(self.database)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM room_events WHERE data=?", (malformed,)).fetchone()[0], 4)
 
     def metric_message(self, db, room, date, source):
         """Seed only the persisted message identity and time used by the report."""
@@ -464,8 +494,8 @@ class AnalyticsTests(HostRoomTests):
         self.assertEqual((event["excerpt"], event["reply_message_id"], event["reply"]),
                          ("比较完成 选方案？ 可选一或二", reply, "第二个"))
 
-    def test_historical_wait_requires_a_quiet_gap_and_redispatch(self):
-        """A host answer and prompt redispatch suggest a stall only if no request was in flight."""
+    def seed_historical_wait(self):
+        """Record a question, a quiet gap and a prompt redispatch."""
         owner = self.say("请安排")[1]["message"]["id"]
         answer = self.host_reply(text="请你确认？")
         reply = self.say("确认")[1]["message"]["id"]
@@ -476,6 +506,11 @@ class AnalyticsTests(HostRoomTests):
                 created = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
                 db.execute("UPDATE messages SET created_at=? WHERE id=?", (created, message))
                 db.execute("UPDATE member_requests SET created_at=? WHERE message_id=?", (stamp, message))
+        return owner, answer, reply, start
+
+    def test_historical_wait_requires_a_quiet_gap_and_redispatch(self):
+        """A host answer and prompt redispatch suggest a stall only if no request was in flight."""
+        owner, answer, reply, start = self.seed_historical_wait()
         issue, = [item for item in self.report()["issues"] if item["rule"] == "stall"]
         self.assertEqual((issue["count"], issue["suspected_count"]), (0, 1))
         event, = issue["events"]
@@ -484,6 +519,26 @@ class AnalyticsTests(HostRoomTests):
         with closing(connect_db(self.database)) as db, db:
             db.execute("""INSERT INTO member_requests(room_id,member_id,message_id,created_at)
                         VALUES(?,?,?,?)""", (self.room["id"], self.member_id("Antigravity"), owner, start - 60))
+        self.server.analytics_cache.clear()
+        self.assertFalse(any(item["rule"] == "stall" for item in self.report()["issues"]))
+
+    def test_historical_wait_uses_latest_request_terminal_event(self):
+        """Without an answer or execution finish time, only the latest terminal event closes the request."""
+        owner, _, _, start = self.seed_historical_wait()
+        room, member = self.room["id"], self.member_id("Antigravity")
+        with closing(connect_db(self.database)) as db, db:
+            execution = db.execute("""INSERT INTO member_executions(room_id,member_id,client_id,status,created_at,finished_at)
+                VALUES(?,?,'historical-wait','failed',?,0)""", (room, member, start - 60)).lastrowid
+            request = db.execute("""INSERT INTO member_requests(room_id,member_id,message_id,status,execution_id,created_at)
+                VALUES(?,?,?,'failed',?,?)""", (room, member, owner, execution, start - 60)).lastrowid
+            terminal = "INSERT INTO room_events(room_id,at,kind,data) VALUES(?,?,'request.changed',?)"
+            data = json.dumps({"request_id": request, "status": "failed"})
+            db.execute(terminal, (room, start * 1000, data))
+            db.execute(terminal, (room, (start + 2) * 1000, "not JSON"))
+        issue, = [item for item in self.report()["issues"] if item["rule"] == "stall"]
+        self.assertEqual(issue["suspected_count"], 1)
+        with closing(connect_db(self.database)) as db, db:
+            db.execute(terminal, (room, (start + 1) * 1000, data))
         self.server.analytics_cache.clear()
         self.assertFalse(any(item["rule"] == "stall" for item in self.report()["issues"]))
 

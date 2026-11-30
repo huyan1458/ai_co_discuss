@@ -108,8 +108,6 @@ const account_status = computed(() => {
 @media (hover: hover) { .channel-nav-item:hover:not(:disabled) { background: var(--channel-ghost-hover); color: var(--ui-text-highlighted); } }
 .channel-nav-item.active { background: var(--channel-ghost-active); color: var(--ui-text-highlighted); font-weight: 600; }
 .channel-nav-item:disabled { opacity: .55; }
-/* Phone: the entries pair up in two columns so the room list below gets their height back (user #18578). */
-@media (max-width: 700px) { .channel-fixed-tools { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px 4px; } }
 .channel-nav-item:focus-visible { box-shadow: inset 0 0 0 1px var(--ui-border-accented); }
 /* Something in the workflow page wants a look (stopped, broken): a small dot at the row's end. */
 .channel-nav-dot { flex-shrink: 0; width: var(--status-dot); height: var(--status-dot); border-radius: 50%; background: var(--status-waiting); }
@@ -122,6 +120,40 @@ const account_status = computed(() => {
 @media (hover: hover) { .channel-nav-create:hover:not(:disabled) .channel-nav-create-icon { background: color-mix(in srgb, var(--ui-text-highlighted) 20%, transparent); } }
 .channel-nav-create:active:not(:disabled) .channel-nav-create-icon { background: color-mix(in srgb, var(--ui-text-highlighted) 26%, transparent); }
 .channel-nav-item > .channel-moss-avatar { width: 20px; height: 20px; margin: 0 -2px; object-fit: contain; flex-shrink: 0; }
+/* Phone: pair the four entries into a quiet 2×2 tile grid so the room list below gets vertical space back (#18578, #18712).
+   Placed after the desktop rules so margin-bottom and icon sizing override cleanly. */
+.channel-fixed-tools {
+  --nav-tile-bg: color-mix(in srgb, var(--ui-text-highlighted) 4%, transparent);
+  --nav-tile-border: color-mix(in srgb, var(--ui-text-highlighted) 7%, transparent);
+  --nav-tile-shadow: inset 0 1px 0 color-mix(in srgb, #fff 5%, transparent);
+  --nav-tile-create-bg: color-mix(in srgb, var(--ui-text-highlighted) 8.5%, transparent);
+  --nav-tile-create-border: color-mix(in srgb, var(--ui-text-highlighted) 12%, transparent);
+  --nav-tile-create-shadow: inset 0 1px 0 color-mix(in srgb, #fff 8%, transparent);
+  --nav-tile-active-bg: var(--channel-ghost-active);
+  --nav-tile-active-border: color-mix(in srgb, var(--ui-text-highlighted) 16%, transparent);
+}
+:global(:root[data-theme="channel-light"] .channel-fixed-tools) {
+  --nav-tile-bg: #ffffff;
+  --nav-tile-border: #00000012;
+  --nav-tile-shadow: 0 1px 2px #0000000a;
+  --nav-tile-create-bg: #ffffff;
+  --nav-tile-create-border: #0000001f;
+  --nav-tile-create-shadow: 0 1px 3px #00000012;
+  --nav-tile-active-bg: #ededed;
+  --nav-tile-active-border: #0000001f;
+}
+@media (max-width: 700px) {
+  .channel-fixed-tools { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 10px 12px; }
+  .channel-nav-item { height: 36px; padding: 0 11px; gap: 8px; border: 1px solid var(--nav-tile-border); border-radius: 9px; background: var(--nav-tile-bg); box-shadow: var(--nav-tile-shadow); font-weight: 500; transition: background .12s, border-color .12s, color .12s, transform .08s; }
+  .channel-nav-item:active:not(:disabled) { transform: scale(.985); background: var(--nav-tile-active-bg); }
+  .channel-nav-item.active { background: var(--nav-tile-active-bg); border-color: var(--nav-tile-active-border); }
+  .channel-nav-item > :deep(svg) { width: 15px; height: 15px; }
+  .channel-nav-create { margin-bottom: 0; background: var(--nav-tile-create-bg); border-color: var(--nav-tile-create-border); box-shadow: var(--nav-tile-create-shadow); }
+  .channel-nav-item > .channel-nav-create-icon { width: 16px; height: 16px; margin: 0; border-radius: 0; background: transparent; box-shadow: none; }
+  .channel-nav-create:active:not(:disabled) .channel-nav-create-icon { background: transparent; }
+  .channel-nav-create-icon > :deep(svg) { width: 15px; height: 15px; }
+  .channel-nav-item > .channel-moss-avatar { width: 17px; height: 17px; margin: 0; }
+}
 /* The version number opens the changelog. A small chevron after it says it can be opened without hover, which phones
    never show; no chip around it, so the brand line stays quiet (user 2026-11-23). */
 .channel-brand-text > .channel-brand-meta { display: flex; align-items: center; overflow: visible; }
