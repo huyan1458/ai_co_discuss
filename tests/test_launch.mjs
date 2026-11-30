@@ -946,6 +946,48 @@ test('paired previews recover from blocked cloud fetches without relaying oversi
   await assert.rejects(read_preview_bytes(storage, read, attachment_relay_fallback(oversized, storage)), /本地网页下载/);
   assert.equal(calls.length, 4);
   assert.equal(attachment_relay_fallback({ ...file, storage: 'object' }, storage), null);
+  assert.equal(await read_preview_bytes(storage, read, attachment_relay_fallback({ ...file, size: 2 * mib }, storage)), 'contents');
+});
+
+test('paired small attachments stay on relay by default and allow manual temporary cloud loading', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const calls = [], mib = 1024 * 1024;
+  const state = { remote_rooms: true, object_threshold_mib: 20, object_storage: true };
+  const { attachment_url, can_cloud_load_attachment } = runInNewContext(
+    section('async function attachment_url(', 'async function relay_room_range(') +
+    section('function relay_whole_file_limit(', '\n}') + '\n}' +
+    '({ attachment_url, can_cloud_load_attachment })', {
+    state, SHARE: false, RELAY_CACHE_LIMIT: 200 * mib, OBJECT_MAX_BYTES: 2048 * mib,
+    CLOUD_COPY_POLL_MS: 1, CLOUD_COPY_POLL_LIMIT_MS: 5000,
+    files_by_blob: () => true, t: String, server_text: (_, fallback) => fallback,
+    relay_file_url: async path => { calls.push(['relay', path]); return 'blob:relay'; },
+    request_json: async (path, body) => {
+      calls.push([path, body !== undefined]);
+      return body ? { status: 'completed', cloud_file: { id: 'temp-small' } } : { url: `https://storage.example${path.includes('download=1') ? '/dl' : '/view'}` };
+    },
+  });
+  const small = { id: 'shot', room_id: 'room', file_name: 'shot.png', content_type: 'image/png', size: mib };
+  assert.equal(can_cloud_load_attachment(small), true);
+  assert.equal(can_cloud_load_attachment({ ...small, size: 25 * mib }), false, 'large attachments already use cloud automatically');
+  assert.equal(can_cloud_load_attachment({ ...small, storage: 'object' }), false);
+  assert.equal(can_cloud_load_attachment({ ...small, size: 0 }), false);
+  assert.equal(await attachment_url(small), 'blob:relay', 'default load does not consume cloud transfer');
+  assert.equal(await attachment_url(small, { via_cloud: true }), 'https://storage.example/view');
+  assert.equal(await attachment_url(small, { via_cloud: true, download: true }), 'https://storage.example/dl');
+  assert.deepEqual(calls, [
+    ['relay', '/api/rooms/room/attachments/shot/content'],
+    ['/api/rooms/room/attachments/shot/cloud-copy?purpose=outbound', true],
+    ['/api/rooms/room/cloud-files/temp-small/content?link=1&download=0', false],
+    ['/api/rooms/room/attachments/shot/cloud-copy?purpose=outbound', true],
+    ['/api/rooms/room/cloud-files/temp-small/content?link=1&download=1', false],
+  ]);
+  state.object_storage = false;
+  assert.equal(can_cloud_load_attachment(small), false);
+  await assert.rejects(attachment_url(small, { via_cloud: true }), /对象存储未配置/);
+  state.object_storage = true;
+  state.remote_rooms = false;
+  assert.equal(can_cloud_load_attachment(small), false);
 });
 
 test('paired large images without a thumbnail render an on-demand attachment card', () => {
@@ -2218,6 +2260,15 @@ test('only the host of a room whose owner allowed it adopts a workflow, inviting
   assert.equal(changed.status, 200, JSON.stringify(changed.body));
   assert.equal(load_config(launched.config_path).participants.Codex.model, 'local-model');
   await assert.rejects(adopt_workflow(f.home, { access_file: access('Other', randomUUID() + randomUUID()), draft_file: draft }), /只有本房间的主持人/);
+  await assert.rejects(adopt_workflow(f.home, { access_file: host_access, draft_file: draft }), /(?:上限为 |access up to )read.*Claude-writer \(write\)/);
+  assert.equal(list_workflows(f.home).length, 0);
+  const set_level = (name, project_access, adapter) => {
+    const current = load_config(launched.config_path);
+    Object.assign(current.participants[name], { project_access, ...(adapter ? { adapter } : {}),
+      ...(adapter === 'codex' ? { source_thread_id: 'fixture-thread' } : {}) });
+    writeFileSync(launched.config_path, JSON.stringify(current));
+  };
+  set_level('Codex', 'write');
   const adopted = await adopt_workflow(f.home, { access_file: host_access, draft_file: draft });
   assert.deepEqual(adopted.members, { writer: 'Claude-writer' });
   assert.equal(get_workflow(f.home, 'serial').agents[0].project_access, 'write');
@@ -2225,11 +2276,31 @@ test('only the host of a room whose owner allowed it adopts a workflow, inviting
   assert.deepEqual(saved.workflow, { id: 'serial', enabled: true, members: { writer: 'Claude-writer' } });
   assert.equal(saved.participants['Claude-writer'].project_access, 'write');
   // Taking over another member's access (a new host from the previous one) raises it and says so; a second time changes nothing.
-  const inherit = () => request(f.site, '/api/local/room-member-access', { room_id: config.room, name: 'Codex', inherit_from: 'Claude-writer' }, { 'X-CoDiscuss-Local': '1' });
+  set_level('Codex', 'read');
+  const inherit = (name = 'Codex', source = 'Claude-writer') => request(f.site, '/api/local/room-member-access',
+    { room_id: config.room, name, inherit_from: source }, { 'X-CoDiscuss-Local': '1' });
   const raised = await inherit();
   assert.deepEqual([raised.status, raised.body.changed, raised.body.project_access], [200, true, 'write'], JSON.stringify(raised.body));
   assert.equal(load_config(launched.config_path).participants.Codex.project_access, 'write');
-  assert.equal((await inherit()).body.changed, false);
+  assert.deepEqual((await inherit()).body, { room_id: config.room, member: 'Codex', changed: false });
+  for (const [project_access, adapter] of [['own', 'claude'], ['read', 'codex']]) {
+    set_level('Claude-writer', project_access, adapter);
+    assert.deepEqual((await inherit()).body, { room_id: config.room, member: 'Codex', changed: false, reason: 'unmanaged_source', project_access: 'write' });
+    assert.deepEqual((await inherit('Claude-writer', 'Codex')).body, { room_id: config.room, member: 'Claude-writer', changed: false });
+    set_level('Codex', 'full');
+    assert.deepEqual((await inherit()).body, { room_id: config.room, member: 'Codex', changed: false });
+    set_level('Codex', 'write');
+  }
+  assert.deepEqual((await inherit('Codex', 'Manual')).body, { room_id: config.room, member: 'Codex', changed: false, reason: 'unmanaged_source', project_access: 'write' });
+  set_level('Claude-writer', 'write', 'claude');
+  const with_project = readFileSync(launched.config_path, 'utf8');
+  const without_project = JSON.parse(with_project);
+  delete without_project.cwd;
+  delete without_project.participants.Codex.cwd;
+  without_project.participants.Codex.project_access = 'read';
+  writeFileSync(launched.config_path, JSON.stringify(without_project));
+  assert.deepEqual((await inherit()).body, { room_id: config.room, member: 'Codex', changed: false });
+  writeFileSync(launched.config_path, with_project);
   const room = await api(config, '');
   assert.equal(room.free.members.find(member => member.name === 'Claude-writer').status, 'active');
   assert.equal(room.labels['Claude-writer'], '写手');
@@ -2238,9 +2309,22 @@ test('only the host of a room whose owner allowed it adopts a workflow, inviting
   assert.deepEqual((await adopt_workflow(f.home, { access_file: host_access, draft_file: draft })).members, { writer: 'Claude-writer' });
   assert.equal(get_workflow(f.home, 'serial').skill, '先写，再审，再改。');
   assert.equal((await api(config, '')).free.members.length, 2);
+  set_level('Codex', 'read');
+  assert.deepEqual((await adopt_workflow(f.home, { access_file: host_access, draft_file: draft })).members, { writer: 'Claude-writer' });
+  const original_workflow = get_workflow(f.home, 'serial');
+  const original_binding = load_config(launched.config_path).workflow;
+  const original_roster = (await api(config, '')).free.members;
+  writeFileSync(draft, readFileSync(draft, 'utf8').replace('project_access: write', 'project_access: full'));
+  await assert.rejects(adopt_workflow(f.home, { access_file: host_access, draft_file: draft }), /(?:上限为 |access up to )read.*writer \/ Claude-writer \(full\)/);
+  assert.deepEqual(get_workflow(f.home, 'serial'), original_workflow);
+  assert.deepEqual(load_config(launched.config_path).workflow, original_binding);
+  assert.deepEqual((await api(config, '')).free.members, original_roster);
+  set_level('Codex', 'write');
   // A workflow already in the library is enabled by its ID, left unchanged there, and its cards join at their declared access.
   save_workflow(f.home, { id: 'review', label: '评审', skill: '逐段审。', agents: [{ card: 'checker', name: 'Claude-checker', project_access: 'full' }] }, validate_preset, REPLACE);
   await assert.rejects(adopt_workflow(f.home, { access_file: host_access, draft_file: draft, workflow_id: 'review' }), /之一/);
+  await assert.rejects(adopt_workflow(f.home, { access_file: host_access, workflow_id: 'review' }), /(?:上限为 |access up to )write.*Claude-checker \(full\)/);
+  set_level('Codex', 'full');
   const enabled = await adopt_workflow(f.home, { access_file: host_access, workflow_id: 'review' });
   assert.deepEqual(enabled.members, { checker: 'Claude-checker' });
   assert.match(enabled.skill_path, /review[\\/]SKILL\.md$/);
@@ -2265,10 +2349,10 @@ test('only the host of a room whose owner allowed it adopts a workflow, inviting
   assert.deepEqual(pick(load_config(launched.config_path).participants['DeepSeek-inventory']), { ...without_effort, model: 'deepseek-v4-pro' });
 });
 
-test('with full host control granted, only the host stops, grants any access and removes others, never itself', async t => {
+test('host control checks roster grants and access limits without allowing self-management', async t => {
   const f = await fixture(t), token = randomUUID() + randomUUID();
   save_launch_settings(f.home, { participants: f.input.participants });
-  const launched = await launch_discussion(f.home, { site: f.site, entry: 'web', participants: f.input.participants, token,
+  const launched = await launch_discussion(f.home, { site: f.site, entry: 'web', cwd: f.directory, participants: f.input.participants, token,
     room: { title: '主持人控制', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } }, f.options);
   const config = load_config(launched.config_path);
   const access = (name, member_token) => {
@@ -2283,9 +2367,12 @@ test('with full host control granted, only the host stops, grants any access and
   await host_control(f.home, 'stop-all', { access_file: host_access });
   await assert.rejects(host_control(f.home, 'invite', { access_file: host_access, name: 'Claude' }), /管理成员名单/);
   assert.deepEqual(load_config(launched.config_path).host_permissions.items, ['execution']);
+  await request(f.site, '/api/local/room-workflow', { room_id: config.room, action: 'host', permissions: { items: ['roster'] } }, { 'X-CoDiscuss-Local': '1' });
+  await assert.rejects(host_control(f.home, 'invite', { access_file: host_access, name: 'Claude', access: 'write' }), /改项目权限/);
   await request(f.site, '/api/local/room-workflow', { room_id: config.room, action: 'host', allowed: true }, { 'X-CoDiscuss-Local': '1' });
   await assert.rejects(host_control(f.home, 'stop-all', { access_file: access('Other', randomUUID() + randomUUID()) }), /只有本房间的主持人/);
-  await assert.rejects(host_control(f.home, 'invite', { access_file: host_access, name: 'Claude', access: 'root' }), /read、write、auto 或 full/);
+  await assert.rejects(host_control(f.home, 'invite', { access_file: host_access, name: 'Claude', access: 'root' }), /read、write、auto 或 full|read, write, auto or full/);
+  await assert.rejects(host_control(f.home, 'invite', { access_file: host_access, name: 'Claude', access: 'full' }), /(?:上限为 |access up to )read.*full/);
   // 可 2: a host-invited member reads only unless the host asks for writing, and the answer says which.
   const invited = await host_control(f.home, 'invite', { access_file: host_access, name: 'Claude' });
   assert.equal(invited.project_access, 'read');
@@ -2313,7 +2400,22 @@ test('with full host control granted, only the host stops, grants any access and
   await assert.rejects(room_member_model(f.home, { ...model_only, service_tier: null }), /速度档位|speed tier/);
   assert.equal((await room_member_model(f.home, model_only)).service_tier, '');
   assert.equal(load_config(launched.config_path).participants.Codex.service_tier, undefined);
-  // The host may grant any level the software has (user 2026-11-25).
+  await assert.rejects(host_control(f.home, 'access', { access_file: host_access, member: invited.member, access: 'write' }), /(?:上限为 |access up to )read.*write/);
+  for (const [project_access, adapter] of [['own', 'codex_cli'], ['full', 'codex']]) {
+    const current = load_config(launched.config_path);
+    Object.assign(current.participants.Codex, { project_access, adapter, source_thread_id: 'fixture-thread' });
+    writeFileSync(launched.config_path, JSON.stringify(current));
+    for (const denied of ['auto', 'full']) {
+      await assert.rejects(host_control(f.home, 'access', { access_file: host_access, member: invited.member, access: denied }), /(?:上限为 |access up to )write/);
+    }
+    for (const allowed of ['read', 'write']) {
+      assert.equal((await host_control(f.home, 'access', { access_file: host_access, member: invited.member, access: allowed })).project_access, allowed);
+    }
+  }
+  const full_host = load_config(launched.config_path);
+  Object.assign(full_host.participants.Codex, { adapter: 'codex_cli', project_access: 'full' });
+  writeFileSync(launched.config_path, JSON.stringify(full_host));
+  assert.equal((await host_control(f.home, 'invite', { access_file: host_access, name: 'Claude', access: 'write' })).project_access, 'write');
   await host_control(f.home, 'access', { access_file: host_access, member: invited.member, access: 'full' });
   assert.equal(load_config(launched.config_path).participants[invited.member].project_access, 'full');
   await host_control(f.home, 'access', { access_file: host_access, member: invited.member, access: 'auto' });
@@ -2324,11 +2426,47 @@ test('with full host control granted, only the host stops, grants any access and
   await host_control(f.home, 'stop-all', { access_file: host_access });
   // Inviting a member that is only away brings it back under its own name instead of adding a renamed one.
   await host_control(f.home, 'away', { access_file: host_access, member: '评审' });
+  await assert.rejects(host_control(f.home, 'invite', { access_file: host_access, name: '评审', access: 'read' }), /请去掉 --access|Omit --access/);
   assert.deepEqual(await host_control(f.home, 'invite', { access_file: host_access, name: '评审' }), { member: invited.member, rejoined: true });
   // Named as the room shows it; the answer is what changed, not the whole room view.
   const removed = await host_control(f.home, 'remove', { access_file: host_access, member: '评审' });
   assert.deepEqual({ ...removed, execution: undefined }, { ok: true, action: 'remove', member: invited.member, label: '评审', status: 'removed', pending: 0, cancelled_pending: 0, execution: undefined });
   assert.ok(!(await api(config, '')).free.members.some(member => member.name === invited.member && member.status === 'active'));
+});
+
+test('a host can switch adapters only within its project access limit', async t => {
+  const f = await fixture(t);
+  const member = 'Codex-review';
+  const launched = await launch_discussion(f.home, { ...f.input, room: { title: '接入方式权限', mode: 'free', host: 'Codex',
+    members: ['Codex', member], submission_id: randomUUID() }, host_permissions: { items: ['member_config'] } }, f.options);
+  const config = load_config(launched.config_path);
+  const access_file = join(f.directory, 'host.access.json');
+  writeFileSync(access_file, JSON.stringify({ site: f.site, room: config.room, member: 'Codex', token: config.members.Codex.token }));
+  const switch_adapter = adapter => host_control(f.home, 'adapter', { member, adapter, access_file });
+  const setup = (host_access, profile) => {
+    const current = load_config(launched.config_path);
+    current.participants.Codex.project_access = host_access;
+    Object.assign(current.participants[member], { session_id: 'fixture-session', ...profile });
+    writeFileSync(launched.config_path, JSON.stringify(current));
+  };
+  const entry = () => {
+    const profile = load_config(launched.config_path).participants[member];
+    return [profile.adapter, profile.session_id, profile.project_access];
+  };
+  setup('write', { adapter: 'codex', project_access: 'full' });
+  await assert.rejects(switch_adapter('codex_cli'), /(?:上限为 |access up to )write.*full/);
+  assert.deepEqual(entry(), ['codex', 'fixture-session', 'full']);
+  setup('write', { project_access: 'write' });
+  assert.equal((await switch_adapter('codex_cli')).adapter, 'codex_cli');
+  assert.deepEqual(entry(), ['codex_cli', 'fixture-session', 'write']);
+  for (const host_access of ['read', 'write']) {
+    setup(host_access, {});
+    await assert.rejects(switch_adapter('codex'), /不再受本机项目权限档位约束|remove the runner’s project access limits/);
+    assert.deepEqual(entry(), ['codex_cli', 'fixture-session', 'write']);
+  }
+  setup('full', {});
+  assert.equal((await switch_adapter('codex')).adapter, 'codex');
+  assert.deepEqual(entry(), ['codex', 'fixture-session', 'write']);
 });
 
 test('MOSS delegates to a project host, receives the answer and can archive only a child', async t => {
@@ -2577,15 +2715,19 @@ test('a host creates a room inside its project, linked both ways, that cannot cr
   await request(f.site, '/api/local/room-workflow', { room_id: config.room, action: 'host', permissions: { items: ['execution', 'roster', 'create_rooms'], room_limit: 1 } }, { 'X-CoDiscuss-Local': '1' });
   await assert.rejects(create({ cwd: '..' }), /子目录/);
   await assert.rejects(create({ folder: 'some-folder' }), /--folder/);
-  await assert.rejects(create({ access: 'root' }), /read、write、auto 或 full/);
+  await assert.rejects(create({ access: 'root' }), /read、write、auto 或 full|read, write, auto or full/);
+  await assert.rejects(create({ access: 'write' }), /改项目权限/);
   const folder = (await request(f.site, '/api/folders', { name: '项目' })).body.id;
   assert.ok(folder);
   const stale_profile = load_config(launched.config_path);
   stale_profile.participants.Codex.effort = 'unsupported';
+  stale_profile.participants.Codex.project_access = 'write';
   writeFileSync(launched.config_path, JSON.stringify(stale_profile));
+  await request(f.site, '/api/local/room-workflow', { room_id: config.room, action: 'host', permissions: { items: ['execution', 'roster', 'create_rooms', 'project_access'], room_limit: 1 } }, { 'X-CoDiscuss-Local': '1' });
+  await assert.rejects(create({ access: 'full' }), /(?:上限为 |access up to )write.*full/);
   await api(config, '/folder', { actor: '用户', folder_id: folder });
-  const created = await create();
-  assert.deepEqual([created.host, created.members, created.project_access, created.cwd], ['Codex', ['Codex', 'Codex-2', 'Codex-3', 'Claude'], 'read', join(project, 'sub')]);
+  const created = await create({ access: 'write' });
+  assert.deepEqual([created.host, created.members, created.project_access, created.cwd], ['Codex', ['Codex', 'Codex-2', 'Codex-3', 'Claude'], 'write', join(project, 'sub')]);
   // The new room's host is this host's own expert in a new session; it inherits room settings and host permissions minus creating rooms.
   const child = load_config(read_registry(f.home).find(path => load_config(path).room === created.room_id));
   const child_view = await api(child, '');
@@ -2595,8 +2737,8 @@ test('a host creates a room inside its project, linked both ways, that cannot cr
   assert.equal(child.image_generation, true);
   assert.equal(child.api_max_requests, 120);
   await api(config, '/folder', { actor: '用户', folder_id: null });
-  assert.deepEqual([child.participants.Codex.adapter, child.participants.Codex.project_access, child.participants.Codex.session_id], ['codex_cli', 'read', undefined]);
-  assert.deepEqual(host_permissions(child).items, ['execution', 'roster']);
+  assert.deepEqual([child.participants.Codex.adapter, child.participants.Codex.project_access, child.participants.Codex.session_id], ['codex_cli', 'write', undefined]);
+  assert.deepEqual(host_permissions(child).items, ['execution', 'project_access', 'roster']);
   assert.deepEqual(load_config(launched.config_path).spawned_rooms, [{ room: created.room_id, submission_id: 'first-room' }]);
   const sent = async source => (await api(source, '/messages?after=0')).messages.filter(message => message.source === 'room_relay_sent');
   const parent_card = (await api(config, '/messages?after=0')).messages.find(message => message.source === 'room_link');
@@ -2605,7 +2747,7 @@ test('a host creates a room inside its project, linked both ways, that cannot cr
   assert.deepEqual(child_messages.map(message => [message.source, message.link_relation, message.relay_room]),
     [['room_link', 'parent', null], ['user', null, config.room]]);
   // A retry returns the same room; a new one is over the limit; posting only reaches rooms this one created.
-  assert.equal((await create()).room_id, created.room_id);
+  assert.equal((await create({ access: 'write' })).room_id, created.room_id);
   assert.equal((await api(child, '/messages?after=0')).messages.length, 2);
   await assert.rejects(create({ submission_id: 'second-room' }), /上限 1/);
   await assert.rejects(host_control(f.home, 'room-post', { access_file: host_access, room: 'elsewhere', text: '你好' }), /404/);

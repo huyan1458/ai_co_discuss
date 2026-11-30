@@ -25,7 +25,7 @@ import { guard_remote_request, list_remote_directories, remote_allows, remote_ro
 import { pairing_origins, list_devices, machine_fingerprint, revoke_device, start_pairing } from './device_auth.mjs';
 import { setup_sidecar } from './adapters/antigravity_app.mjs';
 import { adapter_of, adoption_adapter, BRANCHABLE_ADAPTERS, branch_session, execution_details, session_preview, session_settings, software_defaults, software_defaults_stamp, software_effort, software_models, software_sessions, software_skills, wipe_software_histories } from './adapters/index.mjs';
-import { ADAPTER_IDS, ADAPTER_PROFILES, adapter_capabilities, adapter_profile, DEFAULT_API_MAX_REQUESTS, inherited_access, lockdown_support, MAX_API_MAX_REQUESTS, platform_adapters, same_session_family } from './adapters/profiles.mjs';
+import { ADAPTER_IDS, ADAPTER_PROFILES, adapter_capabilities, adapter_profile, DEFAULT_API_MAX_REQUESTS, inherited_access, lockdown_support, managed_project_access, MAX_API_MAX_REQUESTS, platform_adapters, project_access_rank, same_session_family } from './adapters/profiles.mjs';
 import { API_PROVIDERS, api_check, api_models, managed_api_keys, save_api_key, saved_api_keys, validate_api_profile } from './discussion_api.mjs';
 import { account_object_storage } from './attachment_policy.mjs';
 import { SCHEDULER_PROVIDERS, scheduler_check } from './scheduler.mjs';
@@ -197,14 +197,16 @@ room-profiles 导出房间的本机成员软件配置与实际会话 ID（不含
 room-restore 把导入房间的本机成员配置登记到本机并核对原会话存在，Claude Code 成员保持手动；须提供 site、room_id、token、local_members。
 room-fork 把从原房间分支出的新房间登记到本机，各本机成员从原会话分叉、不含分支点之后的执行，原会话不变；须提供 site、room_id、token、source_room_id、source_token、executions（{成员名: [排除的执行编号]}）。
 workflow-promote 将本房间的项目工作流移到全局，房主须允许主持人管理工作流。
-workflow-adopt 主持人在本房间启用工作流：--draft 把自己的草稿（一段，分段头 1/1）保存进工作流库后启用，--id 启用工作流库里已有的工作流（不改动它）；缺的卡片成员由本机服务邀请，项目权限按卡片声明；须房主已为本房间打开“主持人完整权限”。凭据为本次任务的 access_file（或 DISCUSS_ACCESS_FILE）。
+${t('workflow-adopt 主持人在本房间启用工作流：--draft 保存草稿（一段，分段头 1/1）后启用，不得新增或调高超出主持人上限的卡片权限；--id 启用库中已有的工作流，待加入卡片的权限不得超过主持人上限。须房主授予“工作流”权限。凭据为本次任务的 access_file（或 DISCUSS_ACCESS_FILE）。')}
 workflow-join 主持人为本房间在用工作流里还没有成员的卡片（启用后才新增的）邀请成员，不填 --card 即全部主线卡片；无需额外授权，离开或移除的成员由用户请回。--sub 改为请进该子工作流的卡片成员（离开的请回原会话）。凭据同上。 --card 一张卡片加 --label 显示名：按这个显示名请一位扮演该卡片的成员（同一张卡可请多位，各有自己的会话；显示名只在本房间、不能和别的成员重复；该卡片已有同名的离开成员就请回它的原会话）。
 workflow-leave 主持人用完子工作流后，把 --sub 子工作流卡片的成员设为离开（会话保留，下次 workflow-join --sub 请回）；主线成员不能这样请离。凭据同上。 --member 成员（成员 ID 或显示名）只请离子工作流卡片的这一位成员。
 ${t("host-control 主持人代房主控制房间，须房主已为本房间勾选对应的主持人权限（任务的 host_permissions 列出已勾选的项），凭据同上；成员用 --member（成员 ID 或显示名），除 retry、model、label 外不能是主持人自己：")}
+  ${t('授权不得超过主持人自身的项目权限；主持人权限不由本机管理时，最多授予 write。普通房间的 invite 和 create-room 显式指定高于 read 的档位时，还须勾选“改项目权限”；请回离开成员时不要传 --access。')}
   ${t("诊断：details --execution N 读取该执行的本机过程日志（服务端详情与事件记录用 execution / room events 读取）；")}
   ${t("恢复：stop --member 打断；stop-all 停止全部执行、请求与接力；steer --member --text 话 [--submission-id ID] 向它进行中的执行插话；")}
         ${t("retry --execution N 重试失败的执行（含你自己的）；model --member [--model M] [--effort E] 改 CLI 或 API 成员的模型与强度（续接原会话；空值恢复默认；API 成员不填模型则保留原模型；换后房间留一条系统记录，成员下次任务带 model_change）；model --member M --list 列出该成员软件的可用模型；")}
         ${t("adapter --member --adapter ID 在同一软件的 App 与 CLI 间切换；access --member --access read|write|auto|full 调整项目权限（按任务需要给，软件不支持的档位会被拒绝）；")}
+        ${t('切换到受本机管理的接入方式时，所得权限不得超过主持人上限；从受管理的接入切到不受管理的接入时，主持人上限须为 full。')}
   ${t("model 和 invite 支持 --service-tier T，支持时可填 default、priority、ultrafast；空值跟随软件。")}
   ${t("成员：invite --name 平台 [--access read|write|auto|full] [--model M] [--effort E] 用本机已配置的软件邀请，项目权限默认只读，离开中的同名成员改为请回，活跃同名自动编号新增；")}
         ${t("away / remove / back --member 暂离、移除、请回（暂离与移除会取消仍在等它的请求，返回 cancelled_pending 条数）；label --member [--label 显示名] [--description 描述]；")}
@@ -1877,17 +1879,18 @@ async function moss_room_settings(home, input, path, config, window) {
 }
 
 /**
- * The access `name` gains by taking over `source`'s, or null when it gains none: either is not woken here, the access
- * is not the runner's to set, or 可写 would have no project to write.
+ * Resolve access inheritance and distinguish an unmanaged source from an ordinary no-op.
  */
-function inherited_project_access(config, name, source) {
-  const level = member => member.project_access || config.project_access || 'read';
-  const [profile, other] = [config.participants?.[name], config.participants?.[source]];
-  if (!profile || !other) return null;
-  const facts = adapter_profile(profile.adapter);
-  if (facts?.own_project_when_bound && profile.session_id) return null;
-  const next = inherited_access({ adapter: profile.adapter, project_access: level(profile) }, { adapter: other.adapter, project_access: level(other) });
-  return next === level(profile) || (next === 'write' && !(profile.cwd || config.cwd)) ? null : next;
+function inherited_project_access(config, profile, source) {
+  const fallback = config.project_access || 'read';
+  const current = managed_project_access(profile, fallback);
+  if (!current) return { changed: false };
+  if (!adapter_profile(profile.adapter).access_levels.some(level => project_access_rank(level) > project_access_rank(current))) return { changed: false };
+  const previous = managed_project_access(source, fallback);
+  if (!previous) return { changed: false, reason: 'unmanaged_source', project_access: current };
+  const next = inherited_access({ ...profile, project_access: current }, { ...source, project_access: previous });
+  if (next === current || (next === 'write' && !(profile.cwd || config.cwd))) return { changed: false };
+  return { changed: true, project_access: next };
 }
 
 /**
@@ -1902,10 +1905,10 @@ export async function room_member_access(home, raw) {
   try {
     const config = configuration_snapshot(path).config;
     const profile = config.participants?.[name];
-    // A new host takes over the previous host's access as far as its own software goes (inherited_access); a member
-    // whose access the runner does not set, or that has nothing to gain, is left as it is without an error.
-    const project_access = input.inherit_from === undefined ? input.project_access : inherited_project_access(config, name, input.inherit_from);
-    if (project_access === null) return { room_id: input.room_id, member: name, changed: false };
+    const result = { room_id: input.room_id, member: name };
+    const inheritance = input.inherit_from === undefined ? null : inherited_project_access(config, profile, config.participants?.[input.inherit_from]);
+    if (inheritance?.changed === false) return { ...result, ...inheritance };
+    const project_access = inheritance?.project_access ?? input.project_access;
     if (!profile) throw new Error(`${name} 不由本机唤醒，项目权限由它自己的会话决定`);
     if (window) moss_project_access(window, profile.adapter, project_access);
     if (profile.project_access === 'own') throw new Error(`${name} 是手动接入的成员，权限沿用它自己会话的软件设置`);
@@ -1922,7 +1925,7 @@ export async function room_member_access(home, raw) {
     validate_config(next, dirname(path));
     if (window === 'private') save_moss_room_preferences(home, window, { project_access });
     atomic_json(path, next);
-    return { room_id: input.room_id, member: name, project_access, ...(input.inherit_from === undefined ? {} : { changed: true }) };
+    return { ...result, project_access, ...inheritance };
   } finally { release(); }
 }
 
@@ -2052,7 +2055,7 @@ async function record_model_change(input, name, from, to, headers = {}) {
  * bound chat by its session, and the CLI resumes it only after the App has released it. Model and effort are chosen
  * in the App, so switching to it drops them.
  */
-export async function room_member_adapter(home, raw) {
+export async function room_member_adapter(home, raw, { host } = {}) {
   const { input, path, window } = await member_room_context(home, raw);
   const { name, adapter } = input;
   if (window?.includes(':') && !lockdown_support(adapter, { project_access: 'read' }).supported)
@@ -2070,6 +2073,7 @@ export async function room_member_adapter(home, raw) {
     const context = { config, path };
     const next = { ...profile };
     switch_codex_adapter(context, name, next, adapter);
+    if (host) assert_host_adapter_access(config, host, profile, next);
     // An App chooses its own model and effort.
     if (!adapter_profile(adapter).models) delete next.model;
     if (!adapter_profile(adapter).efforts) delete next.effort;
@@ -3526,6 +3530,33 @@ export async function leave_sub_workflow(home, { access_file, sub, member: wante
 const HOST_GOAL_BUDGET = { max_continues: 8, max_minutes: 90 };
 const LIVE_EXECUTION = ['dispatched', 'started'];
 
+/** Check an explicit access request made through a host control. */
+function assert_host_project_access({ config, host }, access, require_grant = false) {
+  if (!PROJECT_ACCESS.includes(access)) throw new Error(t('项目权限须为 read、write、auto 或 full'));
+  if (require_grant && project_access_rank(access) > project_access_rank('read') && !host_allowed(config, 'project_access')) {
+    throw new Error(host_refusal('project_access'));
+  }
+  const limit = host_project_access_limit(config, host);
+  if (project_access_rank(access) > project_access_rank(limit)) {
+    throw new Error(t('主持人可授予的项目权限上限为 {limit}，不能授予 {access}。请由房主手动调整。', { limit, access }));
+  }
+}
+
+/** Use the host's managed level, or cap an unmanaged host at write. */
+function host_project_access_limit(config, host) {
+  return managed_project_access(config.participants?.[host], config.project_access || 'read') || 'write';
+}
+
+/** Check the effective access of a host-initiated adapter change before saving the new profile. */
+function assert_host_adapter_access(config, host, profile, next) {
+  const fallback = config.project_access || 'read';
+  const after = managed_project_access(next, fallback);
+  if (after) assert_host_project_access({ config, host }, after);
+  else if (managed_project_access(profile, fallback) && host_project_access_limit(config, host) !== 'full') {
+    throw new Error(t('切换后，该成员将不再受本机项目权限档位约束。请由房主手动切换。'));
+  }
+}
+
 /**
  * The active-or-away member a host names by member ID or display name. The host itself only with `self`: changes that
  * apply from its next delivery (model, label) let it recover, e.g. from one model's quota; stopping, access and
@@ -3616,9 +3647,11 @@ async function host_label(ctx, { member: wanted, label, description }) {
 /** Invite a member from this computer's configured software, read-only unless the host asks. */
 async function host_invite(ctx, options) {
   if (!options.name) throw new Error('须用 --name 指定要邀请的平台（如 Claude、Codex）');
+  if (options.access !== undefined) assert_host_project_access(ctx, options.access, true);
   // Inviting a member that is only away brings it back under its own name and settings instead of adding a new one.
   const away = ctx.roster.find(member => member.status === 'away' && (member.name === options.name || ctx.labels[member.name] === options.name));
   if (away) {
+    if (options.access !== undefined) throw new Error(t('请回离开的成员会保留原权限，请去掉 --access；如需调整权限，请用 host-control access。'));
     await room_member(ctx.home, { ...ctx.owner, action: 'rejoin', name: away.name }, false, ctx.headers);
     return { member: away.name, rejoined: true };
   }
@@ -3712,7 +3745,7 @@ function edit_room_config(path, change) {
  * `room-post`. A retry passes the same --submission-id and returns the same room.
  */
 function host_spawn_members({ home, config, host }, o) {
-  if (o.access && !PROJECT_ACCESS.includes(o.access)) throw new Error('项目权限须为 read、write、auto 或 full');
+  if (o.access !== undefined) assert_host_project_access({ config, host }, o.access, true);
   const access = o.access || 'read';
   const host_name = o.host || platform_of(host);
   const listed = (o.members || '').split(',').map(name => name.trim()).filter(Boolean);
@@ -4213,10 +4246,10 @@ const HOST_CONTROLS = {
   model: (ctx, o) => o.list ? host_model_list(ctx, o)
     : room_member_model(ctx.home, { ...ctx.owner, name: host_target(ctx, o.member, { self: true }).name, model: o.model || '', effort: o.effort || '', ...(o.service_tier !== undefined ? { service_tier: o.service_tier } : {}) }, ctx.headers),
   access: (ctx, o) => {
-    if (!PROJECT_ACCESS.includes(o.access)) throw new Error('项目权限须为 read、write、auto 或 full');
+    assert_host_project_access(ctx, o.access);
     return room_member_access(ctx.home, { ...ctx.owner, name: host_target(ctx, o.member).name, project_access: o.access });
   },
-  adapter: (ctx, o) => room_member_adapter(ctx.home, { ...ctx.owner, name: host_target(ctx, o.member).name, adapter: o.adapter }),
+  adapter: (ctx, o) => room_member_adapter(ctx.home, { ...ctx.owner, name: host_target(ctx, o.member).name, adapter: o.adapter }, { host: ctx.host }),
   label: host_label,
   discussion: host_discussion,
   goal: host_goal,
@@ -4340,7 +4373,7 @@ async function record_host_action(ctx, action, options, result) {
  */
 export async function adopt_workflow(home, { access_file, draft_file, workflow_id, scope, project_id }) {
   if (!draft_file === !workflow_id) throw new Error('须提供 --draft 草稿文件或 --id 工作流库中的工作流 ID 之一；凭据用 --access-file 或 DISCUSS_ACCESS_FILE');
-  const { config, roster, protection } = await host_room(home, access_file);
+  const { config, roster, host, protection } = await host_room(home, access_file);
   if (protection) throw new Error(guest_refusal('workflow-adopt'));
   if (!host_allowed(config, 'workflows')) throw new Error(host_refusal('workflows'));
   if (scope && !['global', 'project'].includes(scope)) throw new Error('工作流作用域无效');
@@ -4351,14 +4384,18 @@ export async function adopt_workflow(home, { access_file, draft_file, workflow_i
   const binding = store.project_id ? { scope: 'project', project_id: store.project_id } : { scope: 'global' };
   if (draft_file && store.project_id && root.readonly) throw new Error('项目目录只读');
   const bound = (config.workflow?.scope || 'global') === binding.scope && config.workflow?.project_id === binding.project_id ? config.workflow?.id : null;
-  let workflow;
+  let workflow, original;
   if (workflow_id) workflow = bound_workflow(home, { ...config, workflow: { ...binding, id: workflow_id } });
   else {
     const draft = parse_workflow_draft([readFileSync(resolve(draft_file), 'utf8')]);
     if (bound !== draft.id && list_workflows(store).some(item => item.id === draft.id)) throw new Error(`工作流库已有 ${draft.id}，主持人不能覆盖其他工作流；要启用它请用 --id ${draft.id}，新建请换一个 ID`);
+    if (bound === draft.id && existsSync(workflow_directory(store, draft.id))) original = get_workflow(store, draft.id);
     workflow = draft;
   }
   assert_workflow_enabled(store, workflow.id);
+  const members_by_card = bound === workflow.id ? config.workflow.members || {} : {};
+  const present = new Set(roster.filter(member => member.status === 'active').map(member => member.name));
+  assert_host_workflow_access(workflow, config, host, draft_file ? { original } : { members_by_card, present });
   const missing = workflow.agents.filter(agent => !card_platform_ready(home, agent.name)).map(agent => agent.name || agent.card);
   if (missing.length) {
     const ready = configured_platforms(home);
@@ -4366,11 +4403,28 @@ export async function adopt_workflow(home, { access_file, draft_file, workflow_i
   }
   // The host's draft replaces the room's own workflow on purpose (another one is refused above); a draft carries no
   // sub-workflows or other files, so those are kept as saved.
-  if (!workflow_id) workflow = save_workflow(store, workflow, validate_preset, { overwrite: bound === workflow.id });
+  if (!workflow_id) workflow = save_workflow(store, workflow, validate_preset,
+    original ? { base_revision: original.revision, replace: true } : {});
   const owner = { site: config.site, room_id: config.room, token: config.token };
-  const members = await join_workflow_cards(home, config, roster, workflow, bound === workflow.id ? config.workflow.members || {} : {});
+  const members = await join_workflow_cards(home, config, roster, workflow, members_by_card);
   const enabled = await room_workflow(home, { ...owner, action: 'enable', workflow: { ...binding, id: workflow.id, members } });
   return { ...enabled, members, skill_path: join(workflow_directory(store, workflow.id), 'SKILL.md'), ...(workflow.warnings ? { warnings: workflow.warnings } : {}) };
+}
+
+/** Drafts cannot introduce higher declarations, even on active cards. Library activation checks incoming cards. */
+function assert_host_workflow_access(workflow, config, host, { original, members_by_card, present }) {
+  const limit = host_project_access_limit(config, host);
+  const fallback = config.project_access || 'read';
+  const previous = new Map(workflow_cards(original || {}).map(agent => [agent.card, agent.project_access || fallback]));
+  const excessive = workflow_cards(workflow).flatMap(agent => {
+    const access = agent.project_access || fallback;
+    const rank = project_access_rank(access);
+    if (rank <= project_access_rank(limit)) return [];
+    if (present ? present.has(members_by_card[agent.card]) : rank <= project_access_rank(previous.get(agent.card))) return [];
+    return [`${agent.name && agent.name !== agent.card ? `${agent.card} / ${agent.name}` : agent.card} (${access})`];
+  });
+  if (excessive.length) throw new Error(t('主持人可授予的项目权限上限为 {limit}，以下工作流卡片超出上限：{cards}。请由房主手动调整。',
+    { limit, cards: excessive.join(', ') }));
 }
 
 /**

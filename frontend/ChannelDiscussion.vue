@@ -41,7 +41,7 @@ import ExecutionChanges from "./ExecutionChanges.vue";
 import MessageVisualBody from "./MessageVisualBody.vue";
 import { add_excerpt, excerpt_mark_place, excerpt_range, inner_scroll_follower, excerpt_source, excerpts_markdown, file_preview, hold_selection, room_quotes, take_excerpts, text_offset } from "./file-preview.js";
 import { keep_reading_position } from "./scroll-anchor.js";
-import { open_attachment_picker, guard_token_edit, reference_name, snap_caret, step_over_token, token_mirror } from "./attachment-tokens.js";
+import { cancel_token_tap, open_attachment_picker, guard_token_edit, reference_name, snap_caret, step_over_token, token_mirror, track_token_tap } from "./attachment-tokens.js";
 import { FILE_MENTION_PATTERN } from "./file-mention.mjs";
 import { slash_insertion } from "../runner/slash_names.mjs";
 import MemoBlock from "./memo-block.js";
@@ -4918,7 +4918,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       </UChatPrompt>
       <!-- The same (empty) note line as the other MOSS windows' box, so the box sits at the same height in every window (§12.2). -->
       <div v-if="is_group_window" class="channel-composer-note" aria-hidden="true"></div>
-    </div><div v-else class="channel-composer-column" @dragover="bridge.drop_attachments" @dragleave="bridge.drop_attachments" @drop="bridge.drop_attachments" @paste="bridge.paste_attachments" @keydown.capture="mention_keydown($event); attachment_shortcut($event); step_over_token($event, view.attachment_drafts)" @beforeinput="guard_token_edit($event, view.attachment_drafts)" @input.capture="hold_transcript" @input="release_transcript(); update_mention($event); drop_unreferenced($event)" @click="update_mention($event); snap_caret($event, view.attachment_drafts)" @keyup="update_mention($event); snap_caret($event, view.attachment_drafts)" @select="update_mention" @compositionstart="mention_composition" @compositionupdate="mention_composition" @compositionend="mention_composition" @scroll.capture="sync_mirror">
+    </div><div v-else class="channel-composer-column" @dragover="bridge.drop_attachments" @dragleave="bridge.drop_attachments" @drop="bridge.drop_attachments" @paste="bridge.paste_attachments" @pointerdown="track_token_tap($event, view.attachment_drafts)" @focusin="snap_caret($event, view.attachment_drafts)" @focusout="cancel_token_tap" @keydown.capture="mention_keydown($event); attachment_shortcut($event); step_over_token($event, view.attachment_drafts)" @beforeinput="guard_token_edit($event, view.attachment_drafts)" @input.capture="hold_transcript" @input="release_transcript(); update_mention($event); drop_unreferenced($event)" @click="snap_caret($event, view.attachment_drafts); update_mention($event)" @keyup="snap_caret($event, view.attachment_drafts); update_mention($event)" @select="update_mention" @compositionstart="cancel_token_tap(); mention_composition($event)" @compositionupdate="mention_composition" @compositionend="mention_composition" @scroll.capture="sync_mirror">
       <UPopover :open="mention_open" :reference="mention_anchor" :content="{ side: 'top', align: 'start', sideOffset: 8, onOpenAutoFocus: keep_mention_focus, onCloseAutoFocus: keep_mention_focus }" :ui="{ content: 'channel-select-menu channel-mention-menu' }" @update:open="!$event && (mention_context = null)">
         <template #content>
           <div class="channel-mention-heading"><span>{{ mention_heading }}</span><small>{{ t('↑↓ 选择 · Enter 确认') }}</small></div>

@@ -248,6 +248,18 @@ export function same_session_family(left, right) {
   return Boolean(a && b && left !== right && a.session_family === b.session_family);
 }
 
+/** Rank a project access level, or return -1 when it is not a runner level. */
+export function project_access_rank(level) {
+  return ALL_ACCESS.indexOf(level);
+}
+
+/** Return the runner-managed project access level, or null for a member whose access is managed elsewhere. */
+export function managed_project_access(profile, fallback = 'read') {
+  const facts = adapter_profile(profile?.adapter);
+  const level = profile?.project_access || fallback;
+  return facts?.access_levels?.length && !(facts.own_project_when_bound && profile.session_id) && project_access_rank(level) >= 0 ? level : null;
+}
+
 /**
  * The project access a member takes over from another, as when it becomes the host in its place: the highest level its
  * own software offers that does not exceed the other's, and never below what it has now. Levels rank in ALL_ACCESS
@@ -259,10 +271,10 @@ export function same_session_family(left, right) {
  * @returns {string} the member's access afterwards; its present one when nothing changes.
  */
 export function inherited_access(member, source) {
-  const rank = level => ALL_ACCESS.indexOf(level);
+  const rank = project_access_rank;
   const offered = ADAPTER_PROFILES[member.adapter]?.access_levels;
-  const limit = ADAPTER_PROFILES[source.adapter]?.access_levels ? rank(source.project_access) : -1;
-  if (!offered || rank(member.project_access) < 0 || limit < 0) return member.project_access;
+  const limit = rank(managed_project_access(source, null));
+  if (!managed_project_access(member, null) || limit < 0) return member.project_access;
   const reachable = offered.filter(level => rank(level) <= limit && rank(level) > rank(member.project_access));
   return reachable.sort((left, right) => rank(right) - rank(left))[0] || member.project_access;
 }

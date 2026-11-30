@@ -2,6 +2,12 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.59 (2026-11-30 04:40)
+
+- New: When viewing a local attachment on another device is slow or fails, the image viewer, file preview, and media fallback add "Load via cloud drive" to transfer it through a temporary cloud copy.
+- Changed: With "Full host control" enabled, a host cannot raise a member's project access above its own (capped at "Can write" if unmanaged); switching hosts no longer guesses access from a host managed by its own session or app.
+- Fixed: On phones, tapping the empty space after an attachment placeholder in the message box could jump the cursor back to the start.
+
 ## 0.5.58 (2026-11-30 03:28)
 
 - New: Save a room's members and collaboration settings with "Save as template" to apply in one click; a default template also applies to quick-create and MOSS rooms.

@@ -573,6 +573,26 @@ test('skills a member writes leave the revision alone and survive every ordinary
   assert.equal(readFileSync(fire, 'utf8'), '旧副本\n');
 });
 
+test('replacing card skills still refuses a stale revision and preserves the owner’s newer card access', t => {
+  const home = home_fixture(t);
+  const workflow = { ...NOVEL, agents: [...NOVEL.agents, LUKE] };
+  const { directory, revision } = save_workflow(home, workflow, validate_preset);
+  const fire = join(directory, 'experts', 'luke', 'skills', 'cold', 'references', 'fire.md');
+  const reduced = { ...workflow, agents: workflow.agents.map(card => card.card === 'writer' ? { ...card, project_access: 'read' } : card) };
+  const owner = save_workflow(home, reduced, validate_preset, { base_revision: revision });
+  writeFileSync(fire, '房主留下的技能\n');
+
+  assert.throws(() => save_workflow(home, workflow, validate_preset, { base_revision: revision, replace: true }),
+    error => error.code === 'workflow_changed');
+  assert.equal(get_workflow(home, NOVEL.id).revision, owner.revision);
+  assert.equal(get_workflow(home, NOVEL.id).agents.find(card => card.card === 'writer').project_access, 'read');
+  assert.equal(readFileSync(fire, 'utf8'), '房主留下的技能\n');
+
+  const replaced = save_workflow(home, reduced, validate_preset, { base_revision: owner.revision, replace: true });
+  assert.equal(replaced.agents.find(card => card.card === 'writer').project_access, 'read');
+  assert.equal(readFileSync(fire, 'utf8'), '初始\n');
+});
+
 test('a workflow with folder cards saves, reads back, exports and imports whole, and its experts travel as the same folders', t => {
   const home = home_fixture(t), other = home_fixture(t);
   const { directory } = advisor_library(home);

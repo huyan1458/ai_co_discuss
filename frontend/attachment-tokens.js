@@ -55,11 +55,89 @@ function widen(text, ranges, start, end, deleting) {
   return [start, end];
 }
 
+// How long a tap past a trailing token keeps correcting iOS Safari if it resets the caret to 0 while the keyboard opens.
+const TAP_END_SETTLE_MS = 400;
+const TAP_END_FOCUSED_MS = 120;
+const TAP_END_MAX_CORRECTIONS = 6;
+const TOKEN_RIGHT_TOLERANCE_PX = 2;
+
+let pending_tap_end = null;
+
+/** Cancel any active tap-past-token caret guard (e.g. once typing, key navigation, blur or a new tap starts). */
+export function cancel_token_tap() {
+  if (!pending_tap_end) return;
+  document.removeEventListener("selectionchange", pending_tap_end.on_selection);
+  clearTimeout(pending_tap_end.timer);
+  pending_tap_end = null;
+}
+
+/** The last token range when nothing but horizontal spaces follows it to the end of the text, else null. */
+function trailing_token_range(text, drafts) {
+  const ranges = token_ranges(text, drafts);
+  if (!ranges.length) return null;
+  const last = ranges[ranges.length - 1];
+  return /^[ \t]*$/.test(text.slice(last[1])) ? last : null;
+}
+
+/** Whether a pointer/click event landed to the right of (or below) the mirror's last rendered token. */
+function tapped_past_last_token(area, event) {
+  if (typeof event?.clientX !== "number" || typeof event?.clientY !== "number") return false;
+  if (!event.clientX && !event.clientY && event.detail === 0) return false;
+  const mirror = area.parentElement?.querySelector(".channel-editor-mirror");
+  if (!mirror) return false;
+  mirror.scrollTop = area.scrollTop;
+  const tokens = mirror.querySelectorAll(".channel-attachment-token");
+  const span = tokens[tokens.length - 1];
+  if (!span) return false;
+  const rects = span.getClientRects?.();
+  const rect = rects?.length ? rects[rects.length - 1] : span.getBoundingClientRect();
+  if (!rect || (!rect.width && !rect.height)) return false;
+  if (event.clientY > rect.bottom) return true;
+  const area_rect = area.getBoundingClientRect();
+  const style = getComputedStyle(area);
+  const pad_top = parseFloat(style.paddingTop) || 0;
+  const line_height = parseFloat(style.lineHeight) || rect.height || 24;
+  const on_first_line = rect.top < area_rect.top + pad_top + line_height * 0.75;
+  return (event.clientY >= rect.top - 2 || on_first_line) && event.clientX >= rect.right - TOKEN_RIGHT_TOLERANCE_PX;
+}
+
+/**
+ * Remember a tap that landed past a trailing token (before iOS Safari opens the keyboard and shifts layout), so if
+ * WebKit drops the caret to index 0 on focus/click/selectionchange we restore it to the end of the draft.
+ */
+export function track_token_tap(event, drafts) {
+  cancel_token_tap();
+  const area = event.target;
+  if (!(area instanceof HTMLTextAreaElement) || !trailing_token_range(area.value, drafts)) return;
+  if (!tapped_past_last_token(area, event)) return;
+  const was_focused = document.activeElement === area;
+  const value = area.value;
+  const end = value.length;
+  let corrections = 0;
+  function enforce() {
+    if (!pending_tap_end || pending_tap_end.area !== area) return;
+    if (document.activeElement !== area || area.value !== value || area.selectionStart !== area.selectionEnd) {
+      cancel_token_tap();
+      return;
+    }
+    if (area.selectionStart < end) {
+      if (corrections >= TAP_END_MAX_CORRECTIONS) { cancel_token_tap(); return; }
+      corrections += 1;
+      area.setSelectionRange(end, end);
+    }
+  }
+  const on_selection = () => enforce();
+  document.addEventListener("selectionchange", on_selection);
+  const timer = setTimeout(cancel_token_tap, was_focused ? TAP_END_FOCUSED_MS : TAP_END_SETTLE_MS);
+  pending_tap_end = { area, enforce, on_selection, timer };
+}
+
 /**
  * Before an edit lands (`beforeinput`): when it would cut into a token, apply it to the whole token instead. Backspace
  * right after a token, Delete right before it, a selection over part of it, typing or pasting over it all remove it.
  */
 export function guard_token_edit(event, drafts) {
+  cancel_token_tap();
   const area = event.target;
   if (!(area instanceof HTMLTextAreaElement) || event.isComposing) return;
   const ranges = token_ranges(area.value, drafts);
@@ -84,6 +162,7 @@ export function guard_token_edit(event, drafts) {
 
 /** ← and → step over a whole token instead of into it; with Shift the selection grows by the whole token. */
 export function step_over_token(event, drafts) {
+  cancel_token_tap();
   if (!["ArrowLeft", "ArrowRight"].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey) return;
   const area = event.target;
   if (!(area instanceof HTMLTextAreaElement)) return;
@@ -97,14 +176,26 @@ export function step_over_token(event, drafts) {
   else area.setSelectionRange(target, target);
 }
 
-/** A caret put inside a token (a click, Home/End across lines) moves to its nearer edge. */
+/** A caret put inside a token (a click, Home/End across lines) moves to its nearer edge; a tap past a trailing token lands at the end. */
 export function snap_caret(event, drafts) {
   const area = event.target;
   if (!(area instanceof HTMLTextAreaElement) || area.selectionStart !== area.selectionEnd) return;
+  if (pending_tap_end?.area === area) {
+    pending_tap_end.enforce();
+    if (event.type === "click" || event.type === "focusin") requestAnimationFrame(() => pending_tap_end?.area === area && pending_tap_end.enforce());
+    return;
+  }
+  if (event.type === "click" && trailing_token_range(area.value, drafts) && tapped_past_last_token(area, event)) {
+    if (area.selectionStart < area.value.length) area.setSelectionRange(area.value.length, area.value.length);
+    return;
+  }
   const caret = area.selectionStart;
-  const token = token_ranges(area.value, drafts).find(([from, to]) => from < caret && caret < to);
+  const ranges = token_ranges(area.value, drafts);
+  const token = ranges.find(([from, to]) => from < caret && caret < to);
   if (!token) return;
-  const edge = caret - token[0] < token[1] - caret ? token[0] : token[1];
+  const to_end = caret - token[0] >= token[1] - caret;
+  const edge = !to_end ? token[0]
+    : token === ranges[ranges.length - 1] && /^[ \t]*$/.test(area.value.slice(token[1])) ? area.value.length : token[1];
   area.setSelectionRange(edge, edge);
 }
 

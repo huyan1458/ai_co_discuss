@@ -869,6 +869,15 @@ const IDLE_NOTICE_DELAY_MS = 8000;
 // Room id to the timer that will announce the end of its work, cancelled when the room is at work again.
 const idle_notices = new Map();
 
+/** Open a room named in a notice, letting the workspace close drawers, modals, or other middle pages first. */
+function open_notice_room(room_id) {
+  if (!state.rooms.some((item) => item.id === room_id)) {
+    notify("warning", t("房间不存在"));
+    return;
+  }
+  document.dispatchEvent(new CustomEvent("discuss:open-room", { detail: room_id }));
+}
+
 /**
  * Announce in the toaster each room whose work has ended and stayed ended. The room on screen is never announced:
  * its own cards already show that the work is over.
@@ -883,7 +892,13 @@ function announce_idle_rooms(rooms) {
     } else if (was_running && !idle_notices.has(room.id)) {
       idle_notices.set(room.id, setTimeout(() => {
         idle_notices.delete(room.id);
-        if (state.room?.id !== room.id) notify("info", t('房间「{name}」的工作已结束', { name: room.title }));
+        const current = state.rooms.find((item) => item.id === room.id);
+        if (!current || current.archived || current.running || state.room?.id === room.id) return;
+        notify("info", t('房间「{name}」的工作已结束', { name: current.title || room.title }), {
+          id: `idle:${room.id}`,
+          orientation: "horizontal",
+          actions: [{ label: t("查看"), onClick: () => open_notice_room(room.id) }],
+        });
       }, IDLE_NOTICE_DELAY_MS));
     }
   }
@@ -3942,6 +3957,11 @@ async function write_member({ room_id, previous_host_name, access, member_id, na
 async function inherit_host_access(room_id, name, previous) {
   try {
     const result = await local_launch_request("room-member-access", { room_id, token: localStorage.getItem(`discuss-access:${room_id}`), name, inherit_from: previous });
+    if (!result?.changed && result?.reason === "unmanaged_source") {
+      notify("warning", t('{name} 已设为主持人，但原主持人 {previous} 的权限由其原会话或应用自行管理，无法自动继承，当前仍为“{level}”', {
+        name: display_name(name), previous: display_name(previous), level: ACCESS_LABELS[result.project_access] || result.project_access,
+      }));
+    }
     if (!result?.changed) return;
     const models = state.launch.room_models;
     if (models?.room_id === room_id && models.participants?.[name]) {
@@ -5563,21 +5583,28 @@ function close_attachment_preview() {
  * An attachment's address for reading its bytes: its route on this website, or, for the computer's rooms, a Blob URL
  * read through the relay (cached, so a thumbnail already shown costs nothing).
  */
-async function attachment_url(file, { relay_only = false } = {}) {
+async function attachment_url(file, { relay_only = false, via_cloud = false, download = false } = {}) {
   // A cloud space file is read straight from the storage through a link the site signs when it is opened.
   if (file.cloud_preview) return cloud_link(file);
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
+  if (via_cloud && files_by_blob()) {
+    if (!state.object_storage) throw new Error(t('对象存储未配置'));
+    if (Number(file.size) > OBJECT_MAX_BYTES) {
+      throw new Error(t('附件过大，无法通过中转整包读取，请在电脑的本地网页下载'));
+    }
+    return temporary_attachment_url(file, download);
+  }
   if (relay_only && files_by_blob()) {
     if (Number(file.size) > relay_whole_file_limit()) {
       throw new Error(t('附件过大，无法通过中转整包读取，请在电脑的本地网页下载'));
     }
     return relay_file_url(path, { urgent: true, size: Number(file.size) });
   }
-  return files_by_blob() ? requested_attachment_url(file, path) : path;
+  return files_by_blob() ? requested_attachment_url(file, path, download) : path;
 }
 
 function attachment_relay_fallback(file, url) {
-  if (!file || !large_relay_attachment(file) || !/^https?:\/\//i.test(url)
+  if (!file || !state.remote_rooms || SHARE || file.storage === "object" || !/^https?:\/\//i.test(url)
       || new URL(url).origin === location.origin) return null;
   return () => attachment_url(file, { relay_only: true });
 }
@@ -5585,6 +5612,16 @@ function attachment_relay_fallback(file, url) {
 function large_relay_attachment(file) {
   const limit = (state.object_threshold_mib || 20) * 1024 * 1024;
   return Boolean(state.remote_rooms && !SHARE && file.storage !== "object" && Number(file.size) > limit);
+}
+
+/** Whether a paired browser can manually load a normal local attachment through the temporary outbound cloud route. */
+function can_cloud_load_attachment(file) {
+  if (!state.remote_rooms || SHARE || !state.object_storage || !file?.id || !file.room_id) return false;
+  if (file.storage === "object" || file.cloud_preview || file.local_url || file.cleared_at) return false;
+  const size = Number(file.size);
+  if (file.size !== undefined && file.size !== null && !(size > 0)) return false;
+  if (size > OBJECT_MAX_BYTES) return false;
+  return !large_relay_attachment(file);
 }
 
 const temporary_attachment_copies = new Map();
@@ -7402,6 +7439,12 @@ function load_relay_media(media) {
       relay_media_boxes.delete(box);
     }
     delete media.dataset.relayFailed;
+    const container = media.closest(".attachment-media");
+    if (container) {
+      delete container.dataset.failed;
+      const retry = container.querySelector("[data-attachment-load]");
+      if (retry) retry.hidden = true;
+    }
   }).catch(mark_failed).finally(() => clearTimeout(deadline));
 }
 
@@ -7449,9 +7492,31 @@ function show_attachment_media_error(media, message) {
   const box = media.closest(".attachment-media");
   if (!box) return;
   const label = box.querySelector(".attachment-media-failed");
-  if (label) label.textContent = message;
+  if (label) {
+    let text = label.querySelector(".attachment-media-failed-text");
+    if (!text) {
+      text = document.createElement("span");
+      text.className = "attachment-media-failed-text";
+      label.replaceChildren(text);
+    }
+    text.textContent = message;
+  }
   box.dataset.failed = "1";
-  const load = box.querySelector("[data-attachment-load]");
+  let load = box.querySelector("[data-attachment-load]");
+  if (!load && label) {
+    const link = box.querySelector(".attachment-media-bar a[data-relay-href]");
+    const file = link ? attachment_link_file(link) : null;
+    if (file && can_cloud_load_attachment(file)) {
+      load = document.createElement("button");
+      load.type = "button";
+      load.className = "attachment-media-cloud-load";
+      load.dataset.attachmentLoad = "";
+      load.dataset.cloudLoad = "1";
+      Object.assign(load.dataset, { attachmentRoom: file.room_id, attachmentId: file.id, fileName: file.file_name || "", fileSize: String(file.size || 0), storage: "" });
+      load.textContent = t("通过云盘加载");
+      label.append(load);
+    }
+  }
   if (load) load.hidden = false;
 }
 
@@ -7463,18 +7528,26 @@ function load_requested_attachment_media(event) {
   if (!media) return;
   event.preventDefault();
   const file = attachment_link_file(button);
+  const via_cloud = button.dataset.cloudLoad === "1";
+  const label_text = button.textContent;
   button.disabled = true;
+  if (via_cloud) button.textContent = t("正在通过云盘加载…");
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
-  requested_attachment_url(file, path).then(url => {
-    if (!media.isConnected) return;
+  const resolve_url = via_cloud ? attachment_url(file, { via_cloud: true }) : requested_attachment_url(file, path);
+  resolve_url.then(url => {
+    if (!media.isConnected || (via_cloud && media.getAttribute("src") && !box.dataset.failed)) return;
     delete box.dataset.failed;
     button.hidden = true;
     media.preload = "metadata";
     media.src = url;
     media.load();
   }).catch(error => {
+    if (!media.isConnected || (via_cloud && media.getAttribute("src") && !box.dataset.failed)) return;
     show_attachment_media_error(media, error.message || t("媒体加载失败，请重试或下载。"));
-  }).finally(() => { button.disabled = false; });
+  }).finally(() => {
+    button.disabled = false;
+    if (via_cloud) button.textContent = label_text;
+  });
 }
 
 function attachment_link_file(control) {
@@ -11859,7 +11932,7 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   save_quota_pins, save_quota_plan, launch_model_state, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,
   attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
-  save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_relay_fallback, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
+  save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_relay_fallback, can_cloud_load_attachment, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
   write_expert: write_view_expert, add_instance: add_view_instance, add_preset: add_preset_instance, platform_of, execute: execute_view_action, theme: change_view_theme,
   reload_workflows, save_card_preset, import_expert, workflow_preset, write_create_host_workflows, write_create_api_max_requests, write_create_auto_destroy, write_create_image_generation, set_room_api_max_requests, set_room_image_generation, set_room_scheduler, set_room_extra_directories, set_room_project_directory,
   admin: { register: register_admin, login: login_admin, logout: logout_admin,

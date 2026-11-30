@@ -410,6 +410,7 @@ function show_find_match(id) { discussion_view.value?.show_match(Number(id)); }
 /** Select a shared room (leaving the workflow/analytics page) and close the mobile navigation. */
 function choose_room(id) { nav_open.value = false; workflow_library.close_page(() => { steward_setup.value = false; invited_rooms.close(); analytics.close(); act("room", id); }); }
 
+const open_room = (event) => { modal.value = ""; info_open.value = false; choose_room(event.detail); };
 const open_steward = (event) => { modal.value = ""; choose_room(event.detail); };
 function open_settings() {
   nav_open.value = false;
@@ -433,11 +434,13 @@ function manage_workflows(event) {
   workflow_library.open_overview(event.detail);
 }
 onMounted(() => {
+  document.addEventListener("discuss:open-room", open_room);
   document.addEventListener("discuss:open-steward", open_steward);
   document.addEventListener("discuss:steward-setup", open_steward_setup);
   document.addEventListener("discuss:open-workflows", manage_workflows);
 });
 onBeforeUnmount(() => {
+  document.removeEventListener("discuss:open-room", open_room);
   document.removeEventListener("discuss:open-steward", open_steward);
   document.removeEventListener("discuss:steward-setup", open_steward_setup);
   document.removeEventListener("discuss:open-workflows", manage_workflows);

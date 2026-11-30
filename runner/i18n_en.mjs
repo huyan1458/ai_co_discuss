@@ -1,5 +1,13 @@
 /** English CLI strings. */
 export default {
+  '项目权限须为 read、write、auto 或 full': 'Project access must be read, write, auto or full.',
+  '主持人可授予的项目权限上限为 {limit}，不能授予 {access}。请由房主手动调整。': 'The host can grant project access up to {limit} and cannot grant {access}. Ask the room owner to adjust access manually.',
+  '主持人可授予的项目权限上限为 {limit}，以下工作流卡片超出上限：{cards}。请由房主手动调整。': 'The host can grant project access up to {limit}. These workflow cards require more access: {cards}. Ask the room owner to adjust access manually.',
+  '切换后，该成员将不再受本机项目权限档位约束。请由房主手动切换。': 'Switching would remove the runner’s project access limits for this member. Ask the room owner to switch the adapter manually.',
+  '切换到受本机管理的接入方式时，所得权限不得超过主持人上限；从受管理的接入切到不受管理的接入时，主持人上限须为 full。': 'Switching to a managed adapter cannot grant more access than the host can grant. Switching from a managed to an unmanaged adapter requires a host limit of full.',
+  '请回离开的成员会保留原权限，请去掉 --access；如需调整权限，请用 host-control access。': 'An away member returns with their existing access. Omit --access and use host-control access to change their level.',
+  'workflow-adopt 主持人在本房间启用工作流：--draft 保存草稿（一段，分段头 1/1）后启用，不得新增或调高超出主持人上限的卡片权限；--id 启用库中已有的工作流，待加入卡片的权限不得超过主持人上限。须房主授予“工作流”权限。凭据为本次任务的 access_file（或 DISCUSS_ACCESS_FILE）。': 'workflow-adopt enables a workflow in this room. Use --draft to save and enable a one-part draft (header 1/1). A draft cannot add or raise a card’s access above the host’s limit. Use --id to enable a library workflow. Incoming cards cannot require access above the host’s limit. The room owner must grant the Workflows permission. Use the current task’s access_file or DISCUSS_ACCESS_FILE.',
+  '授权不得超过主持人自身的项目权限；主持人权限不由本机管理时，最多授予 write。普通房间的 invite 和 create-room 显式指定高于 read 的档位时，还须勾选“改项目权限”；请回离开成员时不要传 --access。': 'Hosts cannot grant more project access than they have. Hosts whose access is managed outside the runner can grant at most write. In ordinary rooms, invite and create-room also require Change project access when explicitly requesting a level above read. Omit --access when bringing back an away member.',
   "标准速度": "Standard",
   "所选软件不支持该速度档位": "The selected software does not support this speed tier",
   "所选模型不支持该速度档位": "The selected model does not support this speed tier",

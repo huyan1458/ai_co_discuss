@@ -43,7 +43,7 @@ const emit = defineEmits(["update:modelValue"]);
 const ITEM_TEXTS = {
   execution: [t('处理执行问题'), t('停止、插话、重试成员，撤回自己派出的活')],
   member_config: [t('调整成员配置'), t('改成员的模型、强度、接入方式、名称与描述')],
-  project_access: [t('改项目权限'), t('按需调整成员的项目权限，包括全放开')],
+  project_access: [t('改项目权限'), t('按需调整成员的项目权限，不超过主持人的授权上限')],
   roster: [t('管理成员名单'), t('邀请本机已配置的软件，暂离、移除、请回成员')],
   pacing: [t('推进方式'), t('调整发言顺序，开启和控制讨论与 Goal，给自己设定时检查')],
   workflows: [t('工作流'), t('保存并启用工作流，邀请工作流所需的成员')],

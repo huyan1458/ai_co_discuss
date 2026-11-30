@@ -980,6 +980,7 @@ export function install_workflow_folder(home, id, source) {
 /**
  * Write a checked workflow as files, publishing a complete directory with crash recovery. Replacing an existing entry
  * needs `base.base_revision` (the revision it was read at, refused when the folder changed since) or `base.overwrite`.
+ * `base.replace` allows supplied card skills to replace saved ones without bypassing the revision check.
  */
 export function save_workflow(home, input, validate_card, base = {}) {
   const workflow = validate_workflow(input, validate_card);
@@ -987,9 +988,9 @@ export function save_workflow(home, input, validate_card, base = {}) {
     check_save_base(workflow_directory(home, workflow.id), workflow.id, base);
     const backups = [];
     publish_directory(home, workflow.id, (staging, directory) => {
-      // Folder cards keep their skills as saved; only an explicit overwrite (or a new entry) takes the ones the save carries.
+      // Folder cards keep their skills unless the save explicitly replaces them or creates a new entry.
       // A folder card whose skills are replaced or that the save drops is backed up first.
-      const carry = { folders: card_folders(directory), replace: base.overwrite === true || !existsSync(directory),
+      const carry = { folders: card_folders(directory), replace: base.overwrite === true || base.replace === true || !existsSync(directory),
         backup: (card, folder) => backups.push(backup_card(home, workflow.id, card, folder)) };
       mkdirSync(join(staging, 'experts'), { recursive: true });
       writeFileSync(join(staging, 'SKILL.md'), serialize_markdown(skill_fields(workflow.id, workflow.label, workflow.description, [], workflow), workflow.skill));

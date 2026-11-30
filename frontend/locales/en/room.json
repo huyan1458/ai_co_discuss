@@ -112,7 +112,7 @@
   "调整成员配置": "Adjust member settings",
   "改成员的模型、强度、接入方式、名称与描述": "Change a member's model, effort, client, name and description",
   "改项目权限": "Change project access",
-  "按需调整成员的项目权限，包括全放开": "Adjust a member's project access as needed, including Full",
+  "按需调整成员的项目权限，不超过主持人的授权上限": "Adjust members’ project access as needed, within the host’s grant limit",
   "管理成员名单": "Manage the member list",
   "邀请本机已配置的软件，暂离、移除、请回成员": "Invite software configured on this computer, and send away, remove or bring back members",
   "推进方式": "How work proceeds",

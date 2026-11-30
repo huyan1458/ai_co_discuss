@@ -38,7 +38,7 @@ import { glob_regex, open_project, run_file_tool } from '../runner/adapters/api_
 import { DiscussionService, migrate_platform_ids, migrate_service_home, persisted_env, read_registry, register_room, remove_room_files, service_pid, service_ready, start_service, sweep_service_home, unregister_room } from '../runner/discussion_service.mjs';
 import { host_control, restore_room, room_profiles, save_launch_settings } from '../runner/discussion_launch.mjs';
 import { adapter_of, capabilities_of, deliver_task, execution_details } from '../runner/adapters/index.mjs';
-import { inherited_access, NO_DESKTOP_VARIABLE } from '../runner/adapters/profiles.mjs';
+import { inherited_access, managed_project_access, NO_DESKTOP_VARIABLE, project_access_rank } from '../runner/adapters/profiles.mjs';
 
 test('an ordinary host notice carries the child room and its delegated result', async t => {
   const server = createServer((_request, response) => response.end(JSON.stringify({
@@ -72,6 +72,16 @@ test('a new host takes over the previous host access only as far as its own soft
   assert.equal(take('claude', 'read', 'codex', 'full'), 'read');
   assert.equal(take('claude', 'own', 'claude', 'full'), 'own');
   assert.equal(take('claude', 'read', 'claude', 'own'), 'read');
+});
+
+test('project access ranks runner-managed levels and leaves independent sessions unclassified', () => {
+  assert.deepEqual(['read', 'write', 'auto', 'full', 'own'].map(project_access_rank), [0, 1, 2, 3, -1]);
+  assert.equal(managed_project_access({ adapter: 'codex_cli' }, 'auto'), 'auto');
+  assert.equal(managed_project_access({ adapter: 'api', project_access: 'write' }), 'write');
+  assert.equal(managed_project_access({ adapter: 'claude', project_access: 'own' }), null);
+  assert.equal(managed_project_access({ adapter: 'codex', project_access: 'full' }), null);
+  assert.equal(managed_project_access({ adapter: 'antigravity_cli', session_id: 'session', project_access: 'full' }), null);
+  assert.equal(managed_project_access(undefined, 'full'), null);
 });
 import { read_only_enforced } from '../runner/project_files.mjs';
 import { adopted_fork, claude_api_error, claude_auth_plan, claude_input, claude_lockdown, claude_permissions, claude_exit_error, claude_inbox_ready, claude_rule_path, post_inbox, standalone_claude_env, watch_window_turn } from '../runner/adapters/claude.mjs';

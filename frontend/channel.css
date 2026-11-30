@@ -2269,6 +2269,18 @@ button.file-ref-chip:hover { border-color: color-mix(in srgb, var(--ui-primary) 
 .viewer-container .viewer-toolbar > ul > .viewer-cloud::before { content: "Cloud"; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e6e8ec' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 13v8m-4-4 4-4 4 4'/%3E%3Cpath d='M20 16.6A5 5 0 0 0 18 7h-1.3A8 8 0 1 0 4 15.3'/%3E%3C/svg%3E"); }
 .viewer-container .viewer-toolbar > ul > .viewer-cloud.is-disabled { opacity: .4; cursor: default; }
 @media (hover: hover) { .viewer-container .viewer-toolbar > ul > .viewer-cloud.is-disabled:hover { background: transparent; } }
+/* Manual temporary cloud load action in the image viewer's loading and failed overlays (remote paired devices). */
+.viewer-container .viewer-cloud-load { pointer-events: auto; padding: 6px 14px; border: 1px solid #ffffff26; border-radius: 8px; background: #1e2024eb; color: #e6e8ec; font: inherit; font-size: 13px; line-height: 1.4; cursor: pointer; transition: background-color .12s, border-color .12s; -webkit-tap-highlight-color: transparent; }
+.viewer-container .viewer-cloud-load.is-compact { padding: 4px 10px; font-size: 12px; }
+@media (hover: hover) { .viewer-container .viewer-cloud-load:hover:not(:disabled) { background: #2c2f35f0; border-color: #ffffff40; } }
+.viewer-container .viewer-cloud-load:focus-visible { outline: 2px solid #5865f2; outline-offset: 2px; }
+.viewer-container .viewer-cloud-load:disabled { opacity: .55; cursor: default; }
+@media (pointer: coarse) { .viewer-container .viewer-cloud-load { min-height: 36px; padding: 8px 16px; } .viewer-container .viewer-cloud-load.is-compact { min-height: 30px; padding: 4px 12px; } }
+.viewer-container .viewer-original-bar { align-self: flex-start; display: inline-flex; align-items: center; gap: 10px; margin-top: 8px; padding: 6px 12px; border: 1px solid #ffffff1f; border-radius: 999px; background: #1e2024eb; color: #e6e8ec; font-size: 12px; box-shadow: 0 6px 20px #00000059; -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
+.viewer-container .viewer-failed { align-self: center; display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; color: #e6e8ec; padding: 16px; }
+.viewer-container .viewer-failed p { margin: 0; font-size: 13px; }
+.viewer-container .viewer-failed-actions { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 12px; }
+.viewer-container .viewer-retry { pointer-events: auto; padding: 6px 12px; border: 0; background: transparent; color: #e6e8ec; font: inherit; font-size: 13px; text-decoration: underline; cursor: pointer; }
 
 /* A sending card's images are this browser's own copies, not yet the room's files: nothing to open until it is saved. */
 .channel-sending-message .attachment-image { pointer-events: none; }

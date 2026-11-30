@@ -55,7 +55,7 @@ Select a card on the Workflows page. The canvas opens in the center, and its SKI
 
 ### 5. “Full host control” and workflows
 
-- With “Full host control,” the host can create, edit, and enable workflows, invite required members, interrupt or retry members, change models, adjust a member’s project access as needed (including “Full”, raising it itself when a member hits a permission problem), reorder speakers, withdraw its own assignments, start discussions or Goals, and schedule its own check-ins.
+- With “Full host control,” the host can create, edit, and enable workflows, invite required members, interrupt or retry members, change models, adjust a member’s project access as needed (within the host’s own project access level, or up to “Can write” when the host’s access is managed outside CoDiscuss), reorder speakers, withdraw its own assignments, start discussions or Goals, and schedule its own check-ins.
 - Each of these host actions leaves a dashed line with a crown icon in the message flow where it happened (for example, “Host Claude withdrew the work assigned in #11150”); expand it when it does not fit on one line. Model changes keep their existing system record. Actions you take yourself in the web page are not recorded.
 - Without this setting, workflow items in the composer’s / menu are disabled. The host cannot invite members or enable a workflow. You can invite the members yourself and explain the process to the host.
 - Enabling a new workflow through the composer requires a host that the local service can wake. An API host can read the description and role list for an enabled workflow.

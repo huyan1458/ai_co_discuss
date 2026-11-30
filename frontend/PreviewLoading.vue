@@ -16,6 +16,7 @@ defineProps({ label: { type: String, default: t('正在打开…') }, progress: 
     </div>
     <p>{{ label }}</p>
     <div v-if="progress > 0" class="preview-loading-bar" aria-hidden="true"><span :style="{ width: `${Math.round(progress * 100)}%` }"></span></div>
+    <slot />
   </div>
 </template>
 

@@ -126,7 +126,9 @@ html[data-theme="channel-light"] .markdown-body {
 .attachment-video .attachment-player { aspect-ratio: 16 / 9; max-height: 320px; border-radius: 8px; overflow: hidden; }
 .attachment-media-failed { display: none; padding: 10px 12px; border: 1px dashed currentColor; border-radius: 8px; font-size: 12px; opacity: .7; }
 .attachment-media[data-failed] :is(video-player, audio-player, video, audio) { display: none; }
-.attachment-media[data-failed] .attachment-media-failed { display: block; }
+.attachment-media[data-failed] .attachment-media-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.attachment-media-cloud-load { flex-shrink: 0; padding: 3px 10px; border: 1px solid currentColor; border-radius: 6px; background: none; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
+.attachment-media-cloud-load:disabled { opacity: .55; cursor: default; }
 .attachment-media-name { display: flex; gap: 8px; align-items: baseline; min-width: 0; overflow: hidden; color: inherit; font-size: 12px; opacity: .75; text-decoration: none; white-space: nowrap; text-overflow: ellipsis; }
 .attachment-media-name:hover { text-decoration: underline; text-underline-offset: 3px; }
 .attachment-media-name small { flex-shrink: 0; opacity: .8; }

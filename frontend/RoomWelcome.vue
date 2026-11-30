@@ -6,7 +6,7 @@
  */
 import { computed, inject, nextTick, onBeforeUnmount, ref } from "vue";
 import { ENTER_SENDS } from "./enter-sends.js";
-import { open_attachment_picker, guard_token_edit, snap_caret, step_over_token, token_mirror } from "./attachment-tokens.js";
+import { cancel_token_tap, open_attachment_picker, guard_token_edit, snap_caret, step_over_token, token_mirror, track_token_tap } from "./attachment-tokens.js";
 import { format_voice_time, use_voice_input, use_voice_press } from "./voice-input.js";
 import UTooltip from "@nuxt/ui/components/Tooltip.vue";
 import { t } from "./i18n.js";
@@ -70,7 +70,7 @@ async function start() {
     <div class="room-welcome-hero"><UIcon name="i-lucide-messages-square" /><h2>{{ t("想和 AI 一起做什么？") }}</h2>
       <p v-if="view.launch.projects_restricted">{{ t("说说要做的事，AI 会接手，在这里回复你。") }}</p>
       <p v-else>{{ t("发出第一条消息即新建房间，沿用新建面板的默认设置，由第一位可唤醒的 AI 主持。") }}</p></div>
-    <div class="channel-composer-dock"><div class="channel-composer-column" @dragover="bridge.drop_attachments" @dragleave="bridge.drop_attachments" @drop="bridge.drop_attachments" @paste="bridge.paste_attachments" @keydown.capture="step_over_token($event, view.attachment_drafts)" @beforeinput="guard_token_edit($event, view.attachment_drafts)" @input="drop_unreferenced" @click="snap_caret($event, view.attachment_drafts)" @keyup="snap_caret($event, view.attachment_drafts)" @scroll.capture="sync_mirror">
+    <div class="channel-composer-dock"><div class="channel-composer-column" @dragover="bridge.drop_attachments" @dragleave="bridge.drop_attachments" @drop="bridge.drop_attachments" @paste="bridge.paste_attachments" @pointerdown="track_token_tap($event, view.attachment_drafts)" @focusin="snap_caret($event, view.attachment_drafts)" @focusout="cancel_token_tap" @keydown.capture="step_over_token($event, view.attachment_drafts)" @beforeinput="guard_token_edit($event, view.attachment_drafts)" @input="drop_unreferenced" @click="snap_caret($event, view.attachment_drafts)" @keyup="snap_caret($event, view.attachment_drafts)" @compositionstart="cancel_token_tap" @scroll.capture="sync_mirror">
       <UChatPrompt ref="prompt" v-model="draft" :submit-on-enter="ENTER_SENDS" :enterkeyhint="ENTER_SENDS ? 'send' : 'enter'" :autofocus="ENTER_SENDS" :rows="1" :maxrows="EDITOR_MAX_ROWS" :placeholder="t('描述要一起做的事…')" :aria-label="t('第一条消息')" variant="outline" color="neutral" class="channel-composer" :class="{ 'has-mentions': mirror_html }" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }" @submit="start">
         <template #header>
           <div v-if="view.attachment_drafts.length" class="attachment-drafts">

@@ -336,6 +336,7 @@
   "可写": "Can write",
   "自动": "Automatic",
   "全放开": "Full access",
+  "{name} 已设为主持人，但原主持人 {previous} 的权限由其原会话或应用自行管理，无法自动继承，当前仍为“{level}”": "{name} is now the host and still has {level} access. The previous host, {previous}, gets access from their own session or app, so it can’t be inherited automatically.",
   "托管账号的后台环境无法启用这个软件的沙箱，只能使用全放开": "This software's sandbox can't run in a hosted account's background environment, so only Full access is available",
   "{value1} · 工作目录：{value2}（{value3}） · 项目：{value4}": "{value1} · Working directory: {value2} ({value3}) · Project: {value4}",
   "已保存本机软件配置，后续讨论可复用": "Local software settings saved for future discussions",
@@ -870,5 +871,10 @@
   "包含": "Contains",
   "{files} 个文件，{folders} 个文件夹": "{files} files, {folders} folders",
   "过期时间": "Expires",
-  "来源": "Source"
+  "来源": "Source",
+  "通过云盘加载": "Load via cloud drive",
+  "正在通过云盘加载…": "Loading via cloud drive…",
+  "正在载入原图…": "Loading original image…",
+  "正在通过云盘加载原图…": "Loading original via cloud drive…",
+  "图片保存失败，请重试": "Could not save image. Please try again"
 }

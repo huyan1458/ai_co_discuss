@@ -275,8 +275,11 @@ async function download_current_file() {
   try {
     if (!item.attachment) return await bridge.download_project_file(item.room_id, item.path, item.root ?? 0);
     const link = document.createElement("a");
-    link.href = item.attachment.url || await bridge.attachment_url(item.attachment);
+    link.href = item.loaded_via_cloud
+      ? await bridge.attachment_url(item.attachment, { via_cloud: true, download: true })
+      : (item.attachment.url || item.resolved_url || await bridge.attachment_url(item.attachment));
     link.download = item.attachment.file_name;
+    if (item.loaded_via_cloud) link.rel = "noopener";
     link.click();
   } catch (error) { bridge.notify("error", error.message); }
 }
@@ -296,6 +299,15 @@ const cloud_block = computed(() => {
   cloud_tick.value;
   return bridge.attachment_cloud_block(tab.value?.attachment || null);
 });
+const can_cloud_load_tab = computed(() => Boolean(
+  tab.value?.attachment && !tab.value.archive
+  && document_kind_of(tab.value.path) !== "zip"
+  && bridge.can_cloud_load_attachment?.(tab.value.attachment)
+));
+function load_tab_via_cloud() {
+  if (!tab.value || !can_cloud_load_tab.value || tab.value.loading_cloud) return;
+  load(tab.value, { via_cloud: true });
+}
 // A temporary file's expiry (a message's large attachment), at the end of the head's tools so nothing before it moves.
 const expiry = computed(() => {
   cloud_tick.value;
@@ -362,9 +374,13 @@ function check_speech() {
 }
 
 /** Read one tab's file, discarding answers to its earlier requests; a tab already shown keeps its text meanwhile. */
-async function load(item) {
+async function load(item, { via_cloud = false } = {}) {
   const request = (item.request || 0) + 1;
-  Object.assign(item, { request, loading: true, error: "" });
+  Object.assign(item, { request, loading: true, loading_cloud: via_cloud, error: "", resolved_url: "", loaded_via_cloud: false });
+  if (via_cloud && item.attachment) {
+    item.media = null;
+    item.data = null;
+  }
   const page_read = !item.attachment && /\.html?$/i.test(item.path) ? load_page(item, request) : null;
   try {
     // The tab is already open with its loading animation; an attachment's address (through the relay for the
@@ -386,13 +402,19 @@ async function load(item) {
       }
     }
     // A PDF attachment through the relay is read in pieces as its pages are shown, not whole first.
-    const pdf_range = item.attachment && !item.attachment.url && !item.archive && document_kind_of(item.path) === "pdf" ? bridge.attachment_range_reader(item.attachment) : null;
-    if (item.attachment && !item.attachment.url && !item.archive && !pdf_range) item.attachment.url = await bridge.attachment_url(item.attachment);
-    const relay_fallback = bridge.attachment_relay_fallback(item.attachment, item.attachment?.url);
+    const pdf_range = !via_cloud && item.attachment && !item.attachment.url && !item.archive && document_kind_of(item.path) === "pdf" ? bridge.attachment_range_reader(item.attachment) : null;
+    if (item.attachment && !item.attachment.url && !item.archive && !pdf_range) {
+      const url = await bridge.attachment_url(item.attachment, { via_cloud });
+      if (request !== item.request) return;
+      item.resolved_url = url;
+      if (via_cloud) item.loaded_via_cloud = true;
+    }
+    const url = item.attachment ? (item.attachment.url || item.resolved_url || "") : "";
+    const relay_fallback = bridge.attachment_relay_fallback(item.attachment, url);
     // An Office attachment is read whole by its preview, never decoded as text.
     const binary = media_of(item.path) || document_kind_of(item.path);
     const result = binary ? { text: null, reason: "", size: item.attachment?.size ?? item.metadata?.size, modified_at: item.attachment?.created_at || item.metadata?.modified_at }
-      : item.attachment ? await read_attachment(item.attachment, /\.html?$/i.test(item.path), relay_fallback) : await bridge.read_room_files(item.room_id, item.path, 0, "", item.root || 0);
+      : item.attachment ? await read_attachment({ ...item.attachment, url }, /\.html?$/i.test(item.path), relay_fallback) : await bridge.read_room_files(item.room_id, item.path, 0, "", item.root || 0);
     if (item.request === request) {
       const { page, ...data } = result;
       item.data = data;
@@ -402,11 +424,11 @@ async function load(item) {
     // for Markdown it reads the images the file shows.
     await page_read;
     if (item.request === request && !item.attachment && (media_of(item.path) || document_kind_of(item.path))) await load_media(item, request);
-    if (item.request === request && item.attachment && binary) item.media = { url: item.attachment.url || "", blob: false, relay_fallback, ...(pdf_range ? { range: pdf_range } : {}) };
+    if (item.request === request && item.attachment && binary) item.media = { url, blob: false, relay_fallback, ...(pdf_range ? { range: pdf_range } : {}) };
     if (item.request === request && document_kind_of(item.path) === "prproj" && item.media) await unpack_project(item, request);
   } catch (error) {
     if (item.request === request) item.error = error.message;
-  } finally { if (item.request === request) item.loading = false; }
+  } finally { if (item.request === request) { item.loading = false; item.loading_cloud = false; } }
 }
 
 /** Read referenced images or bundled HTML beside the source file instead of adding another serial round trip. */
@@ -1279,7 +1301,11 @@ onMounted(() => {
   window.addEventListener("message", frame_selection);
   bridge.set_text_preview(open_attachment);
   bridge.set_image_viewer((files, index) => open_image_viewer(files, index, (file) => bridge.attachment_url(file), (file) => bridge.attachment_thumbnail_url(file),
-    { block: (file) => bridge.attachment_cloud_block(file), save: (file) => bridge.save_attachment_to_cloud(file) }));
+    { block: (file) => bridge.attachment_cloud_block(file), save: (file) => bridge.save_attachment_to_cloud(file),
+      can_load: (file) => bridge.can_cloud_load_attachment?.(file),
+      load: (file) => bridge.attachment_url(file, { via_cloud: true }),
+      download: (file) => bridge.attachment_url(file, { via_cloud: true, download: true }),
+      notify: (level, message) => bridge.notify(level, message) }));
   place_float();
   measure_dock();
   window.addEventListener("resize", measure_dock);
@@ -1409,8 +1435,17 @@ onBeforeUnmount(() => {
       <p v-else-if="html_notice && !source" class="project-editor-banner project-resource-notice" :title="html_notice"><UIcon name="i-lucide-info" /><span class="project-editor-banner-text">{{ html_notice }}</span></p>
 
       <div ref="editor_body" class="project-editor-body" :style="{ '--file-font-scale': font_scale }">
-        <PreviewLoading v-if="tab?.loading && !preview" :label="tab?.attachment &amp;&amp; !tab.attachment.url ? t('正在读取附件…') : t('正在读取文件…')" />
-        <div v-else-if="tab?.error && !preview" class="project-editor-state"><UIcon name="i-lucide-circle-alert" /><p>{{ tab.error }}</p><UButton :label="t('重试')" color="neutral" variant="outline" class="pb-action" size="sm" @click="load(tab)" /></div>
+        <PreviewLoading v-if="tab?.loading && !preview" :label="tab?.loading_cloud ? t('正在通过云盘加载…') : tab?.attachment &amp;&amp; !(tab.attachment.url || tab.resolved_url) ? t('正在读取附件…') : t('正在读取文件…')">
+          <UButton v-if="can_cloud_load_tab && !tab?.loaded_via_cloud" :label="t('通过云盘加载')" color="neutral" variant="outline" size="xs" :disabled="tab?.loading_cloud" @click="load_tab_via_cloud" />
+        </PreviewLoading>
+        <div v-else-if="tab?.error && !preview" class="project-editor-state">
+          <UIcon name="i-lucide-circle-alert" />
+          <p>{{ tab.error }}</p>
+          <div class="project-editor-state-actions">
+            <UButton :label="t('重试')" color="neutral" variant="outline" class="pb-action" size="sm" @click="load(tab)" />
+            <UButton v-if="can_cloud_load_tab" :label="t('通过云盘加载')" color="neutral" variant="outline" class="pb-action" size="sm" @click="load_tab_via_cloud" />
+          </div>
+        </div>
         <template v-else-if="media_kind && !source">
           <div v-if="tab.media_error" class="project-editor-state"><UIcon name="i-lucide-circle-alert" /><p>{{ tab.media_error }}</p><UButton :label="t('重试')" color="neutral" variant="outline" class="pb-action" size="sm" @click="load(tab)" /></div>
           <MediaViewer v-else-if="tab.media" :kind="media_kind" :url="tab.media.url" :name="preview_name" :save-original="tab.media.preview ? download_current_file : null" />
@@ -1418,7 +1453,7 @@ onBeforeUnmount(() => {
         </template>
         <template v-else-if="office_kind">
           <div v-if="tab.media_error" class="project-editor-state"><UIcon name="i-lucide-circle-alert" /><p>{{ tab.media_error }}</p><UButton :label="t('重试')" color="neutral" variant="outline" class="pb-action" size="sm" @click="load(tab)" /></div>
-          <OfficeViewer v-else-if="tab.media" :kind="office_kind" :url="tab.media.url" :range="tab.media.range || null" :relay-fallback="tab.media.relay_fallback || null" :scale="font_scale" />
+          <OfficeViewer v-else-if="tab.media" :kind="office_kind" :url="tab.media.url" :range="tab.media.range || null" :relay-fallback="tab.media.relay_fallback || null" :cloud-load="can_cloud_load_tab && (tab.media.range || tab.loaded_via_cloud) ? load_tab_via_cloud : null" :cloud-loading="Boolean(tab.loaded_via_cloud)" :retry="tab.attachment && !tab.archive ? () => load(tab) : null" :scale="font_scale" />
           <PreviewLoading v-else :label="tab.media_progress ? t('正在经电脑读取… {value1}%', { value1: Math.round(tab.media_progress * 100) }) : t('正在打开…')" :progress="tab.media_progress || 0" />
         </template>
         <template v-else-if="document_kind === 'zip'">
@@ -1577,6 +1612,7 @@ onBeforeUnmount(() => {
 .project-editor-state { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; text-align: center; font-size: 13px; color: var(--ui-text-muted); }
 .project-editor-state > span:first-child { width: 28px; height: 28px; color: var(--ui-text-dimmed); }
 .project-editor-state p { margin: 0; max-width: 480px; }
+.project-editor-state-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .project-code { position: relative; display: flex; flex: 1; align-items: flex-start; min-width: 0; overflow: auto; tab-size: 4;
   font: calc(13px * var(--file-font-scale, 1))/calc(20px * var(--file-font-scale, 1)) ui-monospace, "Cascadia Code", Consolas, monospace; }
 .project-code:focus-visible, .project-markdown-scroll:focus-visible { outline: none; }
