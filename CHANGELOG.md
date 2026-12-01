@@ -2,6 +2,14 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.62 (2026-11-30 19:50)
+
+- New: MOSS task and child rooms add "Convert to regular room" in the room menu to clear task badges, unbind the task, and continue using them normally.
+- New: On the local web page, message attachments and the image viewer add "Open locally" and "Show in folder", and file views and attachment tooltips show the real local path.
+- New: Clicking the duration on a member answer card expands "Time by phase" and "Run steps" to show time to first activity and stage breakdown.
+- New: Analytics overview and share cards now show de-duplicated active time alongside total work time, with faster room and analytics loading.
+- Changed: New rooms always keep at least one default template; one-off form edits apply only to that room without overwriting the default template.
+
 ## 0.5.61 (2026-11-30 16:43)
 
 - New: Rooms add "Host strategy" ("Balanced", "Fast", "Thorough", "Save tokens"), plus custom text and "Save as personal strategy" for reuse across rooms and room templates.

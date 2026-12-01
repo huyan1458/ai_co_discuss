@@ -37,6 +37,21 @@ export function inline_visual_height(event, frame_window) {
   return Number.isFinite(height) && height > 0 ? Math.ceil(height) : null;
 }
 
+const VISUAL_INPUT_TYPES = new Set(["wheel", "touchstart", "touchmove", "touchend", "touchcancel", "keydown"]);
+
+/** Accept scroll input forwarded from the current sandbox window so the room transcript treats it as reader input. */
+export function inline_visual_input(event, frame_window) {
+  if (!frame_window || event.source !== frame_window) return null;
+  const input = event.data?.codiscuss_visual_input;
+  if (!input || !VISUAL_INPUT_TYPES.has(input.type)) return null;
+  if (input.type === "wheel") return { type: "wheel", deltaY: Number.isFinite(input.deltaY) ? input.deltaY : 0 };
+  if (input.type === "touchstart" || input.type === "touchmove") {
+    return { type: input.type, y: Number.isFinite(input.y) ? input.y : null };
+  }
+  if (input.type === "keydown") return typeof input.key === "string" ? { type: "keydown", key: input.key } : null;
+  return { type: input.type };
+}
+
 /** Recover the last content height before a preview approaches the viewport. */
 export function remembered_visual_height(file) {
   return inline_visual_heights.get(file.id) ?? DEFAULT_VISUAL_HEIGHT;
@@ -260,6 +275,29 @@ function start_visual_frame(measure, submit) {
     for (const type of ["pointerenter", "pointerleave"]) {
       root.addEventListener(type, () => parent.postMessage({ codiscuss_visual_hover: type === "pointerenter" }, "*"));
     }
+    // Opaque-origin frames do not bubble wheel, touch or key events out to the transcript, so forward unconsumed scroll
+    // inputs to the parent; otherwise room-settle snaps upward scrolls back and reader-scroll tracking misses them.
+    const post_input = (input) => parent.postMessage({ codiscuss_visual_input: input }, "*");
+    addEventListener("wheel", (event) => {
+      if (!event.defaultPrevented) post_input({ type: "wheel", deltaY: event.deltaY });
+    }, { passive: true });
+    addEventListener("touchstart", (event) => {
+      if (!event.defaultPrevented) post_input({ type: "touchstart", y: event.touches?.[0]?.screenY ?? null });
+    }, { passive: true });
+    addEventListener("touchmove", (event) => {
+      if (!event.defaultPrevented && event.touches?.length === 1) post_input({ type: "touchmove", y: event.touches[0].screenY });
+    }, { passive: true });
+    for (const type of ["touchend", "touchcancel"]) {
+      addEventListener(type, () => post_input({ type }), { passive: true });
+    }
+    const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+    addEventListener("keydown", (event) => {
+      if (event.defaultPrevented || !SCROLL_KEYS.has(event.key)) return;
+      const tag = event.target?.tagName;
+      if (event.target?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(tag)
+          || (event.key === " " && ["BUTTON", "A"].includes(tag))) return;
+      post_input({ type: "keydown", key: event.key });
+    });
     addEventListener("DOMContentLoaded", () => {
       new ResizeObserver(request_height).observe(document.body);
       request_height();

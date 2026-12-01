@@ -1,4 +1,7 @@
 {
+  "系统房间不能转为普通房间。": "System rooms cannot be converted to regular rooms.",
+  "只有 MOSS 任务房间或 MOSS 子房间可转为普通房间。": "Only MOSS task rooms or MOSS child rooms can be converted to regular rooms.",
+  "MOSS 子房间只能转为普通房间，不能放回父房间。": "MOSS child rooms can be converted to regular rooms but cannot be nested under their parent.",
   "聊天附件计入 .codiscuss 的 10 GiB 上限，本机存储预算或磁盘安全余量不足。超大文件请改传“项目文件”，或在房间菜单“管理附件”清理旧附件。": "Chat attachments count toward the 10 GiB .codiscuss limit. The local storage budget or disk reserve is insufficient. Use Project Files for very large files, or remove old attachments with Manage Attachments in the room menu.",
   "系统文件夹由程序自动创建。": "System folders are created automatically.",
   "群消息超过三段，请概述后发送": "The group reply exceeds three messages. Summarize it before sending.",
@@ -1128,5 +1131,6 @@
   "临时文件已过期": "This temporary file has expired",
   "已删除": "Deleted",
   "已在回收站，请先还原": "This file is in the recycle bin. Restore it first.",
-  "外部用户在场，保守档下无法按只读档运行，暂停接单：{reason}": "An external user is present; this member cannot run in read-only mode under conservative protection and is paused: {reason}"
+  "外部用户在场，保守档下无法按只读档运行，暂停接单：{reason}": "An external user is present; this member cannot run in read-only mode under conservative protection and is paused: {reason}",
+  "正文提到了 {mentions} 但未指定 --to（或 --detach），这样不会唤醒对方；要派活请补上 --to，仅作文本提及请去掉 @ 符号": "The message mentions {mentions} without --to (or --detach), which will not wake them. Add --to to dispatch, or drop the @ sign for a plain text reference."
 }

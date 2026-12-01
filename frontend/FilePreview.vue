@@ -10,7 +10,7 @@ import PreviewLoading from "./PreviewLoading.vue";
 import ZipViewer from "./ZipViewer.vue";
 import Papa from "papaparse";
 import { gunzip } from "fflate";
-import { ATTACHMENT_TEXT_LIMIT, HTML_SANDBOX, add_excerpt as put_excerpt, crumbs_of, document_kind_of, excerpt_range, file_preview, file_size, file_type, hold_selection, html_document, inner_scroll_follower, media_of, project_markdown_images, modified_time, read_attachment, read_preview_bytes, scrolled_out, subtitle_cues, text_kind_of, text_offset } from "./file-preview.js";
+import { ATTACHMENT_TEXT_LIMIT, HTML_SANDBOX, add_excerpt as put_excerpt, crumbs_of, document_kind_of, excerpt_range, file_preview, file_size, file_type, hold_selection, html_document, inner_scroll_follower, local_file_path, media_of, project_markdown_images, modified_time, read_attachment, read_preview_bytes, scrolled_out, subtitle_cues, text_kind_of, text_offset } from "./file-preview.js";
 import { t } from './i18n.js';
 import { multi_page_notice, open_deploy, sites_state } from "./sites.js";
 import { expiry_of } from "./cloud-drive.js";
@@ -37,9 +37,9 @@ const narrow = ref(narrow_query.matches);
 const track_narrow = (event) => { narrow.value = event.matches; };
 // Below this width the head's one row leaves the tabs no room (a tablet's split pane; user 2026-11-20, #6125): the file's
 // actions move down beside the breadcrumbs, still in sight, and the tabs take the top row up to the window buttons.
-const TIGHT_HEAD_PX = 760;
+const TIGHT_HEAD_PX = 560;
 // Narrower still (a pane dragged to its narrowest), the second row has no room for them either: they fold into "...".
-const FOLDED_HEAD_PX = 520;
+const FOLDED_HEAD_PX = 420;
 const head_element = ref(null), head_width = ref(Infinity);
 const head_watcher = new ResizeObserver(([entry]) => { head_width.value = entry.contentRect.width; });
 const tight_head = computed(() => head_width.value < TIGHT_HEAD_PX);
@@ -93,8 +93,9 @@ const source = computed({ get: () => remote_multi.value || Boolean(tab.value?.so
 // A file opened from a zip names the archive and its folders, as text: they are not folders of the project.
 const preview_crumbs = computed(() => tab.value?.visual ? [{ name: t('交互式可视化'), path: "" }, { name: active_path.value, path: active_path.value }]
   : tab.value?.archive ? active_path.value.split("/").map((name, index, parts) => ({ name, path: parts.slice(0, index + 1).join("/") }))
-  : tab.value?.attachment ? [{ name: t('消息附件'), path: "" }, { name: active_path.value, path: active_path.value }]
-  : crumbs_of(tab.value?.directory || "", active_path.value));
+  : tab.value?.attachment ? (preview_full_path.value ? [{ name: preview_full_path.value, path: "" }]
+    : [{ name: t('消息附件'), path: "" }, { name: active_path.value, path: active_path.value }])
+  : crumbs_of(tab.value?.directory || "", active_path.value, local_open.value));
 const preview_name = computed(() => name_of(active_path.value));
 const preview_type = computed(() => file_type(preview_name.value));
 const format = computed(() => /\.(md|markdown)$/i.test(active_path.value) ? "markdown" : /\.html?$/i.test(active_path.value) ? "html"
@@ -378,18 +379,67 @@ function save_current_to_cloud() {
 // "在本地打开" and "在文件夹中显示", on the administrator's local page only (user 2026-11-30, #17469). They stay in place for
 // every tab, greyed out with the reason for an attachment, an answer's page or a file this computer will not start.
 const local_open = computed(() => Boolean(view.value.launch?.local_open) && bridge.can_open_local());
-const local_block = computed(() => {
+const preview_full_path = computed(() => {
   const item = tab.value;
-  if (!item || item.attachment || item.visual) return t('只有项目里的文件可以在本地打开');
+  if (!local_open.value || !item || item.archive || item.visual) return "";
+  if (item.attachment) return item.attachment.local_path || "";
+  const directory = item.directory || "";
+  if (!/^(?:[a-z]:[\\/]|[\\/])/i.test(directory)) return "";
+  return local_file_path(directory, item.path);
+});
+function attachment_expired(file) {
+  const expires = Date.parse(file?.expires_at || "");
+  return Number.isFinite(expires) && expires <= Date.now();
+}
+const local_block = computed(() => {
+  cloud_tick.value;
+  const item = tab.value;
+  if (!item || item.visual || item.archive || item.attachment?.cloud_preview || item.attachment?.cleared_at || attachment_expired(item.attachment)) return t('只有本机文件可以在本地打开');
+  if (item.local_open_pending) return t('正在打开…');
   return "";
 });
 const local_open_block = computed(() => local_block.value || (bridge.is_local_open_blocked(name_of(tab.value.path)) ? t('可执行文件不能直接打开，请在文件夹中查看') : ""));
 async function open_local(action) {
   const item = tab.value;
-  if (local_block.value) return;
-  try { await bridge.open_project_local(item.room_id, { path: item.path, root: item.root ?? 0, action }); }
+  if (!local_open.value || local_block.value || attachment_expired(item?.attachment) || action === "open" && local_open_block.value) return;
+  item.local_open_pending = true;
+  try {
+    if (item.attachment) {
+      const answer = await bridge.open_attachment_local(item.room_id, item.attachment.id, action);
+      if (answer.path) item.attachment.local_path = answer.path;
+    } else await bridge.open_project_local(item.room_id, { path: item.path, root: item.root ?? 0, action });
+  }
   catch (error) { bridge.notify("error", error.message); }
+  finally { item.local_open_pending = false; }
 }
+
+// Desktop head keeps only the current format's primary controls (when applicable) plus fixed high-frequency file actions;
+// secondary and view-preference controls live in the "..." menu so irrelevant icons never sit permanently greyed out (user 2026-11-30, #19231/#19249).
+const has_primary_view_action = computed(() => Boolean(can_render.value || can_edit.value || can_open_html.value || (can_read.value && reader.state.reading)));
+const desktop_more_menu = computed(() => {
+  const keep_open = (action) => (event) => { event.preventDefault(); action(); };
+  const groups = [];
+  const view_items = [];
+  if (can_scale.value) view_items.push(
+    { label: t('缩小字号'), icon: "i-lucide-a-arrow-down", disabled: font_scale.value <= FONT_SCALE_MIN, onSelect: keep_open(() => change_font_scale(-1)) },
+    { label: t('放大字号'), icon: "i-lucide-a-arrow-up", disabled: font_scale.value >= FONT_SCALE_MAX, onSelect: keep_open(() => change_font_scale(1)) },
+    { label: t('恢复默认字号（当前 {value1}%）', { value1: Math.round(font_scale.value * 100) }), icon: "i-lucide-rotate-ccw", disabled: font_scale.value === 1, onSelect: keep_open(() => change_font_scale(0)) },
+  );
+  if (showing_source.value) view_items.push({ label: wrap.value ? t('关闭自动换行') : t('自动换行'), icon: "i-lucide-wrap-text", onSelect: keep_open(() => { wrap.value = !wrap.value; }) });
+  if (can_read.value) view_items.push(reader.state.reading
+    ? { label: t('停止朗读'), icon: "i-lucide-square", onSelect: () => reader.stop() }
+    : { label: t('朗读'), icon: "i-lucide-volume-2", onSelect: () => read_file() });
+  if (view_items.length) groups.push(view_items);
+  const secondary = [];
+  if (tab.value?.media?.preview) secondary.push({ label: t("查看原图"), icon: tab.value.loading_original ? "i-lucide-loader-circle" : "i-lucide-image", disabled: tab.value.loading_original, onSelect: show_original });
+  if (local_open.value) secondary.push({ label: t("在文件夹中显示"), icon: "i-lucide-folder-open", disabled: Boolean(local_block.value),
+    description: local_block.value || undefined, onSelect: () => open_local("reveal") });
+  if (cloud_block.value !== null) secondary.push({ label: t("转存到云盘"), icon: "i-lucide-cloud-upload", disabled: Boolean(cloud_block.value),
+    description: cloud_block.value || undefined, onSelect: save_current_to_cloud });
+  if (secondary.length) groups.push(secondary);
+  return groups;
+});
+const active_more_menu = computed(() => folded_actions.value ? file_menu.value : desktop_more_menu.value);
 
 /** Phones fold the file's actions into the head's "..." menu; font steps keep it open so taps can repeat. */
 const file_menu = computed(() => {
@@ -402,13 +452,16 @@ const file_menu = computed(() => {
   ]);
   const rest = [];
   if (tab.value?.media?.preview) rest.push({ label: t("查看原图"), icon: tab.value.loading_original ? "i-lucide-loader-circle" : "i-lucide-image", disabled: tab.value.loading_original, onSelect: show_original });
-  if (cloud_block.value !== null) rest.push({ label: t("转存到云盘"), icon: "i-lucide-cloud-upload", disabled: Boolean(cloud_block.value), onSelect: save_current_to_cloud });
+  if (cloud_block.value !== null) rest.push({ label: t("转存到云盘"), icon: "i-lucide-cloud-upload", disabled: Boolean(cloud_block.value),
+    description: cloud_block.value || undefined, onSelect: save_current_to_cloud });
   if (expiry.value) rest.push({ label: expiry.value.text, icon: "i-lucide-clock", disabled: true });
   if (tab.value) rest.push({ label: t("下载"), icon: "i-lucide-download", disabled: Boolean(download_block.value),
     description: download_block.value || undefined, onSelect: download_current_file });
   if (local_open.value) rest.push(
-    { label: t("在本地打开"), icon: "i-lucide-monitor", disabled: Boolean(local_open_block.value), onSelect: () => open_local("open") },
-    { label: t("在文件夹中显示"), icon: "i-lucide-folder-open", disabled: Boolean(local_block.value), onSelect: () => open_local("reveal") });
+    { label: t("在本地打开"), icon: "i-lucide-monitor", disabled: Boolean(local_open_block.value),
+      description: local_open_block.value || undefined, onSelect: () => open_local("open") },
+    { label: t("在文件夹中显示"), icon: "i-lucide-folder-open", disabled: Boolean(local_block.value),
+      description: local_block.value || undefined, onSelect: () => open_local("reveal") });
   if (showing_source.value) rest.push({ label: wrap.value ? t('关闭自动换行') : t('自动换行'), icon: "i-lucide-wrap-text", onSelect: () => { wrap.value = !wrap.value; } });
   if (can_edit.value) rest.push({ label: t('编辑'), icon: "i-lucide-pencil", disabled: tab.value.starting_edit, onSelect: () => start_edit() });
   if (can_read.value) rest.push(reader.state.reading ? { label: t('停止朗读'), icon: "i-lucide-square", onSelect: () => reader.stop() } : { label: t('朗读'), icon: "i-lucide-volume-2", onSelect: () => read_file() });
@@ -1373,6 +1426,9 @@ onMounted(() => {
       can_load: bridge.can_cloud_open_attachment, hint_ms: bridge.cloud_load_hint_ms, is_external: bridge.attachment_url_is_external,
       load: (file) => bridge.attachment_url(file, { via_cloud: true }),
       download: bridge.attachment_preview_download_url,
+      local_open: (file, action) => bridge.open_attachment_local(file.room_id, file.id, action),
+      can_open_local: (file) => local_open.value && Boolean(file.room_id && file.id && !file.cloud_preview && !file.cleared_at && !attachment_expired(file)),
+      local_open_blocked: (file) => bridge.is_local_open_blocked(file.file_name),
       notify: (level, message) => bridge.notify(level, message) }));
   place_float();
   measure_dock();
@@ -1437,60 +1493,43 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="!folded_actions" class="project-editor-file-actions">
-          <div class="project-editor-font" role="group" :aria-label="t('字号')" :title="can_scale ? undefined : t('当前预览方式不支持此操作')">
-            <button type="button" :title="t('缩小字号')" :aria-label="t('缩小字号')" :disabled="!can_scale || font_scale <= FONT_SCALE_MIN" @click="change_font_scale(-1)"><UIcon name="i-lucide-a-arrow-down" /></button>
-            <button type="button" class="project-editor-font-value" :title="t('恢复默认字号')" :aria-label="t('恢复默认字号')" :disabled="!can_scale" @click="change_font_scale(0)">{{ Math.round(font_scale * 100) }}%</button>
-            <button type="button" :title="t('放大字号')" :aria-label="t('放大字号')" :disabled="!can_scale || font_scale >= FONT_SCALE_MAX" @click="change_font_scale(1)"><UIcon name="i-lucide-a-arrow-up" /></button>
-          </div>
-          <span class="project-editor-tool" :title="tab?.media?.preview ? undefined : t('当前预览方式不支持此操作')">
-            <UButton icon="i-lucide-image" color="neutral" variant="ghost" size="sm" :title="t('查看原图')" :aria-label="t('查看原图')" :loading="tab?.loading_original" :disabled="!tab?.media?.preview || tab.loading_original" @click="show_original" />
+          <span v-if="can_edit" class="project-editor-tool">
+            <UButton icon="i-lucide-pencil" color="neutral" variant="ghost" size="sm" :title="t('编辑')" :aria-label="t('编辑此文件')" :loading="tab?.starting_edit" :disabled="tab?.starting_edit" @click="start_edit" />
           </span>
-          <span v-if="cloud_block !== null" class="project-editor-tool" :title="cloud_block || undefined">
-            <UButton icon="i-lucide-cloud-upload" color="neutral" variant="ghost" size="sm" :title="cloud_block ? undefined : t('转存到云盘')" :aria-label="t('转存到云盘')" :disabled="Boolean(cloud_block)" @click="save_current_to_cloud" />
+          <span v-if="can_open_html" class="project-editor-tool">
+            <UButton icon="i-lucide-external-link" color="neutral" variant="ghost" size="sm" :title="t('在新标签页打开')" :aria-label="t('在新标签页打开')" @click="open_html_tab" />
+          </span>
+          <span v-if="can_read && reader.state.reading" class="project-editor-tool">
+            <UButton icon="i-lucide-square" color="neutral" variant="soft" size="sm" :title="t('停止朗读')" :aria-label="t('停止朗读')" @click="reader.stop()" />
+          </span>
+          <div v-if="can_render" class="project-editor-modes" role="group" :aria-label="t('显示方式')">
+            <button type="button" :aria-pressed="!source" :title="t('预览')" @click="source = false"><UIcon name="i-lucide-eye" class="project-mode-icon" /><span>{{ t('预览') }}</span></button>
+            <button type="button" :aria-pressed="source" :title="t('源码')" @click="source = true"><UIcon name="i-lucide-code-xml" class="project-mode-icon" /><span>{{ t('源码') }}</span></button>
+          </div>
+          <span v-if="has_primary_view_action" class="project-editor-sep" aria-hidden="true"></span>
+          <span v-if="expiry" class="project-editor-expiry" :class="`is-${expiry.tone}`" :title="tab.attachment.expires_at"><UIcon name="i-lucide-clock" />{{ expiry.text }}</span>
+          <span v-if="local_open" class="project-editor-tool" :title="local_open_block || undefined">
+            <UButton icon="i-lucide-monitor" color="neutral" variant="ghost" size="sm" :title="local_open_block ? undefined : t('在本地打开')" :aria-label="t('在本地打开')" :disabled="Boolean(local_open_block)" @click="open_local('open')" />
           </span>
           <span class="project-editor-tool" :title="download_block || undefined">
             <UButton icon="i-lucide-download" color="neutral" variant="ghost" size="sm" :title="download_block ? undefined : t('下载')" :aria-label="t('下载')" :aria-description="download_block || undefined" :disabled="!tab || Boolean(download_block)" @click="download_current_file" />
           </span>
-          <span v-if="local_open" class="project-editor-tool" :title="local_open_block || undefined">
-            <UButton icon="i-lucide-monitor" color="neutral" variant="ghost" size="sm" :title="local_open_block ? undefined : t('在本地打开')" :aria-label="t('在本地打开')" :disabled="Boolean(local_open_block)" @click="open_local('open')" />
-          </span>
-          <span v-if="local_open" class="project-editor-tool" :title="local_block || undefined">
-            <UButton icon="i-lucide-folder-open" color="neutral" variant="ghost" size="sm" :title="local_block ? undefined : t('在文件夹中显示')" :aria-label="t('在文件夹中显示')" :disabled="Boolean(local_block)" @click="open_local('reveal')" />
-          </span>
-          <span class="project-editor-tool" :title="can_edit ? undefined : t('当前预览方式不支持此操作')">
-            <UButton icon="i-lucide-pencil" color="neutral" variant="ghost" size="sm" :title="t('编辑')" :aria-label="t('编辑此文件')" :loading="tab?.starting_edit" :disabled="!can_edit || tab?.starting_edit" @click="start_edit" />
-          </span>
-          <span class="project-editor-tool" :title="showing_source ? undefined : t('当前预览方式不支持此操作')">
-            <UButton icon="i-lucide-wrap-text" color="neutral" :variant="wrap ? 'soft' : 'ghost'" size="sm" :aria-pressed="wrap" :disabled="!showing_source"
-              :title="wrap ? t('关闭自动换行') : t('自动换行')" :aria-label="t('自动换行')" @click="wrap = !wrap" />
-          </span>
-          <span class="project-editor-tool" :title="can_read ? undefined : t('当前预览方式不支持此操作')">
-            <UButton :icon="reader.state.reading ? 'i-lucide-square' : 'i-lucide-volume-2'" color="neutral" variant="ghost" size="sm" :disabled="!can_read"
-              :title="reader.state.reading ? t('停止朗读') : t('朗读')" :aria-label="reader.state.reading ? t('停止朗读') : t('从头朗读此文件')" @click="reader.state.reading ? reader.stop() : read_file()" />
-          </span>
-          <span class="project-editor-tool" :title="can_open_html ? undefined : t('当前预览方式不支持此操作')">
-            <UButton icon="i-lucide-external-link" color="neutral" variant="ghost" size="sm" :disabled="!can_open_html" :title="t('在新标签页打开')" :aria-label="t('在新标签页打开')" @click="open_html_tab" />
-          </span>
-          <div class="project-editor-modes" role="group" :aria-label="t('显示方式')" :title="can_render ? undefined : t('当前预览方式不支持此操作')">
-            <button type="button" :disabled="!can_render" :aria-pressed="!source" :title="t('预览')" @click="source = false"><UIcon name="i-lucide-eye" class="project-mode-icon" /><span>{{ t('预览') }}</span></button>
-            <button type="button" :disabled="!can_render" :aria-pressed="source" :title="t('源码')" @click="source = true"><UIcon name="i-lucide-code-xml" class="project-mode-icon" /><span>{{ t('源码') }}</span></button>
-          </div>
-          <span v-if="expiry" class="project-editor-expiry" :class="`is-${expiry.tone}`" :title="tab.attachment.expires_at"><UIcon name="i-lucide-clock" />{{ expiry.text }}</span>
         </div>
         <div class="project-editor-window-actions">
-          <span v-if="folded_actions" class="project-editor-tool" :title="file_menu.length ? undefined : t('当前预览方式不支持此操作')">
-            <UDropdownMenu :items="file_menu" :disabled="!file_menu.length" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }"><UButton icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="sm" :aria-label="t('文件操作')" :title="t('字号、朗读、显示方式')" :disabled="!file_menu.length" :loading="tab?.starting_edit || tab?.loading_original" /></UDropdownMenu>
+          <span class="project-editor-tool" :title="active_more_menu.length ? t('更多操作') : t('当前预览方式不支持此操作')">
+            <UDropdownMenu :items="active_more_menu" :disabled="!active_more_menu.length" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }"><UButton icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="sm" :aria-label="t('更多操作')" :title="active_more_menu.length ? t('更多操作') : t('当前预览方式不支持此操作')" :disabled="!active_more_menu.length" :loading="folded_actions ? (tab?.starting_edit || tab?.loading_original) : Boolean(tab?.loading_original)" /></UDropdownMenu>
           </span>
+          <span v-if="!narrow" class="project-editor-sep" aria-hidden="true"></span>
           <UButton v-if="can_dock" :icon="docked ? 'i-lucide-picture-in-picture-2' : 'i-lucide-panel-right'" color="neutral" variant="ghost" size="sm" :title="docked ? t('切换为悬浮窗口') : t('切换为右侧分屏')" :aria-label="docked ? t('切换为悬浮窗口') : t('切换为右侧分屏')" @click="toggle_dock" />
           <UButton :icon="narrow ? 'i-lucide-chevron-down' : 'i-lucide-minus'" color="neutral" variant="ghost" size="sm" :title="t('收起到屏幕边缘（手机上也可下拉收起）')" :aria-label="t('收起预览')" @click="fold" />
           <UButton v-if="!narrow" icon="i-lucide-x" color="neutral" variant="ghost" size="sm" :title="shown_tabs.length > 1 ? t('关闭全部文件') : t('关闭预览')" :aria-label="shown_tabs.length > 1 ? t('关闭全部文件') : t('关闭预览')" @click="close_all" />
         </div>
-        <nav ref="crumbs_nav" class="project-editor-breadcrumbs" :aria-label="t('文件位置')">
+        <nav ref="crumbs_nav" class="project-editor-breadcrumbs" :title="preview_full_path || undefined" :aria-label="t('文件位置')">
           <template v-for="(part, index) in preview_crumbs" :key="part.path">
             <UIcon v-if="index" name="i-lucide-chevron-right" class="project-crumb-separator" />
             <span v-if="index < preview_crumbs.length - 1 && themed_html">{{ part.name }}</span>
             <button v-else-if="index < preview_crumbs.length - 1" type="button" :title="t('在列表中打开此文件夹')" @click="reveal_folder(part.path)">{{ part.name }}</button>
-            <span v-else class="project-crumb-file"><UIcon :name="preview_type[1]" class="project-file-icon" :class="preview_type[2]" />{{ part.name }}</span>
+            <span v-else :class="{ 'project-crumb-file': !(tab?.attachment && preview_full_path) }"><UIcon :name="preview_type[1]" class="project-file-icon" :class="preview_type[2]" />{{ part.name }}</span>
           </template>
         </nav>
       </div>
@@ -1656,23 +1695,18 @@ onBeforeUnmount(() => {
 .project-editor-tab-close > span { width: 14px; height: 14px; }
 .project-editor-tab:is(.is-active, :hover, :focus-within) .project-editor-tab-close { opacity: 1; }
 .project-editor-tab-close:hover { background: var(--ui-bg-accented); color: var(--ui-text); }
-.project-editor-file-actions, .project-editor-window-actions { display: flex; align-items: center; gap: 6px; }
+.project-editor-file-actions, .project-editor-window-actions { display: flex; align-items: center; gap: 4px; }
 .project-editor-tool { display: inline-flex; flex-shrink: 0; }
+.project-editor-sep { width: 1px; height: 16px; margin: 0 2px; background: var(--ui-border); flex-shrink: 0; }
 .project-editor-file-actions { grid-area: file; padding-left: 6px; border-left: 1px solid var(--ui-border); }
 .project-editor-file-actions:empty { display: none; }
 .project-editor-window-actions { grid-area: window; padding: 0 6px; }
 .project-editor-file-actions:empty + .project-editor-window-actions { border-left: 1px solid var(--ui-border); }
 .project-editor-modes { display: flex; padding: 2px; border-radius: 6px; background: var(--ui-bg-accented); }
-.project-editor-expiry { display: inline-flex; flex-shrink: 0; gap: 4px; align-items: center; margin-left: 6px; color: var(--ui-text-dimmed); font-size: 12px; white-space: nowrap; }
+.project-editor-expiry { display: inline-flex; flex-shrink: 0; gap: 4px; align-items: center; margin-right: 4px; color: var(--ui-text-dimmed); font-size: 12px; white-space: nowrap; }
 .project-editor-expiry.is-today { color: var(--ui-warning); }
 .project-editor-modes button { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 4px; font-size: 12px; color: var(--ui-text-muted); cursor: pointer; }
 .project-mode-icon { flex-shrink: 0; width: 14px; height: 14px; }
-.project-editor-font { display: flex; align-items: center; }
-.project-editor-font button { display: grid; place-items: center; height: 28px; min-width: 26px; padding: 0 4px; border-radius: 5px; font-size: 11.5px; color: var(--ui-text-muted); cursor: pointer; font-variant-numeric: tabular-nums; }
-.project-editor-font button > span { width: 16px; height: 16px; }
-.project-editor-font button:hover:not(:disabled) { background: var(--ui-bg-accented); color: var(--ui-text); }
-.project-editor-font button:disabled { opacity: .4; cursor: default; }
-.project-editor-font-value { min-width: 40px !important; }
 .project-editor-modes button:hover { color: var(--ui-text); }
 .project-editor-modes button:disabled { opacity: .45; cursor: default; }
 .project-editor-modes button[aria-pressed="true"] { background: var(--ui-bg); color: var(--ui-text-highlighted); box-shadow: 0 1px 2px #0000003d; }
@@ -1790,7 +1824,6 @@ onBeforeUnmount(() => {
   .project-editor-head :is(.project-editor-file-actions, .project-editor-window-actions) > button,
   .project-editor-tool > button { width: 40px; height: 40px; padding: 0; }
   .project-editor-modes button { height: 36px; padding: 0 12px; }
-  .project-editor-font button { height: 40px; min-width: 36px; }
   .project-editor-tab-close { width: 28px; height: 28px; opacity: 1; }
 }
 </style>

@@ -27,7 +27,9 @@ Python 3.10+ with no third-party dependencies. For long-running deployments, add
 
 **Administrator** — when bound to `127.0.0.1`, every visitor is the administrator. On other addresses, register from the bottom-left corner on first visit with the setup token (`DISCUSS_ADMIN_SETUP_KEY`, or a random token printed to the startup log). Once logged in as the administrator, you can speak and manage any room as the user from other devices such as a tablet or phone. If you forget the password, run `python server.py --reset-admin` and register again.
 
-**Backup** — attachments are stored next to the database in `<database file>.attachments/`. Stop writes, then back up the database and the attachment directory together.
+**Offline backup** — gracefully stop every service using the database and wait for it to exit. Verify that SQLite has checkpointed the WAL into the main file (`<database file>-wal` is gone or empty), then copy the main file and its sibling `<database file>.attachments/` directory together. Pausing writes is not enough because idle site connections can still hold the WAL open. If the WAL is still nonempty, do not delete it or copy the main file alone. Stop all services and wait for them to release their file handles before replacing or deleting the database file.
+
+**Online backup** — use the [SQLite Online Backup API](https://www.sqlite.org/backup.html) to take a database snapshot and coordinate a matching snapshot of the attachment directory. For example, pause operations that add, delete, or modify attachments while taking both snapshots so the database records and files match.
 
 ## Docker
 

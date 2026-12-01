@@ -115,7 +115,7 @@
   "没有工作流运行": "No workflow runs",
   "哪里卡住了": "Where things get stuck",
   "{count} / {total} 个已结束任务": "{count} / {total} finished tasks",
-  "问题清单、并行峰值、文件夹、成员、工作流只含现存房间": "Issues, peak concurrency, folders, members and workflows cover existing rooms only",
+  "问题清单、实际运行、并行峰值、文件夹、成员、工作流只含现存房间": "Issues, active time, peak concurrency, folders, members and workflows cover existing rooms only",
   "结果": "Outcome",
   "完成": "Completed",
   "失败": "Failed",
@@ -301,5 +301,12 @@
   "查看调度样本": "Show scheduling examples",
   "退回、差评或撤停": "Fallbacks, downvotes or stops",
   "这一组没有问题样本。": "No issue examples for this group.",
-  "{duration} 秒": "{duration}s"
+  "{duration} 秒": "{duration}s",
+  "实际运行 {duration}": "Active time {duration}",
+  "实际运行 {duration} · 最多 {count} 位 AI 专家同时在跑": "Active {duration} · Up to {count} AI experts running at once",
+  "近 24 小时，AI 替你推进了 {tasks} 个任务，累计工作 {hours}（实际运行 {active}），最多 {experts} 位专家同时在跑。": "In the last 24 hours, AI moved {tasks} tasks forward, worked {hours} in total ({active} active), with up to {experts} experts running at once.",
+  "这 7 天，AI 替你推进了 {tasks} 个任务，累计工作 {hours}（实际运行 {active}），最多 {experts} 位专家同时在跑。": "In the last 7 days, AI moved {tasks} tasks forward, worked {hours} in total ({active} active), with up to {experts} experts running at once.",
+  "这 30 天，AI 替你推进了 {tasks} 个任务，累计工作 {hours}（实际运行 {active}），最多 {experts} 位专家同时在跑。": "In the last 30 days, AI moved {tasks} tasks forward, worked {hours} in total ({active} active), with up to {experts} experts running at once.",
+  "至今，AI 替你推进了 {tasks} 个任务，累计工作 {hours}（实际运行 {active}），最多 {experts} 位专家同时在跑。": "So far, AI has moved {tasks} tasks forward, worked {hours} in total ({active} active), with up to {experts} experts running at once.",
+  "{dates}，AI 替你推进了 {tasks} 个任务，累计工作 {hours}（实际运行 {active}），最多 {experts} 位专家同时在跑。": "{dates}: AI moved {tasks} tasks forward, worked {hours} in total ({active} active), with up to {experts} experts running at once."
 }

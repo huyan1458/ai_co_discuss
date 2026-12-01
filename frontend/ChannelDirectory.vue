@@ -46,10 +46,32 @@ const { page_open: invited_open } = use_invited_rooms();
 const { page_open: analytics_open } = use_analytics_page();
 const middle_page = computed(() => workflow_library_open.value || invited_open.value || analytics_open.value || props.stewardSetup);
 const project_rooms = computed(() => view.value.rooms.filter((room) => !room.system_kind));
+// The read sequence confirms optimistic read marks, but on its own it changes nothing in a row.
+function room_memo_key({ _read_seq, ...room }) {
+  return JSON.stringify(room);
+}
 // Rooms MOSS opened are children of its own room, which the directory never lists: they stand at the top level
 // (their parent is not among the rows) and carry MOSS's small picture instead (#15330).
-const moss_rooms = computed(() => new Set(view.value.rooms.filter((room) => room.system_kind === "steward").map((room) => room.id)));
-const by_moss = (room) => moss_rooms.value.has(room.parent_room_id);
+const moss_rooms = computed(() => new Set(view.value.rooms.filter((room) =>
+  ["steward", "steward_private", "steward_group"].includes(room.system_kind)).map((room) => room.id)));
+const by_moss = (room) => !room.detached && moss_rooms.value.has(room.parent_room_id);
+const convert_target = ref(null);
+const convert_open = computed({
+  get: () => Boolean(convert_target.value),
+  set: open => { if (!open) convert_target.value = null; },
+});
+
+/** Confirm a task binding removal, but convert an ordinary MOSS project without an extra step. */
+function convert_room(room) {
+  if (room.preset === "task") convert_target.value = room;
+  else act("manage_channel", { id: room.id, action: "convert" });
+}
+
+function confirm_convert_room() {
+  const room = convert_target.value;
+  convert_target.value = null;
+  if (room) act("manage_channel", { id: room.id, action: "convert" });
+}
 const rooms = computed(() => project_rooms.value.filter((room) => !room.archived));
 const is_waiting = (room) => room.waiting_user_since > 0 && !wait_ended(room);
 const waiting_count = computed(() => rooms.value.filter(is_waiting).length);
@@ -485,7 +507,8 @@ function folder_head(folder, index) {
   const head = { items, collapsed: !folder_open(folder.id), active: view.value.room?.folder_id === folder.id,
     creating: view.value.directory_pending.includes("create-room"), lamp: folder_open(folder.id) ? null : hidden_lamp(top_rooms(folder)),
     waiting: folder_open(folder.id) ? 0 : folder.rooms.filter(is_waiting).length };
-  head.key = JSON.stringify([folder, head.collapsed, head.active, head.creating, head.lamp, head.waiting, items.map((group) => group.map((item) => [item.label, item.disabled]))]);
+  head.key = JSON.stringify([folder, head.collapsed, head.active, head.creating, head.lamp, head.waiting, items.map((group) => group.map((item) => [item.label, item.disabled]))],
+    (key, value) => key === "_read_seq" ? undefined : value);
   return head;
 }
 // Folders stay as the user left them. Opening a room whose folder is closed opens that folder once; nothing is ever
@@ -649,10 +672,9 @@ function actions(room) {
   const state = row_attention(room)?.kind;
   const unread = is_unread(room);
   const waiting = WAITING_KINDS.has(state);
-  const unread_tree = children.value.has(room.id)
-    ? with_descendants(room).filter(item => ["new", "failed", "quota"].includes(row_attention(item)?.kind)) : [];
+  const unread_tree = unread_descendants(room);
   return [[
-    ...(unread_tree.length ? [{ label: t("标为已读（含子房间）"), icon: "i-lucide-check-check", onSelect: () => unread_tree.forEach(item => mark_read(bridge, item, true)) }] : []),
+    ...(unread_tree.length ? [{ label: t("标为已读（含子房间）"), icon: "i-lucide-check-check", onSelect: () => unread_descendants(room).forEach(item => mark_read(bridge, item, true)) }] : []),
     ...(unread || ["new", "failed", "quota"].includes(state) || waiting ? [{ label: t("标为已读"), icon: "i-lucide-check-check", onSelect: () => mark_read(bridge, room, true, waiting) }] : []),
     ...(!unread && state !== "new" && !waiting && room.latest_id ? [{ label: t("标为未读"), icon: "i-lucide-mail", onSelect: () => mark_unread(bridge, room) }] : []),
     { label: t("重命名"), icon: "i-lucide-pencil", disabled: !can_rename(room), onSelect: () => start_rename(room) },
@@ -668,7 +690,8 @@ function actions(room) {
       { label: t("移出文件夹"), icon: "i-lucide-folder-minus", disabled: !room.folder_id, onSelect: () => act("manage_channel", { id: room.id, action: "folder", folder_id: null }) },
       ...(view.value.folders || []).map((folder) => ({ label: folder.display_name || folder.name, icon: "i-lucide-folder", disabled: folder.pending || room.folder_id === folder.id, onSelect: () => act("manage_channel", { id: room.id, action: "folder", folder_id: folder.id }) })),
     ] },
-    ...(room.parent_room_id && !moss_rooms.value.has(room.parent_room_id) ? [room.detached
+    ...(room.preset === "task" || by_moss(room) ? [{ label: t("转为普通房间"), icon: "i-lucide-corner-up-left", onSelect: () => convert_room(room) }] : []),
+    ...(room.parent_room_id && !moss_rooms.value.has(room.parent_room_id) && room.preset !== "task" ? [room.detached
       ? { label: t("放回父房间"), icon: "i-lucide-corner-down-right", onSelect: () => act("manage_channel", { id: room.id, action: "detach", detached: false }) }
       : { label: t("设为独立房间"), icon: "i-lucide-corner-up-left", onSelect: () => act("manage_channel", { id: room.id, action: "detach", detached: true }) }] : []),
     ...(room.archive_after_days && !room.archived ? [{ label: room.pinned ? t("保留房间") : t("保留房间（{count} 小时后存档）", { count: archive_hours(room) }), icon: "i-lucide-hourglass", onSelect: () => act("manage_channel", { id: room.id, action: "auto-archive", days: 0 }) }] : []),
@@ -677,6 +700,12 @@ function actions(room) {
     { label: room.archived ? t("恢复房间") : t("存档房间"), icon: room.archived ? "i-lucide-archive-restore" : "i-lucide-archive", disabled: view.value.archive_pending.includes(room.id) || (!room.archived && room.pinned), onSelect: () => emit("manage", { room, action: room.archived ? "restore" : "archive" }) },
     { label: t("销毁房间"), icon: "i-lucide-flame", color: "error", disabled: view.value.directory_pending.includes(`rename:${room.id}`) || room.pinned, onSelect: () => emit("manage", { room, action: "delete" }) },
   ]];
+}
+
+function unread_descendants(room) {
+  if (!children.value.has(room.id)) return [];
+  const current = project_rooms.value.find(item => item.id === room.id) || room;
+  return with_descendants(current).filter(item => ["new", "failed", "quota"].includes(row_attention(item)?.kind));
 }
 
 </script>
@@ -726,7 +755,7 @@ function actions(room) {
       <template v-for="entry in directory_rows(folder)" :key="entry.key">
       <button v-if="entry.toggle" type="button" class="channel-room-more" :style="{ marginInlineStart: `calc(${entry.depth} * var(--channel-nav-text, 13px))` }" @click="toggle_child_list(entry.parent_id)">{{ entry.label }}<small v-if="entry.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: entry.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: entry.waiting }) }}</span><span aria-hidden="true">{{ entry.waiting }}</span></small><small v-if="entry.lamp" class="channel-room-time channel-room-attention" :data-attention="entry.lamp.kind" :data-running="entry.lamp.running || undefined" :title="entry.lamp.label"><span class="sr-only">{{ entry.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small></button>
       <template v-else>
-      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in [entry]" :key="room.id" :deps="[JSON.stringify(room), index, count, depth, expanded, label, highlight, rollup?.kind, rollup?.running, row_attention(room)?.kind, row_attention(room)?.running, is_unread(room), by_moss(room), row_state, room_time(room), Boolean(share_link(room)), renaming_id === room.id]">
+      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in [entry]" :key="room.id" :deps="[room_memo_key(room), index, count, depth, expanded, label, highlight, rollup?.kind, rollup?.running, row_attention(room)?.kind, row_attention(room)?.running, is_unread(room), by_moss(room), row_state, room_time(room), archive_hint(room), share_link(room)?.expired, Boolean(unread_descendants(room).length), renaming_id === room.id]">
       <template v-for="row in [room_row(room, index, count)]" :key="room.id">
       <UContextMenu :items="row.items" :content="{ onCloseAutoFocus: keep_rename_focus }" :ui="{ content: 'channel-menu channel-topic-menu' }">
         <div class="channel-room-row" :class="{ active: row.active || highlight, 'is-destroying': row.destroying}" :style="{ marginInlineStart: depth ? `calc(${depth} * var(--channel-nav-text, 13px))` : undefined }" :data-drag-room="room.id" :inert="row.destroying || undefined">
@@ -757,6 +786,14 @@ function actions(room) {
     <UButton v-show="rooms_open" icon="i-lucide-archive" color="neutral" variant="ghost" class="channel-archive-toggle" aria-haspopup="dialog" @click="emit('archives')"><span class="channel-archive-label">{{ t("已存档") }}</span><small v-if="archived_count" class="channel-archive-count">{{ archived_count }}</small></UButton>
     <UButton v-show="rooms_open && (shared_rooms.length || jobs.length)" :icon="active_job ? 'i-lucide-loader-circle' : 'i-lucide-share-2'" :ui="{ leadingIcon: active_job ? 'animate-spin' : '' }" color="neutral" variant="ghost" class="channel-archive-toggle" aria-haspopup="dialog" @click="shares_open = true"><span class="channel-archive-label">{{ t("已分享") }}</span><small class="channel-archive-count">{{ share_badge }}</small></UButton>
     <SitesPanel :visible="rooms_open" />
+    <UModal v-model:open="convert_open" :title="t('转为普通房间')"
+      :description="t('将移除任务和 MOSS 图标，解除任务绑定。若房间来自群委托，进行中的委托会取消，群窗口不再续传或接收自动回报。消息和历史关联保留，此操作不可撤销。')"
+      :ui="{ content: 'glass-panel studio-modal channel-folder-modal channel-manage-modal' }">
+      <template #footer>
+        <UButton color="neutral" variant="ghost" :label="t('取消')" @click="convert_open = false" />
+        <UButton color="primary" :label="t('转为普通房间')" @click="confirm_convert_room" />
+      </template>
+    </UModal>
     <UModal v-model:open="shares_open" :title="t('已分享的房间')" :description="t('过期后仍可续期恢复原链接。续期只延长时间，内容不变；要换成最新内容，在房间菜单里重新分享。')"
       :ui="{ content: 'glass-panel studio-modal channel-folder-modal channel-manage-modal share-dialog', body: 'dialog-body' }">
       <template #body>

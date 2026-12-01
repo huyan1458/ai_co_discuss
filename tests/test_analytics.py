@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from time import time
 from unittest.mock import patch
 
-from backend.analytics import peak_concurrent, period
+from backend.analytics import peak_concurrent, period, union_seconds
 from backend.analytics_issues import concurrency_series, scheduler_failure_issue
 from backend.server import connect_db, destroy_expired_rooms, init_database
 from backend.texts import Text, save_text
@@ -609,3 +609,33 @@ class AnalyticsTests(HostRoomTests):
         series = concurrency_series(experts, 0, 7200)
         self.assertEqual(series["step"], 3600)
         self.assertEqual(series["points"], [3, 0])
+        self.assertEqual(union_seconds([]), 0)
+        self.assertEqual(union_seconds([(10, 20), (15, 25), (12, 18), (25, 30), (35, 40)]), 25)
+
+    def test_active_seconds_unions_parallel_executions_and_caps_by_window(self):
+        """`time.active_seconds` deduplicates overlapping runs across members/rooms and never exceeds the window."""
+        now = int(datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc).timestamp())
+        with closing(connect_db(self.database)) as db, db:
+            # Two overlapping runs in the current 24h window: [-300, -100] (200s) and [-200, -50] (150s) -> union 250s, sum 350s.
+            # One run crossing the 24h start boundary: [-86500, -86300] -> clipped to [-86400, -86300] (100s).
+            # Two overlapping runs in the prior 24h window: [-90000, -89800] (200s) and [-89900, -89750] (150s) -> union 250s.
+            rows = (
+                ("Claude", "cur-1", now - 300, now - 100),
+                ("Codex", "cur-2", now - 200, now - 50),
+                ("Claude", "cross", now - 86500, now - 86300),
+                ("Claude", "prev-1", now - 90000, now - 89800),
+                ("Codex", "prev-2", now - 89900, now - 89750),
+            )
+            for member, cid, created, finished in rows:
+                db.execute("""INSERT INTO member_executions(room_id,member_id,client_id,status,created_at,finished_at,model)
+                    SELECT room_id,id,?,'completed',?,?,'M' FROM room_members WHERE room_id=? AND name=?""",
+                           (cid, created, finished, self.room["id"], member))
+        with patch("backend.server.time.time", return_value=now):
+            report = self.report("&range=24h")
+        self.assertEqual(report["time"]["execution_seconds"], 450)
+        self.assertEqual(report["time"]["active_seconds"], 350)
+        self.assertLessEqual(report["time"]["active_seconds"], 86400)
+        # `cross` also contributes its 100 s pre-boundary tail [-86500, -86400) to the prior 24h window.
+        self.assertEqual(report["previous"]["execution_seconds"], 450)
+        self.assertEqual(report["previous"]["active_seconds"], 350)
+        self.assertIn("active_seconds", report["scope"]["current_only"])

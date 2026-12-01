@@ -1031,6 +1031,29 @@ class SingleMemberTests(FreeRoomTests):
         queue = self.request(f"{self.path}/queue", {"action": "send", "id": fourth_id}, self.owner)[1]
         self.assertEqual((queue["items"], texts()), ([], ["一", "答一", "二", "三", "四"]))
 
+    def test_queued_message_attachments_include_size_storage_and_order(self):
+        """Queued message attachments expose size, storage and cleared_at in submission order for composer restore."""
+        def upload(name, data):
+            request = Request(f"{self.base}{self.path}/attachments?actor=%E7%94%A8%E6%88%B7&file_name={name}&submission_id={uuid.uuid4().hex}",
+                              data=data, headers={"Content-Type": "image/png", "X-Discussion-Token": self.owner})
+            with urlopen(request, timeout=10) as response:
+                return json.loads(response.read())["attachment"]["id"]
+
+        self.assertEqual(self.say("先忙起来", queue=True)[0], 201)
+        self.reserve()
+        first, second = upload("a.png", b"1234"), upload("b.png", b"12345678")
+        # Force reverse ID order if needed so preserving attachment_ids order is actually exercised.
+        ordered = [max(first, second), min(first, second)]
+        expected_sizes = {first: 4, second: 8}
+        status, queued = self.say("[图片 #1] [图片 #2]", queue=True, attachment_ids=ordered)
+        self.assertEqual(status, 201, queued)
+        attachments = queued["queue"]["items"][0]["attachments"]
+        self.assertEqual([item["id"] for item in attachments], ordered)
+        for item in attachments:
+            self.assertEqual(item["size"], expected_sizes[item["id"]])
+            self.assertIsNone(item["storage"])
+            self.assertIsNone(item["cleared_at"])
+
     def test_unlinked_hosts_exchange_messages_with_pair_limit(self):
         """Track a queued round trip between unrelated rooms and enforce their shared limit."""
         self.review_member_id()
@@ -4510,6 +4533,61 @@ class HostTests(HostRoomTests):
         host = self.reserve_for("Claude")[1]
         payload = {"author": "Claude", "text": "点名自己", "source": "cli", "submission_id": uuid.uuid4().hex, "execution_id": host["id"], "to": ["Claude"]}
         self.assertEqual(self.request(f"{self.path}/messages", payload, self.member)[0], 400)
+
+    def test_host_bare_at_mention_without_to_is_rejected(self):
+        """A host @-mentioning active members in prose without `to`/`detach` is rejected with 400, with safe exemptions."""
+        self.assertEqual(self.request(f"{self.path}/labels", {"labels": {"Codex": "Codex-Sol"}}, self.owner)[0], 200)
+        FreeRoomTests.say(self, "派活兜底")
+        host = self.reserve_for("Claude")[1]
+        post_host = lambda text, **extra: self.request(
+            f"{self.path}/messages",
+            {"author": "Claude", "text": text, "source": "cli", "submission_id": uuid.uuid4().hex, **extra},
+            self.member,
+        )
+        # Bare @display-name and bold **@id** without to/detach are rejected with 400.
+        status, refused = post_host("@Codex-Sol 请完成改造", execution_id=host["id"])
+        self.assertEqual(status, 400, refused)
+        self.assertIn("@Codex-Sol", refused["error"])
+        self.assertIn("--to", refused["error"])
+        status, refused = post_host("由 **@Codex** 处理", execution_id=host["id"])
+        self.assertEqual(status, 400, refused)
+        self.assertIn("@Codex-Sol", refused["error"])
+        # Adding to or detach accepts the same mention and dispatches.
+        status, saved = post_host("@Codex-Sol 请完成改造", execution_id=host["id"], to=["Codex-Sol"])
+        self.assertEqual(status, 201, saved)
+        self.work("Codex")
+        # Quoted, code-fenced, blockquote, self-@, or plain display name without @ are allowed without to.
+        handoff = self.reserve_for("Claude")[1]
+        safe_text = "汇总：`@Codex-Sol` 与 “@Codex-Sol” 与 @Claude。\n> @Codex-Sol\nCodex-Sol 已完成。"
+        self.assertEqual(post_host(safe_text, execution_id=handoff["id"])[0], 201)
+        # Auto-captured reply (source="auto") never blocks even if prose contains @member.
+        FreeRoomTests.say(self, "自动收录检查")
+        auto_exec = self.reserve_for("Claude")[1]
+        self.assertEqual(post_host("@Codex-Sol 自动收录文本", execution_id=auto_exec["id"], source="auto")[0], 201)
+        # Answering an @everyone (all) request cannot use --to, so bare @member is exempt.
+        everyone = FreeRoomTests.say(self, "大家报到", to=["Claude", "Codex", "Antigravity"], order="auto")[1]["message"]["id"]
+        revision = self.request(f"{self.path}/recommendations/{everyone}", token=self.owner)[1]["revision"]
+        self.assertEqual(self.request(f"{self.path}/recommendations/{everyone}", {"action": "all", "revision": revision}, self.owner)[0], 200)
+        all_exec = self.reserve_for("Claude")[1]
+        self.assertEqual(post_host("我同意 @Codex-Sol 的方向", execution_id=all_exec["id"])[0], 201)
+        self.work("Codex")
+        self.work("Antigravity")
+        self.work("Claude")
+        # Proactive host post follows the same guard: rejected without to/detach, accepted with detach.
+        status, refused = post_host("@Codex-Sol 顺便跑个后台检查", proactive=True)
+        self.assertEqual(status, 400, refused)
+        self.assertIn("@Codex-Sol", refused["error"])
+        status, saved = post_host("@Codex-Sol 顺便跑个后台检查", proactive=True, detach=["Codex-Sol"])
+        self.assertEqual(status, 201, saved)
+        # Ordinary members mentioning @Claude without to are unaffected.
+        codex_exec = self.reserve_for("Codex")[1]
+        status, saved = self.request(
+            f"{self.path}/messages",
+            {"author": "Codex", "text": "@Claude 已处理完毕", "source": "cli",
+             "submission_id": uuid.uuid4().hex, "execution_id": codex_exec["id"]},
+            self.codex,
+        )
+        self.assertEqual(status, 201, saved)
 
     def test_one_host_at_a_time(self):
         """Making Codex host demotes Claude; the host cannot step down, and when it leaves another member takes over."""

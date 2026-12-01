@@ -5,7 +5,7 @@
  * Draws only aggregate numbers, the date range and the statistical scope: never member names, room titles, folder
  * names or message text.
  */
-import { format_ratio, format_report_range } from "./analytics-state.js";
+import { format_duration, format_ratio, format_report_range } from "./analytics-state.js";
 import { t } from "./i18n.js";
 
 const WIDTH = 750;
@@ -116,7 +116,10 @@ function paint(ctx, report, heading, scope_text, height) {
   y += 142;
   ctx.fillStyle = COLORS.ink;
   ctx.font = `600 26px ${FONT}`;
-  ctx.fillText(t("最多 {count} 位 AI 专家同时在跑", { count: time.peak?.members || 0 }), PAD, y, INNER);
+  const headline_note = time.active_seconds != null
+    ? t("实际运行 {duration} · 最多 {count} 位 AI 专家同时在跑", { duration: format_duration(time.active_seconds), count: time.peak?.members || 0 })
+    : t("最多 {count} 位 AI 专家同时在跑", { count: time.peak?.members || 0 });
+  ctx.fillText(headline_note, PAD, y, INNER);
   y += 58;
 
   // Concurrency over the period.

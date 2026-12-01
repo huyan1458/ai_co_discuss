@@ -101,6 +101,8 @@
   "移至文件夹": "Move to folder",
   "移出文件夹": "Remove from folder",
   "设为独立房间": "Make standalone room",
+  "转为普通房间": "Convert to regular room",
+  "将移除任务和 MOSS 图标，解除任务绑定。若房间来自群委托，进行中的委托会取消，群窗口不再续传或接收自动回报。消息和历史关联保留，此操作不可撤销。": "This removes the task and MOSS icons and unbinds the task. For a group delegation, active delegations are cancelled, and the group window can no longer send follow-ups or receive automatic reports. Messages and historical links are kept. This cannot be undone.",
   "放回父房间": "Nest under parent room",
   "恢复房间": "Restore room",
   "存档房间": "Archive room",

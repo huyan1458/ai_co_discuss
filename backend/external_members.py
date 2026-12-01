@@ -79,11 +79,8 @@ def guard_route(connect, headers, parts):
         return
     hashed = token_hash(headers.get("X-Discussion-Token", ""))
     if not marked and hashed:
-        connection = connect()
-        try:
+        with connect() as connection:
             marked = connection.execute("SELECT 1 FROM external_members WHERE token_hash=?", (hashed,)).fetchone() is not None
-        finally:
-            connection.close()
     if marked:
         raise classified(PermissionError, Text("外部成员只能使用成员范围接口"), "external_route_forbidden")
 

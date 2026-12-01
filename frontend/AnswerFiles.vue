@@ -29,7 +29,7 @@ function save(scope, key, files) {
  */
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { t } from "./i18n.js";
-import { file_preview } from "./file-preview.js";
+import { file_preview, local_file_path } from "./file-preview.js";
 import { answer_file_key, answer_stages, legacy_stage_entry, merge_answer_files, multi_page_notice, open_deploy, resolve_staged_entry, sites_state } from "./sites.js";
 import { open_html_preview_tab } from "./inline-visual.js";
 
@@ -170,6 +170,7 @@ async function open_file(file) {
 }
 // "在本地打开" and "在文件夹中显示" only on the administrator's local page; `view` is read so the menu follows the settings.
 const local_open = computed(() => Boolean(view.value.launch?.local_open) && bridge.can_open_local());
+const display_path = file => local_open.value && directories.value[file.root] ? local_file_path(directories.value[file.root], file.path) : file.path;
 /**
  * The card's "⋯" menu, as on a message attachment's card (user 2026-11-28, #16463, #16487): preview, download, and for a
  * page a new tab; on the administrator's local page also open locally and show in folder (user 2026-11-30, #17469).
@@ -256,12 +257,12 @@ onBeforeUnmount(() => observer?.disconnect());
 <template>
   <div ref="anchor" class="answer-files">
     <div v-for="file in shown_files" :key="answer_file_key(file)" class="attachment-file answer-file">
-      <button type="button" class="attachment-file-main" :title="file.path" :aria-label="t('打开文件 {value1}', { value1: file.name })" @click="open_file(file)">
+      <button type="button" class="attachment-file-main" :title="display_path(file)" :aria-label="t('打开文件 {value1}', { value1: file.name })" @click="open_file(file)">
         <span class="answer-file-icon" v-html="bridge.attachment_file_icon(file.name)"></span>
         <span class="attachment-name">
           <span>{{ file.stage?.title || file.name }}</span>
-          <small v-if="html_label(file)">{{ html_label(file) }} · {{ file.stage ? t('{count} 个文件 · {size}', { count: file.stage.file_count, size: size_label(file.stage.bytes) }) : file.path }}</small>
-          <small v-else>{{ t('项目文件 · {path}', { path: file.path }) }}</small>
+          <small v-if="html_label(file)">{{ html_label(file) }} · {{ file.stage ? t('{count} 个文件 · {size}', { count: file.stage.file_count, size: size_label(file.stage.bytes) }) : display_path(file) }}</small>
+          <small v-else>{{ t('项目文件 · {path}', { path: display_path(file) }) }}</small>
         </span>
       </button>
       <!-- Publishing a page keeps its own button; everything else is in the "⋯", at the right as on an attachment card. -->

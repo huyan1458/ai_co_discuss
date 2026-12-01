@@ -17,7 +17,7 @@ import { admin_cli } from '../runner/admin_cli.mjs';
 import { create_panel } from '../runner/admin_panel.mjs';
 import { account_roots, open_local_file, project_preview_reader, adopt_member_profile, adopt_workflow, host_control, borrowed_session, cached_software_defaults, cached_software_models, expert_presets, save_expert_presets, check_or_save_workflow, join_workflow, launch_discussion, leave_sub_workflow, launch_settings, room_configuration, room_files, room_media, room_models, room_page, room_member, room_member_model, room_settings, room_skills, room_workflow, save_launch_projects, save_launch_settings, validate_preset } from '../runner/discussion_launch.mjs';
 import { get_workflow, list_workflows, save_workflow } from '../runner/workflows.mjs';
-import { room_templates_command } from '../runner/room_templates.mjs';
+import { builtin_room_templates, default_room_template, read_room_templates, room_templates_command } from '../runner/room_templates.mjs';
 // Saves that replace a saved workflow on purpose; a save naming the version it edited is tested on its own.
 const REPLACE = { overwrite: true };
 import { API_PROVIDERS, save_api_key } from '../runner/discussion_api.mjs';
@@ -797,6 +797,27 @@ test('open local files checks paths and file types before spawning the desktop l
     return child;
   };
   const run = (patch, platform = process.platform) => open_local_file(f.home, { ...input, ...patch }, { platform, spawn_process });
+  const attachment_id = 'f'.repeat(32);
+  const cached = join(f.home, 'attachment-cache', attachment_id);
+  mkdirSync(cached, { recursive: true });
+  writeFileSync(join(cached, 'report.txt'), 'cached');
+  writeFileSync(join(cached, 'run.cmd'), 'cached');
+  const attachment = { attachment_id, attachment_file_name: 'report.txt', action: 'open' };
+  const from_cache = overrides => open_local_file(f.home, { ...attachment, ...overrides }, { platform: 'win32', spawn_process });
+  assert.deepEqual(await from_cache(), { ok: true, action: 'open', path: realpathSync(join(cached, 'report.txt')) });
+  await assert.rejects(from_cache({ attachment_file_name: 'run.cmd' }), { code: 'local_file_executable' });
+  assert.equal((await from_cache({ attachment_file_name: 'run.cmd', action: 'reveal' })).path, realpathSync(join(cached, 'run.cmd')));
+  await assert.rejects(from_cache({ attachment_file_name: '../report.txt' }), { code: 'local_file_path' });
+  symlinkSync(project, join(f.home, 'attachment-cache', 'e'.repeat(32)), 'junction');
+  await assert.rejects(from_cache({ attachment_id: 'e'.repeat(32), attachment_file_name: 'run.CmD' }), { code: 'local_file_path' });
+  calls.length = 0;
+  const roots = await room_files(f.home, { ...input, op: 'roots' }, { local_paths: true });
+  assert.equal(roots.projects[0].path, project);
+  const properties = { ...input, op: 'properties', paths: [file, 'run.CmD'] };
+  assert.equal((await room_files(f.home, properties, { local_paths: true })).local_path, realpathSync(project));
+  assert.equal((await room_files(f.home, { ...properties, paths: [file] }, { local_paths: true })).local_path, target);
+  assert.equal((await room_files(f.home, properties, { local_paths: true, remote: true })).local_path, undefined);
+  assert.equal((await room_files(f.home, { ...input, op: 'roots' }, { local_paths: true, remote: true })).projects[0].path, undefined);
   await assert.rejects(run({ path: '../elsewhere' }), { code: 'local_file_path' });
   await assert.rejects(run({ path: 'outside' }), { code: 'local_file_path' });
   await assert.rejects(run({ path: 'missing' }), { http_status: 404 });
@@ -882,7 +903,7 @@ test('paired large videos wait for explicit load and large downloads use signed 
     state, SHARE: false, RELAY_CACHE_LIMIT: 200 * mib, OBJECT_MAX_BYTES: 2048 * mib,
     relay_files: new Map(), files_by_blob: () => true, opened_on_this_computer: () => false, customElements: { get() {} },
     escape_html: String, t: String, attachment_size: String, attachment_preview_attributes: () => '',
-    attachment_download_attributes: () => '', attachment_data_attributes: () => '', attachment_actions: () => '',
+    attachment_download_attributes: () => '', attachment_data_attributes: () => '', attachment_actions: () => '', attachment_local_title: () => '',
     relay_file_url: async path => { calls.push(['relay', path]); return 'blob:relay'; },
     relay_room_range: async (path, begin, end) => [path, begin, end],
     request_json: async (path, body) => {
@@ -1399,6 +1420,39 @@ test('oversized chat attachment checks count the pending bytes against both limi
   }), false);
 });
 
+test('room attachment local actions and path labels are limited to the local administrator', () => {
+  const app = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const block = name => app.slice(app.indexOf(name), app.indexOf('\n}', app.indexOf(name)) + 2);
+  let local = true;
+  const { attachment_menu_items, attachment_local_title, attachment_action } = runInNewContext(
+    block('function expired(') + '\n' + block('function attachment_menu_items(') + '\n' + block('function attachment_local_title(')
+      + '\n' + block('function attachment_action(')
+      + '\n({ attachment_menu_items, attachment_local_title, attachment_action })', {
+      t: String, escape_html: String, SHARE: false, state: { object_storage: false }, can_open_local: () => local,
+      check_cloud_copy() {}, cloud_copy_item: () => ['cloud'], can_cloud_copy: () => false,
+      is_local_open_blocked: name => name.endsWith('.cmd'),
+      close_attachment_menu() {}, run_action: fn => fn(), preview_cloud_file: f => previewed.push(f),
+    });
+  const previewed = [];
+  const file = { file_name: 'report.cmd', local_path: 'D:/private/report.cmd' };
+  assert.deepEqual(Array.from(attachment_menu_items(file), item => item[0]), ['download', 'local-open', 'local-reveal']);
+  assert.equal(attachment_menu_items(file)[1][2], true);
+  assert.match(attachment_local_title(file), /D:\/private/);
+  assert.deepEqual(Array.from(attachment_menu_items({ ...file, cleared_at: 'past' }), item => item[0]), ['download']);
+  assert.deepEqual(Array.from(attachment_menu_items({ ...file, expires_at: '2020-01-01T00:00:00Z' }), item => item[0]), ['download']);
+  attachment_action({
+    target: { closest: sel => sel === '[data-attachment-action]' ? {
+      getAttribute: () => null,
+      dataset: { attachmentAction: 'cloud-preview', attachmentRoom: 'r1', attachmentId: 'a1', fileName: 'pic.png', contentType: 'image/png', fileSize: '12', expiresAt: '2099-01-01T00:00:00Z' },
+    } : null },
+    preventDefault() {}, stopPropagation() {},
+  });
+  assert.equal(previewed[0]?.expires_at, '2099-01-01T00:00:00Z');
+  local = false;
+  assert.deepEqual(Array.from(attachment_menu_items(file), item => item[0]), ['download']);
+  assert.equal(attachment_local_title(file), '');
+});
+
 test('the local-open executable policy agrees with the browser menu', () => {
   const runner = readFileSync(join(ROOT, 'runner', 'discussion_launch.mjs'), 'utf8');
   const page = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
@@ -1488,7 +1542,7 @@ test('the file page reaches an account\'s projects and drafts by id, and a folde
   mkdirSync(join(f.directory, 'alice', 'workspace', '草稿-abc'), { recursive: true });
   writeFileSync(join(f.directory, 'alice', 'workspace', '草稿-abc', '笔记.txt'), '草稿');
   mkdirSync(join(f.directory, 'alice', 'workspace', '空草稿'), { recursive: true });
-  const listed = await room_files(f.home, { ...input, op: 'roots' });
+  const listed = await room_files(f.home, { ...input, op: 'roots' }, { local_paths: true });
   assert.deepEqual(listed.projects.map(item => [item.name, item.rooms]), [['年度方案', [config.room]]]);
   assert.deepEqual(listed.drafts.map(item => item.name), ['草稿-abc'], 'an empty draft is not listed');
   assert.ok(!JSON.stringify(listed).includes(f.directory), 'the page never sees where the folders are');
@@ -2052,7 +2106,8 @@ test('room templates roundtrip through HTTP, enforce an allowlist, and respect r
     [join(ROOT, 'runner/discussion_launch.mjs'), 'templates', ...args, '--stdin'], {
       input: JSON.stringify(payload), encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: home }, windowsHide: true,
     });
-  assert.deepEqual((await write({ action: 'list' })).body, { default_id: '', templates: [] });
+  assert.deepEqual((await write({ action: 'list' })).body, builtin_room_templates());
+  assert.match((await write({ action: 'delete', id: 'default' })).body.error, /至少保留|at least one/);
   const template = { members: [{ name: 'Codex', mode: 'cli', adapter: 'codex_cli', model: 'demo', service_tier: 'priority', project_access: 'read' }],
     host: 'Codex', scheduler: { enabled: false, provider: '', model: '' }, chain_rounds: 0, host_strategy: 'Verify first.' };
   const save = { action: 'save', name: '  日常  ', template, set_default: true };
@@ -2071,11 +2126,11 @@ test('room templates roundtrip through HTTP, enforce an allowlist, and respect r
     assert.notEqual((await write({ ...save, template: { ...template, ...illegal } })).status, 200);
   }
   const edited = await write({ ...save, id, name: 'Edited', template: { members: [], chain_rounds: 4 }, set_default: false });
-  assert.equal(edited.body.default_id, '');
+  assert.equal(edited.body.default_id, id);
   assert.deepEqual(edited.body.template.members, []);
   const rename = await write({ action: 'rename', id, name: 'Renamed' });
   assert.equal(rename.body.template.name, 'Renamed');
-  assert.equal((await write({ action: 'set-default', id: '' })).body.default_id, '');
+  assert.match((await write({ action: 'set-default', id: '' })).body.error, /始终需要|default template is required/);
   assert.equal((await write({ action: 'set-default', id })).body.default_id, id);
   const project = join(f.directory, 'granted'), outside = join(f.directory, 'outside'), host_home = join(f.directory, 'account');
   for (const dir of [project, outside, host_home]) mkdirSync(dir);
@@ -2094,12 +2149,63 @@ test('room templates roundtrip through HTTP, enforce an allowlist, and respect r
   const projects_root = join(f.directory, 'hosted-projects');
   mkdirSync(join(projects_root, 'mine'), { recursive: true });
   writeFileSync(join(host_home, 'local-settings.json'), JSON.stringify({ projects_root, workspace: join(host_home, 'workspace') }));
-  assert.deepEqual(JSON.parse(remote(host_home, {}, []).stdout), { default_id: '', templates: [] });
+  assert.deepEqual(JSON.parse(remote(host_home, {}, []).stdout), builtin_room_templates());
   assert.notEqual(remote(host_home, with_paths(project), []).status, 0);
   assert.equal(remote(host_home, with_paths(join(projects_root, 'mine')), []).status, 0);
   const deleted = (await write({ action: 'delete', id: local_only.body.template.id })).body;
-  assert.equal(deleted.default_id, '');
+  assert.equal(deleted.default_id, 'default');
   assert.ok(!deleted.templates.some(item => item.id === local_only.body.template.id));
+});
+
+test('room template migration pins legal legacy preferences once and repairs missing defaults', async t => {
+  const f = await fixture(t);
+  const legacy = { chain_rounds: 0, api_max_requests: 0, drive: 'goal', max_rounds: 6, max_minutes: 80, named_followup: true,
+    goal_max_continues: 9, goal_max_minutes: 60, goal_idle_seconds: 75, image_generation: true, host_workflows: true,
+    host_permissions: { items: ['execution'] }, host: 'Codex', members: ['Codex'], preset_order: ['global:Codex-review'],
+    scheduler: { enabled: true, provider: 'jev', model: 'jev-latest', mode: 'legacy', api_key_ref: 'not-saved' } };
+  mkdirSync(f.home, { recursive: true });
+  writeFileSync(join(f.home, 'launch-settings.json'), JSON.stringify({ participants: {}, create_preferences: legacy }));
+  const headers = { 'X-CoDiscuss-Local': '1' };
+  const load = async () => {
+    const result = await request(f.site, '/api/local/settings', undefined, headers);
+    assert.equal(result.status, 200, result.body.error);
+    return result.body;
+  };
+  const initial = await load();
+  const migrated = initial.room_templates[0];
+  assert.equal(initial.default_room_template_id, 'default');
+  assert.deepEqual(migrated.scheduler, { enabled: true, provider: 'jev', model: 'jev-latest' });
+  assert.deepEqual(migrated.members, []);
+  assert.equal(migrated.host, '');
+  assert.equal(migrated.chain_rounds, 10);
+  for (const key of ['drive', 'max_rounds', 'max_minutes', 'named_followup', 'goal_max_continues', 'goal_max_minutes',
+    'goal_idle_seconds', 'image_generation', 'host_workflows', 'host_permissions', 'api_max_requests']) assert.deepEqual(migrated[key], legacy[key]);
+  save_launch_settings(f.home, { create_preferences: { chain_rounds: 75 } });
+  assert.deepEqual((await load()).room_templates[0], migrated);
+  const library = join(f.home, 'room-templates.json');
+  const prior = { id: 'legacy', name: 'Prior template', members: [] };
+  for (const default_id of ['', 'missing']) {
+    writeFileSync(library, JSON.stringify({ default_id, templates: [prior] }));
+    assert.equal((await load()).default_room_template_id, 'legacy');
+    assert.equal(JSON.parse(readFileSync(library, 'utf8')).default_id, 'legacy');
+  }
+  const restored = room_templates_command(f.home, { action: 'delete', id: prior.id });
+  assert.deepEqual({ default_id: restored.default_id, templates: restored.templates }, builtin_room_templates());
+  // Deleting the current default under a restricted guard skips ineligible templates to promote an allowed one.
+  const restricted_only = { id: 'restricted-only', name: 'Restricted', members: [{ name: 'Codex', mode: 'cli', project_access: 'full' }] };
+  const safe_fallback = { id: 'safe-fallback', name: 'Safe', members: [] };
+  const current_default = { id: 'current-default', name: 'Current', members: [] };
+  writeFileSync(library, JSON.stringify({ default_id: current_default.id, templates: [restricted_only, current_default, safe_fallback] }));
+  const promoted = room_templates_command(f.home, { action: 'delete', id: current_default.id }, template => {
+    if (template.members.some(member => member.project_access === 'full')) throw new Error('full forbidden');
+  });
+  assert.equal(promoted.default_id, safe_fallback.id);
+  // Malformed member entries inside a syntactically valid store fail validation and fall back safely to built-in defaults.
+  writeFileSync(library, JSON.stringify({ default_id: 'bad', templates: [{ id: 'bad', name: 'Bad', members: [null] }] }));
+  assert.throws(() => read_room_templates(f.home), /房间模板字段无效|Invalid room template field/);
+  assert.deepEqual(default_room_template(f.home), builtin_room_templates().templates[0]);
+  writeFileSync(library, JSON.stringify({ default_id: '', templates: [] }));
+  assert.deepEqual((await load()).room_templates, builtin_room_templates().templates);
 });
 
 test('entry members cannot read room templates through settings or the dedicated route', async t => {
@@ -2835,16 +2941,14 @@ test('MOSS delegates to a project host, receives the answer and can archive only
   writeFileSync(access_file, JSON.stringify({ site: f.site, room: moss.room, token: moss.members.Codex.token }));
   const control = (action, options) => host_control(f.home, action, { access_file, ...options }, f.options);
   const folder = (await request(f.site, '/api/folders', { name: 'Projects', directories: [f.directory] })).body;
-  assert.deepEqual(await control('folders'), { folders: [{ id: folder.id, name: 'Projects', directories: [f.directory] }] });
-  await assert.rejects(control('create-room', { title: 'Missing folder', folder: 'does-not-exist' }), /host-control folders/);
+  assert.deepEqual(await control('folders'), { folders: [{ id: folder.id, name: 'Projects', directories: [f.directory], system_kind: '' }] });
   const child = await control('create-room', { title: 'Project', members: 'Codex', host: 'Codex', folder: folder.id });
   assert.equal(child.host, 'Claude');
   assert.deepEqual(child.members, ['Claude', 'Codex']);
-  assert.equal(child.folder_id, folder.id);
-  assert.equal((await request(f.site, `/api/rooms/${child.room_id}`)).body.folder_id, folder.id);
-  const unfiled = await control('create-room', { title: 'Uncategorized project' });
-  assert.equal(unfiled.folder_id, null);
-  assert.equal((await request(f.site, `/api/rooms/${unfiled.room_id}`)).body.folder_id, null);
+  assert.ok(child.folder_id && child.folder_id !== folder.id);
+  assert.equal((await request(f.site, `/api/rooms/${child.room_id}`)).body.folder_id, child.folder_id);
+  const next = await control('create-room', { title: 'Another project' });
+  assert.equal(next.folder_id, child.folder_id);
   const sent = await control('room-post', { room: unrelated.room, text: '@Another only the host should get this', expect: 'reply' });
   const host = (await api(unrelated, '')).free.members[0];
   const work = await api(unrelated, '/executions', { member_id: host.id, client_id: randomUUID() });

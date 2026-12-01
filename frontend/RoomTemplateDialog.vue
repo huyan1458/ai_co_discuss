@@ -38,6 +38,8 @@ let opened_room_id = "";
 
 const trimmed = computed(() => name.value.trim());
 const overwriting = computed(() => target.value === "overwrite" && Boolean(active.value));
+const overwriting_default = computed(() => overwriting.value && active.value.id === default_id.value);
+const active_label = computed(() => active.value?.id === "default" && active.value.name === "默认" ? t("默认") : active.value?.name || "");
 
 /** Read the settings to save; a room is read again when saving, so the summary is only a preview. */
 async function capture(include) {
@@ -69,7 +71,7 @@ watch(open, (value) => {
   if (!value) return;
   opened_room_id = props.source === "room" ? view.value.room?.id || "" : "";
   target.value = active.value ? "overwrite" : "new";
-  name.value = active.value?.name || "";
+  name.value = active_label.value;
   include_directories.value = Boolean(active.value?.include_directories && props.directory);
   set_default.value = Boolean(active.value && active.value.id === default_id.value);
   draft.value = null;
@@ -80,7 +82,7 @@ watch(include_directories, () => { if (open.value) refresh_draft(); });
 /** Switching between a new template and updating the current one starts from that choice's name and default. */
 function choose_target(value) {
   target.value = value;
-  name.value = value === "overwrite" ? active.value?.name || "" : "";
+  name.value = value === "overwrite" ? active_label.value : "";
   set_default.value = value === "overwrite" && active.value?.id === default_id.value;
 }
 
@@ -133,7 +135,8 @@ async function save() {
   if (!savable.value) return;
   // Fix everything the save needs now: the dialog may be closed or reopened before it finishes.
   const epoch = dialog_epoch;
-  const fixed = { name: trimmed.value, id: overwriting.value ? active.value.id : "", include: include_directories.value, make_default: Boolean(set_default.value) };
+  const fixed = { name: overwriting.value && trimmed.value === active_label.value ? active.value.name : trimmed.value,
+    id: overwriting.value ? active.value.id : "", include: include_directories.value, make_default: overwriting_default.value || Boolean(set_default.value) };
   saving.value = true;
   try {
     // A room is read again at saving time, so a change made while the dialog was open is not lost.
@@ -162,7 +165,7 @@ async function save() {
       <form class="room-template-form" @submit.prevent="save">
         <div v-if="active" class="room-template-target">
           <div class="expert-card-modes" role="radiogroup" :aria-label="t('保存方式')">
-            <button type="button" role="radio" :aria-checked="target === 'overwrite'" :title="active.name" @click="choose_target('overwrite')">{{ t("覆盖「{name}」", { name: active.name }) }}</button>
+            <button type="button" role="radio" :aria-checked="target === 'overwrite'" :title="active_label" @click="choose_target('overwrite')">{{ t("覆盖「{name}」", { name: active_label }) }}</button>
             <button type="button" role="radio" :aria-checked="target === 'new'" @click="choose_target('new')">{{ t("新建模板") }}</button>
           </div>
         </div>
@@ -189,7 +192,9 @@ async function save() {
 
         <div class="room-template-options">
           <UCheckbox v-if="directory" v-model="include_directories" :label="t('含项目目录')" :description="t('同时保存主目录 {path}、其他项目目录及各自的只读或可写权限；默认不存，套用时沿用表单里的目录。', { path: directory })" />
-          <UCheckbox v-model="set_default" :label="t('设为默认模板')" :description="t('新房间、快速创建与 MOSS 建房自动沿用；建房时的临时改动不会改写默认模板。')" />
+          <UCheckbox :model-value="overwriting_default || set_default" :disabled="overwriting_default" :label="t('设为默认模板')"
+            :description="overwriting_default ? t('当前已是默认模板；如需更换，请将其他模板设为默认。') : t('新房间、快速创建与 MOSS 建房自动沿用；建房时的临时改动不会改写默认模板。')"
+            @update:model-value="set_default = Boolean($event)" />
         </div>
 
         <div class="dialog-actions">

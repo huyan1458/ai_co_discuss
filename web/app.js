@@ -1185,7 +1185,10 @@ async function request_json(path, payload, access_token, trace, recording = null
   }
   if (SHARE) return share_answer(path, payload, localize);
   // A share page records what the site answers now, so neither a kept copy nor an early read stands in for it.
-  const record = (body) => { if (recording) recording.set(path, structuredClone(body)); return body; };
+  const record = (body) => {
+    if (recording) recording.set(path, JSON.parse(JSON.stringify(body, (key, value) => key === "local_path" ? undefined : value)));
+    return body;
+  };
   // The room list and a room are read conditionally: unchanged, the copy already held is reused, the same object.
   const conditional = payload === undefined && ROOM_READ_PATH.test(path);
   const cached = conditional && !recording ? room_reads.get(path) : undefined;
@@ -1214,7 +1217,9 @@ async function request_json(path, payload, access_token, trace, recording = null
   const options = { cache: "no-store", signal };
   const target_room = path.match(/^\/api\/rooms\/([^/?]+)/)?.[1];
   // False opts out of a remembered room credential for routes that require the browser's account session.
-  const token = access_token === false ? null : access_token || (target_room ? localStorage.getItem(`discuss-access:${target_room}`) : null);
+  const local_file_read = payload === undefined && !access_token && can_open_local()
+    && /^\/api\/rooms\/[^/?]+\/(?:messages(?:\/\d+)?|attachments(?:\/[a-f0-9]{32})?)(?:\?|$)/.test(path);
+  const token = access_token === false || local_file_read ? null : access_token || (target_room ? localStorage.getItem(`discuss-access:${target_room}`) : null);
   options.headers = token ? { "X-Discussion-Token": token } : {};
   if (source_token) options.headers["X-Source-Discussion-Token"] = source_token;
   if (cached) options.headers["If-None-Match"] = cached.etag;
@@ -1540,6 +1545,7 @@ async function manage_channel({ id, action, title, before_id, folder_id, undo, d
   if (action === "auto-destroy") return set_auto_destroy(id, days);
   if (action === "auto-archive") return set_auto_archive(id, days);
   if (action === "detach") return detach_channel(id, detached);
+  if (action === "convert") return convert_channel(id);
   if (action === "pin") return pin_channel(id, pinned);
   if (action === "folder") return assign_channel_folder(id, folder_id ?? null);
   if (["archive", "restore"].includes(action)) return archive_channel(id, action === "archive", { undo });
@@ -1637,6 +1643,18 @@ async function detach_channel(id, detached) {
     rollback: () => { state.rooms = directory_order(state.rooms, previous); patch_directory_room(id, { detached: !detached }); },
     save: () => request_json(`/api/rooms/${id}/detach`, { actor: "用户", detached }),
     commit: saved => patch_directory_room(id, { detached: Boolean(saved.detached) }) });
+}
+
+/** Remove the MOSS markers in place without moving the room or changing other optimistic state. */
+async function convert_channel(id) {
+  const room = state.rooms.find(item => item.id === id);
+  if (!room) return;
+  const patch = { preset: "", detached: true };
+  return update_directory({ key: `convert:${id}`, patch, label: t("将「{name}」转为普通房间", { name: room.title }),
+    apply: () => patch_directory_room(id, patch),
+    rollback: () => patch_directory_room(id, { preset: room.preset, detached: room.detached }),
+    save: () => request_json(`/api/rooms/${encodeURIComponent(id)}/convert`, { actor: "用户" }),
+    commit: saved => patch_directory_room(id, { preset: saved.preset, detached: Boolean(saved.detached) }) });
 }
 
 /** Pin or unpin a room in place; a pinned room keeps its position and cannot be archived or destroyed. */
@@ -2070,6 +2088,9 @@ function merge_room_folder(room, version, archive_version, directory_version) {
   const current_name = directory_version !== state.directory_version && state.rooms.find(item => item.id === room.id);
   const patch = state.directory_pending.get(`rename:${room.id}`)?.patch || (current_name && { title: current_name.title });
   if (patch) room = { ...room, ...patch };
+  const conversion = state.directory_pending.get(`convert:${room.id}`)?.patch ||
+    (current_name && { preset: current_name.preset, detached: current_name.detached });
+  if (conversion) room = { ...room, ...conversion };
   if (state.folder_moves.has(room.id)) return { ...room, folder_id: state.folder_moves.get(room.id) };
   const current = version !== state.folder_version && state.rooms.find((item) => item.id === room.id);
   return current ? { ...room, folder_id: current.folder_id ?? null } : room;
@@ -3120,10 +3141,7 @@ function restore_create_defaults() {
   state.launch.profiles = JSON.parse(JSON.stringify(state.launch.saved_profiles || {}));
   Object.values(state.launch.profiles).forEach(fill_api_key);
   state.create_relay_rounds = state.launch.create_preferences?.relay_rounds ?? 0;
-  if (!apply_room_template(room_template_view().default_id, { automatic: true })) {
-    apply_create_preferences();
-    render_launch_settings();
-  }
+  if (!apply_room_template(room_template_view().default_id, { automatic: true })) apply_create_preferences();
   publish_view();
 }
 
@@ -3136,27 +3154,25 @@ function folder_workspace(folder) {
 }
 
 /** Restore choices without touching the new room's title, project, members, host or goal text. */
-function apply_create_preferences(preferences = state.launch.create_preferences || {}, templated = false) {
+function apply_create_preferences(preferences = {}) {
   const scheduler = preferences.scheduler;
   const base_url = state.launch.scheduler_providers?.[scheduler?.provider]?.base_url;
   state.launch.scheduler = scheduler ? { ...scheduler, api_key_ref: state.launch.api_keys?.[base_url] || "" }
-    : templated ? { enabled: false, provider: "", model: "", api_key_ref: "" } : default_scheduler();
+    : { enabled: false, provider: "", model: "", api_key_ref: "" };
   state.named_followup = preferences.named_followup ?? false;
   state.create_discussion = preferences.drive === "discussion";
   state.create_goal = preferences.drive === "goal" ? { objective: state.create_goal?.objective || "",
     max_continues: preferences.goal_max_continues ?? 0, max_minutes: preferences.goal_max_minutes ?? 0,
     idle_seconds: preferences.goal_idle_seconds ?? GOAL_IDLE_SECONDS } : null;
-  // An unlimited chain is chosen per room or kept by a template, never carried silently into every later room (B3).
-  state.create_chain_rounds = templated ? (preferences.chain_rounds ?? DEFAULT_CHAIN_ROUNDS) : (preferences.chain_rounds || DEFAULT_CHAIN_ROUNDS);
-  state.create_host_strategy = templated && typeof preferences.host_strategy === "string" ? preferences.host_strategy : "";
+  state.create_chain_rounds = preferences.chain_rounds ?? DEFAULT_CHAIN_ROUNDS;
+  state.create_host_strategy = typeof preferences.host_strategy === "string" ? preferences.host_strategy : "";
   state.create_host_workflows = preferences.host_workflows ?? false;
   state.create_host_permissions = preferences.host_permissions ?? null;
   state.create_api_max_requests = preferences.api_max_requests ?? DEFAULT_API_MAX_REQUESTS;
   state.create_image_generation = preferences.image_generation ?? false;
-  if (!templated) state.create_relay_rounds = preferences.relay_rounds ?? 0;
   for (const field of ["max_rounds", "max_minutes"]) {
     const control = element(`new-room-limit-${field}`);
-    if (control && (templated || preferences[field] !== undefined)) control.value = String(preferences[field] ?? 0);
+    if (control) control.value = String(preferences[field] ?? 0);
   }
 }
 
@@ -3172,10 +3188,9 @@ function write_create_preferences(patch, { persisted = false } = {}) {
   publish_view();
 }
 
-function write_form_preferences(patch) {
+function write_form_preferences() {
   create_form_edited = true;
-  if (active_room_template_id || room_template_view().default_id) publish_view();
-  else write_create_preferences(patch);
+  publish_view();
 }
 
 /** Serialize preference patches so a slower earlier save cannot overwrite the latest operation. */
@@ -3253,7 +3268,7 @@ function apply_room_template(id, { automatic = false } = {}) {
   }
   render_expert_inputs("new-expert-modes", roster);
   render_host_options("new-room-host", Object.keys(roster).filter(name => roster[name] === "cli"), template.host);
-  apply_create_preferences(structuredClone(template), true);
+  apply_create_preferences(structuredClone(template));
   render_launch_settings();
   create_form_edited = edited;
   publish_view();
@@ -3333,7 +3348,7 @@ async function capture_room_template_draft({ include_directories = false, room_i
 
 /** Keep writes to the same template or default in order without blocking unrelated templates. */
 function write_room_template(input) {
-  const changes_default = typeof input.set_default === "boolean" || ["set-default", "delete"].includes(input.action);
+  const changes_default = input.set_default === true || ["set-default", "delete"].includes(input.action);
   const keys = [input.id && `template:${input.id}`, changes_default ? "default" : ""].filter(Boolean);
   const prior = keys.map(key => template_writes.get(key)).filter(Boolean);
   if (input.action !== "save" || (input.id && changes_default)) {
@@ -3352,6 +3367,8 @@ function write_room_template(input) {
         else state.launch.room_templates.splice(position, 1, result.template);
       } else if (input.action === "delete") {
         state.launch.room_templates = state.launch.room_templates.filter(item => item.id !== id);
+        if (result.templates?.length === 1 && result.templates[0].id === "default" && !result.templates[0].updated_at
+          && !state.launch.room_templates.some(item => item.id === "default")) state.launch.room_templates.unshift(result.templates[0]);
         if (active_room_template_id === id) active_room_template_id = "";
       }
       if (changes_default) state.launch.default_room_template_id = result.default_id;
@@ -3369,14 +3386,22 @@ function write_room_template(input) {
 
 /** Overlay only in-flight operations, so a refusal cannot undo another template's changes. */
 function room_template_view() {
-  let templates = state.launch.room_templates, default_id = state.launch.default_room_template_id;
+  const connected = state.launch.available || state.launch.remote;
+  const restricted = Boolean(state.launch.remote || state.launch.projects_restricted);
+  let templates = connected ? state.launch.room_templates : [], default_id = state.launch.default_room_template_id;
+  const normalize = (guess_default = true) => {
+    const empty = !templates.length;
+    if (empty) templates = [{ id: "default", name: "默认", updated_at: "", members: [], host: "", include_directories: false }];
+    if (!templates.some(item => item.id === default_id)) default_id = guess_default || empty ? templates[0].id : "";
+  };
+  normalize();
   for (const { action, id, name, set_default } of template_overlays) {
     if (action === "rename" && typeof name === "string") templates = templates.map(item => item.id === id ? { ...item, name: name.trim() } : item);
     else if (action === "delete") {
       templates = templates.filter(item => item.id !== id);
-      if (default_id === id) default_id = "";
-    } else if (action === "set-default" || (action === "save" && set_default === true)) default_id = id;
-    else if (action === "save" && set_default === false && default_id === id) default_id = "";
+      // On restricted/remote clients the server promotes the first guard-eligible template; leave default pending until confirmed.
+      normalize(!restricted);
+    } else if ((action === "set-default" || (action === "save" && set_default === true)) && templates.some(item => item.id === id)) default_id = id;
   }
   return { templates, default_id };
 }
@@ -5084,7 +5109,13 @@ function paste_attachments(event) {
 /** What a preview button carries, so the preview opens at once instead of first asking the site about the file. */
 function attachment_preview_attributes(file) {
   const name = escape_html(file.file_name);
-  return `data-preview-attachment="${escape_html(file.id)}" data-attachment-room="${escape_html(file.room_id)}" data-file-name="${name}" data-content-type="${escape_html(file.content_type)}" data-file-size="${Number(file.size) || 0}" data-created-at="${escape_html(file.created_at || "")}" data-message-id="${Number(file.message_id) || 0}"${file.thumbnail_url && !SHARE ? ' data-thumbnail="1"' : ""} aria-label="${escape_html(t("预览 {name}", { name: file.file_name }))}"`;
+  return `data-preview-attachment="${escape_html(file.id)}" data-attachment-room="${escape_html(file.room_id)}" data-file-name="${name}" data-content-type="${escape_html(file.content_type)}" data-file-size="${Number(file.size) || 0}" data-created-at="${escape_html(file.created_at || "")}" data-message-id="${Number(file.message_id) || 0}"${file.thumbnail_url && !SHARE ? ' data-thumbnail="1"' : ""}${attachment_local_title(file, true)} aria-label="${escape_html(t("预览 {name}", { name: file.file_name }))}"`;
+}
+
+function attachment_local_title(file, preview = false) {
+  if (!file.local_path || !can_open_local()) return "";
+  const path = escape_html(file.local_path);
+  return ` title="${path}"${preview ? ` data-local-path="${path}"` : ""}`;
 }
 
 /** A download link's attributes, including metadata for cloud loading and deferred downloads. */
@@ -5106,7 +5137,7 @@ function attachment_download_attributes(file) {
  * can show, a download for the rest. Text outside the attachment count stays as written.
  * When `inlined` is passed, each image's first reference also places that image in a two-column grid right after its
  * paragraph or list item (so mid-sentence references never split a line and adjacent screenshots sit side by side);
- * a paragraph holding only newly inlined images becomes that grid itself.
+ * a paragraph or table cell holding only newly inlined images becomes that grid itself.
  */
 const INLINE_FLUSH_AFTER = /^<\/(?:p|h[1-6])>$/i;
 const INLINE_FLUSH_BEFORE = /^(?:<\/(?:li|td|th|blockquote|div|dd|dt)>|<(?:ul|ol|p|blockquote|pre|table|hr|div|h[1-6])(?:\s|>))/i;
@@ -5148,34 +5179,49 @@ function link_attachment_placeholders(html, files = [], inlined = null) {
   };
   if (!inlined) return html.replace(PLACEHOLDER_PATTERN, (match, kind, reference) => resolve_placeholder(match, kind, reference));
   const output = [];
-  let pending = [], code_depth = 0, paragraph_start = -1, paragraph_only_images = false;
+  let pending = [], code_depth = 0, bare_start = -1, bare_close = "", bare_only_images = false;
   for (const token of html.match(/<[^>]+>|[^<]+/g) || []) {
     if (token[0] === "<") {
       if (/^<(?:pre|code)(?:\s|>)/i.test(token)) code_depth += 1;
       else if (/^<\/(?:pre|code)>$/i.test(token)) code_depth = Math.max(0, code_depth - 1);
       if (code_depth === 0 && /^<p(?:\s|>)/i.test(token)) {
         if (pending.length) { output.push(inline_image_grid(pending, show_badge)); pending = []; }
-        paragraph_start = output.length;
-        paragraph_only_images = true;
+        bare_start = output.length;
+        bare_close = "</p>";
+        bare_only_images = true;
         output.push(token);
+      } else if (code_depth === 0 && /^<div\s+class="markdown-cell"(?:\s|>)/i.test(token)) {
+        if (pending.length) { output.push(inline_image_grid(pending, show_badge)); pending = []; }
+        output.push(token);
+        bare_start = output.length;
+        bare_close = "</div>";
+        bare_only_images = true;
       } else if (code_depth === 0 && INLINE_FLUSH_AFTER.test(token)) {
-        if (pending.length && /^<\/p>$/i.test(token) && paragraph_start >= 0 && paragraph_only_images) {
-          output.length = paragraph_start;
+        if (pending.length && bare_close === "</p>" && /^<\/p>$/i.test(token) && bare_start >= 0 && bare_only_images) {
+          output.length = bare_start;
           output.push(inline_image_grid(pending, show_badge));
         } else {
           output.push(token);
           if (pending.length) output.push(inline_image_grid(pending, show_badge));
         }
         pending = [];
-        paragraph_start = -1;
-        paragraph_only_images = false;
+        bare_start = -1;
+        bare_close = "";
+        bare_only_images = false;
       } else if (code_depth === 0 && INLINE_FLUSH_BEFORE.test(token)) {
-        if (pending.length) { output.push(inline_image_grid(pending, show_badge)); pending = []; }
-        paragraph_start = -1;
-        paragraph_only_images = false;
+        if (pending.length && bare_close === "</div>" && /^<\/div>$/i.test(token) && bare_start >= 0 && bare_only_images) {
+          output.length = bare_start;
+          output.push(inline_image_grid(pending, show_badge));
+        } else if (pending.length) {
+          output.push(inline_image_grid(pending, show_badge));
+        }
+        pending = [];
+        bare_start = -1;
+        bare_close = "";
+        bare_only_images = false;
         output.push(token);
       } else {
-        if (paragraph_start >= 0 && !/^<br\s*\/?>$/i.test(token)) paragraph_only_images = false;
+        if (bare_start >= 0 && !/^<br\s*\/?>$/i.test(token)) bare_only_images = false;
         output.push(token);
       }
       continue;
@@ -5185,7 +5231,7 @@ function link_attachment_placeholders(html, files = [], inlined = null) {
     PLACEHOLDER_PATTERN.lastIndex = 0;
     for (let match; (match = PLACEHOLDER_PATTERN.exec(token));) {
       const gap = token.slice(last_index, match.index);
-      if (paragraph_only_images && gap.trim()) paragraph_only_images = false;
+      if (bare_only_images && gap.trim()) bare_only_images = false;
       const before = pending.length;
       const link = resolve_placeholder(match[0], match[1], match[2], pending);
       last_index = match.index + match[0].length;
@@ -5193,12 +5239,12 @@ function link_attachment_placeholders(html, files = [], inlined = null) {
       built += gap + (punctuation ? `<span class="attachment-reference-end">${link}${punctuation}</span>` : link);
       if (punctuation) {
         last_index += punctuation.length;
-        paragraph_only_images = false;
+        bare_only_images = false;
       }
-      if (paragraph_only_images && pending.length === before) paragraph_only_images = false;
+      if (bare_only_images && pending.length === before) bare_only_images = false;
     }
     const tail = token.slice(last_index);
-    if (paragraph_only_images && tail.trim()) paragraph_only_images = false;
+    if (bare_only_images && tail.trim()) bare_only_images = false;
     output.push(built + tail);
   }
   if (pending.length) output.push(inline_image_grid(pending, show_badge));
@@ -5256,7 +5302,7 @@ function object_attachment_markup(file) {
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
   const label = escape_html(t("下载 {name}", { name: file.file_name }));
   const link = `href="#" data-object-href="${escape_html(path)}" data-file-name="${name}"`;
-  return `<div class="attachment-file" data-object-state="stored"><a class="attachment-file-main" ${link} aria-label="${label}">${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${escape_html(t("临时文件 · {size}", { size: attachment_size(file.size) }))}${expiry_markup(file) ? ` · ${expiry_markup(file)}` : ""}</small></span></a>
+  return `<div class="attachment-file" data-object-state="stored"${attachment_local_title(file)}><a class="attachment-file-main" ${link} aria-label="${label}">${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${escape_html(t("临时文件 · {size}", { size: attachment_size(file.size) }))}${expiry_markup(file) ? ` · ${expiry_markup(file)}` : ""}</small></span></a>
     ${attachment_actions(file)}</div>`;
 }
 
@@ -5299,7 +5345,7 @@ async function preview_cloud_file(file) {
     } catch (error) { tab?.close(); throw error; }
     return;
   }
-  if (type.startsWith("image/") && state.image_viewer) return state.image_viewer([{ ...file, cloud_preview: true }], 0);
+  if (type.startsWith("image/") && state.image_viewer) return state.image_viewer([{ ...file, cloud_preview: !file.room_attachment }], 0);
   return open_cloud_player(file);
 }
 
@@ -5387,7 +5433,7 @@ function can_cloud_copy(file) {
 
 // The attributes an attachment's controls carry, read back by attachment_action and the "⋯" menu.
 function attachment_data_attributes(file) {
-  return `data-attachment-room="${escape_html(file.room_id)}" data-attachment-id="${escape_html(file.id)}" data-file-name="${escape_html(file.file_name)}" data-content-type="${escape_html(file.content_type || "")}" data-file-size="${Number(file.size) || 0}" data-storage="${file.storage === "object" ? "object" : ""}"`;
+  return `data-attachment-room="${escape_html(file.room_id)}" data-attachment-id="${escape_html(file.id)}" data-file-name="${escape_html(file.file_name)}" data-content-type="${escape_html(file.content_type || "")}" data-file-size="${Number(file.size) || 0}" data-storage="${file.storage === "object" ? "object" : ""}" data-expires-at="${escape_html(file.expires_at || "")}"`;
 }
 
 /**
@@ -5408,12 +5454,17 @@ function attachment_actions(file) {
 function attachment_menu_items(file) {
   check_cloud_copy(file);
   const keep = cloud_copy_item(file.id);
+  const blocked = is_local_open_blocked(file.file_name);
+  const local = can_open_local() && !file.cleared_at && !expired(file) ? [
+    ["local-open", t("在本地打开"), blocked, blocked ? t("可执行文件不能直接打开，请在文件夹中查看") : ""],
+    ["local-reveal", t("在文件夹中显示")],
+  ] : [];
   if (file.storage === "object") {
     return [...(cloud_previewable(file) ? [["cloud-preview", t("预览")]] : []), ...(state.object_storage && !SHARE ? [keep] : []),
-      ["object-download", t("下载")]];
+      ["object-download", t("下载")], ...local];
   }
   const cloud = !can_cloud_copy(file) ? [] : [keep];
-  return [...cloud, ["download", t("下载")]];
+  return [...cloud, ["download", t("下载")], ...local];
 }
 
 /**
@@ -5450,7 +5501,7 @@ function open_attachment_menu(control) {
   if (reopening) return;
   const data = control.dataset;
   const file = { room_id: data.attachmentRoom, id: data.attachmentId, file_name: data.fileName, content_type: data.contentType || "", size: Number(data.fileSize) || 0,
-    ...(data.storage ? { storage: data.storage } : {}) };
+    ...(data.storage ? { storage: data.storage } : {}), ...(data.expiresAt ? { expires_at: data.expiresAt } : {}) };
   const menu = document.createElement("div");
   menu.className = "attachment-menu channel-menu";
   menu.setAttribute("role", "menu");
@@ -5596,7 +5647,12 @@ function attachment_action(event) {
   close_attachment_menu();
   if (control.getAttribute("aria-disabled") === "true") return;
   const { attachmentAction: action, attachmentRoom: room_id, attachmentId: id, fileName: file_name } = control.dataset;
-  const cloud_file = { room_id, id, file_name, content_type: control.dataset.contentType || "", size: Number(control.dataset.fileSize) || 0, storage: "object" };
+  const cloud_file = { room_id, id, file_name, content_type: control.dataset.contentType || "", size: Number(control.dataset.fileSize) || 0, storage: "object", room_attachment: true,
+    ...(control.dataset.expiresAt ? { expires_at: control.dataset.expiresAt } : {}) };
+  if (action === "local-open" || action === "local-reveal") {
+    run_action(() => open_attachment_local(room_id, id, action === "local-open" ? "open" : "reveal"));
+    return;
+  }
   if (action === "cloud-preview") { run_action(() => preview_cloud_file(cloud_file)); return; }
   if (action === "object-download") {
     const link = document.querySelector(`.attachment-file [data-attachment-more][data-attachment-id="${CSS.escape(id)}"]`)?.closest(".attachment-file")?.querySelector("a[data-object-href]");
@@ -5663,13 +5719,13 @@ function attachment_markup(files = []) {
       const manual = large_relay_attachment(file);
       const media = `<${tag} ${manual ? "" : source} ${poster}${skinned ? "" : "controls "}preload="${manual ? "none" : "metadata"}" playsinline aria-label="${name}"></${tag}>`;
       const load = manual ? `<button type="button" class="attachment-media-name" data-attachment-load ${attachment_data_attributes(file)}>${escape_html(t("点击加载媒体"))}<small>${attachment_size(file.size)}</small></button>` : "";
-      return `<div class="attachment-media attachment-${tag}">${skinned ? `<${tag}-player><${tag}-skin class="attachment-player">${media}</${tag}-skin></${tag}-player>` : media}
+      return `<div class="attachment-media attachment-${tag}"${attachment_local_title(file)}>${skinned ? `<${tag}-player><${tag}-skin class="attachment-player">${media}</${tag}-skin></${tag}-player>` : media}
         <span class="attachment-media-failed">${escape_html(t("浏览器无法播放这个文件的格式，请点下面的文件名下载后用本机软件打开。"))}</span>
         <div class="attachment-media-bar">${load}<a class="attachment-media-name" ${download} download title="${escape_html(t("下载 {name}", { name: file.file_name }))}">${name}<small>${attachment_size(file.size)}</small></a>${attachment_actions(file)}</div></div>`;
     }
     const content = `${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${attachment_kind(file.file_name)[0]} · ${attachment_size(file.size)}</small></span>`;
     const previewable = file.content_type === "application/pdf" || is_text_attachment(file);
-    return `<div class="attachment-file">${previewable
+    return `<div class="attachment-file"${attachment_local_title(file)}>${previewable
       ? `<button type="button" class="attachment-file-main" ${preview_attributes}>${content}</button>`
       : `<a class="attachment-file-main" ${download} download aria-label="${escape_html(t("下载 {name}", { name: file.file_name }))}">${content}</a>`}
       ${attachment_actions(file)}</div>`;
@@ -5724,7 +5780,7 @@ function close_attachment_preview() {
  */
 async function attachment_url(file, { relay_only = false, via_cloud = false, download = false } = {}) {
   // A cloud space file is read straight from the storage through a link the site signs when it is opened.
-  if (file.cloud_preview) return cloud_link(file, download);
+  if (file.cloud_preview || file.storage === "object") return cloud_link(file, download);
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
   if (via_cloud) {
     if (!state.object_storage) throw new Error(t('对象存储未配置'));
@@ -5910,7 +5966,8 @@ function room_images(file) {
     for (const item of message.attachments || []) {
       if (item.cleared_at || item.storage === "object" || item.room_id !== file.room_id || !String(item.content_type || "").startsWith("image/") || images.some(image => image.id === item.id)) continue;
       images.push({ room_id: item.room_id, id: item.id, file_name: item.file_name, content_type: item.content_type, size: Number(item.size) || 0,
-        created_at: message.created_at || "", message_id: message.id, ...(item.thumbnail_url && !SHARE ? { thumbnail_url: item.thumbnail_url } : {}) });
+        created_at: message.created_at || "", message_id: message.id, ...(item.thumbnail_url && !SHARE ? { thumbnail_url: item.thumbnail_url } : {}),
+        ...(can_open_local() && item.local_path ? { local_path: item.local_path } : {}) });
     }
   }
   return images;
@@ -5928,7 +5985,9 @@ async function preview_attachment(input) {
   // A button rendered by attachment_markup names the file; an older caller passes only its ID.
   const known = file_name && content_type;
   const thumbnail = input.thumbnail_url || (input.thumbnail === "1" ? attachment_thumbnail_route({ room_id, id }) : "");
-  const file = known ? { room_id, id, file_name, content_type, size: Number(file_size) || 0, created_at: created_at || "", message_id, ...(thumbnail ? { thumbnail_url: thumbnail } : {}) }
+  const local_path = can_open_local() && (input.local_path || input.localPath);
+  const file = known ? { room_id, id, file_name, content_type, size: Number(file_size) || 0, created_at: created_at || "", message_id,
+    ...(thumbnail ? { thumbnail_url: thumbnail } : {}), ...(local_path ? { local_path } : {}) }
     : await request_json(`/api/rooms/${encodeURIComponent(room_id)}/attachments/${encodeURIComponent(id)}`);
   if (state.attachment_preview !== preview) return;
   // The Vue workspace opens the preview window at once and reads the file there, with its loading animation; PDF
@@ -8176,7 +8235,10 @@ async function load_launch_settings({ relay_known = () => {} } = {}) {
     move_browser_description_templates();
     if (create_open) {
       if (!create_form_edited) restore_create_defaults();
-    } else if (!active_room_template_id) apply_create_preferences();
+    } else if (!active_room_template_id) {
+      const { templates, default_id } = room_template_view();
+      apply_create_preferences(templates.find(item => item.id === default_id));
+    }
     flush_create_preferences();
     load_room_models();
     load_storage();
@@ -8482,6 +8544,18 @@ function is_local_open_blocked(name) {
 async function open_project_local(room_id, { path = "", root = 0, action = "open" } = {}) {
   if (!can_open_local()) throw new Error(t('仅限在本机管理员本地网页中打开本地文件'));
   return local_launch_request("open-file", { room_id, path, root, action, token: localStorage.getItem(`discuss-access:${room_id}`) });
+}
+
+const pending_local_attachment_opens = new Map();
+async function open_attachment_local(room_id, attachment_id, action) {
+  if (!can_open_local()) throw new Error(t('仅限在本机管理员本地网页中打开本地文件'));
+  const key = `${room_id}/${attachment_id}`;
+  if (!pending_local_attachment_opens.has(key)) {
+    const pending = local_launch_request("open-file", { room_id, attachment_id, action,
+      token: localStorage.getItem(`discuss-access:${room_id}`) }).finally(() => pending_local_attachment_opens.delete(key));
+    pending_local_attachment_opens.set(key, pending);
+  }
+  return pending_local_attachment_opens.get(key);
 }
 
 /**
@@ -9156,7 +9230,6 @@ function platform_configured(name) {
 /** A platform card's model and effort are usage preferences: remember them as that software's default, like other form
  * choices. Instances from presets and a card switched to another entry than the saved one keep theirs to this room. */
 function remember_participant_choice(name, field, value) {
-  if (editing_create_launch() && (active_room_template_id || room_template_view().default_id)) return;
   const saved = state.launch.saved_profiles?.[name];
   if (!state.launch.available || platform_of(name) !== name || !saved || saved.adapter !== state.launch.profiles[name].adapter) return;
   if ((saved[field] || "") === value) return;
@@ -9234,8 +9307,7 @@ function creation_launch_options() {
 /** Whether the new room lets its members draw with this computer's image service. */
 function write_create_image_generation(value) {
   state.create_image_generation = Boolean(value);
-  write_form_preferences({ image_generation: state.create_image_generation });
-  publish_view();
+  write_form_preferences();
 }
 
 /** How many messages the hosts of two linked rooms may pass each other before the owner speaks again (0 = no limit). */
@@ -9254,8 +9326,7 @@ function write_create_auto_destroy(value) {
 /** How many model requests one execution of the new room's API members may make (0 = no limit). */
 function write_create_api_max_requests(value) {
   state.create_api_max_requests = value;
-  write_form_preferences({ api_max_requests: value });
-  publish_view();
+  write_form_preferences();
 }
 
 /**
@@ -9444,8 +9515,7 @@ function write_create_host_workflows(value) {
   const permissions = value && typeof value === "object" ? value : null;
   state.create_host_permissions = permissions;
   state.create_host_workflows = permissions ? permissions.items.length > 0 : Boolean(value);
-  write_form_preferences({ host_workflows: state.create_host_workflows, ...(permissions ? { host_permissions: permissions } : {}) });
-  publish_view();
+  write_form_preferences();
 }
 
 /** Save what this room's host may do by itself: the ticked items as `{ items, room_limit }`, or true / false for the single switch. */
@@ -9530,8 +9600,7 @@ async function sync_room_workflow() {
 /** Choose whether the new discussion's host writes named follow-ups for each expert between rounds. */
 function write_named_followup(value) {
   state.named_followup = Boolean(value);
-  write_form_preferences({ named_followup: state.named_followup });
-  publish_view();
+  write_form_preferences();
 }
 
 // The server's default round limit; a new room sends its own only when the form changed it.
@@ -9541,37 +9610,23 @@ state.create_chain_rounds = DEFAULT_CHAIN_ROUNDS;
 /** Change the new room's round limit; it is saved right after the room is created. */
 function write_create_chain_rounds(value) {
   state.create_chain_rounds = value;
-  write_form_preferences({ chain_rounds: value });
-  publish_view();
+  write_form_preferences();
 }
 
 /** Choose whether a new room opens a discussion right away; the room itself is always the same collaboration room. */
 function write_create_discussion(value) {
   state.create_discussion = Boolean(value);
   if (state.create_discussion) state.create_goal = null;
-  write_form_preferences({ drive: state.create_discussion ? "discussion" : state.create_goal ? "goal" : "free" });
-  publish_view();
+  write_form_preferences();
 }
 
 /** Turn the new room's goal on (with a patch of its fields) or off; a goal and a discussion exclude each other. */
 function write_create_goal(patch) {
-  const preferences = state.launch.create_preferences || {};
-  state.create_goal = patch === null ? null : { objective: "", max_continues: preferences.goal_max_continues ?? 0,
-    max_minutes: preferences.goal_max_minutes ?? 0, idle_seconds: preferences.goal_idle_seconds ?? GOAL_IDLE_SECONDS, ...(state.create_goal || {}), ...patch };
+  const template = room_template_view().templates.find(item => item.id === active_room_template_id);
+  state.create_goal = patch === null ? null : { objective: "", max_continues: template?.goal_max_continues ?? 0,
+    max_minutes: template?.goal_max_minutes ?? 0, idle_seconds: template?.goal_idle_seconds ?? GOAL_IDLE_SECONDS, ...(state.create_goal || {}), ...patch };
   if (state.create_goal) state.create_discussion = false;
-  write_form_preferences({ drive: state.create_goal ? "goal" : state.create_discussion ? "discussion" : "free",
-    ...(state.create_goal ? { goal_max_continues: state.create_goal.max_continues, goal_max_minutes: state.create_goal.max_minutes,
-      goal_idle_seconds: state.create_goal.idle_seconds } : {}) });
-  publish_view();
-}
-
-/** A fresh form turns smart scheduling on when some provider already has a saved key. */
-function default_scheduler() {
-  const providers = state.launch.scheduler_providers || {};
-  const provider = Object.keys(providers).find((name) => state.launch.api_keys?.[providers[name].base_url]);
-  if (!provider) return {};
-  const { base_url, models } = providers[provider];
-  return { enabled: true, provider, model: models[0] || "", api_key_ref: state.launch.api_keys[base_url] };
+  write_form_preferences();
 }
 
 /** Change the smart scheduling draft; a new provider starts from its preset model and any key saved for its root. */
@@ -9584,9 +9639,7 @@ function write_scheduler(field, value) {
     scheduler.model = preset?.models[0] || "";
     scheduler.api_key_ref = preset ? state.launch.api_keys?.[preset.base_url] || "" : "";
   }
-  const { enabled = false, provider = "", model = "" } = scheduler;
-  write_form_preferences({ scheduler: { enabled, provider, model } });
-  publish_view();
+  write_form_preferences();
 }
 
 /** Ask the local service to send the decision model one tiny question; throws its reason on failure. */
@@ -11209,7 +11262,7 @@ function write_view_field(id, value, { publish = true, user = true } = {}) {
   control.dispatchEvent(new Event("input", { bubbles: true }));
   control.dispatchEvent(new Event("change", { bubbles: true }));
   if (user !== false && ["new-room-limit-max_rounds", "new-room-limit-max_minutes"].includes(id)) {
-    write_form_preferences({ [id.slice("new-room-limit-".length)]: Number(control.value) });
+    write_form_preferences();
   }
   if (publish) publish_view();
 }
@@ -12335,7 +12388,7 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
   save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_relay_fallback, can_cloud_load_attachment, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
   cloud_load_hint_ms: CLOUD_LOAD_HINT_MS,
-  attachment_preview_download_url,
+  attachment_preview_download_url, open_attachment_local,
   can_cloud_open_attachment, open_attachment_url, attachment_url_is_external,
   write_expert: write_view_expert, add_instance: add_view_instance, add_preset: add_preset_instance, platform_of, execute: execute_view_action, theme: change_view_theme,
   reload_workflows, save_card_preset, import_expert, workflow_preset, write_create_host_workflows, write_create_api_max_requests, write_create_auto_destroy, write_create_image_generation, set_room_api_max_requests, set_room_image_generation, set_room_scheduler, set_room_extra_directories, set_room_project_directory,

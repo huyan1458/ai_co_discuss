@@ -98,6 +98,7 @@
   "{value1}失败，已恢复原状态：{value2}": "{value1} failed. Previous state restored: {value2}",
   "「{value1}」重命名": "Rename “{value1}”",
   "「{value1}」设为独立房间": "Making “{value1}” a standalone room",
+  "将「{name}」转为普通房间": "Converting “{name}” to a regular room",
   "「{value1}」放回父房间": "Nesting “{value1}” under its parent room",
   "频道排序": "Channel order",
   "已存档「{value1}」": "Archived “{value1}”",

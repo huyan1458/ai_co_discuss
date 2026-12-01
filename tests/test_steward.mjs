@@ -452,7 +452,8 @@ test('MOSS uses saved project defaults and an isolated task preset, with no chil
   await run('archive-room', { room: child.room_id });
   assert.equal(archives.at(-1).token, token, 'archive never borrows the target room owner token');
   save_api_key(home, { base_url: SCHEDULER_PROVIDERS.jev.base_url, api_key: 'sk-jev-test-key' });
-  save_launch_settings(home, { create_preferences: { host_project_access: 'auto',
+  save_launch_settings(home, { create_preferences: { host_project_access: 'auto', chain_rounds: 99 } });
+  room_templates_command(home, { action: 'save', id: 'default', name: '默认', template: { members: [],
     host_permissions: { items: ['execution', 'roster', 'create_rooms'] },
     scheduler: { enabled: true, provider: 'jev', model: 'jev-latest' },
     image_generation: true, api_max_requests: 0, chain_rounds: 0 } });
@@ -470,7 +471,9 @@ test('MOSS uses saved project defaults and an isolated task preset, with no chil
   assert.ok(!config_for(opened.room_id).spawned_rooms.some(item => item.room === child.room_id), 'prune an archived child');
   rooms.delete(scratch.room_id);
   rooms.get(task.room_id).unreadable = true;
-  save_launch_settings(home, { create_preferences: { host_project_access: 'full', scheduler: { enabled: false, provider: 'jev', model: 'jev-latest' }, image_generation: false } });
+  save_launch_settings(home, { create_preferences: { host_project_access: 'full' } });
+  room_templates_command(home, { action: 'save', id: 'default', name: '默认', template: { members: [],
+    scheduler: { enabled: false, provider: 'jev', model: 'jev-latest' }, image_generation: false } });
   const after_deletion = await run('create-room', { title: 'After deletion', submission_id: 'project-room-006' });
   assert.equal(after_deletion.project_access, 'write');
   assert.equal(config_for(after_deletion.room_id).scheduler, undefined);
@@ -576,7 +579,7 @@ test('MOSS applies default room templates without inheriting full access or chan
   const manual_room = await spawn('manual');
   assert.deepEqual(manual_room.members, ['Claude']);
   assert.equal(rooms.get(manual_room.room_id).members[0].access, 'manual');
-  room_templates_command(home, { action: 'set-default', id: '' });
+  room_templates_command(home, { action: 'set-default', id: 'default' });
   const fallback = await spawn('fallback');
   assert.equal(fallback.host, 'Claude');
   assert.deepEqual(controls.find(item => item.id === fallback.room_id && item.tail === 'budget').payload, { max_rounds: 6 });
@@ -595,7 +598,7 @@ test('MOSS retries only unfinished template setup and applies the saved global r
     room_templates_command(home, { ...base, template: { members, host: members[0].name, drive, chain_rounds: 5 } });
     const input = { access_file, title: drive, submission_id: `retry-template-${drive}` };
     await assert.rejects(host_control(home, 'create-room', input, options), /temporary drive failure/);
-    room_templates_command(home, { action: 'set-default', id: '' });
+    room_templates_command(home, { action: 'set-default', id: 'default' });
     const created = await host_control(home, 'create-room', input, options);
     const child = read_registry(home).map(path => JSON.parse(readFileSync(path, 'utf8'))).find(item => item.room === created.room_id);
     assert.equal(child.participants['Codex-review'].system_prompt, 'Review carefully.');
@@ -792,7 +795,7 @@ test('marked task credentials block platform changes through the CLI while allow
     encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: home, DISCUSS_ACCESS_FILE: file }, windowsHide: true,
   });
   for (const window of ['private', 'group']) {
-    writeFileSync(file, JSON.stringify({ window }));
+    writeFileSync(file, JSON.stringify({ window, token: 'fixture-token' }));
     for (const args of [['admin', 'status'], ['setup'], ['install'], ['update'], ['uninstall'], ['local', 'settings'], ['site', 'publish'],
       ['service', 'stop'], ['service', 'remove'], ['service', 'autostart', 'on'], ['--json', 'stop'],
       ['steward', 'settings', '--adapter', 'api'], ['launch', 'settings', '--file', file], ['launch', 'notify', 'group-enable', 'fake', '7'],

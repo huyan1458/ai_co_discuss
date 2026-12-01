@@ -43,12 +43,15 @@ const DESTRUCTION_RETRY_DAYS = 7;
 const POLL_MS = 2000;
 // The service loop only checks which rooms are due; each room keeps its own interval, so a short loop costs no site requests.
 const LOOP_MS = 500;
+const STATUS_HEARTBEAT_MS = 30_000;
 // A hosted site is polled less often than a local one: every request spends its database quota.
 const REMOTE_POLL_MS = 10_000;
 // A hosted site is asked this often which rooms changed; an idle room is read in full only then, or at the safety interval.
 const REVISION_POLL_MS = 3000;
 // Safety interval for an idle room whose changes arrive by revision or update stream (local sites included).
 const IDLE_REMOTE_POLL_MS = 5 * 60_000;
+const IDLE_LOCAL_MIN_MS = 10 * 60_000;
+const IDLE_LOCAL_SPREAD_MS = 5 * 60_000;
 const BULK_WAKE_CONCURRENCY = 8;
 const REVISION_TIMEOUT_MS = 10_000;
 const UPDATE_RETRY_MS = 5000;
@@ -431,12 +434,12 @@ class RoomWorker {
     }
   }
   /** Run one bounded dispatcher iteration and keep the last result for status. */
-  async tick() {
+  async tick(options) {
     const previous_status = this.state.status;
     try {
       if (!this.runner) this.open();
       await this.refresh_control();
-      const result = await this.runner.tick();
+      const result = await this.runner.tick(options);
       if (this.config.steward || this.config.steward_private) await with_channel_locale(this.home, () => this.flush_moss_replies());
       if (this.config.moss_window) {
         const ops = group_ops(this.home, this.config, this.log);
@@ -538,8 +541,9 @@ export class DiscussionService {
   async tick({ wait = true } = {}) {
     this.retry_destructions().catch(error => this.log(`销毁重试失败：${error.message}`));
     const configs = read_registry(this.home);
+    const registered = new Set(configs);
     for (const [path, worker] of this.workers) {
-      if (!configs.includes(path)) { await worker.busy; await worker.close(true); this.workers.delete(path); }
+      if (!registered.has(path)) { await worker.busy; await worker.close(true); this.workers.delete(path); }
     }
     for (const path of configs) {
       if (this.cleaning.has(path)) continue;
@@ -549,8 +553,13 @@ export class DiscussionService {
         this.workers.set(path, worker);
       }
       const worker = this.workers.get(path);
-      const queued = this.bulk_wakes.get(worker.state.site)?.pending.has(path);
-      if (!worker.busy && !queued && (wait || Date.now() >= (worker.next_at ?? 0))) this.start(path, worker);
+      const pending = this.bulk_wakes.get(worker.state.site)?.pending;
+      if (!worker.idle) pending?.delete(path);
+      const due = !this.stream_live(worker.state.site) && worker.fallback_at !== undefined
+        ? worker.fallback_at : worker.next_at ?? 0;
+      if (worker.busy || pending?.has(path) || (!wait && Date.now() < due)) continue;
+      if (!wait && worker.idle && worker.state.site) this.queue_bulk_wake(worker.state.site, path, worker);
+      else this.start(path, worker, { reuse_empty_guest: !wait && this.stream_live(worker.state.site) });
     }
     if (this.push) for (const site of new Set([...this.workers.values()].map(worker => worker.state.site).filter(Boolean))) this.watch(site);
     const checks = this.check_revisions();
@@ -558,6 +567,26 @@ export class DiscussionService {
     if (wait) await Promise.all([checks, proactive]);
     if (wait) await Promise.all([...this.workers.values()].map(worker => worker.busy));
     this.write_status();
+  }
+  /** A silent or disconnected stream no longer justifies extending the idle safety interval. */
+  stream_live(site) {
+    const heard_at = this.streams.get(site)?.heard_at;
+    return Boolean(heard_at && Date.now() - heard_at < STREAM_STALE_MS);
+  }
+  /** Independent local safety deadlines avoid repeatedly polling all historical rooms in the same burst. */
+  schedule_worker(worker) {
+    const { site, room } = worker.state;
+    const local = !site || LOOPBACK.has(new URL(site).hostname);
+    const now = Date.now();
+    worker.fallback_at = undefined;
+    if (worker.idle && local && room && this.stream_live(site)) {
+      const offset = createHash('sha256').update(room).digest().readUInt32BE() / 2 ** 32;
+      worker.next_at = now + IDLE_LOCAL_MIN_MS + Math.floor(offset * IDLE_LOCAL_SPREAD_MS);
+      worker.fallback_at = now + this.intervals.idle;
+      return;
+    }
+    const watched = worker.idle && (this.stream_live(site) || (!local && this.revisions.get(site)?.supported !== false));
+    worker.next_at = now + (watched ? this.intervals.idle : local ? this.intervals.local : this.intervals.remote);
   }
   /** Check the account's MOSS triggers in the same polling loop, independently of project deliveries. */
   check_steward_proactive() {
@@ -568,19 +597,14 @@ export class DiscussionService {
     return this.steward_poll;
   }
   /** Start one room's tick; a room asked again while busy ticks once more right after. */
-  start(path, worker) {
+  start(path, worker, options) {
     if (this.closed) return;
     if (worker.busy) { worker.woken = true; return; }
     // Nothing awaits this tick, so its failure is logged here instead of crashing the service.
-    worker.busy = this.tick_worker(path, worker).catch(error => this.log(`${worker.state.room || path}: 检查失败：${error.message}`))
+    worker.busy = this.tick_worker(path, worker, options).catch(error => this.log(`${worker.state.room || path}: 检查失败：${error.message}`))
       .finally(() => {
         // Counted from the end of the tick, once the room's site is known; a slow site does not poll back to back.
-        const local = !worker.state.site || LOOPBACK.has(new URL(worker.state.site).hostname);
-        // An idle room waits for its site's update stream or, on a hosted site, its revision to change; a site with
-        // neither keeps the regular interval. Polling every idle local room each interval kept the website busy.
-        const streamed = Date.now() - (this.streams.get(worker.state.site)?.heard_at ?? 0) < STREAM_STALE_MS;
-        const watched = worker.idle && (streamed || (!local && this.revisions.get(worker.state.site)?.supported !== false));
-        worker.next_at = Date.now() + (watched ? this.intervals.idle : local ? this.intervals.local : this.intervals.remote);
+        this.schedule_worker(worker);
         worker.busy = null;
         if (worker.woken && this.workers.get(path) === worker) { worker.woken = false; this.start(path, worker); }
       });
@@ -602,7 +626,7 @@ export class DiscussionService {
       const watch = this.revisions.get(site) ?? { at: 0, busy: false, supported: true };
       this.revisions.set(site, watch);
       // A live update stream reports every change, so the site is not asked for revisions meanwhile.
-      if (Date.now() - (this.streams.get(site)?.heard_at ?? 0) < STREAM_STALE_MS) continue;
+      if (this.stream_live(site)) continue;
       if (this.closed || watch.busy || Date.now() - watch.at < (watch.supported ? this.intervals.revisions : this.intervals.idle)) continue;
       Object.assign(watch, { at: Date.now(), busy: true });
       const rooms = entries.map(([, worker]) => encodeURIComponent(worker.state.room)).join(',');
@@ -634,13 +658,20 @@ export class DiscussionService {
     const queue = this.bulk_wakes.get(site) ?? { pending: new Map(), active: 0 };
     for (const [path, worker] of this.workers) {
       if (worker.state.site !== site) continue;
-      if (rooms === null) queue.pending.set(path, worker);
-      else if (rooms.includes(worker.state.room)) {
+      if (rooms === null && worker.idle) queue.pending.set(path, worker);
+      else if (rooms === null || rooms.includes(worker.state.room)) {
         queue.pending.delete(path);
         this.start(path, worker);
       }
     }
     if (rooms !== null || !queue.pending.size) return;
+    this.bulk_wakes.set(site, queue);
+    this.drain_bulk_wake(site, queue);
+  }
+  /** Put due idle work on the same bounded queue used for stream catch-up. */
+  queue_bulk_wake(site, path, worker) {
+    const queue = this.bulk_wakes.get(site) ?? { pending: new Map(), active: 0 };
+    queue.pending.set(path, worker);
     this.bulk_wakes.set(site, queue);
     this.drain_bulk_wake(site, queue);
   }
@@ -652,6 +683,7 @@ export class DiscussionService {
       queue.pending.delete(path);
       if (this.workers.get(path) !== worker || worker.state.site !== site) continue;
       this.start(path, worker);
+      if (!worker.idle) continue;
       queue.active++;
       const next = () => { queue.active--; this.drain_bulk_wake(site, queue); };
       worker.busy.then(next, next);
@@ -787,18 +819,24 @@ export class DiscussionService {
     }
   }
 
-  /** Publish every room's latest state for the status command and website. */
-  write_status() {
+  /** Publish changes immediately, and batch timestamp-only updates into the heartbeat. */
+  write_status({ stopped = false } = {}) {
     const warning_reason = storage_guard.warn_reason(this.storage);
-    atomic_json(join(this.home, 'status.json'), { pid: process.pid, updated_at: Math.floor(Date.now() / 1000),
-      storage: this.storage && { total_bytes: this.storage.total_bytes, local_bytes: this.storage.local_bytes || 0,
-        unreadable: this.storage.unreadable || 0, warning: Boolean(warning_reason), warning_reason },
-      rooms: [...this.workers.values()].map(worker => worker.state) });
+    const storage = this.storage && { total_bytes: this.storage.total_bytes, local_bytes: this.storage.local_bytes || 0,
+      unreadable: this.storage.unreadable || 0, warning: Boolean(warning_reason), warning_reason };
+    const rooms = [...this.workers.values()].map(worker => worker.state);
+    const now = Date.now();
+    const state = JSON.stringify({ storage, rooms: rooms.map(({ checked_at, ...room }) => room) });
+    if (!stopped && state === this.last_status && now - this.status_written_at < STATUS_HEARTBEAT_MS) return;
+    atomic_json(join(this.home, 'status.json'), { pid: process.pid, ready: !stopped, updated_at: Math.floor(now / 1000), storage, rooms });
+    this.last_status = state;
+    this.status_written_at = now;
   }
   /** Tick one room; a room deleted on its website is unregistered here. */
-  async tick_worker(path, worker) {
-    await worker.tick();
-    if (!worker.removed) return this.write_status();
+  async tick_worker(path, worker, options) {
+    await worker.tick(options);
+    // The service loop publishes one snapshot for all rooms instead of rewriting it for each completed room.
+    if (!worker.removed) return;
     // The room no longer exists on its website, so there is nothing to pause; drop the registration once.
     const config = worker.config, directory = config?.directory;
     this.cleaning.add(path);
@@ -968,6 +1006,7 @@ export class DiscussionService {
     this.streams.clear();
     await Promise.all([...this.workers.values()].map(worker => worker.busy));
     for (const worker of this.workers.values()) await worker.close(true);
+    try { this.write_status({ stopped: true }); } catch (error) { this.log(error.message); }
     this.workers.clear();
   }
 }

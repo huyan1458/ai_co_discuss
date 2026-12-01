@@ -95,10 +95,10 @@ onBeforeUnmount(() => { read_version++; reload = ""; });
 // A read asked for during another: "" none, "next" incremental, "full" whole.
 let reload = "";
 let refresh_timer = 0;
+let live_clock = 0;
 let frame = 0;
 let last_frame = 0;
 let last_paint = 0;
-let last_live = 0;
 // Replay: `position` is milliseconds into the run (null: not replaying), `speed` 0 means auto.
 const replay = reactive({ position: null, playing: false, speed: 0 });
 let play_position = 0;
@@ -384,7 +384,7 @@ watch(controls_element, (element, previous) => {
   else controls_height.value = 0;
 });
 onBeforeUnmount(() => {
-  clearInterval(refresh_timer); cancelAnimationFrame(frame);
+  clearInterval(refresh_timer); clearInterval(live_clock); cancelAnimationFrame(frame);
   document.removeEventListener("pointerdown", close_on_outside);
   document.removeEventListener("keydown", close_on_escape);
   scroll_pane?.removeEventListener("scroll", on_pane_scroll);
@@ -623,14 +623,21 @@ function toggle_follow() {
 }
 watch(axis, () => { if (replaying.value && follow.value) sync_follow(0); });
 
-/** One clock for live growth and replay: a replay every frame (at most ten times a second with many rows), live work
- *  every LIVE_CLOCK_MS; a hidden page skips the frames (the browser pauses them). */
+// Live bars already update at 4 Hz. Only an actual replay needs a display-rate callback.
+watch(running, (live) => {
+  clearInterval(live_clock);
+  if (!live) return;
+  const tick = () => { if (!document.hidden) now.value = Date.now(); };
+  tick();
+  live_clock = setInterval(tick, LIVE_CLOCK_MS);
+}, { immediate: true });
+
+/** Drive replay, painting at most ten times a second when there are many rows. */
 function step(timestamp) {
   const elapsed = last_frame ? Math.min(timestamp - last_frame, 250) : 0;
   last_frame = timestamp;
   const paint_elapsed = last_paint ? Math.min(timestamp - last_paint, 250) : elapsed;
   const replay_due = timestamp - last_paint >= (all_rows.value.length <= SMOOTH_ROWS ? 0 : CLOCK_MS);
-  const live_due = timestamp - last_live >= LIVE_CLOCK_MS;
   if (replay.playing) {
     play_position += elapsed * replay_speed.value;
     if (play_position >= bounds.value.duration) {
@@ -646,11 +653,10 @@ function step(timestamp) {
       last_paint = timestamp;
     }
   }
-  if (running.value && live_due) { now.value = Date.now(); last_live = timestamp; }
-  frame = running.value || replay.playing ? requestAnimationFrame(step) : 0;
+  frame = replay.playing ? requestAnimationFrame(step) : 0;
   if (!frame) last_frame = 0;
 }
-watch([running, () => replay.playing], () => { if (!frame && (running.value || replay.playing)) frame = requestAnimationFrame(step); }, { immediate: true });
+watch(() => replay.playing, (playing) => { if (playing && !frame) frame = requestAnimationFrame(step); });
 
 /** Replay from the start, or go on from where it was paused; the run's note texts are read first, to surface as they were written. */
 function play() {
@@ -1685,13 +1691,13 @@ const selected_notes = computed(() => {
 @keyframes wf-spin { to { transform: rotate(360deg); } }
 @keyframes wf-sheet-in { from { opacity: 0; transform: translateY(24px); } }
 @keyframes wf-pulse { 50% { opacity: .45; } }
-/* Motion: the waterfall draws itself. Running bars grow every frame (in script), their leading edge fades out as a trace
+/* Motion: the waterfall draws itself. Running bars grow on live clock ticks, their leading edge fades out as a trace
    draws running spans, and a light sweeps along them; a row that appears slides in and its bars unroll from the left. */
 .is-running .wf-bar.is-work:not(.has-detail), .wf-seg.is-live:not(.is-tail) { overflow: hidden;
   -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 24px), rgb(0 0 0 / .35)); mask-image: linear-gradient(90deg, #000 calc(100% - 24px), rgb(0 0 0 / .35)); }
-.is-running .wf-bar.is-work:not(.has-detail)::after, .wf-seg.is-live:not(.is-tail)::after { position: absolute; inset: 0; content: "";
-  background: linear-gradient(90deg, transparent, rgb(255 255 255 / .38), transparent) no-repeat; background-size: 64px 100%; animation: wf-sweep 1.8s linear infinite; }
-@keyframes wf-sweep { from { background-position: -64px 0; } to { background-position: calc(100% + 64px) 0; } }
+.is-running .wf-bar.is-work:not(.has-detail)::after, .wf-seg.is-live:not(.is-tail)::after { position: absolute; inset: 0 0 0 -64px; content: ""; pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / .38), transparent) left / 64px 100% no-repeat; animation: wf-sweep 1.8s linear infinite; }
+@keyframes wf-sweep { to { transform: translateX(100%); } }
 .wf-row.is-entering > :not(.wf-detail) { animation: wf-enter 520ms cubic-bezier(.2, .8, .2, 1) both; }
 .wf-row.is-entering .wf-track > .wf-bar { transform-origin: left center; animation: wf-unroll 640ms cubic-bezier(.2, .8, .2, 1) both; }
 @keyframes wf-enter { from { opacity: 0; transform: translateY(8px); } }

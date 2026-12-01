@@ -20,14 +20,6 @@ const DAY_SECONDS = 86400;
 export const time_zone = () => new Intl.DateTimeFormat(locale, { timeZoneName: 'shortOffset' }).formatToParts(new Date()).find((part) => part.type === 'timeZoneName')?.value || '';
 export const reset_time = (seconds) => new Date(seconds * 1000).toLocaleString(locale, seconds - Date.now() / 1000 < DAY_SECONDS
   ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-// A reading older than this says how old it is; a fresher one says nothing about it. Readings come only after a member's
-// turn (#17254), so an old one means the software has not worked for a while.
-const STALE_SECONDS = 60 * 60;
-function read_age(updated_at) {
-  const age = Date.now() / 1000 - (updated_at || 0);
-  if (!updated_at || age < STALE_SECONDS) return '';
-  return age < 7200 ? t('{value1} 分钟前读取', { value1: Math.floor(age / 60) }) : t('{value1} 小时前读取', { value1: Math.floor(age / 3600) });
-}
 
 /** One room member's latest usage report `{account, context_used, context_window, updated_at}`, or null. */
 export function member_usage(view, name) {
@@ -156,8 +148,6 @@ export function quota_rows(quota) {
     note: item.resets_at ? t('{time} 重置', { time: reset_time(item.resets_at) }) : '',
   }));
   if (quota.balance) rows.push({ key: 'balance', name: t('余额'), value: `${quota.balance.amount} ${quota.balance.currency}`.trim(), note: '', level: '' });
-  const age = read_age(quota.updated_at);
-  if (rows.length && age) rows[rows.length - 1].note = [rows[rows.length - 1].note, age].filter(Boolean).join(' · ');
   return rows;
 }
 
@@ -274,6 +264,3 @@ export function pinned_lines(view, lines = quota_lines(view)) {
 export function cell_text(window) {
   return window?.open ? '∞' : Number.isFinite(window?.used) ? percent(window.used) : '—';
 }
-
-/** The read age a line shows under its name, '' while fresh. */
-export const line_age = (line) => read_age(line.updated_at);

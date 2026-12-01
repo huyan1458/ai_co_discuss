@@ -52,6 +52,15 @@ const { view, bridge, act } = inject("discussion");
 const ACCESS_LABELS = { manual: t("手动接入") };
 const STATUS_LABELS = { active: t("在场"), away: t("暂离") };
 const unregistered = awaiting_member;
+/** Desktop shows every status badge (including 在场); phones hide the default present badge to save header space. */
+function status_badge(member) {
+  if (unregistered(member)) return { label: member.access === "external" ? t("待签到") : t("待注册"), color: "warning", present: false };
+  if (member.status === "active" && protection_of(member)?.paused) {
+    return { label: t("暂停接单"), color: "warning", title: t("外部用户在场，保守保护下暂停接单：{reason}", { reason: protection_of(member).reason }), present: false };
+  }
+  if (member.status === "active") return { label: STATUS_LABELS.active, color: "success", present: true };
+  return { label: STATUS_LABELS[member.status] || member.status, color: "neutral", present: false };
+}
 const CODEX_OPTIONS = [{ value: "codex_cli", label: "CLI" }, { value: "codex", label: "App" }];
 const ADAPTER_LABELS = { api: "API", codex: "App", antigravity: "App" };
 const room = computed(() => view.value.room);
@@ -515,7 +524,7 @@ function card_key(member) {
   return JSON.stringify([member, live(member), saved.value?.participants?.[member.name], view.value.access, view.value.launch.available, free.value,
     has_order_grip.value, movable_names.value.indexOf(member.name), drag_class(member.name), in_workflow(member.name) && workflow.value.label, room.value.descriptions?.[member.name],
     identity?.icon, identity?.initials, identity?.style, bridge.display_name(member.name), bridge.participant_model(member.name, room.value, saved.value),
-    bridge.participant_access(member.name, room.value), room.value.session?.status]);
+    bridge.participant_access(member.name, room.value), room.value.session?.status, quota_state(member_quota(view.value, member.name))]);
 }
 
 // An external member's reading record and protections open in the same dialog as from the rail; an ended one opens on
@@ -740,8 +749,8 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
             <!-- The host's crown sits where the other cards offer 设为主持人, so every card shows it in one place. -->
             <span v-if="member.role === 'host' && !moss" class="member-card-host is-current" :title="t('主持人')"><UIcon name="i-lucide-crown" /><span data-slot="label">{{ t('主持人') }}</span></span>
             <UButton v-else-if="!moss && actions(member).host" class="member-card-host" :title="actions(member).host.label" :icon="actions(member).host.icon" :label="actions(member).host.label" size="xs" variant="ghost" color="neutral" :disabled="actions(member).host.disabled" @click="actions(member).host.onSelect()" />
-            <UBadge v-if="in_workflow(member.name)" color="neutral" variant="outline" size="sm" :title="t('来自工作流「{name}」，提示词按工作流卡片发送', { name: workflow.label })">{{ t("工作流") }}</UBadge>
-            <UBadge :color="unregistered(member) || protection_of(member)?.paused ? 'warning' : member.status === 'active' ? 'success' : 'neutral'" variant="subtle" size="sm" :title="protection_of(member)?.paused ? t('外部用户在场，保守保护下暂停接单：{reason}', { reason: protection_of(member).reason }) : undefined">{{ unregistered(member) ? (member.access === 'external' ? t('待签到') : t('待注册')) : member.status === 'active' && protection_of(member)?.paused ? t('暂停接单') : STATUS_LABELS[member.status] || member.status }}</UBadge>
+            <span v-if="in_workflow(member.name)" class="member-card-workflow" :aria-label="t('来自工作流「{name}」，提示词按工作流卡片发送', { name: workflow.label })" :title="t('来自工作流「{name}」，提示词按工作流卡片发送', { name: workflow.label })"><UIcon name="i-lucide-network" /><span data-slot="label">{{ t("工作流") }}</span></span>
+            <UBadge v-if="status_badge(member)" class="member-card-status" :class="{ 'is-present': status_badge(member).present }" :color="status_badge(member).color" variant="subtle" size="sm" :title="status_badge(member).title">{{ status_badge(member).label }}</UBadge>
             <span v-if="quota_state(member_quota(view, member.name))" class="overview-muted member-card-quota">{{ quota_state(member_quota(view, member.name)) }}</span>
           </header>
           <dl class="member-card-facts">
@@ -759,7 +768,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
               <div v-if="external_of(live(member)).level === 'read' && external_of(live(member)).directories.length"><dt>{{ t("开放目录") }}</dt><dd>{{ external_of(live(member)).directories.join("、") }}</dd></div>
             </template>
             <template v-else>
-            <div class="overview-entry"><dt>{{ t("接入") }}</dt><dd>
+            <div class="overview-entry" :class="{ 'is-switch': Boolean(access(live(member)).value) }"><dt>{{ t("接入") }}</dt><dd>
               <div v-if="access(live(member)).value" class="expert-card-modes overview-switch" :class="{ 'is-locked': !access(live(member)).editable }" role="radiogroup" :aria-label="t('{name} 的接入方式', { name: member.name })" :title="access(live(member)).hint">
                 <button v-for="option in CODEX_OPTIONS" :key="option.value" type="button" role="radio" :aria-checked="access(live(member)).value === option.value"
                   :disabled="!access(live(member)).editable" @click="switch_adapter(member, option.value)">{{ option.label }}</button>
@@ -1042,16 +1051,17 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
    is cut with an ellipsis inside its own box), and anything still too wide is clipped instead of scrolling sideways. */
 .room-overview { min-width: 0; overflow-x: clip; }
 .room-overview :is(.member-card, .member-card-facts > div, .member-card-facts dd, .overview-settings > div) { min-width: 0; }
-.overview-section { margin-bottom: 28px; }
-.overview-section h3 { margin: 0 0 10px; font-size: 14px; font-weight: 600; color: var(--ui-text-highlighted); }
+.overview-section { margin-bottom: 22px; }
+.overview-section h3 { margin: 0 0 8px; font-size: 14px; font-weight: 600; color: var(--ui-text-highlighted); }
 /* The title and its "save as template" button share one line, so the rows below do not move. */
-.overview-settings-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.overview-settings-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .overview-settings-head h3 { margin: 0 !important; }
 .overview-settings-head :deep(button) { margin: -4px 0; }
-/* One card per member: who it is, three aligned facts, then its actions in a footer. */
-.member-cards { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+/* One card per member: who it is, three inline aligned facts, then its actions in a footer. */
+.member-cards { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .member-card { position: relative; border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-bg-elevated); }
-.member-card-head { display: flex; align-items: center; gap: 12px; padding: 14px 16px 0; }
+.member-card-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px 0; }
+.member-card-head :deep(.channel-avatar) { width: 30px; height: 30px; }
 .member-card { transition: opacity .18s; }
 .away-divider { display: flex; align-items: center; gap: 6px; width: 100%; padding: 8px 0; color: var(--ui-text-toned); font-size: 13px; cursor: pointer; }
 .away-divider::after { content: ""; flex: 1; border-top: 1px solid var(--ui-border); }
@@ -1075,13 +1085,20 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 }
 .member-card-name { display: grid; flex: 1; min-width: 0; }
 .member-card-name strong { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-text-highlighted); font-size: 14px; font-weight: 600; }
+.member-card-host { flex-shrink: 0; }
 .member-card-host.is-current { display: inline-flex; flex-shrink: 0; align-items: center; gap: 6px; padding: 0 8px; color: var(--ui-warning, #e5b54a); font-size: 12px; }
 .member-card-host.is-current > [class*="icon"] { width: 16px; height: 16px; }
+.member-card-workflow { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 4px; height: 22px; padding: 0 7px; border: 1px solid var(--ui-border); border-radius: 6px; color: var(--ui-text-muted); font-size: 11px; line-height: 1; white-space: nowrap; }
+.member-card-workflow > [class*="icon"] { flex-shrink: 0; width: 13px; height: 13px; }
+.member-card-status { flex-shrink: 0; white-space: nowrap; }
+.member-card-quota { flex-shrink: 0; font-size: 12px; white-space: nowrap; }
 .member-card-name small { overflow: hidden; color: var(--ui-text-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.member-card-facts { display: grid; grid-template-columns: 120px minmax(0, 1fr) 210px; gap: 16px; margin: 0; padding: 12px 16px 14px 60px; font-size: 13px; }
+.member-card-facts { display: grid; grid-template-columns: minmax(120px, max-content) minmax(0, 1fr) minmax(244px, max-content); gap: 6px 14px; margin: 0; padding: 8px 14px 10px 54px; font-size: 13px; }
+.member-card-facts > div { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .member-card-facts > .overview-context { grid-column: 1 / -1; }
-.member-card-facts dt { margin-bottom: 4px; color: var(--ui-text-muted); font-size: 12px; }
-.member-card-facts dd { display: flex; align-items: center; min-height: 28px; margin: 0; color: var(--ui-text); }
+.member-card-facts dt { flex: none; margin-bottom: 0; color: var(--ui-text-muted); font-size: 12px; white-space: nowrap; }
+.member-card-facts dd { display: flex; flex: 1; align-items: center; min-height: 24px; margin: 0; color: var(--ui-text); }
+.member-card-facts > .overview-context dd { min-height: 20px; }
 .overview-model { gap: 4px; min-width: 0; }
 /* An external member's second row: how long it is lent takes the first two columns, its open directories the third. */
 .member-card-facts > .overview-span { grid-column: 1 / span 2; }
@@ -1110,13 +1127,13 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 /* A switch that cannot change here (API, web members, a discussion in progress) stays visible but greyed out. */
 .overview-switch.is-locked { opacity: 0.5; }
 /* Taking-part actions on the left, the member's place in the room (ending with removal) on the right. */
-.member-card-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; padding: 6px 10px; border-top: 1px solid var(--ui-border-muted); }
+.member-card-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; padding: 4px 10px; border-top: 1px solid var(--ui-border-muted); }
 .member-card-actions > div { display: flex; flex-wrap: wrap; gap: 2px; }
 .member-card-more { display: none; }
 .overview-address { display: flex; align-items: center; gap: 4px; min-width: 0; }
 /* Spans the whole facts row so a long directory path or group read-boundary note is not squeezed into the narrow 项目文件 column. */
-.overview-group-note { grid-column: 1 / -1; margin-top: -8px; font-size: 12px; line-height: 1.45; }
-.overview-outside { grid-column: 1 / -1; display: flex; align-items: center; gap: 4px; min-width: 0; margin-top: -8px; color: var(--ui-warning, #d9a441); font-size: 12px; }
+.overview-group-note { grid-column: 1 / -1; font-size: 12px; line-height: 1.45; }
+.overview-outside { grid-column: 1 / -1; display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--ui-warning, #d9a441); font-size: 12px; }
 .overview-outside > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .overview-outside > [class*="icon"] { flex-shrink: 0; width: 12px; height: 12px; }
 .overview-lock { flex-shrink: 0; width: 12px; height: 12px; color: var(--ui-text-dimmed); }
@@ -1161,17 +1178,23 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
   .overview-heading h2 { margin-bottom: 0; }
   .overview-heading > button { flex-shrink: 0; }
   .member-cards { gap: 8px; }
-  /* The name needs the head row's width on a phone, so 设为主持人 keeps only its crown. */
+  /* The name needs the head row's width on a phone: keep only icons for host/workflow and drop default present/quota text. */
   .member-card-head { gap: 8px; padding: 8px 10px 0; }
   .member-card-head :deep(.channel-avatar) { width: 26px; height: 26px; }
   /* A phone has no hover and narrower left padding, so the grip takes its own place before the avatar. */
   .member-card-grip { position: static; flex-shrink: 0; width: 28px; height: 28px; margin: 0 -6px; border-radius: 4px; opacity: 1; }
   .member-card-grip:disabled, .member-card:hover .member-card-grip:disabled { opacity: .35; }
-  .member-card-host :deep([data-slot="label"]) { display: none; }
-  /* 接入 keeps its width and the model takes the rest of the line; a long model name is cut with an ellipsis. */
+  .member-card-host :deep([data-slot="label"]), .member-card-workflow [data-slot="label"] { display: none; }
+  .member-card-workflow { width: 22px; padding: 0; }
+  .member-card-status.is-present, .member-card-quota { display: none; }
+  /* 接入 keeps its width and the model takes the rest of the line; a long model name is cut with an ellipsis.
+     A Codex card's CLI/App toggle would crowd the model name, so it takes its own row at the end instead. */
   .member-card-facts { grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; padding: 6px 10px; }
   .member-card-facts > div { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .member-card-facts > div:not(.overview-entry, .overview-model-field) { grid-column: 1 / -1; }
+  .member-card-facts > .overview-entry.is-switch { grid-column: 1 / -1; order: 2; }
+  .member-card-facts > .overview-entry.is-switch + .overview-model-field { grid-column: 1 / -1; }
+  .member-card-facts > .overview-outside { order: 3; }
   .member-card-facts dt { flex: none; margin-bottom: 0; }
   .member-card-facts dd { flex: 1; }
   /* The permission switch drops under its label only when the two do not fit on one line (a very narrow phone in English). */

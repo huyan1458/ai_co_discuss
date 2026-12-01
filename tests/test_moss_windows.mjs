@@ -248,6 +248,52 @@ async function check_mixed_output(home, ops, member, execution_id, group_message
   assert.equal((await api(config, `/messages/${message.id}`)).channel_out.state, 'dropped');
 }
 
+test('converting a group task cancels its delegation without discarding the child history', async t => {
+  const { home, channel, event } = fixture(t);
+  await moss_test_site(t, home);
+  configure_group_test_adapter(home);
+  const service = { start_service: async () => ({ running: true }) };
+  await moss_group_command(home, { action: 'group-enable', channel: channel.id, chat_id: '7' }, { channels: [channel], ...service });
+  const { config } = configuration_snapshot(read_registry(home)[0]);
+  await route_moss_group(home, { config, channel, request: api, log: error => assert.fail(error) }, event('convert-source'));
+  const member = (await api(config, '')).free.members[0];
+  const execution = await api(config, '/executions', { member_id: member.id, client_id: 'convert-group-request' });
+  const task = free_task_files(config, member, execution, {});
+  const call = (action, options) => host_control(home, action, { access_file: task.access_path, ...options }, service);
+  const child = await call('create-room', { title: 'Convertible delegation', preset: 'task', text: 'Run this task',
+    submission_id: 'group-task-to-convert' });
+  const saved = read_registry(home).map(configuration_snapshot).find(item => item.config.room === child.room_id).config;
+  const prior = await api(saved, '');
+  const host = prior.free.members[0];
+  const own_execution = await api(saved, '/executions', { member_id: host.id, client_id: 'convert-child-request' });
+  const contract = room => JSON.parse(readFileSync(free_task_files(saved, host, own_execution, {}, { room }).task_path, 'utf8'));
+  assert.equal(contract(prior).steward_task, true);
+  await call('room-post', { room: child.room_id, text: 'Queued group follow-up', submission_id: 'group-follow-up-before-convert' });
+  assert.equal((await api(saved, '')).free.queued_messages.items.length, 1);
+  const messages = (await api(saved, '/messages')).messages;
+  const cards = (await api(config, '/messages')).messages.filter(item => item.relay_sent_room === child.room_id);
+  const [card, queued_card] = cards;
+  assert.ok(card && queued_card);
+  assert.ok(['', 'waiting', 'waiting_user'].includes(card.relay_report_state));
+  assert.equal(queued_card.relay_sent_state, 'queued');
+  assert.ok(queued_card.relay_sent_queued_id);
+  const action = { actor: '用户' };
+  await assert.rejects(api(saved, '/convert', action, config.members[member.name].token), { status: 403 });
+  const converted = await api(saved, '/convert', action);
+  assert.deepEqual([converted.preset, converted.detached, converted.parent_room_id, converted.folder_id],
+    ['', true, config.room, prior.folder_id]);
+  assert.deepEqual((await api(saved, '/messages')).messages, messages);
+  assert.deepEqual(converted.free.queued_messages.items, []);
+  assert.equal((await api(config, `/messages/${card.id}`)).relay_report_state, 'cancelled');
+  const settled_queued = await api(config, `/messages/${queued_card.id}`);
+  assert.equal(settled_queued.relay_sent_state, 'cancelled');
+  assert.equal(settled_queued.relay_sent_queued_id, null);
+  const next_contract = contract(converted);
+  assert.equal(next_contract.steward_task, undefined);
+  assert.doesNotMatch(next_contract.instructions, /这是 MOSS 派来的任务|This task was delegated by MOSS/);
+  await assert.rejects(call('room-post', { room: child.room_id, text: 'Do not deliver' }), { status: 403 });
+});
+
 test('a group turns on only from the web page, the owner can stop it over the channel, and the room round-trips a backend wake', async t => {
   const { home, channel, event, sent } = fixture(t);
   await moss_test_site(t, home);

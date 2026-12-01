@@ -1406,9 +1406,10 @@ def recent_executions(connection, room_id, span=None):
                                   (room_id, low, low, MAX_MESSAGE_ID if high is None else high, room_id))
     else:
         rows = connection.execute(
-            f"""{query} AND (e.status IN ('dispatched','started')
-                OR e.id IN (SELECT id FROM member_executions WHERE room_id=? ORDER BY id DESC LIMIT ?))
-                ORDER BY e.id DESC""", (room_id, room_id, RECENT_EXECUTIONS))
+            f"""{query} AND e.id IN (
+                SELECT id FROM member_executions WHERE room_id=? AND status IN ('dispatched','started')
+                UNION SELECT id FROM (SELECT id FROM member_executions WHERE room_id=? ORDER BY id DESC LIMIT ?))
+                ORDER BY e.id DESC""", (room_id, room_id, room_id, RECENT_EXECUTIONS))
     executions = []
     positions = relay_positions(connection, room_id)
     for row in rows:
@@ -1676,8 +1677,9 @@ def free_view(connection, room_id):
             JOIN member_executions e ON e.id=rr.execution_id WHERE rr.request_id=member_requests.id),
             created_at) AS layout_at,
         EXISTS(SELECT 1 FROM retried_requests rr WHERE rr.request_id=member_requests.id) AS retried FROM member_requests
-        WHERE room_id=? AND (status IN ('pending','delivering')
-            OR id IN (SELECT id FROM member_requests WHERE room_id=? ORDER BY id DESC LIMIT ?))
+        WHERE id IN (
+            SELECT id FROM member_requests WHERE room_id=? AND status IN ('pending','delivering')
+            UNION SELECT id FROM (SELECT id FROM member_requests WHERE room_id=? ORDER BY id DESC LIMIT ?))
         ORDER BY id DESC""", (room_id, room_id, RECENT_REQUESTS))]
     tag_group_requests(connection, room_id, requests)
     chains = [dict(row) for row in connection.execute(
@@ -1916,6 +1918,7 @@ def check_proactive(connection, room_id, member, payload):
     reason = payload.get("continue")
     if reason is not None and (not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_CONTINUE_REASON):
         raise ValueError(Text("continue 写明房间空闲后继续做什么，最多 {max_continue_reason} 字", max_continue_reason=MAX_CONTINUE_REASON))
+    check_host_undispatched_mentions(connection, room_id, member, payload)
 
 
 def after_proactive(connection, room_id, message_id, member, payload):
@@ -1975,7 +1978,7 @@ def check_answer(connection, room_id, member, payload):
             purposes.append(row["purpose"])
             requests.append(row)
         discussion.validate_session_request_answer(connection, room_id, requests)
-        check_dispatch(member, payload, purposes)
+        check_dispatch(connection, room_id, member, payload, purposes)
         return None
     execution_id = payload.get("execution_id")
     if type(execution_id) is not int:
@@ -2004,16 +2007,45 @@ def check_answer(connection, room_id, member, payload):
     requests = [dict(item) for item in connection.execute(
         "SELECT id,purpose FROM member_requests WHERE execution_id=? AND status='delivering'", (execution_id,))]
     discussion.validate_session_request_answer(connection, room_id, requests)
-    check_dispatch(member, payload, [item["purpose"] for item in requests])
+    check_dispatch(connection, room_id, member, payload, [item["purpose"] for item in requests])
     return row
 
 
-def check_dispatch(member, payload, purposes):
+HOST_MENTION_PREFIX = r"(^|[\s(（\[【*，,。；;：:、])@"
+MENTION_SUFFIX = r"(?![A-Za-z0-9_\-\u4e00-\u9fff])"
+
+
+def check_host_undispatched_mentions(connection, room_id, member, payload, purposes=()):
+    """Reject a host reply that @-mentions active members in prose without passing `to` or `detach`."""
+    if (member["role"] != "host" or payload.get("source") == "auto" or payload.get("to") or payload.get("detach")
+            or purposes and (all(purpose == "all" for purpose in purposes)
+                             or any(purpose in ("discuss", "discuss_host") for purpose in purposes))):
+        return
+    prose = mention_prose(str(payload.get("text") or ""))
+    if "@" not in prose:
+        return
+    active = active_members(connection, room_id)
+    shown = member_display_names(connection, room_id)
+    mentioned = []
+    for handle, name in member_handles(connection, room_id).items():
+        if name in active and name != member["name"] and name not in mentioned and re.search(
+                HOST_MENTION_PREFIX + re.escape(handle) + MENTION_SUFFIX, prose):
+            mentioned.append(name)
+    if mentioned:
+        mentions = "、".join(f"@{shown.get(name, name)}" for name in mentioned)
+        raise ValueError(Text(
+            "正文提到了 {mentions} 但未指定 --to（或 --detach），这样不会唤醒对方；要派活请补上 --to，仅作文本提及请去掉 @ 符号",
+            mentions=mentions,
+        ))
+
+
+def check_dispatch(connection, room_id, member, payload, purposes):
     """A host answering only its share of an everyone request answers as a member, so it may not dispatch others."""
     if member["role"] == "host" and payload.get("to") and purposes and all(purpose == "all" for purpose in purposes):
         raise ValueError(Text("这次是请全体成员各自回应，其他成员已收到请求；主持人只回答自己的部分，不能用 --to 派活"))
     if payload.get("keep_working") and any(purpose in ("discuss", "discuss_host") for purpose in purposes):
         raise ValueError(Text("讨论中的发言不能用 keep_working"))
+    check_host_undispatched_mentions(connection, room_id, member, payload, purposes)
 
 
 def check_keep_working(member, payload):

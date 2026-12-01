@@ -47,6 +47,7 @@ html[data-theme="channel-light"] .markdown-body {
 .markdown-body .markdown-table { max-width: 100%; overflow-x: auto; margin: 1em 0; }
 .markdown-body table { width: 100%; border-collapse: collapse; font-size: .93em; }
 .markdown-body :is(th, td) { border: 1px solid var(--markdown-line); padding: .55em .8em; text-align: left; vertical-align: top; }
+.markdown-body tr:has(.attachment-inline-grid, .markdown-cell > img) > td { vertical-align: middle; }
 /* The table fills the card. Once it is too wide and scrolls, every column drops to its minimum width, so each cell
    sets that minimum from its own text (--cell-text-width, estimated in markdown.mjs) between 4.5em and 14em: short
    cells stay narrow, sentences keep at least 14 characters a line. A path or identifier is never split (a column as
@@ -79,7 +80,9 @@ html[data-theme="channel-light"] .markdown-body {
 .attachment-reference-end { display: inline-block; white-space: nowrap; }
 .attachment-inline-grid { --inline-image-max-height: 280px; --inline-image-gap: 10px; --inline-image-cap: calc((100% - var(--inline-image-gap)) / 2);
   display: flex; flex-wrap: wrap; gap: var(--inline-image-gap); align-items: center; margin: .55em 0 .85em; max-width: 100%; }
-.markdown-body > .attachment-inline-grid:last-child, .markdown-body li > .attachment-inline-grid:last-child, .markdown-body blockquote > .attachment-inline-grid:last-child { margin-bottom: 0; }
+.markdown-body > .attachment-inline-grid:last-child, .markdown-body li > .attachment-inline-grid:last-child, .markdown-body blockquote > .attachment-inline-grid:last-child, .markdown-body .markdown-cell > .attachment-inline-grid:last-child { margin-bottom: 0; }
+.markdown-body .markdown-cell > .attachment-inline-grid:first-child { margin-top: 0; }
+.markdown-body .markdown-cell .attachment-inline-grid[data-count="1"] { --inline-image-cap: min(100%, 360px); }
 .attachment-image { position: relative; display: block; max-width: 100%; padding: 0; border: 0; border-radius: 8px; overflow: hidden; background: none; cursor: zoom-in; }
 /* --image-width / --image-ratio (web/app.js `attachment_image_style`): the size the site measured, within the limits
    below, so the image holds its place before its bytes arrive; without them it takes its own size once loaded. */

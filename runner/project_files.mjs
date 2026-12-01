@@ -1,7 +1,7 @@
 /** Read-only directory and text previews, confined to a room's saved project directories; changes are `project_manage.mjs`. */
 import { createHash } from 'node:crypto';
 import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
-import { basename, isAbsolute, join, posix, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { crc32, inflateRawSync } from 'node:zlib';
 import { t } from './i18n.mjs';
 import { adapter_capabilities, adapter_profile } from './adapters/profiles.mjs';
@@ -616,20 +616,21 @@ export function project_properties(cwd, paths, options = {}) {
   if (entries.length === 1) {
     const { normalized, target, info } = entries[0];
     const name = posix.basename(normalized) || basename(target);
+    const location = options.local_path ? { local_path: target } : {};
     if (info.isFile()) {
-      return { kind: 'file', name, path: normalized, size: info.size, files: 1, folders: 0,
+      return { ...location, kind: 'file', name, path: normalized, size: info.size, files: 1, folders: 0,
         modified_at: info.mtime.toISOString(), created_at: valid_iso(info.birthtimeMs),
         truncated: false, unreadable: 0, skipped_links: 0 };
     }
     walk_folder_properties(target, state);
-    return { kind: 'directory', name, path: normalized, size: state.size, files: state.files, folders: state.folders,
+    return { ...location, kind: 'directory', name, path: normalized, size: state.size, files: state.files, folders: state.folders,
       modified_at: info.mtime.toISOString(), created_at: valid_iso(info.birthtimeMs),
       truncated: state.truncated, unreadable: state.unreadable, skipped_links: state.skipped_links };
   }
   const dirs = entries.filter(item => item.info.isDirectory()).map(item => item.target);
   const inside_dir = (parent, child) => {
     const rest = relative(parent, child);
-    return Boolean(rest) && !rest.startsWith('..') && !isAbsolute(rest);
+    return Boolean(rest) && rest.split(/[\\/]/, 1)[0] !== '..' && !isAbsolute(rest);
   };
   const top = entries.filter(item => !dirs.some(dir => dir !== item.target && inside_dir(dir, item.target)));
   for (const item of top) {
@@ -642,7 +643,10 @@ export function project_properties(cwd, paths, options = {}) {
     }
     if (state.truncated) break;
   }
-  return { kind: 'multiple', count: top.length, size: state.size, files: state.files, folders: state.folders,
+  let parent = dirname(entries[0].target);
+  if (options.local_path && entries.some(item => item.target === root)) parent = root;
+  if (options.local_path) while (parent !== root && entries.some(item => !inside_dir(parent, item.target))) parent = dirname(parent);
+  return { ...(options.local_path ? { local_path: parent } : {}), kind: 'multiple', count: top.length, size: state.size, files: state.files, folders: state.folders,
     truncated: state.truncated, unreadable: state.unreadable, skipped_links: state.skipped_links };
 }
 

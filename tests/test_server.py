@@ -7,6 +7,7 @@ import io
 import json
 import mimetypes
 import os
+import shutil
 import sqlite3
 import struct
 import subprocess
@@ -32,7 +33,7 @@ from unittest.mock import patch
 from backend.entry_guard import browser_cookie_name, proof
 from backend.object_storage import (DEFAULT_RETENTION_DAYS, QUOTA_NAME, SETTINGS_NAME, ManagedStorageOffline,
                                     StorageUnavailable, configured_storage)
-from backend.server import ATTACHMENT_POLICY, DiscussionServer, attachment_path, page_host, connect_db, create_room, expired_rooms, image_size, init_database, require_room, sweep_attachments
+from backend.server import ATTACHMENT_POLICY, DiscussionServer, HttpReadConnections, attachment_path, page_host, connect_db, create_room, expired_rooms, image_size, init_database, require_room, sweep_attachments
 from backend.texts import Text, incoming_text, load_texts, save_text
 
 
@@ -431,10 +432,16 @@ class DiscussionTests(unittest.TestCase):
         """Release the server and all temporary files."""
         if self.external:
             return
+        if self.server is not None:
+            self.stop_server()
+        self.directory.cleanup()
+
+    def stop_server(self):
+        """Stop accepting requests and close the local test server."""
         self.server.shutdown()
         self.thread.join()
         self.server.server_close()
-        self.directory.cleanup()
+        self.server = None
 
     def create_group_room(self):
         """Create an isolated group request without starting a runner or model, also usable against a test Worker."""
@@ -1919,6 +1926,53 @@ class DiscussionTests(unittest.TestCase):
         renamed_root = base.rename(base.with_name("released-root"))
         self.assertTrue((renamed_root / "moved" / "released" / "result").is_file())
         outer.rename(outer.with_name("outer-released"))
+
+    def test_local_attachment_open_materializes_verified_named_copy_without_leaking_paths(self):
+        if self.external:
+            self.skipTest("Requires a direct local administrator")
+        self.server.local_launch = self.server.local_site = True
+        self.server.service_home = self.database.parent
+        base = f"/api/rooms/{self.room['id']}"
+        query = urlencode({"actor": "用户", "file_name": "report.txt", "submission_id": "desktop-attachment"})
+        data = b"room original"
+        file = json.loads(self.attachment_request(base + "/attachments?" + query, data)[2])["attachment"]
+        _, posted = self.request(base + "/messages", {"author": "用户", "text": "", "attachment_ids": [file["id"]],
+                                                      "submission_id": "desktop-attachment-message"})
+        metadata = base + f"/attachments/{file['id']}"
+        original = attachment_path(self.database, file)
+        cached = self.server.service_home / "attachment-cache" / file["id"] / "report.txt"
+        payload = {"room_id": self.room["id"], "attachment_id": file["id"], "action": "open"}
+        def call(body, **extra):
+            return self.attachment_request("/api/local/open-file", json.dumps(body).encode(), {
+                "Content-Type": "application/json", "X-CoDiscuss-Local": "1", **extra,
+            })
+        def launcher(command, incoming, *_args):
+            self.assertEqual(command, "open-file")
+            self.assertEqual(incoming, {"attachment_id": file["id"], "attachment_file_name": "report.txt", "action": "open"})
+            self.assertEqual(cached.read_bytes(), data)
+            self.assertFalse(cached.samefile(original))
+            return 200, {"ok": True, "action": "open", "path": str(cached)}
+        with patch("backend.server.Path.exists", return_value=False), \
+                patch("backend.server.DiscussionHandler.local_command_result", side_effect=launcher) as opened:
+            self.assertEqual(self.request(metadata)[1]["local_path"], str(original))
+            self.assertNotIn("local_path", self.request(metadata, token=self.member_tokens["Codex"])[1])
+            message_id = posted["message"]["id"]
+            self.assertEqual(self.request(base + f"/messages/{message_id}")[1]["attachments"][0]["local_path"], str(original))
+            self.assertNotIn("local_path", json.dumps(self.request(base + "/backup")[1]))
+            self.assertEqual(call({**payload, "token": self.member_tokens["Codex"]})[0], 403)
+            status, _, response = call({**payload, "attachment_file_name": "ignored.txt"})
+            self.assertEqual(status, 200, response)
+            self.assertEqual(json.loads(response)["path"], str(cached))
+            self.assertEqual(self.request(metadata)[1]["local_path"], str(cached))
+            for header in ("Forwarded", "Via", "X-Forwarded-Host"):
+                self.assertEqual(call(payload, **{header: "blocked"})[0], 403)
+                self.assertNotIn("local_path", self.attachment_request(metadata, headers={header: "blocked"})[2].decode())
+            with patch("backend.server.hosted_instance", return_value=True):
+                self.assertEqual(call(payload)[0], 403)
+                self.assertNotIn("local_path", self.request(metadata)[1])
+            opened.assert_called_once()
+        cached.write_bytes(b"edited")
+        self.assertEqual(original.read_bytes(), data)
 
     def test_open_file_is_local_only(self):
         """Only a direct local administrator can forward the desktop action."""
@@ -4281,6 +4335,96 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(create({**explicit, "submission_id": "group-deleted-folder"})[0], 400)
         self.assertFalse(any(folder["system_kind"] == "moss" for folder in self.request("/api/rooms")[1]["folders"]))
 
+    def test_convert_moss_rooms_preserves_history_and_requires_room_authority(self):
+        """Only the owner can convert MOSS tasks and projects; their past is still visible."""
+        if self.external:
+            self.skipTest("Requires the Python MOSS room manager")
+        self.server.local_site = True
+        root_owner, root_member, task_owner, task_member = (uuid.uuid4().hex for _ in range(4))
+        task_setup = {"host": "Codex", "members": [{"name": "Codex", "token": task_member, "access": "runner"}]}
+        status, root = self.request("/api/rooms", {"title": "MOSS", "host": "Codex", "system_kind": "steward",
+            "members": [{"name": "Codex", "token": root_member, "access": "runner"}]}, token=root_owner)
+        self.assertEqual(status, 201, root)
+        actor = {"actor": "用户"}
+        folder = self.request("/api/folders", {"name": "Kept placement"})[1]["id"]
+        for preset in ("task", ""):
+            with self.subTest(preset=preset):
+                status, room = self.request("/api/rooms", {**task_setup, "title": f"MOSS child {preset}",
+                    "preset": preset, "folder_id": folder}, token=task_owner)
+                self.assertEqual(status, 201, room)
+                base = f"/api/rooms/{room['id']}"
+                self.assertEqual(self.request(base + "/room-link", {"relation": "parent", "room_id": root["id"],
+                    "host": "Codex"}, token=task_owner)[0], 200)
+                self.assertEqual(self.request(base + "/messages", {"author": "用户", "text": "Keep the transcript",
+                    "submission_id": "preserved-moss-message"}, token=task_owner)[0], 201)
+                original = self.request(base + "/messages", token=task_owner)[1]["messages"]
+                for token in (task_member, root_member, self.owner):
+                    self.assertEqual(self.request(base + "/convert", actor, token=token)[0], 403)
+                self.assertEqual(self.request(base + "/detach", {**actor, "detached": True}, token=task_owner)[0], 400)
+                self.assertEqual(self.request(base, token=task_owner)[1]["preset"], preset)
+                for attempt in range(2):
+                    if not preset and attempt == 0:
+                        request = Request(self.base + base + "/convert", data=json.dumps(actor).encode(),
+                                          headers={"Content-Type": "application/json"})
+                        with urlopen(request, timeout=5) as response:
+                            status, converted = response.status, json.load(response)
+                    else:
+                        status, converted = self.request(base + "/convert", actor, token=task_owner)
+                    self.assertEqual(status, 200, converted)
+                    self.assertEqual((converted["preset"], converted["detached"], converted["parent_room_id"],
+                                      converted["folder_id"]), ("", True, root["id"], room["folder_id"]))
+                self.assertEqual(self.request(base + "/detach", {**actor, "detached": False}, token=task_owner)[0], 400)
+                self.assertEqual(self.request(base + "/messages", token=task_owner)[1]["messages"], original)
+        # A task room without a parent link still retries convert idempotently after its task row is deleted.
+        orphan_owner, orphan_member = uuid.uuid4().hex, uuid.uuid4().hex
+        status, orphan = self.request("/api/rooms", {"title": "Unlinked task", "preset": "task", "host": "Codex",
+            "members": [{"name": "Codex", "token": orphan_member, "access": "runner"}]}, token=orphan_owner)
+        self.assertEqual(status, 201, orphan)
+        for _ in range(2):
+            status, converted = self.request(f"/api/rooms/{orphan['id']}/convert", actor, token=orphan_owner)
+            self.assertEqual(status, 200, converted)
+            self.assertEqual((converted["preset"], converted["detached"], converted["parent_room_id"]), ("", True, None))
+        self.assertEqual(self.request(f"/api/rooms/{root['id']}/convert", actor, token=root_owner)[0], 400)
+        self.assertEqual(self.request(f"/api/rooms/{self.room['id']}/convert", actor)[0], 400)
+        with tempfile.TemporaryDirectory() as legacy_dir:
+            legacy_db = Path(legacy_dir) / "legacy.sqlite3"
+            init_database(legacy_db, seed=False)
+            with closing(sqlite3.connect(legacy_db)) as conn:
+                conn.execute("PRAGMA foreign_keys = OFF")
+                conn.executescript("""
+                    DROP TRIGGER IF EXISTS revision_moss_report_update;
+                    DROP TABLE room_relay_sends;
+                    CREATE TABLE room_relay_sends (
+                        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                        room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+                        target_room_id TEXT NOT NULL,
+                        target_message_id INTEGER,
+                        queued_id INTEGER,
+                        interrupted INTEGER NOT NULL DEFAULT 0,
+                        state TEXT NOT NULL DEFAULT 'delivered' CHECK(state IN ('queued','delivered','replied')),
+                        host TEXT NOT NULL,
+                        member TEXT NOT NULL DEFAULT ''
+                    );
+                    INSERT INTO rooms(id,title,goal,created_at) VALUES('r1','R1','','2026-01-01T00:00:00Z');
+                    INSERT INTO messages(id,room_id,author,text,source,submission_id,created_at)
+                        VALUES(1,'r1','Codex','hi','room_relay_sent','s1','2026-01-01T00:00:00Z');
+                    INSERT INTO room_relay_sends(message_id,room_id,target_room_id,queued_id,state,host)
+                        VALUES(1,'r1','r2',9,'queued','Codex');
+                    INSERT INTO moss_delegations(message_id,state) VALUES(1,'waiting');
+                """)
+                conn.commit()
+            init_database(legacy_db, seed=False)
+            with closing(sqlite3.connect(legacy_db)) as conn:
+                conn.execute("PRAGMA foreign_keys = ON")
+                self.assertEqual(conn.execute("SELECT state FROM moss_delegations WHERE message_id=1").fetchone(), ("waiting",))
+                before = conn.execute("SELECT revision FROM room_revisions WHERE room_id='r1'").fetchone()[0]
+                conn.execute("UPDATE room_relay_sends SET state='cancelled',queued_id=NULL WHERE message_id=1")
+                after = conn.execute("SELECT revision FROM room_revisions WHERE room_id='r1'").fetchone()[0]
+                self.assertGreater(after, before)
+                self.assertIsNotNone(conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND name='revision_moss_report_update'").fetchone())
+                self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
     def test_group_web_instruction_uses_owner_auth_and_the_normal_queue(self):
         """The web instruction remains internal, including on a queued wake and answer."""
         if self.external:
@@ -4389,6 +4533,25 @@ class DiscussionTests(unittest.TestCase):
         self.assertFalse(self.request(base, token=owner)[1]["group_enabled"])
         self.assertEqual(self.request(base + "/messages", new_message, token=owner)[0], 400)
         self.assertEqual(self.request(base + f"/channel-sends/{sent['id']}/result", {"state": "dropped"}, token=owner)[0], 200)
+
+    def test_stopped_site_backup_preserves_the_last_wal_commit(self):
+        """A main-file-only copy made after clean shutdown includes the last committed message."""
+        if self.external:
+            self.skipTest("SQLite backup belongs to the local room service")
+        self.assertEqual(self.request("/api/rooms")[0], 200)  # Leave a warm connection open.
+        message_text = "Message committed after the pool is warm"
+        status, result = self.post(message_text, uuid.uuid4().hex)
+        self.assertEqual(status, 201, result)
+        message_id = result["message"]["id"]
+        wal = self.database.with_name(self.database.name + "-wal")
+        self.assertGreater(wal.stat().st_size, 0)
+
+        self.stop_server()
+        backup = self.database.with_name("restored.sqlite3")
+        shutil.copyfile(self.database, backup)
+        with closing(sqlite3.connect(backup.as_uri() + "?mode=ro&immutable=1", uri=True)) as restored:
+            row = restored.execute("SELECT text FROM messages WHERE id=?", (message_id,)).fetchone()
+        self.assertEqual(row, (message_text,))
 
     def test_room_list_latest_speech_follows_the_owner_and_members(self):
         """The recent-activity order moves on the owner's messages and on a member's reply."""
@@ -5107,6 +5270,34 @@ class DiscussionTests(unittest.TestCase):
             self.assertIn(results[0][0],(200,409))
             self.assertEqual(results[1][0],201)
             self.assertEqual(self.request(base)[1]["message_count"],1)
+
+
+class HttpReadConnectionTests(unittest.TestCase):
+    """Verify that recycled connections preserve the transaction boundary between requests."""
+
+    def test_failed_request_does_not_leak_into_the_next_thread(self):
+        """An abandoned write rolls back and a newly committed write is visible across leases."""
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "reads.sqlite3"
+            with closing(connect_db(database)) as connection:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("CREATE TABLE records(value TEXT NOT NULL)")
+            pool = HttpReadConnections(database)
+            try:
+                with self.assertRaises(ValueError), pool.borrow() as connection:
+                    connection.execute("INSERT INTO records VALUES ('abandoned')")
+                    raise ValueError("request failed")
+                with closing(connect_db(database)) as connection, connection:
+                    connection.execute("INSERT INTO records VALUES ('committed')")
+
+                def read_next():
+                    with pool.borrow() as connection:
+                        return [row["value"] for row in connection.execute("SELECT value FROM records")]
+
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    self.assertEqual(worker.submit(read_next).result(timeout=5), ["committed"])
+            finally:
+                pool.close()
 
 
 class SessionGuardTests(unittest.TestCase):

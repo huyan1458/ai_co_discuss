@@ -192,7 +192,8 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 /* A room at work shows the dot in its time's place: the name keeps its width and the actions stay lined up across rows,
    and "just now" says nothing a working room's dot does not. */
 /* Breathing (with its glow) lays over any lamp colour: each dot draws in its `--lamp`, so the glow follows it. */
-@keyframes channel-room-breathe { 50% { opacity: .35; box-shadow: 0 0 2px transparent; } }
+@keyframes channel-room-breathe { 50% { opacity: .35; } }
+@keyframes channel-room-halo { 50% { opacity: 0; } }
 /* A room's state is a dot after its time, in a slot every row keeps (empty when nothing to show), so times line up
    and the dot never pushes the time aside (user #16181). Only what asks for the user is coloured. */
 .channel-room-attention { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -202,12 +203,19 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-room-attention[data-attention="new"] .channel-room-dot { --lamp: var(--status-new); }
 .channel-room-attention[data-attention="failed"] .channel-room-dot { --lamp: var(--status-error); }
 .channel-room-attention[data-attention="quota"] .channel-room-dot { background: none; box-shadow: inset 0 0 0 1.5px var(--status-idle); }
-.channel-room-attention[data-running]:not([data-attention="quota"]) .channel-room-dot { box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-breathe 2s ease-in-out infinite; }
+.channel-room-attention[data-running]:not([data-attention="quota"]) .channel-room-dot,
+.is-primary > .pb-dot, .is-primary .pb-status-line .pb-dot, .analytics-live-dot.is-running { position: relative; animation: channel-room-breathe 2s ease-in-out infinite; }
+/* The glow is rasterized once; only the opacity of the dot and its glow changes. */
+.channel-room-attention[data-running]:not([data-attention="quota"]) .channel-room-dot::after,
+.is-primary > .pb-dot::after, .is-primary .pb-status-line .pb-dot::after, .analytics-live-dot.is-running::after {
+  position: absolute; inset: 0; border-radius: inherit; pointer-events: none; content: "";
+  box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-halo 2s ease-in-out infinite;
+}
 .channel-room-select[data-waiting] .channel-room-name > span:not([class*="icon"]) { color: var(--ui-text-highlighted); -webkit-text-stroke: .2px currentColor; }
 .channel-room-select > span:not([class*="icon"]) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 /* The message count stays visible after a long title, hinting when a room has grown long (user 2026-11-25, #10417). */
-.channel-room-name { display: flex; align-items: baseline; }
-.channel-room-name > span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.channel-room-name { display: flex; align-items: center; }
+.channel-room-name > span:first-child { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 /* A pinned room keeps its place; only a pin after the message count sets it apart, so titles stay aligned (user 2026-11-25, #10598, #10639, #10656). */
 .channel-room-name > .channel-room-expiring { flex-shrink: 0; align-self: center; width: 11px; height: 11px; min-width: 11px; margin-left: 4px; color: var(--ui-text-dimmed); }
 .channel-room-name > .channel-room-pin { flex-shrink: 0; align-self: center; width: 12px; height: 12px; min-width: 12px; margin-left: 4px; color: var(--ui-text-dimmed); transform: rotate(45deg); }
@@ -457,13 +465,13 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
    opens it over the tabs, as VSCode's find widget sits over the editor. */
 .channel-header { position: relative; }
 .channel-find { position: relative; gap: 2px; }
-/* Every room's results float under the bar and scroll inside a capped height; they never push the transcript down. */
-.channel-find-results { position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; display: grid; align-content: start; gap: 6px; width: 520px; max-width: calc(100vw - 16px); max-height: min(60vh, 520px); overflow-y: auto; overscroll-behavior: contain; padding: 6px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-bg-elevated); box-shadow: 0 10px 28px #00000052; }
+/* Every room's results float under the bar at the bar's width and scroll inside a capped height; they never push the transcript down. */
+.channel-find-results { position: absolute; top: calc(100% + 6px); left: -1px; right: -1px; z-index: 40; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 6px; max-height: min(60vh, 520px); overflow-y: auto; overscroll-behavior: contain; padding: 6px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-bg-elevated); box-shadow: 0 10px 28px #00000052; }
 .channel-find-results-note { display: flex; align-items: center; gap: 6px; margin: 0; padding: 4px 8px; color: var(--ui-text-muted); font-size: 12px; }
 .channel-find-results-note.is-error { color: var(--ui-error); }
 .channel-find-results-more { width: 100%; padding-left: 18px; border-radius: 6px; text-align: left; }
 .channel-find-results-more:hover { background: var(--ui-bg-accented); color: var(--ui-text-highlighted); }
-.channel-find-room { display: grid; gap: 1px; }
+.channel-find-room { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; }
 .channel-find-room-head { position: sticky; top: -6px; z-index: 1; display: flex; align-items: center; gap: 6px; padding: 4px 8px; background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); font-size: 12px; font-weight: 600; }
 .channel-find-room-head > bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .channel-find-room-count { margin-left: auto; padding: 0 7px; border-radius: 999px; background: var(--ui-bg-accented); color: var(--ui-text-muted); font-size: 11px; font-weight: 500; line-height: 18px; }
@@ -497,7 +505,6 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
   /* Two rows are taller than the tab bar alone: the bar starts over the title row, so it never reaches the messages. */
   .channel-header .channel-find.is-open { top: 2px; }
   .channel-header .channel-find.is-open .channel-find-input { flex: 1 1 100%; width: auto; min-width: 0; }
-  .channel-header .channel-find.is-open .channel-find-results { left: -1px; right: -1px; width: auto; max-width: none; }
 }
 ::highlight(codiscuss-find) { background-color: rgb(250 204 21 / 0.35); }
 ::highlight(codiscuss-find-current) { background-color: rgb(249 115 22 / 0.7); }
@@ -515,7 +522,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .pb-mode { margin-left: auto; color: var(--ui-text-dimmed); font-size: 12px; }
 .pb-dot { --lamp: var(--status-idle); width: var(--status-dot); height: var(--status-dot); flex-shrink: 0; border-radius: 50%; background: var(--lamp); }
 /* Working uses the room list's breathing green; idle stays grey so green always means "working". */
-.is-primary > .pb-dot, .is-primary .pb-status-line .pb-dot { --lamp: var(--status-running); box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-breathe 2s ease-in-out infinite; }
+.is-primary > .pb-dot, .is-primary .pb-status-line .pb-dot { --lamp: var(--status-running); }
 .is-success > .pb-dot { --lamp: var(--status-running); }
 .is-warning > .pb-dot, .is-warning .pb-status-line .pb-dot { --lamp: var(--status-waiting); }
 .is-error > .pb-dot, .is-error .pb-status-line .pb-dot { --lamp: var(--status-error); }
@@ -1504,8 +1511,8 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-info-button { grid-column: 4; grid-row: 1; }
   .channel-moss-tabs { grid-column: 2; grid-row: 1; }
   .channel-title-icon, .channel-search { display: none; }
-  /* Phone: the open find bar is its own panel across the whole top, over the title row and tabs. */
-  .channel-header .channel-find.is-open { top: 0; right: 0; left: 0; max-width: none; padding: 8px 10px; border-width: 0 0 1px; border-radius: 0; }
+  /* Phone: the open find bar is its own panel across the whole top, tall enough to cover the whole topbar (title row, tabs and optional brief). */
+  .channel-header .channel-find.is-open { top: 0; right: 0; left: 0; max-width: none; min-height: calc(var(--channel-topbar-height, 100%) + 1px); align-content: center; row-gap: 6px; padding: 8px 10px; border-width: 0 0 1px; border-radius: 0; }
   .channel-work-status { max-width: 132px; padding: 0 6px; }
   /* Phone: the title keeps the row (#17101). The status is its lamp and avatars, the words stay for screen readers and
      sit in the rail's 处理中; search opens from the filter menu's first item instead of its own button. */

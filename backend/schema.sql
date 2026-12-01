@@ -170,7 +170,7 @@ CREATE TABLE IF NOT EXISTS room_relay_sends (
     target_message_id INTEGER,
     queued_id INTEGER,
     interrupted INTEGER NOT NULL DEFAULT 0,
-    state TEXT NOT NULL DEFAULT 'delivered' CHECK(state IN ('queued','delivered','replied')),
+    state TEXT NOT NULL DEFAULT 'delivered' CHECK(state IN ('queued','delivered','replied','cancelled')),
     host TEXT NOT NULL,
     member TEXT NOT NULL DEFAULT ''
 );
@@ -398,6 +398,7 @@ CREATE TABLE IF NOT EXISTS room_members (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS member_name ON room_members(room_id,name) WHERE status<>'removed';
 CREATE UNIQUE INDEX IF NOT EXISTS member_credential ON room_members(room_id,token_hash) WHERE token_hash<>'';
+CREATE INDEX IF NOT EXISTS room_members_by_status ON room_members(room_id,status);
 
 -- Local service attestation, never a permission grant. Re-imported rooms require a fresh attestation.
 CREATE TABLE IF NOT EXISTS member_review_capabilities (
@@ -581,6 +582,7 @@ CREATE TABLE IF NOT EXISTS execution_segments (
     PRIMARY KEY(source,execution_id,seq)
 );
 CREATE INDEX IF NOT EXISTS execution_segments_room ON execution_segments(room_id);
+CREATE INDEX IF NOT EXISTS execution_segments_by_phase ON execution_segments(source,execution_id,phase);
 -- One live execution per member: different members may run in parallel, one session never twice.
 CREATE UNIQUE INDEX IF NOT EXISTS one_member_execution ON member_executions(member_id)
     WHERE status IN ('dispatched','started');
@@ -611,6 +613,7 @@ CREATE INDEX IF NOT EXISTS member_requests_answer ON member_requests(answer_id);
 CREATE INDEX IF NOT EXISTS member_requests_room ON member_requests(room_id);
 CREATE INDEX IF NOT EXISTS member_requests_room_chain ON member_requests(room_id,chain_id);
 CREATE INDEX IF NOT EXISTS member_requests_room_status ON member_requests(room_id,status);
+CREATE INDEX IF NOT EXISTS member_requests_by_message ON member_requests(room_id,message_id,status);
 CREATE INDEX IF NOT EXISTS member_requests_batch ON member_requests(batch_id,status);
 -- Where a request's cards sit on the page: the room's latest message when the request was made. The page shows every
 -- card (working, failed, stopped, answer) under the top-level message at or before it, ordered by when its work started,
@@ -1085,6 +1088,7 @@ CREATE TABLE IF NOT EXISTS execution_continuations (
     execution_id INTEGER PRIMARY KEY REFERENCES member_executions(id) ON DELETE CASCADE,
     next_id INTEGER NOT NULL REFERENCES member_executions(id) ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS execution_continuations_by_next ON execution_continuations(next_id);
 -- A follow-up execution (续报): background work (a sub-agent, a background command, a monitor) that the ended execution
 -- `source_id` left running reported, and the member's software started a new turn on it; the runner opened this one
 -- for that turn, so its answer has a source (red line 4, user 2026-11-25). One per source: a later report follows the
@@ -1120,6 +1124,7 @@ CREATE TABLE IF NOT EXISTS free_host_wakes (
     message_id INTEGER NOT NULL,
     PRIMARY KEY (room_id,key)
 );
+CREATE INDEX IF NOT EXISTS free_host_wakes_by_message ON free_host_wakes(message_id,key);
 -- The host's latest answer asked to continue once the room is idle; a later request for the host or a new owner
 -- message supersedes it (`after_request` is the newest request when it was asked).
 -- The host's timed check-in: while the room still has work in flight, the host gets a notice every interval to look
@@ -1996,6 +2001,8 @@ CREATE TABLE IF NOT EXISTS stored_texts (
 );
 CREATE INDEX IF NOT EXISTS room_events_room ON room_events(room_id,id);
 CREATE INDEX IF NOT EXISTS room_events_kind_at ON room_events(kind,at);
+CREATE INDEX IF NOT EXISTS room_events_host_changes ON room_events(room_id,id)
+    WHERE kind IN ('member.joined','member.changed');
 -- Stop analytics names this index so it does not scan every api.write event.
 CREATE INDEX IF NOT EXISTS room_events_owner_stop ON room_events(at,room_id)
     WHERE kind='api.write' AND CASE WHEN json_valid(data) THEN json_extract(data,'$.path') END='/stop';
@@ -2222,6 +2229,7 @@ CREATE TABLE IF NOT EXISTS room_goals (
     pending_fallback INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_goal ON room_goals(room_id) WHERE status IN ('active','paused');
+CREATE INDEX IF NOT EXISTS room_goals_pending_by_room ON room_goals(room_id) WHERE status='active' AND phase='pending';
 CREATE UNIQUE INDEX IF NOT EXISTS room_goals_start_request ON room_goals(start_request_id) WHERE start_request_id IS NOT NULL;
 -- Each automatic wake-up: the visible system message it hangs on and the host request it created.
 CREATE TABLE IF NOT EXISTS goal_continuations (

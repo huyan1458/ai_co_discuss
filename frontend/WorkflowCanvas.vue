@@ -1338,8 +1338,9 @@ function drag_stop() { dragging = false; layered.value = true; stored.value = li
   color: var(--ui-text-muted); white-space: nowrap; }
 .workflow-stage-title small { font-weight: 400; color: var(--ui-text-dimmed); }
 :deep(.workflow-handle:hover) { background: var(--channel-accent, var(--ui-primary)); }
-:deep(.workflow-handle.is-calling) { animation: workflow-call 1.6s ease-out infinite; }
-@keyframes workflow-call { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--channel-accent, #6c7bff) 55%, transparent); } 100% { box-shadow: 0 0 0 10px transparent; } }
+:deep(.workflow-handle.is-calling)::before { position: absolute; inset: -2px; border-radius: inherit; pointer-events: none; opacity: 0; content: "";
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--channel-accent, #6c7bff) 55%, transparent); animation: workflow-call 1.6s ease-out infinite; }
+@keyframes workflow-call { from { opacity: 1; transform: scale(.6); } to { opacity: 0; transform: scale(1.6); } }
 :deep(.workflow-edge) { stroke: var(--ui-text-dimmed); stroke-width: 1.6; }
 :deep(.workflow-edge.is-loop) { stroke: #c99a2e; stroke-dasharray: 6 5; }
 :deep(.vue-flow__edge.selected:has(.workflow-edge.is-under)) { cursor: ns-resize; }

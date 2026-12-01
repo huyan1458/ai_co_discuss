@@ -17,6 +17,8 @@ export default {
   "所选模型不支持该速度档位": "The selected model does not support this speed tier",
   "model 和 invite 支持 --service-tier T，支持时可填 default、priority、ultrafast；空值跟随软件。": "model and invite accept --service-tier T: default, priority or ultrafast when supported. An empty value follows the software.",
   "房间模板字段无效：{field}": "Invalid room template field: {field}",
+  "始终需要一个默认模板，请将其他模板设为默认。": "A default template is required. Set another template as the default.",
+  "至少保留一个默认模板。": "Keep at least one default template.",
   "房间模板只能由房主管理。": "Only the room owner can manage room templates.",
   "房间模板开启讨论或 Goal 时须有一位本机唤醒的主持人。": "A room template needs a locally started host to open a discussion or Goal.",
   "房间模板引用的全局预设 {preset} 不存在，请更新模板后重试。": "The room template references a missing global preset, {preset}. Update the template and try again.",

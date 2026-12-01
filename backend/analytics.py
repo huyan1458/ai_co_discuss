@@ -228,6 +228,22 @@ def overview(facts, start, end, sealed):
     return {**result, "delivery": delivery, "coverage": {"numerator": delivery["samples"], "denominator": result["ended"]}}
 
 
+def union_seconds(spans):
+    """Return the wall-clock duration covered by at least one interval."""
+    total = 0
+    current = None
+    for start, end in sorted(spans):
+        if current is None:
+            current = [start, end]
+        elif start <= current[1]:
+            if end > current[1]:
+                current[1] = end
+        else:
+            total += current[1] - current[0]
+            current = [start, end]
+    return total + (current[1] - current[0] if current is not None else 0)
+
+
 def peak_concurrent(intervals):
     """Union each key's intervals, then return the most keys active at once and the first moment it happened."""
     events = Counter()
@@ -396,11 +412,12 @@ def time_stats(connection, requests, executions, bounds, now, sealed):
             seen.add(r["message_id"])
         if start <= r["created_at"] < end and r["dispatched"] is not None and r["dispatched"] >= r["created_at"]:
             waits.append(r["dispatched"] - r["created_at"])
-    spans, member_spans, shown_spans = defaultdict(list), defaultdict(list), defaultdict(list)
+    all_spans, spans, member_spans, shown_spans = [], defaultdict(list), defaultdict(list), defaultdict(list)
     elapsed, rework = [], []
     for r in executions:
         left, right = max(start, r["created_at"]), min(end, r["finished_at"] or now, now)
         if left < right:
+            all_spans.append((left, right))
             spans[r["room_id"]].append((left, right))
             member_spans[(r["room_id"], r["name"])].append((left, right))
             shown_spans[(r["room_id"], r["label"] or r["name"])].append((left, right))
@@ -422,6 +439,7 @@ def time_stats(connection, requests, executions, bounds, now, sealed):
     active_rooms = [room for room in room_rows.values() if room["initiated"] or room["execution_seconds"]]
     return {"folders": list(folders.values()), "rooms": active_rooms, "peak": peak, "concurrency": concurrency, "sealed_execution_seconds": counts["execution_seconds"],
             "execution_seconds": sum(f["execution_seconds"] for f in folders.values()) + counts["execution_seconds"],
+            "active_seconds": union_seconds(all_spans),
             "waiting": distribution(waits, histograms["waiting"]),
             "execution": distribution(elapsed, histograms["execution"]), "rework": distribution(rework, histograms["rework"]),
             "queue": {"count": count, "oldest_seconds": max(0, now-oldest) if count else None}}
@@ -601,14 +619,15 @@ def previous_work(rows, start, end, now):
     Same rules as the current period (clipped to the window, overlaps merged per room and per room + member), over
     existing rooms only.
     """
-    seconds, rooms, members = 0, defaultdict(list), defaultdict(list)
+    seconds, all_spans, rooms, members = 0, [], defaultdict(list), defaultdict(list)
     for r in rows:
         left, right = max(start, r["created_at"]), min(end, r["finished_at"] or now, now)
         if left < right:
             seconds += right - left
+            all_spans.append((left, right))
             rooms[r["room_id"]].append((left, right))
             members[(r["room_id"], r["name"])].append((left, right))
-    return {"execution_seconds": seconds, "peak_rooms": peak_concurrent(rooms)[0], "peak_members": peak_concurrent(members)[0]}
+    return {"execution_seconds": seconds, "active_seconds": union_seconds(all_spans), "peak_rooms": peak_concurrent(rooms)[0], "peak_members": peak_concurrent(members)[0]}
 
 
 MOSS_COUNTERS = ("task_rooms", "project_rooms", "delegations", "reworks", "unreported", "reclaimed")
@@ -712,7 +731,7 @@ def snapshot(connection, params, cache, now):
     scope = {"mode": mode, "rooms": len(rooms), "sealed_rooms": retained, "included_rooms": len(rooms) + retained,
              "includes_archived": True, "sealed_day_tz": "UTC", "sealed_counts": SEALED_COUNTS,
              "sealed_distributions": SEALED_DISTRIBUTIONS,
-             "current_only": ["folders", "rooms", "peak", "concurrency", "issues", "queue", "affected_requests", "members", "models", "workflows", "insights", "scheduler"]}
+             "current_only": ["active_seconds", "folders", "rooms", "peak", "concurrency", "issues", "queue", "affected_requests", "members", "models", "workflows", "insights", "scheduler"]}
     scheduler = scheduler_quality(connection, start, end, distribution)
     result = dict(range=dates, scope=scope,
                   overview=overview(facts, start, end, sealed), previous=overview(facts, previous, start, prior),

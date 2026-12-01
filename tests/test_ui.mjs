@@ -19,7 +19,7 @@ import { compare_versions, version_mismatch_notice } from "../frontend/version-n
 import { member_protection } from "../frontend/external-guests.js";
 import { profile_quota, quota_peak, quota_text, quota_title } from "../frontend/quota.js";
 import { build_default_share_copy, encode_cover, resolve_share_copy, share_card_diagnostic } from "../frontend/share-card.js";
-import { VISUAL_RESULT_LIMIT, inline_visual_collapsed, inline_visual_document, inline_visual_height, remember_visual_height, remembered_visual_height, send_visual_theme, start_visual_tab, visual_result } from "../frontend/inline-visual.js";
+import { VISUAL_RESULT_LIMIT, inline_visual_collapsed, inline_visual_document, inline_visual_height, inline_visual_input, remember_visual_height, remembered_visual_height, send_visual_theme, start_visual_tab, visual_result } from "../frontend/inline-visual.js";
 import { excerpts_markdown, file_preview, put_visual_result } from "../frontend/file-preview.js";
 import { declined, external_of, external_tag, invited_items, remaining_label, take_join_fragment } from "../frontend/external-members.js";
 
@@ -578,6 +578,33 @@ test("unavailable or broken push retains polling and reconnect fetches missed ch
       assert.equal(f.reads.length, 3);
     }
   }
+});
+
+test("analytics live room dots opt into breathing only while work is running", () => {
+  const analytics = readFileSync(new URL("../frontend/AnalyticsPage.vue", import.meta.url), "utf8");
+  const dot = analytics.split("\n").find(line => line.includes('class="analytics-live-dot"') && line.includes("room.running"));
+  const render = new Function("Vue", compile(dot, { prefixIdentifiers: true }).code)(vue_runtime);
+  const classes = running => render({ room: { running } }, []).props.class;
+  assert.equal(classes(false), "analytics-live-dot");
+  assert.equal(classes(true), "analytics-live-dot is-running");
+});
+
+test("a folder heading is stable across read sequences but changes with its name, lamp or waiting count", () => {
+  const directory = readFileSync(new URL("../frontend/ChannelDirectory.vue", import.meta.url), "utf8");
+  const context = vm.createContext({
+    view: { value: { directory_pending: [] } }, folder_open: () => false, folder_actions: () => [],
+    top_rooms: folder => folder.rooms, hidden_lamp: rooms => rooms.some(room => room.running) ? { kind: "running" } : null,
+    is_waiting: room => room.waiting,
+  });
+  vm.runInContext(directory.match(/function folder_head\([\s\S]*?\n\}/)[0], context);
+  const heading = (seq, { name = "项目", waiting = false, running = false } = {}) =>
+    context.folder_head({ id: "folder", name, rooms: [{ id: "room", _read_seq: seq, running, waiting }] }, 0);
+  assert.equal(heading(1).key, heading(2).key);
+  assert.notEqual(heading(1).key, heading(2, { name: "新项目" }).key);
+  assert.equal(heading(2, { waiting: true }).waiting, 1);
+  assert.notEqual(heading(1).key, heading(2, { waiting: true }).key);
+  assert.equal(heading(2, { running: true }).lamp.kind, "running");
+  assert.notEqual(heading(1).key, heading(2, { running: true }).key);
 });
 
 /** Exercise shared attachment submission and draft lifetime without a live service. */
@@ -2370,7 +2397,7 @@ function create_preferences_fixture(store) {
   f.nodes.set('room-form', { reset() { for (const [id, value] of Object.entries(defaults)) f.nodes.get(id).value = value; } });
   Object.assign(state.launch, { available: true, scheduler_providers: { jev: { base_url: 'https://jev.test', models: ['jev-latest'] } },
     api_keys: { 'https://jev.test': 'saved-key-ref' }, saved_profiles: { Codex: { adapter: 'codex_cli' } } });
-  Object.assign(f.context, { Event: class {}, render_launch_settings() {},
+  Object.assign(f.context, { structuredClone, Event: class {}, render_launch_settings() {},
     render_expert_inputs: (id, experts) => { roster[id] = experts; }, render_host_options: id => { f.nodes.get(id).value = ''; },
     local_launch_request: async (route, input) => {
       assert.equal(route, 'settings');
@@ -2380,11 +2407,13 @@ function create_preferences_fixture(store) {
   return { ...f, state, roster };
 }
 
-test('new-room choices survive cancellation and reload while room text, project and roster are reset', async () => {
-  const store = { saved: {} }, f = create_preferences_fixture(store), { context, state, nodes } = f;
+test('new-room choices stay in the draft while global preferences survive cancellation and reload', async () => {
+  const store = { saved: { chain_rounds: 9, drive: 'goal', goal_max_continues: 50 } };
+  const f = create_preferences_fixture(store), { context, state, nodes } = f;
   await context.reset_create_form();
-  assert.equal(state.launch.scheduler.enabled, true, 'first use still offers the configured scheduler');
-  context.write_scheduler('enabled', false);
+  assert.equal(state.launch.scheduler.enabled, false, 'the built-in starts with scheduling off even if a key exists');
+  assert.equal(state.create_goal, null);
+  context.write_scheduler('enabled', true);
   context.write_create_host_workflows(true);
   context.write_create_image_generation(true);
   context.write_named_followup(true);
@@ -2392,34 +2421,34 @@ test('new-room choices survive cancellation and reload while room text, project 
   context.write_view_field('new-room-limit-max_rounds', '6');
   context.write_view_field('new-room-limit-max_minutes', '40');
   context.write_create_goal({ objective: 'Only this room', max_continues: 9, max_minutes: 120 });
-  context.write_create_preferences({ workflow_id: 'writing', advanced_open: true });
+  context.write_create_preferences({ platform_order: ['Codex'], preset_order: ['global:Codex-review'], advanced_open: true });
   nodes.get('new-room-title').value = 'Only this room';
   state.launch.workspace = { cwd: 'C:\\only-this-project' };
   f.roster['new-expert-modes'] = { Codex: 'cli' };
   await context.flush_create_preferences();
-  assert.doesNotMatch(JSON.stringify(store.saved), /Only this room|only-this-project|api_key|Codex|participants|objective/);
+  assert.deepEqual(store.saved, { chain_rounds: 9, drive: 'goal', goal_max_continues: 50,
+    platform_order: ['Codex'], preset_order: ['global:Codex-review'], advanced_open: true });
+  assert.doesNotMatch(JSON.stringify(store.saved), /Only this room|only-this-project|api_key|participants|objective/);
   await context.reset_create_form(); // Cancelling and opening again never submits or starts a room.
   assert.equal(nodes.get('new-room-title').value, '');
   assert.equal(nodes.get('new-room-host').value, '');
   assert.deepEqual(Object.keys(f.roster['new-expert-modes']), []);
   assert.deepEqual(Object.keys(state.launch.workspace), []);
-  assert.equal(state.create_goal.objective, '');
+  assert.equal(state.create_goal, null);
   const reloaded = create_preferences_fixture(store);
   await reloaded.context.reset_create_form();
   assert.equal(reloaded.state.launch.scheduler.enabled, false);
-  assert.equal(reloaded.state.launch.scheduler.api_key_ref, 'saved-key-ref');
-  assert.equal(reloaded.state.create_host_workflows, true);
-  assert.equal(reloaded.state.create_image_generation, true);
-  assert.equal(reloaded.state.create_chain_rounds, 7);
-  assert.equal(reloaded.state.named_followup, true);
-  assert.equal(reloaded.nodes.get('new-room-limit-max_rounds').value, '6');
-  assert.equal(reloaded.nodes.get('new-room-limit-max_minutes').value, '40');
-  assert.equal(reloaded.state.create_goal.max_continues, 9);
-  assert.equal(reloaded.state.create_goal.max_minutes, 120);
-  assert.equal(reloaded.state.launch.create_preferences.workflow_id, 'writing');
+  assert.equal(reloaded.state.create_host_workflows, false);
+  assert.equal(reloaded.state.create_image_generation, false);
+  assert.equal(reloaded.state.create_chain_rounds, 10);
+  assert.equal(reloaded.state.named_followup, false);
+  assert.equal(reloaded.nodes.get('new-room-limit-max_rounds').value, '0');
+  assert.equal(reloaded.nodes.get('new-room-limit-max_minutes').value, '0');
+  assert.equal(reloaded.state.create_goal, null);
+  assert.equal(reloaded.state.launch.create_preferences.advanced_open, true);
   reloaded.context.write_create_discussion(true);
   reloaded.context.write_create_goal({});
-  assert.equal(reloaded.state.create_goal.max_continues, 9, 'switching modes keeps the last Goal budget');
+  assert.equal(reloaded.state.create_goal.max_continues, 0);
   await reloaded.context.flush_create_preferences();
 });
 
@@ -2470,9 +2499,9 @@ test('room template drafts are reusable, keep the folder directory, and never up
   assert.equal(existing.members[0].service_tier, '');
   assert.equal(existing.members.map(item => `${item.name}:${item.mode}`).join(','), 'Codex:cli,Claude:manual');
   assert.doesNotMatch(JSON.stringify(existing), /Do not save|old-session|stored-secret/);
-  state.launch.default_room_template_id = '';
+  state.launch.available = false;
   await context.reset_create_form();
-  assert.equal(state.create_chain_rounds, 9);
+  assert.equal(state.create_chain_rounds, 10);
   assert.equal(state.launch.workspace.cwd, undefined);
 });
 
@@ -2553,7 +2582,7 @@ test('template refresh updates an untouched form and preserves edits while indep
   context.write_view_field('new-room-host', '', { user: false });
   refresh.answer({ create_preferences: store.saved, room_templates: [], default_room_template_id: '' });
   await refresh.done;
-  assert.equal(state.create_chain_rounds, 9);
+  assert.equal(state.create_chain_rounds, 10);
   assert.equal(state.launch.workspace.cwd, undefined);
 });
 
@@ -2572,14 +2601,15 @@ test('template mutations are optimistic and roll back only the refused operation
   await remove;
   await assert.rejects(rename, /refused/);
   assert.equal(context.room_template_view().templates.map(item => item.name).join(','), 'First');
-  const unset = vm.runInContext("set_default_room_template('')", context);
-  assert.equal(context.room_template_view().default_id, '');
+  state.launch.room_templates.push(second);
+  const move_default = vm.runInContext("set_default_room_template('second')", context);
+  assert.equal(context.room_template_view().default_id, 'second');
   await Promise.resolve();
   pending['set-default'].reject(new Error('refused'));
-  await assert.rejects(unset, /refused/);
+  await assert.rejects(move_default, /refused/);
   assert.equal(context.room_template_view().default_id, 'first');
   const unset_with_save = vm.runInContext("save_room_template({ id: 'first', name: 'First', template: { members: [] }, set_default: false })", context);
-  assert.equal(context.room_template_view().default_id, '');
+  assert.equal(context.room_template_view().default_id, 'first');
   await Promise.resolve();
   pending.save.reject(new Error('refused'));
   await assert.rejects(unset_with_save, /refused/);
@@ -2591,6 +2621,21 @@ test('template mutations are optimistic and roll back only the refused operation
   pending.save.resolve({ default_id: 'first', template: first });
   await set_with_save;
   assert.equal(context.room_template_view().default_id, 'first');
+  // On a remote/restricted client, deleting the default waits for server confirmation even when only one existing candidate remains,
+  // and falls back immediately to the built-in default only when deleting the sole template empties the list.
+  Object.assign(state.launch, { remote: true, room_templates: [first, second], default_room_template_id: first.id });
+  const remote_delete = vm.runInContext("delete_room_template('first')", context);
+  assert.equal(context.room_template_view().default_id, '');
+  await Promise.resolve();
+  pending.delete.resolve({ default_id: 'second', templates: [second], template: null });
+  await remote_delete;
+  assert.equal(context.room_template_view().default_id, 'second');
+  const remote_delete_last = vm.runInContext("delete_room_template('second')", context);
+  assert.equal(context.room_template_view().default_id, 'default');
+  await Promise.resolve();
+  pending.delete.resolve({ default_id: 'default', templates: [{ id: 'default', name: '默认', updated_at: '', members: [] }], template: null });
+  await remote_delete_last;
+  assert.equal(context.room_template_view().default_id, 'default');
 });
 
 test('room template capture uses the locked room and requires a registered profile snapshot', async () => {
@@ -5151,6 +5196,43 @@ test("only an inline visual offers submit, and a panel's result replaces its own
   file_preview.excerpts = [];
 });
 
+test("an inline visual forwards unconsumed scroll input to its parent and ignores other frames or prevented events", () => {
+  const listeners = new Map(), posted = [];
+  const window_stub = {
+    addEventListener(type, handler) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(handler);
+    },
+    document: { documentElement: { addEventListener() {}, style: {} } },
+    parent: { postMessage: (data) => posted.push(data) },
+  };
+  const html = inline_visual_document("<p>x</p>", true);
+  vm.runInNewContext([...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1]).find((code) => !code.includes("localStorage")), Object.assign(window_stub, { window: window_stub }));
+  const emit = (type, event) => { for (const handler of listeners.get(type) || []) handler(event); };
+
+  emit("wheel", { deltaY: -120, defaultPrevented: false });
+  emit("wheel", { deltaY: -120, defaultPrevented: true });
+  emit("touchstart", { defaultPrevented: false, touches: [{ screenY: 300 }] });
+  emit("touchmove", { defaultPrevented: false, touches: [{ screenY: 360 }] });
+  emit("touchmove", { defaultPrevented: false, touches: [{ screenY: 360 }, { screenY: 400 }] });
+  emit("touchend", {});
+  emit("keydown", { key: "PageUp", defaultPrevented: false, target: { tagName: "BODY" } });
+  emit("keydown", { key: "ArrowUp", defaultPrevented: false, target: { tagName: "INPUT" } });
+  emit("keydown", { key: " ", defaultPrevented: false, target: { tagName: "BUTTON" } });
+
+  const own = {};
+  const parsed = posted.map((data) => inline_visual_input({ source: own, data }, own));
+  assert.deepEqual(parsed, [
+    { type: "wheel", deltaY: -120 },
+    { type: "touchstart", y: 300 },
+    { type: "touchmove", y: 360 },
+    { type: "touchend" },
+    { type: "keydown", key: "PageUp" },
+  ]);
+  assert.equal(inline_visual_input({ source: {}, data: posted[0] }, own), null);
+  assert.equal(inline_visual_input({ source: own, data: { codiscuss_visual_input: { type: "click" } } }, own), null);
+});
+
 test("referenced images group under their paragraph or list item without splitting sentences, and keep badges when multiple", () => {
   const { context } = theme_fixture();
   const file = (id, number, file_name, content_type, extra = {}) => ({ id, number, file_name, content_type, room_id: "room", size: 10, ...extra });
@@ -5169,11 +5251,18 @@ test("referenced images group under their paragraph or list item without splitti
     multi_files, multi_inlined);
   assert.deepEqual([...multi_inlined], ["p11", "p12", "p7"]);
   assert.match(list_html, /新建面板 <span class="attachment-reference-end"><button[^>]*>\[图片 #11\]<\/button>，<\/span>邀请弹窗 <span class="attachment-reference-end"><button[^>]*>\[图片 #12\]<\/button>。<\/span><div class="attachment-inline-grid" data-count="2">.*data-inline-image="p11" data-image-badge="#11".*data-inline-image="p12" data-image-badge="#12".*<\/div><ul><li>子项 <button[^>]*>\[图片 #7\]<\/button><div class="attachment-inline-grid" data-count="1">.*data-inline-image="p7" data-image-badge="#7".*<\/div><\/li><\/ul>/s);
-  // A paragraph containing only newly inlined image placeholders becomes the grid itself, with no redundant label line.
+  // A paragraph or table cell containing only newly inlined image placeholders becomes the grid itself, with no redundant label line.
   const bare_inlined = new Set();
   const bare_html = context.link_attachment_placeholders("<p>[图片 #11] [图片 #12]</p>", multi_files, bare_inlined);
   assert.match(bare_html, /^<div class="attachment-inline-grid" data-count="2">/);
   assert.doesNotMatch(bare_html, /<p>|attachment-placeholder/);
+  const table_inlined = new Set();
+  const table_html = context.link_attachment_placeholders(
+    '<table><tbody><tr><td><div class="markdown-cell" style="--cell-text-width:4.0em">全屋总览</div></td><td><div class="markdown-cell" style="--cell-text-width:7.0em">[图片 #11]</div></td><td><div class="markdown-cell" style="--cell-text-width:9.0em">说明 [图片 #12]</div></td></tr></tbody></table>',
+    multi_files, table_inlined);
+  assert.deepEqual([...table_inlined], ["p11", "p12"]);
+  assert.match(table_html, /<td><div class="markdown-cell" style="--cell-text-width:7\.0em"><div class="attachment-inline-grid" data-count="1"><button[^>]*data-inline-image="p11"/);
+  assert.match(table_html, /<td><div class="markdown-cell" style="--cell-text-width:9\.0em">说明 <button[^>]*class="attachment-placeholder"[^>]*>\[图片 #12\]<\/button><div class="attachment-inline-grid" data-count="1"><button[^>]*data-inline-image="p12"/);
   // Without a collector the references stay links, as in places that keep their own attachment list.
   assert.doesNotMatch(context.link_attachment_placeholders("<p>[图片 #3]</p>", single_files), /attachment-inline-grid/);
 });
@@ -5225,21 +5314,16 @@ test("a self-hosted site opened through an SSH tunnel on 127.0.0.1 still compare
   assert.equal(await read({ local: false, computer_rooms: true }), "", "the Cloudflare online site shows nothing");
 });
 
-test("a new room never inherits an unlimited chain or a host strategy from preferences, while a template keeps both", () => {
-  const state = { launch: { scheduler_providers: {}, api_keys: {} }, create_goal: null };
-  const context = vm.createContext({ state, DEFAULT_CHAIN_ROUNDS: 10, DEFAULT_API_MAX_REQUESTS: 0, GOAL_IDLE_SECONDS: 120,
-    default_scheduler: () => ({ enabled: false, provider: "", model: "", api_key_ref: "" }), element: () => null });
-  vm.runInContext(source.slice(source.indexOf("function apply_create_preferences"), source.indexOf("/** Remember only changed preference fields")), context);
-  context.apply_create_preferences({ chain_rounds: 0, host_strategy: "只用 Codex" });
-  assert.equal(state.create_chain_rounds, 10, "an unlimited chain from an earlier room falls back to the bounded default");
-  assert.equal(state.create_host_strategy, "", "remembered preferences never carry a strategy");
-  context.apply_create_preferences({ chain_rounds: 4 });
-  assert.equal(state.create_chain_rounds, 4, "a bounded remembered limit still applies");
-  context.apply_create_preferences({ chain_rounds: 0, host_strategy: "深入" }, true);
+test("new-room defaults ignore an earlier room's chain and strategy, but a template keeps both", async () => {
+  const { context, state } = create_preferences_fixture({ saved: { chain_rounds: 0, host_strategy: "只用 Codex" } });
+  await context.reset_create_form();
+  assert.equal(state.create_chain_rounds, 10);
+  assert.equal(state.create_host_strategy, "");
+  Object.assign(state.launch, { default_room_template_id: "work",
+    room_templates: [{ id: "work", members: [], chain_rounds: 0, host_strategy: "深入" }] });
+  await context.reset_create_form();
   assert.equal(state.create_chain_rounds, 0, "a template's explicit unlimited chain is kept");
   assert.equal(state.create_host_strategy, "深入", "a template brings its strategy text");
-  context.apply_create_preferences({ chain_rounds: 6 }, true);
-  assert.equal(state.create_host_strategy, "", "a template without a strategy clears the previous one");
 });
 
 test("one room's host strategy saves go out in order, and only the latest decides the row and its refusal notice", async () => {

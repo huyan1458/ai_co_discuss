@@ -686,6 +686,7 @@ test('attachment sweep preserves an execution source chain until lingering work 
   runner.sweep_attachments();
   assert.ok(paths.every(existsSync));
   handle.emit('close');
+  assert.equal(runner.lingering.has('Codex'), false, 'the last close removes the lingering member');
   runner.sweep_attachments();
   assert.ok(paths.every(path => !existsSync(path)));
 });
@@ -3466,7 +3467,7 @@ test('a slow room never holds up the other rooms between service polls', async t
   assert.deepEqual(ticks.filter(room => room === 'slow').length, 2);
 });
 
-test('SSE bulk wake is bounded while named changes bypass the queue and directory changes wake none', async t => {
+test('SSE bulk wake bounds only idle rooms while active and named rooms bypass the queue', async t => {
   let stream;
   const server = createServer((_request, response) => {
     stream = response;
@@ -3483,8 +3484,8 @@ test('SSE bulk wake is bounded while named changes bypass the queue and director
     runs.push(path);
     if (path !== 'named') await new Promise(resolve => gates.set(path, resolve));
   };
-  const names = [...Array.from({ length: 20 }, (_, index) => `room-${index}`), 'named'];
-  for (const room of names) service.workers.set(room, { state: { site, room }, close() {} });
+  const names = [...Array.from({ length: 20 }, (_, index) => `room-${index}`), 'named', 'active'];
+  for (const room of names) service.workers.set(room, { state: { site, room }, idle: room !== 'active', close() {} });
   t.after(async () => {
     const closing = service.close();
     for (const release of gates.values()) release();
@@ -3500,13 +3501,64 @@ test('SSE bulk wake is bounded while named changes bypass the queue and director
   await wait_for(() => runs.includes('named'));
   assert.deepEqual(runs, ['named']);
   stream.write('event: ready\ndata: {}\n\n');
-  await wait_for(() => gates.size === 8);
+  await wait_for(() => gates.size === 9 && gates.has('active'));
+  assert.equal(gates.has('room-8'), false, 'the active room does not occupy an idle slot');
   stream.write('event: change\ndata: {"rooms":["room-19"]}\n\n');
   await wait_for(() => gates.has('room-19'));
   assert.equal(gates.has('room-8'), false);
-  assert.equal(gates.size, 9);
+  assert.equal(gates.size, 10);
   gates.get('room-0')();
   await wait_for(() => gates.has('room-8'));
+});
+
+test('service status persists changes, a quiet heartbeat and the final snapshot on shutdown', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'discussion-status-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const service = new DiscussionService(home);
+  const file = join(home, 'status.json');
+  const read = () => JSON.parse(readFileSync(file, 'utf8'));
+  let now = 1_000_000;
+  t.mock.method(Date, 'now', () => now);
+  const state = { room: 'room', status: 'running', checked_at: 1000 };
+  service.workers.set('config', { state, close() {} });
+  service.write_status();
+  const first = read();
+  now += 2_000;
+  state.checked_at = 1002;
+  service.write_status();
+  assert.deepEqual(read(), first);
+  state.status = 'paused';
+  service.write_status();
+  assert.equal(read().rooms[0].status, 'paused');
+  now += 30_000;
+  state.checked_at = 1032;
+  service.write_status();
+  assert.equal(read().updated_at, 1032);
+  assert.equal(read().rooms[0].checked_at, 1032);
+  now += 500;
+  await service.close();
+  assert.equal(read().ready, false);
+  assert.equal(read().rooms[0].status, 'paused');
+});
+
+test('healthy SSE staggers idle local safety checks without slowing busy rooms or a lost stream', async t => {
+  const service = new DiscussionService('unused');
+  const site = 'http://127.0.0.1:8765';
+  const time = 1_000_000;
+  t.mock.method(Date, 'now', () => time);
+  const stream = { heard_at: time };
+  service.streams.set(site, stream);
+  const states = ['first', 'second', 'busy'].map(room => ({ state: { site, room }, idle: room !== 'busy' }));
+  for (const worker of states) service.schedule_worker(worker);
+  const [first, second, busy] = states;
+  assert.ok([first, second].every(worker => worker.next_at >= time + 600_000 && worker.next_at < time + 900_000));
+  assert.notEqual(first.next_at, second.next_at);
+  assert.equal(first.fallback_at, time + 300_000);
+  assert.equal(busy.next_at, time + 2_000);
+  stream.heard_at = 0;
+  service.schedule_worker(first);
+  assert.equal(first.next_at, time + 2_000);
+  assert.equal(first.fallback_at, undefined);
 });
 
 test('a room failure is reported without stopping the other rooms', async t => {
@@ -3884,7 +3936,8 @@ async function free_fixture(t) {
     const url = request.url.replace('/api/rooms/room', '');
     let result;
     state.calls.push(`${request.method} ${url}${body?.action ? ` ${body.action}` : ''}`);
-    if (url === '/members/7/capabilities') { state.rewind = body.rewind; result = { member_id: 7, rewind: body.rewind }; }
+    if (url === '/guest' && state.guest) result = state.guest;
+    else if (url === '/members/7/capabilities') { state.rewind = body.rewind; result = { member_id: 7, rewind: body.rewind }; }
     else if (url === '/inbox') {
       result = { archived: state.archived, execution_minutes: 20,
         members: [{ id: 7, name: 'Claude', role: state.claude_role || 'member', pending: state.pending, held_until: state.held_until || 0,
@@ -4527,6 +4580,29 @@ test('a timed host check-in keeps an otherwise idle room polling until the sched
   f.state.room.free.host_checkin = null;
   await runner.tick();
   assert.equal(runner.idle(), true, 'the service can wait for updates once the schedule ends');
+});
+
+test('only quiet periodic checks reuse an empty guest state, and waiting visits block delivery', async t => {
+  const { state, store, config } = await free_fixture(t);
+  const runner = new FreeRoomRunner(config, store, async () => assert.fail('a waiting guest blocks delivery'));
+  const periodic = { reuse_empty_guest: true };
+  const reads = () => state.calls.filter(call => call === 'GET /guest').length;
+  state.pending = [];
+  state.guest = { phase: 'none' };
+  await runner.tick(periodic);
+  await runner.tick(periodic);
+  assert.equal(reads(), 1);
+  await runner.tick(); // SSE, reconnect and safety ticks never reuse empty state.
+  assert.equal(reads(), 2);
+  state.guest = { phase: 'waiting', hold_dispatch: true };
+  state.pending = [{ id: 1, message_id: 11 }];
+  await runner.tick(periodic);
+  assert.equal(reads(), 3);
+  assert.equal(state.executions.length, 0);
+  state.pending = [];
+  await runner.tick(periodic);
+  assert.equal(reads(), 4);
+  assert.equal(runner.idle(), false, 'an existing visit cannot enter the slow idle schedule');
 });
 
 test('an idle goal wakes the host only after the room stays unchanged for the grace period', async t => {

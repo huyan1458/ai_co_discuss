@@ -53,9 +53,11 @@ def queue_view(connection, room_id):
     items = []
     for row in connection.execute("SELECT * FROM queued_messages WHERE room_id=? ORDER BY position,id", (room_id,)):
         payload = json.loads(row["payload"])
-        files = [dict(item) for item in connection.execute(
-            "SELECT id,file_name,content_type FROM attachments WHERE room_id=? AND id IN (SELECT value FROM json_each(?))",
-            (room_id, json.dumps(payload.get("attachment_ids", []))))]
+        attachment_ids = payload.get("attachment_ids") or []
+        by_id = {entry["id"]: dict(entry) for entry in connection.execute(
+            "SELECT id,file_name,content_type,size,storage,cleared_at FROM attachments WHERE room_id=? AND id IN (SELECT value FROM json_each(?))",
+            (room_id, json.dumps(attachment_ids)))} if attachment_ids else {}
+        files = [by_id[identifier] for identifier in attachment_ids if identifier in by_id]
         item = {"id": row["id"], "text": payload.get("text", ""), "attachments": files, "failure": row["failure"],
                 "texts": load_texts(connection, "queued_message", row["id"]), "created_at": row["created_at"]}
         if relay := payload.get("relay"):

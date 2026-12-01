@@ -415,8 +415,14 @@ export function markdown_image_source(base, src, root) {
 }
 
 /** Split a project-relative path into clickable crumbs, rooted at the project folder's own name. */
-export function crumbs_of(directory, path) {
-  const root = directory.split(/[\\/]/).filter(Boolean).pop() || t('项目目录');
+export function local_file_path(directory, path = "") {
+  if (!directory) return "";
+  const separator = /^[A-Za-z]:|^\\\\/.test(directory) ? "\\" : "/";
+  return path ? directory.replace(/[\\/]+$/, "") + separator + path.replace(/[\\/]/g, separator) : directory;
+}
+
+export function crumbs_of(directory, path, full_root = false) {
+  const root = (full_root && directory ? directory : directory.split(/[\\/]/).filter(Boolean).pop()) || t('项目目录');
   const parts = path.split("/").filter(Boolean);
   return [{ name: root, path: "" }, ...parts.map((name, index) => ({ name, path: parts.slice(0, index + 1).join("/") }))];
 }

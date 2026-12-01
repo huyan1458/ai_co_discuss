@@ -14,7 +14,7 @@ import { parseArgs } from 'node:util';
 import { account_projects, account_space, create_or_restore_account_project, draft_folder, hide_account_projects, listed_account_projects } from './account_space.mjs';
 import { request_share_job, sharing_available } from './share_service.mjs';
 import { atomic_json } from './files.mjs';
-import { default_room_template, read_room_templates, room_templates_command } from './room_templates.mjs';
+import { builtin_room_templates, default_room_template, read_room_templates, room_templates_command } from './room_templates.mjs';
 import { room_draft_space } from './room_destruction.mjs';
 import { ISOLATED_ACCOUNT_VARIABLE } from './os_users.mjs';
 import { read_store } from './external_client.mjs';
@@ -744,17 +744,34 @@ function validate_local_open(target, info, platform) {
 }
 
 /** Prove room ownership, resolve one project entry and pass it to the local desktop without a shell. */
+function local_attachment_target(home, id, name) {
+  if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id) || typeof name !== 'string' || !name
+      || name === '.' || /[<>:"/\\|?*\x00-\x1f\x7f]/.test(name) || /[. ]$/.test(name)
+      || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\s*\.|$)/i.test(name)) {
+    throw expert_failure('local_file_path', '无法访问指定的项目文件或文件夹');
+  }
+  const target = join(realpathSync(home), 'attachment-cache', id, name);
+  try {
+    const info = lstatSync(target);
+    if (info.isFile() && realpathSync(target) === target) return { target, info };
+  } catch (error) {
+    if (error.code === 'ENOENT') throw Object.assign(expert_failure('local_file_missing', '文件不存在'), { http_status: 404, details: {} });
+  }
+  throw expert_failure('local_file_path', '无法访问指定的项目文件或文件夹');
+}
+
 export async function open_local_file(home, raw, { remote = false, platform = process.platform, spawn_process = spawn } = {}) {
   if (!can_open_locally(home, { remote })) {
     throw Object.assign(expert_failure('local_file_permission', '仅限在本机管理员本地网页中打开本地文件'), { http_status: 403, details: {} });
   }
   const { action, root = 0, path = '' } = raw;
   if (!['open', 'reveal'].includes(action)) throw expert_failure('local_file_action', '无效的本地文件操作');
-  const { config } = await member_room_context(home, raw);
+  const attachment = Object.hasOwn(raw, 'attachment_id');
+  const entry = attachment ? local_attachment_target(home, raw.attachment_id, raw.attachment_file_name) : null;
   if (action === 'open' && platform === 'win32' && typeof path === 'string' && ambiguous_windows_path(path)) {
     throw expert_failure('local_file_path', '无法访问指定的项目文件或文件夹');
   }
-  const { target, info } = local_open_target(home, config, root, path);
+  const { target, info } = entry || local_open_target(home, (await member_room_context(home, raw)).config, root, path);
   if (!info.isFile() && !info.isDirectory()) throw expert_failure('local_file_path', '无法访问指定的项目文件或文件夹');
   if (action === 'open') validate_local_open(target, info, platform);
   try {
@@ -763,15 +780,16 @@ export async function open_local_file(home, raw, { remote = false, platform = pr
     if (error.error_text) throw error;
     throw expert_failure('local_file_launcher', '无法启动系统文件打开程序');
   }
-  return { ok: true, action };
+  return { ok: true, action, ...(attachment ? { path: target } : {}) };
 }
 
 /** The account's projects and non-empty drafts as the file page lists them, drafts most recently changed first. */
-function list_account_roots(home) {
+function list_account_roots(home, local_paths) {
   const listed = account_roots(home).map(item => {
     let modified_at = null, empty = true;
     try { modified_at = statSync(item.path).mtime.toISOString(); empty = !readdirSync(item.path).length; } catch { /* Shown without a time. */ }
-    return { id: item.id, name: item.name, kind: item.kind, deletable: item.deletable, modified_at, empty, rooms: rooms_using(home, item.path) };
+    return { id: item.id, name: item.name, kind: item.kind, deletable: item.deletable, modified_at, empty, rooms: rooms_using(home, item.path),
+      ...(local_paths ? { path: item.path } : {}) };
   });
   return { kind: 'roots', projects: listed.filter(item => item.kind === 'project'),
     drafts: listed.filter(item => item.kind === 'draft' && !item.empty).sort((left, right) => String(right.modified_at).localeCompare(String(left.modified_at))),
@@ -784,8 +802,10 @@ function list_account_roots(home) {
  * `account_roots`), and a search covers the room's directories. Without `op` it lists a folder or previews a file;
  * `op` changes files (see FILE_OPERATIONS).
  */
-export async function room_files(home, raw, { trust = false } = {}) {
+export async function room_files(home, raw, { trust = false, remote = false, local_paths = false } = {}) {
   const { input, config } = await member_room_context(home, raw, { trust });
+  const show_paths = local_paths && can_open_locally(home, { remote });
+  if (input.op === 'roots') return { room_id: input.room_id, ...list_account_roots(home, show_paths) };
   if (input.op === 'zip-list' || input.op === 'zip-entry') {
     return project_zip(files_root(home, config, input.root ?? 0), input, trust);
   }
@@ -820,7 +840,7 @@ export async function room_files(home, raw, { trust = false } = {}) {
     const root = input.root ?? 0;
     const directory = files_root(home, config, root);
     const paths = Array.isArray(input.paths) ? input.paths : [input.path ?? ''];
-    return { room_id: input.room_id, root, ...project_properties(directory, paths) };
+    return { room_id: input.room_id, root, ...project_properties(directory, paths, { local_path: show_paths }) };
   }
   if (input.op) return { room_id: input.room_id, ...file_operation(home, config, input) };
   const directories = room_directories(config);
@@ -898,7 +918,6 @@ function file_operation(home, config, input) {
   };
   // A folder some room works in keeps its place: renaming, moving, replacing or deleting it is refused.
   const rooms_in = folder => rooms_using(home, folder);
-  if (input.op === 'roots') return list_account_roots(home);
   if (input.op === 'mkdir') return make_folder(root(), input.path, input.name);
   if (input.op === 'rename') return rename_entry(root(), input.path, input.name, rooms_in);
   if (input.op === 'delete') return delete_entry(root(), input.path, rooms_in);
@@ -3979,7 +3998,7 @@ async function resolve_spawn_plan(ctx, o, submission_id, steward) {
   const task = o.preset === 'task';
   const settings = steward ? launch_settings(home) : null;
   const template = settings && !task ? default_room_template(home) : null;
-  const preferences = template || (settings ? settings.create_preferences || {} : null);
+  const preferences = template || (task ? settings?.create_preferences : null);
   const { host_name, names, members, participants, access, labels, descriptions } = task ? steward_task_member(config, host)
     : template ? steward_template_members(home, template, settings.create_preferences || {})
       : preferences ? steward_spawn_members(home, preferences) : host_spawn_members(ctx, o);
@@ -5296,7 +5315,10 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
     try {
       const { default_id, templates } = read_room_templates(home);
       Object.assign(result, { room_templates: templates, default_room_template_id: default_id });
-    } catch { Object.assign(result, { room_templates: [], default_room_template_id: '' }); }
+    } catch {
+      const { default_id, templates } = builtin_room_templates();
+      Object.assign(result, { room_templates: templates, default_room_template_id: default_id });
+    }
     result.local_open = can_open_locally(home, values);
     result.version = PACKAGE_VERSION;
     result.invite_site = await (await import('./external_gateway.mjs')).invite_site_state(home);
@@ -5352,7 +5374,7 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   else if (positionals[0] === 'room-models' && input) result = await room_models(home, input, { restricted: values.remote || restricted });
   else if (positionals[0] === 'room-skills' && input) result = await room_skills(home, input);
   else if (positionals[0] === 'share-job' && input) result = await room_share_job(home, input);
-  else if (positionals[0] === 'room-files' && input) result = await room_files(home, input);
+  else if (positionals[0] === 'room-files' && input) result = await room_files(home, input, { remote: values.remote, local_paths: input._local_paths === true });
   else if (positionals[0] === 'project-cloud' && input) result = await room_project_cloud(home, input);
   else if (positionals[0] === 'project-cloud-upload' && input) result = await room_cloud_upload(home, input);
   else if (positionals[0] === 'project-cloud-land' && input) result = await room_cloud_land(home, input);

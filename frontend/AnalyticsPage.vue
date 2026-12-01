@@ -112,6 +112,7 @@ const task_count = use_spring(0);
 const unassisted_percent = use_spring(0);
 const peak_members = use_spring(0);
 const execution_total = use_spring(0);
+const active_total = use_spring(0);
 const block_style = (index) => ({ opacity: entrance(enter.value.value, index).opacity });
 
 const report_heading = computed(() => {
@@ -295,6 +296,8 @@ const peak = computed(() => report.value?.time?.peak || { rooms: 0, at: null, me
 
 const approx = (dist) => (dist?.approximate ? "≈ " : "");
 const execution_seconds = computed(() => report.value?.time?.execution_seconds || 0);
+const has_active_seconds = computed(() => report.value?.time?.active_seconds != null);
+const active_seconds = computed(() => report.value?.time?.active_seconds || 0);
 const ISSUE_LEVELS = ["high", "normal", "info"];
 // Errored runs come merged by reason; several reasons side by side read as the same complaint repeated (#15252), so
 // they share one row with the reasons as its subtitle, and opening it lists each reason with its runs.
@@ -327,6 +330,7 @@ watch(report, (data) => {
   unassisted_percent.to(unassisted.value.percent ?? 0);
   peak_members.to(Number(peak.value.members || 0));
   execution_total.to(execution_seconds.value);
+  active_total.to(active_seconds.value);
 }, { immediate: true });
 
 /**
@@ -334,7 +338,21 @@ watch(report, (data) => {
  * sentence is a caption, and the share card carries the story to others (Fable #14109).
  */
 const conclusion = computed(() => {
-  const params = { tasks: overview.value?.initiated || 0, hours: format_duration(execution_seconds.value), experts: peak.value.members || 0 };
+  const params = {
+    tasks: overview.value?.initiated || 0,
+    hours: format_duration(execution_seconds.value),
+    active: format_duration(active_seconds.value),
+    experts: peak.value.members || 0,
+  };
+  if (has_active_seconds.value) {
+    return {
+      "24h": t("近 24 小时，AI 替你推进了 {tasks} 个任务，累计工作 {hours}（实际运行 {active}），最多 {experts} 位专家同时在跑。", params),
+      "7d": t("这 7 天，AI 替你推进了 {tasks} 个任务，累计工作 {hours}（实际运行 {active}），最多 {experts} 位专家同时在跑。", params),
+      "30d": t("这 30 天，AI 替你推进了 {tasks} 个任务，累计工作 {hours}（实际运行 {active}），最多 {experts} 位专家同时在跑。", params),
+      all: t("至今，AI 替你推进了 {tasks} 个任务，累计工作 {hours}（实际运行 {active}），最多 {experts} 位专家同时在跑。", params),
+      custom: t("{dates}，AI 替你推进了 {tasks} 个任务，累计工作 {hours}（实际运行 {active}），最多 {experts} 位专家同时在跑。", { ...params, dates: date_range_label.value }),
+    }[preset.value];
+  }
   return {
     "24h": t("近 24 小时，AI 替你推进了 {tasks} 个任务，累计工作 {hours}，最多 {experts} 位专家同时在跑。", params),
     "7d": t("这 7 天，AI 替你推进了 {tasks} 个任务，累计工作 {hours}，最多 {experts} 位专家同时在跑。", params),
@@ -363,6 +381,7 @@ const figures = computed(() => {
   const hours = execution_seconds.value / 3600;
   return [
     { key: "hours", label: t("AI 累计工作"), value: format_duration(execution_total.value.value),
+      note: has_active_seconds.value ? t("实际运行 {duration}", { duration: format_duration(active_total.value.value) }) : "",
       change: change(hours, before.execution_seconds === undefined ? null : before.execution_seconds / 3600, (diff) => t("较上期 {diff} 小时", { diff })) },
     { key: "tasks", label: t("推进的任务"), value: Math.round(task_count.value.value), change: change(overview.value?.initiated, before.initiated) },
     { key: "experts", label: t("最多同时在跑"), value: t("{count} 位", { count: Math.round(peak_members.value.value) }),
@@ -1073,7 +1092,7 @@ async function copy_share_card() {
             <div class="analytics-block-head"><h2>{{ t("活跃的房间") }}<span class="analytics-count">{{ live.rooms.length }}</span></h2></div>
             <div class="analytics-panel analytics-live-list">
               <button v-for="room in live.rooms" :key="room.room_id" type="button" class="analytics-live-room-row" @click="open_room(room.room_id)">
-                <span class="analytics-live-dot" :class="{ 'is-idle': !room.running }" aria-hidden="true" />
+                <span class="analytics-live-dot" :class="{ 'is-running': room.running }" aria-hidden="true" />
                 <span class="analytics-live-where"><strong>{{ live_where(room) }}</strong><span class="analytics-dim">{{ live_room_summary(room) }}<template v-if="room.errors"> · </template><span v-if="room.errors" class="analytics-live-error">{{ t("{count} 次出错", { count: room.errors }) }}</span></span></span>
                 <span class="analytics-dim analytics-live-side">{{ t("{time} 最后活动", { time: live_clock(room.last_at) }) }}</span>
               </button>
@@ -1084,7 +1103,7 @@ async function copy_share_card() {
             <div class="analytics-block-head"><h2>{{ t("正在进行") }}<span class="analytics-count">{{ live.running.length }}</span></h2></div>
             <div class="analytics-panel analytics-live-list">
               <button v-for="run in live.running" :key="run.execution_id" type="button" class="analytics-live-run" @click="open_run(run)">
-                <UIcon v-if="run.paused" name="i-lucide-pause" class="analytics-live-icon" /><span v-else class="analytics-live-dot" aria-hidden="true" />
+                <UIcon v-if="run.paused" name="i-lucide-pause" class="analytics-live-icon" /><span v-else class="analytics-live-dot is-running" aria-hidden="true" />
                 <span class="analytics-live-who"><strong>{{ run.label }}</strong><span class="analytics-dim">{{ [run.model, run.effort].filter(Boolean).join(" · ") }}</span></span>
                 <span class="analytics-live-where"><strong>{{ live_where(run) }}</strong><span class="analytics-dim">{{ run.task }}</span></span>
                 <span class="analytics-dim analytics-live-side">{{ run.paused ? t("已暂停") : t("已运行 {duration}", { duration: format_duration(run.seconds) }) }}</span>
@@ -1671,7 +1690,7 @@ async function copy_share_card() {
             {{ scope === "all" ? t("只看现存房间") : t("包含已删除房间") }}
           </button>
           <span>{{ t("时区：{tz}", { tz: report.range?.tz || tz }) }}</span>
-          <span v-if="report.scope?.mode === 'all' && report.scope?.sealed_rooms">{{ t("问题清单、并行峰值、文件夹、成员、工作流只含现存房间") }}</span>
+          <span v-if="report.scope?.mode === 'all' && report.scope?.sealed_rooms">{{ t("问题清单、实际运行、并行峰值、文件夹、成员、工作流只含现存房间") }}</span>
         </footer>
       </template>
       </template>
@@ -1772,9 +1791,9 @@ async function copy_share_card() {
   .analytics-share-button { width: 30px; padding: 0; justify-content: center; }
   .analytics-share-button span { display: none; }
 }
-/* English captions run about a third longer than Chinese; on a phone they get three lines, the same for every period. */
+/* Captions with both cumulative and active duration can reach three lines on narrow phones; keep the same height for every period. */
 @container (max-width: 520px) {
-  .analytics-page[data-locale="en"] .analytics-caption { block-size: 4.5em; -webkit-line-clamp: 3; }
+  .analytics-caption { block-size: 4.5em; -webkit-line-clamp: 3; }
 }
 /* The custom range popover: two whole-day fields, one fixed hint line, apply. */
 .analytics-custom { display: grid; gap: 10px; width: 240px; padding: 12px; }
@@ -1976,14 +1995,14 @@ async function copy_share_card() {
 .analytics-live-who strong, .analytics-live-where strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .analytics-live-where strong { font-weight: 500; }
 .analytics-live-who span, .analytics-live-where span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
-.analytics-live-dot { justify-self: center; width: var(--status-dot); height: var(--status-dot); border-radius: 50%; --lamp: var(--status-running); background: var(--lamp); box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-breathe 2s ease-in-out infinite; }
-.analytics-live-dot.is-idle { --lamp: var(--status-idle); box-shadow: none; animation: none; }
+.analytics-live-dot { justify-self: center; width: var(--status-dot); height: var(--status-dot); border-radius: 50%; --lamp: var(--status-idle); background: var(--lamp); }
+.analytics-live-dot.is-running { --lamp: var(--status-running); }
 .analytics-live-room-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 200px; align-items: center; gap: 12px; padding: 7px 18px; border: 0; background: none; text-align: left; cursor: pointer; }
 .analytics-live-room-row:hover { background: color-mix(in srgb, var(--ui-text) 4%, transparent); }
 .analytics-live-error { color: var(--ui-error); }
 .analytics-live-icon.is-error { color: var(--ui-error); }
 .analytics-live-icon.is-done { color: var(--ui-success); }
-@media (prefers-reduced-motion: reduce) { .analytics-live-dot { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .analytics-live-dot.is-running, .analytics-live-dot.is-running::after { animation: none; } }
 .analytics-live-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 18px; border: 0; background: none; text-align: left; cursor: pointer; }
 .analytics-live-row:hover { background: color-mix(in srgb, var(--ui-text) 4%, transparent); }
 .analytics-live-icon { width: 16px; height: 16px; color: var(--ui-text-muted); }

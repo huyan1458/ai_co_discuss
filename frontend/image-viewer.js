@@ -191,6 +191,49 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
   let original_read = null, failed_image = false;
   // The button is there for every image or none, so stepping between images never moves the tools.
   const with_cloud = Boolean(cloud) && cloud.block(files[index]) !== null;
+  let local_controls = [], local_pending = false;
+  function show_local_state() {
+    const file = files[current];
+    for (const [action, button, label] of local_controls) {
+      const blocked = action === "open" && cloud.local_open_blocked?.(file);
+      button.disabled = local_pending || !cloud.can_open_local(file) || Boolean(blocked);
+      button.title = blocked ? t('可执行文件不能直接打开，请在文件夹中查看') : label;
+      button.style.opacity = button.disabled ? ".45" : "";
+    }
+  }
+  function add_local_controls() {
+    const toolbar = viewer.toolbar?.querySelector("ul");
+    if (!toolbar || !files.some((item) => cloud?.can_open_local?.(item))) return;
+    const before = toolbar.querySelector(".viewer-cloud, .viewer-save");
+    const actions = [
+      ["open", t('在本地打开'), '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4m-4 0h8"/>'],
+      ["reveal", t('在文件夹中显示'), '<path d="M3 18V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v2M3 18a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2l2-7H6l-3 7z"/>'],
+    ];
+    local_controls = actions.map(([action, label, icon]) => {
+      const item = document.createElement("li"), button = document.createElement("button");
+      button.type = "button";
+      button.style.cssText = "position:absolute;inset:0;display:grid;place-items:center";
+      button.setAttribute("aria-label", label);
+      button.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#e6e8ec" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icon}</svg>`;
+      button.onclick = async (event) => {
+        event.stopPropagation();
+        show_local_state();
+        if (button.disabled) return;
+        const file = files[current];
+        local_pending = true;
+        show_local_state();
+        try {
+          const answer = await cloud.local_open(file, action);
+          if (answer.path) file.local_path = answer.path;
+        } catch (error) { cloud.notify?.("error", error.message); }
+        finally { local_pending = false; show_local_state(); }
+      };
+      item.append(button);
+      toolbar.insertBefore(item, before);
+      return [action, button, label];
+    });
+    show_local_state();
+  }
   /** Grey out the cloud button for an image it does not apply to, its tooltip saying why. */
   function show_cloud_state() {
     const control = with_cloud && viewer.toolbar?.querySelector(".viewer-cloud");
@@ -298,8 +341,9 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     }), with_cloud ? save_to_cloud : null),
     transition: false, toggleOnDblclick: true, ...IMAGE_ZOOM,
     shown() {
+      add_local_controls();
       show_cloud_state();
-      if (with_cloud) cloud_timer = setInterval(show_cloud_state, CLOUD_STATE_MS);
+      if (with_cloud || local_controls.length) cloud_timer = setInterval(() => { show_cloud_state(); show_local_state(); }, CLOUD_STATE_MS);
       viewer.viewer.append(cover, ...steps);
       for (const type of pointer_events) window.addEventListener(type, on_pointer, true);
       viewer.viewer.addEventListener("wheel", wake_steps, { passive: true });
@@ -342,6 +386,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     shown_url = "";
     show_steps();
     show_cloud_state();
+    show_local_state();
     wake_steps();
     load(false);
   }

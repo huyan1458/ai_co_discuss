@@ -94,7 +94,9 @@ Used by room AI members or locally from the terminal to build custom share-card 
 
 ### Backups, export, and import
 
-Export or import room ZIP files in the web app. Use the room menu’s **Export conversation**, the directory menu’s **Export all rooms** and **Import rooms**. See [Room directory and setup](rooms.md#5-export-import-and-branch-rooms). For a separately deployed Python service, stop writes, then back up the SQLite database and its sibling `<database-name>.attachments/` directory. See [the deployment guide](../deployment.md#python).
+Export or import room ZIP files in the web app. Use the room menu’s **Export conversation**, the directory menu’s **Export all rooms** and **Import rooms**. See [Room directory and setup](rooms.md#5-export-import-and-branch-rooms).
+
+For a separately deployed Python service, gracefully stop every service using the database and verify that SQLite has checkpointed the WAL before copying the main file and its sibling `<database-name>.attachments/` directory. Also stop the services and wait for them to release their file handles before replacing or deleting the database. For online backups, use the SQLite Backup API and coordinate a matching attachment snapshot. See [the deployment guide](../deployment.md#python).
 
 ### Local administration over SSH
 

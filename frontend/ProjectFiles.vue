@@ -1,6 +1,6 @@
 <script setup>
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { file_preview, file_size, file_type, folder_listing_scope, folder_listings, modified_time, shown_folders, tile_icon } from "./file-preview.js";
+import { file_preview, file_size, file_type, folder_listing_scope, folder_listings, local_file_path, modified_time, shown_folders, tile_icon } from "./file-preview.js";
 import { t } from './i18n.js';
 import { cache_scope, create_latest_guard } from "./latest-guard.js";
 import ProjectFileThumbnail from "./ProjectFileThumbnail.vue";
@@ -17,6 +17,7 @@ import { format_storage_bytes } from "./storage-format.js";
 // Above them, "项目" lists the account's projects and drafts (runner `account_roots`), each opened by its id.
 const props = defineProps({ directories: { type: Array, required: true } });
 const { view, bridge } = inject("discussion");
+const local_open = computed(() => Boolean(view.value.launch?.local_open) && bridge.can_open_local());
 const room_id = view.value.room.id;
 const scope = computed(() => cache_scope(view.value));
 const room_key = () => JSON.stringify([scope.value, room_id]);
@@ -77,7 +78,8 @@ function entry_icon(entry) {
 
 const breadcrumbs = computed(() => {
   const parts = current_path.value.split("/").filter(Boolean);
-  return [{ name: root_name.value, path: "" }, ...parts.map((name, index) => ({ name, path: parts.slice(0, index + 1).join("/") }))];
+  const absolute = local_open.value && (account_root.value ? account_root.value.path : directory.value);
+  return [{ name: absolute || root_name.value, path: "" }, ...parts.map((name, index) => ({ name, path: parts.slice(0, index + 1).join("/") }))];
 });
 const path_nav = ref(null);
 watch([breadcrumbs, mode], async () => {
@@ -116,7 +118,7 @@ function switch_root(index) {
 
 /** Open one of the account's projects or drafts from the "项目" list. */
 function open_account_root(item) {
-  account_root.value = { id: item.id, name: item.name };
+  account_root.value = { id: item.id, name: item.name, ...(local_open.value && item.path ? { path: item.path } : {}) };
   root.value = item.id;
   open_project("");
 }
@@ -752,7 +754,6 @@ async function remove_root(item) {
 
 // "在本地打开" and "在文件夹中显示" only on the administrator's local page (user 2026-11-30, #17469); `view` is read so the
 // menu follows the settings.
-const local_open = computed(() => Boolean(view.value.launch?.local_open) && bridge.can_open_local());
 
 /** Open a file or folder with this computer's program, or show it in its folder. */
 async function open_local(entry, action) {
@@ -998,7 +999,10 @@ function properties_notes(info) {
   return notes;
 }
 
-const project_location = () => [root_name.value, ...current_path.value.split("/").filter(Boolean)].join(" / ");
+const project_location = () => {
+  const absolute = local_open.value && (account_root.value ? account_root.value.path : directory.value);
+  return absolute ? local_file_path(absolute, current_path.value) : [root_name.value, ...current_path.value.split("/").filter(Boolean)].join(" / ");
+};
 const cloud_location = () => [t("云空间"), ...cloud.path.value.map((part) => part.name)].join(" / ");
 const cloud_source_label = (file) => file.room_title
   ? (file.source_kind === "attachment" ? t("房间附件 · {room}", { room: file.room_title }) : file.room_title) : "";
@@ -1041,6 +1045,7 @@ async function open_project_properties(entries) {
       files: answer.files,
       folders: answer.folders,
       modified_at: answer.modified_at ?? properties_modal.value.modified_at,
+      local_path: local_open.value ? answer.local_path : undefined,
       created_at: answer.created_at ?? null,
       truncated: Boolean(answer.truncated),
       unreadable: Number(answer.unreadable) || 0,
@@ -1239,7 +1244,7 @@ function time_press(event) {
 /** Open a folder or preview a file. */
 function open_entry(entry) {
   if (entry.kind === "directory") navigate(() => read_directory(entry.path));
-  else file_preview.open?.(entry.path, account_root.value ? account_root.value.name : directory.value, root.value, entry);
+  else file_preview.open?.(entry.path, account_root.value ? (local_open.value && account_root.value.path || account_root.value.name) : directory.value, root.value, entry);
 }
 </script>
 
@@ -1383,8 +1388,8 @@ function open_entry(entry) {
           <template v-for="group in [{ key: 'projects', label: t('项目') }, { key: 'drafts', label: t('草稿') }]" :key="group.key">
             <p class="project-files-group">{{ group.label }}</p>
             <div v-for="item in roots?.[group.key] || []" :key="item.id" class="project-file-row is-root"><span class="project-file-check"></span>
-              <button type="button" class="project-file-name" @click="navigate(() => open_account_root(item))">
-                <UIcon :name="group.key === 'projects' ? 'i-lucide-folder-kanban' : 'i-lucide-folder-pen'" class="project-file-icon is-folder" /><span>{{ item.name }}</span>
+              <button type="button" class="project-file-name" :title="local_open && item.path || undefined" @click="navigate(() => open_account_root(item))">
+                <UIcon :name="group.key === 'projects' ? 'i-lucide-folder-kanban' : 'i-lucide-folder-pen'" class="project-file-icon is-folder" /><span>{{ local_open && item.path || item.name }}</span>
               </button>
               <span class="project-file-size">{{ item.rooms.length ? t('{value1} 个房间', { value1: item.rooms.length }) : '' }}</span>
               <span class="project-file-actions">
@@ -1405,7 +1410,7 @@ function open_entry(entry) {
           <div v-for="folder in cloud.folders.value" :key="`d:${folder.id}`" class="project-file-tile" :class="{ 'is-chosen': selected.has(cloud_key(folder, true)) }">
             <input v-if="!folder.readonly" type="checkbox" class="project-tile-check" :checked="selected.has(cloud_key(folder, true))" :aria-label="t('选择 {name}', { name: folder.name })" @change="toggle_chosen(cloud_key(folder, true))">
             <button type="button" :disabled="cloud.in_trash.value" :title="folder.name" @click="tap_chooses && !folder.readonly ? toggle_chosen(cloud_key(folder, true)) : navigate(() => show_cloud(folder.id))">
-              <span class="project-cloud-tile-icon"><UIcon :name="folder.id === 'temp' ? 'i-lucide-folder-clock' : 'i-lucide-folder'" class="project-file-icon is-folder" /></span>
+              <ProjectFileThumbnail :entry="{ kind: 'directory', name: folder.name }" :icon="[folder.id === 'temp' ? 'folder-temp' : 'folder', '']" />
               <span class="project-file-tile-name">{{ cloud_folder_label(folder).name }}<small v-if="cloud_folder_label(folder).short" class="project-cloud-room-id"> · {{ cloud_folder_label(folder).short }}</small><small v-if="folder.readonly" class="project-cloud-readonly">{{ t('只读') }}</small></span>
             </button>
             <span v-if="cloud_folder_menu(folder)[0].length" class="project-file-more project-file-tile-menu">
@@ -1417,10 +1422,7 @@ function open_entry(entry) {
           <div v-for="file in cloud.files.value" :key="`f:${file.id}`" class="project-file-tile" :class="{ 'is-chosen': selected.has(cloud_key(file)) }">
             <input type="checkbox" class="project-tile-check" :checked="selected.has(cloud_key(file))" :aria-label="t('选择 {name}', { name: file.file_name })" @change="toggle_chosen(cloud_key(file))">
             <button type="button" :title="file.file_name" @click="tap_chooses ? toggle_chosen(cloud_key(file)) : open_cloud_file(file)">
-              <span class="project-cloud-tile-icon">
-                <img v-if="cloud.thumbnails[file.id]" :src="cloud.thumbnails[file.id]" alt="" loading="lazy">
-                <UIcon v-else :name="file_type(file.file_name)[1]" class="project-file-icon" />
-              </span>
+              <ProjectFileThumbnail :entry="{ kind: 'file', name: file.file_name }" :src="cloud.thumbnails[file.id] || ''" :icon="tile_icon({ kind: 'file', name: file.file_name })" />
               <span class="project-file-tile-name">{{ file.file_name }}<small v-if="file.room_destroyed" class="project-cloud-room-id"> · {{ t("已销毁的房间") }}</small></span>
             </button>
             <span class="project-file-more project-file-tile-menu">
@@ -1451,7 +1453,7 @@ function open_entry(entry) {
               <span class="project-file-check"><input type="checkbox" :checked="selected.has(cloud_key(file))" :aria-label="t('选择 {name}', { name: file.file_name })" @change="toggle_chosen(cloud_key(file))"></span>
               <button type="button" class="project-file-name" :title="file.file_name" @click="tap_chooses ? toggle_chosen(cloud_key(file)) : open_cloud_file(file)">
                 <img v-if="cloud.thumbnails[file.id]" :src="cloud.thumbnails[file.id]" alt="" class="project-cloud-thumb" loading="lazy">
-                <UIcon v-else :name="file_type(file.file_name)[1]" class="project-file-icon" /><span>{{ file.file_name }}</span><small v-if="file.room_destroyed" class="project-cloud-room-id">· {{ t("已销毁的房间") }}</small>
+                <UIcon v-else :name="file_type(file.file_name)[1]" class="project-file-icon" :class="file_type(file.file_name)[2]" /><span>{{ file.file_name }}</span><small v-if="file.room_destroyed" class="project-cloud-room-id">· {{ t("已销毁的房间") }}</small>
               </button>
               <span class="project-file-size">{{ file_size(file.size) }}</span>
               <span class="project-file-actions">
@@ -1565,7 +1567,7 @@ function open_entry(entry) {
             <dt>{{ t('类型') }}</dt>
             <dd>{{ properties_modal.type_label }}</dd>
             <dt>{{ t('位置') }}</dt>
-            <dd>{{ properties_modal.location }}</dd>
+            <dd :title="local_open && properties_modal.local_path || undefined">{{ local_open && properties_modal.local_path || properties_modal.location }}</dd>
             <dt>{{ t('大小') }}</dt>
             <dd>
               <USkeleton v-if="properties_modal.loading && properties_modal.size == null" class="h-4 w-32" />
@@ -1645,11 +1647,8 @@ function open_entry(entry) {
 .project-cloud-expiry { display: inline-flex; gap: 4px; align-items: center; color: var(--ui-text-dimmed); font-size: 12px; white-space: nowrap; }
 .project-cloud-expiry.is-today { color: var(--ui-warning); }
 .project-cloud-expiry.is-expired { color: var(--ui-text-dimmed); text-decoration: line-through; }
-.project-cloud-readonly { flex-shrink: 0; margin-left: 6px; padding: 0 6px; color: var(--ui-text-muted); font-size: 11px; border: 1px solid var(--ui-border); border-radius: 999px; }
+.project-cloud-readonly { display: inline-block; flex-shrink: 0; margin-left: 4px; padding: 0 5px; color: var(--ui-text-muted); font-size: 10px; line-height: 15px; white-space: nowrap; border: 1px solid var(--ui-border); border-radius: 999px; vertical-align: baseline; }
 .project-cloud-thumb { width: 18px; height: 18px; flex-shrink: 0; object-fit: cover; border-radius: 3px; }
-.project-cloud-tile-icon { display: grid; place-items: center; width: 100%; aspect-ratio: 4 / 3; }
-.project-cloud-tile-icon img { width: 100%; height: 100%; object-fit: cover; border-radius: 6px; }
-.project-cloud-tile-icon .project-file-icon { width: 40px; height: 40px; }
 .project-cloud-move { display: flex; flex-direction: column; gap: 4px; }
 .project-cloud-move-row { padding: 6px; border-radius: 6px; }
 .project-cloud-move-row:hover { background: color-mix(in srgb, currentColor 6%, transparent); }

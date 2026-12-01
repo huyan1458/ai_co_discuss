@@ -143,6 +143,8 @@ MAX_FILENAME_LENGTH = 255
 # A revision check names at most this many rooms; a runner or page asks only for the rooms it follows.
 MAX_REVISION_ROOMS = 100
 CONNECT_LOCK = threading.Lock()  # see connect_db
+HTTP_DB_CACHE_SLOTS = 4
+HTTP_DB_CACHE_KIB = 4096
 LOCAL_LAUNCH_TIMEOUT = 60
 MACHINE_COMMAND_POLL_SECONDS = 0.5
 # Ordering and filing a channel only rearrange the shared directory, like folder edits, so they need no room credential.
@@ -158,7 +160,7 @@ STEWARD_MEMBER_LIMIT = Text("平台主理人房间只能有一名成员，不能
 INVITED_COMMANDS = ("invited-list", "invited-join", "invited-trust", "invited-ai", "invited-pause", "invited-approve", "invited-refuse",
                     "invited-lend", "invited-leave", "invited-remove", "invited-room")
 SITE_COMMANDS = ("site-stage", "site-publish", "site-list", "site-diagnose", "site-renew", "site-rollback", "site-revoke")
-ADMIN_OPERATIONS = ("rename", "archive", "restore", "delete", "auto-destroy", "auto-archive")
+ADMIN_OPERATIONS = ("rename", "archive", "restore", "delete", "auto-destroy", "auto-archive", "convert")
 # A room may destroy itself after this many days without a message; 0 keeps it. How often the website checks.
 AUTO_DESTROY_DAYS = (0, 1, 7, 30)
 AUTO_ARCHIVE_DAYS = (0, 1)
@@ -578,19 +580,70 @@ class RoomConnection(sqlite3.Connection):
         self.service_home = None
 
 
-def connect_db(database):
+def connect_db(database, *, reusable=False):
     """Open a database connection with named rows and foreign keys enabled."""
     # Each request opens its own connection, whose first statement parses the whole schema. Parsed in parallel,
     # those allocations contend on SQLite's global memory mutex: a runner polling ~20 rooms at once burned several
     # CPU cores on Windows. Parsing them one at a time costs a few milliseconds each.
     with CONNECT_LOCK:
-        connection = sqlite3.connect(database, timeout=10, factory=RoomConnection)
+        connection = sqlite3.connect(database, timeout=10, factory=RoomConnection,
+                                     check_same_thread=not reusable)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         # Deleted rows are overwritten with zeros, so a destroyed room leaves no readable remains in free pages.
         connection.execute("PRAGMA secure_delete = ON")
+        if reusable:
+            connection.execute(f"PRAGMA cache_size = -{HTTP_DB_CACHE_KIB}")
         connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
     return connection
+
+
+class HttpReadConnections:
+    """Keep a fixed number of warm SQLite caches for frequently polled GETs."""
+
+    def __init__(self, database):
+        self.database = database
+        self.lock = threading.Lock()
+        self.slots = [None] * HTTP_DB_CACHE_SLOTS
+        self.closed = False
+
+    @contextmanager
+    def borrow(self):
+        """Lease one connection exclusively; bursts beyond the slots use uncached connections."""
+        with self.lock:
+            reserved = bool(self.slots)
+            connection = self.slots.pop() if reserved else None
+        if not reserved:
+            with closing(connect_db(self.database)) as temporary:
+                yield temporary
+            return
+        try:
+            if connection is None:
+                connection = connect_db(self.database, reusable=True)
+            yield connection
+        finally:
+            if connection is not None:
+                try:
+                    connection.rollback()
+                    connection.moss_updates.clear()
+                    connection.service_home = None
+                except sqlite3.Error:
+                    connection.close()
+                    connection = None
+            with self.lock:
+                if not self.closed:
+                    self.slots.append(connection)
+                elif connection is not None:
+                    connection.close()
+
+    def close(self):
+        """Close idle slots and let active requests close their own leases."""
+        with self.lock:
+            self.closed = True
+            for connection in self.slots:
+                if connection is not None:
+                    connection.close()
+            self.slots.clear()
 
 
 def seed_demo(connection):
@@ -790,6 +843,9 @@ def init_database(database, seed=True):
             # A child room the user lifted out of its parent in the directory; the parent link itself is kept.
             if "detached" not in directory_columns:
                 connection.execute("ALTER TABLE room_directory ADD COLUMN detached INTEGER NOT NULL DEFAULT 0")
+            # Persists a MOSS task/child conversion even when the room has no parent link left.
+            if "converted" not in directory_columns:
+                connection.execute("ALTER TABLE room_directory ADD COLUMN converted INTEGER NOT NULL DEFAULT 0")
             # A pinned room keeps its place but can be neither archived nor destroyed, by hand or automatically.
             if "pinned" not in directory_columns:
                 connection.execute("ALTER TABLE room_directory ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
@@ -829,6 +885,7 @@ def init_database(database, seed=True):
             migrate_free_tables(connection)
             if seed and is_new:
                 seed_demo(connection)
+        migrate_relay_sends(connection)
         if not is_new:
             try:
                 if reclaim_database_space(connection):
@@ -2059,11 +2116,86 @@ def archive_room_work(connection, room_id):
     stop_room_work(connection, room_id, "房间已归档", "archived")
 
 
+def moss_parent(connection, room):
+    """Whether the room's original parent is a MOSS window."""
+    parent = connection.execute("SELECT system_kind FROM room_directory WHERE room_id=?",
+                                (room["parent_room_id"],)).fetchone()
+    return bool(parent and parent[0] in MOSS_WINDOW_KINDS)
+
+
+def migrate_relay_sends(connection):
+    """Allow cancelled queued relay receipts without cascading child delegation rows."""
+    row = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='room_relay_sends'").fetchone()
+    if not row or "'replied')" not in row[0] or "'cancelled'" in row[0]:
+        return
+    connection.execute("PRAGMA foreign_keys = OFF")
+    try:
+        with connection:
+            begin_write(connection)
+            current = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='room_relay_sends'").fetchone()
+            if not current or "'replied')" not in current[0] or "'cancelled'" in current[0]:
+                return
+            triggers = connection.execute(
+                "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND sql LIKE '%room_relay_sends%'"
+            ).fetchall()
+            for name, _ in triggers:
+                connection.execute(f'DROP TRIGGER IF EXISTS "{name}"')
+            next_table = current[0].replace("room_relay_sends", "room_relay_sends_next", 1)
+            next_table = next_table.replace("'replied')", "'replied','cancelled')", 1)
+            connection.execute(next_table)
+            connection.execute("INSERT INTO room_relay_sends_next SELECT * FROM room_relay_sends")
+            connection.execute("DROP TABLE room_relay_sends")
+            connection.execute("ALTER TABLE room_relay_sends_next RENAME TO room_relay_sends")
+            connection.execute("CREATE INDEX IF NOT EXISTS moss_delegation_destination ON room_relay_sends(target_room_id,room_id)")
+            for _, definition in triggers:
+                connection.execute(definition)
+    finally:
+        connection.execute("PRAGMA foreign_keys = ON")
+
+
+def convert_moss_room(connection, room):
+    """Remove live MOSS task bindings without changing room or relay history."""
+    if room["system_kind"]:
+        raise ValueError(Text("系统房间不能转为普通房间。"))
+    task = connection.execute("SELECT source_window_id FROM moss_task_rooms WHERE room_id=?", (room["id"],)).fetchone()
+    converted = bool(connection.execute("SELECT converted FROM room_directory WHERE room_id=?", (room["id"],)).fetchone()[0])
+    if not task and converted:
+        return room
+    if not task and not moss_parent(connection, room):
+        raise ValueError(Text("只有 MOSS 任务房间或 MOSS 子房间可转为普通房间。"))
+    if not task and room["detached"]:
+        connection.execute("UPDATE room_directory SET converted=1 WHERE room_id=?", (room["id"],))
+        return room
+    if task and task["source_window_id"]:
+        source = task["source_window_id"]
+        where = f""" WHERE s.target_room_id=? AND s.room_id=? AND d.state IN {moss_results.ACTIVE_STATES}
+            AND EXISTS (SELECT 1 FROM room_directory WHERE room_id=s.room_id AND system_kind='steward_group')"""
+        for row in connection.execute(moss_results.DELEGATION_QUERY + where, (room["id"], source)).fetchall():
+            moss_results.report(connection, row, "cancelled")
+        queued_ids = [row[0] for row in connection.execute("""SELECT id FROM queued_messages WHERE room_id=?
+            AND json_extract(payload,'$.relay.room_id')=?""", (room["id"], source)).fetchall()]
+        if queued_ids:
+            placeholders = ",".join("?" for _ in queued_ids)
+            connection.execute(f"""UPDATE room_relay_sends SET state='cancelled',queued_id=NULL
+                WHERE room_id=? AND target_room_id=? AND queued_id IN ({placeholders})""",
+                (source, room["id"], *queued_ids))
+            connection.execute(f"DELETE FROM queued_messages WHERE id IN ({placeholders})", queued_ids)
+            connection.moss_updates.add(source)
+    connection.execute("DELETE FROM moss_task_rooms WHERE room_id=?", (room["id"],))
+    connection.execute("UPDATE room_directory SET detached=1,converted=1 WHERE room_id=?", (room["id"],))
+    return require_room(connection, room["id"])
+
+
 def manage_room(connection, room_id, action, payload, *, automatic_archive=False):
     """Manage one room; a watcher archive takes effect only if its idle deadline still applies."""
     begin_write(connection)
     room = require_room(connection, room_id)
     require_host(room, payload)
+    if action == "convert":
+        if payload["actor"] != "用户":
+            raise PermissionError(Text("需要本房间的控制凭据"))
+        begin_write(connection)
+        return convert_moss_room(connection, room)
     if automatic_archive:
         # require_room may commit while enforcing a session limit. Check under the writer lock again.
         begin_write(connection)
@@ -2094,6 +2226,8 @@ def manage_room(connection, room_id, action, payload, *, automatic_archive=False
         detached = payload.get("detached")
         if type(detached) is not bool:
             raise ValueError(Text('detached 须为 true 或 false'))
+        if moss_parent(connection, room):
+            raise ValueError(Text("MOSS 子房间只能转为普通房间，不能放回父房间。"))
         if detached and not room["parent_room_id"]:
             raise ValueError(Text('这个房间没有父房间'))
         connection.execute("UPDATE room_directory SET detached=? WHERE room_id=?", (int(detached), room_id))
@@ -6138,6 +6272,7 @@ class DiscussionServer(ThreadingHTTPServer):
         # The server whose update stream this one shares; a site's local and remote entries see the same changes.
         self.hub = hub or self
         if hub is None:
+            self.http_read_connections = HttpReadConnections(self.database)
             self.attachment_imports = collections.OrderedDict()
             self.attachment_import_lock = threading.Lock()
             self.attachment_import_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="attachment-import")
@@ -6207,6 +6342,7 @@ class DiscussionServer(ThreadingHTTPServer):
             self.updates_closed = True
             self.hub.updates.notify_all()
         if self.hub is self:
+            self.http_read_connections.close()
             self.cloud_copies.workers.shutdown(wait=False, cancel_futures=True)
             self.attachment_import_workers.shutdown(wait=False, cancel_futures=True)
         super().server_close()
@@ -6235,6 +6371,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if isinstance(body, dict) and isinstance(body.get("error"), Text):
             body = {**body, **error_body(body["error"])}
         parts = urlsplit(self.path).path.strip("/").split("/")
+        if (self.command == "GET" and status == 200 and isinstance(body, dict) and parts[:2] == ["api", "rooms"]
+                and len(parts) in (4, 5) and parts[3] in ("attachments", "messages")
+                and (len(parts) == 4 or re.fullmatch(r"[0-9a-f]+", parts[4])) and self.can_open_local_files()):
+            self.add_local_attachment_paths(body, parts[2])
         action = (getattr(self, "payload_cache", None) or {}).get("action")
         # Timeline segments are read by the timeline page on its own schedule, so they wake no other page.
         quiet_renewal = parts[3:4] == ["executions"] and action in ("renew", "segments")
@@ -6416,11 +6556,19 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         super().end_headers()
 
+    def request_database(self, method, parts):
+        """Select the connection lease for short, frequently polled room views."""
+        if (method == "GET" and parts[:2] == ["api", "rooms"]
+                and parts[3:] in ([], ["guest"], ["inbox"])):
+            return self.server.hub.http_read_connections.borrow
+        return lambda: closing(connect_db(self.server.database))
+
     def dispatch_routes(self, method, parsed, params, parts, text_mode):
         """Route one request and map validation, permission and lookup errors to their status codes."""
+        open_database = self.request_database(method, parts)
         try:
             if self.headers.get("X-Discussion-Token") or self.headers.get(ACTING_MEMBER_HEADER) or guest_path(parts):
-                with closing(connect_db(self.server.database)) as guard_connection:
+                with open_database() as guard_connection:
                     self.guard_moss_window_access(guard_connection, parts, method)
                     guest_guard(guard_connection, self.headers, parts, method)
             if method == "HEAD" or (method == "OPTIONS" and parts[:2] != ["api", "local"]):
@@ -6434,7 +6582,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if self.entry_refused(method, parsed):
                 return None
             try:
-                guard_external_route(lambda: connect_db(self.server.database), self.headers, parts)
+                guard_external_route(open_database, self.headers, parts)
             except PermissionError:
                 # Read the unread body first, or the refusal can reach the gateway as a reset connection.
                 self.rfile.read(min(int(self.headers.get("Content-Length") or 0), MAX_BODY_BYTES))
@@ -6452,7 +6600,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 return self.respond((WEB_ROOT / filename).read_bytes(), content_type=content_type)
             if method == "GET" and parsed.path == "/robots.txt":
                 return self.respond("User-agent: *\nAllow: /\n", content_type="text/plain")
-            with closing(connect_db(self.server.database)) as connection:
+            with open_database() as connection:
                 connection.service_home = self.server.service_home
                 with connection:
                     self.guard_private_window_access(connection, parts, method)
@@ -6773,6 +6921,40 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         """Only the computer administrator's direct local page may start a desktop app."""
         return ENTRY_HEADER not in self.headers and self.direct_local_files() and self.local_visitor()
 
+    def add_local_attachment_paths(self, body, room_id):
+        """Decorate live local-page attachment reads only, never backup or share records."""
+        from runner.attachment_cache import CacheError, checked_path, unredirected
+        if self.has_explicit_room_token:
+            try:
+                with closing(connect_db(self.server.database)) as connection:
+                    require_owner(connection, room_id, self.headers.get("X-Discussion-Token", ""))
+            except PermissionError:
+                return
+        home = self.server.service_home or Path.home() / ".codiscuss"
+        records = [*body.get("attachments", ())]
+        for message in body.get("messages", ()):
+            records.extend(message.get("attachments", ()))
+        records.extend(body.get("message", {}).get("attachments", ()) if isinstance(body.get("message"), dict) else ())
+        if "file_name" in body:
+            records.append(body)
+        for row in records:
+            if row.get("cleared_at") or not row.get("id") or not row.get("file_name"):
+                continue
+            try:
+                cached = checked_path(home.resolve() / "attachment-cache", row["id"], row["file_name"])
+                if cached.is_file():
+                    row["local_path"] = str(cached)
+                    continue
+            except (CacheError, OSError, RuntimeError, ValueError):
+                pass
+            try:
+                if row.get("storage") != "object":
+                    original = unredirected(attachment_path(self.server.database, row))
+                    if original.is_file():
+                        row["local_path"] = str(original)
+            except (CacheError, OSError, RuntimeError, ValueError):
+                continue
+
     def direct_local_files(self):
         """Shared deployment boundary for local administrator and authenticated CLI file operations."""
         return (self.server.local_launch and self.server.local_site and not hosted_instance()
@@ -7013,6 +7195,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json":
                 raise ValueError(Text('本机操作须使用 application/json'))
             payload = self.read_payload(MAX_FILE_PART_BODY_BYTES if command == "room-files" else MAX_BODY_BYTES)
+            payload.pop("_local_paths", None)
+            payload.pop("attachment_file_name", None)
+            if command == "room-files" and self.can_open_local_files():
+                payload["_local_paths"] = True
             if command == "room-media" and payload.get("page") is True and not self.can_open_local_files():
                 raise PermissionError(Text('仅限在本机管理员本地网页中打开本地文件'))
             payload.pop("_moss_owner", None)
@@ -7051,6 +7237,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         # a thumbnail comes back whole, as to another device.
         if command == "room-media" and not self.bridge_origin and payload.get("thumbnail") is not True:
             return self.issue_media_ticket(payload)
+        if command == "open-file" and "attachment_id" in payload:
+            return self.open_local_room_attachment(payload)
         # A connected website's page is another device's entry: it gets the same limits as the relay.
         return self.run_local_command(command, payload, remote=bool(self.bridge_origin) and command != "machine-link")
 
@@ -8059,7 +8247,12 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             connection.commit()
             return self.respond(result)
         free_actor = None
-        if method == "POST" and len(parts) == 4 and (parts[3] in DIRECTORY_OPERATIONS
+        if method == "POST" and parts[3:] == ["convert"]:
+            if self.headers.get(ACTING_MEMBER_HEADER):
+                raise PermissionError(Text("需要本房间的控制凭据"))
+            begin_write(connection)
+            require_owner(connection, room_id, token)
+        elif method == "POST" and len(parts) == 4 and (parts[3] in DIRECTORY_OPERATIONS
                                                       or parts[3] in ADMIN_OPERATIONS and self.admin_session(connection)):
             pass
         elif method == "POST" and parts[3:] == ["state"]:
@@ -8480,9 +8673,6 @@ class DiscussionHandler(BaseHTTPRequestHandler):
 
     def cache_room_attachment(self, connection, parts, params):
         """Only programs on this computer can fill its cache. Normal attachment read authorization still applies."""
-        from runner.attachment_cache import TRANSFER_SECONDS, CacheError, cache_local_attachment, get_cached_attachment, source_key, unredirected
-        from runner.discuss import CliError, download_object_attachment
-
         host = self.headers.get("Host", "").lower()
         if (not self.server.local_launch or not self.server.service_home or self.client_address[0] not in ("127.0.0.1", "::1")
                 or self.bridged or self.bridge_origin or "Origin" in self.headers or "Sec-Fetch-Site" in self.headers
@@ -8499,6 +8689,28 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         elif not self.local_visitor():
             raise PermissionError(Text("需要管理员登录"))
         attachment = get_attachment(connection, room_id, identifier, params, token, content=True)
+        return self.respond(self.materialize_room_attachment(connection, attachment, lease=lease))
+
+    def open_local_room_attachment(self, payload):
+        """Authorize the attachment in Python before the launcher receives only its cache identity."""
+        room, identifier = payload.get("room_id"), payload.get("attachment_id")
+        if (not isinstance(room, str) or not isinstance(identifier, str) or payload.get("action") not in ("open", "reveal")
+                or "path" in payload or "root" in payload):
+            raise ValueError(Text('无效的本地文件操作'))
+        with closing(connect_db(self.server.database)) as connection:
+            if payload.get("token"):
+                require_owner(connection, room, payload["token"])
+            elif not self.local_visitor():
+                raise PermissionError(Text('需要管理员登录'))
+            attachment = get_attachment(connection, room, identifier)
+            self.materialize_room_attachment(connection, attachment)
+        return self.run_local_command("open-file", {"attachment_id": identifier,
+                                      "attachment_file_name": attachment["file_name"], "action": payload["action"]})
+
+    def materialize_room_attachment(self, connection, attachment, *, lease=None):
+        """Use the verified local cache for both member delivery and administrator desktop opening."""
+        from runner.attachment_cache import TRANSFER_SECONDS, CacheError, cache_local_attachment, get_cached_attachment, source_key, unredirected
+        from runner.discuss import CliError, download_object_attachment
         require_temporary_file_fresh(attachment.get("expires_at"), attachment.get("cleared_at"))
         if attachment.get("cleared_at"):
             raise AdminError(Text("已删除"), 410)
@@ -8512,13 +8724,13 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 return
             cache_local_attachment(original, destination, attachment)
 
-        source = source_key("http://" + host, room_id, attachment)
+        source = source_key("http://" + self.headers.get("Host", "").lower(), attachment["room_id"], attachment)
+        home = self.server.service_home or Path.home() / ".codiscuss"
         try:
             original = (unredirected(attachment_path(database, attachment))
                         if attachment.get("storage") != "object" else None)
-            result = get_cached_attachment(self.server.service_home, (identifier, source), attachment, download,
-                                           lease=lease, timeout=TRANSFER_SECONDS, original=original)
-            return self.respond(result)
+            return get_cached_attachment(home, (attachment["id"], source), attachment, download,
+                                         lease=lease, timeout=TRANSFER_SECONDS, original=original)
         except CacheError as error:
             raise AdminError(Text(str(error)), 409) from error
         except (CliError, OSError, sqlite3.Error) as error:

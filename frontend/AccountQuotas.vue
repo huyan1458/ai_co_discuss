@@ -2,8 +2,7 @@
 /**
  * Account usage limits and balances, each account (and model group) once (rule one of #15754). The panel is one compact
  * table, one line per account: name (a model group by its short name alone, `Gemini`, #17189), then 5h and 7d as `48%  09:10` over a 2px
- * bar; ∞ where there is no such limit, — where nothing was read; how old a reading is, under the name, once it is
- * over an hour old (#16200, #17248, #17250). The owner drags lines into order; the first PINNED_LINES are the ones under the message box (`pill`), with a
+ * bar; ∞ where there is no such limit, — where nothing was read (#16200). The owner drags lines into order; the first PINNED_LINES are the ones under the message box (`pill`), with a
  * dashed rule below them, so no pin or arrow is needed. One order for the whole site. The pinned line shows both
  * windows, the labels once at the end: `Claude 65% / 33%　5h / 7d` (#15913, #15954, #18041). Without `pill` the table stands alone (the
  * room page, read-only). `account` narrows everything to one account (the private chat).
@@ -11,7 +10,7 @@
 import { computed, inject, ref } from "vue";
 import { format_plan_label } from "../runner/adapters/profiles.mjs";
 import { t } from "./i18n.js";
-import { cell_text, line_age, ordered_lines, PINNED_LINES, quota_lines, reset_time, time_zone } from "./quota.js";
+import { cell_text, ordered_lines, PINNED_LINES, quota_lines, reset_time, time_zone } from "./quota.js";
 
 // `ring` (phones, #16430, #16432): a button in the message box's tool row, two coloured rings (outer 7d, inner 5h) for
 // each pinned line in the owner's order, as the desktop line shows them (#17091; a balance has no ring), and a dot when
@@ -122,7 +121,6 @@ function move_by_key(line, step) {
                   <th scope="row">
                     <span>{{ line_name(line) }}</span>
                     <small v-if="line.plan" class="account-quota-plan" :title="plan_name(line)">{{ plan_name(line) }}</small>
-                    <small v-if="line_age(line)" class="account-quota-age">{{ line_age(line) }}</small>
                   </th>
                   <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
                   <template v-else>
@@ -156,7 +154,6 @@ function move_by_key(line, step) {
         <th scope="row">
           <span>{{ line_name(line) }}</span>
           <small v-if="line.plan" class="account-quota-plan" :title="plan_name(line)">{{ plan_name(line) }}</small>
-          <small v-if="line_age(line)" class="account-quota-age">{{ line_age(line) }}</small>
         </th>
         <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
         <template v-else>
@@ -222,8 +219,6 @@ function move_by_key(line, step) {
 .account-quota-plan-cell button { display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--ui-text-dimmed); cursor: pointer; }
 .account-quota-plan-cell button:hover, .account-quota-plan-cell button:focus-visible, .account-quota-plan-cell button[aria-expanded="true"] { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); }
 .account-quota-plan-cell .iconify { width: 13px; height: 13px; }
-/* An old reading says how old under the name, readable on touch where a hover title never shows (#17248). */
-.account-quota-table tbody th small.account-quota-age { display: block; margin: 0; font-size: 10.5px; line-height: 13px; white-space: nowrap; }
 .account-quota-table td { width: 96px; }
 .account-quota-table td:last-child { width: 86px; }
 .account-quota-table .account-quota-balance { width: auto; }
