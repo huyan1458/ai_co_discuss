@@ -1,3 +1,7 @@
+<script>
+const workflow_cache = new Map();
+</script>
+
 <script setup>
 /**
  * The workflows in one account's library, each with its name, roles and state. The header behaves like the version
@@ -12,22 +16,32 @@ import { t } from '../i18n.js';
 
 const props = defineProps({ account: { type: String, required: true } });
 const { notify, refreshed } = inject("panel");
-const result = ref(null), loading = ref(false), syncing = ref(false), confirming = ref(false);
 const base = computed(() => (props.account ? `accounts/${props.account}/workflows` : "owner/workflows"));
+const result = ref(workflow_cache.get(base.value) || null), loading = ref(false), syncing = ref(false), confirming = ref(false);
+let load_revision = 0;
 
 /** Read the library; `announce` (a click on the check button) says so when nothing differs. */
 async function load(announce = false) {
+  const target = base.value, revision = ++load_revision;
+  const current = () => revision === load_revision && target === base.value;
   loading.value = true;
   try {
-    result.value = await call(base.value);
+    const data = await call(target);
+    if (!current()) return;
+    workflow_cache.set(target, data);
+    result.value = data;
     if (announce && !behind.value) notify("info", t('工作流已是随包最新版'));
   }
-  catch (failure) { result.value = { error: failure.message }; }
-  finally { loading.value = false; }
+  catch (failure) { if (current() && (!result.value || result.value.error)) result.value = { error: failure.message }; }
+  finally { if (current()) loading.value = false; }
 }
 onMounted(() => load());
 watch(refreshed, () => load());
-watch(() => props.account, () => load());
+watch(base, (target) => {
+  confirming.value = false;
+  result.value = workflow_cache.get(target) || null;
+  load();
+});
 
 const missing = computed(() => result.value?.missing || []);
 /** Shown names of the workflows that differ from the shipped version. */
@@ -38,9 +52,21 @@ const behind = computed(() => missing.value.length + outdated.value.length > 0);
 async function sync() {
   confirming.value = false;
   syncing.value = true;
+  const target = base.value;
   try {
-    if (missing.value.length) result.value = await call(`${base.value}/install`, {});
-    if (result.value?.outdated?.length) result.value = await call(`${base.value}/update`, {});
+    let data = result.value;
+    if (data?.missing?.length) {
+      data = await call(`${target}/install`, {});
+      workflow_cache.set(target, data);
+      if (target === base.value) result.value = data;
+    }
+    if (data?.outdated?.length) data = await call(`${target}/update`, {});
+    workflow_cache.set(target, data);
+    if (target === base.value) {
+      load_revision++;
+      loading.value = false;
+      result.value = data;
+    }
     notify("info", t('工作流已同步到随包最新版，被替换的旧版已备份'));
   }
   catch (failure) { notify("error", failure.message); }
@@ -73,7 +99,12 @@ async function sync() {
       </div>
     </div>
     <p v-if="result?.error" class="panel-note is-amber"><UIcon name="i-lucide-circle-alert" />{{ result.error }}</p>
-    <p v-else-if="!result" class="flows-empty">{{ t('读取中…') }}</p>
+    <div v-else-if="!result" role="status" :aria-label="t('读取中…')">
+      <div v-for="row in 3" :key="row" class="flows-row min-h-[65px]">
+        <USkeleton class="flows-skeleton flows-icon bg-accented" />
+        <div class="flows-text"><USkeleton class="flows-skeleton h-4 w-28 bg-accented" /><USkeleton class="flows-skeleton h-3 w-44 max-w-full bg-accented" /></div>
+      </div>
+    </div>
     <template v-else>
       <p v-if="behind" class="flows-status">
         <span v-if="missing.length">{{ t('缺少随包工作流：{value1}', { value1: missing.join("、") }) }}</span>
@@ -107,6 +138,7 @@ async function sync() {
 </template>
 
 <style scoped>
+:global(html[data-motion="off"]) .flows-skeleton { animation: none; }
 .flows { display: flex; flex-direction: column; gap: 4px; }
 .flows-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--panel-muted); font-size: 13px; font-weight: 500; }
 .flows-heading { min-width: 0; }

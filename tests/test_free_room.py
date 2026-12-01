@@ -127,6 +127,86 @@ class FreeRoomTests(unittest.TestCase):
 class SingleMemberTests(FreeRoomTests):
     """Single-member rooms; subclasses of FreeRoomTests reuse its fixture without re-running these."""
 
+    def test_room_revision_tracks_runner_state_not_progress_renewals(self):
+        """Capabilities, queued work and execution lifecycle invalidate; heartbeat notes do not."""
+        def revision():
+            status, view = self.request(self.path + "/inbox", token=self.owner)
+            self.assertEqual(status, 200, view)
+            return view["room_revision"]
+
+        original = revision()
+        member = self.request(self.path)[1]["members"][0]["id"]
+        status, body = self.request(f"{self.path}/members/{member}/capabilities", {"rewind": "cut"}, self.owner)
+        self.assertEqual(status, 200, body)
+        capable = revision()
+        self.assertNotEqual(capable, original)
+        self.assertEqual(self.say("Check a pending request", to=["Claude"])[0], 201)
+        pending = revision()
+        self.assertNotEqual(pending, capable)
+        execution = self.reserve()[1]
+        started = revision()
+        self.assertNotEqual(started, pending)
+        path = f"{self.path}/executions/{execution['id']}"
+        status, body = self.request(path, {"action": "renew", "notes": [{"seq": 1, "text": "Progress"}]}, self.owner)
+        self.assertEqual(status, 200, body)
+        # Renewal can start a dispatched execution. Once running, later renewals are only progress.
+        running = revision()
+        status, body = self.request(path, {"action": "renew", "notes": [{"seq": 2, "text": "More progress"}]}, self.owner)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(revision(), running)
+        self.assertEqual(self.answer(execution["id"])[0], 201)
+        self.assertNotEqual(revision(), running)
+
+    def test_idle_inbox_reads_while_another_connection_holds_the_writer_lock(self):
+        """An idle poll does not compete with room writes in WAL mode."""
+        room_id = self.path.rsplit("/", 1)[-1]
+        with closing(sqlite3.connect(self.database, timeout=0)) as writer, \
+                closing(sqlite3.connect(self.database, timeout=0)) as reader:
+            reader.row_factory = sqlite3.Row
+            writer.execute("BEGIN IMMEDIATE")
+            view = free_room.inbox(reader, room_id, self.owner)
+            self.assertEqual(view["room_id"], room_id)
+            self.assertFalse(reader.in_transaction)
+            with self.assertRaises(PermissionError):
+                free_room.inbox(reader, room_id, self.member)
+
+    def test_moss_inbox_releases_queue_once_blocking_question_expires(self):
+        """Only runner polls are needed to deliver the owner's queued message."""
+        room_id = self.room["id"]
+        member_id = self.request(self.path)[1]["free"]["members"][0]["id"]
+        self.assertEqual(self.request(f"{self.path}/members/{member_id}",
+                                      {"action": "role", "role": "host"}, self.owner)[0], 200)
+        self.assertEqual(self.say("请处理", to=["Claude"])[0], 201)
+        status, execution = self.reserve()
+        self.assertEqual(status, 200, execution)
+        status, question = self.request(f"{self.path}/questions", {
+            "actor": "Claude", "execution_id": execution["id"], "submission_id": uuid.uuid4().hex,
+            "contract": "handoff", "blocking": True, "explanation": "等待决定",
+            "questions": [{"id": "pick", "prompt": "下一步做什么？"}],
+        }, self.member)
+        self.assertEqual((status, question["status"]), (201, "waiting_user"), question)
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE room_directory SET system_kind='steward' WHERE room_id=?", (room_id,))
+            connection.execute("UPDATE room_questions SET expires_at=unixepoch()+3600 WHERE room_id=?", (room_id,))
+
+        text = "等问题到期后再发送"
+        status, queued = self.say(text, queue=True)
+        self.assertEqual(status, 201, queued)
+        self.assertTrue(queued.get("queued"), queued)
+        self.assertEqual(self.request(f"{self.path}/inbox", token=self.owner)[0], 200)
+        self.assertNotIn(text, [item[1] for item in self.messages()])
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM queued_messages WHERE room_id=?", (room_id,)).fetchone()[0], 1)
+            connection.execute("UPDATE room_questions SET expires_at=unixepoch()-1 WHERE room_id=?", (room_id,))
+
+        for _ in range(2):
+            status, view = self.request(f"{self.path}/inbox", token=self.owner)
+            self.assertEqual(status, 200, view)
+            posted = [item[0] for item in self.messages() if item[1] == text]
+            self.assertEqual(len(posted), 1)
+            self.assertEqual([item["message_id"] for item in view["members"][0]["pending"]], posted)
+        self.assertFalse(self.request(self.path)[1]["free"]["queued_messages"]["items"])
+
     def test_answer_closing_later_requests_sits_after_the_last_of_them(self):
         """An answer that also closes requests made while it worked is placed after the latest message it answers."""
         first = self.say("先看这个", to=["Claude"])[1]["message"]["id"]
@@ -215,11 +295,17 @@ class SingleMemberTests(FreeRoomTests):
         self.assertEqual(self.request(path, {"pins": pins}, self.owner)[0], 403)
         self.server.local_site = True
         self.assertIsNone(self.request("/api/rooms")[1]["quota_pins"])
-        self.assertEqual(self.request(path, {"pins": pins}), (200, {"pins": pins}))
+        for selection in ([], pins[:1], pins, ["x" * 199 + "|"], [f"Account{index}|" for index in range(64)],
+                          [*pins, "Antigravity|Other"], pins):
+            with self.subTest(selection=selection):
+                self.assertEqual(self.request(path, {"pins": selection}), (200, {"pins": selection}))
+                self.assertEqual(self.request("/api/rooms")[1]["quota_pins"], selection)
         for invalid in (None, "Claude|", [123], ["Claude"], ["x" * 200 + "|"],
-                        ["Codex|", "Codex|"], [*pins, "Antigravity|Other"]):
+                        ["Codex|", "Codex|"], ["\ud800|"], [f"Account{index}|" for index in range(65)]):
             with self.subTest(invalid=invalid):
                 self.assertEqual(self.request(path, {"pins": invalid})[0], 400)
+        self.assertEqual(self.request("/api/rooms")[1]["quota_pins"], pins)
+        self.assertEqual(self.request(path, {"pins": []}, self.owner)[0], 403)
         self.assertEqual(self.request("/api/rooms")[1]["quota_pins"], pins)
 
         bridge_key = "a" * 64
@@ -229,12 +315,20 @@ class SingleMemberTests(FreeRoomTests):
                                encoding="utf-8")
         self.server.connections_file = connections
         headers = {"X-CoDiscuss-Bridge": bridge_key, "X-CoDiscuss-Bridge-Site": site,
-                   "Content-Type": "application/json"}
+                   "Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"}
         with urlopen(Request(self.base + "/api/rooms", headers=headers), timeout=10) as response:
             self.assertEqual(json.loads(response.read())["quota_pins"], pins)
+        room_headers = {**headers, "X-Discussion-Token": self.owner}
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(Request(self.base + path, data=b'{"pins":[]}', headers=room_headers), timeout=10)
+        with closing(denied.exception) as error:
+            self.assertEqual(error.code, 403)
+        with urlopen(Request(self.base + "/api/rooms", headers=headers), timeout=10) as response:
+            self.assertEqual(json.load(response)["quota_pins"], pins)
         with urlopen(Request(self.base + path, data=b'{"pins":[]}', headers=headers), timeout=10) as response:
             self.assertEqual(json.loads(response.read()), {"pins": []})
-        self.assertEqual(self.request("/api/rooms")[1]["quota_pins"], [])
+        with urlopen(Request(self.base + "/api/rooms", headers=headers), timeout=10) as response:
+            self.assertEqual(json.load(response)["quota_pins"], [])
         self.server.local_site = False
         self.assertIsNone(self.request("/api/rooms")[1]["quota_pins"])
 
@@ -954,6 +1048,8 @@ class SingleMemberTests(FreeRoomTests):
         status, plan = self.request(f"{self.path}/rewind?message_id={second}", None, self.owner)
         self.assertEqual(status, 200, plan)
         self.assertEqual(plan["messages"], 3)
+        self.assertFalse(plan["restore_files"])
+        self.assertEqual(plan["execution_ids"], [taken["id"]])
         claude = next(item for item in plan["members"] if item["name"] == "Claude")
         self.assertEqual((claude["executions"], claude["session"]), ([taken["id"]], "cut"))
         self.assertEqual(self.request(f"{self.path}/rewind?message_id={second}", None, None)[0], 403)
@@ -961,6 +1057,8 @@ class SingleMemberTests(FreeRoomTests):
         self.assertEqual(self.request(f"{self.path}/rewind", {"message_id": second, "revision": "stale"}, self.owner)[0], 409)
         status, result = self.request(f"{self.path}/rewind", {"message_id": second, "revision": plan["revision"]}, self.owner)
         self.assertEqual(status, 200, result)
+        self.assertFalse(result["restore_files"])
+        self.assertEqual(self.request(f"{self.path}/inbox", token=self.owner)[1]["file_rewinds"], [])
         self.assertEqual(self.messages(), [(first, "一", ""), (first_answer, "一好了", "")])
         self.assertEqual([kind for _, _, kind in self.messages(include=True)], ["", "", "rewound", "rewound", "rewound"])
         room = self.request(self.path)[1]
@@ -970,6 +1068,55 @@ class SingleMemberTests(FreeRoomTests):
         self.say("改过的二")
         self.assertEqual(self.reserve()[1]["rewound_executions"], [taken["id"]])
         self.assertEqual(self.request(f"{self.path}/rewind?message_id={first_answer}", None, self.owner)[0], 400)
+
+    def test_opt_in_file_rewind_enqueues_the_plan_only_for_the_room_runner(self):
+        """An explicit boolean and a valid plan are required, independent of session-cut support."""
+        message_id = self.say("改文件")[1]["message"]["id"]
+        execution = self.reserve()[1]
+        plan = self.request(f"{self.path}/rewind?message_id={message_id}", token=self.owner)[1]
+        self.assertEqual(plan["members"][0]["session"], "kept")
+        payload = {"message_id": message_id, "revision": plan["revision"], "restore_files": 1}
+        self.assertEqual(self.request(f"{self.path}/rewind", payload, self.owner)[0], 400)
+        payload["restore_files"] = True
+        self.assertEqual(self.request(f"{self.path}/rewind", payload, self.member)[0], 403)
+        status, result = self.request(f"{self.path}/rewind", payload, self.owner)
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["restore_files"])
+        self.assertIsNone(result["restore_result"])
+        self.assertEqual(self.request(f"{self.path}/inbox", token=self.member)[0], 403)
+        self.assertEqual(self.request(f"{self.path}/inbox", token=self.owner)[1]["file_rewinds"],
+                         [{"rewind_id": result["rewind_id"], "execution_ids": [execution["id"]],
+                           "unconfirmed_stops": [execution["id"]]}])
+
+    def test_file_rewind_result_gates_delivery_and_is_room_bound_and_idempotent(self):
+        """Only accepted, safe-to-share result fields release the room's reservation gate."""
+        message_id = self.say("改文件")[1]["message"]["id"]
+        execution = self.reserve()[1]
+        plan = self.request(f"{self.path}/rewind?message_id={message_id}", token=self.owner)[1]
+        _, rewind = self.request(f"{self.path}/rewind", {
+            "message_id": message_id, "revision": plan["revision"], "restore_files": True}, self.owner)
+        url = f"{self.path}/rewind/{rewind['rewind_id']}/files"
+        self.assertIsNone(self.request(url, token=self.owner)[1]["restore_result"])
+        self.say("改后的任务")
+        self.assertEqual(self.reserve()[0], 409)
+        files = {"counts": {"restored": 1, "skipped_modified": 0, "skipped_untracked": 0},
+                 "restored": [{"path": "C:/private.md"}], "skipped_modified": [], "skipped_untracked": []}
+        self.assertEqual(self.request(url, {"restore_result": files}, self.owner)[0], 400)
+        files["restored"] = [{"path": "src/new.md", "root": "/secret/project"}]
+        self.assertEqual(self.request(url, {"restore_result": files}, self.owner)[0], 400)
+        files["restored"] = [{"path": "src/new.md"}]
+        self.assertEqual(self.request(url, {"restore_result": files}, self.member)[0], 403)
+        self.assertFalse(self.request(url, {"restore_result": files}, self.owner)[1]["duplicate"])
+        self.assertTrue(self.request(url, {"restore_result": files}, self.owner)[1]["duplicate"])
+        self.assertEqual(self.request(url, token=self.owner)[1]["restore_result"], files)
+        files["restored"] = [{"path": "other.md"}]
+        self.assertEqual(self.request(url, {"restore_result": files}, self.owner)[0], 409)
+        _, other = self.request("/api/rooms", {"title": "另一房间", "goal": "测试房间隔离", "mode": "free",
+                                               "submission_id": "separate-rewind-room", "members": []}, self.owner)
+        self.assertEqual(self.request(f"/api/rooms/{other['id']}/rewind/{rewind['rewind_id']}/files", token=self.owner)[0], 404)
+        self.assertEqual(self.request(f"{self.path}/rewind/{rewind['rewind_id'] + 1}/files", token=self.owner)[0], 404)
+        self.assertEqual(self.request(f"{self.path}/inbox", token=self.owner)[1]["file_rewinds"], [])
+        self.assertNotEqual(self.reserve()[1]["id"], execution["id"])
 
     def test_running_execution_counts_each_tool_in_the_order_first_used(self):
         """The room view tells a working card how many times each tool ran; thinking and writing are not tool calls."""
@@ -3323,6 +3470,10 @@ class HostTests(HostRoomTests):
         self.assertEqual((chain["used"], chain["allowed"]), (1, 1))
         self.assertEqual(free["halted_chains"][0]["reason"], "budget")
         self.work("Claude")
+        detail = self.request(self.path)[1]
+        listed = next(room for room in self.request("/api/rooms")[1]["rooms"] if room["id"] == self.room["id"])
+        self.assertIsNotNone(detail["waiting_user_since"])
+        self.assertEqual((listed["attention"], listed["waiting_user_since"]), ("waiting_user", detail["waiting_user_since"]))
         self.request(self.path + "/inbox", token=self.owner)
         self.assertNotIn(("Claude", "notice", "pending"), self.requests())
         path, approval = f"{self.path}/chains/{chain['chain_id']}", {"action": "continue", "rounds": 1}
@@ -3696,8 +3847,10 @@ class HostTests(HostRoomTests):
             self.work("Antigravity")
             self.assertEqual(self.requests()[-1], ("Claude", "handoff", "pending"), "the last round still gets its summary")
             self.work("Claude", to=["Antigravity"])
-            free = self.request(self.path)[1]["free"]
+            detail = self.request(self.path)[1]
+            free = detail["free"]
             self.assertEqual([item["reason"] for item in free["halted_chains"]], ["budget"])
+            self.assertIsNotNone(detail["waiting_user_since"])
             self.assertEqual(self.requests()[-1], ("Claude", "handoff", "completed"), "the dispatch past the limit is held")
             chain = free["halted_chains"][0]["chain_id"]
             self.assertEqual(free["chain_rounds"][0], {"chain_id": chain, "used": 1, "allowed": 1})
@@ -3709,6 +3862,7 @@ class HostTests(HostRoomTests):
             self.assertEqual(status, 200, view)
             self.assertEqual(self.requests()[-1], ("Antigravity", "ask", "pending"), "continuing sends the held dispatch")
             self.assertEqual((view["halted_chains"], view["chain_rounds"][0]["allowed"]), ([], 2))
+            self.assertIsNone(self.request(self.path)[1]["waiting_user_since"])
             self.assertEqual(self.request(url, {"action": "continue", "rounds": 1}, self.owner)[0], 409, "a running chain needs no continuing")
             FreeRoomTests.say(self, "新的一链", to=["Claude"])
             self.work("Claude", to=["Codex"])
@@ -4383,7 +4537,7 @@ class HostTests(HostRoomTests):
         self.assertEqual((status, saved["message"]["proactive"]), (201, 1), saved)
 
     def test_possible_conflict_neither_wakes_the_host_nor_joins_the_transcript(self):
-        """Overlapping members changing one file only show in `free.conflicts`: no notice message, no host request."""
+        """A conflict rides the next natural host execution once, without generating work or a message."""
         FreeRoomTests.say(self, "改首页", to=["Codex", "Antigravity"])
         codex, antigravity = self.reserve_for("Codex")[1], self.reserve_for("Antigravity")[1]
         before = self.messages()
@@ -4392,7 +4546,15 @@ class HostTests(HostRoomTests):
                          {"action": "report", "changes": ["index.html"], "edited": ["index.html"]}, self.owner)
         self.assertEqual(self.messages(), before)
         self.assertNotIn(("Claude", "notice", "pending"), self.requests())
-        self.assertEqual(self.request(self.path)[1]["free"]["conflicts"][0]["files"], ["index.html"])
+        conflicts = self.request(self.path)[1]["free"]["conflicts"]
+        self.assertEqual(conflicts[0]["files"], ["index.html"])
+        for execution in (codex, antigravity):
+            detail = self.request(f"{self.path}/executions/{execution['id']}", token=self.owner)[1]
+            self.assertNotIn("conflicts", detail)
+        self.say("请核对结果")
+        self.assertEqual(self.work("Claude")["conflicts"], conflicts)
+        self.say("处理新请求")
+        self.assertNotIn("conflicts", self.work("Claude"))
 
     def test_no_handoff_sends_one_completed_answer_straight_to_the_user(self):
         """`no_handoff` skips the hand-back for one member who completed; a failure still comes back."""
@@ -4679,7 +4841,10 @@ class GoalTests(HostRoomTests):
 
     def test_goal_and_runner_text_metadata_round_trip(self):
         """Generated notices and validated runner metadata preserve templates through their owning reads."""
+        before_goal = self.request(self.path + "/inbox", token=self.owner)[1]["room_revision"]
         self.open_from_page()
+        during_goal = self.request(self.path + "/inbox", token=self.owner)[1]["room_revision"]
+        self.assertNotEqual(during_goal, before_goal)
         messages = self.request(f"{self.path}/messages?after=0")[1]["messages"]
         started = next(message for message in messages if message["text"].startswith("Goal 已开启："))
         self.assertEqual(started["texts"]["text"], {
@@ -5054,9 +5219,14 @@ class MigrationTests(unittest.TestCase):
                                    "client_id TEXT, status TEXT, session_id TEXT, lease_until INTEGER, created_at INTEGER, "
                                    "finished_at INTEGER, result TEXT)")
                 connection.executemany("INSERT INTO member_executions (id) VALUES (?)", [(1,), (2,)])
+                connection.execute("CREATE TABLE room_rewinds (id INTEGER PRIMARY KEY, room_id TEXT, message_id INTEGER, "
+                                   "cuts TEXT, created_at INTEGER)")
+                connection.execute("INSERT INTO room_rewinds VALUES (1,'old-room',2,'{}',3)")
             init_database(database, seed=False)
             with closing(sqlite3.connect(database)) as connection, connection:
                 self.assertIsNone(connection.execute("SELECT delivered_files FROM member_executions WHERE id=1").fetchone()[0])
+                self.assertEqual(connection.execute(
+                    "SELECT restore_files,restore_executions,restore_result FROM room_rewinds WHERE id=1").fetchone(), (0, "[]", None))
                 connection.execute("UPDATE member_executions SET delivered_files='[]' WHERE id=2")
             init_database(database, seed=False)
             with closing(sqlite3.connect(database)) as connection:

@@ -21,8 +21,9 @@ function finger_pair([first, second]) {
  * @returns {() => void} Removes the gesture.
  */
 export function attach_pinch_zoom(element, { scroller, get_zoom, set_zoom, max_zoom }) {
-  let pinch = null, applying = false;
+  let pinch = null, applying = null;
   const fingers = (event) => [...event.touches].filter((touch) => element.contains(touch.target));
+  const clear_scale = (target) => { target.style.transform = target.style.transformOrigin = target.style.willChange = ""; };
 
   function start(event) {
     const touches = fingers(event), target = touches.length === 2 && !pinch && !applying ? scroller() : null;
@@ -40,27 +41,41 @@ export function attach_pinch_zoom(element, { scroller, get_zoom, set_zoom, max_z
     const touches = fingers(event);
     if (touches.length < 2) return;
     pinch.to = Math.min(max_zoom, Math.max(1, pinch.from * finger_pair(touches).spread / pinch.spread));
+    pinch.target.style.willChange = "transform";
     pinch.target.style.transform = `scale(${pinch.to / pinch.from})`;
   }
 
   async function end(event) {
-    if (!pinch || fingers(event).length >= 2) return;
+    if (!pinch || (event.type !== "touchcancel" && fingers(event).length >= 2)) return;
     event.stopPropagation();
     const { target, from, to, left, top } = pinch;
     const point = { x: (target.scrollLeft + left) / from, y: (target.scrollTop + top) / from };
     pinch = null;
-    applying = true;
+    if (event.type === "touchcancel" || to === from) { clear_scale(target); return; }
+    applying = target;
     try {
-      if (to !== from) await set_zoom(to);
+      await set_zoom(to);
     } finally {
-      applying = false;
-      target.style.transform = target.style.transformOrigin = "";
-      target.scrollLeft = point.x * get_zoom() - left;
-      target.scrollTop = point.y * get_zoom() - top;
+      // Remove the temporary scale and land the committed zoom together, before the next paint.
+      if (applying === target) {
+        applying = null;
+        clear_scale(target);
+        const landed = scroller();
+        if (landed) {
+          const zoom = get_zoom(), ratio = window.devicePixelRatio || 1;
+          landed.scrollLeft = Math.round((point.x * zoom - left) * ratio) / ratio;
+          landed.scrollTop = Math.round((point.y * zoom - top) * ratio) / ratio;
+        }
+      }
     }
   }
 
   const listeners = [["touchstart", start], ["touchmove", move], ["touchend", end], ["touchcancel", end]];
   for (const [type, listener] of listeners) element.addEventListener(type, listener, { capture: true, passive: false });
-  return () => { for (const [type, listener] of listeners) element.removeEventListener(type, listener, { capture: true }); };
+  return () => {
+    const target = pinch?.target || applying;
+    if (target) clear_scale(target);
+    pinch = applying = null;
+    for (const [type, listener] of listeners) element.removeEventListener(type, listener, { capture: true });
+  };
 }

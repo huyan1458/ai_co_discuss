@@ -1014,18 +1014,33 @@ async function draw_share() {
 }
 watch([share_open, report], draw_share);
 
-async function download_share_card() {
-  if (!share_canvas.value || !report.value) return;
+async function save_share_canvas(canvas, filename) {
   try {
-    const blob = await analytics_card_blob(share_canvas.value);
+    const blob = await analytics_card_blob(canvas);
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = `codiscuss-analytics-${report.value.range?.from || "report"}.png`;
+    link.download = filename;
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
   } catch (problem) {
     bridge.notify("error", problem?.message || t("生成分享图失败"));
   }
+}
+
+function download_share_card() {
+  if (!share_canvas.value || !report.value) return;
+  return save_share_canvas(share_canvas.value, `codiscuss-analytics-${report.value.range?.from || "report"}.png`);
+}
+
+function share_report() {
+  if (preset.value !== "all") {
+    share_open.value = true;
+    return;
+  }
+  if (!report.value?.share_totals) return;
+  const canvas = document.createElement("canvas");
+  draw_analytics_card(canvas, report.value, report_heading.value, scope_text.value);
+  return save_share_canvas(canvas, "codiscuss-analytics-all.png");
 }
 
 async function copy_share_card() {
@@ -1054,8 +1069,11 @@ async function copy_share_card() {
             </button>
           </div>
           <div class="analytics-actions">
-            <button v-if="!is_live" type="button" class="analytics-share-button" :title="t('生成分享图')" :aria-label="t('生成分享图')" :disabled="!report" @click="share_open = true">
-              <UIcon name="i-lucide-image" /><span>{{ t("生成分享图") }}</span>
+            <button v-if="!is_live" type="button" class="analytics-share-button"
+                    :title="preset === 'all' ? t('下载总战绩卡') : t('生成分享图')"
+                    :aria-label="preset === 'all' ? t('下载总战绩卡') : t('生成分享图')"
+                    :disabled="!report || (preset === 'all' && !report.share_totals)" @click="share_report">
+              <UIcon :name="preset === 'all' ? 'i-lucide-download' : 'i-lucide-image'" /><span>{{ t("生成分享图") }}</span>
             </button>
             <UTooltip :text="refresh_label">
               <UButton icon="i-lucide-refresh-cw" size="sm" color="neutral" variant="ghost" :aria-label="refresh_label" :loading="is_live ? live_loading && Boolean(live) : loading && Boolean(report)" @click="refresh(true)" />
@@ -2118,7 +2136,6 @@ async function copy_share_card() {
 .analytics-live-error { color: var(--ui-error); }
 .analytics-live-icon.is-error { color: var(--ui-error); }
 .analytics-live-icon.is-done { color: var(--ui-success); }
-@media (prefers-reduced-motion: reduce) { .analytics-live-dot.is-running, .analytics-live-dot.is-running::after { animation: none; } }
 .analytics-live-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 18px; border: 0; background: none; text-align: left; cursor: pointer; }
 .analytics-live-row:hover { background: color-mix(in srgb, var(--ui-text) 4%, transparent); }
 .analytics-live-icon { width: 16px; height: 16px; color: var(--ui-text-muted); }

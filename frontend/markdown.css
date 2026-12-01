@@ -21,32 +21,38 @@ html[data-theme="channel-light"] .markdown-body {
 }
 .markdown-body > :first-child { margin-top: 0; }
 .markdown-body > :last-child { margin-bottom: 0; }
-.markdown-body p { margin: 0 0 .8em; }
-.markdown-body :is(h1, h2, h3, h4, h5, h6) { margin: 1.3em 0 .55em; font-weight: 650; line-height: 1.4; color: inherit; }
-.markdown-body h1 { font-size: 1.5em; }
-.markdown-body h2 { font-size: 1.3em; }
-.markdown-body h3 { font-size: 1.15em; }
+/* Keep vertical metrics on whole CSS pixels without changing how the typography follows the card's text size. */
+.markdown-body :is(p, li, blockquote) { line-height: 26px; line-height: round(1lh, 1px); }
+.markdown-body p { margin: 0 0 13px; margin: 0 0 round(.8em, 1px); }
+.markdown-body :is(h1, h2, h3, h4, h5, h6) { margin: 21px 0 9px; margin: round(1.3em, 1px) 0 round(.55em, 1px); font-weight: 650; line-height: var(--markdown-heading-line, 22px); line-height: round(1.4em, 1px); color: inherit; }
+.markdown-body h1 { font-size: 1.5em; --markdown-heading-line: 34px; }
+.markdown-body h2 { font-size: 1.3em; --markdown-heading-line: 29px; }
+.markdown-body h3 { font-size: 1.15em; --markdown-heading-line: 26px; }
 .markdown-body :is(h4, h5, h6) { font-size: 1em; }
 .markdown-body strong { font-weight: 700; }
 .markdown-body em { font-style: italic; }
-.markdown-body :is(ul, ol) { margin: .5em 0 .9em; padding-left: 1.7em; }
+.markdown-body :is(ul, ol) { margin: 8px 0 14px; margin: round(.5em, 1px) 0 round(.9em, 1px); padding-left: 1.7em; }
 .markdown-body ul { list-style: disc; }
 .markdown-body ol { list-style: decimal; }
 .markdown-body ul ul { list-style: circle; }
-.markdown-body li { padding-left: .15em; margin: .25em 0; }
-.markdown-body li > :is(ul, ol, p) { margin-top: .3em; margin-bottom: .3em; }
-.markdown-body blockquote { margin: 1em 0; padding: .2em 1em; border-left: 3px solid var(--markdown-line); color: inherit; }
+.markdown-body li { padding-left: .15em; margin: 4px 0; margin: round(.25em, 1px) 0; }
+.markdown-body li > :is(ul, ol, p) { margin-block: 5px; margin-block: round(.3em, 1px); }
+.markdown-body blockquote { margin: 16px 0; margin: round(1em, 1px) 0; padding: 3px 1em; padding: round(.2em, 1px) 1em; border-left: 3px solid var(--markdown-line); color: inherit; }
 .markdown-body blockquote > :last-child { margin-bottom: 0; }
-.markdown-body hr { border: 0; border-top: 1px solid var(--markdown-line); margin: 1.3em 0; }
+.markdown-body hr { border: 0; border-top: 1px solid var(--markdown-line); margin: 21px 0; margin: round(1.3em, 1px) 0; }
 .markdown-body a { color: var(--markdown-link); text-decoration: underline; text-underline-offset: 3px; }
-.markdown-body code { font-family: ui-monospace, Consolas, monospace; font-size: .88em; background: var(--markdown-code, var(--markdown-panel)); border-radius: 4px; padding: .15em .35em; }
-.markdown-body pre { max-width: 100%; overflow-x: auto; margin: .8em 0 1em; padding: 14px 16px; border: 1px solid var(--markdown-line); border-radius: 6px; background: var(--markdown-panel); line-height: 1.6; white-space: pre; overflow-wrap: normal; }
-.markdown-body pre.markdown-front-matter { margin: 0 0 1.2em; padding: 10px 14px; border: 0; background: color-mix(in srgb, var(--markdown-line) 45%, transparent);
-  color: var(--ui-text-muted, #8a93a3); font-family: inherit; font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
-.markdown-body pre code { padding: 0; border: 0; border-radius: 0; background: none; white-space: inherit; }
-.markdown-body .markdown-table { max-width: 100%; overflow-x: auto; margin: 1em 0; }
-.markdown-body table { width: 100%; border-collapse: collapse; font-size: .93em; }
-.markdown-body :is(th, td) { border: 1px solid var(--markdown-line); padding: .55em .8em; text-align: left; vertical-align: top; }
+/* Inline code paints inside the surrounding line without adding a second font's line metrics. */
+.markdown-body code { font-family: ui-monospace, Consolas, monospace; font-size: .88em; line-height: 0; background: var(--markdown-code, var(--markdown-panel)); border-radius: 4px; padding: 2px .35em; padding: round(.15em, 1px) .35em; }
+.markdown-body pre { max-width: 100%; overflow-x: auto; margin: 13px 0 16px; margin: round(.8em, 1px) 0 round(1em, 1px); padding: 14px 16px; border: 1px solid var(--markdown-line); border-radius: 6px; background: var(--markdown-panel); line-height: 26px; line-height: round(1.6em, 1px); white-space: pre; overflow-wrap: normal; }
+.markdown-body pre.markdown-front-matter { margin: 0 0 14px; padding: 10px 14px; border: 0; background: color-mix(in srgb, var(--markdown-line) 45%, transparent);
+  color: var(--ui-text-muted, #8a93a3); font-family: inherit; font-size: 12px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.markdown-body pre code { display: block; line-height: inherit; padding: 0; border: 0; border-radius: 0; background: none; white-space: inherit; }
+.markdown-body .markdown-table { max-width: 100%; overflow-x: auto; margin: 16px 0; margin: round(1em, 1px) 0; }
+/* Draw each shared edge once. Collapsed borders can change the table's outer half-pixel when a folded row returns. */
+.markdown-body table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: .93em; line-height: 24px; line-height: round(1.6em, 1px); }
+.markdown-body :is(th, td) { border: 0 solid var(--markdown-line); border-block-end-width: 1px; border-inline-end-width: 1px; padding: 8px .8em; padding: round(.55em, 1px) .8em; text-align: left; vertical-align: top; }
+.markdown-body :is(th, td):where(:first-child) { border-inline-start-width: 1px; }
+.markdown-body :where(table, table > :first-child) > :where(tr:first-child) > :is(th, td) { border-block-start-width: 1px; }
 .markdown-body tr:has(.attachment-inline-grid, .markdown-cell > img) > td { vertical-align: middle; }
 /* The table fills the card. Once it is too wide and scrolls, every column drops to its minimum width, so each cell
    sets that minimum from its own text (--cell-text-width, estimated in markdown.mjs) between 4.5em and 14em: short
@@ -71,7 +77,7 @@ html[data-theme="channel-light"] .markdown-body {
 .markdown-body .mention { color: var(--markdown-link); background: none; border-radius: 3px; padding: 0 2px; }
 .markdown-body .skill-ref { display: inline-flex; align-items: center; gap: 3px; color: var(--markdown-link); font-weight: 600; }
 .markdown-body .katex { font-size: 1.1em; }
-.markdown-body .katex-display { max-width: 100%; overflow-x: auto; overflow-y: hidden; padding: .3em 0; }
+.markdown-body .katex-display { max-width: 100%; overflow-x: auto; overflow-y: hidden; padding: 5px 0; padding: round(.3em, 1px) 0; }
 .markdown-body .katex-error { color: inherit; font-family: ui-monospace, Consolas, monospace; white-space: pre-wrap; }
 
 .message-attachments { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin: 10px 0 0; max-width: 100%; }
@@ -79,7 +85,7 @@ html[data-theme="channel-light"] .markdown-body {
    narrow (portrait) images pack next to each other instead of each starting its own half column. */
 .attachment-reference-end { display: inline-block; white-space: nowrap; }
 .attachment-inline-grid { --inline-image-max-height: 280px; --inline-image-gap: 10px; --inline-image-cap: calc((100% - var(--inline-image-gap)) / 2);
-  display: flex; flex-wrap: wrap; gap: var(--inline-image-gap); align-items: center; margin: .55em 0 .85em; max-width: 100%; }
+  display: flex; flex-wrap: wrap; gap: var(--inline-image-gap); align-items: center; margin: 9px 0 14px; margin: round(.55em, 1px) 0 round(.85em, 1px); max-width: 100%; }
 .markdown-body > .attachment-inline-grid:last-child, .markdown-body li > .attachment-inline-grid:last-child, .markdown-body blockquote > .attachment-inline-grid:last-child, .markdown-body .markdown-cell > .attachment-inline-grid:last-child { margin-bottom: 0; }
 .markdown-body .markdown-cell > .attachment-inline-grid:first-child { margin-top: 0; }
 .markdown-body .markdown-cell .attachment-inline-grid[data-count="1"] { --inline-image-cap: min(100%, 360px); }
@@ -132,7 +138,7 @@ html[data-theme="channel-light"] .markdown-body {
 .attachment-media[data-failed] .attachment-media-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .attachment-media-cloud-load { flex-shrink: 0; padding: 3px 10px; border: 1px solid currentColor; border-radius: 6px; background: none; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
 .attachment-media-cloud-load:disabled { opacity: .55; cursor: default; }
-.attachment-media-name { display: flex; gap: 8px; align-items: baseline; min-width: 0; overflow: hidden; color: inherit; font-size: 12px; opacity: .75; text-decoration: none; white-space: nowrap; text-overflow: ellipsis; }
+.attachment-media-name { display: flex; gap: 8px; align-items: baseline; min-width: 0; overflow: hidden; color: inherit; font-size: 12px; line-height: 19px; opacity: .75; text-decoration: none; white-space: nowrap; text-overflow: ellipsis; }
 .attachment-media-name:hover { text-decoration: underline; text-underline-offset: 3px; }
 .attachment-media-name small { flex-shrink: 0; opacity: .8; }
 .attachment-file, .attachment-draft-file { display: flex; align-items: center; color: #253044; background: #fff; border: 1px solid #dce1e9; border-radius: 8px; }
@@ -151,7 +157,7 @@ html[data-theme="channel-light"] .markdown-body {
 .attachment-file-icon[data-tone="orange"] { color: #e58b3b; }
 .attachment-file-icon[data-tone="purple"] { color: #8b5cf6; }
 .attachment-file-icon[data-tone="gray"] { color: #6b7280; }
-.attachment-name { display: block; min-width: 0; flex: 1; font-size: 13px; line-height: 1.5; }
+.attachment-name { display: block; min-width: 0; flex: 1; font-size: 13px; line-height: 20px; }
 .attachment-name > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attachment-name small { display: block; margin-top: 4px; color: #808998; font-size: 11px; font-weight: normal; }
 /* A temporary file's expiry after its size (web/app.js expiry_markup): one line, so the card keeps its height. */
@@ -179,11 +185,17 @@ html[data-theme^="channel"] .attachment-menu button:hover, html[data-theme^="cha
 .channel-sending-message .attachment-actions { display: none; }
 /* A cloud space file played (or shown) over the page from a link the site signs when it is opened (web/app.js
    `open_cloud_player`): the media fills what the window leaves below the title bar; a click outside it or Esc closes. */
-.cloud-player { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; gap: 10px; align-items: center; justify-content: center; padding: 16px; background: rgba(8, 10, 14, .86); }
-.cloud-player-bar { display: flex; gap: 12px; align-items: center; justify-content: space-between; width: min(1100px, 100%); color: #f3f5f8; font-size: 13px; }
+.cloud-player { position: fixed; inset: 0; z-index: 1000; display: grid; grid-template-rows: auto minmax(0, 1fr); justify-items: center; gap: 10px; padding: 16px; background: rgba(8, 10, 14, .86); color: #f3f5f8; }
+html[data-theme="channel-light"] .cloud-player { background: rgba(248, 249, 251, .94); color: #25313d; }
+.cloud-player-bar { display: flex; gap: 12px; align-items: center; justify-content: space-between; width: min(1100px, 100%); font-size: 13px; }
 .cloud-player-bar > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cloud-player-close { flex-shrink: 0; width: 36px; height: 36px; color: #f3f5f8; font-size: 24px; line-height: 1; background: rgba(255, 255, 255, .12); border: 0; border-radius: 8px; cursor: pointer; }
-.cloud-player-media { display: block; max-width: min(1100px, 100%); max-height: calc(100% - 56px); border-radius: 8px; background: #000; }
+.cloud-player-close { flex-shrink: 0; width: 36px; height: 36px; color: inherit; font-size: 24px; line-height: 1; background: color-mix(in srgb, currentColor 12%, transparent); border: 0; border-radius: 8px; cursor: pointer; }
+.cloud-player-stage { position: relative; display: grid; place-items: center; width: 100%; min-height: 0; overflow: hidden; }
+.cloud-player-loading { position: absolute; display: grid; justify-items: center; gap: 8px; pointer-events: none; }
+.cloud-player-loading[hidden] { display: none; }
+.cloud-player-loading canvas { width: 64px; height: 64px; }
+.cloud-player-stage.is-loading .cloud-player-media { visibility: hidden; }
+.cloud-player-media { display: block; max-width: min(1100px, 100%); max-height: 100%; border-radius: 8px; background: #000; }
 audio.cloud-player-media { width: min(560px, 100%); background: none; }
 /* A copy to the cloud space under way: the cloud icon pulses and its title gives the percent. */
 .attachment-download[data-cloud-progress] { color: #3868d9; cursor: progress; animation: attachment-cloud-pulse 1.2s ease-in-out infinite; }

@@ -56,8 +56,11 @@ def encode_preview(path, width, height, max_width=720, project=False):
         checked(library.GdipGetImageHeight(source, byref(source_height)))
         if source_width.value * source_height.value > MAX_SOURCE_PIXELS:
             return None
-        # JPEG header dimensions may already include EXIF rotation. Draw in native pixel space first.
-        scale = min(1, max_width / source_width.value, max_height / source_height.value)
+        # JPEG header dimensions may already include EXIF rotation. Draw in native pixel space first,
+        # swapping the target box when a 90/270-degree orientation will transpose the bitmap.
+        orientation = image_orientation(library, source)
+        bound_width, bound_height = (max_height, max_width) if orientation in (5, 6, 7, 8) else (max_width, max_height)
+        scale = min(1, bound_width / source_width.value, bound_height / source_height.value)
         width = max(1, round(source_width.value * scale))
         height = max(1, round(source_height.value * scale))
         checked(library.GdipCreateBitmapFromScan0(width, height, 0, ARGB32, None, byref(bitmap)))
@@ -73,31 +76,35 @@ def encode_preview(path, width, height, max_width=720, project=False):
         checked(library.GdipDrawImageRectRectI(graphics, source, 0, 0, width, height, 0, 0,
                 source_width, source_height, 2, attributes, None, None))
         encoder = preview_encoder(library, bitmap, width, height)
-        if project:
-            apply_image_orientation(library, source, bitmap)
+        apply_image_orientation(library, bitmap, orientation)
         with TemporaryDirectory() as directory:
             output = Path(directory) / "preview"
             checked(library.GdipSaveImageToFile(bitmap, str(output), encoder, None))
             return output.read_bytes()
 
 
-def apply_image_orientation(library, source, bitmap):
-    """Apply the source EXIF orientation to the rendered bitmap before exporting without metadata."""
+def image_orientation(library, source):
+    """Read the source EXIF orientation tag (1-8), or None when absent."""
     tag = 0x112
     size = c_uint()
     if library.GdipGetPropertyItemSize(source, tag, byref(size)) or not size.value:
-        return
+        return None
     class PropertyItem(Structure):
         _fields_ = [("tag", c_uint), ("length", c_uint), ("type", ctypes.c_ushort), ("value", c_void_p)]
     buffer = ctypes.create_string_buffer(size.value)
     if library.GdipGetPropertyItem(source, tag, size, buffer):
-        return
+        return None
     item = PropertyItem.from_buffer(buffer)
     if item.type == 3 and item.length == 2 and item.value:
-        orientation = ctypes.c_ushort.from_address(item.value).value
-        rotation = {2: 4, 3: 2, 4: 6, 5: 5, 6: 1, 7: 7, 8: 3}.get(orientation)
-        if rotation is not None:
-            checked(library.GdipImageRotateFlip(bitmap, rotation))
+        return ctypes.c_ushort.from_address(item.value).value
+    return None
+
+
+def apply_image_orientation(library, bitmap, orientation):
+    """Apply the source EXIF orientation to the rendered bitmap before exporting without metadata."""
+    rotation = {2: 4, 3: 2, 4: 6, 5: 5, 6: 1, 7: 7, 8: 3}.get(orientation)
+    if rotation is not None:
+        checked(library.GdipImageRotateFlip(bitmap, rotation))
 
 
 def preview_encoder(library, bitmap, width, height):

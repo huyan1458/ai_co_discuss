@@ -49,6 +49,13 @@ const MACHINE_SECRET = 'machine:';
 const SECRET_ENTROPY = 'AI CoDiscuss hosted account';
 const DEFAULT_TIMEOUT_MS = 120_000;
 const ELEVATED_TIMEOUT_MS = 300_000;
+const SHELL_START_TIMEOUT_MS = 10_000;
+const SHELL_DESKTOP_REQUIRED = 0x10000001;
+const SHELL_AUTH_FAILED = 0x10000002;
+const SHELL_LAUNCH_FAILED = 0x10000003;
+// Tagged positive PID band inside signed 32-bit Windows exit codes so untagged exit codes (e.g. 0, 1) are never mistaken for PIDs.
+const SHELL_PID_TAG = 0x20000000;
+const SHELL_PID_MAX = 0x0fffffff;
 const JOB_OUTPUT_LIMIT = 2 * 1024 * 1024;
 const PIN_NEW_READ_ONLY = constants.O_RDONLY | constants.O_CREAT | constants.O_EXCL;
 
@@ -156,25 +163,26 @@ export function running_elevated() {
  *   elevated: Run through a UAC prompt (directly when this process is already elevated); output then comes back through
  *     a file.
  */
-export function run_powershell(script, { elevated = false, timeout = DEFAULT_TIMEOUT_MS } = {}) {
+export function run_powershell(script, { elevated = false, timeout = DEFAULT_TIMEOUT_MS, spawn = spawnSync } = {}) {
   if (elevated && running_elevated()) elevated = false;
   mkdirSync(OWNER_JOB_ROOT, { recursive: true });
   const job = join(OWNER_JOB_ROOT, `owner-${process.pid}-${randomBytes(6).toString('hex')}`);
   mkdirSync(job);
   // A script may carry a password, so only the owner may open this one.
-  spawnSync('icacls', [job, '/inheritance:r', '/grant:r', `${process.env.USERNAME || 'Administrator'}:(OI)(CI)F`, 'SYSTEM:(OI)(CI)F'], { windowsHide: true });
   try {
+    const acl = spawn('icacls', [job, '/inheritance:r', '/grant:r', `${process.env.USERNAME || 'Administrator'}:(OI)(CI)F`, 'SYSTEM:(OI)(CI)F'], { windowsHide: true });
+    if (acl.status !== 0) throw windows_operation_error('未能保护 PowerShell 临时作业目录');
     const file = join(job, 'script.ps1'), output = join(job, 'output.txt');
     // Output and errors in UTF-8: in the console's code page, the Chinese messages arrive garbled.
     writeFileSync(file, `\ufeff[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$ErrorActionPreference = 'Stop'\ntry {\n${script}\n} catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }\n`, 'utf8');
     if (!elevated) {
-      const result = spawnSync(POWERSHELL, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8', windowsHide: true, timeout });
+      const result = spawn(POWERSHELL, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], { encoding: 'utf8', windowsHide: true, timeout });
       if (result.status !== 0) throw new Error((result.stderr || result.error?.message || 'PowerShell 失败').trim());
       return result.stdout.trim();
     }
     const wrapper = `$process = Start-Process ${POWERSHELL} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',${quote(`& ${quote(file)} *> ${quote(output)}; exit $LASTEXITCODE`)}
 exit $process.ExitCode`;
-    const result = spawnSync(POWERSHELL, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', wrapper], { encoding: 'utf8', windowsHide: true, timeout: ELEVATED_TIMEOUT_MS });
+    const result = spawn(POWERSHELL, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', wrapper], { encoding: 'utf8', windowsHide: true, timeout: ELEVATED_TIMEOUT_MS });
     const text = existsSync(output) ? read_output(output).trim() : '';
     if (result.status !== 0) throw new Error(text || (result.stderr || '').trim() || '没有获得管理员权限（提权确认被取消或超时）');
     return text;
@@ -191,6 +199,116 @@ function protect(password) {
 function secure_secret(secret) {
   if (!secret.startsWith(MACHINE_SECRET)) return `(ConvertTo-SecureString ${quote(secret)})`;
   return `(& { Add-Type -AssemblyName System.Security; ConvertTo-SecureString ([Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String(${quote(secret.slice(MACHINE_SECRET.length))}), [Text.Encoding]::UTF8.GetBytes(${quote(SECRET_ENTROPY)}), 'LocalMachine'))) -AsPlainText -Force })`;
+}
+
+/** Embed text as data, including PowerShell's Unicode quote characters. */
+function shell_text(text) {
+  return `([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(text, 'utf8').toString('base64')}')))`;
+}
+
+function account_shell_command(account, user, locale) {
+  const hint = t('社区查逛：进入 {value1}，运行 python scripts/check.py --site v2ex,hackernews,reddit 检查站点。需要登录时，请按技能说明运行对应脚本的 login 子命令。', { value1: '~\\.agents\\skills\\forum-browsing' }, locale);
+  const script = `[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [Text.Encoding]::UTF8
+$Host.UI.RawUI.WindowTitle = ${shell_text(`CoDiscuss · ${account} (${user})`)}
+Set-Location -LiteralPath $env:USERPROFILE
+Write-Host (${shell_text(t('当前 Windows 用户：{value1}', { value1: '{0}' }, locale))} -f [Security.Principal.WindowsIdentity]::GetCurrent().Name)
+Write-Host (${shell_text(t('个人目录：{value1}', { value1: '{0}' }, locale))} -f $env:USERPROFILE)
+if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.agents\\skills\\forum-browsing') -PathType Container) {
+  Write-Host ${shell_text(hint)}
+}`;
+  return Buffer.from(script, 'utf16le').toString('base64');
+}
+
+function windows_operation_error(template, params = {}) {
+  return Object.assign(new Error(t(template, params)), { error_text: { template, params } });
+}
+
+// Clear the launcher's standard handles before Start-Process. Windows then supplies the new
+// console's own keyboard and screen handles, even under Windows PowerShell 5.1.
+const KEEP_LAUNCHER_PIPES_PRIVATE = `Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class CoDiscussLauncherPipes {
+  [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int id);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetStdHandle(int id, IntPtr handle);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+  public static void Detach() {
+    const uint HANDLE_FLAG_INHERIT = 1;
+    foreach (int id in new int[] { -10, -11, -12 }) {
+      IntPtr handle = GetStdHandle(id);
+      if (handle != IntPtr.Zero && handle != new IntPtr(-1) && !SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0))
+        throw new Win32Exception(Marshal.GetLastWin32Error());
+      if (!SetStdHandle(id, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+  }
+}
+'@`;
+
+/** Run the launcher from stdin, returning a tagged PID in its Windows exit status rather than over a pipe. */
+export function run_account_shell_launcher(script, { spawn = spawnSync } = {}) {
+  const input = `& {
+$ErrorActionPreference = 'Stop'
+try {
+${KEEP_LAUNCHER_PIPES_PRIVATE}
+[CoDiscussLauncherPipes]::Detach()
+$receipt = & {
+${script}
+}
+if ($receipt -eq 'desktop-required') { [Environment]::Exit(${SHELL_DESKTOP_REQUIRED}) }
+$pidValue = 0
+if ([int]::TryParse([string]$receipt, [ref]$pidValue) -and $pidValue -gt 0 -and $pidValue -le ${SHELL_PID_MAX}) {
+  [Environment]::Exit(${SHELL_PID_TAG} + $pidValue)
+}
+[Environment]::Exit(${SHELL_LAUNCH_FAILED})
+} catch {
+  $err = $_.Exception
+  while ($err) {
+    if ($err -is [Security.Cryptography.CryptographicException]) { [Environment]::Exit(${SHELL_AUTH_FAILED}) }
+    if ($err -is [ComponentModel.Win32Exception] -and @(1326, 1327, 1328, 1329, 1330, 1331, 1385, 1909) -contains $err.NativeErrorCode) {
+      [Environment]::Exit(${SHELL_AUTH_FAILED})
+    }
+    $err = $err.InnerException
+  }
+  [Environment]::Exit(${SHELL_LAUNCH_FAILED})
+}
+}
+
+`;
+  // Windows PowerShell can leave extra inherited handles open. With no stdout/stderr pipes
+  // spawnSync waits for the launcher itself, not for any handles the new terminal holds.
+  const result = spawn(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', '-'],
+    { input, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, timeout: SHELL_START_TIMEOUT_MS });
+  if (result.error?.code === 'ETIMEDOUT') throw windows_operation_error('打开托管账号终端超时');
+  if (result.error) throw windows_operation_error('未能启动托管账号终端');
+  if (result.status === SHELL_DESKTOP_REQUIRED) return 'desktop-required';
+  if (result.status === SHELL_AUTH_FAILED) throw windows_operation_error('托管账号 Windows 凭据认证失败，请重新隔离该账号后再试');
+  if (Number.isInteger(result.status) && result.status > SHELL_PID_TAG && result.status <= SHELL_PID_TAG + SHELL_PID_MAX) {
+    return result.status - SHELL_PID_TAG;
+  }
+  throw windows_operation_error('未能启动托管账号终端');
+}
+
+/** Open a visible PowerShell in the current desktop under the isolated Windows identity. */
+export function open_account_shell(data, account, { run = run_account_shell_launcher, locale } = {}) {
+  if (process.platform !== 'win32') throw windows_operation_error('打开托管账号终端仅支持 Windows');
+  const users = read_os_users(data);
+  const record = Object.hasOwn(users, account) && users[account];
+  if (!record?.user) throw windows_operation_error('托管账号不存在或未隔离：{value1}', { value1: account });
+  const command = account_shell_command(account, record.user, locale);
+  const output = run(`if ([Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0 -or -not [Environment]::UserInteractive) {
+  'desktop-required'; return
+}
+$credential = New-Object System.Management.Automation.PSCredential(${shell_text(record.user)}, ${secure_secret(record.secret)})
+$exe = Join-Path $PSHOME 'powershell.exe'
+$process = Start-Process -FilePath $exe -Credential $credential -LoadUserProfile -WorkingDirectory $env:SystemRoot -WindowStyle Normal -PassThru -ArgumentList @('-NoProfile','-NoExit','-EncodedCommand','${command}')
+$process.Id`);
+  if (output === 'desktop-required') throw windows_operation_error('请在交互式 Windows 桌面会话中运行管理面板，再打开终端');
+  const pid = Number(output);
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw windows_operation_error('未能获取托管账号终端的进程编号');
+  return { ok: true, account, user: record.user, pid };
 }
 
 /**

@@ -14,10 +14,11 @@ import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import { slash_insertion } from "../runner/slash_names.mjs";
 import { format_duration, replay_follow_window, snapshot_at, step_follow_window, timeline_axis, timeline_rows, timeline_segments, timeline_summary } from "../frontend/timeline-model.js";
 import { t } from "../frontend/i18n.js";
-import { answer_stages, close_deploy, confirm_deploy, deploy_source, generate_site_password, legacy_stage_entry, valid_site_password, load_room_sites, merge_answer_files, open_deploy, resolve_staged_entry, sites_state } from "../frontend/sites.js";
+import { answer_stages, close_deploy, confirm_deploy, deploy_source, direct_stage_preview, generate_site_password, legacy_stage_entry, valid_site_password, load_room_sites, merge_answer_files, open_deploy, resolve_staged_entry, sites_state } from "../frontend/sites.js";
 import { compare_versions, version_mismatch_notice } from "../frontend/version-notice.js";
 import { member_protection } from "../frontend/external-guests.js";
-import { profile_quota, quota_peak, quota_text, quota_title } from "../frontend/quota.js";
+import { account_peaks, cell_text, ordered_lines, pinned_lines, profile_quota, quota_line, quota_peak,
+  quota_rows, quota_text, quota_title, remaining_fraction } from "../frontend/quota.js";
 import { build_default_share_copy, encode_cover, resolve_share_copy, share_card_diagnostic } from "../frontend/share-card.js";
 import { VISUAL_RESULT_LIMIT, inline_visual_collapsed, inline_visual_document, inline_visual_height, inline_visual_input, remember_visual_height, remembered_visual_height, send_visual_theme, start_visual_tab, visual_result } from "../frontend/inline-visual.js";
 import { excerpts_markdown, file_preview, put_visual_result } from "../frontend/file-preview.js";
@@ -29,6 +30,50 @@ vm.createContext = (sandbox = {}, ...rest) => {
   if (!("t" in sandbox)) sandbox.t = t;
   return create_context(sandbox, ...rest);
 };
+
+test("account quota readings show the remaining share and preserve exhaustion, unlimited and balance", () => {
+  for (const [used, text, level] of [[-0.1, "100%", ""], [0, "100%", ""], [0.42, "58%", ""],
+    [0.79, "21%", ""], [0.8, "20%", "warn"], [0.999, "1%", "warn"], [1, "0%", "error"], [1.2, "0%", "error"]]) {
+    const window = { kind: "seven_day", used };
+    const quota = { windows: [window] };
+    assert.equal(cell_text(window), text);
+    assert.deepEqual(quota_peak(quota), { text: `7d ${text}`, level });
+    assert.equal(quota_rows(quota)[1].value, `剩余 ${text}`);
+    assert.equal(quota_rows(quota)[1].level, level);
+  }
+  const quota = { windows: [{ kind: "seven_day", used: 0.42 }] };
+  assert.equal(remaining_fraction(0), 1);
+  assert.equal(remaining_fraction(1), 0);
+  assert.equal(cell_text({ open: true }), "∞");
+  assert.equal(cell_text(null), "—");
+  assert.equal(quota_line(quota), "5h 不限 · 7d 58%");
+  assert.equal(quota_text(quota), "5h 不限 · 7d 58%");
+  assert.equal(quota_title(quota), "7d 剩余 58%");
+  const balance = { balance: { amount: "23.50", currency: "CNY" } };
+  const view = { quotas: { Codex: quota, "api:deepseek": { ...balance, label: "DeepSeek" } },
+    room: { free: { members: [{ status: "active", usage: { account: "Codex" } },
+      { status: "active", usage: { account: "api:deepseek" } }] } } };
+  assert.deepEqual(account_peaks(view), [
+    { account: "Codex", level: "", text: "Codex 7d 58%" },
+    { account: "api:deepseek", level: "", text: "DeepSeek 余额 23.50 CNY" },
+  ]);
+});
+
+test("account quota display line separates saved pins from all other accounts", () => {
+  const lines = ["one|", "two|", "three|", "four|", "five|"].map((key) => ({ key }));
+  const cases = [
+    [undefined, [0, 1, 2], [3, 4]],
+    [null, [0, 1, 2], [3, 4]],
+    [[], [], [0, 1, 2, 3, 4]],
+    [["five|", "gone|"], [4], [0, 1, 2, 3]],
+    [["five|", "four|", "one|", "three|"], [4, 3, 0, 2], [1]],
+    [["gone|"], [], [0, 1, 2, 3, 4]],
+  ];
+  for (const [quota_pins, above, below] of cases) {
+    assert.deepEqual(pinned_lines({ quota_pins }, lines), above.map((index) => lines[index]));
+    assert.deepEqual(ordered_lines({ quota_pins }, lines), [...above, ...below].map((index) => lines[index]));
+  }
+});
 
 test("failed relay observations survive an offline feedback attempt and are acknowledged on reconnection", async () => {
   const machine = { id: "pc", name: "Computer" }, pending = [], sent = [];
@@ -99,24 +144,132 @@ test("offline notices name the computer when known and read as a whole sentence 
 
 // Line endings as in the repository (LF): a checkout may give the file CRLF, and the slices below look for "\n".
 const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8").replace(/\r\n/g, "\n").replace(/\nrestore_theme\(\);[\s\S]*$/, "");
+
+function quota_pins_fixture() {
+  const requests = [], notices = [];
+  const noop = () => {};
+  const context = vm.createContext({
+    state: { quota_pins: ["Initial|"], directory_pending: new Map(), welcome: true },
+    computer_rooms_only: () => false, saved_share_links: new Map(),
+    sync_background_rooms: noop, announce_idle_rooms: noop, with_destroying: (rooms) => rooms,
+    confirm_share_directory: noop, set_folder_directory: noop,
+    settle_destructions: noop, warn_expiring_rooms: noop, render_rooms: noop, set_connection: noop,
+    publish_view: noop, t: (message) => message, notify_failure: (error) => notices.push(error.message),
+    request_json(path, body) {
+      const reply = Promise.withResolvers();
+      requests.push({ path, body, ...reply });
+      return reply.promise;
+    },
+  });
+  vm.runInContext(source.slice(source.indexOf("let quota_pins_write"), source.indexOf("const quota_plan_writes")), context);
+  vm.runInContext(source.slice(source.indexOf("async function refresh_room({"), source.indexOf("\n}", source.indexOf("async function refresh_room({")) + 2), context);
+  return { requests, notices, save: context.save_quota_pins, visible: context.visible_quota_pins, refresh: context.refresh_room };
+}
+
+test("quota pins serialize writes and an older failure cannot undo the latest selection", async () => {
+  const { requests, notices, save, visible } = quota_pins_fixture();
+  const first = save(["A|"]);
+  const clear = save([]);
+  const latest = save(["C|"]);
+  assert.deepEqual(visible(), ["C|"]);
+  await Promise.resolve();
+  assert.deepEqual(requests.map(({ body }) => body.pins), [["A|"]]);
+  requests[0].reject(new Error("older write failed"));
+  await first;
+  assert.deepEqual(requests.map(({ body }) => body.pins), [["A|"], []]);
+  assert.deepEqual(visible(), ["C|"]);
+  requests[1].resolve({ pins: [] });
+  await clear;
+  assert.deepEqual(requests.map(({ body }) => body.pins), [["A|"], [], ["C|"]]);
+  assert.deepEqual(visible(), ["C|"]);
+  assert.deepEqual(notices, []);
+  requests[2].resolve({ pins: ["C|"] });
+  await latest;
+  const rejected = save([]);
+  assert.deepEqual(visible(), []);
+  await Promise.resolve();
+  requests[3].reject(new Error("latest write failed"));
+  await rejected;
+  assert.deepEqual(visible(), ["C|"]);
+  assert.deepEqual(notices, ["latest write failed"]);
+});
+
+test("quota pins ignore a late directory read but accept a new snapshot after saving", async () => {
+  const { requests, save, visible, refresh } = quota_pins_fixture();
+  const clearing = save([]);
+  await Promise.resolve();
+  const stale = refresh({ room: false });
+  assert.equal(requests[1].path, "/api/rooms");
+  requests[0].resolve({ pins: [] });
+  await clearing;
+  requests[1].resolve({ rooms: [], quota_pins: ["Initial|"] });
+  await stale;
+  assert.deepEqual(visible(), []);
+  const fresh = refresh({ room: false });
+  requests[2].resolve({ rooms: [], quota_pins: ["Paired|"] });
+  await fresh;
+  assert.deepEqual(visible(), ["Paired|"]);
+});
 const discussion_source = readFileSync(new URL("../frontend/ChannelDiscussion.vue", import.meta.url), "utf8");
+
+test("room file links open only within the current room's configured project roots", () => {
+  const opened = [], warnings = [];
+  const context = vm.createContext({
+    view: ref({ share: false }), project_directory: ref("D:\\Project"),
+    room_models: ref({ extra_directories: ["/home/notes", "\\\\Server\\Share"] }),
+    file_preview: { open: (...args) => opened.push(args.slice(0, 3)) },
+    bridge: { notify: (...args) => warnings.push(args) },
+  });
+  const start = discussion_source.indexOf("function open_message_ref(");
+  vm.runInContext(discussion_source.slice(start, discussion_source.indexOf("/** Send the shared draft", start)), context);
+  const click = path => context.open_message_ref({ target: {
+    closest: selector => selector === "[data-project-file]" ? { dataset: { projectFile: path }, hasAttribute: () => true } : null,
+  } });
+  click("d:/project/流程 文档.md");
+  click("/home/notes/sub/notes.md");
+  click("//server/share/notes.md");
+  click("D:/Project-other/notes.md");
+  click("/home/Notes/notes.md");
+  click("/home/notes/sub/");
+  context.view.value.share = true;
+  click("d:/project/notes.md");
+  assert.deepEqual(opened, [["流程 文档.md", "D:\\Project", 0], ["sub/notes.md", "/home/notes", 1], ["notes.md", "\\\\Server\\Share", 2]]);
+  assert.deepEqual(warnings.map(([level]) => level), ["warning", "warning", "warning"]);
+});
 
 test("project HTML preview uses local tickets and probes remote multi-file previews", async () => {
   const calls = [], url = "http://p0123456789abcdef.localhost:8765/__codiscuss_start/ticket";
   const view_url = new URL("/index.html", url).href, tree_url = "https://p-abcdefghijklmnop.preview.test/__codiscuss_shell";
-  const html = "<p>preview</p>";
+  const html = "<p>预览</p>";
+  const html_bytes = Buffer.from(html, "utf8");
   const state = { admin: { local: true }, launch: {}, entry_account: "", remote_rooms: false };
   const location = { hostname: "127.0.0.1" };
   const context = vm.createContext({
     state, location, SHARE: false, local_connection: null, relay_machine: null, TextDecoder, URL,
+    write_tab_loading() {},
     localStorage: { getItem: () => null },
     base64_to_bytes: data => Buffer.from(data, "base64"),
+    t,
+    async request_json(path, payload) {
+      assert.equal(path, "/api/rooms/room/project-preview");
+      calls.push(payload.preview_op);
+      if (payload.preview_op === "open") return { html_kind: context.direct_kind || "single", entry: "index.html",
+        preview_id: "fixture", part_bytes: context.project_bytes ? 1 : 4 };
+      assert.equal(payload.preview_path, "index.html");
+      const bytes = context.project_bytes || html_bytes;
+      if (payload.preview_op === "stat") return { status: 200, bytes: bytes.length, version: "v1" };
+      assert.equal(payload.version, "v1");
+      if (context.direct_changed) return { status: 409 };
+      return { status: 200, version: "v1", data: bytes.subarray(payload.offset, payload.offset + payload.length).toString("base64") };
+    },
     async local_launch_request(action, payload) {
       calls.push(payload.preview_op === "start-local" ? "start-local" : action);
       if (payload.preview_op === "start-local") {
         if (context.refuse) throw Object.assign(new Error("not direct"), { status: 403 });
         return { url, view_url, html_kind: context.ticket_kind };
       }
+      if (context.project_bytes) return { version: "v1", total: context.project_bytes.length,
+        data: context.project_bytes.subarray(payload.offset, payload.offset + 1).toString("base64") };
       if (context.fail_page) throw new Error("read failed");
       if (context.multi_file) return { multi_file: true, total: 0, data: "" };
       if (context.parts) {
@@ -129,7 +282,9 @@ test("project HTML preview uses local tickets and probes remote multi-file previ
     selection_bridge: () => "",
   });
   const component = name => readFileSync(new URL(`../frontend/${name}.vue`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  for (const [script, name] of [[source, "opened_on_this_computer"], [source, "local_page_info"], [source, "local_page_url"], [source, "read_room_page"],
+  for (const [script, name] of [[source, "opened_on_this_computer"], [source, "local_page_info"], [source, "local_page_url"],
+    [source, "direct_project_preview"], [source, "uses_direct_project_preview"], [source, "direct_project_preview_request"],
+    [source, "decode_project_html"], [source, "read_direct_room_page"], [source, "read_room_page"],
     [component("FilePreview"), "load_page"], [component("FilePreview"), "mount_tree_preview"], [component("AnswerFiles"), "open_tab"]]) {
     const start = script.indexOf(`function ${name}(`);
     const declaration = script.slice(start - 6, start) === "async " ? start - 6 : start;
@@ -165,6 +320,34 @@ test("project HTML preview uses local tickets and probes remote multi-file previ
   context.refuse = true;
   assert.equal((await preview_html(["start-local", "room-page"])).text, html);
 
+  location.hostname = "hosted.example";
+  state.entry_account = "alice";
+  assert.equal((await preview_html(["room-page"], { html_kind: "single" })).text, html);
+  state.entry_account = "";
+  const tagged = "<h1>预览🎨</h1>";
+  const utf16 = Buffer.from("\uFEFF" + tagged, "utf16le");
+  for (const encoding of [utf16, Buffer.from(utf16).swap16()]) {
+    context.project_bytes = encoding;
+    for (const local of [true, false]) {
+      state.admin.local = local;
+      assert.equal((await context.read_room_page("room", "index.html")).text, tagged,
+        "decode a split BOM, code unit, and surrogate pair in both read routes");
+    }
+  }
+  context.project_bytes = null;
+  state.admin.local = false;
+  const direct = await preview_html(["open", "stat", "read", "read", "read", "read"], { html_kind: "single" });
+  assert.equal(direct.text, html, "UTF-8 characters survive part boundaries");
+  assert.equal(direct.url, undefined);
+  context.direct_kind = "multi";
+  assert.equal((await preview_html(["open"])).url, tree_url);
+  context.direct_kind = "single";
+  context.direct_changed = true;
+  await assert.rejects(context.read_room_page("room", "index.html"), /页面在读取时发生了变化/);
+  context.direct_changed = false;
+  state.admin.local = true;
+  location.hostname = "127.0.0.1";
+
   const metadata = { html_kind: "multi", stage: { file_count: 542, bytes: 48_129_638 } };
   context.refuse = false;
   assert.equal((await preview_html(["start-local"], metadata)).url, url);
@@ -198,6 +381,18 @@ test("project HTML preview uses local tickets and probes remote multi-file previ
     assert.equal(item.page_error, "preview unavailable");
   }
   assert.equal(unbound, 6);
+  const stage_tab = { room_id: "room", path: "", request: 1, metadata: { stage_only: true, html_kind: "multi",
+    stage: { stage_id: "historical" } } };
+  const existing_open = context.bridge.open_project_preview;
+  context.bridge.open_project_preview = (...args) => {
+    assert.deepEqual(args, ["room", "", 0, "historical", undefined]);
+    return existing_open();
+  };
+  calls.length = 0;
+  await context.load_page(stage_tab, 1);
+  assert.equal(stage_tab.page.url, tree_url);
+  assert.deepEqual(calls, []);
+  context.bridge.open_project_preview = existing_open;
   const opening = Promise.withResolvers();
   const open_tree = context.bridge.open_project_preview;
   context.bridge.open_project_preview = () => opening.promise;
@@ -304,12 +499,198 @@ test("project HTML preview uses local tickets and probes remote multi-file previ
   await context.open_tab(file);
   assert.deepEqual(calls, ["room-page", ["tree", "room", file.path]]);
   context.multi_file = false;
+  state.admin.local = false;
+  calls.length = 0;
+  await context.open_tab({ ...file, html_kind: "single" });
+  assert.deepEqual(calls, ["open", "stat", "read", "read", "read", "read", ["index.html", html, null, false, target]]);
+  state.admin.local = true;
   location.hostname = "localhost";
   context.refuse = false;
   target.location = { replace: value => calls.push(value) };
   calls.length = 0;
   await context.open_tab({ ...file, html_kind: "multi" });
   assert.deepEqual(calls, ["start-local", url]);
+});
+
+test("reopening a source tab as a multi-file preview keeps its shell and fallback visible", () => {
+  const component = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const start = component.indexOf("const preview = computed(");
+  const end = component.indexOf("// A file opened from a zip", start);
+  const item = { path: "index.html", page: { text: "<h1>Previous single-file page</h1>" } };
+  const tab = ref(item);
+  const modes = vm.runInNewContext(component.slice(start, end) + "\n({ preview, remote_multi, source })", { computed, tab });
+  const render = template => new Function("Vue", compile(template, { prefixIdentifiers: true, isCustomElement: () => true }).code)(vue_runtime);
+  const body_start = component.indexOf('<PreviewLoading v-if="tab?.page?.tree_opening"');
+  const body_end = component.indexOf('<PreviewLoading v-else-if="tab?.loading && !preview"', body_start);
+  const body = render(component.slice(body_start, body_end));
+  const notices = render(component.match(/<div v-if="tab\?\.edit" class="project-editor-banner[\s\S]*?(?=<div ref="editor_body")/)[0]);
+  const view = () => ({ t, tab: tab.value, source: modes.source.value, preview: modes.preview.value, remote_multi: modes.remote_multi.value,
+    page_url: tab.value.page.url || "", preview_frame_url: () => tab.value.page.url, html_frame_loaded() {},
+    multi_page_notice: () => "preview unavailable", deploy_preview() {} });
+  modes.source.value = true;
+  assert.equal(modes.source.value, true);
+  tab.value.page = { multi_file: true, tree_opening: true };
+  assert.equal(modes.source.value, false);
+  assert.equal(body(view(), []).props.label, t("正在载入页面引用的文件…"));
+  tab.value.page = { multi_file: true, url: "https://preview.test/__codiscuss_shell", tree: true, frame_ready: true };
+  const shell = body(view(), []).children.find(node => node.type === "iframe");
+  assert.equal(shell.props.src, tab.value.page.url);
+  tab.value.page = { multi_file: true };
+  assert.equal(modes.source.value, false);
+  assert.equal(modes.remote_multi.value, true);
+  assert.match(JSON.stringify(notices(view(), []).children), /preview unavailable/);
+});
+
+test("direct HTML preview preserves the page error and leaves no source-read error", async () => {
+  const source = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const start = source.indexOf("async function load(item");
+  const body = source.slice(start, source.indexOf("\n}", start) + 2);
+  const contexts = [
+    { page: null, page_error: "file changed", expected: "file changed" },
+    { page: { multi_file: true, url: "https://preview.test" }, page_error: "", expected: "" },
+    { page: { multi_file: true }, page_error: "preview disconnected", expected: "" },
+  ];
+  for (const { page, page_error, expected } of contexts) {
+    const item = { path: "", metadata: { stage_only: true, stage: { stage_id: "historical" } }, request: 0 };
+    const context = vm.createContext({
+      item, stop_attachment_read() {},
+      bridge: { uses_direct_project_preview: () => true, read_room_files: () => assert.fail("no general source request") },
+      load_page: async tab => Object.assign(tab, { page, page_error }),
+    });
+    await vm.runInContext(body + "\nload(item)", context);
+    assert.equal(item.error, expected);
+    assert.equal(item.loading, false);
+  }
+});
+
+test("a frozen preview serves stat locally and shares its bounded read cache across ports", async () => {
+  const sites = readFileSync(new URL("../frontend/sites.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const context = vm.createContext({ Date, MessageChannel, AbortController });
+  vm.runInContext(sites.slice(sites.indexOf("function tree_cache("), sites.indexOf("/** Only the exact preview shell")), context);
+  const bytes = new Uint8Array([7, 8, 9]), calls = [];
+  const session = { expires_at: Date.now() + 30000, part_bytes: 2 * 1024 * 1024,
+    files: { "index.html": { bytes: 3, version: "one", content_type: "text/html" } },
+    call: async (op, fields) => { calls.push([op, fields]); return { status: 200, version: "one", data: bytes }; },
+    decode: value => value.slice().buffer };
+  const side = context.tree_port(session), popup = context.tree_port({ ...session });
+  let next = 0;
+  function rpc(port, fields) {
+    return new Promise(resolve => {
+      const id = ++next;
+      port.onmessage = ({ data }) => { if (data.id === id && data.value) resolve(data.value); };
+      port.postMessage({ id, path: "index.html", ...fields });
+    });
+  }
+  try {
+    assert.deepEqual(await rpc(side.port, { op: "stat" }), { ...session.files["index.html"], status: 200 });
+    assert.equal((await rpc(side.port, { op: "stat", path: "../secret" })).status, 404);
+    assert.equal((await rpc(side.port, { op: "stat", path: "toString" })).status, 404);
+    assert.equal(calls.length, 0, "stat and misses never cross the transport");
+    const read = { op: "read", offset: 0, length: 3, version: "one" };
+    assert.deepEqual(new Uint8Array((await rpc(side.port, read)).data), bytes);
+    assert.deepEqual(new Uint8Array((await rpc(popup.port, read)).data), bytes);
+    assert.equal(calls.length, 1, "popup receives a copy without touching the computer");
+    assert.equal((await rpc(popup.port, { ...read, version: "older" })).status, 409);
+    assert.equal((await rpc(popup.port, { ...read, offset: 1 })).status, 416);
+    popup.close();
+    assert.equal(session.tree_cache.entries.size, 1);
+  } finally {
+    popup.close(); popup.port.close(); side.close(); side.port.close();
+  }
+  assert.equal(session.tree_cache.entries.size, 0);
+});
+
+test("answer-card popups isolate unconfirmed shells and reuse a confirmed multi-window origin", async () => {
+  const sites = readFileSync(new URL("../frontend/sites.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const start = sites.indexOf("const multi_window_preview_bases");
+  const end = sites.indexOf("/**\n * Open the deploy dialog", start);
+  const listeners = new Set();
+  const context = vm.createContext({ Date, setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
+    window: { addEventListener: (_type, fn) => listeners.add(fn), removeEventListener: (_type, fn) => listeners.delete(fn) } });
+  vm.runInContext(sites.slice(start, end).replaceAll("export ", ""), context);
+  const base = "https://preview.example";
+  const canonical = "https://p-canonical.preview.example";
+  const file = { path: "delivery/index.html", root: 0 };
+  let opens = 0, exclusive = 0;
+  const make_address = origin => ({ origin, url: origin + "/__codiscuss_shell" });
+  const session = () => ({ ...make_address(canonical), preview_base: base, expires_at: Date.now() + 30_000,
+    exclusive_address: () => make_address("https://p-exclusive-" + ++exclusive + ".preview.example") });
+  const bridge = { open_project_preview: async () => { opens++; return session(); }, notify: assert.fail };
+  const popup = () => {
+    const target = { closed: false, location: { replace(value) { target.origin = new URL(value).origin; } } };
+    return target;
+  };
+  const first = popup(), second = popup(), third = popup();
+  await context.open_tree_preview_tab(bridge, first, "room", file);
+  for (const receive of listeners) receive({ source: first, origin: first.origin, data: { type: "codiscuss-preview-ready" } });
+  await context.open_tree_preview_tab(bridge, second, "room", file);
+  assert.notEqual(first.origin, second.origin, "two still-running legacy tabs must not share the one SW connection");
+  assert.notEqual(second.origin, canonical);
+  for (const receive of listeners) receive({ source: second, origin: second.origin,
+    data: { type: "codiscuss-preview-ready", multi_window: true } });
+  await context.open_tree_preview_tab(bridge, third, "room", file);
+  assert.equal(third.origin, canonical);
+  const reused = popup();
+  await context.open_tree_preview_tab(bridge, reused, "room", file, { session: session() });
+  assert.equal(reused.origin, canonical);
+  assert.equal(opens, 3, "do not reopen a ready session");
+});
+
+test("preview rebind keeps the cache and a peer's 410 fences off a late read", async () => {
+  const sites = readFileSync(new URL("../frontend/sites.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const start = sites.indexOf("function tree_cache(");
+  const end = sites.indexOf("export async function open_tree_preview_tab(");
+  const listeners = new Set(), ports = [], calls = [], values = [7, 8, 9];
+  const started = Promise.withResolvers(), delayed = Promise.withResolvers();
+  const context = vm.createContext({ Date, MessageChannel, AbortController, setTimeout() {}, clearTimeout() {}, clearInterval() {},
+    window: { addEventListener: (_type, fn) => listeners.add(fn), removeEventListener: (_type, fn) => listeners.delete(fn) } });
+  vm.runInContext(sites.slice(start, end).replace("export ", ""), context);
+  const session = { origin: "https://preview.example", expires_at: Date.now() + 30_000, part_bytes: 3,
+    files: { "index.html": { bytes: 3, version: "one", content_type: "text/html" } },
+    call: async (_op, { offset }) => {
+      calls.push(offset);
+      if (offset === 1) { started.resolve(); return delayed.promise; }
+      if (offset === 2) return { status: 410 };
+      return { status: 200, version: "one", data: values[offset] };
+    },
+    decode: value => new Uint8Array([value]).buffer };
+  const target = () => ({ postMessage(_data, _origin, [port]) { ports.push(port); } });
+  function bind(frame) {
+    const close = context.bind_tree_preview(session, () => frame, { ready() {}, failed: assert.fail });
+    return { close, connect() {
+      for (const receive of listeners) receive({ source: frame, origin: session.origin, data: { type: "codiscuss-preview-port" } });
+      return ports.at(-1);
+    } };
+  }
+  const sidebar = bind(target()), popup = bind(target());
+  let next = 0;
+  function read(port, offset) {
+    return new Promise(resolve => {
+      const id = ++next;
+      port.onmessage = ({ data }) => { if (data.id === id && data.value) resolve(data.value); };
+      port.postMessage({ id, path: "index.html", op: "read", version: "one", offset, length: 1 });
+    });
+  }
+  try {
+    const old = sidebar.connect();
+    assert.equal((await read(old, 0)).status, 200);
+    const replaced = new Promise(resolve => { old.onmessage = ({ data }) => resolve(data); });
+    const side = sidebar.connect();
+    assert.deepEqual(await replaced, { closed: true, silent: true });
+    assert.equal((await read(side, 0)).status, 200);
+    assert.deepEqual(calls, [0], "replacing the only port does not clear cached chunks");
+    const peer = popup.connect();
+    const late = read(side, 1);
+    await started.promise;
+    assert.equal((await read(peer, 2)).status, 410);
+    delayed.resolve({ status: 200, version: "one", data: 8 });
+    assert.equal((await late).status, 410);
+    assert.equal(session.tree_cache.entries.size, 0);
+    assert.equal((await read(side, 0)).status, 410);
+  } finally {
+    sidebar.close(); popup.close();
+    for (const port of ports) port.close();
+  }
 });
 
 test("closing a preview popup or all file tabs disposes their bindings", async () => {
@@ -577,11 +958,12 @@ test("a session fork keeps system provenance but truncates future plans, answers
 });
 
 /** Drive page subscriptions and timers without polling a live discussion. */
-function update_fixture() {
+function update_fixture({ mock_refresh = true } = {}) {
   const fixture = theme_fixture(), { context } = fixture;
   const timers = new Map(), sources = [], reads = [], connections = [];
   let timer_id = 0;
   context.document.hidden = false;
+  context.AbortController = AbortController;
   context.test_state.connected = true;
   context.EventSource = class {
     static CLOSED = 2;
@@ -592,7 +974,7 @@ function update_fixture() {
   };
   context.setTimeout = (callback, delay) => { timers.set(++timer_id, { callback, delay }); return timer_id; };
   context.clearTimeout = id => timers.delete(id);
-  context.refresh_room = async () => { reads.push(context.test_state.room?.id); };
+  if (mock_refresh) context.refresh_room = async () => { reads.push(context.test_state.room?.id); };
   context.set_connection = value => { connections.push(value); context.test_state.connected = value; };
   return { ...fixture, timers, sources, reads, connections, async run(delay) {
     const timer = [...timers].find(([, item]) => item.delay === delay);
@@ -650,7 +1032,107 @@ test("unavailable or broken push retains polling and reconnect fetches missed ch
   }
 });
 
-test("analytics live room dots opt into breathing only while work is running", () => {
+test("room viewport measurements use observer sizes and ignore hidden transcript entries", () => {
+  const nav = {}, transcript = {}, updates = [];
+  for (const element of [nav, transcript]) {
+    for (const property of ["clientWidth", "clientHeight", "scrollTop"]) {
+      Object.defineProperty(element, property, { get() { assert.fail(`observer should not read ${property}`); } });
+    }
+  }
+  const context = vm.createContext({
+    nav_height: { value: 0 }, nav_measured: false, message_map: { value: nav }, transcript: { value: transcript }, fold_column: 0, fold_style_key: "",
+    NAV_EDGE_INSET: 12, read_fold_style: () => { context.fold_style_key = "measured"; return true; },
+    update_fold_area: width_only => updates.push(["fold", context.fold_column, width_only]),
+    reveal_reading_position: () => updates.push(["reveal", context.nav_height.value]),
+  });
+  vm.runInContext(discussion_source.match(/function update_room_viewports\([\s\S]*?\n\}/)[0], context);
+  context.update_room_viewports([
+    { target: nav, contentRect: { height: 296 }, borderBoxSize: [{ blockSize: 320 }] },
+    { target: transcript, contentRect: { width: 600 } },
+  ]);
+  assert.deepEqual(updates, [["fold", 600, false], ["reveal", 320]]);
+  context.update_room_viewports([{ target: transcript, contentRect: { width: 0 } }, { target: nav, contentRect: { height: 0 } }]);
+  assert.equal(context.fold_column, 600);
+  assert.equal(context.nav_height.value, 0);
+  assert.equal(updates.length, 2);
+  context.update_room_viewports([{ target: nav, contentRect: { height: 200 } }, { target: transcript, contentRect: { width: 460 } }]);
+  assert.equal(context.nav_height.value, 224);
+  assert.deepEqual(updates.slice(2), [["fold", 460, true]]);
+});
+
+test("fold styles are re-read only for the reading width, card text or theme", () => {
+  const css = new Map([["--channel-reading-width", "960px"], ["--card-text-scale", "1"]]);
+  const root = { dataset: { theme: "channel", cardText: "medium" }, style: { getPropertyValue: (name) => css.get(name) } };
+  let style_reads = 0;
+  const context = vm.createContext({ document: { documentElement: root }, fold_style_key: "", MESSAGE_READING_WIDTH_PX: 960,
+    getComputedStyle: () => { style_reads++; return root.style; } });
+  vm.runInContext(discussion_source.match(/function read_fold_style\([\s\S]*?\n\}/)[0], context);
+  assert.equal(context.read_fold_style(), true);
+  css.set("--channel-topbar-height", "64px");
+  assert.equal(context.read_fold_style(), false);
+  css.set("--channel-reading-width", "740px");
+  assert.equal(context.read_fold_style(), true);
+  assert.equal(context.fold_reading, 740);
+  root.dataset.cardText = "large";
+  css.set("--card-text-scale", "1.125");
+  assert.equal(context.read_fold_style(), true);
+  assert.equal(context.fold_scale, 1.125);
+  root.dataset.theme = "channel-light";
+  assert.equal(context.read_fold_style(), true);
+  assert.equal(style_reads, 4);
+});
+
+test("system timezone reads are cached and Vue reacts on visibility without changing the preference", async () => {
+  let zone = "UTC", reads = 0;
+  const updates = [], events = new Map();
+  const document = { visibilityState: "visible", addEventListener: (name, listener) => events.set(name, listener) };
+  const context = vm.createContext({ document, Intl: { DateTimeFormat: function (_locale, options) {
+    if (options) return new Intl.DateTimeFormat(_locale, options);
+    reads++;
+    return { resolvedOptions: () => ({ timeZone: zone }) };
+  } } });
+  const runtime = readFileSync(new URL("../frontend/timezone-runtime.js", import.meta.url), "utf8");
+  const api = vm.runInContext(runtime.replace(/^export /gm, "") + "\n({ timezone_preference, display_timezone, system_timezone, set_timezone, on_timezone_change })", context);
+  const bridge_source = readFileSync(new URL("../frontend/timezone.js", import.meta.url), "utf8");
+  const bridge = vm.runInContext(bridge_source.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "")
+    + "\n({ display_timezone, timezone_preference })", vm.createContext({ ...vue_runtime, codiscuss_i18n: api }));
+  const shown_zone = computed(bridge.display_timezone);
+  const shown_updates = [];
+  const stop = watch(bridge.display_timezone, value => shown_updates.push(value));
+  api.on_timezone_change(value => updates.push(value));
+  assert.equal(api.display_timezone(), "UTC");
+  assert.equal(api.system_timezone(), "UTC");
+  assert.equal(shown_zone.value, "UTC");
+  assert.equal(reads, 1);
+  zone = "Asia/Tokyo";
+  document.visibilityState = "hidden";
+  events.get("visibilitychange")();
+  assert.equal(api.display_timezone(), "UTC");
+  assert.equal(shown_zone.value, "UTC");
+  assert.deepEqual(shown_updates, []);
+  document.visibilityState = "visible";
+  events.get("visibilitychange")();
+  await nextTick();
+  assert.equal(api.display_timezone(), "Asia/Tokyo");
+  assert.equal(shown_zone.value, "Asia/Tokyo");
+  assert.equal(bridge.timezone_preference.value, "");
+  assert.deepEqual(shown_updates, ["Asia/Tokyo"]);
+  assert.equal(reads, 2);
+  assert.deepEqual(updates, [""]);
+  api.set_timezone("Asia/Shanghai");
+  zone = "America/Los_Angeles";
+  events.get("visibilitychange")();
+  await nextTick();
+  assert.equal(api.display_timezone(), "Asia/Shanghai");
+  assert.equal(api.system_timezone(), "America/Los_Angeles");
+  assert.equal(shown_zone.value, "Asia/Shanghai");
+  assert.equal(bridge.timezone_preference.value, "Asia/Shanghai");
+  assert.deepEqual(shown_updates, ["Asia/Tokyo", "Asia/Shanghai"]);
+  assert.deepEqual(updates, ["", "Asia/Shanghai"]);
+  stop();
+});
+
+test("analytics live room dots distinguish running rooms from idle rooms", () => {
   const analytics = readFileSync(new URL("../frontend/AnalyticsPage.vue", import.meta.url), "utf8");
   const dot = analytics.split("\n").find(line => line.includes('class="analytics-live-dot"') && line.includes("room.running"));
   const render = new Function("Vue", compile(dot, { prefixIdentifiers: true }).code)(vue_runtime);
@@ -669,12 +1151,109 @@ test("a folder heading is stable across read sequences but changes with its name
   vm.runInContext(directory.match(/function folder_head\([\s\S]*?\n\}/)[0], context);
   const heading = (seq, { name = "项目", waiting = false, running = false } = {}) =>
     context.folder_head({ id: "folder", name, rooms: [{ id: "room", _read_seq: seq, running, waiting }] }, 0);
-  assert.equal(heading(1).key, heading(2).key);
-  assert.notEqual(heading(1).key, heading(2, { name: "新项目" }).key);
+  assert.deepEqual(heading(1).key, heading(2).key);
+  assert.notDeepEqual(heading(1).key, heading(2, { name: "新项目" }).key);
   assert.equal(heading(2, { waiting: true }).waiting, 1);
-  assert.notEqual(heading(1).key, heading(2, { waiting: true }).key);
+  assert.notDeepEqual(heading(1).key, heading(2, { waiting: true }).key);
   assert.equal(heading(2, { running: true }).lamp.kind, "running");
-  assert.notEqual(heading(1).key, heading(2, { running: true }).key);
+  assert.notDeepEqual(heading(1).key, heading(2, { running: true }).key);
+});
+
+test("a cached folder export menu uses the room membership at click time", () => {
+  const directory = readFileSync(new URL("../frontend/ChannelDirectory.vue", import.meta.url), "utf8");
+  const project_rooms = ref([{ id: "old", folder_id: "folder" }]);
+  const calls = [];
+  const context = vm.createContext({ project_rooms, view: { value: { backup_pending: false } }, act: (...args) => calls.push(args) });
+  vm.runInContext(directory.match(/function folder_export\([\s\S]*?\n\}/)[0], context);
+  const menu = context.folder_export({ id: "folder", name: "项目" });
+  assert.equal(menu.disabled, false);
+  project_rooms.value = [{ id: "new", folder_id: "folder" }, { id: "other", folder_id: "" }];
+  menu.onSelect();
+  assert.equal(calls[0][0], "backup_rooms");
+  assert.deepEqual(Array.from(calls[0][1].ids), ["new"]);
+});
+
+test("room row memo compares rendered fields and menu state rather than internal snapshot data", () => {
+  const source = readFileSync(new URL("../frontend/ChannelDirectory.vue", import.meta.url), "utf8");
+  const view = { value: { archive_pending: [], destroying: [], directory_pending: [] } };
+  const context = vm.createContext({
+    view, row_attention: room => room.lamp, share_link: room => room.link, is_unread: room => room.unread,
+    room_speech_at: room => room.latest_at, active_room_row: () => false, by_moss: () => false, moss_rooms: { value: new Set() },
+    unread_descendants: () => [], room_time: () => "now", archive_hint: () => "", can_rename: () => true,
+    renaming_id: { value: "" }, folder_menu_key: { value: [] },
+  });
+  vm.runInContext(source.match(/function room_memo_fields\([\s\S]*?\n\}/)[0], context);
+  const room = { id: "room", title: "项目", latest_id: 1 };
+  const key = context.room_memo_fields(room);
+  assert.deepEqual(context.room_memo_fields({ ...room, _read_seq: 3, latest_id: 2, hidden_metadata: [1, 2] }), key);
+  assert.notDeepEqual(context.room_memo_fields({ ...room, title: "新项目" }), key);
+  assert.notDeepEqual(context.room_memo_fields({ ...room, unread: true }), key);
+  assert.notDeepEqual(context.room_memo_fields({ ...room, lamp: { kind: "quota", label: "12:00" } }),
+    context.room_memo_fields({ ...room, lamp: { kind: "quota", label: "13:00" } }));
+  assert.notDeepEqual(context.room_memo_fields({ ...room, link: {} }), key);
+  view.value.directory_pending = ["pin:room"];
+  assert.notDeepEqual(context.room_memo_fields(room), key);
+});
+
+test("recommendation clock starts on arrival, stops on expiry and starts for a new countdown", async () => {
+  let now = 0, next_interval = 0, unmount;
+  const timers = new Map();
+  const room = ref({ free: { recommendations: [] } });
+  const context = vm.createContext({
+    room, ref, watch, stable_computed: computed, free: ref(true), view: { value: { access: { can_manage: true } } }, SCHEDULER_LABELS: {},
+    Date: { now: () => now }, onBeforeUnmount: callback => { unmount = callback; },
+    window: { setInterval: (tick, ms) => { assert.equal(ms, 1000); timers.set(++next_interval, tick); return next_interval; },
+      clearInterval: timer => timers.delete(timer) },
+  });
+  const start = discussion_source.indexOf("const recommendation_clock");
+  const rows = vm.runInContext(discussion_source.slice(start, discussion_source.indexOf("/** Adopt with the chosen timing", start)) + "\nrecommendations", context);
+  assert.equal(timers.size, 0);
+  room.value.free.recommendations = [{ status: "open", message_id: 1, expires_in: 2 }];
+  await nextTick();
+  assert.equal(timers.size, 1);
+  now = 1000;
+  timers.get(1)();
+  await nextTick();
+  assert.equal(rows.value.get(1).remaining, 1);
+  now = 2000;
+  timers.get(1)();
+  await nextTick();
+  assert.equal(rows.value.size, 0);
+  assert.equal(timers.size, 0, "expires even if the snapshot still says open");
+  room.value.free.recommendations = [{ status: "open", message_id: 2, expires_in: 3 }];
+  await nextTick();
+  assert.equal(timers.size, 1);
+  unmount();
+  assert.equal(timers.size, 0);
+});
+
+test("execution placement finds exact and preceding roots without binding to history not yet loaded", () => {
+  const context = vm.createContext({});
+  vm.runInContext(discussion_source.match(/function root_at_or_before\([\s\S]*?\n\}/)[0], context);
+  const roots = [10, 20, 40, 50];
+  for (const [after, expected] of [[5, undefined], [10, 10], [20, 20], [35, 20], [50, 50], [100, 50]]) {
+    assert.equal(context.root_at_or_before(roots, after), expected);
+  }
+  assert.equal(context.root_at_or_before([], 100), undefined);
+});
+
+test("live execution timeline updates at one second intervals only during work", async () => {
+  const timeline = readFileSync(new URL("../frontend/ExecutionTimeline.vue", import.meta.url), "utf8");
+  const start = timeline.indexOf("// Live bars grow");
+  const running = ref(false), now = ref(0);
+  let tick;
+  const context = vm.createContext({ watch, running, now, live_clock: 0, document: { hidden: false }, Date: { now: () => 2000 },
+    setInterval: (callback, ms) => { assert.equal(ms, 1000); tick = callback; return 1; },
+    clearInterval: () => { tick = null; } });
+  vm.runInContext(timeline.match(/const LIVE_CLOCK_MS = \d+;/)[0] + timeline.slice(start, timeline.indexOf("/** Drive replay", start)), context);
+  assert.equal(tick, null);
+  running.value = true;
+  await nextTick();
+  assert.equal(now.value, 2000);
+  assert.equal(typeof tick, "function");
+  running.value = false;
+  await nextTick();
+  assert.equal(tick, null);
 });
 
 /** Exercise shared attachment submission and draft lifetime without a live service. */
@@ -1225,6 +1804,8 @@ test("attachment cards carry one menu button whose menu offers saving to the clo
   const cloud_copies = new Map();
   const cloud_copied = new Set(), cloud_copy_failures = new Map();
   const context = vm.createContext({ state, SHARE: null, escape_html: text => String(text), cloud_copies, cloud_copied, cloud_copy_failures, check_cloud_copy() {},
+    can_open_local: () => false, is_local_open_blocked: () => false,
+    can_cloud_load_attachment: file => state.object_storage && !file.cleared_at && file.storage !== "object",
     cloud_previewable: file => /^(image|video|audio)\/|^application\/pdf$/.test(file.content_type || "") });
   vm.runInContext(source.slice(source.indexOf("const ATTACHMENT_ACTION_ICONS"), source.indexOf("// Attachments being copied to the cloud space")), context);
   const file = { id: "a".repeat(32), room_id: "one", file_name: "报告.pdf", content_type: "application/pdf" };
@@ -1232,7 +1813,7 @@ test("attachment cards carry one menu button whose menu offers saving to the clo
   assert.equal([...card.matchAll(/<button/g)].length, 1, "one button on the card, nothing else");
   assert.match(card, /data-attachment-more/);
   const items = (item) => [...context.attachment_menu_items(item)].map(([action]) => action);
-  assert.deepEqual(items(file), ["cloud", "download"]);
+  assert.deepEqual(items(file), ["cloud", "cloud-download", "download"]);
   assert.equal(context.attachment_menu_items(file)[0][1], "转存到云盘");
   assert.deepEqual(items({ ...file, cleared_at: "2026-11-27" }), ["download"]);
   assert.deepEqual(items({ ...file, storage: "object" }), ["cloud-preview", "cloud", "object-download"],
@@ -2965,6 +3546,42 @@ test("model discovery shares executable catalogs without leaking a late response
   assert.equal(f.context.launch_model_state("Codex-2").items[1].value, "second-model");
 });
 
+test("speed badges use the explicit or inherited acceleration of a local member", () => {
+  const { context } = theme_fixture();
+  context.window.discuss_backup = { adapter_profile };
+  const room = { id: "room", members: [{ name: "Codex", access: "runner" }] };
+  const read = (profile, selected = room, room_id = room.id) => context.participant_speed_tier("Codex", selected,
+    { room_id, participants: { Codex: { adapter: "codex_cli", ...profile } } });
+  const globals = { default_service_tier: "ultrafast" };
+  assert.equal(read({ ...globals, service_tier: "priority", actual_service_tier: "default", model_pending: "next" }), "priority");
+  assert.equal(read({ service_tier: "ultrafast", actual_service_tier: "priority" }), "ultrafast");
+  assert.equal(read({ ...globals, service_tier: "default" }), "");
+  assert.equal(read({ ...globals, service_tier: "" }), "ultrafast");
+  assert.equal(read({ ...globals, actual_service_tier: "default" }), "");
+  assert.equal(read({ actual_service_tier: "priority" }), "priority");
+  assert.equal(read({ ...globals, adapter: "claude" }), "");
+  assert.equal(read({ ...globals, adapter: "codex" }), "");
+  assert.equal(read(globals, { ...room, members: [{ name: "Codex", access: "manual" }] }), "");
+  assert.equal(read(globals, room, "other"), "");
+  assert.equal(read({}), "");
+});
+
+test("model pickers sort catalog and recommended IDs without moving the software default", () => {
+  const { context } = theme_fixture();
+  const api = { adapter: "api", base_url: "https://api.example.test/v1" };
+  const cli = { adapter: "codex_cli", model: "beta-2" };
+  const ids = ["gpt-10", "zeta", "GPT-2", "alpha"];
+  const catalog = { models: ids.map(id => ({ id })) };
+  const launch = { api_providers: { OpenAI: { base_url: api.base_url, models: ids } }, model_catalogs: {} };
+  const picked_ids = (name, profile) => Array.from(context.launch_model_state(name, launch, profile).items, item => item.value);
+  assert.deepEqual(picked_ids("OpenAI", api), ["alpha", "GPT-2", "gpt-10", "zeta"]);
+  launch.model_catalogs[context.model_catalog_key(api)] = catalog;
+  launch.model_catalogs[context.model_catalog_key(cli)] = catalog;
+  assert.deepEqual(picked_ids("OpenAI", api), ["alpha", "GPT-2", "gpt-10", "zeta"]);
+  assert.deepEqual(picked_ids("Codex", cli), ["__default__", "alpha", "beta-2", "GPT-2", "gpt-10", "zeta"]);
+  assert.deepEqual(catalog.models.map(model => model.id), ids);
+});
+
 test("model discovery keeps speed segments fixed while disabling unsupported tiers", () => {
   const { context } = theme_fixture();
   context.window.discuss_backup = { adapter_profile };
@@ -3276,28 +3893,54 @@ function history_fixture(records) {
   return { context, state, requests, load };
 }
 
-test("rooms not on screen stay cached while working or after they change", async () => {
-  const records = [{ id: 1, room: "working", text: "进行中" }, { id: 2, room: "idle", text: "旧消息" }, { id: 3, room: "open", text: "当前房间" }];
-  const fixture = history_fixture(records);
-  fixture.state.room = { id: "open" };
-  const cached = id => {
-    const history = fixture.context.cached_message_history(id);
-    return history ? Array.from(history.messages, message => message.id) : undefined;
+test("room pushes refresh only the directory or the named open room, and reopening shows cached history", async () => {
+  const fixture = update_fixture({ mock_refresh: false }), { context } = fixture;
+  const state = context.test_state, requests = [];
+  const open = { id: "open", revision: 7, latest_id: 1 }, other = { id: "other", revision: 1, latest_id: 2 };
+  let host_checkin = null, release_history, wait_history;
+  context.document.getElementById = () => ({ value: "", setAttribute() {} });
+  Object.assign(context, { history: { replaceState() {} }, render_room() {}, render_rooms() {}, select_tab() {},
+    schedule_earlier_prefetch() {}, render_messages: history => { state.messages = history.messages; } });
+  context.request_json = async path => {
+    const url = new URL(path, "http://test.local");
+    requests.push(url.pathname);
+    if (url.pathname === "/api/rooms") return { rooms: [{ ...open }, { ...other }] };
+    if (url.pathname === "/api/rooms/last") return {};
+    const room = url.pathname.startsWith("/api/rooms/open") ? open : other;
+    if (!url.pathname.endsWith("/messages")) return { ...room, experts: {}, free: { host_checkin: room === open ? host_checkin : null } };
+    if (room === open && wait_history) await wait_history;
+    const latest = room.latest_id, after = Number(url.searchParams.get("after"));
+    return { messages: latest > after ? [{ id: latest, text: String(latest) }] : [], has_earlier: false };
   };
-  const directory = (idle_latest, revision = 1) => [{ id: "working", latest_id: 1, running: true }, { id: "idle", latest_id: idle_latest, running: false, revision }, { id: "open", latest_id: 3, running: true }];
+  state.rooms = [{ ...open }, { ...other }];
+  await context.select_room("open");
+  requests.length = 0;
+  context.start_live_updates({ refresh: false });
+  const push = async (change, expected) => {
+    fixture.sources[0].emit("change", change);
+    await fixture.run(100);
+    assert.deepEqual(requests.splice(0), expected);
+  };
+  Object.assign(other, { latest_id: 3, revision: 2, running: true, owner_read_until: 2 });
+  await push({ rooms: ["other"] }, ["/api/rooms"]);
+  assert.equal(state.rooms[1].owner_read_until, 2);
+  assert.equal(state.rooms[1].running, true);
+  await push({ directory: true }, ["/api/rooms"]);
+  host_checkin = { interval: 300 };
+  await push({ rooms: ["open"] }, ["/api/rooms", "/api/rooms/open", "/api/rooms/open/messages"]);
+  assert.equal(state.room.free.host_checkin, host_checkin);
 
-  await fixture.context.sync_background_rooms(directory(2));
-  assert.deepEqual(cached("working"), [1]);
-  assert.equal(vm.runInContext("room_views.has('working')", fixture.context), true);
-  assert.equal(cached("idle"), undefined, "a room idle since the page opened is not read");
-  assert.equal(cached("open"), undefined, "the open room is read by the page itself");
-
-  records.push({ id: 4, room: "idle", text: "新消息" });
-  await fixture.context.sync_background_rooms(directory(4));
-  assert.deepEqual(cached("idle"), [2, 4]);
-  const previous = vm.runInContext("room_views.get('idle')", fixture.context);
-  await fixture.context.sync_background_rooms(directory(4, 2));
-  assert.notEqual(vm.runInContext("room_views.get('idle')", fixture.context), previous, 'a late metadata report refreshes an idle room');
+  await context.select_room("other");
+  requests.length = 0;
+  open.latest_id = 4;
+  wait_history = new Promise(resolve => { release_history = resolve; });
+  const reopened = context.select_room("open");
+  assert.equal(state.messages.at(-1)?.id, 1);
+  assert.equal(state.messages_loading, false);
+  release_history();
+  await reopened;
+  assert.deepEqual(requests, ["/api/rooms/last", "/api/rooms", "/api/rooms/open", "/api/rooms/open/messages"]);
+  assert.equal(state.messages.at(-1)?.id, 4);
 });
 
 /** Hold real controller requests so UI state can be inspected before server replies. */
@@ -4589,7 +5232,10 @@ test("legacy stages confirm deployment immediately and recover previews and menu
   const state = vm.runInNewContext(component.slice(start, stop) + component.slice(menu_start, menu_stop)
     + component.slice(tab_start, tab_stop)
     + "\n({open_file,file_menu})", {
-    t, bridge, file_preview, legacy_stage_entry, resolve_staged_entry, props: { roomId: "room", message: { id: 42 } },
+    t, bridge, file_preview, direct_stage_preview, legacy_stage_entry, resolve_staged_entry,
+    write_tab_loading() {},
+    open_tree_preview_tab: (_bridge, target, room_id, delivered) => actions.push(["tree", target === popup, room_id, delivered.stage.stage_id]),
+    props: { roomId: "room", message: { id: 42 } },
     directories: { value: ["main", "extra"] }, local_open: { value: true }, deployable: () => true,
     window: { open: () => { actions.push(["opening"]); return popup; } },
     open_local: (entry, action) => actions.push([action, entry.root, entry.path]),
@@ -4628,6 +5274,15 @@ test("legacy stages confirm deployment immediately and recover previews and menu
     assert.match(notifications.at(-1)[1], /目录已不存在.*重新登记/);
   }
   assert.equal(opened.length, 1);
+  bridge.uses_direct_project_preview = () => true;
+  bridge.local_request = () => assert.fail("direct stages must not resolve through the computer API");
+  const history = { name: "历史交付", html_kind: "multi", stage: { stage_id: "historical", legacy_entry: false } };
+  await state.open_file(history);
+  assert.equal(opened.at(-1)[0], "");
+  assert.equal(opened.at(-1)[3].stage.stage_id, "historical");
+  assert.equal(opened.at(-1)[3].stage_only, true);
+  await state.file_menu(history).flat().find(item => item.label === "在新标签页打开").onSelect();
+  assert.deepEqual(actions.at(-1), ["tree", true, "room", "historical"]);
 });
 
 test("site deployment forwards set, keep and clear password choices without storing the secret in dialog state", async t => {
@@ -4707,13 +5362,20 @@ test("multi-file HTML preview keeps download disabled with a reason", async () =
 test("the file preview download uses the displayed address and never opens it when signing fails", async () => {
   const source = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
   const start = source.indexOf("async function download_current_file()"), end = source.indexOf('// "转存到云盘" in the head', start);
+  const menus = source.slice(source.indexOf("const desktop_more_menu ="), source.indexOf("/**\n * Check whether this computer"));
   const file = { file_name: "big.pdf", url: "/original" };
   const resolved_url = "https://cloud.example/preview";
   const saved = [], notices = [];
   let fail = false;
-  const download = vm.runInNewContext(source.slice(start, end) + "download_current_file", {
-    tab: { value: { attachment: file, resolved_url, loaded_via_cloud: false } }, download_block: { value: "" },
+  const closed = Object.fromEntries(["can_scale", "showing_source", "can_read", "local_open", "expiry", "can_edit",
+    "can_open_html", "can_render", "narrow"].map(key => [key, ref(false)]));
+  const { download_current_file: download, desktop_more_menu, file_menu } = vm.runInNewContext(
+    source.slice(start, end) + menus + "({ download_current_file, desktop_more_menu, file_menu })", {
+    ...closed, cloud_block: ref(null),
+    computed, t, tab: { value: { attachment: file, resolved_url, loaded_via_cloud: false } }, download_block: { value: "" },
     bridge: {
+      can_cloud_load_attachment: candidate => candidate === file,
+      download_attachment_via_cloud: async candidate => { assert.equal(candidate, file); saved.push("explicit-cloud"); },
       attachment_preview_download_url: async (attachment, url) => {
         assert.equal(attachment, file);
         assert.equal(url, resolved_url);
@@ -4727,30 +5389,221 @@ test("the file preview download uses the displayed address and never opens it wh
   await download();
   fail = true;
   await download();
-  assert.deepEqual(saved, ["https://cloud.example/download"]);
+  const action = menu => menu.value.flat().find(item => item.label === "通过云盘下载");
+  assert.equal(action(desktop_more_menu), action(file_menu));
+  await action(desktop_more_menu).onSelect();
+  assert.deepEqual(saved, ["https://cloud.example/download", "explicit-cloud"]);
   assert.deepEqual(notices, [["error", "cannot sign"]]);
 });
 
-test("a slow image aborts the original, and keeps the old thumbnail hidden on failure and retry", async () => {
+test("preview loading keeps one skeleton and uses an inline icon for cloud mode", () => {
+  const source = readFileSync(new URL("../frontend/PreviewLoading.vue", import.meta.url), "utf8");
+  const template = source.split("<template>")[1].split("</template>")[0];
+  const render = new Function("Vue", compile(template, { prefixIdentifiers: true }).code)({ ...vue_runtime, renderSlot: () => null });
+  const props = { compact: false, progress: 0, label: "waiting", $slots: {} };
+  const normal = render({ ...props, cloud: false }, []);
+  const cloud = render({ ...props, cloud: true }, []);
+  assert.equal(normal.children[0].props.class, "preview-loading-page");
+  assert.equal(cloud.children[0].props.class, normal.children[0].props.class);
+  assert.equal(cloud.children[0].children.length, normal.children[0].children.length);
+  assert.match(cloud.props.class, /is-cloud/);
+  assert.equal(cloud.children[1].children[0].type, "svg");
+});
+
+
+/** Run the browser-independent strip with a fake frame clock and event delivery. */
+function filmstrip_harness(motion = "on") {
   const source = readFileSync(new URL("../frontend/image-viewer.js", import.meta.url), "utf8");
-  const start = source.indexOf("function open_image_viewer("), end = source.indexOf("export { Viewer }", start);
+  const start = source.indexOf("const STEP_IDLE_MS"), end = source.indexOf("// Attachment previews", start);
+  const frames = new Map(), events = new Map(), selected = [], nodes = [];
+  let next = 0, time = 0, index = 0, resized;
+  const node = () => {
+    const element = {
+      clientWidth: 376, clientHeight: 600, children: [], classList: { add() {}, remove() {}, toggle() {} },
+      style: { setProperty(name, value) { this[name] = value; }, removeProperty(name) { delete this[name]; } }, matches: () => false, setAttribute() {}, addEventListener() {},
+      append(...items) { this.children.push(...items); },
+      remove() { this.removed = true; },
+      getBoundingClientRect: () => ({ left: 0, top: 0 }),
+      contains(other) { return this === other || this.children.some(child => child.contains(other)); },
+    };
+    nodes.push(element);
+    return element;
+  };
+  const host = node(), canvas = node();
+  host.append(canvas);
+  const viewer = { canvas, image: Object.assign(node(), { naturalWidth: 500, cloneNode: node }), viewed: true,
+    toolbar: { offsetHeight: 50, offsetTop: 530 }, title: { offsetHeight: 0, offsetTop: 0 },
+    initialImageData: { top: 100, height: 320 } };
+  const strip = vm.runInNewContext(source.slice(start, end).replace("export function image_strip", "function image_strip") + "image_strip", {
+    document: { createElement: node, documentElement: { dataset: { motion } } },
+    window: { addEventListener: (type, fn) => events.set(type, fn) },
+    AbortController, MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { constructor(fn) { resized = fn; } observe() {} disconnect() {} },
+    matchMedia: () => ({ matches: true }), centered: () => true,
+    t: value => value, setTimeout: () => 0, clearTimeout() {},
+    requestAnimationFrame(fn) { frames.set(++next, fn); return next; },
+    cancelAnimationFrame(id) { frames.delete(id); },
+  });
+  const instance = strip(host, { viewer: () => viewer, keyboard: () => true,
+    gallery: () => ({ group: "album", index, count: 4 }), preview: number => `/image-${number}.png`,
+    select(number) { index = number; selected.push(number); },
+  });
+  const advance = (steps = 1) => {
+    for (let step = 0; step < steps; step++) {
+      const active = [...frames.values()];
+      frames.clear();
+      time += 16;
+      for (const fn of active) fn(time);
+    }
+  };
+  const key = (key, target) => events.get("keydown")({ key, target, preventDefault() {}, stopImmediatePropagation() {} });
+  const touch = (type, x, y, id = 1) => events.get(type)({
+    type, target: canvas, pointerType: "touch", pointerId: id, clientX: x, clientY: y, timeStamp: time,
+  });
+  return { host, selected, advance, key, touch, instance, strip: host.children[1], frames, viewer, resize: () => resized() };
+}
+
+test("image strip reserves the visible picture controls when aligning the arrows", () => {
+  const { host, viewer, instance, resize } = filmstrip_harness();
+  assert.equal(host.style["--filmstrip-bottom"], "70px");
+  viewer.title = { offsetHeight: 20, offsetTop: 500 };
+  instance.ready();
+  assert.equal(host.style["--filmstrip-bottom"], "100px");
+  viewer.canvas.clientHeight = 460;
+  viewer.title.offsetTop = 375;
+  viewer.toolbar.offsetTop = 396;
+  resize();
+  assert.equal(host.style["--filmstrip-bottom"], "85px");
+});
+
+test("the shared image strip follows a drag, preserves position when retargeted, and snaps without wrapping", () => {
+  const { host, selected, advance, key, touch, strip } = filmstrip_harness();
+  touch("pointerdown", 300, 100);
+  advance(2);
+  touch("pointermove", 135, 100);
+  advance(6);
+  assert.equal(strip.hidden, false);
+  assert.deepEqual(selected, [], "dragging exposes the neighbor before selecting it");
+  const outgoing = strip.children.find(pane => pane.className.includes("snapshot"));
+  const first = outgoing.style.transform;
+  assert.match(first, /translate3d\(-[1-9]/);
+  touch("pointerup", 135, 100);
+  advance();
+  key("ArrowRight");
+  key("ArrowRight");
+  assert.notEqual(outgoing.style.transform, first);
+  assert.deepEqual(selected, [], "retargeting does not perform intermediate tab replacements");
+  advance(100);
+  assert.deepEqual(selected, [3]);
+  assert.equal(host.children[3].hidden, true);
+  key("ArrowRight");
+  advance(100);
+  assert.deepEqual(selected, [3]);
+});
+
+test("the site motion switch selects immediately and leaves split-pane controls alone", () => {
+  const { host, selected, key, strip, frames } = filmstrip_harness("off");
+  assert.equal(host.children[2].hidden, true);
+  key("ArrowRight", { closest: selector => selector.includes("[role=separator]") });
+  assert.deepEqual(selected, []);
+  key("ArrowRight");
+  assert.deepEqual(selected, [1]);
+  assert.equal(frames.size, 0);
+  assert.equal(strip.hidden, true);
+});
+
+test("reopening an active answer-card image keeps its loaded directory and can still step", async () => {
+  const source = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
+  const start = source.indexOf("const image_entries"), end = source.indexOf("async function preview_neighbor", start);
+  const path = "pics/a.gif";
+  const gallery = { entries: [{ path, kind: "file" }, { path: "pics/b.svg", kind: "file" }], next: null };
+  const active_id = ref("r\n0\n" + path), open = ref(true);
+  const tabs = ref([{ id: active_id.value, room_id: "r", root: 0, path, gallery }]);
+  const tab = computed(() => tabs.value.find(item => item.id === active_id.value));
+  const previous = tab.value.gallery;
+  const { open_file, select_image } = vm.runInNewContext(source.slice(start, end) + "({ open_file, select_image })", {
+    reactive, watch, open, active_id, tabs, tab, media_of: () => "image", view: { value: { room: { id: "r" } } },
+    check_speech() {}, remember_scroll() {}, load() {}, stop_attachment_read() {}, release_media() {},
+  });
+  open_file(path, "", 0, { room_id: "r" });
+  await nextTick();
+  assert.equal(tab.value.gallery, previous);
+  assert.equal(tabs.value.length, 1);
+  select_image(1);
+  assert.equal(tab.value.path, "pics/b.svg");
+  assert.equal(tabs.value.length, 1);
+});
+
+test("project image gallery scans to a directly opened file and fetches the next page when stepping near the end", async () => {
+  const source = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
+  const constants = source.slice(source.indexOf("const image_entries"), source.indexOf("const GALLERY_PREVIEW_LIMIT"));
+  const program = source.slice(source.indexOf("async function extend_gallery"), source.indexOf("function select_image"));
+  const offsets = [];
+  const entry = (path, kind = "file") => ({ path, kind });
+  const pages = [
+    { entries: [entry("pics/a.gif"), entry("pics/sub", "directory")], next_offset: 2 },
+    { entries: [entry("pics/b.svg"), entry("pics/c.ico"), entry("pics/d.avif")], next_offset: 5 },
+    { entries: [entry("pics/e.bmp"), entry("pics/notes.txt")], next_offset: null },
+  ].map(page => ({ kind: "directory", ...page }));
+  const gallery = { folder: "pics", entries: [], next: 0 };
+  const item = { path: "pics/b.svg", root: 2, room_id: "r", gallery };
+  const read = vm.runInNewContext(constants + program + "extend_gallery", {
+    open: { value: true }, tab: { value: item }, media_of: path => /\.(gif|svg|ico|avif|bmp)$/.test(path) ? "image" : "",
+    bridge: { read_room_files(room, folder, offset, _query, root) {
+      assert.deepEqual([room, folder, root], ["r", "pics", 2]);
+      offsets.push(offset);
+      return pages.shift();
+    } },
+  });
+  await read(item);
+  assert.deepEqual(offsets, [0, 2]);
+  assert.deepEqual(gallery.entries.map(file => file.path), ["pics/a.gif", "pics/b.svg", "pics/c.ico", "pics/d.avif"]);
+  item.path = "pics/c.ico";
+  await read(item);
+  assert.deepEqual(offsets, [0, 2, 5]);
+  assert.equal(gallery.entries.at(-1).path, "pics/e.bmp");
+  assert.equal(gallery.next, null);
+});
+
+test("a slow image switches the thumbnail capsule in place and hides the old image on failure and retry", async () => {
+  const source = readFileSync(new URL("../frontend/image-viewer.js", import.meta.url), "utf8");
+  const start = source.indexOf("function bounded("), gallery = source.indexOf("// A local placeholder", start);
+  const sizing = source.indexOf("// Attachment previews", gallery), end = source.indexOf("export { Viewer }", sizing);
   const node = () => ({ style: {}, events: {}, append() {}, setAttribute() {}, getAttribute() { return ""; }, removeEventListener() {}, classList: { remove() {}, add() {} },
     addEventListener(type, fn) { this.events[type] = fn; } });
   const events = {}, timers = new Map(), preloads = [];
   const saved = [], notices = [];
-  let viewer, rendered, serial = 0, cloud_reads = 0, save_tool, sign_failure = false;
-  const open = vm.runInNewContext(source.slice(start, end) + "open_image_viewer", {
-    EMPTY_IMAGE: "data:image/gif,", IMAGE_ZOOM: {}, STEP_IDLE_MS: 2000,
+  let viewer, rendered, serial = 0, cloud_reads = 0, save_tool, sign_failure = false, strip_preview;
+  const open = vm.runInNewContext((source.slice(start, gallery) + source.slice(sizing, end)).replace("export function open_image_viewer", "function open_image_viewer") + "open_image_viewer", {
+    IMAGE_ZOOM: {}, EMPTY_IMAGE: "data:image/svg+xml,empty", ATTACHMENT_PREFETCH_LIMIT: 2 * 1024 * 1024,
+    image_strip: (_host, options) => {
+      strip_preview = options.preview;
+      events.keydown = event => options.select(options.gallery().index + (event.key === "ArrowRight" ? 1 : -1));
+      return { ready() {}, destroy() { delete events.keydown; } };
+    },
     document: { createElement: tag => tag === "a" ? { click() { saved.push(this.href); } } : node(),
       addEventListener: (type, fn) => { events[type] = fn; }, removeEventListener() {} },
     AbortController, Image: class { constructor() { preloads.push(this); } },
     window: node(), location: { href: "https://site.example/" }, URL,
     Viewer: class {
-      constructor(image, options) { Object.assign(this, { source: image, options, viewer: node() }); viewer = this; }
+      constructor(image, options) {
+        Object.assign(this, { source: image, options: { initialCoverage: 0.9, ...options }, viewer: node(),
+          viewerData: { width: 2560, height: 1271 } });
+        viewer = this;
+      }
       show() { this.options.shown(); }
       update() {}
       view() { this.image = { ...node(), src: this.source.src }; this.viewed = false; }
-      finish() { this.viewed = true; this.options.viewed(); }
+      finish() {
+        this.initialImageData = { width: 720, height: 360, naturalWidth: 720, naturalHeight: 360, ratio: 1,
+          oldRatio: 1, x: 920, y: 420, left: 920, top: 420, rotate: 0 };
+        this.reset();
+        this.viewed = true;
+        this.options.viewed();
+      }
+      reset() { this.imageData = { ...this.initialImageData }; this.renderImage(); }
+      renderImage() { this.image.style.width = this.imageData.width; }
+      moveTo(x, y) { Object.assign(this.imageData, { x, y, left: x, top: y }); }
       destroy() {}
     },
     Fragment: "fragment", PreviewLoading: "skeleton", h: (tag, props, children) => ({ tag, props, children }),
@@ -4759,7 +5612,7 @@ test("a slow image aborts the original, and keeps the old thumbnail hidden on fa
     clearTimeout: id => timers.delete(id),
   });
   const hint = () => [...timers.values()].find(timer => timer.ms === 5000);
-  const files = [{ file_name: "first.png" }, { file_name: "second.png" }];
+  const files = [{ file_name: "first.png" }, { file_name: "second.gif", size: 1024 }];
   const cloud = {
     block: () => null, can_load: () => true, hint_ms: 5000,
     load: () => { cloud_reads++; return "https://cloud.example/switched"; },
@@ -4770,7 +5623,11 @@ test("a slow image aborts the original, and keeps the old thumbnail hidden on fa
     },
     notify: (level, message) => notices.push([level, message]),
   };
-  open(files, 0, file => `https://cloud.example/${file.file_name}`, () => "", cloud);
+  let neighbor_options;
+  open(files, 0, (file, options) => {
+    if (file === files[1]) neighbor_options = options;
+    return `https://cloud.example/${file.file_name}`;
+  }, () => "", cloud);
   await Promise.resolve();
   assert.equal(cloud_reads, 0);
   viewer.finish();
@@ -4780,13 +5637,68 @@ test("a slow image aborts the original, and keeps the old thumbnail hidden on fa
   await save_tool();
   assert.deepEqual(saved, ["https://cloud.example/download"]);
   assert.deepEqual(notices, [["error", "cannot sign"]]);
+  const prefetch_signal = new AbortController().signal;
+  assert.equal(await strip_preview(1, prefetch_signal), "https://cloud.example/second.gif");
+  assert.equal(neighbor_options.signal, prefetch_signal);
+  assert.equal(neighbor_options.takeover, false, "filmstrip prefetch leaves the card read in charge");
   viewer.options.hidden();
+
+  const external_address = "https://cloud.example/early";
+  const external_cloud = { ...cloud, is_external: url => url === external_address };
+  for (const thumbnail of ["", "https://site.example/thumb"]) {
+    const compact = Boolean(thumbnail);
+    open(files, 0, () => external_address, () => thumbnail, external_cloud);
+    assert.ok(hint());
+    if (compact) viewer.finish();
+    await Promise.resolve();
+    assert.equal(hint(), undefined, "a cloud address cancels the fallback before the original loads");
+    assert.equal(rendered.tag, "skeleton");
+    assert.equal(rendered.props.cloud, true);
+    assert.equal(rendered.props.compact, compact);
+    assert.equal(cloud_reads, 0, "no second cloud read is needed");
+    if (compact) {
+      assert.equal(viewer.image.src, thumbnail);
+      assert.equal(preloads.at(-1).src, external_address);
+      preloads.at(-1).onload();
+      Object.assign(viewer.image, { naturalWidth: 3840, naturalHeight: 1920 });
+      viewer.image.events.load();
+    } else {
+      viewer.finish();
+    }
+    assert.equal(viewer.image.src, external_address);
+    assert.equal(rendered, null);
+    viewer.options.hidden();
+  }
+
+  for (const thumbnail of ["", "https://site.example/thumb"]) {
+    const { promise, resolve } = Promise.withResolvers();
+    open(files, 0, (_file, { on_cloud }) => {
+      assert.ok(hint(), "the fallback was scheduled before the source reported cloud");
+      on_cloud();
+      assert.equal(hint(), undefined);
+      assert.equal(rendered.props.cloud, true, "cloud state is rendered synchronously, before the copy resolves");
+      return promise;
+    }, () => thumbnail, external_cloud);
+    if (thumbnail) viewer.finish();
+    assert.equal(rendered.tag, "skeleton");
+    assert.equal(rendered.props.cloud, true);
+    assert.equal(rendered.props.compact, Boolean(thumbnail));
+    hint()?.fn();
+    assert.equal(cloud_reads, 0, "waiting past the deadline does not start a second cloud read");
+    resolve(external_address);
+    await Promise.resolve();
+    viewer.options.hidden();
+  }
 
   let original_signal;
   open(files, 0, (_file, { signal }) => { original_signal = signal; return "https://site.example/original"; }, () => "https://site.example/thumb", cloud);
   viewer.finish();
   await Promise.resolve();
   assert.equal(viewer.image.src, "https://site.example/thumb");
+  assert.equal(viewer.image.style.width, 2160, "a capped desktop preview already takes up the original's expected space");
+  assert.equal(rendered.props.class, "viewer-original-status");
+  assert.equal(rendered.props.label, "正在加载原图…");
+  assert.equal(rendered.props.cloud, false);
   const first_preload = preloads.at(-1);
   assert.equal(first_preload.src, "https://site.example/original");
   assert.equal(cloud_reads, 0);
@@ -4798,6 +5710,9 @@ test("a slow image aborts the original, and keeps the old thumbnail hidden on fa
   const replacement = preloads.at(-1);
   assert.equal(replacement.src, "https://cloud.example/switched");
   assert.equal(cloud_reads, 1);
+  assert.equal(rendered.props.class, "viewer-original-status");
+  assert.equal(rendered.props.label, "正在通过云盘加速加载原图…");
+  assert.equal(rendered.props.cloud, true);
   replacement.onerror();
   assert.equal(rendered.props.class, "viewer-failed");
   assert.equal(viewer.image.style.visibility, "hidden");
@@ -4821,9 +5736,33 @@ test("a slow image aborts the original, and keeps the old thumbnail hidden on fa
   const current = preloads.at(-1);
   current.onload();
   assert.equal(viewer.image.src, "https://site.example/original");
+  Object.assign(viewer.image, { naturalWidth: 3840, naturalHeight: 1920 });
   viewer.image.events.load();
+  assert.equal(viewer.image.style.width, 2160, "an untouched view does not jump when the original replaces the preview");
+  assert.equal(viewer.imageData.naturalWidth, 3840);
+  assert.equal(viewer.imageData.ratio, 2160 / 3840);
+  assert.equal(rendered, null);
   assert.equal(viewer.image.style.visibility, "");
   assert.equal(hint(), undefined);
+  viewer.options.hidden();
+
+  open(files, 0, () => "https://site.example/original", () => "https://site.example/thumb", cloud);
+  viewer.finish();
+  await Promise.resolve();
+  Object.assign(viewer.imageData, { width: 3000, height: 1500, x: -300, y: -200, rotate: 180, ratio: 3000 / 720, oldRatio: 3 });
+  preloads.at(-1).onload();
+  Object.assign(viewer.image, { naturalWidth: 3840, naturalHeight: 1920 });
+  viewer.image.events.load();
+  assert.equal(viewer.image.style.width, 3000);
+  assert.equal(viewer.imageData.x, -300);
+  assert.equal(viewer.imageData.y, -200);
+  assert.equal(viewer.imageData.rotate, 180);
+  assert.equal(viewer.imageData.ratio, 3000 / 3840);
+  assert.equal(viewer.imageData.oldRatio, 2160 / 3840);
+  viewer.reset();
+  assert.equal(viewer.image.style.width, 2160);
+  assert.equal(viewer.imageData.naturalWidth, 3840);
+  assert.equal(viewer.imageData.rotate, 0);
   viewer.options.hidden();
 });
 
@@ -4839,9 +5778,9 @@ test("file preview waits for the renderer and switches once, never during a sile
   vm.runInNewContext(component.slice(start, end), {
     tab, active_id, preview_visible, office_kind, ref, computed, watch, source: ref(false), media_kind: ref(""), format: ref("text"),
     can_cloud_load_tab: ref(true), t, bridge: { cloud_load_hint_ms: 5000, notify: (...args) => notices.push(args) },
-    load: (item, { via_cloud, announce_cloud }) => {
+    load: (item, { via_cloud }) => {
       calls.push([item.id, via_cloud]);
-      Object.assign(item, { request: item.request + 1, loaded_via_cloud: true, announce_cloud, loading: false, preview_status: "loading" });
+      Object.assign(item, { request: item.request + 1, loaded_via_cloud: true, loading: false, preview_status: "loading" });
     },
     setTimeout: (fn, ms) => { assert.equal(ms, 5000); timer = fn; return fn; },
     clearTimeout: fn => { if (timer === fn) timer = null; },
@@ -4864,7 +5803,7 @@ test("file preview waits for the renderer and switches once, never during a sile
   assert.equal(notices.length, 0, "a cloud address is not a successfully rendered document");
   items[1].preview_status = "ready";
   await nextTick();
-  assert.equal(notices.length, 1);
+  assert.equal(notices.length, 0, "finishing the preview does not emit an after-the-fact notice");
 });
 
 test("switching or collapsing attachment tabs aborts original reads and refreshes their cancelled ranges", () => {

@@ -5,7 +5,8 @@
  */
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -13,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { cli_delivery } from './cli.mjs';
 import { daemon_chat, daemon_link } from './codex_daemon.mjs';
 import { BackgroundTasks, background_state, CALL_TIMEOUT_MS, edge_entries, launch_directory, log_entries, marked, model_entry, json_line, newest_record, not_sent,
-  page_sessions, preview_messages, project_directory, prompt_text, prompt_title, query_catalog, remove_session_files, same_path, shell_written_paths, typed_prompt } from './common.mjs';
+  page_sessions, preview_messages, project_directory, prompt_text, prompt_title, query_catalog, remove_session_files, same_path, shell_written_paths, tree_killable, typed_prompt } from './common.mjs';
 import { adapter_capabilities } from './profiles.mjs';
 
 /** Codex exec may linger after its final event; the finished turn is already saved, so stop it to free the session. */
@@ -114,21 +115,25 @@ export function codex_permissions(config, task, platform = process.platform) {
 }
 
 /** Read effective Codex config through its local CLI; no thread or model is started. */
+/** End a private process and release inherited pipe handles without touching retained background work. */
+function drain_codex_process(child) {
+  if (child.lingers?.()) return;
+  if (child.exitCode == null && child.signalCode == null) child.kill();
+  for (const stream of [child.stdin, child.stdout, child.stderr]) stream.destroy();
+}
+
 function read_codex_config(config, task, permissions, spawn_process) {
   return new Promise((resolve_config, reject) => {
-    const child = spawn_process(config.executable, ['app-server', ...permissions.args], {
+    const child = tree_killable(spawn_process(config.executable, ['app-server', ...permissions.args], {
       cwd: launch_directory(config, task), windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    task.on_process(child);
+    }));
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     let settled = false;
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer); lines.close();
-      const complete = () => error ? reject(not_sent(error)) : resolve_config(value);
-      if (child.exitCode !== null || child.signalCode !== null) complete();
-      else { child.once('close', complete); child.kill(); }
+      clearTimeout(timer); lines.close(); drain_codex_process(child);
+      if (error) reject(not_sent(error)); else resolve_config(value);
     };
     const timer = setTimeout(() => finish(new Error('Codex 权限配置检查超时，未交付讨论任务')), CALL_TIMEOUT_MS);
     const send = (id, method, params) => child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
@@ -136,6 +141,8 @@ function read_codex_config(config, task, permissions, spawn_process) {
     child.once('close', () => finish(new Error('Codex 无法读取权限配置，请使用支持 permission profiles 的 CLI')));
     child.stdin.on('error', error => finish(error));
     child.stderr.resume();
+    try { task.on_process(child); }
+    catch (error) { finish(error); return; }
     lines.on('line', line => {
       let response;
       try { response = JSON.parse(line); } catch { return; }
@@ -238,8 +245,10 @@ function lifecycle(state, event, task, bind) {
     }
     else state.finish_timer = setTimeout(() => {
       state.finished = true;
-      task.on_trace?.('kill_after_completed');
-      state.child.kill();
+      if (!state.child.lingers?.()) {
+        task.on_trace?.('kill_after_completed');
+        drain_codex_process(state.child);
+      }
     }, CLI_EXIT_GRACE_MS);
   }
   if (event.type === 'turn.failed') { state.error = event.error?.message || 'Codex CLI 执行失败'; state.failure_info = event.error; }
@@ -267,15 +276,18 @@ const events = {
     if (event.type === 'turn.started') return 'thinking';
     const kind = event.item?.type;
     if (event.type === 'item.started') {
-      return { command_execution: 'command', file_change: 'editing', mcp_tool_call: 'tool', web_search: 'tool', reasoning: 'thinking' }[kind] || '';
+      return { command_execution: 'command', file_change: 'editing', mcp_tool_call: 'tool', web_search: 'tool', image_generation: 'tool', reasoning: 'thinking' }[kind] || '';
     }
     if (event.type === 'item.completed') return kind === 'agent_message' ? 'writing' : 'thinking';
     return '';
   },
   tool(event) {
     if (event.type !== 'item.started') return '';
-    return event.item?.type === 'mcp_tool_call' ? String(event.item.tool || '') : event.item?.type === 'web_search' ? 'web_search' : '';
+    const kind = event.item?.type;
+    if (kind === 'image_generation') return 'image_gen';
+    return kind === 'mcp_tool_call' ? String(event.item.tool || '') : kind === 'web_search' ? 'web_search' : '';
   },
+  call(event) { return event.type === 'item.started' && event.item?.type === 'image_generation' ? String(event.item.id || '') : ''; },
   note(event) { return event.type === 'item.completed' && event.item?.type === 'agent_message' ? String(event.item.text || '').trim() : ''; },
   edits(event) {
     if (event.type !== 'item.completed') return [];
@@ -299,6 +311,11 @@ function codex_detail(event) {
   const done = event.type === 'item.completed';
   const state = !done ? 'running' : item.status === 'failed' || (item.exit_code != null && item.exit_code !== 0) ? 'failed' : 'done';
   const id = `item-${item.id}`;
+  if (item.type === 'image_generation') {
+    const { saved_path, revised_prompt, transparent_background, generation_id, failure } = item;
+    return [{ id, kind: 'tool', title: 'image_gen', state: done && failure ? 'failed' : state,
+      body: done ? JSON.stringify({ saved_path, revised_prompt, transparent_background, generation_id, failure }, null, 2) : undefined }];
+  }
   if (item.type === 'agent_message' && done) return [{ id, kind: 'message', body: String(item.text || '') }];
   if (item.type === 'reasoning' && item.text) return [{ id, kind: 'thinking', body: String(item.text) }];
   if (item.type === 'command_execution') {
@@ -313,12 +330,28 @@ function codex_detail(event) {
   return [];
 }
 
+const session_paths = new Map();
+
+/** Where Codex saves generated images for this installation. */
+function readonly_artifact_directories() {
+  return [resolve(process.env.CODEX_HOME || join(homedir(), '.codex'), 'generated_images')];
+}
+
 /** Where Codex keeps one thread's rollout, or '' when this machine has none by that ID; shared by the App adapter. */
 export function session_path(session_id, env = process.env, home = homedir()) {
   const sessions = join(env.CODEX_HOME || join(home, '.codex'), 'sessions');
+  const key = JSON.stringify([sessions, session_id]);
+  const cached = session_paths.get(key);
+  if (cached) {
+    try { if (statSync(cached).isFile()) return cached; } catch { /* Deleted or moved since discovery. */ }
+    session_paths.delete(key);
+  }
   if (!existsSync(sessions)) return '';
   const found = readdirSync(sessions, { recursive: true }).map(String).find(path => path.endsWith(`-${session_id}.jsonl`));
-  return found ? join(sessions, found) : '';
+  if (!found) return '';
+  const file = join(sessions, found);
+  session_paths.set(key, file);
+  return file;
 }
 
 /**
@@ -414,13 +447,13 @@ function codex_turns(file, markers) {
 /** Ask Codex's app server to fork a thread, through `last_turn` when given; returns the new thread's ID. */
 function codex_fork(profile, thread_id, last_turn, spawn_process) {
   return new Promise((resolve_fork, reject) => {
-    const child = spawn_process(profile.executable, ['app-server'], { windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = tree_killable(spawn_process(profile.executable, ['app-server'], { windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'] }));
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     let settled = false;
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer); lines.close(); child.stdin.destroy(); child.kill();
+      clearTimeout(timer); lines.close(); drain_codex_process(child);
       if (error) reject(error); else resolve_fork(value);
     };
     const timer = setTimeout(() => finish(new Error('Codex 分叉会话超时')), FORK_TIMEOUT_MS);
@@ -458,7 +491,9 @@ export async function branch(profile, session_id, markers, { always, env, home, 
 /** Whether a stored thread was started in the Codex desktop, which resumes it through the App rather than the CLI. */
 export function desktop_thread(session_id, options = {}) {
   const file = session_path(session_id, options.env, options.home);
-  return Boolean(file) && /"originator":"Codex Desktop"/.test(readFileSync(file, 'utf8').split('\n', 1)[0]);
+  if (!file) return false;
+  for (const line of rollout_lines(file)) return /"originator":"Codex Desktop"/.test(line);
+  return false;
 }
 
 /** Whether Codex stored a thread by that ID on this machine. */
@@ -606,19 +641,54 @@ function codex_limits(limits, reset_credits) {
     reset_credits: reset_credits && { available: reset_credits.availableCount } } : null;
 }
 
+const USAGE_TAIL_BYTES = 256 * 1024;
+const ROLLOUT_CHUNK_BYTES = 64 * 1024;
+
+/** Read a snapshot of a log by chunks, skipping an incomplete first line when starting inside the file. */
+function* rollout_lines(file, start = 0) {
+  const fd = openSync(file, 'r');
+  try {
+    const size = fstatSync(fd).size;
+    const buffer = Buffer.allocUnsafe(ROLLOUT_CHUNK_BYTES);
+    const decoder = new StringDecoder('utf8');
+    let partial = '', skip = start > 0;
+    for (let pos = start; pos < size;) {
+      const length = readSync(fd, buffer, 0, Math.min(buffer.length, size - pos), pos);
+      if (!length) break;
+      pos += length;
+      const lines = (partial + decoder.write(buffer.subarray(0, length))).split('\n');
+      partial = lines.pop();
+      for (const line of lines) {
+        if (skip) skip = false;
+        else yield line;
+      }
+      if (skip) partial = '';
+    }
+    if (!skip && partial) yield partial + decoder.end();
+  } finally { closeSync(fd); }
+}
+
+/** Locate the turn binding in the execution log without parsing tool output. */
+function usage_turn_id(log_path, id) {
+  for (const line of rollout_lines(log_path)) {
+    if (!line.includes('codiscuss.turn') && !line.includes('codiscuss.entry')) continue;
+    const entry = json_line(line);
+    if (['codiscuss.turn', 'codiscuss.entry'].includes(entry?.type) && entry.thread_id === id && entry.turn_id) return entry.turn_id;
+  }
+  return null;
+}
+
 /** Difference between the cumulative counters immediately before and at the end of the identified turn. */
-function codex_turn(file, id, log_path) {
-  if (!log_path || !existsSync(log_path)) return null;
-  const marker = log_entries(log_path).find(entry => ['codiscuss.turn', 'codiscuss.entry'].includes(entry.type)
-    && entry.thread_id === id && entry.turn_id);
-  if (!marker?.turn_id) return null;
+function codex_turn_usage(file, turn_id, start) {
   let latest = null, before = null, end = null, first = null, first_call = null, active = false;
-  for (const entry of log_entries(file)) {
-    if (entry.type !== 'event_msg') continue;
+  for (const line of rollout_lines(file, start)) {
+    if (!line.includes('event_msg') || !/task_started|token_count|task_complete|turn_aborted/.test(line)) continue;
+    const entry = json_line(line);
+    if (entry?.type !== 'event_msg') continue;
     const event = entry.payload;
     if (event?.type === 'task_started') {
       if (active) break;
-      active = event.turn_id === marker.turn_id;
+      active = event.turn_id === turn_id;
       if (active) before = latest;
     } else if (event?.type === 'token_count' && event.info?.total_token_usage) {
       latest = event.info.total_token_usage;
@@ -628,7 +698,8 @@ function codex_turn(file, id, log_path) {
       }
     } else if (active && ['task_complete', 'turn_aborted'].includes(event?.type)) break;
   }
-  if (!end || (!before && !first_call)) return null;
+  // A clipped tail without the prior counter cannot distinguish an inherited counter from a missing record.
+  if (!end || (!before && (start || !first_call))) return null;
   // A fork can inherit counters without retaining the preceding token_count.
   const delta = key => before ? (end[key] || 0) - (before[key] || 0)
     : (end[key] || 0) - (first[key] || 0) + (first_call[key] || 0);
@@ -636,6 +707,15 @@ function codex_turn(file, id, log_path) {
   const input = delta('input_tokens') - cache_read;
   const output = delta('output_tokens');
   return Math.min(input, cache_read, output) >= 0 ? { input, cache_read, cache_write: 0, output } : null;
+}
+
+/** Prefer the recent tail. Older turns or baselines outside it fall back to a chunked scan. */
+function codex_turn(file, id, log_path) {
+  if (!log_path || !existsSync(log_path)) return null;
+  const turn_id = usage_turn_id(log_path, id);
+  if (!turn_id) return null;
+  const start = Math.max(0, statSync(file).size - USAGE_TAIL_BYTES);
+  return (start && codex_turn_usage(file, turn_id, start)) || codex_turn_usage(file, turn_id, 0);
 }
 
 /** Read the last model call from a rollout shared by the CLI and desktop app. */
@@ -669,6 +749,7 @@ export function codex_quota(profile, { env = process.env, spawn_process = spawn 
 /** Codex CLI's behaviour; its static facts are in profiles.mjs. */
 export const codex_cli = {
   quota: codex_quota,
+  readonly_artifact_directories,
   recover_turn, failure_class,
   id: 'codex_cli', catalog_source: 'codex-app-server',
   deliver: (config, binding, task, spawn_process, user_home) => cli_delivery(codex_cli, config, binding, task, spawn_process, user_home),

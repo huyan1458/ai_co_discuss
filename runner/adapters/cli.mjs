@@ -186,7 +186,7 @@ export async function cli_delivery(adapter, config, binding, task, spawn_process
     let child;
     try { child = spawn_process(invocation.executable || config.executable, invocation.args, {
       cwd: launch_directory(config, task), windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...(invocation.env || {}), DISCUSS_ACCESS_FILE: task.access_path },
+      env: { ...(invocation.env ?? process.env), DISCUSS_ACCESS_FILE: task.access_path },
     }); } catch (error) { throw not_sent(error); }
     tree_killable(child);
     let state;

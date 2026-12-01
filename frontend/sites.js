@@ -143,6 +143,12 @@ export function legacy_stage_entry(stage) {
   return Boolean(stage?.legacy_entry || stage?.files?.some(file => file?.path === "index.html" && !Object.hasOwn(file, "entry")));
 }
 
+/** A direct room can open this stage by its ID without inventing a project path. */
+export function direct_stage_preview(bridge, file) {
+  return !file.path && file.html_kind === "multi" && Boolean(file.stage?.stage_id)
+    && (file.stage.legacy_entry !== false || !file.stage.files?.length) && Boolean(bridge.uses_direct_project_preview?.());
+}
+
 const resolving_stages = new Map();
 
 /** Resolve a historical stage on its owning computer without refreshing its still-legacy public row. */
@@ -195,24 +201,73 @@ export function deploy_source(file) {
 
 export const multi_page_notice = () => t("多文件预览不可用。请在系统浏览器打开房间，或主动选择带密码部署");
 
+/** A room-page cache bridges Chrome's separate embedded and top-level SW storage partitions. */
+function tree_cache(session) {
+  const cache = session.tree_cache ??= { entries: new Map(), bytes: 0, ports: 0, invalid: false };
+  function get(key) {
+    const data = cache.entries.get(key);
+    if (data) { cache.entries.delete(key); cache.entries.set(key, data); }
+    return data;
+  }
+  function put(key, data) {
+    if (cache.entries.has(key)) return;
+    cache.entries.set(key, data.slice(0));
+    cache.bytes += data.byteLength;
+    while (cache.bytes > 24 * 1024 * 1024 || cache.entries.size > 128) {
+      const oldest = cache.entries.keys().next().value;
+      cache.bytes -= cache.entries.get(oldest).byteLength;
+      cache.entries.delete(oldest);
+    }
+  }
+  function clear() { cache.entries.clear(); cache.bytes = 0; }
+  cache.ports++;
+  return { get, put, clear, get invalid() { return cache.invalid; },
+    invalidate() { cache.invalid = true; clear(); },
+    release() { if (--cache.ports === 0) clear(); } };
+}
+
 function tree_port(session) {
   const channel = new MessageChannel();
-  let active = 0, closed = false;
+  const cache = session.files ? tree_cache(session) : null;
+  const active = new Map();
+  let closed = false;
   const waiting = [];
   const reply = (id, value, transfer = []) => { if (!closed) channel.port1.postMessage({ id, value }, transfer); };
   async function pump() {
-    for (; !closed && active < 6 && waiting.length;) {
+    while (!closed && active.size < 8 && waiting.length) {
       const { id, op, path, version, offset, length } = waiting.shift();
-      active++;
+      if (cache?.invalid) { reply(id, { status: 410 }); continue; }
+      const key = op === "read" && cache ? JSON.stringify([path, version, offset, length]) : null;
+      const saved = key && cache.get(key);
+      if (saved) {
+        const data = saved.slice(0);
+        reply(id, { status: 200, data }, [data]);
+        continue;
+      }
+      const controller = new AbortController();
+      active.set(id, controller);
       if (!closed) channel.port1.postMessage({ id, started: true });
-      Promise.resolve().then(() => session.call(op, { preview_path: path, ...(op === "read" ? { version, offset, length } : {}) }))
+      Promise.resolve().then(() => session.call(op, { preview_path: path, ...(op === "read" ? { version, offset, length } : {}) }, controller.signal))
         .then(value => {
+          if (controller.signal.aborted) return;
+          if (value.status === 410) cache?.invalidate();
+          if (cache?.invalid) return reply(id, { status: 410 });
+          if (value.status === 409) cache?.clear();
           if (op === "read" && value.status === 200) {
+            if (value.version !== version) { cache?.clear(); return reply(id, { status: 409 }); }
             const data = session.decode(value.data);
+            if (data.byteLength !== length) return reply(id, { status: 409 });
+            if (key) cache.put(key, data);
             return reply(id, { status: 200, data }, [data]);
           }
           reply(id, value);
-        }).catch(error => reply(id, { status: [403, 410].includes(error?.status) ? 410 : 503 })).finally(() => { active--; pump(); });
+        }).catch(error => {
+          if (controller.signal.aborted) return;
+          const status = [403, 410].includes(error?.status) ? 410 : 503;
+          if (status === 410) cache?.invalidate();
+          reply(id, { status });
+        })
+        .finally(() => { active.delete(id); pump(); });
     }
   }
   channel.port1.onmessage = ({ data }) => {
@@ -221,6 +276,7 @@ function tree_port(session) {
     if (op === "cancel") {
       const index = waiting.findIndex(item => item.id === id);
       if (index !== -1) waiting.splice(index, 1);
+      active.get(id)?.abort();
       return;
     }
     if (typeof path !== "string" || path.length > 512) return;
@@ -229,20 +285,33 @@ function tree_port(session) {
       reply(id, { status: 400 });
       return;
     }
+    if (cache?.invalid || Date.now() >= session.expires_at) { cache?.invalidate(); return reply(id, { status: 410 }); }
+    if (session.files) {
+      if (!Object.hasOwn(session.files, path)) return reply(id, { status: 404 });
+      const file = session.files[path];
+      if (op === "stat") return reply(id, { ...file, status: 200 });
+      if (file.version !== version) return reply(id, { status: 409 });
+      if (offset + length > file.bytes) return reply(id, { status: 416 });
+    }
+    if (active.has(id) || waiting.some(item => item.id === id)) return;
     if (waiting.length >= 128) return reply(id, { status: 503 });
     waiting.push({ id, op, path, version, offset, length });
     pump();
   };
-  return { port: channel.port2, close(notify = false) {
+  return { port: channel.port2, close(notification) {
     if (closed) return;
-    if (notify) channel.port1.postMessage({ closed: true });
+    if (notification) channel.port1.postMessage({ closed: true, silent: notification === "replace" });
     closed = true;
     waiting.length = 0;
+    for (const controller of active.values()) controller.abort();
+    cache?.release();
     channel.port1.close();
   } };
 }
 
-/** Only the exact preview shell window on its one-time origin may receive a read-only port. */
+const multi_window_preview_bases = new Set();
+
+/** Only the exact preview shell window and snapshot origin may receive a read-only port. */
 export function bind_tree_preview(session, target, { ready, failed, watch_popup = false }) {
   let channel, timeout, expiration, polling, closed = false;
   function close() {
@@ -259,12 +328,19 @@ export function bind_tree_preview(session, target, { ready, failed, watch_popup 
     const frame = target();
     if (!frame || event.source !== frame || event.origin !== session.origin) return;
     switch (event.data?.type) {
-      case "codiscuss-preview-port":
-        channel?.close();
+      case "codiscuss-preview-port": {
+        const previous = channel;
         channel = tree_port(session);
-        frame.postMessage({ type: "codiscuss-preview-bind" }, session.origin, [channel.port]);
+        try {
+          frame.postMessage({ type: "codiscuss-preview-bind", part_bytes: session.part_bytes,
+            expires_at: session.expires_at, frozen: Boolean(session.files) }, session.origin, [channel.port]);
+        } finally { previous?.close("replace"); }
         break;
+      }
       case "codiscuss-preview-ready":
+        session.multi_window = event.data.multi_window === true;
+        if (session.multi_window) multi_window_preview_bases.add(session.preview_base);
+        else multi_window_preview_bases.delete(session.preview_base);
         clearTimeout(timeout);
         ready();
         break;
@@ -279,9 +355,14 @@ export function bind_tree_preview(session, target, { ready, failed, watch_popup 
   return close;
 }
 
-export async function open_tree_preview_tab(bridge, target, room_id, file) {
+export async function open_tree_preview_tab(bridge, target, room_id, file, { session: ready_session, opened } = {}) {
   if (!target || target.closed) throw new Error(t('浏览器阻止了新标签页，请允许弹窗后重试'));
-  const session = await bridge.open_project_preview(room_id, file.path, file.root, file.stage?.stage_id);
+  const reusable = ready_session && Date.now() < ready_session.expires_at;
+  let session = reusable ? { ...ready_session }
+    : await bridge.open_project_preview(room_id, file.path, file.root, file.stage?.stage_id, opened);
+  if (!session.multi_window && !multi_window_preview_bases.has(session.preview_base)) {
+    session = { ...session, ...session.exclusive_address?.() };
+  }
   const close = bind_tree_preview(session, () => target, { ready() {}, failed: message => bridge.notify("error", message), watch_popup: true });
   try {
     if (target.closed) throw new Error(multi_page_notice());

@@ -14,6 +14,7 @@ import ProjectDirectoryField from "./ProjectDirectoryField.vue";
 import RosterAdd from "./RosterAdd.vue";
 import SchedulerSettings from "./SchedulerSettings.vue";
 import ImageService from "./ImageService.vue";
+import VideoService from "./VideoService.vue";
 import WebSearchSettings from "./WebSearchSettings.vue";
 import HostWorkflowSwitch from "./HostWorkflowSwitch.vue";
 import HostStrategySettings from "./HostStrategySettings.vue";
@@ -505,7 +506,11 @@ const summary = computed(() => {
           <span>{{ host_options.length ? t('点卡片上的皇冠指定主持人：没 @ 任何人的消息由它分配；其他成员只在被你或主持人点名时发言。') : t('需要一位本地 AI 做主持人，没 @ 的消息才有人接。') }}</span>
         </div>
         <SchedulerSettings :free="true" :blocker="scheduling_blocker" />
-        <ImageService v-if="view.launch.available || view.launch.remote" :enabled="view.create_image_generation" @update:enabled="bridge.write_create_image_generation" />
+        <ImageService v-if="view.launch.available || view.launch.remote" :enabled="view.create_image_generation"
+          :mode="view.create_image_mode" @update:enabled="bridge.write_create_image_generation"
+          @update:mode="bridge.write_create_media({ image_mode: $event })" />
+        <VideoService v-if="view.launch.available || view.launch.remote" :enabled="view.create_video_generation"
+          @update:enabled="bridge.write_create_media({ video_generation: $event })" />
         <WebSearchSettings v-if="view.launch.available || view.launch.remote" />
       </section>
 
@@ -531,34 +536,36 @@ const summary = computed(() => {
           @update:objective="bridge.write_create_goal({ objective: $event })" @update:continues="bridge.write_create_goal({ max_continues: $event })" @update:minutes="bridge.write_create_goal({ max_minutes: $event })" @update:idle="bridge.write_create_goal({ idle_seconds: $event })" />
       </section>
 
-      <details class="create-advanced" :open="Boolean(view.launch.create_preferences?.advanced_open)" @toggle="bridge.write_create_preferences({ advanced_open: $event.target.open })">
-        <summary><UIcon name="i-lucide-chevron-right" class="create-advanced-icon" />{{ t("高级设置") }}</summary>
-        <HostWorkflowSwitch v-if="view.launch.available || view.launch.remote" :model-value="Boolean(view.create_host_workflows)" :permissions="view.create_host_permissions" @update:model-value="bridge.write_create_host_workflows($event)" />
-        <ChainRoundsField :title="t('连续派活上限')" class="create-advanced-field" :model-value="view.create_chain_rounds" @update:model-value="bridge.write_create_chain_rounds($event)" />
-        <ApiRequestsField v-if="view.launch.available || view.launch.remote" :title="t('API 请求上限')" class="create-advanced-field" :model-value="view.create_api_max_requests" @update:model-value="bridge.write_create_api_max_requests($event)" />
-        <AutoDestroyField :title="t('自动销毁')" class="create-advanced-field" :model-value="view.create_auto_destroy" @update:model-value="bridge.write_create_auto_destroy($event)" />
-        <p class="create-advanced-note">{{ t("建房后可在房间页修改。这里的临时改动仅对本次建房生效；如需长期沿用，请点顶部“存为模板”或覆盖默认模板（不含“自动销毁”）。") }}</p>
-      </details>
+      <div class="create-accordions">
+        <details class="create-advanced" :open="Boolean(view.launch.create_preferences?.advanced_open)" @toggle="bridge.write_create_preferences({ advanced_open: $event.target.open })">
+          <summary><UIcon name="i-lucide-chevron-right" class="create-advanced-icon" />{{ t("高级设置") }}</summary>
+          <HostWorkflowSwitch v-if="view.launch.available || view.launch.remote" :model-value="Boolean(view.create_host_workflows)" :permissions="view.create_host_permissions" @update:model-value="bridge.write_create_host_workflows($event)" />
+          <ChainRoundsField :title="t('连续派活上限')" class="create-advanced-field" :model-value="view.create_chain_rounds" @update:model-value="bridge.write_create_chain_rounds($event)" />
+          <ApiRequestsField v-if="view.launch.available || view.launch.remote" :title="t('API 请求上限')" class="create-advanced-field" :model-value="view.create_api_max_requests" @update:model-value="bridge.write_create_api_max_requests($event)" />
+          <AutoDestroyField :title="t('自动销毁')" class="create-advanced-field" :model-value="view.create_auto_destroy" @update:model-value="bridge.write_create_auto_destroy($event)" />
+          <p class="create-advanced-note">{{ t("建房后可在房间页修改。这里的临时改动仅对本次建房生效；如需长期沿用，请点顶部“存为模板”或覆盖默认模板（不含“自动销毁”）。") }}</p>
+        </details>
 
-      <section class="create-preferences" aria-labelledby="create-preferences-heading">
-        <div class="create-preferences-head">
-          <h3 id="create-preferences-heading">{{ t("本机房间偏好") }}</h3>
-          <p class="create-preferences-note">{{ t("保存在本机，修改即时生效，不随房间模板保存或覆盖。") }}</p>
-        </div>
-        <div class="create-preference-item">
-          <div class="create-preference-row">
-            <span id="create-host-access-label" class="create-preference-title">{{ t("主持人默认权限") }}</span>
-            <div class="expert-card-modes create-host-access" :class="{ 'is-locked': !view.launch.available }" role="radiogroup" aria-labelledby="create-host-access-label">
-              <button v-for="option in HOST_ACCESS_OPTIONS" :key="option.value" type="button" role="radio" :disabled="!view.launch.available" :aria-checked="host_access === option.value" @click="bridge.write_create_preferences({ host_project_access: option.value })">{{ option.label }}</button>
+        <details class="create-advanced">
+          <summary><UIcon name="i-lucide-chevron-right" class="create-advanced-icon" />{{ t("本机房间偏好") }}</summary>
+          <div class="create-preferences">
+            <p class="create-preferences-note">{{ t("保存在本机，修改即时生效，不随房间模板保存或覆盖。") }}</p>
+            <div class="create-preference-item">
+              <div class="create-preference-row">
+                <span id="create-host-access-label" class="create-preference-title">{{ t("主持人默认权限") }}</span>
+                <div class="expert-card-modes create-host-access" :class="{ 'is-locked': !view.launch.available }" role="radiogroup" aria-labelledby="create-host-access-label">
+                  <button v-for="option in HOST_ACCESS_OPTIONS" :key="option.value" type="button" role="radio" :disabled="!view.launch.available" :aria-checked="host_access === option.value" @click="bridge.write_create_preferences({ host_project_access: option.value })">{{ option.label }}</button>
+                </div>
+              </div>
+              <small class="create-preference-help">{{ view.launch.available ? t("新建房间时主持人的项目权限；软件不支持时为只读。") : t("连接本机服务后可设置。") }}</small>
+            </div>
+            <div class="create-preference-item">
+              <ChainRoundsField no-help :title="t('关联房间互传上限')" :name="t('关联房间互传条数')" :unlimited-label="t('关联房间互传条数不限')" :unit="t('条')" :disabled="!view.launch.available" :model-value="view.create_relay_rounds ?? 0" @update:model-value="bridge.write_create_relay_rounds($event)" />
+              <small class="create-preference-help">{{ view.launch.available ? t("本机所有关联房间共用，修改立即生效；你在任一房间发言后重新计数。") : t("连接本机服务后可设置。") }}</small>
             </div>
           </div>
-          <small class="create-preference-help">{{ view.launch.available ? t("新建房间时主持人的项目权限；软件不支持时为只读。") : t("连接本机服务后可设置。") }}</small>
-        </div>
-        <div class="create-preference-item">
-          <ChainRoundsField no-help :title="t('关联房间互传上限')" :name="t('关联房间互传条数')" :unlimited-label="t('关联房间互传条数不限')" :unit="t('条')" :disabled="!view.launch.available" :model-value="view.create_relay_rounds ?? 0" @update:model-value="bridge.write_create_relay_rounds($event)" />
-          <small class="create-preference-help">{{ view.launch.available ? t("本机所有关联房间共用，修改立即生效；你在任一房间发言后重新计数。") : t("连接本机服务后可设置。") }}</small>
-        </div>
-      </section>
+        </details>
+      </div>
     </form>
     <footer class="create-footer">
       <div v-if="needs_connection" class="create-connect" role="status">
@@ -598,6 +605,8 @@ const summary = computed(() => {
 .create-section h3 { display: flex; align-items: center; gap: 9px; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }
 .create-section h3 > span { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: color-mix(in srgb, var(--channel-accent) 18%, transparent); color: var(--channel-accent); font-size: 11px; }
 /* Rarely changed settings fold away; the summary still shows the current value. */
+.create-accordions { display: flex; flex-direction: column; gap: 8px; }
+.create-advanced + .create-advanced { padding-top: 8px; }
 .create-advanced { padding-top: 16px; border-top: 1px solid var(--ui-border-muted); }
 .create-advanced > summary { display: flex; align-items: center; gap: 6px; min-height: 28px; list-style: none; color: var(--ui-text-muted); font-size: 12px; cursor: pointer; }
 .create-advanced > summary::-webkit-details-marker { display: none; }
@@ -610,8 +619,6 @@ const summary = computed(() => {
 .create-advanced-note { margin: 12px 0 0; color: var(--ui-text-dimmed); font-size: 11px; }
 /* Machine-wide room defaults live in their own card below Advanced settings so users see they sit outside templates. */
 .create-preferences { display: flex; flex-direction: column; gap: 14px; padding: 14px 16px; border: 1px solid var(--ui-border-muted); border-radius: 10px; background: color-mix(in srgb, var(--ui-bg-elevated) 35%, transparent); }
-.create-preferences-head { display: flex; flex-direction: column; gap: 2px; }
-.create-preferences-head h3 { margin: 0; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }
 .create-preferences-note { margin: 0; color: var(--ui-text-dimmed); font-size: 11px; line-height: 1.5; }
 .create-preference-item { display: flex; flex-direction: column; gap: 4px; }
 .create-preference-item + .create-preference-item { padding-top: 12px; border-top: 1px solid var(--ui-border-muted); }

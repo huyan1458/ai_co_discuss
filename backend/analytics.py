@@ -278,6 +278,7 @@ WITH attempts AS (
     WHERE a.execution_id>f.first_failed
 )
 SELECT e.id,e.room_id,e.created_at,e.finished_at,e.status,e.result,e.model,e.effort,m.name,m.adapter,
+ CASE WHEN json_valid(e.delivered_files) THEN json_array_length(e.delivered_files) ELSE 0 END AS delivered_files,
  coalesce(l.label,m.name) AS label,f.failure_class,
  EXISTS(SELECT 1 FROM execution_denials d WHERE d.execution_id=e.id AND d.denials NOT IN ('','[]','{}')) AS denied,
  (e.status='failed' AND EXISTS(SELECT 1 FROM retried_requests rr WHERE rr.execution_id=e.id)) AS retried,
@@ -678,6 +679,36 @@ def moss_snapshot(connection, params, now):
     return {"range": dates, **counts, "executions": {"count": len(executions), **distribution(durations)}}
 
 
+SHARE_ATTACHMENTS = """FROM attachments a JOIN room_directory d ON d.room_id=a.room_id AND d.system_kind=''
+    JOIN messages m ON m.id=a.message_id AND m.room_id=a.room_id
+    WHERE m.author NOT IN ('用户','系统','系统任务') AND m.source<>'system'
+        AND NOT EXISTS (SELECT 1 FROM message_withdrawals w WHERE w.message_id=m.id)"""
+SHARE_SITES = """FROM room_sites s JOIN room_directory d ON d.room_id=s.room_id AND d.system_kind=''
+    WHERE s.status='active'"""
+
+
+def share_totals(connection, attempts, start, end):
+    """Count runs, unique room seats, file deliveries and active site launches in existing rooms."""
+    attachments = connection.execute(
+        f"SELECT COUNT(*) {SHARE_ATTACHMENTS} AND unixepoch(m.created_at)>=? AND unixepoch(m.created_at)<?",
+        (start, end)).fetchone()[0]
+    sites = connection.execute(
+        f"SELECT COUNT(*) {SHARE_SITES} AND unixepoch(s.created_at)>=? AND unixepoch(s.created_at)<?",
+        (start, end)).fetchone()[0]
+    return {"executions": len(attempts), "seats": len({(r["room_id"], r["name"]) for r in attempts}),
+            "files_and_sites": attachments + sum(r["delivered_files"] for r in attempts) + sites}
+
+
+def first_share_activity(connection):
+    """Find share-card activity that may predate the first recorded request."""
+    return connection.execute(f"""SELECT MIN(stamp) FROM (
+        SELECT MIN(e.created_at) AS stamp FROM member_executions e
+            JOIN room_directory d ON d.room_id=e.room_id AND d.system_kind=''
+        UNION ALL SELECT MIN(unixepoch(m.created_at)) {SHARE_ATTACHMENTS}
+        UNION ALL SELECT MIN(unixepoch(s.created_at)) {SHARE_SITES}
+    )""").fetchone()[0]
+
+
 def snapshot(connection, params, cache, now):
     """Build one SQLite read snapshot, caching only within the same server and room scope."""
     if params.get("range") == "live":
@@ -691,7 +722,7 @@ def snapshot(connection, params, cache, now):
         sealed_first = connection.execute("SELECT MIN(day) FROM analytics_sealed_days").fetchone()[0]
         first_decision = connection.execute("""SELECT MIN(unixepoch(s.created_at)) FROM scheduler_decisions s
             JOIN room_directory d ON d.room_id=s.room_id AND d.system_kind=''""").fetchone()[0]
-        candidates = [int(stamp) for stamp in (first, first_wait, first_decision) if stamp]
+        candidates = [int(stamp) for stamp in (first, first_wait, first_decision, first_share_activity(connection)) if stamp]
         if sealed_first:
             candidates.append(int(datetime.combine(date.fromisoformat(sealed_first), time.min, timezone.utc).timestamp()))
         earliest = min(candidates) if candidates else None
@@ -731,9 +762,10 @@ def snapshot(connection, params, cache, now):
     scope = {"mode": mode, "rooms": len(rooms), "sealed_rooms": retained, "included_rooms": len(rooms) + retained,
              "includes_archived": True, "sealed_day_tz": "UTC", "sealed_counts": SEALED_COUNTS,
              "sealed_distributions": SEALED_DISTRIBUTIONS,
-             "current_only": ["active_seconds", "folders", "rooms", "peak", "concurrency", "issues", "queue", "affected_requests", "members", "models", "workflows", "insights", "scheduler"]}
+             "current_only": ["active_seconds", "folders", "rooms", "peak", "concurrency", "issues", "queue", "affected_requests", "members", "models", "workflows", "insights", "scheduler", "share_totals"]}
     scheduler = scheduler_quality(connection, start, end, distribution)
     result = dict(range=dates, scope=scope,
+                  share_totals=share_totals(connection, attempts, start, end),
                   overview=overview(facts, start, end, sealed), previous=overview(facts, previous, start, prior),
                   time={**time_stats(connection, requests, executions, (start, end), now, sealed), **activity},
                   members=members, models=models, workflows=workflow_stats(connection, attempts),

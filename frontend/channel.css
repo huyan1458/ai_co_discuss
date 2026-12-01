@@ -38,7 +38,7 @@
 html[data-theme^="channel"] body { margin: 0; font: 14px/1.5 var(--font-sans); color: var(--ui-text); -webkit-font-smoothing: antialiased; }
 html[data-theme^="channel"] button { cursor: pointer; }
 html[data-theme^="channel"] button:disabled { cursor: not-allowed; }
-html[data-theme^="channel"] .animate-spin { animation-duration: 3s; }
+html[data-theme^="channel"] .animate-spin { animation-duration: 1s; }
 /* Focus uses neutral control edges; selection is conveyed by fill, text and checkmarks. */
 html[data-theme^="channel"] :focus {
   outline: none !important;
@@ -191,9 +191,6 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 /* Pinned to the row's right edge so swapping time ↔ actions on hover does not move it. */
 /* A room at work shows the dot in its time's place: the name keeps its width and the actions stay lined up across rows,
    and "just now" says nothing a working room's dot does not. */
-/* Breathing (with its glow) lays over any lamp colour: each dot draws in its `--lamp`, so the glow follows it. */
-@keyframes channel-room-breathe { 50% { opacity: .35; } }
-@keyframes channel-room-halo { 50% { opacity: 0; } }
 /* A room's state is a dot after its time, in a slot every row keeps (empty when nothing to show), so times line up
    and the dot never pushes the time aside (user #16181). Only what asks for the user is coloured. */
 .channel-room-attention { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -204,12 +201,8 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-room-attention[data-attention="failed"] .channel-room-dot { --lamp: var(--status-error); }
 .channel-room-attention[data-attention="quota"] .channel-room-dot { background: none; box-shadow: inset 0 0 0 1.5px var(--status-idle); }
 .channel-room-attention[data-running]:not([data-attention="quota"]) .channel-room-dot,
-.is-primary > .pb-dot, .is-primary .pb-status-line .pb-dot, .analytics-live-dot.is-running { position: relative; animation: channel-room-breathe 2s ease-in-out infinite; }
-/* The glow is rasterized once; only the opacity of the dot and its glow changes. */
-.channel-room-attention[data-running]:not([data-attention="quota"]) .channel-room-dot::after,
-.is-primary > .pb-dot::after, .is-primary .pb-status-line .pb-dot::after, .analytics-live-dot.is-running::after {
-  position: absolute; inset: 0; border-radius: inherit; pointer-events: none; content: "";
-  box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-halo 2s ease-in-out infinite;
+.is-primary > .pb-dot, .is-primary .pb-status-line .pb-dot, .analytics-live-dot.is-running {
+  box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent);
 }
 .channel-room-select[data-waiting] .channel-room-name > span:not([class*="icon"]) { color: var(--ui-text-highlighted); -webkit-text-stroke: .2px currentColor; }
 .channel-room-select > span:not([class*="icon"]) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
@@ -338,8 +331,8 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-brief-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; color: var(--ui-text-muted); font-weight: 400; }
 .channel-brief-content { position: absolute; z-index: 1; inset: 100% 12px auto; padding: 12px; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-bg-elevated); box-shadow: var(--channel-shadow-bar); }
 .channel-brief-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.channel-brief-text { max-height: 140px; overflow: auto; line-height: 1.75; font-size: 14px; color: var(--ui-text); overflow-wrap: anywhere; }
-.channel-brief-footer { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 20px; margin-top: 8px; color: var(--ui-text-muted); font-size: 11px; line-height: 1.6; }
+.channel-brief-text { max-height: 140px; overflow: auto; line-height: 25px; font-size: 14px; color: var(--ui-text); overflow-wrap: anywhere; }
+.channel-brief-footer { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 20px; margin-top: 8px; color: var(--ui-text-muted); font-size: 11px; line-height: 18px; }
 .channel-brief-footer small { margin-left: auto; font-size: inherit; }
 .channel-answer-summary { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 12px; margin-top: 18px; }
 /* An execution's report is labelled rows like the progress notes, with no frame of its own (user 2026-11-21, #6448). */
@@ -352,9 +345,9 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-execution-files .execution-changes { margin-top: -4px; }
 .channel-execution-denials ul { margin: 0 0 6px; padding-left: 18px; list-style: disc; }
 .channel-execution-denials code { margin-right: 4px; }
-.channel-answer-summary > small { color: #939ba8; font-size: 12px; font-weight: 400; line-height: 1.7; }
+.channel-answer-summary > small { color: #939ba8; font-size: 12px; font-weight: 400; line-height: 20px; }
 .channel-answer-summary > small > span { display: block; color: #939ba8; font-weight: 400; }
-.channel-answer-summary > .channel-message-text { margin: 0; color: #c3c9d3; font-size: calc(14px * var(--card-text-scale, 1)); line-height: 1.7; }
+.channel-answer-summary > .channel-message-text { margin: 0; color: #c3c9d3; font-size: calc(14px * var(--card-text-scale, 1)); line-height: var(--channel-process-line); }
 .channel-answer-toggle { justify-content: flex-start; gap: 4px; width: fit-content; min-height: 28px; margin-top: 6px; padding: 3px 0 !important; border-radius: 3px; color: #a9b5dd; font-size: 13px !important; font-weight: 400; text-decoration: none !important; }
 .channel-answer-toggle:hover { color: #d9e0fb; }
 .channel-answer-toggle [class*="icon"] { width: 14px; height: 14px; }
@@ -378,7 +371,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-inline-html > iframe.is-waiting { visibility: hidden; }
 .channel-inline-html > .channel-inline-html-loading { position: absolute; inset: 0; }
 .channel-visual-slot, .channel-message-visual { display: block; min-width: 0; }
-.channel-message-visual { margin: .4em 0 .65em; }
+.channel-message-visual { margin: 6px 0 10px; margin-block: round(nearest, .4em, 1px) round(nearest, .65em, 1px); }
 .channel-visual-content { position: relative; }
 /* The tools float in the visual's top corner, apart from the answer text: a pointer sees them on hover, touch gets one
    menu button. Neither takes space, so showing them never moves the text. */
@@ -432,7 +425,8 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-visual-slot:has(.channel-message-visual) > .channel-visual-caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .channel-answer .markdown-body pre { border: 0; border-radius: 6px; padding: 12px 14px; background: #27292e; }
 .channel-answer .markdown-body .markdown-copy { background: #27292e; }
-.channel-answer .markdown-body :is(th, td) { border-inline: 0; border-color: #ffffff0e; padding: .45em .8em; }
+.channel-answer .markdown-body :is(th, td) { border-inline: 0; border-color: #ffffff0e; padding-inline: .8em; }
+.channel-answer .markdown-body tr:where(:not(.markdown-folded-row)) > :is(th, td) { padding-block: 7px; padding-block: round(nearest, .45em, 1px); line-height: 24px; line-height: round(nearest, calc(1em * var(--channel-body-leading)), 1px); }
 .channel-answer .markdown-body th { background: #ffffff03; }
 .channel-header { display: flex; align-items: center; gap: 10px; padding: 0 20px; height: 56px; flex-shrink: 0; border-bottom: 1px solid var(--channel-topbar-divider); }
 .channel-title-icon { display: grid; place-items: center; color: #89909c; font-size: 24px; flex-shrink: 0; }
@@ -521,20 +515,20 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .pb-header strong { color: var(--ui-text-highlighted); font-size: 14px; font-weight: 600; }
 .pb-mode { margin-left: auto; color: var(--ui-text-dimmed); font-size: 12px; }
 .pb-dot { --lamp: var(--status-idle); width: var(--status-dot); height: var(--status-dot); flex-shrink: 0; border-radius: 50%; background: var(--lamp); }
-/* Working uses the room list's breathing green; idle stays grey so green always means "working". */
+/* Working uses the room list's green; idle stays grey. */
 .is-primary > .pb-dot, .is-primary .pb-status-line .pb-dot { --lamp: var(--status-running); }
 .is-success > .pb-dot { --lamp: var(--status-running); }
 .is-warning > .pb-dot, .is-warning .pb-status-line .pb-dot { --lamp: var(--status-waiting); }
 .is-error > .pb-dot, .is-error .pb-status-line .pb-dot { --lamp: var(--status-error); }
-/* A dot showing a room's lamp (the header): colour from what wants the user, breathing while a member runs. */
+/* The header lamp keeps the colour of the status that needs attention. */
 .pb-dot[data-lamp="waiting"] { --lamp: var(--status-waiting); }
 .pb-dot[data-lamp="failed"] { --lamp: var(--status-error); }
 .pb-status-line { display: flex; align-items: center; gap: 8px; }
 .pb-status-line strong { color: var(--ui-text-highlighted); font-size: 15px; font-weight: 600; }
-.pb-status-detail { margin: 6px 0 0 16px; color: var(--ui-text-dimmed); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.pb-status-detail { margin: 6px 0 0 16px; color: var(--ui-text-dimmed); font-size: 12px; line-height: 19px; overflow-wrap: anywhere; }
 /* A chain stopped at its round limit can run on from here, without a new message that would start over. */
 .pb-chain-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0 16px; }
-.pb-checkin { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 6px 0 0 16px; color: var(--ui-text-dimmed); font-size: 12px; line-height: 1.6; }
+.pb-checkin { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 6px 0 0 16px; color: var(--ui-text-dimmed); font-size: 12px; line-height: 19px; }
 .pb-error-detail { white-space: pre-wrap; font: inherit; max-height: 240px; overflow: auto; margin-top: 8px; }
 .pb-held { margin: 0 0 8px; }
 .pb-meters { display: grid; gap: 10px; margin-top: 14px; }
@@ -599,8 +593,8 @@ html[data-theme^="channel"] .pb-end:hover { border-color: color-mix(in srgb, #f0
 .pb-member-more { opacity: 0; }
 .pb-member:hover .pb-member-more, .pb-member-more:focus-visible, .pb-member-more[data-state="open"] { opacity: 1; }
 .pb-note { margin: 8px 0 0; color: var(--ui-text-dimmed); font-size: 11px; }
-.channel-rail-empty { margin: 20px 16px 0; color: var(--ui-text-dimmed); font-size: 12px; line-height: 1.7; }
-.pb-free-note { margin: 0 0 6px; color: var(--ui-text-dimmed); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.channel-rail-empty { margin: 20px 16px 0; color: var(--ui-text-dimmed); font-size: 12px; line-height: 20px; }
+.pb-free-note { margin: 0 0 6px; color: var(--ui-text-dimmed); font-size: 12px; line-height: 19px; overflow-wrap: anywhere; }
 .pb-free-note.is-warning { color: #e5a50a; }
 .pb-free-note.is-error { color: #f05252; }
 .pb-free-invite { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -669,8 +663,8 @@ body.progress-drawer-open .file-float { pointer-events: auto; }
 .channel-overview { margin: 0 16px; padding: 23px 0 20px; border-bottom: 1px solid #ffffff0b; }
 .channel-overview-heading { display: flex; align-items: center; justify-content: space-between; color: #959daa; font-size: 11px; font-weight: 600; margin-bottom: 15px; }
 .channel-phase { font-size: 10px; color: #a8b5c6; background: #ffffff05; border: 0; border-radius: 4px; box-shadow: none; padding: 2px 6px; gap: 5px; }
-.channel-overview h2 { font-size: 15px; line-height: 1.5; font-weight: 600; color: #e2e5eb; margin-bottom: 10px; overflow-wrap: anywhere; }
-.channel-overview-goal, .channel-current-focus p { color: #a5adb9; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.channel-overview h2 { font-size: 15px; line-height: 23px; font-weight: 600; color: #e2e5eb; margin-bottom: 10px; overflow-wrap: anywhere; }
+.channel-overview-goal, .channel-current-focus p { color: #a5adb9; font-size: 12px; line-height: 22px; overflow-wrap: anywhere; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .channel-current-focus { margin-top: 18px; padding-left: 10px; border-left: 2px solid #6d78bc; }
 .channel-current-focus > span { display: flex; align-items: center; gap: 5px; color: #c4ccdc; font-size: 11px; margin-bottom: 5px; }
 .channel-current-focus [class*="icon"] { width: 12px; height: 12px; }
@@ -725,11 +719,9 @@ html[data-theme^="channel"] .moss-join-modal { top: min(12dvh, 96px) !important;
 .channel-map-track { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 100%; flex: none; }
 .channel-map-round { position: relative; display: grid; grid-template-columns: 38px minmax(0, 1fr); grid-template-rows: repeat(var(--round-message-count), var(--nav-entry-height)); width: 100%; flex: none; }
 .channel-map-round + .channel-map-round::before { content: ''; position: absolute; top: -3px; left: 20px; width: 28px; border-top: 1px dashed #b5bbc52e; pointer-events: none; }
-.channel-working-jump .channel-jump-tick { animation: channel-working-tick 1.4s ease-in-out infinite; }
-@keyframes channel-working-tick { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
-html[data-motion="off"] .channel-working-jump .channel-jump-tick { opacity: .6; }
+.channel-working-jump .channel-jump-tick { box-shadow: 0 0 5px var(--status-running); }
 .channel-round-range { position: relative; grid-column: 1; grid-row: 1 / -1; padding: 0; border-radius: 2px; }
-.channel-round-number { position: absolute; top: 50%; right: 12px; transform: translateY(-50%); color: #9299a5; font-size: 11px; line-height: 12px; font-variant-numeric: tabular-nums; }
+.channel-round-number { position: absolute; top: calc(50% - 6px); top: round(nearest, calc(50% - 6px), 1px); right: 12px; color: #9299a5; font-size: 11px; line-height: 12px; font-variant-numeric: tabular-nums; }
 .channel-message-jump { grid-column: 2; display: flex; align-items: center; justify-content: flex-start; width: 100%; height: var(--nav-entry-height); min-height: var(--nav-entry-height); padding: 0 0 0 4px; border-radius: 2px; }
 .channel-jump-tick { display: block; flex-shrink: 0; width: 8px; height: 1px; border-radius: 1px; background: var(--navigation-tick-fill, #a0a6af); transform-origin: left center;
   /* NAV_SPRING (ChannelDiscussion.vue) sampled as a curve; it runs on the compositor. Height (1px ↔ 1.5px snaps to whole
@@ -777,7 +769,7 @@ html[data-theme^="channel"] .channel-nav-preview-text p { margin-bottom: 6px; }
 .channel-topic-group { padding-top: 4px; }
 html[data-theme^="channel"] .channel-message.channel-topic-card { color: var(--ui-text); box-shadow: inset 3px 0 0 var(--channel-accent); }
 .channel-topic-heading { display: flex; align-items: center; gap: 10px; }
-.channel-topic-heading h2 { flex: 1; min-width: 0; margin: 0; color: var(--ui-text-highlighted); font-size: 17px; font-weight: 650; }
+.channel-topic-heading h2 { flex: 1; min-width: 0; margin: 0; color: var(--ui-text-highlighted); font-size: 17px; line-height: 26px; font-weight: 650; }
 .channel-topic-eyebrow { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; color: var(--channel-accent); font-size: 12px; font-weight: 600; }
 .channel-topic-section { margin-top: 10px; }
 .channel-topic-section h3 { margin: 0 0 3px; color: var(--ui-text-dimmed); font-size: 12px; font-weight: 600; }
@@ -791,7 +783,7 @@ html[data-theme^="channel"] .channel-message.channel-topic-card { color: var(--u
 .channel-topic-person { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; line-height: 20px; color: var(--ui-text-highlighted); }
 .channel-topic-person small, .channel-topic-bounds { color: var(--ui-text-dimmed); font-size: 11px; }
 .channel-topic-person small { line-height: inherit; }
-.channel-topic-bounds { display: block; margin-top: 5px; }
+.channel-topic-bounds { display: block; margin-top: 5px; line-height: 17px; }
 button.channel-topic-bounds { padding: 0; border: 0; background: none; text-align: left; cursor: pointer; }
 button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration: underline; }
 .channel-date-divider { padding: 12px 24px 14px; }
@@ -815,9 +807,9 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-delegation > header { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .channel-delegation > header > strong { flex: 1; min-width: 0; overflow: hidden; color: var(--ui-text-highlighted); font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .channel-delegation-icon { flex-shrink: 0; width: 15px; height: 15px; color: var(--ui-text-dimmed); }
-.channel-delegation-summary { margin: 0; color: var(--ui-text); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }
-.channel-delegation-request > summary { width: fit-content; color: var(--ui-text-dimmed); font-size: 12px; cursor: pointer; }
-.channel-delegation-request > .markdown-body { margin-top: 6px; padding-left: 10px; border-left: 2px solid var(--ui-border); color: var(--ui-text-muted); font-size: 13px; }
+.channel-delegation-summary { margin: 0; color: var(--ui-text); font-size: 14px; line-height: 23px; overflow-wrap: anywhere; }
+.channel-delegation-request > summary { width: fit-content; color: var(--ui-text-dimmed); font-size: 12px; line-height: 18px; cursor: pointer; }
+.channel-delegation-request > .markdown-body { margin-top: 6px; padding-left: 10px; border-left: 2px solid var(--ui-border); color: var(--ui-text-muted); font-size: 13px; line-height: 20px; }
 /* Where MOSS starts a fresh session: a hairline across the reading column with the words in its middle. */
 .channel-session-divider { display: flex; align-items: center; gap: 12px; width: 100%; max-width: var(--channel-reading-width); margin: 8px auto 20px; padding: 0 32px; color: var(--ui-text-dimmed); font-size: 12px; }
 .channel-session-divider::before, .channel-session-divider::after { content: ""; flex: 1; height: 1px; background: var(--ui-border); }
@@ -829,7 +821,7 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-relay-report[data-state="waiting_user"] { background: color-mix(in srgb, var(--ui-warning) 16%, transparent); color: var(--ui-warning); }
 .channel-relay-report[data-state="waiting"] { background: color-mix(in srgb, var(--channel-accent) 16%, transparent); color: var(--channel-accent); }
 .channel-relay-report:is([data-state="failed"], [data-state="unreported"]) { background: color-mix(in srgb, var(--ui-error) 14%, transparent); color: var(--ui-error); }
-.channel-relay-report-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; width: 100%; max-width: var(--channel-reading-width); margin: -6px auto 12px; padding: 0 16px 0 44px; color: var(--ui-text-muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.channel-relay-report-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; width: 100%; max-width: var(--channel-reading-width); margin: -6px auto 12px; padding: 0 16px 0 44px; color: var(--ui-text-muted); font-size: 13px; line-height: 21px; overflow-wrap: anywhere; }
 /* "这条不用告诉我" under a proactive MOSS report: a quiet link, opening in place into one line for the reason. */
 .channel-proactive-mute { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--ui-text-dimmed); font-size: 12px; }
 .channel-proactive-mute.is-open > :first-child { flex: 1; min-width: 0; max-width: 360px; }
@@ -860,16 +852,16 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-model-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; }
 .channel-model-effort { flex: none; white-space: pre; }
 .channel-message-id { font-size: 11px !important; font-weight: 400; line-height: 15px !important; color: #929aa7; padding: 0 !important; }
-.channel-message-text { margin-top: 2px; color: #d7dbe3; font-size: calc(16px * var(--card-text-scale, 1)); line-height: 1.6; overflow-wrap: anywhere; }
+.channel-message-text { margin-top: 2px; color: #d7dbe3; font-size: calc(16px * var(--card-text-scale, 1)); line-height: 26px; line-height: round(nearest, calc(1em * var(--channel-body-leading)), 1px); overflow-wrap: anywhere; }
 /* Error/warning text gets its own box so a failure never reads like an answer; same left-bar tint as .access-failure. */
-.channel-message-text.channel-failure-reason { --failure-tone: var(--ui-error); margin: 0; padding: 1px 0 1px 12px; border-left: 2px solid color-mix(in srgb, var(--failure-tone) 60%, transparent); color: #b3bdcc; font-size: calc(14px * var(--card-text-scale, 1)); line-height: 1.65; white-space: pre-wrap; }
+.channel-message-text.channel-failure-reason { --failure-tone: var(--ui-error); margin: 0; padding: 1px 0 1px 12px; border-left: 2px solid color-mix(in srgb, var(--failure-tone) 60%, transparent); color: #b3bdcc; font-size: calc(14px * var(--card-text-scale, 1)); line-height: var(--channel-reason-line); white-space: pre-wrap; }
 .channel-message-text.channel-failure-reason.is-warning { --failure-tone: var(--ui-warning); }
 /* An image on the sending card carries its upload state over it (AttachmentUploadRing). */
 .attachment-image.is-uploading { position: relative; overflow: hidden; }
 .channel-retried-note { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .channel-retried-note > [class*="icon"] { width: 13px; height: 13px; }
 /* Stopped, voided or skipped work: the ordinary card with a stop badge; the reason sits behind a left rule. */
-.channel-message-text.channel-stop-reason { display: flex; align-items: center; gap: 8px; margin: 0; padding: 1px 0 1px 12px; border-left: 2px solid var(--ui-border-accented, #ffffff24); color: var(--ui-text-muted); font-size: calc(14px * var(--card-text-scale, 1)); line-height: 1.65; }
+.channel-message-text.channel-stop-reason { display: flex; align-items: center; gap: 8px; margin: 0; padding: 1px 0 1px 12px; border-left: 2px solid var(--ui-border-accented, #ffffff24); color: var(--ui-text-muted); font-size: calc(14px * var(--card-text-scale, 1)); line-height: var(--channel-reason-line); }
 .channel-stop-note { font-size: 14px; color: #b3bdcc; }
 .channel-late-answer { white-space: pre-wrap; font-size: 14px; color: #b3bdcc; }
 .channel-failure-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 16px; }
@@ -928,16 +920,10 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-sending-status { color: #929aa7; }
 .channel-empty { flex: 1; min-height: 230px; width: 100%; max-width: var(--channel-reading-width); margin-inline: auto; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; padding: 32px; }
 .channel-empty > [class*="icon"] { font-size: 32px; color: #9aa4bc; margin-bottom: 14px; }
-.channel-empty h2 { color: #f1f3f7; font-size: 23px; font-weight: 650; }
+.channel-empty h2 { color: #f1f3f7; font-size: 23px; line-height: 35px; font-weight: 650; }
 .channel-empty p { color: #a9b1c0; font-size: 14px; margin: 9px 0 22px; }
-/* MOSS at work breathes slowly wherever its picture shows (sidebar, title, greeting). With reduced motion it holds
-   still and wears a small green dot in its corner instead, drawn behind the transparent picture (#15610). */
-.moss-avatar.is-running { animation: moss-breathe 2s ease-in-out infinite; }
-@keyframes moss-breathe { 50% { opacity: .5; transform: scale(.92); } }
-@media (prefers-reduced-motion: reduce) {
-  .moss-avatar.is-running { animation: none; background: radial-gradient(circle at 88% 88%, #22c55e 0 18%, transparent 20%); }
-}
-:root[data-effects="reduced"] .moss-avatar.is-running { animation: none; background: radial-gradient(circle at 88% 88%, #22c55e 0 18%, transparent 20%); }
+/* MOSS at work wears a static green dot behind the transparent picture (#15610). */
+.moss-avatar.is-running { background: radial-gradient(circle at 88% 88%, #22c55e 0 18%, transparent 20%); }
 /* MOSS greets from the middle of its page, as Claude's welcome does; the composer stays where it always is. */
 .channel-empty.is-moss { align-items: center; text-align: center; }
 .channel-empty.is-moss > img { width: 64px; height: 64px; margin-bottom: 12px; object-fit: contain; }
@@ -946,8 +932,8 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 @media (max-width: 700px) {
   .channel-empty { flex: none; min-height: 0; justify-content: flex-start; padding: 20px 16px 16px; }
   .channel-empty > [class*="icon"] { font-size: 22px; margin-bottom: 8px; }
-  .channel-empty h2 { font-size: 18px; }
-  .channel-empty p { font-size: 13px; line-height: 1.6; margin: 6px 0 12px; }
+  .channel-empty h2 { font-size: 18px; line-height: 27px; }
+  .channel-empty p { font-size: 13px; line-height: 21px; margin: 6px 0 12px; }
 }
 .channel-files-unset { min-height: 100%; display: flex; align-items: center; justify-content: center; color: var(--ui-text-muted); font-size: 14px; }
 /* The placeholder rows line up with the card text, and the cover spans the transcript down under the composer, so no
@@ -993,7 +979,7 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-share-locked-row { height: 18px; border-radius: 6px; background: var(--ui-bg-elevated); }
 .channel-share-locked-note { position: relative; display: grid; justify-items: center; gap: 8px; max-width: 420px; padding: 24px; border: 1px solid var(--ui-border-muted); border-radius: 14px; background: var(--ui-bg); text-align: center; }
 .channel-share-locked-note h2 { margin: 0; font-size: 16px; color: var(--ui-text-highlighted); }
-.channel-share-locked-note p { margin: 0 0 6px; color: var(--ui-text-toned); font-size: 13px; line-height: 1.6; }
+.channel-share-locked-note p { margin: 0 0 6px; color: var(--ui-text-toned); font-size: 13px; line-height: 21px; }
 .channel-share-locked-note > .iconify { width: 22px; height: 22px; color: var(--ui-text-muted); }
 .channel-topic-more { color: var(--ui-text-muted); font-size: 11px; align-self: center; }
 .channel-composer { --composer-surface: #383a40; background: #383a40 !important; border-radius: 12px !important; border: 1px solid #ffffff0b; box-shadow: 0 1px 3px #0002 !important; padding: 0 !important; gap: 0 !important; overflow: hidden; transition: border-color .15s, box-shadow .15s; }
@@ -1071,16 +1057,19 @@ html[data-theme^="channel"] .channel-round-button:active:not(:disabled) { transf
 .channel-composer-note { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 4px 0; font-size: 11px; line-height: 16px; color: #929cad; }
 .channel-note-divider { margin-inline: 6px; color: #677181; }
 .channel-draft-length { white-space: nowrap; font-variant-numeric: tabular-nums; color: #858f9f; }
-.channel-composer-note > span:first-child { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.channel-composer-note > span:first-child { flex: 1 1 0; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 /* The account limits sit right of the recipient hint, before the key hints; the hint gives way first (#15745). */
-.channel-composer-note .channel-composer-quota { flex: none; margin-left: auto; }
-/* On touch screens the account button grows to a 32px target; it must not push the hint off its line (#16937). */
-.channel-composer-note .account-quota-pill { min-height: 0; }
+.channel-composer-note .channel-composer-quota { flex: 0 1 auto; min-width: 0; margin-left: auto; }
+/* Match the note's line height even when only the gauge is shown. */
+.channel-composer-note .account-quota-pill { min-height: 1lh; max-width: 100%; margin-inline: 0; flex-wrap: wrap; justify-content: flex-end; row-gap: 2px; }
+.channel-composer-note .account-quota-pill > .iconify { flex-shrink: 0; }
+.channel-composer-note .account-quota-item { max-width: 100%; }
+.channel-composer-note .account-quota-name { overflow: hidden; text-overflow: ellipsis; }
 .channel-quota-ring { display: none; }
 /* Narrower than the full layout (a tablet, a small window), the hint and three accounts no longer fit on one line and the
    hint was cut short (#16935): there the accounts move into the box as the phone's ring button, and the hint keeps the line. */
 @media (max-width: 1100px) {
-  .channel-quota-ring { display: inline-flex; }
+  .channel-quota-ring { display: inline-flex; max-width: 100%; min-width: 0; }
   .channel-composer-note .channel-composer-quota { display: none; }
 }
 .channel-draft-length .is-near-limit { color: #f0b232; }
@@ -1149,7 +1138,7 @@ html[data-theme^="channel"] .channel-round-button:active:not(:disabled) { transf
 .excerpt-item small { color: var(--ui-text-muted); font-size: 11.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .excerpt-item > small:first-child { padding-right: 54px; }
 .excerpt-item small:not(:first-child) { margin-top: 6px; }
-.excerpt-text, .excerpt-comment { margin: 0; color: var(--ui-text); font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.excerpt-text, .excerpt-comment { margin: 0; color: var(--ui-text); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .excerpt-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
 .excerpt-actions { position: absolute; top: -3px; right: 0; display: flex; flex-shrink: 0; gap: 2px; }
 .excerpt-actions button { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 5px; color: var(--ui-text-muted); }
@@ -1527,7 +1516,7 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-brief-text { max-height: 30vh; }
   .channel-brief-footer { flex-direction: column; gap: 2px; }
   .channel-brief-footer small { margin-left: 0; }
-  .channel-brief-text { font-size: 13px; }
+  .channel-brief-text { font-size: 13px; line-height: 23px; }
   .channel-conversation, .room-welcome { grid-template-columns: 0 minmax(0, 1fr); }
   .channel-message-map { display: none; }
   .channel-composer-dock { grid-column: 1 / -1; }
@@ -1784,8 +1773,8 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-brief-text { color: #555555; }
   .channel-overview { padding-block: 22px; }
   .channel-overview-heading { letter-spacing: .04em; font-weight: 500; }
-  .channel-overview h2 { font-weight: 600; font-size: 16px; margin-bottom: 12px; }
-  .channel-overview-goal, .channel-current-focus p { line-height: 1.9; }
+  .channel-overview h2 { font-weight: 600; font-size: 16px; line-height: 24px; margin-bottom: 12px; }
+  .channel-overview-goal, .channel-current-focus p { line-height: 23px; }
   .channel-current-focus { border-color: #0969da; }
   .channel-person { padding-block: 9px; }
   .channel-person-label strong { font-weight: 600; }
@@ -1797,7 +1786,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-message-byline strong { color: var(--speaker-accent); font-size: 16px; font-weight: 650; letter-spacing: 0; }
   .channel-message-provenance, .channel-message-id, .channel-message-round { color: #666666; font-size: 11px; }
   .channel-source { color: #666666 !important; font-size: 11px !important; }
-  .channel-message-text { line-height: 1.75; letter-spacing: 0; }
+  .channel-message-text { letter-spacing: 0; }
   .channel-message-reference { color: #0969da; margin-bottom: 4px; }
   .channel-date-divider [data-slot="label"] { color: #767676; font-size: 10px; letter-spacing: .035em; }
   .channel-date-divider [data-slot="border"] { border-color: #dadada; }
@@ -1832,7 +1821,6 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
     .channel-working-strip { padding: 22px 24px 26px; }
   }
   @media (max-width: 700px) {
-    .channel-message-text { line-height: 1.8; letter-spacing: 0; }
     .channel-message-byline { gap: 1px 8px; margin-bottom: 10px; }
     .channel-message-byline strong { font-size: 15px; }
     .channel-message { margin-bottom: 12px !important; }
@@ -1890,6 +1878,24 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   --channel-topbar-bg: #fff;
   --channel-shadow-bar: 0 1px 2px #0014320f;
 }
+/* Keep the existing text scales and theme density, but add whole CSS pixels per wrapped line. */
+:root {
+  --channel-body-leading: 1.6;
+  --channel-reason-leading: 1.65;
+  --channel-process-line: 24px;
+  --channel-reason-line: 23px;
+}
+/* Custom properties accept unknown functions, so only set their rounded values when supported. */
+@supports (line-height: round(nearest, 1px, 1px)) {
+  :root {
+    --channel-process-line: round(nearest, calc(23.8px * var(--card-text-scale, 1)), 1px);
+    --channel-reason-line: round(nearest, calc(14px * var(--card-text-scale, 1) * var(--channel-reason-leading)), 1px);
+  }
+}
+:root[data-theme="channel-light"] { --channel-body-leading: 1.75; --channel-reason-leading: var(--channel-body-leading); }
+@media (max-width: 700px) {
+  :root[data-theme="channel-light"] { --channel-body-leading: 1.8; }
+}
 /* 设置 → 外观 → 卡片文字: scales the text inside message cards; markdown inside sizes in em and follows. */
 :root[data-card-text="small"] { --card-text-scale: 0.875; }
 :root[data-card-text="large"] { --card-text-scale: 1.125; }
@@ -1932,7 +1938,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 .channel-recommendation-icon { flex-shrink: 0; width: 13px; height: 13px; color: var(--channel-accent); }
 .channel-recommendation:not(.is-open) { border-color: var(--ui-border-muted); background: transparent; color: var(--ui-text-muted); }
 /* A smart-scheduling decision is its own slim card between two speakers, aligned with the message cards. */
-.channel-schedule-card { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -6px 16px 20px; padding: 8px 14px; border: 1px dashed color-mix(in srgb, var(--channel-accent) 45%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--channel-accent) 6%, transparent); color: var(--ui-text-toned); font-size: 12px; }
+.channel-schedule-card { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -6px 16px 20px; padding: 8px 14px; border: 1px dashed color-mix(in srgb, var(--channel-accent) 45%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--channel-accent) 6%, transparent); color: var(--ui-text-toned); font-size: 12px; line-height: 18px; }
 .channel-schedule-card small { margin-left: 8px; color: var(--ui-text-dimmed); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .channel-schedule-icon { flex-shrink: 0; width: 13px; height: 13px; color: var(--channel-accent); }
 .channel-schedule-text { flex: 1; min-width: 0; }
@@ -1964,7 +1970,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 .channel-edit { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
 .channel-edit textarea { width: 100%; min-height: 72px; padding: 8px 10px; border: 1px solid var(--ui-border-accented); border-radius: 6px; background: transparent; color: inherit; font: inherit; font-size: 15px; line-height: 1.6; resize: vertical; }
 .channel-edit textarea:focus { outline: 2px solid var(--channel-accent); outline-offset: -1px; }
-.channel-edit-note { margin: 0; color: var(--ui-text-muted); font-size: 12px; line-height: 1.7; }
+.channel-edit-note { margin: 0; color: var(--ui-text-muted); font-size: 12px; line-height: 20px; }
 .channel-edit-note.is-error { color: var(--ui-error); }
 .channel-edit-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .channel-relay-sent .channel-schedule-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; cursor: pointer; }
@@ -1975,7 +1981,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 }
 .channel-relay-sent .channel-schedule-detail { min-width: 0; overflow-wrap: anywhere; }
 .channel-relay-sent .channel-schedule-detail .markdown-body { color: var(--ui-text); }
-.channel-relay-sent .channel-schedule-detail .markdown-body p { display: block; margin: 0 0 .55em; }
+.channel-relay-sent .channel-schedule-detail .markdown-body p { display: block; margin: 0 0 7px; }
 .channel-relay-sent .channel-schedule-detail .markdown-body p:last-child { margin-bottom: 0; }
 .channel-schedule-actions { display: inline-flex; align-items: center; gap: 2px; }
 /* No fold toggle on room links; keep "打开房间" in the same column as on the sent-message card beside it. */
@@ -1993,7 +1999,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 .channel-run-foot { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 8px; }
 .channel-run-foot > .channel-execution-notes { grid-column: 1; grid-row: 1; }
 .channel-run-foot > .channel-dispatch-feedback { display: contents; }
-.channel-run-foot .channel-dispatch-feedback-row { grid-column: 2; grid-row: 1; align-self: end; height: calc(14px * var(--card-text-scale, 1) * 1.7); }
+.channel-run-foot .channel-dispatch-feedback-row { grid-column: 2; grid-row: 1; align-self: end; height: var(--channel-process-line); }
 .channel-run-foot .channel-schedule-correction { grid-column: 1 / -1; }
 .channel-schedule-toggle:hover { color: var(--ui-text-toned); background: var(--channel-ghost-hover); }
 .channel-schedule-toggle [class*="icon"] { width: 14px; height: 14px; transition: transform .12s; }
@@ -2007,9 +2013,9 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 /* The odds lead the row; the model that judged and the input toggle sit quietly at its right end. */
 .channel-schedule-detail .channel-schedule-meta { display: flex; align-items: flex-start; gap: 12px; color: var(--ui-text-dimmed); }
 .channel-schedule-odds-list { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 0; padding-top: 2px; }
-.channel-schedule-model { flex-shrink: 0; padding-top: 2px; font-size: 11px; white-space: nowrap; }
+.channel-schedule-model { flex-shrink: 0; padding-top: 2px; font-size: 11px; line-height: 17px; white-space: nowrap; }
 /* A text link with a chevron opens the model's input, like the fold toggle of process notes. */
-.channel-schedule-input-toggle { flex-shrink: 0; padding: 0 !important; color: var(--ui-text-dimmed); font-size: 11px; }
+.channel-schedule-input-toggle { flex-shrink: 0; padding: 0 !important; color: var(--ui-text-dimmed); font-size: 11px; line-height: 17px; }
 /* The options of one question side by side, most likely first; the chosen one stands out. */
 .channel-schedule-detail p.channel-schedule-odds { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
 .channel-schedule-odds b { color: var(--ui-text-toned); font-weight: 600; }
@@ -2018,7 +2024,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 .channel-schedule-odds small { margin-left: 4px; }
 /* One line per part, cut with an ellipsis; hovering shows the full text. */
 /* The model's input is reference material: a faint panel in the card's own muted tones, quieter than the title and odds. */
-.channel-schedule-input { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding: 8px 12px; border-radius: 6px; background: color-mix(in srgb, var(--ui-bg-muted) 55%, transparent); line-height: 1.6; }
+.channel-schedule-input { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; padding: 8px 12px; border-radius: 6px; background: color-mix(in srgb, var(--ui-bg-muted) 55%, transparent); line-height: 19px; }
 .channel-schedule-detail p.channel-schedule-input.is-empty { display: block; color: var(--ui-text-dimmed); }
 .channel-schedule-input p { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); gap: 12px; }
 .channel-schedule-input b { color: var(--ui-text-dimmed); font-weight: 400; white-space: nowrap; }
@@ -2077,22 +2083,24 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 @media (min-width: 701px) { .channel-working-head > .channel-message-byline { padding-right: 0; } }
 .channel-working-main { display: flex; align-items: center; gap: 8px; min-height: 24px; margin-top: 4px; padding-left: calc(var(--working-avatar) + 8px); }
 .channel-working-status { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--ui-text-highlighted); font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
+/* Concurrent working cards must settle between progress updates. Keep the text's one-shot output highlight. */
+.channel-conversation .working-text :is(.working-chars span, .working-dots i) { animation: none !important; opacity: 1; }
 .channel-working-strip .channel-working-actions { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; }
-.channel-working-tools { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: 4px 0 0; padding: 0 34px 0 calc(var(--working-avatar) + 8px); color: var(--ui-text-dimmed); font-size: 12px; line-height: 1.6; list-style: none; font-variant-numeric: tabular-nums; }
+.channel-working-tools { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: 4px 0 0; padding: 0 34px 0 calc(var(--working-avatar) + 8px); color: var(--ui-text-dimmed); font-size: 12px; line-height: 20px; list-style: none; font-variant-numeric: tabular-nums; }
 .channel-working-tools li { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
 .channel-working-tool-count { display: inline-flex; flex-shrink: 0; gap: 1px; }
-.channel-working-notes { margin-top: 8px; padding: 8px 0 0; border-top: 1px solid color-mix(in srgb, var(--ui-border) 80%, transparent); color: var(--ui-text-dimmed); font-size: 12px; line-height: 1.6; }
+/* Each added line must match whole-pixel scroll compensation. Keep the button on the bottom line in both states. */
+.channel-working-notes { margin-top: 8px; padding: 8px 0 0; border-top: 1px solid color-mix(in srgb, var(--ui-border) 80%, transparent); color: var(--ui-text-dimmed); font-size: 12px; line-height: 20px; }
 .channel-working-notes p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .channel-working-notes.is-open { display: grid; gap: 4px; }
 .channel-working-notes.is-open p:not(.channel-working-latest) { opacity: .75; }
-.channel-working-latest { display: flex; align-items: baseline; gap: 6px; min-width: 0; cursor: pointer; }
+.channel-working-latest { display: flex; align-items: flex-end; gap: 6px; min-width: 0; cursor: pointer; }
 .channel-working-latest-text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.channel-working-notes.is-open .channel-working-latest { display: block; cursor: auto; }
+.channel-working-notes.is-open .channel-working-latest { cursor: auto; }
 .channel-working-notes.is-open .channel-working-latest-text { white-space: pre-wrap; }
 .channel-working-notes.is-single .channel-working-latest { cursor: auto; }
 .channel-working-notes.is-single .channel-working-latest-text { white-space: pre-wrap; }
-.channel-working-count { display: inline-flex; flex-shrink: 0; align-items: center; gap: 2px; padding: 0; border: 0; background: none; color: var(--ui-text-dimmed); font: inherit; white-space: nowrap; cursor: pointer; vertical-align: baseline; }
-.channel-working-notes.is-open .channel-working-count { margin-left: 6px; }
+.channel-working-count { display: inline-flex; flex-shrink: 0; align-items: center; gap: 2px; margin-inline-start: auto; padding: 0; border: 0; background: none; color: var(--ui-text-dimmed); font: inherit; white-space: nowrap; cursor: pointer; }
 .channel-working-count [class*="icon"] { width: 13px; height: 13px; transition: transform .12s; }
 .channel-working-notes.is-open .channel-working-count [class*="icon"] { transform: rotate(180deg); }
 .channel-working-count:hover { color: var(--ui-text-toned); }
@@ -2242,6 +2250,8 @@ html[data-theme^="channel"] .content-page > .timeline-switch { max-width: 1280px
   border-radius: 6px; background: var(--ui-bg-elevated); font: inherit; font-size: 13px; line-height: 20px; color: var(--ui-text); }
 button.file-ref-chip { cursor: pointer; }
 button.file-ref-chip:hover { border-color: color-mix(in srgb, var(--ui-primary) 50%, var(--ui-border)); background: color-mix(in srgb, var(--ui-primary) 10%, var(--ui-bg-elevated)); }
+.markdown-body .markdown-file-link { display: inline; padding: 0; border: 0; background: transparent; font: inherit;
+  color: var(--markdown-link); text-decoration: underline; text-underline-offset: 3px; text-align: inherit; cursor: pointer; }
 .file-ref-name { flex-shrink: 0; font-weight: 500; }
 .file-ref-dir { min-width: 0; overflow: hidden; color: var(--ui-text-dimmed); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -2304,15 +2314,34 @@ button.file-ref-chip:hover { border-color: color-mix(in srgb, var(--ui-primary) 
 /* A sending card's images are this browser's own copies, not yet the room's files: nothing to open until it is saved. */
 .channel-sending-message .attachment-image { pointer-events: none; }
 /* Previous / next image: round buttons centered on each side, hidden at the first and last image. */
-.viewer-container .viewer-step { position: absolute; top: 50%; z-index: 2; display: grid; place-items: center; width: var(--viewer-tool-size); height: var(--viewer-tool-size); padding: 0; border: 1px solid #ffffff1f; border-radius: 50%; background: #1e2024eb center / var(--viewer-tool-icon) no-repeat; box-shadow: 0 6px 20px #00000059; transform: translateY(-50%); cursor: pointer; -webkit-tap-highlight-color: transparent; }
-.viewer-container .viewer-step[hidden] { display: none; }
-.viewer-container .viewer-step { transition: opacity .2s ease; }
-.viewer-container.viewer-steps-idle .viewer-step { opacity: 0; pointer-events: none; }
-.viewer-container .viewer-step-prev { left: 16px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e6e8ec' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m15 18-6-6 6-6'/%3E%3C/svg%3E"); }
-.viewer-container .viewer-step-next { right: 16px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e6e8ec' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E"); }
-@media (hover: hover) { .viewer-container .viewer-step:hover { background-color: #2c2f35f0; } }
-.viewer-container .viewer-step:focus-visible { outline: 2px solid #5865f2; outline-offset: 1px; }
+.viewer-gallery { --viewer-tool-size: 36px; --viewer-tool-icon: 20px; }
+@media (pointer: coarse) { .viewer-gallery { --viewer-tool-size: 44px; --viewer-tool-icon: 22px; } }
+@media (pointer: coarse) and (min-width: 1000px) { .viewer-gallery { --viewer-tool-size: 72px; --viewer-tool-icon: 34px; } }
+/* Viewer.js clears the title before fitting each image. Keep the same line box while it is empty. */
+.viewer-fixed.viewer-gallery .viewer-title { min-height: calc(1lh + 10px); }
+.viewer-filmstrip { position: absolute; inset: 0; z-index: 3; overflow: hidden; pointer-events: none; }
+.viewer-filmstrip-masked { opacity: 0; }
+.viewer-filmstrip-pane { position: absolute; inset: 0; overflow: hidden; }
+.viewer-filmstrip-pane:not(.viewer-filmstrip-snapshot) > img {
+  position: absolute; left: 5%; top: calc((100% - var(--filmstrip-bottom, 0px)) * .05); display: block; width: 90%;
+  height: calc((100% - var(--filmstrip-bottom, 0px)) * .9); object-fit: scale-down;
+}
+.viewer-gallery .viewer-step { position: absolute; top: calc((100% - var(--filmstrip-bottom, 0px)) / 2); z-index: 4; display: grid; place-items: center; width: var(--viewer-tool-size); height: var(--viewer-tool-size); padding: 0; border: 1px solid #ffffff1f; border-radius: 50%; background: #11131899 center / var(--viewer-tool-icon) no-repeat; box-shadow: 0 3px 12px #00000040; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); transform: translateY(-50%); cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.viewer-gallery .viewer-step[hidden] { display: none; }
+.viewer-gallery .viewer-step { transition: opacity .2s ease; }
+.viewer-gallery.viewer-steps-idle .viewer-step:not(:focus-visible) { opacity: 0; pointer-events: none; }
+.viewer-gallery .viewer-step-prev { left: 16px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e6e8ec' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m15 18-6-6 6-6'/%3E%3C/svg%3E"); }
+.viewer-gallery .viewer-step-next { right: 16px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23e6e8ec' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E"); }
+@media (hover: hover) { .viewer-gallery .viewer-step:hover { background-color: #272b32b3; } }
+.viewer-gallery .viewer-step:focus-visible { outline: 2px solid #5865f2; outline-offset: 1px; }
+.viewer-filmstrip-pane.viewer-filmstrip-thumbnail > img { object-fit: contain; }
 
+
+.viewer-container .viewer-original-status { position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+  width: min(21rem, calc(100% - 24px)); height: 38px; pointer-events: none; }
+
+/* Keep transfer notices above the full-screen image viewer (Viewer.js uses 2015). */
+ol[data-slot="viewport"] { z-index: 2050; }
 /* Phones: notices sit just below the room tabs, measured by App.vue's place_notices(). */
 @media (max-width: 700px) {
   ol[data-slot="viewport"] { top: var(--notice-top, 1rem); }

@@ -143,18 +143,41 @@ def _session_answer_rounds(connection, session_id, base=0):
     return int(progress)
 
 
-def enforce_session_limits(connection, room_id):
-    """End an active request-model session at its configured limit under the caller's write transaction."""
-    from .session_room import _conclude_session, current_session
+def reached_session_limit(connection, room_id):
+    """Return the active session and stop reason if its limit has been reached."""
+    from .session_room import current_session
 
-    begin_write(connection)
     session = current_session(connection, room_id, active_only=True)
     if not session or session["status"] != "active":
-        return False
+        return None
     limits = session_limits_view(connection, room_id)
-    if not limits["reached"]:
+    return (session, limits["reason"]) if limits and limits["reached"] else None
+
+
+def enforce_session_limits(connection, room_id):
+    """Conclude only after checking and rechecking under the writer lock."""
+    from .session_room import _conclude_session
+
+    own_transaction = not connection.in_transaction
+    if own_transaction:
+        # Most rooms have no open discussion. Do not open any transaction for them.
+        if not connection.execute("""SELECT 1 FROM discussion_sessions
+            WHERE room_id=? AND status IN ('active','paused') AND status='active'""", (room_id,)).fetchone():
+            return False
+        connection.execute("BEGIN")
+        try:
+            due = reached_session_limit(connection, room_id)
+        finally:
+            connection.rollback()
+        if not due:
+            return False
+        begin_write(connection)
+    reached = reached_session_limit(connection, room_id)
+    if not reached:
+        if own_transaction:
+            connection.rollback()
         return False
-    _conclude_session(connection, session, limits["reason"])
+    _conclude_session(connection, *reached)
     return True
 
 

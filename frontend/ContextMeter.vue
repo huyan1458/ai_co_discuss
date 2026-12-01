@@ -10,6 +10,7 @@
  * once it needs attention, `row` (the right column) and `full` (a member card's end, the private chat) always.
  */
 import { computed } from "vue";
+import { use_detail_popover } from "./detail-popover.js";
 import { t } from "./i18n.js";
 import { context_fraction, tokens } from "./quota.js";
 
@@ -21,6 +22,7 @@ const props = defineProps({
   // In `full` mode, name the reading with “上下文” where no label sits beside it.
   labelled: Boolean,
 });
+const { open, content: popover_content, remember_trigger } = use_detail_popover();
 const CONTEXT_WARN = 0.8, CONTEXT_ERROR = 0.95;
 const BAR = computed(() => ({ width: props.mode === "full" ? 48 : 28, height: 3 }));
 const fraction = computed(() => context_fraction(props.usage));
@@ -34,8 +36,8 @@ const label = computed(() => fraction.value === null ? t('上下文已用 {used}
 </script>
 
 <template>
-  <UPopover v-if="shown" :content="{ side: 'top', align: 'start', sideOffset: 6 }">
-    <button type="button" class="context-meter" :class="level && `is-${level}`" :data-mode="mode" :aria-label="label" @click.stop>
+  <UPopover v-if="shown" v-model:open="open" :content="popover_content">
+    <button type="button" class="context-meter" :class="level && `is-${level}`" :data-mode="mode" :aria-label="label" @pointerdown="remember_trigger" @focus="remember_trigger" @click.stop="remember_trigger">
       <span v-if="mode === 'full' && labelled" class="context-meter-label">{{ t('上下文') }}</span>
       <svg :viewBox="`0 0 ${BAR.width} ${BAR.height}`" :width="BAR.width" :height="BAR.height" aria-hidden="true">
         <template v-if="fraction !== null">
@@ -90,12 +92,12 @@ const label = computed(() => fraction.value === null ? t('上下文已用 {used}
 .context-meter-dot.is-error { background: var(--ui-error); }
 .context-meter-rows dd.is-warn { color: var(--ui-warning); }
 .context-meter-rows dd.is-error { color: var(--ui-error); }
-.context-meter-panel { width: min(264px, 100vw - 24px); padding: 12px; font-size: 12px; line-height: 20px; color: var(--ui-text-muted); }
-.context-meter-head { display: flex; align-items: center; gap: 6px; }
+.context-meter-panel { display: flex; flex-direction: column; width: min(264px, var(--reka-popover-content-available-width, calc(100vw - 24px))); max-height: calc(var(--reka-popover-content-available-height, 70vh) - 2px); padding: 12px; overflow-y: auto; overscroll-behavior: contain; font-size: 12px; line-height: 20px; color: var(--ui-text-muted); }
+.context-meter-head { flex: none; display: flex; align-items: center; gap: 6px; }
 .context-meter-head strong { color: var(--ui-text-highlighted); font-weight: 500; }
 .context-meter-figures { margin-left: auto; color: var(--ui-text-highlighted); font-weight: 500; font-variant-numeric: tabular-nums; }
 .context-meter-muted { color: var(--ui-text-dimmed); }
-.context-meter-bar { height: 4px; margin: 8px 0 4px; overflow: hidden; border-radius: 2px; background: var(--ui-border); }
+.context-meter-bar { flex: none; height: 4px; margin: 8px 0 4px; overflow: hidden; border-radius: 2px; background: var(--ui-border); }
 .context-meter-bar > div { height: 100%; border-radius: 2px; background: var(--ui-text-muted); }
 .context-meter-bar.is-warn > div { background: var(--ui-warning); }
 .context-meter-bar.is-error > div { background: var(--ui-error); }

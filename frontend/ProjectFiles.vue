@@ -263,7 +263,7 @@ async function keep_in_drive(file, share = false) {
 // The folder picker of a move: the items moving and the folder being looked into.
 const cloud_moving = ref(null);
 async function open_cloud_move(files, folders) {
-  cloud_moving.value = { files, folders, at: null, path: [], children: [], loading: true };
+  cloud_moving.value = { files, folders, at: null, path: [], children: null, loading: true };
   await browse_cloud_move(null);
 }
 async function browse_cloud_move(id) {
@@ -854,15 +854,20 @@ const explorer = ref(null);
 function slide_list(dx, ms = 0, opacity = "") {
   if (!explorer.value) return;
   Object.assign(explorer.value.style, { transition: ms ? `transform ${ms}ms ease, opacity ${ms}ms ease` : "none",
-    transform: dx ? `translateX(${dx}px)` : "", opacity, willChange: dx ? "transform" : "" });
+    transform: dx ? `translateX(${dx}px)` : "", opacity });
 }
 
 const section = ref(null);
 let swipe_area = null;
+let list_follows_touch = false;
 const list_swipe = side_swipe({
   start: (event) => !dialog.value && !properties_modal.value && !moves_sideways(event.target, swipe_area),
-  move: (dx) => slide_list((dx > 0 ? visited.value.length : ahead.value.length) ? dx : dx * SWIPE_RESIST),
+  move(dx) {
+    list_follows_touch = true;
+    slide_list((dx > 0 ? visited.value.length : ahead.value.length) ? dx : dx * SWIPE_RESIST);
+  },
   end(dx, passed) {
+    list_follows_touch = false;
     const back = dx > 0;
     if (!passed || !(back ? visited.value.length : ahead.value.length)) { slide_list(0, SWIPE_SLIDE_MS); return; }
     const width = explorer.value?.offsetWidth || window.innerWidth;
@@ -875,14 +880,27 @@ const list_swipe = side_swipe({
   },
 });
 
-const SWIPE_EVENTS = [["touchstart", "touchstart", { passive: true }], ["touchmove", "touchmove", { passive: false }],
-  ["touchend", "touchend", {}], ["touchcancel", "touchend", {}]];
+/** A system cancellation or a second finger must not leave a swipe offset or turn it into navigation. */
+function cancel_list_swipe() {
+  list_swipe.touchstart({ touches: [] });
+  if (!list_follows_touch) return;
+  list_follows_touch = false;
+  slide_list(0, SWIPE_SLIDE_MS);
+}
+
+function start_list_swipe(event) {
+  if (event.touches.length !== 1) cancel_list_swipe();
+  else list_swipe.touchstart(event);
+}
+
+const SWIPE_EVENTS = [["touchstart", start_list_swipe, { passive: true }], ["touchmove", list_swipe.touchmove, { passive: false }],
+  ["touchend", list_swipe.touchend, {}], ["touchcancel", cancel_list_swipe, {}]];
 onMounted(() => {
   swipe_area = section.value?.closest(".content-page") || section.value;
-  for (const [type, handler, options] of SWIPE_EVENTS) swipe_area?.addEventListener(type, list_swipe[handler], options);
+  for (const [type, handler, options] of SWIPE_EVENTS) swipe_area?.addEventListener(type, handler, options);
 });
 onBeforeUnmount(() => {
-  for (const [type, handler, options] of SWIPE_EVENTS) swipe_area?.removeEventListener(type, list_swipe[handler], options);
+  for (const [type, handler, options] of SWIPE_EVENTS) swipe_area?.removeEventListener(type, handler, options);
 });
 
 /** A mouse's side buttons over the file page step back and forward here instead of leaving the page. */
@@ -1245,7 +1263,7 @@ function time_press(event) {
 /** Open a folder or preview a file. */
 function open_entry(entry) {
   if (entry.kind === "directory") navigate(() => read_directory(entry.path));
-  else file_preview.open?.(entry.path, account_root.value ? (local_open.value && account_root.value.path || account_root.value.name) : directory.value, root.value, entry);
+  else file_preview.open?.(entry.path, account_root.value ? (local_open.value && account_root.value.path || account_root.value.name) : directory.value, root.value, entry, listing.value);
 }
 </script>
 
@@ -1543,11 +1561,15 @@ function open_entry(entry) {
       <template #body>
         <div v-if="cloud_moving" class="project-cloud-move">
           <nav class="project-explorer-path">
-            <button type="button" :disabled="!cloud_moving.at" @click="browse_cloud_move(null)">{{ t('云空间') }}</button>
-            <template v-for="part in cloud_moving.path" :key="part.id"><UIcon name="i-lucide-chevron-right" class="project-crumb-separator" /><button type="button" @click="browse_cloud_move(part.id)">{{ part.name }}</button></template>
+            <button type="button" :disabled="!cloud_moving.at || cloud_moving.loading" @click="browse_cloud_move(null)">{{ t('云空间') }}</button>
+            <template v-for="part in cloud_moving.path" :key="part.id"><UIcon name="i-lucide-chevron-right" class="project-crumb-separator" /><button type="button" :disabled="cloud_moving.loading" @click="browse_cloud_move(part.id)">{{ part.name }}</button></template>
           </nav>
-          <p v-if="cloud_moving.loading" class="project-files-empty">{{ t('正在读取…') }}</p>
-          <button v-for="folder in cloud_moving.children" v-else :key="folder.id" type="button" class="project-file-name project-cloud-move-row" @click="browse_cloud_move(folder.id)">
+          <div v-if="cloud_moving.loading && cloud_moving.children === null" :aria-label="t('正在读取…')" aria-busy="true">
+            <div class="project-file-name project-cloud-move-row pointer-events-none" aria-hidden="true">
+              <USkeleton class="size-[18px] shrink-0" /><USkeleton class="h-3.5 w-1/2" />
+            </div>
+          </div>
+          <button v-for="folder in cloud_moving.children" :key="folder.id" type="button" class="project-file-name project-cloud-move-row" :disabled="cloud_moving.loading" @click="browse_cloud_move(folder.id)">
             <UIcon name="i-lucide-folder" class="project-file-icon is-folder" /><span>{{ folder.name }}</span>
           </button>
           <div class="project-cloud-move-foot">
@@ -1617,6 +1639,9 @@ function open_entry(entry) {
 
 <style scoped>
 .project-files { --row-height: 34px; }
+:is(.project-files-ask, .project-properties, .project-explorer-path, .project-selection-count, .project-file-row, .project-files-empty) { line-height: 20px; }
+.project-file-row :is(time, .project-file-size), .project-properties-note, .project-files-empty.is-small { line-height: 18px; }
+.project-files-group, .project-files-columns { line-height: 17px; }
 .project-files-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .project-files-heading > div:first-child { min-width: 0; }
 .project-files-heading h2 { margin: 0 0 4px; font-size: 18px; font-weight: 600; }
@@ -1651,7 +1676,7 @@ function open_entry(entry) {
 .project-cloud-readonly { display: inline-block; flex-shrink: 0; margin-left: 4px; padding: 0 5px; color: var(--ui-text-muted); font-size: 10px; line-height: 15px; white-space: nowrap; border: 1px solid var(--ui-border); border-radius: 999px; vertical-align: baseline; }
 .project-cloud-thumb { width: 18px; height: 18px; flex-shrink: 0; object-fit: cover; border-radius: 3px; }
 .project-cloud-move { display: flex; flex-direction: column; gap: 4px; }
-.project-cloud-move-row { padding: 6px; border-radius: 6px; }
+.project-cloud-move-row { min-height: 32px; padding: 6px; border-radius: 6px; }
 .project-cloud-move-row:hover { background: color-mix(in srgb, currentColor 6%, transparent); }
 .project-cloud-move-foot { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
 .project-properties { display: flex; flex-direction: column; gap: 12px; font-size: 13px; }
@@ -1742,7 +1767,7 @@ function open_entry(entry) {
 .project-files-empty.is-small { padding: 8px 12px; justify-content: flex-start; font-size: 12px; }
 
 @media (max-width: 640px) {
-  .project-explorer-path { min-height: 36px; padding: 4px 8px 4px 2px; font-size: 12px; }
+  .project-explorer-path { min-height: 36px; padding: 4px 8px 4px 2px; font-size: 12px; line-height: 18px; }
   .project-explorer-steps { padding-left: 2px; }
   .project-explorer-path button { padding: 3px 4px; }
   .project-files-columns, .project-file-row { grid-template-columns: 16px minmax(0, 1fr) 64px auto; gap: 8px; }

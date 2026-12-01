@@ -14,13 +14,17 @@ import json
 import re
 import time
 import uuid
+from contextlib import contextmanager
 
+from .analytics_live import ROUND_WAITS_SQL
 from .execution_diagnostics import diagnostic_detail, record_diagnostics
 from .identity import MAX_ROOM_AGENTS, default_label, is_ai, platform_of
+from . import message_queue
 from .message_queue import pause as pause_queue, queue_view
+from .runner_room_revision import fingerprint as runner_room_fingerprint
 from .texts import BoundaryError, Text, incoming_text, load_texts, save_text, text_payload
 from .runtime import (LEASE_SECONDS, MAX_EXECUTION_SEGMENTS, begin_write, enforce_session_limits,
-                      require_owner, save_segments, token_hash)
+                      require_owner, save_segments, session_limits_view, token_hash)
 
 # Adapter and client values are named by the runner's adapter layer; the site only checks their shape (AGENTS.md red line 9).
 ADAPTER_VALUE = re.compile(r"[a-z][a-z0-9_]{1,31}")
@@ -187,6 +191,8 @@ FREE_OPERATIONS = ("messages", "attachments", "move", "folder", "detach", "pin",
 MEMBER_FIELDS = ("id", "name", "adapter", "role", "status", "access", "session_mode", "read_until")
 EXECUTION_FIELDS = ("id", "member_id", "status", "session_id", "lease_until", "created_at", "finished_at", "result",
                     "activity", "activity_at", "paused_at", "model", "effort")
+# Do not project the patch blob in list reads. Only the change summary needs its line counts.
+EXECUTION_PUBLIC_COLUMNS = ",".join(f"e.{key}" for key in (*EXECUTION_FIELDS, "delivered_files"))
 # Longest model ID or effort name an execution keeps; longer reports are cut.
 MAX_MODEL_LENGTH = 100
 # What the runner found when a voided execution's software was to stop; '' until it reports.
@@ -231,6 +237,8 @@ LATER_COLUMNS = {"room_members": {"access": "TEXT NOT NULL DEFAULT 'runner'", "s
                                      "purpose": "TEXT NOT NULL DEFAULT 'ask'", "created_by": "TEXT NOT NULL DEFAULT 'user'"},
                  "free_chain_holds": {"asked_rounds": "INTEGER NOT NULL DEFAULT 0", "asked_reason": "TEXT NOT NULL DEFAULT ''"},
                  "free_sequences": {"gates": "TEXT NOT NULL DEFAULT '[]'"},
+                 "room_rewinds": {"restore_files": "INTEGER NOT NULL DEFAULT 0 CHECK(restore_files IN (0,1))",
+                                  "restore_executions": "TEXT NOT NULL DEFAULT '[]'", "restore_result": "TEXT"},
                  "execution_capabilities": {"steer": "INTEGER", "resume": "INTEGER"},
                  "member_capabilities": {"image_model": "TEXT NOT NULL DEFAULT ''"},
                  "execution_failures": {"reset_at": "INTEGER NOT NULL DEFAULT 0"},
@@ -851,17 +859,20 @@ def checked_turn(value):
     return counts
 
 
-def member_usage(connection, member_id):
-    """`{account, context_used, context_window, updated_at, totals}` from the member's latest usage report, or None before
-    any; `totals` sums the token counts of all its executions in this room."""
-    row = connection.execute("SELECT account,context_used,context_window,updated_at FROM member_usage WHERE member_id=?",
-                             (member_id,)).fetchone()
-    if not row:
-        return None
-    totals = connection.execute("SELECT COUNT(*) AS runs,COALESCE(SUM(input),0) AS input,COALESCE(SUM(cache_read),0) AS cache_read,"
-                                "COALESCE(SUM(cache_write),0) AS cache_write,COALESCE(SUM(output),0) AS output "
-                                "FROM execution_usage WHERE member_id=?", (member_id,)).fetchone()
-    return {**dict(row), "totals": {key: totals[key] for key in TURN_FIELDS} if totals["runs"] else None}
+def batch_member_usage(connection, ids):
+    """Return members' latest usage reports and aggregate their execution totals."""
+    rows = connection.execute("""WITH reports AS MATERIALIZED (
+        SELECT member_id,account,context_used,context_window,updated_at FROM member_usage
+        WHERE member_id IN (SELECT value FROM json_each(?))
+    ), totals AS (
+        SELECT member_id,COUNT(*) AS runs,SUM(input) AS input,SUM(cache_read) AS cache_read,
+            SUM(cache_write) AS cache_write,SUM(output) AS output FROM execution_usage
+        WHERE member_id IN (SELECT member_id FROM reports) GROUP BY member_id
+    )
+    SELECT reports.*,totals.runs,totals.input,totals.cache_read,totals.cache_write,totals.output
+    FROM reports LEFT JOIN totals USING (member_id)""", (json.dumps(ids),))
+    return {row["member_id"]: {**{key: row[key] for key in ("account", "context_used", "context_window", "updated_at")},
+            "totals": {key: row[key] for key in TURN_FIELDS} if row["runs"] else None} for row in rows}
 
 
 def account_quotas(connection, accounts=None):
@@ -1005,10 +1016,18 @@ def execution_retry(connection, execution_id):
     row = connection.execute("SELECT attempt,retry_at,reason,stopped FROM execution_retries WHERE execution_id=?", (execution_id,)).fetchone()
     if not row:
         return None
-    result = dict(row)
-    text = load_texts(connection, "execution", execution_id).get("retry_reason")
-    result["texts"] = {"reason": text} if text else {}
-    return result
+    return retry_payload(row, load_texts(connection, "execution", execution_id))
+
+
+def retry_payload(row, metadata):
+    """Expose the retry fields and their optional translation."""
+    return {**{key: row[key] for key in ("attempt", "retry_at", "reason", "stopped")},
+            "texts": text_field(metadata, "retry_reason", "reason")}
+
+
+def text_field(metadata, key, target=None):
+    """Project one stored text to its public key, if present."""
+    return {target or key: metadata[key]} if metadata.get(key) else {}
 
 
 def execution_texts(connection, execution_id):
@@ -1360,19 +1379,36 @@ HISTORY_EXECUTION_ANCHORS_SQL = f"""WITH request_anchors AS MATERIALIZED (
     )"""
 
 
+@contextmanager
+def room_read_snapshot(connection):
+    """Keep batched reads consistent without locking out concurrent WAL writers."""
+    owns_transaction = not connection.in_transaction
+    if owns_transaction:
+        connection.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if owns_transaction:
+            connection.rollback()
+
+
 def recent_executions(connection, room_id, span=None):
     """Return bounded public reports, including requests no longer in the recent request list.
 
     With `span` (low, high], instead every execution whose cards sit after a message in that range (high None: no end),
     so a transcript read in batches also gets the cards of history older than the recent ones.
     """
+    with room_read_snapshot(connection):
+        return recent_executions_snapshot(connection, room_id, span)
+
+
+def recent_executions_snapshot(connection, room_id, span):
+    """Select execution cards and their related fields from one snapshot."""
     # History already resolved the anchor from requests. The unpaged room view is limited to the newest executions.
     layout = "batch.layout_after" if span else f"""(SELECT MAX({LAYOUT_AFTER_SQL}) FROM member_requests r WHERE r.execution_id=e.id
         OR r.id IN (SELECT request_id FROM retried_requests WHERE execution_id=e.id))"""
     source = "batch_executions batch CROSS JOIN member_executions e ON e.id=batch.execution_id" if span else "member_executions e"
-    query = f"""SELECT e.*,m.name AS member,
-        (SELECT json_group_array(id) FROM member_requests WHERE execution_id=e.id) AS request_ids,
-        (SELECT MAX(answer_id) FROM member_requests WHERE execution_id=e.id) AS answer_id,
+    query = f"""SELECT {EXECUTION_PUBLIC_COLUMNS},e.cwd,e.changes,e.edited,e.changes_provisional,m.name AS member,
         (SELECT MIN(message_id) FROM member_requests WHERE execution_id=e.id
             OR id IN (SELECT request_id FROM retried_requests WHERE execution_id=e.id)) AS request_message_id,
         -- Work on several requests started after the latest of them, so its card shows under the last message it answers.
@@ -1384,12 +1420,7 @@ def recent_executions(connection, room_id, span=None):
                 UNION SELECT r.message_id FROM retried_requests rr JOIN member_requests r ON r.id=rr.request_id WHERE rr.execution_id=e.id)
             LIMIT 1) AS replaces_execution_id,
         e.created_at AS layout_at,
-        (SELECT COUNT(*) FROM execution_notes WHERE execution_id=e.id) AS note_count,
         CASE WHEN e.status IN ('dispatched','started') THEN {LAST_NOTE_SQL} ELSE '' END AS last_note,
-        (SELECT COUNT(*) FROM execution_segments WHERE source='free' AND execution_id=e.id
-            AND phase IN ('command','tool','editing')) AS step_count,
-        (SELECT COUNT(*) FROM execution_segments WHERE source='free' AND execution_id=e.id AND phase='command') AS command_count,
-        (SELECT COUNT(*) FROM execution_segments WHERE source='free' AND execution_id=e.id AND phase='editing') AS edit_count,
         (SELECT denials FROM execution_denials WHERE execution_id=e.id) AS denials,{CAPABILITY_COLUMNS},
         (SELECT failure_class FROM execution_failures WHERE execution_id=e.id) AS failure_class,
         (SELECT json_object('created_at',created_at) FROM late_answers WHERE execution_id=e.id) AS late_answer,
@@ -1397,9 +1428,9 @@ def recent_executions(connection, room_id, span=None):
         EXISTS(SELECT 1 FROM execution_schedules WHERE execution_id=e.id) AS scheduled,
         {BACKGROUND_SQL} AS background,
         (SELECT tasks FROM execution_background_tasks WHERE execution_id=e.id) AS background_tasks,
-        (SELECT json_object('input',input,'cache_read',cache_read,'cache_write',cache_write,'output',output)
-            FROM execution_usage WHERE execution_id=e.id) AS turn_usage
-        FROM {source} JOIN room_members m ON m.id=e.member_id WHERE e.room_id=?"""
+        u.execution_id AS usage_id,u.input,u.cache_read,u.cache_write,u.output
+        FROM {source} JOIN room_members m ON m.id=e.member_id
+        LEFT JOIN execution_usage u ON u.execution_id=e.id WHERE e.room_id=?"""
     if span:
         low, high = span
         rows = connection.execute(f"{HISTORY_EXECUTION_ANCHORS_SQL} {query} ORDER BY e.id DESC",
@@ -1410,45 +1441,173 @@ def recent_executions(connection, room_id, span=None):
                 SELECT id FROM member_executions WHERE room_id=? AND status IN ('dispatched','started')
                 UNION SELECT id FROM (SELECT id FROM member_executions WHERE room_id=? ORDER BY id DESC LIMIT ?))
                 ORDER BY e.id DESC""", (room_id, room_id, room_id, RECENT_EXECUTIONS))
-    executions = []
-    positions = relay_positions(connection, room_id)
+    return assemble_executions(connection, room_id, rows.fetchall())
+
+
+def grouped_rows(connection, query, ids, key):
+    """Group a bounded lookup without depending on SQLite's variable limit."""
+    grouped = {}
+    for row in connection.execute(query, (json.dumps(list(ids)),)):
+        grouped.setdefault(row[key], []).append(row)
+    return grouped
+
+
+def batch_texts(connection, owner, ids):
+    """Read translation metadata for one kind of record in a single lookup."""
+    if not ids:
+        return {}
+    rows = connection.execute("""SELECT owner_id,field,template,params FROM stored_texts
+        WHERE owner=? AND owner_id IN (SELECT value FROM json_each(?))""", (owner, json.dumps(list(ids))))
+    texts = {}
     for row in rows:
-        requests = []
-        line = None
-        for request in connection.execute("SELECT id,room_id,member_id,message_id,batch_id,purpose,created_by,created_at,status,answer_id FROM member_requests WHERE execution_id=? ORDER BY id", (row["id"],)):
-            line = line or line_of(connection, request, positions)
-            request_data = {key: request[key] for key in ("id", "message_id", "purpose", "status", "answer_id")}
-            requests.append({**request_data, **session_request_source(connection, request["id"], request["message_id"])})
-        executions.append({**public_execution(row), "texts": execution_texts(connection, row["id"]), "member": row["member"], "cwd": row["cwd"], "last_note": row["last_note"],
-            "changes_recorded": bool(row["changes"]), "request_ids": json.loads(row["request_ids"]),
-            "change_summary": execution_change_summary(row),
-            "answer_id": row["answer_id"], "request_message_id": row["request_message_id"],
-            "layout_after": row["layout_after"], "layout_at": row["layout_at"] or row["created_at"], "requests": requests,
-            "notes": row["note_count"], "steps": row["step_count"], "commands": row["command_count"], "edits": row["edit_count"], "denials": json.loads(row["denials"] or "[]"), "failure_class": row["failure_class"] or "",
+        texts.setdefault(row["owner_id"], {})[row["field"]] = {
+            "template": row["template"], "params": json.loads(row["params"])}
+    return texts
+
+
+def execution_progress(connection, ids):
+    """Count notes and tool phases for the selected executions."""
+    return {row["id"]: dict(row) for row in connection.execute("""
+        WITH selected AS MATERIALIZED (SELECT value AS id FROM json_each(?)),
+        notes AS (SELECT n.execution_id,COUNT(*) AS notes FROM execution_notes n
+            WHERE n.execution_id IN (SELECT id FROM selected) GROUP BY n.execution_id),
+        steps AS (SELECT s.execution_id,COUNT(*) AS steps,SUM(s.phase='command') AS commands,
+            SUM(s.phase='editing') AS edits FROM execution_segments s
+            WHERE s.source='free' AND s.execution_id IN (SELECT id FROM selected)
+            AND s.phase IN ('command','tool','editing') GROUP BY s.execution_id)
+        SELECT selected.id,COALESCE(notes.notes,0) AS notes,COALESCE(steps.steps,0) AS steps,
+            COALESCE(steps.commands,0) AS commands,COALESCE(steps.edits,0) AS edits FROM selected
+        LEFT JOIN notes ON notes.execution_id=selected.id LEFT JOIN steps ON steps.execution_id=selected.id""",
+        (json.dumps(ids),))}
+
+
+def assemble_executions(connection, room_id, rows):
+    """Assemble the public execution cards from bounded batches."""
+    if not rows:
+        return []
+    ids = [row["id"] for row in rows]
+    requests = [dict(row) for row in connection.execute("""SELECT id,room_id,member_id,message_id,execution_id,
+        batch_id,purpose,created_by,created_at,status,answer_id FROM member_requests
+        WHERE execution_id IN (SELECT value FROM json_each(?)) ORDER BY id""", (json.dumps(ids),))]
+    sources = batch_request_sources(connection, requests)
+    by_execution = {}
+    for request in requests:
+        by_execution.setdefault(request["execution_id"], []).append(request)
+    lines = batch_execution_lines(connection, room_id, requests)
+    texts = batch_texts(connection, "execution", ids)
+    retries = grouped_rows(connection, """SELECT execution_id,attempt,retry_at,reason,stopped FROM execution_retries
+        WHERE execution_id IN (SELECT value FROM json_each(?))""", ids, "execution_id")
+    interjections = grouped_rows(connection, """SELECT * FROM execution_interjections
+        WHERE execution_id IN (SELECT value FROM json_each(?)) ORDER BY id""", ids, "execution_id")
+    progress = execution_progress(connection, ids)
+    changes = {row["id"]: attributed_changes(row) for row in rows}
+    changed = [key for key, paths in changes.items() if paths]
+    diffs = dict(connection.execute("SELECT id,diffs FROM member_executions WHERE id IN (SELECT value FROM json_each(?))",
+                                    (json.dumps(changed),))) if changed else {}
+    executions = []
+    for row in rows:
+        execution_id = row["id"]
+        own = by_execution.get(execution_id, [])
+        metadata = texts.get(execution_id, {})
+        retry = retries.get(execution_id)
+        counts = progress[execution_id]
+        executions.append({**public_execution(row), "texts": text_field(metadata, "result"),
+            "member": row["member"], "cwd": row["cwd"], "last_note": row["last_note"],
+            "changes_recorded": bool(row["changes"]), "request_ids": [request["id"] for request in own],
+            "change_summary": change_summary(changes[execution_id], diffs.get(execution_id), row["changes_provisional"]),
+            "answer_id": max((r["answer_id"] for r in own if r["answer_id"] is not None), default=None),
+            "request_message_id": row["request_message_id"], "layout_after": row["layout_after"], "layout_at": row["layout_at"],
+            "requests": [{**{key: request[key] for key in ("id", "message_id", "purpose", "status", "answer_id")},
+                          **sources[request["id"]]} for request in own],
+            **{key: counts[key] for key in ("notes", "steps", "commands", "edits")},
+            "denials": json.loads(row["denials"] or "[]"), "failure_class": row["failure_class"] or "",
             "capabilities": reported_capabilities(row), "stop_result": row["stop_result"] or "",
             "late_answer": json.loads(row["late_answer"]) if row["late_answer"] else None, "background": bool(row["background"]),
             "followup_of": row["followup_of"], "scheduled": bool(row["scheduled"]),
             "background_tasks": json.loads(row["background_tasks"]) if row["background_tasks"] else [],
-            "usage": json.loads(row["turn_usage"]) if row["turn_usage"] else None,
-            "retried": bool(row["retried"]), "replaces_execution_id": row["replaces_execution_id"], "line": line,
-            "interjections": execution_interjections(connection, row["id"], row["status"]),
-            "retry": execution_retry(connection, row["id"])})
+            "usage": {key: row[key] for key in TURN_FIELDS} if row["usage_id"] is not None else None,
+            "retried": bool(row["retried"]), "replaces_execution_id": row["replaces_execution_id"], "line": lines.get(execution_id),
+            "interjections": [interjection_with_text(item, row["status"], metadata)
+                              for item in interjections.get(execution_id, [])],
+            "retry": retry_payload(retry[0], metadata) if retry else None})
     return executions
 
 
-def session_request_source(connection, member_request_id, message_id):
-    """Expose session provenance and a visible transcript anchor for a member request."""
-    origin = discussion.session_request_origin(connection, member_request_id)
-    if origin:
-        result = origin
-    else:
-        request = connection.execute("SELECT message_id,purpose FROM member_requests WHERE id=?", (member_request_id,)).fetchone()
-        result = {"session_request_id": None, "discussion_session_id": None, "round": None, "source_question": "",
-                  "source_message_id": None, "cause_kind": None, "cause_request_id": None, "after_message_id": message_id,
-                  **review_request_context(connection, request)}
-    session_request_id = result.get("session_request_id")
-    result["texts"] = request_texts(connection, member_request_id, session_request_id)
-    return result
+def batch_execution_lines(connection, room_id, requests):
+    """Pick the first visible line for each execution in request order."""
+    asks = [row for row in requests if row["purpose"] == "ask"]
+    if not asks:
+        return {}
+    positions = relay_positions(connection, room_id)
+    queued = grouped_rows(connection, """SELECT message_id,member_id FROM free_queue
+        WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY id""",
+        {row["message_id"] for row in asks if not row["batch_id"]}, "message_id")
+    queue_orders = {message: [row["member_id"] for row in rows] for message, rows in queued.items()}
+    main, candidates = {}, []
+    for row in asks:
+        batch = row["batch_id"]
+        order = queue_orders.get(row["message_id"], ())
+        if batch and batch in positions:
+            main[row["id"]] = {"kind": "main", "step": positions[batch], "by": "host"}
+        elif not batch and row["member_id"] in order:
+            main[row["id"]] = {"kind": "main", "step": order.index(row["member_id"]) + 1, "by": "user"}
+        else:
+            candidates.append(row["id"])
+    branches = branch_request_ids(connection, candidates) if candidates else set()
+    lines = {}
+    for row in asks:
+        line = main.get(row["id"])
+        if row["id"] in branches:
+            line = {"kind": "branch", "by": row["created_by"]}
+        if line:
+            lines.setdefault(row["execution_id"], line)
+    return lines
+
+
+def branch_request_ids(connection, ids):
+    """Apply the bounded historical branch check to the selected non-main requests."""
+    return {row[0] for row in connection.execute(f"""SELECT r.id FROM member_requests r
+        WHERE r.id IN (SELECT value FROM json_each(?))
+        AND NOT EXISTS(SELECT 1 FROM session_requests q WHERE q.member_request_id=r.id)
+        AND NOT EXISTS(SELECT 1 FROM room_members m WHERE m.id=r.member_id AND m.role='host')
+        AND ({OTHER_WORK_SQL})""", (json.dumps(ids),))}
+
+
+REQUEST_ORIGIN_FIELDS = ("session_request_id", "discussion_session_id", "round", "source_question",
+                         "source_message_id", "cause_kind", "cause_request_id", "after_message_id")
+
+
+def batch_request_sources(connection, requests):
+    """Resolve provenance and translated questions for just the requests in the view."""
+    if not requests:
+        return {}
+    ids = [row["id"] for row in requests]
+    rows = connection.execute("""SELECT r.id,q.id AS session_request_id,q.session_id AS discussion_session_id,
+        q.round,COALESCE(q.question,'') AS source_question,t.cause_kind,t.cause_message_id AS source_message_id,
+        t.cause_request_id,CASE WHEN q.id IS NULL THEN r.message_id ELSE COALESCE((
+            SELECT MAX(m.id) FROM messages m WHERE m.room_id=r.room_id AND m.id<r.message_id
+            AND NOT EXISTS(SELECT 1 FROM internal_task_messages hidden WHERE hidden.message_id=m.id)),0)
+        END AS after_message_id,
+        q.id IS NULL AND EXISTS(SELECT 1 FROM review_plans p WHERE
+            COALESCE((SELECT CAST(substr(w.key,8) AS INTEGER) FROM free_host_wakes w
+                      WHERE w.message_id=r.message_id AND w.key LIKE 'review:%'),r.message_id)
+            IN (p.batch_id,p.review_batch_id)) AS has_review
+        FROM member_requests r LEFT JOIN session_requests q ON q.member_request_id=r.id
+        LEFT JOIN task_message_sources t ON t.session_request_id=q.id
+        WHERE r.id IN (SELECT value FROM json_each(?))""",
+        (json.dumps(ids),)).fetchall()
+    request_metadata = batch_texts(connection, "request", ids)
+    questions = batch_texts(connection, "session_request", {row["session_request_id"] for row in rows if row["session_request_id"]})
+    by_id = {row["id"]: row for row in requests}
+    results = {}
+    for row in rows:
+        result = {key: row[key] for key in REQUEST_ORIGIN_FIELDS}
+        if row["has_review"]:
+            result.update(review_request_context(connection, by_id[row["id"]]))
+        result["texts"] = {**request_metadata.get(row["id"], {}),
+                           **text_field(questions.get(row["session_request_id"], {}), "question", "source_question")}
+        results[row["id"]] = result
+    return results
 
 
 def request_texts(connection, request_id, session_request_id=None):
@@ -1466,8 +1625,8 @@ def possible_conflicts(connection, room_id, names):
 
     A working-tree snapshot sees every change made while an execution ran, including another member's, so it cannot
     tell who wrote a file. A file counts only when both sides reported `edited` (the files the agent's own edit tools
-    wrote) and both named it. Writes made through commands are not in `edited`, and writes outside the scanned working
-    directory are not seen at all.
+    attributed to the agent) and both named it. Indirect command writes with no attributable path and writes outside
+    the scanned working directory are not seen.
     """
     now = int(time.time())
     rows = [dict(row) for row in connection.execute(
@@ -1491,6 +1650,17 @@ def possible_conflicts(connection, room_id, names):
                 conflicts.append({"members": [names.get(second["member_id"], ""), names.get(first["member_id"], "")],
                                   "executions": [second["id"], first["id"]], "files": files})
     return conflicts
+
+
+def unseen_host_conflicts(connection, execution):
+    """Read conflict pairs newer than this host's last execution with an accepted answer."""
+    previous = connection.execute("""SELECT COALESCE(MAX(id),0) FROM member_executions
+        WHERE room_id=? AND member_id=? AND id<? AND status='completed' AND result LIKE 'message:%'""",
+        (execution["room_id"], execution["member_id"], execution["id"])).fetchone()[0]
+    names = {row["id"]: row["name"] for row in connection.execute(
+        "SELECT id,name FROM room_members WHERE room_id=?", (execution["room_id"],))}
+    return [item for item in possible_conflicts(connection, execution["room_id"], names)
+            if previous < item["executions"][-1] < execution["id"]]
 
 
 # An invited manual member that has not registered counts as absent: it receives no request and is never a target.
@@ -1572,9 +1742,8 @@ def host_terms(connection, room_id):
     return terms
 
 
-# A retry moves the request off its failed execution. A newer, completed wake or hand-back handles the failure too.
-# For a user message in the same second as the failure, event IDs break the timestamp tie in write order.
-ROOM_WAITING_SINCE_SQL = """(
+# Share the round-stop criteria with the room list and live statistics.
+ROOM_WAITING_SINCE_SQL = f"""(
     SELECT MIN(since) FROM (
         SELECT created_at AS since FROM room_waits WHERE room_id=rooms.id AND ended_at=0
         UNION ALL
@@ -1582,11 +1751,15 @@ ROOM_WAITING_SINCE_SQL = """(
             AND (expires_at=0 OR expires_at>:now)
         UNION ALL
         SELECT COALESCE(NULLIF(phase_since,0),started_at) FROM room_goals WHERE room_id=rooms.id AND status='active' AND phase='pending'
+        UNION ALL
+        SELECT since FROM ({ROUND_WAITS_SQL}) WHERE room_id=rooms.id
     )
 )"""
 
 # NULL means no current failure. Zero means an ordinary failure (including a quota already reset).
 # If several members are waiting for quota, show the earliest known reset unless another failure needs attention.
+# A retry moves the request off its failed execution. A newer, completed wake or hand-back handles the failure too.
+# For a user message in the same second as the failure, event IDs break the timestamp tie in write order.
 ROOM_FAILURE_RESET_SQL = """(
     SELECT MIN(CASE WHEN f.failure_class='quota' AND f.reset_at>:now THEN f.reset_at ELSE 0 END)
         FROM member_requests r
@@ -1630,45 +1803,70 @@ def open_room_waits(connection, room_id):
         WHERE w.room_id=? AND w.ended_at=0 ORDER BY w.created_at,w.id""", (room_id,))]
 
 
-def free_view(connection, room_id):
-    """Summarize members, their live execution, recent requests and possible file conflicts."""
-    now = int(time.time())
+def free_member_views(connection, room_id, now):
+    """Read all room members and their latest execution summaries together."""
+    rows = connection.execute("""SELECT m.*,COALESCE(reg.registered_at,'') AS registered_at,
+        COALESCE(s.session_id,'') AS reported_session,COALESCE(s.client,'') AS reported_client,
+        COALESCE(f.reason,'') AS adopt_error,
+        (SELECT COUNT(*) FROM member_requests r WHERE r.member_id=m.id AND r.status='pending') AS pending,
+        (SELECT MAX(e.id) FROM member_executions e WHERE e.member_id=m.id) AS latest_id
+        FROM room_members m LEFT JOIN member_registrations reg ON reg.member_id=m.id AND reg.token_hash=m.token_hash
+        LEFT JOIN member_sessions s ON s.member_id=m.id
+        LEFT JOIN member_adopt_failures f ON f.member_id=m.id AND f.session_id=COALESCE(s.session_id,'') AND s.member_id IS NOT NULL
+        WHERE m.room_id=? AND m.status<>'removed' ORDER BY m.id""", (room_id,)).fetchall()
+    ids = [row["latest_id"] for row in rows if row["latest_id"] is not None]
+    executions = {row["id"]: row for row in connection.execute(f"""SELECT {EXECUTION_PUBLIC_COLUMNS},
+        {CAPABILITY_COLUMNS},{LAST_NOTE_SQL} AS last_note,b.tasks
+        FROM member_executions e LEFT JOIN execution_background_tasks b ON b.execution_id=e.id
+        WHERE e.id IN (SELECT value FROM json_each(?))""", (json.dumps(ids),))}
+    texts = batch_texts(connection, "execution", ids)
+    active = [row["id"] for row in executions.values() if row["status"] in ACTIVE]
+    progress = execution_progress(connection, active) if active else {}
+    retries = grouped_rows(connection, """SELECT execution_id,attempt,retry_at,reason,stopped FROM execution_retries
+        WHERE execution_id IN (SELECT value FROM json_each(?))""", active, "execution_id") if active else {}
+    tools = grouped_rows(connection, """SELECT execution_id,tool,phase,COUNT(*) AS count FROM execution_segments
+        WHERE source='free' AND execution_id IN (SELECT value FROM json_each(?))
+        AND phase IN ('command','tool','editing') GROUP BY execution_id,tool,phase ORDER BY MIN(seq)""",
+        active, "execution_id") if active else {}
+    usage = batch_member_usage(connection, [row["id"] for row in rows])
     members = []
-    for row in connection.execute("SELECT * FROM room_members WHERE room_id=? AND status<>'removed' ORDER BY id", (room_id,)):
-        member = {key: row[key] for key in MEMBER_FIELDS}
-        member["registered_at"] = registered_at(connection, row)
-        reported = connection.execute("SELECT session_id,client FROM member_sessions WHERE member_id=?", (row["id"],)).fetchone()
-        member["reported_session"], member["reported_client"] = (reported["session_id"], reported["client"]) if reported else ("", "")
-        failure = connection.execute("SELECT reason FROM member_adopt_failures WHERE member_id=? AND session_id=?",
-                                     (row["id"], member["reported_session"])).fetchone() if reported else None
-        member["adopt_error"] = failure["reason"] if failure else ""
-        latest = connection.execute(f"SELECT e.*,{CAPABILITY_COLUMNS},{LAST_NOTE_SQL} AS last_note FROM member_executions e WHERE member_id=? ORDER BY id DESC LIMIT 1",
-                                    (row["id"],)).fetchone()
-        member["execution"] = public_execution(latest)
+    for row in rows:
+        member = {key: row[key] for key in (*MEMBER_FIELDS, "registered_at", "reported_session", "reported_client",
+                                           "adopt_error", "pending")}
+        latest = executions.get(row["latest_id"])
+        execution = member["execution"] = public_execution(latest)
         if latest:
-            member["execution"]["texts"] = execution_texts(connection, latest["id"])
-            member["execution"].update(capabilities=reported_capabilities(latest), stop_result=latest["stop_result"] or "",
-                                       background_tasks=background_tasks(connection, latest["id"]))
-        if latest and latest["status"] in ACTIVE:
-            member["execution"]["stale"] = latest["lease_until"] <= now
-            member["execution"].update(notes=note_count(connection, latest["id"]), last_note=latest["last_note"])
-            member["execution"]["steps"] = step_count(connection, latest["id"])
-            member["execution"]["tools"] = tool_counts(connection, latest["id"])
-            member["execution"]["retry"] = execution_retry(connection, latest["id"])
-        member["pending"] = connection.execute("SELECT COUNT(*) FROM member_requests WHERE member_id=? AND status='pending'",
-                                               (row["id"],)).fetchone()[0]
+            metadata = texts.get(latest["id"], {})
+            execution.update(texts=text_field(metadata, "result"), capabilities=reported_capabilities(latest),
+                             stop_result=latest["stop_result"] or "", background_tasks=json.loads(latest["tasks"]) if latest["tasks"] else [])
+            if latest["status"] in ACTIVE:
+                counts = progress[latest["id"]]
+                retry = retries.get(latest["id"])
+                execution.update(stale=latest["lease_until"] <= now, notes=counts["notes"], last_note=latest["last_note"],
+                                 steps=counts["steps"], tools=[{key: item[key] for key in ("tool", "phase", "count")} for item in tools.get(latest["id"], [])],
+                                 retry=retry_payload(retry[0], metadata) if retry else None)
         member["held_until"] = held_until(connection, row["id"])
         member["quota_until"] = quota_held_until(connection, row["id"])
-        member["usage"] = member_usage(connection, row["id"])
+        member["usage"] = usage.get(row["id"])
         if row["access"] == "external":
             member["external"] = external_members.room_view_field(connection, row["id"])
         members.append(member)
+    return members
+
+
+def free_view(connection, room_id):
+    """Summarize members, their live execution, recent requests and possible file conflicts."""
+    with room_read_snapshot(connection):
+        return free_view_snapshot(connection, room_id)
+
+
+def free_view_snapshot(connection, room_id):
+    """Read the room summary within the caller's snapshot."""
+    now = int(time.time())
+    members = free_member_views(connection, room_id, now)
     names = {row["id"]: row["name"] for row in connection.execute("SELECT id,name FROM room_members WHERE room_id=?", (room_id,))}
     next_batch = next_batch_request_ids(connection, members)
-    requests = [{**dict(row), "member": names.get(row["member_id"], ""), "retried": bool(row["retried"]),
-                 "next_batch": row["id"] in next_batch,
-                 **session_request_source(connection, row["id"], row["message_id"]),
-                 } for row in connection.execute(
+    request_rows = connection.execute(
         """SELECT id,member_id,message_id,status,execution_id,answer_id,chain_id,batch_id,purpose,created_by,created_at,
         (SELECT reason FROM request_cancel_reasons c WHERE c.request_id=member_requests.id) AS cancel_reason,
         (SELECT outcome FROM external_declines x WHERE x.request_id=member_requests.id) AS external_outcome,
@@ -1680,7 +1878,10 @@ def free_view(connection, room_id):
         WHERE id IN (
             SELECT id FROM member_requests WHERE room_id=? AND status IN ('pending','delivering')
             UNION SELECT id FROM (SELECT id FROM member_requests WHERE room_id=? ORDER BY id DESC LIMIT ?))
-        ORDER BY id DESC""", (room_id, room_id, RECENT_REQUESTS))]
+        ORDER BY id DESC""", (room_id, room_id, RECENT_REQUESTS)).fetchall()
+    sources = batch_request_sources(connection, request_rows)
+    requests = [{**dict(row), "member": names.get(row["member_id"], ""), "retried": bool(row["retried"]),
+                 "next_batch": row["id"] in next_batch, **sources[row["id"]]} for row in request_rows]
     tag_group_requests(connection, room_id, requests)
     chains = [dict(row) for row in connection.execute(
         "SELECT chain_id,reason FROM free_chains WHERE room_id=? ORDER BY chain_id DESC LIMIT 10", (room_id,))]
@@ -3225,52 +3426,16 @@ def relay_positions(connection, room_id):
     return positions
 
 
-def line_of(connection, request, positions=None):
-    """Which line a member request works on: a step of the speaking order (`main`, counted from 1), work its member was
-    named for outside it (`branch`, by the owner or the host), or None for the host's own requests (route, hand-back...).
-
-    Returns:
-        {"kind": "main", "step": n, "by": "host" (a relay) | "user" (in turn)} | {"kind": "branch", "by": "user" | "host"} | None
-    """
-    if request["purpose"] != "ask":
-        return None
-    positions = relay_positions(connection, request["room_id"]) if positions is None else positions
-    if request["batch_id"]:
-        if request["batch_id"] in positions:
-            return {"kind": "main", "step": positions[request["batch_id"]], "by": "host"}
-    else:
-        order = [row[0] for row in connection.execute("SELECT member_id FROM free_queue WHERE message_id=? ORDER BY id", (request["message_id"],))]
-        if request["member_id"] in order:
-            return {"kind": "main", "step": order.index(request["member_id"]) + 1, "by": "user"}
-    if connection.execute("SELECT 1 FROM session_requests WHERE member_request_id=?", (request["id"],)).fetchone():
-        return None
-    # The host asked directly is a side question, not a branch. A member named directly is a branch when it works beside
-    # what the host or the others were doing then, relay or not (user 2026-11-21, #6512); named while nothing else was
-    # under way it is simply the room's work and carries no mark (user 2026-11-21, #6884).
-    if connection.execute("SELECT 1 FROM room_members WHERE id=? AND role='host'", (request["member_id"],)).fetchone() or \
-            not beside_other_work(connection, request):
-        return None
-    return {"kind": "branch", "by": request["created_by"]}
-
-
 # How many of the room's requests before a named one are checked for work that was under way when it was named.
 BRANCH_LOOKBACK = 50
 
 
-def beside_other_work(connection, request):
-    """Whether another member had work open when this request was made: still open now, answered by a later message,
-    or ended without an answer after it.
-
-    The members named with it are left out, and a request answered by the very message that made this one is not later
-    than it, so a host's dispatch does not count as running beside the host's own turn that sent it."""
-    return connection.execute("""SELECT 1 FROM (SELECT * FROM member_requests WHERE room_id=?1 AND id<?2 ORDER BY id DESC LIMIT ?3) o
+OTHER_WORK_SQL = f"""EXISTS(SELECT 1 FROM (SELECT * FROM member_requests WHERE room_id=r.room_id AND id<r.id ORDER BY id DESC LIMIT {BRANCH_LOOKBACK}) o
         LEFT JOIN member_executions e ON e.id=o.execution_id
-        WHERE o.member_id<>?4 AND o.message_id<>?5 AND o.purpose<>'group'
-        AND (o.status IN ('pending','delivering') OR o.answer_id>?5 OR (o.answer_id IS NULL AND e.finished_at>?6))
-        UNION ALL SELECT 1 FROM member_requests o WHERE o.room_id=?1 AND o.status IN ('pending','delivering') AND o.id<?2
-        AND o.member_id<>?4 AND o.message_id<>?5 AND o.purpose<>'group' LIMIT 1""",
-                              (request["room_id"], request["id"], BRANCH_LOOKBACK, request["member_id"], request["message_id"],
-                               request["created_at"])).fetchone() is not None
+        WHERE o.member_id<>r.member_id AND o.message_id<>r.message_id AND o.purpose<>'group'
+        AND (o.status IN ('pending','delivering') OR o.answer_id>r.message_id OR (o.answer_id IS NULL AND e.finished_at>r.created_at))
+        UNION ALL SELECT 1 FROM member_requests o WHERE o.room_id=r.room_id AND o.status IN ('pending','delivering') AND o.id<r.id
+        AND o.member_id<>r.member_id AND o.message_id<>r.message_id AND o.purpose<>'group' LIMIT 1)"""
 
 
 def dispatch_modes(connection, room_id, message_ids):
@@ -3278,22 +3443,35 @@ def dispatch_modes(connection, room_id, message_ids):
     back), `handoff` (back to the host, the default), `direct` (`no_handoff`: straight to the owner, a failure still back)
     or `detach` (background only: nothing waits, nothing comes back); `detached` names background members sent beside it.
     A relay's later steps hang on members' answers and are not the host's dispatch messages, so they are left out."""
+    if not message_ids:
+        return []
+    ids = json.dumps(sorted(message_ids))
+    detached = {}
+    for row in connection.execute("""SELECT r.message_id,m.name FROM member_requests r JOIN room_members m ON m.id=r.member_id
+        WHERE r.room_id=? AND r.message_id IN (SELECT value FROM json_each(?))
+        AND r.created_by='host' AND r.purpose='ask' AND r.batch_id=0 ORDER BY r.id""", (room_id, ids)):
+        detached.setdefault(row["message_id"], []).append(row["name"])
+    rows = connection.execute("""SELECT value AS message_id,
+        EXISTS(SELECT 1 FROM free_sequences WHERE room_id=?1 AND message_id=value) AS relay,
+        EXISTS(SELECT 1 FROM free_relay_steps WHERE room_id=?1 AND batch_id=value) AS relay_step,
+        EXISTS(SELECT 1 FROM free_batches WHERE room_id=?1 AND batch_id=value) AS batch,
+        EXISTS(SELECT 1 FROM free_direct_batches WHERE room_id=?1 AND batch_id=value) AS direct
+        FROM json_each(?2) ORDER BY value""", (room_id, ids))
     modes = []
-    for message_id in sorted(message_ids):
-        detached = [row[0] for row in connection.execute("""SELECT m.name FROM member_requests r JOIN room_members m ON m.id=r.member_id
-            WHERE r.room_id=? AND r.message_id=? AND r.created_by='host' AND r.purpose='ask' AND r.batch_id=0 ORDER BY r.id""", (room_id, message_id))]
-        if connection.execute("SELECT 1 FROM free_sequences WHERE room_id=? AND message_id=?", (room_id, message_id)).fetchone():
+    for row in rows:
+        message_id = row["message_id"]
+        names = detached.get(message_id, [])
+        if row["relay"]:
             mode = "relay"
-        elif connection.execute("SELECT 1 FROM free_relay_steps WHERE room_id=? AND batch_id=?", (room_id, message_id)).fetchone():
+        elif row["relay_step"]:
             continue
-        elif connection.execute("SELECT 1 FROM free_batches WHERE room_id=? AND batch_id=?", (room_id, message_id)).fetchone():
-            direct = connection.execute("SELECT 1 FROM free_direct_batches WHERE room_id=? AND batch_id=?", (room_id, message_id)).fetchone()
-            mode = "direct" if direct else "handoff"
-        elif detached:
-            mode, detached = "detach", []
+        elif row["batch"]:
+            mode = "direct" if row["direct"] else "handoff"
+        elif names:
+            mode, names = "detach", []
         else:
             continue
-        modes.append({"message_id": message_id, "mode": mode, "detached": detached})
+        modes.append({"message_id": message_id, "mode": mode, "detached": names})
     return modes
 
 
@@ -3677,36 +3855,116 @@ def fire_host_checkin(connection, room_id):
             wake_host(connection, room_id, chain_id, Text("定时检查：房间里还有进行中的工作。读一下 room view 与各成员的执行进展，确认没有卡住、跑偏或失败未处理；没有需要处理的就直接结束本次执行，不发消息。"), f"checkin:{due_at}")
 
 
+def inbox_needs_maintenance(connection, room_id):
+    """Check maintenance deadlines without taking a writer lock for an ordinary inbox read."""
+    now = int(time.time())
+    earliest = connection.execute("""SELECT MIN(lease_until) FROM member_executions
+        WHERE room_id=? AND status IN ('dispatched','started') AND lease_until<=?""", (room_id, now)).fetchone()[0]
+    if earliest is not None and lease_expired(earliest, now):
+        return True
+    pending = connection.execute("""SELECT 1 FROM external_members x JOIN room_members m ON m.id=x.member_id
+        WHERE x.room_id=:room AND m.status='active' AND x.ended_at=0
+        AND (CASE WHEN x.claimed_at=0 THEN x.created_at+:seat_seconds ELSE x.expires_at END)<=:now
+        UNION ALL SELECT 1 FROM member_executions e JOIN room_members m ON m.id=e.member_id
+        WHERE e.room_id=:room AND e.status IN ('dispatched','started') AND m.role<>'host'
+        AND MAX(e.activity_at,e.created_at)<=:stall_at
+        AND EXISTS(SELECT 1 FROM room_members h WHERE h.room_id=e.room_id AND h.role='host' AND h.status='active')
+        AND EXISTS(SELECT 1 FROM member_requests r WHERE r.execution_id=e.id AND r.chain_id>0)
+        AND NOT EXISTS(SELECT 1 FROM free_host_wakes w WHERE w.room_id=e.room_id
+            AND w.key='stall:' || e.id || ':' || MAX(e.activity_at,e.created_at))
+        UNION ALL SELECT 1 FROM free_host_checkins c WHERE c.room_id=:room AND (c.due_at<=:now
+            OR NOT EXISTS(SELECT 1 FROM room_members h
+                WHERE h.id=c.host_id AND h.room_id=c.room_id AND h.role='host' AND h.status='active'))
+        UNION ALL SELECT 1 FROM member_recommendations rec JOIN member_requests r ON r.message_id=rec.message_id AND r.purpose='route'
+        WHERE rec.room_id=:room AND rec.status='waiting' AND r.status IN ('completed','cancelled','failed')
+        LIMIT 1""", {"room": room_id, "now": now, "stall_at": now - STALL_SECONDS,
+                     "seat_seconds": external_members.PENDING_SEAT_SECONDS}).fetchone()
+    if pending:
+        return True
+    session = discussion.current_session(connection, room_id, active_only=True)
+    if not session or session["status"] != "active":
+        return False
+    limits = session_limits_view(connection, room_id)
+    return bool(limits and limits["reached"])
+
+
+def steward_queue_ready(connection, room_id):
+    """Check whether the MOSS queue can advance as a blocking question expires."""
+    rows = connection.execute("""SELECT q.id,q.payload,q.failure FROM queued_messages q
+        JOIN room_directory d ON d.room_id=q.room_id
+        WHERE q.room_id=? AND d.system_kind='steward' AND NOT d.archived
+        AND NOT EXISTS(SELECT 1 FROM queued_message_pauses p WHERE p.room_id=q.room_id)
+        ORDER BY q.position,q.id""", (room_id,)).fetchall()
+    if not rows or message_queue.room_busy(connection, room_id):
+        return False
+    # next_queued() may write failure reasons. Only inspect candidates in this snapshot.
+    for row in rows:
+        payload = json.loads(row["payload"])
+        named = message_queue.named_members(connection, room_id, payload)
+        if named is None:
+            if payload.get("message_id") or not message_queue.addressed(payload):
+                return not row["failure"]
+        elif len(message_queue.waiting_names(connection, room_id, named, before=row["id"])) < len(named):
+            return not row["failure"]
+    return False
+
+
 def inbox(connection, room_id, token):
     """List what the runner should deliver or reconcile; owner credential only."""
-    # A deleted room answers 404, not 403: its credential went with it, and the runner tells deletion apart by this.
-    if not connection.execute("SELECT 1 FROM rooms WHERE id=?", (room_id,)).fetchone():
-        raise LookupError(Text("房间不存在"))
-    require_owner(connection, room_id, token)
-    begin_write(connection)
+    if not connection.in_transaction:
+        # The fingerprint and rows must come from the same snapshot. End the read
+        # transaction before acquiring a writer lock, rather than upgrading it.
+        with room_read_snapshot(connection):
+            require_inbox_owner(connection, room_id, token)
+            if not inbox_needs_maintenance(connection, room_id) and not steward_queue_ready(connection, room_id):
+                return inbox_view(connection, room_id)
+        begin_write(connection)
+    require_inbox_owner(connection, room_id, token)
     enforce_session_limits(connection, room_id)
     external_members.expire_room(connection, room_id)
     expire_executions(connection, room_id)
     notice_stalled_executions(connection, room_id)
     fire_host_checkin(connection, room_id)
     release_recommendations(connection, room_id)
+    if steward_queue_ready(connection, room_id):
+        # Reuse the server's normal posting path under the writer lock.
+        from .server import drain_room_queue
+        drain_room_queue(connection, room_id)
+    return inbox_view(connection, room_id)
+
+
+def require_inbox_owner(connection, room_id, token):
+    """Report deletion before checking credentials, so the runner can distinguish 404 from 403."""
+    if not connection.execute("SELECT 1 FROM rooms WHERE id=?", (room_id,)).fetchone():
+        raise LookupError(Text("房间不存在"))
+    require_owner(connection, room_id, token)
+
+
+def inbox_view(connection, room_id):
+    """Build the delivery view from the caller's consistent SQLite snapshot."""
     archived = connection.execute("SELECT archived FROM room_directory WHERE room_id=?", (room_id,)).fetchone()[0]
     members, observers = [], []
-    shown = member_display_names(connection, room_id)
-    # Manual members are never delivered to; the runner only reads them so smart scheduling can route to them too.
-    for row in connection.execute(f"SELECT * FROM room_members WHERE room_id=? AND status='active' AND {REGISTERED_MEMBER} ORDER BY id", (room_id,)):
-        member_view = {key: row[key] for key in MEMBER_FIELDS}
-        member_view["label"] = shown.get(row["name"], row["name"])
-        member_view["review_capability"] = review_capability(connection, room_id, row["id"], token)
+    rows = connection.execute(f"""SELECT room_members.*,l.label,c.generation,c.member_revision,c.config_version,c.adapter AS review_adapter,
+        COALESCE(s.stopped_at,0) AS schedule_stopped_at,COALESCE(mc.rewind,'') AS rewind,
+        COALESCE(mc.image_model,'') AS image_model FROM room_members
+        LEFT JOIN member_labels l ON l.room_id=room_members.room_id AND l.name=room_members.name
+        LEFT JOIN member_review_capabilities c ON c.member_id=room_members.id
+        LEFT JOIN member_schedule_stops s ON s.member_id=room_members.id
+        LEFT JOIN member_capabilities mc ON mc.member_id=room_members.id
+        WHERE room_members.room_id=? AND room_members.status='active' AND {REGISTERED_MEMBER} ORDER BY room_members.id""",
+        (room_id,)).fetchall()
+    chats = grouped_rows(connection, """SELECT member_id,id,text,status FROM private_chats
+        WHERE member_id IN (SELECT value FROM json_each(?)) AND status IN ('pending','running') ORDER BY id""",
+        [row["id"] for row in rows], "member_id")
+    for row in rows:
+        member_view = {key: row[key] for key in (*MEMBER_FIELDS, "schedule_stopped_at", "rewind", "image_model")}
+        member_view["label"] = row["label"] or default_label(row["name"])
+        revision = review_member_revision(row, row["generation"] or 0)
+        capability = {"config_version": row["config_version"], "adapter": row["review_adapter"]} if row["member_revision"] == revision else None
+        member_view["review_capability"] = {"member_id": row["id"], "member": row["name"], "revision": revision, "capability": capability}
         member_view["held_until"] = held_until(connection, row["id"])
-        member_view["schedule_stopped_at"] = schedule_stopped_at(connection, row["id"])
         member_view["quota_until"] = quota_held_until(connection, row["id"])
-        # The runner compares this with its adapter's effect and reports a change.
-        reported = connection.execute("SELECT rewind,image_model FROM member_capabilities WHERE member_id=?", (row["id"],)).fetchone()
-        member_view["rewind"], member_view["image_model"] = (reported[0], reported[1]) if reported else ("", "")
-        # Private chat lines the runner still has to run in this member's session (backend/private_chat.py).
-        member_view["chats"] = [dict(item) for item in connection.execute(
-            "SELECT id,text,status FROM private_chats WHERE member_id=? AND status IN ('pending','running') ORDER BY id", (row["id"],))]
+        member_view["chats"] = [{key: item[key] for key in ("id", "text", "status")} for item in chats.get(row["id"], [])]
         pending = pending_requests(connection, row["id"])
         (members if row["access"] == "runner" else observers).append({**member_view, "pending": pending})
     # Pending interjections ride along so the runner hands them to the running software at its next check.
@@ -3723,9 +3981,11 @@ def inbox(connection, room_id, token):
                        LEFT JOIN interjection_authors a ON a.interjection_id=i.id WHERE i.execution_id=? AND i.status='pending' ORDER BY i.id""",
                        (row["id"],))]}
                   for row in connection.execute(
-        """SELECT member_executions.*,room_members.name FROM member_executions JOIN room_members ON room_members.id=member_id
-        WHERE member_executions.room_id=? AND member_executions.status IN ('dispatched','started') ORDER BY member_executions.id""", (room_id,))]
-    return {"room_id": room_id, "archived": bool(archived), "members": members, "observers": observers, "executions": executions}
+         f"""SELECT {EXECUTION_PUBLIC_COLUMNS},m.name FROM member_executions e JOIN room_members m ON m.id=e.member_id
+         WHERE e.room_id=? AND e.status IN ('dispatched','started') ORDER BY e.id""", (room_id,))]
+    return {"room_id": room_id, "room_revision": runner_room_fingerprint(connection, room_id),
+            "archived": bool(archived), "members": members, "observers": observers, "executions": executions,
+            "file_rewinds": [] if archived else pending_file_rewinds(connection, room_id)}
 
 
 def pending_requests(connection, member_id):
@@ -3956,6 +4216,8 @@ def reserve_execution(connection, room_id, token, payload):
     previous = connection.execute("SELECT * FROM member_executions WHERE room_id=? AND client_id=?", (room_id, client_id)).fetchone()
     if previous:
         return execution_detail(connection, previous)
+    if connection.execute(f"SELECT 1 FROM room_rewinds WHERE {PENDING_FILE_REWIND} LIMIT 1", (room_id,)).fetchone():
+        raise FileExistsError(Text("房间正在处理文件还原，暂不投递"))
     from .external_members import guest_error, guest_now, guest_phase, guest_refresh
     now = guest_now()
     if guest_phase(guest_refresh(connection, room_id, now), now) == "waiting":
@@ -4263,8 +4525,10 @@ def execution_detail(connection, row):
     failure = failure_class_of(connection, row["id"])
     mentions = mention_outcomes(connection, member["id"], row["id"])
     branches = open_branches(connection, row["room_id"], member["id"]) if member["role"] == "host" else []
+    conflicts = unseen_host_conflicts(connection, row) if member["role"] == "host" else []
     return {**detail, "member": member["name"], "read_until": member["read_until"], "requests": requests,
             **({"mentions": mentions} if mentions else {}), **({"branches": branches} if branches else {}),
+            **({"conflicts": conflicts} if conflicts else {}),
             **({"queued_requests": queued_requests(connection, member["id"])} if row["status"] in ACTIVE else {}),
             "rewound_executions": member_rewinds(connection, member["id"]), "retry": execution_retry(connection, row["id"]),
             **({"failure": {"class": "quota", "resets": quota["resets"] or None, "reset_at": quota["reset_at"] or None,
@@ -4399,15 +4663,14 @@ def attributed_changes(row):
     return [path for path in json.loads(row["changes"] or "[]") if path in edited]
 
 
-def execution_change_summary(row):
-    """Return the counts the collapsed card needs and signal replacement of a provisional report."""
-    changes = attributed_changes(row)
-    stats = {item["path"]: item for item in diff_stats(row["diffs"])} if changes else {}
+def change_summary(changes, diffs, provisional):
+    """Build the collapsed summary using only attributed paths."""
+    stats = {item["path"]: item for item in diff_stats(diffs)} if changes else {}
     counted = [stats[path] for path in changes if path in stats and "added" in stats[path]]
     inline = {"changes": changes, "diff_stats": [stats[path] for path in changes if path in stats]} if 0 < len(changes) <= INLINE_CHANGED_FILES else {}
     return {"count": len(changes), "added": sum(item["added"] for item in counted),
             "removed": sum(item["removed"] for item in counted), "counted": bool(counted),
-            "provisional": bool(row["changes_provisional"]), **inline}
+            "provisional": bool(provisional), **inline}
 
 
 def execution_changes_reader(connection, room_id, token):
@@ -4597,16 +4860,19 @@ def public_interjection(row, execution_status):
 
 def execution_interjections(connection, execution_id, execution_status):
     """Every interjection of one execution in the order the owner sent them."""
-    items = []
     stored = load_texts(connection, "execution", execution_id)
-    for row in connection.execute("SELECT * FROM execution_interjections WHERE execution_id=? ORDER BY id", (execution_id,)):
-        item = public_interjection(row, execution_status)
-        reason = stored.get(f"interjection_reason:{row['id']}")
-        if reason and item["status"] == "failed":
-            item["texts"] = {"reason": reason}
-            item["reason_text"] = reason
-        items.append(item)
-    return items
+    return [interjection_with_text(row, execution_status, stored) for row in connection.execute(
+        "SELECT * FROM execution_interjections WHERE execution_id=? ORDER BY id", (execution_id,))]
+
+
+def interjection_with_text(row, execution_status, metadata):
+    """Expose an interjection with translated failure text when it failed."""
+    item = public_interjection(row, execution_status)
+    reason = metadata.get(f"interjection_reason:{row['id']}")
+    if reason and item["status"] == "failed":
+        item["texts"] = {"reason": reason}
+        item["reason_text"] = reason
+    return item
 
 
 def observed_host_versions(connection, execution_ids):
@@ -5105,8 +5371,10 @@ def rewind_plan(connection, room_id, message_id):
     count = connection.execute("""SELECT COUNT(*) FROM messages m WHERE m.room_id=? AND m.id>=?
         AND NOT EXISTS(SELECT 1 FROM message_withdrawals w WHERE w.message_id=m.id)""", (room_id, message_id)).fetchone()[0]
     latest = connection.execute("SELECT COALESCE(MAX(id),0) FROM messages WHERE room_id=?", (room_id,)).fetchone()[0]
-    state = json.dumps([message_id, latest, count, members])
+    execution_ids = sorted(execution_id for taken in executions.values() for execution_id in taken)
+    state = json.dumps([message_id, latest, count, members, execution_ids])
     return {"message_id": message_id, "messages": count, "members": members,
+            "restore_files": False, "execution_ids": execution_ids, "restore_result": None,
             "revision": hashlib.sha256(state.encode("utf-8")).hexdigest()[:12]}
 
 
@@ -5116,7 +5384,7 @@ def rewind_room(connection, room_id, token, payload):
     Read the plan first (`GET rewind?message_id=`) and send its revision: a missing revision is refused and a changed
     one conflicts. The message and everything after it stay on the page but leave AI reads; running work stops, open
     requests on them end, members read again from before the message, and each runner member's session is cut before
-    its first taken-back execution when it next works. Files the members changed are not restored.
+    its first taken-back execution when it next works. The runner can restore files only if explicitly requested.
     """
     require_owner(connection, room_id, token)
     begin_write(connection)
@@ -5125,6 +5393,9 @@ def rewind_room(connection, room_id, token, payload):
         raise ValueError(Text("须提供要回退到其之前的消息编号 message_id"))
     if payload.get("revision") is None:
         raise ValueError(Text("回退前须先读取回退计划（GET rewind?message_id=），并带上其 revision"))
+    restore_files = payload.get("restore_files", False)
+    if type(restore_files) is not bool:
+        raise ValueError(Text("restore_files 须为布尔值"))
     plan = rewind_plan(connection, room_id, message_id)
     if payload["revision"] != plan["revision"]:
         raise FileExistsError(Text("房间已有新的消息或执行，请重新读取回退计划后再确认"))
@@ -5148,10 +5419,81 @@ def rewind_room(connection, room_id, token, payload):
         WHERE m.room_id=? AND m.id>=? AND NOT EXISTS(SELECT 1 FROM message_withdrawals w WHERE w.message_id=m.id)""", (now, room_id, message_id))
     connection.execute("UPDATE room_members SET read_until=MIN(read_until,?) WHERE room_id=?", (message_id - 1, room_id))
     cuts = {str(member["id"]): member["executions"] for member in plan["members"] if member["session"] == "cut"}
-    cursor = connection.execute("INSERT INTO room_rewinds (room_id,message_id,cuts,created_at) VALUES (?,?,?,?)",
-                                (room_id, message_id, json.dumps(cuts), now))
+    restore_executions = plan["execution_ids"] if restore_files else []
+    cursor = connection.execute("""INSERT INTO room_rewinds (room_id,message_id,cuts,created_at,restore_files,restore_executions)
+        VALUES (?,?,?,?,?,?)""", (room_id, message_id, json.dumps(cuts), now, int(restore_files), json.dumps(restore_executions)))
     settle_batches(connection, room_id)
-    return {"rewind_id": cursor.lastrowid, **plan}
+    return {"rewind_id": cursor.lastrowid, **plan, "restore_files": restore_files}
+
+
+PENDING_FILE_REWIND = "room_id=? AND restore_files=1 AND restore_result IS NULL AND restore_executions<>'[]'"
+REWIND_RESULT_LIST_LIMIT = 100
+
+
+def pending_file_rewinds(connection, room_id):
+    """List opt-in file restore jobs for the room runner, in rewind order, until a result is recorded."""
+    return [{"rewind_id": row["id"], "execution_ids": json.loads(row["restore_executions"]),
+             "unconfirmed_stops": json.loads(row["unconfirmed_stops"])} for row in connection.execute(f"""
+        SELECT r.id,r.restore_executions,(SELECT json_group_array(e.id)
+            FROM json_each(r.restore_executions) j JOIN member_executions e ON e.id=j.value AND e.room_id=r.room_id
+            LEFT JOIN execution_capabilities c ON c.execution_id=e.id
+            WHERE e.status='cancelled' AND COALESCE(c.stop_result,'')<>'stopped') AS unconfirmed_stops
+        FROM room_rewinds r WHERE {PENDING_FILE_REWIND} ORDER BY r.id""", (room_id,))]
+
+
+def rewind_result_item(kind, item, execution_ids):
+    """Accept only relative paths, known execution IDs, and machine-readable reasons."""
+    keys = {"path"} if kind == "restored" else {"path", "reason"} if kind == "skipped_modified" else {"execution_id", "reason"}
+    if not isinstance(item, dict) or item.keys() != keys:
+        return False
+    if "execution_id" in keys and (type(item["execution_id"]) is not int or item["execution_id"] not in execution_ids):
+        return False
+    if "reason" in keys and not (isinstance(item["reason"], str) and re.fullmatch(r"[a-z_]{1,64}", item["reason"])):
+        return False
+    if "path" not in keys:
+        return True
+    path = item["path"]
+    return (isinstance(path, str) and 0 < len(path) <= 512 and not re.search(r"[\x00-\x1f\\:]", path)
+            and all(part not in ("", ".", "..") for part in path.split("/")))
+
+
+def normalize_rewind_result(result, execution_ids):
+    """Bound the detail retained for each category while preserving actual totals."""
+    kinds = ("restored", "skipped_modified", "skipped_untracked")
+    error = Text("文件还原结果须包含各类计数及不含本机绝对路径的明细")
+    if not isinstance(result, dict) or result.keys() != set(kinds) | {"counts"}:
+        raise ValueError(error)
+    counts = result["counts"]
+    if not isinstance(counts, dict) or counts.keys() != set(kinds):
+        raise ValueError(error)
+    for kind in kinds:
+        items, count = result[kind], counts[kind]
+        if (not isinstance(items, list) or len(items) > REWIND_RESULT_LIST_LIMIT or type(count) is not int
+                or not len(items) <= count <= 1_000_000
+                or not all(rewind_result_item(kind, item, execution_ids) for item in items)):
+            raise ValueError(error)
+    return json.dumps(result, ensure_ascii=False, sort_keys=True)
+
+
+def file_rewind_result(connection, room_id, rewind_id, token, payload=None):
+    """Read or idempotently record the result of one owner-authorized file restore."""
+    require_owner(connection, room_id, token)
+    if payload is not None:
+        begin_write(connection)
+    row = connection.execute("""SELECT restore_executions,restore_result FROM room_rewinds
+        WHERE room_id=? AND id=? AND restore_files=1 AND restore_executions<>'[]'""", (room_id, rewind_id)).fetchone()
+    if not row:
+        raise LookupError(Text("文件还原请求不存在"))
+    previous = row["restore_result"]
+    if payload is None:
+        return {"rewind_id": rewind_id, "restore_result": json.loads(previous) if previous else None}
+    result = normalize_rewind_result(payload.get("restore_result"), set(json.loads(row["restore_executions"])))
+    if previous and previous != result:
+        raise FileExistsError(Text("此文件还原请求已记录不同结果"))
+    if previous is None:
+        connection.execute("UPDATE room_rewinds SET restore_result=? WHERE room_id=? AND id=?", (result, room_id, rewind_id))
+        bump_room_revision(connection, room_id)
+    return {"rewind_id": rewind_id, "restore_result": json.loads(result), "duplicate": previous is not None}
 
 
 # The runner checks this many of a member's latest rewinds before each execution.

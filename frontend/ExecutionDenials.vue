@@ -19,7 +19,7 @@ const open = ref(false);
   <div class="channel-answer-summary channel-execution-denials">
     <small>{{ t("被拒操作") }}</small>
     <div class="channel-message-text">
-      <ul v-if="!folded || open">
+      <ul v-if="(!folded || open) && denials.length">
         <li v-for="(item, index) in denials" :key="`${item.tool}:${item.detail}:${index}`"><code>{{ item.tool }}</code> {{ item.detail }}</li>
       </ul>
       <UButton v-if="folded" :label="open ? t('收起') : t('{count} 次', { count: denials.length })" :trailing-icon="open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
@@ -30,6 +30,13 @@ const open = ref(false);
 </template>
 
 <style scoped>
+.channel-execution-denials > small { line-height: 20px; }
+.channel-execution-denials > .channel-message-text {
+  line-height: 24px;
+  line-height: round(nearest, calc(23.8px * var(--card-text-scale, 1)), 1px);
+}
+.channel-execution-denials code { line-height: inherit; }
+.channel-answer-toggle { line-height: 18px; }
 /* Folded, the toggle stands on the label's baseline like the progress notes toggle does. */
 .channel-answer-toggle.is-folded { min-height: 0; margin-top: 0; }
 </style>

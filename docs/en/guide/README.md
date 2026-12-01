@@ -8,7 +8,7 @@ Start with [Concepts and terminology](concepts.md), then follow [Your first room
 | [Your first room](first-run.md) | Check costs, system requirements, data storage, and what happens when the computer goes offline. Install CoDiscuss and create a room from the website or an existing AI conversation. |
 | [Creating and organizing rooms](rooms.md) | Configure a room, organize folders, browse the **Files** view, send attachments, and export, import, or branch a room. |
 | [Working in a room](working.md) | Assign work, follow main and side tasks, manage queued messages, guide a member privately, stop or rewind work, and answer questions. |
-| [Discussions](discussion.md) | Start a structured discussion, set limits, pause or skip a turn, and use `discuss-report` to produce a report linked to the original messages. |
+| [Discussions](discussion.md) | Start a structured discussion, set limits, and pause or skip a turn. |
 | [Goal](goal.md) | Keep the host working toward a goal, set budgets and idle time, and receive WeChat reminders when a decision needs your input. |
 | [Workflows](workflows.md) | Install bundled workflows, activate one in a room, release its members, and use `workflow-creator` with **Full host control**. |
 | [Analytics](analytics.md) | Review cross-room weekly or monthly reports, folder activity, parallel room peaks, member scorecards, and bottlenecks, and export a local PNG card. |

@@ -109,7 +109,23 @@ function go(at) {
     refocus = document.activeElement === input.value?.inputRef;
     emit("open-room", { room_id: match.room_id, anchor_message_id: match.anchor_message_id });
   }
-  if (show_panel.value) nextTick(() => panel.value?.querySelector(".channel-find-result.is-current")?.scrollIntoView({ block: "nearest" }));
+  if (show_panel.value) nextTick(reveal_result);
+}
+
+/** Scroll only the results panel, leaving any enclosing scroller alone. */
+function reveal_result() {
+  const scroller = panel.value;
+  const row = scroller?.querySelector(".channel-find-result.is-current");
+  if (!row) return;
+  const bounds = row.getBoundingClientRect();
+  const top = scroller.getBoundingClientRect().top + scroller.clientTop;
+  const bottom = top + scroller.clientHeight;
+  const above = bounds.top < top, below = bounds.bottom > bottom;
+  if (above && below) return;
+  if (above || below) {
+    const align_top = bounds.height > scroller.clientHeight ? below : above;
+    scroller.scrollTop += align_top ? bounds.top - top : bounds.bottom - bottom;
+  }
 }
 
 /** A result clicked in the panel: go there and fold the panel, as a dropdown list does; Enter keeps stepping. */

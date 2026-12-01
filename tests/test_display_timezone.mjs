@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { computed } from "vue";
+import { useFilter } from "reka-ui";
+
+import { FOLLOW_SYSTEM, TIMEZONE_FILTER_FIELDS, timezone_options } from "../frontend/timezone-options.js";
 
 const saved = new Map();
 Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
@@ -84,4 +87,47 @@ test("quota reset uses the chosen offset, including fractional hours and DST", (
   assert.equal(marker.value, "GMT+8");
   assert.equal(runtime.timezone_offset(Date.parse("2026-07-01"), "America/Los_Angeles"), "GMT-7");
   assert.equal(runtime.timezone_offset(Date.parse("2026-01-01"), "America/Los_Angeles"), "GMT-8");
+});
+
+test("picker shows a curated, offset-ordered list with bilingual city names", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const [system, options] = timezone_options("Asia/Shanghai", "", now, "zh-CN");
+  assert.equal(system.value, FOLLOW_SYSTEM);
+  assert.equal(system.city, "北京、上海");
+  assert.ok(options.length >= 30 && options.length <= 40);
+  assert.equal(new Set(options.map(({ value }) => value)).size, options.length);
+  assert.equal(options[0].value, "Pacific/Honolulu");
+  assert.equal(options.at(-1).value, "Pacific/Auckland");
+  assert.equal(options.find(({ value }) => value === "Asia/Shanghai").label, "GMT+8 · 北京、上海");
+  const [, english_options] = timezone_options("UTC", "", now, "en");
+  assert.equal(english_options.find(({ value }) => value === "Asia/Shanghai").label, "GMT+8 · Beijing, Shanghai");
+
+  for (const rows of [options, english_options]) {
+    const { contains } = useFilter({ sensitivity: "base" });
+    const matching = (query) => rows.filter((row) => TIMEZONE_FILTER_FIELDS.some((field) => contains(row[field], query)));
+    for (const query of ["北京", "北京时间", "Beijing", "上海", "+8", "GMT+8", "Asia/Shanghai", "PRC"]) {
+      assert.ok(matching(query).some(({ value }) => value === "Asia/Shanghai"), query);
+    }
+    assert.ok(matching("UTC").some(({ value }) => value === "UTC"));
+  }
+});
+
+test("picker represents an unlisted system zone and retains a valid old saved value", async () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const [system, defaults] = timezone_options("Asia/Kathmandu", "", now, "en");
+  assert.equal(system.value, FOLLOW_SYSTEM);
+  assert.equal(system.label, "GMT+5:45 · Kathmandu");
+  assert.ok(!defaults.some(({ value }) => value === "Asia/Kathmandu"));
+  runtime.set_timezone("Asia/Kathmandu");
+  try {
+    const reloaded = await import("../frontend/timezone-runtime.js?legacy-preference");
+    const [, options] = timezone_options("UTC", reloaded.timezone_preference(), now, "en");
+    assert.equal(options.length, defaults.length + 1);
+    assert.equal(options.find(({ value }) => value === "Asia/Kathmandu").label, system.label);
+    assert.equal(saved.get(KEY), "Asia/Kathmandu");
+    const [, aliases] = timezone_options("UTC", "PRC", now, "zh-CN");
+    assert.equal(aliases.find(({ value }) => value === "PRC").label, "GMT+8 · 北京、上海");
+  } finally {
+    runtime.set_timezone("");
+  }
 });

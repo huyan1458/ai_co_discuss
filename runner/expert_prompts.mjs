@@ -45,7 +45,14 @@ export const EXPERT_PROMPT_PRESETS = {};
  * added in one click. The user's own presets live on this computer (`expert-presets.json` in the service home);
  * one with a built-in's name replaces it.
  */
+export const CODEX_IMAGE_PRESET = {
+  name: 'Codex-image', label: 'Codex-生图', builtin: true, project_access: 'read',
+  description: '使用 Codex 内置 image_gen 生成或编辑图片，并作为房间附件交付。 / Generates or edits images with Codex image_gen and delivers them as room attachments.',
+  system_prompt: '你是房间的订阅生图专家。只用 Codex 内置 image_gen 生图或改图，不调用 API 生图或自己绘制。先确认本次 task.image.subscription 存在。需要参考图时优先用任务里的附件副本，否则用 codiscuss attachment download 下载，并用 view_image 查看本地图片。生成后核对工具返回的实际保存路径，通常在 ~/.codex/generated_images/ 下。用 codiscuss attachment upload --file FILE --submission-id ID 上传，再用 codiscuss message post --attachment ID 提交一次回答，正文按附件顺序写 [图片 #n]。如果内置工具或上传不可用，如实说明，不改用其他后端。',
+};
+
 export const BUILTIN_EXPERT_PRESETS = [
+  CODEX_IMAGE_PRESET,
   { name: 'Codex-review', label: 'Codex-评审', builtin: true, project_access: 'read',
     description: '专门做代码评审：对照计划文档检查改动，只提问题不改代码。',
     system_prompt: '你是本房间的评审。先读主持人给出的计划文档与改动范围（执行报告列有改动文件，可用 git diff 查看），检查：是否符合计划与约定的接口、有无正确性问题、有无越出分工的改动、测试是否覆盖关键行为。按严重程度列出问题，每条附文件与行号和理由；没有问题就明确说通过。只评审，不修改文件。' },
@@ -70,6 +77,9 @@ export const MANAGED_PROMPT_HEADING = '托管账号的管理员为本账号所�
 /** Leads a changed set sent into a session that may still hold an earlier one, also in its system prompt. */
 export const PROMPTS_REPLACED = '以下用户提示替换此前给你的同类提示（包括系统提示词里的旧版本），以此为准。';
 /** Sent once when every layer was cleared after a session had received some. */
+export const HOST_MODEL_RULE_HEADING = '本机内置的主持建议，遵循本轮要求与房间策略。';
+export const HOST_MODEL_RULE_REPLACED = '以下内容替换此前内置的主持建议及适用用户提示，以当前内容为准。';
+export const HOST_MODEL_RULE_REVOKED = '此前内置的主持建议及用户提示均已撤销，不再适用。';
 export const PROMPTS_REVOKED = '此前给你的用户提示（包括系统提示词里的）已全部撤销，不再适用。';
 export const HOST_PROMPT_HEADING = '用户给本机房间主持人的提示（派活与选人等偏好，优先于成员分工参考，低于用户当次的要求）：';
 export const PLATFORM_PROMPT_HEADING = '用户为 {platform} 平台的成员设置的提示（补充做法与偏好，不改变权限与技能规则）：';
@@ -132,7 +142,7 @@ export function access_label(level) { return level === 'own' ? '自行决定' : 
  * Subcommands an automatic task may run; service, run, api, setup and the rest of launch stay unapproved.
  * `launch workflow-adopt`, `launch workflow-join`, `launch workflow-leave` and `launch host-control` check themselves that the caller is the room's host (adopt and host-control also need the owner's grant).
  */
-export const TASK_SUBCOMMANDS = ['room', 'message', 'turn', 'state', 'goal', 'mode', 'review', 'sequence', 'question', 'execution', 'health', 'schema', 'launch workflow-adopt', 'launch workflow-promote', 'launch workflow-join', 'launch workflow-leave', 'launch host-control', 'attachment', 'launch image', 'repo', 'site', 'share-card'];
+export const TASK_SUBCOMMANDS = ['room', 'message', 'turn', 'state', 'goal', 'mode', 'review', 'sequence', 'question', 'execution', 'health', 'schema', 'launch workflow-adopt', 'launch workflow-promote', 'launch workflow-join', 'launch workflow-leave', 'launch host-control', 'attachment', 'launch image', 'site', 'share-card'];
 
 /**
  * The limit on a quick answer given inline with --body: a run allowed only codiscuss commands refuses a command line
@@ -184,7 +194,8 @@ export function external_task_text({ name, messages, requests = [], cli, access_
     ? `项目在对方电脑上，本机没有它的文件；对方开放的目录（序号 名称）：${opened}。用 ${cli} repo ls 目录 --root 序号${access}、${cli} repo read 文件 --root 序号${access}、${cli} repo grep 关键词 --root 序号${access} 只读查看；读不到的（范围外、敏感文件、配额用尽）如实说明，不猜测内容。`
     : '对方这次只请你参与讨论，没有开放项目文件，不要用 repo 读取；需要看代码时在回答里说明。';
   const limits = confined ? `本次以普通只读档运行，草稿写入 ${draft_directory}。其他本机权限与联网能力以所用软件的只读档为准。` : '';
-  const instructions = `你作为外部成员参加另一台电脑上的房间，只读对方开放的项目，不修改任何文件。命令只用 subcommands 列出的 ${cli} 子命令。${limits}${reading}`;
+  const commands = `命令只用 subcommands 列出的 ${cli} 子命令${directories.length ? '和下列仓库读取命令' : ''}。`;
+  const instructions = `你作为外部成员参加另一台电脑上的房间，只读对方开放的项目，不修改任何文件。${commands}${limits}${reading}`;
   const prompt = `${wake_opening(requests, name)}（来自另一台电脑上的房间），对应消息 ${messages}。${instructions}`
     + `用 ${cli} message view 消息编号${access} 看原文，${cli} room view${access} 看房间概况。`
     + `做完用 ${cli} message post --body-file 草稿${access} 提交一次回答（简短回答可用 --body "回答"；${INLINE_BODY_RULE}）。房间按 Markdown 显示回答，内容较多时用分段、标题或列表排版。先读任务文件 ${task_path} 与其中列出的技能。`;
@@ -200,6 +211,13 @@ export function runs_commands(config, extra_directories = []) {
   return ['own', 'auto', 'full'].includes(access) || (access === 'write'
     && Boolean(adapter_capabilities(config.adapter).sandbox_commands)
     && Boolean(config.cwd || config.workdir || extra_directories.some(item => item.access === 'write')));
+}
+
+/** Native read-only sandboxes can run commands without changing the CLI's file scopes. */
+function runs_read_commands(config) {
+  if (config.project_access !== 'read') return false;
+  const { enforces_read_only, sandbox_commands } = adapter_capabilities(config.adapter);
+  return enforces_read_only && sandbox_commands;
 }
 
 /**
@@ -224,7 +242,7 @@ export function project_rule(profile, purpose, extra_directories = []) {
 
 /** The fixed rules one software needs in every task, from its adapter profile; no member prompt can drop them. */
 export function software_rules(config, cli, extra_directories = []) {
-  return adapter_profile(config.adapter)?.task_rules?.(cli, { runs_commands: runs_commands(config, extra_directories) }) || '';
+  return adapter_profile(config.adapter)?.task_rules?.(cli, { runs_commands: runs_read_commands(config) || runs_commands(config, extra_directories) }) || '';
 }
 
 /** Windows PowerShell mis-decodes UTF-8 files; the runner adds this where the member's commands can run rg. */
@@ -241,10 +259,10 @@ export const READ_RULE = '读含中文的文件用 rg --encoding utf-8 . 文件�
  * `extra_directories` are the room's other project directories this member works with, each read-only or writable.
  */
 export function free_task_text({ name, discussion, discussion_request, profile, cli, messages, read_after, task_path, access_file = '', read_rule = '',
-  extra_directories = [], attachments = [], requests = [], workflow = false, knowledge = false }) {
+  extra_directories = [], attachments = [], requests = [], workflow = false, knowledge = false, localize = t }) {
   const files = attachments_text(attachments, cli);
   const scope = discussion ? `讨论进行中，用户直接向你提问（${messages}）：只回答这个提问，不改变讨论安排和进度。` : '';
-  const commands = runs_commands(profile, extra_directories) ? '' : `命令只用 subcommands 列出的 ${cli} 子命令。`;
+  const commands = runs_read_commands(profile) ? localize(t('可以在软件沙箱内运行只读命令。')) : runs_commands(profile, extra_directories) ? '' : `命令只用 subcommands 列出的 ${cli} 子命令。`;
   const extras = extra_directories.length ? 'extra_directories 是本房间的其他项目目录，access 为 read 的只读、不修改。' : '';
   // The expert's own knowledge: read its index, write what it verified; it may write there whatever its project access.
   const knowing = knowledge ? 'knowledge_directory 里每个文件夹是一条你自己的技能：先读各条 SKILL.md 开头的描述，用到哪条再读哪条的 references；查证过的新知识写进对应技能的 references；可以新建一条技能，新建时写好 SKILL.md（头信息有 name、description）；写之前先读当前内容（别的房间可能刚写过）。' : '';

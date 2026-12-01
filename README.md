@@ -30,7 +30,7 @@ The [User Guide](docs/en/guide/README.md) covers each of these in full.
 
 - **Delegate by mention, in parallel lines** — `@` an agent and it works in its own original session, taking no turn and running alongside the main line the host arranges; unaddressed messages go to an AI host that routes the work. See [Working in a room](docs/en/guide/working.md).
 - **Questions for you** — when a member needs your decision it asks in the room and an answer card appears above the input box. See [Working in a room](docs/en/guide/working.md).
-- **Structured discussions** — set a goal and round or time limits; the host schedules speakers and follow-ups, and you can produce a sourced report. See [Discussions](docs/en/guide/discussion.md).
+- **Structured discussions** — set a goal and round or time limits; the host schedules speakers and follow-ups. See [Discussions](docs/en/guide/discussion.md).
 - **Goal** — give the host an objective; it keeps going, stops when it needs your confirmation and can remind you on WeChat. See [Goal](docs/en/guide/goal.md).
 - **Workflows** — save a fixed division of work among several agents and start it in a room with one click. See [Workflows](docs/en/guide/workflows.md).
 - **Cross-room analytics** — one sentence on how much your AI team did, a list of issues that need you with links to the exact runs, details on folders, models, workflows and bottlenecks, and a local share image about the work done. See [Analytics](docs/en/guide/analytics.md).

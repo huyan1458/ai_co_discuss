@@ -8,7 +8,7 @@
  */
 import { computed, inject, ref, watch } from "vue";
 import MemberTextDialog from "./MemberTextDialog.vue";
-import { ADAPTER_PROFILES, API_PROVIDERS } from "../runner/adapters/profiles.mjs";
+import { ADAPTER_PROFILES, API_PROVIDERS, HOST_MODEL_RULES } from "../runner/adapters/profiles.mjs";
 import { MAX_EXPERT_PROMPT } from "../runner/expert_prompts.mjs";
 import { t } from "./i18n.js";
 
@@ -34,7 +34,17 @@ const RULE_NOTES = {
 };
 const RULE_WHEN = { always: () => t("每次任务"), read_only: () => t("仅只读权限时") };
 // The rules the runner always adds for this platform's software; shown so the owner does not write them again.
+const HOST_RULE_NOTES = {
+  "neon-ui-delivery": () => t("同一席能实现和核验时一次交回。派前核对工具和成员，修复后验最终产物。同环境重试前先确认条件变了。"),
+};
 const fixed = computed(() => {
+  if (editing.value === HOST) return HOST_MODEL_RULES.length ? {
+    summary: t("按主持模型生效的内置建议（只读）"),
+    sections: HOST_MODEL_RULES.map((rule) => ({
+      label: t("{model} 担任主持人时。{note}", { model: rule.label, note: HOST_RULE_NOTES[rule.id]?.() || "" }),
+      text: rule.text,
+    })),
+  } : null;
   const sections = Object.values(ADAPTER_PROFILES).filter((profile) => profile.platform === editing.value && profile.rules)
     .flatMap((profile) => profile.rules.map((rule) => ({
       label: t("{software}：{note}（{when}）", { software: profile.label, note: RULE_NOTES[rule.id]?.() || rule.id, when: RULE_WHEN[rule.when]?.() || rule.when }),
@@ -88,7 +98,7 @@ async function save() {
     </UCollapsible>
     <MemberTextDialog :open="Boolean(editing)" v-model:draft="draft" :title="t('{value1} 的系统提示词', { value1: current.label })"
       :description="editing === PROGRAM ? t('发给本机唤醒的所有成员，补充做法与偏好；不改变权限和技能规则。') : editing === HOST ? t('只发给当下的房间主持人，换了主持人跟着换；写你派活、选人的偏好，比如哪家额度多、谁擅长什么。主持人照你的明确要求也会更新这里。') : t('发给 {value1} 平台的所有成员，含本地软件、模型 API、预设与工作流里的专家。', { value1: current.label })"
-      :label="t('{value1} 的系统提示词', { value1: current.label })" :max="MAX_EXPERT_PROMPT" :rows="8" :fixed="[PROGRAM, HOST].includes(editing) ? null : fixed"
+      :label="t('{value1} 的系统提示词', { value1: current.label })" :max="MAX_EXPERT_PROMPT" :rows="8" :fixed="fixed"
       :note="draft.trim() ? t('Ctrl + Enter 保存') : t('留空表示不使用')" :changed="draft.trim() !== current.text" :saving="saving"
       @update:open="(value) => { if (!value) editing = ''; }" @save="save" />
   </section>

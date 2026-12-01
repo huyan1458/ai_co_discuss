@@ -79,6 +79,9 @@ function exec_item(item) {
   if (item.type === 'webSearch') return { id: item.id, type: 'web_search', query: item.query || '' };
   if (item.type === 'mcpToolCall') return { id: item.id, type: 'mcp_tool_call', server: item.server, tool: item.tool,
     arguments: item.arguments, result: item.result, error: item.error, status: exec_status(item.status) };
+  if (item.type === 'imageGeneration') return { id: item.id, type: 'image_generation', status: exec_status(item.status),
+    saved_path: item.savedPath ?? null, revised_prompt: item.revisedPrompt ?? null, transparent_background: item.transparentBackground ?? null,
+    generation_id: item.generationId ?? null, failure: item.failure ?? null };
   if (item.type === 'plan') return { id: item.id, type: 'todo_list', items: [{ text: item.text || '', completed: false }] };
   return null;
 }

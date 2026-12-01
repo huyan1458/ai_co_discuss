@@ -1,7 +1,7 @@
 <script setup>
 /**
  * Web search key of this computer, next to smart scheduling and image generation. API members search through the
- * DeepSeek Search API, so saving a DeepSeek API key here turns search on for every room; there is no per-room switch.
+ * DeepSeek Search and Fetch APIs share a key across rooms; there is no per-room switch.
  * Input: `compact` for the room's settings row, `disabled` when this viewer cannot change it.
  * The key goes only to the local private store and never comes back to the page.
  */
@@ -21,7 +21,7 @@ function is_search_root(root) {
   try { return new URL(root).hostname === SEARCH_KEY_HOST; } catch { return false; }
 }
 const configured = computed(() => Object.keys(view.value.launch.api_keys || {}).some(is_search_root));
-const summary = computed(() => configured.value ? t('已配置 DeepSeek API Key') : t('未配置，API 成员不能联网搜索'));
+const summary = computed(() => configured.value ? t('已配置 DeepSeek API Key') : t('未配置共享 Key'));
 
 /** Store a newly entered key privately; the page keeps only that one is saved. */
 async function save_key() {
@@ -42,7 +42,7 @@ async function save_key() {
   <div class="search-service" :class="{ 'is-compact': compact }">
     <div v-if="!compact">
       <p class="search-title">{{ t('联网搜索') }}<UBadge size="xs" variant="soft" class="search-badge">DeepSeek</UBadge><small>{{ t('可选') }}</small></p>
-      <p class="search-description">{{ t('填入 DeepSeek API Key 后，房间里的 API 成员都能联网搜索；按次计入该 DeepSeek 账号。') }}</p>
+      <p class="search-description">{{ t('填入 DeepSeek API Key 后，API 成员可联网搜索，网页抓取优先本机直连，必要时由 DeepSeek 兜底。DeepSeek 按有结果的请求计费。') }}</p>
     </div>
     <!-- The summary line and its editor are the shared setting row, the same as every such row on the room page. -->
     <SettingSummaryRow v-model:editing="editing" :summary="summary" :tone="configured ? 'ready' : 'warn'" :disabled="disabled" :label="t('设置联网搜索')" :loose="!compact">
@@ -52,7 +52,7 @@ async function save_key() {
           <template #trailing><UButton :icon="key_visible ? 'i-lucide-eye' : 'i-lucide-eye-off'" :disabled="!api_key" :aria-label="key_visible ? t('隐藏密钥') : t('显示密钥')" :aria-pressed="key_visible" size="xs" color="neutral" variant="link" @click="key_visible = !key_visible" /></template>
         </UInput>
       </div>
-      <p class="search-note">{{ t('密钥存在这台电脑，所有房间共用；DeepSeek 成员搜索时用自己的 Key。') }}</p>
+      <p class="search-note">{{ t('密钥存在这台电脑，所有房间共用。DeepSeek 成员优先使用自己的 Key。') }}</p>
     </SettingSummaryRow>
   </div>
 </template>

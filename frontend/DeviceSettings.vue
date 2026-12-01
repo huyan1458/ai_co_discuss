@@ -264,8 +264,8 @@ const date = (time) => format_datetime(time, { month: "numeric", day: "numeric",
         <UButton :label="t('扫码')" icon="i-lucide-scan-line" color="neutral" variant="outline" size="sm" class="pb-action" :title="has_camera ? t('扫码') : t('这台设备没有相机，请输入配对码')" :disabled="Boolean(busy) || scanning || !has_camera" :loading="scanning && !camera_ready" @click="scan" />
       </div>
       <div v-if="scanning" class="device-scan">
-        <p v-if="!camera_ready" class="fine-print" role="status">{{ t('正在打开相机…') }}</p>
         <video ref="video" muted playsinline :aria-label="t('相机画面')" />
+        <p v-if="!camera_ready" class="fine-print device-camera-status flex items-center gap-1.5" role="status"><UIcon name="i-lucide-loader-circle" class="animate-spin shrink-0" aria-hidden="true" />{{ t('正在打开相机…') }}</p>
         <UButton :label="t('取消')" color="neutral" variant="soft" size="xs" @click="stop_scan" />
       </div>
       <div class="device-pair-fields">
@@ -383,8 +383,9 @@ const date = (time) => format_datetime(time, { month: "numeric", day: "numeric",
 .device-pair-fields > label { color: var(--ui-text-toned); font-size: 12px; white-space: nowrap; }
 .device-pair-fields > .device-pair-machine { grid-column: 2 / -1; }
 .device-pair-fields :deep(input) { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: .02em; }
-.device-scan { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.device-scan { position: relative; display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .device-scan video { width: 100%; max-width: 320px; aspect-ratio: 1; object-fit: cover; border-radius: 10px; background: #000; }
+.device-scan .device-camera-status { position: absolute; top: 16px; margin: 0; color: white; }
 .device-code.device-expired { text-decoration: line-through; }
 .device-expired-note { color: var(--ui-error); }
 .device-qr { width: 148px; height: 148px; padding: 6px; border-radius: 8px; background: #fff; }

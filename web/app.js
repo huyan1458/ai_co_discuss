@@ -689,6 +689,7 @@ const SEND_RETRY_MS = [2000, 5000, 10000];
 const RECONNECT_DELAYS_MS = [2000, 4000, 8000, 15000, 30000];
 const RELAY_POLL_MS = 1500;
 const MODEL_CATALOG_TIMEOUT_MS = 35000;
+const MODEL_CATALOG_ACTIONS = new Set(["room-models", "models", "api-check", "scheduler-check", "image-check", "video-check"]);
 // Without the local service, local operations go through the paired computer, encrypted so the website only sees ciphertext.
 const RELAY_COMMAND_POLL_MS = 250;
 const RELAY_SETTINGS_WAIT_MS = 20000;
@@ -829,7 +830,7 @@ const state = { attachment_limit_mib: 20, object_storage: false, rooms: [], fold
   // Back from the background: the transcript shows the opening load until the next full read finishes.
   resuming: false };
 const live_updates = { source: null, connected: false, enabled: false, timer: null, poll_timer: null,
-  running: false, dirty: false, full: false, revisions: "", refreshed_at: 0 };
+  running: false, dirty: false, full: false, force: false, revisions: "", snapshot: null, refreshed_at: 0 };
 state.messages = [];
 state.message_history = null;
 // Cards read with the unfiltered transcript (executions, plans, missed turns, decisions), for history older than the room view's recent ones.
@@ -862,12 +863,8 @@ let earlier_read = null;
 let earlier_prefetch = null;
 let earlier_prefetch_timer = 0;
 let view_publish_pending = false;
-// Rooms kept current in the background, below ROOM_CACHE_LIMIT so these reads do not evict each other.
-const BACKGROUND_ROOM_LIMIT = 8;
-// A working room reports progress constantly; new messages and the end of its work are read at once regardless.
-const BACKGROUND_PROGRESS_INTERVAL_MS = 5000;
-// marks: what the directory said of each room when it was last read. queue: room id to the mark being read.
-const background_reads = { marks: new Map(), read_at: new Map(), queue: new Map(), running: false, generation: 0 };
+// A room ID or configuration cached for one directory source must not survive switching to another.
+let directory_source_generation = 0;
 // Whether each room was at work when the directory was last read, so its turning idle can be announced once.
 const room_running_seen = new Map();
 // Work that stops and starts again within this time is one piece of work: an interjection, a retry or a relay hands it on in seconds.
@@ -975,6 +972,8 @@ const DEFAULT_API_MAX_REQUESTS = 300;
 state.create_api_max_requests = DEFAULT_API_MAX_REQUESTS;
 // Whether the new room lets its members draw with this computer's image service; chosen per room, never remembered.
 state.create_image_generation = false;
+state.create_image_mode = "api";
+state.create_video_generation = false;
 let create_preferences_pending = {}, create_preferences_saving = null, create_preferences_version = 0;
 let active_room_template_id = "", create_template_folder = null, room_templates_version = 0;
 const template_writes = new Map();
@@ -1087,25 +1086,32 @@ function notify(level, message, options = {}) {
   document.dispatchEvent(new CustomEvent("discuss:notice", { detail: { level, message, ...options } }));
 }
 
-/** Show a rethrown error in its own wording, so the action dispatcher does not show it again. */
-/**
- * Pin account lines under the message box, in order (at most 3; `[]` pins none). Shown at once; the site keeps one copy
- * for every device, and a failed save puts the previous pins back and says why.
- */
-async function save_quota_pins(pins) {
-  const previous = state.quota_pins ?? null;
-  const serial = (state.quota_pins_saving || 0) + 1;
-  state.quota_pins = pins;
-  state.quota_pins_saving = serial;
+let quota_pins_write = null;
+let quota_pins_saved_at = 0;
+
+/** Show the latest selection immediately and save the site-wide display order in sequence. An empty list clears it. */
+function save_quota_pins(pins) {
+  const previous = quota_pins_write;
+  const write = { pins };
+  write.done = (previous?.done || Promise.resolve()).then(async () => {
+    try {
+      await request_json("/api/quota-pins", { pins });
+      state.quota_pins = pins;
+      quota_pins_saved_at = state.rooms_read_seq || 0;
+    } catch (error) {
+      if (quota_pins_write === write) notify_failure(error, t('常驻额度未能保存'));
+    } finally {
+      if (quota_pins_write === write) quota_pins_write = null;
+      publish_view();
+    }
+  });
+  quota_pins_write = write;
   publish_view();
-  try { await request_json("/api/quota-pins", { pins }); }
-  catch (error) {
-    if (state.quota_pins_saving === serial) state.quota_pins = previous;
-    notify_failure(error, t('常驻额度未能保存'));
-  } finally {
-    if (state.quota_pins_saving === serial) state.quota_pins_saving = 0;
-    publish_view();
-  }
+  return write.done;
+}
+
+function visible_quota_pins() {
+  return quota_pins_write?.pins ?? state.quota_pins ?? null;
 }
 
 const quota_plan_writes = new Map();
@@ -1140,6 +1146,7 @@ function set_quota_plans(plans, read_seq) {
   state.quota_plans = next;
 }
 
+/** Mark a reported failure so the action dispatcher does not show it again. */
 function notify_failure(error, message) {
   notify("error", message);
   error.notified = true;
@@ -1479,15 +1486,25 @@ function render_participants() {
     `<div class="participant ${identity.style}"><span class="avatar" aria-hidden="true">${identity_avatar(identity)}</span><span class="participant-name">${escape_html(display_name(name))}</span><span class="participant-role">${identity.description}</span></div>`).join("");
 }
 
-/** Render rooms while retaining the selected room. */
-function render_rooms() {
+/** Keep the classic directory as a fallback until the Vue workspace mounts. */
+function render_classic_directory() {
+  const list = element("room-list");
+  if (element("modern-root")?.hasAttribute("data-v-app")) {
+    if (list.firstChild) list.replaceChildren();
+    return;
+  }
   const rooms = visible_rooms();
   element("room-count").textContent = rooms.length;
   element("archive-toggle").textContent = state.archive_view ? t('返回讨论频道') : t('已存档 ({value1})', { value1: state.rooms.filter((room) => room.archived && !room.system_kind).length });
   element("archive-toggle").setAttribute("aria-pressed", String(state.archive_view));
-  element("room-list").innerHTML = rooms.map((room, index) =>
+  list.innerHTML = rooms.map((room, index) =>
     `<div class="directory-row" data-drag-room="${room.id}"><button type="button" class="directory-grip" data-drag-handle aria-label="${escape_html(t("拖动 {name}", { name: room.title }))}" title="${escape_html(t("拖动排序；上下方向键移动"))}">⠿</button><button class="room-item ${room.id === state.room?.id ? "active" : ""}" data-room="${room.id}" title="${escape_html(room.title)}"><span class="room-item-name">${escape_html(room.title)}</span><span class="room-item-number">${room.message_count}</span></button><details class="room-actions"><summary aria-label="${escape_html(t("管理 {name}", { name: room.title }))}">⋯</summary><div>${room_menu_html(room, index, rooms.length)}</div></details></div>`).join("") || `<p class="local-note">${escape_html(t("这里还没有频道。"))}</p>`;
-  if (state.creating_room) element("room-list").innerHTML += `<p class="local-note">${escape_html(t("正在创建：{name}", { name: state.creating_room.title }))}</p>`;
+  if (state.creating_room) list.innerHTML += `<p class="local-note">${escape_html(t("正在创建：{name}", { name: state.creating_room.title }))}</p>`;
+}
+
+/** Render rooms while retaining the selected room. */
+function render_rooms() {
+  render_classic_directory();
   element("new-room").disabled = state.directory_pending.has("create-room");
   element("no-room").hidden = Boolean(state.room);
   element("room-content").hidden = !state.room;
@@ -1502,10 +1519,16 @@ function visible_rooms() {
 }
 
 /** Sort the displayed conversations without overwriting their saved manual order. */
+let recent_room_order = null;
+
 function ordered_rooms() {
   if (state.directory_sort !== "recent") return state.rooms;
-  return [...state.rooms].sort((left, right) => room_activity_time(right) - room_activity_time(left)
-    || (right.latest_id || 0) - (left.latest_id || 0));
+  if (recent_room_order?.source !== state.rooms) {
+    const rooms = [...state.rooms].sort((left, right) => room_activity_time(right) - room_activity_time(left)
+      || (right.latest_id || 0) - (left.latest_id || 0));
+    recent_room_order = { source: state.rooms, rooms };
+  }
+  return recent_room_order.rooms;
 }
 
 /**
@@ -1704,7 +1727,9 @@ async function delete_channel(id) {
   } catch (error) {
     await dissolving;
     state.destroying.delete(id);
-    if (!state.rooms.some(item => item.id === id)) state.rooms.splice(Math.min(index, state.rooms.length), 0, room);
+    if (!state.rooms.some(item => item.id === id)) {
+      state.rooms = [...state.rooms.slice(0, index), room, ...state.rooms.slice(index)];
+    }
     render_rooms();
     publish_view();
     notify_failure(error, t('「{value1}」销毁失败，房间未改变：{value2}', { value1: room.title, value2: management_error_message(id, error) }));
@@ -2612,71 +2637,6 @@ function can_retract_message(message, room) {
   return Math.floor(Date.parse(message.created_at) / 1000) > requests[RECENT_REQUEST_LIMIT - 1].created_at;
 }
 
-/** Forget background reads when the directory changes to another computer's rooms. */
-function reset_background_reads() {
-  background_reads.generation++;
-  background_reads.marks.clear();
-  background_reads.read_at.clear();
-  background_reads.queue.clear();
-}
-
-/**
- * Queue the rooms not on screen that are working or changed since last read, so switching to one shows its latest state.
- * A room idle since this page opened is left unread.
- */
-function sync_background_rooms(rooms) {
-  const { marks, read_at, queue } = background_reads;
-  const now = Date.now();
-  const mark_for = room => `${room.latest_id}:${Boolean(room.running)}:${room.revision ?? 0}`;
-  const wanted = rooms.filter((room) => {
-    if (room.id === state.room?.id) return false;
-    const mark = mark_for(room);
-    const known = marks.get(room.id);
-    if (known === undefined && !room.running) { marks.set(room.id, mark); return false; }
-    return known !== mark || (room.running && now - (read_at.get(room.id) || 0) >= BACKGROUND_PROGRESS_INTERVAL_MS);
-  });
-  wanted.sort((first, second) => second.latest_id - first.latest_id);
-  for (const room of wanted.slice(0, BACKGROUND_ROOM_LIMIT)) queue.set(room.id, mark_for(room));
-  return run_background_reads();
-}
-
-/** Read queued rooms one at a time, so background rooms never crowd out the open room's reads. */
-async function run_background_reads() {
-  if (background_reads.running) return;
-  background_reads.running = true;
-  try {
-    while (background_reads.queue.size && !document.hidden) {
-      const [room_id, mark] = background_reads.queue.entries().next().value;
-      background_reads.queue.delete(room_id);
-      await read_background_room(room_id, mark);
-    }
-  } finally { background_reads.running = false; }
-}
-
-/** Cache one room's view and new messages; the open room's own reads take over if the user switches to it meanwhile. */
-async function read_background_room(room_id, mark) {
-  const generation = background_reads.generation;
-  const wanted = () => generation === background_reads.generation && state.room?.id !== room_id;
-  background_reads.read_at.set(room_id, Date.now());
-  try {
-    const [room, history] = await Promise.all([request_json(`/api/rooms/${room_id}`), read_message_history(room_id, "", wanted)]);
-    if (!history || !wanted()) return;
-    cache_room_entry(room_views, room_id, room);
-    background_reads.marks.set(room_id, mark);
-    if (state.launch.available && !recent_room_models.has(room_id) && !preloaded_room_models.has(room_id)) {
-      const version = room_config_version(room_id);
-      const models = await local_launch_request("room-models", { room_id, quick: true });
-      if (wanted() && models.room_id === room_id && version === room_config_version(room_id)) {
-        cache_room_entry(recent_room_models, room_id, { ...room_models_fields(models), room_id, revision: "", loading: false });
-      }
-    }
-  } catch (error) {
-    // Nothing on screen depends on this read. A refused room waits for its next change; a network failure retries on the next directory read.
-    if (error.preflight && wanted()) background_reads.marks.set(room_id, mark);
-    console.debug("background room read failed", room_id, error);
-  }
-}
-
 /** The unfiltered transcript cached for a room, shaped like a loaded history, or null. */
 function cached_message_history(room_id) {
   return message_history_for(message_history_key(room_id));
@@ -2760,8 +2720,23 @@ function apply_room_read(room, versions, confirmed_members, receipts) {
   render_room();
 }
 
+/** Read only the open room. A directory revision must be known before a content read to certify that revision. */
+async function refresh_current_snapshot(room_id, version, versions, { quiet_history, revision, check_revision }) {
+  if (state.room?.id !== room_id || state.refresh_version !== version) return;
+  const tab = state.tab, query = message_history_key(room_id, state.query);
+  const previous = live_updates.snapshot;
+  const unchanged = check_revision && Number.isSafeInteger(revision) && previous?.version === version - 1
+    && previous.room_id === room_id && previous.revision === revision && previous.tab === tab && previous.query === query;
+  if (!unchanged) await refresh_room_content(room_id, version, versions, quiet_history);
+  if (state.room?.id === room_id && state.refresh_version === version && state.tab === tab
+      && query === message_history_key(room_id, state.query)) {
+    if (!unchanged) live_updates.refreshed_at = Date.now();
+    live_updates.snapshot = { room_id, version, revision, tab, query };
+  }
+}
+
 /** Refresh a room with version guards so slower requests cannot change the active view. */
-async function refresh_room({ room: read_room = true, quiet_history = false } = {}) {
+async function refresh_room({ room: read_room = true, quiet_history = false, check_revision = false } = {}) {
   if (state.dragged_room) return;
   const rooms_read_seq = state.rooms_read_seq = (state.rooms_read_seq || 0) + 1;
   if (computer_rooms_only() && !state.remote_rooms) {
@@ -2776,15 +2751,18 @@ async function refresh_room({ room: read_room = true, quiet_history = false } = 
   const archive_version = state.archive_version;
   const directory_version = state.directory_version;
   const room_id = state.room?.id;
-  // The room and its transcript are read beside the directory rather than after it, saving a round trip on every open.
+  // Opening a room reads content in parallel. Live notifications can wait for the directory already being read.
   const links_at_read = new Map(saved_share_links);
   const directory_read = request_json("/api/rooms");
   // A room being destroyed is gone from the website; its open conversation stays as it was until it dissolves.
   const reading = state.room && read_room && !state.destroying.has(room_id) ? room_id : null;
-  const content_read = reading ? refresh_room_content(room_id, version, { folder: folder_version, archive: archive_version, directory: directory_version }, quiet_history) : null;
+  const versions = { folder: folder_version, archive: archive_version, directory: directory_version };
+  const read_content = revision => refresh_current_snapshot(room_id, version, versions, { quiet_history, revision, check_revision });
+  const content_read = !reading ? null : check_revision
+    ? directory_read.then(directory => read_content(directory.rooms.find(room => room.id === room_id)?.revision), () => read_content())
+    : read_content(state.rooms.find(room => room.id === room_id)?.revision);
   // A room removed meanwhile answers 404; the directory decides what is shown, so such answers may go unread.
   content_read?.catch(() => {});
-  if (reading) live_updates.refreshed_at = Date.now();
   const directory = await directory_read;
   if (rooms_read_seq === state.rooms_read_seq) {
     state.attachment_limit_mib = directory.attachment_limit_mib || 20; // Older sites enforce 20 MiB.
@@ -2792,7 +2770,6 @@ async function refresh_room({ room: read_room = true, quiet_history = false } = 
     // 0 keeps files until someone deletes them; an older site without the field set no threshold below the limit.
     state.object_retention_days = Number.isInteger(directory.object_storage_retention_days) ? directory.object_storage_retention_days : 0;
     state.object_threshold_mib = Number(directory.object_storage_threshold_mib) || state.attachment_limit_mib;
-    sync_background_rooms(directory.rooms);
     announce_idle_rooms(directory.rooms);
     if (!state.directory_pending.size && directory_version === state.directory_version) {
       const previous = state.rooms;
@@ -2804,8 +2781,8 @@ async function refresh_room({ room: read_room = true, quiet_history = false } = 
     if (directory.destructions) state.destructions = directory.destructions;
     // Account quotas this site keeps, shared by every room: the new-room cards show them for each software.
     if (directory.quotas) state.quotas = directory.quotas;
-    // Which account lines stay under the message box, one setting for the whole site; a save in flight is not overwritten.
-    if ("quota_pins" in directory && !state.quota_pins_saving) state.quota_pins = directory.quota_pins;
+    // A directory read started before the last save receipt cannot replace the confirmed selection.
+    if ("quota_pins" in directory && rooms_read_seq > quota_pins_saved_at) state.quota_pins = directory.quota_pins;
     if ("quota_plans" in directory) {
       state.can_set_quota_plan = directory.quota_plans != null;
       set_quota_plans(directory.quota_plans, rooms_read_seq);
@@ -2946,6 +2923,7 @@ async function select_room(room_id) {
   state.launch.project_roots = state.launch.room_models?.project_roots || [];
   if (state.launch.room_models && Date.now() - (state.launch.room_models.read_at || 0) >= ROOM_MODELS_FRESH_MS) {
     state.launch.room_models.revision = "";
+    mark_launch_changed();
   }
   state.messages = [];
   state.message_history = null;
@@ -3068,7 +3046,7 @@ function mention_highlights() {
 
 /** Render room text with the open room's mentions marked and `#123` message references clickable. */
 function render_room_markdown(text, options = {}) {
-  return window.discuss_markdown.render_markdown(text, mention_highlights(), { message_refs: true, ...options });
+  return window.discuss_markdown.render_markdown(text, mention_highlights(), { message_refs: true, ...options, local_file_links: !SHARE && options.local_file_links === true });
 }
 
 // The composer's file cards go out as a paragraph "引用文件：`a`、`b`" (ChannelDiscussion.vue file_refs_line), written in
@@ -3098,7 +3076,7 @@ function render_message_body(message) {
   // A linked room's host message went to the host this room had when it was posted; it reads as naming them.
   const text = message.relay_to ? `@${mention_handles(message.relay_to, (state.room?.members || []).map(member => member.name))[0]} ${message.text}` : message.text;
   const rendered_text = file_reference_chips(link_attachment_placeholders(render_room_markdown(text,
-    { visual_label, visual_blocks: SHARE ? undefined : visual_blocks }), message.attachments, inlined));
+    { visual_label, visual_blocks: SHARE ? undefined : visual_blocks, local_file_links: true }), message.attachments, inlined));
   return { rendered_text, visual_blocks, inline_images: [...inlined] };
 }
 
@@ -3173,6 +3151,8 @@ function apply_create_preferences(preferences = {}) {
   state.create_host_permissions = preferences.host_permissions ?? null;
   state.create_api_max_requests = preferences.api_max_requests ?? DEFAULT_API_MAX_REQUESTS;
   state.create_image_generation = preferences.image_generation ?? false;
+  state.create_image_mode = preferences.image_mode || "api";
+  state.create_video_generation = Boolean(preferences.video_generation);
   for (const field of ["max_rounds", "max_minutes"]) {
     const control = element(`new-room-limit-${field}`);
     if (control) control.value = String(preferences[field] ?? 0);
@@ -3313,6 +3293,7 @@ function capture_create_template_draft({ include_directories = false } = {}) {
   return { members: Object.entries(experts).map(([name, mode]) => template_member(name, mode, mode === "cli" ? state.launch.profiles[name] : null, preset_key(preset_origins[name]))),
     host: experts[host] === "cli" ? host : "", ...template_directories(state.launch.workspace, include_directories),
     scheduler: template_scheduler(state.launch.scheduler), image_generation: Boolean(state.create_image_generation),
+    image_mode: state.create_image_mode, video_generation: state.create_video_generation,
     drive: goal ? "goal" : state.create_discussion ? "discussion" : "free", ...read_limits("new-room"), named_followup: Boolean(state.named_followup),
     goal_max_continues: goal?.max_continues ?? 0, goal_max_minutes: goal?.max_minutes ?? 0, goal_idle_seconds: goal?.idle_seconds ?? GOAL_IDLE_SECONDS,
     host_workflows: Boolean(state.create_host_workflows), ...template_permissions(state.create_host_permissions),
@@ -3341,7 +3322,8 @@ async function capture_room_template_draft({ include_directories = false, room_i
   const host_strategy = String(state.host_strategy_writes?.get(current.id)?.value ?? current.host_strategy ?? "").trim();
   return { members, host: members.some(item => item.name === current.host && item.mode === "cli") ? current.host : "",
     ...template_directories({ cwd: snapshot.project_directory, extra_directories: snapshot.extra_directory_entries || snapshot.extra_directories }, include_directories),
-    scheduler: template_scheduler(snapshot.scheduler), image_generation: Boolean(snapshot.image_generation), drive,
+    scheduler: template_scheduler(snapshot.scheduler), image_generation: Boolean(snapshot.image_generation),
+    image_mode: snapshot.image_mode || "api", video_generation: Boolean(snapshot.video_generation), drive,
     max_rounds: current.limits?.max_rounds ?? 0, max_minutes: current.limits?.max_minutes ?? 0, named_followup: Boolean(current.named_followup),
     goal_max_continues: goal?.max_continues ?? 0, goal_max_minutes: goal?.max_minutes ?? 0, goal_idle_seconds: goal?.idle_seconds ?? GOAL_IDLE_SECONDS,
     host_workflows: Boolean(snapshot.host_workflows), ...template_permissions(snapshot.host_permissions),
@@ -3356,6 +3338,7 @@ function write_room_template(input) {
   const prior = keys.map(key => template_writes.get(key)).filter(Boolean);
   if (input.action !== "save" || (input.id && changes_default)) {
     template_overlays.add(input);
+    mark_launch_changed();
     publish_view();
   }
   const pending = (async () => {
@@ -3366,8 +3349,8 @@ function write_room_template(input) {
       const id = result.template?.id || input.id;
       if (result.template) {
         const position = state.launch.room_templates.findIndex(item => item.id === id);
-        if (position < 0) state.launch.room_templates.push(result.template);
-        else state.launch.room_templates.splice(position, 1, result.template);
+        state.launch.room_templates = position < 0 ? [...state.launch.room_templates, result.template]
+          : state.launch.room_templates.map((item, index) => index === position ? result.template : item);
       } else if (input.action === "delete") {
         state.launch.room_templates = state.launch.room_templates.filter(item => item.id !== id);
         if (result.templates?.length === 1 && result.templates[0].id === "default" && !result.templates[0].updated_at
@@ -3377,7 +3360,7 @@ function write_room_template(input) {
       if (changes_default) state.launch.default_room_template_id = result.default_id;
       return result;
     } finally {
-      template_overlays.delete(input);
+      if (template_overlays.delete(input)) mark_launch_changed();
       publish_view();
     }
   })();
@@ -3506,6 +3489,7 @@ function apply_presets_result(result, context = {}) {
   if (Array.isArray(result.project_presets)) {
     const project_list = result.project_presets.map(item => ({ scope: "project", ...item }));
     if (context.room_id && state.launch.room_models?.room_id === context.room_id) {
+      mark_launch_changed();
       state.launch.room_models.project_experts = project_list;
       if (Array.isArray(result.project_roots)) state.launch.room_models.project_roots = result.project_roots;
     } else if (!context.room_id) {
@@ -3643,7 +3627,7 @@ function apply_expert_preset(name, preset) {
     else profile.preset_scope = "global";
     delete profile.preset_project_id;
   }
-  state.launch.profiles[name] = profile;
+  state.launch.profiles = { ...state.launch.profiles, [name]: profile };
   description_drafts[name] = preset.description || "";
   // A second copy of a preset keeps the number its instance name got: 评审官 → 评审官2.
   if (preset.label) label_drafts[name] = preset.label + name.slice(preset.name.length);
@@ -3889,19 +3873,36 @@ async function continue_chain(chain_id, rounds) {
  */
 const member_choices = new Map();
 const member_choice_writes = new Map();
+let launch_version = 0, launch_snapshot = null;
+
+/** Invalidate the published snapshot after an in-place draft change or an overlay change. */
+function mark_launch_changed() { launch_version++; }
+
+/** Freeze the detached launch data before sharing the same view with snapshot readers. */
+function freeze_launch_view(value) {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) return;
+  Object.freeze(value);
+  for (const child of Object.values(value)) freeze_launch_view(child);
+}
 
 /** Overlay the latest choices on the last profile read from the computer. */
 function shown_launch() {
-  const launch = structuredClone(state.launch);
+  const source = state.launch;
+  if (launch_snapshot?.version === launch_version
+      && Object.keys(launch_snapshot.source).length === Object.keys(source).length
+      && Object.keys(source).every(key => Object.is(source[key], launch_snapshot.source[key]))) return launch_snapshot.view;
+  const launch = structuredClone(source);
   const templates = room_template_view();
   launch.room_templates = structuredClone(templates.templates);
   launch.default_room_template_id = templates.default_id;
   const models = launch.room_models;
   for (const entry of member_choices.values()) {
     if (models?.room_id === entry.room_id && models.participants?.[entry.name]) {
-      Object.assign(models.participants[entry.name], entry.choice);
+      Object.assign(models.participants[entry.name], structuredClone(entry.choice));
     }
   }
+  freeze_launch_view(launch);
+  launch_snapshot = { version: launch_version, source: { ...source }, view: launch };
   return launch;
 }
 
@@ -3914,6 +3915,7 @@ async function save_member_choice(command, name, choice) {
   const patch = command === "room-member-model" && !Object.hasOwn(choice, "system_prompt") ? { ...choice, model_pending: "next" } : choice;
   const entry = { room_id, name, choice: patch };
   member_choices.set(key, entry);
+  mark_launch_changed();
   publish_view();
   entry.write = (async () => {
     if (previous) await previous.catch(() => {});
@@ -3933,7 +3935,10 @@ async function save_member_choice(command, name, choice) {
   try { return await entry.write; }
   catch (error) { if (member_choices.get(key) === entry) throw error; return false; }
   finally {
-    if (member_choices.get(key) === entry) member_choices.delete(key);
+    if (member_choices.get(key) === entry) {
+      member_choices.delete(key);
+      mark_launch_changed();
+    }
     if (member_choice_writes.get(member_key) === entry.write) member_choice_writes.delete(member_key);
     publish_view();
   }
@@ -4212,7 +4217,7 @@ async function finish_message(result, job) {
   // The card draws `rendered_text`, which only render_messages prepares; a receipt shown before the transcript read
   // needs it too, or the card shows its header with an empty body.
   const inlined = new Set();
-  sent_message.rendered_text = link_attachment_placeholders(render_room_markdown(sent_message.text), attachments, inlined);
+  sent_message.rendered_text = link_attachment_placeholders(render_room_markdown(sent_message.text, { local_file_links: true }), attachments, inlined);
   sent_message.inline_images = [...inlined];
   sent_message.rendered_summary = render_room_markdown(sent_message.summary || "");
   const members = predicted_recipients(job.payload, state.room, state.launch?.room_models);
@@ -4404,11 +4409,11 @@ const recipient_previews = new Map();
 let shared_read = null;
 
 /** A receipt starts a new generation. Pushes can join it while the view and its refresh version still match. */
-function shared_room_refresh(full, saved = false) {
+function shared_room_refresh(full, saved = false, check_revision = false) {
   const room_id = state.room?.id;
   if (!saved && shared_read && shared_read.room_id === room_id && shared_read.version === state.refresh_version
     && shared_read.query === message_history_key(room_id, state.query) && shared_read.tab === state.tab && (shared_read.full || !full)) return { promise: shared_read.promise, joined: true };
-  const promise = refresh_room({ room: full });
+  const promise = refresh_room({ room: full, check_revision });
   const read = { room_id, full, query: message_history_key(room_id, state.query), tab: state.tab, version: state.refresh_version, promise };
   shared_read = read;
   return { promise: promise.finally(() => { if (shared_read === read) shared_read = null; }), joined: false };
@@ -4843,10 +4848,15 @@ function bind_draft_upload(room_id, actor, item) {
   Object.assign(item, { room_id, actor, upload_file: item.file });
 }
 
+function draft_upload_cancelled(item) {
+  const hold = media_draft_holds.get(item.id);
+  return hold ? hold.scope !== file_cache_scope() : Boolean(item.removed);
+}
+
 async function upload_draft(room_id, actor, item) {
   await prepare_draft_file(item);
   // Taken out of the composer while it was compressing: nothing goes up.
-  if (item.removed) return;
+  if (draft_upload_cancelled(item)) return;
   bind_draft_upload(room_id, actor, item);
   if (item.use_object_upload) return upload_object_draft(room_id, actor, item, { via_cloud: item.auto_cloud_attempted });
   if (!item.auto_cloud_attempted && goes_to_object_storage(item.file)) return upload_object_draft(room_id, actor, item);
@@ -4868,7 +4878,7 @@ async function upload_draft(room_id, actor, item) {
       { direct, signal: request.signal });
     request.signal.throwIfAborted();
   } catch (error) {
-    if (item.removed) return;
+    if (draft_upload_cancelled(item)) return;
     if (request.signal.reason !== CLOUD_SWITCH) { report_upload_percent(item, null); throw error; }
     await upload_object_draft(room_id, actor, item, { via_cloud: true });
     if (!item.removed && item.uploaded) notify("info", t('“{name}”上传较慢，已通过云盘上传（{days} 天后过期，可转存到云盘）',
@@ -4952,10 +4962,10 @@ async function upload_object_draft(room_id, actor, item, { via_cloud = false } =
       ...(via_cloud ? { via_cloud: true } : {}) }, token);
     reserved = true;
     item.pending_object = attachment.id;
-    if (item.removed) { discard_draft_upload(item); return; }
+    if (draft_upload_cancelled(item)) { discard_draft_upload(item); return; }
     // A repeated submission whose file already went up has nothing left to send.
     if (!attachment.stored) await send_to_object_storage(upload, item);
-    if (item.removed) return;
+    if (draft_upload_cancelled(item)) return;
     await request_json(`${base}/${encodeURIComponent(attachment.id)}/complete`, {}, token);
     item.pending_object = null;
     item.uploaded = attachment.id;
@@ -5033,9 +5043,12 @@ function preupload_drafts(items) {
   }
 }
 
+const media_draft_holds = new Map();
+
 /** Take back a removed file uploaded ahead of sending; files never sent are also cleared by the site after a day. */
 function discard_draft_upload(item) {
   item.removed = true;
+  if (media_draft_holds.has(item.id)) return;
   item.compression?.abort();
   item.object_request?.abort();
   item.upload_request?.abort();
@@ -5069,7 +5082,12 @@ async function upload_message_attachments(room_id, actor, drafts) {
       if (state.room?.id === room_id) state.upload_status = t('正在上传 {value1}/{value2} · {value3}', { value1: index + 1, value2: drafts.length, value3: item.file.name });
       render_attachment_drafts();
       publish_view();
-      await upload_draft(room_id, actor, item);
+      const pending = item.uploading = upload_draft(room_id, actor, item);
+      try { await pending; }
+      finally {
+        if (item.uploading === pending) item.uploading = null;
+        if (item.removed) discard_draft_upload(item);
+      }
     }
     identifiers.push(item.uploaded);
     // The sending card (or the queue tray's row) shows each file as uploading until it is in; its status says what is left.
@@ -5081,6 +5099,37 @@ async function upload_message_attachments(room_id, actor, drafts) {
     }
   }
   return identifiers;
+}
+
+/** Keep the selected draft files available until the media job has finished using them. */
+async function upload_composer_media_inputs(room_id, draft_ids) {
+  const current = state.room?.id === room_id ? state.attachment_drafts : null;
+  const drafts = current && draft_ids.map(id => current.find(item => item.id === id));
+  if (!drafts || drafts.some(item => !item || item.removed || !item.file.type.startsWith("image/")))
+    throw new Error(t("参考图已变更，请重新选择后生成。"));
+  const scope = file_cache_scope();
+  for (const item of drafts) {
+    const hold = media_draft_holds.get(item.id);
+    media_draft_holds.set(item.id, hold ? { ...hold, uses: hold.uses + 1 } : { item, room_id, scope, uses: 1 });
+  }
+  try {
+    const ids = await upload_message_attachments(room_id, "用户", drafts);
+    if (ids.some(id => !id)) throw new Error(t("参考图未上传完成，请重试。"));
+    return ids;
+  } catch (error) {
+    release_composer_media_inputs(room_id, draft_ids);
+    throw error;
+  }
+}
+
+/** Release only this job's claim so removing a draft cannot interrupt another job using it. */
+function release_composer_media_inputs(room_id, draft_ids) {
+  for (const id of draft_ids) {
+    const hold = media_draft_holds.get(id);
+    if (!hold || hold.room_id !== room_id || --hold.uses) continue;
+    media_draft_holds.delete(id);
+    if (hold.item.removed && hold.scope === file_cache_scope()) discard_draft_upload(hold.item);
+  }
 }
 
 /** Intercept only actual file drops; ordinary text dragging keeps its default behavior. */
@@ -5182,9 +5231,11 @@ function link_attachment_placeholders(html, files = [], inlined = null) {
   };
   if (!inlined) return html.replace(PLACEHOLDER_PATTERN, (match, kind, reference) => resolve_placeholder(match, kind, reference));
   const output = [];
-  let pending = [], code_depth = 0, bare_start = -1, bare_close = "", bare_only_images = false;
+  let pending = [], code_depth = 0, local_file_link = false, bare_start = -1, bare_close = "", bare_only_images = false;
   for (const token of html.match(/<[^>]+>|[^<]+/g) || []) {
     if (token[0] === "<") {
+      if (token.startsWith('<button type="button" class="markdown-file-link" ')) local_file_link = true;
+      else if (token === "</button>") local_file_link = false;
       if (/^<(?:pre|code)(?:\s|>)/i.test(token)) code_depth += 1;
       else if (/^<\/(?:pre|code)>$/i.test(token)) code_depth = Math.max(0, code_depth - 1);
       if (code_depth === 0 && /^<p(?:\s|>)/i.test(token)) {
@@ -5229,7 +5280,7 @@ function link_attachment_placeholders(html, files = [], inlined = null) {
       }
       continue;
     }
-    if (code_depth > 0) { output.push(token); continue; }
+    if (code_depth > 0 || local_file_link) { output.push(token); continue; }
     let last_index = 0, built = "";
     PLACEHOLDER_PATTERN.lastIndex = 0;
     for (let match; (match = PLACEHOLDER_PATTERN.exec(token));) {
@@ -5256,6 +5307,8 @@ function link_attachment_placeholders(html, files = [], inlined = null) {
 
 // The largest box a message image shows in (frontend/markdown.css `.attachment-image img`).
 const ATTACHMENT_IMAGE_MAX_WIDTH = 360, ATTACHMENT_IMAGE_MAX_HEIGHT = 320;
+// Round the layout box in CSS so its intrinsic size still responds to the available width.
+const ROUND_MEDIA_HEIGHT = ' style="height: calc-size(auto, round(up, size, 1px))"';
 
 /**
  * The size an image the site measured shows at, as CSS variables on its button: the image and its loading box both
@@ -5335,12 +5388,13 @@ async function cloud_link(file, download = false) {
  * browser reads in parts, a PDF in a new tab (the file preview reads files whole, too much for these). Nothing of the
  * file is fetched before this, so messages never sign links just to be drawn.
  */
-async function preview_cloud_file(file) {
+async function preview_cloud_file(file, images = []) {
   const type = String(file.content_type || "");
   if (type === "application/pdf") {
     // Opened before the link is read, so the browser does not take it for a popup.
     const tab = window.open("", "_blank");
     try {
+      window.discuss_view?.write_tab_loading?.(tab, { title: file.file_name, label: t("正在打开…") });
       const url = await cloud_link(file);
       // The storage's page gets no handle back to this one.
       if (tab) { tab.opener = null; tab.location.href = url; }
@@ -5348,7 +5402,11 @@ async function preview_cloud_file(file) {
     } catch (error) { tab?.close(); throw error; }
     return;
   }
-  if (type.startsWith("image/") && state.image_viewer) return state.image_viewer([{ ...file, cloud_preview: !file.room_attachment }], 0);
+  if (type.startsWith("image/") && state.image_viewer) {
+    const index = images.findIndex(item => item.id === file.id);
+    const sources = (index < 0 ? [file] : images).map(item => ({ ...item, cloud_preview: !item.room_attachment }));
+    return state.image_viewer(sources, Math.max(0, index));
+  }
   return open_cloud_player(file);
 }
 
@@ -5365,32 +5423,59 @@ async function open_cloud_player(file) {
   overlay.setAttribute("aria-modal", "true");
   overlay.setAttribute("aria-label", file.file_name || "");
   overlay.innerHTML = `<div class="cloud-player-bar"><span>${escape_html(file.file_name || "")}</span><button type="button" class="cloud-player-close" aria-label="${escape_html(t("关闭"))}">×</button></div>
-    <${tag} class="cloud-player-media"${tag === "img" ? ` alt="${escape_html(file.file_name || "")}"` : " controls autoplay playsinline"}></${tag === "img" ? "img" : tag}>`;
+    <div class="cloud-player-stage">
+      <div class="cloud-player-loading" role="status" hidden><canvas aria-hidden="true"></canvas><span>${escape_html(t("正在打开…"))}</span></div>
+      ${tag === "img" ? `<img class="cloud-player-media" alt="${escape_html(file.file_name || "")}">` : `<${tag} class="cloud-player-media" controls autoplay playsinline></${tag}>`}
+    </div>`;
+  const stage = overlay.querySelector(".cloud-player-stage");
   const media = overlay.querySelector(".cloud-player-media");
+  const loading = overlay.querySelector(".cloud-player-loading");
+  let orb;
   let last_link = 0;
+  const set_loading = (waiting) => {
+    loading.hidden = !waiting;
+    stage.classList.toggle("is-loading", waiting);
+    if (waiting) orb ??= window.discuss_view?.mount_loading_orb?.(loading.firstElementChild, { state: "connecting", size: 64 });
+    else { orb?.destroy(); orb = null; }
+  };
   const close = () => {
     document.removeEventListener("keydown", on_key, true);
+    set_loading(false);
     if (media.pause) media.pause();
+    media.onloadedmetadata = null;
     media.removeAttribute("src");
     overlay.remove();
   };
   const on_key = (event) => { if (event.key === "Escape") { event.stopPropagation(); close(); } };
   const load = async (position = 0) => {
     last_link = Date.now();
+    set_loading(true);
     const url = await cloud_link(file);
     if (!overlay.isConnected) return;
+    if (tag !== "img") media.onloadedmetadata = position > 0 ? () => { media.currentTime = position; media.play?.().catch(() => {}); } : null;
     media.src = url;
-    if (tag !== "img" && position > 0) media.addEventListener("loadedmetadata", () => { media.currentTime = position; media.play?.().catch(() => {}); }, { once: true });
   };
+  for (const event of tag === "img" ? ["load"] : ["loadeddata", "canplay"]) {
+    media.addEventListener(event, () => set_loading(false));
+  }
   media.addEventListener("error", () => {
-    if (!overlay.isConnected || Date.now() - last_link < CLOUD_RELINK_MIN_MS) return;
-    load(tag === "img" ? 0 : media.currentTime || 0).catch(error => notify("error", error.message));
+    if (!overlay.isConnected) return;
+    if (Date.now() - last_link < CLOUD_RELINK_MIN_MS) {
+      set_loading(false);
+      notify("error", t("文件读取失败"));
+      return;
+    }
+    load(tag === "img" ? 0 : media.currentTime || 0).catch(error => {
+      if (!overlay.isConnected) return;
+      set_loading(false);
+      notify("error", error.message);
+    });
   });
-  overlay.addEventListener("click", (event) => { if (event.target === overlay || event.target.closest(".cloud-player-close")) close(); });
+  overlay.addEventListener("click", (event) => { if (event.target === overlay || event.target === stage || event.target.closest(".cloud-player-close")) close(); });
   document.addEventListener("keydown", on_key, true);
   document.body.append(overlay);
   try { await load(); }
-  catch (error) { close(); throw error; }
+  catch (error) { if (overlay.isConnected) { close(); throw error; } }
 }
 
 /**
@@ -5467,6 +5552,7 @@ function attachment_menu_items(file) {
       ["object-download", t("下载")], ...local];
   }
   const cloud = !can_cloud_copy(file) ? [] : [keep];
+  if (can_cloud_load_attachment(file)) cloud.push(["cloud-download", t("通过云盘下载")]);
   return [...cloud, ["download", t("下载")], ...local];
 }
 
@@ -5657,6 +5743,7 @@ function attachment_action(event) {
     return;
   }
   if (action === "cloud-preview") { run_action(() => preview_cloud_file(cloud_file)); return; }
+  if (action === "cloud-download") { download_attachment_via_cloud(attachment_link_file(control)); return; }
   if (action === "object-download") {
     const link = document.querySelector(`.attachment-file [data-attachment-more][data-attachment-id="${CSS.escape(id)}"]`)?.closest(".attachment-file")?.querySelector("a[data-object-href]");
     link?.click();
@@ -5695,7 +5782,7 @@ function attachment_image_markup(file, { inline = false, badge = "" } = {}) {
   const local_preview = file.local_url || relay_files.get(url);
   const source = typeof local_preview === "string" ? `src="${escape_html(local_preview)}"` : files_by_blob() ? `data-relay-src="${url}"` : `src="${url}"`;
   // Nothing lies over the picture (user 2026-11-28, #16458): saving and copying are in the image viewer's toolbar.
-  return `<button type="button" class="attachment-image" ${attachment_preview_attributes(file)}${inline_attr}${badge_attr}${attachment_image_style(file)}>
+  return `<button type="button" class="attachment-image" ${attachment_preview_attributes(file)}${inline_attr}${badge_attr}${attachment_image_style(file) || ROUND_MEDIA_HEIGHT}>
       <img ${source} alt="${escape_html(file.file_name)}" loading="lazy"></button>`;
 }
 
@@ -5720,7 +5807,8 @@ function attachment_markup(files = []) {
       // A transparent poster lets the themed surface show before the browser decodes the first frame.
       const poster = tag === "video" ? 'poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" ' : "";
       const manual = large_relay_attachment(file);
-      const media = `<${tag} ${manual ? "" : source} ${poster}${skinned ? "" : "controls "}preload="${manual ? "none" : "metadata"}" playsinline aria-label="${name}"></${tag}>`;
+      const height = !skinned && tag === "video" ? ROUND_MEDIA_HEIGHT : "";
+      const media = `<${tag} ${manual ? "" : source} ${poster}${skinned ? "" : "controls "}preload="${manual ? "none" : "metadata"}" playsinline aria-label="${name}"${height}></${tag}>`;
       const load = manual ? `<button type="button" class="attachment-media-name" data-attachment-load ${attachment_data_attributes(file)}>${escape_html(t("点击加载媒体"))}<small>${attachment_size(file.size)}</small></button>` : "";
       return `<div class="attachment-media attachment-${tag}"${attachment_local_title(file)}>${skinned ? `<${tag}-player><${tag}-skin class="attachment-player">${media}</${tag}-skin></${tag}-player>` : media}
         <span class="attachment-media-failed">${escape_html(t("浏览器无法播放这个文件的格式，请点下面的文件名下载后用本机软件打开。"))}</span>
@@ -5781,7 +5869,8 @@ function close_attachment_preview() {
  * An attachment's address for reading its bytes: its route on this website, or, for the computer's rooms, a Blob URL
  * read through the relay (cached, so a thumbnail already shown costs nothing).
  */
-async function attachment_url(file, { relay_only = false, via_cloud = false, download = false } = {}) {
+async function attachment_url(file, { relay_only = false, via_cloud = false, download = false, signal, takeover = true, on_cloud } = {}) {
+  signal?.throwIfAborted();
   // A cloud space file is read straight from the storage through a link the site signs when it is opened.
   if (file.cloud_preview || file.storage === "object") return cloud_link(file, download);
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
@@ -5791,7 +5880,14 @@ async function attachment_url(file, { relay_only = false, via_cloud = false, dow
     if (Number(file.size) > OBJECT_MAX_BYTES) {
       throw new Error(t('附件过大，无法通过中转整包读取，请在电脑的本地网页下载'));
     }
-    return temporary_attachment_url(file, download);
+    const interrupted = takeover !== false && abort_relay_file(path, CLOUD_SWITCH);
+    try {
+      const url = await temporary_attachment_url(file, download);
+      signal?.throwIfAborted();
+      return download ? url : backfill_attachment_image(file, path, url);
+    } finally {
+      if (!download && interrupted && signal?.aborted) resume_attachment_images(file, path);
+    }
   }
   if (relay_only && files_by_blob()) {
     if (Number(file.size) > relay_whole_file_limit()) {
@@ -5800,7 +5896,7 @@ async function attachment_url(file, { relay_only = false, via_cloud = false, dow
     return relay_file_url(path, { urgent: true, size: Number(file.size) });
   }
   return files_by_blob() || (!relay_only && large_relay_attachment(file))
-    ? requested_attachment_url(file, path, download) : path;
+    ? requested_attachment_url(file, path, download, { on_cloud, signal }) : path;
 }
 
 function attachment_relay_fallback(file, url, { signal } = {}) {
@@ -5848,39 +5944,73 @@ function can_cloud_open_attachment(file) {
     && (is_text_attachment(file) || /^(image\/|video\/|audio\/|application\/pdf$)/i.test(file.content_type || ""));
 }
 
-async function open_attachment_url(file, { signal, relay_only = false } = {}) {
+/** A preview waiter can leave without cancelling the card's shared relay read. */
+function wait_for_attachment_read(pending, signal) {
+  if (!signal) return pending;
+  return new Promise((resolve, reject) => {
+    const finish = (settle, value) => {
+      signal.removeEventListener("abort", abort);
+      settle(value);
+    };
+    const abort = () => finish(reject, signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    pending.then(value => finish(resolve, value), error => finish(reject, error));
+  });
+}
+
+async function open_attachment_url(file, { signal, relay_only = false, takeover = true, on_cloud } = {}) {
   signal?.throwIfAborted();
-  const size = Number(file.size);
-  const ordinary = relay_only || can_cloud_open_attachment(file) && (!files_by_blob() || size <= relay_whole_file_limit());
-  if (!signal || !files_by_blob() || SHARE || file.cloud_preview || file.storage === "object" || size > relay_whole_file_limit() && !relay_only) {
-    return attachment_url(file, { relay_only: ordinary });
-  }
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
-  const cached_url = relay_files.get(path);
-  if (typeof cached_url === "string") return cached_url;
-  const scope = attachment_cache_scope();
-  const cached = scope && !removed_attachment_path(path) ? await lookup_cached_attachment(scope, path) : null;
-  signal.throwIfAborted();
-  const blob = cached?.blob || await relay_room_bytes(path, { parallel: RELAY_URGENT_PARTS, size, signal });
-  signal.throwIfAborted();
-  if (scope !== attachment_cache_scope() || removed_attachment_path(path)) throw new Error(t('附件读取失败'));
-  const saved = relay_files.get(path);
-  if (typeof saved === "string") return saved;
-  const url = URL.createObjectURL(blob);
-  relay_files.set(path, url);
-  if (cached && !cached.blob) keep_cached_attachment(scope, path, blob, cached.epoch);
-  return url;
+  const interrupted = takeover !== false && abort_relay_file(path);
+  const show = url => {
+    signal?.throwIfAborted();
+    return backfill_attachment_image(file, path, url);
+  };
+  try {
+    if (takeover === false) {
+      const shared = relay_files.get(path);
+      if (shared) return typeof shared === "string" ? shared : wait_for_attachment_read(shared, signal);
+    }
+    if (!relay_only && temporary_attachment_copies.has(temporary_attachment_route(file))) {
+      on_cloud?.();
+      return await attachment_url(file, { via_cloud: true, signal, takeover: false });
+    }
+    const size = Number(file.size);
+    const ordinary = relay_only || can_cloud_open_attachment(file) && (!files_by_blob() || size <= relay_whole_file_limit());
+    if (!signal || !files_by_blob() || SHARE || file.cloud_preview || file.storage === "object" || size > relay_whole_file_limit() && !relay_only) {
+      return show(await attachment_url(file, { relay_only: ordinary, on_cloud, signal }));
+    }
+    const cached_url = relay_files.get(path);
+    if (typeof cached_url === "string") return show(cached_url);
+    const scope = attachment_cache_scope();
+    const cached = scope && !removed_attachment_path(path) ? await lookup_cached_attachment(scope, path) : null;
+    signal.throwIfAborted();
+    const blob = cached?.blob || await relay_room_bytes(path, { parallel: RELAY_URGENT_PARTS, size, signal });
+    signal.throwIfAborted();
+    if (scope !== attachment_cache_scope() || removed_attachment_path(path)) throw new Error(t('附件读取失败'));
+    const saved = relay_files.get(path);
+    if (typeof saved === "string") return show(saved);
+    const url = URL.createObjectURL(blob);
+    relay_files.set(path, url);
+    if (cached && !cached.blob) keep_cached_attachment(scope, path, blob, cached.epoch);
+    return show(url);
+  } finally {
+    if (interrupted && signal?.aborted) resume_attachment_images(file, path);
+  }
 }
 
 const temporary_attachment_copies = new Map();
 
 /** Keep only the in-flight copy shared; the site reuses its temporary copy and signs each download afresh. */
-async function requested_attachment_url(file, path, download = false) {
+async function requested_attachment_url(file, path, download = false, { on_cloud, signal } = {}) {
   const size = Number(file.size);
   const large = large_relay_attachment(file);
   if (large && can_use_attachment_cloud() && size <= OBJECT_MAX_BYTES) {
+    on_cloud?.();
     try { return await temporary_attachment_url(file, download); }
     catch {
+      signal?.throwIfAborted();
       // Use the original download route if the temporary copy is unavailable.
     }
   }
@@ -5891,15 +6021,19 @@ async function requested_attachment_url(file, path, download = false) {
   return relay_file_url(path, { urgent: true, size });
 }
 
+function temporary_attachment_route(file) {
+  return `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/cloud-copy?purpose=outbound`;
+}
+
 async function temporary_attachment_url(file, download) {
-  const room = encodeURIComponent(file.room_id), id = encodeURIComponent(file.id);
-  const route = `/api/rooms/${room}/attachments/${id}/cloud-copy?purpose=outbound`;
+  const route = temporary_attachment_route(file);
   let copy = temporary_attachment_copies.get(route);
   if (!copy) {
     copy = wait_for_attachment_copy(route).finally(() => temporary_attachment_copies.delete(route));
     temporary_attachment_copies.set(route, copy);
   }
   const cloud_file = await copy;
+  const room = encodeURIComponent(file.room_id);
   const status = await request_json(`/api/rooms/${room}/cloud-files/${encodeURIComponent(cloud_file.id)}/content?link=1&download=${download ? 1 : 0}`, undefined, false);
   return status.url;
 }
@@ -5954,8 +6088,9 @@ async function relay_room_range(path, begin, end, signal) {
 
 /** The address of an image attachment's smaller copy, or "" when it has none; read as attachment_url reads files. */
 function attachment_thumbnail_url(file) {
+  if (file.preview_thumbnail) return file.preview_thumbnail;
   if (!file.thumbnail_url || SHARE) return "";
-  const path = attachment_thumbnail_route(file);
+  const path = file.kind === "cloud_file" ? file.thumbnail_url : attachment_thumbnail_route(file);
   const cached = relay_files.get(path);
   if (typeof cached === "string") return cached;
   return files_by_blob() ? relay_file_url(path, { urgent: !file.prefetch }) : path;
@@ -6217,13 +6352,13 @@ function prepare_room_request(signature) {
 /** Warm only the quick member settings before switching out of the creation view. */
 async function preload_room_models(room_id) {
   if (!state.launch.available) return;
-  const generation = background_reads.generation;
+  const generation = directory_source_generation;
   const version = room_config_version(room_id);
   let timeout;
   try {
     const models = await Promise.race([local_launch_request("room-models", { room_id, quick: true }),
       new Promise(resolve => { timeout = setTimeout(resolve, ROOM_PRELOAD_LIMIT_MS, null); })]);
-    if (models && generation === background_reads.generation && version === room_config_version(room_id)) {
+    if (models && generation === directory_source_generation && version === room_config_version(room_id)) {
       cache_room_entry(preloaded_room_models, room_id, models);
     }
   } catch { /* The room opens with its creation data even if settings are unavailable. */ }
@@ -6239,13 +6374,16 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
   event.preventDefault();
   if (state.directory_pending.has("create-room")) return;
   const payload = room_creation_payload(folder_id);
-  // A room needs the local service only for members it wakes or for smart scheduling.
+  // Media settings need a runner registration even when the room has no automatically woken members.
   const launchable = state.launch.available || (!computer_rooms_only() && Boolean(state.launch.relay));
-  const launching = Object.values(payload.experts).includes("cli") || (launchable && Boolean(creation_launch_options().scheduler || state.launch.workspace.cwd || state.launch.workspace.local_project));
+  const options = creation_launch_options();
+  const launching = Object.values(payload.experts).includes("cli")
+    || (launchable && Boolean(options.scheduler || options.image_generation || options.video_generation || state.launch.workspace.cwd || state.launch.workspace.local_project));
   if (launching && !launchable) throw new Error(t('本机唤醒的成员需要连接本机服务；也可改为手动接入'));
-  const launch_draft = launching ? creation_launch_options() : null;
+  const launch_draft = launching ? options : null;
   const max_rounds = state.create_chain_rounds;
   const launch_summary = launch_draft && { scheduler: Boolean(launch_draft.scheduler), image_generation: launch_draft.image_generation,
+    image_mode: launch_draft.image_mode, video_generation: launch_draft.video_generation,
     host_workflows: launch_draft.host_workflows, host_permissions: launch_draft.host_permissions,
     api_max_requests: launch_draft.api_max_requests ?? DEFAULT_API_MAX_REQUESTS,
     participants: Object.fromEntries(Object.entries(payload.experts).filter(([, mode]) => mode === "cli")
@@ -6271,7 +6409,7 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
     run_action(() => select_room(null));
   }
   const navigation = state.navigation_version;
-  const generation = background_reads.generation;
+  const generation = directory_source_generation;
   const still_creating = () => accepted && !state.room && state.navigation_version === navigation;
   const token = pending.token;
   pending.members ||= creation_members(payload.experts);
@@ -6291,7 +6429,7 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
       },
       save: async () => {
         const created = (await submit_local_launch(input, payload.title, !launching, signature, max_rounds)).room;
-        if (generation === background_reads.generation) {
+        if (generation === directory_source_generation) {
           if (!room_views.has(created.id)) cache_room_entry(room_views, created.id, created);
           seed_empty_history(created);
           if (still_creating()) await preload_room_models(created.id);
@@ -6300,7 +6438,7 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
       },
       commit: saved => {
         state.creating_room = null;
-        if (!state.rooms.some(existing => existing.id === saved.id)) state.rooms.push(saved);
+        if (!state.rooms.some(existing => existing.id === saved.id)) state.rooms = [...state.rooms, saved];
         // The panel's room opens in the same update that ends its placeholder; a discussion or goal then starts in it.
         if (still_creating()) opening = open_created(saved.id);
       } });
@@ -6463,10 +6601,10 @@ function restore_local_connection() {
 }
 
 /** Use the local bridge directly, or the paired computer when this device has none; plaintext never goes to the public server. */
-async function local_launch_request(action, payload) {
+async function local_launch_request(action, payload, signal) {
   if (SHARE) throw Object.assign(new Error(t('分享页面不包含这部分内容')), { preflight: true });
   // A website without rooms of its own reaches the computer only through the relay; pairing itself still needs the local bridge.
-  if (relay_machine && (!local_connection || computer_rooms_only() && action !== "machine-link")) return relay_command(action, payload);
+  if (relay_machine && (!local_connection || computer_rooms_only() && action !== "machine-link")) return relay_command(action, payload, signal);
   // Only the computer's own page has a local service at this address; elsewhere the computer is reached through the relay alone.
   // An account entry on the computer forwards to the local website, which then reports itself as local under another address.
   if (!local_connection && !state.admin.local && !["127.0.0.1", "localhost"].includes(location.hostname)) throw Object.assign(new Error(COMPUTER_UNREACHABLE), { preflight: true });
@@ -6479,8 +6617,8 @@ async function local_launch_request(action, payload) {
     response = await fetch(`${local_connection?.endpoint || ""}/api/local/${action}`, {
       method: payload === undefined ? "GET" : "POST", headers, credentials: local_connection ? "omit" : "same-origin", redirect: "error",
       body: payload === undefined ? undefined : JSON.stringify(payload),
-      ...(payload === undefined || ["room-models", "models", "api-check", "scheduler-check", "image-check"].includes(action)
-        ? { signal: AbortSignal.timeout(["room-models", "models", "api-check", "scheduler-check", "image-check"].includes(action) ? MODEL_CATALOG_TIMEOUT_MS : LOCAL_CONNECTION_TIMEOUT_MS) } : {}) });
+      ...(signal ? { signal } : payload === undefined || MODEL_CATALOG_ACTIONS.has(action)
+        ? { signal: AbortSignal.timeout(MODEL_CATALOG_ACTIONS.has(action) ? MODEL_CATALOG_TIMEOUT_MS : LOCAL_CONNECTION_TIMEOUT_MS) } : {}) });
   } catch (error) {
     if (!local_connection) throw error;
     throw new Error(t('无法连接本机服务：请在这台电脑运行 codiscuss local open，并允许浏览器访问本机网络，再重试原请求'));
@@ -7030,14 +7168,15 @@ async function relay_exchange(action, payload, wait, trace, signal) {
 }
 
 /** Queue one operation for the paired computer on the website and poll for its answer; used when the relay is unavailable. */
-async function queued_relay_command(action, payload, limit) {
+async function queued_relay_command(action, payload, limit, signal) {
   const machine = relay_machine, id = crypto.randomUUID();
   const { key, envelope } = await seal_relay_request(machine, id, { action, payload });
   const path = `/api/machines/${encodeURIComponent(machine.id)}/commands`;
-  await request_json(path, { id, envelope }).catch(error => { throw error.status === 401 ? Object.assign(error, { need: "pairing" }) : error; });
+  await request_json(path, { id, envelope }, undefined, undefined, null, { signal }).catch(error => { throw error.status === 401 ? Object.assign(error, { need: "pairing" }) : error; });
   for (const started = Date.now(); Date.now() - started < limit;) {
     await new Promise(resolve => setTimeout(resolve, RELAY_COMMAND_POLL_MS));
-    const command = await request_json(`${path}/${id}`);
+    signal?.throwIfAborted();
+    const command = await request_json(`${path}/${id}`, undefined, undefined, undefined, null, { signal });
     if (command.status === "done") {
       const answer = await open_relay_response(key, id, command.response);
       relay_recovered(machine);
@@ -7048,25 +7187,25 @@ async function queued_relay_command(action, payload, limit) {
 }
 
 /** Run one local-service operation on the paired computer; a write confirmation the computer asks for runs it once more. */
-async function relay_command(action, payload) {
-  try { return await relay_command_once(action, payload); }
+async function relay_command(action, payload, signal) {
+  try { return await relay_command_once(action, payload, signal); }
   catch (error) {
-    if (await meet_device_need(error)) return relay_command_once(action, payload);
+    if (!signal?.aborted && await meet_device_need(error)) return relay_command_once(action, payload, signal);
     throw error;
   }
 }
 
 /** Run one local-service operation on the paired computer and answer as the local bridge would. */
-async function relay_command_once(action, payload) {
+async function relay_command_once(action, payload, signal) {
   // The folder dialog would open on the computer where nobody sees it.
   if (action === "pick-directory") throw new Error(t('请直接输入电脑上的完整路径'));
-  const limit = payload === undefined ? RELAY_SETTINGS_WAIT_MS : ["room-models", "models", "api-check", "scheduler-check", "image-check"].includes(action)
+  const limit = payload === undefined ? RELAY_SETTINGS_WAIT_MS : MODEL_CATALOG_ACTIONS.has(action)
     ? MODEL_CATALOG_TIMEOUT_MS + RELAY_SETTINGS_WAIT_MS : RELAY_COMMAND_WAIT_MS;
   let answer;
   // A website without the relay, or a computer not connected to it (an older codiscuss), still serves the queue.
-  try { answer = await relay_exchange(action, payload, limit); }
-  catch (error) { if (computer_rooms_only() || (error.status !== 404 && !error.offline)) throw error; }
-  const { status, body } = answer ?? await queued_relay_command(action, payload, limit);
+  try { answer = await relay_exchange(action, payload, limit, undefined, signal); }
+  catch (error) { if (signal?.aborted || computer_rooms_only() || (error.status !== 404 && !error.offline)) throw error; }
+  const { status, body } = answer ?? await queued_relay_command(action, payload, limit, signal);
   if (status >= 400) throw Object.assign(new Error(server_text(body.error_text, body.error) || t('本机操作失败')), { status, launch: body.launch, need: body.need, room_id: body.room_id, code: body.code });
   return body;
 }
@@ -7364,6 +7503,7 @@ function relay_whole_file_limit() {
 }
 const RELAY_CACHE_FILE_LIMIT = 20 * 1024 * 1024;
 const relay_cache_checks = new Map();
+const relay_file_reads = new Map();
 const relay_removed_paths = new Set();
 let relay_cache_database, relay_memory_machine_id = "";
 const RELAY_CACHE_READ_TIMEOUT_MS = 300;
@@ -7503,15 +7643,10 @@ function purge_cached_attachments(scope, prefix = "") {
 function clear_relay_memory(prefix = "") {
   for (const [path, value] of relay_files) {
     if (!path.startsWith(prefix)) continue;
+    abort_relay_file(path);
     if (typeof value === "string" && value.startsWith("blob:")) URL.revokeObjectURL(value);
     relay_files.delete(path);
     relay_files.own?.delete(path);
-    relay_cache_checks.delete(path);
-  }
-  for (const entry of [...relay_file_queue]) {
-    if (!entry.path.startsWith(prefix)) continue;
-    relay_file_queue.splice(relay_file_queue.indexOf(entry), 1);
-    entry.cancel();
   }
   if (!prefix) relay_removed_paths.clear();
 }
@@ -7568,6 +7703,10 @@ const PROJECT_MEDIA_PATH = /^\/api\/rooms\/([^/?#]+)\/project-media\/([^/?#]+)\/
 
 /** The loader address of one image a project Markdown file shows (see PROJECT_MEDIA_PATH). */
 function project_media_route(room_id, root, path, reading = 0) {
+  if (!files_by_blob() && !watch_project_media) {
+    watch_project_media = true;
+    sync_room_media_observer();
+  }
   return `/api/rooms/${encodeURIComponent(room_id)}/project-media/${encodeURIComponent(String(root))}/${reading}/${encodeURIComponent(path)}`;
 }
 
@@ -7579,16 +7718,31 @@ async function read_project_media(path) {
   finally { if (media.blob) URL.revokeObjectURL(media.url); }
 }
 
+/** Drop an unfinished relay read without touching a completed object URL. */
+function abort_relay_file(path, reason) {
+  const read = relay_file_reads.get(path);
+  relay_file_reads.delete(path);
+  const checking = relay_cache_checks.delete(path);
+  const index = relay_file_queue.findIndex(entry => entry.path === path);
+  if (index >= 0) relay_file_queue.splice(index, 1)[0].cancel();
+  const unfinished = typeof relay_files.get(path) !== "string";
+  if (unfinished) relay_files.delete(path);
+  read?.abort(reason);
+  return unfinished && Boolean(read || checking || index >= 0);
+}
+
 /** Read once, sharing both in-flight reads and completed object URLs with the viewer. */
 function relay_file_url(path, { urgent = false, size = 0, box = null } = {}) {
   if (!relay_files.has(path)) {
+    const controller = new AbortController(), { signal } = controller;
+    relay_file_reads.set(path, controller);
     const scope = relay_attachment_path(path) ? attachment_cache_scope() : "";
     const cacheable = scope && !removed_attachment_path(path);
     const interest = { urgent, size, boxes: new Set(box ? [box] : []), pinned: !box };
     const read_network = () => queue_relay_file(path, (parallel, promoted_size) => PROJECT_MEDIA_PATH.test(path) ? read_project_media(path)
-      : relay_room_bytes(path, { parallel, size: promoted_size || interest.size }), interest.urgent, box, interest);
+      : relay_room_bytes(path, { parallel, size: promoted_size || interest.size, signal }), interest.urgent, box, interest);
     const read = async () => {
-      if (SHARE && !PROJECT_MEDIA_PATH.test(path)) return relay_room_bytes(path);
+      if (SHARE && !PROJECT_MEDIA_PATH.test(path)) return relay_room_bytes(path, { signal });
       if (!cacheable) return read_network();
       relay_cache_checks.set(path, interest);
       const cached = await lookup_cached_attachment(scope, path);
@@ -7609,7 +7763,13 @@ function relay_file_url(path, { urgent = false, size = 0, box = null } = {}) {
       const url = URL.createObjectURL(blob);
       relay_files.set(path, url);
       return url;
-    }).catch(error => { if (relay_files.get(path) === pending) relay_files.delete(path); throw error; });
+    }).catch(error => {
+      if (relay_files.get(path) === pending) relay_files.delete(path);
+      if (signal.aborted) return "";
+      throw error;
+    }).finally(() => {
+      if (relay_file_reads.get(path) === controller) relay_file_reads.delete(path);
+    });
     relay_files.set(path, pending);
   } else {
     if (typeof relay_files.get(path) === "string" && !relay_files.own?.has(path) && relay_attachment_path(path)) {
@@ -7637,16 +7797,13 @@ function relay_file_url(path, { urgent = false, size = 0, box = null } = {}) {
 function release_relay_box(box, path) {
   const checking = relay_cache_checks.get(path);
   if (checking?.boxes.delete(box) && !checking.boxes.size && !checking.pinned) {
-    relay_cache_checks.delete(path);
-    relay_files.delete(path);
+    abort_relay_file(path);
     return;
   }
   const index = relay_file_queue.findIndex(entry => entry.path === path);
   const entry = relay_file_queue[index];
   if (!entry || !entry.boxes.delete(box) || entry.boxes.size || entry.pinned) return;
-  relay_file_queue.splice(index, 1);
-  relay_files.delete(path);
-  entry.cancel();
+  abort_relay_file(path);
 }
 
 /** Read a relayed image or media file once it nears the screen. */
@@ -7654,6 +7811,7 @@ function release_relay_box(box, path) {
 // markdown.css) behind a spinner, and a hidden element never intersects, so watching it left the image unread forever
 // (2026-11-16, iPhone: a message's own screenshots kept spinning).
 const relay_media_boxes = new WeakMap();
+const relay_media_reads = new WeakMap();
 const relay_media_box = (media) => media.closest(".attachment-image, .attachment-media") || media;
 const relay_media_observer = typeof IntersectionObserver === "function" ? new IntersectionObserver((entries) => {
   const nearest = [...entries].sort((a, b) => Number(a.isIntersecting) - Number(b.isIntersecting)
@@ -7661,7 +7819,7 @@ const relay_media_observer = typeof IntersectionObserver === "function" ? new In
   for (const entry of nearest) {
     for (const media of relay_media_boxes.get(entry.target) || []) {
       if (entry.isIntersecting) load_relay_media(media);
-      else release_relay_box(entry.target, media.dataset.relaySrc);
+      else release_relay_media(media);
     }
   }
 }, { rootMargin: RELAY_MEDIA_MARGIN }) : null;
@@ -7669,8 +7827,15 @@ const relay_media_observer = typeof IntersectionObserver === "function" ? new In
 /** Watch the visible box of one relayed image or media element until it nears the screen. */
 function watch_relay_media(media) {
   const box = relay_media_box(media);
-  relay_media_boxes.set(box, [...(relay_media_boxes.get(box) || []), media]);
+  const watched = relay_media_boxes.get(box) || [];
+  if (watched.includes(media)) return;
+  relay_media_boxes.set(box, [...watched, media]);
   relay_media_observer.observe(box);
+}
+
+function release_relay_media(media) {
+  relay_media_reads.get(media)?.();
+  release_relay_box(relay_media_box(media), media.dataset.relaySrc);
 }
 
 /**
@@ -7684,38 +7849,112 @@ function transcript_settled(scroller) {
   return new Promise(resolve => scroller.addEventListener("reader-settled", resolve, { once: true }));
 }
 
-/** Give one relayed image or media element its file; one that cannot be read keeps its name. */
-function load_relay_media(media) {
+function finish_relay_media(media, url) {
   if (!media.isConnected || media.getAttribute("src")) return;
+  relay_media_reads.get(media)?.();
+  media.src = url;
+  const box = relay_media_box(media);
+  if (relay_media_boxes.get(box)?.every(item => item.getAttribute("src"))) {
+    relay_media_observer?.unobserve(box);
+    relay_media_boxes.delete(box);
+  }
+  delete media.dataset.relayFailed;
+  const container = media.closest(".attachment-media");
+  if (container) {
+    delete container.dataset.failed;
+    const retry = container.querySelector("[data-attachment-load]");
+    if (retry) retry.hidden = true;
+  }
+}
+
+function pending_attachment_images(path) {
+  return document.querySelectorAll(`img[data-relay-src="${CSS.escape(path)}"]:not([src])`);
+}
+
+/** Let visible cards restart when a cancelled foreground preview leaves no usable URL. */
+function resume_attachment_images(file, path) {
+  if (typeof relay_files.get(path) === "string" || temporary_attachment_copies.has(temporary_attachment_route(file))) return;
+  for (const media of pending_attachment_images(path)) {
+    if (media.dataset.relayFailed) continue;
+    relay_media_reads.get(media)?.();
+    if (!relay_media_observer) {
+      load_relay_media(media);
+      continue;
+    }
+    const box = relay_media_box(media);
+    relay_media_observer.unobserve(box);
+    if (relay_media_boxes.get(box)?.includes(media)) relay_media_observer.observe(box);
+    else watch_relay_media(media);
+  }
+}
+
+/** Give waiting cards the same URL without putting temporary signed links in either cache. */
+function backfill_attachment_image(file, path, url) {
+  if (url && files_by_blob() && /^image\//i.test(file.content_type || "")) {
+    for (const media of pending_attachment_images(path)) {
+      const show = () => {
+        if (!media.isConnected || media.getAttribute("src")) return;
+        if (attachment_url_is_external(url)) media.addEventListener("error", () => {
+          media.dataset.relayFailed = "1";
+          media.removeAttribute("src");
+        }, { once: true });
+        finish_relay_media(media, url);
+      };
+      const scroller = media.closest(".channel-transcript");
+      if (scroller?.hasAttribute("data-reader-scrolling")) transcript_settled(scroller).then(show);
+      else show();
+    }
+  }
+  return url;
+}
+
+/** Give one relayed image or media element its file; one that cannot be read keeps its name. */
+async function load_relay_media(media) {
+  if (!media.isConnected || media.getAttribute("src") || relay_media_reads.has(media)) return;
+  if (media.tagName === "IMG" && media.dataset.relayFailed) return;
+  const path = media.dataset.relaySrc, box = relay_media_box(media);
+  let cloud_timer, switching = false;
   const mark_failed = () => {
-    if (!media.getAttribute("src")) {
+    clearTimeout(cloud_timer);
+    if (media.isConnected && !media.getAttribute("src")) {
       media.dataset.relayFailed = "1";
       if (media.tagName !== "IMG") show_attachment_media_error(media, t("媒体加载失败，请重试或下载。"));
     }
   };
   const deadline = setTimeout(mark_failed, RELAY_MEDIA_TIMEOUT_MS);
-  relay_file_url(media.dataset.relaySrc, { box: relay_media_box(media) }).then(async url => {
-    if (!url) return;
+  const release = () => {
+    clearTimeout(cloud_timer);
+    clearTimeout(deadline);
+    if (relay_media_reads.get(media) === release) relay_media_reads.delete(media);
+  };
+  relay_media_reads.set(media, release);
+  const original = relay_file_url(path, { box });
+  const read = relay_file_reads.get(path);
+  const file = media.tagName === "IMG" && path.endsWith("/content") && relay_attachment_path(path) ? attachment_link_file(box) : null;
+  if (read && file && can_cloud_open_attachment(file)) cloud_timer = setTimeout(async () => {
+    if (!media.isConnected || media.getAttribute("src") || relay_file_reads.get(path) !== read) return;
+    switching = true;
+    abort_relay_file(path, CLOUD_SWITCH);
+    try { await attachment_url(file, { via_cloud: true }); }
+    catch {
+      for (const image of pending_attachment_images(path)) {
+        relay_media_reads.get(image)?.();
+        image.dataset.relayFailed = "1";
+      }
+    } finally { release(); }
+  }, CLOUD_LOAD_HINT_MS);
+  try {
+    const url = await original;
+    clearTimeout(cloud_timer);
+    if (!url || relay_media_reads.get(media) !== release) return;
     const scroller = media.closest(".channel-transcript");
     // Decoded first, the image has its size the moment it gets its file, so the growth and its offset share one frame.
     if (scroller && media.tagName === "IMG") await Promise.race([Object.assign(new Image(), { src: url }).decode().catch(() => null),
       new Promise(resolve => setTimeout(resolve, RELAY_MEDIA_DECODE_MS))]);
     await transcript_settled(scroller);
-    if (!media.isConnected || media.getAttribute("src")) return;
-    media.src = url;
-    const box = relay_media_box(media);
-    if (relay_media_boxes.get(box)?.every(item => item.getAttribute("src"))) {
-      relay_media_observer?.unobserve(box);
-      relay_media_boxes.delete(box);
-    }
-    delete media.dataset.relayFailed;
-    const container = media.closest(".attachment-media");
-    if (container) {
-      delete container.dataset.failed;
-      const retry = container.querySelector("[data-attachment-load]");
-      if (retry) retry.hidden = true;
-    }
-  }).catch(mark_failed).finally(() => clearTimeout(deadline));
+    if (relay_media_reads.get(media) === release) finish_relay_media(media, url);
+  } catch { if (relay_media_reads.get(media) === release) mark_failed(); }
+  finally { if (!switching) release(); }
 }
 
 /** Show images of the computer's rooms as they appear; one that cannot be read keeps its name. */
@@ -7728,7 +7967,7 @@ function show_relay_images(records) {
       if (node.nodeType !== Node.ELEMENT_NODE) continue;
       for (const image of node.matches("[data-relay-src]") ? [node] : node.querySelectorAll("[data-relay-src]")) {
         const box = relay_media_box(image);
-        release_relay_box(box, image.dataset.relaySrc);
+        release_relay_media(image);
         relay_media_observer.unobserve(box);
         relay_media_boxes.delete(box);
       }
@@ -7741,6 +7980,34 @@ function show_relay_images(records) {
       }
     }
   }
+}
+
+let room_media_observer = null, observed_relay_media = false, observed_project_editor = null;
+let watch_project_media = false;
+
+/** Watch the full transcript only when its attachments use blob URLs. On local pages, watch just the file preview. */
+function sync_room_media_observer() {
+  const relay = files_by_blob();
+  const project_editor = !relay && watch_project_media ? document.body.querySelector(":scope > .project-editor") : null;
+  room_media_observer?.disconnect();
+  if (relay || watch_project_media) {
+    room_media_observer ||= new MutationObserver(records => {
+      if (observed_relay_media) return show_relay_images(records);
+      show_relay_images(records.filter(record => record.target !== document.body));
+      if (records.some(record => record.target === document.body)
+          && document.body.querySelector(":scope > .project-editor") !== observed_project_editor) sync_room_media_observer();
+    });
+    // FilePreview's modal is teleported directly to body. Only watch its mount/unmount on a local page.
+    room_media_observer.observe(document.body, { childList: true, subtree: relay });
+    if (project_editor) room_media_observer.observe(project_editor, { childList: true, subtree: true });
+  }
+  if (observed_project_editor && !observed_project_editor.isConnected) {
+    show_relay_images([{ addedNodes: [], removedNodes: [observed_project_editor] }]);
+  }
+  const added = relay && !observed_relay_media ? document.body : project_editor;
+  if (added) show_relay_images([{ addedNodes: [added], removedNodes: [] }]);
+  observed_relay_media = relay;
+  observed_project_editor = project_editor;
 }
 
 /**
@@ -7848,7 +8115,11 @@ function open_requested_attachment_media(media, box, button, file) {
   };
   media.addEventListener("loadedmetadata", success);
   media.addEventListener("error", failed);
-  observe?.observe(document.body, { subtree: true, childList: true });
+  if (files_by_blob()) observe?.observe(document.body, { subtree: true, childList: true });
+  else for (let parent = media.parentNode; parent; parent = parent.parentNode) {
+    observe?.observe(parent, { childList: true });
+    if (parent === document.body) break;
+  }
   globalThis.addEventListener?.("pagehide", release);
   if (!manual_cloud && can_cloud_load_attachment(file)) timer = setTimeout(() => {
     if (!media.isConnected) { release(); return; }
@@ -7861,7 +8132,7 @@ function open_requested_attachment_media(media, box, button, file) {
 
 function attachment_link_file(control) {
   const data = control.dataset;
-  return { room_id: data.attachmentRoom, id: data.attachmentId, size: Number(data.fileSize) || 0,
+  return { room_id: data.attachmentRoom, id: data.attachmentId || data.previewAttachment, size: Number(data.fileSize) || 0,
     file_name: data.fileName, content_type: data.contentType, storage: data.storage };
 }
 
@@ -7897,8 +8168,12 @@ async function timed_attachment_download(file, path) {
   const direct = `${path}?download=1`;
   if (!can_cloud_load_attachment(file)) return paired ? requested_attachment_url(file, path, true) : direct;
   if (size > (paired ? relay_whole_file_limit() : HOSTED_DOWNLOAD_MEMORY_LIMIT)) {
-    try { return await attachment_url(file, { via_cloud: true, download: true }); }
-    catch (error) { if (paired) throw error; return direct; }
+    try { return await cloud_attachment_download_url(file); }
+    catch (error) {
+      if (paired) throw error;
+      notify("warning", t("云空间暂时用不了（{reason}），改用普通下载", { reason: error.message }));
+      return direct;
+    }
   }
   const cached = paired && relay_files.get(path);
   if (typeof cached === "string") return cached;
@@ -7933,6 +8208,27 @@ async function download_attachment_link(file, relay_path, direct_path) {
   anchor.href = relay_path ? await timed_attachment_download(file, relay_path) : direct_path;
   anchor.download = file.file_name || "";
   anchor.click();
+}
+
+let cloud_download_serial = 0;
+
+async function cloud_attachment_download_url(file) {
+  if (!can_cloud_load_attachment(file)) return attachment_url(file, { via_cloud: true, download: true });
+  const id = `cloud-attachment-download:${++cloud_download_serial}`;
+  notify("info", t('正在通过云盘下载“{name}”…', { name: file.file_name }), { id });
+  try {
+    return await attachment_url(file, { via_cloud: true, download: true });
+  } catch (error) {
+    notify("info", "", { id, dismiss: true });
+    throw error;
+  }
+}
+
+async function download_attachment_via_cloud(file) {
+  try {
+    const url = await cloud_attachment_download_url(file);
+    await download_attachment_link(file, null, url);
+  } catch (error) { notify("error", error.message); }
 }
 
 /** Download through the temporary cloud route when applicable, with the original route as fallback. */
@@ -7978,6 +8274,7 @@ async function show_computer_rooms(remote) {
   }
   if (state.remote_rooms !== Boolean(remote)) clear_relay_memory();
   state.remote_rooms = Boolean(remote);
+  sync_room_media_observer();
   // The two lists share no rooms, so nothing read from one may be shown for the other.
   room_views.clear();
   recent_room_models.clear();
@@ -7985,7 +8282,7 @@ async function show_computer_rooms(remote) {
   state.launch.room_models = null;
   message_histories.clear();
   reset_earlier_reads();
-  reset_background_reads();
+  directory_source_generation++;
   state.remote_online = null;
   state.rooms = [];
   set_folder_directory({});
@@ -7993,6 +8290,7 @@ async function show_computer_rooms(remote) {
   live_updates.source = null;
   live_updates.connected = false;
   live_updates.revisions = "";
+  live_updates.snapshot = null;
   start_live_updates({ refresh: false });
   // Opening no room reads the chosen directory and then opens its first room.
   try { await select_room(undefined); }
@@ -8336,7 +8634,8 @@ function room_models_fields(result) {
     project_roots: result.project_roots || [],
     host_workflows: Boolean(result.host_workflows), host_permissions: result.host_permissions || null, api_max_requests: result.api_max_requests,
     draft_key: result.draft_key || "",
-    image_generation: Boolean(result.image_generation), image_configured: Boolean(result.image_configured) };
+    image_generation: Boolean(result.image_generation), image_mode: result.image_mode || "api", image_configured: Boolean(result.image_configured),
+    video_generation: Boolean(result.video_generation), video_configured: Boolean(result.video_configured) };
 }
 
 async function load_room_models(force = false) {
@@ -8386,7 +8685,7 @@ async function load_room_models(force = false) {
     if (live()) Object.assign(current, { revision: "", error: error.message || t('读取失败') });
   } finally {
     current.loading = false;
-    if (active()) publish_view();
+    if (active()) { mark_launch_changed(); publish_view(); }
   }
   const pending = Object.entries(current.participants || {}).filter(([, profile]) => profile.defaults_pending).map(([name]) => name);
   if (!pending.length || !live()) return;
@@ -8396,7 +8695,7 @@ async function load_room_models(force = false) {
   } catch {
     // A slow agy that fails to answer keeps its model unknown rather than guessed.
     if (live()) for (const name of pending) current.participants[name] = { ...current.participants[name], defaults_pending: false, defaults_failed: true };
-  } finally { if (live()) publish_view(); }
+  } finally { if (live()) { mark_launch_changed(); publish_view(); } }
 }
 
 /** Read this computer's saved choices again, as after a failed read. */
@@ -8914,31 +9213,81 @@ function direct_project_preview() {
   return !SHARE && !relay_machine && !local_connection && !["127.0.0.1", "localhost"].includes(location.hostname);
 }
 
-async function open_project_preview(room_id, path, root, stage_id) {
+function uses_direct_project_preview() {
+  return !state.admin.local && direct_project_preview();
+}
+
+function direct_project_preview_request(room_id, payload, signal) {
+  return request_json(`/api/rooms/${encodeURIComponent(room_id)}/project-preview`, payload, localStorage.getItem(`discuss-access:${room_id}`), undefined, null, { signal });
+}
+
+async function open_project_preview(room_id, path, root, stage_id, opened) {
   const token = localStorage.getItem(`discuss-access:${room_id}`);
   const call = direct_project_preview()
-    ? payload => request_json(`/api/rooms/${encodeURIComponent(room_id)}/project-preview`, payload, token)
-    : payload => local_launch_request("room-page", { ...payload, room_id, token });
-  const result = await call({ preview_op: "open", ...(stage_id ? { stage_id } : { path, root }) });
+    ? (payload, signal) => direct_project_preview_request(room_id, payload, signal)
+    : (payload, signal) => local_launch_request("room-page", { ...payload, room_id, token }, signal);
+  const started = !stage_id && opened ? opened.started : Date.now();
+  const result = !stage_id && opened ? opened.result : await call({ preview_op: "open", ...(stage_id ? { stage_id } : { path, root }) });
   let base;
   try { base = new URL(result.base); } catch { /* Old runners do not return a preview base. */ }
   if (!base || base.protocol !== "https:" || base.pathname !== "/" || base.username || base.password || base.search || base.hash
       || !result.preview_id || !result.entry || !Number.isSafeInteger(result.part_bytes) || result.part_bytes < 1) throw new Error(t('未配置可用的 HTTPS 预览域名'));
   const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
-  const label = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => alphabet[byte & 31]).join("");
-  base.hostname = "p-" + label + "." + base.hostname;
-  const url = new URL("/__codiscuss_shell", base);
-  url.hash = new URLSearchParams({ room: location.origin, entry: "/" + result.entry.split("/").map(encodeURIComponent).join("/"),
-    lang: window.codiscuss_i18n?.locale?.startsWith("en") ? "en" : "zh" }).toString();
-  return { url: url.href, origin: url.origin, expires_at: Date.now() + 30 * 60 * 1000, part_bytes: Math.min(result.part_bytes, 384 * 1024),
-    call: (op, fields) => call({ ...fields, preview_id: result.preview_id, preview_op: op }),
+  const random_label = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => alphabet[byte & 31]).join("");
+  const make_url = label => {
+    const url = new URL("/__codiscuss_shell", base);
+    url.hostname = "p-" + label + "." + base.hostname;
+    url.hash = new URLSearchParams({ room: location.origin, entry: "/" + result.entry.split("/").map(encodeURIComponent).join("/"),
+      lang: window.codiscuss_i18n?.locale?.startsWith("en") ? "en" : "zh" }).toString();
+    return { url: url.href, origin: url.origin };
+  };
+  return { ...make_url(/^[a-z2-7]{16}$/.test(result.label ?? "") ? result.label : random_label()),
+    preview_base: base.origin, exclusive_address: () => make_url(random_label()), files: result.files,
+    expires_at: started + 30 * 60 * 1000, part_bytes: Math.min(result.part_bytes, 2 * 1024 * 1024),
+    call: (op, fields, signal) => call({ ...fields, preview_id: result.preview_id, preview_op: op }, signal),
     decode: string => base64_to_bytes(string).buffer };
+}
+
+/** Pick the byte order from the BOM even when its two bytes came in separate parts. */
+function decode_project_html(parts) {
+  const first = parts[0];
+  const second_byte = first?.length === 1 ? parts[1]?.[0] : first?.[1];
+  const encoding = first?.[0] === 0xff && second_byte === 0xfe ? "utf-16le"
+    : first?.[0] === 0xfe && second_byte === 0xff ? "utf-16be" : "utf-8";
+  const decoder = new TextDecoder(encoding);
+  return parts.map(part => decoder.decode(part, { stream: true })).join("") + decoder.decode();
+}
+
+/** Standalone rooms can report the page kind and read a single file on the same origin, without loading a shell. */
+async function read_direct_room_page(room_id, path, root) {
+  const call = payload => direct_project_preview_request(room_id, payload);
+  const started = Date.now();
+  const result = await call({ preview_op: "open", path, root });
+  const { preview_id, entry, html_kind, part_bytes, files } = result;
+  if (html_kind === "multi") return { multi_file: true, html_kind, text: null, preview_open: { started, result } };
+  if (html_kind !== "single" || !preview_id || !entry || !Number.isSafeInteger(part_bytes) || part_bytes < 1) throw new Error(t('页面读取失败'));
+  const key = { preview_id, preview_path: entry };
+  const stat = files && Object.hasOwn(files, entry) ? { status: 200, ...files[entry] } : await call({ ...key, preview_op: "stat" });
+  const { status, bytes: size, version } = stat;
+  if (status !== 200 || !version || !Number.isSafeInteger(size) || size < 0 || size > 64 * 1024 * 1024) throw new Error(t('页面读取失败'));
+  const parts = [];
+  for (let offset = 0; offset < size;) {
+    const length = Math.min(size - offset, part_bytes, 2 * 1024 * 1024);
+    const part = await call({ ...key, preview_op: "read", version, offset, length });
+    if (part.status === 409 || (part.status === 200 && part.version !== version)) throw new Error(t('页面在读取时发生了变化，请重试'));
+    const bytes = part.status === 200 ? base64_to_bytes(part.data || "") : null;
+    if (bytes?.length !== length) throw new Error(t('页面读取失败'));
+    parts.push(bytes);
+    offset += length;
+  }
+  return { text: decode_project_html(parts), html_kind, size };
 }
 
 /**
  * Read an HTML entry as written through the relay, or get a marker that its resources require local preview.
  */
 async function read_room_page(room_id, path, root = 0) {
+  if (uses_direct_project_preview() && /\.html?$/i.test(path)) return read_direct_room_page(room_id, path, root);
   const parts = [];
   let offset = 0, answer, version = "";
   do {
@@ -8948,13 +9297,10 @@ async function read_room_page(room_id, path, root = 0) {
     version = answer.version;
     const bytes = base64_to_bytes(answer.data || "");
     if (!bytes.length && offset < answer.total) throw new Error(t('页面读取失败'));
-    parts.push(bytes);
+    if (bytes.length) parts.push(bytes);
     offset += bytes.length;
   } while (offset < answer.total);
-  const bytes = new Uint8Array(offset);
-  let at = 0;
-  for (const part of parts) { bytes.set(part, at); at += part.length; }
-  return { text: new TextDecoder().decode(bytes), missing: answer.missing || [], skipped: answer.skipped || [], modified_at: answer.modified_at };
+  return { text: decode_project_html(parts), missing: answer.missing || [], skipped: answer.skipped || [], modified_at: answer.modified_at };
 }
 
 /**
@@ -9033,6 +9379,22 @@ function participant_model(name, room, saved, brief = false) {
 /** Display an explicit speed tier, not a guessed effective one. */
 function service_tier_label(tier) {
   return { default: t("标准"), priority: "Fast", ultrafast: "Ultrafast" }[tier] || "";
+}
+
+/** The acceleration a local member is configured to use, including an optimistic room edit. */
+function participant_speed_tier(name, room, saved) {
+  if (!room || saved?.room_id !== room.id || room.members?.find(member => member.name === name)?.access !== "runner") return "";
+  const profile = saved.participants?.[name];
+  if (!window.discuss_backup?.adapter_profile(profile?.adapter)?.service_tiers?.length) return "";
+  const tier = profile.service_tier || profile.actual_service_tier || profile.default_service_tier;
+  return tier === "priority" || tier === "ultrafast" ? tier : "";
+}
+
+/** Shared label and accessible hint for an acceleration badge. */
+function speed_tier_badge(tier) {
+  const ultra = tier === "ultrafast";
+  return { tier, label: service_tier_label(tier),
+    title: ultra ? t("已开启 Ultrafast 加速（较高额度消耗）") : t("已开启 Fast 加速（额外额度消耗）") };
 }
 
 /** A woken member's project files as 只读 / 可写; empty when the site does not decide them (App, its own agy project, a taken-over manual member, unread settings). */
@@ -9125,6 +9487,14 @@ async function check_launch_api(name) {
 }
 
 /** Provide selectable software results without turning an unavailable list into a text field. */
+const model_name_order = new Intl.Collator("en", { sensitivity: "base", numeric: true });
+
+/** Sort picker items by name without changing catalog or recommendation order at the source. */
+function sort_model_items(items) {
+  return [...items].sort((first, second) => model_name_order.compare(first.label, second.label)
+    || (first.label < second.label ? -1 : Number(first.label > second.label)));
+}
+
 function launch_model_state(name, launch = state.launch, profile = launch.profiles[name] || {}, portable = false) {
   if (profile.adapter === "api") {
     const catalog = launch.model_catalogs?.[model_catalog_key(profile)];
@@ -9132,7 +9502,7 @@ function launch_model_state(name, launch = state.launch, profile = launch.profil
     // Without the local service there are no presets, and two missing addresses are not an official match.
     const official = Boolean(preset) && profile.base_url?.replace(/\/$/, "") === preset.base_url;
     const models = catalog?.models || (official ? preset.models.map(id => ({ id, label: id })) : []);
-    return { supported: true, items: models.map(model => ({ label: model.id, value: model.id })),
+    return { supported: true, items: sort_model_items(models.map(model => ({ label: model.id, value: model.id }))),
       loading: Boolean(catalog?.loading), error: catalog?.error || "", source: catalog ? t('来自 API 模型列表') : t('官方推荐，可输入其他模型 ID') };
   }
   const catalog = launch.model_catalogs?.[model_catalog_key(profile)];
@@ -9140,8 +9510,9 @@ function launch_model_state(name, launch = state.launch, profile = launch.profil
   const selected = models.find(model => model.id === profile.model);
   const defaults = catalog?.defaults || {};
   // The list shows model IDs as they are; a list kept from last time needs no "reading" note while it is refreshed.
-  const items = [{ label: defaults.model ? t('软件默认 · {value1}', { value1: defaults.model }) : t('软件默认模型'), value: "__default__" }, ...models.map(model => ({ label: model.id, value: model.id }))];
-  if (profile.model && !selected) items.push({ label: profile.model, value: profile.model, disabled: true });
+  const named_items = models.map(model => ({ label: model.id, value: model.id }));
+  if (profile.model && !selected) named_items.push({ label: profile.model, value: profile.model, disabled: true });
+  const items = [{ label: defaults.model ? t('软件默认 · {value1}', { value1: defaults.model }) : t('软件默认模型'), value: "__default__" }, ...sort_model_items(named_items)];
   // The model is known not to run here only when this software's list was read and lacks it; a software that also takes
   // models beyond its list (`models_open`, Claude's aliases) is never flagged. The local service refuses such a member.
   const open = Boolean(window.discuss_backup?.adapter_profile(profile.adapter)?.models_open);
@@ -9184,6 +9555,7 @@ async function load_launch_models(name, force = false, profile = state.launch.pr
     : { adapter: profile.adapter, ...(profile.executable ? { executable: profile.executable } : {}),
       ...(profile.adapter === "antigravity_cli" && profile.model ? { model: profile.model } : {}), ...(force ? { refresh: true } : {}) };
   catalogs[key] = current;
+  mark_launch_changed();
   publish_view();
   try {
     const result = await local_launch_request("models", input);
@@ -9207,7 +9579,7 @@ async function load_launch_models(name, force = false, profile = state.launch.pr
       if (!failure) notify("info", t('模型列表已更新'));
       else if (current.models.length) notify("warning", t('刷新失败，继续使用当前列表：{value1}', { value1: failure }));
     }
-    if (state.launch.model_catalogs === catalogs) { render_launch_settings(); publish_view(); }
+    if (state.launch.model_catalogs === catalogs) { mark_launch_changed(); render_launch_settings(); publish_view(); }
   }
 }
 
@@ -9291,6 +9663,7 @@ function editing_create_launch() {
 
 function write_launch_field(name, field, value) {
   if (editing_create_launch()) create_form_edited = true;
+  mark_launch_changed();
   if (name === "workspace") state.launch.workspace[field] = value;
   else {
     state.launch.profiles[name] ||= {};
@@ -9315,7 +9688,7 @@ function write_launch_field(name, field, value) {
 /** Put one instance's draft back exactly as it was, including fields that were never set. */
 function restore_launch_profile(name, profile) {
   if (editing_create_launch()) create_form_edited = true;
-  state.launch.profiles[name] = JSON.parse(JSON.stringify(profile));
+  state.launch.profiles = { ...state.launch.profiles, [name]: JSON.parse(JSON.stringify(profile)) };
   render_launch_settings();
   publish_view();
 }
@@ -9336,12 +9709,20 @@ function creation_launch_options() {
   return { ...launch_options(), ...(enabled && provider && model && api_key_ref ? { scheduler: { provider, model, api_key_ref } } : {}),
     ...(state.create_host_workflows ? { host_workflows: true, ...(state.create_host_permissions ? { host_permissions: state.create_host_permissions } : {}) } : {}),
     ...(state.create_api_max_requests !== DEFAULT_API_MAX_REQUESTS ? { api_max_requests: state.create_api_max_requests } : {}),
-    ...(state.create_image_generation ? { image_generation: true } : {}) };
+    ...(state.create_image_generation ? { image_generation: true, image_mode: state.create_image_mode } : {}),
+    ...(state.create_video_generation ? { video_generation: true } : {}) };
 }
 
 /** Whether the new room lets its members draw with this computer's image service. */
 function write_create_image_generation(value) {
   state.create_image_generation = Boolean(value);
+  write_form_preferences();
+}
+
+/** Change this form's media choices only. A room template captures them when explicitly saved. */
+function write_create_media({ image_mode, video_generation }) {
+  if (image_mode !== undefined) state.create_image_mode = image_mode;
+  if (video_generation !== undefined) state.create_video_generation = Boolean(video_generation);
   write_form_preferences();
 }
 
@@ -9460,6 +9841,7 @@ async function set_room_scheduler(scheduler) {
 function update_room_models(room_id, fields) {
   if (state.launch.room_models?.room_id !== room_id) return;
   Object.assign(state.launch.room_models, fields);
+  mark_launch_changed();
   publish_view();
 }
 
@@ -9580,8 +9962,7 @@ async function reload_workflows(options = {}) {
     state.launch.project_workflows = (result.project_workflows || []).map(item => ({ scope: "project", ...item }));
     state.launch.project_roots = result.project_roots || [];
     if (room_id && state.launch.room_models?.room_id === room_id) {
-      state.launch.room_models.project_workflows = state.launch.project_workflows;
-      state.launch.room_models.project_roots = state.launch.project_roots;
+      update_room_models(room_id, { project_workflows: state.launch.project_workflows, project_roots: state.launch.project_roots });
     }
   }
   // The platforms cards may name on that computer; a card naming another cannot join until its platform changes.
@@ -9667,6 +10048,7 @@ function write_create_goal(patch) {
 /** Change the smart scheduling draft; a new provider starts from its preset model and any key saved for its root. */
 function write_scheduler(field, value) {
   const scheduler = state.launch.scheduler;
+  mark_launch_changed();
   scheduler[field] = value;
   if (field === "provider" || (field === "enabled" && value && !scheduler.provider)) {
     scheduler.provider ||= Object.keys(state.launch.scheduler_providers || {})[0] || "";
@@ -9771,6 +10153,7 @@ function render_launch_summaries() {
 
 /** Consume only the successful launch's transient fields, preserving edits made while waiting. */
 function clear_launch_overrides(draft) {
+  mark_launch_changed();
   for (const [name, profile] of Object.entries(draft.participants)) {
     for (const field of ["session_id", "project_access"]) {
       if (state.launch.profiles[name]?.[field] === profile[field]) delete state.launch.profiles[name]?.[field];
@@ -10312,12 +10695,48 @@ function rewind_plan(message_id) {
 }
 
 /** Return the room to just before a message, then send its edited text in its place through the normal composer. */
-async function rewind_and_send({ message_id, revision, text }) {
+function notify_file_rewind(result) {
+  const { restored, skipped_modified, skipped_untracked } = result.counts;
+  if (!skipped_modified && !skipped_untracked) {
+    notify("info", restored ? t('已还原 {count} 个文件', { count: restored }) : t('没有文件需要还原'));
+    return;
+  }
+  const paths = result.skipped_modified.slice(0, 5).map(item => item.path).join("、");
+  const note = result.skipped_untracked.some(item => item.reason === "restore_unconfirmed")
+    ? t('无法确认部分文件的还原结果，请核对项目目录。')
+    : result.skipped_untracked.some(item => item.reason === "stop_unconfirmed")
+      ? t('无法确认相关执行已停止，未尝试还原文件。') : "";
+  const summary = t('已还原 {restored} 个文件，跳过 {files} 个文件和 {runs} 次执行。请手工核对。', { restored, files: skipped_modified, runs: skipped_untracked });
+  notify("warning", [summary, paths, note].filter(Boolean).join(" "));
+}
+
+/** Follow an accepted restore without holding the edited message or the composer open. */
+async function watch_file_rewind(room_id, rewind_id) {
+  const path = "/api/rooms/" + room_id + "/rewind/" + rewind_id + "/files";
+  let delay = 1500;
+  for (;;) {
+    try {
+      const { restore_result } = await request_json(path, undefined, undefined, undefined, null, { signal: AbortSignal.timeout(10000) });
+      if (restore_result) return notify_file_rewind(restore_result);
+    } catch (error) {
+      if ([400, 401, 403, 404].includes(error.status)) return notify("warning", t('无法读取文件还原结果，请核对项目目录。'));
+    }
+    await new Promise(resolve => setTimeout(resolve, delay));
+    delay = Math.min(delay * 2, 15000);
+  }
+}
+
+async function rewind_and_send({ message_id, revision, text, restore_files }) {
   if (element("message-input").value.trim() || state.attachment_drafts.length) throw new Error(t('输入框里还有草稿，请先发送或清空后再编辑这条消息'));
   const room_id = state.room.id;
   // The edit keeps the message's files and reply; they are read first, so a failed read leaves the room as it was.
   const parts = await message_draft_parts(room_id, state.messages.find(item => item.id === message_id), text);
-  try { await request_json(`/api/rooms/${room_id}/rewind`, { message_id, revision }); }
+  try {
+    const rewind = await request_json(`/api/rooms/${room_id}/rewind`, {
+      message_id, revision, ...(typeof restore_files === "boolean" ? { restore_files } : {}),
+    });
+    if (rewind.restore_files && rewind.execution_ids?.length) void watch_file_rewind(room_id, rewind.rewind_id);
+  }
   catch (error) { release_files(parts.drafts); throw error; }
   if (state.room?.id !== room_id) { release_files(parts.drafts); return; }
   fill_composer_parts(text, parts);
@@ -10939,9 +11358,10 @@ function bind_controls() {
 }
 
 /** Coalesce bursts and retain changes that arrive during a previous refresh. */
-function queue_live_refresh(full = true) {
+function queue_live_refresh(full = true, check_revision = false) {
   live_updates.dirty = true;
   live_updates.full ||= full;
+  live_updates.force ||= full && !check_revision;
   if (!live_updates.enabled || document.hidden || live_updates.running || live_updates.timer !== null) return;
   live_updates.timer = setTimeout(flush_live_refresh, UPDATE_BATCH_MS);
 }
@@ -10955,19 +11375,21 @@ async function flush_live_refresh() {
     return;
   }
   live_updates.dirty = false;
-  const full = live_updates.full;
+  const { full, force } = live_updates;
   live_updates.full = false;
+  live_updates.force = false;
   live_updates.running = true;
   try {
     // A refresh started meanwhile would discard the opening read, flashing an empty room before reading it all again.
     while (state.opening) await state.opening.catch(() => {});
-    const read = shared_room_refresh(full);
+    const read = shared_room_refresh(full, false, full && !force);
     room_timing_mark("refresh", { full, joined: read.joined });
     try { await read.promise; }
     finally {
       if (read.joined) {
         live_updates.dirty = true;
         live_updates.full ||= full;
+        live_updates.force ||= force;
       }
     }
     if (full && state.observed_until !== null) { state.observed_until = null; publish_view(); }
@@ -11015,7 +11437,7 @@ async function poll_live_updates() {
     return;
   }
   live_updates.revisions = `${revisions.site}:${next_room}`;
-  queue_live_refresh(next_room !== room);
+  queue_live_refresh(next_room !== room, true);
 }
 
 /** Merge progress only into matching executions; a concurrent state change or navigation requires a fresh snapshot. */
@@ -11031,10 +11453,21 @@ async function refresh_live_progress(room_id, revision) {
   if (live.length !== progress.executions.length || live.some(execution =>
     !progress.executions.some(next => next.id === execution.id && next.status === execution.status))) return queue_live_refresh();
   const updates = new Map(progress.executions.map(execution => [execution.id, execution]));
-  const merge = execution => updates.has(execution?.id) ? { ...execution, ...updates.get(execution.id) } : execution;
-  state.room = { ...state.room, free: { ...state.room.free,
-    members: members.map(member => ({ ...member, execution: merge(member.execution) })),
-    executions: (state.room.free.executions || []).map(merge) } };
+  let changed = false;
+  const merge = execution => {
+    const next = updates.get(execution?.id);
+    if (!next || Object.keys(next).every(key => Object.is(execution[key], next[key]))) return execution;
+    changed = true;
+    return { ...execution, ...next };
+  };
+  const next_members = members.map(member => {
+    const execution = merge(member.execution);
+    return execution === member.execution ? member : { ...member, execution };
+  });
+  const executions = (state.room.free.executions || []).map(merge);
+  if (!changed) return;
+  // The active room drives its own status lamp. Progress never rewrites the directory list.
+  state.room = { ...state.room, free: { ...state.room.free, members: next_members, executions } };
   cache_room_entry(room_views, room_id, state.room);
   publish_view();
 }
@@ -11057,10 +11490,14 @@ function start_live_updates({ refresh = true } = {}) {
     });
     source.addEventListener("change", event => {
       if (live_updates.source !== source) return;
-      let rooms;
-      try { rooms = JSON.parse(event?.data || "{}").rooms; } catch { /* Old or global notifications invalidate everything. */ }
-      room_timing_mark("push", { current: !Array.isArray(rooms) || !rooms.length || rooms.includes(state.room?.id), running: live_updates.running, queued: live_updates.timer !== null });
-      queue_live_refresh(!Array.isArray(rooms) || !rooms.length || rooms.includes(state.room?.id));
+      let change;
+      try { change = JSON.parse(event?.data || "{}"); } catch { /* Old or global notifications invalidate everything. */ }
+      const rooms = change?.rooms;
+      const named = Array.isArray(rooms) && rooms.length > 0;
+      const current = named ? rooms.includes(state.room?.id) : !change?.directory;
+      room_timing_mark("push", { current, running: live_updates.running, queued: live_updates.timer !== null });
+      // A named room's details can change without advancing its directory revision.
+      queue_live_refresh(current);
     });
     source.addEventListener("error", () => {
       if (live_updates.source !== source) return;
@@ -11130,6 +11567,11 @@ function end_resuming() {
 /** Initialize forms and the shared discussion controller. */
 async function initialize() {
   if (SHARE) return initialize_share();
+  const modern = element("modern-root");
+  if (modern) {
+    new MutationObserver(render_classic_directory).observe(modern, { attributeFilter: ["data-v-app"] });
+    if (modern.hasAttribute("data-v-app")) render_classic_directory();
+  }
   render_identities();
   bind_delegated_actions();
   bind_directory_controls();
@@ -11234,6 +11676,10 @@ function browser_debug(event, data) {
 let browser_debug_operation = 0;
 
 /** Read current form drafts without transferring ownership to either renderer. */
+function file_cache_scope() {
+  return JSON.stringify([location.origin, relay_machine?.id || local_connection?.endpoint || "local", state.entry_account || state.admin?.user?.id || ""]);
+}
+
 function view_snapshot() {
   // Searched inside their containers: a whole-document selector walks every transcript node on each publish.
   const containers = [element("controller-fields"), ...Array.from(document.body.children).filter((node) => node.localName === "dialog")];
@@ -11249,19 +11695,20 @@ function view_snapshot() {
     recipient_previews: [...recipient_previews.values()].filter(item => item.room_id === state.room?.id),
     archive_pending: [...state.archive_changes.keys()], import_progress: structuredClone(state.import_progress),
     directory_pending: [...state.directory_pending.keys()], folder_pending: [...state.folder_moves.keys()], creating_room: state.creating_room,
-    destroying: [...state.destroying.keys()], dissolving: [...state.dissolving], destructions: state.destructions, quotas: state.quotas || {}, quota_pins: state.quota_pins ?? null,
+    destroying: [...state.destroying.keys()], dissolving: [...state.dissolving], destructions: state.destructions, quotas: state.quotas || {}, quota_pins: visible_quota_pins(),
     can_set_quota_plan: Boolean(state.can_set_quota_plan),
     quota_plans: { ...state.quota_plans, ...Object.fromEntries([...quota_plan_writes].map(([account, write]) => [account, write.plan])) },
     connected: state.connected, reconnecting: state.reconnecting, rooms_loading: state.rooms_loading, observed_until: state.observed_until, resuming: state.resuming, backup_pending: Boolean(state.backup_pending), page: state.page, pages: state.pages, query: state.query,
     attachment_limit_mib: state.attachment_limit_mib, object_storage: state.object_storage, object_threshold_mib: state.object_threshold_mib || state.attachment_limit_mib,
-    attachment_drafts: state.attachment_drafts.map(item => ({ id: item.id, file_name: item.file.name, size: item.file.size, preview_url: item.preview_url, placeholder: item.placeholder || "", cloud: goes_to_object_storage(item.file) })),
+    attachment_drafts: state.attachment_drafts.map(item => ({ id: item.id, file_name: item.file.name, size: item.file.size, content_type: item.file.type, preview_url: item.preview_url, placeholder: item.placeholder || "", cloud: goes_to_object_storage(item.file) })),
     upload_status: state.upload_status, sending_message: send_queue.some(job => job.room_id === state.room?.id), sending_previews, sending_preview: sending_previews[0] || null, queueing_previews: room_queueing_previews(), queue_reading: state.queue_reading, queue_taking: [...state.queue_taking],
     failed_sends: state.failed_sends.filter(job => job.room_id === state.room?.id).map((failed) => ({ id: failed.id, ...failed.preview })),
     mention_only: state.mention_only, host_only: state.host_only, authors: state.authors, card_kinds: state.card_kinds, query_options: state.query_options,
     source_filter: state.mention_only || state.host_only || state.authors.length > 0 || state.card_kinds.length > 0, messages_loading: Boolean(state.messages_loading), opening: Boolean(state.opening), messages_failure: state.messages_failure || "", reply_to: state.reply_to, queued_taken: state.queued_taken, composer_restored: state.composer_restored,
     has_earlier: Boolean(transcript?.has_earlier), loading_earlier: Boolean(transcript && earlier_read?.key === transcript.key),
     access: access_snapshot(), admin: admin_snapshot(), entry_account: state.entry_account || "",
-    file_cache_scope: JSON.stringify([location.origin, relay_machine?.id || local_connection?.endpoint || "local", state.entry_account || state.admin?.user?.id || ""]),
+    file_cache_scope: file_cache_scope(),
+    create_image_mode: state.create_image_mode, create_video_generation: state.create_video_generation,
     device: { pairing_machine: state.device.pairing_machine, id: state.device.id, needs: state.device.needs, pairing_code: state.device.pairing_code,
       list: state.device.list,
       prompt: state.device.prompt ? { title: state.device.prompt.title, description: state.device.prompt.description, confirm_label: state.device.prompt.confirm_label } : null },
@@ -11319,7 +11766,7 @@ function add_view_instance(container_id, platform, value) {
   let name = platform;
   for (let number = 2; taken.has(name); number++) name = `${platform}-${number}`;
   const { session_id, ...profile } = state.launch.profiles[platform] || {};
-  if (name !== platform) state.launch.profiles[name] = structuredClone(profile);
+  if (name !== platform) state.launch.profiles = { ...state.launch.profiles, [name]: structuredClone(profile) };
   write_view_expert(container_id, name, value);
   return name;
 }
@@ -11412,8 +11859,7 @@ function watch_room_files() {
     video.addEventListener("seeked", () => video.removeAttribute("poster"), { once: true });
     video.currentTime = 0.001;
   }, true);
-  // Project Markdown images are read through the computer on this computer's own page too (PROJECT_MEDIA_PATH).
-  new MutationObserver((records) => show_relay_images(records)).observe(document.body, { childList: true, subtree: true });
+  sync_room_media_observer();
 }
 
 /** Open the one room a share page carries, with no administrator, launcher, relay or live updates behind it. */
@@ -12418,12 +12864,13 @@ function change_view_theme(theme) {
 window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, rate_dispatch, load_dispatch_case, feedback_software, send_feedback, upload_feedback_file, upload_progress,
   apply_room_template, capture_create_template_draft, capture_room_template_draft, save_room_template, rename_room_template, delete_room_template, set_default_room_template,
   write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, reorder_expert_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
-  save_quota_pins, save_quota_plan, launch_model_state, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
+  save_quota_pins, save_quota_plan, launch_model_state, sort_model_items, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,
   attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
+  upload_composer_media_inputs, release_composer_media_inputs, write_create_media,
   save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_relay_fallback, can_cloud_load_attachment, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
   cloud_load_hint_ms: CLOUD_LOAD_HINT_MS,
-  attachment_preview_download_url, open_attachment_local,
+  attachment_preview_download_url, download_attachment_via_cloud, open_attachment_local,
   can_cloud_open_attachment, open_attachment_url, attachment_url_is_external,
   write_expert: write_view_expert, add_instance: add_view_instance, add_preset: add_preset_instance, platform_of, execute: execute_view_action, theme: change_view_theme,
   reload_workflows, save_card_preset, import_expert, workflow_preset, write_create_host_workflows, write_create_api_max_requests, write_create_auto_destroy, write_create_image_generation, set_room_api_max_requests, set_room_image_generation, set_room_scheduler, set_room_extra_directories, set_room_project_directory,
@@ -12434,7 +12881,7 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   device: { recent_timings: () => recent_relay_times.slice(), request: device_request, pair: pair_this_device, take_scanned: take_scanned_pairing, invite: invite_device, renew: renew_this_device, forget: forget_pairing,
     label: device_label, prompt_confirm: () => state.device.prompt?.run(), prompt_cancel: () => state.device.prompt?.cancel() },
   request: request_json, rewind_plan, load_earlier_messages, load_messages_until, can_retract_message, identities: IDENTITIES, platform_identity: name => PLATFORM_IDENTITIES[name], display_name, mention_handles, mentioned_members, render_room_markdown, sources: SOURCE_LABELS,
-  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, service_tier_label, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_info, local_page_url, open_project_preview, direct_project_preview, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
+  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, service_tier_label, participant_speed_tier, speed_tier_badge, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_info, local_page_url, open_project_preview, uses_direct_project_preview, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
   turn_label, turn_guidance, round_groups, limit_rounds, progress_speaker, brief_meta, max_message_length: MAX_MESSAGE_LENGTH, provenance: message_provenance, format_time,
   rooms_read_seq: () => state.rooms_read_seq || 0 };
 

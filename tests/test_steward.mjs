@@ -19,9 +19,11 @@ import { proactive_settings, revise_proactive_list, steward_proactive_tick } fro
 import { require_steward_skill, steward_cli, steward_defaults, steward_message, steward_settings_patch, steward_skill, steward_status, steward_task_catalog, sync_steward_platform_skills } from '../runner/steward.mjs';
 
 function temp(t) {
-  const path = mkdtempSync(join(tmpdir(), 'steward-'));
-  t.after(() => rmSync(path, { recursive: true, force: true }));
-  return path;
+  const root = mkdtempSync(join(tmpdir(), 'steward-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home');
+  mkdirSync(home);
+  return home;
 }
 
 function add_skill(project, root, name) {
@@ -228,7 +230,6 @@ test('the delivered steward task brings the participant pages and only allowed f
   ]);
   assert.deepEqual(delivered.skills.map(path => path.slice(home.length + 1).split(sep).join('/')), [
     '.agents/skills/discuss-participant/SKILL.md', '.agents/skills/discuss-participant/references/room.md',
-    '.agents/steward-skills/moss-core/SKILL.md',
     '.agents/steward-skills/share-card/SKILL.md', '.agents/steward-skills/dispatch-analysis/SKILL.md',
   ]);
   writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ steward: {
@@ -237,10 +238,50 @@ test('the delivered steward task brings the participant pages and only allowed f
   const manual = free_task_files(config, { name: 'Codex', role: 'host' }, { id: 2, requests: [] }, {},
     { request_texts: ['帮我做一张分享卡'] });
   const direct = JSON.parse(readFileSync(manual.task_path, 'utf8'));
-  assert.deepEqual(direct.skills, delivered.skills.slice(0, 3), 'every request preloads moss-core, even when delegation is disabled');
+  assert.deepEqual(direct.skills, delivered.skills.slice(0, 2));
+  assert.match(manual.system_text, /MOSS 的房间职责/);
+  assert.match(manual.system_text, /主理人和私信的分流与验收/);
+  assert.doesNotMatch(manual.prompt, /MOSS 的房间职责/);
   assert.deepEqual(direct.host_permissions, []);
   assert.deepEqual(direct.steward_skill_catalog, delivered.steward_skill_catalog);
   assert.ok(manual.skill_directories.includes(dirname(share)));
+});
+
+test('MOSS session rules respect window scope and refresh only when the session needs them', t => {
+  const home = temp(t);
+  const config = { site: 'http://localhost', room: 'test', project: home, api_home: home, directory: home, cwd: home,
+    members: { Codex: { token: 'x'.repeat(32) } }, participants: { Codex: { adapter: 'codex_cli' } } };
+  const member = { name: 'Codex', role: 'host' };
+  const make = (window, binding = {}, prompt_record = null) => {
+    const task = free_task_files({ ...config, ...window }, member, { id: 1, requests: [] }, binding, { prompt_record });
+    assert.ok(JSON.parse(readFileSync(task.task_path, 'utf8')).skills.every(path => !path.includes('moss-core')));
+    return task;
+  };
+  const main = make({ steward: true });
+  const private_window = { steward_private: true };
+  const direct = make(private_window);
+  const group = make({ moss_window: { channel: 'weixin', chat_id: 'test' } });
+  assert.match(main.system_text, /MOSS 的房间职责[\s\S]*分流与验收/);
+  assert.match(direct.system_text, /主理人和私信的分流与验收/);
+  assert.doesNotMatch(direct.system_text, /MOSS 的房间职责|职责与主动汇报/);
+  assert.equal(group.system_text, undefined);
+  assert.doesNotMatch(group.prompt, /主理人和私信的分流与验收|MOSS 的房间职责/);
+  for (const task of [main, direct, group]) assert.doesNotMatch(task.prompt, /主理人和私信的分流与验收/);
+  for (const [window, original] of [[{ steward: true }, main], [private_window, direct]]) {
+    const binding = { session_id: 'existing-session' };
+    const resumed = make(window, binding, { ...binding, hash: original.expert_prompt_hash });
+    assert.doesNotMatch(resumed.prompt, /主理人和私信的分流与验收/);
+    const updated = make(window, binding, { ...binding, hash: 'old-version' });
+    assert.match(updated.prompt, /当前 MOSS 内置规则[\s\S]*主理人和私信的分流与验收/);
+    assert.equal(updated.expert_prompt_hash, original.expert_prompt_hash);
+  }
+  const fallback_window = { steward: true, participants: { Codex: { adapter: 'antigravity_cli' } } };
+  const fallback = make(fallback_window);
+  assert.equal(fallback.system_text, undefined);
+  assert.match(fallback.prompt, /MOSS 的房间职责/);
+  const binding = { session_id: 'fallback-session' };
+  const resumed = make(fallback_window, binding, { ...binding, hash: fallback.expert_prompt_hash });
+  assert.doesNotMatch(resumed.prompt, /MOSS 的房间职责/);
 });
 
 test('request text localizes full sentences and CLI and remote actions use the same command names', async () => {
@@ -357,6 +398,8 @@ async function steward_fixture(t, { replacement_blocked = false, selected = true
       result = { message: { id: requests.length } };
     } else if (room && /^messages\/\d+$/.test(tail || '')) {
       result = room.messages?.[tail.split('/')[1]] || {};
+    } else if (room && /^members\/\d+\/chat$/.test(tail || '')) {
+      result = { chats: [] };
     } else if (room && ['discussion', 'goal'].includes(tail)) {
       controls.push({ id, tail, payload, method: request.method });
       const field = tail === 'goal' ? 'goal' : 'session';
@@ -388,6 +431,118 @@ async function steward_fixture(t, { replacement_blocked = false, selected = true
   }, ...(selected ? { steward: { adapter: 'codex_cli', skills: ['share-card'] } } : {}) }));
   return { home, requests, archives, deletes, rooms, controls, options: { start_service: async () => ({ running: true }) } };
 }
+
+/** Use the registered main window with a simulated delivery, without starting a real model. */
+async function prompt_fixture(t, adapter, deliver) {
+  const { home, options, rooms } = await steward_fixture(t);
+  const { room_id } = await steward_command(home, 'steward', { open: true }, options);
+  const config = configuration_snapshot(read_registry(home)[0]).config;
+  if (adapter) Object.assign(config.participants.Codex, { adapter, ipc_directory: config.directory });
+  const store = new DiscussionStore(config.directory);
+  const member = { id: 1, name: rooms.get(room_id).host, role: 'host' };
+  return { home, config, store, member, runner: new FreeRoomRunner(config, store, deliver) };
+}
+
+test('MOSS member chat excludes host prompts and remembers fallback rules on the shared session', async t => {
+  const delivered = [];
+  const { home, config, runner, store, member } = await prompt_fixture(t, 'antigravity_cli', async (_profile, _binding, task) => {
+    delivered.push(task);
+    task.on_exit();
+    return { status: 'accepted', session_id: 'chat-session' };
+  });
+  const patch = system_prompts => {
+    const path = join(home, 'launch-settings.json');
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), system_prompts }));
+  };
+  patch({ host: 'ordinary host only' });
+  try {
+    await runner.start_chat(member, { id: 1, text: 'First private line' });
+    assert.match(delivered[0].prompt, /MOSS 的房间职责/);
+    assert.doesNotMatch(delivered[0].prompt, /ordinary host only/);
+    assert.equal(delivered[0].api_context.role, 'member');
+    assert.deepEqual(runner.prompt_record(member.name), { session_id: 'chat-session', hash: delivered[0].expert_prompt_hash });
+    await runner.start_chat(member, { id: 2, text: 'Next private line' });
+    assert.doesNotMatch(delivered[1].prompt, /MOSS 的房间职责/);
+    patch({ host: 'ordinary host only', program: 'new shared guidance' });
+    await runner.start_chat(member, { id: 3, text: 'Private line after prompt update' });
+    assert.match(delivered[2].prompt, /MOSS 的房间职责[\s\S]*new shared guidance/);
+    assert.notEqual(delivered[2].expert_prompt_hash, delivered[0].expert_prompt_hash);
+    assert.equal(runner.prompt_record(member.name).hash, delivered[2].expert_prompt_hash);
+
+    config.participants.Codex.adapter = 'codex_cli';
+    store.bind(member.name, '');
+    await runner.start_chat(member, { id: 4, text: 'First line with a system slot' });
+    assert.match(delivered[3].system_text, /MOSS 的房间职责[\s\S]*new shared guidance/);
+    assert.doesNotMatch(delivered[3].system_text, /ordinary host only/);
+    assert.doesNotMatch(delivered[3].prompt, /MOSS 的房间职责/);
+    await new Promise(resolve => setImmediate(resolve));
+  } finally { store.close(); }
+});
+
+test('a MOSS recovery turn delivers pending built-in rules without waking from scratch', async t => {
+  const delivered = [];
+  const { runner, store, member } = await prompt_fixture(t, 'antigravity_cli', async (_profile, _binding, task) => {
+    delivered.push(task);
+    return { status: 'accepted' };
+  });
+  try {
+    store.bind(member.name, 'resumed-session');
+    runner.remember_prompt(member.name, 'old-version');
+    const execution = { id: 1, requests: [] };
+    const resume = 'Continue the existing task.';
+    await runner.invoke(member, execution, { resume });
+    assert.ok(delivered[0].prompt.startsWith(resume));
+    assert.match(delivered[0].prompt, /MOSS 的房间职责/);
+    assert.doesNotMatch(delivered[0].prompt, /先读任务文件/);
+    assert.equal(runner.prompt_record(member.name).hash, delivered[0].expert_prompt_hash);
+    await runner.invoke(member, execution, { resume });
+    assert.equal(delivered[1].prompt, resume);
+  } finally { store.close(); }
+});
+
+test('MOSS Sidecar records its first prompt against the session confirmed after a runner restart', async t => {
+  const delivered = [];
+  const send = async (_profile, _binding, task) => {
+    delivered.push(task);
+    return { status: 'sidecar_pending' };
+  };
+  const { config, runner, store, member } = await prompt_fixture(t, 'antigravity', send);
+  runner.save(member.name, { execution_id: 1, status: 'delivering' });
+  try {
+    await runner.invoke(member, { id: 1, requests: [] });
+    assert.equal(runner.row(member.name).status, 'sidecar_pending');
+    assert.equal(runner.prompt_record(member.name), null);
+    assert.match(delivered[0].prompt, /MOSS 的房间职责/);
+  } finally { store.close(); }
+
+  const reopened = new DiscussionStore(config.directory);
+  try {
+    const restarted = new FreeRoomRunner(config, reopened, send);
+    writeFileSync(join(config.directory, 'free-1.result.json'), JSON.stringify({ status: 'accepted', session_id: 'sidecar-session' }));
+    await restarted.reconcile(member, restarted.row(member.name), new Map());
+    assert.deepEqual(restarted.prompt_record(member.name), { session_id: 'sidecar-session', hash: delivered[0].expert_prompt_hash });
+    await restarted.invoke(member, { id: 2, requests: [] });
+    assert.doesNotMatch(delivered[1].prompt, /MOSS 的房间职责/);
+  } finally { reopened.close(); }
+});
+
+test('MOSS status excludes retired skills from saved group preferences without writing the file', async t => {
+  const { home, options } = await steward_fixture(t);
+  const path = join(home, 'launch-settings.json');
+  const saved = JSON.parse(readFileSync(path, 'utf8'));
+  saved.steward.windows = {
+    'weixin:group': { skills: ['discuss-report', 'rooms-overview'], habit: 'short' },
+    'weixin:other': { skills: ['share-card'] },
+  };
+  const data = JSON.stringify(saved);
+  writeFileSync(path, data);
+  const status = await steward_command(home, 'steward', {}, options);
+  assert.deepEqual(status.settings.windows, {
+    'weixin:group': { skills: ['rooms-overview'], habit: 'short' },
+    'weixin:other': { skills: ['share-card'] },
+  });
+  assert.equal(readFileSync(path, 'utf8'), data);
+});
 
 test('MOSS uses saved project defaults and an isolated task preset, with no child-room cap', async t => {
   const { home, options, requests, controls, archives, rooms } = await steward_fixture(t);
@@ -712,11 +867,16 @@ test('MOSS always runs with full access: no setting raises or lowers it, and com
   const { home, requests, options } = await steward_fixture(t);
   const command = (action, input) => steward_command(home, action, input, options);
   await command('steward-settings', { skills: ['local-tts-setup', 'codiscuss-draft-cleanup', 'discuss-report'] });
+  // A removed skill can be sent by an older UI or still be present in saved settings.
+  assert.deepEqual(launch_settings(home).steward.skills, ['local-tts-setup', 'codiscuss-draft-cleanup']);
   // A level saved by an older version, or sent by an older page or command, is ignored.
   const settings_path = join(home, 'launch-settings.json');
   const saved = JSON.parse(readFileSync(settings_path, 'utf8'));
-  writeFileSync(settings_path, JSON.stringify({ ...saved, steward: { ...saved.steward, project_access: 'read' } }));
-  assert.equal((await command('steward-settings', { project_access: 'read' })).settings.project_access, 'full');
+  writeFileSync(settings_path, JSON.stringify({ ...saved, steward: { ...saved.steward, skills: [...saved.steward.skills, 'discuss-report'], project_access: 'read' } }));
+  const { settings } = await command('steward-settings', { project_access: 'read' });
+  assert.equal(settings.project_access, 'full');
+  assert.deepEqual(settings.skills, ['local-tts-setup', 'codiscuss-draft-cleanup']);
+  await assert.rejects(command('steward-request', { skill: 'discuss-report' }));
   await assert.rejects(steward_cli(['settings', '--access', 'read'], command));
   await command('steward', { open: true });
   const [path] = read_registry(home);
@@ -726,7 +886,7 @@ test('MOSS always runs with full access: no setting raises or lowers it, and com
   writeFileSync(path, JSON.stringify({ ...config(), participants: { Codex: { ...config().participants.Codex, project_access: 'read' } } }));
   assert.equal(await activate_steward_for_delivery(config()), true);
   assert.equal(config().participants.Codex.project_access, 'full');
-  for (const request of [{ skill: 'local-tts-setup', confirmed: true }, { skill: 'codiscuss-draft-cleanup' }, { skill: 'discuss-report' }]) {
+  for (const request of [{ skill: 'local-tts-setup', confirmed: true }, { skill: 'codiscuss-draft-cleanup' }]) {
     const sent = await command('steward-request', request);
     assert.equal(sent.room_id, config().room);
     assert.ok(requests.at(-1).text.startsWith(`/${request.skill}\n`));
@@ -993,17 +1153,18 @@ test('a switched MOSS adapter receives window context once, while later and rene
   } finally { store.close(); }
 });
 
-test('opening a new MOSS room posts one initial overview and reopening does not post again', async t => {
+test('opening or reopening MOSS is quiet, and room overview can still be requested', async t => {
   const { home, requests, options } = await steward_fixture(t);
   await steward_command(home, 'steward-settings', { skills: ['rooms-overview'] });
   for (let count = 0; count < 2; count++) {
     assert.equal((await steward_command(home, 'steward', { open: true, lang: 'en' }, options)).room_id, 'room-1');
   }
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 1);
   assert.equal(requests[0].title, 'MOSS');
+  await steward_command(home, 'steward-request', { skill: 'rooms-overview', context: 'Which rooms are running?' }, options);
+  assert.equal(requests.length, 2);
   assert.equal(requests[1].author, '用户');
-  assert.match(requests[1].text, /^\/rooms-overview\n[\s\S]*which are running/);
-  assert.equal(requests[1].submission_id, 'steward-overview-room-1');
+  assert.equal(requests[1].text, '/rooms-overview\n\nWhich rooms are running?');
 });
 
 test('retrying a software change after a lost response reuses the member that already replaced the old one', async t => {

@@ -11,6 +11,13 @@ const EDGE = 8;
 
 const clamp = (value, low, high) => Math.max(low, Math.min(value, high));
 
+/** Snap the box's viewport coordinate, not its offset, to an in-bounds device pixel. */
+function snap_position(value, low, high, ratio) {
+  const first = Math.ceil(low * ratio), last = Math.floor(high * ratio);
+  if (first > last) return clamp(value, low, high);
+  return clamp(Math.round(value * ratio), first, last) / ratio;
+}
+
 /** The area the box may occupy: the window for a fixed box, otherwise the element it is positioned in. */
 function bounds(element) {
   if (getComputedStyle(element).position !== "fixed" && element.offsetParent) return element.offsetParent.getBoundingClientRect();
@@ -76,10 +83,11 @@ export const float_box = {
         if (event.button !== 0 || on_control(event)) return;
         const rect = element.getBoundingClientRect(), area = bounds(element);
         const base = { left: rect.left - offset.x, top: rect.top - offset.y };
-        const start = { x: event.clientX - offset.x, y: event.clientY - offset.y };
+        const start = { x: rect.left - event.clientX, y: rect.top - event.clientY };
+        const ratio = window.devicePixelRatio || 1;
         track(event, (moved) => {
-          offset.x = clamp(moved.clientX - start.x, area.left + EDGE - base.left, area.right - EDGE - rect.width - base.left);
-          offset.y = clamp(moved.clientY - start.y, area.top + EDGE - base.top, area.bottom - EDGE - rect.height - base.top);
+          offset.x = snap_position(moved.clientX + start.x, area.left + EDGE, area.right - EDGE - rect.width, ratio) - base.left;
+          offset.y = snap_position(moved.clientY + start.y, area.top + EDGE, area.bottom - EDGE - rect.height, ratio) - base.top;
           element.style.translate = `${offset.x}px ${offset.y}px`;
         }, debug_gesture(element, "move", event.pointerType));
       });

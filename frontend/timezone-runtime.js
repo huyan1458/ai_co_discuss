@@ -17,8 +17,9 @@ function read_timezone() {
 }
 
 let preference = read_timezone();
+let cached_system_timezone;
 export const timezone_preference = () => preference;
-export const system_timezone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+export const system_timezone = () => cached_system_timezone ??= Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 export const display_timezone = () => preference || system_timezone();
 
 function update_timezone(next) {
@@ -44,6 +45,14 @@ export function on_timezone_change(listener) {
 
 globalThis.addEventListener?.("storage", (event) => {
   if ((event.key === STORAGE_KEY || event.key === null) && event.storageArea === globalThis.localStorage) update_timezone(read_timezone());
+});
+globalThis.document?.addEventListener("visibilitychange", () => {
+  if (globalThis.document.visibilityState !== "visible") return;
+  const previous = cached_system_timezone;
+  cached_system_timezone = undefined;
+  if (previous && !preference && system_timezone() !== previous) {
+    for (const listener of listeners) listener(preference);
+  }
 });
 
 function formatter(locale, options) {

@@ -28,8 +28,12 @@ const scope = ref("directory");
 const query = ref("");
 const sessions = ref([]), next_offset = ref(null);
 const loading = ref(false), failure = ref(""), unavailable = ref(false);
+const loaded = ref(false);
+const filter = computed(() => JSON.stringify([scope.value, query.value.trim()]));
+const loaded_filter = ref("");
 const current = ref("");
 const preview = ref(null), preview_loading = ref(false), preview_failure = ref("");
+const previews = new Map();
 const list = ref(null), messages = ref(null);
 // A newer request (typing, switching scope, selecting another row) makes an older answer stale.
 let list_request = 0, preview_request = 0, search_timer;
@@ -45,19 +49,26 @@ const chosen = computed(() => sessions.value.find((session) => session.id === cu
  * from a new first page moves to its first row, except the one the window opened with (`keep`), which may be further down.
  */
 async function load(more = false, keep = false) {
+  const requested_filter = filter.value;
   const request = ++list_request;
   loading.value = true;
   failure.value = "";
-  if (!more) { sessions.value = []; next_offset.value = null; }
   try {
     const result = await bridge.local_request("sessions", { adapter: props.adapter, query: query.value.trim(),
       ...(scoped.value && scope.value === "directory" ? { cwd: props.directory } : {}), ...(more ? { offset: next_offset.value } : {}) });
-    if (request !== list_request) return;
+    if (request !== list_request || requested_filter !== filter.value) return;
     unavailable.value = result.available === false;
     sessions.value = more ? [...sessions.value, ...result.sessions] : result.sessions;
     next_offset.value = result.next_offset;
-    if (!more && !(keep && current.value) && !sessions.value.some((session) => session.id === current.value)) select(sessions.value[0]?.id || "");
-  } catch (error) { if (request === list_request) failure.value = error.message; }
+    loaded.value = true;
+    loaded_filter.value = requested_filter;
+    if (!more && !(keep && current.value) && !sessions.value.some((session) => session.id === current.value)) {
+      const id = sessions.value[0]?.id || "";
+      if (id !== current.value) select(id);
+    }
+  } catch (error) {
+    if (request === list_request && requested_filter === filter.value && (more || !loaded.value)) failure.value = error.message;
+  }
   finally { if (request === list_request) loading.value = false; }
 }
 
@@ -65,17 +76,24 @@ async function load(more = false, keep = false) {
 async function select(id) {
   current.value = id;
   const request = ++preview_request;
-  preview.value = null;
+  const cached = id ? previews.get(id) : null;
+  preview.value = cached || null;
   preview_failure.value = "";
   if (!id) { preview_loading.value = false; return; }
-  preview_loading.value = true;
+  preview_loading.value = !cached;
+  if (cached) {
+    await nextTick();
+    if (request !== preview_request) return;
+    if (messages.value) messages.value.scrollTop = messages.value.scrollHeight;
+  }
   try {
     const result = await bridge.local_request("sessions", { adapter: props.adapter, action: "preview", session_id: id });
     if (request !== preview_request) return;
+    previews.set(id, result);
     preview.value = result;
     await nextTick();
-    if (messages.value) messages.value.scrollTop = messages.value.scrollHeight;
-  } catch (error) { if (request === preview_request) preview_failure.value = error.message; }
+    if (!cached && request === preview_request && messages.value) messages.value.scrollTop = messages.value.scrollHeight;
+  } catch (error) { if (request === preview_request && !cached) preview_failure.value = error.message; }
   finally { if (request === preview_request) preview_loading.value = false; }
 }
 
@@ -116,15 +134,21 @@ const size = (bytes) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` 
 const folder = (path) => String(path || "").split(/[\\/]/).filter(Boolean).at(-1) || "";
 const clock = (at) => { const time = new Date(at || ""); return Number.isNaN(time.getTime()) ? "" : format_datetime(time); };
 
-watch(open, (value) => {
+watch([open, () => props.adapter, () => props.directory], ([value, adapter, directory], [, previous_adapter, previous_directory]) => {
   list_request++; preview_request++;
+  clearTimeout(search_timer);
+  if (adapter !== previous_adapter) previews.clear();
+  if (adapter !== previous_adapter || directory !== previous_directory) {
+    sessions.value = [];
+    next_offset.value = null;
+    unavailable.value = false;
+    loaded.value = false;
+  }
   if (!value) return;
   scope.value = "directory";
   query.value = "";
-  current.value = props.selected;
-  preview.value = null;
+  select(props.selected);
   load(false, true);
-  if (current.value) select(current.value);
 });
 watch(scope, () => { if (open.value) load(); });
 watch(query, () => { clearTimeout(search_timer); if (open.value) search_timer = setTimeout(() => load(), SEARCH_DELAY_MS); });
@@ -143,19 +167,24 @@ watch(query, () => { clearTimeout(search_timer); if (open.value) search_timer = 
               <button type="button" role="radio" :aria-checked="scope === 'all'" @click="scope = 'all'">{{ t('全部') }}</button>
             </div>
           </div>
-          <ul ref="list" class="session-browser-rows" role="listbox" tabindex="0" :aria-label="t('历史会话')" :aria-busy="loading" @keydown="move" @keydown.enter.prevent="pick">
+          <ul ref="list" class="session-browser-rows" role="listbox" tabindex="0" :aria-label="loading && !loaded ? t('正在读取历史会话…') : t('历史会话')" :aria-busy="loading && !loaded" @keydown="move" @keydown.enter.prevent="pick">
             <li v-for="session in sessions" :key="session.id" role="option" :aria-selected="session.id === current" @click="select(session.id)" @dblclick="pick">
               <strong :title="session.title">{{ session.title || session.id }}</strong>
               <small><span>{{ updated(session) }}</span><span :title="session.cwd">{{ folder(session.cwd) }}</span><span>{{ size(session.size) }}</span></small>
             </li>
-            <li v-if="loading" class="session-browser-note" role="status">{{ t('正在读取历史会话…') }}</li>
+            <template v-if="loading && !loaded">
+              <li v-for="row in 3" :key="row" class="session-browser-row-skeleton" aria-hidden="true">
+                <USkeleton class="h-[19.5px] w-3/4" />
+                <div class="flex gap-2"><USkeleton v-for="column in 3" :key="column" class="h-[16.5px] w-12" /></div>
+              </li>
+            </template>
             <li v-else-if="failure" class="session-browser-note" role="alert">{{ failure }}<button type="button" @click="load()">{{ t('重试') }}</button></li>
             <li v-else-if="unavailable" class="session-browser-note">{{ t('这个软件的历史会话不能在这里浏览。') }}</li>
-            <li v-else-if="next_offset !== null" class="session-browser-note"><button type="button" @click="load(true)">{{ sessions.length ? t('加载更多') : t('继续查找更早的会话') }}</button></li>
+            <li v-else-if="next_offset !== null" class="session-browser-note"><button type="button" :disabled="loading || loaded_filter !== filter" @click="load(true)">{{ sessions.length ? t('加载更多') : t('继续查找更早的会话') }}</button></li>
             <li v-else-if="!sessions.length" class="session-browser-note">{{ query.trim() ? t('没有匹配的会话。') : scoped && scope === 'directory' ? t('这个项目目录里还没有会话，可切换到“全部”。') : t('这台电脑上还没有这个软件的会话。') }}</li>
           </ul>
         </div>
-        <section class="session-browser-preview" :aria-label="t('会话预览')" :aria-busy="preview_loading">
+        <section class="session-browser-preview" :aria-label="preview_loading ? t('正在读取会话预览…') : t('会话预览')" :aria-busy="preview_loading">
           <template v-if="preview">
             <header>
               <strong>{{ preview.title || preview.id }}</strong>
@@ -171,7 +200,19 @@ watch(query, () => { clearTimeout(search_timer); if (open.value) search_timer = 
               </article>
             </div>
           </template>
-          <p v-else class="session-browser-note" :role="preview_failure ? 'alert' : 'status'">{{ preview_loading ? t('正在读取会话预览…') : preview_failure || t('在左侧选择一个会话查看预览。') }}</p>
+          <template v-else-if="preview_loading">
+            <header aria-hidden="true">
+              <USkeleton class="h-[19.5px] w-1/2" />
+              <USkeleton class="h-[16.5px] w-2/3" /><USkeleton class="h-[16.5px] w-1/3" />
+            </header>
+            <div class="session-browser-messages" aria-hidden="true">
+              <article v-for="row in 2" :key="row">
+                <USkeleton class="mb-0.5 h-[16.5px] w-16" />
+                <USkeleton class="h-[19px] w-3/4" />
+              </article>
+            </div>
+          </template>
+          <p v-else class="session-browser-note" :role="preview_failure ? 'alert' : 'status'">{{ preview_failure || t('在左侧选择一个会话查看预览。') }}</p>
         </section>
         <div class="session-browser-footer">
           <UButton :label="t('取消')" color="neutral" variant="ghost" @click="open = false" />
@@ -190,7 +231,8 @@ watch(query, () => { clearTimeout(search_timer); if (open.value) search_timer = 
 .session-browser-tools .expert-card-modes button { flex: none; padding: 0 8px; white-space: nowrap; }
 .session-browser-rows { flex: 1; min-height: 0; margin: 0; padding: 4px; overflow-y: auto; list-style: none; border: 1px solid var(--ui-border-muted); border-radius: 8px; scrollbar-width: thin; }
 .session-browser-rows:focus-visible { outline: 1px solid var(--channel-accent); }
-.session-browser-rows li[role="option"] { display: grid; gap: 2px; padding: 7px 9px; border-radius: 6px; cursor: pointer; }
+.session-browser-rows :is(li[role="option"], .session-browser-row-skeleton) { display: grid; gap: 2px; padding: 7px 9px; border-radius: 6px; }
+.session-browser-rows li[role="option"] { cursor: pointer; }
 .session-browser-rows li[role="option"]:hover { background: var(--ui-bg-elevated); }
 .session-browser-rows li[aria-selected="true"] { background: var(--ui-bg-accented); }
 .session-browser-rows strong { overflow: hidden; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }

@@ -1,4 +1,6 @@
 {
+  "{value1} 的会话会按回退后的记录重新构建": "The sessions for {value1} will be rebuilt from the history after the rewind",
+  "同时还原被回退执行修改的文件": "Also restore files changed by the rewound runs",
   "已跳过": "Skipped",
   "等待中": "Waiting",
   "等待中：等当前执行结束": "Waiting for the current run to finish",
@@ -44,7 +46,9 @@
   "发给主持人 {value1}；@ 其他成员让它们发言": "Send to host {value1}; @ other members to ask them to speak",
   "立即发给 {value1}；{value2} 正在工作，那份先排队": "To {value1} now; {value2} is busy, so that share is queued",
   "同时发给 {value1}，各自回答，不经主持人": "To {value1} at once, each answers, not via the host",
+  "同时发给 {value1}，各自回答": "To {value1} at once, each answers",
   "直接发给 {value1}，不经主持人": "Straight to {value1}, not via the host",
+  "直接发给主持人 {value1}": "Straight to host {value1}",
   "立即发给 {value1}，与正在进行的工作并行（支线）": "To {value1} now, alongside current work (a branch)",
   "未 @ 任何成员：只作留言，不会唤醒 AI": "No member mentioned: saves a message without waking AI",
   "引用文件：{value1}": "File references: {value1}",
@@ -397,5 +401,6 @@
   "后台": "Background",
   "后台还有 {value1} 项工作在运行，明细见私聊": "{value1} background tasks still running; see the private chat for details",
   "{member} 排队中：做完当前这件后接 #{message}": "{member} is queued to take #{message} after finishing the current task",
-  "找不到 {value1} 所在的项目目录": "Could not find the project directory that holds {value1}"
+  "找不到 {value1} 所在的项目目录": "Could not find the project directory that holds {value1}",
+  "只能预览普通文件": "Only regular files can be previewed"
 }

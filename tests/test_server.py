@@ -196,6 +196,7 @@ class DiscussionTests(unittest.TestCase):
                 self.assertNotEqual(read_text(Text(payload["template"], **payload["params"]), "en"), message["text"])
             connection.execute("UPDATE rooms SET title='用户重新命名' WHERE id='welcome'")
             self.assertNotIn("title", require_room(connection, "welcome")["texts"])
+            self.assertNotIn("title", list_rooms(connection)["rooms"][0]["texts"])
             connection.execute("DELETE FROM stored_texts")
             self.assertEqual(require_room(connection, "welcome")["texts"], {})
         self.assertEqual(default_label("Custom-2"), "自定义 API-2")
@@ -3122,7 +3123,8 @@ class DiscussionTests(unittest.TestCase):
             # Upgrade a database with already-published files and no room/message index.
             with closing(connect_db(self.database)) as connection, connection:
                 connection.execute("DROP INDEX attachments_room_message")
-                for column in ("storage", "object_name", "stored_at"):
+                connection.execute("DROP INDEX attachments_live_cloud_size")
+                for column in ("storage", "object_name", "stored_at", "cleared_at"):
                     connection.execute(f"ALTER TABLE attachments DROP COLUMN {column}")
             init_database(self.database, seed=False)
             with closing(connect_db(self.database)) as connection:
@@ -3199,6 +3201,43 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(image_size(io.BytesIO(preview)), (720, 240))
         self.assertLess(len(preview), len(original) // 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows system image codec")
+    def test_ai_jpeg_attachment_upload_includes_smaller_preview(self):
+        """A member's JPEG upload generates its preview without a browser."""
+        from backend.windows_thumbnail import encode_preview
+
+        width, height = 900, 300
+        pixels = b"\x16\x72\xbc" * width * height
+        bitmap = (struct.pack("<2sIHHI", b"BM", 54 + len(pixels), 0, 0, 54)
+                  + struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, len(pixels), 0, 0, 0, 0) + pixels)
+        path = self.database.with_name("sample.bmp")
+        path.write_bytes(bitmap)
+        original = encode_preview(path, width, height, max_width=width)
+        # Preserve the JPEG image while making the managed preview clearly smaller than the source.
+        comment = b"sample metadata" * 1500
+        original = original[:2] + b"\xff\xfe" + struct.pack(">H", len(comment) + 2) + comment + original[2:]
+        params = urlencode({"actor": "Codex", "file_name": "example.jpg", "submission_id": "jpeg-ai-preview"})
+        status, _, result = self.attachment_request(f"/api/rooms/{self.room['id']}/attachments?" + params, original)
+        self.assertEqual(status, 201, result)
+        file = json.loads(result)["attachment"]
+        self.assertEqual(file["content_type"], "image/jpeg")
+        status, _, preview = self.attachment_request(file["thumbnail_url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(image_size(io.BytesIO(preview)), (720, 240))
+        self.assertLess(len(preview), len(original) // 2)
+
+        exif = bytes.fromhex("45786966000049492a0008000000010012010300010000000600000000000000")
+        rotated = original[:2] + bytes.fromhex("ffe1") + struct.pack(">H", len(exif) + 2) + exif + original[2:]
+        rotated_params = urlencode({"actor": "Codex", "file_name": "portrait.jpg", "submission_id": "jpeg-ai-exif"})
+        status, _, result = self.attachment_request(f"/api/rooms/{self.room['id']}/attachments?" + rotated_params, rotated)
+        self.assertEqual(status, 201, result)
+        rotated_file = json.loads(result)["attachment"]
+        self.assertEqual((rotated_file["width"], rotated_file["height"]), (300, 900))
+        status, _, rotated_preview = self.attachment_request(rotated_file["thumbnail_url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(image_size(io.BytesIO(rotated_preview)), (300, 900))
+        self.assertLess(len(rotated_preview), len(rotated) // 2)
 
     def test_image_thumbnail_is_kept_once_with_the_original_shape_and_goes_with_it(self):
         """A page's smaller copy of an image is checked, kept once, served beside the original and removed with it."""
@@ -3358,6 +3397,8 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(fetch("/assets/a.png", cookie)[0], 404, "changed file no longer matches manifest")
 
     def test_direct_site_preview_parts_are_room_bound_and_versioned(self):
+        from backend.server import DiscussionHandler
+
         if self.external:
             self.skipTest("direct preview sessions belong to the Python service")
         self.server.local_launch = self.server.local_site = False
@@ -3365,7 +3406,7 @@ class DiscussionTests(unittest.TestCase):
         root.mkdir()
         entry = root / "index.html"
         entry.write_bytes(b"ABCDEF")
-        manifest = {"root": str(root), "entry": "index.html",
+        manifest = {"root": str(root), "entry": "index.html", "html_kind": "single",
                     "files": {"index.html": {"bytes": 6, "content_type": "text/html", "version": "stale-runner-version"}}}
         host = f"preview-direct.example.test:{self.server.server_port}"
         origin = f"http://{host}"
@@ -3399,12 +3440,25 @@ class DiscussionTests(unittest.TestCase):
             self.assertEqual(call("open", path="index.html", request_origin="http://foreign.example.test")[0], 403)
             self.assertEqual(call("open", path="index.html", token="another")[0], 403)
             self.assertEqual(call("manifest", path="index.html")[0], 404)
+            self.assertEqual(call("open", stage_id="a1b2c3d4e5f6", token="another")[0], 403)
+            stage_status, stage_opened = call("open", stage_id="a1b2c3d4e5f6")
+            self.assertEqual(stage_status, 200)
+            self.assertEqual(command.call_args.args[1]["stage_id"], "a1b2c3d4e5f6")
+            self.assertNotIn("path", command.call_args.args[1])
             status, opened = call("open", path="index.html")
             self.assertEqual(status, 200, opened)
+            self.assertEqual(opened["html_kind"], "single")
             self.assertEqual(command.call_args.args[1]["site"], origin)
-        self.assertNotIn("files", opened)
+        self.assertRegex(opened["label"], r"^[a-z2-7]{16}$")
+        self.assertEqual(opened["label"], stage_opened["label"])
+        self.assertEqual(opened["part_bytes"], 2 * 1024 * 1024)
         resource = {"preview_id": opened["preview_id"], "preview_path": "index.html"}
-        version = call("stat", **resource)[1]["version"]
+        stat = call("stat", **resource)[1]
+        version = stat.pop("version")
+        self.assertEqual(opened["files"], {"index.html": {"bytes": 6, "content_type": "text/html", "version": version}})
+        with patch("backend.server.PREVIEW_MANIFEST_BYTES", 1):
+            preview = self.server.page_sessions[opened["preview_id"]]
+            self.assertNotIn("files", DiscussionHandler.project_preview_open_reply(opened["preview_id"], preview, "single"))
         self.assertNotEqual(version, "stale-runner-version")
         self.assertEqual(call("stat", **resource, token="another")[0], 403)
         part = {**resource, "version": version, "offset": 1, "length": 3}
@@ -4251,6 +4305,8 @@ class DiscussionTests(unittest.TestCase):
         for path, original in zip((active_path, archived_path), before):
             current = self.request(path)[1]
             original["limits"]["elapsed_seconds"] = current["limits"]["elapsed_seconds"]
+            if "room_revision" in original:
+                self.assertNotEqual(current.pop("room_revision"), original.pop("room_revision"))
             self.assertEqual(current, {**original, "folder_id": None})
         after = self.request("/api/rooms")[1]
         self.assertEqual([room["id"] for room in after["rooms"]], [room["id"] for room in directory["rooms"]])
@@ -4651,6 +4707,61 @@ class DiscussionTests(unittest.TestCase):
             row = restored.execute("SELECT text FROM messages WHERE id=?", (message_id,)).fetchone()
         self.assertEqual(row, (message_text,))
 
+    def test_room_list_distinguishes_live_leases_and_pending_host_work(self):
+        """The directory keeps separate rooms running on their own live leases or pending host requests."""
+        if self.external:
+            self.skipTest("Sets live lease and pending-request fixtures in the local database")
+        running_id = self.room["id"]
+        pending_room = self.request("/api/rooms", {"title": "Pending host work"})[1]
+        pending_id = pending_room["id"]
+        now = int(time.time())
+        with closing(connect_db(self.database)) as connection, connection:
+            for room_id, lease in ((running_id, now + 120), (pending_id, now - 120)):
+                connection.execute("""INSERT INTO member_executions(room_id,member_id,client_id,status,lease_until,created_at)
+                    SELECT room_id,id,?,'started',?,? FROM room_members WHERE room_id=? AND name='Codex'""",
+                    (uuid.uuid4().hex, lease, now, room_id))
+            message_id = connection.execute("""INSERT INTO messages(room_id,author,text,source,submission_id,created_at)
+                VALUES (?,'用户','待处理','web',?,?)""", (pending_id, uuid.uuid4().hex, datetime.now(timezone.utc).isoformat())).lastrowid
+
+        def current():
+            return {room["id"]: room["running"] for room in self.request("/api/rooms")[1]["rooms"]}
+
+        flags = current()
+        self.assertTrue(flags[running_id])
+        self.assertFalse(flags[pending_id])
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("""INSERT INTO member_requests(room_id,member_id,message_id,chain_id,purpose,created_by,created_at)
+                SELECT room_id,id,?,?,'ask','host',? FROM room_members WHERE room_id=? AND name='Codex'""",
+                (message_id, message_id, now, pending_id))
+        self.assertTrue(current()[pending_id])
+
+    def test_room_list_reports_confirmed_adopt_failure_not_expired_lease(self):
+        if self.external:
+            self.skipTest("Sets lease and adoption fixtures in the local database")
+        room_id = self.room["id"]
+        now = int(time.time())
+
+        def attention():
+            return next(room["attention"] for room in self.request("/api/rooms")[1]["rooms"] if room["id"] == room_id)
+
+        with closing(connect_db(self.database)) as connection, connection:
+            member_id = connection.execute("SELECT id FROM room_members WHERE room_id=? AND name='Codex'", (room_id,)).fetchone()[0]
+            connection.execute("""INSERT INTO member_executions(room_id,member_id,client_id,status,lease_until,created_at)
+                VALUES (?,?,'expired-lease','started',?,?)""", (room_id, member_id, now-60, now-120))
+        self.assertNotEqual(attention(), "failed")
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("UPDATE member_executions SET status='cancelled' WHERE member_id=?", (member_id,))
+            message_id = connection.execute("""INSERT INTO messages(room_id,author,text,source,submission_id,created_at)
+                VALUES (?,'用户','待投递','user','adopt',?)""", (room_id, datetime.now(timezone.utc).isoformat())).lastrowid
+            connection.execute("""INSERT INTO member_requests(room_id,member_id,message_id,chain_id,purpose,created_by,created_at)
+                VALUES (?,?,?,?,'ask','host',?)""", (room_id, member_id, message_id, message_id, now))
+            connection.execute("INSERT INTO member_sessions VALUES (?,?,'current','test')", (member_id, room_id))
+            connection.execute("INSERT INTO member_adopt_failures VALUES (?,?,'old','cannot adopt')", (member_id, room_id))
+        self.assertNotEqual(attention(), "failed")
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("UPDATE member_adopt_failures SET session_id='current' WHERE member_id=?", (member_id,))
+        self.assertEqual(attention(), "failed")
+
     def test_room_list_latest_speech_follows_the_owner_and_members(self):
         """The recent-activity order moves on the owner's messages and on a member's reply."""
         def latest_speech():
@@ -4666,6 +4777,116 @@ class DiscussionTests(unittest.TestCase):
         status, saved = self.request(f"/api/rooms/{self.room['id']}/messages", payload)
         self.assertEqual(status, 201, saved)
         self.assertEqual(latest_speech(), saved["message"]["created_at"])
+
+    def test_runner_room_revision_tracks_commits_but_not_rollback_or_other_rooms(self):
+        """The owner inbox and full view agree, including after a separate SQLite writer commits."""
+        if self.external:
+            self.skipTest("Runner room fingerprints belong to the local SQLite site")
+        path = f"/api/rooms/{self.room['id']}"
+
+        def read_revision():
+            status, inbox = self.request(path + "/inbox")
+            self.assertEqual(status, 200, inbox)
+            revision = inbox["room_revision"]
+            self.assertIsInstance(revision, str)
+            self.assertTrue(revision)
+            self.assertEqual(self.request(path)[1]["room_revision"], revision)
+            return revision
+
+        original = read_revision()
+        other = self.request("/api/rooms", {"title": "Unrelated room"})[1]
+        self.assertNotEqual(other["id"], self.room["id"])
+        self.assertEqual(read_revision(), original)
+        with closing(sqlite3.connect(self.database)) as connection:
+            change = "UPDATE topic_settings SET focus='A changed focus' WHERE room_id=?"
+            connection.execute(change, (self.room["id"],))
+            connection.rollback()
+            self.assertEqual(read_revision(), original)
+            connection.execute(change, (self.room["id"],))
+            connection.commit()
+        changed = read_revision()
+        self.assertNotEqual(changed, original)
+        self.assertEqual(read_revision(), changed)
+        self.assertEqual(self.request(path + "/inbox", token=self.member_tokens["Codex"])[0], 403)
+        self.assertNotIn("room_revision", self.request(path, token=self.member_tokens["Codex"])[1])
+
+    def test_room_read_sees_a_committed_snapshot_while_a_writer_holds_the_lock(self):
+        """A normal room read does not contend with another WAL connection's pending edit."""
+        if self.external:
+            self.skipTest("Uses a second connection to the local SQLite site")
+        path = f"/api/rooms/{self.room['id']}"
+        before = self.request(path)[1]
+        with closing(sqlite3.connect(self.database)) as writer, writer:
+            writer.execute("UPDATE rooms SET title=? WHERE id=?", ("Pending edit", self.room["id"]))
+            status, during = self.request(path)
+            self.assertEqual(status, 200, during)
+            self.assertEqual(during["title"], before["title"])
+            self.assertEqual(during["room_revision"], before["room_revision"])
+        after = self.request(path)[1]
+        self.assertEqual(after["title"], "Pending edit")
+        self.assertNotEqual(after["room_revision"], before["room_revision"])
+
+    def test_repeated_manual_session_report_does_not_wait_for_the_writer(self):
+        """A repeated CLI session header keeps the session visible without taking a write lock."""
+        if self.external:
+            self.skipTest("Uses a second connection to the local SQLite site")
+        room_id = self.room["id"]
+        path = self.base + f"/api/rooms/{room_id}"
+        session_id = str(uuid.uuid4())
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("UPDATE room_members SET adapter='manual' WHERE room_id=? AND name='Claude'", (room_id,))
+        headers = {"X-Discussion-Token": self.member_tokens["Claude"], "X-Discussion-Session": session_id,
+                   "X-Discussion-Session-Client": "claude"}
+
+        def read_session():
+            with urlopen(Request(path, headers=headers), timeout=5) as response:
+                room = json.load(response)
+            return next(member["reported_session"] for member in room["members"] if member["name"] == "Claude")
+
+        self.assertEqual(read_session(), session_id)
+        with closing(sqlite3.connect(self.database)) as writer, writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.assertEqual(read_session(), session_id)
+
+    def test_runner_room_revision_tracks_member_labels_and_descriptions(self):
+        """Adding, editing and clearing member metadata changes the cache token."""
+        if self.external:
+            self.skipTest("Runner room fingerprints belong to the local SQLite site")
+        path = f"/api/rooms/{self.room['id']}"
+        previous = self.request(path + "/inbox")[1]["room_revision"]
+        for field, first, second in (
+            ("labels", "Search helper", "Research helper"),
+            ("descriptions", "Review search", "Review citations"),
+        ):
+            for value in (first, second, ""):
+                with self.subTest(field=field, value=value):
+                    status, result = self.request(f"{path}/{field}", {field: {"Codex": value}})
+                    self.assertEqual(status, 200, result)
+                    current = self.request(path + "/inbox")[1]["room_revision"]
+                    self.assertNotEqual(current, previous)
+                    view = self.request(path)[1]
+                    self.assertEqual(view["room_revision"], current)
+                    self.assertEqual(view[field].get("Codex", ""), value)
+                    previous = current
+
+    def test_runner_room_revision_refreshes_an_old_trigger_on_startup(self):
+        """Database initialization replaces an obsolete trigger without resetting the current token."""
+        if self.external:
+            self.skipTest("Runner room fingerprint migration belongs to the local SQLite site")
+        path = f"/api/rooms/{self.room['id']}"
+        url = path + "/labels"
+        status, result = self.request(url, {"labels": {"Codex": "Before upgrade"}})
+        self.assertEqual(status, 200, result)
+        before = self.request(path + "/inbox")[1]["room_revision"]
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("DROP TRIGGER IF EXISTS runner_revision_member_labels_update")
+            connection.execute("""CREATE TRIGGER runner_revision_member_labels_update
+                AFTER UPDATE ON member_labels BEGIN SELECT 1; END""")
+        init_database(self.database, seed=False)
+        self.assertEqual(self.request(path + "/inbox")[1]["room_revision"], before)
+        status, result = self.request(url, {"labels": {"Codex": "After upgrade"}})
+        self.assertEqual(status, 200, result)
+        self.assertNotEqual(self.request(path + "/inbox")[1]["room_revision"], before)
 
     def test_revisions_change_only_with_the_room_or_the_directory(self):
         """A room's revision moves with its own writes; the site revision moves with any room or directory change."""
@@ -4865,6 +5086,31 @@ class DiscussionTests(unittest.TestCase):
                 self.assertEqual(connection.execute("PRAGMA freelist_count").fetchone()[0], 0)
             self.assertLess(os.path.getsize(legacy), legacy_before - 1_000_000)
 
+    def test_room_directory_reports_room_specific_idle_countdowns(self):
+        """Batching preserves each room's own message, chat and setting timestamps."""
+        if self.external:
+            self.skipTest("Sets activity timestamps in a local SQLite fixture")
+        room_id = self.room["id"]
+        other_id = self.request("/api/rooms", {"title": "Other room"})[1]["id"]
+        message = self.post("Activity used by the countdown", "directory-countdown")[1]["message"]["id"]
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("UPDATE rooms SET created_at='2020-01-01T00:00:00Z' WHERE id IN (?,?)", (room_id, other_id))
+            connection.execute("UPDATE messages SET created_at='2026-02-01T00:00:00Z' WHERE id=?", (message,))
+            connection.execute("""UPDATE room_directory SET archive_after_days=1,archive_set_at='2026-01-01T00:00:00Z',
+                destroy_after_days=7,destroy_set_at='2026-04-01T00:00:00Z' WHERE room_id=?""", (room_id,))
+            connection.execute("""UPDATE room_directory SET archive_after_days=1,archive_set_at='2026-01-02T00:00:00Z'
+                WHERE room_id=?""", (other_id,))
+            chat_at = int(datetime(2026, 3, 1, tzinfo=timezone.utc).timestamp())
+            connection.execute("""INSERT INTO private_chats(room_id,member_id,submission_id,text,status,created_at,updated_at)
+                SELECT room_id,id,'directory-chat','Private activity','answered',?,? FROM room_members
+                WHERE room_id=? AND name='Codex'""", (chat_at, chat_at, room_id))
+        rooms = {room["id"]: room for room in self.request("/api/rooms")[1]["rooms"]}
+        self.assertEqual((rooms[room_id]["archive_from"], rooms[room_id]["destroy_from"]),
+                         ("2026-03-01T00:00:00+00:00", "2026-04-01T00:00:00+00:00"))
+        self.assertEqual(rooms[other_id]["archive_from"], "2026-01-02T00:00:00+00:00")
+        self.assertIsNone(rooms[other_id]["destroy_from"])
+        self.assertFalse(rooms[other_id]["destroy_blocked"])
+
     def test_auto_destroy_takes_only_rooms_idle_past_their_limit(self):
         """A room set to destroy itself goes once it has had no message for that many days; other rooms stay."""
         if self.external:
@@ -4889,6 +5135,8 @@ class DiscussionTests(unittest.TestCase):
             connection.commit()
             self.assertEqual(expired_rooms(connection, later), [])
         self.assertEqual(self.request(base + "/delete", {"actor": "用户"})[0], 409)
+        protected = next(room for room in self.request("/api/rooms")[1]["rooms"] if room["id"] == self.room["id"])
+        self.assertTrue(protected["destroy_blocked"])
 
     def test_frontend_assets_have_browser_compatible_content_types(self):
         """Compiled assets and every bundled brand icon load through the static routes."""

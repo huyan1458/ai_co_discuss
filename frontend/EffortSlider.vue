@@ -149,7 +149,7 @@ onBeforeUnmount(() => cancelAnimationFrame(frame));
 
 <style scoped>
 .effort-field { display: grid; gap: 2px; }
-.effort-caption { display: flex; align-items: center; justify-content: space-between; min-height: 16px; color: var(--ui-text-dimmed); font-size: 11px; }
+.effort-caption { display: flex; align-items: center; justify-content: space-between; min-height: 16px; color: var(--ui-text-dimmed); font-size: 11px; line-height: 16px; }
 .effort-caption strong { color: var(--channel-accent); font-size: 11px; font-weight: 600; }
 .effort-value-enter-active, .effort-value-leave-active { transition: opacity .1s ease, transform .1s ease; }
 .effort-value-enter-from { opacity: 0; transform: translateY(3px); }

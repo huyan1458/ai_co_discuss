@@ -466,7 +466,7 @@ function show_sub_node(id) {
     instance.value.addSelectedNodes([node]);
     const { zoom } = instance.value.getViewport();
     const { width, height } = node_size(node);
-    instance.value.setCenter(node.position.x + width / 2, node.position.y + height / 2, { zoom, duration: 300 });
+    instance.value.setCenter(node.position.x + width / 2, node.position.y + height / 2, { zoom, duration: 300 }).then(view_settled);
   }));
 }
 
@@ -528,7 +528,7 @@ function arrange() {
   const placed = layout(nodes.value, shape.value, edges.value);
   nodes.value = nodes.value.map((node) => ({ ...node, position: placed.get(node.id) || node.position }));
   // Fit once Vue Flow has moved the nodes, a frame after the positions change.
-  nextTick(() => requestAnimationFrame(() => instance.value?.fitView({ ...fit_options(), duration: 250 })));
+  nextTick(() => requestAnimationFrame(reset_view));
 }
 
 
@@ -625,8 +625,8 @@ function open_view() {
   const left = Math.min(...nodes.value.map((node) => node.position.x)), right = Math.max(...nodes.value.map((node) => node.position.x + node_size(node).width));
   const top = Math.min(...nodes.value.map((node) => node.position.y)), bottom = Math.max(...nodes.value.map((node) => node.position.y + node_size(node).height));
   const whole = Math.min(pane.width / ((right - left) * (1 + 2 * FIT.padding)), pane.height / ((bottom - top) * (1 + 2 * FIT.padding)));
-  if (whole >= READABLE_ZOOM) { instance.value.fitView(FIT); return; }
-  instance.value.setViewport({ x: OPEN_PADDING - left * READABLE_ZOOM, y: pane.height / 2 - (top + bottom) / 2 * READABLE_ZOOM, zoom: READABLE_ZOOM });
+  if (whole >= READABLE_ZOOM) { instance.value.fitView(FIT).then(view_settled); return; }
+  instance.value.setViewport({ x: OPEN_PADDING - left * READABLE_ZOOM, y: pane.height / 2 - (top + bottom) / 2 * READABLE_ZOOM, zoom: READABLE_ZOOM }).then(view_settled);
 }
 
 /** How far fitting may zoom out. */
@@ -647,7 +647,13 @@ function pane_double_click(event) {
 }
 
 function reset_view() {
-  instance.value?.fitView({ ...fit_options(), duration: 250 });
+  instance.value?.fitView({ ...fit_options(), duration: 250 }).then(view_settled);
+}
+
+function zoom_view(inward) {
+  const flow = instance.value;
+  if (!flow) return;
+  (inward ? flow.zoomIn({ duration: 150 }) : flow.zoomOut({ duration: 150 })).then(view_settled);
 }
 
 /**
@@ -683,22 +689,45 @@ function middle_press(event) {
 // that starts on a card to the card's drag, so a pinch half on a card panned and dragged at once). The browser never
 // zooms the page from the canvas: pinches and Ctrl+wheel (a touchpad pinch) stop here. ──
 const ZOOM = { min: 0.2, max: 1.8 };
-// The canvas is one layer the GPU only shifts while the view pans, instead of being repainted every frame. A layer keeps
-// the scale it was drawn at, so scaling it blurs the text: once the zoom changes the layer is dropped until the view
-// settles, and every frame of the zoom is drawn sharp at its own scale.
-const layered = ref(true);
-let zoom_at_start = 1;
+// Promote only during a same-scale pan, not when scaling or at rest.
+const layered = ref(false);
+let zoom_at_start = 1, settle_frame = 0, minimap_pointer = null, minimap_wheel_timer = 0;
+const MINIMAP_WHEEL_IDLE_MS = 150;
+const VIEW_SNAP_EPSILON_PX = 1e-4;
+
+function cancel_view_settle() {
+  cancelAnimationFrame(settle_frame);
+  settle_frame = 0;
+}
 
 function view_moved() {
+  cancel_view_settle();
   zoom_at_start = instance.value?.getViewport().zoom ?? 1;
 }
 
-function view_moving({ flowTransform }) {
-  if (layered.value && flowTransform.zoom !== zoom_at_start) layered.value = false;
+function view_moving({ event, flowTransform }) {
+  cancel_view_settle();
+  if (flowTransform.zoom !== zoom_at_start) zoom_at_start = null;
+  layered.value = !dragging && !pinch && Boolean(event?.sourceEvent || card_pan || minimap_pointer !== null) && zoom_at_start !== null;
 }
 
+/** Align the absolute pane origin after movement, keeping the zoom and Vue Flow's own viewport state in sync. */
 function view_settled() {
-  if (!layered.value) requestAnimationFrame(() => { layered.value = true; });
+  if (settle_frame || dragging || pinch || card_pan) return;
+  settle_frame = requestAnimationFrame(() => {
+    settle_frame = 0;
+    const flow = instance.value, pane = canvas_element.value;
+    if (!flow || !pane || flow.paneDragging || dragging || pinch || card_pan || minimap_pointer !== null) return;
+    const { x, y, zoom } = flow.getViewport();
+    const { left, top } = pane.getBoundingClientRect();
+    const ratio = window.devicePixelRatio || 1;
+    const snapped_x = Math.round((left + x) * ratio) / ratio - left;
+    const snapped_y = Math.round((top + y) * ratio) / ratio - top;
+    layered.value = false;
+    if (Math.abs(snapped_x - x) > VIEW_SNAP_EPSILON_PX || Math.abs(snapped_y - y) > VIEW_SNAP_EPSILON_PX) {
+      flow.setViewport({ x: snapped_x, y: snapped_y, zoom });
+    }
+  });
 }
 let pinch = null, pinch_frame = 0, pinch_target = null, touch_positions = null;
 // A finger or a mouse on a node's body or on an arrow pans the view here: Vue Flow marks every node and every
@@ -775,6 +804,7 @@ function edge_press(event) {
   if (loop) { start_loop_drag(loop, event); return; }
   if (event.pointerType === "touch" || !pans_view(event.target)) return;
   const from = { x: event.clientX, y: event.clientY };
+  view_moved();
   card_pan = { from, to: null, view: instance.value.getViewport() };
   const move = (moved) => {
     card_pan.to = { x: moved.clientX, y: moved.clientY };
@@ -784,7 +814,7 @@ function edge_press(event) {
     window.removeEventListener("pointermove", move);
     window.removeEventListener("pointerup", release);
     window.removeEventListener("pointercancel", release);
-    card_pan = null;
+    finish_card_pan();
     if (Math.hypot(released.clientX - from.x, released.clientY - from.y) > PAN_CLICK_REACH_PX) swallow_click();
   };
   window.addEventListener("pointermove", move);
@@ -808,6 +838,7 @@ function touch_start(event) {
   if (!pinch && touches.length === 1) {
     touch_positions = new Map(nodes.value.map((node) => [node.id, { ...node.position }]));
     const on_body = instance.value && pans_view(event.target) && !loop_drag;
+    if (on_body) view_moved();
     card_pan = on_body ? { from: { x: touches[0].clientX, y: touches[0].clientY }, to: null, view: instance.value.getViewport() } : null;
   }
   if (touches.length < 2 || !instance.value) return;
@@ -821,7 +852,10 @@ function touch_start(event) {
       if (before && (before.x !== node.position.x || before.y !== node.position.y)) instance.value.updateNode(node.id, { position: before });
     }
   }
-  if (!pinch) view_moved();
+  if (!pinch) {
+    view_moved();
+    layered.value = false;
+  }
   begin_pinch(touches);
 }
 
@@ -855,6 +889,14 @@ function apply_card_pan() {
   instance.value.setViewport({ x: view.x + to.x - from.x, y: view.y + to.y - from.y, zoom: view.zoom });
 }
 
+function finish_card_pan() {
+  if (!card_pan) return;
+  if (card_pan_frame) { cancelAnimationFrame(card_pan_frame); apply_card_pan(); }
+  const moved = card_pan.to;
+  card_pan = null;
+  if (moved) view_settled();
+}
+
 function apply_pinch() {
   pinch_frame = 0;
   if (!pinch || !pinch_target || !instance.value) return;
@@ -866,16 +908,35 @@ function apply_pinch() {
 /** A lifted finger lets the card drags and the pane end; the pinch lasts until every finger is up. */
 function touch_end(event) {
   const touches = canvas_touches(event);
-  if (!touches.length) card_pan = null;
+  if (!touches.length) finish_card_pan();
   if (!pinch) return;
+  if (pinch_frame) { cancelAnimationFrame(pinch_frame); apply_pinch(); }
+  pinch_target = null;
   // Two fingers still down (a third was lifted): carry on from where they are, without a jump.
   if (touches.length >= 2) begin_pinch(touches);
-  else if (!touches.length) { pinch = null; pinch_target = null; view_settled(); }
+  else if (!touches.length) { pinch = null; view_settled(); }
 }
 
 /** Ctrl+wheel is a touchpad pinch: Vue Flow zooms the view with it, the page must not zoom. */
 function wheel(event) {
   if (event.ctrlKey) event.preventDefault();
+  if (event.target.closest?.(".workflow-canvas-minimap")) {
+    clearTimeout(minimap_wheel_timer);
+    minimap_wheel_timer = setTimeout(view_settled, MINIMAP_WHEEL_IDLE_MS);
+  }
+}
+
+// Vue Flow's minimap updates the main viewport without emitting its native move-start/move-end pair.
+function minimap_press(event) {
+  if (event.button !== 0) return;
+  minimap_pointer = event.pointerId;
+  view_moved();
+}
+
+function minimap_release(event) {
+  if (event.pointerId !== minimap_pointer) return;
+  minimap_pointer = null;
+  view_settled();
 }
 
 /** Safari's own pinch gesture events. */
@@ -891,13 +952,19 @@ const width_watcher = new ResizeObserver(([entry]) => {
 });
 onMounted(() => {
   for (const [type, listener] of TOUCH_LISTENERS) canvas_element.value.addEventListener(type, listener, { capture: true, passive: false });
+  window.addEventListener("pointerup", minimap_release, true);
+  window.addEventListener("pointercancel", minimap_release, true);
   width_watcher.observe(canvas_element.value);
 });
 onBeforeUnmount(() => {
   width_watcher.disconnect();
   for (const [type, listener] of TOUCH_LISTENERS) canvas_element.value?.removeEventListener(type, listener, { capture: true });
+  window.removeEventListener("pointerup", minimap_release, true);
+  window.removeEventListener("pointercancel", minimap_release, true);
+  clearTimeout(minimap_wheel_timer);
   cancelAnimationFrame(pinch_frame);
   cancelAnimationFrame(card_pan_frame);
+  cancel_view_settle();
 });
 
 // ── Undo and redo: snapshots of the canvas and its cards; a drag counts once it ends. ──
@@ -963,8 +1030,8 @@ window.addEventListener("keydown", delete_key);
 onBeforeUnmount(() => { window.removeEventListener("keydown", history_key); window.removeEventListener("keydown", delete_key); clearTimeout(timer); clearTimeout(removing_timer); });
 
 /** A card being dragged would repaint the whole one-layer canvas every frame, so the layer waits until it is let go. */
-function drag_start() { dragging = true; layered.value = false; }
-function drag_stop() { dragging = false; layered.value = true; stored.value = live.value; commit(); }
+function drag_start() { dragging = true; cancel_view_settle(); layered.value = false; }
+function drag_stop() { dragging = false; view_settled(); stored.value = live.value; commit(); }
 </script>
 
 <template>
@@ -1138,18 +1205,18 @@ function drag_stop() { dragging = false; layered.value = true; stored.value = li
           <UPopover :content="{ side: 'bottom', align: 'end', sideOffset: 6 }" :ui="{ content: 'workflow-canvas-zoom' }">
             <UButton icon="i-lucide-scan-search" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('缩放画布')" />
             <template #content>
-              <UButton icon="i-lucide-zoom-in" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('放大画布')" @click="instance?.zoomIn({ duration: 150 })" />
-              <UButton icon="i-lucide-zoom-out" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('缩小画布')" @click="instance?.zoomOut({ duration: 150 })" />
+              <UButton icon="i-lucide-zoom-in" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('放大画布')" @click="zoom_view(true)" />
+              <UButton icon="i-lucide-zoom-out" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('缩小画布')" @click="zoom_view(false)" />
               <UButton icon="i-lucide-maximize" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('适应画布')" @click="fit" />
             </template>
           </UPopover>
         </div>
         <div v-else class="workflow-canvas-toolbar">
-          <UTooltip :text="t('放大画布')"><UButton icon="i-lucide-zoom-in" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('放大画布')" @click="instance?.zoomIn({ duration: 150 })" /></UTooltip>
-          <UTooltip :text="t('缩小画布')"><UButton icon="i-lucide-zoom-out" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('缩小画布')" @click="instance?.zoomOut({ duration: 150 })" /></UTooltip>
+          <UTooltip :text="t('放大画布')"><UButton icon="i-lucide-zoom-in" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('放大画布')" @click="zoom_view(true)" /></UTooltip>
+          <UTooltip :text="t('缩小画布')"><UButton icon="i-lucide-zoom-out" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('缩小画布')" @click="zoom_view(false)" /></UTooltip>
           <UTooltip :text="t('适应画布')"><UButton icon="i-lucide-maximize" :size="tool_size" color="neutral" variant="ghost" :aria-label="t('适应画布')" @click="fit" /></UTooltip>
         </div>
-        <MiniMap v-if="!props.compact" pannable zoomable class="workflow-canvas-minimap" :width="168" :height="104" :node-border-radius="8" />
+        <MiniMap v-if="!props.compact" pannable zoomable class="workflow-canvas-minimap" :width="168" :height="104" :node-border-radius="8" @pointerdown="minimap_press" />
       </Panel>
       <!-- The arrows only illustrate: bottom left; on an upright tablet the bottom left holds the main line / sub-workflow
            switch, so the hint moves right; a phone does not show it. -->

@@ -71,7 +71,7 @@ function one_gesture_at_a_time(viewer) {
     viewer.action = false;
     viewer.moveTo(origin.x, origin.y);
     const [first, second] = [...fingers.values()], box = viewer.viewer.getBoundingClientRect();
-    pinch = { spread: spread(), ratio: viewer.imageData.ratio, zooming: false, over: false,
+    pinch = { spread: spread(), width: viewer.imageData.width, zooming: false, over: false,
       pivot: { x: (first.x + second.x) / 2 - box.left, y: (first.y + second.y) / 2 - box.top } };
   }
   function moved(event) {
@@ -81,7 +81,7 @@ function one_gesture_at_a_time(viewer) {
     claim(event);
     if (pinch.over) return;
     const now = spread();
-    if (pinch.zooming) viewer.zoomTo(pinch.ratio * now / pinch.spread, false, pinch.pivot);
+    if (pinch.zooming) viewer.zoomTo(pinch.width * now / (pinch.spread * viewer.imageData.naturalWidth), false, pinch.pivot);
     else if (Math.abs(now - pinch.spread) >= PINCH_START_PX) Object.assign(pinch, { zooming: true, spread: now });
   }
   function lifted(event) {
@@ -150,9 +150,370 @@ function centered(viewer) {
 const EMPTY_IMAGE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E";
 // The step buttons fade out after this long without pointer, wheel or key activity (user 2026-11-26, #13469).
 const STEP_IDLE_MS = 2500;
-// A one-finger swipe steps when it travels this far sideways, and mostly sideways.
-const SWIPE_MIN_PX = 50;
+// Film spacing in CSS pixels, gesture intent slop, and the fraction of a pane needed to select it.
+const FILM_GAP = 24;
+const SWIPE_SLOP = 8;
 const SWIPE_SIDEWAYS_RATIO = 1.5;
+const SWIPE_TRAVEL = .55;
+const SWIPE_VELOCITY_MAX_AGE = 65;
+const FILM_DAMPING_RATIO = .92;
+const ATTACHMENT_PREFETCH_LIMIT = 2 * 1024 * 1024;
+
+/** One interruptible filmstrip for the inline and full-screen Viewer.js hosts. */
+export function image_strip(host, options) {
+  return new ImageStrip(host, options);
+}
+
+class ImageStrip {
+  // Unit mass, 3.8 Hz and a damping ratio of .92: brisk and nearly critically damped.
+  spring = 2 * Math.PI * 3.8;
+  hand_spring = this.spring * 4;
+  slots = new Map();
+  fingers = new Set();
+  events = new AbortController();
+  motion_observer = null;
+  size_observer = null;
+  current = -1;
+  target = -1;
+  position = 0;
+  velocity = 0;
+  frame = 0;
+  last_time = 0;
+  idle = 0;
+  group;
+  drag = null;
+  hand = null;
+  outgoing = null;
+  masked = null;
+
+  constructor(host, options) {
+    this.host = host;
+    this.options = options;
+    const strip = this.strip = document.createElement("div");
+    strip.className = "viewer-filmstrip";
+    strip.setAttribute("aria-hidden", "true");
+    strip.hidden = true;
+    this.buttons = [-1, 1].map(step => this.make_button(step));
+    host.classList.add("viewer-gallery");
+    host.append(strip, ...this.buttons);
+    this.bind();
+    this.align_controls();
+    this.sync();
+  }
+
+  make_button(step) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `viewer-step viewer-step-${step < 0 ? "prev" : "next"}`;
+    button.title = step < 0 ? t('上一张') : t('下一张');
+    button.setAttribute("aria-label", button.title);
+    button.addEventListener("click", () => this.go(step), { signal: this.events.signal });
+    return button;
+  }
+
+  bind() {
+    const signal = this.events.signal;
+    const pointers = { pointerdown: "pointer_down", pointermove: "pointer_move",
+      pointerup: "pointer_end", pointercancel: "pointer_end" };
+    for (const [type, method] of Object.entries(pointers)) {
+      window.addEventListener(type, event => this[method](event), { capture: true, signal });
+    }
+    window.addEventListener("keydown", event => this.on_key(event), { capture: true, signal });
+    this.host.addEventListener("wheel", () => this.wake(), { passive: true, signal });
+    this.host.addEventListener("focusin", () => this.wake(), { signal });
+    this.motion_observer = new MutationObserver(() => {
+      if (!this.motion_disabled) return;
+      if (this.drag) { this.reset(); this.controls(); }
+      else if (this.frame) this.settle();
+    });
+    this.motion_observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-motion"] });
+    this.size_observer = new ResizeObserver(() => this.align_controls());
+    this.size_observer.observe(this.host);
+  }
+
+  get motion_disabled() { return document.documentElement.dataset.motion === "off"; }
+
+  width() { return Math.max(1, this.host.clientWidth + FILM_GAP); }
+  count() { return this.options.gallery()?.count || 0; }
+  clamp(index) { return Math.max(0, Math.min(this.count() - 1, index)); }
+
+  wake() {
+    this.host.classList.remove("viewer-steps-idle");
+    clearTimeout(this.idle);
+    this.idle = setTimeout(() => {
+      if (this.buttons.some(button => button.matches(":focus-visible") || matchMedia("(hover: hover)").matches && button.matches(":hover"))) this.wake();
+      else this.host.classList.add("viewer-steps-idle");
+    }, STEP_IDLE_MS);
+  }
+
+  controls() {
+    this.buttons[0].hidden = this.target <= 0;
+    this.buttons[1].hidden = this.target < 0 || this.target >= this.count() - 1;
+  }
+
+  /** Viewer.js fits each image above its bottom toolbar and any visible title. */
+  align_controls() {
+    const viewer = this.options.viewer();
+    if (!viewer?.canvas?.clientHeight) return;
+    const height = viewer.canvas.clientHeight;
+    const limits = [viewer.toolbar, viewer.title]
+      .filter(control => control?.offsetHeight > 0)
+      .map(control => control.offsetTop);
+    const bottom = Math.max(0, height - Math.min(height, ...limits));
+    this.host.style.setProperty("--filmstrip-bottom", `${bottom}px`);
+  }
+
+  unmask() {
+    if (this.masked) this.masked.classList.remove("viewer-filmstrip-masked");
+    this.masked = null;
+    this.strip.hidden = true;
+  }
+
+  release_slot(index) {
+    this.slots.get(index)?.drop();
+    this.slots.delete(index);
+  }
+
+  slot(index) {
+    if (index < 0 || index >= this.count() || this.slots.has(index)) return;
+    const pane = document.createElement("div"), image = document.createElement("img");
+    pane.className = "viewer-filmstrip-pane";
+    pane.hidden = true;
+    pane.append(image);
+    this.strip.append(pane);
+    const read = new AbortController();
+    this.slots.set(index, { pane, drop() {
+      read.abort();
+      pane.remove();
+    } });
+    Promise.resolve().then(() => this.options.preview(index, read.signal)).then(result => {
+      if (!result || read.signal.aborted) return;
+      pane.classList.toggle("viewer-filmstrip-thumbnail", Boolean(result.thumbnail));
+      image.src = result.url || result;
+    }).catch(() => {});
+  }
+
+  nearby() {
+    const visible = Math.round(this.position);
+    for (const index of this.slots.keys()) {
+      if (Math.abs(index - visible) > 1 && Math.abs(index - this.target) > 1) this.release_slot(index);
+    }
+    for (const center of [visible, this.target]) for (const step of [-1, 0, 1]) if (center + step !== this.current) this.slot(center + step);
+  }
+
+  snapshot() {
+    const viewer = this.options.viewer();
+    if (!viewer?.viewed || !viewer.image?.naturalWidth || viewer.image.style.visibility === "hidden") return;
+    const image = viewer.image.cloneNode(false), box = viewer.canvas.getBoundingClientRect(), host_box = this.host.getBoundingClientRect();
+    const pane = document.createElement("div");
+    pane.className = "viewer-filmstrip-pane viewer-filmstrip-snapshot";
+    image.style.position = "absolute";
+    image.style.left = `${box.left - host_box.left}px`;
+    image.style.top = `${box.top - host_box.top}px`;
+    pane.append(image);
+    this.strip.append(pane);
+    this.outgoing = { index: this.current, pane };
+    this.masked = viewer.canvas;
+    this.masked.classList.add("viewer-filmstrip-masked");
+  }
+
+  paint() {
+    this.nearby();
+    const stride = this.width();
+    const offset = index => `translate3d(${(index - this.position) * stride}px,0,0)`;
+    for (const [index, { pane }] of this.slots) {
+      pane.hidden = index === this.outgoing?.index || Math.abs(index - this.position) >= 1.05;
+      if (!pane.hidden) pane.style.transform = offset(index);
+    }
+    if (this.outgoing) this.outgoing.pane.style.transform = offset(this.outgoing.index);
+    this.strip.hidden = false;
+  }
+
+  stop_frame() {
+    cancelAnimationFrame(this.frame);
+    this.frame = this.last_time = 0;
+  }
+
+  reset() {
+    this.stop_frame();
+    this.outgoing?.pane.remove();
+    this.outgoing = this.drag = this.hand = null;
+    this.unmask();
+    this.velocity = 0;
+    this.position = this.target = this.current;
+  }
+
+  sync() {
+    const next = this.options.gallery();
+    if (this.group !== next?.group || this.current !== (next?.index ?? -1)) {
+      this.current = next?.index ?? -1;
+      this.group = next?.group;
+      this.reset();
+      for (const index of this.slots.keys()) this.release_slot(index);
+      this.wake();
+    }
+    this.controls();
+    if (this.current >= 0 && this.count() > 1) this.nearby();
+  }
+
+  settle() {
+    this.stop_frame();
+    this.position = this.target;
+    this.velocity = 0;
+    if (this.target === this.current) { this.reset(); return; }
+    // Keep the arriving preview on screen until the real Viewer.js image is ready.
+    this.current = this.target;
+    this.outgoing?.pane.remove();
+    this.outgoing = null;
+    if (!this.motion_disabled) this.paint();
+    else this.unmask();
+    this.options.select(this.current);
+  }
+
+  tick(time) {
+    this.frame = 0;
+    const dt = Math.min((time - (this.last_time || time - 16)) / 1000, .04);
+    this.last_time = time;
+    const stiffness = this.hand === null ? this.spring : this.hand_spring;
+    const damping = this.hand === null ? FILM_DAMPING_RATIO : 1;
+    // Substeps keep the spring stable on both touch and desktop refresh rates.
+    const steps = Math.ceil(dt * 240), step = dt / steps;
+    for (let index = 0; index < steps; index++) {
+      this.velocity += (stiffness ** 2 * ((this.hand ?? this.target) - this.position) - 2 * damping * stiffness * this.velocity) * step;
+      this.position += this.velocity * step;
+    }
+    const resting = Math.abs(this.position - (this.hand ?? this.target)) < .001 && Math.abs(this.velocity) < .02;
+    if (resting && this.hand === null) { this.settle(); return; }
+    this.paint();
+    if (resting) this.stop_frame();
+    else this.animate();
+  }
+
+  animate() {
+    if (this.motion_disabled) { if (this.hand === null) this.settle(); return; }
+    if (!this.frame) this.frame = requestAnimationFrame(time => this.tick(time));
+  }
+
+  go(step) {
+    const next = this.clamp(this.target + step);
+    if (this.current < 0 || next === this.target || !this.count()) return false;
+    if (!this.outgoing && !this.motion_disabled) this.snapshot();
+    this.hand = this.drag = null;
+    this.target = next;
+    this.controls();
+    this.wake();
+    this.animate();
+    return true;
+  }
+
+  pointer_down(event) {
+    if (!this.host.contains(event.target)) return;
+    this.wake();
+    if (event.pointerType !== "touch" || !this.options.viewer()?.canvas?.contains(event.target)) return;
+    this.fingers.add(event.pointerId);
+    if (this.fingers.size > 1) { this.reset(); this.controls(); return; }
+    const viewer = this.options.viewer();
+    if (this.count() < 2 || !centered(viewer) || viewer.imageData?.ratio > viewer.initialImageData?.ratio + .001) return;
+    this.drag = { id: event.pointerId, x: event.clientX, y: event.clientY, start: this.position, active: false, last: this.position, time: event.timeStamp, speed: 0 };
+  }
+
+  pointer_move(event) {
+    if (this.host.contains(event.target)) this.wake();
+    if (event.pointerId !== this.drag?.id) return;
+    const dx = event.clientX - this.drag.x, dy = event.clientY - this.drag.y;
+    if (!this.drag.active) {
+      if (Math.abs(dx) < SWIPE_SLOP && Math.abs(dy) < SWIPE_SLOP) return;
+      if (Math.abs(dx) <= SWIPE_SIDEWAYS_RATIO * Math.abs(dy)) { this.drag = null; return; }
+      this.drag.start = this.position;
+      this.drag.active = true;
+      if (!this.outgoing && !this.motion_disabled) this.snapshot();
+    }
+    const wanted = this.drag.start - dx / this.width(), limit = this.clamp(wanted);
+    const excess = wanted - limit;
+    this.hand = limit + excess / (3 + 4 * Math.abs(excess));
+    const elapsed = (event.timeStamp - this.drag.time) / 1000;
+    if (elapsed > 0) this.drag.speed = (this.hand - this.drag.last) / elapsed;
+    Object.assign(this.drag, { last: this.hand, time: event.timeStamp });
+    this.animate();
+  }
+
+  pointer_end(event) {
+    this.fingers.delete(event.pointerId);
+    if (event.pointerId !== this.drag?.id) return;
+    const held = this.drag;
+    this.drag = null;
+    if (!held.active) return;
+    if (event.type === "pointerup") {
+      // Where the strip would coast under release damping, with travel limited to one stop per drag.
+      const recent = event.timeStamp - held.time < SWIPE_VELOCITY_MAX_AGE;
+      const speed = recent ? held.speed : this.velocity;
+      const projected = this.hand + speed / (2 * FILM_DAMPING_RATIO * this.spring);
+      const base = this.clamp(Math.round(held.start));
+      this.target = this.clamp(Math.max(base - 1, Math.min(base + 1, Math.round(base + (projected - base) / SWIPE_TRAVEL))));
+    }
+    this.hand = null;
+    this.controls();
+    this.animate();
+  }
+
+  on_key(event) {
+    if ((event.key !== "ArrowLeft" && event.key !== "ArrowRight") || event.defaultPrevented
+      || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing || !this.options.keyboard(event)) return;
+    if (event.target?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false]), [role=textbox], [role=slider], [role=separator]")) return;
+    if (this.count() < 2 && !this.options.fullscreen) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    this.go(event.key === "ArrowLeft" ? -1 : 1);
+  }
+
+  ready() {
+    this.align_controls();
+    if (!this.frame && this.hand === null && this.target === this.current) this.unmask();
+  }
+
+  destroy() {
+    this.events.abort();
+    this.motion_observer.disconnect();
+    this.size_observer.disconnect();
+    this.host.style.removeProperty("--filmstrip-bottom");
+    clearTimeout(this.idle);
+    this.reset();
+    for (const index of this.slots.keys()) this.release_slot(index);
+    this.strip.remove();
+    this.buttons.forEach(button => button.remove());
+    this.host.classList.remove("viewer-gallery", "viewer-steps-idle");
+  }
+}
+
+// Attachment previews cap width at 720 (360 for oversized PNGs) and height at 1600.
+const THUMBNAIL_WIDTH_CAPS = [360, 720];
+const THUMBNAIL_HEIGHT_CAP = 1600;
+
+/** Update the full-screen fit, whose Viewer.js center already accounts for the bottom toolbar and title. */
+function fit_attachment(viewer, natural_width, natural_height, thumbnail = false) {
+  const { initialImageData: initial, imageData: current, viewerData, options } = viewer;
+  const center_x = initial.left + initial.width / 2, center_y = initial.top + initial.height / 2;
+  const aspect_ratio = natural_width / natural_height;
+  // Only previews at a resize cap are likely to represent a larger original. Ordinary images stay at most 1:1.
+  const expand = thumbnail && (THUMBNAIL_WIDTH_CAPS.includes(natural_width) || natural_height === THUMBNAIL_HEIGHT_CAP);
+  const fit_width = Math.min(viewerData.width, 2 * center_y * aspect_ratio) * options.initialCoverage;
+  const width = expand ? fit_width : Math.min(fit_width, natural_width), height = width / aspect_ratio;
+  const x = center_x - width / 2, y = center_y - height / 2;
+  const untouched = current.width === initial.width && current.x === initial.x && current.y === initial.y
+    && current.rotate === initial.rotate;
+  viewer.initialImageData = { ...initial, x, y, left: x, top: y, width, height, aspectRatio: aspect_ratio,
+    naturalWidth: natural_width, naturalHeight: natural_height, ratio: width / natural_width };
+  if (untouched) viewer.reset();
+  else {
+    // Keep the on-screen center, scale in CSS pixels and rotation, then rebase both double-click ratios.
+    const height = current.width / aspect_ratio;
+    const y = current.y + (current.height - height) / 2;
+    Object.assign(current, { naturalWidth: natural_width, naturalHeight: natural_height, aspectRatio: aspect_ratio,
+      height, y, top: y, ratio: current.width / natural_width, oldRatio: current.oldRatio * current.naturalWidth / natural_width });
+    viewer.renderImage();
+    keep_in_bounds(viewer);
+  }
+}
 
 /**
  * Open immediately, resolve the image address in the background, and release the viewer when closed. `files` are the
@@ -178,16 +539,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
   const title = () => files.length > 1 ? t('{name} · {index}/{total}', { name: file_name(), index: current + 1, total: files.length }) : file_name();
   const can_cloud_load = (file) => Boolean(cloud?.can_load?.(file) && cloud?.load);
   cover.style.cssText = "position:absolute;inset:40px 0 70px;display:flex;justify-content:center;pointer-events:none;z-index:1";
-  const steps = files.length > 1 ? [-1, 1].map((step) => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = `viewer-step viewer-step-${step < 0 ? "prev" : "next"}`;
-    button.setAttribute("aria-label", step < 0 ? t('上一张') : t('下一张'));
-    button.title = button.getAttribute("aria-label");
-    button.addEventListener("click", () => go(step));
-    return button;
-  }) : [];
-  let idle_timer = 0, swipe = null, cloud_timer = 0, hint_timer = 0, preload = null, auto_attempted = false;
+  let strip, cloud_timer = 0, hint_timer = 0, preload = null, auto_attempted = false;
   let original_read = null, failed_image = false;
   // The button is there for every image or none, so stepping between images never moves the tools.
   const with_cloud = Boolean(cloud) && cloud.block(files[index]) !== null;
@@ -250,45 +602,6 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     cloud.save(files[current]);
     show_cloud_state();
   }
-  const touches = new Set();
-  /** Show the step buttons again and fade them out after a while without activity; a mouse resting on one keeps them. */
-  function wake_steps() {
-    if (!steps.length || closed) return;
-    viewer.viewer?.classList.remove("viewer-steps-idle");
-    clearTimeout(idle_timer);
-    idle_timer = setTimeout(() => {
-      if (closed) return;
-      if (matchMedia("(hover: hover)").matches && steps.some((button) => button.matches(":hover"))) { wake_steps(); return; }
-      viewer.viewer?.classList.add("viewer-steps-idle");
-    }, STEP_IDLE_MS);
-  }
-  // On the window in the capture phase: the pinch handling claims touch events further down and stops them there.
-  const on_pointer = (event) => {
-    if (closed || !viewer.viewer) return;
-    if (event.type === "pointermove" || event.type === "pointerdown") {
-      if (!viewer.viewer.contains(event.target)) return;
-      wake_steps();
-      if (event.type === "pointermove" || event.pointerType !== "touch") return;
-      touches.add(event.pointerId);
-      // Only a lone finger on an image that fits the view swipes: a larger image is being dragged, two fingers pinch.
-      swipe = touches.size === 1 && steps.length && centered(viewer) ? { x: event.clientX, y: event.clientY } : null;
-      return;
-    }
-    if (!touches.delete(event.pointerId)) return;
-    if (event.type === "pointerup" && swipe && !touches.size) {
-      const dx = event.clientX - swipe.x, dy = event.clientY - swipe.y;
-      if (Math.abs(dx) >= SWIPE_MIN_PX && Math.abs(dx) > SWIPE_SIDEWAYS_RATIO * Math.abs(dy)) go(dx < 0 ? 1 : -1);
-    }
-    if (!touches.size) swipe = null;
-  };
-  const pointer_events = ["pointerdown", "pointermove", "pointerup", "pointercancel"];
-  const on_key = (event) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    // Viewer.js would also take the arrow keys; here they only step between the images.
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    go(event.key === "ArrowLeft" ? -1 : 1);
-  };
   async function save_attachment(file, displayed_url) {
     try {
       const url = await cloud.download(file, displayed_url);
@@ -318,20 +631,24 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     if (viewer.image) viewer.image.style.visibility = "hidden";
   }
 
-  function finish_original(url, automatic) {
+  function finish_original(url) {
+    strip?.ready();
     loaded_url = url;
     pending_original = null;
     showing_thumbnail = false;
     if (viewer.image) viewer.image.style.visibility = "";
     clear_load_hint();
     render(null, cover);
-    if (automatic) cloud?.notify?.("info", t('“{name}”打开较慢，已通过云盘打开', { name: file_name() }));
   }
 
   function render_loading(via_cloud) {
     if (closed) return;
     const thumbnail_visible = showing_thumbnail && viewer.viewed && viewer.image?.style.visibility !== "hidden";
-    render(thumbnail_visible ? null : h(PreviewLoading, { label: via_cloud ? t("正在通过云盘打开…") : t("正在载入图片…") }), cover);
+    const label = thumbnail_visible
+      ? (via_cloud ? t("正在通过云盘加速加载原图…") : t("正在加载原图…"))
+      : (via_cloud ? t("正在通过云盘加速打开…") : t("正在载入图片…"));
+    render(h(PreviewLoading, { label, cloud: via_cloud, compact: thumbnail_visible,
+      class: thumbnail_visible ? "viewer-original-status" : undefined }), cover);
   }
   const viewer = new Viewer(image, { navbar: false, title: [1, title],
     toolbar: image_toolbar(() => ({
@@ -344,16 +661,28 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
       add_local_controls();
       show_cloud_state();
       if (with_cloud || local_controls.length) cloud_timer = setInterval(() => { show_cloud_state(); show_local_state(); }, CLOUD_STATE_MS);
-      viewer.viewer.append(cover, ...steps);
-      for (const type of pointer_events) window.addEventListener(type, on_pointer, true);
-      viewer.viewer.addEventListener("wheel", wake_steps, { passive: true });
-      wake_steps();
+      viewer.viewer.append(cover);
+      strip = image_strip(viewer.viewer, {
+        fullscreen: true, viewer: () => viewer, keyboard: () => true,
+        gallery: () => ({ group: files, index: current, count: files.length }), select: select_image,
+        async preview(index, signal) {
+          const file = files[index];
+          const thumbnail = await Promise.resolve(load_thumbnail({ ...file, prefetch: true })).catch(() => "");
+          if (signal.aborted) return "";
+          if (thumbnail) return { url: thumbnail, thumbnail: true };
+          // A local/embedded address can be used as is. Prefetch must not take over a message card's read.
+          if (!file.url && file.size > ATTACHMENT_PREFETCH_LIMIT) return "";
+          return load_url(file, { signal, takeover: false });
+        },
+      });
     },
     viewed() {
       if (pending_original && pending_original.read === reading && viewer.image?.src === pending_original.url) {
-        finish_original(pending_original.url, pending_original.automatic);
+        finish_original(pending_original.url);
       } else if (showing_thumbnail && !loaded_url && shown_url && viewer.image?.src === shown_url) {
+        fit_attachment(viewer, viewer.imageData.naturalWidth, viewer.imageData.naturalHeight, true);
         viewer.image.style.visibility = "";
+        strip?.ready();
         render_loading(loading_via_cloud);
       } else if (loaded_url && viewer.image?.src === loaded_url) {
         render(null, cover);
@@ -364,17 +693,13 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
       clear_load_hint();
       cancel_preload();
       original_read?.abort();
-      clearTimeout(idle_timer);
       clearInterval(cloud_timer);
-      for (const type of pointer_events) window.removeEventListener(type, on_pointer, true);
-      document.removeEventListener("keydown", on_key, true);
+      strip?.destroy();
       render(null, cover);
       viewer.destroy();
     } });
-  /** Show the image `step` places away; the first and last image have no further step. */
-  function go(step) {
-    const next = current + step;
-    if (closed || next < 0 || next >= files.length) return;
+  function select_image(next) {
+    if (closed) return;
     current = next;
     hide_image();
     auto_attempted = false;
@@ -384,14 +709,9 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     pending_original = null;
     loaded_url = "";
     shown_url = "";
-    show_steps();
     show_cloud_state();
     show_local_state();
-    wake_steps();
     load(false);
-  }
-  function show_steps() {
-    if (steps.length) { steps[0].hidden = current === 0; steps[1].hidden = current === files.length - 1; }
   }
   function failed(error) {
     if (closed) return;
@@ -404,6 +724,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     shown_url = "";
     showing_thumbnail = false;
     failed_image = true;
+    strip?.ready();
     hide_image();
     const actions = [
       h("button", { type: "button", class: "viewer-retry", onClick: () => load(false) }, t('重新读取图片')),
@@ -424,12 +745,16 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     viewer.update();
     viewer.view(0);
   }
-  function display_original(address, read, automatic) {
+  function display_original(address, read) {
     if (closed || read !== reading) return;
     const on_error = () => { if (!closed && read === reading) failed(new Error(t('图片读取失败'))); };
     if (showing_thumbnail && viewer.viewed && viewer.image) {
       const target = viewer.image;
-      const on_load = () => { if (!closed && read === reading) finish_original(target.src, automatic); };
+      const on_load = () => {
+        if (closed || read !== reading || target !== viewer.image) return;
+        fit_attachment(viewer, target.naturalWidth, target.naturalHeight);
+        finish_original(target.src);
+      };
       if (target.src === new URL(address, location.href).href && target.complete && target.naturalWidth > 0) { on_load(); return; }
       target.addEventListener("load", on_load, { once: true });
       target.addEventListener("error", on_error, { once: true });
@@ -438,24 +763,24 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
       return;
     }
     image.src = address;
-    pending_original = { read, url: image.src, automatic };
+    pending_original = { read, url: image.src };
     show(address);
     viewer.image?.addEventListener("error", on_error, { once: true });
   }
 
-  function show_original(address, read, automatic) {
-    if (!showing_thumbnail || /^(blob|data):/i.test(address)) { display_original(address, read, automatic); return; }
+  function show_original(address, read) {
+    if (!showing_thumbnail || /^(blob|data):/i.test(address)) { display_original(address, read); return; }
     const original = preload = new Image();
     original.onload = () => {
       if (preload !== original) return;
       preload = null;
-      display_original(address, read, automatic);
+      display_original(address, read);
     };
     original.onerror = () => { if (preload === original && read === reading) failed(new Error(t('图片读取失败'))); };
     original.src = address;
   }
 
-  async function load(via_cloud = false, automatic = false) {
+  async function load(via_cloud = false) {
     const read = ++reading, file = files[current];
     clear_load_hint();
     cancel_preload();
@@ -470,7 +795,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
       hint_timer = setTimeout(() => {
         if (closed || read !== reading || loaded_url) return;
         auto_attempted = true;
-        load(true, true);
+        load(true);
       }, cloud.hint_ms);
     }
     const show_thumbnail = url => {
@@ -479,8 +804,14 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
         show(url);
       }
     };
+    const on_cloud = () => {
+      if (closed || read !== reading || loaded_url || loading_via_cloud) return;
+      clear_load_hint();
+      loading_via_cloud = true;
+      render_loading(true);
+    };
     try {
-      const original = via_cloud ? cloud.load(file) : load_url(file, { signal: original_read.signal });
+      const original = via_cloud ? cloud.load(file) : load_url(file, { signal: original_read.signal, on_cloud });
       if (!via_cloud && !failed_image) {
         const preview = load_thumbnail(file);
         if (typeof preview === "string") show_thumbnail(preview);
@@ -488,20 +819,11 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
       }
       const address = await original;
       if (closed || read !== reading) return;
-      if (!via_cloud && cloud?.is_external?.(address)) clear_load_hint();
-      show_original(address, read, automatic);
-      if (!via_cloud) {
-        for (const neighbor of [files[current - 1], files[current + 1]]) {
-          if (neighbor?.thumbnail_url) Promise.resolve(load_thumbnail({ ...neighbor, prefetch: true })).then(url => {
-            if (url && !url.startsWith("blob:")) new Image().src = url;
-          }).catch(() => {});
-        }
-      }
+      if (!via_cloud && cloud?.is_external?.(address)) on_cloud();
+      show_original(address, read);
     } catch (error) { if (read === reading) failed(error); }
   }
   image.alt = file_name();
-  show_steps();
-  document.addEventListener("keydown", on_key, true);
   viewer.show();
   load();
 }

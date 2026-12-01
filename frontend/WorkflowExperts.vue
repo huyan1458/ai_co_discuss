@@ -300,7 +300,7 @@ watch([open, () => entries.value.map((entry) => entry.agent.name).join()], ([sho
                   <USelect :model-value="platform(current.agent)" :items="platform_items(current.agent)" class="w-full" @update:model-value="change_platform(current.part, current.agent, $event)" /></label>
                 <label class="workflow-experts-field"><span>{{ t('模型') }}</span>
                   <UInput v-if="typed_model(current.agent)" :model-value="current.agent.model || ''" :placeholder="t('默认模型')" class="w-full" @update:model-value="change_model(current.part, current.agent, $event)" />
-                  <USelect v-else :model-value="current.agent.model || DEFAULT_MODEL" :items="models(current.agent).items" :loading="models(current.agent).loading"
+                  <USelectMenu v-else value-key="value" :model-value="current.agent.model || DEFAULT_MODEL" :items="models(current.agent).items" :loading="models(current.agent).loading"
                     :title="models(current.agent).error || models(current.agent).source" class="w-full" @update:model-value="change_model(current.part, current.agent, $event)" /></label>
                 <label class="workflow-experts-field"><span>{{ t('强度') }}</span>
                   <USelect v-if="effort_items(current.agent)" :model-value="current.agent.effort || DEFAULT_EFFORT" :items="effort_items(current.agent)" class="w-full"

@@ -39,6 +39,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from .entry_guard import (BROWSER_COOKIE_SECONDS, ENTRY_HEADER, HELLO_PATH, OPEN_PATH, PUBLIC_PATHS, EntryPolicy, answer_hello, browser_admitted,
                           browser_cookie_name, open_link_key, proof, request_proven)
 from .analytics import moss_snapshot, seal_room, snapshot as analytics_snapshot
+from .analytics_live import ROUND_WAITS_SQL
 from .texts import BoundaryError, ReadError, Text, error_body, incoming_text, load_texts, save_text, text_payload
 from .admin import (AdminError, admin_status, change_password, list_sessions, login_admin, logout_admin, register_admin,
                     revoke_sessions, session_valid, update_profile)
@@ -60,7 +61,7 @@ from .external_members import (GUEST_SERVICE_ACTIONS, add_guest_question_origin,
                                guest_display_names, guest_error, guest_guard,
                                guest_mode_active, guest_origin, guest_owner_api, guest_path, guest_projection)
 from .free_room import describe_members, execution_notes, label_members, check_relay, record_host_action, record_relay_send, record_room_link, save_message_relay, set_host_checkin, withdraw_dispatch, member_descriptions, member_display_names, member_handles, member_labels, reorder_speakers, resolve_member_fields, set_chain_rounds, speaking_order, stop_room, stop_room_work
-from .free_room import (ADAPTER_VALUE, LAYOUT_AFTER_SQL, LAYOUT_AT_SQL, continue_chain, execution_segments, execution_timeline, group_route_plan, retract_message, rewind_plan, rewind_room,
+from .free_room import (ADAPTER_VALUE, LAYOUT_AFTER_SQL, LAYOUT_AT_SQL, continue_chain, execution_segments, execution_timeline, file_rewind_result, group_route_plan, retract_message, rewind_plan, rewind_room,
                         host_event, host_hidden_event, room_event_log, withdrawals)
 from .room_trace import message_trace
 from .free_room import review_capability, review_roster, checked_review_plan, save_review_plan, check_review_retry
@@ -69,6 +70,7 @@ from .free_room import checked_sequence, continue_sequence, sequence_view
 from .windows_thumbnail import encode_preview
 from . import cloud_drive, cloud_shares, moss_delegation, moss_results, moss_window_messages, questions
 from .room_search import run_search
+from .runner_room_revision import fingerprint as runner_room_fingerprint, install as install_runner_room_revision
 from .visual_fences import fold_message_visuals
 from .identity import MAX_ROOM_AGENTS, PARTICIPANTS, default_label, default_label_text, is_ai, is_participant
 from .message_queue import drain as drain_queue, enqueue, enqueue_share, queue_action, queue_split, queue_view
@@ -149,6 +151,10 @@ CONNECT_LOCK = threading.Lock()  # see connect_db
 HTTP_DB_CACHE_SLOTS = 4
 HTTP_DB_CACHE_KIB = 4096
 LOCAL_LAUNCH_TIMEOUT = 60
+MEDIA_GENERATION_TIMEOUT = 960
+MEDIA_GENERATION_COMMANDS = ("image-generate", "video-generate")
+MEDIA_ROOM_COMMANDS = MEDIA_GENERATION_COMMANDS + ("media-job",)
+MEDIA_COMMANDS = MEDIA_ROOM_COMMANDS + ("video-settings", "video-check")
 MACHINE_COMMAND_POLL_SECONDS = 0.5
 # Ordering and filing a channel only rearrange the shared directory, like folder edits, so they need no room credential.
 DIRECTORY_OPERATIONS = ("move", "folder", "detach")
@@ -183,6 +189,7 @@ MAX_PAGE_INJECT_BYTES = 8 * 1024
 # host this server answers page files alone (`page_host_request`).
 PAGE_HOST = re.compile(r"p([0-9a-f]{16})\.localhost:(\d+)")
 MAX_MEDIA_TICKETS = 64
+MAX_QUOTA_PINS = 64
 MAX_TEXT_LENGTH = 32000
 SESSION_ID_PATTERN = re.compile(r"[0-9A-Za-z_-]{8,128}")
 MAX_STATE_LENGTH = 4000
@@ -797,7 +804,7 @@ def init_database(database, seed=True):
                         connection.execute(f"ALTER TABLE room_goals ADD COLUMN {name} {kind}")
             if "attachments" in tables:
                 columns = {row[1] for row in connection.execute("PRAGMA table_info(attachments)")}
-                for column in ("storage", "object_name", "stored_at", "object_scope"):
+                for column in ("storage", "object_name", "stored_at", "object_scope", "cleared_at"):
                     if column not in columns:
                         connection.execute(f"ALTER TABLE attachments ADD COLUMN {column} TEXT")
             if "cloud_files" in tables:
@@ -810,6 +817,9 @@ def init_database(database, seed=True):
             migrate_room_waits(connection, tables)
             moss_results.migrate_delegations(connection)
             connection.executescript(SCHEMA + cloud_shares.SCHEMA)
+            connection.execute("""CREATE TABLE IF NOT EXISTS message_no_wake (
+                message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+            )""")
             migrate_guest_cancel_reasons(connection)
             if "redirect_message_id" not in {row[1] for row in connection.execute("PRAGMA table_info(dispatch_withdrawals)")}:
                 connection.execute("ALTER TABLE dispatch_withdrawals ADD COLUMN redirect_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL")
@@ -877,14 +887,13 @@ def init_database(database, seed=True):
                     connection.execute(f"ALTER TABLE attachments ADD COLUMN {name} INTEGER")
             if "thumbnail_type" not in attachment_columns:
                 connection.execute("ALTER TABLE attachments ADD COLUMN thumbnail_type TEXT")
-            if "cleared_at" not in attachment_columns:
-                connection.execute("ALTER TABLE attachments ADD COLUMN cleared_at TEXT")
             if connection.execute("INSERT OR IGNORE INTO site_preferences (key,value) VALUES ('child_folders_migrated','1')").rowcount:
                 connection.execute("""UPDATE room_folder_assignments AS child SET folder_id=parent.folder_id
                     FROM room_links l JOIN room_folder_assignments parent ON parent.room_id=l.other_room_id
                     WHERE l.relation='parent' AND child.room_id=l.room_id
                     AND child.folder_id IS NULL AND parent.folder_id IS NOT NULL""")
             migrate_free_tables(connection)
+            install_runner_room_revision(connection)
             if seed and is_new:
                 seed_demo(connection)
         migrate_relay_sends(connection)
@@ -896,10 +905,26 @@ def init_database(database, seed=True):
                 logging.warning("Database space reclamation skipped on startup", exc_info=True)
 
 
-def room_display_texts(connection, room):
+def room_display_texts(connection, room, *, templates=None):
     """Expose seed templates only while their original fields remain unchanged."""
-    return {field: payload for field, payload in load_texts(connection, "room", room["id"]).items()
+    if templates is None:
+        templates = load_texts(connection, "room", room["id"])
+    return {field: payload for field, payload in templates.items()
             if field in room and str(Text(payload["template"], **payload["params"])) == room[field]}
+
+
+def directory_room_templates(connection, room_ids):
+    """Load room text templates in one read, preserving stored field order within a room."""
+    if not room_ids:
+        return {}
+    templates = {}
+    for row in connection.execute("""SELECT requested.value AS room_id,t.field,t.template,t.params
+        FROM json_each(?) requested CROSS JOIN stored_texts t
+        WHERE t.owner='room' AND t.owner_id=requested.value ORDER BY requested.key,t.field""",
+                                  (json.dumps(room_ids),)):
+        templates.setdefault(row["room_id"], {})[row["field"]] = {
+            "template": row["template"], "params": json.loads(row["params"])}
+    return templates
 
 
 PARENT_ROOM = """SELECT p.id FROM room_links l JOIN rooms p ON p.id=l.other_room_id
@@ -921,15 +946,25 @@ def steward_archived_at(connection, room_id):
 
 # Keep a room marked running across the brief handoff/dispatch window after one turn finishes and the next runner-woken
 # turn (handoff, dispatch, sequence step) is already pending, so the sidebar never flashes idle or blue.
-ROOM_RUNNING_SQL = """(
+RUNNER_HOST_PENDING_SQL = """r.status='pending' AND r.created_by='host'
+    AND m.status='active' AND m.access='runner'
+    AND NOT EXISTS (SELECT 1 FROM member_sessions s JOIN member_adopt_failures af
+        ON af.member_id=s.member_id AND af.session_id=s.session_id WHERE s.member_id=m.id)"""
+ROOM_RUNNING_SQL = f"""(
     EXISTS (SELECT 1 FROM member_executions e WHERE e.room_id=rooms.id
         AND e.status IN ('dispatched','started') AND e.lease_until>:now)
     OR EXISTS (SELECT 1 FROM member_requests r JOIN room_members m ON m.id=r.member_id
-        WHERE r.room_id=rooms.id AND r.status='pending' AND r.created_by='host'
-        AND m.status='active' AND m.access='runner'
-        AND NOT EXISTS (SELECT 1 FROM member_sessions s JOIN member_adopt_failures af
-            ON af.member_id=s.member_id AND af.session_id=s.session_id WHERE s.member_id=m.id))
+        WHERE r.room_id=rooms.id AND {RUNNER_HOST_PENDING_SQL})
 )"""
+ROOM_WAITS_SQL = f"""
+    SELECT room_id,created_at AS since FROM room_waits WHERE ended_at=0
+    UNION ALL
+    SELECT room_id,waiting_since FROM room_questions WHERE status='waiting_user' AND (expires_at=0 OR expires_at>:now)
+    UNION ALL
+    SELECT room_id,COALESCE(NULLIF(phase_since,0),started_at) FROM room_goals WHERE status='active' AND phase='pending'
+    UNION ALL
+    SELECT room_id,since FROM ({ROUND_WAITS_SQL})
+"""
 
 
 def room_busy_seconds(connection, room_id, now):
@@ -954,7 +989,7 @@ def room_busy_seconds(connection, room_id, now):
     return total + ((span_end - span_start) if span_end is not None else 0)
 
 
-def require_room(connection, room_id):
+def require_room(connection, room_id, *, enforce_limits=True):
     """Return a room and its current message count, or raise a lookup error."""
     now = int(time.time())
     select_room = f"""SELECT rooms.*, ({PARENT_ROOM}) AS parent_room_id,
@@ -969,7 +1004,7 @@ def require_room(connection, room_id):
     row = connection.execute(select_room, {"room_id": room_id, "now": now}).fetchone()
     if row is None:
         raise LookupError(Text('房间不存在'))
-    if enforce_session_limits(connection, room_id):
+    if enforce_limits and enforce_session_limits(connection, room_id):
         connection.commit()
         row = connection.execute(select_room, {"room_id": room_id, "now": int(time.time())}).fetchone()
     room = dict(row)
@@ -1406,24 +1441,53 @@ def list_rooms(connection, params=None, *, include_group_windows=False, exclude_
     params = params or {}
     identifier = submission_value(params["submission_id"]) if "submission_id" in params else None
     where = "WHERE EXISTS (SELECT 1 FROM room_creations WHERE room_id=rooms.id AND submission_id=:submission_id)" if identifier else ""
-    rows = connection.execute(f"""SELECT rooms.*, ({PARENT_ROOM}) AS parent_room_id, COALESCE(rev.revision,0) AS revision,
+    rows = connection.execute(f"""WITH
+        member_counts AS (
+            SELECT room_id,COUNT(*) AS count FROM room_members WHERE status IN ('active','away') GROUP BY room_id
+        ),
+        running_rooms AS (
+            SELECT room_id FROM member_executions INDEXED BY member_executions_room_live
+            WHERE status IN ('dispatched','started') AND lease_until>:now
+            UNION
+            SELECT r.room_id FROM room_members m CROSS JOIN member_requests r ON r.member_id=m.id
+            WHERE {RUNNER_HOST_PENDING_SQL}
+        ),
+        delivery_failures AS (
+            SELECT DISTINCT m.room_id FROM member_adopt_failures f JOIN room_members m ON m.id=f.member_id
+            JOIN member_sessions s ON s.member_id=m.id AND s.session_id=f.session_id
+            WHERE m.status='active' AND f.reason<>''
+                AND EXISTS (SELECT 1 FROM member_requests r WHERE r.member_id=m.id AND r.status='pending')
+                AND NOT EXISTS (SELECT 1 FROM member_executions e WHERE e.id=
+                    (SELECT MAX(latest.id) FROM member_executions latest WHERE latest.member_id=m.id)
+                    AND e.status IN ('dispatched','started'))
+        ),
+        waits AS (
+            SELECT room_id,MIN(since) AS since FROM ({ROOM_WAITS_SQL}) GROUP BY room_id
+        )
+        SELECT rooms.*, ({PARENT_ROOM}) AS parent_room_id, COALESCE(rev.revision,0) AS revision,
         COALESCE(stats.message_count,0) AS message_count,COALESCE(stats.latest_id,0) AS latest_id,
-        (SELECT created_at FROM messages WHERE id=stats.latest_id) AS latest_at,
+        latest.created_at AS latest_at,
         (SELECT m.created_at FROM messages m WHERE m.room_id=rooms.id AND m.source<>'system'
             AND m.author NOT IN ('系统','系统任务')
             AND NOT EXISTS (SELECT 1 FROM message_withdrawals w WHERE w.message_id=m.id)
             ORDER BY m.id DESC LIMIT 1) AS latest_speech_at,
-        {ROOM_RUNNING_SQL} AS running,
-        {ROOM_FAILURE_RESET_SQL} AS failure_reset_at,
+        running_rooms.room_id IS NOT NULL AS running,
+        CASE WHEN delivery_failures.room_id IS NOT NULL THEN 0 ELSE {ROOM_FAILURE_RESET_SQL} END AS failure_reset_at,
         COALESCE(reads.owner_read_until,stats.latest_id,0) AS owner_read_until,
         COALESCE(reads.failure_dismissed_at,0) AS failure_dismissed_at,
-        CASE WHEN EXISTS(SELECT 1 FROM moss_task_rooms t WHERE t.room_id=rooms.id) THEN 'task' ELSE '' END AS preset,
-        (SELECT COUNT(*) FROM room_members rm WHERE rm.room_id=rooms.id AND rm.status IN ('active','away')) AS member_count,
-        {ROOM_WAITING_SINCE_SQL} AS waiting_user_since
+        CASE WHEN tasks.room_id IS NOT NULL THEN 'task' ELSE '' END AS preset,
+        COALESCE(member_counts.count,0) AS member_count,
+        waits.since AS waiting_user_since
         FROM rooms LEFT JOIN room_message_stats stats ON stats.room_id=rooms.id
+        LEFT JOIN messages latest ON latest.id=stats.latest_id
         LEFT JOIN room_owner_reads reads ON reads.room_id=rooms.id
-        LEFT JOIN room_revisions rev ON rev.room_id=rooms.id {where}
-        GROUP BY rooms.id ORDER BY rooms.created_at, rooms.id""", {"now": int(time.time()), "submission_id": identifier})
+        LEFT JOIN room_revisions rev ON rev.room_id=rooms.id
+        LEFT JOIN moss_task_rooms tasks ON tasks.room_id=rooms.id
+        LEFT JOIN member_counts ON member_counts.room_id=rooms.id
+        LEFT JOIN running_rooms ON running_rooms.room_id=rooms.id
+        LEFT JOIN delivery_failures ON delivery_failures.room_id=rooms.id
+        LEFT JOIN waits ON waits.room_id=rooms.id {where}
+        ORDER BY rooms.created_at, rooms.id""", {"now": int(time.time()), "submission_id": identifier})
     directory = {row["room_id"]: dict(row) for row in connection.execute("SELECT * FROM room_directory")}
     windows = ({row["room_id"]: {"channel": row["channel"], "chat_id": row["chat_id"]}
                 for row in connection.execute("""SELECT room_id,channel,chat_id FROM moss_windows
@@ -1434,21 +1498,24 @@ def list_rooms(connection, params=None, *, include_group_windows=False, exclude_
     # purges them); the manage token stays behind the owner-only share-link read.
     links = {row["room_id"]: {"url": row["url"], "expires_at": row["expires_at"]} for row in connection.execute(
         "SELECT room_id,url,expires_at FROM room_share_links")}
+    rows = [row for row in rows
+            if (include_group_windows or directory[row["id"]]["system_kind"] not in
+                (moss_window_messages.GROUP_KIND, "steward_private"))
+            and (not exclude_steward or directory[row["id"]]["system_kind"] != "steward")]
+    templates = directory_room_templates(connection, [row["id"] for row in rows])
+    idle = directory_idle_fields(connection, rows, directory)
     rooms = [{**{key: row[key] for key in row.keys() if key != "failure_reset_at"},
               "archived": bool(directory[row["id"]]["archived"]), "detached": bool(directory[row["id"]]["detached"]),
               "pinned": bool(directory[row["id"]]["pinned"]), "running": bool(row["running"]),
               **room_list_attention(row, directory[row["id"]]["archived"]),
               "system_kind": directory[row["id"]]["system_kind"],
-              "destroy_after_days": directory[row["id"]]["destroy_after_days"], "destroy_from": destroy_from(connection, dict(row), directory[row["id"]]) if directory[row["id"]]["destroy_after_days"] else None,
-              "destroy_blocked": destroy_blocked(connection, row["id"]) if directory[row["id"]]["destroy_after_days"] else False,
+              "destroy_after_days": directory[row["id"]]["destroy_after_days"], "destroy_from": idle.get(row["id"], {}).get("destroy_from"),
+              "destroy_blocked": idle.get(row["id"], {}).get("destroy_blocked", False),
               "archive_after_days": directory[row["id"]]["archive_after_days"],
-              "archive_from": idle_from(connection, row, directory[row["id"]]["archive_set_at"]) if directory[row["id"]]["archive_after_days"] else None,
-              "folder_id": assignments[row["id"]], "texts": room_display_texts(connection, dict(row)),
+              "archive_from": idle.get(row["id"], {}).get("archive_from"),
+              "folder_id": assignments[row["id"]], "texts": room_display_texts(connection, dict(row), templates=templates.get(row["id"], {})),
               "share_link": links.get(row["id"]), **({"window": windows[row["id"]]} if row["id"] in windows else {})}
-             for row in rows
-             if (include_group_windows or directory[row["id"]]["system_kind"] not in
-                 (moss_window_messages.GROUP_KIND, "steward_private"))
-             and (not exclude_steward or directory[row["id"]]["system_kind"] != "steward")]
+             for row in rows]
     return {"rooms": sorted(rooms, key=lambda room: directory[room["id"]]["position"]),
             **folder_directory(connection)}
 
@@ -2149,6 +2216,7 @@ def migrate_relay_sends(connection):
             connection.execute("DROP TABLE room_relay_sends")
             connection.execute("ALTER TABLE room_relay_sends_next RENAME TO room_relay_sends")
             connection.execute("CREATE INDEX IF NOT EXISTS moss_delegation_destination ON room_relay_sends(target_room_id,room_id)")
+            connection.execute("CREATE INDEX IF NOT EXISTS room_relay_sends_room ON room_relay_sends(room_id)")
             for _, definition in triggers:
                 connection.execute(definition)
     finally:
@@ -2602,10 +2670,14 @@ def destroy_from(connection, room, directory):
 
 def idle_from(connection, room, set_at):
     """Return the latest ISO timestamp among creation, room messages, private chats and the setting itself."""
-    times = [room["created_at"], set_at,
-             connection.execute("SELECT MAX(created_at) FROM messages WHERE room_id=?", (room["id"],)).fetchone()[0]]
+    message = connection.execute("SELECT MAX(created_at) FROM messages WHERE room_id=?", (room["id"],)).fetchone()[0]
     chat = connection.execute("SELECT MAX(updated_at) FROM private_chats WHERE room_id=?", (room["id"],)).fetchone()[0]
-    moments = [datetime.fromisoformat(value) for value in times if value]
+    return idle_from_activity(room["created_at"], set_at, message, chat)
+
+
+def idle_from_activity(created_at, set_at, message, chat):
+    """Apply the shared countdown rule to already-read activity timestamps."""
+    moments = [datetime.fromisoformat(value) for value in (created_at, set_at, message) if value]
     moments = [moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc) for moment in moments]
     if chat:
         moments.append(datetime.fromtimestamp(chat, timezone.utc))
@@ -2613,24 +2685,54 @@ def idle_from(connection, room, set_at):
 
 
 # Both idle actions wait for work and questions; destruction also waits for the owner to take down the share page.
-IDLE_BLOCKERS = """EXISTS (SELECT 1 FROM member_executions e WHERE e.room_id=:room AND e.status IN ('dispatched','started') AND e.lease_until>:now)
-    OR EXISTS (SELECT 1 FROM member_requests q WHERE q.room_id=:room AND q.status IN ('pending','delivering'))
-    OR EXISTS (SELECT 1 FROM queued_messages q WHERE q.room_id=:room)
-    OR EXISTS (SELECT 1 FROM room_questions q WHERE q.room_id=:room AND q.status IN ('waiting_user','waiting_recommendation','delegated'))"""
+IDLE_BLOCKERS = """EXISTS (SELECT 1 FROM member_executions e WHERE e.room_id={room} AND e.status IN ('dispatched','started') AND e.lease_until>:now)
+    OR EXISTS (SELECT 1 FROM member_requests q WHERE q.room_id={room} AND q.status IN ('pending','delivering'))
+    OR EXISTS (SELECT 1 FROM queued_messages q WHERE q.room_id={room})
+    OR EXISTS (SELECT 1 FROM room_questions q WHERE q.room_id={room} AND q.status IN ('waiting_user','waiting_recommendation','delegated'))"""
 DESTROY_BLOCKERS = IDLE_BLOCKERS + """
-    OR EXISTS (SELECT 1 FROM room_share_links s WHERE s.room_id=:room AND s.expires_at>:iso)"""
+    OR EXISTS (SELECT 1 FROM room_share_links s WHERE s.room_id={room} AND s.expires_at>:iso)"""
 ARCHIVE_BLOCKERS = IDLE_BLOCKERS + """
-    OR EXISTS (SELECT 1 FROM private_chats c WHERE c.room_id=:room AND c.status IN ('pending','running'))
+    OR EXISTS (SELECT 1 FROM private_chats c WHERE c.room_id={room} AND c.status IN ('pending','running'))
     OR EXISTS (SELECT 1 FROM session_requests q JOIN discussion_sessions s ON s.id=q.session_id
-               WHERE s.room_id=:room AND s.status IN ('active','paused') AND q.status='queued')"""
+               WHERE s.room_id={room} AND s.status IN ('active','paused') AND q.status='queued')"""
 AUTO_ARCHIVE_ELIGIBLE = "archive_after_days>0 AND archived=0 AND pinned=0 AND system_kind=''"
+
+
+def directory_idle_fields(connection, rows, directory):
+    """Read activity and destruction blockers in bulk only for visible rooms with a countdown."""
+    enabled = {row["id"]: row["created_at"] for row in rows
+               if directory[row["id"]]["archive_after_days"] or directory[row["id"]]["destroy_after_days"]}
+    if not enabled:
+        return {}
+    activity = connection.execute("""WITH requested(room_id) AS (SELECT value FROM json_each(?)),
+        chats AS (SELECT room_id,MAX(updated_at) AS latest FROM private_chats
+            WHERE room_id IN (SELECT room_id FROM requested) GROUP BY room_id)
+        SELECT requested.room_id,
+            (SELECT MAX(m.created_at) FROM messages m WHERE m.room_id=requested.room_id),chats.latest
+        FROM requested LEFT JOIN chats USING (room_id)""", (json.dumps(list(enabled)),))
+    destructive = [room_id for room_id in enabled if directory[room_id]["destroy_after_days"]]
+    blocked = {}
+    if destructive:
+        now = datetime.now(timezone.utc)
+        blockers = DESTROY_BLOCKERS.format(room="requested.value")
+        blocked = dict(connection.execute(f"""SELECT requested.value,{blockers}
+            FROM json_each(:ids) requested""", {"ids": json.dumps(destructive), "now": int(now.timestamp()),
+                                                "iso": now.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+    result = {}
+    for room_id, message, chat in activity:
+        settings = directory[room_id]
+        result[room_id] = {f"{action}_from": idle_from_activity(enabled[room_id], settings[f"{action}_set_at"], message, chat)
+                           for action in ("archive", "destroy") if settings[f"{action}_after_days"]}
+        result[room_id]["destroy_blocked"] = bool(blocked.get(room_id, False))
+    return result
 
 
 def destroy_blocked(connection, room_id, now=None):
     """Whether something in the room keeps it from destroying itself now (see DESTROY_BLOCKERS)."""
     now = now or datetime.now(timezone.utc)
-    return bool(connection.execute(f"SELECT {DESTROY_BLOCKERS}", {"room": room_id, "now": int(now.timestamp()),
-                                                                "iso": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).fetchone()[0])
+    sql = DESTROY_BLOCKERS.format(room=":room")
+    return bool(connection.execute(f"SELECT {sql}", {"room": room_id, "now": int(now.timestamp()),
+                                                     "iso": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).fetchone()[0])
 
 
 def expired_rooms(connection, now=None):
@@ -2667,7 +2769,8 @@ def auto_archive_due(connection, room):
     now = datetime.now(timezone.utc)
     if now - datetime.fromisoformat(idle_from(connection, room, directory["archive_set_at"])) < timedelta(days=directory["archive_after_days"]):
         return False
-    return not connection.execute(f"SELECT {ARCHIVE_BLOCKERS}", {"room": room["id"], "now": int(now.timestamp())}).fetchone()[0]
+    sql = ARCHIVE_BLOCKERS.format(room=":room")
+    return not connection.execute(f"SELECT {sql}", {"room": room["id"], "now": int(now.timestamp())}).fetchone()[0]
 
 
 def archive_expired_rooms(server):
@@ -3398,8 +3501,9 @@ def message_with_attachments(connection, row):
     if template in (STEWARD_PROACTIVE_TEMPLATE, STEWARD_SESSION_TEMPLATE, "steward_scheduled"):
         message["texts"]["template"] = template
     message["suggestions"] = message_suggestions(connection, message["id"])
-    files = with_image_sizes(connection, connection.execute("SELECT * FROM attachments WHERE message_id=? ORDER BY position,id",
-                                                            (message["id"],)))
+    files = with_image_sizes(connection, connection.execute(
+        "SELECT * FROM attachments WHERE room_id=? AND message_id=? ORDER BY position,id",
+        (message["room_id"], message["id"])))
     first =attachment_number_before(connection, message["room_id"], message["id"]) if files else 0
     message["attachments"] = [{**attachment_view(connection, item), "number": first + index} for index, item in enumerate(files)]
     return message
@@ -3467,7 +3571,9 @@ def page_host(root, port, scope=()):
     return f"p{hashlib.sha256(key).hexdigest()[:16]}.localhost:{port}"
 
 
-PREVIEW_READ_BYTES = 384 * 1024
+PREVIEW_READ_BYTES = 2 * 1024 * 1024
+PREVIEW_MANIFEST_BYTES = 256 * 1024
+PREVIEW_MANIFEST_FILES = 2048
 
 
 def preview_owner_key(payload):
@@ -3533,8 +3639,8 @@ def store_attachment_thumbnail(connection, database, room_id, identifier, token,
 
 
 def generate_attachment_thumbnail(connection, database, attachment):
-    """Keep a smaller PNG attachment preview, if the local codec and original are available."""
-    if (os.name != "nt" or attachment["content_type"] != "image/png"
+    """Keep a smaller PNG or JPEG attachment preview, if the codec and original are available."""
+    if (os.name != "nt" or attachment["content_type"] not in ("image/png", "image/jpeg")
             or attachment.get("thumbnail_type")):
         return False
     path = attachment_path(database, attachment)
@@ -3564,11 +3670,11 @@ def backfill_thumbnails(database, room_id):
     with closing(connect_db(database)) as connection:
         require_room(connection, room_id)
         rows = connection.execute("SELECT id,content_type,size,thumbnail_type FROM attachments "
-                                  "WHERE room_id=? AND content_type='image/png' AND thumbnail_type IS NULL "
+                                  "WHERE room_id=? AND content_type IN ('image/png','image/jpeg') AND thumbnail_type IS NULL "
                                   "AND message_id IS NOT NULL",
                                   (room_id,)).fetchall()
         generated = sum(generate_attachment_thumbnail(connection, database, dict(row)) for row in rows)
-        logging.info("Generated %d of %d missing PNG previews", generated, len(rows))
+        logging.info("Generated %d of %d missing image previews", generated, len(rows))
 
 
 def imported_attachment_matches(path, row):
@@ -4661,6 +4767,7 @@ def wake_group_window(connection, room_id, payload):
 
 def append_free_message(connection, room, payload, actor):
     """Append a free-room message: the owner's creates requests, a member's completes its execution."""
+    no_wake = payload.get("no_wake") is True
     awaiting_user = awaiting_user_flag(payload, actor)
     silent = actor != "用户" and payload.get("execution_id") is not None and room.get("system_kind") == "steward_group"
     if payload.get("kind") == "moderation":
@@ -4696,10 +4803,16 @@ def append_free_message(connection, room, payload, actor):
                 or any(previous[key] != renumbered_expected(expected, payload, previous)[key] for key in ("author", "text", "reply_to", "kind", "submitted_by", "summary", "summary_by"))
                 or [item["id"] for item in previous["attachments"]] != identifiers
                 or silent != previous.get("silent", False)
+                or (actor == "用户" and no_wake != bool(connection.execute(
+                    "SELECT 1 FROM message_no_wake WHERE message_id=?", (previous["id"],)).fetchone()))
                 or awaiting_user != bool(connection.execute("SELECT 1 FROM room_waits WHERE message_id=?", (previous["id"],)).fetchone())):
             raise FileExistsError(Text('这个提交编号已被另一条内容使用，请为新发言生成新编号'))
         check_review_retry(connection, room_id, previous["id"], payload)
         return {"message": previous, "duplicate": True}
+    # A queued ordinary message is also a submission with wake intent, even before it has a message row.
+    if no_wake and connection.execute("SELECT 1 FROM queued_messages WHERE room_id=? AND submission_id=?",
+                                      (room_id, submission_id)).fetchone():
+        raise FileExistsError(Text('这个提交编号已被另一条内容使用，请为新发言生成新编号'))
     if room["archived"]:
         raise ValueError(Text('房间已存档；恢复后才能继续协作'))
     if payload.get("relay") is not None:
@@ -4709,9 +4822,9 @@ def append_free_message(connection, room, payload, actor):
     # `/goal` and `/discuss` are commands: checked before saving and not routed to members. A start wakes the host, so it
     # queues as a message to the host would (user 2026-11-28, #16666); the other subcommands act at once and never queue.
     mode_command = (check_mode_command(connection, room_id, payload)
-                    if actor == "用户" and not payload.get("relay") and room.get("system_kind") != moss_window_messages.GROUP_KIND
+                    if actor == "用户" and not no_wake and not payload.get("relay") and room.get("system_kind") != moss_window_messages.GROUP_KIND
                     else None)
-    waiting = queue_split(connection, room_id, payload) if actor == "用户" and (not mode_command or mode_command[1] == "start") else None
+    waiting = queue_split(connection, room_id, payload) if actor == "用户" and not no_wake and (not mode_command or mode_command[1] == "start") else None
     if waiting == "all":
         return {**enqueue(connection, room_id, payload), "queue": queue_view(connection, room_id)}
     if waiting:
@@ -4725,6 +4838,8 @@ def append_free_message(connection, room, payload, actor):
                                 (room_id, author, text, reply_to, expected["source"], submission_id, utc_now()))
     connection.execute("INSERT INTO message_details (message_id,kind,submitted_by) VALUES (?,?,?)",
                        (cursor.lastrowid, "chat", submitted_by))
+    if no_wake:
+        connection.execute("INSERT INTO message_no_wake(message_id) VALUES(?)", (cursor.lastrowid,))
     if silent:
         connection.execute("INSERT INTO moss_silent_answers(message_id) VALUES(?)", (cursor.lastrowid,))
     connection.execute("INSERT INTO message_summaries (message_id,text,author) VALUES (?,?,?)",
@@ -4736,16 +4851,17 @@ def append_free_message(connection, room, payload, actor):
     if expected["source"] != "auto":
         save_suggestions(connection, room_id, cursor.lastrowid, actor, payload)
     save_review_plan(connection, room_id, cursor.lastrowid, review_plan)
-    update_room_waits(connection, room_id, cursor.lastrowid, actor, payload)
-    if actor != "用户" and payload.get("proactive") is True:
-        # Spoken on its own: it completes no request; only the host's may dispatch.
-        after_proactive(connection, room_id, cursor.lastrowid, actor, payload)
-    elif mode_command:
-        apply_mode_command(connection, room_id, cursor.lastrowid, mode_command)
-    else:
-        after_free_message(connection, room_id, cursor.lastrowid, actor, payload)
-    if payload.get("proactive") is not True:
-        complete_session_requests(connection, room_id, payload, actor, cursor.lastrowid)
+    if not no_wake:
+        update_room_waits(connection, room_id, cursor.lastrowid, actor, payload)
+        if actor != "用户" and payload.get("proactive") is True:
+            # Spoken on its own: it completes no request; only the host's may dispatch.
+            after_proactive(connection, room_id, cursor.lastrowid, actor, payload)
+        elif mode_command:
+            apply_mode_command(connection, room_id, cursor.lastrowid, mode_command)
+        else:
+            after_free_message(connection, room_id, cursor.lastrowid, actor, payload)
+        if payload.get("proactive") is not True:
+            complete_session_requests(connection, room_id, payload, actor, cursor.lastrowid)
     saved_message = connection.execute(f"{MESSAGE_QUERY} WHERE messages.id=?", (room_id, cursor.lastrowid)).fetchone()
     if waiting:
         enqueue_share(connection, room_id, queued_share, cursor.lastrowid, waiting)
@@ -4804,16 +4920,23 @@ def append_free_moderation(connection, room, payload, actor):
 
 
 def record_reported_session(connection, room_id, token, payload):
-    """Keep the software session a manual member posted from, so the local service can take the member over."""
+    """Persist a changed manual member session, without writing on repeated reports."""
     session_id, client = payload.get("session_id"), payload.get("session_client")
     if (not isinstance(client, str) or not ADAPTER_VALUE.fullmatch(client) or not isinstance(session_id, str)
             or not SESSION_ID_PATTERN.fullmatch(session_id) or not token):
-        return
-    member = connection.execute("SELECT id FROM room_members WHERE room_id=? AND token_hash=? AND status='active' AND access='manual' AND adapter IN ('manual','')",
-                                (room_id, token_hash(token))).fetchone()
-    if member:
-        connection.execute("""INSERT INTO member_sessions (member_id,room_id,session_id,client) VALUES (?,?,?,?)
-            ON CONFLICT(member_id) DO UPDATE SET session_id=excluded.session_id,client=excluded.client""", (member["id"], room_id, session_id, client))
+        return False
+    eligible = """m.room_id=:room AND m.token_hash=:token AND m.token_hash<>'' AND m.status='active'
+        AND m.access='manual' AND m.adapter IN ('manual','')"""
+    values = {"room": room_id, "token": token_hash(token), "session": session_id, "client": client}
+    changed = connection.execute(f"""SELECT 1 FROM room_members m LEFT JOIN member_sessions s ON s.member_id=m.id
+        WHERE {eligible} AND (s.session_id IS NOT :session OR s.client IS NOT :client)""", values).fetchone()
+    if not changed:
+        return False
+    connection.execute(f"""INSERT INTO member_sessions(member_id,room_id,session_id,client)
+        SELECT m.id,m.room_id,:session,:client FROM room_members m WHERE {eligible}
+        ON CONFLICT(member_id) DO UPDATE SET session_id=excluded.session_id,client=excluded.client
+        WHERE member_sessions.session_id IS NOT excluded.session_id OR member_sessions.client IS NOT excluded.client""", values)
+    return True
 
 
 def answers_direct_question(payload):
@@ -4862,6 +4985,14 @@ def append_message(connection, room_id, payload, actor):
     message_values(payload)
     begin_write(connection)
     room = require_room(connection, room_id)
+    if "no_wake" in payload:
+        if actor != "用户":
+            raise PermissionError(Text("需要本房间的控制凭据"))
+        if type(payload["no_wake"]) is not bool:
+            raise ValueError(Text("no_wake 须为 true 或 false"))
+        if payload["no_wake"] and (payload.get("kind") not in (None, "chat") or any(
+                field in payload for field in ("relay", "external", "steward_proactive", "steward_scheduled"))):
+            raise ValueError(Text("no_wake 只能用于普通房间消息"))
     relay = payload.get("relay")
     if isinstance(relay, dict) and (room["system_kind"] == moss_window_messages.GROUP_KIND or
                                     any(field in relay for field in ("speak", "origin", "chain"))):
@@ -7157,6 +7288,12 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if route == ["open-file"] and method == "POST" and not self.can_open_local_files():
             raise PermissionError(Text('仅限在本机管理员本地网页中打开本地文件'))
         site = self.local_request_site(method)
+        if len(route) == 1 and route[0] in MEDIA_COMMANDS:
+            if method == "OPTIONS":
+                return self.respond({"ok": True})
+            if method != "POST":
+                raise LookupError(Text('本机入口不存在'))
+            return self.handle_local_media_command(route[0], site)
         if method == "OPTIONS" and route in (["settings"], ["object-storage-settings"], ["launch"], ["wipe-histories"], ["room-models"], ["room-skills"], ["room-files"], ["share-job"], ["room-page"], ["room-media"], ["execution-details"], ["room-member"], ["room-member-access"], ["room-member-adapter"], ["room-member-model"], ["room-profiles"], ["room-restore"], ["room-fork"], ["models"], ["sessions"], ["api-key"], ["api-check"],
                                              ["scheduler-check"], ["image-check"], ["image-settings"], ["tts-settings"], ["tts"], ["tts-release"], ["local-speech"], ["stt"], ["weixin"], ["notify"], ["pick-directory"], ["browse-directory"], ["projects"], ["presets"], ["templates"], ["workflows"], ["room-workflow"], ["room-settings"], ["machine-link"], ["device-pairing"], ["devices"]) or (method == "OPTIONS" and len(route) == 1 and route[0] in INVITE_COMMANDS + INVITED_COMMANDS + SITE_COMMANDS + STEWARD_COMMANDS):
             return self.respond({"ok": True})
@@ -7278,6 +7415,23 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         # A connected website's page is another device's entry: it gets the same limits as the relay.
         return self.run_local_command(command, payload, remote=bool(self.bridge_origin) and command != "machine-link")
 
+    def handle_local_media_command(self, command, site):
+        """Pin media commands to the authenticated origin and keep provider calls in the runner."""
+        if self.read_only_request() or self.headers.get(ACTING_MEMBER_HEADER) or self.entry_member_request():
+            raise PermissionError(Text('需要管理员登录'))
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError(Text('本机操作须使用 application/json'))
+        payload = self.read_payload()
+        if command in MEDIA_ROOM_COMMANDS:
+            payload.pop("access_file", None)
+            payload.pop("_moss_owner", None)
+            payload.update(site=site, entry="web")
+            if not payload.get("token") and not self.bridge_origin:
+                with closing(connect_db(self.server.database)) as connection:
+                    self.admin_as_owner(connection, payload.get("room_id", ""))
+                    payload["token"] = self.headers.get("X-Discussion-Token", "")
+        return self.run_local_command(command, payload, remote=bool(self.bridge_origin))
+
     def issue_media_ticket(self, payload):
         """Let the runner check the member's access to one project media file, then hand the page a ticket URL for it.
 
@@ -7342,17 +7496,18 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             try:
                 if not path.is_relative_to(root) or path.resolve(strict=True) != path:
                     continue
+                # The runner only enumerates; collect the descriptor identity here, including Windows change time.
                 with path.open("rb") as source:
                     info = os.fstat(source.fileno())
                     if path.resolve(strict=True) != path:
                         continue
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
-            if info.st_size != file["bytes"] or not stat.S_ISREG(info.st_mode):
+            if not stat.S_ISREG(info.st_mode) or ("bytes" in file and info.st_size != file["bytes"]):
                 continue
             identity = preview_stat_identity(info)
             version = hashlib.sha256(json.dumps(identity).encode("ascii")).hexdigest()
-            files[name] = {**file, "identity": identity, "version": version}
+            files[name] = {"bytes": info.st_size, "content_type": file["content_type"], "identity": identity, "version": version}
         if result["entry"] not in files:
             raise LookupError(Text('找不到可预览的 HTML 入口'))
         scope = (str(root), payload.get("room_id"), preview_owner_key(payload), tuple(sorted(files)))
@@ -7388,6 +7543,23 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return self.local_command_result("room-page", {**payload, "preview_op": "manifest"}, remote=remote)
         return 503, {**error_body(message), "code": "preview_unavailable"}
 
+    @staticmethod
+    def project_preview_open_reply(identifier, preview, html_kind):
+        """Expose only the frozen file metadata, within the preview protocol's payload budget."""
+        files = {}
+        digest = hashlib.sha256(json.dumps([preview["owner"], str(preview["root"]), preview["entry"]]).encode())
+        for name in preview["scope"][3]:
+            file = preview["files"][name]
+            meta = {key: file[key] for key in ("bytes", "version", "content_type")}
+            digest.update(json.dumps([name, meta]).encode())
+            files[name] = meta
+        label = base64.b32encode(digest.digest()[:10]).decode("ascii").lower()
+        reply = {"preview_id": identifier, "entry": preview["entry"], "html_kind": html_kind, "label": label,
+                 "part_bytes": PREVIEW_READ_BYTES, "base": os.environ.get("CODISCUSS_PREVIEW_BASE") or "https://bimcanvas.com"}
+        if len(files) <= PREVIEW_MANIFEST_FILES and len(json.dumps(files)) <= PREVIEW_MANIFEST_BYTES:
+            reply["files"] = files
+        return reply
+
     def handle_project_preview(self, payload):
         """Serve the same narrow protocol for a directly connected self-hosted room."""
         op = payload.get("preview_op")
@@ -7401,8 +7573,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             with self.server.media_lock:
                 self.prune_project_previews(sessions, time.time())
                 sessions[identifier] = {**preview, "expires": time.time() + 1800}
-            return self.respond({"preview_id": identifier, "entry": preview["entry"], "part_bytes": PREVIEW_READ_BYTES,
-                                 "base": os.environ.get("CODISCUSS_PREVIEW_BASE") or "https://bimcanvas.com"})
+            return self.respond(self.project_preview_open_reply(identifier, preview, result.get("html_kind")))
         with self.server.media_lock:
             preview = sessions.get(str(payload.get("preview_id")))
         if not preview or preview.get("host") or preview["expires"] <= time.time() or preview["owner"] != preview_owner_key(payload):
@@ -7600,15 +7771,19 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             arguments.append("--configuration-locked")
         if payload is not None:
             arguments.append("--stdin")
+        timeout = (DIRECTORY_PICKER_TIMEOUT if command == "pick-directory" else
+                   MEDIA_GENERATION_TIMEOUT if command in MEDIA_GENERATION_COMMANDS and not (payload or {}).get("async") else LOCAL_LAUNCH_TIMEOUT)
         try:
             result = subprocess.run(arguments, input=json.dumps(payload) if payload is not None else None,
-                                    capture_output=True, encoding="utf-8", timeout=DIRECTORY_PICKER_TIMEOUT if command == "pick-directory" else LOCAL_LAUNCH_TIMEOUT,
+                                    capture_output=True, encoding="utf-8", timeout=timeout,
                                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         except FileNotFoundError as error:
             raise ValueError(Text('本机启动需要 Node.js 24+，请安装并加入 PATH')) from error
         except subprocess.TimeoutExpired as error:
             if command == "pick-directory":
                 raise ValueError(Text('目录选择窗口已超时，请重试或直接输入完整路径')) from error
+            if command in MEDIA_ROOM_COMMANDS:
+                return 504, {"error": Text('媒体生成结果未确认，请勿直接重试')}
             raise ValueError(Text('启动结果未确认，请核对房间状态后沿用原配置重试')) from error
         if result.returncode:
             try:
@@ -7997,10 +8172,11 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             connection.commit()
             return self.respond(result)
         if parts == ["api", "quota-pins"] and method == "POST":
-            if not (self.bridged or self.admin_session(connection)):
-                raise PermissionError(Text('需要管理员身份'))
+            if (self.headers.get("X-Discussion-Token") is not None
+                    or not self.can_list_group_windows(self.bridged or self.admin_session(connection))):
+                return self.respond({"code": "forbidden"}, 403)
             pins = self.read_payload().get("pins")
-            if (not isinstance(pins, list) or len(pins) > 3
+            if (not isinstance(pins, list) or len(pins) > MAX_QUOTA_PINS
                     or any(not isinstance(pin, str) or not 1 <= len(pin) <= 200 or "|" not in pin
                            or re.search(r"[\ud800-\udfff]", pin) for pin in pins)
                     or len(set(pins)) != len(pins)):
@@ -8163,9 +8339,9 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if method == "POST":
             self.check_steward_write(connection, room_id, parts[3:], token)
         if self.headers.get("X-Discussion-Session"):
-            record_reported_session(connection, room_id, token, {"session_id": self.headers.get("X-Discussion-Session"),
-                                                                 "session_client": self.headers.get("X-Discussion-Session-Client")})
-            connection.commit()
+            if record_reported_session(connection, room_id, token, {"session_id": self.headers.get("X-Discussion-Session"),
+                                                                    "session_client": self.headers.get("X-Discussion-Session-Client")}):
+                connection.commit()
         if parts[3:] == ["owner-read"] and method in ("GET", "POST"):
             if self.headers.get(ACTING_MEMBER_HEADER):
                 raise PermissionError(Text("需要本房间的控制凭据"))
@@ -8198,6 +8374,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 (room_id, int(time.time()*1000), data, room_id, data))
             return self.respond({"skipped": True})
         if parts[3:4] == ["channel-sends"] and method == "POST":
+            begin_write(connection)
             room = require_room(connection, room_id)
             if (parts[4:] in ([], ["ticket"]) and self.server.service_home
                     and room["system_kind"] == moss_window_messages.GROUP_KIND):
@@ -8253,7 +8430,9 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if method == "GET":
                 return self.respond(session_room(connection, room_id))
             if method == "POST":
-                result = discussion_action(connection, room_id, token, self.read_payload(), require_room(connection, room_id))
+                payload = self.read_payload()
+                begin_write(connection)
+                result = discussion_action(connection, room_id, token, payload, require_room(connection, room_id))
                 drain_room_queue(connection, room_id)
                 connection.commit()
                 return self.respond(result)
@@ -8354,6 +8533,12 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             drain_room_queue(connection, room_id)
             connection.commit()
             return self.respond(result)
+        if len(parts) == 6 and parts[3] == "rewind" and parts[4].isdigit() and parts[5] == "files" and method in ("GET", "POST"):
+            result = file_rewind_result(connection, room_id, int(parts[4]), token,
+                                        self.read_payload() if method == "POST" else None)
+            if method == "POST":
+                connection.commit()
+            return self.respond(result)
         if parts[3:] == ["reviews", "roster"] and method == "GET":
             return self.respond(review_roster(connection, room_id, token))
         if len(parts) == 6 and parts[3] == "members" and parts[5] == "review-capability" and method in ("GET", "POST"):
@@ -8448,10 +8633,23 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 result["destruction"] = destruction_view(connection, room_id)
             return self.respond(result)
         if len(parts) == 3 and method == "GET":
-            room = require_room(connection, room_id)
+            if enforce_session_limits(connection, room_id):
+                connection.commit()
+            # Read the room and its version from one WAL snapshot without taking the writer lock.
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            owner = self.has_explicit_room_token and not self.read_only_request() and connection.execute(
+                "SELECT 1 FROM room_modes WHERE room_id=? AND control_hash=? AND control_hash<>''",
+                (room_id, token_hash(token))).fetchone()
+            previous = runner_room_fingerprint(connection, room_id) if owner else None
+            room = require_room(connection, room_id, enforce_limits=False)
             if room["system_kind"] == moss_window_messages.GROUP_KIND:
                 room["group_enabled"] = group_window_enabled(self.server.service_home, room)
-            return self.respond(room_read_view(connection, room, token))
+            view = room_read_view(connection, room, token)
+            if owner:
+                current = runner_room_fingerprint(connection, room_id)
+                view["room_revision"] = current if current == previous else None
+            return self.respond(view)
         if parts[3:] == ["conclusion"] and method == "GET":
             require_room(connection, room_id)
             conclusion = session_conclusion_view(connection, room_id)
@@ -8493,6 +8691,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if method == "GET":
                 return self.respond(query_messages(connection, room_id, params, token, search_database=self.server.database))
             payload = self.read_payload()
+            if payload.get("no_wake") is True and self.headers.get(ACTING_MEMBER_HEADER):
+                raise PermissionError(Text("需要本房间的控制凭据"))
             if free_actor == "用户":
                 room = require_room(connection, room_id)
                 if room["system_kind"] == moss_window_messages.GROUP_KIND:
@@ -8509,7 +8709,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             receipt = message_receipt(connection, room_id, result)
             if receipt:
                 result["receipt"] = receipt
-            if not (result.get("message") or {}).get("external"):
+            if payload.get("no_wake") is not True and not (result.get("message") or {}).get("external"):
                 drain_room_queue(connection, room_id)
             connection.commit()
             return self.respond(result, 200 if result["duplicate"] else 201)
@@ -9255,6 +9455,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
 
     def question_write(self, connection, parts, room_id, token, payload):
         """Route one question write; the caller commits."""
+        begin_write(connection)
         if len(parts) == 4:
             result = questions.ask_question(connection, require_room(connection, room_id), token, payload,
                                             append_free_message, get_message)
@@ -9332,6 +9533,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         """Runner inbox, per-member executions and the owner's interrupt for free rooms."""
         room_id = parts[2]
         token = self.headers.get("X-Discussion-Token", "")
+        changes_before = connection.total_changes
+        heartbeat = False
         if parts[3:] == ["inbox"] and method == "GET":
             result = inbox(connection, room_id, token)
         elif parts[3:] == ["suggestions"] and method == "POST":
@@ -9354,8 +9557,13 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             result = late_answer(connection, room_id, int(parts[4]), token)
         elif len(parts) == 5 and parts[3] == "executions":
             execution_id = int(parts[4])
-            result = (view_execution(connection, room_id, execution_id, token) if method == "GET"
-                      else execution_action(connection, room_id, execution_id, token, {**self.read_payload(), "by_host": self.acting_host(connection, room_id)}))
+            if method == "GET":
+                result = view_execution(connection, room_id, execution_id, token)
+            else:
+                payload = self.read_payload()
+                heartbeat = payload.get("action") in ("renew", "segments")
+                result = execution_action(connection, room_id, execution_id, token,
+                                          {**payload, "by_host": self.acting_host(connection, room_id)})
         elif parts[3:] == ["members"] and method == "POST":
             result = add_member(connection, room_id, token, self.read_payload(), utc_now())
         elif len(parts) == 5 and parts[3] == "members" and method == "POST":
@@ -9388,9 +9596,11 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             result = record_host_action(connection, room_id, token, self.acting_host(connection, room_id), self.read_payload())
         else:
             raise LookupError(Text('地址不存在'))
-        if not self.read_only_request():
+        maintained = parts[3:] == ["inbox"] and connection.total_changes != changes_before
+        if (method == "POST" and not heartbeat or maintained) and not self.read_only_request():
             drain_room_queue(connection, room_id)
-        connection.commit()
+        if connection.total_changes != changes_before:
+            connection.commit()
         return self.respond(result)
 
     def handle_host_api(self, connection, parts, params, method):
@@ -9420,6 +9630,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 require_room(connection, room_id)
                 return self.respond(query_session_requests(connection, room_id, params))
             payload = self.read_payload()
+            begin_write(connection)
             host = require_member(connection, room_id, self.headers.get("X-Discussion-Token", ""), payload.get("actor"))
             if host["role"] != "host":
                 raise PermissionError(Text('只有当前 AI 主持人可以安排讨论发言'))
@@ -9439,6 +9650,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return self.respond(result, 200 if result["duplicate"] else 201)
         if parts[3:] == ["turns", "continue"] and method == "POST":
             payload = self.read_payload()
+            begin_write(connection)
             host = require_member(connection, room_id, self.headers.get("X-Discussion-Token", ""), payload.get("actor"))
             if host["role"] != "host":
                 raise PermissionError(Text('只有当前 AI 主持人可以继续讨论安排'))

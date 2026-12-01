@@ -412,7 +412,7 @@ function collected_path_is_excluded(excluded, path, alias = path) {
   return excluded.has(path) || excluded.has(alias);
 }
 
-function collect_preview(root, entry, exclude, single, staged) {
+function collect_preview(root, entry, exclude, single, { staged, names_only }) {
   const files = Object.create(null);
   const excluded = normalized_exclusions(exclude);
   let count = 0;
@@ -428,11 +428,14 @@ function collect_preview(root, entry, exclude, single, staged) {
       if (collected_path_is_excluded(excluded, path, staged && path === entry ? 'index.html' : path)) continue;
       const inspected = inspect_local_path(path);
       if (!inspected.ok) continue;
-      const stat = statSync(absolute, { bigint: true });
-      const bytes = Number(stat.size);
-      if (!Number.isSafeInteger(bytes)) continue;
       if (++count > PREVIEW_MAX_FILES) throw new SiteCommandError(t('预览文件过多，请缩小交付目录'), { code: 'invalid' });
-      files[path] = { bytes, content_type: inspected.content_type, version: preview_file_version(stat) };
+      if (names_only) {
+        files[path] = { content_type: inspected.content_type };
+        continue;
+      }
+      const info = statSync(absolute, { bigint: true });
+      const bytes = Number(info.size);
+      if (info.isFile() && Number.isSafeInteger(bytes)) files[path] = { bytes, content_type: inspected.content_type, version: preview_file_version(info) };
     }
   }
   walk(root);
@@ -455,7 +458,7 @@ function checked_preview_root(home, config, directory) {
 }
 
 /** Build a metadata-only snapshot; read no file contents at open. */
-export function site_preview_manifest(home, input, config, project_directory) {
+export function site_preview_manifest(home, input, config, project_directory, { names_only = false } = {}) {
   let root, entry, exclude = [], single = false;
   if (input.stage_id) {
     const { staged, target } = resolve_local_stage(home, { config, room_id: input.room_id }, input.stage_id);
@@ -478,7 +481,7 @@ export function site_preview_manifest(home, input, config, project_directory) {
     if (!single && root === project) throw new SiteCommandError(t('请将网页和资源放进独立子目录，再用 codiscuss site stage --dir 登记'), { code: 'invalid_path', http_status: 400 });
   }
   if (!/\.html?$/i.test(entry)) throw new SiteCommandError(t('找不到可预览的 HTML 入口'), { code: 'missing', http_status: 404 });
-  return { root, entry, files: collect_preview(root, entry, exclude, single, Boolean(input.stage_id)), html_kind: single ? 'single' : 'multi' };
+  return { root, entry, files: collect_preview(root, entry, exclude, single, { staged: Boolean(input.stage_id), names_only }), html_kind: single ? 'single' : 'multi' };
 }
 
 /** Annotate transport failures without exposing credentials or query parameters. */

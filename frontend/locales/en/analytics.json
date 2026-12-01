@@ -1,4 +1,9 @@
 {
+  "调度运行次数": "Dispatched runs",
+  "参战专家席位": "Participating expert seats",
+  "交付文件与上线站点": "Files delivered and sites published",
+  "后三项仅统计现存房间（含归档）": "Last three counts cover existing rooms, including archived rooms.",
+  "下载总战绩卡": "Download all-time card",
   "含已删除的房间": "including deleted rooms",
   "仅现存的房间": "existing rooms only",
   "范围：{period}（{dates}，时区 {tz}），{rooms}。": "Scope: {period} ({dates}, time zone {tz}), {rooms}.",

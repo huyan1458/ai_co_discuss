@@ -30,8 +30,9 @@ function save(scope, key, files) {
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { t } from "./i18n.js";
 import { file_preview, local_file_path } from "./file-preview.js";
-import { answer_file_key, answer_stages, legacy_stage_entry, merge_answer_files, open_tree_preview_tab, open_deploy, resolve_staged_entry, sites_state } from "./sites.js";
+import { answer_file_key, answer_stages, direct_stage_preview, legacy_stage_entry, merge_answer_files, open_tree_preview_tab, open_deploy, resolve_staged_entry, sites_state } from "./sites.js";
 import { open_html_preview_tab } from "./inline-visual.js";
+import { write_tab_loading } from "./tab-loading.js";
 
 import { DELIVERED_GRACE_SECONDS, named_deliverable_paths } from "../runner/share_shared.mjs";
 // Start reading well before the card scrolls into view, measured against the transcript that scrolls it: against the
@@ -137,6 +138,7 @@ const deploy_file = (file) => open_deploy(bridge, { room_id: props.roomId, messa
 /** Obtain the actual file for either preview surface; historical stages have no safe path until resolved. */
 async function preview_file(file, room_id) {
   if (file.path) return file;
+  if (direct_stage_preview(bridge, file)) return { ...file, stage_only: true };
   if (legacy_stage_entry(file.stage)) {
     try {
       const result = await resolve_staged_entry(bridge, room_id, file.stage);
@@ -164,7 +166,7 @@ async function open_file(file) {
   const room_id = props.roomId;
   if (!file.path) file = await preview_file(file, room_id);
   if (!file || room_id !== props.roomId) return;
-  file_preview.open?.(file.path, directories.value[file.root] || "", file.root, {
+  file_preview.open?.(file.path || "", directories.value[file.root] || "", file.root, {
     ...file, room_id, message_id: props.message.id, execution_id: props.message.execution_id || 0, member: props.message.author,
   });
 }
@@ -181,7 +183,7 @@ const file_menu = (file) => [[
   ...(file.path ? [{ label: t("下载"), icon: "i-lucide-download", disabled: file.html_kind === "multi",
     description: file.html_kind === "multi" ? t("多文件网页含外部资源，请在“文件”页下载整个文件夹") : undefined,
     onSelect: () => download_file(file) }] : []),
-  ...((file.path && deployable(file)) || legacy_stage_entry(file.stage) ? [{
+  ...((file.path && deployable(file)) || legacy_stage_entry(file.stage) || direct_stage_preview(bridge, file) ? [{
     label: t("在新标签页打开"), icon: "i-lucide-square-arrow-out-up-right", onSelect: () => open_tab(file),
   }] : []),
 ], ...(local_open.value && file.path ? [[
@@ -206,14 +208,15 @@ async function download_file(file) {
 async function open_tab(file) {
   const room_id = props.roomId;
   const target = window.open("", "_blank");
-  if (target) {
-    target.document.title = file.name;
-    target.document.body.textContent = t('正在读取 {value1}…', { value1: file.name });
-  }
   try {
+    write_tab_loading(target, { title: file.name, label: t('正在读取 {value1}…', { value1: file.name }) });
     if (!file.path) file = await preview_file(file, room_id);
     if (!file || room_id !== props.roomId) {
       target?.close();
+      return;
+    }
+    if (file.stage_only) {
+      await open_tree_preview_tab(bridge, target, room_id, file);
       return;
     }
     // On this computer the page opens from disk with the files beside it, without passing through the network.
@@ -225,9 +228,9 @@ async function open_tab(file) {
       } else window.open(local, "_blank", "noopener");
       return;
     }
-    const page = file.html_kind === "multi" || bridge.direct_project_preview?.() ? { multi_file: true } : await bridge.read_room_page(room_id, file.path, file.root);
+    const page = file.html_kind === "multi" ? { multi_file: true } : await bridge.read_room_page(room_id, file.path, file.root);
     if (page.multi_file) {
-      await open_tree_preview_tab(bridge, target, room_id, file);
+      await open_tree_preview_tab(bridge, target, room_id, file, { opened: page.preview_open });
       return;
     }
     open_html_preview_tab(file.name, page.text, null, false, target);
@@ -250,7 +253,7 @@ onBeforeUnmount(() => observer?.disconnect());
 </script>
 
 <template>
-  <div ref="anchor" class="answer-files">
+  <div ref="anchor" class="answer-files" :class="{ 'has-files': shown_files.length > 0 }">
     <div v-for="file in shown_files" :key="answer_file_key(file)" class="attachment-file answer-file">
       <button type="button" class="attachment-file-main" :title="display_path(file)" :aria-label="t('打开文件 {value1}', { value1: file.name })" @click="open_file(file)">
         <span class="answer-file-icon" v-html="bridge.attachment_file_icon(file.name)"></span>
@@ -275,7 +278,7 @@ onBeforeUnmount(() => observer?.disconnect());
 /* The attachment card's layout (markdown.css `.attachment-file`), drawn lighter: an attachment is a copy kept with the
    message, this is a link to a file in the project, so no fill, a fainter border and the project path (user 2026-11-22). */
 .answer-files { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; max-width: 100%; }
-.answer-files:not(:empty) { margin-top: 10px; }
+.answer-files.has-files { margin-top: 10px; }
 .answer-file-icon { display: contents; }
 .answer-file { background: transparent; border-color: color-mix(in srgb, currentColor 14%, transparent); }
 .answer-file:hover { background: color-mix(in srgb, currentColor 4%, transparent); }

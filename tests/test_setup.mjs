@@ -162,15 +162,15 @@ test('retiring steward skills removes only recorded copies and backs up edited f
   const skills = join(home, 'skills'), record = join(home, 'service', 'skills-manifest.json');
   const original = 'initial skill';
   const hash = createHash('sha256').update('SKILL.md\0file\0').update(original).digest('hex');
-  for (const [name, body] of [['share-card', original], ['notify-setup', 'updated by owner'], ['discuss-report', original]]) {
+  for (const [name, body] of [['discuss-report', original], ['notify-setup', 'updated by owner'], ['share-card', original]]) {
     mkdirSync(join(skills, name), { recursive: true });
     writeFileSync(join(skills, name, 'SKILL.md'), body);
   }
-  writeFileSync(join(skills, '.codiscuss-skills.json'), JSON.stringify({ 'share-card': hash, 'notify-setup': hash }));
+  writeFileSync(join(skills, '.codiscuss-skills.json'), JSON.stringify({ 'discuss-report': hash, 'notify-setup': hash }));
   const retired = retire_steward_skills(skills, record);
-  assert.deepEqual(retired.map(item => [item.name, item.status]), [['share-card', 'removed'], ['notify-setup', 'backed_up']]);
+  assert.deepEqual(retired.map(item => [item.name, item.status]), [['discuss-report', 'removed'], ['notify-setup', 'backed_up']]);
   assert.equal(readFileSync(join(retired[1].backup, 'SKILL.md'), 'utf8'), 'updated by owner');
-  assert.deepEqual(readdirSync(skills), ['discuss-report']);
+  assert.deepEqual(readdirSync(skills), ['share-card']);
   assert.deepEqual(retire_steward_skills(skills, record), []);
 });
 

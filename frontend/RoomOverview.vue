@@ -12,12 +12,15 @@ import ApiRequestsField from "./ApiRequestsField.vue";
 import AttachmentCleaner from "./AttachmentCleaner.vue";
 import AutoDestroyField from "./AutoDestroyField.vue";
 import ImageService from "./ImageService.vue";
+import VideoService from "./VideoService.vue";
+import { room_image_mode } from "./use-discussion.js";
 import SchedulerSettings from "./SchedulerSettings.vue";
 import WebSearchSettings from "./WebSearchSettings.vue";
 import ChainRoundsField from "./ChainRoundsField.vue";
 import EffortSlider from "./EffortSlider.vue";
 import ModelRefresh from "./ModelRefresh.vue";
 import { SpeedTierSwitch } from "./ModelEffortPicker.vue";
+import SpeedBadge from "./SpeedBadge.vue";
 import ExtraDirectoriesField from "./ExtraDirectoriesField.vue";
 import ProjectDirectoryField from "./ProjectDirectoryField.vue";
 import HostWorkflowSwitch from "./HostWorkflowSwitch.vue";
@@ -69,6 +72,37 @@ const room = computed(() => view.value.room);
 const room_host_strategy = computed(() => view.value.host_strategy_pending?.[room.value?.id] ?? room.value?.host_strategy ?? "");
 const free = computed(() => !["active", "paused"].includes(room.value.session?.status));
 const saved = computed(() => view.value.launch.room_models?.room_id === room.value.id ? view.value.launch.room_models : null);
+const media_changes = ref({});
+const room_media_scope = computed(() => JSON.stringify([view.value.file_cache_scope, room.value?.id]));
+const room_media = computed(() => ({ ...saved.value, ...Object.fromEntries(
+  Object.entries(media_changes.value[room_media_scope.value] || {}).map(([field, change]) => [field, change.value])) }));
+const media_writes = new Map();
+let media_revision = 0;
+
+/** Reflect the edited field immediately and serialize writes to this room's configuration. */
+function set_room_media(patch) {
+  const room_id = room.value.id;
+  const scope = room_media_scope.value, computer = view.value.file_cache_scope;
+  const [field, value] = Object.entries(patch)[0];
+  const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
+  media_changes.value[scope] ??= {};
+  const pending = media_changes.value[scope];
+  const revision = ++media_revision;
+  pending[field] = { value, revision };
+  const write = (media_writes.get(scope) || Promise.resolve()).then(async () => {
+    try {
+      if (bridge.snapshot().file_cache_scope !== computer) return;
+      await bridge.local_request("room-settings", { room_id, token, ...patch });
+      if (room_media_scope.value === scope) await bridge.reload_room_models();
+    } catch (error) {
+      bridge.notify("error", error.message);
+    } finally {
+      if (pending[field]?.revision === revision) delete pending[field];
+      if (media_writes.get(scope) === write) media_writes.delete(scope);
+    }
+  });
+  media_writes.set(scope, write);
+}
 // MOSS's three windows use this page too (#16882): the member card, project folders and storage as in any room, and
 // MOSS's own settings below; inviting, hosting, ordering and the room's collaboration settings do not apply to it.
 const moss = computed(() => MOSS_KINDS.includes(room.value?.system_kind));
@@ -516,6 +550,8 @@ function actions(member) {
   return { taking_part, host: place.find((item) => item.label === HOST_LABEL) || null, place: [...place.filter((item) => item.label !== HOST_LABEL), ...removal] };
 }
 
+const speed_tier = member => bridge.participant_speed_tier(member.name, room.value, saved.value);
+
 /**
  * Everything one member card shows or offers, as one string, so a card re-renders only when it changes rather than on
  * every view publish (each of which rebuilds its action buttons and their handlers).
@@ -525,7 +561,7 @@ function card_key(member) {
   return JSON.stringify([member, live(member), saved.value?.participants?.[member.name], view.value.access, view.value.launch.available, free.value,
     has_order_grip.value, movable_names.value.indexOf(member.name), drag_class(member.name), in_workflow(member.name) && workflow.value.label, room.value.descriptions?.[member.name],
     identity?.icon, identity?.initials, identity?.style, bridge.display_name(member.name), bridge.participant_model(member.name, room.value, saved.value),
-    bridge.participant_access(member.name, room.value), room.value.session?.status, quota_state(member_quota(view.value, member.name))]);
+    bridge.participant_access(member.name, room.value), room.value.session?.status, quota_state(member_quota(view.value, member.name)), speed_tier(member)]);
 }
 
 // An external member's reading record and protections open in the same dialog as from the rail; an ended one opens on
@@ -751,6 +787,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
             <span v-if="member.role === 'host' && !moss" class="member-card-host is-current" :title="t('主持人')"><UIcon name="i-lucide-crown" /><span data-slot="label">{{ t('主持人') }}</span></span>
             <UButton v-else-if="!moss && actions(member).host" class="member-card-host" :title="actions(member).host.label" :icon="actions(member).host.icon" :label="actions(member).host.label" size="xs" variant="ghost" color="neutral" :disabled="actions(member).host.disabled" @click="actions(member).host.onSelect()" />
             <span v-if="in_workflow(member.name)" class="member-card-workflow" :aria-label="t('来自工作流「{name}」，提示词按工作流卡片发送', { name: workflow.label })" :title="t('来自工作流「{name}」，提示词按工作流卡片发送', { name: workflow.label })"><UIcon name="i-lucide-network" /><span data-slot="label">{{ t("工作流") }}</span></span>
+            <SpeedBadge v-if="speed_tier(member)" class="member-card-speed" :tier="speed_tier(member)" size="sm" />
             <UBadge v-if="status_badge(member)" class="member-card-status" :class="{ 'is-present': status_badge(member).present }" :color="status_badge(member).color" variant="subtle" size="sm" :title="status_badge(member).title">{{ status_badge(member).label }}</UBadge>
             <span v-if="quota_state(member_quota(view, member.name))" class="overview-muted member-card-quota">{{ quota_state(member_quota(view, member.name)) }}</span>
           </header>
@@ -939,7 +976,13 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
           <SchedulerSettings v-if="saved?.registered" room compact :free="free" :disabled="!view.access?.can_manage || room.archived" />
           <template v-else>{{ scheduler }}</template></dd></div>
         <div v-if="saved?.registered"><dt>{{ t("生图") }}</dt><dd>
-          <ImageService compact :enabled="Boolean(saved.image_generation)" :disabled="!view.access?.can_manage || room.archived" @update:enabled="bridge.set_room_image_generation($event).catch(() => {})" /></dd></div>
+          <ImageService compact :enabled="Boolean(room_media.image_generation)" :mode="room_image_mode(room_media)"
+            :disabled="!view.access?.can_manage || room.archived"
+            @update:enabled="set_room_media({ image_generation: $event })"
+            @update:mode="set_room_media({ image_mode: $event })" /></dd></div>
+        <div v-if="saved?.registered"><dt>{{ t("视频生成") }}</dt><dd>
+          <VideoService compact :enabled="Boolean(room_media.video_generation)" :disabled="!view.access?.can_manage || room.archived"
+            @update:enabled="set_room_media({ video_generation: $event })" /></dd></div>
         <div><dt>{{ t("工作流") }}</dt><dd class="overview-workflow">
           <WorkflowControl v-if="workflow" :workflow="workflow" />
           <UBadge v-if="workflow?.scope === 'project'" color="neutral" variant="subtle" size="sm">{{ workflow.project_name ? t('项目 · {name}', { name: workflow.project_name }) : t('项目') }}</UBadge>
@@ -1017,7 +1060,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
       <template #body>
         <form v-if="model_edit" class="overview-model-form" @submit.prevent="save_model">
           <label v-if="model_typed"><span>{{ t("模型 ID") }}</span><UInput v-model.trim="model_edit.draft.model" :aria-label="t('{name} 使用的模型 ID', { name: model_edit.name })" class="w-full" /></label>
-          <label v-else><span>{{ t("模型") }}</span><div class="model-picker"><USelect :model-value="model_edit.draft.model || '__default__'" :items="model_state.items" :title="model_state.source" size="sm" :ui="{ base: 'model-select', content: 'model-select-menu' }" :aria-label="t('{name} 使用的模型', { name: model_edit.name })" class="w-full" @update:model-value="pick_model" /><ModelRefresh :loading="model_state.refreshing" :disabled="!view.launch.available" @refresh="bridge.load_launch_models(model_edit.name, true, model_edit.draft)" /></div></label>
+          <label v-else><span>{{ t("模型") }}</span><div class="model-picker"><USelectMenu value-key="value" :model-value="model_edit.draft.model || '__default__'" :items="model_state.items" :title="model_state.source" size="sm" :ui="{ base: 'model-select', content: 'model-select-menu' }" :aria-label="t('{name} 使用的模型', { name: model_edit.name })" class="w-full" @update:model-value="pick_model" /><ModelRefresh :loading="model_state.refreshing" :disabled="!view.launch.available" @refresh="bridge.load_launch_models(model_edit.name, true, model_edit.draft)" /></div></label>
           <p v-if="!model_typed && (model_state.loading || model_state.error)" class="overview-muted" role="status">{{ model_state.loading ? t('正在读取软件模型列表…') : model_state.error }}</p>
           <EffortSlider v-if="model_efforts" :caption="t('强度')" :items="model_efforts" :model-value="model_edit.draft.effort" :label="t('{name} 的思考强度', { name: model_edit.name })" @update:model-value="model_edit.draft.effort = $event" />
           <p v-else class="overview-muted">{{ model_state.effort_note }}</p>
@@ -1094,7 +1137,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .member-card-host.is-current > [class*="icon"] { width: 16px; height: 16px; }
 .member-card-workflow { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 4px; height: 22px; padding: 0 7px; border: 1px solid var(--ui-border); border-radius: 6px; color: var(--ui-text-muted); font-size: 11px; line-height: 1; white-space: nowrap; }
 .member-card-workflow > [class*="icon"] { flex-shrink: 0; width: 13px; height: 13px; }
-.member-card-status { flex-shrink: 0; white-space: nowrap; }
+.member-card-status, .member-card-speed { flex-shrink: 0; white-space: nowrap; }
 .member-card-quota { flex-shrink: 0; font-size: 12px; white-space: nowrap; }
 .member-card-name small { overflow: hidden; color: var(--ui-text-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .member-card-facts { display: grid; grid-template-columns: minmax(120px, max-content) minmax(0, 1fr) minmax(244px, max-content); gap: 6px 14px; margin: 0; padding: 8px 14px 10px 54px; font-size: 13px; }
@@ -1136,7 +1179,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .member-card-more { display: none; }
 .overview-address { display: flex; align-items: center; gap: 4px; min-width: 0; }
 /* Spans the whole facts row so a long directory path or group read-boundary note is not squeezed into the narrow 项目文件 column. */
-.overview-group-note { grid-column: 1 / -1; font-size: 12px; line-height: 1.45; }
+.overview-group-note { grid-column: 1 / -1; font-size: 12px; line-height: 17px; }
 .overview-outside { grid-column: 1 / -1; display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--ui-warning, #d9a441); font-size: 12px; }
 .overview-outside > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .overview-outside > [class*="icon"] { flex-shrink: 0; width: 12px; height: 12px; }
@@ -1166,7 +1209,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .overview-settings dt { flex: none; width: 112px; color: var(--ui-text-muted); font-size: 12px; }
 .overview-settings dd { flex: 1; min-width: 0; margin: 0; color: var(--ui-text); overflow-wrap: anywhere; }
 .overview-relay-limit { display: flex; flex-direction: column; gap: 4px; }
-.overview-field-help { color: var(--ui-text-muted); font-size: 12px; line-height: 1.6; }
+.overview-field-help { color: var(--ui-text-muted); font-size: 12px; line-height: 19px; }
 /* Duties: the note, then one row each (kind icon, text with its schedule under it, delete). */
 .overview-duties { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
 .overview-duties ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
@@ -1229,7 +1272,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .pb-storage.is-warning .pb-bar > i { background: #e5a50a; }
 .pb-storage.is-error .pb-meter-label b, .pb-storage.is-error .pb-storage-note { color: #f05252; }
 .pb-storage.is-error .pb-bar > i { background: #f05252; }
-.pb-storage-note { margin: 6px 0 0; color: var(--ui-text-dimmed); font-size: 11px; line-height: 1.5; }
+.pb-storage-note { margin: 6px 0 0; color: var(--ui-text-dimmed); font-size: 11px; line-height: 17px; }
 .pb-storage-unreadable { color: light-dark(#9a6700, #e5a50a); }
 .pb-meter-name { min-width: 0; }
 .pb-attachments { margin-top: 8px; }

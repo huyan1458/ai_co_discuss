@@ -1,15 +1,17 @@
-import { readonly, ref } from "vue";
+import { computed, shallowRef } from "vue";
 import { locale } from "./i18n.js";
 import * as fallback_runtime from "./timezone-runtime.js";
 
 const runtime = globalThis.codiscuss_i18n?.display_timezone ? globalThis.codiscuss_i18n : fallback_runtime;
-const preference = ref(runtime.timezone_preference());
-runtime.on_timezone_change((value) => { preference.value = value; });
+const zone_state = shallowRef({ preference: runtime.timezone_preference(), effective: runtime.display_timezone() });
+runtime.on_timezone_change((preference) => {
+  zone_state.value = { preference, effective: runtime.display_timezone() };
+});
 
-export const timezone_preference = readonly(preference);
+export const timezone_preference = computed(() => zone_state.value.preference);
 export const { local_midnight, set_timezone, system_timezone } = runtime;
 /** Read the effective zone from Vue computed state, templates or watchers. */
-export const display_timezone = () => preference.value || runtime.system_timezone();
+export const display_timezone = () => zone_state.value.effective;
 
 export function format_datetime(value, options, kind) {
   return runtime.format_datetime(value, locale, { timeZone: display_timezone(), ...options }, kind);

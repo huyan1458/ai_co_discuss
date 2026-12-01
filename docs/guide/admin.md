@@ -33,6 +33,8 @@
 
 命令行用 `codiscuss admin skill official` 查随包清单，`codiscuss admin skill list owner` 查管理员已装技能的来源和 `outdated` 状态。用 `codiscuss admin skill install owner forum-browsing --source official` 安装或更新，用 `codiscuss admin skill remove owner forum-browsing` 移除。把 `owner` 换成隔离托管账号名即可管理该账号。省略 `--source` 时只有一个来源匹配才会安装。
 
+在隔离托管账号的详情顶部点“打开终端”，或运行 `codiscuss admin shell <账号>`，可以该账号的 Windows 身份打开 PowerShell，用于登录站点或配置该账号的环境。终端从该用户的个人目录开始。管理面板必须运行在本机或远程桌面登录后的交互式 Windows 桌面会话中。通过 SSH 调用时，窗口仍出现在面板所在的桌面，不会出现在 SSH 客户端。未隔离的账号不能使用此功能。
+
 ## 托管账号：给别人开账号用这台电脑上的 AI
 
 新建账号时可填“项目数据目录（可选）”，或运行 `codiscuss admin account add alice --project-data-root "D:\CoDiscussData\alice"`。父目录须已存在，账号专用目录由程序创建。项目、无项目房间的工作区及成员草稿分别放在其 `projects`、`workspace`、`drafts` 下。服务配置、凭据、房间数据库和附件仍存于账号的服务目录。留空沿用默认布局。
@@ -143,7 +145,7 @@ Windows 可以从托盘打开面板。macOS 和 Linux 的命令行入口见下�
 | 按房间查看与清理附件 | `codiscuss admin storage attachments`（各房间占用）、`storage attachments ROOM`（列出附件）、`storage attachments ROOM clear ID... --confirm` |
 | 绑定/解绑自建中转、生成接入码 | `codiscuss admin site status`、`site connect <接入码\|站点>`、`site disconnect`、`entry code` |
 | 托管入口与隧道 | `codiscuss admin entry start\|stop`、`entry join <接入码>`、`entry open\|close relay\|tunnel`、`entry tunnel <域名>`、`entry tunnel reconnect` |
-| 托管账号生命周期 | `codiscuss admin account list`、`account add <名>`、`account start\|stop\|disable\|enable\|remove\|password <名>`、`account isolate\|protect <名>` |
+| 托管账号生命周期 | `codiscuss admin account list`、`account add <名>`、`account start\|stop\|disable\|enable\|remove\|password <名>`、`account isolate\|protect <名>`、`shell <名>` |
 | 登录、密钥、技能与提示词 | `codiscuss admin login status <对象>`、`key add <对象> --base-url … --key …`、`skill official`、`skill install <对象> <技能> [--source official\|library]`、`workflow install <对象>`、`workflow update <对象>`、`prompt set <对象> --file …` |
 
 注：`<对象>` 填 `owner` 代表管理员自己，填托管账号名代表对应托管账号。`account add` 中途失败时，解决问题后重跑同一命令会自动从缺少的步骤续做。

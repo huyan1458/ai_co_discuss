@@ -1,7 +1,6 @@
 <script setup>
 import { t } from './i18n.js';
 import { computed, inject } from "vue";
-import { motion } from "motion-v";
 
 const props = defineProps({ section: { type: String, required: true } });
 defineEmits(["open", "detail"]);
@@ -17,7 +16,7 @@ const EXECUTION_LABELS = { dispatched: t('唤醒中'), started: t('执行中'), 
 </script>
 
 <template>
-  <motion.section class="merged-section" :class="{ 'access-page': props.section === 'access', 'host-page': props.section === 'host' }" :aria-label="props.section === 'host' ? t('当前讨论') : t('接入')" :initial="{ opacity: 0, y: 5 }" :animate="{ opacity: 1, y: 0 }" :transition="{ duration: 0.16 }">
+  <section class="merged-section topic-panel" :class="{ 'access-page': props.section === 'access', 'host-page': props.section === 'host' }" :aria-label="props.section === 'host' ? t('当前讨论') : t('接入')">
     <template v-if="props.section === 'host'">
       <div class="page-heading"><div><span class="eyebrow">{{ t('讨论进程') }}</span><h2>{{ t('当前讨论') }}</h2><p>{{ t('当前由 {value1} 主持，围绕具体问题组织下一轮发言。', { value1: bridge.display_name(room.host) }) }}</p></div><UButton icon="i-lucide-pencil" :label="t('编辑议题')" variant="outline" color="neutral" class="channel-surface-button" @click="$emit('open', 'edit')" /></div>
       <div class="topic-brief"><div><h3>{{ t('讨论目标') }}</h3><p>{{ room.session?.goal || room.goal || t('待主持人根据用户原文补全') }}</p></div><div><h3>{{ t('当前焦点') }}</h3><p>{{ room.focus || t('尚未设置当前焦点') }}</p></div></div>
@@ -47,10 +46,18 @@ const EXECUTION_LABELS = { dispatched: t('唤醒中'), started: t('执行中'), 
       <p v-else-if="!paused" class="fine-print">{{ t('讨论正在运行；需要修正连接时，先在进度看板暂停。') }}</p>
       <p v-else class="fine-print">{{ t('本机服务未连接，启动后可读取配置。') }}</p>
     </template>
-  </motion.section>
+  </section>
 </template>
 
 <style scoped>
+.topic-panel { animation: topic-panel-enter .16s ease-out; }
+@keyframes topic-panel-enter {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: none; }
+}
+.topic-panel.host-page :is(.topic-brief p, .turn-question) { line-height: 24px; }
+:is(.access-section-title h3, .access-repair-heading h3, .access-steps h4, .host-progress) { line-height: 20px; }
+:is(.access-limit-summary, .access-failure summary) { line-height: 17px; }
 .access-page { color: var(--ui-text); }
 .access-heading { align-items: flex-start; }
 .access-heading > span { margin-top: 2px; white-space: nowrap; }
@@ -63,12 +70,12 @@ const EXECUTION_LABELS = { dispatched: t('唤醒中'), started: t('执行中'), 
 .access-repair-heading h3 { margin: 0; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }
 .access-repair-heading > button { flex-shrink: 0; }
 .access-repair-description { display: grid; gap: 6px; }
-.access-repair-description > p { margin: 0; font-size: 12px; line-height: 1.8; }
-.access-repair-description > .fine-print { font-size: 11px; }
+.access-repair-description > p { margin: 0; font-size: 12px; line-height: 22px; }
+.access-repair-description > .fine-print { font-size: 11px; line-height: 20px; }
 .access-repair-fields { display: grid; gap: 16px; padding-top: 16px; border-top: 1px solid var(--ui-border-muted); }
 .access-repair-fields > button { justify-self: start; }
 .access-repair > .fine-print, .access-repair-fields > .fine-print { margin: 0; }
-.access-host-entry { margin: 16px 0 22px; color: var(--ui-text-muted); font-size: 12px; line-height: 1.8; }
+.access-host-entry { margin: 16px 0 22px; color: var(--ui-text-muted); font-size: 12px; line-height: 22px; }
 .access-host-entry code { padding: 2px 5px; border-radius: 4px; background: var(--ui-bg-elevated); color: var(--ui-text); font-size: 11px; white-space: nowrap; }
 .access-steps { list-style: none; margin: 0; padding: 0; }
 .access-steps > li { display: flex; align-items: flex-start; gap: 14px; padding: 20px 0; }
@@ -76,7 +83,7 @@ const EXECUTION_LABELS = { dispatched: t('唤醒中'), started: t('执行中'), 
 .access-steps > li > div { flex: 1; min-width: 0; }
 .access-step-number { display: grid; place-items: center; flex-shrink: 0; width: 24px; height: 24px; border: 1px solid var(--ui-border); border-radius: 50%; color: var(--ui-text-muted); font-size: 12px; }
 .access-steps h4 { margin: 1px 0 6px; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 500; }
-.access-steps p, .access-disclosure-body > p { margin: 0; color: var(--ui-text-muted); font-size: 12px; line-height: 1.8; }
+.access-steps p, .access-disclosure-body > p { margin: 0; color: var(--ui-text-muted); font-size: 12px; line-height: 22px; }
 .access-steps > li > button { flex-shrink: 0; margin-top: 2px; }
 .access-command { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding: 5px 7px 5px 13px; border: 1px solid var(--ui-border); border-radius: 6px; background: var(--ui-bg-muted); }
 .access-command code { flex: 1; min-width: 0; font-size: 12px; color: var(--ui-text); overflow-wrap: anywhere; }
@@ -105,9 +112,9 @@ const EXECUTION_LABELS = { dispatched: t('唤醒中'), started: t('执行中'), 
 /* The progress of a discussion reads as one line; the rail's board carries the live detail. */
 .host-progress { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 12px 16px; border: 1px solid var(--ui-border-muted); border-radius: 10px; font-size: 13px; }
 .host-progress > span { color: var(--ui-text-muted); }
-.host-progress > p { flex: 1; min-width: 200px; margin: 0; color: var(--ui-text); line-height: 1.7; }
+.host-progress > p { flex: 1; min-width: 200px; margin: 0; color: var(--ui-text); line-height: 22px; }
 .host-last-turn { display: flex; flex-wrap: wrap; gap: 10px; color: var(--ui-text-muted); font-size: 12px; }
-.access-failure p { margin-top: 8px; color: var(--ui-text-muted); font-size: 12px; overflow-wrap: anywhere; line-height: 1.7; }
+.access-failure p { margin-top: 8px; color: var(--ui-text-muted); font-size: 12px; overflow-wrap: anywhere; line-height: 20px; }
 @media (max-width: 640px) {
   .access-page .access-repair button { min-height: 44px; }
   .access-workspace .form-two-columns { grid-template-columns: 1fr; }

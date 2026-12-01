@@ -88,7 +88,13 @@ onMounted(reload);
       </template>
       <button v-else type="button" class="cloud-shares-button" @click="copy(made.url)">{{ t("复制") }}</button>
     </p>
-    <p v-if="loading && shares === null" class="cloud-shares-empty">{{ t("正在读取分享链接…") }}</p>
+    <ul v-if="loading && shares === null" class="cloud-shares-list" :aria-label="t('正在读取分享链接…')" aria-busy="true">
+      <li class="min-h-6" aria-hidden="true">
+        <USkeleton class="h-3 w-8" />
+        <small><USkeleton class="h-3 w-24 max-w-full" /></small>
+        <USkeleton class="h-6 w-12" />
+      </li>
+    </ul>
     <p v-else-if="shares && !shares.length" class="cloud-shares-empty">{{ t("还没有分享链接。拿到链接的人不用登录就能下载这个文件，到期或撤销后失效。") }}</p>
     <ul v-else-if="shares" class="cloud-shares-list">
       <li v-for="share in shares" :key="share.id">

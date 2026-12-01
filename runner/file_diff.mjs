@@ -13,8 +13,10 @@ const MAX_DIFF_BYTES = 1024 * 1024;
 const MAX_PATCH_LINES = 400;
 const MAX_TOTAL_PATCH_CHARS = 400 * 1024;
 const MAX_FILES = 200;
-// Above this many differing lines the middle of a file is shown as replaced whole rather than aligned line by line.
-const MAX_EDIT_DISTANCE = 4000;
+// Keep the Myers trace under 8 MiB. Above this edit distance report only replacement counts.
+const MAX_EDIT_DISTANCE = 1400;
+const GIT_BLOB_BATCH_SIZE = 8;
+const DIFF_FILE_BATCH_SIZE = 16;
 const CONTEXT_LINES = 3;
 const GIT_TIMEOUT_MS = 15_000;
 
@@ -51,34 +53,78 @@ function committed(directory, path) {
   return result.stdout.includes(0) ? { skipped: 'binary' } : { text: result.stdout.toString('utf8') };
 }
 
+/** Batch the HEAD object lookups, then read only blobs of a known, bounded size. */
+function committed_files(directory, paths) {
+  const result = new Map();
+  const normal = paths.filter(path => !/[\r\n]/.test(path));
+  for (const path of paths) if (/[\r\n]/.test(path)) result.set(path, committed(directory, path));
+  if (!normal.length) return result;
+  const refs = normal.map(path => `HEAD:./${path}`).join('\n') + '\n';
+  const options = { windowsHide: true, timeout: GIT_TIMEOUT_MS };
+  const checked = spawnSync('git', ['-C', directory, 'cat-file', '--batch-check'], { ...options, input: refs });
+  if (checked.status !== 0) return result;
+  const blobs = [];
+  checked.stdout.toString('utf8').split('\n').forEach((line, index) => {
+    const info = /^([a-f0-9]+) blob (\d+)$/.exec(line.trimEnd());
+    if (!info) return;
+    const path = normal[index], size = Number(info[2]);
+    if (size > MAX_DIFF_BYTES) result.set(path, { skipped: 'large' });
+    else blobs.push({ path, oid: info[1], size });
+  });
+  for (let index = 0; index < blobs.length; index += GIT_BLOB_BATCH_SIZE) {
+    read_blob_batch(directory, blobs.slice(index, index + GIT_BLOB_BATCH_SIZE), options, result);
+  }
+  return result;
+}
+
+/** Decode each batch by byte length; text may itself contain newlines and binary bytes. */
+function read_blob_batch(directory, blobs, options, result) {
+  const { status, stdout } = spawnSync('git', ['-C', directory, 'cat-file', '--batch'], {
+    ...options, input: blobs.map(blob => blob.oid).join('\n') + '\n',
+    maxBuffer: GIT_BLOB_BATCH_SIZE * (MAX_DIFF_BYTES + 128),
+  });
+  if (status !== 0) return;
+  let cursor = 0;
+  for (const { path, oid, size } of blobs) {
+    const header = stdout.indexOf(10, cursor);
+    if (header < 0 || stdout.toString('ascii', cursor, header) !== `${oid} blob ${size}`) return;
+    const end = header + 1 + size;
+    if (stdout[end] !== 10) return;
+    const bytes = stdout.subarray(header + 1, end);
+    result.set(path, bytes.includes(0) ? { skipped: 'binary' } : { text: bytes.toString('utf8') });
+    cursor = end + 1;
+  }
+}
+
 const lines_of = (text) => (text ? text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n') : []);
 
 /** Myers' shortest edit script between two line arrays, as ['=', '-', '+', line] steps; null once it grows too long. */
 function edit_script(a, b) {
   const n = a.length, m = b.length, max = Math.min(n + m, MAX_EDIT_DISTANCE);
+  if (Math.abs(n - m) > max) return null;
   const offset = max + 1;
-  let v = new Int32Array(2 * max + 3);
+  const v = new Int32Array(2 * max + 3);
   const trace = [];
   for (let d = 0; d <= max; d++) {
-    trace.push(v.slice());
+    trace.push(v.slice(offset - d, offset + d + 1));
     for (let k = -d; k <= d; k += 2) {
       let x = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? v[offset + k + 1] : v[offset + k - 1] + 1;
       let y = x - k;
       while (x < n && y < m && a[x] === b[y]) { x++; y++; }
       v[offset + k] = x;
-      if (x >= n && y >= m) return backtrack(trace, a, b, offset, d);
+      if (x >= n && y >= m) return backtrack(trace, a, b, d);
     }
   }
   return null;
 }
 
-function backtrack(trace, a, b, offset, last) {
+function backtrack(trace, a, b, last) {
   const steps = [];
   let x = a.length, y = b.length;
   for (let d = last; d >= 0; d--) {
     const v = trace[d], k = x - y;
-    const previous = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? k + 1 : k - 1;
-    const px = d === 0 ? 0 : v[offset + previous], py = d === 0 ? 0 : px - previous;
+    const previous = k === -d || (k !== d && v[d + k - 1] < v[d + k + 1]) ? k + 1 : k - 1;
+    const px = d === 0 ? 0 : v[d + previous], py = d === 0 ? 0 : px - previous;
     while (x > px && y > py) { steps.push(['=', a[x - 1]]); x--; y--; }
     if (d > 0) steps.push(x === px ? ['+', b[y - 1]] : ['-', a[x - 1]]);
     if (d > 0) { x = px; y = py; }
@@ -86,7 +132,7 @@ function backtrack(trace, a, b, offset, last) {
   return steps.reverse();
 }
 
-/** The steps from one text to the other: common ends kept, the middle aligned, or replaced whole when too different. */
+/** Align the changed middle, or return only its replacement counts when alignment exceeds the budget. */
 function steps_between(before, after) {
   const a = lines_of(before), b = lines_of(after);
   let start = 0;
@@ -94,9 +140,12 @@ function steps_between(before, after) {
   let end = 0;
   while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
   const middle_a = a.slice(start, a.length - end), middle_b = b.slice(start, b.length - end);
-  const middle = edit_script(middle_a, middle_b)
-    || [...middle_a.map(line => ['-', line]), ...middle_b.map(line => ['+', line])];
-  return [...a.slice(0, start).map(line => ['=', line]), ...middle, ...a.slice(a.length - end).map(line => ['=', line])];
+  const middle = edit_script(middle_a, middle_b);
+  if (!middle) return { added: middle_b.length, removed: middle_a.length, patch: '', truncated: true };
+  if (!middle.length) return { added: 0, removed: 0, patch: '', truncated: false };
+  const steps = [...a.slice(0, start).map(line => ['=', line]), ...middle, ...a.slice(a.length - end).map(line => ['=', line])];
+  return { added: middle.filter(step => step[0] === '+').length, removed: middle.filter(step => step[0] === '-').length,
+    ...patch_of(steps) };
 }
 
 /** Unified-diff hunks with a few lines of context, cut at MAX_PATCH_LINES. */
@@ -123,7 +172,7 @@ function patch_of(steps) {
     const body = [];
     for (let at = from; at < to; at++) {
       const [kind, text] = steps[at];
-      body.push(`${kind === '=' ? ' ' : kind}${text}`);
+      if (lines.length + body.length < MAX_PATCH_LINES) body.push(`${kind === '=' ? ' ' : kind}${text}`);
       if (kind !== '+') old_count++;
       if (kind !== '-') new_count++;
     }
@@ -147,17 +196,29 @@ function patch_of(steps) {
 export function file_diffs(directory, paths, base = new Map()) {
   const results = [];
   let total = 0;
-  for (const path of paths.slice(0, MAX_FILES)) {
-    const before = base.has(path) ? base.get(path) : committed(directory, path);
-    const after = read_text(join(directory, path));
-    const skipped = before.skipped || after.skipped;
-    if (skipped) { results.push({ path, skipped }); continue; }
-    const steps = steps_between(before.text || '', after.text || '');
-    const added = steps.filter(step => step[0] === '+').length, removed = steps.filter(step => step[0] === '-').length;
-    let { patch, truncated } = patch_of(steps);
-    if (total + patch.length > MAX_TOTAL_PATCH_CHARS) { patch = ''; truncated = true; }
-    total += patch.length;
-    results.push({ path, added, removed, patch, truncated, ...(before.missing ? { created: true } : {}), ...(after.missing ? { deleted: true } : {}) });
+  for (const result of diff_batches(directory, paths.slice(0, MAX_FILES), base)) {
+    if (result.patch && total + result.patch.length > MAX_TOTAL_PATCH_CHARS) {
+      result.patch = '';
+      result.truncated = true;
+    }
+    total += result.patch?.length || 0;
+    results.push(result);
   }
   return results;
+}
+
+/** Keep only one batch of committed text in memory at a time. */
+function* diff_batches(directory, paths, base) {
+  for (let index = 0; index < paths.length; index += DIFF_FILE_BATCH_SIZE) {
+    const batch = paths.slice(index, index + DIFF_FILE_BATCH_SIZE);
+    const from_git = committed_files(directory, batch.filter(path => !base.has(path)));
+    for (const path of batch) {
+      const before = base.get(path) ?? from_git.get(path) ?? { missing: true };
+      const after = read_text(join(directory, path));
+      const skipped = before.skipped || after.skipped;
+      if (skipped) yield { path, skipped };
+      else yield { path, ...steps_between(before.text || '', after.text || ''),
+        ...(before.missing ? { created: true } : {}), ...(after.missing ? { deleted: true } : {}) };
+    }
+  }
 }

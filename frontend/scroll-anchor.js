@@ -10,9 +10,27 @@ function in_flow(item) {
   return !DETACHED_POSITIONS.has(style.position) && style.display !== "inline";
 }
 
+/** Pick a child crossing the line, or the nearest below it, without assuming DOM order is visual order. */
+function child_in_layout(items, top) {
+  let nearest = null, nearest_top = Infinity;
+  for (const item of items) {
+    if (!in_flow(item)) continue;
+    const rect = item.getBoundingClientRect();
+    if (rect.bottom <= top) continue;
+    if (rect.top <= top) return item;
+    if (rect.top < nearest_top) { nearest = item; nearest_top = rect.top; }
+  }
+  return nearest;
+}
+
 /** The first in-flow child of `parent` that reaches below `top`, or null. */
 function child_at(parent, top) {
   const items = parent.children;
+  if (!items.length) return null;
+  const { display, columnCount, columnWidth } = getComputedStyle(parent);
+  if (/flex|grid|table/.test(display) || columnCount !== "auto" || columnWidth !== "auto") {
+    return child_in_layout(items, top);
+  }
   // A transcript holds hundreds of cards; in-flow children stack in order, so a binary search skips those above the line.
   let low = 0, high = items.length;
   while (low < high) {
@@ -58,6 +76,7 @@ function share_of(node, top) {
  * @param {() => boolean} [options.stick_bottom] Overrides the pane's own "read to the end" detection.
  * @param {() => void} [options.after_restore] Runs after the position is restored.
  * @param {() => boolean} [options.can_write] False while the reader is scrolling: a restore then waits for `settle`.
+ * @param {() => boolean} [options.take_resize] True when the caller handled or took ownership of a resize restore.
  * @param {() => boolean} [options.ignore_scroll] True for a scroll event the page itself wrote (it calls `mark`).
  * @returns {{ stale: () => boolean, drift: () => number | null, mark: () => void, settle: () => void, disconnect: () => void }}
  *   `stale` is true between a resize and its restore, while the pane's scrollTop belongs to the old layout; `drift` is how
@@ -70,8 +89,16 @@ export function keep_reading_position(element, options = {}) {
   let size = "";
   let anchor = null;
   let restore_pending = false;
-  const measure = () => `${element.clientWidth}x${element.clientHeight}`;
+  const measure = () => {
+    const { width, height } = element.getBoundingClientRect();
+    return `${width}/${height}/${element.clientWidth}/${element.clientHeight}`;
+  };
   const stale = () => Boolean(size) && measure() !== size;
+  const live_node = () => anchor?.node && element.contains(anchor.node) && in_flow(anchor.node) ? anchor.node : null;
+  const keyed_node = () => {
+    const node = anchor?.key && element.querySelector(`[id="${CSS.escape(anchor.key.id)}"]`);
+    return node && in_flow(node) ? node : null;
+  };
 
   function record() {
     if (!element.clientHeight || stale()) return;
@@ -85,7 +112,7 @@ export function keep_reading_position(element, options = {}) {
       node, share: node ? share_of(node, top) : 0, offset: node ? node.getBoundingClientRect().top - top : 0,
       // Re-rendering can replace the node; the nearest element with an id (a message card) is found again by id.
       key: keyed && keyed !== element && element.contains(keyed)
-        ? { id: keyed.id, share: share_of(keyed, top), offset: keyed.getBoundingClientRect().top - top } : null,
+        ? { id: keyed.id, offset: keyed.getBoundingClientRect().top - top } : null,
     };
   }
 
@@ -93,23 +120,30 @@ export function keep_reading_position(element, options = {}) {
   function drift() {
     if (!anchor || !element.clientHeight || stale()) return null;
     const top = reading_top();
-    if (anchor.node?.isConnected) return anchor.node.getBoundingClientRect().top - top - anchor.offset;
-    const keyed = anchor.key && element.querySelector(`[id="${CSS.escape(anchor.key.id)}"]`);
+    const node = live_node();
+    if (node) return node.getBoundingClientRect().top - top - anchor.offset;
+    const keyed = keyed_node();
     return keyed ? keyed.getBoundingClientRect().top - top - anchor.key.offset : null;
   }
 
   function restore() {
+    if (options.take_resize?.()) { restore_pending = false; return; }
     // A resize while the reader scrolls (a phone's toolbars, the keyboard) waits: a scrollTop written into a running
     // touch scroll lands on the browser's older offset on iOS and throws the page back.
     if (!can_write()) { restore_pending = true; return; }
     restore_pending = false;
     if (options.stick_bottom ? options.stick_bottom() : anchor?.bottom) element.scrollTop = element.scrollHeight;
     else if (anchor) {
-      const keyed = anchor.key && element.querySelector(`[id="${CSS.escape(anchor.key.id)}"]`);
-      const [node, share] = anchor.node?.isConnected ? [anchor.node, anchor.share] : keyed ? [keyed, anchor.key.share] : [];
+      const node = live_node();
       if (node) {
         const rect = node.getBoundingClientRect();
-        element.scrollTop += rect.top + share * rect.height - reading_top();
+        // A block originally below the reading line keeps its gap instead of scaling that gap with its height.
+        const offset = anchor.offset > 0 ? anchor.offset : -anchor.share * rect.height;
+        element.scrollTop += rect.top - reading_top() - offset;
+      } else {
+        // A replacement card can have different content. Don't scale a missing child's location by the whole card.
+        const keyed = keyed_node();
+        if (keyed) element.scrollTop += keyed.getBoundingClientRect().top - reading_top() - anchor.key.offset;
       }
     }
     options.after_restore?.();

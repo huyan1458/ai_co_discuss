@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { cleanup_room, sweep_adapters } from './adapters/index.mjs';
+import { cleanup_room_checkpoints } from './file_checkpoint.mjs';
 import { same_session_family } from './adapters/profiles.mjs';
 import { room_directories } from './project_files.mjs';
 import { ensure_global_experts_migrated } from './experts.mjs';
@@ -41,6 +42,8 @@ const DESTRUCTION_RETRY_MS = 10 * 60_000;
 const DESTRUCTION_RETRIES_FILE = 'destruction-retries.json';
 const DESTRUCTION_RETRY_DAYS = 7;
 const POLL_MS = 2000;
+const ERROR_RETRY_MAX_MS = 60_000;
+const FILE_CONTENT_CHECK_MS = 60_000;
 // The service loop only checks which rooms are due; each room keeps its own interval, so a short loop costs no site requests.
 const LOOP_MS = 500;
 const STATUS_HEARTBEAT_MS = 30_000;
@@ -87,6 +90,12 @@ export const CONNECTION_FIELDS = ['executable', 'ipc_directory'];
 export function configuration_snapshot(path) {
   const content = readFileSync(path, 'utf8');
   return { config: JSON.parse(content), version: createHash('sha256').update(content).digest('hex') };
+}
+
+/** Compare atomically replaced JSON files without opening or parsing them. */
+function file_stamp(path) {
+  const info = statSync(path, { bigint: true, throwIfNoEntry: false });
+  return info ? `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}:${info.size}` : null;
 }
 
 /** Private per-user directory holding the registry, lock, status and log; moves the legacy AppData location once. */
@@ -346,8 +355,8 @@ class RoomWorker {
   }
   /** Open lazily so a busy lock or broken file is retried instead of stopping the service. */
   open() {
-    const snapshot = configuration_snapshot(this.path);
-    const config = validate_config(snapshot.config, dirname(this.path));
+    const snapshot = this.read_control();
+    const config = { ...snapshot.config };
     config.draft_directory = service_drafts(this.home, config.directory);
     const release = acquire_lock(config.directory);
     try { this.store = new DiscussionStore(config.directory); }
@@ -384,10 +393,27 @@ class RoomWorker {
     }
     Object.assign(this.state, { site: config.site, room: config.room, config_version: snapshot.version });
   }
+  /** Cache the validated file independently of whether its settings can be adopted yet. */
+  read_control() {
+    const stamp = this.checked_config_stamp = file_stamp(this.path);
+    const now = Date.now();
+    if (this.control?.stamp === stamp && now - this.control.checked_at < FILE_CONTENT_CHECK_MS) return this.control;
+    const snapshot = configuration_snapshot(this.path);
+    const config = this.control?.stamp === stamp && this.control.version === snapshot.version
+      ? this.control.config : validate_config(snapshot.config, dirname(this.path));
+    this.control = { stamp, checked_at: now, version: snapshot.version, config };
+    return this.control;
+  }
+  /** During error backoff, a file change should wake this room without waiting for the deadline. */
+  config_changed() {
+    try { return file_stamp(this.path) !== this.checked_config_stamp; }
+    catch { return false; } // Report stat errors in the room tick, not the service loop.
+  }
   /** Reload connection paths and credentials while retaining the exact conversation context. */
   async refresh_control() {
-    const snapshot = configuration_snapshot(this.path);
-    const updated = validate_config(snapshot.config, dirname(this.path));
+    const snapshot = this.read_control();
+    if (snapshot.version === this.state.config_version && !this.runner.config_dirty) return;
+    const updated = snapshot.config;
     if (updated.site !== this.config.site || updated.room !== this.config.room || updated.directory !== this.config.directory) {
       throw new Error('已登记配置的房间或数据目录发生变化，请移除原登记后重新接入');
     }
@@ -438,7 +464,7 @@ class RoomWorker {
     const previous_status = this.state.status;
     try {
       if (!this.runner) this.open();
-      await this.refresh_control();
+      else await this.refresh_control();
       const result = await this.runner.tick(options);
       if (this.config.steward || this.config.steward_private) await with_channel_locale(this.home, () => this.flush_moss_replies());
       if (this.config.moss_window) {
@@ -540,12 +566,11 @@ export class DiscussionService {
    */
   async tick({ wait = true } = {}) {
     this.retry_destructions().catch(error => this.log(`销毁重试失败：${error.message}`));
-    const configs = read_registry(this.home);
-    const registered = new Set(configs);
+    const registered = this.registered_paths();
     for (const [path, worker] of this.workers) {
       if (!registered.has(path)) { await worker.busy; await worker.close(true); this.workers.delete(path); }
     }
-    for (const path of configs) {
+    for (const path of registered) {
       if (this.cleaning.has(path)) continue;
       if (!this.workers.has(path)) {
         const worker = new RoomWorker(path, this.create_runner, this.log, this.home);
@@ -555,6 +580,10 @@ export class DiscussionService {
       const worker = this.workers.get(path);
       const pending = this.bulk_wakes.get(worker.state.site)?.pending;
       if (!worker.idle) pending?.delete(path);
+      if (!worker.busy && worker.state.status === 'error' && worker.config_changed()) {
+        this.start(path, worker);
+        continue;
+      }
       const due = !this.stream_live(worker.state.site) && worker.fallback_at !== undefined
         ? worker.fallback_at : worker.next_at ?? 0;
       if (worker.busy || pending?.has(path) || (!wait && Date.now() < due)) continue;
@@ -568,6 +597,17 @@ export class DiscussionService {
     if (wait) await Promise.all([...this.workers.values()].map(worker => worker.busy));
     this.write_status();
   }
+  /** Refresh the registry only when its on-disk file changes. */
+  registered_paths() {
+    const path = join(this.home, 'rooms.json');
+    const stamp = file_stamp(path);
+    const now = Date.now();
+    if (this.registry?.stamp === stamp && now - this.registry.checked_at < FILE_CONTENT_CHECK_MS) return this.registry.paths;
+    const content = stamp === null ? '{}' : readFileSync(path, 'utf8');
+    const paths = this.registry?.content === content ? this.registry.paths : new Set(JSON.parse(content).configs || []);
+    this.registry = { stamp, checked_at: now, content, paths };
+    return this.registry.paths;
+  }
   /** A silent or disconnected stream no longer justifies extending the idle safety interval. */
   stream_live(site) {
     const heard_at = this.streams.get(site)?.heard_at;
@@ -579,6 +619,12 @@ export class DiscussionService {
     const local = !site || LOOPBACK.has(new URL(site).hostname);
     const now = Date.now();
     worker.fallback_at = undefined;
+    if (worker.state.status === 'error') {
+      worker.error_delay = Math.min(worker.error_delay ? worker.error_delay * 2 : POLL_MS, ERROR_RETRY_MAX_MS);
+      worker.next_at = now + worker.error_delay;
+      return;
+    }
+    worker.error_delay = 0;
     if (worker.idle && local && room && this.stream_live(site)) {
       const offset = createHash('sha256').update(room).digest().readUInt32BE() / 2 ** 32;
       worker.next_at = now + IDLE_LOCAL_MIN_MS + Math.floor(offset * IDLE_LOCAL_SPREAD_MS);
@@ -599,6 +645,7 @@ export class DiscussionService {
   /** Start one room's tick; a room asked again while busy ticks once more right after. */
   start(path, worker, options) {
     if (this.closed) return;
+    if (!options) worker.error_delay = 0;
     if (worker.busy) { worker.woken = true; return; }
     // Nothing awaits this tick, so its failure is logged here instead of crashing the service.
     worker.busy = this.tick_worker(path, worker, options).catch(error => this.log(`${worker.state.room || path}: 检查失败：${error.message}`))
@@ -635,7 +682,7 @@ export class DiscussionService {
           // Without an answer (no such route, or the site failing) the rooms fall back to the regular interval at once,
           // instead of waiting out the safety interval for a revision that may not come.
           if (!response.ok) {
-            if (watch.supported) for (const [, worker] of entries) worker.next_at = 0;
+            if (watch.supported) for (const [, worker] of entries) if (worker.state.status !== 'error') worker.next_at = 0;
             watch.supported = false;
             return;
           }
@@ -864,7 +911,7 @@ export class DiscussionService {
     }
     try { unregister_room(this.home, path); } catch { /* Already removed by another command. */ }
     // Its runtime, task files and answer drafts serve no one now; a file still held is left to the periodic sweep.
-    try { remove_room_files(this.home, path, directory); } catch (error) { this.log(`${worker.state.room || path}: 本机文件未能删除，稍后清理：${error.message}`); }
+    try { remove_room_files(this.home, path, directory, worker.state.room); } catch (error) { this.log(`${worker.state.room || path}: 本机文件未能删除，稍后清理：${error.message}`); }
     const folder = dirname(resolve(path));
     const draft_dirs = [directory, folder, join(folder, 'runtime')].filter(Boolean).map(dir => service_drafts(this.home, dir));
     const leftover = (dirname(folder) === resolve(this.home, 'launches') && existsSync(folder)) || draft_dirs.some(existsSync);
@@ -1114,12 +1161,13 @@ function remove_tree(target) {
 }
 
 /** Delete one room's local files: its adapter state, answer drafts, and its launch folder when created under launches/. */
-export function remove_room_files(home, config_path, data_directory) {
+export function remove_room_files(home, config_path, data_directory, room_id) {
   const folder = dirname(resolve(config_path));
   const directories = [...new Set([data_directory, folder, join(folder, 'runtime')].filter(Boolean).map(dir => resolve(dir)))];
   let first_error = null;
   const attempt = (fn) => { try { fn(); } catch (error) { if (!first_error) first_error = error; } };
   for (const directory of directories) {
+    if (room_id) attempt(() => cleanup_room_checkpoints(join(directory, 'checkpoints'), room_id));
     attempt(() => cleanup_room(directory));
     attempt(() => remove_tree(service_drafts(home, directory)));
   }

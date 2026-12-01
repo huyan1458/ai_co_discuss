@@ -156,7 +156,7 @@ async function act(action, message) {
   <section class="channel-reading-setting">
     <UCollapsible v-model:open="open">
       <button type="button" class="weixin-header" :aria-expanded="open">
-        <h3>{{ t('通知') }}</h3><small>{{ t('有事等你处理时提醒你') }}</small><span :class="{ 'is-ready': channels.some(item => item.enabled && item.ready) || (!channels.length && status?.context_ready) }">{{ summary }}</span><UIcon :name="open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" />
+        <h3>{{ t('通知') }}</h3><small>{{ t('有事等你处理时提醒你') }}</small><span :class="{ 'is-ready': channels.some(item => item.enabled && item.ready) || (!channels.length && status?.context_ready) }"><template v-if="status || unavailable">{{ summary }}</template><template v-else><span class="sr-only">{{ summary }}</span><USkeleton class="inline-block h-3 w-16 align-middle" aria-hidden="true" /></template></span><UIcon :name="open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" />
       </button>
       <template #content>
         <div class="weixin-settings">
@@ -197,7 +197,13 @@ async function act(action, message) {
                       </template>
                     </div>
                   </template>
-                  <p v-else class="fine-print">{{ t('读取中…') }}</p>
+                  <div v-else class="grid gap-1" :aria-label="t('读取中…')" aria-busy="true">
+                    <div class="grid gap-1" aria-hidden="true">
+                      <USkeleton class="h-3 w-full" />
+                      <USkeleton class="h-3 w-2/3" />
+                    </div>
+                    <div class="weixin-actions" aria-hidden="true"><USkeleton class="h-6 w-20" /></div>
+                  </div>
                 </template>
                 <BotChannelSettings v-else :channel="item" :bridge="bridge" embedded @update="update_bot" />
               </div>

@@ -20,7 +20,24 @@ TASK_LIMIT = 80
 
 ROOMS = "JOIN room_directory d ON d.room_id={0}.room_id AND d.system_kind='' AND d.archived=0"
 # The owner wrote in the room after `{0}`: whatever was waiting there before has been looked at.
-MOVED_ON = "EXISTS(SELECT 1 FROM messages later WHERE later.room_id={1} AND later.source='user' AND later.id>{0})"
+ROUND_WAITS_SQL = f"""
+    SELECT c.room_id, anchor.id AS message_id, COALESCE(h.asked_rounds,0) AS rounds,
+        unixepoch(anchor.created_at) AS since
+    FROM free_chains c
+    LEFT JOIN free_chain_holds h ON h.room_id=c.room_id AND h.chain_id=c.chain_id
+    JOIN messages anchor ON anchor.room_id=c.room_id AND anchor.id=
+        CASE WHEN COALESCE(h.message_id,0)>0 THEN h.message_id ELSE COALESCE(
+            (SELECT MAX(w.message_id) FROM free_host_wakes w WHERE w.room_id=c.room_id
+                AND w.chain_id=c.chain_id AND w.key LIKE 'checkin:idle:%'), c.chain_id) END
+    WHERE c.reason='budget' AND unixepoch(anchor.created_at)>=:now-{STALE_WAIT}
+        AND NOT EXISTS(SELECT 1 FROM message_withdrawals w WHERE w.message_id=anchor.id)
+        AND NOT EXISTS(SELECT 1 FROM dispatch_withdrawals w WHERE w.message_id=anchor.id)
+        AND NOT EXISTS(SELECT 1 FROM messages later WHERE later.room_id=c.room_id AND later.author='用户'
+            AND later.source NOT IN ('system','notice')
+            AND NOT EXISTS(SELECT 1 FROM message_relays relay WHERE relay.message_id=later.id)
+            AND NOT EXISTS(SELECT 1 FROM guest_message_sources guest WHERE guest.message_id=later.id)
+            AND later.id>c.chain_id AND later.id>anchor.id)
+"""
 FIRST_MESSAGE = "(SELECT min(q.message_id) FROM member_requests q WHERE q.execution_id=e.id)"
 
 EXECUTION = f"""SELECT e.id,e.room_id,e.member_id,e.created_at,e.finished_at,e.status,e.result,e.paused_at,e.model,e.effort,
@@ -82,18 +99,15 @@ def waiting_for_owner(connection, now):
                  WHERE g.status='active' AND g.phase='pending'""")]
     items += [{"kind": "question", "room_id": r["room_id"], "since": r["waiting_since"], "message_id": r["message_id"] or None,
                "member": r["asker"]}
-              for r in connection.execute(f"""SELECT q.* FROM room_questions q {ROOMS.format('q')} WHERE q.status='waiting_user'""")]
+              for r in connection.execute(f"""SELECT q.* FROM room_questions q {ROOMS.format('q')}
+                  WHERE q.status='waiting_user' AND (q.expires_at=0 OR q.expires_at>?)""", (now,))]
     items += [{"kind": "awaiting", "room_id": row["room_id"], "since": row["created_at"],
                "message_id": row["message_id"], "member": row["label"]}
               for row in connection.execute(f"""SELECT w.room_id,w.created_at,w.message_id,coalesce(l.label,m.name) AS label
                   FROM room_waits w {ROOMS.format('w')} JOIN room_members m ON m.id=w.member_id
                   LEFT JOIN member_labels l ON l.room_id=w.room_id AND l.name=m.name WHERE w.ended_at=0""")]
-    items += [{"kind": "rounds", "room_id": r["room_id"], "since": r["since"], "message_id": r["message_id"] or r["chain_id"],
-               "rounds": r["asked_rounds"]}
-              for r in connection.execute(f"""SELECT h.*,CAST(strftime('%s',m.created_at) AS INTEGER) AS since
-                  FROM free_chain_holds h {ROOMS.format('h')} JOIN messages m ON m.id=max(h.message_id,h.chain_id)
-                  WHERE (h.message_id>0 OR h.asked_rounds>0) AND CAST(strftime('%s',m.created_at) AS INTEGER)>=?
-                    AND NOT {MOVED_ON.format('max(h.message_id,h.chain_id)', 'h.room_id')}""", (now - STALE_WAIT,))]
+    items += [{"kind": "rounds", **dict(r)} for r in connection.execute(
+        f"SELECT w.* FROM ({ROUND_WAITS_SQL}) w {ROOMS.format('w')}", {"now": now})]
     return sorted(merged(items), key=lambda item: (item["since"] is None, item["since"] or 0))
 
 

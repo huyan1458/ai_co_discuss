@@ -25,6 +25,17 @@ export const HOST_ACTION_ITEMS = {
 const ITEM_LABELS = { execution: '处理执行问题', member_config: '调整成员配置', project_access: '改项目权限', roster: '管理成员名单',
   pacing: '推进方式', workflows: '工作流', create_rooms: '新建房间' };
 
+export const HOST_MODEL_FIELDS = ['model', 'effort', 'service_tier'];
+const HOST_CONFIG_FIELDS = [...HOST_MODEL_FIELDS, 'adapter', 'label', 'description'];
+
+/** Resolve the grants for the actual fields of a compound member edit. */
+export function host_configure_items(options) {
+  return [
+    ...(HOST_CONFIG_FIELDS.some(key => options[key] !== undefined) ? ['member_config'] : []),
+    ...(options.access !== undefined ? ['project_access'] : []),
+  ];
+}
+
 /**
  * The permissions a stored value means, with unknown items dropped and the limit at least 1 (0 stays: no limit).
  * @param {object} [value] A stored `host_permissions`.
@@ -90,6 +101,7 @@ export function guest_state_of(result) {
 export function guest_withheld(action, options = {}) {
   if (['access', 'adapter', 'invite', 'back', 'room-post', 'create-room', 'workflow-adopt', 'workflow-promote'].includes(action)) return true;
   if (action === 'model') return !options.list;
+  if (action === 'configure') return [...HOST_MODEL_FIELDS, 'adapter', 'access'].some(key => options[key] !== undefined);
   if (action === 'checkin') return !options.off;
   if (action === 'discussion' || action === 'goal') return ['start', 'resume'].includes(options.do);
   return false;

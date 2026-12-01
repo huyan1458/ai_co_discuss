@@ -4,6 +4,7 @@
  * member whose session was restored on this machine. It cannot be closed until the import ends.
  */
 import { computed, inject } from "vue";
+import LoadingOrb from "./LoadingOrb.vue";
 import { t } from './i18n.js';
 
 const open = defineModel("open", { type: Boolean, default: false });
@@ -27,7 +28,7 @@ const description = computed(() => {
   <UModal :content="{ onInteractOutside: (event) => event.preventDefault() }" v-model:open="open" :title="t('导入房间')" :description="description" :dismissible="progress.done" :close="progress.done"
     :ui="{ content: 'glass-panel studio-modal channel-folder-modal channel-import-modal', body: 'dialog-body' }">
     <template #body>
-      <p v-if="!progress.done && !progress.rooms.length" class="channel-import-reading">{{ t('正在读取备份文件…') }}</p>
+      <LoadingOrb v-if="!progress.done && !progress.rooms.length" class="channel-import-reading" state="working" :size="64" :label="t('正在读取备份文件…')" />
       <ul class="channel-import-list" aria-live="polite">
         <li v-for="(room, index) in progress.rooms" :key="index" class="channel-import-room" :class="`is-${room.status}`">
           <div class="channel-import-head">

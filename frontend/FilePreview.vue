@@ -1,5 +1,5 @@
 <script setup>
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { speech_switches, take_speech_switches, use_read_aloud } from "./read-aloud.js";
 import ExcerptEditCard from "./ExcerptEditCard.vue";
 import MediaViewer from "./MediaViewer.vue";
@@ -15,6 +15,7 @@ import { t } from './i18n.js';
 import { bind_tree_preview, multi_page_notice, open_deploy, open_tree_preview_tab, sites_state } from "./sites.js";
 import { expiry_of } from "./cloud-drive.js";
 import { transfer } from "./transfers.js";
+import { write_tab_loading } from "./tab-loading.js";
 import { INLINE_VISUAL_SANDBOX, RELAY_FRAME, relay_frame_loaded, inline_visual_document, inline_visual_theme, observe_visual_theme, open_html_preview_tab, send_visual_theme } from "./inline-visual.js";
 
 // The file preview window: several files open as tabs; it folds into a floating button that keeps every tab, its mode
@@ -88,18 +89,23 @@ const active_path = computed(() => tab.value?.path || "");
 // How a message names the open file: relative in the main project directory, in full in another one.
 const reference_path = computed(() => !tab.value?.root ? active_path.value
   : `${tab.value.directory.replace(/[\\/]+$/, "")}/${active_path.value}`);
-const preview = computed(() => tab.value?.data || null);
+const preview = computed(() => tab.value?.data || (typeof tab.value?.page?.text === "string" ? tab.value.page : null));
 const remote_multi = computed(() => tab.value?.page?.multi_file === true && !tab.value.page.tree_opening && !tab.value.page.url);
-const source = computed({ get: () => remote_multi.value || Boolean(tab.value?.source), set: (value) => { if (tab.value) tab.value.source = value; } });
+const source = computed({
+  get: () => preview.value?.text != null && (remote_multi.value || Boolean(tab.value?.source)),
+  set: (value) => { if (tab.value) tab.value.source = value; },
+});
 // A file opened from a zip names the archive and its folders, as text: they are not folders of the project.
-const preview_crumbs = computed(() => tab.value?.visual ? [{ name: t('交互式可视化'), path: "" }, { name: active_path.value, path: active_path.value }]
+const tab_name = item => item?.metadata?.stage_only ? item.metadata.name : name_of(item?.path || "");
+const preview_crumbs = computed(() => tab.value?.metadata?.stage_only ? [{ name: tab_name(tab.value), path: "" }]
+  : tab.value?.visual ? [{ name: t('交互式可视化'), path: "" }, { name: active_path.value, path: active_path.value }]
   : tab.value?.archive ? active_path.value.split("/").map((name, index, parts) => ({ name, path: parts.slice(0, index + 1).join("/") }))
   : tab.value?.attachment ? (preview_full_path.value ? [{ name: preview_full_path.value, path: "" }]
     : [{ name: t('消息附件'), path: "" }, { name: active_path.value, path: active_path.value }])
   : crumbs_of(tab.value?.directory || "", active_path.value, local_open.value));
-const preview_name = computed(() => name_of(active_path.value));
+const preview_name = computed(() => tab_name(tab.value));
 const preview_type = computed(() => file_type(preview_name.value));
-const format = computed(() => /\.(md|markdown)$/i.test(active_path.value) ? "markdown" : /\.html?$/i.test(active_path.value) ? "html"
+const format = computed(() => tab.value?.metadata?.stage_only ? "html" : /\.(md|markdown)$/i.test(active_path.value) ? "markdown" : /\.html?$/i.test(active_path.value) ? "html"
   : text_kind_of(active_path.value) || "text");
 // Word, Excel and PowerPoint files open in the Office previews (`office_kind`); a Premiere project is unpacked to its XML;
 // a zip is listed by ZipViewer.
@@ -119,13 +125,19 @@ const cues = computed(() => (format.value === "subtitle" && preview.value?.text 
 // Images, video and audio of a project open in the viewer and players instead of as text (an SVG keeps its source view).
 // A file from a zip has no other viewer, so its images and media play here too.
 const media_kind = computed(() => media_of(active_path.value));
+const image_gallery = computed(() => {
+  const group = tab.value?.gallery;
+  if (!group) return null;
+  const index = group.entries.findIndex(entry => entry.path === (tab.value.archive_entry || tab.value.path));
+  return index < 0 ? null : { group, index, count: group.entries.length };
+});
 // Images a project Markdown file names by path show as message images do: each is read through the computer by the
 // page's shared loader once it comes near, read again when the file is (`request`). An attachment has no folder, so
-// its images stay as written.
+// its relative and web images stay as written, but local file URLs are not exposed.
 const rendered = computed(() => {
   if (format.value !== "markdown" || !preview.value?.text) return "";
-  const html = window.discuss_markdown.render_markdown(preview.value.text, [], { source_lines: true });
   const item = tab.value;
+  const html = window.discuss_markdown.render_markdown(preview.value.text, [], { source_lines: true, local_file_images: Boolean(item && !item.attachment) });
   if (!item || item.attachment) return html;
   return project_markdown_images(html, item.path.split("/").slice(0, -1).join("/"), item.root || 0,
     (source) => bridge.project_media_route(item.room_id, source.root, source.path, item.request));
@@ -156,7 +168,7 @@ function deploy_preview() {
   remember_scroll();
   // The deploy dialog takes over a floating preview, but leaves the split pane mounted.
   deploying_from_preview.value = true;
-  return open_deploy(bridge, { ...metadata, room_id, file });
+  return open_deploy(bridge, { ...metadata, room_id, file, ...(metadata?.stage_only ? { stage: metadata.stage } : {}) });
 }
 // What the rendered HTML lacks: files it refers to that could not be included, or none at all for an attachment.
 const html_notice = computed(() => {
@@ -178,12 +190,14 @@ async function open_html_tab({ automatic = false } = {}) {
     if (automatic && !target) return;
     try {
       const file = { ...item.metadata, path: item.path, root: item.root ?? 0 };
-      const local = await bridge.local_page_url(item.room_id, file.path, file.root, "", file.stage?.stage_id);
+      write_tab_loading(target, { title: tab_name(item), label: t('正在打开…') });
+      const session = item.page?.frame_ready ? item.page.session : null;
+      const local = !session && !file.stage_only && await bridge.local_page_url(item.room_id, file.path, file.root, "", file.stage?.stage_id);
       if (local && target && !target.closed) {
         target.opener = null;
         target.location.replace(local);
       } else if (local) throw new Error(t('浏览器阻止了新标签页，请允许弹窗后重试'));
-      else await open_tree_preview_tab(bridge, target, item.room_id, file);
+      else await open_tree_preview_tab(bridge, target, item.room_id, file, { session });
     } catch (error) { target?.close(); bridge.notify("error", error.message); }
     return;
   }
@@ -333,6 +347,12 @@ async function download_current_file() {
   } catch (error) { bridge.notify("error", error.message); }
 }
 
+const cloud_download_item = computed(() => {
+  const file = tab.value?.attachment;
+  if (tab.value?.archive || !bridge.can_cloud_load_attachment?.(file)) return null;
+  return { label: t("通过云盘下载"), icon: "i-lucide-cloud-download", onSelect: () => bridge.download_attachment_via_cloud(file) };
+});
+
 // "转存到云盘" in the head, beside "下载" (cloud on the left, download on the right; user #16858, #19724, #19727), for both
 // message attachments and project files when the account has a cloud space. Attachment progress lives in web/app.js so it
 // is polled every second; project files use the same background copy task and transfer list as ProjectFiles.vue.
@@ -379,21 +399,10 @@ watch([active_id, () => tab.value?.request, pending_cloud_hint], ([, , pending],
   const timer = setTimeout(() => {
     if (tab.value !== item || !pending_cloud_hint.value) return;
     item.auto_cloud_attempted = true;
-    load(item, { via_cloud: true, announce_cloud: true });
+    load(item, { via_cloud: true });
   }, bridge.cloud_load_hint_ms);
   cleanup(() => clearTimeout(timer));
 }, { flush: "sync", immediate: true });
-watch(() => {
-  const item = tab.value;
-  if (!preview_visible.value || !item?.announce_cloud || item.loading || !item.loaded_via_cloud || item.error) return null;
-  if (!source.value && (media_kind.value || office_kind.value) && item.preview_status !== "ready") return null;
-  if (!source.value && format.value === "html" && can_render.value && !frame_ready.value) return null;
-  return item;
-}, item => {
-  if (!item || tab.value !== item) return;
-  item.announce_cloud = false;
-  bridge.notify("info", t('“{name}”打开较慢，已通过云盘打开', { name: item.attachment.file_name }));
-}, { flush: "post" });
 
 function load_tab_via_cloud() {
   if (!tab.value || !can_cloud_load_tab.value || tab.value.loading_cloud) return;
@@ -522,6 +531,7 @@ const desktop_more_menu = computed(() => {
       description: local_block.value || undefined, onSelect: () => open_local("reveal") },
   ]);
   const secondary = [];
+  if (cloud_download_item.value) secondary.push(cloud_download_item.value);
   if (tab.value?.media?.preview) secondary.push({ label: t("查看原图"), icon: tab.value.loading_original ? "i-lucide-loader-circle" : "i-lucide-image", disabled: tab.value.loading_original, onSelect: show_original });
   if (secondary.length) groups.push(secondary);
   return groups;
@@ -544,6 +554,7 @@ const file_menu = computed(() => {
   if (expiry.value) rest.push({ label: expiry.value.text, icon: "i-lucide-clock", disabled: true });
   if (tab.value) rest.push({ label: t("下载"), icon: "i-lucide-download", disabled: Boolean(download_block.value),
     description: download_block.value || undefined, onSelect: download_current_file });
+  if (cloud_download_item.value) rest.push(cloud_download_item.value);
   if (local_open.value) rest.push(
     { label: t("在本地打开"), icon: "i-lucide-external-link", disabled: Boolean(local_open_block.value),
       description: local_open_block.value || undefined, onSelect: () => open_local("open") },
@@ -553,7 +564,7 @@ const file_menu = computed(() => {
   if (can_edit.value) rest.push({ label: t('编辑'), icon: "i-lucide-pencil", disabled: tab.value.starting_edit, onSelect: () => start_edit() });
   if (can_read.value) rest.push(reader.state.reading ? { label: t('停止朗读'), icon: "i-lucide-square", onSelect: () => reader.stop() } : { label: t('朗读'), icon: "i-lucide-volume-2", onSelect: () => read_file() });
   if (can_open_html.value) rest.push({ label: t('在新标签页打开'), icon: "i-lucide-external-link", onSelect: () => open_html_tab() });
-  if (can_render.value) rest.push(source.value ? { label: t('预览'), icon: "i-lucide-eye", onSelect: () => { source.value = false; } } : { label: t('源码'), icon: "i-lucide-code-xml", onSelect: () => { source.value = true; } });
+  if (can_render.value && preview.value?.text != null) rest.push(source.value ? { label: t('预览'), icon: "i-lucide-eye", onSelect: () => { source.value = false; } } : { label: t('源码'), icon: "i-lucide-code-xml", onSelect: () => { source.value = true; } });
   if (rest.length) groups.push(rest);
   // Kept out of the head so it is not mistaken for the active tab's own close button.
   if (narrow.value && shown_tabs.value.length > 1) groups.push([{ label: t('关闭全部文件'), icon: "i-lucide-x", onSelect: () => close_all() }]);
@@ -570,20 +581,30 @@ function check_speech() {
 }
 
 /** Read one tab's file, discarding answers to its earlier requests; a tab already shown keeps its text meanwhile. */
-async function load(item, { via_cloud = false, announce_cloud = false } = {}) {
+async function load(item, { via_cloud = false } = {}) {
   stop_attachment_read(item);
   item.reload_cancelled_attachment = false;
   const attachment_read = item.attachment && !via_cloud ? new AbortController() : null;
   item.attachment_read = attachment_read;
   const signal = attachment_read?.signal;
   const request = (item.request || 0) + 1;
-  Object.assign(item, { refreshing_preview: !via_cloud && Boolean(item.data), loading_cloud: via_cloud, announce_cloud,
+  Object.assign(item, { refreshing_preview: !via_cloud && Boolean(item.data), loading_cloud: via_cloud,
     request, loading: true, error: "", resolved_url: "", loaded_via_cloud: false, preview_status: "" });
   if (via_cloud && item.attachment) {
     item.media = null;
     item.data = null;
   }
-  const is_project_html = !item.attachment && /\.html?$/i.test(item.path);
+  const is_project_html = !item.attachment && (item.metadata?.stage_only || /\.html?$/i.test(item.path));
+  if (is_project_html && (item.metadata?.stage_only || bridge.uses_direct_project_preview?.())) {
+    await load_page(item, request);
+    if (item.request === request) {
+      item.error = item.page ? "" : item.page_error;
+      if (item.metadata?.local_link && item.error) bridge.notify("warning", item.error);
+      item.loading = false;
+      item.loading_cloud = false;
+    }
+    return;
+  }
   if (is_project_html) item.page_error = "";
   const page_read = is_project_html ? load_page(item, request) : null;
   try {
@@ -594,7 +615,7 @@ async function load(item, { via_cloud = false, announce_cloud = false } = {}) {
         throw new Error(t('无法解压 {value1}：{value2}', { value1: item.attachment.file_name, value2: error.message }));
       });
       if (request !== item.request) return;
-      item.archive_url = item.attachment.url = URL.createObjectURL(new Blob([bytes]));
+      item.archive_url = item.attachment.url = URL.createObjectURL(archive_blob(bytes, item.path));
     }
     if (!item.archive && document_kind_of(item.path) === "zip") {
       const entries = await bridge.read_zip_directory(item.room_id, item.path, item.root ?? 0, item.attachment);
@@ -618,11 +639,18 @@ async function load(item, { via_cloud = false, announce_cloud = false } = {}) {
     const relay_fallback = via_cloud ? null : bridge.attachment_relay_fallback(item.attachment, url, { signal });
     // An Office attachment is read whole by its preview, never decoded as text.
     const binary = media_of(item.path) || document_kind_of(item.path);
+    const svg = /\.svg$/i.test(item.path);
     const result = binary ? { text: null, reason: "", size: item.attachment?.size ?? item.metadata?.size, modified_at: item.attachment?.created_at || item.metadata?.modified_at }
       : item.attachment ? await read_attachment({ ...item.attachment, url }, /\.html?$/i.test(item.path), relay_fallback) : await bridge.read_room_files(item.room_id, item.path, 0, "", item.root || 0);
     if (item.request === request) {
+      if (item.metadata?.local_link && result.kind === "directory") {
+        bridge.notify("warning", t("只能预览普通文件"));
+        close_tab(item.id);
+        return;
+      }
       const { page, ...data } = result;
       item.data = data;
+      if (svg) load_svg_source(item, request, url, relay_fallback);
       if (page) item.page = page;
     }
     // The computer inlines what a project's HTML file refers to, so it renders as it would opened on that computer;
@@ -632,11 +660,28 @@ async function load(item, { via_cloud = false, announce_cloud = false } = {}) {
     if (item.request === request && item.attachment && binary) item.media = { url, blob: false, relay_fallback, ...(pdf_range ? { range: pdf_range } : {}) };
     if (item.request === request && document_kind_of(item.path) === "prproj" && item.media) await unpack_project(item, request);
   } catch (error) {
-    if (item.request === request) item.error = error.message;
+    await page_read;
+    if (item.request === request) {
+      item.error = is_project_html ? (item.page ? "" : item.page_error || error.message) : error.message;
+      if (item.metadata?.local_link && item.error) bridge.notify("warning", item.error);
+    }
   } finally { if (item.request === request) { item.loading = false; item.loading_cloud = false; } }
 }
 
 /** Resolve the HTML preview beside the source read so neither waits for the other. */
+/** SVG is shown as an image by default, with the same source view as other text files. */
+async function load_svg_source(item, request, url, fallback) {
+  try {
+    const result = item.attachment ? await read_attachment({ ...item.attachment, url }, false, fallback)
+      : await bridge.read_room_files(item.room_id, item.path, 0, "", item.root || 0);
+    if (item.request === request && typeof result.text === "string") item.data = { ...item.data, ...result };
+  } catch { /* The image can still be opened without a text preview. */ }
+}
+
+function archive_blob(bytes, path) {
+  return new Blob([bytes], /\.svg$/i.test(path) ? { type: "image/svg+xml" } : undefined);
+}
+
 async function load_page(item, request) {
   item.close_tree_preview?.();
   item.close_tree_preview = null;
@@ -650,12 +695,13 @@ async function load_page(item, request) {
       return;
     }
     if (item.request !== request) return;
-    const page = item.metadata?.html_kind === "multi" || bridge.direct_project_preview?.() ? { multi_file: true } : await bridge.read_room_page(item.room_id, item.path, item.root || 0);
+    const { preview_open, ...page } = item.metadata?.html_kind === "multi"
+      ? { multi_file: true } : await bridge.read_room_page(item.room_id, item.path, item.root || 0);
     if (item.request !== request) return;
     if (!page.multi_file) { Object.assign(item, { page, page_error: "" }); return; }
     Object.assign(item, { page: { ...page, tree_opening: true }, page_error: "" });
     try {
-      const session = await bridge.open_project_preview(item.room_id, item.path, item.root || 0, stage_id);
+      const session = await bridge.open_project_preview(item.room_id, item.path, item.root || 0, stage_id, preview_open);
       if (item.request !== request) return;
       Object.assign(item, { page: { ...page, tree: true, session, url: session.url, frame_ready: false }, page_error: "" });
     } catch (error) { if (item.request === request) Object.assign(item, { page, page_error: error.message }); }
@@ -736,7 +782,7 @@ async function unpack_project(item, request) {
 function release_media(item) {
   if (item.media?.blob) URL.revokeObjectURL(item.media.url);
   item.media = null;
-  if (item.archive_url) { URL.revokeObjectURL(item.archive_url); item.archive_url = ""; }
+  if (item.archive_url) { URL.revokeObjectURL(item.archive_url); item.archive_url = item.attachment.url = ""; }
 }
 
 /** Size each image of the rendered Markdown once it has its file: wide ones fill the line, tall ones fit the window. */
@@ -760,45 +806,113 @@ function open_markdown_image(event) {
   open_image_viewer(files, index, (file) => Promise.resolve(file.url));
 }
 
-/**
- * Open a file of the zip shown in the active tab in its own tab: it is unpacked here into a Blob and then read like an
- * attachment. Its path is the archive's followed by the path inside it.
- */
-async function open_archive_entry(entry) {
-  const parent = tab.value;
-  if (!parent) return;
-  remember_scroll();
-  const id = `${parent.id}
-zip
-${entry.path}`;
-  let item = tabs.value.find(existing => existing.id === id);
-  if (!item) {
-    tabs.value.push({ id, room_id: parent.room_id, directory: parent.directory, root: parent.root, path: `${parent.path}/${entry.path}`, archive: parent.path,
-      attachment: { room_id: parent.room_id, id: parent.attachment?.id || "", message_id: parent.attachment?.message_id, file_name: entry.path.split("/").pop(), size: entry.size, created_at: entry.modified_at },
-      data: null, loading: true, error: "", source: false, scroll: 0, request: 0 });
-    item = tabs.value[tabs.value.length - 1];
-  }
-  active_id.value = id;
-  item.archive_read = entry.read;
-  await load(item);
+const image_entries = entries => entries.filter(entry => entry.kind === "file" && media_of(entry.path) === "image");
+const folder_of = path => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+const archive_tab_id = (parent, path) => `${parent.id}\nzip\n${path}`;
+const project_tab_id = (room, root, path) => `${room}\n${root}\n${path}`;
+const GALLERY_LOOKAHEAD = 2;
+const GALLERY_PREVIEW_LIMIT = 2 * 1024 * 1024;
+watch([tab, open, () => tab.value?.gallery], ([item, visible]) => {
+  if (visible && item?.gallery && !item.archive) extend_gallery(item);
+});
+
+function archive_tab(parent, entry, gallery) {
+  const { room_id, directory, root } = parent;
+  return { id: archive_tab_id(parent, entry.path), room_id, directory, root, path: `${parent.path}/${entry.path}`,
+    archive: parent.path, archive_entry: entry.path, archive_read: entry.read, gallery,
+    attachment: { room_id, id: parent.attachment?.id || "", message_id: parent.attachment?.message_id,
+      file_name: name_of(entry.path), size: entry.size, created_at: entry.modified_at } };
 }
 
-/** Open a file of the current room in its own tab (or re-read the tab it already has) and show the window. */
-function open_file(path, directory, root = 0, metadata = null) {
+function show_entry(next, replace = null) {
+  let item = tabs.value.find(existing => existing.id === next.id);
+  const existing = Boolean(item);
+  if (!item) {
+    const index = replace ? tabs.value.indexOf(replace) : tabs.value.length;
+    if (replace) { replace.request++; stop_attachment_read(replace); release_media(replace); }
+    tabs.value[index] = { ...next, data: null, loading: false, error: "", source: false, scroll: 0, request: 0 };
+    item = tabs.value[index];
+  } else {
+    if (next.gallery && (next.gallery.entries.length || !item.gallery)) item.gallery = next.gallery;
+    if (!replace && !next.archive) item.metadata = next.metadata;
+  }
+  active_id.value = item.id;
+  open.value = true;
+  check_speech();
+  if (!replace || !existing || (!item.data && !item.loading)) load(item);
+  return item;
+}
+
+/** Open a file in a ZIP, retaining the selected folder's image order and the matching entry readers. */
+function open_archive_entry(entry, images) {
+  const item = tab.value;
+  if (!item) return;
+  remember_scroll();
+  const parent = { id: item.id, room_id: item.room_id, directory: item.directory, root: item.root, path: item.path,
+    attachment: item.attachment };
+  const gallery = images ? reactive({ parent, entries: images }) : null;
+  show_entry(archive_tab(parent, entry, gallery));
+}
+
+/** Open a project path; a file-list click already has a first page, while answer cards read that directory here. */
+function open_file(path, directory, root = 0, metadata = null, listing = null) {
   remember_scroll();
   const room_id = metadata?.room_id || view.value.room?.id;
   if (!room_id) return;
-  const id = `${room_id}\n${root}\n${path}`;
-  let item = tabs.value.find(entry => entry.id === id);
-  if (!item) {
-    tabs.value.push({ id, room_id, directory, root, path, data: null, loading: false, error: "", source: false, scroll: 0, request: 0 });
-    item = tabs.value[tabs.value.length - 1];
+  const id = metadata?.stage_only ? `${room_id}\nstage\n${metadata.stage.stage_id}` : project_tab_id(room_id, root, path);
+  const folder = folder_of(path);
+  const listed = listing?.path === folder ? listing : null;
+  const gallery = media_of(path) === "image" && !metadata?.stage_only
+    ? reactive({ folder, entries: image_entries(listed?.entries || []), next: listed ? listed.next_offset : 0, reading: false }) : null;
+  show_entry({ id, room_id, directory, root, path, metadata, gallery });
+}
+
+/** Keep two images ahead. A direct file open may need to pass earlier directory pages to locate itself. */
+async function extend_gallery(item) {
+  const gallery = item.gallery;
+  if (!gallery || gallery.reading) return;
+  gallery.reading = true;
+  try {
+    while (open.value && Number.isInteger(gallery.next) && tab.value?.gallery === gallery) {
+      const index = gallery.entries.findIndex(entry => entry.path === tab.value.path);
+      if (index >= 0 && gallery.entries.length - index > GALLERY_LOOKAHEAD) break;
+      const offset = gallery.next;
+      const page = await bridge.read_room_files(item.room_id, gallery.folder, offset, "", item.root);
+      if (page?.kind !== "directory") { gallery.next = null; break; }
+      const seen = new Set(gallery.entries.map(entry => entry.path));
+      gallery.entries.push(...image_entries(page.entries).filter(entry => !seen.has(entry.path)));
+      gallery.next = page.next_offset > offset ? page.next_offset : null;
+    }
+  } catch { /* The opened file and any already available images still work. */ }
+  finally { gallery.reading = false; }
+}
+
+function select_image(index) {
+  const item = tab.value, gallery = item?.gallery, entry = gallery?.entries[index];
+  if (!entry) return;
+  const next = item.archive ? archive_tab(gallery.parent, entry, gallery)
+    : { id: project_tab_id(item.room_id, item.root, entry.path), room_id: item.room_id, root: item.root, directory: item.directory,
+      path: entry.path, metadata: entry, gallery };
+  show_entry(next, item);
+}
+
+async function preview_neighbor(index, signal) {
+  const item = tab.value, entry = item?.gallery?.entries[index];
+  if (!entry || signal.aborted) return "";
+  if (!item.archive && /\.(png|jpe?g|webp)$/i.test(entry.path)) {
+    const thumbnail = await bridge.read_room_thumbnail(item.room_id, entry.path, item.root, `${entry.size}:${entry.modified_at}`).catch(() => "");
+    if (signal.aborted) return "";
+    if (thumbnail) return { url: thumbnail, thumbnail: true };
   }
-  active_id.value = id;
-  item.metadata = metadata;
-  open.value = true;
-  check_speech();
-  load(item);
+  if (signal.aborted || (!(entry.size <= GALLERY_PREVIEW_LIMIT) && (item.archive || !bridge.opened_on_this_computer()))) return "";
+  const media = item.archive ? { url: URL.createObjectURL(archive_blob(await entry.read(), entry.path)), blob: true }
+    : await bridge.read_room_media(item.room_id, entry.path, item.root);
+  if (media.blob) {
+    const release = () => URL.revokeObjectURL(media.url);
+    if (signal.aborted) release();
+    else signal.addEventListener("abort", release, { once: true });
+  }
+  return signal.aborted ? "" : media.url;
 }
 
 /** Open a message attachment (`{ room_id, id, file_name, url, created_at }`) in its own tab, read as text. */
@@ -914,7 +1028,9 @@ const dock_preferred = ref(read_dock_width());
 const dock_room = ref(0);
 const dock_max = computed(() => dock_room.value - DOCK_CHAT_MIN);
 const can_dock = computed(() => !view.value.share_draft && dock_max.value >= DOCK_MIN);
-const clamp_dock = (width) => Math.round(Math.min(dock_max.value, Math.max(DOCK_MIN, width)));
+const device_ratio = ref(window.devicePixelRatio || 1);
+const snap_pixel = (value) => Math.round(value * device_ratio.value) / device_ratio.value;
+const clamp_dock = (width) => snap_pixel(Math.min(dock_max.value, Math.max(DOCK_MIN, width)));
 const dock_width = computed(() => can_dock.value ? clamp_dock(dock_preferred.value || dock_room.value / 2) : 0);
 const dock_chosen = ref(read_dock_choice());
 const docked = computed(() => open.value && can_dock.value && dock_chosen.value);
@@ -940,6 +1056,7 @@ function splits_here() {
   return Math.min(screen.width, screen.height) >= TABLET_MIN_SIDE && window.matchMedia("(orientation: landscape)").matches;
 }
 function measure_dock() {
+  device_ratio.value = window.devicePixelRatio || 1;
   const left = document.querySelector(".channel-main")?.getBoundingClientRect().left || 0;
   dock_room.value = splits_here() ? window.innerWidth - left : 0;
 }
@@ -1010,8 +1127,8 @@ function place_float() {
 
 const float_style = computed(() => {
   if (float_drag_place.value) return { left: `${float_drag_place.value.left}px`, top: `${float_drag_place.value.top}px` };
-  const top = `${float_place.value.top}px`;
-  return float_side.value === "right" ? { right: `${window.innerWidth - float_place.value.right}px`, top } : { left: `${float_place.value.left}px`, top };
+  const top = `${snap_pixel(float_place.value.top)}px`;
+  return float_side.value === "right" ? { right: `${window.innerWidth - snap_pixel(float_place.value.right)}px`, top } : { left: `${snap_pixel(float_place.value.left)}px`, top };
 });
 
 /** Start following a press on the floating button; the pointer is captured only once it becomes a drag, so a tap still clicks. */
@@ -1056,19 +1173,49 @@ function float_click(event) {
   event.preventDefault();
 }
 
+let frame_revision = 0;
+
+function clear_frame_styles(element) {
+  if (element) Object.assign(element.style, { transition: "", transform: "", transformOrigin: "", willChange: "", opacity: "", borderRadius: "" });
+}
+
+/** Invalidate callbacks when a close or an unmount interrupts the frame's motion. */
+function cancel_frame_motion(element = frame.value) {
+  frame_revision++;
+  folding = false;
+  clear_frame_styles(element);
+}
+
+watch(open, (value) => { if (!value) cancel_frame_motion(); }, { flush: "sync" });
+watch(frame, (_current, previous) => { if (previous) cancel_frame_motion(previous); }, { flush: "sync" });
+
 /** Style the window frame; `transition` false applies it at once (following a finger). */
 function set_frame(transform, { opacity = "", radius = "", transition = true } = {}) {
   const element = frame.value;
   if (!element) return;
-  // A GPU layer only while moving: a lasting one renders the text without subpixel smoothing, which looks blurred.
+  frame_revision++;
   Object.assign(element.style, { transformOrigin: "0 0", transition: transition ? `transform ${FOLD_MS}ms ease, opacity ${FOLD_MS}ms ease, border-radius ${FOLD_MS}ms ease` : "none",
-    transform, opacity, borderRadius: radius, willChange: transform ? "transform" : "" });
+    transform, opacity, borderRadius: radius, willChange: "transform" });
+}
+
+/** Keep the layer through the last animated frame and only clear styles owned by this motion. */
+function settle_frame(transform = "", options = {}, after) {
+  const element = frame.value;
+  if (!element) return;
+  set_frame(transform, { ...options, transition: !motion_disabled() });
+  const revision = frame_revision;
+  Promise.allSettled(element.getAnimations().map(animation => animation.finished)).then(() => {
+    if (frame_revision !== revision) return;
+    if (frame.value !== element) { cancel_frame_motion(element); return; }
+    clear_frame_styles(element);
+    if (after) after();
+  });
 }
 
 /** The transform that lays the window over the floating button. */
 function float_transform(rect) {
   const scale = Math.max(0.05, 44 / rect.width);
-  return `translate(${float_place.value.left - rect.left}px, ${float_place.value.top - rect.top}px) scale(${scale})`;
+  return `translate(${snap_pixel(float_place.value.left) - rect.left}px, ${snap_pixel(float_place.value.top) - rect.top}px) scale(${scale})`;
 }
 
 /** Shrink the window into the floating button, then fold it and run `after` (e.g. focusing the composer). */
@@ -1080,12 +1227,13 @@ function fold(after) {
   const finish = () => { folding = false; minimize(); if (typeof after === "function") after(); };
   if (!element || motion_disabled() || docked.value) { finish(); return; }
   folding = true;
+  const current = getComputedStyle(element);
+  const pose = { transform: current.transform, opacity: current.opacity, radius: current.borderTopLeftRadius };
   set_frame("none", { transition: false });
   const rect = element.getBoundingClientRect();
-  set_frame(element.dataset.pull || "none", { transition: false });
+  set_frame(pose.transform, { opacity: pose.opacity, radius: pose.radius, transition: false });
   element.getBoundingClientRect();
-  set_frame(float_transform(rect), { opacity: "0", radius: "14px" });
-  window.setTimeout(finish, FOLD_MS);
+  settle_frame(float_transform(rect), { opacity: "0", radius: "14px" }, finish);
 }
 
 /** Open the window again, growing it out of the floating button. */
@@ -1097,16 +1245,10 @@ async function unfold() {
   if (motion_disabled() || docked.value) { requestAnimationFrame(() => reader.refresh()); return; }
   requestAnimationFrame(() => {
     const element = frame.value;
-    if (!element) return;
+    if (!element || folding) return;
     set_frame(float_transform(element.getBoundingClientRect()), { opacity: "0", radius: "14px", transition: false });
     element.getBoundingClientRect();
-    set_frame("", {});
-    const grown = (event) => {
-      if (event.target !== element || event.propertyName !== "transform") return;
-      element.removeEventListener("transitionend", grown);
-      reader.refresh();
-    };
-    element.addEventListener("transitionend", grown);
+    settle_frame("", {}, () => reader.refresh());
   });
 }
 
@@ -1115,15 +1257,18 @@ async function unfold() {
  * the window takes its new place at once and is drawn moving there from the old one.
  */
 async function toggle_dock() {
+  if (folding) return;
   const element = frame.value, from = element?.getBoundingClientRect();
   dock_chosen.value = !dock_chosen.value;
   try { localStorage.setItem(FLOATING_KEY, dock_chosen.value ? "0" : "1"); } catch { /* Kept for this visit only. */ }
   if (!element || motion_disabled()) return;
   await nextTick();
+  if (frame.value !== element) return;
+  set_frame("none", { transition: false });
   const to = element.getBoundingClientRect();
   set_frame(`translate(${from.left - to.left}px, ${from.top - to.top}px) scale(${from.width / to.width}, ${from.height / to.height})`, { transition: false });
   element.getBoundingClientRect();
-  set_frame("", {});
+  settle_frame();
 }
 
 /**
@@ -1131,6 +1276,10 @@ async function toggle_dock() {
  * Not while text is selected, so moving selection handles never folds the window.
  */
 function pull_start(event) {
+  if (event.touches.length > 1 && !folding && (pull?.active || fold_corner.value)) {
+    fold_corner.value = null;
+    settle_frame();
+  }
   pull = null;
   if (folding || docked.value || event.touches.length !== 1 || !window.matchMedia("(pointer: coarse)").matches || commenting.value) return;
   if (event.target.closest?.("input, textarea, .file-selection-offer, .file-listen-dock")) return;
@@ -1159,19 +1308,16 @@ function pull_move(event) {
   pull.distance = Math.max(0, dy);
   const scale = 1 - Math.min(1, pull.distance / pull.height) * PULL_SHRINK;
   const transform = `translate(${(frame.value?.offsetWidth || 0) * (1 - scale) / 2}px, ${pull.distance}px) scale(${scale})`;
-  if (frame.value) frame.value.dataset.pull = transform;
   set_frame(transform, { radius: "14px", transition: false });
 }
 
 /** Fold when pulled far or fast enough; otherwise spring back. */
-function pull_end() {
+function pull_end(cancelled = false) {
   const done = pull;
   pull = null;
   if (!done?.active) return;
-  const element = frame.value;
-  if (done.distance > done.height * PULL_FOLD_SHARE || (done.speed > PULL_FOLD_SPEED && done.distance > PULL_FOLD_MIN)) fold();
-  else set_frame("", {});
-  if (element) delete element.dataset.pull;
+  if (!cancelled && (done.distance > done.height * PULL_FOLD_SHARE || (done.speed > PULL_FOLD_SPEED && done.distance > PULL_FOLD_MIN))) fold();
+  else settle_frame();
 }
 
 // On a touch screen a swipe to the right anywhere on the window goes back: the window follows the finger, and once let
@@ -1195,26 +1341,31 @@ const swipe = side_swipe({
     const active = shown > 0 && in_fold_corner(point);
     fold_corner.value = shown ? { active } : null;
     const transform = shown ? `translateX(${shown}px)${active ? ` scale(${FOLD_CORNER_SCALE})` : ""}` : "";
-    set_frame(transform, { opacity: shown ? String(1 - Math.min(1, shown / width) / 2) : "", radius: active ? "14px" : "", transition: false });
-    if (frame.value) frame.value.dataset.pull = transform;
+    if (transform) set_frame(transform, { opacity: String(1 - Math.min(1, shown / width) / 2), radius: active ? "14px" : "", transition: false });
+    else settle_frame();
   },
   end(dx, passed, point) {
     const into_corner = Boolean(fold_corner.value) && dx > 0 && in_fold_corner(point);
     fold_corner.value = null;
-    const element = frame.value;
-    if (into_corner) { fold(); if (element) delete element.dataset.pull; return; }
-    if (element) delete element.dataset.pull;
-    if (!passed || dx <= 0) { set_frame("", {}); return; }
-    set_frame(`translateX(${frame.value?.offsetWidth || window.innerWidth}px)`, { opacity: "0" });
-    window.setTimeout(back_to_folder, FOLD_MS);
+    if (into_corner) { fold(); return; }
+    if (!passed || dx <= 0) { settle_frame(); return; }
+    settle_frame(`translateX(${frame.value?.offsetWidth || window.innerWidth}px)`, { opacity: "0" }, back_to_folder);
   },
 });
+
+function cancel_touch() {
+  pull_end(true);
+  swipe.touchstart({ touches: [] });
+  if (fold_corner.value) {
+    fold_corner.value = null;
+    settle_frame();
+  }
+}
 
 /** Close the file shown and show its folder in the room's file list; the window folds away with any other files. */
 async function back_to_folder() {
   const item = tab.value;
   minimize();
-  set_frame("", { transition: false });
   if (!item) return;
   close_tab(item.id);
   if (item.attachment || item.visual || !await to_tab_room(item.room_id)) return;
@@ -1584,6 +1735,7 @@ onMounted(() => {
   document.addEventListener("pointercancel", release);
 });
 onBeforeUnmount(() => {
+  cancel_frame_motion();
   if (file_preview.open === open_file) file_preview.open = null;
   if (file_preview.open_visual === open_visual) file_preview.open_visual = null;
   window.removeEventListener("message", frame_selection);
@@ -1614,8 +1766,8 @@ onBeforeUnmount(() => {
   <UModal :open="preview_visible" :title="preview_name" :description="active_path" :content="modal_content" :modal="!can_dock" :overlay="!can_dock" :transition="!can_dock"
     :ui="{ content: `project-editor${can_dock ? ' is-switchable' : ''}${docked ? ' is-docked' : ''}` }" @update:open="value => value ? (open = true) : fold()">
     <template #content>
-     <div ref="frame" class="project-editor-frame" :class="{ 'is-docked': docked }" :data-preview-room="tab?.room_id" @touchstart.passive="pull_start($event); swipe.touchstart($event)" @touchmove="pull_move($event); swipe.touchmove($event)"
-       @touchend="pull_end(); swipe.touchend()" @touchcancel="pull_end(); swipe.touchend()">
+     <div ref="frame" class="project-editor-frame" :class="{ 'is-docked': docked }" :style="{ '--file-device-pixel': `${1 / device_ratio}px` }" :data-preview-room="tab?.room_id" @touchstart.passive="pull_start($event); swipe.touchstart($event)" @touchmove="pull_move($event); swipe.touchmove($event)"
+       @touchend="pull_end(); swipe.touchend()" @touchcancel="cancel_touch">
       <Teleport to="body">
         <div v-if="fold_corner" class="file-fold-corner" :class="{ 'is-active': fold_corner.active }" aria-hidden="true">
           <UIcon name="i-lucide-chevron-down" /><span>{{ t('收起') }}</span>
@@ -1627,9 +1779,9 @@ onBeforeUnmount(() => {
         <div class="project-editor-tablist" role="tablist" :aria-label="t('已打开的文件')">
           <div v-for="item in shown_tabs" :key="item.id" class="project-editor-tab" :class="{ 'is-active': item.id === active_id }" :title="item.path">
             <button type="button" role="tab" class="project-editor-tab-name" :aria-selected="item.id === active_id" @click="activate(item.id)">
-              <UIcon :name="file_type(name_of(item.path))[1]" class="project-file-icon" :class="file_type(name_of(item.path))[2]" /><span>{{ name_of(item.path) }}</span>
+              <UIcon :name="file_type(tab_name(item))[1]" class="project-file-icon" :class="file_type(tab_name(item))[2]" /><span>{{ tab_name(item) }}</span>
             </button>
-            <button type="button" class="project-editor-tab-close" :aria-label="t('关闭 {value1}', { value1: name_of(item.path) })" :title="t('关闭')" @click="close_tab(item.id)"><UIcon name="i-lucide-x" /></button>
+            <button type="button" class="project-editor-tab-close" :aria-label="t('关闭 {value1}', { value1: tab_name(item) })" :title="t('关闭')" @click="close_tab(item.id)"><UIcon name="i-lucide-x" /></button>
           </div>
         </div>
         <div v-if="!folded_actions" class="project-editor-file-actions">
@@ -1642,7 +1794,7 @@ onBeforeUnmount(() => {
           <span v-if="can_read && reader.state.reading" class="project-editor-tool">
             <UButton icon="i-lucide-square" color="neutral" variant="soft" size="sm" :title="t('停止朗读')" :aria-label="t('停止朗读')" @click="reader.stop()" />
           </span>
-          <div v-if="can_render" class="project-editor-modes" role="group" :aria-label="t('显示方式')">
+          <div v-if="can_render && preview?.text != null" class="project-editor-modes" role="group" :aria-label="t('显示方式')">
             <button type="button" :aria-pressed="!source" :title="t('预览')" @click="source = false"><UIcon name="i-lucide-eye" class="project-mode-icon" /><span>{{ t('预览') }}</span></button>
             <button type="button" :aria-pressed="source" :title="t('源码')" @click="source = true"><UIcon name="i-lucide-code-xml" class="project-mode-icon" /><span>{{ t('源码') }}</span></button>
           </div>
@@ -1704,7 +1856,12 @@ onBeforeUnmount(() => {
           <iframe ref="html_frame" class="project-html-preview" :class="{ 'is-drawing': tab.page.tree ? !tab.page.frame_ready : !frame_ready }"
             :key="page_url" allow="fullscreen" referrerpolicy="no-referrer" :src="preview_frame_url()" :title="t('HTML 文件预览')" @load="html_frame_loaded"></iframe>
         </template>
-        <PreviewLoading v-else-if="tab?.loading && !preview" :label="tab?.loading_cloud ? t('正在通过云盘打开…') : tab?.attachment &amp;&amp; !(tab.attachment.url || tab.resolved_url) ? t('正在读取附件…') : t('正在读取文件…')" />
+        <MediaViewer v-else-if="media_kind === 'image' && !source" key="image-preview" kind="image" :url="tab.media?.url || ''" :name="preview_name"
+          :request="tab.request" :read-error="tab.media_error || tab.error" :progress="tab.media_progress" :retry-read="() => load(tab)"
+          :save-original="tab.media?.preview ? download_current_file : null" :cloud-load="can_cloud_load_tab ? load_tab_via_cloud : null"
+          :cloud-loading="Boolean(tab.loading_cloud || tab.loaded_via_cloud)" :active="preview_visible"
+          :gallery="image_gallery" :gallery-preview="preview_neighbor" :gallery-select="select_image" @status="tab.preview_status = $event" />
+        <PreviewLoading v-else-if="tab?.loading && !preview" :cloud="Boolean(tab?.loading_cloud)" :label="tab?.loading_cloud ? t('正在通过云盘加速打开…') : tab?.attachment &amp;&amp; !(tab.attachment.url || tab.resolved_url) ? t('正在读取附件…') : t('正在读取文件…')" />
         <div v-else-if="tab?.error && !preview" class="project-editor-state">
           <UIcon name="i-lucide-circle-alert" />
           <p>{{ tab.error }}</p>
@@ -1754,7 +1911,7 @@ onBeforeUnmount(() => {
         </div>
         <PreviewLoading v-else-if="preview && format === 'html' && tab?.loading && !tab.page" :label="t('正在载入页面引用的文件…')" />
         <template v-else-if="preview && format === 'html' && can_render">
-          <PreviewLoading v-if="!frame_ready" class="project-html-loading" :label="t('正在打开…')" />
+          <PreviewLoading v-if="!frame_ready" class="project-html-loading" :cloud="Boolean(tab?.loaded_via_cloud)" :label="tab?.loaded_via_cloud ? t('正在通过云盘加速打开…') : t('正在打开…')" />
           <iframe ref="html_frame" class="project-html-preview" :class="{ 'is-themed-attachment': themed_html, 'is-drawing': !frame_ready }"
             :key="RELAY_FRAME ? html_preview : tab.id" :sandbox="tab.visual ? INLINE_VISUAL_SANDBOX : HTML_SANDBOX" referrerpolicy="no-referrer" :src="RELAY_FRAME || undefined" :srcdoc="RELAY_FRAME ? undefined : html_preview" :title="t('HTML 文件预览')" @load="html_frame_loaded"></iframe>
         </template>
@@ -1787,12 +1944,13 @@ onBeforeUnmount(() => {
       </div>
 
       <footer class="project-editor-status">
-        <span v-if="preview" class="project-editor-modified" :title="preview.modified_at">{{ t('修改于 {value1}', { value1: modified_time(preview.modified_at) }) }}</span>
+        <span v-if="preview?.modified_at" class="project-editor-modified" :title="preview.modified_at">{{ t('修改于 {value1}', { value1: modified_time(preview.modified_at) }) }}</span>
         <span class="project-editor-status-spacer"></span>
         <template v-if="preview?.text != null">
           <span>{{ t('{value1} 行', { value1: line_count }) }}</span><span class="project-editor-encoding">{{ encoding_label }}</span>
         </template>
         <span v-if="preview">{{ file_size(preview.size) }}</span>
+        <span v-if="image_gallery?.count > 1">{{ image_gallery.index + 1 }}/{{ image_gallery.count }}</span>
         <span>{{ tab?.media?.preview ? t('缩小图') : preview_type[0] }}</span>
       </footer>
      </div>
@@ -1821,6 +1979,11 @@ onBeforeUnmount(() => {
 /* The window itself, moved and scaled as a whole when it folds into the floating button or is pulled down. */
 .project-editor-frame { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; border: 1px solid var(--ui-border-accented); border-radius: 10px;
   background: var(--ui-bg); box-shadow: 0 24px 80px #0000008c; }
+@media (min-width: 641px) {
+  .project-editor-frame:not(.is-docked) { position: relative; --file-centered-left: max(24px, calc(50vw - 560px));
+    left: calc(round(nearest, var(--file-centered-left), var(--file-device-pixel)) - var(--file-centered-left));
+    top: calc(round(nearest, 32px, var(--file-device-pixel)) - 32px); }
+}
 /* Split pane: the full height of the window's right side, joined to the messages by a line that can be dragged. */
 :global(.project-editor.is-docked) { inset: 0 0 0 auto; width: var(--file-dock-width); height: 100dvh; margin: 0; }
 .project-editor-frame.is-docked { position: relative; border-width: 0 0 0 1px; border-color: var(--ui-border); border-radius: 0; box-shadow: none; }
@@ -1875,13 +2038,15 @@ onBeforeUnmount(() => {
 .project-editor-state p { margin: 0; max-width: 480px; }
 .project-editor-state-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .project-code { position: relative; display: flex; flex: 1; align-items: flex-start; min-width: 0; overflow: auto; tab-size: 4;
-  font: calc(13px * var(--file-font-scale, 1))/calc(20px * var(--file-font-scale, 1)) ui-monospace, "Cascadia Code", Consolas, monospace; }
+  font: calc(13px * var(--file-font-scale, 1))/20px ui-monospace, "Cascadia Code", Consolas, monospace;
+  line-height: round(calc(20px * var(--file-font-scale, 1)), 1px); }
 .project-code:focus-visible, .project-markdown-scroll:focus-visible { outline: none; }
 .project-code pre { margin: 0; padding: 10px 0 24px; white-space: pre; font: inherit; }
 .project-code-gutter { position: sticky; left: 0; z-index: 1; flex-shrink: 0; min-width: 52px; padding-inline: 16px 14px !important; text-align: right; color: var(--ui-text-dimmed); background: var(--ui-bg); user-select: none; }
 .project-code-text { flex: 1; padding-right: 32px !important; color: var(--ui-text); }
 .project-code-editor { display: block; width: 100%; height: 100%; padding: 12px 16px; border: 0; outline: none; resize: none; background: transparent; color: var(--ui-text);
-  font: calc(13px * var(--file-font-scale, 1)) / 1.6 ui-monospace, Consolas, monospace; tab-size: 4; white-space: pre; overflow: auto; }
+  font: calc(13px * var(--file-font-scale, 1)) / 21px ui-monospace, Consolas, monospace;
+  line-height: round(calc(20.8px * var(--file-font-scale, 1)), 1px); tab-size: 4; white-space: pre; overflow: auto; }
 .project-resource-notice > .project-editor-banner-text { white-space: normal; overflow-wrap: anywhere; }
 .project-page-banner-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-shrink: 0; }
 .project-page-deploy { flex-shrink: 0; }
@@ -1893,7 +2058,8 @@ onBeforeUnmount(() => {
 .project-code-line { flex: 1; min-width: 0; padding-right: 20px; color: var(--ui-text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .project-markdown-scroll { position: relative; flex: 1; min-width: 0; overflow: auto; }
 /* Positioned and isolated so the read-aloud highlight layer sits under the text, as in a message card. */
-.project-markdown-preview { position: relative; isolation: isolate; max-width: 860px; margin: 0 auto; padding: 28px 40px 48px; overflow-wrap: anywhere; font-size: calc(15px * var(--file-font-scale, 1)); line-height: 1.8; }
+.project-markdown-preview { position: relative; isolation: isolate; max-width: 860px; margin: 0 auto; padding: 28px 40px 48px; overflow-wrap: anywhere;
+  font-size: calc(15px * var(--file-font-scale, 1)); line-height: 27px; line-height: round(calc(27px * var(--file-font-scale, 1)), 1px); }
 /* Selection offers and read-aloud controls stay inside the dialog: under the selection with a pointer, in a bottom dock otherwise. */
 .file-offer-marks { position: absolute; z-index: 4; display: flex; gap: 6px; }
 .file-offer-marks .channel-listen-mark { position: static; }
@@ -1947,7 +2113,7 @@ onBeforeUnmount(() => {
   .project-editor-breadcrumbs button { height: 40px; padding: 0 8px; }
   .project-crumb-file, .project-editor-breadcrumbs > .project-crumb-separator:nth-last-child(2) { display: none !important; }
   .project-markdown-preview { padding: 18px 16px 32px; }
-  .project-code { font-size: calc(12px * var(--file-font-scale, 1)); line-height: calc(18px * var(--file-font-scale, 1)); }
+  .project-code { font-size: calc(12px * var(--file-font-scale, 1)); line-height: 18px; line-height: round(calc(18px * var(--file-font-scale, 1)), 1px); }
   .project-code-gutter { min-width: 40px; padding-inline: 10px !important; }
   .project-code-number { padding: 0 10px; }
   .project-editor-modified, .project-editor-encoding { display: none; }
@@ -2003,7 +2169,7 @@ body:has(.project-editor.is-docked) .share-dialog:has(.site-dialog-wait, .site-d
 .project-table .project-table-number { color: var(--ui-text-dimmed); text-align: right; user-select: none; }
 .project-table.is-subtitle .is-text { white-space: pre-wrap; min-width: 240px; }
 /* Reading a document, not a chat message: roomier lines and headings set apart from the text (2026-11-17, #4335). */
-.project-markdown-preview :is(h1, h2, h3, h4, h5, h6) { margin: 1.8em 0 .7em; line-height: 1.35; color: var(--ui-text-highlighted); letter-spacing: .01em; }
+.project-markdown-preview :is(h1, h2, h3, h4, h5, h6) { margin: 1.8em 0 .7em; line-height: 24px; line-height: round(1.35em, 1px); color: var(--ui-text-highlighted); letter-spacing: .01em; }
 .project-markdown-preview > :is(h1, h2, h3):first-child { margin-top: 0; }
 .project-markdown-preview h1 { font-size: 1.75em; font-weight: 700; padding-bottom: .35em; border-bottom: 1px solid var(--markdown-line); }
 .project-markdown-preview h2 { font-size: 1.4em; padding-bottom: .3em; border-bottom: 1px solid color-mix(in srgb, var(--markdown-line) 60%, transparent); }
@@ -2018,5 +2184,5 @@ body:has(.project-editor.is-docked) .share-dialog:has(.site-dialog-wait, .site-d
 .project-markdown-preview .attachment-image[data-markdown-image]:has(img[data-relay-src]:not([src])) { width: 100%; aspect-ratio: 16 / 9; }
 .project-markdown-preview li { margin: .4em 0; }
 .project-markdown-preview code { font-family: "Cascadia Code", ui-monospace, Consolas, "Microsoft YaHei", monospace; font-size: .86em; }
-.project-markdown-preview pre { line-height: 1.65; }
+.project-markdown-preview pre { line-height: 25px; line-height: round(1.65em, 1px); }
 </style>

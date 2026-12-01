@@ -36,11 +36,13 @@ The bottom of the page states the scope and time zone. When deleted rooms have s
 
 “AI analysis” in the dispatch review section is enabled only when the `dispatch-analysis` skill is available and allowed. It does not change prompts, skills, or the statistics on this page. View its findings in the [platform steward](steward.md) conversation.
 
+If an idle scheduled check-in exhausts a task chain's round limit, the room header, directory, and "Live" view all show the wait. Expired questions no longer appear in the live waiting list. The directory shows a red dot even for a room you have not opened if takeover of the member's current session has definitively failed and a request is still pending.
+
 ## Share image
 
-Click "Share image" at the top right. The browser draws a PNG locally; preview it, then "Save image" or "Copy image". Nothing is uploaded to any server.
+In "Reports", click "Share image" at the top right to preview the image, then choose "Save image" or "Copy image". Select "All time" and click the same button to download the all-time card directly. The browser draws the PNG locally and does not upload it.
 
-The image tells the story of your AI team's work: the hours AI worked for you, wall-clock active time alongside the most experts running at once, and a curve of how many experts ran at the same time over the period, with tasks started, rooms pushed at once and the share that "needed no follow-up" below, and the same scope sentence as the page footer. It has no member names, room titles, folder names or message text.
+The image shows total AI work time, wall-clock active time, peak concurrency and its chart, tasks started, rooms worked on at once, and the share that needed no follow-up. It also counts dispatched runs, participating expert seats (each member once per room), and files delivered and sites published (posted AI attachments, files logged as delivered by runs, and sites still live). These three counts cover existing rooms, including archived rooms, but exclude deleted rooms. The image contains no member names, room titles, folder names, or message text.
 
 ## Things to note
 

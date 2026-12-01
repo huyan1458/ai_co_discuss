@@ -259,16 +259,18 @@ function release(wheel, event) {
   } else wake();
 }
 
-/** Project visible rows onto a cylinder and fade them according to position. */
+/** Project moving rows onto a cylinder, then draw them flat at whole-pixel positions at rest. */
 function rows(wheel) {
   const center = Math.round(wheel.x);
+  const moving = wheel.pointer !== null || wheel.target !== null || wheel.v !== 0 || wheel.x !== center;
   return Array.from({ length: VISIBLE_RADIUS * 2 + 1 }, (_, index) => center + index - VISIBLE_RADIUS)
     .filter((index) => index >= wheel.min && index <= wheel.max)
     .map((index) => {
       const offset = index - wheel.x, angle = offset * ROW_ANGLE;
-      return { index, text: index,
-        style: { "--wheel-y": `${Math.sin(angle) * WHEEL_RADIUS}px`, "--wheel-angle": `${-angle * 180 / Math.PI}deg`,
-          opacity: Math.max(0, Math.cos(angle)) ** 2 } };
+      const offset_y = Math.sin(angle) * WHEEL_RADIUS;
+      const position = moving ? { transform: `translateY(${offset_y}px) rotateX(${-angle * 180 / Math.PI}deg)` }
+        : { top: `calc(50% - ${ROW_HEIGHT / 2}px + ${Math.round(offset_y)}px)` };
+      return { index, moving, style: { ...position, opacity: Math.max(0, Math.cos(angle)) ** 2 } };
     });
 }
 
@@ -333,7 +335,7 @@ defineExpose({ settle });
                 :aria-valuemin="wheel.min" :aria-valuemax="wheel.max" :aria-valuenow="wheel.selected" :aria-valuetext="`${wheel.selected} ${wheel.unit}`">
                 <div class="limit-selection" aria-hidden="true"></div>
                 <div class="limit-wheel-rows" aria-hidden="true">
-                  <span v-for="row in rows(wheel)" :key="row.index" class="limit-wheel-row" :class="{ 'is-current': row.index === nearest(wheel) }" :style="row.style">{{ row.text }}</span>
+                  <span v-for="row in rows(wheel)" :key="row.index" class="limit-wheel-row" :class="{ 'is-current': row.index === nearest(wheel), 'is-moving': row.moving }" :style="row.style">{{ row.index }}</span>
                 </div>
               </div>
               <div class="limit-exact-value">
@@ -379,9 +381,11 @@ defineExpose({ settle });
 .limit-track:active { cursor: grabbing; }
 .limit-track:has(:focus-visible) .limit-selection { background: color-mix(in srgb, var(--channel-accent) 16%, var(--ui-bg)); }
 .limit-wheel { position: relative; height: 144px; min-width: 0; overflow: hidden; outline: none; }
-.limit-selection { position: absolute; top: 50%; left: 0; right: 0; height: 32px; transform: translateY(-50%); border-radius: 5px; background: color-mix(in srgb, var(--channel-accent) 10%, var(--ui-bg)); pointer-events: none; }
-.limit-wheel-rows { position: absolute; inset: 0; perspective: 500px; mask-image: linear-gradient(transparent, #000 22%, #000 78%, transparent); }
-.limit-wheel-row { position: absolute; top: calc(50% - 16px); left: calc(50% - 42px); width: 50px; height: 32px; line-height: 32px; text-align: center; color: var(--ui-text-toned); font-size: 18px; font-weight: 400; font-variant-numeric: tabular-nums; backface-visibility: hidden; transform: translateY(var(--wheel-y)) rotateX(var(--wheel-angle)); }
+.limit-selection { position: absolute; top: calc(50% - 16px); left: 0; right: 0; height: 32px; border-radius: 5px; background: color-mix(in srgb, var(--channel-accent) 10%, var(--ui-bg)); pointer-events: none; }
+.limit-wheel-rows { position: absolute; inset: 0; mask-image: linear-gradient(transparent, #000 22%, #000 78%, transparent); }
+.limit-wheel-rows:has(> .is-moving) { perspective: 500px; }
+.limit-wheel-row { position: absolute; top: calc(50% - 16px); left: calc(50% - 42px); width: 50px; height: 32px; line-height: 32px; text-align: center; color: var(--ui-text-toned); font-size: 18px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.limit-wheel-row.is-moving { backface-visibility: hidden; }
 .limit-wheel-row.is-current { color: var(--ui-text-highlighted); }
 .limit-exact-value { position: absolute; top: calc(50% - 16px); left: calc(50% - 42px); display: flex; align-items: center; gap: 4px; height: 32px; pointer-events: none; }
 .limit-exact-value input { width: 50px; min-width: 0; height: 32px; padding: 0; border: 0; outline: none; box-shadow: none; appearance: textfield; background: transparent; color: transparent; caret-color: transparent; text-align: center; font-size: 18px; line-height: 32px; font-variant-numeric: tabular-nums; }

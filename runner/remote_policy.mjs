@@ -115,6 +115,8 @@ function walk(value, visit) {
 export function guard_remote_request(command, input, { projects, participants, home, kept = [] }) {
   if (LOCAL_ONLY_ACTIONS.has(command)) throw new Error('此操作只能在这台电脑上执行');
   if (!input || typeof input !== 'object') return;
+  if (['image-generate', 'video-generate', 'media-job'].includes(command) && (input.access_file || input._moss_owner))
+    throw new Error(t('媒体生成须使用房间控制凭据'));
   const roots = remote_roots(projects);
   const saved = Object.values(participants || {});
   const known = Object.fromEntries(SOFTWARE_FIELDS.map(field => [field, new Set(saved.map(profile => profile[field]).filter(Boolean))]));

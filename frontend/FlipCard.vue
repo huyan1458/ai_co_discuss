@@ -28,46 +28,56 @@ function escape(event) {
 </script>
 
 <template>
-  <div class="expert-card" :data-face="back ? 'back' : 'front'" @keydown.esc="escape">
+  <div class="expert-card" @keydown.esc="escape">
     <div class="expert-card-turn">
-      <div class="expert-card-face expert-card-front" :inert="back" :aria-hidden="back">
-        <button type="button" class="expert-card-open" :aria-label="props.label" :title="t('点击翻面设置')" @click="open_back">
-          <span class="expert-card-identity">
-            <span class="expert-card-avatar channel-avatar external" aria-hidden="true"><img :src="props.icon" alt="" /></span>
-            <span class="expert-card-names"><span><strong>{{ props.title }}</strong></span><small :title="props.subtitle">{{ props.subtitle }}</small></span>
+      <Transition name="face-flip">
+        <div v-show="!back" class="expert-card-face expert-card-front" :inert="back" :aria-hidden="back">
+          <button type="button" class="expert-card-open" :aria-label="props.label" :title="t('点击翻面设置')" @click="open_back">
+            <span class="expert-card-identity">
+              <span class="expert-card-avatar channel-avatar external" aria-hidden="true"><img :src="props.icon" alt="" /></span>
+              <span class="expert-card-names"><span><strong>{{ props.title }}</strong></span><small :title="props.subtitle">{{ props.subtitle }}</small></span>
+            </span>
+            <dl class="expert-card-facts">
+              <div v-for="fact in props.facts" :key="fact.label"><dt>{{ fact.label }}</dt><dd :class="fact.tone ? ['expert-card-status', `is-${fact.tone}`] : ''" :title="fact.title || fact.value"><i v-if="fact.dot" aria-hidden="true" />{{ fact.value }}</dd></div>
+            </dl>
+            <span class="expert-card-flip is-open"><UIcon name="i-lucide-settings-2" /><span>{{ t("设置") }}</span></span>
+          </button>
+          <span class="expert-card-tools">
+            <button type="button" :aria-label="t('移除这张卡片')" :title="t('移出')" @click="emit('remove')"><UIcon name="i-lucide-x" /></button>
           </span>
-          <dl class="expert-card-facts">
-            <div v-for="fact in props.facts" :key="fact.label"><dt>{{ fact.label }}</dt><dd :class="fact.tone ? ['expert-card-status', `is-${fact.tone}`] : ''" :title="fact.title || fact.value"><i v-if="fact.dot" aria-hidden="true" />{{ fact.value }}</dd></div>
-          </dl>
-          <span class="expert-card-flip is-open"><UIcon name="i-lucide-settings-2" /><span>{{ t("设置") }}</span></span>
-        </button>
-        <span class="expert-card-tools">
-          <button type="button" :aria-label="t('移除这张卡片')" :title="t('移出')" @click="emit('remove')"><UIcon name="i-lucide-x" /></button>
-        </span>
-      </div>
-      <div class="expert-card-face expert-card-back" :inert="!back" :aria-hidden="!back">
-        <div class="expert-card-back-body">
-          <div class="expert-card-heading"><strong>{{ props.title }}<span>{{ t("设置") }}</span></strong></div>
-          <slot name="back" />
         </div>
-        <span class="expert-card-flip-actions">
-          <button type="button" class="expert-card-flip is-cancel" @click="cancel">{{ t("取消") }}</button>
-          <button type="button" class="expert-card-flip is-done" @click="back = false"><UIcon name="i-lucide-check" />{{ t("完成") }}</button>
-        </span>
-      </div>
+      </Transition>
+      <Transition name="face-flip">
+        <div v-show="back" class="expert-card-face expert-card-back" :inert="!back" :aria-hidden="!back">
+          <div class="expert-card-back-body">
+            <div class="expert-card-heading"><strong>{{ props.title }}<span>{{ t("设置") }}</span></strong></div>
+            <slot name="back" />
+          </div>
+          <span class="expert-card-flip-actions">
+            <button type="button" class="expert-card-flip is-cancel" @click="cancel">{{ t("取消") }}</button>
+            <button type="button" class="expert-card-flip is-done" @click="back = false"><UIcon name="i-lucide-check" />{{ t("完成") }}</button>
+          </span>
+        </div>
+      </Transition>
     </div>
   </div>
 </template>
 
 <style scoped>
 /* The member card's frame and faces (ExpertCard.vue), turned by CSS instead of a spring. */
-.expert-card { min-width: 0; perspective: 900px; outline: none; container-type: inline-size; }
-.expert-card-turn { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); height: 100cqi; transform-style: preserve-3d; transition: transform .45s ease; }
-.expert-card[data-face="back"] .expert-card-turn { transform: rotateY(180deg); }
-.expert-card-face { grid-area: 1 / 1; min-width: 0; min-height: 0; border: 1px solid var(--channel-edge-control, var(--ui-border)); border-radius: 8px; background: color-mix(in srgb, var(--ui-bg-elevated) 45%, var(--ui-bg)); box-shadow: var(--channel-shadow-control); backface-visibility: hidden; }
+.expert-card { min-width: 0; outline: none; container-type: inline-size; }
+.expert-card-turn { display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); height: 100cqi; }
+.expert-card-turn:has(.face-flip-enter-active, .face-flip-leave-active) { perspective: 900px; }
+.face-flip-enter-active, .face-flip-leave-active { backface-visibility: hidden; animation: face-flip .45s ease; }
+.expert-card-front.face-flip-enter-active, .expert-card-front.face-flip-leave-active { --face-edge: 180deg; }
+.expert-card-back.face-flip-enter-active, .expert-card-back.face-flip-leave-active { --face-edge: -180deg; }
+.face-flip-enter-active { --face-from: var(--face-edge); --face-to: 0deg; }
+.face-flip-leave-active { --face-from: 0deg; --face-to: var(--face-edge); }
+@keyframes face-flip { from { transform: rotateY(var(--face-from)); } to { transform: rotateY(var(--face-to)); } }
+.expert-card-face { grid-area: 1 / 1; min-width: 0; min-height: 0; border: 1px solid var(--channel-edge-control, var(--ui-border)); border-radius: 8px; background: color-mix(in srgb, var(--ui-bg-elevated) 45%, var(--ui-bg)); box-shadow: var(--channel-shadow-control); }
 .expert-card:hover .expert-card-face { border-color: var(--ui-border-accented); }
 .expert-card-front { position: relative; display: flex; flex-direction: column; }
-.expert-card-back { position: relative; display: flex; flex-direction: column; gap: 4px; padding: 10px 12px 8px; transform: rotateY(180deg); }
+.expert-card-back { position: relative; display: flex; flex-direction: column; gap: 4px; padding: 10px 12px 8px; }
 .expert-card-back-body { display: flex; flex: 1; flex-direction: column; gap: 10px; min-height: 0; padding: 2px; overflow-y: auto; scrollbar-width: thin; }
 .expert-card-open { display: flex; flex: 1; flex-direction: column; gap: 10px; width: 100%; min-width: 0; padding: 12px 12px 48px; text-align: left; border-radius: inherit; outline: none; }
 .expert-card-identity { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 26px; padding-right: 32px; }

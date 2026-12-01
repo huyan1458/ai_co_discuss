@@ -1,7 +1,8 @@
 /** Branch member sessions before taken-back executions, from each software's own session format; originals stay intact. */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,8 +10,97 @@ import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { branch_session, execution_marker, session_exists, session_preview, software_sessions, wipe_software_histories } from '../runner/adapters/index.mjs';
+import { claude } from '../runner/adapters/claude.mjs';
+import { codex_usage, session_path } from '../runner/adapters/codex_cli.mjs';
 import { browse_sessions, wipe_histories } from '../runner/discussion_launch.mjs';
+import { capture_base, file_diffs } from '../runner/file_diff.mjs';
 import { destroy_draft_space, destroy_room_sessions } from '../runner/room_destruction.mjs';
+
+test('Claude processes split UTF-8 progress and a final denial without a trailing newline', async t => {
+  const directory = home_fixture(t), access_path = join(directory, 'access.json');
+  writeFileSync(access_path, '{}');
+  const child = new EventEmitter();
+  Object.assign(child, { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  const notes = [], denials = [], errors = [];
+  let exits = 0;
+  const task = { id: 'stream', directory, access_path, draft_directory: directory, prompt: 'test',
+    on_process() {}, on_binding() {}, on_output() {}, on_note: note => notes.push(note),
+    on_denials: items => denials.push(...items), on_failure: error => errors.push(error), on_exit: () => exits++ };
+  try {
+    await claude.deliver({ executable: 'fixture', project_access: 'full' }, {}, task, () => {
+      queueMicrotask(() => child.emit('spawn'));
+      return child;
+    }, directory);
+    const first = Buffer.from(lines([{ type: 'assistant', message: { content: [{ type: 'text', text: '中文进度' }] } }]) + '\n');
+    const split = first.indexOf(Buffer.from('中')) + 1;
+    child.stdout.write(first.subarray(0, split));
+    child.stdout.write(first.subarray(split));
+    const ended = new Promise(resolve => child.stdout.once('end', resolve));
+    child.stdout.end(JSON.stringify({ type: 'result', permission_denials: [{ tool_name: 'Bash', tool_input: { command: 'denied' } }] }));
+    await ended;
+  } finally { child.emit('close', 0); }
+  assert.deepEqual(notes, ['中文进度']);
+  assert.equal(child.stdin.writableEnded, true);
+  assert.equal(denials[0]?.detail, 'denied');
+  assert.deepEqual(errors, []);
+  assert.equal(exits, 1);
+});
+
+test('Codex usage attributes old and recent turns and finds a moved rollout', t => {
+  const home = home_fixture(t), env = { CODEX_HOME: home };
+  const folder = join(home, 'sessions', 'old');
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, `rollout-${SESSION}.jsonl`);
+  const entry = (type, fields) => ({ type: 'event_msg', payload: { type, ...fields } });
+  const count = (inputs, cached, outputs) => entry('token_count', { info: {
+    total_token_usage: { input_tokens: inputs, cached_input_tokens: cached, output_tokens: outputs },
+    last_token_usage: { input_tokens: inputs }, model_context_window: 1000,
+  } });
+  const turn = (turn_id, token_count) => [entry('task_started', { turn_id }), token_count, entry('task_complete', { turn_id })];
+  writeFileSync(file, lines([
+    count(10, 2, 1), ...turn('old', count(16, 4, 4)),
+    { type: 'response_item', payload: '汉'.repeat(100_000) },
+    count(20, 5, 6), ...turn('recent', count(30, 8, 10)),
+  ]));
+  const log_path = join(home, 'execution.log');
+  for (const [turn_id, input, cache_read, output] of [['old', 4, 2, 3], ['recent', 7, 3, 4]]) {
+    writeFileSync(log_path, lines([{ type: 'codiscuss.turn', thread_id: SESSION, turn_id }]));
+    assert.deepEqual(codex_usage(SESSION, { env, log_path }), {
+      context: { used: 30, window: 1000 }, account: null, turn: { input, cache_read, cache_write: 0, output },
+    });
+  }
+  const moved = join(home, 'sessions', `moved-${SESSION}.jsonl`);
+  renameSync(file, moved);
+  assert.equal(session_path(SESSION, env), moved);
+  assert.equal(session_path(SESSION, { CODEX_HOME: folder }), '');
+});
+
+test('file diffs batch Git bases, retain dirty starts and bound large rewrites', t => {
+  const home = home_fixture(t);
+  const git = (...args) => execFileSync('git', ['-C', home, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  for (const path of ['text path.txt', 'dirty.txt', 'deleted.txt']) writeFileSync(join(home, path), 'one\ntwo\n');
+  writeFileSync(join(home, 'binary'), Buffer.from([0, 1]));
+  writeFileSync(join(home, 'huge'), 'x'.repeat(1024 * 1024 + 1));
+  git('-c', 'core.autocrlf=false', 'add', '--', 'text path.txt', 'dirty.txt', 'deleted.txt', 'binary', 'huge');
+  const tree = git('write-tree');
+  git('update-ref', 'HEAD', git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit-tree', tree, '-m', 'fixture'));
+  writeFileSync(join(home, 'dirty.txt'), 'preexisting\n');
+  const base = capture_base(home, new Map([['dirty.txt', null]]));
+  writeFileSync(join(home, 'dirty.txt'), 'preexisting\nnew\n');
+  writeFileSync(join(home, 'text path.txt'), 'zero\none\nthree\n');
+  writeFileSync(join(home, 'rewrite'), 'new\n'.repeat(1500));
+  writeFileSync(join(home, 'huge'), 'small now\n');
+  rmSync(join(home, 'deleted.txt'));
+  const diffs = file_diffs(home, ['text path.txt', 'dirty.txt', 'binary', 'huge', 'deleted.txt', 'rewrite'], base);
+  assert.deepEqual(diffs.map(diff => [diff.path, diff.skipped ?? diff.added, diff.removed]), [
+    ['text path.txt', 2, 1], ['dirty.txt', 1, 0], ['binary', 'binary', undefined],
+    ['huge', 'large', undefined], ['deleted.txt', 0, 2], ['rewrite', 1500, 0],
+  ]);
+  assert.match(diffs[0].patch, /\+zero\n one\n-two\n\+three/);
+  assert.equal(diffs[4].deleted, true);
+  assert.deepEqual(diffs[5], { path: 'rewrite', added: 1500, removed: 0, patch: '', truncated: true, created: true });
+});
 
 const SESSION = '11111111-2222-3333-4444-555555555555';
 const prompt = id => `请先读取任务文件：D:/runs/${execution_marker(id)}，完成后提交。`;
@@ -222,7 +312,8 @@ test('stored conversations are listed newest first with their titles and preview
   const accept = cwd => cwd === project;
   assert.deepEqual(browse_sessions({ adapter: 'claude' }, { accept, list }).sessions.map(session => session.id), [titled]);
   assert.equal(browse_sessions({ adapter: 'claude', action: 'preview', session_id: titled }, { accept, preview: preview_of }).title, 'owner title');
-  assert.throws(() => browse_sessions({ adapter: 'claude', action: 'preview', session_id: SESSION }, { accept, preview: preview_of }), /未允许/);
+  assert.throws(() => browse_sessions({ adapter: 'claude', action: 'preview', session_id: SESSION }, { accept, preview: preview_of }),
+    error => error.message.includes(join(home, 'elsewhere')));
   assert.throws(() => browse_sessions({ adapter: 'unknown' }), /适配器/);
   assert.throws(() => browse_sessions({ adapter: 'claude', offset: -1 }), /分页/);
 });

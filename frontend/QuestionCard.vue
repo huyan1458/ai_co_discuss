@@ -210,21 +210,21 @@ async function cancel() {
 <style scoped>
 /* A card over the composer, at most min(60vh, 520px) tall with its body scrolling, as in DeepSeek Harness. */
 /* The title bar's frosted glass: messages scrolling behind the card stay out of the way of its text. */
-.question-card { display: flex; flex-direction: column; max-height: min(60vh, 520px); margin: 0 12px 8px; border: 1px solid var(--channel-edge-float, var(--ui-border)); border-radius: 14px; background: var(--channel-glass-bg, var(--channel-topbar-bg)); box-shadow: var(--channel-shadow-panel); -webkit-backdrop-filter: var(--channel-glass-filter); backdrop-filter: var(--channel-glass-filter); font-size: 13px; overflow: hidden; }
+.question-card { display: flex; flex-direction: column; max-height: min(60vh, 520px); margin: 0 12px 8px; border: 1px solid var(--channel-edge-float, var(--ui-border)); border-radius: 14px; background: var(--channel-glass-bg, var(--channel-topbar-bg)); box-shadow: var(--channel-shadow-panel); -webkit-backdrop-filter: var(--channel-glass-filter); backdrop-filter: var(--channel-glass-filter); font-size: 13px; line-height: 20px; overflow: hidden; }
 .question-card.is-minimized { max-height: none; }
 .question-head { display: flex; align-items: center; gap: 2px; padding: 8px 8px 2px 14px; }
 .question-heading { display: flex; flex: 1; flex-wrap: wrap; align-items: baseline; gap: 0 8px; min-width: 0; }
-.question-eyebrow { color: var(--ui-primary); font-size: 12px; font-weight: 600; }
-.question-meta, .question-scope, .question-status, .question-progress { color: var(--ui-text-dimmed); font-size: 12px; }
+.question-eyebrow { color: var(--ui-primary); font-size: 12px; font-weight: 600; line-height: 18px; }
+.question-meta, .question-scope, .question-status, .question-progress { color: var(--ui-text-dimmed); font-size: 12px; line-height: 18px; }
 .question-progress { min-width: 34px; text-align: center; font-variant-numeric: tabular-nums; }
 .question-card.is-minimized .question-head { padding-bottom: 8px; }
 .question-card.is-minimized .question-heading { flex-wrap: nowrap; }
 .question-card.is-minimized .question-eyebrow { flex-shrink: 0; }
-.question-card.is-minimized .question-title { min-width: 0; font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.question-card.is-minimized .question-title { min-width: 0; font-size: 13px; line-height: 20px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .question-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; padding: 2px 14px 10px; overflow-y: auto; overscroll-behavior: contain; }
 .question-body:focus { outline: none; }
-.question-title { color: var(--ui-text-highlighted); font-size: 15px; font-weight: 600; line-height: 1.5; }
-.question-detail, .question-note { color: var(--ui-text-toned); line-height: 1.6; white-space: pre-wrap; }
+.question-title { color: var(--ui-text-highlighted); font-size: 15px; font-weight: 600; line-height: 23px; }
+.question-detail, .question-note { color: var(--ui-text-toned); line-height: 21px; white-space: pre-wrap; }
 .question-options { display: flex; flex-direction: column; gap: 4px; margin: 2px -4px 0; }
 /* Hover is the shared faint ghost fill; the chosen row carries the accent as a tint, a hairline and a filled marker, so the two never read alike. */
 .question-option { display: flex; align-items: flex-start; gap: 10px; width: 100%; padding: 8px 10px; border: 1px solid transparent; border-radius: 10px; text-align: left; color: var(--ui-text); cursor: pointer; transition: background-color .12s, border-color .12s; }
@@ -239,7 +239,7 @@ async function cancel() {
 .question-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .question-label { color: var(--ui-text-highlighted); font-weight: 500; line-height: 22px; }
 .question-badge { padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--ui-primary) 16%, transparent); color: var(--ui-primary); font-size: 11px; font-weight: 500; line-height: 18px; }
-.question-description { color: var(--ui-text-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.question-description { color: var(--ui-text-muted); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
 /* The free answer reads as a field: a hairline at rest, the accent while typing. */
 .question-custom { align-items: center; border-color: var(--channel-edge-control, var(--ui-border)); cursor: text; }
 .question-custom:hover:not(:disabled) { background: transparent; }
@@ -247,44 +247,44 @@ async function cancel() {
 .question-custom .question-number { margin-top: 0; }
 .question-custom-field { flex: 1; min-width: 0; }
 .question-custom-field :deep(textarea) { min-height: 22px; padding: 0; font-size: 13px; line-height: 22px; }
-.question-scope { font-size: 11px; line-height: 1.5; }
+.question-scope { font-size: 11px; line-height: 17px; }
 .question-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--channel-topbar-divider, var(--ui-border)); }
 .question-pager { display: flex; align-items: center; gap: 2px; }
 .question-room-actions { display: flex; flex: 1; flex-wrap: wrap; gap: 2px; }
 .question-actions { display: flex; gap: 6px; margin-left: auto; }
-.question-queue { display: flex; flex-direction: column; gap: 2px; padding: 6px 14px 8px; border-top: 1px solid var(--channel-topbar-divider, var(--ui-border)); color: var(--ui-text-muted); font-size: 12px; }
+.question-queue { display: flex; flex-direction: column; gap: 2px; padding: 6px 14px 8px; border-top: 1px solid var(--channel-topbar-divider, var(--ui-border)); color: var(--ui-text-muted); font-size: 12px; line-height: 18px; }
 .question-queue li { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .question-queue li > span:first-of-type { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 /* Phone width: compact typography and spacing so more options fit inside 45dvh, and the room's own actions drop under the pager. */
 @media (max-width: 700px) {
-  .question-card { max-height: 45dvh; margin: 0 0 5px; border-radius: 11px; font-size: 12px; }
+  .question-card { max-height: 45dvh; max-height: round(45dvh, 1px); margin: 0 0 5px; border-radius: 11px; font-size: 12px; line-height: 18px; }
   .question-head { gap: 0; padding: 5px 6px 2px 10px; }
   .question-head :deep(button) { padding: 3px; }
-  .question-heading { gap: 0 6px; line-height: 1.3; }
-  .question-eyebrow, .question-meta { font-size: 11px; line-height: 1.3; }
+  .question-heading { gap: 0 6px; }
+  .question-eyebrow, .question-meta { font-size: 11px; line-height: 14px; }
   .question-card.is-minimized .question-head { padding-bottom: 5px; }
-  .question-card.is-minimized .question-title { font-size: 12px; }
+  .question-card.is-minimized .question-title { font-size: 12px; line-height: 16px; }
   .question-body { gap: 5px; padding: 2px 10px 6px; }
-  .question-title { font-size: 13px; line-height: 1.35; }
-  .question-detail, .question-note { font-size: 11.5px; line-height: 1.4; }
+  .question-title { font-size: 13px; line-height: 18px; }
+  .question-detail, .question-note { font-size: 11.5px; line-height: 16px; }
   .question-options { gap: 3px; margin: 0 -2px; }
   .question-option { gap: 7px; padding: 5px 7px; border-radius: 8px; }
   .question-number, .question-check { width: 17px; height: 17px; margin-top: 1px; border-radius: 5px; font-size: 10px; }
   .question-number :deep(.iconify), .question-check :deep(.iconify) { width: 11px; height: 11px; }
   .question-copy { gap: 1px; }
-  .question-line { display: block; line-height: 1.35; }
-  .question-label { font-size: 12px; line-height: 1.35; }
+  .question-line { display: block; line-height: 16px; }
+  .question-label { font-size: 12px; line-height: 16px; }
   .question-badge { display: inline-block; margin-left: 4px; padding: 0 5px; font-size: 10px; line-height: 15px; vertical-align: 1px; }
-  .question-description { font-size: 11px; line-height: 1.35; }
-  .question-custom-field :deep(textarea) { min-height: 18px; font-size: 12px; line-height: 1.4; }
-  .question-scope { font-size: 10.5px; line-height: 1.35; }
+  .question-description { font-size: 11px; line-height: 15px; }
+  .question-custom-field :deep(textarea) { min-height: 18px; font-size: 12px; line-height: 17px; }
+  .question-scope { font-size: 10.5px; line-height: 14px; }
   .question-foot { gap: 4px 6px; padding: 5px 8px; }
   .question-pager :deep(button) { padding: 3px; }
-  .question-progress { min-width: 28px; font-size: 11px; }
+  .question-progress { min-width: 28px; font-size: 11px; line-height: 17px; }
   .question-actions { gap: 4px; }
-  .question-actions :deep(button) { padding: 4px 9px; font-size: 12px; line-height: 1.25; }
+  .question-actions :deep(button) { padding: 4px 9px; font-size: 12px; line-height: 15px; }
   .question-room-actions { order: 3; flex-basis: 100%; gap: 2px; margin: -1px -4px 0; }
-  .question-room-actions :deep(button) { padding: 2px 6px; font-size: 11px; line-height: 1.3; }
-  .question-queue { padding: 4px 10px 5px; font-size: 11px; }
+  .question-room-actions :deep(button) { padding: 2px 6px; font-size: 11px; line-height: 14px; }
+  .question-queue { padding: 4px 10px 5px; font-size: 11px; line-height: 17px; }
 }
 </style>

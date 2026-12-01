@@ -26,6 +26,7 @@ import { api, DiscussionStore, load_config } from '../runner/discussion_runner.m
 import { ATTACHMENT_MAX_BYTES, create_cache_lease, download_cached_attachment } from '../runner/attachment_cache.mjs';
 import { FreeRoomRunner, free_task_files, request_attachments, stat_delivered_files, user_request_texts } from '../runner/free_runner.mjs';
 import { DiscussionService, read_registry } from '../runner/discussion_service.mjs';
+import { HOST_MODEL_RULES } from '../runner/adapters/profiles.mjs';
 import { host_permissions } from '../runner/host_permissions.mjs';
 import { save_site_connection } from '../runner/discussion_local.mjs';
 import { software_models, software_skills } from '../runner/adapters/index.mjs';
@@ -903,7 +904,7 @@ test('paired large videos wait for explicit load and large downloads use signed 
     section('function large_relay_attachment(', 'async function relay_room_range(') +
     section('function relay_whole_file_limit(', '\n}') + '\n}' +
     '({ attachment_markup, requested_attachment_url, attachment_range_reader })', {
-    state, SHARE: false, RELAY_CACHE_LIMIT: 200 * mib, OBJECT_MAX_BYTES: 2048 * mib,
+    state, SHARE: false, ROUND_MEDIA_HEIGHT: '', RELAY_CACHE_LIMIT: 200 * mib, OBJECT_MAX_BYTES: 2048 * mib,
     relay_files: new Map(), files_by_blob: () => true, opened_on_this_computer: () => false, customElements: { get() {} },
     escape_html: String, t: String, attachment_size: String, attachment_preview_attributes: () => '',
     attachment_download_attributes: () => '', attachment_data_attributes: () => '', attachment_actions: () => '', attachment_local_title: () => '',
@@ -955,6 +956,7 @@ test('hosted attachments prefer cloud for large files and keep small files on HT
     '({ attachment_url, attachment_download_link, can_cloud_load_attachment, attachment_relay_fallback, attachment_preview_download_url })', {
       state, SHARE: false, OBJECT_MAX_BYTES: 2048 * mib, opened_on_this_computer: () => false,
       files_by_blob: () => state.remote_rooms, location: { origin: 'https://hosted.example' }, URL, t: String,
+      CLOUD_SWITCH: Symbol(), abort_relay_file() {}, backfill_attachment_image: (_file, _path, url) => url,
       request_json: async (route, body, access_token) => {
         assert.equal(access_token, false, 'outbound requests use the browser session, not a remembered room credential');
         calls.push(route);
@@ -1016,6 +1018,7 @@ test('requested inline media waits for metadata and ignores the original after s
   let release_original, timer, original_signal;
   const open = runInNewContext(script + 'open_requested_attachment_media', {
     CLOUD_LOAD_HINT_MS: 5000, AbortController, t: String, can_cloud_load_attachment: () => true, attachment_url_is_external: url => url.startsWith('https:'),
+    files_by_blob: () => true,
     setTimeout: (fn, delay) => { assert.equal(delay, 5000); timer = fn; return fn; }, clearTimeout: () => { timer = null; },
     open_attachment_url: (_file, { signal }) => { original_signal = signal; return new Promise(resolve => { release_original = resolve; }); },
     attachment_url: async () => 'https://cloud.example/media',
@@ -1043,12 +1046,13 @@ test('slow downloads automatically switch once, only below 60%, with a bounded h
   const notices = [], saved = [];
   const state = { remote_rooms: true };
   let read, progress, signal, timer, signs = 0, fetches = 0, sign_failure = false;
-  const download = runInNewContext(script + 'download_attachment_link', {
+  const { download_attachment_link: download, download_attachment_via_cloud } = runInNewContext(
+    script + '({ download_attachment_link, download_attachment_via_cloud })', {
     state, can_cloud_load_attachment: () => true, t: text => text, AbortController, Blob, Response,
     RELAY_URGENT_PARTS: 2, relay_whole_file_limit: () => 200 * 1024 * 1024, relay_files: new Map(),
     setTimeout: (fn, ms) => { if (ms === 5000) timer = fn; return fn; },
     clearTimeout: fn => { if (fn === timer) timer = null; },
-    notify: (_kind, message) => notices.push(message),
+    notify: (kind, message, options) => notices.push([kind, message, options]),
     relay_room_bytes: (_path, options) => {
       ({ on_progress: progress, signal } = options);
       return new Promise(resolve => { read = resolve; });
@@ -1101,11 +1105,27 @@ test('slow downloads automatically switch once, only below 60%, with a bounded h
   assert.equal(signs, 2);
   await download({ ...file, size: 65 * 1024 * 1024 }, '/original');
   assert.equal(signs, 3);
+  assert.match(notices.at(-1)[1], /正在通过云盘下载/);
   assert.equal(fetches, 1, 'a large hosted download never buffers the original');
   sign_failure = true;
+  const before_fallback = notices.length;
   await download({ ...file, size: 65 * 1024 * 1024 }, '/original');
   assert.equal(saved.at(-1), '/original?download=1');
   assert.equal(fetches, 1);
+  assert.equal(notices[before_fallback + 1]?.[2]?.dismiss, true);
+  assert.equal(notices[before_fallback + 1]?.[2]?.id, notices[before_fallback]?.[2]?.id);
+  assert.equal(notices.at(-1)[0], 'warning');
+  assert.match(notices.at(-1)[1], /改用普通下载/);
+  const before_error = notices.length;
+  await download_attachment_via_cloud(file);
+  assert.equal(notices[before_error + 1]?.[2]?.dismiss, true);
+  assert.equal(notices[before_error + 1]?.[2]?.id, notices[before_error]?.[2]?.id);
+  assert.deepEqual(notices.at(-1).slice(0, 2), ['error', 'cannot sign']);
+  sign_failure = false;
+  await download_attachment_via_cloud(file);
+  assert.equal(saved.at(-1), 'https://storage.example/download');
+  assert.match(notices.at(-1)[1], /正在通过云盘下载/);
+  assert.equal(fetches, 1, 'explicit cloud download never starts an original read');
 });
 
 test('a slow upload aborts the original and reserves a new object submission only below 60%', async () => {
@@ -1237,6 +1257,8 @@ test('paired attachment opens abort part reads and cache only a completed live r
   let settle, read_signal, reads = 0;
   const open = runInNewContext(source.slice(start, end) + 'open_attachment_url', {
     can_cloud_open_attachment: () => true, files_by_blob: () => true, SHARE: false, relay_whole_file_limit: () => 200,
+    abort_relay_file() {}, temporary_attachment_copies: new Map(), temporary_attachment_route: () => '',
+    backfill_attachment_image: (_file, _path, url) => url,
     relay_files: cache, attachment_cache_scope: () => 'pc', removed_attachment_path: () => false,
     lookup_cached_attachment: async () => null, RELAY_URGENT_PARTS: 2, t: String,
     relay_room_bytes: (_path, { signal }) => {
@@ -1263,6 +1285,278 @@ test('paired attachment opens abort part reads and cache only a completed live r
   assert.equal(reads, 2);
 });
 
+function paired_image_card_fixture({ use_observer = true } = {}) {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const file = { room_id: 'room', id: 'animation', file_name: 'card.gif', content_type: 'image/gif', size: 3200 };
+  const path = '/api/rooms/room/attachments/animation/content';
+  const signed = 'https://storage.example/card.gif?signature=short-lived';
+  const cards = [], reads = [], stored = [], cloud = [], timers = new Map(), watched = [], unwatched = [];
+  let intersect;
+  const relay_files = new Map(), relay_file_queue = [], relay_cache_checks = new Map();
+  const CLOUD_SWITCH = Symbol('switch to cloud');
+  const card = (source_path = path) => {
+    const box = { dataset: { attachmentRoom: file.room_id, previewAttachment: file.id,
+      fileName: file.file_name, contentType: file.content_type, fileSize: file.size } };
+    const events = new Map();
+    const media = {
+      isConnected: true, tagName: 'IMG', dataset: { relaySrc: source_path },
+      closest: selector => selector === '.attachment-image, .attachment-media' ? box : null,
+      getAttribute(name) { return this[name] ?? null; },
+      removeAttribute(name) { delete this[name]; },
+      addEventListener: (name, callback) => events.set(name, callback),
+      fire: name => events.get(name)?.(),
+    };
+    cards.push(media);
+    return media;
+  };
+  const app = runInNewContext(
+    section('async function attachment_url(', 'async function relay_room_range(') +
+    section('function queue_relay_file(', '/** Show images of the computer') +
+    section('function attachment_link_file(', 'const CLOUD_LOAD_HINT_MS') +
+    '({ load_relay_media, watch_relay_media, release_relay_media, open_attachment_url, attachment_url, relay_file_url, abort_relay_file })', {
+      state: { remote_rooms: true, object_storage: true, object_threshold_mib: 20 },
+      SHARE: false, AbortController, t: String, opened_on_this_computer: () => false, files_by_blob: () => true,
+      OBJECT_MAX_BYTES: 2048 * 1024 * 1024, relay_whole_file_limit: () => 200 * 1024 * 1024, is_text_attachment: () => false,
+      URL: class extends URL { static createObjectURL(blob) { return 'blob:' + blob; } },
+      CSS: { escape: String }, location: { origin: 'https://paired.example' },
+      document: { querySelectorAll: selector => cards.filter(item => item.isConnected && !item.src && selector.includes('"' + item.dataset.relaySrc + '"')) },
+      IntersectionObserver: use_observer ? class {
+        constructor(callback) { intersect = callback; }
+        observe(box) { watched.push(box); }
+        unobserve(box) { unwatched.push(box); }
+      } : undefined,
+      RELAY_MEDIA_MARGIN: '0px', RELAY_MEDIA_TIMEOUT_MS: 90_000, CLOUD_LOAD_HINT_MS: 5000, CLOUD_SWITCH,
+      RELAY_FILE_CONCURRENCY: 1, RELAY_THUMBNAIL_CONCURRENCY: 1, RELAY_URGENT_PARTS: 3, relay_box_distance: () => 0,
+      relay_files, relay_file_queue, relay_cache_checks, relay_file_reads: new Map(), relay_file_running: { original: 0, thumbnail: 0 },
+      relay_attachment_path: route => /^\/api\/rooms\/[^/]+\/attachments\/[^/]+\/(content|thumbnail)$/.test(route),
+      attachment_cache_scope: () => 'paired', removed_attachment_path: () => false, lookup_cached_attachment: async () => ({ epoch: 1 }),
+      keep_cached_attachment: (...args) => stored.push(args), cached_attachment() {},
+      relay_room_bytes: (route, { parallel, signal }) => new Promise((resolve, reject) => reads.push({ route, parallel, signal, resolve, reject })),
+      request_json: (route, data) => new Promise((resolve, reject) => cloud.push({ route, data, resolve, reject })),
+      setTimeout: (fn, delay) => { const id = Symbol(); timers.set(id, { fn, delay }); return id; },
+      clearTimeout: id => timers.delete(id),
+    });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const start = async media => { if (use_observer) app.watch_relay_media(media); app.load_relay_media(media); await settle(); };
+  const fire_switch = () => {
+    const timer = [...timers].find(([, { delay }]) => delay === 5000);
+    assert.ok(timer, 'an eligible original has a five-second timer');
+    timers.delete(timer[0]);
+    return timer[1].fn();
+  };
+  const visibility = (media, isIntersecting) => intersect([{ target: media.closest('.attachment-image, .attachment-media'), isIntersecting }]);
+  return { app, file, path, signed, card, reads, stored, cloud, timers, watched, unwatched, visibility,
+    relay_files, relay_file_queue, relay_cache_checks, CLOUD_SWITCH, start, settle, fire_switch };
+}
+
+test('a paired image card switches after five seconds and backfills its duplicates without caching a cloud URL', async () => {
+  const f = paired_image_card_fixture(), first = f.card(), duplicate = f.card(), thumb = f.card(f.path.replace('/content', '/thumbnail'));
+  await f.start(first);
+  await f.start(duplicate);
+  assert.equal(f.reads.length, 1, 'both cards share one background read');
+  const switching = f.fire_switch();
+  assert.equal(f.reads[0].signal.reason, f.CLOUD_SWITCH);
+  assert.equal(f.relay_files.has(f.path), false);
+  assert.equal(f.cloud[0].route, f.path.replace('/content', '/cloud-copy?purpose=outbound'));
+  f.cloud[0].resolve({ status: 'completed', cloud_file: { id: 'cloud' } });
+  await f.settle();
+  f.cloud[1].resolve({ url: f.signed });
+  await switching;
+  f.reads[0].resolve('late');
+  await f.settle();
+  assert.equal(first.src, f.signed);
+  assert.equal(duplicate.src, f.signed);
+  assert.equal(thumb.src, undefined);
+  assert.equal(f.unwatched.length, 2);
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.relay_files.has(f.path), false);
+  assert.equal(f.stored.length, 0);
+});
+
+test('opening a paired image cancels the card relay immediately and backfills only the completed foreground read', async () => {
+  const f = paired_image_card_fixture(), card = f.card();
+  await f.start(card);
+  const viewed = f.app.open_attachment_url(f.file, { signal: new AbortController().signal });
+  assert.equal(f.reads[0].signal.aborted, true);
+  await f.settle();
+  assert.deepEqual(f.reads.map(part => part.parallel), [1, 3]);
+  f.reads[1].resolve('viewer');
+  assert.equal(await viewed, 'blob:viewer');
+  assert.equal(card.src, 'blob:viewer');
+  f.reads[0].resolve('stale');
+  await f.settle();
+  assert.equal(f.relay_files.get(f.path), 'blob:viewer');
+  assert.deepEqual(f.stored, [['paired', f.path, 'viewer', 1]]);
+  f.app.abort_relay_file(f.path);
+  assert.equal(f.relay_files.get(f.path), 'blob:viewer', 'aborting an already complete read preserves its blob');
+});
+
+test('a paired image viewer reuses a card cloud copy without starting a second relay read', async () => {
+  const f = paired_image_card_fixture(), card = f.card();
+  await f.start(card);
+  const switching = f.fire_switch();
+  let cloud_notices = 0;
+  const viewed = f.app.open_attachment_url(f.file, {
+    signal: new AbortController().signal, on_cloud: () => { cloud_notices++; },
+  });
+  assert.equal(cloud_notices, 1, 'the viewer hears about the existing cloud copy before it completes');
+  assert.equal(f.cloud.length, 1, 'one outbound copy while both callers wait');
+  assert.equal(f.reads.length, 1, 'only the now-cancelled card relay was started');
+  f.cloud[0].resolve({ status: 'completed', cloud_file: { id: 'cloud' } });
+  await f.settle();
+  for (const signing of f.cloud.slice(1)) {
+    assert.match(signing.route, /\/cloud-files\/cloud\/content\?link=1&download=0$/);
+    signing.resolve({ url: f.signed });
+  }
+  assert.equal(await viewed, f.signed);
+  await switching;
+  assert.equal(card.src, f.signed);
+  f.reads[0].resolve('late');
+  await f.settle();
+  assert.equal(f.relay_files.size, 0);
+  assert.equal(f.stored.length, 0);
+});
+
+test('paired image prefetch cancels its own wait but leaves the card relay and its five-second switch running', async () => {
+  const f = paired_image_card_fixture(), card = f.card();
+  await f.start(card);
+  const card_read = f.relay_files.get(f.path);
+  const [switch_timer] = [...f.timers].find(([, timer]) => timer.delay === 5000);
+  const controller = new AbortController();
+  const preview = f.app.open_attachment_url(f.file, { signal: controller.signal, takeover: false });
+  assert.equal(f.relay_files.get(f.path), card_read);
+  assert.equal(f.reads[0].signal.aborted, false);
+  controller.abort();
+  await assert.rejects(preview, { name: 'AbortError' });
+  assert.equal(f.reads.length, 1);
+  assert.ok(f.timers.has(switch_timer));
+  const switching = f.fire_switch();
+  assert.equal(f.reads[0].signal.reason, f.CLOUD_SWITCH, 'only the card timer can cancel this read');
+  f.cloud[0].resolve({ status: 'completed', cloud_file: { id: 'cloud' } });
+  await f.settle();
+  f.cloud[1].resolve({ url: f.signed });
+  await switching;
+  f.reads[0].resolve('late');
+  assert.equal(card.src, f.signed);
+});
+
+test('closing a paired image viewer after takeover re-observes its card and lets the visible card finish', async () => {
+  const f = paired_image_card_fixture(), card = f.card(), failed = f.card();
+  failed.dataset.relayFailed = '1';
+  await f.start(card);
+  await f.start(failed);
+  const controller = new AbortController();
+  const viewed = f.app.open_attachment_url(f.file, { signal: controller.signal });
+  assert.equal(f.reads[0].signal.aborted, true);
+  await f.settle();
+  controller.abort();
+  f.reads[1].reject(controller.signal.reason);
+  await assert.rejects(viewed, { name: 'AbortError' });
+  const box = card.closest('.attachment-image, .attachment-media');
+  assert.deepEqual(f.unwatched, [box]);
+  assert.equal(f.watched.at(-1), box, 'the failed card is not re-observed');
+  assert.equal(f.reads.length, 2, 'restarting respects viewport intersection');
+  f.reads[0].resolve('late');
+  f.visibility(card, true);
+  await f.settle();
+  assert.equal(f.reads.length, 3);
+  f.reads[2].resolve('card');
+  await f.settle();
+  assert.equal(card.src, 'blob:card');
+  assert.equal(failed.src, undefined);
+});
+
+test('cancelling an explicit paired cloud preview restarts its card without an observer after the copy completes', async () => {
+  const f = paired_image_card_fixture({ use_observer: false }), card = f.card();
+  await f.start(card);
+  const controller = new AbortController();
+  const viewed = f.app.attachment_url(f.file, { via_cloud: true, signal: controller.signal });
+  assert.equal(f.reads[0].signal.reason, f.CLOUD_SWITCH);
+  controller.abort();
+  f.reads[0].resolve('late');
+  await f.settle();
+  assert.equal(f.reads.length, 1, 'no restart while the cloud copy is in progress');
+  f.cloud[0].resolve({ status: 'completed', cloud_file: { id: 'cloud' } });
+  await f.settle();
+  f.cloud[1].resolve({ url: f.signed });
+  await assert.rejects(viewed, { name: 'AbortError' });
+  await f.settle();
+  assert.equal(f.reads.length, 2, 'the card starts by itself when no observer is available');
+  assert.equal(card.src, undefined, 'the cancelled viewer did not assign a signed URL');
+  f.reads[1].resolve('card');
+  await f.settle();
+  assert.equal(card.src, 'blob:card');
+});
+
+test('a large paired image notifies the viewer before waiting for its new outbound cloud copy', async () => {
+  const f = paired_image_card_fixture();
+  const large = { ...f.file, size: 201 * 1024 * 1024 };
+  const notices = [];
+  const viewed = f.app.open_attachment_url(large, {
+    signal: new AbortController().signal, on_cloud: () => notices.push(f.cloud.length),
+  });
+  assert.deepEqual(notices, [0], 'the notice fires synchronously before the copy request starts');
+  assert.equal(f.cloud[0].route, f.path.replace('/content', '/cloud-copy?purpose=outbound'));
+  assert.equal(f.reads.length, 0);
+  f.cloud[0].resolve({ status: 'completed', cloud_file: { id: 'cloud' } });
+  await f.settle();
+  f.cloud[1].resolve({ url: f.signed });
+  assert.equal(await viewed, f.signed);
+  assert.deepEqual(notices, [0]);
+});
+
+test('paired image cloud downloads do not fill cards and relay-only viewer fallback bypasses a copy in flight', async () => {
+  const f = paired_image_card_fixture(), card = f.card();
+  await f.start(card);
+  const download = f.app.attachment_url(f.file, { via_cloud: true, download: true });
+  assert.equal(f.reads[0].signal.reason, f.CLOUD_SWITCH);
+  const fallback = f.app.open_attachment_url(f.file, { relay_only: true, signal: new AbortController().signal });
+  await f.settle();
+  assert.equal(f.reads.length, 2);
+  f.cloud[0].resolve({ status: 'completed', cloud_file: { id: 'cloud' } });
+  await f.settle();
+  assert.match(f.cloud[1].route, /download=1$/);
+  f.cloud[1].resolve({ url: f.signed });
+  assert.equal(await download, f.signed);
+  assert.equal(card.src, undefined);
+  f.reads[1].resolve('relay-fallback');
+  assert.equal(await fallback, 'blob:relay-fallback');
+  assert.equal(card.src, 'blob:relay-fallback');
+  f.reads[0].resolve('late');
+  await f.settle();
+});
+
+test('paired cards cancel queued reads and cloud timers offscreen, and do not retry failed cloud copies', async () => {
+  const f = paired_image_card_fixture(), card = f.card(), thumbnail = f.card(f.path.replace('/content', '/thumbnail'));
+  await f.start(thumbnail);
+  assert.ok([...f.timers.values()].every(timer => timer.delay !== 5000), 'thumbnail loads never switch');
+  await f.start(card);
+  f.app.release_relay_media(card);
+  assert.ok([...f.timers.values()].every(timer => timer.delay !== 5000), 'offscreen originals clear their cloud timer');
+  await f.start(card);
+  const queued_path = f.path.replace('/animation/', '/queued/');
+  const queued = f.app.relay_file_url(queued_path);
+  await f.settle();
+  assert.equal(f.relay_file_queue.length, 1);
+  f.app.abort_relay_file(queued_path);
+  assert.equal(await queued, '');
+  assert.equal(f.relay_file_queue.length, 0);
+  assert.equal(f.relay_cache_checks.has(queued_path), false);
+  const switching = f.fire_switch();
+  f.cloud[0].reject(new Error('cloud unavailable'));
+  await switching;
+  assert.equal(card.dataset.relayFailed, '1');
+  await f.start(card);
+  assert.equal(f.cloud.length, 1);
+  assert.equal(f.reads.length, 2, 'no new read after failure');
+  f.reads[0].resolve('thumbnail');
+  f.reads[1].resolve('late');
+  await f.settle();
+  assert.equal(card.src, undefined);
+  assert.equal(thumbnail.src, 'blob:thumbnail');
+});
+
 test('paired previews recover from blocked cloud fetches without relaying oversized files', async () => {
   const app = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
   const preview = readFileSync(join(ROOT, 'frontend', 'file-preview.js'), 'utf8');
@@ -1274,6 +1568,7 @@ test('paired previews recover from blocked cloud fetches without relaying oversi
     main + limiter + '\n' + reader + '({ read_preview_bytes, attachment_relay_fallback })', {
     state: { remote_rooms: true, object_threshold_mib: 20 }, SHARE: false, RELAY_CACHE_LIMIT: 200 * mib,
     location: { origin: 'https://paired.example' }, URL, t: String, files_by_blob: () => true, opened_on_this_computer: () => false,
+    abort_relay_file() {}, backfill_attachment_image: (_file, _path, url) => url,
     relay_file_url: async path => { calls.push(path); return 'blob:relay'; },
     fetch: async url => {
       calls.push(url);
@@ -1303,8 +1598,9 @@ test('paired small attachments stay on relay by default and allow manual tempora
     section('async function attachment_url(', 'async function relay_room_range(') +
     section('function relay_whole_file_limit(', '\n}') + '\n}' +
     '({ attachment_url, can_cloud_load_attachment })', {
-    state, SHARE: false, RELAY_CACHE_LIMIT: 200 * mib, OBJECT_MAX_BYTES: 2048 * mib,
+    state, SHARE: false, ROUND_MEDIA_HEIGHT: '', RELAY_CACHE_LIMIT: 200 * mib, OBJECT_MAX_BYTES: 2048 * mib,
     CLOUD_COPY_POLL_MS: 1, CLOUD_COPY_POLL_LIMIT_MS: 5000,
+    CLOUD_SWITCH: Symbol(), abort_relay_file() {}, backfill_attachment_image: (_file, _path, url) => url,
     files_by_blob: () => state.remote_rooms, opened_on_this_computer: () => on_computer, t: String, server_text: (_, fallback) => fallback,
     relay_file_url: async path => { calls.push(['relay', path]); return 'blob:relay'; },
     request_json: async (path, body) => {
@@ -1341,7 +1637,7 @@ test('paired large images without a thumbnail render an on-demand attachment car
   const image = app.slice(app.indexOf('function attachment_image_markup('), app.indexOf('function attachment_markup('));
   const mib = 1024 * 1024;
   const markup = runInNewContext(image + 'attachment_image_markup', {
-    SHARE: false, escape_html: String, files_by_blob: () => true, relay_files: new Map(),
+    SHARE: false, ROUND_MEDIA_HEIGHT: '', escape_html: String, files_by_blob: () => true, relay_files: new Map(),
     large_relay_attachment: file => file.size > 20 * mib, attachment_file_icon: () => '', attachment_size: String,
     attachment_preview_attributes: () => 'data-preview-attachment="img"', attachment_thumbnail_route: () => '/thumb',
     attachment_image_style: () => '', attachment_actions: () => '<span data-actions></span>',
@@ -1432,7 +1728,7 @@ test('room attachment local actions and path labels are limited to the local adm
       + '\n' + block('function attachment_action(')
       + '\n({ attachment_menu_items, attachment_local_title, attachment_action })', {
       t: String, escape_html: String, SHARE: false, state: { object_storage: false }, can_open_local: () => local,
-      check_cloud_copy() {}, cloud_copy_item: () => ['cloud'], can_cloud_copy: () => false,
+      check_cloud_copy() {}, cloud_copy_item: () => ['cloud'], can_cloud_copy: () => false, can_cloud_load_attachment: () => false,
       is_local_open_blocked: name => name.endsWith('.cmd'),
       close_attachment_menu() {}, run_action: fn => fn(), preview_cloud_file: f => previewed.push(f),
     });
@@ -2897,6 +3193,257 @@ test('host control checks roster grants and access limits without allowing self-
   assert.ok(!(await api(config, '')).free.members.some(member => member.name === invited.member && member.status === 'active'));
 });
 
+test('host speed controls preserve omitted settings and validate a new seat before adding it', async t => {
+  const f = await fixture(t);
+  const codex_home = join(f.directory, 'codex-defaults');
+  mkdirSync(codex_home);
+  writeFileSync(join(codex_home, 'config.toml'), 'service_tier = "ultrafast"\n');
+  const previous_home = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = codex_home;
+  t.after(() => { if (previous_home === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous_home; });
+  save_launch_settings(f.home, { participants: f.input.participants });
+  const { config_path } = await launch_discussion(f.home, { ...f.input,
+    room: { title: 'Host speed control', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } }, f.options);
+  const config = load_config(config_path);
+  const access_file = join(f.directory, 'host-speed.access.json');
+  writeFileSync(access_file, JSON.stringify({ site: f.site, room: config.room, member: 'Codex', token: config.members.Codex.token }));
+  await request(f.site, '/api/local/room-workflow', { room_id: config.room, action: 'host', permissions: { items: ['roster', 'member_config'] } }, { 'X-CoDiscuss-Local': '1' });
+  const control = (action, input) => host_control(f.home, action, { access_file, ...input });
+  const models = [{ id: 'speedy', service_tiers: ['priority', 'ultrafast'] }, { id: 'basic', service_tiers: [] }];
+  await cached_software_models(f.home, config.participants.Codex, { query: async () => ({ models }) });
+  await assert.rejects(control('invite', { name: 'Codex', model: 'basic', service_tier: 'fast' }), /速度档位|speed tier/);
+  await assert.rejects(control('invite', { name: 'Claude', service_tier: 'ultrafast' }), /速度档位|speed tier/);
+  assert.deepEqual((await api(config, '')).free.members.map(item => item.name), ['Codex']);
+  const invite = await control('invite', { name: 'Codex', model: 'speedy', effort: 'high', service_tier: ' Standard ' });
+  const { member } = invite;
+  assert.deepEqual([invite.model, invite.effort, invite.service_tier], ['speedy', 'high', 'default']);
+  const model = input => control('model', { member, ...input });
+  const ultra = await model({ service_tier: 'ultrafast' });
+  assert.deepEqual([ultra.model, ultra.effort, ultra.service_tier], ['speedy', 'high', 'ultrafast']);
+  const fast = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'host-control', 'model',
+    '--access-file', access_file, '--member', member, '--service-tier', ' FAST '],
+  { encoding: 'utf8', windowsHide: true, env: { ...process.env, DISCUSS_SERVICE_HOME: f.home } });
+  assert.equal(fast.status, 0, fast.stderr);
+  const { model: fast_model, effort: fast_effort, service_tier } = JSON.parse(fast.stdout);
+  assert.deepEqual([fast_model, fast_effort, service_tier], ['speedy', 'high', 'priority']);
+  const list = await model({ list: true });
+  assert.deepEqual(list.models, ['speedy', 'basic']);
+  assert.deepEqual([list.current, list.current_effort, list.current_service_tier], ['speedy', 'high', 'priority']);
+  assert.deepEqual(list.service_tiers, ['default', 'priority', 'ultrafast']);
+  assert.equal(list.default_service_tier, 'ultrafast');
+  assert.deepEqual(list.model_service_tiers, { speedy: ['priority', 'ultrafast'], basic: [] });
+  await assert.rejects(model({ service_tier: 'bad' }), /速度档位|speed tier/);
+  assert.equal((await model({ effort: '' })).model, 'speedy');
+  assert.equal(load_config(config_path).participants[member].effort, undefined);
+  const reset = await model({ model: '', service_tier: '' });
+  assert.deepEqual([reset.model, reset.effort, reset.service_tier], ['', '', '']);
+  assert.equal(load_config(config_path).participants[member].service_tier, undefined);
+  await control('away', { member });
+  for (const input of [{ model: 'speedy' }, { effort: '' }, { service_tier: 'fast' }])
+    await assert.rejects(control('invite', { name: member, ...input }), /先请回|bring the member back/i);
+  assert.deepEqual(await control('invite', { name: member }), { member, rejoined: true });
+});
+
+async function host_management_fixture(t) {
+  const f = await fixture(t);
+  save_launch_settings(f.home, { participants: f.input.participants });
+  const { config_path } = await launch_discussion(f.home, { ...f.input, cwd: f.directory, project_access: 'write',
+    room: { title: 'Host member management', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } }, f.options);
+  const config = load_config(config_path);
+  const access_file = join(f.directory, 'host-management.access.json');
+  writeFileSync(access_file, JSON.stringify({ site: f.site, room: config.room, member: 'Codex', token: config.members.Codex.token }));
+  const grant = async items => assert.equal((await request(f.site, '/api/local/room-workflow', { room_id: config.room, action: 'host', permissions: { items } },
+    { 'X-CoDiscuss-Local': '1' })).status, 200);
+  const control = (action, options) => host_control(f.home, action, { ...options, access_file });
+  const notices = async () => (await api(config, '/messages')).messages.filter(item => item.source === 'host_action');
+  return { ...f, config, config_path, access_file, grant, control, notices };
+}
+
+test('host invite presets identity with roster alone and batch presence is idempotent', async t => {
+  const { home, config, access_file, grant, control, notices } = await host_management_fixture(t);
+  await grant(['roster']);
+  const first = await control('invite', { member: 'Claude', label: 'Reviewer', description: 'Check tests' });
+  const { member } = first;
+  assert.deepEqual([first.label, first.description], ['Reviewer', 'Check tests']);
+  const invited = await api(config, '');
+  assert.deepEqual([invited.labels[member], invited.descriptions[member]], ['Reviewer', 'Check tests']);
+  assert.match((await notices()).at(-1).text, /Reviewer/);
+  await control('away', { member });
+  const away_notices = await notices();
+  assert.equal((await control('away', { member })).already, true);
+  assert.deepEqual(await notices(), away_notices);
+  await assert.rejects(control('invite', { name: member, label: 'Other' }), /--new/);
+  await assert.rejects(control('remove', { member: 'Missing' }), /Codex.*Claude \(Reviewer\) \[away\]/);
+  const invite = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'host-control', 'invite',
+    '--access-file', access_file, '--member', 'Reviewer', '--new', '--label', 'Fresh reviewer'],
+  { encoding: 'utf8', windowsHide: true, env: { ...process.env, DISCUSS_SERVICE_HOME: home } });
+  assert.equal(invite.status, 0, invite.stderr);
+  const fresh = JSON.parse(invite.stdout);
+  assert.notEqual(fresh.member, member);
+  const restored = await control('back', { member });
+  assert.deepEqual(restored, { ok: true, action: 'back', member, label: 'Reviewer', status: 'active', access: 'runner' });
+  const after_back = await notices();
+  assert.equal((await control('back', { member })).already, true);
+  assert.deepEqual(await notices(), after_back);
+  for (const action of ['away', 'remove']) {
+    const before = await api(config, '');
+    await assert.rejects(control(action, { member: `${member},Codex` }), /不能对自己/);
+    assert.deepEqual((await api(config, '')).free.members, before.free.members);
+    const batch = await control(action, { member: `${member},, ${fresh.member}, Reviewer` });
+    assert.deepEqual(batch.results.map(item => item.member), [member, fresh.member]);
+    const after_batch = await notices();
+    const repeat = await control(action, { member: `${member}, ${fresh.member}` });
+    assert.ok(repeat.results.every(item => item.already));
+    assert.deepEqual(await notices(), after_batch);
+  }
+  assert.equal((await control('remove', { member: 'Reviewer' })).already, true);
+});
+
+test('host configure validates all requested fields before writing and preserves guest boundaries', async t => {
+  const { home, config, config_path, grant, control, notices } = await host_management_fixture(t);
+  await grant(['roster', 'member_config']);
+  const { member } = await control('invite', { name: 'Codex', effort: 'high' });
+  const edit = options => control('configure', { member, ...options });
+  const profile = () => load_config(config_path).participants[member];
+  const before = profile();
+  await assert.rejects(edit({}), /至少指定一项|at least one/);
+  await assert.rejects(edit({ model: 'advanced', access: 'write' }), /改项目权限/);
+  await grant(['roster', 'project_access']);
+  await assert.rejects(edit({ label: 'Denied' }), /调整成员配置/);
+  assert.deepEqual(profile(), before);
+  await grant(['roster', 'project_access', 'member_config']);
+  await assert.rejects(edit({ member: 'Codex', access: 'read' }), /不能对自己/);
+  await assert.rejects(edit({ member: 'Codex', adapter: 'codex' }), /不能对自己/);
+  const messages_before = await notices();
+  await cached_software_models(home, before, { query: async () => ({ models: [{ id: 'advanced', service_tiers: ['ultrafast'] }] }) });
+  for (const options of [{ access: 'full' }, { description: 'x'.repeat(501) }, { adapter: 'claude' }, { service_tier: 'fast' }]) {
+    await assert.rejects(edit({ model: 'advanced', label: 'Do not set', ...options }));
+    assert.deepEqual(profile(), before);
+    assert.equal((await api(config, '')).labels[member], undefined);
+    assert.deepEqual(await notices(), messages_before);
+  }
+  const result = await edit({ model: 'advanced', service_tier: 'ULTRAFAST', access: 'write', label: 'Code reviewer', description: 'Check invariants' });
+  assert.deepEqual(result.changed, ['model', 'service_tier', 'project_access', 'label', 'description']);
+  assert.deepEqual([profile().model, profile().effort, profile().service_tier, profile().project_access], ['advanced', 'high', 'ultrafast', 'write']);
+  assert.equal((await api(config, '')).descriptions[member], 'Check invariants');
+  const { revision } = (await api(config, '/guest')).data;
+  await api(config, '/guest/invite', { revision, invite_id: 'configure-guest' });
+  await api(config, '/guest/redeem', { invite_id: 'configure-guest', guest_id: 'guest-configure', key_id: 'key-configure',
+    token_hash: createHash('sha256').update('guest-configure-fixture-token').digest('hex') });
+  await api(config, '/guest/activate', { guest_id: 'guest-configure' });
+  await assert.rejects(edit({ access: 'read', label: 'Blocked' }), /外部用户在场|external user|guest/i);
+  await assert.rejects(edit({ service_tier: '' }), /外部用户在场|external user|guest/i);
+  const allowed = await edit({ label: 'Guest-facing reviewer', description: 'Review only' });
+  assert.deepEqual(allowed.changed, ['label', 'description']);
+  assert.equal(profile().project_access, 'write');
+});
+
+test('host back accepts a comma batch, checks every target and leaves one notice per return', async t => {
+  const { config, grant, control, notices } = await host_management_fixture(t);
+  await grant(['roster']);
+  const { member: first } = await control('invite', { name: 'Claude', label: 'Reviewer' });
+  const { member: second } = await control('invite', { name: 'Claude' });
+  await control('away', { member: first });
+  const before = await notices();
+  await assert.rejects(control('back', { member: `${first},Codex` }), /不能对自己/);
+  assert.equal((await api(config, '')).free.members.find(item => item.name === first).status, 'away');
+  assert.deepEqual(await notices(), before);
+  const batch = { member: `Reviewer,,${first}, ${second}` };
+  const receipt = await control('back', batch);
+  assert.deepEqual([receipt.ok, receipt.action, receipt.results.map(item => [item.member, item.access, item.already])],
+    [true, 'back', [[first, 'runner', undefined], [second, undefined, true]]]);
+  assert.equal((await notices()).length, before.length + 1);
+  assert.ok((await control('back', batch)).results.every(item => item.already));
+  assert.equal((await notices()).length, before.length + 1);
+});
+
+test('host back and same-name invite preflight a missing closed-catalog model before writes', async t => {
+  const { home, config, config_path, grant, control, notices } = await host_management_fixture(t);
+  await grant(['roster', 'member_config']);
+  const { member: first } = await control('invite', { name: 'Codex', model: 'current-model' });
+  const { member: second } = await control('invite', { name: 'Codex', model: 'retired-model' });
+  await control('away', { member: `${first},${second}` });
+  const before_config = readFileSync(config_path, 'utf8');
+  const before_room = (await api(config, '')).free.members;
+  const before_notices = await notices();
+  await cached_software_models(home, load_config(config_path).participants[second], {
+    query: async () => ({ models: [{ id: 'current-model', service_tiers: [] }] }),
+  });
+  const owner = { site: config.site, room_id: config.room, token: config.token };
+  const unchanged = async () => {
+    assert.equal(readFileSync(config_path, 'utf8'), before_config);
+    assert.deepEqual((await api(config, '')).free.members, before_room);
+    assert.deepEqual(await notices(), before_notices);
+  };
+  await assert.rejects(room_member(home, { ...owner, action: 'rejoin', name: second }), { code: 'model_unavailable' });
+  await unchanged();
+  await assert.rejects(control('invite', { name: 'Codex', model: 'retired-model', new: true }), { code: 'model_unavailable' });
+  await unchanged();
+  for (const [action, member] of [['back', `${first},${second}`], ['back', second], ['invite', second]]) {
+    await assert.rejects(control(action, { member }), { code: 'model_unavailable' });
+    await unchanged();
+  }
+  await control('model', { member: second, model: 'current-model' });
+  assert.equal((await control('invite', { member: second })).rejoined, true);
+  assert.equal((await control('back', { member: first })).status, 'active');
+  await control('away', { member: second });
+  await cached_software_models(home, load_config(config_path).participants[second], {
+    refresh: true, query: async () => ({ models: [{ id: 'model-a', service_tiers: [] }, {}] }),
+  });
+  assert.equal((await control('back', { member: second })).status, 'active');
+});
+
+test('launch prompts list --builtin returns only the shared read-only rules', () => {
+  const result = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'prompts', 'list', '--builtin'],
+    { encoding: 'utf8', windowsHide: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), HOST_MODEL_RULES);
+});
+
+test('host batch configure, model and access atomically apply the same settings', async t => {
+  const { home, config_path, access_file, grant, control, notices } = await host_management_fixture(t);
+  await grant(['roster', 'member_config', 'project_access']);
+  const { member: first } = await control('invite', { name: 'Codex', model: 'advanced', effort: 'high', label: 'Reviewer' });
+  const { member: second } = await control('invite', { name: 'Codex', model: 'advanced', effort: 'medium' });
+  const { member: third } = await control('invite', { name: 'Claude' });
+  const profiles = () => load_config(config_path).participants;
+  await cached_software_models(home, profiles()[first], { query: async () => ({ models: [{ id: 'advanced', service_tiers: ['priority', 'ultrafast'] }] }) });
+  const batch = { member: `Reviewer,${first}, ${second}` };
+  const before = readFileSync(config_path, 'utf8');
+  const notices_before = await notices();
+  for (const key of ['label', 'description'])
+    await assert.rejects(control('configure', { ...batch, [key]: '', access: 'write' }), /不能修改显示名|cannot change display names/);
+  await assert.rejects(control('configure', { member: `${first},${third}`, access: 'write', service_tier: 'ultrafast' }), /速度档位|speed tier/);
+  await assert.rejects(control('model', { member: `${first},${third}`, service_tier: 'fast' }), /速度档位|speed tier/);
+  await assert.rejects(control('access', { member: `${first},Codex`, access: 'write' }), /不能对自己/);
+  await assert.rejects(control('model', { ...batch, list: true }), /只接受一位|accepts only one/);
+  await assert.rejects(control('access', { member: ' , , ', access: 'read' }), /--member/);
+  assert.equal(readFileSync(config_path, 'utf8'), before);
+  assert.deepEqual(await notices(), notices_before);
+  const configured = await control('configure', { ...batch, service_tier: 'ultrafast', access: 'write' });
+  assert.equal(configured.action, 'configure');
+  assert.deepEqual(configured.results.map(item => [item.member, ...item.changed]), [[first, 'service_tier', 'project_access'], [second, 'service_tier', 'project_access']]);
+  const model = await control('model', { ...batch, service_tier: 'fast' });
+  assert.equal(model.action, 'model');
+  assert.deepEqual(model.results.map(item => [item.model, item.effort, item.service_tier]), [['advanced', 'high', 'priority'], ['advanced', 'medium', 'priority']]);
+  assert.ok(model.results.every(item => Number.isInteger(item.notice_id)));
+  const count = (await notices()).length;
+  const cli = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'host-control', 'access',
+    '--access-file', access_file, '--member', batch.member, '--access', 'read'],
+  { encoding: 'utf8', windowsHide: true, env: { ...process.env, DISCUSS_SERVICE_HOME: home } });
+  assert.equal(cli.status, 0, cli.stderr);
+  const access = JSON.parse(cli.stdout);
+  assert.equal(access.action, 'access');
+  assert.deepEqual(access.results.map(item => [item.member, item.project_access]), [[first, 'read'], [second, 'read']]);
+  assert.equal((await notices()).length, count + 2);
+  const stable = readFileSync(config_path, 'utf8');
+  await control('access', { ...batch, access: 'read' });
+  const unchanged = await control('model', { ...batch, service_tier: 'fast' });
+  assert.ok(unchanged.results.every(item => !Object.hasOwn(item, 'notice_id')));
+  assert.equal((await notices()).length, count + 2);
+  assert.equal(readFileSync(config_path, 'utf8'), stable);
+});
+
 test('host invite list is read-only and leaves real invite and rejoin notices intact', async t => {
   const f = await fixture(t);
   const launched = await launch_discussion(f.home, { ...f.input, cwd: f.directory, project_access: 'auto',
@@ -2923,9 +3470,10 @@ test('host invite list is read-only and leaves real invite and rejoin notices in
   save_launch_settings(f.home, { participants: f.input.participants });
   save_api_key(f.home, { base_url: API_PROVIDERS.DeepSeek.base_url, api_key: 'invite-list-fixture-key' });
   const candidates = [
-    { name: 'Codex', adapter: 'codex_cli', kind: 'cli', max_grantable_access: 'read' },
-    { name: 'Claude', adapter: 'claude', kind: 'cli', max_grantable_access: 'read' },
-    { name: 'DeepSeek', adapter: 'api', kind: 'api', max_grantable_access: 'read' },
+    { name: 'Codex', adapter: 'codex_cli', kind: 'cli', max_grantable_access: 'read', service_tiers: ['default', 'priority', 'ultrafast'],
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+    { name: 'Claude', adapter: 'claude', kind: 'cli', max_grantable_access: 'read', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { name: 'DeepSeek', adapter: 'api', kind: 'api', max_grantable_access: 'read', efforts: ['low', 'medium', 'high'] },
   ];
   assert.deepEqual(await list(), { platforms: candidates, default_access: 'read' });
   await grant(['roster', 'project_access']);
@@ -2989,6 +3537,12 @@ test('a host can switch adapters only within its project access limit', async t 
   setup('full', {});
   assert.equal((await switch_adapter('codex')).adapter, 'codex');
   assert.deepEqual(entry(), ['codex', 'fixture-session', 'write']);
+  const configure = options => host_control(f.home, 'configure', { member, access_file, ...options });
+  await assert.rejects(configure({ adapter: 'codex_cli', effort: 'not-a-tier' }), /思考强度/);
+  assert.deepEqual(entry(), ['codex', 'fixture-session', 'write']);
+  const switched = await configure({ adapter: 'codex_cli', effort: 'high', service_tier: 'fast' });
+  assert.deepEqual(switched.changed, ['adapter', 'effort', 'service_tier']);
+  assert.deepEqual(entry(), ['codex_cli', 'fixture-session', 'write']);
 });
 
 test('MOSS delegates to a project host, receives the answer and can archive only a child', async t => {
@@ -3246,10 +3800,12 @@ test('a host creates a room inside its project, linked both ways, that cannot cr
   await request(f.site, '/api/local/room-workflow', { room_id: config.room, action: 'host', permissions: { items: ['execution', 'roster', 'create_rooms', 'project_access'], room_limit: 1 } }, { 'X-CoDiscuss-Local': '1' });
   await assert.rejects(create({ access: 'full' }), /(?:上限为 |access up to )write.*full/);
   await api(config, '/folder', { actor: '用户', folder_id: folder });
-  const created = await create({ access: 'write' });
+  await assert.rejects(create({ access: 'write', host: 'Claude', host_service_tier: 'fast' }), /速度档位|speed tier/);
+  const created = await create({ access: 'write', host_service_tier: ' FAST ' });
   assert.deepEqual([created.host, created.members, created.project_access, created.cwd], ['Codex', ['Codex', 'Codex-2', 'Codex-3', 'Claude'], 'write', join(project, 'sub')]);
   // The new room's host is this host's own expert in a new session; it inherits room settings and host permissions minus creating rooms.
   const child = load_config(read_registry(f.home).find(path => load_config(path).room === created.room_id));
+  assert.equal(child.participants.Codex.service_tier, 'priority');
   const child_view = await api(child, '');
   assert.equal(child_view.folder_id, folder);
   assert.equal(child_view.free.max_rounds, 0);
@@ -3267,9 +3823,10 @@ test('a host creates a room inside its project, linked both ways, that cannot cr
   assert.deepEqual(child_messages.map(message => [message.source, message.link_relation, message.relay_room]),
     [['room_link', 'parent', null], ['user', null, config.room]]);
   // A retry returns the same room; a new one is over the limit; posting only reaches rooms this one created.
-  assert.equal((await create({ access: 'write' })).room_id, created.room_id);
+  assert.equal((await create({ access: 'write', host_service_tier: 'priority' })).room_id, created.room_id);
+  await assert.rejects(create({ access: 'write', host_service_tier: 'ultrafast' }), /启动配置与原请求不同/);
   assert.equal((await api(child, '/messages?after=0')).messages.length, 2);
-  await assert.rejects(create({ submission_id: 'second-room' }), /上限 1/);
+  await assert.rejects(create({ submission_id: 'second-room' }), /上限 1|limit of 1/);
   await assert.rejects(host_control(f.home, 'room-post', { access_file: host_access, room: 'elsewhere', text: '你好' }), /404/);
   assert.equal(child_messages.at(-1).text, '先列方案\n再给验收结果');
   assert.equal(child_messages.at(-1).relay_member, 'Codex');

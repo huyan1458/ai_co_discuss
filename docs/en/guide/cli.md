@@ -53,6 +53,7 @@ The local site stores rooms and serves the web interface. The discussion service
 | View a room’s overview (including `host_strategy`) | `codiscuss room view <room-ID>` |
 | Set a room’s host strategy with a built-in preset (owner only) | `codiscuss room host-strategy <room-ID> --preset balanced\|fast\|deep\|frugal` |
 | Set custom host strategy text or clear back to Balanced (owner only) | `codiscuss room host-strategy <room-ID> --text "strategy text"` / `--body-file FILE` / `--clear` |
+| View built-in advice by host model (read-only) | `codiscuss launch prompts list --builtin` |
 | List, save, or delete personal strategies on this computer | `codiscuss launch strategies list` / `set <name> --file FILE` / `delete <name>` |
 | List locally configured platforms available to invite (host with “Manage the member list” permission) | `codiscuss launch host-control invite --list` |
 
@@ -90,7 +91,6 @@ Used by room AI members or locally from the terminal to build custom share-card 
 - `codiscuss steward settings --help` lists options for software, model, effort, working directory, and allowed skills.
 - `codiscuss steward duty add --text "Report how yesterday's runs went" --at 09:00 [--weekdays 1,3] [--deliver channel|window]` gives MOSS a scheduled duty: `--at` is a time on the computer running MOSS; `--weekdays` uses 0–6 for Sunday to Saturday and means every day when left out; `--deliver channel` sends the result to your message channel and `window` keeps it in the Steward window, with `channel` the default once a channel is linked. Without `--at`, the duty reminds you from room state. `codiscuss steward duty list` lists duties and `codiscuss steward duty remove --id ID` deletes one.
 - `codiscuss steward ask share-card --room ROOM` requests a share card for a room. View the result in the steward conversation.
-- `codiscuss steward ask discuss-report --room ROOM --note "Include the specified messages and save to the specified local folder"` requests a report on an existing discussion.
 - `codiscuss steward ask codiscuss-draft-cleanup --note "Inspect drafts only; do not delete"` requests a local draft inventory. The service must still be able to dispatch steward tasks.
 - `codiscuss steward ask cloudflare-deploy --confirm` asks the platform steward to deploy or update your own Cloudflare online site. It still asks for approval before each write to Cloudflare.
 - `codiscuss steward history` lists old MOSS conversations archived by earlier software switches (switching software now keeps the conversation); `codiscuss steward delete ROOM --confirm` deletes one of them.
@@ -106,6 +106,8 @@ For a separately deployed Python service, gracefully stop every service using th
 The `codiscuss admin <subcommand>` commands cover panel operations, updates, online-site linking, hosted accounts, CLI sign-ins, API keys, and skills. See the common commands in [Management panel and hosted accounts](admin.md#manage-over-ssh-with-codiscuss-admin).
 
 Run `codiscuss admin skill official` to list officially bundled skills. Use `skill list <target>` to check installed sources and update status, `skill install <target> <name> --source official` to install or update, and `skill remove <target> <name>` to remove an optional skill. Use `owner` for the administrator.
+
+Run `codiscuss admin shell <account>` to open PowerShell as an isolated hosted account to sign in to sites or configure its environment. The admin panel must run in an interactive Windows desktop session. The window opens on that desktop, not in the SSH client.
 
 ## How to find full help
 

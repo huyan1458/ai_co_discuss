@@ -1,5 +1,17 @@
 <script>
-import { defineComponent, h } from "vue";
+import { computed, defineComponent, h, ref } from "vue";
+/** Filter from actual edits, never from the saved ID that autocomplete displays on open. */
+export function use_model_search(get_items) {
+  const query = ref("");
+  return {
+    items: computed(() => {
+      const items = get_items();
+      return query.value ? items.filter(item => item.label.toLowerCase().includes(query.value)) : items;
+    }),
+    on_input: event => { query.value = event.target.value.trim().toLowerCase(); },
+    on_open: open => { if (!open) query.value = ""; },
+  };
+}
 
 /** The same speed segments in expert cards, room cards, and model settings. */
 export const SpeedTierSwitch = defineComponent({
@@ -44,7 +56,7 @@ export const SpeedTierSwitch = defineComponent({
  * Emits `model` with the chosen value (`__default__` for the software's own), `effort` with a level or "", and `reset`.
  * Its root takes no box (`display: contents`), so it sits in the card's own layout.
  */
-import { computed, inject, watch } from "vue";
+import { inject, watch } from "vue";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import EffortSlider from "./EffortSlider.vue";
 import ModelRefresh from "./ModelRefresh.vue";
@@ -79,7 +91,7 @@ defineExpose({ load_models, models });
     <div class="expert-card-field">
       <span>{{ t('模型') }}</span>
       <UInput v-if="model_input" :model-value="profile.model || ''" :placeholder="t('留空使用默认模型')" :aria-label="t('{value1} 使用的模型', { value1: name })" size="xs" class="w-full" @update:model-value="emit('model', $event)" />
-      <div v-else class="model-picker"><USelect :model-value="profile.model || '__default__'" :items="models.items" :title="models.source" :ui="{ base: 'model-select', content: 'model-select-menu' }" :aria-label="t('{value1} 使用的模型', { value1: name })" size="xs" class="w-full" @update:model-value="emit('model', $event)" /><ModelRefresh :loading="models.refreshing" :disabled="!view.launch.available" @refresh="load_models(true)" /></div>
+      <div v-else class="model-picker"><USelectMenu value-key="value" :model-value="profile.model || '__default__'" :items="models.items" :title="models.source" :ui="{ base: 'model-select', content: 'model-select-menu' }" :aria-label="t('{value1} 使用的模型', { value1: name })" size="xs" class="w-full" @update:model-value="emit('model', $event)" /><ModelRefresh :loading="models.refreshing" :disabled="!view.launch.available" @refresh="load_models(true)" /></div>
     </div>
     <div v-if="models.loading || models.error" class="expert-card-catalog model-catalog-slot">
       <span :title="models.error">{{ models.loading ? t('正在读取软件模型列表…') : models.error }}</span>

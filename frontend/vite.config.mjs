@@ -5,8 +5,6 @@ import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 import ui from "@nuxt/ui/vite";
 
-const CLDR_LICENSE = "/*!\n" + readFileSync(new URL("./timezone-cities.LICENSE.txt", import.meta.url), "utf8").trim() + "\n*/";
-
 // Nuxt UI enlarges field text below md (768px) to 14px/16px to prevent iOS focus zoom; web/index.html already locks
 // touch zoom, so keep desktop sizes on phones too (Design_UI设计说明.md).
 const FIELD_SIZES = { variants: { size: { xs: { base: "text-xs/4" }, sm: { base: "text-xs/4" }, md: { base: "text-sm/5" }, lg: { base: "text-sm/5" } } } };
@@ -177,7 +175,7 @@ export default defineConfig(({ mode }) => mode === "markdown" ? {
   build: {
     outDir: "web", emptyOutDir: false,
     lib: { entry: "frontend/admin/main.js", formats: ["es"], fileName: () => "admin.js", cssFileName: "admin" },
-    rolldownOptions: { output: { codeSplitting: false, minify: true, comments: false, postBanner: CLDR_LICENSE } },
+    rolldownOptions: { output: { codeSplitting: false, minify: true, comments: false } },
   },
 } : mode === "guest" ? {
   // The external user's page on the owner's online site (/guest/, web/guest/index.html): its own small bundle, so a
@@ -224,6 +222,6 @@ export default defineConfig(({ mode }) => mode === "markdown" ? {
     lib: { entry: "frontend/main.js", formats: ["es"], fileName: () => "modern.js", cssFileName: "modern" },
     // Library mode keeps whitespace and pure annotations in ES output for downstream tree shaking; this bundle is the
     // page itself, so minify it fully (a quarter of the bytes the browser must download and parse).
-    rolldownOptions: { output: { codeSplitting: false, minify: true, comments: false, postBanner: CLDR_LICENSE } },
+    rolldownOptions: { output: { codeSplitting: false, minify: true, comments: false } },
   },
 });

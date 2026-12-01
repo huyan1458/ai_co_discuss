@@ -73,7 +73,7 @@ import { claude } from './claude.mjs';
 import { codex } from './codex_app.mjs';
 import { codex_cli } from './codex_cli.mjs';
 import { execution_marker, MODEL_PATTERN, not_sent } from './common.mjs';
-import { adapter_capabilities, adapter_profile, ADAPTER_IDS, lockdown_support, takes_images } from './profiles.mjs';
+import { adapter_capabilities, adapter_profile, ADAPTER_IDS, lockdown_support, takes_images, uses_configured_model } from './profiles.mjs';
 
 export { execution_marker };
 export { adapter_capabilities as capabilities_of, lockdown_support, takes_images };
@@ -84,6 +84,12 @@ const SESSION_PATTERN = /^[0-9A-Za-z_-]{8,128}$/;
 
 /** The descriptor of a configured adapter, or null for a value this version does not support. */
 export function adapter_of(id) { return ADAPTERS[id] || null; }
+
+/** Local artifact roots this adapter can expose as read-only file inputs. */
+export function readonly_artifact_directories(profile) {
+  const adapter = adapter_of(profile?.adapter);
+  return adapter?.capabilities.native_image_gen ? adapter.readonly_artifact_directories?.() || [] : [];
+}
 
 /** Return stop support for a prospective delivery using its configured profile and session binding. */
 export function preflight_stoppable(profile, binding = {}) {
@@ -250,6 +256,18 @@ export async function branch_session(profile, session_id, executions, { always =
   const branch = adapter_of(profile.adapter)?.session?.branch;
   if (!branch) throw new Error(`${profile.adapter} 的会话不能由本机截断`);
   return branch(profile, session_id, executions.map(execution_marker), { always, env, home, spawn_process });
+}
+
+/** Resolve the explicit model this delivery uses, or a confirmed ID of its actual bound session. */
+export function delivery_model_identity(profile, binding, { inbox = false, observed, default_model = () => '' } = {}) {
+  const facts = adapter_profile(profile?.adapter);
+  if (!facts) return null;
+  const session_only = !uses_configured_model(profile, { inbox });
+  if (!session_only && profile.model) return { id: profile.model, source: 'configured' };
+  if (binding.session_id && observed?.session_id === binding.session_id && observed.adapter === profile.adapter && observed.actual_model)
+    return { id: observed.actual_model, source: 'session' };
+  const model = !session_only && !binding.session_id && !binding.fork ? default_model(profile) : '';
+  return model ? { id: model, source: 'default' } : null;
 }
 
 /**

@@ -1,4 +1,5 @@
 <script setup>
+import { use_model_search } from "./ModelEffortPicker.vue";
 /** An entered key stays only in this component's memory; the local private store returns just an opaque reference. */
 import { computed, inject } from "vue";
 import { t } from "./i18n.js";
@@ -8,6 +9,7 @@ const props = defineProps({ name: { type: String, required: true } });
 const { view, bridge } = inject("discussion");
 const profile = computed(() => view.value.launch.profiles[props.name] || {});
 const models = computed(() => bridge.launch_model_state(props.name, view.value.launch));
+const { items: model_items, on_input: search_models, on_open: reset_model_search } = use_model_search(() => models.value.items);
 const protocols = [{ value: "responses", label: "OpenAI Responses" }, { value: "chat", label: "OpenAI Chat Completions" },
   { value: "anthropic", label: "Anthropic Messages" }, { value: "gemini", label: "Gemini generateContent" }];
 const write = (field, value) => bridge.write_launch(props.name, field, value);
@@ -26,7 +28,7 @@ const provided = computed(() => view.value.launch.projects_restricted && (view.v
       <SecretKeyInput :key="profile.base_url || ''" :save="(key) => bridge.save_launch_api_key(name, key)" :saved="Boolean(profile.api_key_ref)" :disabled="!view.launch.available" :label="`${name} API Key`" @error="(failure) => bridge.notify('error', failure.message)" />
     </div>
     <div class="api-field"><span>{{ t("模型") }}</span>
-      <div class="api-inline"><UInputMenu mode="autocomplete" ignore-filter :model-value="profile.model || ''" :items="models.items" value-key="value" :aria-label="t('{name} API 模型 ID', { name })" :placeholder="t('推荐模型或完整 ID')" class="w-full min-w-0" size="xs" @update:model-value="write('model', $event)" />
+      <div class="api-inline"><UInputMenu mode="autocomplete" ignore-filter :model-value="profile.model || ''" :items="model_items" value-key="value" @input="search_models" @update:open="reset_model_search" :aria-label="t('{name} API 模型 ID', { name })" :placeholder="t('推荐模型或完整 ID')" class="w-full min-w-0" size="xs" @update:model-value="write('model', $event)" />
         <UButton icon="i-lucide-refresh-cw" :aria-label="t('读取 {name} 的模型列表', { name })" :title="t('读取模型列表')" size="xs" color="neutral" variant="ghost" :loading="models.loading" :disabled="!profile.api_key_ref" @click="bridge.load_launch_models(name, true)" /></div>
     </div>
     <!-- Whether the model reads images is the owner's to say: the same protocol serves models with and without vision. -->

@@ -10,7 +10,9 @@ test('room-owned reasons carry source templates while replies and truncated text
   assert.deepEqual(room_payload({ reason: reason.slice(0, 4) }), { reason: reason.slice(0, 4) });
 });
 import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
 import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readdirSync, rmdirSync, rmSync, unlinkSync, existsSync, readFileSync, symlinkSync, utimesSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
@@ -26,18 +28,20 @@ import { promisify } from 'node:util';
 import { listen_local } from './local_port.mjs';
 import { DiscussionStore, load_config, service_drafts, validate_config } from '../runner/discussion_runner.mjs';
 import { slash_insertion } from '../runner/slash_names.mjs';
-import { cwd_key, edited_changes, expert_prompt_delivery, free_task_files, FreeRoomRunner, process_started, named_workflows, request_attachments, member_drafts, member_extra_directories, member_folders, review_capability_version, room_goal, user_request_texts, WAIT_COOLDOWN_MS, WAIT_NOTICE_MS, workspace_snapshot } from '../runner/free_runner.mjs';
+import { chat_task_files, cwd_key, edited_changes, expert_prompt_delivery, free_task_files, FreeRoomRunner, process_started, named_workflows, request_attachments, member_drafts, member_extra_directories, member_folders, review_capability_version, room_goal, user_request_texts, WAIT_COOLDOWN_MS, WAIT_NOTICE_MS, workspace_snapshot } from '../runner/free_runner.mjs';
+import { HOST_MODEL_RULES, host_model_rules } from '../runner/adapters/profiles.mjs';
+import { model_catalog_key, unknown_model } from '../runner/model_catalog.mjs';
 import { host_skill_digest } from '../runner/discussion_skills.mjs';
 import { SessionDriver } from '../runner/session_driver.mjs';
 import { capture_base } from '../runner/file_diff.mjs';
 
 import { EXPERT_PROMPT_PRESETS, expert_prompt, free_task_text, software_rules } from '../runner/expert_prompts.mjs';
 import { participant_tools, system_prompt } from '../runner/adapters/api.mjs';
-import { pi_provider } from '../runner/adapters/api_pi.mjs';
+import { pi_delivery, pi_provider } from '../runner/adapters/api_pi.mjs';
 import { glob_regex, open_project, run_file_tool } from '../runner/adapters/api_files.mjs';
 import { DiscussionService, migrate_platform_ids, migrate_service_home, persisted_env, read_registry, register_room, remove_room_files, service_pid, service_ready, start_service, sweep_service_home, unregister_room } from '../runner/discussion_service.mjs';
 import { host_control, restore_room, room_profiles, save_launch_settings } from '../runner/discussion_launch.mjs';
-import { adapter_of, capabilities_of, deliver_task, execution_details, recover_turn } from '../runner/adapters/index.mjs';
+import { adapter_of, capabilities_of, delivery_model_identity, deliver_task, execution_details, recover_turn } from '../runner/adapters/index.mjs';
 import { inherited_access, managed_project_access, NO_DESKTOP_VARIABLE, project_access_rank } from '../runner/adapters/profiles.mjs';
 
 test('an ordinary host notice carries the child room and its delegated result', async t => {
@@ -85,9 +89,9 @@ test('project access ranks runner-managed levels and leaves independent sessions
 });
 import { read_only_enforced } from '../runner/project_files.mjs';
 import { adopted_fork, claude_api_error, claude_auth_plan, claude_input, claude_permissions, claude_exit_error, claude_inbox_ready, claude_rule_path, post_inbox, standalone_claude_env, watch_window_turn } from '../runner/adapters/claude.mjs';
-import { session_settings as codex_session_settings, codex_developer_instructions, codex_permissions, codex_sandbox_missing, codex_sandbox_refusal } from '../runner/adapters/codex_cli.mjs';
+import { session_settings as codex_session_settings, codex_cli, codex_developer_instructions, codex_permissions, codex_sandbox_missing, codex_sandbox_refusal } from '../runner/adapters/codex_cli.mjs';
 import { agy_rule, prepare_agy_project, remove_agy_projects, sweep_legacy_agy_projects } from '../runner/adapters/antigravity_cli.mjs';
-import { kill_process_tree, run_program, shell_written_paths, TASK_SUBCOMMANDS, watch_events } from '../runner/adapters/common.mjs';
+import { kill_process_tree, run_program, shell_written_paths, TASK_SUBCOMMANDS, task_extra_commands, watch_events } from '../runner/adapters/common.mjs';
 import { cli_delivery } from '../runner/adapters/cli.mjs';
 
 // The service and setup install Pi from npm unless one is given; tests never download it.
@@ -478,6 +482,98 @@ test('the host strategy is in the wake prompt and only its own layer is revoked'
   }
 });
 
+test('host room_roster marks only closed local models missing from a usable catalog', t => {
+  const { config } = task_fixture(t);
+  config.api_home = config.directory;
+  const executable = join(config.directory, 'installed-cli');
+  writeFileSync(executable, 'install A');
+  const closed = { adapter: 'antigravity_cli', executable, model: 'gemini-4-argon' };
+  config.participants.Codex = { ...closed, project_access: 'read' };
+  const host = { id: 1, name: 'Codex', role: 'host', access: 'runner', status: 'active' };
+  const catalog = join(config.api_home, 'model-catalogs.json');
+  const key = model_catalog_key(closed);
+  const save = (models, profile = closed) => writeFileSync(catalog, JSON.stringify({
+    [model_catalog_key(profile)]: { at: 1, result: { models } },
+  }));
+  const seat = () => {
+    const task = free_task_files(config, host, { id: 1, requests: [{ message_id: 7, purpose: 'ask' }] }, {}, { room: { members: [host] } });
+    return JSON.parse(readFileSync(task.task_path, 'utf8')).room_roster[0];
+  };
+  assert.equal(seat().model_unavailable, undefined);
+  writeFileSync(catalog, '{broken');
+  assert.equal(seat().model_unavailable, undefined);
+  save([{}, null, { id: '' }]);
+  assert.equal(seat().model_unavailable, undefined);
+  save([{ id: 'model-a' }, {}]);
+  assert.equal(seat().model_unavailable, undefined);
+  save([{ id: 'gemini-4-neon' }]);
+  assert.equal(seat().model_unavailable, true);
+  const borrowed = { ...closed, project_access: 'read', session_id: 'borrowed-session' };
+  config.participants.Codex = borrowed;
+  const borrowed_seat = seat();
+  assert.equal(borrowed_seat.own_project, true);
+  assert.equal(borrowed_seat.model_unavailable, true);
+  assert.equal(unknown_model(config.api_home, borrowed), closed.model);
+  config.participants.Codex = { ...borrowed, project_access: 'own' };
+  assert.equal(seat().model_unavailable, undefined);
+  config.participants.Codex = borrowed;
+  for (const profile of [{ ...closed, model: '' }, { ...closed, project_access: 'own' },
+    ...['claude', 'api', 'codex', 'antigravity'].map(adapter => ({ ...closed, adapter }))]) {
+    if (profile.adapter !== closed.adapter) save([{ id: 'other' }], profile);
+    assert.equal(unknown_model(config.api_home, profile), '');
+  }
+  save([{ id: closed.model }]);
+  assert.equal(seat().model_unavailable, undefined);
+  save([{ id: 'gemini-4-neon' }]);
+  writeFileSync(executable, 'replacement executable');
+  assert.notEqual(model_catalog_key(closed), key);
+  assert.equal(seat().model_unavailable, undefined);
+});
+
+test('host model rule uses the effective CLI or Pi model and replaces or revokes its own scope', t => {
+  const { config } = task_fixture(t);
+  const rule = HOST_MODEL_RULES[0];
+  assert.equal(HOST_MODEL_RULES.length, 1);
+  assert.ok(Buffer.byteLength(rule.text, 'utf8') <= 320);
+  const member = { name: 'Codex', role: 'host', access: 'runner' };
+  const execution = { id: 1, requests: [{ message_id: 7, purpose: 'ask' }] };
+  const turn = (profile, options = {}, person = member, binding = { session_id: 's1' }) => {
+    config.participants.Codex = { project_access: 'read', ...profile };
+    return free_task_files(config, person, execution, binding, options);
+  };
+  const profile = { adapter: 'antigravity_cli', model: 'gemini-4-neon-high' };
+  const first = turn(profile);
+  assert.ok(first.prompt.includes(rule.text));
+  const record = { session_id: 's1', hash: first.expert_prompt_hash, host_rule: true };
+  assert.ok(!turn(profile, { prompt_record: record }).prompt.includes(rule.text));
+  for (const model of ['gemini-4-neonish', 'gemini-4-carbon', 'claude-opus-5-5', 'my-neon-alias']) {
+    const other = turn({ ...profile, model });
+    assert.equal(other.expert_prompt_hash, '');
+    assert.ok(!other.prompt.includes(rule.text));
+  }
+  const pi = turn({ adapter: 'api', model: 'gemini-4-neon' }, {}, member, {});
+  assert.equal(pi.system_text.split(rule.text).length, 2);
+  assert.ok(!pi.prompt.includes(rule.text));
+  assert.equal(turn(profile, {}, { ...member, role: 'member' }).expert_prompt_hash, '');
+  assert.equal(turn(profile, {}, { ...member, access: 'external' }).expert_prompt_hash, '');
+  const layers = { program: 'The user layer.' };
+  const replaced = turn(profile, { prompt_record: record, prompt_layers: layers }, { ...member, role: 'member' });
+  assert.match(replaced.prompt, /替换此前内置的主持建议/);
+  assert.ok(replaced.prompt.includes(layers.program) && !replaced.prompt.includes(rule.text));
+  assert.match(turn({ ...profile, model: 'gemini-4-carbon' }, { prompt_record: record }).prompt, /主持建议及用户提示均已撤销/);
+  const fork = turn(profile, { prompt_record: { session_id: 'branch', hash: '', host_rule: true } }, member, { session_id: 'branch', fork: {} });
+  assert.match(fork.prompt, /替换此前内置的主持建议/);
+  assert.ok(fork.prompt.includes(rule.text));
+  const chat = chat_task_files(config, member, { id: 2, text: 'Private' }, { session_id: 's1' }, { prompt_record: record });
+  assert.match(chat.prompt, /主持建议及用户提示均已撤销/);
+  assert.ok(!chat.prompt.includes(rule.text));
+  const own = { ...profile, project_access: 'own' };
+  const observed = { adapter: profile.adapter, session_id: 's1', actual_model: 'gemini-4-carbon' };
+  assert.equal(delivery_model_identity(own, { session_id: 's2' }, { inbox: true, observed }), null);
+  assert.deepEqual(delivery_model_identity(own, { session_id: 's1' }, { inbox: true, observed }), { id: 'gemini-4-carbon', source: 'session' });
+  assert.deepEqual(host_model_rules(delivery_model_identity(profile, {}, { observed }), 'host').map(item => item.id), [rule.id]);
+});
+
 test('host room_roster joins by member ID and projects only safe current settings', t => {
   const { config } = task_fixture(t);
   config.api_home = config.directory;
@@ -502,7 +598,7 @@ test('host room_roster joins by member ID and projects only safe current setting
     return JSON.parse(readFileSync(task.task_path, 'utf8'));
   };
   const roster = write('host').room_roster;
-  assert.deepEqual(roster[0], { ...members[0], model: 'model_b', effort: 'high', project_access: 'write',
+  assert.deepEqual(roster[0], { ...members[0], model: 'model_b', effort: 'high', service_tier: '', project_access: 'write',
     held_until: 11, quota_until: 10, outside_directory: true, outside_enforced: true });
   assert.deepEqual(roster[1], { ...members[1], model: '', effort: '', project_access: 'own', own_project: true,
     held_until: 0, quota_until: 0, outside_directory: true, outside_enforced: false });
@@ -524,7 +620,7 @@ test('host room_roster joins by member ID and projects only safe current setting
 
 test('host room_roster separates pending card settings from cached observations of the bound session', t => {
   const { config } = task_fixture(t);
-  config.participants.Codex = { adapter: 'codex_cli', model: 'model_b', effort: 'high', model_changed_at: 20 };
+  config.participants.Codex = { adapter: 'codex_cli', model: 'model_b', effort: 'high', service_tier: 'ultrafast', model_changed_at: 20 };
   const member = { id: 1, name: 'Codex', label: 'Host', role: 'host', adapter: 'codex_cli', access: 'runner', status: 'active' };
   const directory = mkdtempSync(join(tmpdir(), 'roster-store-'));
   const store = new DiscussionStore(directory);
@@ -539,23 +635,35 @@ test('host room_roster separates pending card settings from cached observations 
       { room: runner.room, roster_runtime: runner.roster_runtime() });
     return JSON.parse(readFileSync(task.task_path, 'utf8')).room_roster[0];
   };
-  const observe = t.mock.method(adapter_of('codex_cli').session, 'settings', () => ({ model: 'model_a', effort: 'medium' }));
+  const observe = t.mock.method(adapter_of('codex_cli').session, 'settings', () => ({ model: 'model_a', effort: 'medium', service_tier: 'priority' }));
   runner.observe_session_settings('Codex', config.participants.Codex);
   assert.deepEqual(seat(), { ...member, project_access: 'read', held_until: 0, quota_until: 0,
-    model: 'model_b', effort: 'high', model_pending: 'next', actual_model: 'model_a', actual_effort: 'medium' });
+    model: 'model_b', effort: 'high', service_tier: 'ultrafast', model_pending: 'next',
+    actual_model: 'model_a', actual_effort: 'medium', actual_service_tier: 'priority' });
   store.bind('Codex', '22222222-2222-4222-8222-222222222222');
   applied('20');
-  assert.deepEqual(seat(), { ...member, project_access: 'read', held_until: 0, quota_until: 0, model: 'model_b', effort: 'high' });
+  assert.deepEqual(seat(), { ...member, project_access: 'read', held_until: 0, quota_until: 0, model: 'model_b', effort: 'high', service_tier: 'ultrafast' });
   const session_id = store.binding('Codex').session_id;
   Object.assign(config.participants.Codex, { adapter: 'claude', session_id, project_access: 'own', model_changed_at: 30 });
   t.mock.method(adapter_of('claude'), 'into_window', (profile, binding) => profile.project_access === 'own' && binding.session_id === session_id);
   assert.equal(seat().model_pending, 'window');
+  assert.equal(Object.hasOwn(seat(), 'service_tier'), false);
+  assert.equal(Object.hasOwn(seat(), 'actual_service_tier'), false);
   assert.equal(runner.roster_runtime('conservative').get('Codex').model_pending, 'next');
   assert.equal(observe.mock.callCount(), 1);
 });
 
-test('the occasional skill page is listed only when a request carries a relay or a question (coverage item 1)', () => {
-  const config = { site: 'http://127.0.0.1:1', room: 'r', directory: mkdtempSync(join(tmpdir(), 'situations-')), project: resolve('.'),
+// Keep sibling runtime directories inside the fixture's cleanup boundary.
+function task_fixture_directory(t, prefix) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const directory = join(root, 'fixture');
+  mkdirSync(directory);
+  return directory;
+}
+
+test('the occasional skill page is listed only when a request carries a relay or a question (coverage item 1)', t => {
+  const config = { site: 'http://127.0.0.1:1', room: 'r', directory: task_fixture_directory(t, 'situations-'), project: resolve('.'),
     members: { Codex: { token: 'm'.repeat(32) } }, participants: { Codex: { adapter: 'codex' } } };
   const read = task => JSON.parse(readFileSync(task.task_path, 'utf8')).skills.map(path => path.split(sep).join('/'));
   const plain = free_task_files(config, { name: 'Codex', role: 'member' }, { id: 1, read_until: 0, requests: [{ id: 7, message_id: 9, purpose: 'ask' }] }, {}, {});
@@ -565,9 +673,9 @@ test('the occasional skill page is listed only when a request carries a relay or
   assert.ok(read(relay).some(path => path.endsWith('discuss-participant/references/situations.md')));
 });
 
-test("a member without arbitrary shell access gets codiscuss file_scope; command-running levels have none", () => {
-  const project = mkdtempSync(join(tmpdir(), 'scope-project-'));
-  const config = { site: 'http://127.0.0.1:1', room: 'r', directory: mkdtempSync(join(tmpdir(), 'scope-')), project: resolve('.'),
+test("a member without arbitrary shell access gets codiscuss file_scope; command-running levels have none", t => {
+  const project = task_fixture_directory(t, 'scope-project-');
+  const config = { site: 'http://127.0.0.1:1', room: 'r', directory: task_fixture_directory(t, 'scope-'), project: resolve('.'),
     members: { Claude: { token: 'c'.repeat(32) } }, participants: { Claude: { adapter: 'claude', project_access: 'read', cwd: project } } };
   const access = task => JSON.parse(readFileSync(task.access_path, 'utf8'));
   const execution = id => ({ id, read_until: 0, requests: [{ id, message_id: 9, purpose: 'ask' }] });
@@ -581,11 +689,11 @@ test("a member without arbitrary shell access gets codiscuss file_scope; command
   assert.equal(access(free_task_files(config, { name: 'Claude', role: 'member' }, execution(3), {}, {})).file_scope, undefined);
 });
 
-test('a workflow or sub-workflow the "/" menu inserts reaches the host task as named_workflows', () => {
-  const home = mkdtempSync(join(tmpdir(), 'named-home-'));
+test('a workflow or sub-workflow the "/" menu inserts reaches the host task as named_workflows', t => {
+  const home = task_fixture_directory(t, 'named-home-');
   mkdirSync(join(home, 'workflows', 'story-serial'), { recursive: true });
   writeFileSync(join(home, 'workflows', 'story-serial', 'SKILL.md'), '---\nname: story-serial\n---\n');
-  const config = { site: 'http://127.0.0.1:1', room: 'r', directory: mkdtempSync(join(tmpdir(), 'named-')), project: resolve('.'), api_home: home,
+  const config = { site: 'http://127.0.0.1:1', room: 'r', directory: task_fixture_directory(t, 'named-'), project: resolve('.'), api_home: home,
     members: { Host: { token: 'h'.repeat(32) } }, participants: { Host: { adapter: 'codex' } } };
   const task = request_texts => JSON.parse(readFileSync(free_task_files(config, { name: 'Host', role: 'host' },
     { id: 1, read_until: 0, requests: [{ id: 1, message_id: 1, purpose: 'ask' }] }, {}, { request_texts }).task_path, 'utf8'));
@@ -599,8 +707,8 @@ test('a workflow or sub-workflow the "/" menu inserts reaches the host task as n
     { sub_workflows: ['rehearsal'] });
 });
 
-test("the host's occasional pages are listed only when the task carries what they cover", () => {
-  const config = { site: 'http://127.0.0.1:1', room: 'r', directory: mkdtempSync(join(tmpdir(), 'host-pages-')), project: resolve('.'),
+test("the host's occasional pages are listed only when the task carries what they cover", t => {
+  const config = { site: 'http://127.0.0.1:1', room: 'r', directory: task_fixture_directory(t, 'host-pages-'), project: resolve('.'),
     members: { Host: { token: 'h'.repeat(32) } }, participants: { Host: { adapter: 'codex' } } };
   const read = task => {
     const files = JSON.parse(readFileSync(task.task_path, 'utf8')).skills;
@@ -649,8 +757,8 @@ test('host skill digest includes files outside the task-specific skill list', ()
   }
 });
 
-test('a discussion host and a goal host get their occasional pages by what woke them', () => {
-  const config = { site: 'http://127.0.0.1:1', room: 'r', directory: mkdtempSync(join(tmpdir(), 'mode-pages-')), project: resolve('.'),
+test('a discussion host and a goal host get their occasional pages by what woke them', t => {
+  const config = { site: 'http://127.0.0.1:1', room: 'r', directory: task_fixture_directory(t, 'mode-pages-'), project: resolve('.'),
     members: { Host: { token: 'h'.repeat(32) } }, participants: { Host: { adapter: 'codex' } } };
   const read = task => JSON.parse(readFileSync(task.task_path, 'utf8')).skills.map(path => path.split(sep).join('/'));
   const task = (id, request, options = {}) => read(free_task_files(config, { name: 'Host', role: 'host' },
@@ -1085,12 +1193,13 @@ test('API file tools stay inside the project, refuse secrets and private files, 
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const project = join(root, 'project'), service = join(project, '.codiscuss');
   mkdirSync(join(project, 'src'), { recursive: true });
-  mkdirSync(join(project, '.git'));
+  // A fake .git directory does not stop Git discovering the enclosing repository.
+  const initialized = spawnSync('git', ['init', '-q', project], { encoding: 'utf8' });
+  assert.equal(initialized.status, 0, initialized.error?.message || initialized.stderr);
   mkdirSync(join(service, 'api-keys'), { recursive: true });
   writeFileSync(join(project, 'notes.md'), 'one\r\ntwo\r\ntwo\r\n');
   writeFileSync(join(project, 'src', 'app.js'), 'const answer = 42;\n');
   writeFileSync(join(project, '.env'), 'TOKEN=secret');
-  writeFileSync(join(project, '.git', 'config'), '[core]');
   writeFileSync(join(service, 'api-keys', 'k.json'), '{"api_key":"secret"}');
   writeFileSync(join(root, 'outside.txt'), 'outside');
   const tools = files => participant_tools({ role: 'member', project: files }).map(item => item.name);
@@ -1162,8 +1271,8 @@ test('a stopped legacy service directory moves with its paths and drafts rewritt
   assert.ok(!existsSync(from));
 });
 
-test('saved Gemini members move to the Antigravity ID once, keeping their sessions and display labels', () => {
-  const home = mkdtempSync(join(tmpdir(), 'platform-ids-')), room = join(home, 'launches', 'key');
+test('saved Gemini members move to the Antigravity ID once, keeping their sessions and display labels', t => {
+  const home = task_fixture_directory(t, 'platform-ids-'), room = join(home, 'launches', 'key');
   mkdirSync(join(room, 'runtime'), { recursive: true });
   writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ participants: { Gemini: { adapter: 'antigravity_cli' } } }));
   writeFileSync(join(room, 'config.json'), JSON.stringify({ participants: { 'Gemini-2': { adapter: 'antigravity_cli' } }, members: { 'Gemini-2': { token: 't' } }, note: 'Gemini-文档' }));
@@ -1201,6 +1310,7 @@ async function fixture(t) {
   const limits = { reached: false };
   const diagnostics_reports = [];
   const failures = {};
+  const file_rewinds = new Map();
   const executions = new Map();
   let next_execution_id = 1;
   const active_executions = () => [...executions.values()].filter(item => ['dispatched', 'started'].includes(item.status));
@@ -1228,7 +1338,16 @@ async function fixture(t) {
         for (const execution of active_executions()) finish_execution(execution.id, 'cancelled', 'limit_reached');
         member.pending = [];
       }
-      result = { archived: false, members: [member], observers, executions: active_executions(), execution_minutes: 60 };
+      result = { archived: false, members: [member], observers, executions: active_executions(), execution_minutes: 60,
+        file_rewinds: [...file_rewinds.values()].filter(job => !job.restore_result) };
+    } else if (/^\/rewind\/\d+\/files$/.test(route)) {
+      const job = file_rewinds.get(Number(route.split('/')[2]));
+      if (body) {
+        calls.push('rewind-files');
+        if (failures['rewind-files']) { delete failures['rewind-files']; request.socket.destroy(); return; }
+        job.restore_result = body.restore_result;
+      }
+      result = { restore_result: job.restore_result || null };
     } else if (route === '/' || route === '') result = { ...room, limits: { ...limits, ...room.limits } };
     else if (route === '/room-links') result = { links: [] };
     else if (route.startsWith('/messages?before=')) result = { messages: [] };
@@ -1255,6 +1374,7 @@ async function fixture(t) {
       else if (request.method === 'GET') result = execution;
       else {
         calls.push(body.action);
+        if (body.action === 'model' && body.host_version) execution.host_version = body.host_version;
         if (body.diagnostics) diagnostics_reports.push({ action: body.action, diagnostics: body.diagnostics });
         if (body.action === 'renew') { execution.status = 'started'; execution.lease_until = Math.floor(Date.now() / 1000) + 120; }
         if (body.action === 'fail') finish_execution(id, 'failed', body.reason);
@@ -1284,9 +1404,88 @@ async function fixture(t) {
     rmSync(directory, { recursive: true, force: true }); rmSync(`${directory}-drafts`, { recursive: true, force: true }); });
   const config = { site: `http://127.0.0.1:${server.address().port}`, room: 'room', token: 'private-token', directory, project: directory,
     members: { Codex: { token: 'member-token' } }, participants: { Codex: { adapter: 'codex' } } };
-  return { store, request, member, observers, room, calls, config, limits, failures, executions, add_request, finish_execution, diagnostics_reports,
+  return { store, request, member, observers, room, calls, config, limits, failures, executions, add_request, finish_execution, diagnostics_reports, file_rewinds,
     current_execution: () => [...executions.values()].at(-1) };
 }
+
+test('file rewind waits for the writer, checkpoints attributed bytes and retries only the result', async t => {
+  const f = await fixture(t);
+  const project = join(f.config.directory, 'project');
+  mkdirSync(project);
+  f.config.cwd = project;
+  f.config.participants.Codex.project_access = 'write';
+  const owned = join(project, 'owned.bin'), other = join(project, 'other.txt'), shared = join(project, 'shared.txt');
+  const before = Buffer.from([0, 255, 13, 10]);
+  writeFileSync(owned, before);
+  writeFileSync(other, 'before');
+  writeFileSync(shared, 'before');
+  const handle = new EventEmitter();
+  let stop_requested = false, deliveries = 0;
+  handle.kill = () => { stop_requested = true; };
+  const runner = new FreeRoomRunner(f.config, f.store, async (_profile, _binding, task) => {
+    if (++deliveries === 1) {
+      task.on_process(handle);
+      writeFileSync(owned, 'changed');
+      writeFileSync(other, 'someone else');
+      writeFileSync(shared, 'member edit');
+      task.on_edits([owned, shared]);
+      writeFileSync(shared, 'later edit before checkpoint');
+    }
+    return { status: 'accepted' };
+  });
+  await runner.tick();
+  const id = f.current_execution().id;
+  f.finish_execution(id, 'cancelled');
+  f.add_request();
+  const job = { rewind_id: 1, execution_ids: [id], unconfirmed_stops: [id] };
+  f.file_rewinds.set(1, job);
+  await runner.tick();
+  assert.equal(stop_requested, true);
+  assert.equal(deliveries, 1);
+  assert.equal(readFileSync(owned, 'utf8'), 'changed');
+  handle.emit('close');
+  job.unconfirmed_stops = [];
+  f.failures['rewind-files'] = true;
+  await assert.rejects(runner.tick());
+  assert.deepEqual(readFileSync(owned), before);
+  assert.equal(readFileSync(other, 'utf8'), 'someone else');
+  assert.equal(readFileSync(shared, 'utf8'), 'later edit before checkpoint');
+  writeFileSync(owned, 'manual edit after restore');
+  await new FreeRoomRunner(f.config, f.store).process_file_rewinds([job]);
+  assert.equal(readFileSync(owned, 'utf8'), 'manual edit after restore');
+  assert.deepEqual(job.restore_result.restored, [{ path: 'owned.bin' }]);
+  assert.deepEqual(job.restore_result.skipped_modified, [{ path: 'shared.txt', reason: 'changed_after_edit' }]);
+  assert.deepEqual(job.restore_result.counts, { restored: 1, skipped_modified: 1, skipped_untracked: 0 });
+});
+
+test('file rewind skips an unconfirmed stop without writing to the project', async t => {
+  const f = await fixture(t);
+  const runner = new FreeRoomRunner(f.config, f.store);
+  const job = { rewind_id: 2, execution_ids: [42], unconfirmed_stops: [42] };
+  f.file_rewinds.set(2, job);
+  assert.equal(await runner.process_file_rewinds([job]), true);
+  runner.file_rewind_wait.set(2, 0);
+  assert.equal(await runner.process_file_rewinds([job]), false);
+  assert.deepEqual(job.restore_result.skipped_untracked, [{ execution_id: 42, reason: 'stop_unconfirmed' }]);
+});
+
+test('file rewind does not treat a detached watcher closing as a stopped turn', async t => {
+  const f = await fixture(t);
+  const handle = new EventEmitter();
+  handle.stop_on_shutdown = false;
+  handle.kill = () => {};
+  const runner = new FreeRoomRunner(f.config, f.store, async (_profile, _binding, task) => {
+    task.on_process(handle);
+    return { status: 'accepted', capabilities: { progress: true, stoppable: true } };
+  });
+  await runner.tick();
+  const id = f.current_execution().id;
+  f.finish_execution(id, 'cancelled');
+  handle.emit('close');
+  await runner.report_stop('Codex', id);
+  const saved = f.store.db.prepare('SELECT value FROM metadata WHERE key=?').get('delivery:' + id).value;
+  assert.equal(JSON.parse(saved).stop_result, 'unconfirmed');
+});
 
 test('host strategy recovery retains the first delivery strategy after a switch', async t => {
   const f = await fixture(t);
@@ -1306,6 +1505,137 @@ test('host strategy recovery retains the first delivery strategy after a switch'
   assert.match(deliveries[0], /Original strategy/);
   assert.match(deliveries[1], /^Continue the interrupted task[\s\S]*Original strategy/);
   assert.doesNotMatch(deliveries[1], /Updated strategy/);
+});
+
+test('host model rule recovery freezes the first matched rule, user layers, and reported fingerprint', async t => {
+  const f = await fixture(t);
+  const profile = f.config.participants[f.member.name];
+  Object.assign(profile, { adapter: 'antigravity_cli', model: 'gemini-4-neon-medium', system_prompt: 'Original card preference.' });
+  f.config.api_home = f.config.directory;
+  const layers_file = join(f.config.api_home, 'launch-settings.json');
+  const save_layers = host => writeFileSync(layers_file, JSON.stringify({ system_prompts: { host } }));
+  save_layers('Original host preference.');
+  const deliveries = [];
+  const deliver = async (_profile, _binding, task) => {
+    deliveries.push(task);
+    return { status: 'accepted' };
+  };
+  await new FreeRoomRunner(f.config, f.store, deliver).tick();
+  const execution = f.current_execution();
+  assert.ok(deliveries[0].prompt.includes(HOST_MODEL_RULES[0].text));
+  for (let attempt = 0; !execution.host_version && attempt < 30; ++attempt) await delay(10);
+  const first_hash = execution.host_version?.prompt_hash;
+  assert.equal(first_hash, deliveries[0].expert_prompt_hash.slice(0, 12));
+  assert.match(deliveries[0].prompt, /Original host preference\./);
+  profile.model = 'gemini-4-carbon';
+  profile.system_prompt = 'Updated card preference.';
+  save_layers('Updated host preference.');
+  const restarted = new FreeRoomRunner(f.config, f.store, deliver);
+  restarted.room = f.room;
+  await restarted.invoke(f.member, execution, { resume: 'Continue the interrupted task.' });
+  assert.ok(deliveries[1].prompt.includes(HOST_MODEL_RULES[0].text));
+  assert.match(deliveries[1].prompt, /Original host preference\./);
+  assert.match(deliveries[1].prompt, /Original card preference\./);
+  assert.doesNotMatch(deliveries[1].prompt, /Updated (host|card) preference/);
+  assert.equal(deliveries[1].expert_prompt_hash, deliveries[0].expert_prompt_hash);
+  assert.equal(execution.host_version?.prompt_hash, first_hash);
+  const new_turn = free_task_files(f.config, f.member, { ...execution, id: execution.id + 1 }, { session_id: 'existing' }, {
+    prompt_layers: { host: 'Updated host preference.' }, prompt_record: { session_id: 'existing', hash: deliveries[0].expert_prompt_hash, host_rule: true },
+  });
+  assert.match(new_turn.prompt, /替换此前内置的主持建议[\s\S]*Updated host preference\./);
+  assert.match(new_turn.prompt, /Updated card preference\./);
+  assert.notEqual(new_turn.expert_prompt_hash, deliveries[0].expert_prompt_hash);
+});
+
+test('host strategy recovery retains a confirmed legacy prompt and defers changed preferences to the next execution', async t => {
+  const f = await fixture(t);
+  Object.assign(f.config.participants[f.member.name], { adapter: 'antigravity_cli', model: 'gemini-4-carbon' });
+  f.config.api_home = f.config.directory;
+  const layers_file = join(f.config.api_home, 'launch-settings.json');
+  const save_layers = host => writeFileSync(layers_file, JSON.stringify({ system_prompts: { host } }));
+  const deliveries = [];
+  const session_id = 'legacy-host-session';
+  const deliver = async (_profile, _binding, task) => {
+    deliveries.push(task);
+    return { status: 'accepted', session_id };
+  };
+  save_layers('Original host preference.');
+  f.room.host_strategy = 'Original room strategy.';
+  await new FreeRoomRunner(f.config, f.store, deliver).tick();
+  const execution = f.current_execution();
+  const base_hash = deliveries[0].expert_prompt_hash;
+  assert.match(deliveries[0].prompt, /Original host preference\./);
+  assert.ok(base_hash);
+  const old_snapshot = { id: execution.id, text: f.room.host_strategy, base_hash };
+  f.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`host-strategy-execution:${f.member.name}`, JSON.stringify(old_snapshot));
+  save_layers('Updated host preference.');
+
+  const runner = new FreeRoomRunner(f.config, f.store, deliver);
+  runner.room = f.room;
+  const confirmed = { session_id, hash: base_hash };
+  assert.deepEqual(runner.prompt_record(f.member.name), confirmed);
+  for (let attempt = 0; !execution.host_version && attempt < 30; ++attempt) await delay(10);
+  delete execution.host_version;
+  await runner.invoke(f.member, execution, { resume: 'Continue the interrupted task.' });
+  const restored = deliveries[1];
+  assert.match(restored.prompt, /^Continue the interrupted task\.[\s\S]*Original room strategy\./);
+  assert.doesNotMatch(restored.prompt, /Updated host preference|以下用户提示替换/);
+  assert.equal(restored.system_text, undefined);
+  assert.equal(restored.expert_prompt_hash, base_hash);
+  assert.deepEqual(runner.prompt_record(f.member.name), confirmed);
+  const expected = createHash('sha256').update(JSON.stringify([base_hash, old_snapshot.text])).digest('hex').slice(0, 12);
+  for (let attempt = 0; !execution.host_version && attempt < 30; ++attempt) await delay(10);
+  assert.equal(execution.host_version?.prompt_hash, expected);
+
+  f.finish_execution(execution.id);
+  await runner.tick();
+  f.add_request();
+  await runner.tick();
+  assert.match(deliveries[2].prompt, /以下用户提示替换[\s\S]*Updated host preference\./);
+  assert.notEqual(deliveries[2].expert_prompt_hash, base_hash);
+});
+
+test('host model rule excludes MOSS main, private, and group windows even with a frozen rule', t => {
+  const { config } = task_fixture(t);
+  config.api_home = config.directory;
+  config.participants.Codex = { adapter: 'api', model: 'gemini-4-neon', project_access: 'read' };
+  const host = { name: 'Codex', role: 'host', access: 'runner' };
+  const execution = { id: 1, requests: [{ message_id: 7, purpose: 'ask' }] };
+  const { text } = HOST_MODEL_RULES[0];
+  for (const flags of [{ steward: true }, { steward_private: true },
+    { moss_window: { channel: 'weixin', chat_id: 'test' } }]) {
+    const task = free_task_files({ ...config, ...flags }, host, execution, {}, { host_rule_text: text });
+    assert.equal(task.host_rule_text, '');
+    assert.ok(!task.prompt.includes(text));
+    assert.ok(!task.system_text?.includes(text));
+  }
+});
+
+test('host model rule receipt waits for Sidecar binding and a fork receives a scoped reset', async t => {
+  const f = await fixture(t);
+  const profile = f.config.participants[f.member.name];
+  Object.assign(profile, { adapter: 'antigravity', ipc_directory: f.config.directory });
+  f.store.bind(f.member.name, 'original');
+  const runner = new FreeRoomRunner(f.config, f.store, async (_profile, _binding, task) => {
+    assert.ok(task.prompt.includes(HOST_MODEL_RULES[0].text));
+    return { status: 'sidecar_pending' };
+  });
+  runner.session_observations.set(f.member.name, { adapter: profile.adapter, session_id: 'original', actual_model: 'gemini-4-neon' });
+  await runner.tick();
+  assert.equal(runner.prompt_record(f.member.name), null);
+  t.mock.method(adapter_of(profile.adapter), 'receipt', () => ({ status: 'accepted', session_id: 'original' }));
+  await runner.tick();
+  const accepted = runner.prompt_record(f.member.name);
+  assert.equal(accepted?.host_rule, true);
+  assert.equal(accepted?.session_id, 'original');
+  runner.remember_prompt(f.member.name, '');
+  const binding = f.store.binding(f.member.name);
+  runner.rebind(f.member.name, binding, { session_id: 'branch' });
+  const fork = runner.prompt_record(f.member.name);
+  assert.equal(fork.session_id, 'branch');
+  assert.equal(fork.hash, '');
+  const result = expert_prompt_delivery('task', profile, adapter_of(profile.adapter), binding, false, fork);
+  assert.match(result.prompt, /主持建议及用户提示均已撤销/);
 });
 
 test('execution diagnostics distinguish adapter progress, a synthetic pulse, and a matching interjection receipt', async t => {
@@ -2082,11 +2412,38 @@ test('agy records its initialized conversation for restart and preserves a denie
     { event: 'result', result: { conversation_id: 'agy-session', status: 'SUCCESS' } },
   ] });
   assert.deepEqual(run.bindings, ['agy-session', 'agy-session']);
+  assert.equal(run.calls[0].settings.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
   assert.equal(records.length, 1);
   assert.equal(records[0].session_id, 'agy-session');
   assert.deepEqual(await recover_turn('antigravity_cli', records[0]), { status: 'completed', exact: true, text: 'Status before denial', denied: true });
   appendFileSync(records[0].log_path, `${JSON.stringify({ event: 'result', result: { conversation_id: 'wrong-session', status: 'SUCCESS' } })}\n`);
   assert.deepEqual(await recover_turn('antigravity_cli', records[0]), { status: 'unknown', exact: false });
+});
+
+test('a rejected Pi interjection is diagnostic only, including after log recovery', async t => {
+  const { PassThrough } = await import('node:stream');
+  const directory = mkdtempSync(join(tmpdir(), 'discussion-pi-steer-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => true });
+  const diagnostics = [];
+  const failures = [];
+  const log_path = join(directory, 'api-pi-steer.log');
+  const task = { id: 'pi-steer', directory, on_diagnostic: facts => diagnostics.push(facts), on_failure: reason => failures.push(reason),
+    on_output: (path, line) => appendFileSync(path, line) };
+  const run = { cli: 'pi.mjs', profile: { model: 'test' }, binding: {}, task, service_home: directory, prompt: 'test' };
+  assert.throws(() => pi_delivery({ ...run, spawn_process: () => { throw new Error('spawn failed'); } }), { delivery_status: 'not_sent' });
+  const delivery = pi_delivery({ ...run, spawn_process: () => child });
+  assert.equal(delivery.steer('continue'), true);
+  for (const event of [
+    { type: 'response', command: 'steer', success: false, error: 'cannot steer' },
+    { type: 'tool_execution_end', result: { details: { codiscuss: { terminal: true } } } },
+    { type: 'agent_settled', aborted: false },
+  ]) child.stdout.write(`${JSON.stringify(event)}\n`);
+  child.emit('close', 0);
+  assert.deepEqual(failures, []);
+  assert.ok(diagnostics.some(({ steer_rejected }) => steer_rejected));
+  assert.deepEqual(await recover_turn('api', { kind: 'pi_process', session_id: 'test', log_path, offset: 0 }),
+    { status: 'completed', exact: true, text: '' });
 });
 
 test('Claude 2.1.332 quota errors in stream-json report the reset time without retrying', async t => {
@@ -2229,8 +2586,10 @@ test('Antigravity CLI and App read session context usage from gen_metadata or st
   assert.equal(reads_quota({ adapter: 'antigravity_cli' }), true);
   assert.equal(reads_quota({ adapter: 'antigravity' }), false);
   const { PassThrough } = await import('node:stream');
-  const spawn_usage = (_cmd, args) => {
+  const spawn_usage = (_cmd, args, { env }) => {
     assert.deepEqual(args, ['-p', '/usage', '--output-format', 'json']);
+    assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
+    if (process.platform === 'win32') assert.ok(!Object.hasOwn(env, 'agy_cli_disable_auto_update'));
     const child = new EventEmitter();
     child.stdin = new PassThrough();
     child.stdout = new PassThrough();
@@ -2254,7 +2613,8 @@ test('Antigravity CLI and App read session context usage from gen_metadata or st
     });
     return child;
   };
-  const quota = await account_quota({ adapter: 'antigravity_cli', executable: process.execPath }, { spawn_process: spawn_usage });
+  const quota = await account_quota({ adapter: 'antigravity_cli', executable: process.execPath },
+    { spawn_process: spawn_usage, env: { agy_cli_disable_auto_update: 'false' } });
   assert.deepEqual(quota, {
     windows: [
       { kind: 'five_hour', minutes: 300, used: 0.4, resets_at: Math.floor(Date.parse('2026-11-27T11:21:33Z') / 1000), group: 'Gemini Models', models: ['gemini-4-neon', 'gemini-3-8-flash'] },
@@ -2979,7 +3339,7 @@ test('claude background runtime limit ends a hung process without retrying or ca
 test('a stopped process tree is ended with taskkill on Windows and falls back to the plain kill otherwise', () => {
   const running = () => ({ pid: 4242, exitCode: null, signalCode: null });
   // taskkill is not waited for: its result arrives as `outcome` ('exit' with a code, or 'error') after the call returns.
-  const attempt = (child, platform, outcome) => {
+  const attempt = (child, platform, outcome, exited_before_result = false) => {
     const calls = []; let plain = 0;
     const killer = new EventEmitter();
     const result = kill_process_tree(child, () => { plain++; return 'plain'; }, platform, (...call) => {
@@ -2988,6 +3348,7 @@ test('a stopped process tree is ended with taskkill on Windows and falls back to
       return killer;
     });
     const before = plain;
+    if (exited_before_result) child.exitCode = 0;
     if (outcome === 'error') killer.emit('error', new Error('spawn failed'));
     else if (typeof outcome === 'number') killer.emit('exit', outcome);
     return { calls, plain, before, result };
@@ -3003,9 +3364,25 @@ test('a stopped process tree is ended with taskkill on Windows and falls back to
   assert.equal(attempt(running(), 'win32', 'throw').plain, 1);
   assert.equal(attempt({ pid: undefined, exitCode: null, signalCode: null }, 'win32', 0).plain, 1);
   assert.equal(attempt({ pid: 4242, exitCode: 0, signalCode: null }, 'win32', 0).calls.length, 0);
+  assert.equal(attempt(running(), 'win32', 128, true).plain, 0);
+  assert.deepEqual(attempt({ ...running(), pid: process.pid }, 'win32', 0), { calls: [], plain: 0, before: 0, result: false });
   const posix = attempt(running(), 'linux', 0);
   assert.equal(posix.calls.length, 0);
   assert.equal(posix.plain, 1);
+});
+
+test('a failed Codex permission probe settles without child close', { timeout: 2_000 }, async t => {
+  const { PassThrough } = await import('node:stream');
+  const directory = mkdtempSync(join(tmpdir(), 'discussion-codex-probe-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    exitCode: null, signalCode: null, kill: () => true });
+  child.stdin.once('data', () => setImmediate(() => child.stdout.write('{"id":1,"error":{"message":"probe rejected"}}\n')));
+  const config = { adapter: 'codex_cli', executable: 'fake-codex', cwd: directory, project_access: 'read' };
+  const task = { directory, draft_directory: directory, prompt: 'test', on_process: () => {} };
+  await assert.rejects(codex_cli.deliver(config, {}, task, () => child, directory),
+    { message: /probe rejected/, delivery_status: 'not_sent' });
+  assert.ok([child.stdin, child.stdout, child.stderr].every(stream => stream.destroyed));
 });
 
 test('claude edits a project at write access and runs general commands only at auto or full', async t => {
@@ -3348,7 +3725,8 @@ test('tasks state whether the discussion project is read-only or writable', t =>
   assert.notEqual(member_drafts(f.config, 'Claude'), saved.draft_directory);
   assert.ok(existsSync(saved.draft_directory));
   session_task(load_config_from(f, project));
-  assert.match(read_task().instructions, /只读，不修改.*命令只用 subcommands/);
+  assert.match(read_task().instructions, /只读，不修改.*可以在软件沙箱内运行只读命令/);
+  assert.ok(!read_task().subcommands.includes('repo'));
   session_task(load_config_from(f, project, 'own'));
   const own = read_task().instructions;
   assert.match(own, /权限沿用你自己会话的软件设置/);
@@ -3722,6 +4100,147 @@ test('a room failure is reported without stopping the other rooms', async t => {
   assert.deepEqual(rooms.map(room => [room.room, room.status, room.error]), [['room1', 'error', 'HTTP 500'], ['room2', 'running', '']]);
 });
 
+test('resident workers read registry and config files only after a file change', async t => {
+  const f = await fixture(t);
+  const home = mkdtempSync(join(tmpdir(), 'discussion-file-stamps-'));
+  const path = room_config(home, f.config.site, 'room');
+  register_room(home, path);
+  const reads = [];
+  const registry = join(home, 'rooms.json');
+  const source = fs.readFileSync;
+  const config = JSON.parse(source(path, 'utf8'));
+  const runner = { room: {}, tick: async () => {}, adopt(updated) { this.config = updated; }, stop_children() {} };
+  const service = new DiscussionService(home, () => runner);
+  t.after(async () => { await service.close(); rmSync(home, { recursive: true, force: true }); });
+  const reader = t.mock.method(fs, 'readFileSync', (...args) => {
+    if (args[0] === path || args[0] === registry) reads.push(args[0]);
+    return source(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await service.tick();
+    await service.tick();
+    assert.deepEqual(reads, [registry, path]);
+    writeFileSync(path, JSON.stringify({ ...config, execution_minutes: 42 }));
+    await service.tick();
+    assert.equal(runner.config.execution_minutes, 42);
+    assert.deepEqual(reads, [registry, path, path]);
+    unregister_room(home, path);
+    reads.length = 0;
+    await service.tick();
+    await service.tick();
+    assert.equal(service.workers.size, 0);
+    assert.deepEqual(reads, [registry]);
+  } finally {
+    reader.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('equal-size atomic replacements with the same timestamp refresh registry and room config', async t => {
+  const root = fileURLToPath(new URL('../.test-tmp/', import.meta.url));
+  mkdirSync(root, { recursive: true });
+  const home = mkdtempSync(join(root, 'discussion-file-replacement-'));
+  const server = createServer((_request, response) => response.end('{}'));
+  await listen_local(server);
+  const site = `http://127.0.0.1:${server.address().port}`;
+  const path = room_config(home, site, 'room-a');
+  const other = room_config(home, site, 'room-b');
+  const registry = join(home, 'rooms.json');
+  const fixed_time = new Date('2025-01-01T00:00:00Z');
+  const version = (file, content, replace = false) => {
+    const target = replace ? `${file}.new` : file;
+    writeFileSync(target, content);
+    utimesSync(target, fixed_time, fixed_time);
+    if (replace) fs.renameSync(target, file);
+    const { size, mtimeNs } = fs.statSync(file, { bigint: true });
+    return { size, mtimeNs };
+  };
+  const config = JSON.parse(readFileSync(path, 'utf8'));
+  const config_before = version(path, JSON.stringify({ ...config, execution_minutes: 41 }));
+  const registry_before = version(registry, JSON.stringify({ configs: [path] }));
+  const service = new DiscussionService(home, current => ({
+    config: current, room: {}, async tick() {}, adopt(next) { this.config = next; }, stop_children() {},
+  }));
+  t.after(async () => { await service.close(); await new Promise(done => server.close(done)); rmSync(home, { recursive: true, force: true }); });
+  await service.tick();
+  const worker = service.workers.get(path);
+  assert.equal(worker.config.execution_minutes, 41);
+  assert.deepEqual(version(path, JSON.stringify({ ...config, execution_minutes: 42 }), true), config_before);
+  await service.tick();
+  assert.equal(worker.config.execution_minutes, 42);
+  assert.deepEqual(version(registry, JSON.stringify({ configs: [other] }), true), registry_before);
+  await service.tick();
+  assert.deepEqual([...service.workers.keys()], [other]);
+});
+
+test('periodic content checks recover in-place edits when filesystem metadata does not change', async t => {
+  const root = fileURLToPath(new URL('../.test-tmp/', import.meta.url));
+  mkdirSync(root, { recursive: true });
+  const home = mkdtempSync(join(root, 'discussion-content-check-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const registry = join(home, 'rooms.json');
+  writeFileSync(registry, JSON.stringify({ configs: ['room-a'] }));
+  const metadata = fs.statSync(registry, { bigint: true });
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const stat = fs.statSync;
+  const mocked = t.mock.method(fs, 'statSync', (path, ...args) => path === registry ? metadata : stat(path, ...args));
+  syncBuiltinESMExports();
+  try {
+    const service = new DiscussionService(home);
+    assert.deepEqual([...service.registered_paths()], ['room-a']);
+    writeFileSync(registry, JSON.stringify({ configs: ['room-b'] }));
+    now += 1000;
+    assert.deepEqual([...service.registered_paths()], ['room-a']);
+    now += 60_000;
+    assert.deepEqual([...service.registered_paths()], ['room-b']);
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('a failing worker backs off up to a minute and retries immediately on a wake or config change', async t => {
+  const f = await fixture(t);
+  const home = mkdtempSync(join(tmpdir(), 'discussion-error-backoff-'));
+  const path = room_config(home, f.config.site, 'room');
+  register_room(home, path);
+  let now = Date.now(), attempts = 0, failing = true;
+  t.mock.method(Date, 'now', () => now);
+  const service = new DiscussionService(home, () => ({ room: {}, stop_children() {}, async tick() {
+    attempts++;
+    if (failing) throw new Error('HTTP 500');
+  } }));
+  t.after(async () => { await service.close(); rmSync(home, { recursive: true, force: true }); });
+  const poll = async () => { await service.tick({ wait: false }); await service.workers.get(path).busy; };
+  await poll();
+  const worker = service.workers.get(path);
+  for (const interval of [2000, 4000, 8000, 16000, 32000, 60000, 60000]) {
+    const previous = attempts;
+    now += interval - 1;
+    await poll();
+    assert.equal(attempts, previous);
+    now++;
+    await poll();
+    assert.equal(attempts, previous + 1);
+  }
+  service.wake(f.config.site, ['room']);
+  await worker.busy;
+  assert.equal(attempts, 9);
+  now += 2000;
+  await poll();
+  assert.equal(attempts, 10, 'a named event resets the delay to two seconds');
+  utimesSync(path, new Date(now), new Date(now));
+  await poll();
+  assert.equal(attempts, 11, 'a configuration change breaks backoff immediately');
+  failing = false;
+  now += 2000;
+  await poll();
+  assert.equal(attempts, 12);
+  assert.equal(worker.state.status, 'running');
+});
+
 test('a room deleted on the website is unregistered, while a missing route alone is only reported', async t => {
   const server = createServer((request, response) => {
     response.statusCode = 404;
@@ -4068,7 +4587,7 @@ test('a Claude CLI launched from a hosting Claude session drops host variables a
   // A token switched after the runner started wins over the stale one it inherited.
   const plain = { PATH: 'bin', CLAUDE_CODE_OAUTH_TOKEN: 'stale' };
   assert.deepEqual(standalone_claude_env(plain, () => ({ CLAUDE_CODE_OAUTH_TOKEN: 'switched' })), { PATH: 'bin', CLAUDE_CODE_OAUTH_TOKEN: 'switched' });
-  assert.deepEqual(standalone_claude_env(plain, () => ({})), plain);
+  assert.deepEqual(standalone_claude_env({ ...plain, claude_code_entrypoint: 'desktop' }), { PATH: 'bin' });
 });
 
 /** A minimal free-room website: one member, durable executions keyed by client id. */
@@ -4084,10 +4603,11 @@ async function free_fixture(t) {
     const url = request.url.replace('/api/rooms/room', '');
     let result;
     state.calls.push(`${request.method} ${url}${body?.action ? ` ${body.action}` : ''}`);
+    if (url === '/guest' && state.guest_error) { response.writeHead(503); response.end('{"error":"guest unavailable"}'); return; }
     if (url === '/guest' && state.guest) result = state.guest;
     else if (url === '/members/7/capabilities') { state.rewind = body.rewind; result = { member_id: 7, rewind: body.rewind }; }
     else if (url === '/inbox') {
-      result = { archived: state.archived, execution_minutes: 20,
+      result = { archived: state.archived, execution_minutes: 20, room_revision: state.room_revision,
         members: [{ id: 7, name: 'Claude', role: state.claude_role || 'member', pending: state.pending, held_until: state.held_until || 0,
           ...(state.schedule_stopped_at ? { schedule_stopped_at: state.schedule_stopped_at } : {}),
           ...(state.rewind === undefined ? {} : { rewind: state.rewind }) }, ...state.others],
@@ -4751,6 +5271,76 @@ test('only quiet periodic checks reuse an empty guest state, and waiting visits 
   await runner.tick(periodic);
   assert.equal(reads(), 4);
   assert.equal(runner.idle(), false, 'an existing visit cannot enter the slow idle schedule');
+});
+
+test('regular polls reuse the room view only while the inbox revision and local context are unchanged', async t => {
+  const { state, store, config } = await free_fixture(t);
+  const runner = new FreeRoomRunner(config, store, async () => assert.fail('no delivery expected'));
+  const periodic = { reuse_empty_guest: true };
+  const full_reads = () => state.calls.filter(call => call === 'GET ').length;
+  state.pending = [];
+  state.executions = [{ id: 1, member: 'Claude', status: 'dispatched' }];
+  state.room.room_revision = state.room_revision = 'room-v1';
+  await runner.tick(periodic);
+  await runner.tick(periodic);
+  assert.equal(full_reads(), 1, 'an ordinary dispatched tick reuses the first view');
+  assert.equal(state.calls.filter(call => call === 'GET /inbox').length, 2);
+  state.room.title = '新标题';
+  state.executions[0].status = 'started';
+  state.room.room_revision = state.room_revision = 'room-v2';
+  await runner.tick(periodic);
+  assert.equal(full_reads(), 2);
+  assert.equal(runner.room_title, '新标题');
+  await runner.tick();
+  assert.equal(full_reads(), 3, 'the named wake uses the full view even with the same revision');
+  await runner.chat_report(1, { action: 'fail' });
+  await runner.tick(periodic);
+  assert.equal(full_reads(), 4, 'the local write invalidates even with an unchanged mock revision');
+  state.guest = { phase: 'waiting', hold_dispatch: true };
+  state.pending = [{ id: 1, message_id: 11, purpose: 'ask' }];
+  await runner.tick(periodic);
+  assert.equal(full_reads(), 5, 'pending delivery forces a fresh room read');
+  state.pending = [];
+  delete state.room_revision;
+  await runner.tick(periodic);
+  await runner.tick(periodic);
+  assert.equal(full_reads(), 7, 'old sites keep fetching the full view on every tick');
+});
+
+test('a failed guest read cannot make an older room view look like the newly read revision', async t => {
+  const { state, store, config } = await free_fixture(t);
+  const runner = new FreeRoomRunner(config, store);
+  const periodic = { reuse_empty_guest: true };
+  state.pending = [];
+  state.room.room_revision = state.room_revision = 'room-v1';
+  await runner.tick(periodic);
+  const old_title = runner.room.title;
+  state.room.room_revision = state.room_revision = 'room-v2';
+  state.room.title = '更新后的房间';
+  state.guest_error = true;
+  await assert.rejects(runner.tick(periodic), /HTTP 503: guest unavailable/);
+  assert.equal(runner.room.title, old_title);
+  state.guest_error = false;
+  await runner.tick(periodic);
+  assert.equal(runner.room.title, state.room.title);
+  await runner.tick(periodic);
+  assert.equal(state.calls.filter(call => call === 'GET ').length, 3, 'retry fetches again, then the new view can be reused');
+});
+
+test('regular polls never reuse a room view without matching nonempty revisions from both reads', async t => {
+  const { state, store, config } = await free_fixture(t);
+  const runner = new FreeRoomRunner(config, store);
+  const periodic = { reuse_empty_guest: true };
+  state.pending = [];
+  for (const [index, room_revision] of [null, 'other-revision', undefined].entries()) {
+    state.room_revision = `inbox-${index}`;
+    state.room.room_revision = room_revision;
+    await runner.tick(periodic);
+    state.room.title = `updated-${index}`;
+    await runner.tick(periodic);
+    assert.equal(runner.room.title, state.room.title, `must fetch again for room revision ${room_revision}`);
+  }
+  assert.equal(state.calls.filter(call => call === 'GET ').length, 6);
 });
 
 test('an idle goal wakes the host only after the room stays unchanged for the grace period', async t => {
@@ -5569,6 +6159,12 @@ test('the agy command limit comes from the runner, so clearing the expert prompt
   // Claude's card shows only its text between tool calls, so it gets a progress rule too; a software without one does not.
   assert.match(free_task_text({ ...agy, profile: { adapter: 'claude', project_access: 'read' } }).instructions, /转入新的一段工作时.*用请求者的语言写/);
   assert.doesNotMatch(free_task_text({ ...agy, profile: { adapter: 'codex_cli', project_access: 'read' } }).instructions, /写出进展|转入新的一段工作时/);
+  const codex = free_task_text({ ...agy, profile: { adapter: 'codex_cli', project_access: 'read', cwd: 'D:/project' } });
+  assert.match(codex.instructions, /软件沙箱内运行只读命令/);
+  assert.doesNotMatch(codex.instructions, /命令只用 subcommands/);
+  assert.ok(!TASK_SUBCOMMANDS.includes('repo'));
+  assert.deepEqual(task_extra_commands({}), []);
+  assert.deepEqual(task_extra_commands({ api_context: { external_access: {} } }), ['repo']);
 });
 
 test('an interrupted free execution stops only that member and is not redelivered', async t => {

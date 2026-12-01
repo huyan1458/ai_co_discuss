@@ -178,14 +178,14 @@ test('npm tarball installs outside the checkout and launches both entries with p
     for (const required of ['server.py', 'backend/server.py', 'backend/runtime.py', 'backend/schema.sql', 'backend/migrations/drop_legacy_discussion.sql', 'web/modern.js',
       'package.json', 'deploy/Dockerfile', 'deploy/Dockerfile.dockerignore', 'backend/attachment_policy.json', 'LICENSE', 'docs/THIRD_PARTY_NOTICES.md',
       'runner/discuss.py', 'runner/discussion_setup.mjs', 'runner/i18n.mjs', 'runner/i18n_en.mjs', '.agents/skills/discuss-host/references/manual.md',
-      '.agents/skills/discuss-host/references/launch.md', '.agents/steward-skills/codiscuss-draft-cleanup/scan.py',
-      '.agents/steward-skills/discuss-report/assets/Discussion_Report_Template.md']) assert(files.includes(required), required);
+      '.agents/skills/discuss-host/references/launch.md', '.agents/steward-skills/codiscuss-draft-cleanup/scan.py']) assert(files.includes(required), required);
     assert.deepEqual(
       files.filter(path => path.startsWith('skills/')).sort(),
       FORUM_BROWSING_FILES.map(path => `skills/forum-browsing/${path}`),
     );
     validate_skill_tree(join(ROOT, 'skills/forum-browsing'));
-    for (const name of ['local-tts-setup', 'local-stt-setup', 'notify-setup', 'share-card', 'discuss-report', 'codiscuss-draft-cleanup', 'dispatch-analysis', 'cloudflare-deploy', 'rooms-overview', 'codiscuss-help']) {
+    assert(!files.some(path => /^\.agents\/steward-skills\/(discuss-report|moss-core)\//.test(path)));
+    for (const name of ['local-tts-setup', 'local-stt-setup', 'notify-setup', 'share-card', 'codiscuss-draft-cleanup', 'dispatch-analysis', 'cloudflare-deploy', 'rooms-overview', 'codiscuss-help']) {
       assert(files.includes(`.agents/steward-skills/${name}/SKILL.md`), name);
       assert(!files.some(path => path.startsWith(`.agents/skills/${name}/`)), name);
     }

@@ -14,7 +14,7 @@ import { t } from '../i18n.mjs';
 import { allowed_command } from './claude_lockdown_hook.mjs';
 import { cli_delivery, turn_log_entries } from './cli.mjs';
 import { BackgroundTasks, carve_protected, DENIAL_FIELD, EDIT_TOOLS, json_line, launch_directory, MAX_DENIALS, model_entry, MODEL_PATTERN, not_sent, page_sessions, project_directory,
-  prompt_title, query_catalog, read_json, remove_session_files, same_path, shell_written_paths, TASK_SUBCOMMANDS, trim_preview } from './common.mjs';
+  prompt_title, query_catalog, read_json, remove_session_files, same_path, shell_written_paths, TASK_SUBCOMMANDS, task_extra_commands, trim_preview } from './common.mjs';
 
 // agy stores its generation settings as protobuf; field 28 (tag bytes 0xe2 0x01) holds the model actually used.
 const AGY_MODEL_TAG = [0xe2, 0x01];
@@ -336,9 +336,10 @@ function agy_project_grants(config, task, folders, user_home) {
     throw new Error('agy 知识库目录不能位于只读项目、运行目录、技能或 .gemini 配置目录中，未交付讨论任务');
   }
   const writable = unique_paths([task.draft_directory, task.knowledge_directory, ...writable_extras, ...(read_only_project ? [] : projects)]);
+  const extra_commands = task_extra_commands(task);
   const saved_denials = full ? [] : agy_saved_denials(user_home, writable, denied, { protected_skills: project_skills,
-    knowledge_directory: task.knowledge_directory, extra_commands: task.extra_commands || [] });
-  return { allow: [agy_rule(full ? [] : task.extra_commands || []), ...writable.map(write_rule), ...(full ? ['command(*)', 'unsandboxed_command(*)'] : [])],
+    knowledge_directory: task.knowledge_directory, extra_commands });
+  return { allow: [agy_rule(full ? [] : extra_commands), ...writable.map(write_rule), ...(full ? ['command(*)', 'unsandboxed_command(*)'] : [])],
     deny: [...new Set([...denied.map(write_rule), ...(full ? [] : ['mcp(*)']), ...saved_denials])] };
 }
 
@@ -424,7 +425,18 @@ function invocation(config, binding, task, user_home) {
   if (binding.session_id) args.push('--conversation', binding.session_id);
   if (config.model) args.push('--model', config.model);
   args.push('-p', task.prompt);
-  return { args, ...(project ? { on_session: project.bind } : {}) };
+  return { args, env: agy_environment(), ...(project ? { on_session: project.bind } : {}) };
+}
+
+const AGY_UPDATE_ENV = 'AGY_CLI_DISABLE_AUTO_UPDATE';
+
+/** Prevent a headless invocation from opening the updater. */
+function agy_environment(env = process.env) {
+  const result = { ...env };
+  if (process.platform === 'win32') {
+    for (const key of Object.keys(result)) if (key.toUpperCase() === AGY_UPDATE_ENV) delete result[key];
+  }
+  return { ...result, [AGY_UPDATE_ENV]: 'true' };
 }
 
 // A run_command step still running after this long has gone to the background: agy moves a command there after its
@@ -935,7 +947,7 @@ function slash_command(profile, command, options = {}) {
     if (reply?.status !== 'SUCCESS' || reply.command?.name !== command || !data) return;
     if (command === 'model') finish(null, { model: MODEL_PATTERN.test(data.id || '') ? data.id : '', effort: typeof data.effort === 'string' ? data.effort : '' });
     if (command === 'usage') finish(null, parse_agy_quota(data));
-  } }), catalog_options);
+  } }), { ...catalog_options, env: agy_environment(catalog_options.env) });
 }
 
 // Every agy run may refresh its sign-in, and a refresh meeting a network drop opens the Google sign-in page in a browser
@@ -971,7 +983,7 @@ function models(profile, options) {
       const fields = line.trim().split(/\t+| {2,}/);
       if (fields.length >= 2) list.push(model_entry(fields[0], fields.slice(1).join(' ')));
     } };
-  }, options);
+  }, { ...options, env: agy_environment(options?.env) });
 }
 
 /** What agy runs with when the card leaves model or effort empty, from its native /model. */

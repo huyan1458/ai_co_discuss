@@ -111,7 +111,8 @@ API 密钥、技能、工作流、系统提示词（目标同上）
   + t('  account migrate-data <名> --project-data-root <目录>   停止实例并迁移项目数据') + '\n'
   + t('  account migration-backups <名>   查看各迁移备份的位置与字节数') + '\n'
   + t('  account release-backup <名> <迁移编号> <目录类别> --confirm   停止实例并释放指定备份') + '\n'
-  + t('  skill official  查看官方随包技能；skill install <目标> <名>... [--source official|library]  安装或更新，同名时需指定来源') + '\n';
+  + t('  skill official  查看官方随包技能；skill install <目标> <名>... [--source official|library]  安装或更新，同名时需指定来源') + '\n'
+  + t('  shell <账号>  在管理面板的 Windows 桌面会话打开隔离托管账号的终端') + '\n';
 
 /** A client of the running panel: enters with the owner key and keeps the session for the requests that follow. */
 export async function panel_client(data) {
@@ -529,6 +530,17 @@ function cloud_share_command(call, path, action, days) {
   throw new Error(HELP);
 }
 
+const MEDIA_ADMIN_ACTIONS = new Set(['image-settings', 'image-check', 'image-generate', 'video-settings', 'video-check', 'video-generate', 'media-job']);
+
+/** Use the authenticated admin panel session before calling the same local media service as the website. */
+async function admin_media(call, data, [action], file) {
+  if (!MEDIA_ADMIN_ACTIONS.has(action) || ((action.endsWith('-generate') || action === 'media-job') && !file) || (action.endsWith('-check') && file))
+    throw new Error(t('用法：codiscuss admin media <image-settings|image-check|image-generate|video-settings|video-check|video-generate|media-job> [--file FILE]'));
+  await call('state');
+  const { media_command } = await import('./discussion_launch.mjs');
+  return media_command(data, action, file ? JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) : null);
+}
+
 /** Run one `codiscuss admin` command and print its result as JSON. */
 export async function admin_cli(args, { client = panel_client, print = text => process.stdout.write(text) } = {}) {
   const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
@@ -544,7 +556,12 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     full: { type: 'boolean' }, config: { type: 'string' }, site: { type: 'string' }, source: { type: 'string' },
   } });
   const [command, ...rest] = positionals;
-  if (!command || values.help || command === 'help') return print(HELP);
+  if (!command || values.help || command === 'help') return print(HELP +
+    t('  media <image-settings|image-check|image-generate|video-settings|video-check|video-generate|media-job> [--file FILE]  管理本机媒体服务\n'));
+  if (command === 'shell') {
+    need(rest[0], t('账号'));
+    if (rest.length !== 1) throw new Error(HELP);
+  }
   if (values.source !== undefined && !(command === 'skill' && rest[0] === 'install')) throw new Error(HELP);
   const cloud_action = command === 'storage' && rest[0] === 'object' ? rest[1] : null;
   if (values.purge && cloud_action !== 'delete' || values.folder && cloud_action !== 'restore') throw new Error(HELP);
@@ -580,6 +597,7 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     return result;
   }
   const commands = {
+    media: () => rest.length === 1 ? admin_media(call, data, rest, values.file) : Promise.reject(new Error(HELP)),
     notify: () => {
       const [action, channel, chat_id] = rest;
       if (!(action === 'groups' && rest.length === 2 || ['group-enable', 'group-disable', 'group-clear-pending'].includes(action) && rest.length === 3)) throw new Error(HELP);
@@ -640,6 +658,7 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     runtime: () => (rest[0] === 'sync' ? call('clis/install', {}) : Promise.reject(new Error(HELP))),
     drives: () => (rest[0] === 'restrict' ? call('drives/restrict', {}) : Promise.reject(new Error(HELP))),
     account: () => account_command(call, rest, values),
+    shell: () => call(`accounts/${encodeURIComponent(rest[0])}/shell?lang=${resolve_locale()}`, {}),
     login: () => login_command(call, rest, values),
     logout: () => call(`logins/${is_owner(need(rest[0], t('目标'))) ? '_' : rest[0]}/${need(rest[1], t('程序'))}/logout`, {}),
     key: () => key_command(call, rest, values),

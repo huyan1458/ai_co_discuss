@@ -7,7 +7,7 @@
  */
 import { computed, ref, watch } from "vue";
 import PreviewLoading from "./PreviewLoading.vue";
-import { file_size, file_type, modified_time } from "./file-preview.js";
+import { file_size, file_type, media_of, modified_time } from "./file-preview.js";
 import { t } from "./i18n.js";
 import { zip_entries } from "./workflow-files.js";
 
@@ -64,7 +64,12 @@ const crumbs = computed(() => {
 
 function choose(row) {
   if (row.kind === "directory") folder.value = row.path;
-  else if (!row.entry.encrypted) emit("open", row.entry);
+  else if (!row.entry.encrypted) {
+    const images = media_of(row.path) === "image"
+      ? rows.value.filter(item => item.entry && !item.entry.encrypted && media_of(item.path) === "image").map(item => item.entry)
+      : null;
+    emit("open", row.entry, images);
+  }
 }
 
 function row_icon(row) {

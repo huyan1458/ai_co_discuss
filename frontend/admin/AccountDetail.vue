@@ -12,7 +12,7 @@ import AccountEnv from "./AccountEnv.vue";
 import AccountKeys from "./AccountKeys.vue";
 import AccountWorkflows from "./AccountWorkflows.vue";
 import LoginCard from "./LoginCard.vue";
-import { t } from '../i18n.js';
+import { locale, t } from '../i18n.js';
 
 // request: an operation picked from the account list's "⋯" ({ action, at }), carried out here with the usual confirmation.
 const props = defineProps({ name: { type: String, required: true }, request: { type: Object, default: null } });
@@ -20,6 +20,7 @@ const emit = defineEmits(["owner", "handled"]);
 const { state, reload, notify } = inject("panel");
 const account = computed(() => state.value.accounts.find((item) => item.name === props.name) || null);
 const busy = ref(""), secret = ref(null), confirming = ref(null);
+const shell_pending = ref(false);
 const address = computed(() => entry_address(state.value.entry));
 const migration_path = ref("");
 const backups = ref(null);
@@ -93,15 +94,27 @@ async function protect(on, message) {
 async function copy(text) {
   try { await navigator.clipboard.writeText(text); notify("info", t('已复制')); } catch { notify("error", t('复制失败，请手动选中复制')); }
 }
+async function open_shell() {
+  if (shell_pending.value || busy.value) return;
+  shell_pending.value = true;
+  try {
+    const result = await call(`accounts/${props.name}/shell?lang=${locale}`, {});
+    notify("info", t('已以 {value1} 打开终端窗口', { value1: result.user }));
+  } catch (failure) { notify("error", failure.message); }
+  finally { shell_pending.value = false; }
+}
 </script>
 
 <template>
   <section v-if="account">
-    <div class="panel-form-head">
+    <div class="panel-form-head detail-account-head">
       <h2>{{ account.name }}</h2>
       <span class="panel-tag" :class="account.running ? 'is-green' : 'is-gray'">{{ account.running ? t('运行中') : t('已停止') }}</span>
       <span v-if="account.disabled" class="panel-tag is-amber">{{ t('已停用') }}</span>
       <span class="detail-head-side">
+        <button v-if="account.os_user" type="button" class="panel-button is-outline is-small" :disabled="shell_pending || Boolean(busy)"
+          :title="t('在当前桌面以该托管账号的 Windows 用户打开终端窗口，用于登录站点或配置环境')" @click="open_shell">
+          <UIcon :name="shell_pending ? 'i-lucide-loader' : 'i-lucide-terminal'" :class="{ 'animate-spin': shell_pending }" />{{ t('打开终端') }}</button>
         <button v-if="!account.running" type="button" class="panel-button is-primary is-small" :disabled="Boolean(busy)" @click="act('start', t('实例已启动'))">
           <UIcon :name="busy === 'start' ? 'i-lucide-loader' : 'i-lucide-play'" :class="{ 'animate-spin': busy === 'start' }" />{{ t('启动') }}</button>
         <button v-else type="button" class="panel-button is-plain is-small is-danger" :disabled="Boolean(busy)" @click="act('stop', t('实例已停止'))">
@@ -229,6 +242,11 @@ async function copy(text) {
 <style scoped>
 .panel-form-head h2 { margin-right: 4px; }
 .detail-head-side { display: flex; gap: 8px; margin-left: auto; }
+.detail-head-side > button { flex-shrink: 0; white-space: nowrap; }
+@media (max-width: 640px) {
+  .detail-account-head { flex-wrap: wrap; gap: 8px 16px; height: auto; min-height: 34px; }
+  .detail-account-head h2 { min-width: 0; overflow-wrap: anywhere; }
+}
 .detail-shared { display: flex; align-items: center; gap: 12px; }
 .detail-unsafe { border-color: #fcd34d; background: var(--panel-amber-soft); }
 .detail-unsafe > * + .panel-row { border-top-color: #fde68a; }

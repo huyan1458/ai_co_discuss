@@ -88,11 +88,13 @@ function toggle() {
   <div ref="row" class="channel-answer-summary channel-execution-notes">
     <small>{{ count || live ? t("过程说明") : t("过程") }}</small>
     <div class="channel-message-text">
-      <ol v-if="live || open" :class="{ 'is-live': live }">
-        <li v-for="note in notes || []" :key="note.seq">{{ note.text }}</li>
+      <ol v-if="(live || open) && notes?.length" :class="{ 'is-live': live }">
+        <li v-for="note in notes" :key="note.seq">{{ note.text }}</li>
       </ol>
-      <div v-if="open && loading" class="grid gap-2 py-2" role="status" :aria-label="t('正在读取过程说明')"><USkeleton class="h-4 w-full" /><USkeleton class="h-4 w-2/3" /></div>
-      <p v-else-if="open && failure" class="fine-print" role="status">{{ failure }}<UButton :label="t('重试')" color="neutral" variant="link" size="xs" @click="read" /></p>
+      <ol v-else-if="open && loading" class="notes-loading" role="status" :aria-label="t('正在读取过程说明')">
+        <li v-for="line in Math.min(count, 2)" :key="line"><USkeleton class="note-placeholder" :class="line === 2 ? 'w-2/3' : 'w-full'" /></li>
+      </ol>
+      <p v-else-if="open && failure" class="fine-print load-failure" role="status">{{ failure }}<UButton :label="t('重试')" color="neutral" variant="link" size="xs" @click="read" /></p>
       <UButton v-if="!live && count" :label="open ? t('收起') : t('{count} 段', { count })" :trailing-icon="open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
         variant="link" color="neutral" size="xs" class="channel-answer-toggle" :class="{ 'is-folded': !open }" :aria-expanded="open"
         :aria-label="open ? t('收起过程说明') : t('展开 {count} 段过程说明', { count })" @click="toggle" />
@@ -108,7 +110,18 @@ function toggle() {
 </template>
 
 <style scoped>
+.channel-execution-notes > small { line-height: 20px; }
+.channel-execution-notes > .channel-message-text {
+  line-height: 24px;
+  line-height: round(nearest, calc(23.8px * var(--card-text-scale, 1)), 1px);
+}
 ol { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Each placeholder occupies the same line box and gap as a single-line remark. */
+.notes-loading li { position: relative; }
+.notes-loading li::before { content: "\00a0"; }
+.note-placeholder { position: absolute; top: 4px; left: 0; height: 14px; }
+.load-failure { margin: 0; line-height: 18px; }
+.load-failure :deep(button), .channel-answer-toggle { line-height: 18px; }
 /* While working, the latest remark is where the member is now; earlier ones step back. */
 ol.is-live li { opacity: .65; }
 ol.is-live li:last-child { opacity: 1; }

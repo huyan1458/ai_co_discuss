@@ -65,7 +65,7 @@ export function validate_config(input, base_directory) {
   if (!config.participants || (!Object.keys(config.participants).length && !(config.scheduler || config.cwd))) throw new Error('请配置本机参与软件');
   // Drawing is the room's switch now; a room made while a member's own card named an image model keeps drawing on.
   if (config.image_generation === undefined && Object.values(config.participants || {}).some(item => item?.image_model)) config.image_generation = true;
-  if (config.image_generation !== undefined && typeof config.image_generation !== 'boolean') throw new Error('image_generation 须为 true 或 false');
+  Object.assign(config, room_media_fields(config));
   for (const participant of Object.values(config.participants)) {
     delete participant.image_model;
     const api = adapter_profile(participant.adapter)?.kind === 'api';
@@ -103,6 +103,21 @@ export function validate_config(input, base_directory) {
   // Smart scheduling is optional; without it every decision stays with the host.
   if (config.scheduler) config.scheduler = validate_scheduler(config.api_home, config.scheduler);
   return { ...config, mode: 'free', site: url.origin, project: resolve(config.project), directory: resolve(config.data_directory || join(base_directory, `discussion-${config.room}`)) };
+}
+
+/** Validate only the supplied room media fields, retaining the legacy enable flag. */
+export function room_media_fields(input) {
+  const patch = {};
+  for (const field of ['image_generation', 'video_generation']) {
+    if (input[field] === undefined) continue;
+    if (typeof input[field] !== 'boolean') throw new Error(t('{field} 须为 true 或 false', { field }));
+    patch[field] = input[field];
+  }
+  if (input.image_mode !== undefined) {
+    if (!['api', 'codex', 'both'].includes(input.image_mode)) throw new Error(t('image_mode 须为 api、codex 或 both'));
+    patch.image_mode = input.image_mode;
+  }
+  return patch;
 }
 
 /** Whether one directory is the other or lies inside it; Windows paths compare without case. */

@@ -1,5 +1,10 @@
 import { computed, onBeforeUnmount, ref, shallowRef } from "vue";
 
+/** Rooms saved before image modes used API generation. */
+export function room_image_mode(settings) {
+  return settings?.image_mode || "api";
+}
+
 /** Adapt shared controller snapshots and drafts to Vue's reactive bindings. */
 export function use_discussion() {
   const bridge = window.discuss_view;

@@ -482,9 +482,10 @@ class CliTests(unittest.TestCase):
         """An inline --body cannot carry line breaks, so a long answer must come from a Markdown draft file."""
         args = ["message", "post", self.room, "--as", "用户", "--dry-run"]
         self.assertIn("--body-file", self.rejected([*args, "--body", "长" * 201])["message"])
-        draft = Path(tempfile.mkdtemp()) / "answer.md"
-        draft.write_text("长" * 201, encoding="utf-8")
-        posted = self.invoke(["--site", self.base, *args, "--body-file", str(draft)])
+        with tempfile.TemporaryDirectory() as directory:
+            draft = Path(directory) / "answer.md"
+            draft.write_text("长" * 201, encoding="utf-8")
+            posted = self.invoke(["--site", self.base, *args, "--body-file", str(draft)])
         self.assertEqual(json.loads(posted.stdout)["data"]["body"]["text"], "长" * 201)
 
     def test_message_post_derives_a_stable_submission_id_from_the_draft(self):

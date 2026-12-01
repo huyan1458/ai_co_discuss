@@ -186,8 +186,15 @@ defineExpose({ reload });
         <input type="checkbox" :checked="all_shown_chosen" :disabled="loading || !shown.length" @change="toggle_shown">
         <span>{{ t("全选当前 {count} 项", { count: shown.length }) }}</span>
       </label>
-      <ul class="cleaner-list">
-        <li v-if="loading && !loaded" class="cleaner-empty" role="status">{{ t("正在读取附件…") }}</li>
+      <ul class="cleaner-list" :aria-busy="loading && !loaded" :aria-label="loading && !loaded ? t('正在读取附件…') : undefined">
+        <template v-if="loading && !loaded">
+          <li v-for="row in 3" :key="row" class="cleaner-row pointer-events-none" aria-hidden="true">
+            <USkeleton class="size-3.5 shrink-0" />
+            <span class="cleaner-name"><USkeleton class="h-3.5 w-2/3" /></span>
+            <USkeleton class="h-3 w-14 shrink-0" />
+            <USkeleton class="h-3 w-[76px] shrink-0" />
+          </li>
+        </template>
         <li v-else-if="!shown.length" class="cleaner-empty">{{ kept.length ? t("没有符合条件的附件") : cloud ? t("云空间里没有文件") : t("本房间没有可清理的附件") }}</li>
         <template v-else><li v-for="file in shown" :key="file.id">
           <label class="cleaner-row">

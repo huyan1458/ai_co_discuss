@@ -8,12 +8,14 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { account_projects, account_space, create_or_restore_account_project, draft_folder, hide_account_projects, listed_account_projects } from './account_space.mjs';
 import { request_share_job, sharing_available } from './share_service.mjs';
 import { atomic_json } from './files.mjs';
+import { MODEL_CACHE_MS, model_catalog_key, model_catalog_reader, unknown_model } from './model_catalog.mjs';
+export { unknown_model } from './model_catalog.mjs';
 import { builtin_room_templates, default_room_template, read_room_templates, room_templates_command } from './room_templates.mjs';
 import { room_draft_space } from './room_destruction.mjs';
 import { ISOLATED_ACCOUNT_VARIABLE } from './os_users.mjs';
@@ -25,7 +27,7 @@ import { guard_remote_request, list_remote_directories, remote_allows, remote_ro
 import { pairing_origins, list_devices, machine_fingerprint, revoke_device, start_pairing } from './device_auth.mjs';
 import { setup_sidecar } from './adapters/antigravity_app.mjs';
 import { adapter_of, adoption_adapter, BRANCHABLE_ADAPTERS, branch_session, execution_details, session_preview, session_settings, software_defaults, software_defaults_stamp, software_effort, software_models, software_sessions, software_skills, wipe_software_histories } from './adapters/index.mjs';
-import { ADAPTER_IDS, ADAPTER_PROFILES, adapter_capabilities, adapter_profile, DEFAULT_API_MAX_REQUESTS, inherited_access, lockdown_support, managed_project_access, MAX_API_MAX_REQUESTS, platform_adapters, project_access_rank, same_session_family } from './adapters/profiles.mjs';
+import { ADAPTER_IDS, ADAPTER_PROFILES, HOST_MODEL_RULES, adapter_capabilities, adapter_profile, DEFAULT_API_MAX_REQUESTS, inherited_access, lockdown_support, managed_project_access, MAX_API_MAX_REQUESTS, platform_adapters, project_access_rank, same_session_family } from './adapters/profiles.mjs';
 import { API_PROVIDERS, api_check, api_models, managed_api_keys, save_api_key, saved_api_keys, validate_api_profile } from './discussion_api.mjs';
 import { account_object_storage } from './attachment_policy.mjs';
 import { SCHEDULER_PROVIDERS, scheduler_check } from './scheduler.mjs';
@@ -34,11 +36,13 @@ import { local_service_stop, local_services } from './tts_providers.mjs';
 import { CHANNELS, can_notify, moss_send_requirements, channel_command, weixin_command } from './channels.mjs';
 import { ask_group_task_limit, change_moss_window, clear_moss_group_pending, moss_group_enabled, moss_group_failure, moss_group_task_usage, moss_window_key, moss_window_habits, moss_window_preferences, moss_window_usage, moss_windows, moss_windows_patch } from './moss_windows.mjs';
 import { stt_part } from './stt.mjs';
-import { image_check, image_settings, room_image, save_image_settings } from './image_service.mjs';
+import { image_check, image_settings, MODEL_ID, room_image, save_image_settings, validate_image_limits } from './image_service.mjs';
 import { open_project } from './adapters/api_files.mjs';
-import { run_image_tool } from './adapters/api_images.mjs';
-import { access_levels, BUILTIN_EXPERT_PRESETS, BUILTIN_HOST_STRATEGIES, MAX_EXPERT_PROMPT, PROJECT_ACCESS } from './expert_prompts.mjs';
-import { acquire_lock, api, check_extra_directories, DiscussionStore, service_drafts, validate_config } from './discussion_runner.mjs';
+import { redact_media_text, run_image_tool } from './adapters/api_images.mjs';
+import { access_levels, BUILTIN_EXPERT_PRESETS, BUILTIN_HOST_STRATEGIES, CODEX_IMAGE_PRESET, MAX_EXPERT_PROMPT, PROJECT_ACCESS } from './expert_prompts.mjs';
+import { acquire_lock, api, check_extra_directories, DiscussionStore, room_media_fields, service_drafts, validate_config } from './discussion_runner.mjs';
+import { room_video, save_video_settings, validate_video_limits, video_check, video_settings } from './video_service.mjs';
+import { run_video_tool } from './adapters/api_videos.mjs';
 import { FreeRoomRunner, free_task_files, member_drafts, member_extra_directories, model_label, STEWARD_CONTINUATION } from './free_runner.mjs';
 import { skill_digest } from './discussion_skills.mjs';
 import { transfer_workflow, bound_workflow, room_workflow_store, assert_workflow_enabled, bind_room_workflow, delete_workflow, get_workflow, list_workflows, load_room_workflow, parse_workflow_draft, preview_workflow, rename_workflow, save_workflow, set_workflow_disabled, workflow_cards, workflow_directory, workflow_member_list, WORKFLOW_ID_PATTERN,
@@ -50,7 +54,7 @@ import { channel_locale, t, with_channel_locale } from './i18n.mjs';
 import { edit_steward_memory, move_steward_memory, post_steward_request, require_steward_skill, require_steward_software, steward_access, steward_defaults, steward_private_defaults, steward_private_patch, steward_profile, steward_room_permissions, steward_settings_patch, steward_site, steward_software, steward_status, sync_steward_platform_skills } from './steward.mjs';
 import { duty_schedule_options } from './steward.mjs';
 import { proactive_settings, revise_proactive_list, steward_proactive_tick } from './steward_proactive.mjs';
-import { host_room_limit, without_host_item } from './host_permissions.mjs';
+import { HOST_MODEL_FIELDS, host_configure_items, host_room_limit, without_host_item } from './host_permissions.mjs';
 import { guest_protection, guest_state_of, guest_withheld, HOST_ACTION_ITEMS, HOST_ITEMS, HOST_LEGACY_ITEMS, host_allowed, host_permission_fields, host_permissions, host_refusal, normalize_host_permissions } from './host_permissions.mjs';
 
 const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -184,6 +188,11 @@ const help_text = () => `用法：codiscuss launch settings [--file FILE]
       codiscuss launch scheduler-check --file FILE
       codiscuss launch image-settings [--file FILE]
       codiscuss launch image-check
+      codiscuss launch image-generate --file FILE
+      codiscuss launch video-settings [--file FILE]
+      codiscuss launch video-check
+      codiscuss launch video-generate --file FILE
+      codiscuss launch media-job --file FILE
       codiscuss launch image --file REQUEST [--access-file FILE]
       codiscuss launch tts-settings [--file FILE]
       codiscuss launch tts --file FILE
@@ -206,7 +215,7 @@ const help_text = () => `用法：codiscuss launch settings [--file FILE]
       codiscuss launch projects [--file FILE]
       codiscuss launch presets [--file FILE]
       codiscuss launch templates [--file FILE]
-      codiscuss launch prompts [list | get program|host|平台 | set program|host|平台 --file FILE]
+      codiscuss launch prompts [list [--builtin] | get program|host|平台 | set program|host|平台 --file FILE]
       codiscuss launch machine-link --file FILE
       codiscuss launch workflow-adopt (--draft FILE | --id WORKFLOW) [--scope project|global] [--project-id ID] [--access-file FILE]
       codiscuss launch workflow-promote --id ID [--project-id ID] [--access-file FILE]
@@ -236,6 +245,13 @@ api-check 用 API profile 向模型发送一次极短请求，核对地址、密
 scheduler-check 用智能调度配置（provider、model、api_key_ref）向决策模型发送一道是非题，核对供应商、模型与密钥是否可用。
 image-settings 读取这台电脑的生图服务（base_url、图片模型 model、api_key_ref，configured 表示已配置 Key）；内容非空时保存。
 image-check 检查这台电脑已保存的生图服务：用密钥读取地址的模型列表（不生成图片、不计费），核对地址、密钥与所选图片模型；无法确认账号能否实际出图（余额、组织验证）。
+${t("image-generate 使用房主凭据生成或编辑图片并返回附件，不自动发消息。文件包含 site、room_id、token 与 image 的参数。")}
+${t("video-settings 读取本机视频配置，传入非空配置文件时保存。")}
+${t("video-check 核对已保存的视频地址、密钥和模型，不生成视频。")}
+${t("video-generate 使用房主凭据生成视频并返回附件。文件包含 site、room_id、token、prompt，可选 model、seconds、size、input_reference、file_name、save_path。")}
+${t("media-job 使用 site、room_id、token、job_id 查询生成任务。image-generate 和 video-generate 带 async: true 与 submission_id 时立即返回任务，同一提交编号不能更换参数。")}
+${t("image 使用成员凭据上传生成的图片。文件须包含 action（generate 或 edit）与 prompt。")}
+  ${t("可选参数：model、size、quality、complexity、background、output_format、output_compression、n、moderation、frame_count、frame_duration_ms、svg_model、svg_reasoning_effort、input_fidelity、images、mask、markup、file_name、save_path。")}
 image 成员按任务凭据生图（房间须添加了生图卡片）：REQUEST 为 JSON，必填 action（generate 生成 / edit 改图）与 prompt；可选 size（auto、1024x1024、1536x1024、1024x1536 或 16 倍数的 宽x高）、quality（auto/low/medium/high，2.5、2.6 系列另有 xhigh/max）、n（1–10 张）、output_format（png/jpeg/webp/gif，生成另可 svg）、background（auto/opaque/transparent）、file_name（附件名）、save_path（另存进可写项目）；edit 另需 images（1–16 个 {attachment_id} 或 {file_path}，第一张为主图），可加 mask 或 markup（同样格式，二选一）。图片存为成员的附件，返回附件 ID，再用 message post --attachment 附上。
 ${t('tts-settings 读取或保存语音设置。本机组件可在语音设置中选择“让 MOSS 安装”。')}（语音服务 provider：local / volcengine / aliyun / azure / openai，语速 speech_rate，以及 providers.<服务> 的 api_key_ref、speaker、member_voices、file_voice，本机、火山引擎与 OpenAI 另有语气提示 context（各自默认不同），Azure 另有 region；语音输入服务 stt_provider：local / volcengine / openai；开关 reading_enabled、input_enabled 关闭后各设备都隐藏对应按钮）。
 tts 用朗读设置把 text（不超过 300 字）合成为音频（本机服务为 m4a，其余为 MP3），返回 base64。
@@ -254,6 +270,7 @@ room-invite-revoke 撤销一条未兑换的邀请；须提供 room_id、token、
 ${t("guest-invite 邀请一位外部用户用浏览器限时进入房间，返回链接（15 分钟内未打开即作废）；须提供 room_id、token、revision（先读 /api/rooms/房间/guest 的 revision），可选 label、scope（chat/project）、private_chat、mode（conservative/trust）、duration_seconds（默认 900，最长 86400）、site_url。")}
 projects 读取本机已配置的项目（名称与绝对路径）；提供 JSON（projects 列表）时整体替换保存。
 prompts 查看或修改本机为所有成员（program）、房间主持人（host，谁当主持人谁收到）与各平台（Claude、Codex、Antigravity、DeepSeek、Qwen、Grok、OpenAI、Custom）设置的系统提示词；set 读 UTF-8 文件，空文件即清除；下次投递起生效，手动启动与外部成员不带。
+  ${t('prompts list --builtin 只读列出按主持模型生效的内置建议。')}
 presets 读取本机的专家预设（含未删除的内置预设）与各平台默认描述；提供 JSON（presets 列表、description_templates 和/或 hidden_builtins 已删除的内置预设名）时替换对应部分。
 templates ${t('读取房间模板；用 --file FILE 提供 JSON，action 为 list、save、rename、delete 或 set-default。')}
 machine-link 返回本机连接指定 site 的电脑编号、名称与凭据，供已登录管理员的网页完成配对；不存在时创建。
@@ -268,23 +285,26 @@ workflow-promote 将本房间的项目工作流移到全局，房主须允许主
 ${t('workflow-adopt 主持人在本房间启用工作流：--draft 保存草稿（一段，分段头 1/1）后启用，不得新增或调高超出主持人上限的卡片权限；--id 启用库中已有的工作流，待加入卡片的权限不得超过主持人上限。须房主授予“工作流”权限。凭据为本次任务的 access_file（或 DISCUSS_ACCESS_FILE）。')}
 workflow-join 主持人为本房间在用工作流里还没有成员的卡片（启用后才新增的）邀请成员，不填 --card 即全部主线卡片；无需额外授权，离开或移除的成员由用户请回。--sub 改为请进该子工作流的卡片成员（离开的请回原会话）。凭据同上。 --card 一张卡片加 --label 显示名：按这个显示名请一位扮演该卡片的成员（同一张卡可请多位，各有自己的会话；显示名只在本房间、不能和别的成员重复；该卡片已有同名的离开成员就请回它的原会话）。
 workflow-leave 主持人用完子工作流后，把 --sub 子工作流卡片的成员设为离开（会话保留，下次 workflow-join --sub 请回）；主线成员不能这样请离。凭据同上。 --member 成员（成员 ID 或显示名）只请离子工作流卡片的这一位成员。
-${t("host-control 主持人代房主控制房间，须房主已为本房间勾选对应的主持人权限（任务的 host_permissions 列出已勾选的项），凭据同上；成员用 --member（成员 ID 或显示名），除 retry、model、label 外不能是主持人自己：")}
+${t("host-control 主持人代房主控制房间，须房主已为本房间勾选对应权限，凭据同上。成员用 --member（ID 或显示名）；主持人只能重试自己的执行或修改自己的模型、强度、速度、名称和描述。")}
   ${t('授权不得超过主持人自身的项目权限；主持人权限不由本机管理时，最多授予 write。普通房间的 invite 和 create-room 显式指定高于 read 的档位时，还须勾选“改项目权限”；请回离开成员时不要传 --access。')}
   ${t("诊断：details --execution N 读取该执行的本机过程日志（服务端详情与事件记录用 execution / room events 读取）；")}
   ${t("恢复：stop --member 打断；stop-all 停止全部执行、请求与接力；steer --member --text 话 [--submission-id ID] 向它进行中的执行插话；")}
         ${t("retry --execution N 重试失败的执行（含你自己的）；model --member [--model M] [--effort E] 改 CLI 或 API 成员的模型与强度（续接原会话；空值恢复默认；API 成员不填模型则保留原模型；换后房间留一条系统记录，成员下次任务带 model_change）；model --member M --list 列出该成员软件的可用模型；")}
         ${t("adapter --member --adapter ID 在同一软件的 App 与 CLI 间切换；access --member --access read|write|auto|full 调整项目权限（按任务需要给，软件不支持的档位会被拒绝）；")}
         ${t('切换到受本机管理的接入方式时，所得权限不得超过主持人上限；从受管理的接入切到不受管理的接入时，主持人上限须为 full。')}
-  ${t("model 和 invite 支持 --service-tier T，支持时可填 default、priority、ultrafast；空值跟随软件。")}
-  ${t("成员：invite --name 平台 [--access read|write|auto|full] [--model M] [--effort E] 用本机已配置的软件邀请，项目权限默认只读，离开中的同名成员改为请回，活跃同名自动编号新增；")}
-        ${t("invite --list 只读列出本机可邀请的平台及各自可授予的最高项目权限；需要管理成员名单权限，访客在场时不可用，不邀请成员也不留通知卡。")}
-        ${t("away / remove / back --member 暂离、移除、请回（暂离与移除会取消仍在等它的请求，返回 cancelled_pending 条数）；label --member [--label 显示名] [--description 描述]；")}
+  ${t("model --member M --service-tier T 可单独调速，不改模型或强度；invite --name 平台 --service-tier T 可指定新成员速度。支持时可填 default（standard）、priority（fast）、ultrafast；空值跟随软件。用 --list 查询支持范围。")}
+        ${t("configure --member M [--model M] [--effort E] [--service-tier T] [--access read|write|auto|full] [--adapter ID] [--label 名称] [--description 描述]。只改传入的字段；编辑项目权限须另有对应授权。")}
+  ${t("成员：invite --name 平台 [--new] [--model M] [--effort E] [--service-tier T] [--access read|write|auto|full] [--label 名称] [--description 描述]。默认只读，同名暂离成员默认请回；加 --new 则保留旧会话，另开新成员。")}
+  ${t("invite --preset NAME 按本机预设邀请新成员，不能与 --name 或 --member 同用，项目权限仍受主持人上限约束。")}
+        ${t("invite --list 只读列出可邀请的平台、可授予的最高项目权限，以及软件支持的强度和速度档。需要管理成员名单权限，访客在场时不可用，不邀请或留痕。")}
+        ${t("away / remove / back --member A,B 可批量暂离、移除或请回。暂离与移除报告取消的待处理请求数。重复执行不重复留痕。label --member M [--label 名称] [--description 描述] 可单独改名称和描述。")}
+        ${t("configure、model、access 支持 --member A,B 应用相同配置，全部通过校验才保存。批量 configure 不能改名称或描述，model --list 只接受单个成员。")}
   ${t("撤回：withdraw --message N 撤回自己的一次派活：接力或循环停下，未开始的请求取消，进行中的停止，不再交回；")}
   ${t("定时检查：处理任务时用 checkin --minutes N 设置每 N 分钟（5–120）唤醒一次；空闲时也继续，每次扣当前任务链一轮，有其他成员工作时不扣轮；空闲检查用完轮数、停止全部或换主持人时自动关闭，也可用 checkin --off 关闭。")}
   ${t("推进：order 读取发言顺序，order --order 甲,乙 --revision REV 调整尚未发言的部分；")}
         ${t("discussion 读取讨论，discussion --do start --goal 目标 --revision REV 开启（上限用房间默认值），--do pause|resume|end --revision REV；")}
         ${t("goal 读取 Goal，goal --do start --goal 目标 --revision REV 开启（预算用房主默认值，默认不限时为 8 次续跑、90 分钟），--do pause|resume|end --revision REV。")}
-  ${t("房间：create-room --title 标题 [--goal 目标] [--members 甲,乙] [--host 平台] [--host-model 模型] [--host-effort 档位] [--cwd 子目录] [--access read|write|auto|full] [--text 首条消息 | --body-file FILE] [--submission-id ID]")}
+  ${t("房间：create-room --title 标题 [--goal 目标] [--members 甲,乙] [--host 平台] [--host-model 模型] [--host-effort 档位] [--host-service-tier T] [--cwd 子目录] [--access read|write|auto|full] [--text 首条消息 | --body-file FILE] [--submission-id ID]")}
         ${t('MOSS 新建的房间自动放入 MOSS 委托文件夹。主理人和私信会忽略旧的 --folder 参数，群窗口不能选择其他文件夹。folders 可查看文件夹。')}
         ${t('MOSS 专用：create-room --preset task 使用同款软件和模型，在草稿工作区新建单成员任务房间。')}
         ${t("新建一个房间分担工作：成员用本机已配置的软件，项目权限默认只读，目录只能是本房间项目目录或其子目录；不填 --host 时由与你同款的专家主持；")}
@@ -428,14 +448,6 @@ export function pick_directory({ platform = process.platform, spawn_process = sp
   });
 }
 
-/** Some CLIs take seconds to list models; reuse a good list for a day unless the executable changes or the user retries. */
-const MODEL_CACHE_MS = 24 * 60 * 60 * 1000;
-
-/** The executable's size and modification time, so a reinstalled or updated CLI is read again. */
-function executable_stamp(profile) {
-  try { const file = statSync(profile.executable); return `${file.size}:${file.mtimeMs}`; } catch { return ''; }
-}
-
 /**
  * The model and effort a software runs with when the card leaves them empty. One read from its own settings is
  * cheap and always fresh; one that must run the CLI (agy) is kept for a day, because each run may refresh the
@@ -456,16 +468,15 @@ export async function cached_software_defaults(home, profile, { refresh = false,
   const answer = await query(profile);
   const result = answer?.model ? answer : entry?.result || answer;
   try { cache = JSON.parse(readFileSync(path, 'utf8')); } catch {}
-  atomic_json(path, { ...cache, [key]: { at: Date.now(), setting, result } });
+  atomic_json(path, { ...cache, [key]: { at: Date.now(), setting, result, confirmed: Boolean(answer?.model) } });
   return result;
 }
 
 /** Return the software catalog, served from the private service home when still valid. */
 export async function cached_software_models(home, profile, { refresh = false, query = software_models, query_effort = software_effort, query_defaults = software_defaults } = {}) {
   const path = join(home, 'model-catalogs.json');
-  const stamp = executable_stamp(profile);
-  const key = JSON.stringify([profile.adapter, profile.executable || '', stamp]);
-  const effort_key = JSON.stringify([profile.adapter, profile.executable || '', stamp, 'effort', profile.model || '']);
+  const key = model_catalog_key(profile);
+  const effort_key = JSON.stringify([...JSON.parse(key), 'effort', profile.model || '']);
   let cache = {};
   try { cache = JSON.parse(readFileSync(path, 'utf8')); } catch {}
   const cached = entry => !refresh && entry && Date.now() - entry.at < MODEL_CACHE_MS ? entry.result : null;
@@ -498,30 +509,22 @@ export async function cached_software_models(home, profile, { refresh = false, q
  * no list yet, an API member, a software that takes models beyond its list (`models_open`) or no model at all (the
  * software's default) is never flagged. The model is compared by its exact ID, as the page's model list does.
  */
-export function unknown_model(home, profile) {
-  if (!profile?.model) return '';
-  const facts = adapter_profile(profile.adapter);
-  if (!facts?.models || facts.kind === 'api' || facts.models_open) return '';
-  const models = saved_model_catalog(home, profile);
-  if (!Array.isArray(models) || !models.length) return '';
-  return models.some(model => model.id === profile.model) ? '' : profile.model;
-}
-
-/** Return the last catalog for this installed executable, without launching the software. */
 function saved_model_catalog(home, profile) {
-  try {
-    const cache = JSON.parse(readFileSync(join(home, 'model-catalogs.json'), 'utf8'));
-    return cache[JSON.stringify([profile.adapter, profile.executable || '', executable_stamp(profile)])]?.result?.models;
-  } catch { return undefined; }
+  return model_catalog_reader(home)(profile);
 }
 
 /** Refuse to start a member whose model this computer's software is known not to offer (see unknown_model). */
 function assert_model_available(home, name, profile) {
   assert_model_speed(home, profile);
-  const model = unknown_model(home, profile);
+  assert_catalog_model(home, name, profile);
+}
+
+function assert_catalog_model(home, name, profile, catalog) {
+  const model = unknown_model(home, profile, catalog);
   if (!model) return;
-  throw expert_failure('model_unavailable', '{name} 的模型 {model} 不在本机这个软件的模型列表里，不能调用：请在专家配置或卡片背面把模型改成列表里的（或留空用软件默认），或在模型下拉旁刷新列表后再试',
-    { name, model });
+  const template = '{name} 的模型 {model} 不在本机这个软件的模型列表里，不能调用：请在专家配置或卡片背面把模型改成列表里的（或留空用软件默认），或在模型下拉旁刷新列表后再试';
+  const params = { name, model };
+  throw Object.assign(expert_failure('model_unavailable', template, params), { message: t(template, params) });
 }
 
 /**
@@ -599,7 +602,8 @@ export async function room_models(home, raw, { read_defaults = profile => cached
     workflow: room_workflow_status(config, home), host_workflows: Boolean(config.host_workflows), host_permissions: host_permissions(config),
     api_max_requests: config.api_max_requests ?? DEFAULT_API_MAX_REQUESTS,
     // Whether members may draw here, and whether this computer has an image service to draw with.
-    image_generation: Boolean(config.image_generation), image_configured: image_settings(home).configured };
+    image_generation: Boolean(config.image_generation), image_mode: config.image_mode ?? 'api', image_configured: image_settings(home).configured,
+    video_generation: Boolean(config.video_generation), video_configured: video_settings(home).configured };
 }
 
 /**
@@ -1207,7 +1211,10 @@ export async function remote_room_media(home, input) {
 
 const site_previews = new Map();
 const SITE_PREVIEW_TTL_MS = 30 * 60 * 1000;
-const SITE_PREVIEW_PART_BYTES = 384 * 1024;
+// Two base64 envelopes for a 480 KiB part still fit the relay's 1 MiB minus 1 KiB frame.
+const SITE_PREVIEW_PART_BYTES = 480 * 1024;
+const SITE_PREVIEW_MANIFEST_BYTES = 256 * 1024;
+const SITE_PREVIEW_MANIFEST_FILES = 2048;
 
 async function site_preview_context(home, raw, trust) {
   const context = await member_room_context(home, raw, { trust });
@@ -1220,14 +1227,23 @@ export async function room_site_preview(home, raw, { trust = false, manifest_onl
   const { input, config, owner_key } = await site_preview_context(home, raw, trust);
   if (!manifest_only && input.preview_op !== 'open') return read_site_preview(input, owner_key);
   const { site_preview_manifest } = await import('./site_deploy.mjs');
-  const manifest = site_preview_manifest(home, input, config, input.stage_id ? null : files_root(home, config, input.root ?? 0));
+  const manifest = site_preview_manifest(home, input, config, input.stage_id ? null : files_root(home, config, input.root ?? 0), { names_only: manifest_only });
   if (manifest_only) return manifest;
   const now = Date.now();
   for (const [id, preview] of site_previews) if (preview.expires <= now) site_previews.delete(id);
   while (site_previews.size >= 24) site_previews.delete(site_previews.keys().next().value);
   const preview_id = randomBytes(24).toString('base64url');
   site_previews.set(preview_id, { ...manifest, owner_key, expires: now + SITE_PREVIEW_TTL_MS });
-  return { preview_id, entry: manifest.entry, base: process.env.CODISCUSS_PREVIEW_BASE || 'https://bimcanvas.com', part_bytes: SITE_PREVIEW_PART_BYTES };
+  const names = Object.keys(manifest.files).sort();
+  // Only equivalent frozen snapshots may share an origin and its live SW connections.
+  const hash = createHash('sha256').update(JSON.stringify([owner_key, manifest.root, manifest.entry]));
+  for (const name of names) hash.update(JSON.stringify([name, manifest.files[name]]));
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+  const label = Array.from(hash.digest().subarray(0, 16), byte => alphabet[byte & 31]).join('');
+  const small = names.length <= SITE_PREVIEW_MANIFEST_FILES
+    && Buffer.byteLength(JSON.stringify(manifest.files)) <= SITE_PREVIEW_MANIFEST_BYTES;
+  return { preview_id, entry: manifest.entry, label, base: process.env.CODISCUSS_PREVIEW_BASE || 'https://bimcanvas.com',
+    part_bytes: SITE_PREVIEW_PART_BYTES, ...(small ? { files: manifest.files } : {}) };
 }
 
 async function read_site_preview(input, key) {
@@ -1309,7 +1325,7 @@ function read_log_tail(path) {
 
 const CREATE_PREFERENCE_RANGES = { max_rounds: [0, 100], max_minutes: [0, 1440], goal_max_continues: [0, 100], goal_max_minutes: [0, 1440], chain_rounds: [0, 100], relay_rounds: [0, 100],
   api_max_requests: [0, MAX_API_MAX_REQUESTS] };
-const CREATE_PREFERENCE_FLAGS = ['named_followup', 'host_workflows', 'advanced_open', 'image_generation'];
+const CREATE_PREFERENCE_FLAGS = ['named_followup', 'host_workflows', 'advanced_open', 'image_generation', 'video_generation'];
 const MAX_PREFERENCE_MODEL_LENGTH = 200;
 const SETTINGS_LOCK_WAIT_MS = 5000;
 // The official row's saved order (user 2026-11-29, #16674) and preset rows' saved order; unknown keys are ignored by the page.
@@ -1326,6 +1342,7 @@ function validate_create_preferences(input) {
       const [minimum, maximum] = CREATE_PREFERENCE_RANGES[field];
       valid = Number.isInteger(value) && value >= minimum && value <= maximum;
     } else if (field === 'drive') valid = ['free', 'discussion', 'goal'].includes(value);
+    else if (field === 'image_mode') valid = ['api', 'codex', 'both'].includes(value);
     else if (field === 'host_project_access') valid = ['read', 'write', 'auto', 'full'].includes(value);
     else if (field === 'platform_order') valid = Array.isArray(value) && value.length <= MAX_PLATFORM_ORDER && new Set(value).size === value.length && value.every(name => typeof name === 'string' && name.length <= MAX_PREFERENCE_MODEL_LENGTH);
     else if (field === 'preset_order') valid = Array.isArray(value) && value.length <= MAX_PRESET_ORDER && new Set(value).size === value.length && value.every(name => typeof name === 'string' && name.length <= MAX_PREFERENCE_MODEL_LENGTH);
@@ -1638,6 +1655,7 @@ async function site_request(site, path, token, body, headers = {}) {
 /** Require an explicit website, launch entry and stable creation identity. */
 function launch_input(input) {
   const value = structuredClone(input);
+  room_media_fields(value);
   const url = new URL(value.site);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error('site 必须为 HTTP(S) 根地址');
   value.site = url.origin;
@@ -1692,6 +1710,7 @@ function launch_config(home, input, room, directory, options) {
   const members = launch_members(input, Object.keys(participants), options);
   return validate_config({ site: input.site, room: room.id || 'preview', token: options.token, mode: 'free', participants, members, api_home: home,
     scheduler: input.scheduler || undefined,
+    ...room_media_fields(input),
     cwd: input.cwd, extra_directories: input.extra_directories, discussion_project: input.discussion_project, project_access: input.project_access || undefined,
     data_directory: join(directory, 'runtime'), draft_directory: service_drafts(home, join(directory, 'runtime')) }, directory);
 }
@@ -1720,7 +1739,7 @@ function free_launch_config(home, input, room, directory, options) {
       default_model: options.group_default_model, default_effort: options.group_default_effort } } : {}),
     ...(input.steward_task ? { steward_task: true, spawned_from: input.spawned_from } : {}),
     ...host_permission_fields(normalize_host_permissions(input.host_permissions, input.host_workflows === true)), api_max_requests: input.api_max_requests,
-    image_generation: input.image_generation === true || undefined,
+    ...room_media_fields(input),
     data_directory: join(directory, 'runtime'), draft_directory: service_drafts(home, join(directory, 'runtime')) }, directory);
 }
 
@@ -1875,7 +1894,7 @@ function manual_access(path, input, name, token) {
  * The local configuration is written before the website call, so a retry reuses the same credential.
  * A manual member answers with its own credential and is never woken.
  */
-export async function room_member(home, raw, locked = false, headers = {}) {
+export async function room_member(home, raw, locked = false, headers = {}, required_capability) {
   const { input, path } = await member_room_context(home, raw, { roster_change: true });
   const { action, name } = input;
   const access = input.access || 'runner';
@@ -1891,7 +1910,7 @@ export async function room_member(home, raw, locked = false, headers = {}) {
     if (action === 'add' && input.new_instance) {
       // A name once bound keeps its session locally, so a new instance never reuses a removed member's name.
       const taken = new Set([...roster.map(member => member.name), ...Object.keys(config.participants), ...Object.keys(config.members || {})]);
-      return room_member(home, { ...raw, name: next_instance(platform_of(name), taken), new_instance: false }, true, headers);
+      return room_member(home, { ...raw, name: next_instance(platform_of(name), taken), new_instance: false }, true, headers, required_capability);
     }
     const current = roster.find(member => member.name === name);
     if (input.member_token !== undefined && (typeof input.member_token !== 'string' || input.member_token.length < 32 || input.member_token.length > 256)) throw new Error('member_token 须为 32–256 字符');
@@ -1907,7 +1926,7 @@ export async function room_member(home, raw, locked = false, headers = {}) {
         && !roster.some(member => member.name === key));
       const renamed = retried || free_instance(name, taken);
       const participants = raw.participants?.[name] ? { participants: { ...raw.participants, [renamed]: raw.participants[name] } } : {};
-      return room_member(home, { ...raw, name: renamed, ...participants }, true, headers);
+      return room_member(home, { ...raw, name: renamed, ...participants }, true, headers, required_capability);
     }
     if (action === 'rejoin' && current?.status !== 'away') throw new Error(`${name} 不是离开状态，无需请回`);
     if (action === 'add' && current) throw new Error(`${name} 已是本房间成员；离开的成员请用请回`);
@@ -1918,10 +1937,13 @@ export async function room_member(home, raw, locked = false, headers = {}) {
     if (!manual) {
       if (action === 'add') {
         profile = participant_profile(name, launch_settings(home).participants, { ...input, cwd: input.cwd || config.cwd }, false);
+        if (required_capability && !adapter_capabilities(profile.adapter)[required_capability])
+          throw new Error(t('本机为该预设配置的接入方式不支持订阅生图，请先选择支持的接入方式'));
         assert_model_available(home, name, profile);
         if (profile.session_id) profile = borrowed_session(name, profile, input.cwd || config.cwd);
       }
       if (!profile) throw new Error(`${name} 没有本机接入配置；请移除后重新邀请`);
+      if (action === 'rejoin') assert_catalog_model(home, name, profile);
       const next = { ...config, participants: { ...config.participants, [name]: profile },
         members: { ...config.members, [name]: { token, pending: input.retry_token || '' } } };
       validate_config(next, dirname(path));
@@ -1950,16 +1972,17 @@ export async function room_member(home, raw, locked = false, headers = {}) {
  */
 export async function room_settings(home, raw) {
   const { input, path, window } = await member_room_context(home, raw);
-  const { api_max_requests: requests, extra_directories: directories, cwd, image_generation: images, scheduler } = input;
-  if (requests === undefined && directories === undefined && cwd === undefined && images === undefined && scheduler === undefined) throw new Error('须提供 api_max_requests、image_generation、scheduler、cwd 或 extra_directories');
+  const { api_max_requests: requests, extra_directories: directories, cwd, scheduler } = input;
+  const media = room_media_fields(input);
+  if (requests === undefined && directories === undefined && cwd === undefined && !Object.keys(media).length && scheduler === undefined)
+    throw new Error(t('须提供房间设置字段'));
   if (scheduler !== undefined && scheduler !== null && (typeof scheduler !== 'object' || Array.isArray(scheduler))) throw new Error('scheduler 须为智能调度配置或 null');
   if (requests !== undefined && !Number.isInteger(requests)) throw new Error('api_max_requests 须为整数');
-  if (images !== undefined && typeof images !== 'boolean') throw new Error('image_generation 须为 true 或 false');
   const release = room_edit_lock(home, path, window, input.room_id);
   try {
     const config = configuration_snapshot(path).config;
     if (window && (cwd !== undefined || directories !== undefined)) return await moss_room_settings(home, input, path, config, window);
-    const next = { ...config, ...(requests !== undefined ? { api_max_requests: requests } : {}), ...(images !== undefined ? { image_generation: images } : {}) };
+    const next = { ...config, ...media, ...(requests !== undefined ? { api_max_requests: requests } : {}) };
     // Off is written as null, not dropped, so the running service's merge of the new configuration turns it off too.
     if (scheduler !== undefined) next.scheduler = scheduler && { provider: scheduler.provider, model: scheduler.model, api_key_ref: scheduler.api_key_ref };
     if (cwd !== undefined) {
@@ -1974,7 +1997,7 @@ export async function room_settings(home, raw) {
     }
     validate_config(next, dirname(path));
     atomic_json(path, next);
-    return { room_id: input.room_id, ...(requests !== undefined ? { api_max_requests: requests } : {}), ...(images !== undefined ? { image_generation: images } : {}),
+    return { room_id: input.room_id, ...media, ...(requests !== undefined ? { api_max_requests: requests } : {}),
       ...(scheduler !== undefined ? { scheduler: next.scheduler ? { provider: next.scheduler.provider, model: next.scheduler.model } : null } : {}),
       ...(cwd !== undefined ? { project_directory: cwd } : {}), ...(directories !== undefined ? { extra_directories: directories } : {}) };
   } finally { release(); }
@@ -2020,7 +2043,8 @@ async function moss_room_settings(home, input, path, config, window) {
   const next = { ...config, cwd: directory, extra_directories,
     participants: Object.fromEntries(Object.entries(config.participants).map(([name, profile]) => [name, { ...profile, cwd: directory }])) };
   if (input.api_max_requests !== undefined) next.api_max_requests = input.api_max_requests;
-  if (input.image_generation !== undefined) next.image_generation = input.image_generation;
+  const media = room_media_fields(input);
+  Object.assign(next, media);
   if (input.scheduler !== undefined) next.scheduler = input.scheduler && { provider: input.scheduler.provider, model: input.scheduler.model, api_key_ref: input.scheduler.api_key_ref };
   validate_config(next, dirname(path));
   const saved = window === 'main' ? await save_steward_settings(home, patch) : save_moss_room_preferences(home, window, patch);
@@ -2028,7 +2052,7 @@ async function moss_room_settings(home, input, path, config, window) {
   return { room_id: input.room_id, ...(cwd !== undefined ? { project_directory: cwd } : {}),
     ...(dirs !== undefined ? { extra_directories } : {}), ...(saved.memory_move ? { memory_move: saved.memory_move } : {}),
     ...(input.api_max_requests !== undefined ? { api_max_requests: input.api_max_requests } : {}),
-    ...(input.image_generation !== undefined ? { image_generation: input.image_generation } : {}),
+    ...media,
     ...(input.scheduler !== undefined ? { scheduler: next.scheduler ? { provider: next.scheduler.provider, model: next.scheduler.model } : null } : {}) };
 }
 
@@ -2065,22 +2089,27 @@ export async function room_member_access(home, raw) {
     const project_access = inheritance?.project_access ?? input.project_access;
     if (!profile) throw new Error(`${name} 不由本机唤醒，项目权限由它自己的会话决定`);
     if (window) moss_project_access(window, profile.adapter, project_access);
-    if (profile.project_access === 'own') throw new Error(`${name} 是手动接入的成员，权限沿用它自己会话的软件设置`);
-    const facts = adapter_profile(profile.adapter);
-    // A CLI's project access is set per run; an App follows its own settings and an API member only reads.
-    if (!facts?.access_levels) throw new Error(!facts?.capabilities.project ? `${name} 没有本机文件工具，项目固定只读` : `${name} 的项目权限在 App 内设置`);
-    if (!facts.access_levels.includes(project_access)) {
-      const hint = facts.unsupported_hints?.[project_access];
-      throw new Error(hint ? t(hint) : t('{software} 不支持此档位', { software: facts.label }));
-    }
-    if (facts.own_project_when_bound && profile.session_id) throw new Error(`${name} 续接的是它自己的 ${facts.label} 对话，项目权限沿用该对话所在项目，请在原软件中设置`);
-    if (project_access === 'write' && !(profile.cwd || config.cwd)) throw new Error('本房间没有指定项目目录，可写没有作用；请在新建房间时选择项目目录');
+    assert_member_project_access(config, profile, name, project_access);
     const next = { ...config, ...(window ? { project_access } : {}), participants: { ...config.participants, [name]: { ...profile, project_access } } };
     validate_config(next, dirname(path));
     if (window === 'private') save_moss_room_preferences(home, window, { project_access });
     atomic_json(path, next);
     return { ...result, project_access, ...inheritance };
   } finally { release(); }
+}
+
+/** Check that a managed access change is meaningful for the selected software and session. */
+function assert_member_project_access(config, profile, name, access) {
+  if (!profile) throw new Error(`${name} 不由本机唤醒，项目权限由它自己的会话决定`);
+  if (profile.project_access === 'own') throw new Error(`${name} 是手动接入的成员，权限沿用它自己会话的软件设置`);
+  const facts = adapter_profile(profile.adapter);
+  if (!facts?.access_levels) throw new Error(!facts?.capabilities.project ? `${name} 没有本机文件工具，项目固定只读` : `${name} 的项目权限在 App 内设置`);
+  if (!facts.access_levels.includes(access)) {
+    const hint = facts.unsupported_hints?.[access];
+    throw new Error(hint ? t(hint) : t('{software} 不支持此档位', { software: facts.label }));
+  }
+  if (facts.own_project_when_bound && profile.session_id) throw new Error(`${name} 续接的是它自己的 ${facts.label} 对话，项目权限沿用该对话所在项目，请在原软件中设置`);
+  if (access === 'write' && !(profile.cwd || config.cwd)) throw new Error('本房间没有指定项目目录，可写没有作用；请在新建房间时选择项目目录');
 }
 
 /** Reject an explicit elevated tier when the last catalog is known to exclude it. */
@@ -2102,65 +2131,72 @@ function assert_service_tier(facts, tier) {
   throw new Error(t('所选软件不支持该速度档位'));
 }
 
+/** Plan the model fields without changing the original profile. */
+function member_model_profile(home, profile, input, { keep_omitted = false, defaults } = {}) {
+  const { name } = input;
+  if (!profile) throw new Error(`${name} 不由本机唤醒，模型由它自己的会话决定`);
+  const chosen = key => keep_omitted && input[key] === undefined ? profile[key] || ''
+    : typeof input[key] === 'string' ? input[key].trim() : '';
+  const effort = chosen('effort');
+  const facts = adapter_profile(profile.adapter);
+  if (!facts || facts.kind === 'app') throw new Error(`${name} 的模型在 ${facts?.label || '它的软件'} 内设置`);
+  if (effort && !facts.efforts?.includes(effort)) {
+    throw new Error(`${facts.label} 不支持思考强度 ${effort}${facts.efforts ? `，可选 ${facts.efforts.join(' / ')}` : ''}`);
+  }
+  const model = chosen('model') || (facts.kind === 'api' ? profile.model : '') || '';
+  const override = Object.hasOwn(input, 'service_tier');
+  const tier = input.service_tier;
+  if (override && typeof tier !== 'string') throw new Error(t('所选软件不支持该速度档位'));
+  const service_tier = override ? tier.trim() : profile.service_tier || '';
+  assert_service_tier(facts, service_tier);
+  const next = { ...profile, model, effort, service_tier };
+  if (!override && model !== (profile.model || '') && unsupported_model_speed(home, next)) delete next.service_tier;
+  next.model ||= defaults?.default_model;
+  next.effort ||= defaults?.default_effort;
+  for (const key of HOST_MODEL_FIELDS) if (!next[key]) delete next[key];
+  if (model_label(profile) !== model_label(next)) next.model_changed_at = Date.now();
+  assert_model_speed(home, next);
+  return { next, model, effort, facts };
+}
+
 /**
  * Change a woken CLI or API member's model and thinking effort after the room is created. Each run passes them to the
  * software, and neither is part of the member's session context, so the change applies from its next delivery and keeps
  * its session. An empty value goes back to the software's default; an API member has no default model, so an empty
  * model keeps its current one.
  */
-export async function room_member_model(home, raw, headers = {}) {
+export async function room_member_model(home, raw, headers = {}, { keep_omitted = false } = {}) {
   const { input, path, window } = await member_room_context(home, raw);
   const { name } = input;
   if (Object.hasOwn(input, 'system_prompt')) return room_member_prompt(input, path);
-  const model = typeof input.model === 'string' ? input.model.trim() : '';
-  const effort = typeof input.effort === 'string' ? input.effort.trim() : '';
   const release = room_edit_lock(home, path, window, input.room_id);
   let saved, before, after;
   try {
     const config = configuration_snapshot(path).config;
     const profile = config.participants?.[name];
-    if (!profile) throw new Error(`${name} 不由本机唤醒，模型由它自己的会话决定`);
-    const facts = adapter_profile(profile.adapter);
-    // An App chooses its model and effort in its own window; a CLI or API member's run is started with them.
-    if (!facts || facts.kind === 'app') throw new Error(`${name} 的模型在 ${facts?.label || '它的软件'} 内设置`);
-    if (effort && !facts.efforts?.includes(effort)) {
-      throw new Error(`${facts.label} 不支持思考强度 ${effort}${facts.efforts ? `，可选 ${facts.efforts.join(' / ')}` : ''}`);
-    }
-    const model_choice = model || (facts.kind === 'api' ? profile.model : '') || '';
-    const override = Object.hasOwn(input, 'service_tier');
-    const tier = input.service_tier;
-    if (override && typeof tier !== 'string') throw new Error(t('所选软件不支持该速度档位'));
-    const service_tier = override ? tier.trim() : profile.service_tier || '';
-    assert_service_tier(facts, service_tier);
-    const next = { ...profile, model: model_choice, effort, service_tier };
-    if (!override && model_choice !== (profile.model || '') && unsupported_model_speed(home, next)) delete next.service_tier;
-    if (config.moss_window) {
-      next.model ||= config.moss_window.default_model;
-      next.effort ||= config.moss_window.default_effort;
-    }
-    if (!next.model) delete next.model;
-    if (!next.effort) delete next.effort;
-    if (!next.service_tier) delete next.service_tier;
-    // The card marks the change as not yet applied until a run starts with it (`settings-applied` in the runtime store).
-    if (model_label(profile) !== model_label(next)) next.model_changed_at = Date.now();
+    const { next, model, effort, facts } = member_model_profile(home, profile, input, { keep_omitted, defaults: config.moss_window });
     const updated = { ...config, participants: { ...config.participants, [name]: next } };
-    assert_model_speed(home, next);
     validate_config(updated, dirname(path));
-    if (window) save_moss_room_preferences(home, window, { model: model_choice, effort });
+    if (window) save_moss_room_preferences(home, window, { model, effort });
     atomic_json(path, updated);
     before = model_label(profile);
     after = model_label(next);
-    let session_id = profile.session_id, applied = 0;
-    try {
-      session_id = bound_sessions(config, path)[name] || session_id;
-      applied = settings_applied(config, path)[name] || 0;
-    } catch { /* An older runtime can lack the bindings or metadata table. */ }
-    const pending = Number(next.model_changed_at) > applied;
-    const model_pending = pending ? (adapter_of(next.adapter)?.into_window?.(next, { session_id }) ? 'window' : 'next') : '';
-    saved = { room_id: input.room_id, member: name, model: next.model || '', effort: next.effort || '', ...(facts.service_tiers ? { service_tier: next.service_tier || '' } : {}), model_pending };
+    saved = member_model_receipt(config, path, name, next, facts);
   } finally { release(); }
   const recorded = before === after ? null : await record_model_change(input, name, before, after, headers);
   return recorded ? { ...saved, notice_id: recorded } : saved;
+}
+
+function member_model_receipt(config, path, name, next, facts) {
+  let session_id = next.session_id, applied = 0;
+  try {
+    session_id = bound_sessions(config, path)[name] || session_id;
+    applied = settings_applied(config, path)[name] || 0;
+  } catch { /* An older runtime can lack the bindings or metadata table. */ }
+  const pending = Number(next.model_changed_at) > applied;
+  const model_pending = pending ? (adapter_of(next.adapter)?.into_window?.(next, { session_id }) ? 'window' : 'next') : '';
+  return { room_id: config.room, member: name, model: next.model || '', effort: next.effort || '',
+    ...(facts.service_tiers ? { service_tier: next.service_tier || '' } : {}), model_pending };
 }
 
 /**
@@ -2214,24 +2250,15 @@ export async function room_member_adapter(home, raw, { host } = {}) {
   const { name, adapter } = input;
   if (window?.includes(':') && !lockdown_support(adapter, { project_access: 'read' }).supported)
     throw new Error(t('当前 MOSS 软件无法按群窗口要求以只读档运行。'));
-  if (!ADAPTER_IDS.some(other => same_session_family(other, adapter))) throw new Error('只能在共用会话的 App 与 CLI 接入之间切换');
   const room = await site_request(input.site, `/api/rooms/${input.room_id}`, input.token);
   const member = room.free.members.find(item => item.name === name);
-  if (member?.pending > 0 || ['dispatched', 'started'].includes(member?.execution?.status)) throw new Error(`${name} 正在处理请求，请等它完成或先停止`);
+  assert_member_adapter(member, adapter);
   const release = room_edit_lock(home, path, window, input.room_id);
   try {
     const config = configuration_snapshot(path).config;
     const profile = config.participants?.[name];
-    if (profile?.adapter !== adapter && !same_session_family(profile?.adapter, adapter)) throw new Error(`${name} 不是本机唤醒、能切换到该接入方式的成员`);
-    if (profile.adapter === adapter) return { room_id: input.room_id, member: name, adapter };
-    const context = { config, path };
-    const next = { ...profile };
-    switch_codex_adapter(context, name, next, adapter);
-    if (host) assert_host_adapter_access(config, host, profile, next);
-    // An App chooses its own model and effort.
-    if (!adapter_profile(adapter).models) delete next.model;
-    if (!adapter_profile(adapter).efforts) delete next.effort;
-    if (!adapter_profile(adapter).service_tiers) delete next.service_tier;
+    const next = member_adapter_profile({ config, path, host }, name, adapter);
+    if (next === profile) return { room_id: input.room_id, member: name, adapter };
     if (window === 'main') next.project_access = steward_access(adapter);
     if (window) moss_project_access(window, adapter, next.project_access);
     const updated = { ...config, ...(window ? { project_access: next.project_access } : {}), participants: { ...config.participants, [name]: next } };
@@ -2240,6 +2267,27 @@ export async function room_member_adapter(home, raw, { host } = {}) {
     atomic_json(path, updated);
     return { room_id: input.room_id, member: name, adapter };
   } finally { release(); }
+}
+
+function assert_member_adapter(member, adapter) {
+  if (!ADAPTER_IDS.some(other => same_session_family(other, adapter))) throw new Error('只能在共用会话的 App 与 CLI 接入之间切换');
+  if (member?.pending > 0 || ['dispatched', 'started'].includes(member?.execution?.status))
+    throw new Error(`${member.name} 正在处理请求，请等它完成或先停止`);
+}
+
+function member_adapter_profile({ config, path, host }, name, adapter) {
+  const profile = config.participants?.[name];
+  if (!profile || (profile.adapter !== adapter && !same_session_family(profile.adapter, adapter)))
+    throw new Error(`${name} 不是本机唤醒、能切换到该接入方式的成员`);
+  if (profile.adapter === adapter) return profile;
+  const next = { ...profile };
+  switch_codex_adapter({ config, path }, name, next, adapter);
+  if (host) assert_host_adapter_access(config, host, profile, next);
+  const facts = adapter_profile(adapter);
+  if (!facts.models) delete next.model;
+  if (!facts.efforts) delete next.effort;
+  if (!facts.service_tiers) delete next.service_tier;
+  return next;
 }
 
 /**
@@ -2439,6 +2487,22 @@ function register_copied_room(home, input, local, participants, keep_manual, see
 
 // Software whose session a fork branches; other local members start a new conversation in the forked room.
 
+/** Read only session markers needed to drop the prior host scope on a fork. */
+function fork_host_rule_sessions(home, site, room_id) {
+  const path = registered_room_path(home, site, room_id);
+  if (!path) return new Map();
+  return runtime_read(configuration_snapshot(path).config, path, db => {
+    const sessions = new Map();
+    for (const row of db.prepare("SELECT key, value FROM metadata WHERE key LIKE 'expert-prompt:%'").all()) {
+      try {
+        const record = JSON.parse(row.value);
+        if (record.host_rule || record.host_rule_seen) sessions.set(row.key.slice('expert-prompt:'.length), record.session_id);
+      } catch { /* Old or partial metadata does not prove prior delivery. */ }
+    }
+    return sessions;
+  }) || new Map();
+}
+
 /**
  * Register a room forked from another on this machine: each local member continues from its own session as it stood
  * at the fork point, without the executions the fork leaves out. The source room's sessions are never changed.
@@ -2457,7 +2521,8 @@ export async function fork_room(home, raw) {
   if (registered_room_path(home, input.site, input.room_id)) throw new Error('分支房间已在本机登记');
   const runners = new Set(room.free.members.filter(member => member.access === 'runner' && member.status !== 'removed').map(member => member.name));
   const left_out = raw.executions && typeof raw.executions === 'object' ? raw.executions : {};
-  const participants = {}, members = [], bindings = {}, forks = {};
+  const participants = {}, members = [], bindings = {}, forks = {}, inherited_rules = new Set();
+  const source_rule_sessions = fork_host_rule_sessions(home, input.site, raw.source_room_id);
   for (const [name, exported] of Object.entries(local.participants)) {
     if (!runners.has(name)) continue;
     try {
@@ -2474,6 +2539,7 @@ export async function fork_room(home, raw) {
       const { session_id, ...forked } = located;
       participants[name] = forked;
       bindings[name] = branch.session_id;
+      if (branch.session_id && source_rule_sessions.get(name) === session_id) inherited_rules.add(name);
       if (branch.fork) forks[name] = branch.fork;
       members.push({ name, status: branch.session_id ? 'forked' : 'fresh' });
     } catch (error) { members.push({ name, status: 'failed', error: error.message }); }
@@ -2482,7 +2548,11 @@ export async function fork_room(home, raw) {
   register_copied_room(home, input, local, participants, [], data_directory => {
     const store = new DiscussionStore(data_directory);
     try {
-      for (const [name, session_id] of Object.entries(bindings)) store.bind(name, session_id);
+      for (const [name, session_id] of Object.entries(bindings)) {
+        store.bind(name, session_id);
+        if (inherited_rules.has(name)) store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)')
+          .run(`expert-prompt:${name}`, JSON.stringify({ session_id, hash: '', host_rule: true, host_rule_seen: true }));
+      }
       // A Claude fork happens on the member's next turn; the runner keeps it pending until that session exists.
       for (const [name, fork] of Object.entries(forks)) store.db.prepare('INSERT INTO metadata VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
         .run(`session-fork:${name}`, JSON.stringify(fork));
@@ -3395,7 +3465,9 @@ export async function room_workflow(home, raw) {
     const members = room.free.members.filter(item => names.has(item.name) && item.role !== 'host');
     if (input.action === 'back') {
       // Each comes back to its own session; a removed member stays removed.
-      for (const member of members.filter(item => item.status === 'away')) await room_member(home, { ...raw, action: 'rejoin', name: member.name }, true);
+      const returning = members.filter(item => item.status === 'away');
+      preflight_return_models(home, config, returning);
+      for (const member of returning) await room_member(home, { ...raw, action: 'rejoin', name: member.name }, true);
     } else {
       for (const member of members.filter(item => item.status === 'active')) {
         await site_request(input.site, `/api/rooms/${input.room_id}/members/${member.id}`, input.token, { action: 'away' });
@@ -3469,19 +3541,228 @@ export async function draw_image(home, { access_file, request }) {
   const config = configuration_snapshot(path).config;
   const member = Object.keys(config.members || {}).find(name => config.members[name].token === access.token);
   if (!member) throw new Error('凭据不属于本房间的成员');
-  if (!config.image_generation) throw new Error('本房间没有添加生图服务，请房主在“成员与设置 → 协作设置”的“生图”中添加');
+  if (!config.image_generation || config.image_mode === 'codex') throw new Error(t('本房间未开启 API 生图'));
   const image = room_image(home, config);
   if (!image) throw new Error('这台电脑的生图服务还没有填写密钥（房间“生图”卡片的设置）');
   const { action, ...args } = request || {};
-  if (!IMAGE_ACTIONS[action]) throw new Error('action 须为 generate 或 edit');
+  if (!Object.hasOwn(IMAGE_ACTIONS, action)) throw new Error(t('action 须为 generate 或 edit'));
   const profile = config.participants?.[member] || {};
   const project = open_project({ cwd: profile.cwd ?? config.cwd, project_access: profile.project_access === 'read' ? 'read' : 'write',
     extra_directories: config.extra_directories || [] }, [home, dirname(path)]);
   const context = { home, image, site: config.site, room: config.room, token: access.token, participant: member, directory: dirname(path),
     project, signal: new AbortController().signal, generated_attachments: [] };
-  const result = await run_image_tool(context, IMAGE_ACTIONS[action], args);
-  if (result.error) throw new Error(result.error);
+  const result = await image_generation_outcome(context, IMAGE_ACTIONS[action], args);
+  if (result.status === 'failed') return result;
   return { ...result, note: '图片已存为你的附件；回答时用 message post --attachment 附件ID 附上（可重复，最多 10 个）' };
+}
+
+async function media_room_owner(home, raw) {
+  if (!raw?.room_id || typeof raw.token !== 'string' || !raw.token.trim() || raw.access_file || raw._moss_owner)
+    throw media_job_failure('media_owner_required', '媒体生成须使用房间控制凭据', 403);
+  try { return await member_room_context(home, raw); }
+  catch (error) {
+    if (error.status === 403) Object.assign(error, { code: 'media_owner_required', details: {}, http_status: 403 });
+    throw error;
+  }
+}
+
+function media_arguments(input) {
+  const { site, room_id, token, entry, async, submission_id, ...args } = input;
+  return args;
+}
+
+/** Build and validate the owner's provider request without contacting the provider. */
+function prepare_room_media(home, command, { input, path, config }) {
+  const { site, room_id: room, token } = input;
+  const { action, ...args } = media_arguments(input);
+  const video = command === 'video-generate';
+  const service = video ? room_video(home, config) : room_image(home, config);
+  if (!service) throw new Error(video ? t('本房间未开启视频生成或本机尚未配置视频服务') : t('本房间未开启 API 生图或本机尚未配置生图服务'));
+  if (!video && !Object.hasOwn(IMAGE_ACTIONS, action)) throw new Error(t('action 须为 generate 或 edit'));
+  if (typeof args.prompt !== 'string' || !args.prompt.trim()) throw new Error(t('prompt 不能为空'));
+  if (args.model !== undefined && (typeof args.model !== 'string' || !MODEL_ID.test(args.model))) throw new Error(t('model 须为有效的模型 ID'));
+  if (video) validate_video_limits(args, service.limits);
+  else validate_image_limits(args, service.limits);
+  const project = open_project({ cwd: config.cwd, project_access: 'write', extra_directories: config.extra_directories || [] }, [home, dirname(path)]);
+  if (args.save_path !== undefined && !project?.writable) throw new Error(t('save_path 需要可写的项目目录'));
+  return { context: { home, site, room, token, directory: dirname(path), project,
+    signal: AbortSignal.timeout(MEDIA_JOB_MAX_RUN_MS), generated_attachments: [], [video ? 'video' : 'image']: service }, args, video, action };
+}
+
+/** Keep the attachments from earlier successful uploads, even when a later image fails. */
+async function image_generation_outcome(context, action, args) {
+  const { note, error, ...result } = await run_image_tool(context, action, args);
+  if (!error) return result;
+  const safe_error = redact_media_text(error, context.image?.key, context.token);
+  if (!result.images?.length) throw new Error(safe_error);
+  return { status: 'failed', error: safe_error, result };
+}
+
+async function generate_room_media({ context, args, video, action }) {
+  try {
+    if (video) return await run_video_tool(context, args);
+    return await image_generation_outcome(context, IMAGE_ACTIONS[action], args);
+  } catch (error) {
+    throw new Error(redact_media_text(error.message || error, context.image?.key, context.video?.key, context.token));
+  }
+}
+
+const MEDIA_JOB_MAX_RUN_MS = 20 * 60_000;
+const MEDIA_JOB_RESULT_TTL_MS = 30 * 60_000;
+const MEDIA_JOB_LIMIT = 4;
+const MEDIA_JOB_BUSY_MS = 3000;
+const MEDIA_JOB_WORKER = '--media-job-worker';
+const MEDIA_SUBMISSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const MEDIA_JOB_ID = /^[0-9a-f-]{36}$/;
+const MEDIA_RESULT_EXPIRED = '媒体任务结果已过期，不会重新生成';
+const MEDIA_RESULT_UNKNOWN = '媒体生成结果未确认，请勿直接重试';
+
+function media_job_failure(code, template, status) {
+  return Object.assign(expert_failure(code, template), { message: t(template), details: {}, http_status: status });
+}
+
+/** The claim remains after its result expires so a stale retry cannot pay again. */
+function with_media_jobs(home, use) {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const jobs = new DatabaseSync(join(home, 'media-jobs.sqlite3'));
+  try {
+    jobs.exec(`PRAGMA busy_timeout=${MEDIA_JOB_BUSY_MS};
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY, site TEXT NOT NULL, room TEXT NOT NULL, command TEXT NOT NULL,
+        submission TEXT NOT NULL, fingerprint TEXT NOT NULL, status TEXT NOT NULL, worker INTEGER NOT NULL DEFAULT 0,
+        expires INTEGER NOT NULL, result TEXT, error TEXT,
+        UNIQUE (site, room, command, submission));
+      CREATE INDEX IF NOT EXISTS jobs_active ON jobs (expires) WHERE status='running';
+      CREATE INDEX IF NOT EXISTS jobs_results ON jobs (expires) WHERE status IN ('completed','failed');`);
+    return use(jobs);
+  } finally { jobs.close(); }
+}
+
+function expire_media_jobs(jobs, now) {
+  jobs.prepare("UPDATE jobs SET status='failed', error=?, expires=? WHERE status='running' AND expires<=?")
+    .run(t(MEDIA_RESULT_UNKNOWN), now + MEDIA_JOB_RESULT_TTL_MS, now);
+  jobs.prepare("UPDATE jobs SET status='expired', result=NULL, error=NULL WHERE status IN ('completed','failed') AND expires<=?").run(now);
+}
+
+function public_media_job(row) {
+  if (row.status === 'expired') return { job_id: row.id, status: 'failed', error: t(MEDIA_RESULT_EXPIRED) };
+  return { job_id: row.id, status: row.status, ...(row.result ? { result: JSON.parse(row.result) } : {}),
+    ...(row.error ? { error: row.error } : {}) };
+}
+
+function media_submission(jobs, { site, room_id, submission_id }, command, fingerprint) {
+  const row = jobs.prepare('SELECT * FROM jobs WHERE site=? AND room=? AND command=? AND submission=?').get(site, room_id, command, submission_id);
+  if (row && row.fingerprint !== fingerprint) throw media_job_failure('media_submission_conflict', '同一媒体提交编号不能更换参数', 409);
+  return row;
+}
+
+/** Serialize reservation and capacity checking across independent entrypoint processes. */
+function reserve_media_job(jobs, input, command, fingerprint) {
+  const now = Date.now();
+  jobs.exec('BEGIN IMMEDIATE');
+  try {
+    expire_media_jobs(jobs, now);
+    const previous = media_submission(jobs, input, command, fingerprint);
+    const claim = previous ? { response: public_media_job(previous) } : insert_media_job(jobs, input, command, fingerprint);
+    jobs.exec('COMMIT');
+    return claim;
+  } catch (error) {
+    jobs.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function insert_media_job(jobs, input, command, fingerprint) {
+  if (jobs.prepare("SELECT count(*) AS total FROM jobs WHERE status='running'").get().total >= MEDIA_JOB_LIMIT)
+    throw media_job_failure('media_jobs_busy', '本机媒体任务已满，请等待已有任务结束', 429);
+  const id = randomUUID();
+  jobs.prepare("INSERT INTO jobs (id,site,room,command,submission,fingerprint,status,expires) VALUES (?,?,?,?,?,?,'running',?)")
+    .run(id, input.site, input.room_id, command, input.submission_id, fingerprint, Date.now() + MEDIA_JOB_MAX_RUN_MS);
+  return { created: id, response: { job_id: id, status: 'running' } };
+}
+
+function finish_media_job(home, id, result, error) {
+  with_media_jobs(home, jobs => jobs.prepare("UPDATE jobs SET status=?, result=?, error=?, expires=? WHERE id=? AND status='running'")
+    .run(error ? 'failed' : 'completed', result ? JSON.stringify(result) : null, error || null, Date.now() + MEDIA_JOB_RESULT_TTL_MS, id));
+}
+
+function media_fingerprint(input) {
+  return createHash('sha256').update(signature(media_arguments(input))).digest('hex');
+}
+
+async function spawn_media_job(home, request) {
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), MEDIA_JOB_WORKER],
+    { detached: true, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, env: { ...process.env, DISCUSS_SERVICE_HOME: home } });
+  try {
+    await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.stdin.once('error', reject);
+      child.stdin.end(JSON.stringify(request), resolve);
+    });
+  } finally { child.unref(); }
+}
+
+/** Only the worker that atomically claims this reservation may contact the provider. */
+async function run_media_job_worker(home, { id, command, input }) {
+  if (process.env.DISCUSS_ACCESS_FILE) return;
+  const claimed = with_media_jobs(home, jobs => jobs.prepare(`UPDATE jobs SET worker=1
+    WHERE id=? AND site=? AND room=? AND command=? AND submission=? AND fingerprint=? AND status='running' AND worker=0 AND expires>?`)
+    .run(id, input.site, input.room_id, command, input.submission_id, media_fingerprint(input), Date.now()).changes);
+  if (!claimed) return;
+  try {
+    const owner = await media_room_owner(home, input);
+    const outcome = await generate_room_media(prepare_room_media(home, command, owner));
+    if (outcome.status === 'failed') finish_media_job(home, id, outcome.result, outcome.error);
+    else finish_media_job(home, id, outcome);
+  } catch (error) {
+    finish_media_job(home, id, null, redact_media_text(error.message || error, input.token));
+  }
+}
+
+async function start_media_job(home, command, owner) {
+  const { input } = owner;
+  if (typeof input.submission_id !== 'string' || !MEDIA_SUBMISSION_ID.test(input.submission_id))
+    throw new Error(t('异步媒体生成须提供有效的 submission_id'));
+  const fingerprint = media_fingerprint(input);
+  const existing = with_media_jobs(home, jobs => {
+    expire_media_jobs(jobs, Date.now());
+    return media_submission(jobs, input, command, fingerprint);
+  });
+  if (existing) return public_media_job(existing);
+  prepare_room_media(home, command, owner);
+  const { created, response } = with_media_jobs(home, jobs => reserve_media_job(jobs, input, command, fingerprint));
+  if (!created) return response;
+  try { await spawn_media_job(home, { id: created, command, input }); }
+  catch {
+    finish_media_job(home, created, null, t(MEDIA_RESULT_UNKNOWN));
+    return { job_id: created, status: 'failed', error: t(MEDIA_RESULT_UNKNOWN) };
+  }
+  return response;
+}
+
+async function media_job_status(home, raw) {
+  const { input } = await media_room_owner(home, raw);
+  return with_media_jobs(home, jobs => {
+    expire_media_jobs(jobs, Date.now());
+    const row = typeof input.job_id === 'string' && MEDIA_JOB_ID.test(input.job_id)
+      && jobs.prepare('SELECT * FROM jobs WHERE id=? AND site=? AND room=?').get(input.job_id, input.site, input.room_id);
+    if (!row) throw media_job_failure('media_job_not_found', '媒体任务不存在', 404);
+    return public_media_job(row);
+  });
+}
+
+/** Route media configuration, checks and generation through the local service implementation. */
+export async function media_command(home, command, input) {
+  if (process.env.DISCUSS_ACCESS_FILE) throw new Error(t('房间成员凭据不能管理本机媒体服务'));
+  if (command === 'image-settings') return input && Object.keys(input).length ? save_image_settings(home, input) : image_settings(home);
+  if (command === 'image-check') return image_check(home);
+  if (command === 'video-settings') return input && Object.keys(input).length ? save_video_settings(home, input) : video_settings(home);
+  if (command === 'video-check') return video_check(home);
+  if (command === 'media-job') return media_job_status(home, input);
+  if (input?.async !== undefined && typeof input.async !== 'boolean') throw new Error(t('async 须为 true 或 false'));
+  const owner = await media_room_owner(home, input);
+  if (input.async === true) return start_media_job(home, command, owner);
+  return generate_room_media(prepare_room_media(home, command, owner));
 }
 
 /**
@@ -3718,10 +3999,30 @@ function assert_host_adapter_access(config, host, profile, next) {
  */
 function host_target({ roster, labels, host }, wanted, { self = false } = {}) {
   if (!wanted) throw new Error('须用 --member 指定成员（成员 ID 或显示名）');
-  const member = roster.find(item => item.status !== 'removed' && (item.name === wanted || labels[item.name] === wanted));
-  if (!member) throw new Error(`本房间没有成员 ${wanted}`);
+  const present = roster.filter(item => item.status !== 'removed');
+  const by_label = present.filter(item => labels[item.name] === wanted);
+  const member = present.find(item => item.name === wanted) || (by_label.length === 1 ? by_label[0] : null);
+  if (!member) {
+    const names = present.map(({ name, status }) => `${name}${labels[name] && labels[name] !== name ? ` (${labels[name]})` : ''}${status === 'away' ? ' [away]' : ''}`).join(', ');
+    throw new Error(by_label.length > 1 ? t('显示名 {name} 不唯一，请用成员 ID。当前成员：{members}', { name: wanted, members: names })
+      : t('本房间没有成员 {name}。当前成员：{members}', { name: wanted, members: names }));
+  }
   if (member.name === host && !self) throw new Error('主持人不能对自己执行此操作（自己只能改模型与强度、显示名）；更换或移除主持人由用户决定');
   return member;
+}
+
+function host_member_selection(member) {
+  const batch = typeof member === 'string' && member.includes(',');
+  const names = batch ? [...new Set(member.split(',').map(item => item.trim()).filter(Boolean))] : [member];
+  if (!names[0]) throw new Error('须用 --member 指定成员（成员 ID 或显示名）');
+  return { batch, names };
+}
+
+function host_member_targets(ctx, names, self) {
+  return [...new Map(names.map(name => {
+    const member = host_target(ctx, name, { self });
+    return [member.name, member];
+  })).values()];
 }
 
 /** The profile a host-invited member starts from: this computer's saved settings, read-only unless the host asks. */
@@ -3743,8 +4044,162 @@ async function host_model_list(ctx, o) {
   const profile = ctx.config.participants?.[name];
   if (!profile) throw new Error(`${name} 不由本机唤醒，模型由它自己的会话决定`);
   const result = await cached_software_models(ctx.home, profile);
-  return { member: name, adapter: profile.adapter, current: profile.model || '', models: (result.models || []).map(item => item.id),
+  const models = result.models || [];
+  const service_tiers = adapter_profile(profile.adapter)?.service_tiers;
+  return { member: name, adapter: profile.adapter, current: profile.model || '', models: models.map(item => item.id),
+    ...(service_tiers?.length ? { service_tiers, current_effort: profile.effort || '', current_service_tier: profile.service_tier || '',
+      ...(result.defaults?.service_tier !== undefined ? { default_service_tier: result.defaults.service_tier } : {}),
+      model_service_tiers: Object.fromEntries(models.filter(item => Array.isArray(item.service_tiers)).map(item => [item.id, item.service_tiers])) } : {}),
     ...(result.error ? { error: result.error } : {}) };
+}
+
+/** Translate CLI spellings at the host boundary, leaving canonical validation to the write path. */
+function host_service_tier(value) {
+  if (typeof value !== 'string') return value;
+  const tier = value.trim().toLowerCase();
+  return tier === 'fast' ? 'priority' : tier === 'standard' ? 'default' : tier;
+}
+
+function host_member_model(ctx, o) {
+  const selection = host_member_selection(o.member);
+  if (selection.batch) {
+    if (o.list) throw new Error(t('model --list 只接受一位成员。'));
+    const { model, effort, service_tier } = o;
+    return host_profile_batch(ctx, 'model', selection.names, { model, effort, service_tier });
+  }
+  if (o.list) return host_model_list(ctx, o);
+  const { model, effort, service_tier } = o;
+  const name = host_target(ctx, o.member, { self: true }).name;
+  const keep_omitted = [model, effort, service_tier].some(value => value !== undefined);
+  return room_member_model(ctx.home, { ...ctx.owner, name, model, effort,
+    ...(service_tier !== undefined ? { service_tier: host_service_tier(service_tier) } : {}) }, ctx.headers, { keep_omitted });
+}
+
+function host_member_access(ctx, o) {
+  const { batch, names } = host_member_selection(o.member);
+  if (batch) return host_profile_batch(ctx, 'access', names, { access: o.access });
+  assert_host_project_access(ctx, o.access);
+  return room_member_access(ctx.home, { ...ctx.owner, name: host_target(ctx, o.member).name, project_access: o.access });
+}
+
+// Match the limits in backend/free_room.py before a compound operation writes any fields.
+const MEMBER_LABEL_LIMIT = 32;
+const MEMBER_DESCRIPTION_LIMIT = 500;
+
+function member_identity_patch({ label, description }) {
+  if (label !== undefined && (typeof label !== 'string' || [...label.trim()].length > MEMBER_LABEL_LIMIT))
+    throw new Error(t('显示名须为文本，最多 {limit} 字。', { limit: MEMBER_LABEL_LIMIT }));
+  if (description !== undefined && (typeof description !== 'string' || [...description].length > MEMBER_DESCRIPTION_LIMIT))
+    throw new Error(t('分工描述须为文本，最多 {limit} 字。', { limit: MEMBER_DESCRIPTION_LIMIT }));
+  return { ...(label !== undefined ? { label: label.trim() } : {}), ...(description !== undefined ? { description: description.trim() } : {}) };
+}
+
+async function write_member_identity(ctx, name, { label, description }) {
+  if (label !== undefined) await ctx.call('/labels', { labels: { [name]: label } });
+  if (description !== undefined) await ctx.call('/descriptions', { descriptions: { [name]: description } });
+}
+
+/** Plan one member's settings without writing; caller holds the room configuration lock. */
+function plan_member_edit({ home, host, path, config }, member, o, action) {
+  const { name } = member;
+  const before = config.participants?.[name];
+  let next = before;
+  if (o.adapter !== undefined) {
+    assert_member_adapter(member, o.adapter);
+    next = member_adapter_profile({ config, host, path }, name, o.adapter);
+  }
+  const keep_omitted = HOST_MODEL_FIELDS.some(key => o[key] !== undefined);
+  const model_edit = keep_omitted || action === 'model';
+  if (model_edit) {
+    const input = { name, model: o.model, effort: o.effort,
+      ...(o.service_tier !== undefined ? { service_tier: host_service_tier(o.service_tier) } : {}) };
+    next = member_model_profile(home, next, input, { keep_omitted }).next;
+  }
+  if (o.access !== undefined || action === 'access') {
+    assert_host_project_access({ config, host }, o.access);
+    assert_member_project_access(config, next, name, o.access);
+    next = { ...next, project_access: o.access };
+  }
+  const changed = ['adapter', ...HOST_MODEL_FIELDS, 'project_access'].filter(key => before?.[key] !== next?.[key]);
+  return { name, next, changed, ...(model_edit ? { before_model: model_label(before), after_model: model_label(next) } : {}) };
+}
+
+/** Validate and persist all local edits together; a single bad target leaves the file untouched. */
+async function edit_member_profiles(ctx, members, o, action) {
+  const { home } = ctx;
+  const { path, window, input } = await member_room_context(home, ctx.owner);
+  const release = room_edit_lock(home, path, window, input.room_id);
+  try {
+    const config = configuration_snapshot(path).config;
+    const items = action === 'configure' ? host_configure_items(o) : [HOST_ACTION_ITEMS[action]];
+    for (const item of items) if (!host_allowed(config, item)) throw new Error(host_refusal(item));
+    const plans = members.map(member => plan_member_edit({ ...ctx, path, config }, member, o, action));
+    const edits = plans.filter(plan => plan.changed.length);
+    if (edits.length) {
+      const updated = { ...config, participants: { ...config.participants, ...Object.fromEntries(edits.map(plan => [plan.name, plan.next])) } };
+      validate_config(updated, dirname(path));
+      atomic_json(path, updated);
+    }
+    return { config, path, plans };
+  } finally { release(); }
+}
+
+async function record_member_edit(ctx, { name, next, changed, before_model, after_model }) {
+  const notice = before_model === after_model ? null : await record_model_change(ctx.owner, name, before_model, after_model, ctx.headers);
+  if (changed.includes('adapter')) await record_host_action(ctx, 'adapter', { member: name, adapter: next.adapter });
+  if (changed.includes('project_access')) await record_host_action(ctx, 'access', { member: name, access: next.project_access });
+  return notice;
+}
+
+function configure_receipt(ctx, { name, next, changed }, identity = {}) {
+  return { ok: true, action: 'configure', member: name, label: ctx.labels[name] || name, changed: [...changed, ...Object.keys(identity)],
+    ...Object.fromEntries(changed.map(key => [key, next[key] ?? ''])),
+    ...(identity.description !== undefined ? { description: identity.description } : {}) };
+}
+
+async function host_profile_batch(ctx, action, names, o) {
+  const self = action === 'model' || (action === 'configure' && o.access === undefined && o.adapter === undefined);
+  const members = host_member_targets(ctx, names, self);
+  const { config, path, plans } = await edit_member_profiles(ctx, members, o, action);
+  const results = [];
+  for (const plan of plans) {
+    const notice_id = await record_member_edit(ctx, plan);
+    if (action === 'configure') results.push(configure_receipt(ctx, plan));
+    else if (action === 'model') results.push({ ...member_model_receipt(config, path, plan.name, plan.next, adapter_profile(plan.next.adapter)),
+      ...(notice_id ? { notice_id } : {}) });
+    else results.push({ room_id: config.room, member: plan.name, project_access: plan.next.project_access });
+  }
+  return { ok: true, action, results };
+}
+
+async function host_configure(ctx, o) {
+  const items = host_configure_items(o);
+  if (!items.length) throw new Error(t('configure 须至少指定一项要修改的配置。'));
+  for (const item of items) if (!host_allowed(ctx.config, item)) throw new Error(host_refusal(item));
+  const { batch, names } = host_member_selection(o.member);
+  if (batch) {
+    if (o.label !== undefined || o.description !== undefined) throw new Error(t('批量 configure 不能修改显示名或分工描述。'));
+    return host_profile_batch(ctx, 'configure', names, o);
+  }
+  const member = host_target(ctx, names[0], { self: o.access === undefined && o.adapter === undefined });
+  const { name } = member;
+  const identity = member_identity_patch(o);
+  const prior = ctx.room;
+  if (identity.label === (prior.labels?.[name] || '')) delete identity.label;
+  if (identity.description === (prior.descriptions?.[name] || '')) delete identity.description;
+  const local_edit = [...HOST_MODEL_FIELDS, 'adapter', 'access'].some(key => o[key] !== undefined);
+  const plan = local_edit ? (await edit_member_profiles(ctx, [member], o, 'configure')).plans[0] : { name, changed: [] };
+  await record_member_edit(ctx, plan);
+  if (identity.label !== undefined) {
+    await write_member_identity(ctx, name, { label: identity.label });
+    await record_host_action(ctx, 'label', { member: name, label: identity.label }, { label_changed: true });
+    ctx.labels = { ...ctx.labels, [name]: identity.label };
+  }
+  if (identity.description !== undefined) {
+    await write_member_identity(ctx, name, { description: identity.description });
+    await record_host_action(ctx, 'label', { member: name });
+  }
+  return configure_receipt(ctx, plan, identity);
 }
 
 /** The positive execution number a host passes with --execution. */
@@ -3808,7 +4263,9 @@ function host_invite_list({ home, config, host }) {
     if (!facts) return [];
     const max_grantable_access = PROJECT_ACCESS.findLast(level =>
       project_access_rank(level) <= project_access_rank(limit) && (facts.access_levels || ['read']).includes(level));
-    return [{ name, adapter, kind: facts.kind, max_grantable_access }];
+    return [{ name, adapter, kind: facts.kind, max_grantable_access,
+      ...(facts.service_tiers?.length ? { service_tiers: facts.service_tiers } : {}),
+      ...(facts.efforts?.length ? { efforts: facts.efforts } : {}) }];
   });
   return { platforms, default_access: 'read' };
 }
@@ -3816,21 +4273,46 @@ function host_invite_list({ home, config, host }) {
 /** List candidates or invite a member, read-only unless the host asks. */
 async function host_invite(ctx, options) {
   if (options.list) return host_invite_list(ctx);
-  if (!options.name) throw new Error('须用 --name 指定要邀请的平台（如 Claude、Codex）');
+  if (options.preset !== undefined) options = host_invite_preset(ctx.home, options);
+  const wanted = options.name || options.member;
+  if (!wanted) throw new Error('须用 --name 指定要邀请的平台（如 Claude、Codex）');
   if (options.access !== undefined) assert_host_project_access(ctx, options.access, true);
-  // Inviting a member that is only away brings it back under its own name and settings instead of adding a new one.
-  const away = ctx.roster.find(member => member.status === 'away' && (member.name === options.name || ctx.labels[member.name] === options.name));
-  if (away) {
-    if (options.access !== undefined) throw new Error(t('请回离开的成员会保留原权限，请去掉 --access；如需调整权限，请用 host-control access。'));
+  const named = ctx.roster.find(member => member.name === wanted);
+  const away = named ? (named.status === 'away' ? named : null)
+    : ctx.roster.find(member => member.status === 'away' && ctx.labels[member.name] === wanted);
+  if (away && !options.new) {
+    if (options.access !== undefined) throw new Error(t('请回离开的成员会保留原权限，请去掉 --access。先请回，再用 configure 调整；若要保留旧会话并新开一位，请加 --new。'));
+    if ([...HOST_MODEL_FIELDS, 'label', 'description'].some(key => options[key] !== undefined))
+      throw new Error(t('请回离开的成员会保留原配置。先请回，再用 configure 调整；若要保留旧会话并新开一位，请加 --new。'));
     await room_member(ctx.home, { ...ctx.owner, action: 'rejoin', name: away.name }, false, ctx.headers);
     return { member: away.name, rejoined: true };
   }
-  const taken = new Set(ctx.roster.map(member => member.name));
-  const name = taken.has(options.name) ? free_instance(options.name, taken) : options.name;
-  const profile = host_invite_profile(ctx.home, name, options);
-  const joined = await room_member(ctx.home, { ...ctx.owner, action: 'add', name, participants: { [name]: profile } }, false, ctx.headers);
+  const identity = member_identity_patch(options);
+  const taken = new Set([...ctx.roster.map(member => member.name), ...Object.keys(ctx.config.members || {})]);
+  const base = away?.name || wanted;
+  const name = taken.has(base) ? free_instance(base, taken) : base;
+  const service_tier = host_service_tier(options.service_tier);
+  const profile = host_invite_profile(ctx.home, name, { ...options, service_tier });
+  if (options.system_prompt !== undefined) profile.system_prompt = options.system_prompt;
+  const joined = await room_member(ctx.home, { ...ctx.owner, action: 'add', name, participants: { [name]: profile } },
+    false, ctx.headers, options.required_capability);
+  await write_member_identity(ctx, joined.member, identity);
   return { member: joined.member, project_access: profile.project_access,
-    ...(joined.member !== options.name ? { renamed_from: options.name } : {}) };
+    ...identity,
+    ...(profile.model ? { model: profile.model } : {}), ...(profile.effort ? { effort: profile.effort } : {}),
+    ...(service_tier !== undefined ? { service_tier } : {}),
+    ...(joined.member !== wanted ? { renamed_from: wanted } : {}) };
+}
+
+/** Resolve a local preset before invitation, keeping its access subject to the host's normal cap. */
+function host_invite_preset(home, options) {
+  const preset = BUILTIN_EXPERT_PRESETS.find(item => item.name === options.preset) || expert_presets(home).presets.find(item => item.name === options.preset);
+  if (!preset) throw new Error(t('找不到成员预设 {name}', { name: options.preset }));
+  if (options.name !== undefined || options.member !== undefined) throw new Error(t('--preset 不能与 --name 或 --member 一起使用'));
+  const { name, label, description, project_access, model, effort, service_tier, system_prompt } = preset;
+  const overrides = Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
+  return { name, label, description, access: project_access, model, effort, service_tier, ...overrides, new: true, system_prompt,
+    ...(preset === CODEX_IMAGE_PRESET ? { required_capability: 'native_image_gen' } : {}) };
 }
 
 /** Read the speaking order, or change its not-yet-spoken part with the revision just read; display names are accepted. */
@@ -3856,6 +4338,56 @@ async function member_change(action, target, request, labels) {
     pending: after?.pending ?? 0,
     // A member sent away or removed drops every request still waiting for it; say how many, so nothing vanishes unseen (可 2).
     ...(['away', 'remove'].includes(action) ? { cancelled_pending: Math.max(0, (target.pending || 0) - (after?.pending ?? 0)) } : {}) };
+}
+
+/** Check the models of all returning members against one local catalog snapshot before changing any seat. */
+function preflight_return_models(home, config, members) {
+  const catalog = model_catalog_reader(home);
+  for (const member of members) {
+    if (member.status === 'active' || member.access === 'manual') continue;
+    const profile = config.participants?.[member.name];
+    if (!profile) throw new Error(`${member.name} 没有本机接入配置；请移除后重新邀请`);
+    assert_catalog_model(home, member.name, profile, catalog);
+  }
+}
+
+/** Validate a full batch first; the event log's member index also recognizes already-removed seats. */
+async function host_member_presence(ctx, o, action) {
+  const { batch, names: wanted } = host_member_selection(o.member);
+  const present = item => ctx.roster.some(member => member.status !== 'removed' && (member.name === item || ctx.labels[member.name] === item));
+  const retired = action === 'remove' && wanted.some(item => item && !present(item))
+    ? Object.values((await ctx.call('/events')).members) : [];
+  const members = new Map(wanted.map(item => {
+    const matches = retired.includes(item) ? [item] : [...new Set(retired.filter(name => ctx.labels[name] === item))];
+    const member = matches.length === 1 && !present(item) ? { name: matches[0], status: 'removed' } : host_target(ctx, item);
+    return [member.name, member];
+  }));
+  if (!batch || action !== 'back') return apply_host_presence(ctx, members.values(), action, batch);
+  const release = acquire_lock(join(dirname(ctx.path), 'configuration-edit'));
+  try {
+    preflight_return_models(ctx.home, configuration_snapshot(ctx.path).config, members.values());
+    return await apply_host_presence(ctx, members.values(), action, batch, true);
+  } finally { release(); }
+}
+
+async function apply_host_presence(ctx, members, action, batch, locked = false) {
+  const results = [];
+  for (const member of members) {
+    const status = action === 'remove' ? 'removed' : action === 'back' ? 'active' : 'away';
+    const base = { ok: true, action, member: member.name, label: ctx.labels[member.name] || member.name, status };
+    if (member.status === status) {
+      results.push({ ...base, already: true, ...(action === 'back' ? {} : { pending: 0, cancelled_pending: 0 }) });
+      continue;
+    }
+    if (action === 'back') {
+      const { access } = await room_member(ctx.home, { ...ctx.owner, action: 'rejoin', name: member.name }, locked, ctx.headers);
+      results.push({ ...base, access });
+    } else {
+      results.push(await member_change(action, member, ctx.call(`/members/${member.id}`, { action }), ctx.labels));
+    }
+    await record_host_action(ctx, action, { member: member.name });
+  }
+  return batch ? { ok: true, action, results } : results[0];
 }
 
 /** The headers for a write in another room: the caller's name, without this room's host credential, which means nothing there. */
@@ -4050,7 +4582,7 @@ async function finish_spawned_room(ctx, o, tracked) {
 }
 
 function spawned_request(options) {
-  const fields = ['title', 'goal', 'preset', 'folder', 'cwd', 'host', 'members', 'access', 'host_model', 'host_effort'];
+  const fields = ['title', 'goal', 'preset', 'folder', 'cwd', 'host', 'members', 'access', 'host_model', 'host_effort', 'host_service_tier'];
   return createHash('sha256').update(signature(Object.fromEntries(fields.map(key => [key, options[key]])))).digest('hex');
 }
 
@@ -4140,6 +4672,15 @@ async function resolve_spawn_plan(ctx, o, submission_id, steward) {
   const { host_name, names, members, participants, access, labels, descriptions } = task ? steward_task_member(config, host)
     : template ? steward_template_members(home, template, settings.create_preferences || {})
       : preferences ? steward_spawn_members(home, preferences) : host_spawn_members(ctx, o);
+  if (o.host_service_tier !== undefined) {
+    const profile = participants[host_name];
+    if (!profile) throw new Error(t('须有一位本机唤醒的主持人才能指定 --host-service-tier。'));
+    const defaults = (settings || launch_settings(home)).participants;
+    const effective = { ...defaults[platform_of(host_name)], ...defaults[host_name], ...profile, service_tier: o.host_service_tier };
+    assert_service_tier(adapter_profile(effective.adapter), effective.service_tier);
+    assert_model_speed(home, effective);
+    participants[host_name] = { ...profile, service_tier: effective.service_tier };
+  }
   if (['discussion', 'goal'].includes(template?.drive) && !participants[host_name])
     throw new Error(t('房间模板开启讨论或 Goal 时须有一位本机唤醒的主持人。'));
   const permissions = task ? { items: [] } : without_host_item(preferences
@@ -4156,7 +4697,8 @@ async function resolve_spawn_plan(ctx, o, submission_id, steward) {
   }
   const input = { site: config.site, entry: 'web', cwd, participants,
     ...(scheduler ? { scheduler } : {}),
-    ...(image_generation ? { image_generation: true } : {}),
+    ...(image_generation ? { image_generation: true, image_mode: preferences?.image_mode ?? config.image_mode ?? 'api' } : {}),
+    ...(!task && (preferences ? preferences.video_generation : config.video_generation) ? { video_generation: true } : {}),
     ...(task ? { steward_task: true, spawned_from: config.room, without_saved_tools: true } : template ? { without_saved_tools: true } : {}),
     ...(api_max_requests !== undefined ? { api_max_requests } : {}),
     ...(extra_directories ? { extra_directories } : {}),
@@ -4170,6 +4712,7 @@ async function resolve_spawn_plan(ctx, o, submission_id, steward) {
 async function host_create_room(ctx, o) {
   const { home, config } = ctx;
   if (!o.title) throw new Error('须用 --title 写明新房间的标题');
+  if (o.host_service_tier !== undefined) o = { ...o, host_service_tier: host_service_tier(o.host_service_tier) };
   if (config.moss_window) return create_group_task_room(ctx, o);
   const steward = Boolean(config.steward || config.steward_private);
   if (o.preset !== undefined && (!steward || o.preset !== 'task')) throw new Error(t('只有 MOSS 建房时可以指定 --preset task。'));
@@ -4250,6 +4793,7 @@ async function create_group_task_room(ctx, o) {
   const { config, home, room, execution_id } = ctx;
   if (o.preset !== 'task' || o.members !== undefined || o.host !== undefined || o.extra_directories !== undefined)
     throw new Error(t('群窗口只能创建任务房间。成员由房主的建房设置决定，权限由委托来源决定。'));
+  if (o.host_service_tier !== undefined) throw new Error(t('群窗口不能指定 --host-service-tier。'));
   const key = moss_window_key(config.moss_window.channel, config.moss_window.chat_id);
   const window = moss_windows(home)[key];
   if (window?.enabled !== true || window.room !== config.room) throw new Error(t('MOSS 群窗口已关闭。'));
@@ -4410,21 +4954,12 @@ const HOST_CONTROLS = {
   details: (ctx, o) => execution_details_command(ctx.home, { ...ctx.owner, execution_id: execution_number(o.execution) }),
   order: host_order,
   invite: host_invite,
-  away: (ctx, o) => {
-    const target = host_target(ctx, o.member);
-    return member_change('away', target, ctx.call(`/members/${target.id}`, { action: 'away' }), ctx.labels);
-  },
-  remove: (ctx, o) => {
-    const target = host_target(ctx, o.member);
-    return member_change('remove', target, ctx.call(`/members/${target.id}`, { action: 'remove' }), ctx.labels);
-  },
-  back: (ctx, o) => room_member(ctx.home, { ...ctx.owner, action: 'rejoin', name: host_target(ctx, o.member).name }, false, ctx.headers),
-  model: (ctx, o) => o.list ? host_model_list(ctx, o)
-    : room_member_model(ctx.home, { ...ctx.owner, name: host_target(ctx, o.member, { self: true }).name, model: o.model || '', effort: o.effort || '', ...(o.service_tier !== undefined ? { service_tier: o.service_tier } : {}) }, ctx.headers),
-  access: (ctx, o) => {
-    assert_host_project_access(ctx, o.access);
-    return room_member_access(ctx.home, { ...ctx.owner, name: host_target(ctx, o.member).name, project_access: o.access });
-  },
+  away: (ctx, o) => host_member_presence(ctx, o, 'away'),
+  remove: (ctx, o) => host_member_presence(ctx, o, 'remove'),
+  back: (ctx, o) => host_member_presence(ctx, o, 'back'),
+  configure: host_configure,
+  model: host_member_model,
+  access: host_member_access,
   adapter: (ctx, o) => room_member_adapter(ctx.home, { ...ctx.owner, name: host_target(ctx, o.member).name, adapter: o.adapter }, { host: ctx.host }),
   label: host_label,
   discussion: host_discussion,
@@ -4493,9 +5028,10 @@ async function run_host_control(home, action, options, launch_options, context) 
   const headers = { 'User-Agent': `AI-CoDiscuss-host:${host}`, 'X-Acting-Member-Token': config.members[host].token };
   const owner = { site: config.site, room_id: config.room, token: config.token };
   const call = (path, body) => site_request(config.site, `/api/rooms/${config.room}${path}`, config.token, body, headers);
-  const ctx = { home, config, roster, labels, host, execution_id, headers, owner, call, launch_options, folder_id, max_rounds, guest, room: context.room };
+  const ctx = { home, path: context.path, config, roster, labels, host, execution_id, headers, owner, call, launch_options, folder_id, max_rounds, guest, room: context.room };
   const result = await HOST_CONTROLS[action](ctx, options);
-  if (!config.moss_window) await record_host_action(ctx, action, options, result);
+  if (!config.moss_window && !['away', 'remove', 'back'].includes(action) && !(action === 'access' && result.results))
+    await record_host_action(ctx, action, options, result);
   return result;
 }
 
@@ -4512,10 +5048,10 @@ function host_action_record(ctx, action, o, result) {
   if (action === 'retry') return { action, detail: execution_number(o.execution) };
   if (action === 'withdraw') return { action, detail: Number(o.message) };
   if (action === 'order') return o.order ? { action, detail: o.order } : null;
-  if (action === 'invite') return o.list ? null : { action: result?.rejoined ? 'back' : 'invite', member: label(result?.member || o.name) };
+  if (action === 'invite') return o.list ? null : { action: result?.rejoined ? 'back' : 'invite', member: result?.label || label(result?.member || o.name || o.member) };
   if (action === 'access') return { action: `access:${o.access}`, member: label(o.member) };
   if (action === 'adapter') return { action, member: label(o.member), detail: o.adapter };
-  if (action === 'label') return o.label ? { action, member: label(o.member), detail: o.label } : { action: 'description', member: label(o.member) };
+  if (action === 'label') return o.label || result?.label_changed ? { action, member: label(o.member), detail: o.label || o.member } : { action: 'description', member: label(o.member) };
   if (action === 'checkin') return o.off ? { action: 'checkin:off' } : { action, detail: Number(o.minutes) };
   if (['discussion', 'goal'].includes(action) && ['start', 'pause', 'resume', 'end'].includes(o.do)) {
     return { action: `${action}:${o.do}`, ...(o.do === 'start' ? { detail: o.goal } : {}) };
@@ -4529,6 +5065,7 @@ function host_action_record(ctx, action, o, result) {
  * happened. The control already took effect, so a failed record is only said in the log, never undone.
  */
 async function record_host_action(ctx, action, options, result) {
+  if (ctx.config.moss_window) return;
   const record = host_action_record(ctx, action, options, result);
   if (!record) return;
   try {
@@ -4658,18 +5195,12 @@ async function create_steward(home, view, prepared, options, private_window = fa
   const raw = saved?.room?.host === platform && saved.site === steward_site(home) ? saved : {
     entry: 'web', site: steward_site(home), cwd: view.cwd, project_access: profile.project_access, extra_directories: view.extra_directories,
     without_saved_tools: true, participants: { [platform]: profile }, steward_skills: view.skills,
-    steward_overview_lang: options.lang || 'zh-CN',
     room: { title: private_window ? t('MOSS 私信') : 'MOSS', mode: 'free', host: platform,
       system_kind: private_window ? 'steward_private' : 'steward', members: [platform], submission_id: randomUUID() },
   };
   if (raw !== saved) atomic_json(pending, raw);
   const result = await launch_steward_with_recovery(home, raw, { ...options, steward_private: private_window });
   const config = configuration_snapshot(result.config_path).config;
-  if (!private_window && raw.steward_skills.includes('rooms-overview')) await post_steward_request(config, {
-    skill: 'rooms-overview', lang: raw.steward_overview_lang, submission_id: `steward-overview-${config.room}`,
-    context: t('请简短说明有几个项目房间、哪些正在进行、哪些等我处理，以及平台还有什么没有配置好。', {},
-      /^en(?:-|$)/i.test(raw.steward_overview_lang || '') ? 'en' : 'zh-CN'),
-  });
   save_launch_settings(home, {}, private_window ? { private: { room_id: result.room.id } } : { room_id: result.room.id });
   rmSync(pending, { force: true });
   return { path: result.config_path, config, room: result.room };
@@ -5313,7 +5844,7 @@ export function command_help(action) {
     .map(line => line.replace(/^用法：/, '').trim());
   let end = start + 1;
   while (end < lines.length && /^\s/.test(lines[end])) end += 1;
-  return [...usage.map(line => action === 'host-control' ? t("用法：{command}", { command: line }) : `用法：${line}`), ...lines.slice(start, end), ''].join('\n');
+  return [...usage.map(line => t("用法：{command}", { command: line })), ...lines.slice(start, end), ''].join('\n');
 }
 
 /** CLI and local HTTP bridge use the same commands and configuration validation. */
@@ -5325,9 +5856,9 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
     'project-id': { type: 'string' }, scope: { type: 'string' }, project: { type: 'string' }, draft: { type: 'string' }, 'access-file': { type: 'string' }, dir: { type: 'string' }, card: { type: 'string' }, sub: { type: 'string' }, id: { type: 'string' },
     member: { type: 'string' }, order: { type: 'string' }, revision: { type: 'string' }, name: { type: 'string' }, access: { type: 'string' },
     model: { type: 'string' }, effort: { type: 'string' }, 'service-tier': { type: 'string' }, do: { type: 'string' }, execution: { type: 'string' }, text: { type: 'string' },
-    expect: { type: 'string' }, 'reply-to': { type: 'string' }, 'host-model': { type: 'string' }, 'host-effort': { type: 'string' }, speak: { type: 'boolean' }, interrupt: { type: 'boolean' }, 'body-file': { type: 'string' },
+    expect: { type: 'string' }, 'reply-to': { type: 'string' }, 'host-model': { type: 'string' }, 'host-effort': { type: 'string' }, 'host-service-tier': { type: 'string' }, speak: { type: 'boolean' }, interrupt: { type: 'boolean' }, 'body-file': { type: 'string' },
     goal: { type: 'string' }, label: { type: 'string' }, description: { type: 'string' }, adapter: { type: 'string' }, 'submission-id': { type: 'string' },
-    message: { type: 'string' }, minutes: { type: 'string' }, off: { type: 'boolean' }, list: { type: 'boolean' },
+    message: { type: 'string' }, minutes: { type: 'string' }, off: { type: 'boolean' }, list: { type: 'boolean' }, builtin: { type: 'boolean' }, new: { type: 'boolean' },
     title: { type: 'string' }, members: { type: 'string' }, host: { type: 'string' }, cwd: { type: 'string' }, room: { type: 'string' }, folder: { type: 'string' },
     guest: { type: 'string' },
   } });
@@ -5363,8 +5894,8 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   if (positionals[0] === 'host-control') {
     const { member, order, revision, name, access, model, effort, execution, text, goal, label, description, adapter } = values;
     const result = await host_control(service_home(), positionals[1], { member, order, revision, name, access, model, effort, service_tier: values['service-tier'], execution, text, goal,
-      label, description, adapter, message: values.message, minutes: values.minutes, off: values.off, list: values.list, do: values.do, submission_id: values['submission-id'],
-      title: values.title, members: values.members, host: values.host, cwd: values.cwd, room: values.room, guest: values.guest, expect: values.expect, reply_to: values['reply-to'], interrupt: values.interrupt, speak: values.speak, body_file: values['body-file'], host_model: values['host-model'], host_effort: values['host-effort'], access_file: values['access-file'] || process.env.DISCUSS_ACCESS_FILE,
+      label, description, adapter, message: values.message, minutes: values.minutes, off: values.off, list: values.list, new: values.new, do: values.do, submission_id: values['submission-id'],
+      title: values.title, members: values.members, host: values.host, cwd: values.cwd, room: values.room, guest: values.guest, expect: values.expect, reply_to: values['reply-to'], interrupt: values.interrupt, speak: values.speak, body_file: values['body-file'], host_model: values['host-model'], host_effort: values['host-effort'], host_service_tier: values['host-service-tier'], access_file: values['access-file'] || process.env.DISCUSS_ACCESS_FILE,
       folder: values.folder, preset: values.preset, ...(positionals[1] === 'duty' ? { do: positionals[2], id: values.id, ...duty_schedule_options(values) } : {}) });
     return process.stdout.write(`${JSON.stringify(result)}
 `);
@@ -5381,8 +5912,12 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
 `);
   }
   if (positionals[0] === 'prompts') {
-    const home = service_home();
     const [, op = 'list', key = ''] = positionals;
+    if (values.builtin) {
+      if (op !== 'list' || key || values.file) throw new Error(t('仅可用 prompts list --builtin 查看内置建议。'));
+      return process.stdout.write(`${JSON.stringify(HOST_MODEL_RULES)}\n`);
+    }
+    const home = service_home();
     const layers = launch_settings(home).system_prompts || {};
     const read = name => ['program', 'host'].includes(name) ? layers[name] || '' : layers.platforms?.[name] || '';
     if (op === 'list') return process.stdout.write(`${JSON.stringify({ program: read('program'), host: read('host'), platforms: layers.platforms || {} })}\n`);
@@ -5497,6 +6032,10 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   else if (positionals[0] === 'storage') result = await (await import('./admin_storage.mjs')).storage_details(home);
   else if (positionals[0] === 'storage-clean') result = await (await import('./admin_storage.mjs')).clean_storage(home, input || {});
   else if (positionals[0] === 'image-settings') result = input && Object.keys(input).length ? save_image_settings(home, input) : image_settings(home);
+  else if (['image-generate', 'video-settings', 'video-check', 'video-generate', 'media-job'].includes(positionals[0])) {
+    if (values['access-file']) throw new Error(t('房间成员凭据不能管理本机媒体服务'));
+    result = await media_command(home, positionals[0], input);
+  }
   else if (positionals[0] === 'tts-settings') result = input && Object.keys(input).length ? save_tts_settings(home, input) : tts_settings(home);
   else if (positionals[0] === 'tts' && input) result = await tts_speak(home, input);
   else if (positionals[0] === 'tts-release') result = tts_release(home);
@@ -5583,13 +6122,19 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   const args = process.argv.slice(2);
+  if (args[0] === MEDIA_JOB_WORKER) {
+    await run_media_job_worker(service_home(), JSON.parse(readFileSync(0, 'utf8')));
+  } else run_launch_cli(args);
+}
+
+function run_launch_cli(args) {
   const stdin = args.includes('--stdin') ? readFileSync(0, 'utf8') : undefined;
   launch_main(args.filter(arg => arg !== '--stdin'), stdin).catch(error => {
     // A request that needs the page to do something first (pair, renew, confirm writing) says so in a field it can read.
     const need = error.need ? { need: error.need, ...(error.room_id ? { room_id: error.room_id } : {}) } : {};
     // An error the page shows in its own language carries its template and a stable code (runner/external_client.mjs).
     if (error.error_text) Object.assign(need, { error_text: error.error_text, ...(typeof error.code === 'string' ? { code: error.code } : {}) });
-    // Structured errors from site deployment carry code, HTTP status, and offending files/spots lists.
+    // Structured errors carry code, HTTP status and operation-specific details.
     if (error.details && typeof error.code === 'string') {
       Object.assign(need, { code: error.code, ...(Number.isInteger(error.http_status) ? { http_status: error.http_status } : {}), ...error.details });
     }

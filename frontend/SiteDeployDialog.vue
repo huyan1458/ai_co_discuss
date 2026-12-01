@@ -2,6 +2,7 @@
 import { format_datetime } from "./timezone.js";
 import { computed, inject, ref, watch } from "vue";
 import { t } from "./i18n.js";
+import LoadingOrb from "./LoadingOrb.vue";
 import { close_deploy, confirm_deploy, generate_site_password, sites_state, valid_site_password } from "./sites.js";
 
 const { bridge } = inject("discussion");
@@ -59,7 +60,10 @@ async function copy_new() {
     :content="{ onInteractOutside: (event) => event.preventDefault() }" :ui="{ content: 'glass-panel studio-modal channel-folder-modal channel-manage-modal share-dialog', body: 'dialog-body' }"
     @update:open="(value) => { if (!value && dialog?.phase !== 'publishing') close_deploy(); }">
     <template #body>
-      <div v-if="dialog?.phase === 'checking' || dialog?.phase === 'publishing'" class="site-dialog-wait" role="status"><UIcon name="i-lucide-loader-circle" class="animate-spin" />{{ dialog.phase === 'checking' ? t("正在检查文件：数量、大小与疑似敏感内容…") : t("正在上传文件，全部传完才切换到新版本…") }}</div>
+      <div v-if="dialog?.phase === 'checking' || dialog?.phase === 'publishing'" class="site-dialog-wait">
+        <LoadingOrb :state="dialog.phase === 'checking' ? 'searching' : 'working'" :size="64"
+          :label="dialog.phase === 'checking' ? t('正在检查文件：数量、大小与疑似敏感内容…') : t('正在上传文件，全部传完才切换到新版本…')" />
+      </div>
       <template v-else-if="dialog?.phase === 'confirm'">
         <p class="site-dialog-line"><UIcon name="i-lucide-folder" />{{ t("{name} · {count} 个文件 · {size}", { name: stage.title || stage.directory, count: stage.file_count, size: size_label(stage.bytes) }) }}</p>
         <p v-if="stage.site_id" class="site-dialog-line"><UIcon name="i-lucide-refresh-cw" />{{ t("更新已有网站，地址不变；上一版保留，可回滚。") }}</p>
@@ -104,7 +108,7 @@ async function copy_new() {
 </template>
 
 <style scoped>
-.site-dialog-wait { display: flex; align-items: center; gap: 8px; padding: 20px 0 28px; color: var(--ui-text-toned); font-size: 13px; }
+.site-dialog-wait { padding: 20px 0 28px; color: var(--ui-text-toned); font-size: 13px; }
 .site-dialog-line { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; color: var(--ui-text-toned); font-size: 13px; }
 .share-done-link + .site-dialog-line { margin-top: 12px; }
 .site-dialog-warn { margin: 4px 0 12px; padding: 10px 12px; border-radius: 10px; background: color-mix(in srgb, var(--ui-warning) 10%, transparent); font-size: 12px; }

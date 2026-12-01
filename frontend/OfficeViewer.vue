@@ -265,7 +265,7 @@ onBeforeUnmount(() => { version++; detach_pinch?.(); release(); });
     <div v-else-if="kind === 'pdf'" ref="pdf_host" class="office-viewer-pages" tabindex="0" :aria-label="t('PDF 页面')"></div>
     <div v-else ref="slides_host" class="office-viewer-slides"></div>
     <Transition name="office-viewer-fade">
-      <PreviewLoading v-if="state === 'loading'" class="office-viewer-cover" :label="cloudLoading ? t('正在通过云盘打开…') : LABELS[kind]" />
+      <PreviewLoading v-if="state === 'loading'" class="office-viewer-cover" :cloud="cloudLoading" :label="cloudLoading ? t('正在通过云盘加速打开…') : LABELS[kind]" />
     </Transition>
     <div v-if="state === 'failed'" class="office-viewer-cover office-viewer-failed"><UIcon name="i-lucide-circle-alert" /><p>{{ t('无法预览这个文件：{value1}。可能是加密、损坏，或旧版 .doc / .ppt 格式；请下载后用本机软件打开。', { value1: error }) }}</p><UButton :label="t('重试')" icon="i-lucide-refresh-cw" color="neutral" variant="soft" @click="retry ? retry() : render()" /><UButton v-if="cloudLoad" :label="t('通过云盘打开')" color="neutral" variant="outline" size="sm" @click="cloudLoad" /></div>
   </div>

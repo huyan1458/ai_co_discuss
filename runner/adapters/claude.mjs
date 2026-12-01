@@ -3,18 +3,19 @@
  * member whose window is open, a task or private chat line posted into that window. Sessions are branched by Claude's own
  * --fork-session.
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
+import { createInterface } from 'node:readline';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { t } from '../i18n.mjs';
 import { bind_access, carve_protected, cli_max_run_ms, cli_timeout_reason, DENIAL_FIELD, EDIT_TOOLS, edge_entries, launch_directory, log_entries, marked, MAX_DENIALS, model_entry, json_line,
   clock_reset_at, newest_record, not_sent, page_sessions, preview_messages, project_directory, prompt_text, prompt_title, query_catalog,
-  remove_session_files, report_edits, same_path, TASK_SUBCOMMANDS, BackgroundTasks, background_state, track_edits, tree_killable, typed_prompt, watch_events, shell_written_paths } from './common.mjs';
+  remove_session_files, report_edits, same_path, TASK_SUBCOMMANDS, task_extra_commands, BackgroundTasks, background_state, track_edits, tree_killable, typed_prompt, shell_written_paths } from './common.mjs';
 
 // A message posted to an open Claude window that has not started by then is reported, not failed.
 const INBOX_CHECK_MS = 90_000;
@@ -88,8 +89,11 @@ Add-Type -TypeDefinition $code
 
 /** Explain why a finished Claude print run failed, including errors reported with exit code 0. */
 export function claude_exit_error(code, output) {
-  let result = null;
-  try { result = JSON.parse(output.trim().split(/\r?\n/).at(-1)); } catch { /* Non-JSON output keeps the exit code check. */ }
+  return claude_result_error(code, json_line(output.trim().split(/\r?\n/).at(-1)));
+}
+
+/** Interpret the last stdout record, falling back to the exit code. */
+function claude_result_error(code, result) {
   if (result?.is_error) return `Claude 执行出错：${result.result || result.api_error || result.subtype || '未知错误'}`;
   return code === 0 ? '' : `Claude 退出码 ${code}`;
 }
@@ -137,8 +141,11 @@ function command_program(command) {
  * `--allowedTools` rule that would let the next run do it: a command prefix, an edit of that folder, or the tool itself.
  */
 export function claude_denials(output) {
-  let result = null;
-  try { result = JSON.parse(output.trim().split(/\r?\n/).at(-1)); } catch { return []; }
+  return claude_result_denials(json_line(output.trim().split(/\r?\n/).at(-1)));
+}
+
+/** Normalize permission denials from the last stdout record. */
+function claude_result_denials(result) {
   const seen = new Set();
   return (Array.isArray(result?.permission_denials) ? result.permission_denials : []).map(denial => {
     const tool = String(denial.tool_name || '').slice(0, 40), input = denial.tool_input || {};
@@ -155,23 +162,36 @@ export function claude_denials(output) {
 
 /**
  * The environment for one spawned Claude CLI: variables a hosting Claude session injects are dropped, and the user's
- * persisted login variables, read afresh on Windows, override the ones this long-running process inherited at start,
- * so a token switched with setx or the system settings takes effect on the next turn without restarting the runner.
+ * persisted login variables on Windows override the ones this long-running process inherited at start.
+ * Changes made with setx or the system settings take effect on the next turn after the cache expires.
  */
-export function standalone_claude_env(env = process.env, persisted = persisted_claude_env) {
-  const own = env.CLAUDECODE !== '1' ? env : Object.fromEntries(Object.entries(env).filter(([key]) =>
-    !/^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT)$|^(CLAUDE_CODE_|CLAUDE_AGENT_SDK_|CLAUDE_PREVIEW_)/.test(key)));
+export function standalone_claude_env(env = process.env, persisted = () => ({})) {
+  const nested = env.CLAUDECODE === '1';
+  const own = Object.fromEntries(Object.entries(env).filter(([key]) => !/^CLAUDE_CODE_/i.test(key)
+    && !(nested && /^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT)$|^(CLAUDE_AGENT_SDK_|CLAUDE_PREVIEW_)/i.test(key))));
   return { ...own, ...persisted() };
 }
 
-/** Read Machine then User persisted ANTHROPIC_/CLAUDE variables on every call; values stay in memory only. */
+const CLAUDE_ENV_TTL_MS = 60_000;
+const CLAUDE_ENV_PROBE_MS = 3_000;
+let claude_env_cache = { expires: 0, probe: null };
+
+/** Cache Machine then User persisted ANTHROPIC_/CLAUDE variables in memory only. */
 function persisted_claude_env() {
   if (process.platform !== 'win32') return {};
-  const script = "$r=@{}; foreach($s in 'Machine','User'){ $v=[Environment]::GetEnvironmentVariables($s);"
+  if (Date.now() < claude_env_cache.expires) return claude_env_cache.probe;
+  const script = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $r=@{};"
+    + " foreach($s in 'Machine','User'){ $v=[Environment]::GetEnvironmentVariables($s);"
     + " foreach($k in $v.Keys){ if($k -match '^(ANTHROPIC_|CLAUDE)'){ $r[$k]=$v[$k] } } }; $r | ConvertTo-Json -Compress";
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true });
-  try { return result.status === 0 && result.stdout.trim() ? JSON.parse(result.stdout) : {}; }
-  catch { return {}; }
+  const probe = new Promise(resolve_env => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+      { timeout: CLAUDE_ENV_PROBE_MS, encoding: 'utf8', windowsHide: true }, (error, stdout) => {
+        const values = error ? null : json_line(stdout);
+        resolve_env(values && typeof values === 'object' && !Array.isArray(values) ? values : {});
+      });
+  });
+  claude_env_cache = { probe, expires: Date.now() + CLAUDE_ENV_TTL_MS };
+  return probe;
 }
 
 /** Claude permission rules match Windows paths in POSIX form, e.g. C:\a becomes //c/a. */
@@ -208,7 +228,7 @@ export function claude_permissions(config, task, user_home = homedir()) {
   const added = new Set([task.member_directory, task.draft_directory, task.knowledge_directory, ...protected_dirs, ...extras.map(item => item.path)].filter(Boolean));
   const mode = unrestricted_commands ? ['--permission-mode', project_access === 'full' ? 'bypassPermissions' : 'auto']
     : ['--settings', COMMAND_HOOK_SETTINGS];
-  const subcommands = unrestricted_commands ? TASK_SUBCOMMANDS : [...TASK_SUBCOMMANDS, ...(task.extra_commands || [])];
+  const subcommands = unrestricted_commands ? TASK_SUBCOMMANDS : [...TASK_SUBCOMMANDS, ...task_extra_commands(task)];
   const commands = subcommands.flatMap(command => ['codiscuss', 'codiscuss.cmd'].flatMap(program =>
     [`Bash(${program} ${command} *)`, `PowerShell(${program} ${command} *)`]));
   const writable = [task.draft_directory, task.knowledge_directory, ...writable_extras, project_access === 'write' && project].filter(Boolean);
@@ -1026,9 +1046,10 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
     ...claude_permissions(config, task, user_home), ...system];
   let child;
   try {
+    const persisted = await persisted_claude_env();
     child = spawn_process(config.executable, args, {
       cwd: launch_directory(config, task), windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...standalone_claude_env(), CODISCUSS_EXTRA_COMMANDS: JSON.stringify(task.extra_commands || []), DISCUSS_ACCESS_FILE: task.access_path },
+      env: { ...standalone_claude_env(process.env, () => persisted), CODISCUSS_EXTRA_COMMANDS: JSON.stringify(task_extra_commands(task)), DISCUSS_ACCESS_FILE: task.access_path },
     });
   } catch (error) { throw not_sent(error); }
   tree_killable(child);
@@ -1042,10 +1063,9 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
   }, max_run_ms);
   child.once('error', () => clearTimeout(limit_timer));
   const log_path = resolve(task.directory, `claude-${task.id}.log`);
-  let output = '';
+  let last_record = null, api_error = null;
   task.on_recovery?.({ kind: 'claude_process', session_id, log_path,
     offset: existsSync(log_path) ? statSync(log_path).size : 0 });
-  let partial_line = '';
   // Background tasks the process started and has not reported: it stays up for them after its result, and says so.
   const background = new Set(), listed = new BackgroundTasks(task);
   // Whether the last turn ended (its result came): a background report after that starts a new turn of the process.
@@ -1068,40 +1088,46 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
   // Kept past a completed execution while background work it left runs (the runner asks), so that work's report can come back.
   child.lingers = () => background.size > 0 && child.exitCode === null && child.signalCode === null;
   child.linger = child.lingers;
-  child.stdout.on('data', chunk => {
-    output += chunk;
-    task.on_output(log_path, chunk);
-    // With streamed input Claude waits for more after its result; closing stdin lets it exit.
-    const lines = (partial_line + chunk).split('\n');
-    partial_line = lines.pop();
-    const parsed = lines.map(json_line).filter(Boolean);
-    for (const event of parsed) {
-      if (event.type === 'system' && event.subtype === 'task_started' && event.is_backgrounded) {
-        background.add(event.task_id);
-        listed.set(event.task_id, { kind: event.task_type === 'local_agent' ? 'agent' : event.task_type === 'local_bash' ? 'command' : 'monitor',
-          title: event.description, started_at: Date.now() });
-      }
-      if (event.type === 'system' && event.subtype === 'task_notification') {
-        background.delete(event.task_id);
-        listed.end(event.task_id, background_state(event.status));
-      }
-      if (event.type === 'system' && event.subtype === 'task_notification' && turn_over) follow(event);
-      if (event.type === 'result') turn_over = true;
-      if (event.type === 'result' && background.size) task.on_activity?.('waiting');
+  child.stdout.on('data', chunk => task.on_output(log_path, chunk));
+  const pending_edits = new Map();
+  track_edits(claude, task);
+  createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+    if (!line.trim()) return;
+    const event = json_line(line);
+    last_record = event?.is_error || event?.permission_denials?.length ? event : null;
+    if (!event) return;
+    api_error = claude_api_error(event) || api_error;
+    if (event.type === 'system' && event.subtype === 'task_started' && event.is_backgrounded) {
+      background.add(event.task_id);
+      listed.set(event.task_id, { kind: event.task_type === 'local_agent' ? 'agent' : event.task_type === 'local_bash' ? 'command' : 'monitor',
+        title: event.description, started_at: Date.now() });
     }
-    if (!child.stdin.writableEnded && parsed.some(event => event.type === 'result')) child.stdin.end();
+    if (event.type === 'system' && event.subtype === 'task_notification') {
+      background.delete(event.task_id);
+      listed.end(event.task_id, background_state(event.status));
+      if (turn_over) follow(event);
+    }
+    if (event.type === 'result') {
+      turn_over = true;
+      if (background.size) task.on_activity?.('waiting');
+      // With streamed input Claude waits for more after its result; closing stdin lets it exit.
+      if (!child.stdin.writableEnded) child.stdin.end();
+    }
+    const phase = claude.events.phase(event);
+    if (phase) task.on_activity?.(phase, claude.events.tool(event), claude.events.call?.(event));
+    const note = claude.events.note(event);
+    if (note) task.on_note?.(note);
+    report_edits(claude, event, task, pending_edits);
   });
   child.stdin.on('error', () => { /* A process that already exited takes no more input. */ });
   child.stderr.on('data', chunk => task.on_output(log_path, chunk));
-  watch_events(claude, child.stdout, task);
   child.once('close', code => {
     clearTimeout(limit_timer);
     if (!spawned || timed_out) return;
-    const denials = claude_denials(output);
+    const denials = claude_result_denials(last_record);
     if (denials.length) task.on_denials?.(denials);
-    const error = claude_exit_error(code, output);
-    const api_error = error ? output.split(/\r?\n/).map(json_line).map(claude_api_error).filter(Boolean).at(-1) : null;
-    if (api_error) task.on_failure(claude_error_reason(api_error), { retryable: !api_error.lasting, ...claude_failure_class(api_error) });
+    const error = claude_result_error(code, last_record);
+    if (error && api_error) task.on_failure(claude_error_reason(api_error), { retryable: !api_error.lasting, ...claude_failure_class(api_error) });
     else if (error) task.on_failure(error);
     else task.on_exit?.();
   });

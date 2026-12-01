@@ -23,6 +23,8 @@ function read_recent(cache, key) {
  * tap opens the patch inside the list (user 2026-11-17). Patches are read from the site on first use, owner only. The report lists only files attributed to this execution.
  */
 import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from "vue";
+import ExcerptEditCard from "./ExcerptEditCard.vue";
+import { add_excerpt, diff_excerpt, excerpt_source, patch_lines } from "./file-preview.js";
 import { t } from "./i18n.js";
 
 // Small lists start open so their files can be read right away.
@@ -87,6 +89,7 @@ watch([section_key, () => summary.value.count > 0], ([key, has_changes]) => {
 }, { immediate: true });
 function toggle_section() {
   expanded.value = !expanded.value;
+  if (!expanded.value) close_preview();
   remember_recent(opened_sections, section_key.value, expanded.value);
 }
 async function load_changes(refresh = false) {
@@ -146,7 +149,11 @@ async function load_patches() {
 const mouse = window.matchMedia("(hover: hover) and (pointer: fine)");
 // The floating preview: which file, whether a click pinned it, and where it sits (fixed, beside its row).
 const floating = ref(""), pinned = ref(false), place = ref({});
+const selection = ref(null), editing = ref(null);
+let drag_pointer = null;
 let panel = null, anchor = null, open_timer = 0, close_timer = 0;
+const can_annotate = computed(() => !view.value.share && Boolean(view.value.access?.can_manage));
+const parsed_patches = computed(() => new Map(Array.from(patches.value || [], ([path, value]) => [path, patch_lines(value.patch)])));
 /**
  * Place the preview below or above the whole file list, on the side with more room, so the other rows stay in reach
  * while it is open; it is at least as wide as the list and as tall as that side allows (user 2026-11-20, #5931). A list
@@ -183,6 +190,7 @@ function close_preview() {
   window.clearTimeout(close_timer);
   floating.value = "";
   pinned.value = false;
+  cancel_annotation();
   anchor = null;
   window.removeEventListener("scroll", position, true);
   window.removeEventListener("resize", position);
@@ -204,12 +212,18 @@ function leave() {
 }
 const enter_panel = () => window.clearTimeout(close_timer);
 function outside_press(event) {
-  if (panel?.contains(event.target) || anchor?.contains(event.target)) return;
+  if (editing.value || drag_pointer !== null || panel?.contains(event.target) || anchor?.contains(event.target)) return;
   close_preview();
 }
-function escape_key(event) { if (event.key === "Escape") close_preview(); }
+function escape_key(event) {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+  if (editing.value || selection.value) cancel_annotation(); else close_preview();
+  event.preventDefault();
+}
 /** A click pins (or unpins) the preview with a mouse; on touch screens it opens the patch inside the list. */
 function press(path, event) {
+  if (editing.value) return;
+  cancel_annotation();
   if (mouse.matches) {
     if (floating.value === path && pinned.value) return close_preview();
     show_preview(path, event.currentTarget);
@@ -232,23 +246,60 @@ watch(details_key, () => {
 onBeforeUnmount(close_preview);
 const folder = (path) => path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
 const name = (path) => path.slice(path.lastIndexOf("/") + 1);
-/**
- * A patch's lines with their kind (hunk header, added, removed or context) and line number, as Codex shows a diff: the
- * new file's number for added and context lines, the old file's for removed ones, counted from each hunk header.
- */
-function patch_lines(patch) {
-  let old_line = 0, new_line = 0;
-  return String(patch || "").replace(/\n$/, "").split("\n").map((line) => {
-    if (line.startsWith("@@")) {
-      const [, from, to] = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/) || [];
-      old_line = Number(from) || 0; new_line = Number(to) || 0;
-      return { text: line, kind: "hunk", number: "" };
-    }
-    if (line.startsWith("+")) return { text: line, kind: "add", number: new_line++ };
-    if (line.startsWith("-")) return { text: line, kind: "del", number: old_line++ };
-    old_line += 1;
-    return { text: line, kind: "ctx", number: new_line++ };
+
+function cancel_annotation() {
+  drag_pointer = null;
+  selection.value = editing.value = null;
+}
+function select_start(path, index) {
+  selection.value = { path, first: index, last: index };
+  if (floating.value === path) {
+    pinned.value = true;
+    window.clearTimeout(open_timer);
+    window.clearTimeout(close_timer);
+  }
+}
+/** Capture the mouse so a drag can end on either gutter, on the code, or outside the panel. */
+function start_drag(path, index, event) {
+  if (editing.value || drag_pointer !== null || event.pointerType === "touch" || event.button !== 0) return;
+  event.preventDefault();
+  select_start(path, index);
+  drag_pointer = event.pointerId;
+  event.currentTarget.setPointerCapture(event.pointerId);
+}
+function move_drag(event) {
+  if (event.pointerId !== drag_pointer) return;
+  const row = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-diff-line]");
+  if (row && event.currentTarget.contains(row)) selection.value.last = Number(row.dataset.diffLine);
+}
+function finish_drag(event) {
+  if (event.pointerId !== drag_pointer) return;
+  if (event.type === "pointercancel" || event.type === "lostpointercapture") return cancel_annotation();
+  move_drag(event);
+  drag_pointer = null;
+  edit_selection(false);
+}
+function select_line(path, index, event) {
+  if (editing.value || (event.detail && event.pointerType !== "touch" && mouse.matches)) return;
+  // A keyboard activation selects one line. Touch taps mark the two ends (tap twice for one line).
+  if (!event.detail) { select_start(path, index); edit_selection(false); }
+  else if (selection.value?.path !== path) select_start(path, index);
+  else { selection.value.last = index; edit_selection(true); }
+}
+function edit_selection(touch) {
+  const { path, first, last } = selection.value;
+  const excerpt = diff_excerpt(parsed_patches.value.get(path) || [], first, last, {
+    path, execution_id: props.report.id, diff_member: props.report.member,
   });
+  if (excerpt) editing.value = { excerpt, touch }; else cancel_annotation();
+}
+function selected(path, index) {
+  const range = selection.value;
+  return range?.path === path && index >= Math.min(range.first, range.last) && index <= Math.max(range.first, range.last);
+}
+function save_annotation(comment) {
+  add_excerpt({ ...editing.value.excerpt, comment });
+  cancel_annotation();
 }
 </script>
 
@@ -285,13 +336,28 @@ function patch_lines(patch) {
             <span class="execution-changes-path"><span class="execution-changes-folder">{{ folder(file.path) }}</span>{{ name(file.path) }}</span>
             <button v-if="pinned" type="button" class="execution-changes-close" :aria-label="t('关闭预览')" @click="close_preview"><UIcon name="i-lucide-x" /></button>
           </div>
-          <p v-if="loading && !patches" class="execution-changes-note">{{ t('正在读取改动…') }}</p>
+          <div v-if="loading && !patches" :aria-label="t('正在读取改动…')" aria-busy="true">
+            <div v-for="row in 3" :key="row" class="execution-changes-patch-skeleton" aria-hidden="true">
+              <USkeleton class="h-3 w-6 shrink-0" /><USkeleton class="h-3 w-6 shrink-0" />
+              <USkeleton class="h-3" :class="row === 2 ? 'w-3/5' : 'w-2/5'" />
+            </div>
+          </div>
           <p v-else-if="failure" class="execution-changes-note">{{ t('读取改动失败：{value1}', { value1: failure }) }}</p>
           <template v-else-if="patches?.get(file.path)">
             <!-- A patch too long to keep is stored empty (a minified file is one huge line), so there are no lines to draw. -->
             <p v-if="!patches.get(file.path).patch" class="execution-changes-note">{{ patches.get(file.path).truncated ? t('改动太长，无法显示差异') : t('没有逐行内容变化') }}</p>
-            <pre v-else><code><span v-for="(line, index) in patch_lines(patches.get(file.path).patch)" :key="index" :class="`is-${line.kind}`"><span class="execution-changes-number" aria-hidden="true">{{ line.number }}</span><span class="execution-changes-text">{{ line.text }}</span>
+            <pre v-else><code @pointermove="move_drag" @pointerup="finish_drag" @pointercancel="finish_drag" @lostpointercapture="finish_drag"><span v-for="(line, index) in parsed_patches.get(file.path)" :key="index"
+              :class="[`is-${line.kind}`, { 'is-selected': selected(file.path, index) }]" :data-diff-line="line.old_line || line.new_line ? index : undefined"><span class="execution-changes-numbers"><span v-for="side in ['old_line', 'new_line']" :key="side" class="execution-changes-number">
+                <button v-if="can_annotate && line[side]" type="button" :disabled="Boolean(editing)" :aria-label="t('批注差异行 {value1}', { value1: line[side] })"
+                  @pointerdown="start_drag(file.path, index, $event)" @click="select_line(file.path, index, $event)">{{ line[side] }}</button>
+                <template v-else>{{ line[side] }}</template>
+              </span></span><span class="execution-changes-text">{{ line.text }}</span>
 </span></code></pre>
+            <Teleport v-if="editing?.excerpt.path === file.path" to="body" :disabled="!editing.touch">
+              <ExcerptEditCard :inline="!editing.touch" :class="{ 'is-docked': editing.touch }" class="execution-changes-editor"
+                :removable="false" :context="excerpt_source(editing.excerpt)" @keydown.esc.stop="!$event.isComposing && cancel_annotation()"
+                @save="save_annotation" @cancel="cancel_annotation" />
+            </Teleport>
             <p v-if="patches.get(file.path).patch && patches.get(file.path).truncated" class="execution-changes-note">{{ t('改动较长，只显示前面一部分') }}</p>
           </template>
         </div>
@@ -306,7 +372,7 @@ function patch_lines(patch) {
 /* As Codex shows a turn's changes: the list always fills the card, a file's diff opens inside that same width and
    scrolls sideways on its own, so opening or closing a file never changes the card's width (user 2026-11-16: on phones
    the list was narrower closed than open). */
-.execution-changes { width: 100%; min-width: 0; margin-top: 4px; line-height: 1.4; }
+.execution-changes { width: 100%; min-width: 0; margin-top: 4px; line-height: round(1.4em, 1px); }
 /* Inside the execution report's own frame the list draws no lines of its own (user 2026-11-17: "too many frame
    lines"): the summary row, a row per file and the other-sources row are told apart by weight and colour, a row shows a
    hover tint, and an opened patch sits on a tinted panel. */
@@ -319,34 +385,40 @@ function patch_lines(patch) {
 .execution-changes-list > li { min-width: 0; }
 .execution-changes-row { display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; min-height: 28px; padding: 3px 6px; border-radius: 4px; text-align: left; cursor: pointer; }
 .execution-changes-row:hover, .execution-changes-row[aria-expanded="true"] { background: var(--ui-bg-elevated); }
-.execution-changes-path { flex: 1; min-width: 0; overflow: hidden; color: var(--ui-text-highlighted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.execution-changes-path { flex: 1; min-width: 0; overflow: hidden; color: var(--ui-text-highlighted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .execution-changes-folder { color: var(--ui-text-dimmed); }
-.execution-changes-count { flex-shrink: 0; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.execution-changes-count { flex-shrink: 0; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; line-height: 16px; font-variant-numeric: tabular-nums; }
 .execution-changes-count .is-add { color: var(--ui-success, #3fb27f); font-weight: 500; }
 .execution-changes-count .is-del { color: var(--ui-error, #e5534b); font-weight: 500; }
-.execution-changes-note { flex-shrink: 0; margin: 0; color: var(--ui-text-dimmed); font-size: 11px; }
+.execution-changes-note { flex-shrink: 0; margin: 0; color: var(--ui-text-dimmed); font-size: 11px; line-height: 15px; }
 .execution-changes-retry { margin-inline-start: 4px; text-decoration: underline; }
 .execution-changes-chevron { flex-shrink: 0; width: 14px; height: 14px; color: var(--ui-text-dimmed); transition: transform .15s; }
 .execution-changes-row[aria-expanded="true"] .execution-changes-chevron { transform: rotate(180deg); }
 .execution-changes-patch { min-width: 0; margin: 2px 0 6px; border-radius: 6px; --patch-bg: color-mix(in srgb, var(--ui-bg-elevated) 70%, var(--ui-bg)); background: var(--patch-bg); overflow: hidden; }
-.execution-changes-patch pre { max-width: 100%; max-height: 360px; margin: 0; overflow: auto; font: 11.5px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; overscroll-behavior: contain; scrollbar-width: thin; }
+.execution-changes-patch pre { max-width: 100%; max-height: 360px; margin: 0; overflow: auto; font: 11.5px/18px ui-monospace, SFMono-Regular, Consolas, monospace; overscroll-behavior: contain; scrollbar-width: thin; }
+.execution-changes-patch-skeleton { display: flex; align-items: center; gap: 12px; height: 18px; padding: 0 8px; }
 .execution-changes-patch code { display: block; min-width: max-content; }
 .execution-changes-patch code > span { display: flex; white-space: pre; }
-/* The line number stays put while a long line scrolls sideways. */
-.execution-changes-number { position: sticky; left: 0; flex-shrink: 0; width: 5ch; padding: 0 8px 0 4px; background: var(--patch-bg, var(--ui-bg)); color: var(--ui-text-dimmed); text-align: right; user-select: none; }
+/* Both line numbers stay put while a long line scrolls sideways. */
+.execution-changes-numbers { display: flex; position: sticky; left: 0; flex-shrink: 0; background: var(--patch-bg, var(--ui-bg)); color: var(--ui-text-dimmed); user-select: none; }
+.execution-changes-number { width: 8ch; padding: 0 1ch; text-align: right; }
+.execution-changes-number button { position: relative; width: 100%; text-align: right; cursor: pointer; }
+.execution-changes-number button:not(:disabled):is(:hover, :focus-visible)::before { content: '+'; position: absolute; left: 0; color: var(--ui-primary); }
+.execution-changes-patch code > .is-selected { background: color-mix(in srgb, var(--ui-primary) 22%, var(--patch-bg)); }
+.execution-changes-editor.is-docked { z-index: 61; }
 .execution-changes-text { padding: 0 12px 0 6px; }
 .execution-changes-patch .is-add { background: color-mix(in srgb, var(--ui-success, #3fb27f) 14%, transparent); color: var(--ui-text-highlighted); }
 .execution-changes-patch .is-add .execution-changes-number { background: color-mix(in srgb, var(--ui-success, #3fb27f) 22%, var(--patch-bg, var(--ui-bg))); }
 .execution-changes-patch .is-del { background: color-mix(in srgb, var(--ui-error, #e5534b) 14%, transparent); color: var(--ui-text-highlighted); }
 .execution-changes-patch .is-del .execution-changes-number { background: color-mix(in srgb, var(--ui-error, #e5534b) 22%, var(--patch-bg, var(--ui-bg))); }
-.execution-changes-patch .is-hunk { color: var(--ui-text-dimmed); font-size: 10.5px; background: color-mix(in srgb, var(--ui-primary) 8%, transparent); }
+.execution-changes-patch .is-hunk { color: var(--ui-text-dimmed); font-size: 10.5px; line-height: 17px; background: color-mix(in srgb, var(--ui-primary) 8%, transparent); }
 .execution-changes-patch .is-hunk .execution-changes-number { background: color-mix(in srgb, var(--ui-primary) 8%, var(--patch-bg, var(--ui-bg))); }
 .execution-changes-patch .is-ctx { color: var(--ui-text-muted); }
 .execution-changes-patch > p { padding: 6px 10px; }
 /* The mouse preview floats over the page beside its row; once a click pins it, its header has a close key. */
-.execution-changes-patch.is-floating { --patch-bg: var(--ui-bg); position: fixed; z-index: 60; display: flex; flex-direction: column; margin: 0; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-bg); box-shadow: 0 12px 32px rgb(0 0 0 / .35); overflow: hidden; font-size: 12px; line-height: 1.4; }
+.execution-changes-patch.is-floating { --patch-bg: var(--ui-bg); position: fixed; z-index: 60; display: flex; flex-direction: column; margin: 0; border: 1px solid var(--ui-border); border-radius: 8px; background: var(--ui-bg); box-shadow: 0 12px 32px rgb(0 0 0 / .35); overflow: hidden; font-size: 12px; line-height: 17px; }
 /* Floating, the patch takes whatever height the panel was given instead of the inline 360px. */
-.execution-changes-patch.is-floating pre { flex: 1 1 auto; min-height: 0; max-height: none; font-size: 12px; }
+.execution-changes-patch.is-floating pre { flex: 1 1 auto; min-height: 0; max-height: none; font-size: 12px; line-height: 19px; }
 .execution-changes-patch.is-floating .execution-changes-preview-head { flex-shrink: 0; }
 .execution-changes-preview-head { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 3px 6px 3px 10px; border-bottom: 1px solid var(--ui-border-muted); background: var(--ui-bg-elevated); }
 .execution-changes-preview-head .execution-changes-path { direction: ltr; }

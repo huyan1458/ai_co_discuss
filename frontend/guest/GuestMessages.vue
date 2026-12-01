@@ -7,6 +7,7 @@ import { format_clock_time } from "../timezone.js";
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef } from "vue";
 import { render_markdown } from "../markdown.mjs";
 import { ENTER_SENDS } from "../enter-sends.js";
+import LoadingOrb from "../LoadingOrb.vue";
 import { t } from "../i18n.js";
 
 const props = defineProps({ visit: { type: Object, required: true } });
@@ -142,7 +143,9 @@ const html = (message) => render_markdown(message.text || "", handles.value);
 <template>
   <div class="guest-messages">
     <div ref="list" class="guest-message-list">
-      <button v-if="has_more" type="button" class="guest-earlier" :disabled="loading_earlier" @click="load_earlier">{{ loading_earlier ? t("正在读取…") : t("读取更早的消息") }}</button>
+      <button v-if="has_more" type="button" class="guest-earlier" :disabled="loading_earlier" @click="load_earlier" :aria-busy="loading_earlier">
+        <UIcon name="i-lucide-loader-circle" class="guest-earlier-spinner animate-spin" :class="{ invisible: !loading_earlier }" aria-hidden="true" />{{ t("读取更早的消息") }}
+      </button>
       <p v-if="!items.length && !outgoing.length" class="guest-empty">{{ t("还没有消息。") }}</p>
       <article v-for="message in items" :key="message.id" class="guest-message" :class="`is-${message.author_kind}`">
         <header>
@@ -162,7 +165,7 @@ const html = (message) => render_markdown(message.text || "", handles.value);
         </header>
         <p class="guest-message-plain">{{ entry.text }}</p>
       </article>
-      <p v-if="working.length" class="guest-working" role="status"><UIcon name="i-lucide-loader-circle" class="animate-spin" />{{ t("{names} 正在处理…", { names: working.join("、") }) }}</p>
+      <LoadingOrb v-if="working.length" class="guest-working" state="working" :size="20" inline :label="t('{names} 正在处理…', { names: working.join('、') })" />
     </div>
     <form class="guest-composer" @submit.prevent="submit">
       <div class="guest-mentions" :aria-label="t('点名成员')">
@@ -179,7 +182,9 @@ const html = (message) => render_markdown(message.text || "", handles.value);
 <style scoped>
 .guest-messages { display: flex; flex-direction: column; height: 100%; }
 .guest-message-list { display: flex; flex: 1; flex-direction: column; gap: 12px; min-height: 0; padding: 12px 16px; overflow-y: auto; }
-.guest-earlier { align-self: center; padding: 4px 10px; border-radius: 6px; color: var(--ui-text-muted); font-size: 12px; }
+.guest-earlier { display: flex; align-items: center; justify-content: center; gap: 4px; align-self: center; padding: 4px 10px; border-radius: 6px; color: var(--ui-text-muted); font-size: 12px; }
+.guest-earlier-spinner { flex: none; width: 12px; height: 12px; animation-duration: 1s; }
+:global(html[data-motion="off"]) .guest-earlier-spinner { animation: none; }
 .guest-earlier:hover { background: var(--ui-bg-elevated); }
 .guest-empty { margin: auto; color: var(--ui-text-muted); }
 .guest-message { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
@@ -196,7 +201,6 @@ const html = (message) => render_markdown(message.text || "", handles.value);
 .guest-mentions button { flex: none; padding: 2px 8px; border: 1px solid var(--ui-border); border-radius: 999px; color: var(--ui-text-toned); font-size: 12px; }
 .guest-mentions button:hover { background: var(--ui-bg-elevated); }
 .guest-working { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--ui-text-muted); font-size: 12px; }
-.guest-working > span { width: 13px; height: 13px; }
 .guest-message-list > *, .guest-composer > * { width: 100%; max-width: 960px; margin-inline: auto; }
 .guest-compose-row { display: flex; align-items: flex-end; gap: 8px; }
 </style>

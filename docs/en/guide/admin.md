@@ -33,6 +33,8 @@ In **Account → Skills**, select “Admin” or an isolated hosted account. Und
 
 Run `codiscuss admin skill official` to list officially bundled skills and `codiscuss admin skill list owner` to see each installed skill's source and `outdated` flag. Use `codiscuss admin skill install owner forum-browsing --source official` to install or update, or `codiscuss admin skill remove owner forum-browsing` to remove it. Replace `owner` with the name of an isolated hosted account to manage its skills. If you omit `--source`, installation proceeds only when exactly one source matches.
 
+In an isolated hosted account's details, select “Open terminal” or run `codiscuss admin shell <account>` to open PowerShell as that account's Windows user. Use it to sign in to sites or configure the account's environment. The terminal starts in that user's home directory. The admin panel must run in an interactive Windows desktop session, either at the computer or through Remote Desktop. If called over SSH, the window still opens on the panel's desktop, not in the SSH client. This feature is unavailable for non-isolated accounts.
+
 ## Hosted accounts for other people
 
 When creating an account, fill in **Project data directory (optional)** or run `codiscuss admin account add alice --project-data-root "D:\CoDiscussData\alice"`. The parent must exist. CoDiscuss creates the account directory with `projects`, `workspace` for rooms without a project, and `drafts` for member drafts. Configuration, credentials, room databases and attachments stay in the account's service directory. Leave the field empty for the default layout.
@@ -141,7 +143,7 @@ Every command in the table is prefixed by codiscuss admin and returns JSON. Thes
 | View and clear attachments by room | `codiscuss admin storage attachments` (usage per room), `storage attachments ROOM` (list files), `storage attachments ROOM clear ID... --confirm` |
 | Bind/unbind the self-hosted relay and create access code | `site status`, `site connect <access-code\|site>`, `site disconnect`, `entry code` |
 | Manage sign-in entry and tunnel | `entry start\|stop`, `entry join <access-code>`, `entry open\|close relay\|tunnel`, `entry tunnel <domain>`, `entry tunnel reconnect` |
-| Manage hosted account lifecycle | `account list`, `account add <name>`, `account start\|stop\|disable\|enable\|remove\|password <name>`, `account isolate\|protect <name>` |
+| Manage hosted account lifecycle | `account list`, `account add <name>`, `account start\|stop\|disable\|enable\|remove\|password <name>`, `account isolate\|protect <name>`, `shell <name>` |
 | Manage sign-ins, keys, skills, workflows, and prompts | `login status <target>`, `key add <target> --base-url … --key …`, `skill official`, `skill install <target> <skill> [--source official\|library]`, `workflow install <target>`, `workflow update <target>`, `prompt set <target> --file …` |
 
 Use owner as <target> for the administrator, or use a hosted account name. If account add fails partway, fix the issue and run the same command again to resume the missing steps.

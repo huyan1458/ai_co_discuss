@@ -7,11 +7,48 @@ const expanded_answers = module_ref(new Set());
 const expanded_rewinds = module_ref(new Set());
 const open_working_notes = module_ref(new Set());
 const execution_notes = module_ref(new Map());
+const composer_media_drafts = module_ref(new Map());
+const composer_media_jobs = module_ref(new Map());
+const MEDIA_STORAGE_PREFIX = "discuss-media-job:";
+const MEDIA_MODES = ["image", "video"];
+const MEDIA_ARGUMENTS = [
+  "action", "prompt", "async", "submission_id", "model", "size", "quality", "complexity", "background", "output_format",
+  "output_compression", "n", "moderation", "frame_count", "frame_duration_ms", "svg_model", "svg_reasoning_effort",
+  "input_fidelity", "images", "mask", "markup", "seconds", "input_reference",
+];
+
+/** Persist only the browser-owned media fields. Room and connection credentials never enter this record. */
+function store_media_job(key, job) {
+  const { mode, request, reply_to, job_id, attachment_ids, message_submission_id, partial, terminal, unconfirmed } = job;
+  localStorage.setItem(MEDIA_STORAGE_PREFIX + key, JSON.stringify({
+    mode, request: Object.fromEntries(MEDIA_ARGUMENTS.filter(field => Object.hasOwn(request, field)).map(field => [field, request[field]])),
+    reply_to, job_id, attachment_ids, message_submission_id, partial, terminal, unconfirmed,
+  }));
+}
+
+/** Restore a journal only for the matching computer, room and mode. */
+function saved_media_job(key, mode) {
+  try {
+    const job = JSON.parse(localStorage.getItem(MEDIA_STORAGE_PREFIX + key));
+    if (job?.mode === mode && typeof job.request?.submission_id === "string") return job;
+  } catch { /* A corrupt or inaccessible journal cannot be resumed. */ }
+  return null;
+}
+
+function remove_media_job(key) {
+  localStorage.removeItem(MEDIA_STORAGE_PREFIX + key);
+  composer_media_jobs.value.delete(key);
+}
 </script>
 
 <script setup>
 import { format_datetime, format_date, format_clock_time, calendar_day, short_clock_time, display_timezone } from "./timezone.js";
 import AccountQuotas from "./AccountQuotas.vue";
+import ComposerModeSwitch from "./ComposerModeSwitch.vue";
+import ComposerMediaBar from "./ComposerMediaBar.vue";
+import ConfirmDialog from "./ConfirmDialog.vue";
+import { room_image_mode } from "./use-discussion.js";
+import { cached_media_settings, read_media_settings } from "./ImageService.vue";
 import TokenUsage from "./TokenUsage.vue";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import ScheduleCard from "./ScheduleCard.vue";
@@ -24,6 +61,7 @@ import ExecutionDenials from "./ExecutionDenials.vue";
 import ExecutionNotes from "./ExecutionNotes.vue";
 import ExecutionDetails from "./ExecutionDetails.vue";
 import WorkingText from "./WorkingText.vue";
+import LoadingOrb from "./LoadingOrb.vue";
 import UploadPercent from "./UploadPercent.vue";
 import AttachmentUploadRing from "./AttachmentUploadRing.vue";
 import QueuedMessages from "./QueuedMessages.vue";
@@ -41,7 +79,7 @@ import AnswerFiles from "./AnswerFiles.vue";
 import AnswerSites from "./AnswerSites.vue";
 import ExecutionChanges from "./ExecutionChanges.vue";
 import MessageVisualBody from "./MessageVisualBody.vue";
-import { add_excerpt, excerpt_mark_place, excerpt_range, inner_scroll_follower, excerpt_source, excerpts_markdown, file_preview, hold_selection, room_quotes, take_excerpts, text_offset } from "./file-preview.js";
+import { add_excerpt, diff_excerpt_recipient, excerpt_mark_place, excerpt_range, inner_scroll_follower, excerpt_source, excerpts_markdown, file_preview, hold_selection, room_quotes, take_excerpts, text_offset } from "./file-preview.js";
 import { keep_reading_position } from "./scroll-anchor.js";
 import { cancel_token_tap, open_attachment_picker, guard_token_edit, reference_name, snap_caret, step_over_token, token_mirror, track_token_tap } from "./attachment-tokens.js";
 import { FILE_MENTION_PATTERN } from "./file-mention.mjs";
@@ -67,7 +105,6 @@ const { view, bridge, field, act, is_running } = inject("discussion");
 // The 设置 → 外观 folding level (ChannelWorkspace.vue FOLD_LEVELS); read where messages fold.
 const fold_level = inject("fold_level", ref(null));
 const fold_keep = inject("fold_keep", ref(null));
-const card_text = inject("card_text", ref(null));
 // Typing publishes no snapshot: a publish re-renders the whole transcript, hundreds of milliseconds per key in a long room.
 const text = field("message-input", { quiet: true });
 const text_length = computed(() => [...text.value].length);
@@ -77,6 +114,15 @@ const RETRACT_ESCAPE_WINDOW_MS = 500;
 const near_length_limit = computed(() => text_length.value >= bridge.max_message_length * LENGTH_WARNING_RATIO);
 const search = field("search-input");
 const transcript = ref(null);
+const transcript_end = ref(null);
+const device_pixel = () => 1 / (window.devicePixelRatio || 1);
+const DEVICE_GRID_EPSILON = 1e-7;
+
+/** Snap a floating coordinate to a device pixel inside its viewport bounds. */
+function snap_in_viewport(value, minimum, maximum) {
+  const pixel = device_pixel();
+  return Math.max(Math.ceil(minimum / pixel), Math.min(Math.round(value / pixel), Math.floor(maximum / pixel))) * pixel;
+}
 let visual_tail_space = 0;
 
 /** Retain only the scroll range needed to keep a collapsed preview's control on screen. */
@@ -84,6 +130,24 @@ function set_visual_tail_space(height) {
   if (height === visual_tail_space) return;
   visual_tail_space = height;
   transcript.value?.style.setProperty("--visual-tail-space", `${height}px`);
+}
+
+/** Remaining scroll range measured in the same fractional coordinates as an inline panel. */
+function visual_tail_room(element) {
+  const marker = transcript_end.value;
+  if (!marker) return element.scrollHeight - element.clientHeight - element.scrollTop;
+  const style = getComputedStyle(element);
+  const end = marker.getBoundingClientRect().top + parseFloat(style.paddingBottom);
+  const edge = element.getBoundingClientRect().bottom - parseFloat(style.borderBottomWidth);
+  return end - edge;
+}
+
+/** Remove the temporary range only when the current viewport also fits without it. */
+function release_visual_tail_space(element) {
+  if (!visual_tail_space) return;
+  if (element.scrollTop === 0) { set_visual_tail_space(0); return; }
+  const room = Math.floor(visual_tail_room(element));
+  if (room >= 1) set_visual_tail_space(Math.max(0, visual_tail_space - room));
 }
 
 // Speech settings kept by the local service, read at most once a minute: whether a key is set, each platform's voice, following.
@@ -188,8 +252,11 @@ function place_by(range, width, height) {
   const rects = range.getClientRects(), first = rects[0] || range.getBoundingClientRect(), last = rects[rects.length - 1] || first;
   const floor = transcript.value?.getBoundingClientRect().top ?? 0;
   const above = first.top - height - QUOTE_GAP;
-  const left = Math.max(8, Math.min(above >= floor ? first.left : last.right - width / 2, window.innerWidth - width - 8));
-  return { left, top: above >= floor ? above : last.bottom + QUOTE_GAP };
+  const ratio = window.devicePixelRatio || 1;
+  const x = Math.round((above >= floor ? first.left : last.right - width / 2) * ratio);
+  const left = Math.max(Math.ceil(8 * ratio), Math.min(x, Math.floor((window.innerWidth - width - 8) * ratio))) / ratio;
+  const y = above >= floor ? Math.max(Math.ceil(floor * ratio), Math.round(above * ratio)) : Math.ceil((last.bottom + QUOTE_GAP) * ratio);
+  return { left, top: y / ratio };
 }
 /** Offer quoting (and, with speech configured, reading from) a selection made inside a message's text. */
 async function track_selection() {
@@ -377,15 +444,13 @@ const MESSAGE_FOLD_WIDTH_STEP_PX = 40;
 const MESSAGE_BLOCK_TAGS = /^(P|H[1-6]|UL|OL|PRE|TABLE|BLOCKQUOTE|HR|DIV|SECTION|DETAILS|FIGURE)$/;
 
 /** The text width of a message card and the height above which it folds, for this window. */
-function read_fold_area(box) {
+function read_fold_area(column_width, reading, scale) {
   const level = Object.hasOwn(MESSAGE_FOLD_LEVELS, fold_level.value) ? MESSAGE_FOLD_LEVELS[fold_level.value] : MESSAGE_FOLD_LEVELS.loose;
-  const reading = box ? parseFloat(getComputedStyle(box).getPropertyValue("--channel-reading-width")) || MESSAGE_READING_WIDTH_PX : MESSAGE_READING_WIDTH_PX;
-  const column = Math.min(box?.clientWidth || window.innerWidth, reading);
+  const column = Math.min(column_width || window.innerWidth, reading);
   const width = Math.max(MESSAGE_FOLD_WIDTH_STEP_PX, column - (narrow_query.matches ? MESSAGE_CARD_INSET_NARROW_PX : MESSAGE_CARD_INSET_PX));
   const stepped = Math.round(width / MESSAGE_FOLD_WIDTH_STEP_PX) * MESSAGE_FOLD_WIDTH_STEP_PX;
   // Estimates run at the medium text size; the card text size (channel.css --card-text-scale) scales every line, so
   // measure the column and the screen in medium-size units: larger text wraps sooner, and fewer lines fill the same share.
-  const scale = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--card-text-scale")) || 1;
   const keep_share = MESSAGE_FOLD_KEEP_SHARES[fold_keep.value] || MESSAGE_FOLD_KEEP_SHARES.medium;
   const keep_lines = Math.max(MESSAGE_FOLD_KEEP_MIN_LINES, Math.floor(window.innerHeight * keep_share / (MESSAGE_LINE_PX * scale)));
   return {
@@ -485,15 +550,33 @@ function estimated_blocks_height(parent, width) {
   return height;
 }
 
-const fold_area = ref(read_fold_area(null));
-const fold_area_observer = new ResizeObserver(() => {
-  const area = read_fold_area(transcript.value);
+let fold_column = 0, fold_reading = MESSAGE_READING_WIDTH_PX, fold_scale = 1, fold_style_key = "";
+const fold_area = ref(read_fold_area(fold_column, fold_reading, fold_scale));
+function update_fold_area(width_only = false) {
+  const area = read_fold_area(fold_column, fold_reading, fold_scale);
   // Only a new width refolds: a phone's keyboard or address bar changes the height alone, and must not refold what is being read.
-  if (area.width !== fold_area.value.width) fold_area.value = area;
+  const before = fold_area.value;
+  if (area.width !== before.width || (!width_only && (area.limit !== before.limit || area.keep_height !== before.keep_height))) fold_area.value = area;
+}
+
+/** Read the CSS values only when one of their layout preferences changes. */
+function read_fold_style() {
+  const root = document.documentElement;
+  const key = JSON.stringify([root.dataset.theme, root.dataset.cardText, root.style.getPropertyValue("--channel-reading-width")]);
+  if (key === fold_style_key) return false;
+  fold_style_key = key;
+  const style = getComputedStyle(root);
+  fold_reading = parseFloat(style.getPropertyValue("--channel-reading-width")) || MESSAGE_READING_WIDTH_PX;
+  fold_scale = parseFloat(style.getPropertyValue("--card-text-scale")) || 1;
+  return true;
+}
+const fold_style_observer = new MutationObserver(() => {
+  if (fold_style_key && read_fold_style()) update_fold_area();
 });
-watch([fold_level, fold_keep, card_text], () => { fold_area.value = read_fold_area(transcript.value); });
-onMounted(() => { if (transcript.value) { fold_area.value = read_fold_area(transcript.value); fold_area_observer.observe(transcript.value); } });
-onBeforeUnmount(() => fold_area_observer.disconnect());
+watch([fold_level, fold_keep], () => update_fold_area());
+watch(narrow, () => update_fold_area(true));
+onMounted(() => fold_style_observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-card-text", "style"] }));
+onBeforeUnmount(() => fold_style_observer.disconnect());
 const answer_preview_cache = new WeakMap();
 /** Reuse immutable message excerpts while the room refreshes; they are made again for a screen of another size. */
 /**
@@ -1149,6 +1232,14 @@ const recipient_hint = computed(() => {
     // The prompt already says 给 MOSS 发消息; the line below speaks only when sending would queue (#15598).
     return busy ? t('{value1} 正忙，这条先排队；可在排队项上插话或打断', { value1: t("MOSS") }) : "";
   }
+  if (composer_mode.value === "image") {
+    if (media_job.value?.running) return t("正在生成图片，完成后作为附件发到房间，不唤醒成员");
+    return t("API 生图（{model}）· 生成结果作为附件发到房间，不唤醒成员", { model: media_params.value.model || image_settings.value?.model || t("默认") });
+  }
+  if (composer_mode.value === "video") {
+    if (media_job.value?.running) return t("正在生成视频，完成后作为附件发到房间，不唤醒成员");
+    return t("API 视频生成（{model}）· 生成结果作为附件发到房间，不唤醒成员", { model: media_params.value.model || video_settings.value?.model || t("默认") });
+  }
   // Until the room is read its members are unknown, not absent: say nothing rather than "只作留言" (#16982).
   if (!Array.isArray(room.value?.members)) return "";
   const named_group = (aliases) => aliases.some((alias) => MENTION_PATTERN(alias).test(draft_prose.value));
@@ -1166,8 +1257,21 @@ const recipient_hint = computed(() => {
     if (!ready.length) return t('{value1} 正忙，这条先排队；可在排队项上插话或打断', { value1: names(waiting) });
     if (waiting.length) return t('立即发给 {value1}；{value2} 正在工作，那份先排队', { value1: names(ready), value2: names(waiting) });
     if (busy.size) return t('立即发给 {value1}，与正在进行的工作并行（支线）', { value1: names(ready) });
-    return named.length > 1 ? t('同时发给 {value1}，各自回答，不经主持人', { value1: names(named) })
-      : t('直接发给 {value1}，不经主持人', { value1: names(named) });
+    const host_name = free_host.value?.name;
+    const includes_host = Boolean(host_name) && named.some((member) => member.name === host_name);
+    if (named.length > 1) {
+      return host_name && !includes_host
+        ? t('同时发给 {value1}，各自回答，不经主持人', { value1: names(named) })
+        : t('同时发给 {value1}，各自回答', { value1: names(named) });
+    }
+    if (includes_host) {
+      return free_members.value.length === 1
+        ? t('发给 {value1}', { value1: names(named) })
+        : t('直接发给主持人 {value1}', { value1: names(named) });
+    }
+    return host_name
+      ? t('直接发给 {value1}，不经主持人', { value1: names(named) })
+      : t('发给 {value1}', { value1: names(named) });
   }
   if (named.length) return t('直接提问 {value1}，不计讨论轮次；同一成员完成当前执行后回答', { value1: names(named) });
   if (free_members.value.length === 1) return t('发给 {value1}', { value1: bridge.display_name(free_members.value[0].name) });
@@ -1211,6 +1315,78 @@ const excerpts = computed(() => file_preview.excerpts);
 watch(() => !view.value.share && !view.value.destroying.includes(view.value.room?.id), (writable) => { file_preview.visual_results = writable; }, { immediate: true });
 onBeforeUnmount(() => { file_preview.visual_results = false; });
 const has_draft = computed(() => Boolean(text.value.trim() || view.value.attachment_drafts.length || file_refs.value.length || excerpts.value.length));
+const EMPTY_MEDIA_PARAMS = Object.freeze({});
+const DEFAULT_IMAGE_MAX_PIXELS = 8294400;
+const MEDIA_POLL_MS = 3000;
+const composer_media_scope = computed(() => JSON.stringify([view.value.file_cache_scope, room.value?.id]));
+const media_draft = computed(() => composer_media_drafts.value.get(composer_media_scope.value));
+const composer_mode = computed(() => media_draft.value?.mode || "text");
+const media_params = computed(() => media_draft.value?.[composer_mode.value] || EMPTY_MEDIA_PARAMS);
+const media_key_for = (scope, mode) => JSON.stringify([scope, mode]);
+const media_key = computed(() => media_key_for(composer_media_scope.value, composer_mode.value));
+const media_job = computed(() => composer_media_jobs.value.get(media_key.value));
+const media_discard = ref(null);
+watch(media_key, () => { media_discard.value = null; });
+const has_media_job = mode => composer_media_jobs.value.has(media_key_for(composer_media_scope.value, mode));
+function media_mode_status(mode) {
+  const job = composer_media_jobs.value.get(media_key_for(composer_media_scope.value, mode));
+  if (!job) return "";
+  return job.running ? "running" : "pending";
+}
+const media_controls = computed(() => !is_moss.value && !is_group_window.value);
+const media_connected = computed(() => Boolean(view.value.launch.available || view.value.launch.remote));
+const image_settings = computed(() => cached_media_settings(view.value.file_cache_scope, "image"));
+const video_settings = computed(() => cached_media_settings(view.value.file_cache_scope, "video"));
+const media_token = computed(() => view.value.access?.can_manage && room.value?.id
+  ? localStorage.getItem(`discuss-access:${room.value.id}`) || "" : "");
+const media_allowed = computed(() => media_controls.value && media_connected.value && Boolean(media_token.value));
+const media_blocked_hint = computed(() => !media_connected.value ? t("连接本机服务后可设置。")
+  : !media_token.value ? t("只有房主可以从输入框生成媒体。") : "");
+const subscription_only = computed(() => Boolean(room_models.value?.image_generation && room_image_mode(room_models.value) === "codex"));
+const image_configured = computed(() => image_settings.value?.configured ?? room_models.value?.image_configured);
+const video_configured = computed(() => video_settings.value?.configured ?? room_models.value?.video_configured);
+const image_ready = computed(() => Boolean(media_token.value && (has_media_job("image")
+  || (media_allowed.value && !subscription_only.value && room_models.value?.image_generation && image_configured.value))));
+const video_ready = computed(() => Boolean(media_token.value && (has_media_job("video")
+  || (media_allowed.value && room_models.value?.video_generation && video_configured.value))));
+const image_hint = computed(() => media_blocked_hint.value || (subscription_only.value
+  ? t("本房间仅开放订阅生图，请在文字模式下请主持人或生图专家代画。")
+  : !room_models.value?.image_generation ? t("请在房间设置中开启 API 生图。")
+    : !image_configured.value ? t("请先配置本机生图服务。") : ""));
+const video_hint = computed(() => media_blocked_hint.value || (!room_models.value?.video_generation ? t("请在房间设置中开启视频生成。")
+  : !video_configured.value ? t("请先配置本机视频服务。") : ""));
+const media_attachments = computed(() => view.value.attachment_drafts.map(file => ({
+  ...file, content_type: file.content_type || (file.preview_url ? "image/*" : ""),
+})));
+const composer_send_ready = computed(() => composer_mode.value === "text" ? has_draft.value
+  : Boolean(media_token.value) && !media_job.value?.running && !media_job.value?.terminal && (Boolean(media_job.value?.message_submission_id || media_job.value?.request)
+    || Boolean(media_prompt() && (composer_mode.value === "image" ? image_ready.value : video_ready.value))));
+const media_send_label = computed(() => media_job.value?.partial ? t("发布已生成附件")
+  : media_job.value?.message_submission_id ? t("重试发布媒体")
+    : media_job.value?.request ? t("继续查询媒体任务") : t("生成媒体"));
+const composer_has_picture_draft = computed(() => media_attachments.value.some(item => item.content_type.startsWith("image/")));
+const composer_placeholder = computed(() => {
+  if (composer_mode.value === "image")
+    return composer_has_picture_draft.value ? t("描述你想如何修改或融合图片…") : t("描述你想生成的画面…");
+  if (composer_mode.value === "video")
+    return composer_has_picture_draft.value ? t("描述参考图中的动作与镜头运动…") : t("描述你想生成的视频画面与镜头运动…");
+  return relay_waits_owner.value ? t("接力在等你回答问题卡…")
+    : is_group_window.value ? t("给 MOSS 发指令（默认不发群）")
+      : is_moss.value ? t("给 MOSS 发消息") : t("发消息到 # {value1}", { value1: room.value.title });
+});
+
+function set_media_draft(patch) {
+  composer_media_drafts.value.set(composer_media_scope.value, { ...media_draft.value, ...patch });
+}
+
+function select_composer_mode(mode) {
+  set_media_draft({ mode });
+}
+
+watch([composer_media_scope, composer_mode, media_connected], () => {
+  if (!media_connected.value || composer_mode.value === "text") return;
+  void read_media_settings(bridge, view.value.file_cache_scope, composer_mode.value).catch(() => {});
+}, { immediate: true });
 watch(() => file_preview.focus_composer, () => nextTick(() => prompt.value?.textareaRef?.focus()));
 // Editing a queued message takes it off the queue into the composer; the caret goes to its end so typing continues it.
 watch(() => view.value.queued_taken, (count) => count && nextTick(() => {
@@ -1237,6 +1413,20 @@ const mention_pool = computed(() => [...(mention_all.value ? [...ALL_ALIASES, ..
 const MENTION_PATTERN = (name) => new RegExp(`(^|[\\s(（，,。；;：:、])@${name}(?![\\w-])`, "u");
 const draft_prose = computed(() => text.value.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "").replace(/^>.*$/gm, ""));
 const SCHEDULER_LABELS = { jev: "TypeSafe Jev", decisions: "OpenAI Decisions" };
+const excerpt_recipient = computed(() => {
+  if (composer_blocked.value || room.value?.archived || composer_mode.value !== "text") return "";
+  const names = free_members.value.map(member => member.name);
+  const addressed = bridge.mentioned_members(text.value, names).size > 0
+    || [...ALL_ALIASES, ...SEQUENTIAL_ALIASES].some(name => MENTION_PATTERN(name).test(draft_prose.value));
+  const member = diff_excerpt_recipient(excerpts.value, addressed);
+  return names.includes(member) ? member : "";
+});
+
+function mention_excerpt_recipient() {
+  if (!excerpt_recipient.value) return;
+  text.value = "@" + mention_handle(excerpt_recipient.value) + " " + text.value;
+  nextTick(() => prompt.value?.textareaRef?.focus());
+}
 /** What the runner can do with how an execution reached its member's software: stop it, see its progress. */
 const capabilities = (item) => item.capabilities || null;
 /** Whether the runner can show this work's progress; until it reports, the page assumes it can. */
@@ -1354,9 +1544,13 @@ const recommendations = stable_computed(() => {
   return rows;
 });
 // Tick only while an open recommendation is counting down.
-const recommendation_timer = window.setInterval(() => {
-  if ((room.value.free?.recommendations || []).some((item) => item.status === "open")) recommendation_clock.value = Date.now();
-}, 1000);
+let recommendation_timer;
+watch(() => recommendations.value.size > 0, (counting_down) => {
+  window.clearInterval(recommendation_timer);
+  recommendation_timer = counting_down
+    ? window.setInterval(() => { recommendation_clock.value = Date.now(); }, 1000)
+    : undefined;
+}, { immediate: true });
 onBeforeUnmount(() => window.clearInterval(recommendation_timer));
 /** Adopt with the chosen timing; a finished host leaves only "ask now", sent as mode after. */
 /** A scheduler call's milliseconds: sub-second calls stay in milliseconds, longer ones use the shared format; missing timing stays empty. */
@@ -2508,6 +2702,16 @@ function toggle_rewound(id) {
  */
 /** Slot card id → id of the message it shows under; filled with the layout, read when locating a filtered card. */
 const layout_anchors = new Map();
+/** Find the last loaded root at or before the card's persisted anchor. */
+function root_at_or_before(roots, after) {
+  let low = 0, high = roots.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (roots[middle] <= after) low = middle + 1;
+    else high = middle;
+  }
+  return roots[low - 1];
+}
 const free_layout = computed(() => {
   // On a live page the trigger may still be cached from before it finished; a fresh page also has its quiet marker.
   const quiet_proactive = is_moss.value ? new Set(all_executions.value.filter(item => item.status === "completed" && !item.answer_id)
@@ -2530,7 +2734,7 @@ const free_layout = computed(() => {
     if (item.withdrawn || taken_back.has(item.request_message_id)) { record?.(item, after, "withdrawn"); return false; }
     if (after == null) { record?.(item, after, "no-anchor"); return false; }
     // Before the first loaded message, the card shows once that part of the history is loaded.
-    const anchor = after === 0 ? 0 : root_ids.findLast((root) => root <= after);
+    const anchor = after === 0 ? 0 : root_at_or_before(root_ids, after);
     if (anchor === undefined) { record?.(item, after, "anchor-not-loaded"); return false; }
     slots.set(anchor, [...(slots.get(anchor) || []), item]);
     record?.(item, after, "attached", anchor);
@@ -2588,6 +2792,8 @@ const window_focus = ref(null); // null follows the newest rows
 const window_height = ref(0);
 const row_heights = new Map();
 const row_measurements = new Map();
+let row_width = "";
+let row_heights_stale = false;
 const height_revision = ref(0);
 const window_offsets = computed(() => {
   height_revision.value;
@@ -2743,8 +2949,10 @@ function track_webkit_gesture(element) {
   gesture_window.value = next;
   nextTick(() => {
     if (kept?.isConnected && gesture_window.value === next) {
-      const moved = kept.getBoundingClientRect().top - first;
-      if (Math.abs(moved) >= 1) gesture_window.value = { ...next, range: { ...next.range, before: Math.max(0, before - moved) } };
+      const pixel = device_pixel();
+      const moved = Math.round((kept.getBoundingClientRect().top - first) / pixel) * pixel;
+      const adjusted = Math.max(0, before - moved);
+      if (adjusted !== before) gesture_window.value = { ...next, range: { ...next.range, before: adjusted } };
     }
     // Check the next frame in case shorter actual rows leave more of the viewport to fill.
     queue_track_scroll();
@@ -2794,7 +3002,7 @@ function shift_window(element, id, inside, estimated) {
     const row = element.querySelector('[data-transcript-row="' + CSS.escape(String(shift.id)) + '"]');
     if (row) {
       const rect = row.getBoundingClientRect();
-      const pixels = shift.estimated ? Math.max(0, Math.min(shift.inside, rect.height - 1)) : shift.inside;
+      const pixels = shift.estimated ? Math.max(0, Math.min(shift.inside, rect.height - device_pixel())) : shift.inside;
       scroll_by_drift(element, rect.top + pixels - reading_top(element));
     }
     reading_position?.mark();
@@ -2823,12 +3031,12 @@ let settle_timer = 0;
 // Follows to the end and position keeps that waited for the reader to stop.
 let follow_pending = false;
 let keep_pending = false;
-// The sub-pixel pad (px, 0 to 1) keeps manual WebKit scroll compensation in whole pixels.
+// The leading pad absorbs less than one device pixel, or one CSS pixel on whole-CSS-pixel scrollers.
 let anchor_pad = 0;
 /** Whether the reader is scrolling the transcript (or has a finger on it): the page must not move it now. */
 function reader_busy() {
   const now = performance.now();
-  return (touch_active && now - touch_at < TOUCH_HOLD_MS) || now - last_scroll_at < SCROLL_SETTLE_MS;
+  return (touch_active && now - touch_at < TOUCH_HOLD_MS) || (last_scroll_at !== 0 && now - last_scroll_at < SCROLL_SETTLE_MS);
 }
 /**
  * Write the transcript's scroll position, marked as the page's own so its scroll event is not taken for the reader's,
@@ -2922,24 +3130,48 @@ function transcript_memo(memo) {
  */
 function keep_reading() {
   const element = transcript.value;
-  if (SCROLL_ANCHORING || !element || !reading_position || follow_tail.value || prepend_anchor || webkit_shift) return;
+  if (SCROLL_ANCHORING || !element || !reading_position || follow_tail.value || toggle_hold || prepend_anchor || webkit_shift) return;
   if (reader_busy() || glide.isAnimating()) { keep_pending = true; if (reader_busy()) arm_settle(); return; }
   keep_pending = false;
   scroll_by_drift(element, reading_position.drift());
 }
-/** Scroll by `drift` (px, content pushed down positive) so the content stays put on screen, in whole pixels plus the pad. */
+/** Split a measured drift into a device-pixel scroll and a leading pad, without leaving a pad for a clamped scroll. */
 function scroll_by_drift(element, drift) {
-  if (drift == null || Math.abs(drift) < 0.25) return;
-  const pad = (((anchor_pad - drift) % 1) + 1) % 1;
-  element.style.setProperty("--preload-pad", `${pad}px`);
-  const top = element.scrollTop + Math.round(drift + pad - anchor_pad);
-  anchor_pad = pad;
-  write_scroll(element, top);
+  if (!drift) return;
+  const pixel = device_pixel(), base = element.scrollTop, room = visual_tail_room(element);
+  const desired = base + drift - anchor_pad;
+  let tried_pad = false;
+  for (const step of pixel < 1 ? [pixel, 1] : [pixel]) {
+    // A value already on the grid must not leave a full step of pad due to floating-point noise.
+    const target = Math.ceil(desired / step - DEVICE_GRID_EPSILON) * step;
+    const pad = Math.max(0, target - desired);
+    if (target < 0 || target - base > Math.max(-base, room + pad - anchor_pad) + pixel * DEVICE_GRID_EPSILON) break;
+    element.style.setProperty("--preload-pad", `${pad}px`);
+    tried_pad = true;
+    write_scroll(element, target);
+    const actual = element.scrollTop, error = Math.abs(actual - target);
+    // Some high-DPR engines still quantize scrollTop to whole CSS pixels. Retry on that grid before treating it as clamped.
+    if (step < 1 && Number.isInteger(actual) && !Number.isInteger(target) && error > DEVICE_GRID_EPSILON && error < 1) continue;
+    if (error <= (step === pixel ? pixel / 2 : DEVICE_GRID_EPSILON)) { anchor_pad = pad; return; }
+    break;
+  }
+  if (tried_pad) element.style.setProperty("--preload-pad", `${anchor_pad}px`);
+  write_scroll(element, Math.max(0, Math.min(base + room, Math.round((base + drift) / pixel) * pixel)));
 }
 /** Apply measurements after user scrolling, keeping spacer estimates stable during a gesture. */
 function apply_row_measurements() {
-  if (reader_busy() || !row_measurements.size) return;
-  let changed = false;
+  if (reader_busy() || (!row_heights_stale && !row_measurements.size)) return;
+  let changed = row_heights_stale;
+  if (row_heights_stale) {
+    const element = transcript.value;
+    if (!element?.clientHeight || !element.clientWidth) return;
+    row_heights_stale = false;
+    row_heights.clear();
+    row_measurements.clear();
+    for (const row of element.children) {
+      if (row.dataset.transcriptRow != null) row_measurements.set(row_id(row.dataset.transcriptRow), row.getBoundingClientRect().height);
+    }
+  }
   for (const [id, height] of row_measurements) {
     if (height === row_heights.get(id)) continue;
     row_heights.set(id, height);
@@ -2949,14 +3181,25 @@ function apply_row_measurements() {
   if (changed) height_revision.value += 1;
 }
 const row_id = (id) => /^\d+$/.test(id) ? Number(id) : id;
+/** Defer width invalidation until the current gesture has released its window estimates. */
+function sync_row_width(element) {
+  const width = `${element.getBoundingClientRect().width}/${element.clientWidth}`;
+  if (width === row_width) return;
+  row_width = width;
+  row_heights_stale = true;
+}
 const resize_rows = new ResizeObserver((entries) => {
+  const element = transcript.value;
+  if (!element?.clientHeight || !element.clientWidth) return;
+  sync_row_width(element);
   for (const { target } of entries) {
     // The room or filter may have changed between notification and delivery.
-    if (target.parentElement !== transcript.value || !transcript.value?.clientHeight) continue;
+    if (target.parentElement !== element) continue;
     row_measurements.set(row_id(target.dataset.transcriptRow), target.getBoundingClientRect().height);
   }
   apply_row_measurements();
 });
+onMounted(() => { if (!is_share.value && transcript.value) resize_rows.observe(transcript.value); });
 // Vue `<script setup>` only registers camelCase `v*` bindings as template directives (`v-measure-row`).
 const vMeasureRow = {
   mounted: (element) => { if (!is_share.value) resize_rows.observe(element); },
@@ -3046,14 +3289,15 @@ const navigation_sections = computed(() => {
   }));
 });
 const navigation_entries = computed(() => navigation_sections.value.flatMap((section) => section.entries));
-/** Work in progress is not a message yet; it gets a pulsing tick after the messages until its answer lands. */
+/** Work in progress is not a message yet; it gets a lit tick after the messages until its answer lands. */
 const navigation_working = computed(() => transcript_messages.value.filter((item) => item.slot_card && item.working && !item.failure && !item.retry));
 
 // Match the gap between .channel-map-round elements in channel.css.
 const NAV_ROUND_GAP = 6;
 const NAV_OVERSCAN_ROWS = 5;
-let nav_earlier_until = 0;
-const nav_scroll = ref(0), nav_height = ref(320);
+const NAV_INITIAL_HEIGHT = 320;
+let nav_earlier_until = 0, nav_measured = false;
+const nav_scroll = ref(0), nav_height = ref(0);
 const nav_layout = computed(() => {
   let top = 0;
   return navigation_sections.value.map((section, index, sections) => {
@@ -3070,25 +3314,48 @@ const nav_windows = computed(() => nav_layout.value.map((section) => {
   const tab_stop = active_message.value ?? view.value.messages[0]?.id;
   const active = section.entries.find((item) => !item.round && item.message.id === tab_stop);
   const start = Math.max(0, Math.floor((nav_scroll.value - NAV_EDGE_INSET - section.top) / NAV_ENTRY_HEIGHT) - NAV_OVERSCAN_ROWS);
-  const end = Math.min(section.count, Math.ceil((nav_scroll.value + nav_height.value - section.top) / NAV_ENTRY_HEIGHT) + NAV_OVERSCAN_ROWS);
+  const end = Math.min(section.count, Math.ceil((nav_scroll.value + (nav_height.value || NAV_INITIAL_HEIGHT) - section.top) / NAV_ENTRY_HEIGHT) + NAV_OVERSCAN_ROWS);
   const entries = end > start ? [section.entries[0], ...section.entries.slice(start + 1, end + 1)] : [];
   if (active && !entries.includes(active)) entries.push(active);
   return { ...section, entries,
     visible_working: end > start ? section.working.slice(Math.max(0, start - section.entries.length + 1), Math.max(0, end - section.entries.length + 1)) : [] };
 }));
-const nav_observer = new ResizeObserver(sync_navigation_window);
-watch(message_map, (nav, previous) => {
-  if (previous) nav_observer.unobserve(previous);
-  if (nav) { nav_observer.observe(nav); sync_navigation_window(); }
+/** Both viewport sizes come from the same completed layout, before publishing either one to Vue. */
+function update_room_viewports(entries) {
+  let height = nav_height.value, column = fold_column;
+  for (const entry of entries) {
+    if (entry.target === message_map.value) {
+      const content_height = entry.contentRect.height;
+      height = Math.round(entry.borderBoxSize?.[0]?.blockSize ?? (content_height ? content_height + 2 * NAV_EDGE_INSET : 0));
+    }
+    if (entry.target === transcript.value && entry.contentRect.width > 0) column = entry.contentRect.width;
+  }
+  const initial_style = !fold_style_key && column > 0 && read_fold_style();
+  if (column !== fold_column || initial_style) {
+    fold_column = column;
+    update_fold_area(!initial_style);
+  }
+  nav_height.value = height;
+  if (!nav_measured && height > 0) {
+    nav_measured = true;
+    void reveal_reading_position();
+  }
+}
+const viewport_observer = new ResizeObserver(update_room_viewports);
+watch([message_map, transcript], (targets, previous) => {
+  if (targets[0] !== previous[0]) { nav_scroll.value = 0; nav_height.value = 0; nav_measured = false; }
+  targets.forEach((target, index) => {
+    if (target === previous[index]) return;
+    if (previous[index]) viewport_observer.unobserve(previous[index]);
+    if (target) viewport_observer.observe(target, { box: index === 0 ? "border-box" : "content-box" });
+  });
 }, { flush: "post" });
-onBeforeUnmount(() => nav_observer.disconnect());
+onBeforeUnmount(() => viewport_observer.disconnect());
 
 /** Use the same viewport for mouse scrolling, touch scrubbing and keyboard jumps. */
-function sync_navigation_window() {
+function sync_navigation_scroll() {
   const nav = message_map.value;
-  if (!nav?.clientHeight) return;
-  nav_scroll.value = nav.scrollTop;
-  nav_height.value = nav.clientHeight;
+  if (nav) nav_scroll.value = nav.scrollTop;
 }
 
 /** Jump to a work-in-progress card even when its slot is not mounted. */
@@ -3122,17 +3389,17 @@ onBeforeUnmount(() => card_observer?.disconnect());
 function track_scroll() {
   const element = transcript.value;
   // Mid-glide the distance to the end is the glide's, not the reader's; following stays on.
-  if (!element || !element.clientHeight || glide.isAnimating() || toggle_hold?.inline || webkit_shift) return;
+  if (!element || !element.clientHeight || glide.isAnimating() || toggle_hold || webkit_shift) return;
   track_webkit_gesture(element);
   if (prepend_anchor) return;
   maybe_load_earlier(element);
   // After a resize the cards have rewrapped; until the reading position is restored this scrollTop is not the reader's.
   if (reading_position?.stale()) return;
   if (SCROLL_ANCHORING || !reader_busy()) window_height.value = element.clientHeight;
+  release_visual_tail_space(element);
   const destination = follow_destination(element);
   send_clipped.value = element.scrollHeight - element.clientHeight - destination > 1;
   const distance = destination - element.scrollTop - visual_tail_space;
-  if (distance >= 0) set_visual_tail_space(0);
   const near_end = !visual_tail_space && distance < FOLLOW_TAIL_THRESHOLD;
   if (!near_end && follow_tail.value && !moved_by_hand && !reader_busy() && performance.now() < settle_until && jump_target.value == null && awaiting_jump == null) {
     write_scroll(element, destination);
@@ -3182,9 +3449,16 @@ onMounted(() => {
   const element = transcript.value;
   if (!element) return;
   reading_position = keep_reading_position(element, {
-    // A send glide in flight keeps running toward the end; restoring only lands it where it is heading.
-    reading_top: () => reading_top(element), stick_bottom: () => follow_tail.value, after_restore: track_scroll,
-    can_write: () => !reader_busy(), ignore_scroll: () => own_top !== null && element.scrollTop === own_top,
+    reading_top: () => reading_top(element), stick_bottom: () => false, after_restore: track_scroll,
+    can_write: () => !reader_busy(),
+    take_resize: () => {
+      if (toggle_hold) { toggle_hold.align_notes?.(); return true; }
+      if (!follow_tail.value && !glide.isAnimating()) return false;
+      follow_resized_transcript(element);
+      queue_track_scroll();
+      return true;
+    },
+    ignore_scroll: () => own_top !== null && element.scrollTop === own_top,
   });
 });
 onBeforeUnmount(() => reading_position?.disconnect());
@@ -3193,12 +3467,21 @@ onBeforeUnmount(() => clearTimeout(settle_timer));
 // The transcript's scroll position while it glides to a newly sent message; a later retarget keeps its velocity.
 const glide = useSpring(0, SEND_SPRING);
 glide.on("change", (value) => { if (transcript.value) write_scroll(transcript.value, value); });
+
+/** A resize must update the same destination as a send, without jumping ahead of its active glide. */
+function follow_resized_transcript(element) {
+  if (!follow_tail.value || toggle_hold) return;
+  if (reader_busy()) { follow_pending = true; arm_settle(); return; }
+  const destination = follow_destination(element);
+  if (glide.isAnimating()) glide.set(destination);
+  else if (element.scrollTop !== destination) write_scroll(element, destination);
+}
 // The end can move while the glide runs (the scheduler's "analysing" card giving way to its decision, an image taking its
 // size); a glide that stopped short of it left the page above the end and turned following off (2026-11-20 recording).
 glide.on("animationComplete", () => {
   const element = transcript.value;
   const bottom = element && follow_destination(element);
-  if (element && follow_tail.value && Math.abs(element.scrollTop - bottom) > 1) write_scroll(element, bottom);
+  if (element && follow_tail.value && Math.abs(element.scrollTop - bottom) > device_pixel()) write_scroll(element, bottom);
   else reading_position?.mark();
   track_scroll();
 });
@@ -3261,7 +3544,7 @@ function sending_html(preview) {
   const files = preview.files.map((file, index) => ({ id: file.id, room_id: "", file_name: file.name, content_type: file.preview_url ? file.content_type || "image/png" : file.content_type || "application/octet-stream",
     size: file.size, number: preview.attachment_start + index, local_url: file.preview_url, ...(file.width ? { width: file.width, height: file.height } : {}) }));
   const inlined = new Set();
-  const html = bridge.link_attachment_placeholders(bridge.render_room_markdown(preview.text), files, inlined);
+  const html = bridge.link_attachment_placeholders(bridge.render_room_markdown(preview.text, { local_file_links: true }), files, inlined);
   sending_inlined.set(preview, inlined);
   return html;
 }
@@ -3314,6 +3597,7 @@ watch([() => view.value.room?.id, () => view.value.query, () => view.value.sourc
   window_focus.value = null;
   row_heights.clear();
   row_measurements.clear();
+  row_heights_stale = false;
   height_revision.value += 1;
   earlier_loading = null;
   earlier_intent = false;
@@ -3348,6 +3632,9 @@ async function toggle_answer(message, event) {
   const collapsing = expanded_answers.value.has(message.id);
   const scroll_position = transcript.value.scrollTop;
   follow_tail.value = false;
+  toggle_hold = null;
+  glide.stop();
+  release_reader();
   if (collapsing) expanded_answers.value.delete(message.id);
   else expanded_answers.value.add(message.id);
   reset_preview();
@@ -3416,7 +3703,7 @@ async function jump_to(id, { keep_focus = false } = {}) {
     const target_top = reading_top(element) + READING_OFFSET;
     const max_scroll = Math.max(0, element.scrollHeight - element.clientHeight);
     const next = Math.max(0, Math.min(max_scroll, element.scrollTop + message.getBoundingClientRect().top - target_top));
-    if (Math.abs(next - element.scrollTop) > 1) write_scroll(element, next);
+    if (Math.abs(next - element.scrollTop) > device_pixel()) write_scroll(element, next);
   };
   align();
   // Layout can settle after mounting nearby rows; re-align unless the reader has moved on.
@@ -3483,8 +3770,16 @@ watch([is_share, () => transcript_messages.value.length], schedule_share_render,
 onMounted(schedule_share_render);
 onBeforeUnmount(() => cancel_share_render?.());
 
+/** An inline fold button activates with Space or Enter, unlike the other transcript scroll keys. */
+function activates_inline_toggle(event) {
+  return event.type === "keydown" && (event.key === " " || event.key === "Enter")
+    && Boolean(event.target.closest?.(".channel-inline-html-toggle"));
+}
+
 /** Any manual scroll (wheel, touch drag, scroll keys, scrollbar) turns read-aloud following off; only its button turns it back on. */
 function stop_following(event) {
+  if (activates_inline_toggle(event)) return;
+  if (event.type === "pointerdown" || event.type === "touchmove") toggle_hold = null;
   if (event.type !== "keydown" || ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) moved_by_hand = true;
   // A drag, a wheel turn, a scroll key or a press on the scrollbar: the scroll events right after it are the reader's. A
   // finger that moved is scrolling even with no scroll event: at the very top it only stretches the page (iOS bounce).
@@ -3512,6 +3807,7 @@ function stop_following(event) {
 
 /** Manual scrolling resumes tracking the message at the viewport's upper edge; it also takes over from a glide. */
 function resume_tracking(event) {
+  if (activates_inline_toggle(event)) return;
   const is_scroll_input = event.type !== "keydown" || ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key);
   if (is_scroll_input) {
     debug_log?.("manual", { input: event.type, send: sent_position?.id, anchor: active_message.value, actual: transcript.value?.scrollTop });
@@ -3519,11 +3815,8 @@ function resume_tracking(event) {
     moved_by_hand = true;
     // The reader's own scroll ends a fold control's hold: it pulled the card back to its place on every frame, against the
     // swipe (user 2026-11-22, a scheduler card opened on the phone and scrolled down).
-    if (toggle_hold && !toggle_hold.inline) toggle_hold = null;
-    if (event.type !== "keydown" || !event.target.closest?.(".channel-inline-html-toggle")) {
-      if (toggle_hold?.inline) toggle_hold = null;
-      set_visual_tail_space(0);
-    }
+    toggle_hold = null;
+    if (transcript.value) release_visual_tail_space(transcript.value);
   }
   glide.stop();
   touch_active = event.type === "touchstart";
@@ -3577,7 +3870,7 @@ async function navigate_by_key(event, index) {
 /** Reveal an entry by scrolling only the fixed navigation window. */
 function reveal_navigation_entry(entry) {
   const nav = message_map.value;
-  if (!nav?.clientHeight || !entry) return;
+  if (!nav || !nav_height.value || !entry) return;
   const bounds = nav.getBoundingClientRect();
   const position = entry.getBoundingClientRect();
   if (position.top < bounds.top + NAV_EDGE_INSET) nav.scrollTop += position.top - bounds.top - NAV_EDGE_INSET;
@@ -3601,12 +3894,12 @@ async function show_navigation_entry(entry) {
     const group = nav_layout.value.find(({ entries }) => entry.index >= entries[0].index && entry.index <= entries.at(-1).index);
     if (!group) return;
     nav.scrollTop = group.top + Math.max(0, entry.index - group.entries[0].index - 1) * NAV_ENTRY_HEIGHT;
-    sync_navigation_window();
+    sync_navigation_scroll();
     await nextTick();
   }
   const button = nav.querySelector(selector);
   reveal_navigation_entry(entry.round ? button?.parentElement.querySelector('[data-jump-id]') : button);
-  sync_navigation_window();
+  sync_navigation_scroll();
 }
 
 /** Keyboard previews use the entry's visible position after revealing it. */
@@ -3745,8 +4038,8 @@ function browse_navigation(event) {
 
 /** Only user wheel events enable paging on the next navigation scroll, not programmatic reveals. */
 function track_navigation_scroll() {
-  sync_navigation_window();
-  if (message_map.value?.scrollTop <= 1 && performance.now() < nav_earlier_until) {
+  sync_navigation_scroll();
+  if (message_map.value && nav_scroll.value <= 1 && performance.now() < nav_earlier_until) {
     nav_earlier_until = 0;
     read_earlier();
   }
@@ -3783,7 +4076,7 @@ async function show_preview(item, event) {
   const nav = message_map.value.getBoundingClientRect();
   const width = Math.min(PREVIEW_WIDTH, innerWidth - PREVIEW_INSET * 2);
   const left = nav.right + PREVIEW_GAP;
-  preview_left.value = Math.round(Math.max(PREVIEW_INSET, Math.min(left, innerWidth - width - PREVIEW_INSET)));
+  preview_left.value = snap_in_viewport(left, PREVIEW_INSET, innerWidth - width - PREVIEW_INSET);
   preview_message.value = message.id;
   // The card under the pointer is rendered now, so clicking it jumps at once.
   preview_entry.value = item.key;
@@ -3794,7 +4087,7 @@ async function show_preview(item, event) {
   preview_size.value = Math.round(preview_content.value.scrollHeight + PREVIEW_PADDING);
   const midpoint = (Math.max(entry.top, nav.top + NAV_EDGE_INSET) + Math.min(entry.bottom, nav.bottom - NAV_EDGE_INSET)) / 2;
   const top = midpoint - preview_size.value / 2;
-  preview_top.value = Math.round(Math.max(PREVIEW_INSET, Math.min(top, innerHeight - preview_size.value - PREVIEW_INSET)));
+  preview_top.value = snap_in_viewport(top, PREVIEW_INSET, innerHeight - preview_size.value - PREVIEW_INSET);
   const snap = preview_visibility.get() === 0;
   preview_y[snap ? "jump" : "set"](preview_top.value);
   preview_height[snap ? "jump" : "set"](preview_size.value);
@@ -3852,7 +4145,8 @@ onBeforeUnmount(() => window.removeEventListener("resize", refresh_layout));
 let held_scroll = null;
 function hold_transcript() { held_scroll = transcript.value?.scrollTop ?? null; }
 function release_transcript() {
-  if (held_scroll !== null && transcript.value && transcript.value.scrollTop !== held_scroll) transcript.value.scrollTop = written_top = held_scroll;
+  const element = transcript.value;
+  if (held_scroll !== null && element && element.scrollTop !== held_scroll) write_scroll(element, held_scroll);
   held_scroll = null;
 }
 
@@ -3898,9 +4192,7 @@ const dock_observer = new ResizeObserver(([entry]) => {
   if (height === composer_height) return;
   composer_height = height;
   entry.target.parentElement?.style.setProperty("--channel-composer-height", `${height}px`);
-  if (!follow_tail.value || !transcript.value) return;
-  if (reader_busy()) { follow_pending = true; arm_settle(); }
-  else write_scroll(transcript.value, follow_destination(transcript.value));
+  if (transcript.value) follow_resized_transcript(transcript.value);
 });
 onMounted(() => composer_dock.value && dock_observer.observe(composer_dock.value));
 /** On a phone the comment sheet is at least as tall as the composer, so it covers it whole (two input boxes never show at once). */
@@ -3920,12 +4212,13 @@ function docked_sheet_style() {
 // end as it moves, so it lands at the end rather than where the end was when it set out.
 const growth_observer = new ResizeObserver(() => {
   const element = transcript.value;
-  if (!element || toggle_hold) return;
+  if (!element) return;
+  if (toggle_hold) { toggle_hold.align_notes?.(); return; }
   if (glide.isAnimating()) { if (follow_tail.value) glide.set(follow_destination(element)); return; }
   if (!follow_tail.value) { keep_reading(); return; }
   if (reader_busy()) { follow_pending = true; arm_settle(); return; }
   const bottom = follow_destination(element);
-  if (Math.abs(element.scrollTop - bottom) > 1) write_scroll(element, bottom);
+  if (Math.abs(element.scrollTop - bottom) > device_pixel()) write_scroll(element, bottom);
 });
 const group_observer = new MutationObserver(() => {
   growth_observer.disconnect();
@@ -4137,7 +4430,7 @@ const can_take_back = (message) => can_branch(message) && !message.relay_room &&
 /** Use the actual latest message and the known request range, not the current search page. */
 const can_retract = (message) => can_take_back(message) && bridge.can_retract_message(message, room.value);
 
-const NO_EDIT = { id: 0, text: "", plan: null, error: "" };
+const NO_EDIT = { id: 0, text: "", plan: null, error: "", restore_files: false };
 const editing = ref(NO_EDIT);
 
 // The member whose stop key was pressed, so only that working card shows the stop in progress.
@@ -4249,18 +4542,19 @@ async function start_edit(message) {
 function cancel_edit() { editing.value = NO_EDIT; }
 /** Rewind to just before the message with the plan read on opening, then send the edited text in its place. */
 async function submit_edit() {
-  const { id, text: edited, plan } = editing.value;
+  const { id, text: edited, plan, restore_files } = editing.value;
   if (!plan || !edited.trim() || is_running("rewind_and_send")) return;
   follow_tail.value = true;
-  if (await act("rewind_and_send", { message_id: id, revision: plan.revision, text: edited.trim() })) cancel_edit();
+  if (await act("rewind_and_send", { message_id: id, revision: plan.revision, text: edited.trim(), restore_files })) cancel_edit();
 }
 /** What the rewind does, in one line: how much it takes back and whose session goes back; members left as they were need no mention. */
-function rewind_summary(plan) {
+function rewind_summary(plan, restore_files) {
   const names = (session) => plan.members.filter((member) => member.session === session).map((member) => bridge.display_name(member.name)).join("、");
   return [t('将回退 {value1} 条记录（含这条），进行中的工作会停止', { value1: plan.messages }),
     names("cut") && t('{value1} 的会话退回到这条消息之前', { value1: names("cut") }),
+    names("fresh") && t('{value1} 的会话会按回退后的记录重新构建', { value1: names("fresh") }),
     names("kept") && t('{value1} 的会话在其自己的窗口中，无法由本机回退', { value1: names("kept") }),
-    t('成员已改动的文件不会撤销')].filter(Boolean).join("；") + "。";
+    !restore_files && t('成员已改动的文件不会撤销')].filter(Boolean).join("；") + "。";
 }
 
 /** Select the shared reply target and focus the library's chat editor. */
@@ -4273,45 +4567,59 @@ let toggle_hold = null;
 /**
  * Pressing a fold control (anything with aria-expanded) changes only what lies below it: the card holding the control
  * keeps its place on screen, so the room grows or shrinks downward. Without this, following the end of the room
- * scrolled to the new bottom and the card above the control moved up instead (user 2026-11-17). The answer's own
+ * scrolled to the new bottom and the card above the control moved up instead (user 2026-11-17). Working notes expand
+ * above their button, which stays under the pointer. The answer's own
  * "展开全文" keeps its own handling (toggle_answer).
  */
 function keep_toggle_place(event) {
-  const control = event.target.closest?.("[aria-expanded]");
+  const control = event.target.closest?.("[aria-expanded]") ?? event.target
+    .closest?.(".channel-working-notes:not(.is-open) .channel-working-latest")
+    ?.querySelector(".channel-working-count[aria-expanded='false']");
   const element = transcript.value;
   if (!control || !element?.contains(control) || control.classList.contains("channel-answer-toggle")) return;
-  const card = control.closest("[data-message-id], .channel-message, .channel-schedule-card") || control;
+  const card = control.closest("[data-message-id], .channel-message, .channel-schedule-card, .channel-working-strip") || control;
   const inline_toggle = control.classList.contains("channel-inline-html-toggle");
-  const anchor = inline_toggle ? control.closest(".channel-message-visual") || control : card;
-  const top = anchor.getBoundingClientRect().top;
+  const working_notes_toggle = control.classList.contains("channel-working-count");
+  const anchor = working_notes_toggle ? control : inline_toggle ? control.closest(".channel-message-visual") || control : card;
+  let top = anchor.getBoundingClientRect().top;
   follow_tail.value = false;
+  glide.stop();
+  release_reader();
   if (inline_toggle) {
-    glide.stop();
-    release_reader();
     // Reserve the missing range before removing the frame. Otherwise the browser can clamp scrollTop in that layout.
     const panel_id = control.getAttribute("aria-controls");
     const panel = panel_id && document.getElementById(panel_id);
-    if (panel) {
-      const removed_height = panel.offsetHeight + parseFloat(getComputedStyle(panel).marginTop);
-      const remaining = element.scrollHeight - element.clientHeight - element.scrollTop;
-      const missing_space = Math.ceil(removed_height - remaining);
+    if (panel && element.scrollTop > 0) {
+      const removed_height = panel.getBoundingClientRect().height + parseFloat(getComputedStyle(panel).marginTop);
+      const missing_space = Math.ceil(removed_height - visual_tail_room(element));
       if (missing_space > 0) set_visual_tail_space(visual_tail_space + missing_space);
     }
   }
   const until = performance.now() + TOGGLE_HOLD_MS;
-  const hold = toggle_hold = { card, inline: inline_toggle };
-  const step = () => {
-    if (toggle_hold !== hold) return;
+  const align = () => {
+    // Layout scroll events can still carry the input timestamp from before the click. Yield to new input at its source.
     if (!anchor.isConnected) { toggle_hold = null; return; }
     const drift = anchor.getBoundingClientRect().top - top;
     if (Math.abs(drift) >= 0.5) {
       const desired = element.scrollTop + drift;
-      if (inline_toggle) {
-        const missing_space = Math.ceil(desired - (element.scrollHeight - element.clientHeight));
+      if (inline_toggle && drift > 0) {
+        const missing_space = Math.ceil(drift - visual_tail_room(element));
         if (missing_space > 0) set_visual_tail_space(visual_tail_space + missing_space);
       }
       write_scroll(element, desired);
+      // Don't chase lost scroll range if later content makes it available again.
+      if (!inline_toggle && Math.abs(element.scrollTop - desired) >= 0.5
+          && (element.scrollTop === 0 || element.scrollTop >= element.scrollHeight - element.clientHeight - 0.5)) {
+        top = anchor.getBoundingClientRect().top;
+      }
     }
+  };
+  // Notes can arrive after the click. Correct their group resize before paint, as well as on the regular hold frames.
+  const hold = toggle_hold = { card, inline: inline_toggle, align_notes: working_notes_toggle ? align : null };
+  const step = () => {
+    if (toggle_hold !== hold) return;
+    align();
+    if (toggle_hold !== hold) return;
     if (performance.now() < until) requestAnimationFrame(step);
     else { toggle_hold = null; track_scroll(); }
   };
@@ -4322,24 +4630,259 @@ function open_message_ref(event) {
   const reference = event.target.closest("[data-message-ref]");
   if (reference) emit("detail", Number(reference.dataset.messageRef));
   const file = event.target.closest("[data-project-file]");
-  if (file) open_project_file(file.dataset.projectFile);
+  if (file && !view.value.share) open_project_file(file.dataset.projectFile, file.hasAttribute("data-local-file-link"));
 }
 
 /** A "引用文件" chip opens its file in the preview: a relative path in the main project directory, a full path in whichever room directory holds it. */
-function open_project_file(path) {
-  const directories = [project_directory.value, ...(room_models.value?.extra_directories || [])];
-  const normal = (value) => value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-  const absolute = /^([a-z]:[\\/]|\/)/i.test(path);
-  const root = absolute ? directories.findIndex((directory) => directory && normal(path).startsWith(`${normal(directory)}/`)) : 0;
+function open_project_file(path, local_link) {
+  const directories = [project_directory.value, ...(room_models.value?.extra_directories || []).map(item => typeof item === "string" ? item : item?.path)].filter(Boolean);
+  const slashes = value => value.replace(/\\/g, "/");
+  const windows = /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(path);
+  const absolute = windows || path.startsWith("/");
+  const compare = value => windows ? value.toLowerCase() : value;
+  const normalized = slashes(path);
+  const roots = directories.map(directory => slashes(directory).replace(/\/+$/, "") + "/");
+  const root = absolute ? roots.findIndex(prefix => compare(normalized).startsWith(compare(prefix))) : project_directory.value ? 0 : -1;
   if (root < 0 || !directories[root]) return void bridge.notify("warning", t("找不到 {value1} 所在的项目目录", { value1: path }));
-  const relative = absolute ? path.slice(directories[root].replace(/[\\/]+$/, "").length + 1).replace(/\\/g, "/") : path;
-  file_preview.open?.(relative, directories[root], root);
+  const relative = absolute ? normalized.slice(roots[root].length) : path;
+  if (local_link && (!relative || relative.endsWith("/"))) return void bridge.notify("warning", t("只能预览普通文件"));
+  file_preview.open?.(relative, directories[root], root, local_link ? { local_link: true } : null);
+}
+
+/** Remove UI-only attachment placeholders from the model prompt. */
+function media_prompt() {
+  return view.value.attachment_drafts.reduce((draft, file) => file.placeholder
+    ? draft.replaceAll(file.placeholder, "") : draft, text.value).trim();
+}
+
+/** Resolve selected composer images through the existing attachment upload lifecycle. */
+async function media_input(mode, files, params, room_id) {
+  const { attachment_roles = {}, custom_size: _custom_size, ...options } = params;
+  if (mode === "image" && files.length) {
+    if (options.output_format === "svg") delete options.output_format;
+    delete options.svg_model;
+    delete options.svg_reasoning_effort;
+  }
+  if (!files.length) return { args: mode === "image" ? { ...options, action: "generate" } : options, draft_ids: [] };
+  const selected = mode === "video" ? files.slice(0, 1) : files;
+  const draft_ids = selected.map(file => file.id);
+  const ids = await bridge.upload_composer_media_inputs(room_id, draft_ids);
+  const inputs = ids.map(attachment_id => ({ attachment_id }));
+  if (mode === "video") return { args: { ...options, input_reference: inputs[0] }, draft_ids };
+  const images = [];
+  const roles = {};
+  selected.forEach(({ id }, index) => {
+    const role = selected.length > 1 ? attachment_roles[id] : null;
+    if (role === "mask" || role === "markup") roles[role] = inputs[index];
+    else images.push(inputs[index]);
+  });
+  return { args: { ...options, action: "edit", images, ...roles }, draft_ids };
+}
+
+/** Submit once and poll short operations. A lost receipt keeps the original request and submission ID. */
+async function generate_media(job, connection, computer, key) {
+  const call = (action, fields) => {
+    if (bridge.snapshot().file_cache_scope !== computer) throw new Error(t("请切回原电脑继续媒体任务。"));
+    return bridge.local_request(action, { ...fields, ...connection });
+  };
+  const query = async () => {
+    try { return await call("media-job", { job_id: job.job_id }); }
+    catch (error) {
+      if ([404, 409].includes(error.status)) mark_media_unconfirmed(job);
+      throw error;
+    }
+  };
+  let state;
+  if (job.job_id) state = await query();
+  else {
+    try { state = await call(`${job.mode}-generate`, job.request); }
+    catch (error) {
+      if ([400, 401, 403, 422, 429].includes(error.status)) job.initial_rejected = true;
+      else if (error.status === 409) mark_media_unconfirmed(job);
+      throw error;
+    }
+  }
+  job.job_id = state.job_id;
+  store_media_job(key, job);
+  while (state.status === "running") {
+    await new Promise(resolve => setTimeout(resolve, MEDIA_POLL_MS));
+    state = await query();
+  }
+  return state;
+}
+
+/** Stop retrying a missing or conflicting task without assuming it was never charged. */
+function mark_media_unconfirmed(job) {
+  job.terminal = true;
+  job.unconfirmed = true;
+}
+
+/** Capture the source and an immutable submission before any potentially billable operation. */
+async function prepare_media_job(mode, room_id, params, images, prompt_text) {
+  const max_pixels = image_settings.value?.limits?.max_pixels ?? DEFAULT_IMAGE_MAX_PIXELS;
+  if (mode === "image" && max_pixels < DEFAULT_IMAGE_MAX_PIXELS && (!params.size || params.size === "auto"))
+    throw new Error(t("此房间的生图像素受限，请在媒体参数中指定尺寸。"));
+  const { args, draft_ids } = await media_input(mode, images, params, room_id);
+  return { mode, draft_ids, request: { ...args, prompt: prompt_text, async: true, submission_id: crypto.randomUUID() } };
+}
+
+/** Retain good uploads when a later upload fails, but wait for the user to publish the partial result. */
+async function collect_media_result(job, connection, computer, key) {
+  const { status, result, error } = await generate_media(job, connection, computer, key);
+  const files = job.mode === "image" ? result?.images : [result?.video];
+  const ids = (files || []).map(file => file?.attachment_id).filter(Boolean);
+  const reason = error || t("媒体生成结果未确认，请勿直接重试");
+  if (status === "failed" || status === "completed") release_media_inputs(job, connection.room_id);
+  if (status === "failed" && !ids.length) {
+    job.terminal = true;
+    store_media_job(key, job);
+  }
+  if (!ids.length || (status !== "completed" && status !== "failed")) throw new Error(reason);
+  job.attachment_ids = ids;
+  job.message_submission_id = `media-${job.request.submission_id}`;
+  job.partial = status === "failed";
+  store_media_job(key, job);
+  if (job.partial) bridge.notify("warning", t("已保留 {count} 张图片。其余图片未能保存：{reason}", { count: ids.length, reason }));
+  return !job.partial;
+}
+
+function release_media_inputs(job, room_id) {
+  if (job.draft_ids?.length) bridge.release_composer_media_inputs(room_id, job.draft_ids);
+  job.draft_ids = [];
+}
+
+/** Reuse the persisted message submission ID, including when the previous post's receipt was lost. */
+async function publish_media_job(job, connection, computer) {
+  const { room_id, token } = connection;
+  if (bridge.snapshot().file_cache_scope !== computer) throw new Error(t("请切回原电脑发布生成结果。"));
+  await bridge.request(`/api/rooms/${encodeURIComponent(room_id)}/messages`, {
+    author: "用户", submitted_by: "用户", kind: "chat", no_wake: true, text: job.request.prompt,
+    attachment_ids: job.attachment_ids, submission_id: job.message_submission_id, ...(job.reply_to ? { reply_to: job.reply_to } : {}),
+  }, token);
+}
+
+/** Journal before either write, and leave the last valid state available after a network failure. */
+async function run_composer_media(job, connection, computer, key) {
+  let persisted = false;
+  try {
+    store_media_job(key, job);
+    persisted = true;
+    if (!job.message_submission_id && !await collect_media_result(job, connection, computer, key)) {
+      composer_media_jobs.value.set(key, { ...job, running: false });
+      return false;
+    }
+    await publish_media_job(job, connection, computer);
+    remove_media_job(key);
+    return true;
+  } catch (error) {
+    if (job.initial_rejected || (!persisted && !job.job_id && !job.message_submission_id && !saved_media_job(key, job.mode))) {
+      release_media_inputs(job, connection.room_id);
+      try { remove_media_job(key); } catch { composer_media_jobs.value.delete(key); }
+    } else {
+      if (job.terminal) {
+        release_media_inputs(job, connection.room_id);
+        if (job.unconfirmed) {
+          try { store_media_job(key, job); } catch (storage_error) { bridge.notify("error", storage_error.message); }
+        }
+      }
+      composer_media_jobs.value.set(key, { ...job, running: false });
+    }
+    bridge.notify("error", error.message);
+    return false;
+  }
+}
+
+/** Generate and publish without blocking other composers or modes. */
+async function send_media() {
+  if (!composer_send_ready.value) return;
+  const key = media_key.value, mode = composer_mode.value, scope = composer_media_scope.value;
+  const room_id = room.value.id, site = view.value.room_site, computer = view.value.file_cache_scope;
+  const token = media_token.value, reply_to = view.value.reply_to;
+  const draft = text.value, prompt_text = media_prompt(), params = media_params.value, files = media_attachments.value;
+  const previous = media_job.value || saved_media_job(key, mode);
+  let job = previous && { ...previous };
+  if (job?.terminal) return;
+  composer_media_jobs.value.set(key, { running: true });
+  try {
+    if (!job) {
+      job = await prepare_media_job(mode, room_id, params, files.filter(file => file.content_type.startsWith("image/")), prompt_text);
+      job.reply_to = reply_to;
+    }
+  } catch (error) {
+    composer_media_jobs.value.delete(key);
+    bridge.notify("error", error.message);
+    return;
+  }
+  if (!await run_composer_media(job, { site, room_id, token }, computer, key)) return;
+  if (composer_media_scope.value !== scope) return;
+  const same_files = files.map(file => file.id).join(",") === view.value.attachment_drafts.map(file => file.id).join(",");
+  const all_used = files.every(file => file.content_type.startsWith("image/")) && (mode === "image" || files.length <= 1);
+  const other_job = composer_media_jobs.value.get(media_key_for(scope, mode === "image" ? "video" : "image"));
+  if (!previous && !other_job?.running && text.value === draft && same_files && all_used && composer_mode.value === mode && media_params.value === params) {
+    if (files.length) bridge.remove_attachment(files.map(file => file.id));
+    text.value = "";
+    if (view.value.reply_to === reply_to && reply_to) void act("cancel_reply");
+  }
+  void act("refresh");
+}
+
+/** Restore each pending mode independently. A saved publication always waits for an explicit send. */
+function restore_composer_media() {
+  if (!media_controls.value || !media_token.value || composer_blocked.value || !room.value?.id) return;
+  const scope = composer_media_scope.value, computer = view.value.file_cache_scope;
+  const connection = { site: view.value.room_site, room_id: room.value.id, token: media_token.value };
+  for (const mode of MEDIA_MODES) {
+    const key = media_key_for(scope, mode);
+    const existing = composer_media_jobs.value.get(key);
+    const job = existing || saved_media_job(key, mode);
+    if (!job) continue;
+    if (!media_draft.value?.mode) set_media_draft({ mode });
+    if (job.running || !job.request) continue;
+    if (job.message_submission_id || job.terminal || !media_connected.value) {
+      if (!existing) composer_media_jobs.value.set(key, job);
+      continue;
+    }
+    composer_media_jobs.value.set(key, { ...job, running: true });
+    void run_composer_media({ ...job }, connection, computer, key).then(posted => {
+      if (posted && composer_media_scope.value === scope) void act("refresh");
+    });
+  }
+}
+
+watch([composer_media_scope, media_token, media_connected, composer_blocked], restore_composer_media, { immediate: true });
+
+/** Stop tracking this draft's media task without touching the room or re-running generation. */
+function discard_composer_media() {
+  const job = media_job.value;
+  if (!job || job.running) return;
+  try {
+    remove_media_job(media_key.value);
+    release_media_inputs(job, room.value.id);
+  } catch (error) { bridge.notify("error", error.message); }
+}
+
+/** Ask before abandoning a request that may already have reached the media provider. */
+function request_discard_media() {
+  const job = media_job.value;
+  if (!job || job.running) return;
+  if (job.request && !job.message_submission_id && (!job.terminal || job.unconfirmed)) {
+    media_discard.value = { key: media_key.value, submission_id: job.request.submission_id };
+    return;
+  }
+  discard_composer_media();
+}
+
+function confirm_discard_media() {
+  const pending = media_discard.value;
+  media_discard.value = null;
+  if (pending?.key === media_key.value && pending.submission_id === media_job.value?.request?.submission_id) discard_composer_media();
 }
 
 /** Send the shared draft through the established idempotent controller. */
 async function send() {
-  if (composer_blocked.value || !has_draft.value) return;
+  if (composer_blocked.value || !composer_send_ready.value) return;
   mention_context.value = null;
+  if (composer_mode.value !== "text") return send_media();
   const draft = text.value;
   const extra = [file_refs_line(), excerpts_markdown(excerpts.value)].filter(Boolean).join("\n\n");
   if (extra) text.value = draft.trim() ? `${draft.trimEnd()}\n\n${extra}` : extra;
@@ -4561,7 +5104,12 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               <p class="channel-message-text channel-stop-note">{{ stop_state(run).note }}</p>
               <details v-if="run.late_answer && can_manage" class="channel-receipt" @toggle="load_late_answer(run.id, $event)">
                 <summary :aria-label="t('查看 {value1} 未采纳的回答', { value1: bridge.display_name(run.member) })">{{ t('未采纳的回答') }}</summary>
-                <div class="channel-message-text channel-late-answer">{{ late_answers.get(run.id)?.text ?? t('正在读取…') }}</div>
+                <div class="channel-message-text channel-late-answer">
+                  <template v-if="late_answers.get(run.id)">{{ late_answers.get(run.id).text }}</template>
+                  <div v-else-if="late_answers.get(run.id) === null" class="flex min-h-[1lh] items-center" role="status" :aria-label="t('正在读取…')">
+                    <USkeleton class="h-3 w-2/3" aria-hidden="true" />
+                  </div>
+                </div>
               </details>
             </template>
             <LiveClock v-if="run?.notes || run?.steps" v-slot="{ note_map }"><ExecutionNotes :count="run.notes || 0" :steps="run.steps || 0" :run-id="run.id" :read-segments="read_run_segments" :notes="note_map.get(run.id)" :load="() => load_notes(run.id)" :preload="(near) => preload_notes(run.id, near)" /></LiveClock>
@@ -4731,7 +5279,11 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             </details>
             <form v-else-if="card.editing" class="channel-edit" :aria-label="t('编辑消息 #{value1}', { value1: message.id })" @submit.prevent="submit_edit">
               <textarea v-model="editing.text" rows="3" :maxlength="bridge.max_message_length" :aria-label="t('编辑后的消息')" @keydown.esc.prevent="cancel_edit" @keydown.enter.ctrl.prevent="submit_edit" @keydown.enter.meta.prevent="submit_edit"></textarea>
-              <p class="channel-edit-note" :class="{ 'is-error': card.editing_error }" role="status">{{ card.editing_error || (card.editing_plan ? rewind_summary(card.editing_plan) : t('正在读取回退范围…')) }}</p>
+              <p class="channel-edit-note" :class="{ 'is-error': card.editing_error }" role="status">{{ card.editing_error || (card.editing_plan ? rewind_summary(card.editing_plan, editing.restore_files) : t('正在读取回退范围…')) }}</p>
+              <label v-if="card.editing_plan?.execution_ids?.length" class="channel-edit-note">
+                <input v-model="editing.restore_files" type="checkbox" :disabled="card.editing_pending">
+                {{ t('同时还原被回退执行修改的文件') }}
+              </label>
               <div class="channel-edit-actions">
                 <UButton :label="t('取消')" size="xs" variant="ghost" color="neutral" @click="cancel_edit" />
                 <UButton type="submit" :label="t('回退并发送')" size="xs" color="primary" :disabled="!card.editing_plan" :loading="card.editing_pending" />
@@ -4832,7 +5384,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
         <div v-if="view_source_filter && !plain_card(message)" class="channel-locate is-outside"><UButton :label="t('在原文中定位')" icon="i-lucide-locate" size="xs" color="neutral" variant="link" @click="locate(message)" /></div>
         <!-- A decision stands between the card that ended the round and the next speaker. -->
         <ScheduleCard v-if="routing_messages.has(message.id) && !scheduler_decisions.get(message.id)?.length" icon="i-lucide-zap" skipped :label="t('智能调度分析中')" :expandable="false">
-          <template #text><WorkingText :text="t('智能调度：正在分析')" :seed="t('智能调度')" dots /></template>
+          <template #text><LoadingOrb state="searching" :size="20" inline :label="t('智能调度：正在分析')" /></template>
         </ScheduleCard>
         <SchedulerDecision v-for="decision in scheduler_decisions.get(message.id) || []" :key="`decision-${decision.id}`" :decision="decision" :free="free" />
         </template>
@@ -4885,7 +5437,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
           </template>
         </UChatMessage>
         <ScheduleCard v-if="index === 0 && sending_routes" icon="i-lucide-zap" skipped :label="t('智能调度分析中')" :expandable="false">
-          <template #text><WorkingText :text="t('智能调度：正在分析')" :seed="t('智能调度')" dots /></template>
+          <template #text><LoadingOrb state="searching" :size="20" inline :label="t('智能调度：正在分析')" /></template>
         </ScheduleCard>
       </motion.div>
       <div v-if="(topic_anchor === 'end' || end_anchor === 'end') && !view_query && !view_source_filter" class="channel-message-group">
@@ -4896,6 +5448,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       <div v-else-if="view.messages_failure && !transcript_messages.length" class="channel-empty" role="status"><p>{{ view.messages_failure }}</p><UButton :label="t('重新读取消息')" icon="i-lucide-refresh-cw" color="neutral" variant="soft" @click="act('refresh')" /></div>
       <div v-else-if="is_moss && !view_query && !view_source_filter && !view.messages_loading && !transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length" class="channel-empty is-moss"><img class="moss-avatar" :class="`is-${moss_picture.state}`" :src="moss_picture.src" :title="moss_picture.title" alt="" /><template v-if="is_private_window"><h2>{{ t("这是你给 MOSS 的私信") }}</h2><p>{{ t("你在各聊天渠道里发给 MOSS 的私信都汇到这里，它和主理人的对话、记忆互不相通；之前渠道里的私信记录留在主理人里。安装、部署和配置请到主理人。") }}</p></template><template v-else><h2>{{ t("我是 MOSS，有什么可以帮你？") }}</h2><p>{{ t("问我各房间现在怎么样、有什么等你处理；平台的安装、部署和配置也可以交给我。") }}</p></template></div>
       <div v-else-if="!transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length" class="channel-empty"><UIcon :name="view_query || view_source_filter ? 'i-lucide-search' : 'i-lucide-hash'" /><h2>{{ view_query || view_source_filter ? t('没有找到消息') : room.title }}</h2><p>{{ view_query || view_source_filter ? t('试试其他关键词，或清除筛选。') : bridge.empty_discussion_message(room) }}</p></div>
+      <div ref="transcript_end" aria-hidden="true" style="overflow-anchor: none" />
     </div>
     <!-- Back from the background: the opening load covers the old cards until the room is read again (state.resuming). -->
     <div v-if="view.resuming" class="channel-resume-loading" role="status" :aria-label="t('正在读取消息')"><div class="channel-message-group channel-loading-skeleton grid gap-6 py-6"><div v-for="row in 3" :key="row" class="grid gap-3"><USkeleton class="h-5 w-28" /><USkeleton class="h-4 w-full" /><USkeleton class="h-4 w-2/3" /></div></div></div>
@@ -4924,7 +5477,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       </UChatPrompt>
       <!-- The same (empty) note line as the other MOSS windows' box, so the box sits at the same height in every window (§12.2). -->
       <div v-if="is_group_window" class="channel-composer-note" aria-hidden="true"></div>
-    </div><div v-else class="channel-composer-column" @dragover="bridge.drop_attachments" @dragleave="bridge.drop_attachments" @drop="bridge.drop_attachments" @paste="bridge.paste_attachments" @pointerdown="track_token_tap($event, view.attachment_drafts)" @focusin="snap_caret($event, view.attachment_drafts)" @focusout="cancel_token_tap" @keydown.capture="mention_keydown($event); attachment_shortcut($event); step_over_token($event, view.attachment_drafts)" @beforeinput="guard_token_edit($event, view.attachment_drafts)" @input.capture="hold_transcript" @input="release_transcript(); update_mention($event); drop_unreferenced($event)" @click="snap_caret($event, view.attachment_drafts); update_mention($event)" @keyup="snap_caret($event, view.attachment_drafts); update_mention($event)" @select="update_mention" @compositionstart="cancel_token_tap(); mention_composition($event)" @compositionupdate="mention_composition" @compositionend="mention_composition" @scroll.capture="sync_mirror">
+    </div><div v-else class="channel-composer-column" :class="{ 'has-composer-rail': media_controls }" @dragover="bridge.drop_attachments" @dragleave="bridge.drop_attachments" @drop="bridge.drop_attachments" @paste="bridge.paste_attachments" @pointerdown="track_token_tap($event, view.attachment_drafts)" @focusin="snap_caret($event, view.attachment_drafts)" @focusout="cancel_token_tap" @keydown.capture="mention_keydown($event); attachment_shortcut($event); step_over_token($event, view.attachment_drafts)" @beforeinput="guard_token_edit($event, view.attachment_drafts)" @input.capture="hold_transcript" @input="release_transcript(); update_mention($event); drop_unreferenced($event)" @click="snap_caret($event, view.attachment_drafts); update_mention($event)" @keyup="snap_caret($event, view.attachment_drafts); update_mention($event)" @select="update_mention" @compositionstart="cancel_token_tap(); mention_composition($event)" @compositionupdate="mention_composition" @compositionend="mention_composition" @scroll.capture="sync_mirror">
       <UPopover :open="mention_open" :reference="mention_anchor" :content="{ side: 'top', align: 'start', sideOffset: 8, onOpenAutoFocus: keep_mention_focus, onCloseAutoFocus: keep_mention_focus }" :ui="{ content: 'channel-select-menu channel-mention-menu' }" @update:open="!$event && (mention_context = null)">
         <template #content>
           <div class="channel-mention-heading"><span>{{ mention_heading }}</span><small>{{ t('↑↓ 选择 · Enter 确认') }}</small></div>
@@ -4962,9 +5515,9 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               </template>
             </button>
             </template>
-            <p v-if="member_skills_loading" class="channel-mention-empty">{{ t('正在读取本机技能…') }}</p>
+            <p v-if="member_skills_loading" class="channel-mention-empty flex items-center gap-2" role="status"><UIcon name="i-lucide-loader-circle" class="size-3 shrink-0 animate-spin" aria-hidden="true" />{{ t('正在读取本机技能…') }}</p>
             <p v-else-if="skill_member && !mention_options.length" class="channel-mention-empty">{{ member_skills_empty }}</p>
-            <p v-else-if="mention_files_loading" class="channel-mention-empty">{{ t('正在读取项目目录…') }}</p>
+            <p v-else-if="mention_files_loading" class="channel-mention-empty flex items-center gap-2" role="status"><UIcon name="i-lucide-loader-circle" class="size-3 shrink-0 animate-spin" aria-hidden="true" />{{ t('正在读取项目目录…') }}</p>
             <p v-else-if="!mention_options.length" class="channel-mention-empty">{{ mention_context?.command ? t('没有匹配的工作流或技能') : project_directory ? t('没有匹配的成员或文件') : t('没有匹配的成员') }}</p>
           </div>
         </template>
@@ -4974,9 +5527,19 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       <!-- The queue tray stays tucked behind the box's top edge, not in the float above: detached, it read as a
            second box over the messages (user #15911). -->
       <QueuedMessages v-if="room.free?.queued_messages" :queue="room.free.queued_messages" :room-id="room.id" />
-      <UChatPrompt ref="prompt" v-model="text" :submit-on-enter="ENTER_SENDS" :enterkeyhint="ENTER_SENDS ? 'send' : 'enter'" :autofocus="false" :rows="1" :maxrows="EDITOR_MAX_ROWS" :placeholder="relay_waits_owner ? t('接力在等你回答问题卡…') : is_group_window ? t('给 MOSS 发指令（默认不发群）') : is_moss ? t('给 MOSS 发消息') : t('发消息到 # {value1}', { value1: room.title })" :aria-label="t('留言正文')" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" :aria-expanded="!!mention_context" :aria-controls="mention_context ? 'channel-mention-list' : undefined" :aria-activedescendant="mention_context && mention_active ? `channel-mention-${mention_options.indexOf(mention_active)}` : undefined" variant="outline" color="neutral" class="channel-composer" :class="{ 'has-mentions': mention_mirror }" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }" @submit="send">
+      <div class="composer-card-anchor">
+        <ComposerModeSwitch v-if="media_controls" variant="rail" class="composer-media-rail" :model-value="composer_mode" :image-ready="image_ready" :image-hint="image_hint" :image-status="media_mode_status('image')" :video-ready="video_ready" :video-hint="video_hint" :video-status="media_mode_status('video')" @update:model-value="select_composer_mode" />
+        <UChatPrompt ref="prompt" v-model="text" :submit-on-enter="ENTER_SENDS" :enterkeyhint="ENTER_SENDS ? 'send' : 'enter'" :autofocus="false" :rows="1" :maxrows="EDITOR_MAX_ROWS" :placeholder="composer_placeholder" :aria-label="t('留言正文')" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" :aria-expanded="!!mention_context" :aria-controls="mention_context ? 'channel-mention-list' : undefined" :aria-activedescendant="mention_context && mention_active ? `channel-mention-${mention_options.indexOf(mention_active)}` : undefined" variant="outline" color="neutral" class="channel-composer" :class="{ 'has-mentions': mention_mirror, 'is-media-mode': composer_mode !== 'text' }" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }" @submit="send">
         <template #header>
+          <div v-if="composer_mode !== 'text' && !media_job?.running && (media_job?.message_submission_id || media_job?.terminal || media_job?.request)" class="channel-reply-draft composer-media-job" :class="{ 'is-error': media_job?.terminal }" role="status">
+            <UIcon :name="media_job?.terminal ? 'i-lucide-circle-alert' : media_job?.message_submission_id ? 'i-lucide-images' : 'i-lucide-rotate-cw'" />
+            <span>{{ media_job?.message_submission_id ? t('{count} 个已生成附件待发布', { count: media_job.attachment_ids.length }) : media_job?.terminal ? t('媒体任务失败') : t('上次媒体任务尚未完成，可继续查询结果') }}</span>
+            <UButton v-if="!media_job?.terminal && composer_send_ready" type="button" size="xs" color="primary" variant="soft" :label="media_send_label" @click="send" />
+            <UButton type="button" size="xs" color="neutral" variant="ghost" :label="t('放弃媒体任务')" @click="request_discard_media" />
+          </div>
           <div v-if="view.attachment_drafts.length || file_refs.length || excerpts.length" class="attachment-drafts">
+            <UButton v-if="excerpt_recipient" type="button" size="xs" variant="soft" color="neutral"
+              :label="t('点名 {member}', { member: bridge.display_name(excerpt_recipient) })" @click="mention_excerpt_recipient" />
             <UPopover v-if="excerpts.length" v-model:open="excerpt_list_open" :content="{ side: 'top', align: 'start' }" @update:open="editing_excerpt = 0">
               <div class="excerpt-chip" role="button" tabindex="0" :data-stack="excerpts.length > 1 ? Math.min(excerpts.length, 3) : undefined" :title="t('查看注释、修改批注')">
                 <UIcon name="i-lucide-message-square-quote" /><span>{{ t('{value1} 条注释', { value1: excerpts.length }) }}</span>
@@ -5041,18 +5604,31 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
           </template>
           <template v-else>
             <label class="channel-attach-button"><UIcon name="i-lucide-paperclip" class="size-4" aria-hidden="true" /><input type="file" multiple class="channel-attach-input" :aria-label="t('添加附件')" :title="t('图片、PDF 或其他文件 · 每个最多 {limit} MiB', { limit: view.attachment_limit_mib })" @click="open_attachment_picker" @change="pick_attachments"></label>
+            <ComposerModeSwitch v-if="media_controls" variant="mobile" :model-value="composer_mode" :image-ready="image_ready" :image-hint="image_hint" :image-status="media_mode_status('image')" :video-ready="video_ready" :video-hint="video_hint" :video-status="media_mode_status('video')" @update:model-value="select_composer_mode" />
+            <span v-if="media_controls && composer_mode !== 'text'" class="composer-footer-divider" aria-hidden="true" />
+            <ComposerMediaBar v-if="media_controls && composer_mode !== 'text'" :key="media_key" :mode="composer_mode" :params="media_params"
+              :image-settings="image_settings" :video-settings="video_settings" :attachments="media_attachments"
+              :disabled="composer_mode === 'image' ? !image_ready : !video_ready" :generating="Boolean(media_job?.running)"
+              @update:params="set_media_draft({ [composer_mode]: $event })" @open-settings="act('tab', 'overview')" />
             <!-- Phones only (the note line under the box carries it on wider screens): the account rings beside the clip (#16430, #16432). -->
             <span class="channel-quota-ring"><AccountQuotas ring /></span>
             <UTooltip v-if="speech_ready" :text="broadcast.on.value ? t('关闭语音播报') : t('语音播报：新回复自动朗读摘要')"><UButton type="button" icon="i-lucide-radio" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-broadcast-button" :class="{ 'is-on': broadcast.on.value }" :aria-pressed="broadcast.on.value" :aria-label="broadcast.on.value ? t('关闭语音播报') : t('开启语音播报')" @click="broadcast.toggle()" /></UTooltip>
             <UTooltip v-if="voice_input_ready" :text="ENTER_SENDS ? t('语音输入 · 也可按住空格说话') : t('按住说话，或轻点开始')"><UButton type="button" icon="i-lucide-mic" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-voice-mic" :aria-label="t('语音输入')" @pointerdown="voice_press.pointerdown" @click="voice_press.click" @contextmenu.prevent /></UTooltip>
-            <UButton type="button" icon="i-lucide-arrow-up" color="neutral" size="sm" class="channel-primary-button channel-round-button channel-send" :aria-label="t('发送')" :title="ENTER_SENDS ? t('发送 Enter · 换行 Shift + Enter') : t('发送')" :disabled="!has_draft" @click="send" />
+            <UButton type="button" :icon="composer_mode === 'text' ? 'i-lucide-arrow-up' : media_job?.message_submission_id ? 'i-lucide-check' : media_job?.request ? 'i-lucide-rotate-cw' : 'i-lucide-sparkles'" color="neutral" size="sm" class="channel-primary-button channel-round-button channel-send"
+              :aria-label="composer_mode === 'text' ? t('发送') : media_send_label"
+              :title="composer_mode === 'text' ? (ENTER_SENDS ? t('发送 Enter · 换行 Shift + Enter') : t('发送')) : media_send_label"
+              :loading="Boolean(media_job?.running)" :disabled="!composer_send_ready" @click="send" />
           </template>
         </template>
       </UChatPrompt>
+      </div>
       <!-- Two ends (#15846, #15859): left, whom this message goes to, giving way first; right, the pinned account limits,
            never cut. The keys moved to the send button's tooltip; the length shows only near the limit. -->
       <div class="channel-composer-note"><span :title="recipient_hint || undefined">{{ recipient_hint }}</span><span v-if="near_length_limit" class="channel-draft-length is-near-limit">{{ text_length }} / {{ bridge.max_message_length }}</span><span class="channel-composer-quota"><AccountQuotas pill /></span></div>
     </div></div>
+    <ConfirmDialog :open="Boolean(media_discard)" :title="t('放弃媒体任务')" :confirm-label="t('放弃媒体任务')" danger
+      :description="t('这次生成的结果还未确认，可能已计费。放弃只会清除本页的任务记录，不会取消生成，也不会退款。重新生成可能再次计费。')"
+      @update:open="!$event && (media_discard = null)" @confirm="confirm_discard_media" />
   </section>
 </template>
 
@@ -5062,6 +5638,53 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
    than the window's (2026-11-28: at the far right it looked stray); it stays put whatever the pills beside it show. */
 .channel-latest-anchor { grid-area: 2 / 2 / 3 / 3; align-self: end; justify-self: center; z-index: 4; display: flex; justify-content: flex-end; width: 100%; max-width: var(--channel-reading-width); padding: 0 max(16px, calc(var(--message-inset-end, 16px) - var(--message-action-gap, 0px) - var(--message-action-width, 0px) / 2 - 16px)) 12px 16px; pointer-events: none; }
 .channel-latest-anchor > * { pointer-events: auto; }
+.composer-card-anchor {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+}
+.channel-composer.is-media-mode {
+  border-color: color-mix(in srgb, var(--channel-accent) 34%, var(--channel-edge-panel, var(--ui-border))) !important;
+}
+@media (min-width: 701px) {
+  .channel-composer-dock > .channel-composer-column.has-composer-rail {
+    --composer-rail-width: 40px;
+    --composer-rail-gap: 8px;
+    padding-inline-start: max(16px, calc(16px + var(--composer-rail-width) + var(--composer-rail-gap) - max(0px, (100% - var(--channel-reading-width)) / 2)));
+  }
+  .composer-media-rail {
+    position: absolute;
+    inset-inline-end: calc(100% + var(--composer-rail-gap, 8px));
+    bottom: 0;
+  }
+}
+.composer-footer-divider {
+  width: 1px;
+  height: 14px;
+  margin-inline: 2px;
+  background: var(--ui-border);
+  opacity: .75;
+  flex-shrink: 0;
+}
+.composer-media-job > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.composer-media-job.is-error {
+  color: var(--ui-error);
+  background: color-mix(in srgb, var(--ui-error) 10%, var(--ui-bg));
+}
+@media (max-width: 700px) {
+  .composer-media-rail {
+    display: none;
+  }
+  .composer-footer-divider {
+    display: none;
+  }
+}
 /* A bright arrow so the key does not read as disabled, lifted clear of the quota line above the composer. */
 .channel-latest-anchor { padding-bottom: 16px; }
 .channel-latest-anchor :deep(.channel-latest-button) { color: var(--ui-text-highlighted); }

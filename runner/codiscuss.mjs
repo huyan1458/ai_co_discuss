@@ -211,6 +211,8 @@ async function main(args = process.argv.slice(2)) {
   const [command] = args;
   if (['--help', '-h', 'help'].includes(command)) return process.stdout.write(HELP + '\n  ' + t('analytics  查看全房间协作统计') + '\n  ' + t('steward  查看、配置或请求MOSS') + '\n  ' + t('search  搜索单个或全部房间') + '\n');
   const access = bound_access_guard(args);
+  if (access && command === 'admin' && args[1] === 'media')
+    throw new Error(t('房间成员凭据不能管理本机媒体服务'));
   await moss_window_guard(args);
   if (command === 'service') return service_cli(args.slice(1));
   if (command === 'launch' && access?.transport === 'external' && access.file_scope) {

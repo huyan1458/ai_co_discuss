@@ -8,16 +8,18 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { adapter_profile, API_PROVIDERS, quota_account } from './adapters/profiles.mjs';
-import { account_quota, adapter_of, BRANCHABLE_ADAPTERS, lockdown_support, branch_session, capabilities_of, chosen_settings, cleanup_room, deliver_task, delivery_receipt, preflight_stoppable, reads_quota, recover_turn, session_exists, session_settings, session_usage, stored_delivery, takes_images } from './adapters/index.mjs';
+import { adapter_profile, API_PROVIDERS, host_model_rules, quota_account } from './adapters/profiles.mjs';
+import { account_quota, adapter_of, BRANCHABLE_ADAPTERS, lockdown_support, branch_session, capabilities_of, chosen_settings, cleanup_room, deliver_task, delivery_model_identity, delivery_receipt, preflight_stoppable, readonly_artifact_directories, reads_quota, recover_turn, session_exists, session_settings, session_usage, software_defaults_stamp, stored_delivery, takes_images } from './adapters/index.mjs';
 import { api as raw_api, overlapping_directories, read_rule, room_draft_key } from './discussion_runner.mjs';
 import { SegmentLog } from './execution_progress.mjs';
 import { capture_base, file_diffs } from './file_diff.mjs';
-import { correctable_refusals, free_task_text, HOST_STRATEGY_HEADING, HOST_STRATEGY_REVOKED, MAX_REFUSAL_RETRIES, PROMPTS_REPLACED, PROMPTS_REVOKED, refusal_retry_prompt, restart_resume_prompt, runs_commands, system_text, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
+import { cleanup_room_checkpoints, commit_execution_checkpoint, observe_checkpoint_write, prepare_checkpoint_base, restore_rewound_checkpoints } from './file_checkpoint.mjs';
+import { CODEX_IMAGE_PRESET, correctable_refusals, free_task_text, HOST_MODEL_RULE_HEADING, HOST_MODEL_RULE_REPLACED, HOST_MODEL_RULE_REVOKED, HOST_STRATEGY_HEADING, HOST_STRATEGY_REVOKED, MAX_REFUSAL_RETRIES, PROMPTS_REPLACED, PROMPTS_REVOKED, refusal_retry_prompt, restart_resume_prompt, runs_commands, system_text, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
 import { host_skill_digest } from './discussion_skills.mjs';
 import { entry_access, owner_key_file, site_fetch } from './entry_client.mjs';
 import { ATTACHMENT_MAX_BYTES, CACHE_HEARTBEAT_MS, create_cache_lease, download_cached_attachment, drop_cache_lease, touch_cache_lease } from './attachment_cache.mjs';
 import { atomic_json } from './files.mjs';
+import { cached_model_default, MODEL_CACHE_MS, model_catalog_reader, unknown_model } from './model_catalog.mjs';
 import { t, with_channel_locale } from './i18n.mjs';
 import { image_settings } from './image_service.mjs';
 import { outside_directory, project_html_kind, read_only_enforced, room_directories, room_directory_entries } from './project_files.mjs';
@@ -29,10 +31,18 @@ import { GOAL_CONFIDENCE, GOAL_PROMPT_VERSION, decide_goal_wake, decide_sequence
 import { room_text, room_payload } from './room_text.mjs';
 import { question_notice } from './question_weixin.mjs';
 import { guest_protection, guest_state_of, HOST_ACTION_ITEMS, host_allowed, host_permissions } from './host_permissions.mjs';
-import { steward_memory_path, steward_task_catalog, steward_task_permissions, steward_task_proactive, steward_task_skills } from './steward.mjs';
+import { steward_memory_path, steward_system_prompt, steward_task_catalog, steward_task_permissions, steward_task_proactive, steward_task_skills } from './steward.mjs';
 import { moss_private_channel_task, refresh_moss_private_routes } from './channels.mjs';
 import { moss_group_enabled, moss_task_settings, moss_window_habits, moss_window_key, moss_window_prompt, moss_windows } from './moss_windows.mjs';
-const api = (config, path, payload, ...options) => raw_api(config, path, room_payload(payload), ...options);
+const room_snapshot_epochs = new WeakMap();
+const api = (config, path, payload, ...options) => {
+  const epoch = room_snapshot_epochs.get(config);
+  const invalidates = epoch && payload !== undefined
+    && !(/^\/executions\/\d+$/.test(path) && ['renew', 'segments'].includes(payload?.action));
+  if (!invalidates) return raw_api(config, path, room_payload(payload), ...options);
+  epoch.value++;
+  return raw_api(config, path, room_payload(payload), ...options).finally(() => { epoch.value++; });
+};
 
 const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const RENEW_MS = 30_000;
@@ -343,8 +353,54 @@ function managed_read_support(profile) {
 
 /** A changed path in an extra directory, reported in full so it cannot be mistaken for one in the main directory. */
 function extra_snapshot(directory) {
-  const before = workspace_snapshot(directory);
-  return { directory, before, base: capture_base(directory, before) };
+  return workspace_baseline(directory, true);
+}
+
+const FILE_REWIND_STOP_GRACE_MS = 10_000;
+const FILE_REWIND_DETAIL_LIMIT = 100;
+
+function workspace_baseline(directory, writable, checkpoint = false) {
+  const before = writable ? workspace_snapshot(directory) : null;
+  let checkpoint_base;
+  if (directory && writable && checkpoint) {
+    try { checkpoint_base = prepare_checkpoint_base(directory); } catch { /* No safe baseline for this root. */ }
+  }
+  return { directory, before, base: capture_base(directory, before), checkpoint_base,
+    ...(checkpoint_base ? { checkpoint_observed: new Map() } : {}) };
+}
+
+/** Use only explicitly attributed paths, including in a non-Git project. Assign nested roots once. */
+function checkpoint_roots(snapshot, claimed = snapshot.edited) {
+  const roots = [snapshot, ...(snapshot.extras || [])].filter(tree => tree.checkpoint_base);
+  const workdir = snapshot.directory || roots[0]?.directory;
+  if (!claimed || !workdir) return [];
+  const paths = [...claimed].map(path => resolve(workdir, path));
+  return roots.sort((a, b) => b.checkpoint_base.root.length - a.checkpoint_base.root.length).map(tree => {
+    const base = tree.checkpoint_base, edited = [];
+    for (const [index, path] of paths.entries()) {
+      if (!path) continue;
+      const name = relative(base.root, path);
+      if (!name || name === '..' || name.startsWith('..' + sep) || isAbsolute(name)) continue;
+      edited.push(name.split(sep).join('/'));
+      paths[index] = null;
+    }
+    return { base, edited, observed: tree.checkpoint_observed };
+  });
+}
+
+/** Retain counts and a bounded sample, never the host's project roots. */
+function public_file_rewind(result) {
+  const details = { counts: {} };
+  for (const [kind, items] of Object.entries(result)) {
+    details.counts[kind] = items.length;
+    details[kind] = items.filter(item => !item.path || (item.path.length <= 512 && !/[\x00-\x1f\\:]/.test(item.path)))
+      .slice(0, FILE_REWIND_DETAIL_LIMIT).map(({ execution_id, path, reason }) => ({ execution_id, path, reason }));
+  }
+  return details;
+}
+
+function skipped_file_rewind(ids, reason) {
+  return { restored: [], skipped_modified: [], skipped_untracked: ids.map(execution_id => ({ execution_id, reason })) };
 }
 
 function extra_change(directory, path) {
@@ -602,6 +658,7 @@ function task_window(config, requests) {
 /** Project only the fields a room host needs for choosing a member. */
 function task_room_roster(config, room, protection, runtime) {
   const by_id = new Map((room?.free?.members || []).map(item => [item.id, item]));
+  const catalog = model_catalog_reader(config.api_home);
   return (room?.members || []).filter(item => item.status !== 'removed').map(item => {
     const { id, name, label, role, status, access } = item;
     const profile = access === 'runner' ? config.participants[name] : null;
@@ -613,11 +670,15 @@ function task_room_roster(config, room, protection, runtime) {
     const project_access = !profile ? null : !project || protection === 'conservative' ? 'read'
       : own ? 'own' : profile.project_access || config.project_access || 'read';
     const { held_until = 0, quota_until = 0 } = by_id.get(id) || {};
-    const { model_pending, actual_model, actual_effort } = runtime?.get(name) || {};
+    const { model_pending, actual_model, actual_effort, actual_service_tier } = runtime?.get(name) || {};
+    const speed = profile && facts?.service_tiers?.length;
     return { id, name, label, role, status, adapter, access,
       model: card_model ? profile.model || '' : '', effort: card_model && facts.efforts ? profile.effort || '' : '',
       project_access, held_until, quota_until,
+      ...(unknown_model(config.api_home, profile, catalog)
+        ? { model_unavailable: true } : {}),
       ...(profile && actual_model ? { actual_model } : {}), ...(profile && actual_effort ? { actual_effort } : {}),
+      ...(speed ? { service_tier: profile.service_tier || '', ...(actual_service_tier ? { actual_service_tier } : {}) } : {}),
       ...(card_model && model_pending ? { model_pending } : {}),
       ...(project_access === 'own' ? { own_project: true } : {}),
       ...(project && outside_directory(config, profile) ? { outside_directory: true,
@@ -625,10 +686,32 @@ function task_room_roster(config, room, protection, runtime) {
   });
 }
 
+/** Describe the enabled image paths without disclosing provider settings or granting host actions. */
+function task_image(config, member, room_members, protection, cli) {
+  if (!config.image_generation) return null;
+  const mode = ['codex', 'both'].includes(config.image_mode) ? config.image_mode : 'api';
+  const image = mode === 'codex' ? null : image_settings(config.api_home);
+  const api = image?.configured
+    ? { model: image.model, catalog: image.catalog, limits: image.limits, command: `${cli} launch image --file REQUEST.json` } : null;
+  const { name: preset, label } = CODEX_IMAGE_PRESET;
+  const subscription = mode === 'api' ? null : {
+    preset, label,
+    specialist_members: room_members.filter(item => {
+      const profile = config.participants[item.name];
+      const suffix = item.name.startsWith(preset) && item.name.slice(preset.length);
+      return item.status === 'active' && capabilities_of(profile?.adapter).native_image_gen
+        && (item.name === preset || /^\d+$/.test(suffix) || item.label === label);
+    }).map(item => item.label || item.name),
+    can_invite: member.role === 'host' && !protection && host_allowed(config, HOST_ACTION_ITEMS.invite),
+  };
+  if (!api && !subscription) return null;
+  return { mode, ...(api ? { model: api.model, command: api.command, api } : {}), ...(subscription ? { subscription } : {}) };
+}
+
 export function free_task_files(config, member, execution, binding, { session = null, suggestions = [], reviews = [], stopped = [], process_access = true,
   workflow = null, room_members = [], goal = null, attachments = [], room = null, model_change = null, request_texts = [], linked_rooms = null,
   prompt_record = null, prompt_layers = {}, host_strategy = room?.host_strategy || '', host_strategy_record = null, protection = '', attachment_cache_lease = undefined,
-  steward_continuation = false, roster_runtime = null } = {}) {
+  steward_continuation = false, roster_runtime = null, host_rule_text, editable_text, retained_prompt_hash, model_observation } = {}) {
   if (config.steward || config.steward_private || config.moss_window) member = { ...member, role: 'member' };
   const id = `free-${execution.id}`;
   const draft_directory = member_drafts(config, member.name);
@@ -665,15 +748,17 @@ export function free_task_files(config, member, execution, binding, { session = 
   const bound_access = process_access && !inbox && Boolean(adapter?.capabilities.access_env);
   const steward_window = config.moss_window ? 'group' : config.steward_private ? 'private' : config.steward ? 'main' : '';
   const readonly_knowledge = read_only_knowledge(config, knowledge_directory);
+  const cli = process.platform === 'win32' ? adapter?.windows_command || 'codiscuss.cmd' : 'codiscuss';
+  const image = task_image(config, member, room_members, protection, cli);
   atomic_json(access_path, { ...entry_access(), site: config.site, room: config.room, member: member.name, token: config.members[member.name].token,
     ...(config.steward ? { steward: true } : {}),
     ...(config.steward_private ? { window: 'private' } : config.moss_window ? { window: 'group' } : {}),
     session_id: binding.session_id || '', execution_id: execution.id, attachment_cache_lease,
     attachment_directory: join(member_directory, `dl-${execution.id}`),
     ...file_scope(config, profile, { member_directory, draft_directory, access_path, readonly_knowledge,
+      image_artifacts: Boolean(image?.subscription) && !config.moss_window,
       workflow_directory: workflow && !workflow.error ? workflow.directory : '',
       knowledge_directory: readonly_knowledge ? '' : knowledge_directory, extra_directories: readable_directories }) });
-  const cli = process.platform === 'win32' ? adapter?.windows_command || 'codiscuss.cmd' : 'codiscuss';
   attachments = attachments.map(item => {
     if (item.path || !/^[a-f0-9]{32}$/.test(item.id)) return item;
     return { ...item,
@@ -694,7 +779,7 @@ export function free_task_files(config, member, execution, binding, { session = 
   }
   const discussion_request = requests.find(item => item.session_request_id && ['discuss', 'discuss_host'].includes(item.purpose)) || null;
   const direct_question = Boolean(session?.status === 'active' && requests.some(item => item.purpose === 'ask'));
-  const task_text = free_task_text({ name: member.label || member.name, role: member.role, discussion: direct_question,
+  const task_text = free_task_text({ name: member.label || member.name, role: member.role, discussion: direct_question, localize: t,
     discussion_request, profile, cli,
     room: config.room, messages, read_after: execution.read_until, execution_id: execution.id, task_path,
     access_file: bound_access ? '' : access_path, read_rule: read_rule(profile.adapter), inbox, extra_directories, attachments, requests, workflow: Boolean(host_workflow),
@@ -748,7 +833,6 @@ export function free_task_files(config, member, execution, binding, { session = 
     ...(goal.status === 'paused' && goal.quota_paused_by ? { pause_note: `Goal #${goal.id} 因前任主持人 ${goal.quota_paused_by} 额度用尽而暂停；有主持人完整权限时可用 host-control goal --do resume 恢复，否则请用户恢复` } : {}) } : null;
   const skills_directory = join(config.project, '.agents', 'skills');
   const workflow_field = host_workflow ? workflow_task_field(host_workflow, room_members, config.participants) : null;
-  const image = config.image_generation && image_settings(config.api_home).configured ? image_settings(config.api_home) : null;
   // Relay, question and image rules are read only when the task carries them, keeping the everyday path short.
   if (image || requests.some(item => item.sequence || item.question || item.question_needed)) skills.push('discuss-participant/references/situations.md');
   const named = member.role === 'host' ? named_workflows(request_texts, { sub_workflows: host_workflow?.sub_workflows.map(sub => sub.id) || [],
@@ -765,7 +849,7 @@ export function free_task_files(config, member, execution, binding, { session = 
     if (reviews.length) skills.push('discuss-host/references/dev-flow.md');
   }
   const catalog = steward_window ? steward_task_catalog(config, steward_window, group_key) : [];
-  const selected_skills = config.moss_window ? [] : steward_window ? steward_task_skills(config, request_texts, catalog, steward_window) : skills.map(file => join(skills_directory, file));
+  const selected_skills = config.moss_window ? [] : steward_window ? steward_task_skills(config, request_texts, catalog) : skills.map(file => join(skills_directory, file));
   atomic_json(task_path, { site: config.site, room: config.room, mode: 'free', member: member.name,
     ...(window ? { window } : {}),
     ...(member.role === 'host' ? { room_roster: task_room_roster(config, room, protection, roster_runtime) } : {}),
@@ -790,6 +874,7 @@ export function free_task_files(config, member, execution, binding, { session = 
     ...(execution.mentions?.length ? { mentions: execution.mentions } : {}),
     // The host's view of lines the owner opened by naming members directly: who works on which message, so it keeps clear of them.
     ...(execution.branches?.length ? { branches: execution.branches } : {}),
+    ...(member.role === 'host' && execution.conflicts?.length ? { workspace_conflicts: execution.conflicts } : {}),
     ...(named ? { named_workflows: named } : {}),
     ...(stopped.length ? { stopped_executions: stopped } : {}),
     role: member.role || 'member',
@@ -805,8 +890,7 @@ export function free_task_files(config, member, execution, binding, { session = 
     // The workflow's SKILL.md is not a skill read on every task: the host opens it when a request fits its description.
     ...(workflow_field ? { workflow: { ...workflow_field, skill_path: host_workflow.skill_path } } : {}),
     ...(member.role === 'host' && config.host_workflows ? { host_workflows: true, host_permissions: host_permissions(config).items } : {}),
-    // Present only while the owner has drawing on and this computer has an image service.
-    ...(image ? { image: { model: image.model, command: `${cli} launch image --file REQUEST.json` } } : {}),
+    ...(image ? { image } : {}),
     cli, subcommands: config.moss_window ? ['room view', 'message list', 'message view', 'message post', 'question', ...GROUP_EXTRA_COMMANDS]
       : config.steward || config.steward_private ? [...TASK_SUBCOMMANDS, 'channel send', 'room dispatches', 'launch host-control create-room', 'launch host-control room-post', ...MEMORY_COMMANDS] : TASK_SUBCOMMANDS,
     ...(bound_access ? { access_env: 'DISCUSS_ACCESS_FILE' } : { access_file: access_path }),
@@ -815,9 +899,17 @@ export function free_task_files(config, member, execution, binding, { session = 
   const strategy_hash = expert_prompt_hash(strategy);
   const prior_strategy = member.role === 'host' && binding.session_id && host_strategy_record?.session_id === binding.session_id && host_strategy_record.hash;
   const strategy_note = strategy ? `${HOST_STRATEGY_HEADING}\n${strategy}` : prior_strategy ? HOST_STRATEGY_REVOKED : '';
-  const delivery = expert_prompt_delivery(prompt, profile, adapter, binding, inbox, prompt_record, {
-    layers: config.moss_window ? {} : prompt_layers, platform: member_platform(member.name), role: member.role,
-  });
+  const rule_text = member.role !== 'host' || steward_window || window || ['manual', 'external'].includes(member.access) ? ''
+    : host_rule_text ?? host_model_rules(delivery_model_identity(profile, binding, { inbox, observed: model_observation,
+      default_model: current => cached_model_default(config.api_home, current, software_defaults_stamp(current), MODEL_CACHE_MS),
+    }), member.role)
+      .map(rule => rule.text).join('\n\n');
+  const platform = member_platform(member.name);
+  const user_text = retained_prompt_hash !== undefined ? '' : editable_text ?? editable_prompt(profile, config.moss_window ? {} : prompt_layers, platform, member.role);
+  const delivery = retained_prompt_hash !== undefined ? { prompt, expert_prompt_hash: retained_prompt_hash }
+    : expert_prompt_delivery(prompt, profile, adapter, binding, inbox, prompt_record, {
+      host_rule_text: rule_text, editable_text: user_text, builtin: steward_system_prompt(steward_window), platform, role: member.role,
+    });
   return { id, participant: member.name, directory: config.directory, member_directory, task_path, draft_directory, scratch_directory, scratch_created,
     extra_directories: readable_directories, attachment_directories,
     ...extra_commands, ...(member.role === 'host' ? { skill_hash: host_skill_digest(skills_directory) } : {}),
@@ -827,8 +919,8 @@ export function free_task_files(config, member, execution, binding, { session = 
     // while its members are away and the host no longer follows it; only the host's task names it.
     skill_directories: steward_window ? [...new Set([...selected_skills.filter(file => basename(file) === 'SKILL.md'), ...catalog.map(skill => skill.path)].map(dirname))]
       : [skills_directory, ...(readonly_knowledge ? [knowledge_directory] : []), ...(workflow && !workflow.error ? [workflow.directory] : [])], access_path, inbox, images,
-    ...delivery, prompt: [delivery.prompt, strategy_note].filter(Boolean).join('\n\n'),
-    strategy_note, host_strategy: strategy, host_strategy_hash: strategy_hash,
+    ...delivery, host_rule_text: rule_text, editable_text: user_text, prompt: [delivery.prompt, strategy_note].filter(Boolean).join('\n\n'),
+    strategy_note, host_strategy: strategy, host_strategy_hash: strategy_hash, image,
     profile, ...(config.moss_window ? { window_note, window_skill_catalog: catalog } : {}), ...(workflow_field ? { workflow: { ...workflow_field, skill: host_workflow.skill, ...api_sub_workflows(workflow_field, host_workflow) } } : {}) };
 }
 
@@ -851,41 +943,65 @@ export function prompt_layers(home) {
   try { return JSON.parse(readFileSync(join(home, 'launch-settings.json'), 'utf8')).system_prompts || {}; } catch { return {}; }
 }
 
+/** A member running in its own window keeps that window's user prompts. */
+function editable_prompt(profile, layers, platform, role) {
+  return profile.project_access === 'own' ? '' : system_text(profile, layers, platform, PLATFORM_LABELS[platform] || platform, role);
+}
+
 /**
  * Where the member's own prompt goes this time: into the software's system prompt when its adapter declares one and this
  * turn starts the session (or every launch rebuilds it), else into the task text once per session and again after the
  * user changes it. `prompt_record` is what the bound session last received (`{session_id, hash}`).
  */
-export function expert_prompt_delivery(prompt, profile, adapter, binding, inbox, prompt_record, { layers = {}, platform = '', role = '' } = {}) {
-  // A manually started member keeps its own conversation's prompts: its card has no prompt to set (user 2026-11-25).
-  const text = profile.project_access === 'own' ? '' : system_text(profile, layers, platform, PLATFORM_LABELS[platform] || platform, role);
+export function expert_prompt_delivery(prompt, profile, adapter, binding, inbox, prompt_record, { layers = {}, platform = '', role = '', builtin = '', host_rule_text = '', editable_text } = {}) {
+  const editable = editable_text ?? editable_prompt(profile, layers, platform, role);
+  const host_block = host_rule_text ? `${HOST_MODEL_RULE_HEADING}\n${host_rule_text}` : '';
+  const text = [builtin, host_block, editable].filter(Boolean).join('\n\n');
   const hash = expert_prompt_hash(text);
   const slot = inbox ? '' : adapter?.capabilities.system_prompt || '';
   const starts = !binding.session_id && !binding.fork;
-  const previous = binding.session_id && prompt_record?.session_id === binding.session_id ? prompt_record.hash || '' : '';
+  const same_session = binding.session_id && prompt_record?.session_id === binding.session_id;
+  const previous = same_session ? prompt_record.hash || '' : '';
+  const prior_host_rule = Boolean(same_session && prompt_record.host_rule);
+  const replacement = builtin ? '以下为当前 MOSS 内置规则及适用的用户提示，替换本会话中此前给出的同类内容。'
+    : prior_host_rule || host_block ? HOST_MODEL_RULE_REPLACED : PROMPTS_REPLACED;
+  const fingerprint = { expert_prompt_hash: hash, ...(host_block ? { expert_prompt_host_rule: true } : {}) };
   // Everything cleared: a session that received some is told once that they no longer apply.
-  if (!hash) return previous ? { prompt: `${prompt}\n\n${PROMPTS_REVOKED}`, expert_prompt_in_task: true, expert_prompt_hash: '' } : { prompt, expert_prompt_hash: '' };
-  if (slot === 'launch' || (slot === 'session' && starts)) return { prompt, system_text: text, expert_prompt_hash: hash };
+  if (!hash) {
+    if (!previous && !prior_host_rule) return { prompt, ...fingerprint };
+    const note = prior_host_rule ? HOST_MODEL_RULE_REVOKED : PROMPTS_REVOKED;
+    return { prompt: `${prompt}\n\n${note}`, expert_prompt_in_task: true, ...fingerprint,
+      ...(prior_host_rule || role === 'host' ? { host_rule_note: note } : {}) };
+  }
+  if (slot === 'launch' || (slot === 'session' && starts)) {
+    const note = prior_host_rule && previous !== hash ? replacement : '';
+    return { prompt: note ? `${prompt}\n\n${note}` : prompt, system_text: text, ...fingerprint,
+      ...(note ? { expert_prompt_in_task: true, host_rule_note: note } : {}) };
+  }
   // A session-fixed system prompt is given the current text at every launch too: ignored while the session keeps its
   // record, it takes over once the session is compacted and rebuilt.
   const fixed = slot === 'session' ? { system_text: text } : {};
-  if (previous === hash) return { prompt, ...fixed, expert_prompt_hash: hash };
-  // A resumed session may hold an earlier version (in its history or its system prompt): say this one replaces it.
-  const lead = binding.session_id ? `${PROMPTS_REPLACED}\n` : '';
-  return { prompt: `${prompt}\n\n${lead}${text}`, ...fixed, expert_prompt_in_task: true, expert_prompt_hash: hash };
+  if (previous === hash) return { prompt, ...fixed, ...fingerprint };
+  // A resumed session may hold an earlier version in its history or system prompt.
+  const lead = binding.session_id ? `${replacement}\n` : '';
+  const prompt_note = `${lead}${text}`;
+  return { prompt: `${prompt}\n\n${prompt_note}`, ...fixed, expert_prompt_in_task: true, ...fingerprint,
+    ...(builtin ? { steward_prompt_note: prompt_note } : {}),
+    ...(!builtin && (host_block || prior_host_rule || role === 'host') ? { host_rule_note: prompt_note } : {}) };
 }
 
 /** Scope file arguments when a member cannot run arbitrary commands. */
-function file_scope(config, profile, { member_directory, draft_directory, knowledge_directory, extra_directories, access_path, readonly_knowledge, workflow_directory = '' }) {
+function file_scope(config, profile, { member_directory, draft_directory, knowledge_directory, extra_directories, access_path, readonly_knowledge, workflow_directory = '', image_artifacts = false }) {
   if (!['read', 'write'].includes(profile.project_access) || (!config.moss_window && runs_commands(profile, extra_directories))) return {};
   const directory = profile.cwd || config.cwd || '';
   const global_skills = join(homedir(), '.agents', 'skills');
   const writable_extras = extra_directories.filter(item => item.access === 'write').map(item => item.path);
+  const artifacts = image_artifacts ? readonly_artifact_directories(profile) : [];
   const protected_skills = [directory, ...writable_extras].filter(Boolean)
     .flatMap(path => ['.agents', '.claude'].map(folder => join(path, folder, 'skills')));
   return { file_scope: {
     read: [directory, member_directory, draft_directory, knowledge_directory, readonly_knowledge, workflow_directory, join(config.project, '.agents', 'skills'),
-      existsSync(global_skills) && global_skills, ...extra_directories.map(item => item.path)].filter(Boolean),
+      existsSync(global_skills) && global_skills, ...artifacts, ...extra_directories.map(item => item.path)].filter(Boolean),
     write: [profile.project_access === 'write' && directory, draft_directory, knowledge_directory, ...writable_extras].filter(Boolean),
     allow_write: [knowledge_directory].filter(Boolean),
     deny_read: [access_path].filter(Boolean),
@@ -931,7 +1047,7 @@ const group_chat_preamble = () => t('房主正在与群窗口的 MOSS 私聊。�
  * Write the member-only credential file for one private chat turn and describe it as a task: the member's own session,
  * profile and directories, with the owner's words as the prompt. No task file: the prompt is all the turn needs.
  */
-export function chat_task_files(config, member, chat, binding, { protection = '' } = {}) {
+export function chat_task_files(config, member, chat, binding, { protection = '', prompt_record = null } = {}) {
   const id = `chat-${chat.id}`;
   const group = config.moss_window;
   const scope = group ? group_private_chat_key(member.name) : member.name;
@@ -956,13 +1072,23 @@ export function chat_task_files(config, member, chat, binding, { protection = ''
       knowledge_directory: readonly_knowledge ? '' : knowledge_directory, extra_directories }) : {}) });
   // A chat turn runs in the member's session too: software taking a system prompt is given the current text again, or a
   // launch without it would read as the prompts being removed (Pi records the change in the session).
-  const relaunched = !group && Boolean(adapter_of(profile.adapter)?.capabilities.system_prompt) && profile.project_access !== 'own';
-  const prompts = relaunched ? system_text(profile, prompt_layers(config.api_home), member_platform(member.name), PLATFORM_LABELS[member_platform(member.name)], member.role) : '';
+  const prompt = `${group ? group_chat_preamble() : CHAT_PREAMBLE}\n\n${chat.text}`;
+  const adapter = adapter_of(profile.adapter);
+  const platform = member_platform(member.name);
+  const window = group ? 'group' : config.steward_private ? 'private' : config.steward ? 'main' : '';
+  const builtin = steward_system_prompt(window);
+  const role = window ? 'member' : member.role || 'member';
+  const relaunched = !group && Boolean(adapter?.capabilities.system_prompt) && profile.project_access !== 'own';
+  const shares_host_history = prompt_record?.host_rule && prompt_record.session_id === binding.session_id;
+  const delivery = builtin || shares_host_history ? expert_prompt_delivery(prompt, profile, adapter, binding, false, prompt_record, {
+    layers: prompt_layers(config.api_home), platform, role, builtin,
+  }) : { prompt, ...(relaunched ? {
+    system_text: system_text(profile, prompt_layers(config.api_home), platform, PLATFORM_LABELS[platform], role) || undefined,
+  } : {}) };
   return { id, participant: member.name, directory: config.directory, member_directory, draft_directory, extra_directories,
     ...(knowledge_directory && !readonly_knowledge ? { knowledge_directory } : {}),
     skill_directories: group ? [] : [join(config.project, '.agents', 'skills'), ...(readonly_knowledge ? [knowledge_directory] : []), ...(workflow_dir ? [workflow_dir] : [])], access_path,
-    prompt: `${group ? group_chat_preamble() : CHAT_PREAMBLE}\n\n${chat.text}`, inbox: false, profile,
-    ...(prompts ? { system_text: prompts } : {}) };
+    ...delivery, inbox: false, profile, role };
 }
 
 // Use a separate software session and draft location so private lines do not become part of later group context.
@@ -1010,6 +1136,10 @@ function route_host_label(decision, host, members) {
 export class FreeRoomRunner {
   constructor(config, store, deliver = deliver_task, log = () => {}, fetch_impl = fetch, session_driver = null) {
     this.config = config;
+    this.checkpoints = join(config.directory, 'checkpoints');
+    this.file_rewind_wait = new Map();
+    this.room_epoch = { value: 0 };
+    room_snapshot_epochs.set(config, this.room_epoch);
     this.storage_reports = new Map();
     this.storage_reason = null; // Managed rooms share the service's asynchronous storage check.
     this.store = store;
@@ -1107,12 +1237,15 @@ export class FreeRoomRunner {
     this.store.db.prepare('DELETE FROM free_deliveries WHERE member=?').run(name);
     this.context_errors.delete(name);
     this.session_observations.delete(name);
+    this.config_dirty = true;
   }
   /**
    * Take a changed configuration while running: new members are added, but a member whose
    * project, cwd or bound session changed is blocked instead of silently reusing its conversation.
    */
   adopt(config) {
+    this.config_dirty = false;
+    const participants = { ...config.participants };
     for (const [name, item] of Object.entries(config.participants)) {
       const context = JSON.stringify([item.adapter, item.project_id || '', item.project_name || '', cwd_key(item.cwd), cwd_key(item.workdir), item.session_id || '']);
       const key = `member-context:${name}`;
@@ -1124,14 +1257,17 @@ export class FreeRoomRunner {
         }
         // A steward stays in the same room, but incompatible software/directory changes start a fresh software session.
         if (LIVE.includes(this.row(name)?.status)) {
-          config.participants[name] = this.config.participants[name];
+          participants[name] = this.config.participants[name];
+          this.config_dirty = true;
           continue;
         }
         this.store.bind(name, '');
       }
       this.store.db.prepare('INSERT INTO metadata VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, context);
     }
-    this.config = { ...this.config, ...config, participants: config.participants, members: config.members };
+    if (config.token !== this.config.token) this.room_epoch.value++;
+    this.config = { ...this.config, ...config, participants, members: config.members };
+    room_snapshot_epochs.set(this.config, this.room_epoch);
     this.session_driver.config = this.config;
   }
   /**
@@ -1145,36 +1281,40 @@ export class FreeRoomRunner {
     if (before[5] !== after[5] && [before[5], after[5]].includes('') && [before[5], after[5]].includes(bound)) after[5] = before[5];
     return JSON.stringify(before) === JSON.stringify(after);
   }
-  /** One bounded iteration: reconcile live executions, then deliver idle members with open requests. */
+  /** Reconcile and deliver once. The service enables reuse only for regular polls with healthy SSE. */
   async tick({ reuse_empty_guest = false } = {}) {
     this.sweep_lingering();
-    let inbox; let room;
+    let inbox; let snapshot;
     // Read one after another: Node's fetch keeps one warm connection per site, and a second parallel request would pay a new
     // TLS handshake (measured 2 s against 0.4 s through a proxy to a hosted site).
     try {
       inbox = await api(this.config, '/inbox');
-      room = await api(this.config, '');
+      snapshot = await this.room_for_tick(inbox, reuse_empty_guest);
     }
     catch (error) {
-      if ((error.status || Number(/^HTTP (\d{3})\b/.exec(error.message)?.[1])) === 404) cleanup_room(this.config.directory);
+      if ((error.status || Number(/^HTTP (\d{3})\b/.exec(error.message)?.[1])) === 404) {
+        cleanup_room_checkpoints(this.checkpoints, this.config.room);
+        cleanup_room(this.config.directory);
+      }
       throw error;
     }
     await this.refresh_guest_state(inbox, reuse_empty_guest);
     await this.expire_guest();
     if (!inbox.archived) await this.sync_review_capabilities(inbox);
-    if (!inbox.archived) await this.sync_member_capabilities(inbox, room);
-    if (!inbox.archived && room.session?.status === 'active'
-      && await this.session_driver.tick(room, inbox)) {
+    if (!inbox.archived) await this.sync_member_capabilities(inbox, snapshot.room);
+    if (snapshot.reused && snapshot.epoch !== this.room_epoch.value) snapshot = await this.room_for_tick({}, false);
+    if (!inbox.archived && snapshot.room.session?.status === 'active'
+      && await this.session_driver.tick(snapshot.room, inbox)) {
       // A scheduled plan completes the pending host request and creates a speaker request.
       inbox = await api(this.config, '/inbox');
-      room = await api(this.config, '');
+      snapshot = await this.room_for_tick(inbox, false);
     }
+    const { room } = snapshot;
     // Smart scheduling runs beside delivery: the host waits for its answer (or failure) before starting, see `routing`.
     if (this.config.scheduler && !inbox.archived) this.recommend_unnamed(inbox, room);
     if (this.config.scheduler && !inbox.archived) this.schedule_handoffs(inbox);
     if (!inbox.archived) this.arrange_groups(inbox);
-    this.room_title = room.title;
-    this.room = room;
+    this.use_room_snapshot(snapshot);
     if (!inbox.archived) await with_channel_locale(this.notifier?.home || this.config.api_home, () => this.notify_waits(room));
     if (!inbox.archived) await with_channel_locale(this.notifier?.home || this.config.api_home, () => this.notify_questions(room));
     if (!inbox.archived) await this.continue_goal(room);
@@ -1196,6 +1336,7 @@ export class FreeRoomRunner {
     await this.deliver_interjections(inbox.executions);
     await this.notice_queued(inbox);
     const pending_stops = await this.report_stops(active);
+    if (await this.process_file_rewinds(inbox.file_rewinds || [])) return;
     if ((this.config.steward || this.config.steward_private || this.config.moss_window) && !inbox.archived && !inbox.executions.length) {
       const { activate_steward_for_delivery } = await import('./discussion_launch.mjs');
       if (await activate_steward_for_delivery(this.config, inbox.members.some(member => member.pending.length))) return;
@@ -1220,6 +1361,33 @@ export class FreeRoomRunner {
     // Room work starts first; a private chat line waits until its member is idle.
     if (!inbox.archived && !this.guest_state?.hold_dispatch) await this.run_chats(inbox.members);
     await this.admit_guest();
+  }
+  /** Only a regular poll may reuse room context. The inbox itself is never cached. */
+  async room_for_tick(inbox, periodic) {
+    const revision = typeof inbox.room_revision === 'string' && inbox.room_revision.trim() ? inbox.room_revision : null;
+    const cached = this.room_snapshot;
+    if (periodic && cached && cached.room === this.room && revision && revision === cached.revision
+      && cached.epoch === this.room_epoch.value && !this.room_needs_refresh(inbox)) return { ...cached, reused: true };
+    const epoch = this.room_epoch.value;
+    const room = await api(this.config, '');
+    return { room, revision: room.room_revision === revision ? revision : null, epoch, reused: false };
+  }
+  /** Publish the room view and its cache credentials together, after the tick's prerequisite reads. */
+  use_room_snapshot(snapshot) {
+    this.room_snapshot = snapshot;
+    this.room = snapshot.room;
+    this.room_title = snapshot.room.title;
+  }
+  /** Time-driven modes, new work, and room contexts used for feedback always read the complete room. */
+  room_needs_refresh(inbox) {
+    const room = this.room;
+    return this.config.steward || this.config.steward_private || this.config.moss_window || this.routing.size
+      || ['active', 'paused'].includes(room.session?.status) || room.goal_state?.goal?.status === 'active'
+      || room.free?.host_checkin || this.pending_notice(room)
+      || (this.notifier?.ready() && (this.wait_notices(room).length || this.question_notices(room).length))
+      || this.chat_turns.size || [...inbox.members, ...(inbox.observers || [])].some(member => member.pending?.length || member.chats?.length)
+      || inbox.executions.some(execution => !['dispatched', 'started'].includes(execution.status) || execution.continues
+        || execution.retry || execution.paused_at || execution.interjections?.length);
   }
   /** A healthy stream invalidates a recent empty state. Any possible new dispatch still requires a fresh read. */
   async refresh_guest_state(inbox, reuse_empty_guest) {
@@ -1406,6 +1574,7 @@ export class FreeRoomRunner {
   idle() {
     const inbox = this.inbox;
     if (!inbox || this.routing.size || this.chat_turns.size || [...this.members.values()].some(children => children.size)) return false;
+    if (inbox.file_rewinds?.length) return false;
     // Admission can become possible when a local process exits, without a room event.
     if (['waiting', 'active'].includes(this.guest_state?.phase)) return false;
     // An active check-in needs /inbox ticks even when nothing is being delivered.
@@ -1729,6 +1898,8 @@ export class FreeRoomRunner {
   }
   /** Hand the execution to the member's software; only proven non-delivery is released for retry. */
   async invoke(member, execution, { resume = '', network_binding = '' } = {}) {
+    // A local recovery or retry can reach delivery even when the inbox looked like an ordinary running execution.
+    if (this.room_snapshot?.reused) this.use_room_snapshot(await this.room_for_tick({}, false));
     const saved = this.config.participants[member.name];
     const group = this.config.moss_window;
     if (group && !moss_group_enabled(this.config.api_home, this.config)) {
@@ -1766,16 +1937,14 @@ export class FreeRoomRunner {
     if (this.context_errors.has(member.name)) return this.fail(member.name, execution.id, this.context_errors.get(member.name));
     const directory = capabilities_of(adapter.adapter).project ? adapter.cwd ?? this.config.cwd : undefined;
     // A read-only member's software cannot write the project, so files changing meanwhile were written by someone else.
-    const before = adapter.project_access === 'read' ? null : workspace_snapshot(directory);
-    // The room's other directories this member may write are watched as well; their changes are reported with full paths.
-    const extras = member_extra_directories(this.config, adapter, protection).filter(item => item.access === 'write')
-      .map(item => extra_snapshot(item.path)).filter(item => item.before);
     // A resumed execution keeps the snapshot of its first delivery, so changes made before the pause are reported too.
     // One with nothing to watch (read-only, no git) is still tracked, so its end reports an empty list and the page stops
     // waiting for one (user 2026-11-20, #5956).
     if (!this.snapshots.has(execution.id)) {
-      // The text of files already changed, so the card's line counts cover only what this execution did to them.
-      this.snapshots.set(execution.id, { member: member.name, directory, project_access: adapter.project_access, before, extras, base: capture_base(directory, before) });
+      const extras = member_extra_directories(this.config, adapter, protection).filter(item => item.access === 'write')
+        .map(item => workspace_baseline(item.path, true, !resume)).filter(item => item.before || item.checkpoint_base);
+      const baseline = workspace_baseline(directory, adapter.project_access !== 'read', !resume);
+      this.snapshots.set(execution.id, { ...baseline, member: member.name, project_access: adapter.project_access, extras });
     }
     const generation = (this.generations.get(execution.id) || 0) + 1;
     this.generations.set(execution.id, generation);
@@ -1826,6 +1995,11 @@ export class FreeRoomRunner {
         this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(STEWARD_CONTINUATION)?.value === member.name;
       const strategy_key = `host-strategy-execution:${member.name}`;
       const prior_strategy = member.role === 'host' ? this.host_strategy_execution(strategy_key, execution.id) : null;
+      const prompt_record = this.prompt_record(member.name);
+      // An older snapshot cannot replay the original text. Keep a confirmed delivery in the same session untouched.
+      const retained_prompt_hash = resume && prior_strategy && !Object.hasOwn(prior_strategy, 'editable_text')
+        && typeof prior_strategy.base_hash === 'string' && binding.session_id && binding.session_id === prompt_record?.session_id
+        && prompt_record?.hash === prior_strategy.base_hash ? prior_strategy.base_hash : undefined;
       const host_strategy = prior_strategy?.text ?? (resume ? '' : this.room?.host_strategy || '');
       const roster_runtime = member.role === 'host' && !group && !delivery_config.steward && !delivery_config.steward_private
         ? this.roster_runtime(protection) : null;
@@ -1833,21 +2007,28 @@ export class FreeRoomRunner {
         session, suggestions: scheduler_suggestions, reviews: review_handoffs, stopped, workflow, room_members: this.room?.members,
         goal: this.room?.goal_state?.goal || null, attachments, room: this.room, model_change, request_texts, linked_rooms,
         host_strategy, host_strategy_record: this.prompt_record(member.name, 'host-strategy'), roster_runtime,
-        prompt_record: this.prompt_record(member.name), prompt_layers: prompt_layers(this.config.api_home), protection, attachment_cache_lease, steward_continuation,
+        prompt_record, prompt_layers: prompt_layers(this.config.api_home), protection, attachment_cache_lease, steward_continuation,
+        host_rule_text: prior_strategy ? prior_strategy.host_rule_text || '' : resume ? '' : undefined,
+        editable_text: prior_strategy?.editable_text, retained_prompt_hash,
+        model_observation: this.session_observations.get(member.name),
       });
-      const base_hash = prior_strategy?.base_hash ?? task.expert_prompt_hash;
+      // The version covers the offered layers, or the confirmed layers retained in the bound session.
+      const base_hash = task.expert_prompt_hash;
       if (member.role === 'host' && !prior_strategy) {
-        const snapshot = { id: execution.id, text: task.host_strategy, base_hash };
+        const snapshot = { id: execution.id, text: task.host_strategy, host_rule_text: task.host_rule_text, editable_text: task.editable_text };
         this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(strategy_key, JSON.stringify(snapshot));
       }
       const strategy_note = resume && !prior_strategy ? '' : task.strategy_note;
-      const delivery_prompt = resume ? [resume, strategy_note].filter(Boolean).join('\n\n') : task.prompt;
-      // A resumed turn sends its resume text instead, so a prompt meant for the task text has not reached the session.
-      const prompt_sent = !(resume && task.expert_prompt_in_task);
+      const delivery_prompt = resume ? [resume, task.steward_prompt_note, task.host_rule_note, strategy_note].filter(Boolean).join('\n\n') : task.prompt;
+      // A resumed turn gets any pending scoped rules without replaying its original task.
+      const prompt_sent = retained_prompt_hash === undefined
+        && (!resume || !task.expert_prompt_in_task || Boolean(task.steward_prompt_note || task.host_rule_note));
       this.store.db.prepare('DELETE FROM metadata WHERE key IN (?,?)').run(`recovery:${execution.id}`, `recovery-denied:${execution.id}`);
       if (task.scratch_created) this.store.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)')
         .run(`scratch:${execution.id}`, JSON.stringify({ member: member.name, id: execution.id }));
       invoked = true;
+      const current_snapshot = this.snapshots.get(execution.id);
+      if (current_snapshot) current_snapshot.writer_ended = false;
       this.segments.start(execution.id);
       this.record_diagnostics(execution.id, { workflow: workflow_execution_binding(workflow, member, Boolean(task.workflow)) });
       if (warning) this.note(execution.id, warning);
@@ -1875,7 +2056,7 @@ export class FreeRoomRunner {
           // Commands the enabled workflow registers; software with its own command line ignores them.
           ...(workflow?.commands?.length ? { commands: { directory: workflow.directory, list: workflow.commands } } : {}),
           ...(Number.isInteger(this.config.api_max_requests) ? { max_requests: this.config.api_max_requests } : {}),
-          ...(this.config.image_generation && !group ? { image_generation: true } : {}),
+          ...(task.image?.api ? { image_generation: true } : {}),
           ...(task.goal ? { goal: task.goal } : {}), ...(task.room_goal ? { room_goal: task.room_goal } : {}) },
         on_recovery: record => {
           if (current()) this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)')
@@ -1883,10 +2064,14 @@ export class FreeRoomRunner {
         },
         on_binding: session => {
           this.store.bind(member.name, session);
-          if (prompt_sent) this.remember_prompt(member.name, task.expert_prompt_hash);
+          if (prompt_sent) this.remember_prompt(member.name, task.expert_prompt_hash, 'expert-prompt', task.expert_prompt_host_rule);
           if (strategy_note) this.remember_prompt(member.name, task.host_strategy_hash, 'host-strategy');
         },
-        on_process: child => this.track(member.name, child, live()),
+        on_process: child => {
+          const snapshot = this.snapshots.get(live());
+          if (snapshot && child.stop_on_shutdown === false) snapshot.detached = true;
+          this.track(member.name, child, live());
+        },
         // Background work this execution left started a new turn of the software: see `follow_up`.
         on_followup: (reports, handle, options) => this.follow_up(member.name, live(), reports, handle, options),
         // A schedule the member set in its own software fired: see `schedule_fire`.
@@ -1920,8 +2105,12 @@ export class FreeRoomRunner {
         // Files the agent edited with its own tools, read from its events; an empty call says the list is tracked.
         on_edits: paths => {
           const snapshot = this.snapshots.get(live());
-          if (snapshot) paths.forEach(path => (snapshot.edited ||= new Set()).add(path));
-          if (snapshot && !paths.length) snapshot.edited ||= new Set();
+          if (!snapshot || !current()) return;
+          const edited = snapshot.edited ||= new Set();
+          paths.forEach(path => edited.add(path));
+          for (const root of checkpoint_roots(snapshot, paths)) for (const path of root.edited) {
+            root.observed.set(path, observe_checkpoint_write(root.base, path));
+          }
         },
         // A stopped process may report after the next execution started; only its own execution takes the result.
         on_failure: (error, { not_started = false, retryable = true, failure_class = '', resets = '', reset_at = 0, resume_session = '' } = {}) => {
@@ -1940,10 +2129,17 @@ export class FreeRoomRunner {
           } catch { /* Store may already be closed at shutdown. */ }
         },
         // The turn was seen to end in a window or App the runner cannot stop; unlike on_exit it says nothing about an answer.
-        on_turn_end: () => { if (current()) this.turn_ended.add(live()); },
+        on_turn_end: () => {
+          if (!current()) return;
+          this.turn_ended.add(live());
+          const snapshot = this.snapshots.get(live());
+          if (snapshot) snapshot.writer_ended = true;
+        },
         on_exit: denial => {
           if (!current()) return;
           this.exited.set(live(), denial || '');
+          const snapshot = this.snapshots.get(live());
+          if (snapshot) snapshot.writer_ended = true;
           if (denial) this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`recovery-denied:${live()}`, '1');
         },
         // Shown beside the answer or failure so the owner can allow them; a lost report only hides the list.
@@ -1961,7 +2157,12 @@ export class FreeRoomRunner {
       });
       if (steward_continuation && result.status !== 'sidecar_pending') this.consume_steward_continuation(member.name);
       if (result.session_id) this.store.bind(member.name, result.session_id);
-      if (prompt_sent) this.remember_prompt(member.name, task.expert_prompt_hash);
+      if (prompt_sent) {
+        if (result.status === 'sidecar_pending') {
+          this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`pending-prompt:${member.name}`,
+            JSON.stringify({ execution_id: execution.id, hash: task.expert_prompt_hash, host_rule: task.expert_prompt_host_rule }));
+        } else this.remember_prompt(member.name, task.expert_prompt_hash, 'expert-prompt', task.expert_prompt_host_rule);
+      }
       if (strategy_note) this.remember_prompt(member.name, task.host_strategy_hash, 'host-strategy');
       this.clear_stopped(member.name);
       this.save(member.name, { status: result.status === 'sidecar_pending' ? 'sidecar_pending' : 'running', attempts: 0 });
@@ -2011,9 +2212,13 @@ export class FreeRoomRunner {
   }
 
   /** Note that the member's current session holds the prompt with this fingerprint. */
-  remember_prompt(name, hash, layer = 'expert-prompt') {
+  remember_prompt(name, hash, layer = 'expert-prompt', host_rule = false) {
     const session_id = this.store.binding(name).session_id;
-    if (session_id) this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`${layer}:${name}`, JSON.stringify({ session_id, hash }));
+    if (!session_id) return;
+    const prior = layer === 'expert-prompt' && this.prompt_record(name, layer);
+    const seen = host_rule || (prior?.session_id === session_id && (prior.host_rule_seen || prior.host_rule));
+    this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`${layer}:${name}`,
+      JSON.stringify({ session_id, hash, ...(host_rule ? { host_rule: true } : {}), ...(seen ? { host_rule_seen: true } : {}) }));
   }
 
   /** Recheck local configuration and the site's identity binding before a review starts. */
@@ -2070,7 +2275,10 @@ export class FreeRoomRunner {
   /** Bind a member to a branch of its session, keeping a fork its software makes on the next turn pending. */
   rebind(name, binding, branch) {
     if (branch.fork) this.store.db.prepare('INSERT INTO metadata VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(`session-fork:${name}`, JSON.stringify(branch.fork));
+    const prior = this.prompt_record(name);
     this.store.bind(name, branch.session_id);
+    if ((prior?.host_rule_seen || prior?.host_rule) && prior.session_id === binding.session_id)
+      this.remember_prompt(name, '', 'expert-prompt', true);
     Object.assign(binding, branch);
   }
   /**
@@ -2109,7 +2317,10 @@ export class FreeRoomRunner {
       if (receipt?.status === 'accepted' && receipt.session_id) {
         this.consume_steward_continuation(member.name);
         this.store.bind(member.name, receipt.session_id);
+        const pending = this.prompt_record(member.name, 'pending-prompt');
+        if (pending?.execution_id === row.execution_id) this.remember_prompt(member.name, pending.hash, 'expert-prompt', pending.host_rule);
         this.save(member.name, { status: 'running' });
+        this.store.db.prepare('DELETE FROM metadata WHERE key=?').run(`pending-prompt:${member.name}`);
       } else if (receipt && active.has(row.execution_id)) return this.retry_or_fail(member.name, active.get(row.execution_id), receipt.error || 'Sidecar 投递结果不明，请核对原会话');
     }
     const execution = active.get(row.execution_id);
@@ -2231,10 +2442,9 @@ export class FreeRoomRunner {
     for (const set of [this.denied, this.not_started, this.not_retryable, this.turn_ended]) if (set.delete(old)) set.add(id);
     if (this.failure_classes.has(old)) { this.failure_classes.set(id, this.failure_classes.get(old)); this.failure_classes.delete(old); }
     const snapshot = this.snapshots.get(old);
-    const moved_before = snapshot?.before ? workspace_snapshot(snapshot.directory) : null;
-    if (snapshot) this.snapshots.set(id, { member: snapshot.member, directory: snapshot.directory, project_access: snapshot.project_access,
-      before: moved_before, base: capture_base(snapshot.directory, moved_before),
-      extras: (snapshot.extras || []).map(item => extra_snapshot(item.directory)),
+    if (snapshot) this.snapshots.set(id, { member: snapshot.member, project_access: snapshot.project_access, detached: snapshot.detached,
+      ...workspace_baseline(snapshot.directory, snapshot.project_access !== 'read', true),
+      extras: (snapshot.extras || []).map(item => workspace_baseline(item.directory, true, true)),
       ...(snapshot.edited ? { edited: new Set() } : {}) });
     for (const prefix of ['owner', 'delivery']) {
       const value = this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(`${prefix}:${old}`)?.value;
@@ -2458,7 +2668,9 @@ export class FreeRoomRunner {
    */
   async report_delivery(execution_id, { stoppable, progress, ends = false, steer = false, resume = false }, member) {
     // `ends`: the adapter cannot stop or follow this turn but reports when it ends (`on_turn_end`); kept locally only.
-    this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`delivery:${execution_id}`, JSON.stringify({ stoppable, progress, ends, member }));
+    const detached = Boolean(this.snapshots.get(execution_id)?.detached);
+    this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)')
+      .run(`delivery:${execution_id}`, JSON.stringify({ stoppable, progress, ends, member, ...(detached ? { detached } : {}) }));
     this.store.db.prepare("UPDATE metadata SET value=json_set(value,'$.stoppable',?) WHERE key=?")
       .run(stoppable ? 1 : 0, `scratch:${execution_id}`);
     await api(this.config, `/executions/${execution_id}`, { action: 'delivery', stoppable, progress, steer, resume,
@@ -2475,8 +2687,9 @@ export class FreeRoomRunner {
   /** Retain a model observation only from an existing session read, never from a delivery report. */
   observe_session_settings(name, profile, session_id = this.store.binding(name).session_id) {
     const settings = session_settings(profile.adapter, session_id);
-    if (session_id && (settings.model || settings.effort)) {
-      this.session_observations.set(name, { adapter: profile.adapter, session_id, actual_model: settings.model, actual_effort: settings.effort });
+    if (session_id && (settings.model || settings.effort || settings.service_tier)) {
+      this.session_observations.set(name, { adapter: profile.adapter, session_id, actual_model: settings.model,
+        actual_effort: settings.effort, actual_service_tier: settings.service_tier });
     } else this.session_observations.delete(name);
     return settings;
   }
@@ -2494,6 +2707,7 @@ export class FreeRoomRunner {
       if (observed?.session_id === bound_session && observed?.adapter === profile.adapter) {
         entry.actual_model = observed.actual_model;
         entry.actual_effort = observed.actual_effort;
+        entry.actual_service_tier = observed.actual_service_tier;
       }
       if (profile.model_changed_at && adapter_profile(profile.adapter)?.kind !== 'app') {
         const applied = this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(`settings-applied:${name}`)?.value;
@@ -2548,7 +2762,11 @@ export class FreeRoomRunner {
     const value = this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(key)?.value;
     if (!value) return;
     const delivery = stored_delivery(value), processes = this.execution_processes.get(execution_id);
-    const ended = processes ? processes.size === 0 : this.exited.has(execution_id) || this.orphan(execution_id)?.alive === false;
+    const observed_end = this.exited.has(execution_id) || this.turn_ended.has(execution_id)
+      || this.snapshots.get(execution_id)?.writer_ended;
+    // A detached handle can close because its watcher failed, while the App itself still writes.
+    const ended = delivery.detached ? observed_end
+      : processes ? processes.size === 0 : observed_end || this.orphan(execution_id)?.alive === false;
     // A turn this runner could not stop but follows (`progress`) or hears end (`ends`) is still watched: once it ends, in
     // its window or App by the owner or on its own, `stopped` lifts the site's hold on the next delivery.
     const followed = Boolean(delivery.progress || delivery.ends);
@@ -2750,7 +2968,7 @@ export class FreeRoomRunner {
     catch (error) { this.log(`清理执行临时文件失败：${error.message}`); }
     for (const [execution_id, snapshot] of this.snapshots) {
       if (active.has(execution_id)) continue;
-      const running = this.execution_processes.get(execution_id)?.size > 0;
+      const running = this.execution_processes.get(execution_id)?.size > 0 || this.has_lingering_writer(execution_id);
       if (running && snapshot.reported_early) continue;
       if (running) snapshot.reported_early = true;
       try {
@@ -2765,8 +2983,77 @@ export class FreeRoomRunner {
     }
   }
 
+  /** Only checkpoint an attributed result after the writer ends, never on an early answer/report. */
+  finalize_checkpoint(execution_id, snapshot) {
+    if (snapshot.checkpoint_finalized) return;
+    if (!snapshot.writer_ended && (snapshot.detached || this.execution_processes.get(execution_id)?.size !== 0)) return;
+    if (this.has_lingering_writer(execution_id)) return;
+    const roots = checkpoint_roots(snapshot);
+    if (!roots.length) return;
+    try {
+      commit_execution_checkpoint(this.checkpoints, this.config.room, execution_id, roots);
+      snapshot.checkpoint_finalized = true;
+    } catch (error) { this.log('File checkpoint unavailable: ' + (error.reason || error.code || 'io_error')); }
+  }
+
+  has_lingering_writer(execution_id) {
+    return [...this.lingering.values()].some(handles => [...handles].some(child => this.lingering_execution.get(child) === execution_id));
+  }
+
+  /** Rewind jobs form a room-level delivery barrier. A quit request alone is not proof of termination. */
+  async process_file_rewinds(jobs) {
+    for (const job of jobs) {
+      const ids = new Set(job.execution_ids);
+      let busy = this.chat_turns.size > 0 || (job.unconfirmed_stops ?? job.execution_ids).length > 0
+        || [...this.execution_processes.values()].some(handles => handles.size);
+      for (const id of ids) {
+        busy ||= this.orphan(id)?.alive === true;
+        for (const child of this.execution_processes.get(id) || []) {
+          this.request_stop(child);
+          busy = true;
+        }
+      }
+      for (const handles of this.lingering.values()) for (const child of handles) {
+        if (ids.has(this.lingering_execution.get(child))) this.request_stop(child);
+        busy = true; // Even a retained writer from another run in this room may share the same project.
+      }
+      const started = this.file_rewind_wait.get(job.rewind_id) ?? Date.now();
+      this.file_rewind_wait.set(job.rewind_id, started);
+      if (busy && Date.now() - started < FILE_REWIND_STOP_GRACE_MS) return true;
+      await this.finish_file_rewind(job, busy);
+      this.file_rewind_wait.delete(job.rewind_id);
+    }
+    return false;
+  }
+
+  /** Save the result before sending it. A crash during disk writes is ambiguous: do not replay them. */
+  async finish_file_rewind(job, busy) {
+    const { rewind_id, execution_ids } = job;
+    const path = '/rewind/' + rewind_id + '/files';
+    const key = 'file-rewind:' + rewind_id;
+    const read = () => this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(key)?.value;
+    let saved = read();
+    if (!saved) {
+      if ((await api(this.config, path)).restore_result) return;
+      if (this.store.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run(key, 'applying').changes) {
+        let result;
+        try {
+          result = busy ? skipped_file_rewind(execution_ids, 'stop_unconfirmed')
+            : restore_rewound_checkpoints(this.checkpoints, this.config.room, execution_ids);
+        } catch { result = skipped_file_rewind(execution_ids, 'restore_unconfirmed'); }
+        saved = JSON.stringify(public_file_rewind(result));
+        this.store.db.prepare('UPDATE metadata SET value=? WHERE key=?').run(saved, key);
+      } else saved = read();
+    }
+    const result = saved === 'applying'
+      ? public_file_rewind(skipped_file_rewind(execution_ids, 'restore_unconfirmed')) : JSON.parse(saved);
+    await api(this.config, path, { restore_result: result });
+    this.store.db.prepare('DELETE FROM metadata WHERE key=?').run(key);
+  }
+
   /** Send a final report, keeping Git changes independent of optional delivery metadata. */
   async report_finished_snapshot(execution_id, snapshot, running) {
+    if (!running) this.finalize_checkpoint(execution_id, snapshot);
     if (!running && !snapshot.report_attempts) {
       const profile = this.config.participants[snapshot.member];
       if (profile) {
@@ -2806,7 +3093,7 @@ export class FreeRoomRunner {
     const after = snapshot.before ? workspace_snapshot(snapshot.directory) : null;
     let workspace_observed = Boolean(after);
     const extra = (snapshot.extras || []).flatMap(item => {
-      const current = workspace_snapshot(item.directory);
+      const current = item.before ? workspace_snapshot(item.directory) : null;
       if (current) workspace_observed = true;
       return current ? changed_between(item.before, current).map(path => extra_change(item.directory, path)) : [];
     });
@@ -3219,22 +3506,29 @@ export class FreeRoomRunner {
         await this.bind_invited(member.name, profile, binding);
         this.pending_fork(member.name, profile, binding);
       }
-      const task = chat_task_files(this.config, member, chat, binding, { protection });
+      const task = chat_task_files(this.config, member, chat, binding, { protection, prompt_record: this.prompt_record(chat_key) });
+      const remember = () => {
+        if (task.expert_prompt_hash !== undefined) this.remember_prompt(chat_key, task.expert_prompt_hash);
+      };
       // Software without its own session (the model API) takes the earlier lines as its context.
       const history = (await api(this.config, `/members/${member.id}/chat`).catch(() => ({ chats: [] }))).chats
         .filter(item => item.id !== chat.id && item.status === 'answered').map(item => ({ text: item.text, reply: item.reply }));
       const result = await this.deliver(task.profile, binding, { ...task, room_title: this.room_title, chat: true, chat_history: history,
         api_context: { site: this.config.site, room: this.config.room, token: this.config.members[member.name].token,
-          home: this.config.api_home, mode: 'free', role: group ? 'member' : member.role || 'member',
+          home: this.config.api_home, mode: 'free', role: task.role,
           cwd: task.profile.cwd || this.config.cwd,
           ...(group ? { extra_directories: task.extra_directories } : {}),
           project_access: task.profile.project_access, ...(Number.isInteger(this.config.api_max_requests) ? { max_requests: this.config.api_max_requests } : {}) },
-        on_binding: session => this.store.bind(chat_key, session),
+        on_binding: session => {
+          this.store.bind(chat_key, session);
+          remember();
+        },
         on_process: child => { turn.child = child; this.track(member.name, child, `chat-${chat.id}`); },
         on_output: (path, chunk) => appendFileSync(path, chunk, { mode: 0o600 }),
         on_activity: () => {}, on_note: text => notes.push(text), on_edits: () => {},
         on_failure: error => settle({ error }), on_exit: () => settle({}), on_denials: () => {} });
       if (result.session_id) this.store.bind(chat_key, result.session_id);
+      remember();
       turn.steer = result.steer || null;
     } catch (error) { settle({ error: error.message }); }
     ended.then(async ({ error }) => {
@@ -3257,9 +3551,17 @@ export class FreeRoomRunner {
     if (!this.execution_processes.has(execution_id)) this.execution_processes.set(execution_id, new Set());
     const processes = this.execution_processes.get(execution_id);
     processes.add(child);
+    const snapshot = this.snapshots.get(execution_id);
+    if (snapshot) snapshot.writer_ended = false;
     // A handle only the owner may stop keeps running in the user's software, so a later runner must not fail it.
     if (Number.isInteger(execution_id) && child.stop_on_shutdown !== false) this.record_owner(execution_id, child.pid);
-    child.once('close', () => { processes.delete(child); this.children.delete(child); this.members.get(name).delete(child); });
+    child.once('close', () => {
+      processes.delete(child);
+      this.children.delete(child);
+      this.members.get(name).delete(child);
+      const latest = this.snapshots.get(this.live_id(execution_id));
+      if (latest && !processes.size && child.stop_on_shutdown !== false) latest.writer_ended = true;
+    });
   }
   /** Request termination; only a later close event proves it happened. */
   request_stop(child) { try { child.kill(); } catch { /* The stop report remains unconfirmed. */ } }

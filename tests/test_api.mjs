@@ -29,10 +29,15 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SECRET = 'mock-api-key-never-in-room-or-prompt';
 // Room executions of API members run in the Pi harness; the tests use the pinned dev copy.
 process.env.CODISCUSS_PI_CLI = join(ROOT, 'node_modules', '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js');
+// Pi's compiler caches otherwise outlive the fixtures when this file is run directly.
+process.env.NODE_DISABLE_COMPILE_CACHE = '1';
+process.env.JITI_FS_CACHE = 'false';
 
 /** A temporary real website and an isolated private configuration directory. */
 async function site_fixture(t) {
-  const home = mkdtempSync(join(tmpdir(), 'codiscuss-api-'));
+  const root = mkdtempSync(join(tmpdir(), 'codiscuss-api-'));
+  const home = join(root, 'home');
+  mkdirSync(home);
   const cleanup = [];
   const script = "import sys; from backend.server import DiscussionServer,init_database; init_database(sys.argv[1],seed=False); server=DiscussionServer(('127.0.0.1',0),sys.argv[1]); print(server.server_port,flush=True); server.serve_forever()";
   const child = spawn(process.platform === 'win32' ? 'python' : 'python3', ['-u', '-c', script, join(home, 'site.sqlite3')],
@@ -45,14 +50,14 @@ async function site_fixture(t) {
     child.kill(); await closed;
     // A Pi process ends a moment after its answer is saved; Windows keeps its files until then.
     for (let attempt = 0; ; attempt++) {
-      try { rmSync(home, { recursive: true, force: true }); break; } catch (error) { if (attempt >= 50) throw error; await delay(200); }
+      try { rmSync(root, { recursive: true, force: true }); break; } catch (error) { if (attempt >= 50) throw error; await delay(200); }
     }
   });
   const port = await new Promise((resolve, reject) => {
     child.stdout.once('data', chunk => resolve(Number(String(chunk).trim())));
     child.once('error', reject); child.once('exit', () => reject(new Error(errors)));
   });
-  return { home, site: `http://127.0.0.1:${port}`, cleanup };
+  return { root, home, site: `http://127.0.0.1:${port}`, cleanup };
 }
 
 /** An HTTP model fixture records wire payloads; no external model or billing is involved. */
@@ -235,7 +240,7 @@ test('API web tools reach public pages only and are available at ordinary read a
   }
   assert.ok(!names({ external_access: true, web_search_key: 'key' }).includes('web_search'));
 
-  for (const address of ['127.0.0.1', '10.1.2.3', '100.71.206.50', '172.16.0.1', '192.168.1.1', '169.254.169.254', '::1', 'fd00::1', '::ffff:127.0.0.1']) assert.ok(is_private_address(address), address);
+  for (const address of ['127.0.0.1', '10.1.2.3', '100.71.206.50', '172.16.0.1', '192.168.1.1', '169.254.169.254', '::1', 'fd00::1', '::ffff:127.0.0.1', '::ffff:7f00:1']) assert.ok(is_private_address(address), address);
   for (const address of ['8.8.8.8', '198.18.0.1', '2606:4700:4700::1111']) assert.ok(!is_private_address(address), address);
 
   let hits = 0;
@@ -279,8 +284,98 @@ test('API web search bills only a DeepSeek key, sends it only to the DeepSeek Se
   assert.equal(calls[0].init.headers.authorization, 'Bearer saved-deepseek-key');
   assert.equal(calls[0].init.redirect, 'error');
   assert.deepEqual(JSON.parse(calls[0].init.body), { query: '步态分析', count: 3, need_content: false });
+  const article = '正文'.repeat(2_000);
+  reply = Response.json({ results: Array.from({ length: 8 }, () => ({ url: 'https://example.com/a', content: article })) });
+  const expanded = await run_web_tool('web_search', { query: '测'.repeat(128), limit: 51,
+    need_content: true, ori_question: ' 原始问题 ', localization: '8.8.8.8' }, undefined, 'saved-deepseek-key');
+  assert.deepEqual(JSON.parse(calls.at(-1).init.body), { query: '测'.repeat(128), count: 50, need_content: true,
+    ori_question: '原始问题', localization: '8.8.8.8' });
+  assert.equal(expanded.results[0].content.length, 2_000);
+  assert.equal(expanded.results.reduce((size, item) => size + (item.content?.length ?? 0), 0), 12_000);
+  assert.ok(expanded.results.every(item => item.content_truncated));
+  await assert.rejects(run_web_tool('web_search', { query: '测'.repeat(129) }), /128/);
+  await assert.rejects(run_web_tool('web_search', { query: '步态', localization: 'CN' }), /IPv4/);
+  assert.equal(calls.length, 2);
   reply = new Response(JSON.stringify({ error: { message: 'Insufficient Balance' } }), { status: 402 });
   await assert.rejects(run_web_tool('web_search', { query: '步态' }, undefined, 'saved-deepseek-key'), /HTTP 402：Insufficient Balance/);
+  reply = Response.json({ error: { message: 'Rate limit for saved-deepseek-key' } }, { status: 429 });
+  await assert.rejects(run_web_tool('web_search', { query: '步态' }, undefined, 'saved-deepseek-key'),
+    { message: 'DeepSeek 搜索返回 HTTP 429：Rate limit for [已隐藏]' });
+  const key = 'saved-deepseek-key';
+  reply = Response.json({ results: [{ title: key, url: `https://example.com/${key}`, snippet: key, summary: key,
+    content: 'x'.repeat(1998) + key }] });
+  const redacted = await run_web_tool('web_search', { query: '步态', need_content: true }, undefined, key);
+  assert.equal(redacted.results[0].title, '[已隐藏]');
+  assert.ok(redacted.results[0].content.endsWith('[已'));
+  assert.ok(!JSON.stringify(redacted).includes(key));
+});
+
+test('API web fetch tries local HTTP first and pages through fallback Markdown only for eligible failures', async t => {
+  const key = 'test-deepseek-key';
+  const calls = [];
+  let status = 200;
+  let title = '标题';
+  let markdown = '# Title\n正文';
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push({ url, init });
+    return Response.json(status === 200 ? { title, content: markdown } : { error: { message: key } }, { status });
+  });
+  const server = createServer((request, response) => {
+    assert.equal(request.headers.authorization, undefined);
+    if (request.url === '/slow') return;
+    if (request.url === '/network') return request.socket.destroy();
+    if (request.url === '/private') return response.writeHead(302, { location: `http://localhost:${server.address().port}/` }).end();
+    if (request.url === '/moved') return response.writeHead(302, { location: '/403' }).end();
+    if (['/403', '/502'].includes(request.url)) return response.writeHead(Number(request.url.slice(1))).end();
+    const pages = {
+      '/shell': '<html><div id="app"></div><script src="/app.js"></script></html>',
+      '/loading': '<html><div id="app">Loading…</div><script src="/app.js"></script></html>',
+    };
+    response.writeHead(200, { 'content-type': 'text/html' })
+      .end(pages[request.url] || '<html><head><script src="/analytics.js"></script></head><p>静态正文</p></html>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const options = { is_blocked: address => address !== '127.0.0.1' && is_private_address(address) };
+  const read = (path, use_key = key, args = {}) => run_web_tool('web_fetch', { url: origin + path, ...args }, undefined, use_key, options);
+  assert.deepEqual(await read('/'), { url: origin + '/', title: '', source: 'local', content_type: 'text/html', text: '静态正文', total_chars: 4 });
+  await assert.rejects(read('/403', ''), /HTTP 403/);
+  await assert.rejects(read('/private'), /本机或内网/);
+  for (const url of ['http://127.0.0.1', 'http://10.0.0.1', 'http://100.64.0.1', 'http://198.18.0.1', 'http://[::ffff:7f00:1]',
+    'http://localhost', 'http://user:pass@example.com', 'file:///example.txt']) {
+    await assert.rejects(run_web_tool('web_fetch', { url }, undefined, key), /本机或内网|账号或密码|http 或 https/);
+  }
+  assert.equal(calls.length, 0);
+  for (const path of ['/403', '/502', '/shell', '/loading', '/network', '/moved']) {
+    const result = await read(path, key, { limit: 7 });
+    assert.equal(result.source, 'deepseek');
+    assert.equal(result.text, '# Title');
+    assert.equal(result.next_offset, 7);
+    const { url, init } = calls.at(-1);
+    assert.equal(url, 'https://api.deepseek.com/v1/tools/fetch');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.headers.authorization, `Bearer ${key}`);
+    assert.deepEqual(JSON.parse(init.body), { url: origin + (path === '/moved' ? '/403' : path) });
+  }
+  assert.equal((await read('/shell', key, { offset: 7 })).text, '\n正文');
+  title = `title ${key}`;
+  markdown = `# ${key}\n正文`;
+  const first = await read('/shell', key, { limit: 4 });
+  assert.equal(first.title, 'title [已隐藏]');
+  const rest = await read('/shell', key, { offset: first.next_offset });
+  assert.equal(first.text + rest.text, '# [已隐藏]\n正文');
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, 'timeout', ms => timeout(ms === 20_000 ? 100 : ms));
+  assert.match((await read('/slow')).fallback_reason, /超时/);
+  status = 429;
+  await assert.rejects(read('/403'), { message: '网页返回 HTTP 403；兜底失败：DeepSeek 抓取返回 HTTP 429' });
+  await assert.rejects(read('/shell'), /兜底失败：DeepSeek 抓取返回 HTTP 429/);
+  const retained = await read('/loading');
+  assert.equal(retained.source, 'local');
+  assert.equal(retained.text, 'Loading…');
+  assert.match(retained.fallback_error, /HTTP 429/);
+  assert.ok(!JSON.stringify(retained).includes(key));
 });
 
 test('API web tools turn HTML into readable text', () => {
@@ -480,7 +575,7 @@ test('read-aloud on the local service uses the token the setup skill saved and s
   const home = mkdtempSync(join(tmpdir(), 'codiscuss-tts-local-'));
   try {
     // Before any choice the services on this computer are the default once their skills have saved tokens.
-    const fresh = mkdtempSync(join(tmpdir(), 'codiscuss-tts-fresh-'));
+    const fresh = mkdtempSync(join(home, 'codiscuss-tts-fresh-'));
     assert.deepEqual([tts_settings(fresh).provider, tts_settings(fresh).stt_provider], ['volcengine', 'volcengine']);
     // Editing other settings before installing does not pin the cloud services; only picking one does.
     save_tts_settings(fresh, { speech_rate: 20, providers: tts_settings(fresh).providers });
@@ -879,10 +974,9 @@ test('the runner captures a last remark only where the adapter declares capture 
 
 test('a full-access API member works with Pi\'s own bash, and the file its command writes counts as its change', async t => {
   const f = await site_fixture(t);
-  const project = mkdtempSync(join(tmpdir(), 'codiscuss-pi-shell-'));
+  const project = mkdtempSync(join(f.root, 'codiscuss-pi-shell-'));
   // Execution changes are read from git status, so the project is a repository.
   spawnSync('git', ['init', '-q', project]);
-  t.after(() => rmSync(project, { recursive: true, force: true }));
   const mock = await model_fixture(t, (call, calls) => (calls.length === 1
     ? tool_reply(call, 'bash', { command: 'mkdir -p out && echo hi > out/note.txt && env > out/env.txt' }) : text_reply(call, '已写入')));
   const participants = { DeepSeek: { ...profiles(f.home, mock.base_url).DeepSeek, project_access: 'full', cwd: project } };

@@ -14,7 +14,7 @@ import { SCHEDULER_PROVIDERS } from './scheduler.mjs';
 const STORE = 'room-templates.json';
 const BUILTIN_ID = 'default';
 const DEFAULT_CHAIN_ROUNDS = 10;
-const MIGRATED_FIELDS = ['scheduler', 'image_generation', 'drive', 'max_rounds', 'max_minutes', 'named_followup',
+const MIGRATED_FIELDS = ['scheduler', 'image_generation', 'image_mode', 'video_generation', 'drive', 'max_rounds', 'max_minutes', 'named_followup',
   'goal_max_continues', 'goal_max_minutes', 'goal_idle_seconds', 'host_workflows', 'host_permissions', 'host_strategy', 'chain_rounds', 'api_max_requests'];
 const ID = /^[A-Za-z0-9_-]{1,80}$/;
 const MEMBER_NAME = /^(\w+?)(?:-[0-9A-Za-z_]{1,16})?$/;
@@ -73,7 +73,8 @@ function validate_template(template) {
       return Array.isArray(value.items);
     },
     host_strategy: value => typeof value === 'string' && value.length <= 4000,
-    image_generation: boolean, drive: one_of('free', 'discussion', 'goal'), named_followup: boolean, host_workflows: boolean,
+    image_generation: boolean, image_mode: one_of('api', 'codex', 'both'), video_generation: boolean,
+    drive: one_of('free', 'discussion', 'goal'), named_followup: boolean, host_workflows: boolean,
     ...Object.fromEntries(Object.entries(LIMITS).map(([key, range]) => [key, integer(...range)])),
   }, 'template');
   if (!Array.isArray(template.members)) fail('members');
@@ -86,7 +87,7 @@ function validate_template(template) {
 export function builtin_room_templates() {
   return { default_id: BUILTIN_ID, templates: [{
     id: BUILTIN_ID, name: '默认', updated_at: '', members: [], host: '', include_directories: false,
-    scheduler: { enabled: false, provider: '', model: '' }, image_generation: false, drive: 'free',
+    scheduler: { enabled: false, provider: '', model: '' }, image_generation: false, image_mode: 'api', video_generation: false, drive: 'free',
     max_rounds: 0, max_minutes: 0, named_followup: false, goal_max_continues: 0, goal_max_minutes: 0,
     goal_idle_seconds: 120, host_workflows: false, host_strategy: '', chain_rounds: DEFAULT_CHAIN_ROUNDS,
     api_max_requests: DEFAULT_API_MAX_REQUESTS,

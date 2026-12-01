@@ -78,8 +78,8 @@ onMounted(() => load_room_sites(bridge, props.roomId, props.message.id));
           <small>{{ t("第 {version} 版 · {count} 个文件 · {size}", { version: site.current_version, count: site.file_count, size: size_label(site.bytes) }) }}<template v-if="site.status === 'active'"> · {{ t("{time} 到期", { time: expiry_text(site) }) }}</template></small>
         </div>
         <span class="site-card-actions">
-          <UButton v-if="site.status === 'active'" :label="t('打开网站')" icon="i-lucide-external-link" size="sm" color="primary" variant="soft" :to="site.url" target="_blank" rel="noopener noreferrer" />
-          <UTooltip v-if="site.status === 'active'" :text="copied === site.site_id ? t('已复制') : t('复制链接')"><UButton :icon="copied === site.site_id ? 'i-lucide-check' : 'i-lucide-copy'" size="sm" color="neutral" variant="ghost" :aria-label="t('复制网站地址')" @click="copy(site)" /></UTooltip>
+          <UButton :label="t('打开网站')" icon="i-lucide-external-link" size="sm" color="primary" variant="soft" :to="site.status === 'active' ? site.url : undefined" :disabled="site.status !== 'active'" :title="site.status !== 'active' ? status_text(site) : undefined" target="_blank" rel="noopener noreferrer" />
+          <UTooltip :text="site.status !== 'active' ? status_text(site) : copied === site.site_id ? t('已复制') : t('复制链接')"><UButton :icon="copied === site.site_id ? 'i-lucide-check' : 'i-lucide-copy'" size="sm" color="neutral" variant="ghost" :disabled="site.status !== 'active'" :title="site.status !== 'active' ? status_text(site) : undefined" :aria-label="t('复制网站地址')" @click="copy(site)" /></UTooltip>
           <UDropdownMenu :items="menu(site)" :content="{ align: 'end' }"><UButton icon="i-lucide-ellipsis" size="sm" color="neutral" variant="ghost" :loading="busy === site.site_id" :aria-label="t('网站操作')" /></UDropdownMenu>
         </span>
       </div>
@@ -97,27 +97,28 @@ onMounted(() => load_room_sites(bridge, props.roomId, props.message.id));
 .site-card-chrome { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-bottom: 1px solid var(--ui-border-muted); background: color-mix(in srgb, var(--ui-text) 3%, transparent); }
 .site-card-dots { display: inline-flex; gap: 4px; flex-shrink: 0; }
 .site-card-dots i { width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--ui-text) 18%, transparent); }
-.site-card-address { flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: var(--ui-bg); color: var(--ui-text-toned); font: 12px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.site-card-address { flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; background: var(--ui-bg); color: var(--ui-text-toned); font: 12px/17px ui-monospace, SFMono-Regular, Consolas, monospace; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .site-card-address .iconify { flex-shrink: 0; width: 12px; height: 12px; color: var(--ui-success); }
 a.site-card-address:hover { color: var(--ui-text-highlighted); }
 .site-card-address.is-gone { color: var(--ui-text-dimmed); }
 .site-card-address.is-gone .iconify { color: var(--ui-text-dimmed); }
 .site-card-address.is-gone { text-decoration: line-through; }
-.site-card-badge { flex-shrink: 0; display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--ui-text-muted); background: color-mix(in srgb, var(--ui-text) 7%, transparent); }
+.site-card-badge { flex-shrink: 0; display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 999px; font-size: 11px; line-height: 16px; font-weight: 600; color: var(--ui-text-muted); background: color-mix(in srgb, var(--ui-text) 7%, transparent); }
 .site-card-badge i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .site-card-badge.is-active { color: var(--ui-success); background: color-mix(in srgb, var(--ui-success) 12%, transparent); }
 .site-card-badge.is-active i { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-success) 22%, transparent); }
 .site-card-badge.is-taken_down { color: var(--ui-error); background: color-mix(in srgb, var(--ui-error) 12%, transparent); }
 .site-card-body { display: flex; align-items: center; gap: 12px; padding: 12px 12px 13px 14px; }
 .site-card-text { flex: 1; min-width: 0; display: grid; gap: 3px; }
-.site-card-text strong { font-size: 14px; font-weight: 600; color: var(--ui-text-highlighted); }
-.site-card-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--ui-text-muted); }
+.site-card-text strong { font-size: 14px; line-height: 20px; font-weight: 600; color: var(--ui-text-highlighted); }
+.site-card-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 18px; color: var(--ui-text-muted); }
 .site-card.is-soon .site-card-text small { color: var(--ui-warning); }
 .site-card-actions { flex-shrink: 0; display: inline-flex; align-items: center; gap: 2px; }
+.site-card-actions > :deep(:is(a, button)) { line-height: 20px; white-space: nowrap; }
 .site-card:not(.is-active) .site-card-body { opacity: .7; }
 /* How much of the seven-day lifetime is left, as a hairline along the bottom edge (as in the "Published" list). */
 .site-card-life { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; }
 .site-card-life i { display: block; height: 100%; background: color-mix(in srgb, var(--ui-success) 70%, transparent); }
 .site-card.is-soon .site-card-life i { background: var(--ui-warning); }
-@media (max-width: 520px) { .site-card-body { flex-wrap: wrap; } .site-card-actions { width: 100%; justify-content: flex-end; } }
+@media (max-width: 520px) { .site-card-body { display: grid; } .site-card-actions { justify-content: flex-end; } }
 </style>

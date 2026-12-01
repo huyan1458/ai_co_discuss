@@ -132,7 +132,7 @@ async function submit() {
         </UFormField>
         <div v-if="scanning" class="join-invited-scan">
           <video ref="video" muted playsinline :aria-label="t('相机画面')" />
-          <p v-if="!camera_ready" class="fine-print join-invited-camera-status" role="status">{{ t("正在打开相机…") }}</p>
+          <p v-if="!camera_ready" class="fine-print join-invited-camera-status flex items-center gap-1.5" role="status"><UIcon name="i-lucide-loader-circle" class="animate-spin shrink-0" aria-hidden="true" />{{ t("正在打开相机…") }}</p>
           <UButton :label="t('取消')" color="neutral" variant="soft" size="xs" @click="stop_scan" />
         </div>
         <div class="join-invited-link-note">

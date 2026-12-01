@@ -1,4 +1,12 @@
 {
+  "房间正在处理文件还原，暂不投递": "This room is restoring files. Delivery will resume afterward.",
+  "文件还原结果须包含各类计数及不含本机绝对路径的明细": "File restore results must include counts and details without absolute local paths",
+  "文件还原请求不存在": "File restore request not found",
+  "此文件还原请求已记录不同结果": "A different result is already recorded for this file restore",
+  "restore_files 须为布尔值": "restore_files must be a boolean",
+  "no_wake 须为 true 或 false": "no_wake must be true or false",
+  "no_wake 只能用于普通房间消息": "no_wake can only be used with regular room messages",
+  "媒体生成结果未确认，请勿直接重试": "The media generation result is unconfirmed. Do not immediately retry.",
   "系统房间不能转为普通房间。": "System rooms cannot be converted to regular rooms.",
   "只有 MOSS 任务房间或 MOSS 子房间可转为普通房间。": "Only MOSS task rooms or MOSS child rooms can be converted to regular rooms.",
   "MOSS 子房间只能转为普通房间，不能放回父房间。": "MOSS child rooms can be converted to regular rooms but cannot be nested under their parent.",

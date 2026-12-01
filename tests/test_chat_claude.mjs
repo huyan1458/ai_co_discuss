@@ -38,15 +38,25 @@ function claude_home(t, session_id, { socket = '', status = 'idle', waitingFor, 
 
 /** A local inbox that records the lines each connection writes. */
 async function inbox_server(t) {
-  const socket = process.platform === 'win32' ? String.raw`\\.\pipe\codiscuss-chat-${randomUUID()}` : join(mkdtempSync(join(tmpdir(), 'inbox-')), 's');
+  const directory = process.platform === 'win32' ? null : mkdtempSync(join(tmpdir(), 'inbox-'));
+  const socket = directory ? join(directory, 's') : String.raw`\\.\pipe\codiscuss-chat-${randomUUID()}`;
   const received = [];
   const server = createServer(connection => { let data = ''; connection.on('data', chunk => { data += chunk; }); connection.on('end', () => received.push(data.trim().split('\n').map(item => JSON.parse(item)))); });
-  await new Promise(resolve_listen => server.listen(socket, resolve_listen)); t.after(() => server.close());
+  t.after(async () => {
+    if (server.listening) await new Promise(resolve_close => server.close(resolve_close));
+    if (directory) rmSync(directory, { recursive: true, force: true });
+  });
+  await new Promise((resolve_listen, reject) => {
+    server.once('error', reject);
+    server.listen(socket, resolve_listen);
+  });
   return { socket, received };
 }
 
 /** The callbacks a chat turn reports through, recording what they get. */
-function chat_task(directory) {
+function chat_task(t, prefix = 'chat-run-') {
+  const directory = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
   const seen = { notes: [], failures: [], exits: 0, output: '' };
   const task = { id: 'chat-12', chat: true, directory, draft_directory: directory, skill_directories: [], access_path: join(directory, 'access.json'),
     prompt: '房主在私聊窗口直接对你说。\n\n现在几点？', inbox: false,
@@ -63,7 +73,7 @@ test('a chat line to an open Claude window goes through its inbox and reports th
   const session_id = randomUUID();
   const inbox = await inbox_server(t);
   const { log } = claude_home(t, session_id, { socket: inbox.socket });
-  const { task, seen } = chat_task(mkdtempSync(join(tmpdir(), 'chat-run-')));
+  const { task, seen } = chat_task(t);
   const spawned = [], processes = [];
   task.on_process = handle => processes.push(handle);
   // A console that cannot be reached leaves the turn unstoppable, and no stop handle is given.
@@ -93,7 +103,7 @@ test('a chat line to an open Claude window goes through its inbox and reports th
 test('a chat line to a Claude member whose window is closed resumes the session in the background', async t => {
   const session_id = randomUUID();
   claude_home(t, session_id, { pid: 0 });
-  const { task, seen } = chat_task(mkdtempSync(join(tmpdir(), 'chat-run-')));
+  const { task, seen } = chat_task(t);
   const calls = [];
   const spawn_process = (executable, args) => {
     const child = new EventEmitter();
@@ -119,7 +129,7 @@ test('a chat line to a Claude member whose window is closed resumes the session 
 test('a chat line to an open Claude window without an inbox fails with the reason, instead of forking beside it', async t => {
   const session_id = randomUUID();
   claude_home(t, session_id);
-  const { task } = chat_task(mkdtempSync(join(tmpdir(), 'chat-run-')));
+  const { task } = chat_task(t);
   await assert.rejects(deliver_task(own(session_id), { session_id }, task, () => { throw new Error('no process'); }), /窗口开着.*收件箱/);
 });
 
@@ -127,7 +137,7 @@ test('window room and private interjections propagate uncertain writes instead o
   for (const room of [false, true]) await t.test(room ? 'room' : 'private', async t => {
     const session_id = randomUUID(), inbox = await inbox_server(t);
     const { log } = claude_home(t, session_id, { socket: inbox.socket });
-    const { task, seen } = chat_task(mkdtempSync(join(tmpdir(), 'uncertain-steer-')));
+    const { task, seen } = chat_task(t, 'uncertain-steer-');
     if (room) Object.assign(task, { id: 'free-21', chat: false, inbox: true, prompt: '读取 free-21.task.json' });
     const result = await (room ? claude.deliver : claude.chat)(own(session_id), { session_id }, task,
       () => { throw new Error('no model process'); }, undefined, { console: () => ({ ok: false }) });
@@ -153,7 +163,7 @@ test('window room and private interjections propagate uncertain writes instead o
 test('a chat line whose inbox cannot be reached says the inbox is not a public interface', async t => {
   const session_id = randomUUID();
   claude_home(t, session_id, { socket: process.platform === 'win32' ? String.raw`\\.\pipe\codiscuss-missing-${randomUUID()}` : '/nonexistent/inbox.sock' });
-  const { task } = chat_task(mkdtempSync(join(tmpdir(), 'chat-run-')));
+  const { task } = chat_task(t);
   await assert.rejects(deliver_task(own(session_id), { session_id }, task, () => { throw new Error('no process'); }), /不是 Claude Code 的公开接口/);
 });
 
@@ -343,7 +353,7 @@ test('a chat turn in a window whose console is reachable is stoppable; its handl
   const session_id = randomUUID();
   const inbox = await inbox_server(t);
   const { log } = claude_home(t, session_id, { socket: inbox.socket, status: 'busy' });
-  const { task, seen } = chat_task(mkdtempSync(join(tmpdir(), 'chat-run-')));
+  const { task, seen } = chat_task(t);
   const calls = [], processes = [];
   task.on_process = handle => processes.push(handle);
   const result = await claude.chat(own(session_id), { session_id }, task, () => { throw new Error('no process'); }, undefined,
@@ -370,7 +380,7 @@ test('a room task in a window whose console is reachable is stoppable and takes 
   const session_id = randomUUID();
   const inbox = await inbox_server(t);
   const { log, sessions } = claude_home(t, session_id, { socket: inbox.socket, status: 'busy' });
-  const { task, seen } = chat_task(mkdtempSync(join(tmpdir(), 'room-run-')));
+  const { task, seen } = chat_task(t, 'room-run-');
   Object.assign(task, { id: 'free-21', chat: false, inbox: true, prompt: '请先读取任务文件 free-21.task.json' });
   const calls = [], processes = [];
   task.on_process = handle => processes.push(handle);
@@ -406,7 +416,7 @@ test('a room task in a window whose console is reachable is stoppable and takes 
 test('a room task in an open Claude window reports confirmed tool edits and ignores failed or sidechain calls', async t => {
   const session_id = randomUUID();
   const { log, home } = claude_home(t, session_id);
-  const { task, seen } = chat_task(mkdtempSync(join(tmpdir(), 'room-edits-')));
+  const { task, seen } = chat_task(t, 'room-edits-');
   const edits = [];
   Object.assign(task, { id: 'free-30', chat: false, on_edits: paths => edits.push(paths) });
   watch_window_turn({ file: log, offset: readFileSync(log).length, pid: process.pid, marker: 'free-30.task.json' }, task, { interval: 10, env: { CLAUDE_CONFIG_DIR: home } });

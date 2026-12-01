@@ -138,17 +138,31 @@ function paint(ctx, report, heading, scope_text, height) {
     [t("同时推进"), t("{count} 个房间", { count: time.peak?.rooms || 0 })],
     [t("不用再管"), unassisted.primary],
   ];
-  const column = INNER / facts.length;
+  const totals = report.share_totals;
+  if (totals) facts.push(
+    [t("调度运行次数"), totals.executions.toLocaleString()],
+    [t("参战专家席位"), totals.seats.toLocaleString()],
+    [t("交付文件与上线站点"), totals.files_and_sites.toLocaleString()],
+  );
+  const columns = 3;
+  const column = INNER / columns;
   facts.forEach(([label, value], index) => {
-    const fx = PAD + index * column;
+    const fx = PAD + (index % columns) * column;
+    const fy = y + Math.floor(index / columns) * 84;
     ctx.fillStyle = COLORS.muted;
     ctx.font = `500 18px ${FONT}`;
-    ctx.fillText(label, fx, y);
+    ctx.fillText(label, fx, fy, column - 16);
     ctx.fillStyle = COLORS.ink;
     ctx.font = `700 30px ${FONT}`;
-    ctx.fillText(value, fx, y + 30, column - 16);
+    ctx.fillText(value, fx, fy + 30, column - 16);
   });
   y += 104;
+  if (totals) {
+    ctx.fillStyle = COLORS.muted;
+    ctx.font = `400 17px ${FONT}`;
+    ctx.fillText(t("后三项仅统计现存房间（含归档）"), PAD, y + 66, INNER);
+    y += 104;
+  }
 
   // Footer with statistical scope
   const footer_h = 112;

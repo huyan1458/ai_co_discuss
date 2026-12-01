@@ -11,7 +11,7 @@ import { ensure_tunnel, stop_tunnel } from '../runner/hosting_tunnel.mjs';
 import { add_account, entry_status, start_entry, instance_home, read_accounts, save_entry_settings, set_account_disabled, set_instance_wanted, stop_entry } from '../gateway/gateway.mjs';
 import { managed_api_keys, save_api_key } from '../runner/discussion_api.mjs';
 import { account_skill_runtime, create_panel, instance_conforms, instance_state, list_keys, protect_account, relay_operator_events, update_step } from '../runner/admin_panel.mjs';
-import { blocking_paths, execute_account_job, instance_key_file, os_user_name, place_instance_key, read_output, secure_folder, secure_shared_root, sync_shared_skills } from '../runner/os_users.mjs';
+import { blocking_paths, execute_account_job, instance_key_file, open_account_shell, os_user_name, place_instance_key, read_output, run_account_shell_launcher, run_powershell, secure_folder, secure_shared_root, sync_shared_skills } from '../runner/os_users.mjs';
 import { tray_script } from '../runner/tray.mjs';
 import { admin_cli } from '../runner/admin_cli.mjs';
 import { read_relay_health, reconnect_reader, relay_health_writer, request_relay_reconnect } from '../runner/relay_health.mjs';
@@ -93,14 +93,132 @@ function test_account_env(home, action, request, copies = {}, stale = '') {
 }
 
 function fixture() {
-  const data = mkdtempSync(join(tmpdir(), 'panel-')), folder = `${data}-demo`;
-  folders.push(data, folder);
+  const root = mkdtempSync(join(tmpdir(), 'panel-'));
+  folders.push(root);
+  const data = join(root, 'data'), folder = `${data}-demo`;
+  mkdirSync(data);
   add_account(data, 'demo');
   writeFileSync(join(data, 'local-settings.json'), JSON.stringify({ hosting: true }));
   // Windows and service operations are stubbed: the panel's own checks are what these tests cover.
   const ops = { list_accounts: async () => [{ name: 'demo' }], shared_cli_state: () => ({}), service_overview: () => ({ running: true }), autostart_enabled: () => false };
   return { data, ops };
 }
+
+test('opening a hosted shell uses the isolated identity and a visible persistent console without a tenant job', { skip: process.platform !== 'win32' }, () => {
+  const { data } = fixture();
+  const account = "demo'’name", user = "cd-demo'’user";
+  const users = join(data, 'os-users.json');
+  writeFileSync(users, JSON.stringify({ [account]: { user, secret: 'machine:Zml4dHVyZQ==' } }));
+  const before = readdirSync(data);
+  const result = open_account_shell(data, account, { locale: 'en', run(script) {
+    assert.match(script, /Start-Process .*-Credential \$credential -LoadUserProfile -WorkingDirectory \$env:SystemRoot -WindowStyle Normal -PassThru/);
+    assert.doesNotMatch(script, /-Wait\b|job\.ps1|\$Job|\$Out\b/);
+    assert.equal(script.includes(user), false);
+    const argument = script.match(/'-NoProfile','-NoExit','-EncodedCommand','([^']+)'/)[1];
+    const child = Buffer.from(argument, 'base64').toString('utf16le');
+    const strings = [...child.matchAll(/FromBase64String\('([^']+)'\)/g)].map(match => Buffer.from(match[1], 'base64').toString());
+    assert.equal(strings[0], `CoDiscuss · ${account} (${user})`);
+    assert.equal(strings[1], 'Current Windows user: {0}');
+    assert.equal(strings[2], 'Home directory: {0}');
+    assert.match(child, /Set-Location -LiteralPath \$env:USERPROFILE/);
+    assert.match(child, /Test-Path -LiteralPath .*forum-browsing/);
+    assert.ok(strings.some(value => value.includes('~\\.agents\\skills\\forum-browsing')
+      && value.includes('python scripts/check.py --site v2ex,hackernews,reddit') && value.includes('login subcommand')));
+    const parser = `$errors = $null; [void][System.Management.Automation.Language.Parser]::ParseInput([Console]::In.ReadToEnd(), [ref]$null, [ref]$errors)
+if ($errors) { $errors | Out-String | Write-Error; exit 1 }`;
+    for (const source of [script, child]) {
+      const parsed = spawnSync('powershell.exe', ['-NoProfile', '-Command', parser], { input: source, encoding: 'utf8', windowsHide: true });
+      assert.equal(parsed.status, 0, parsed.stderr);
+    }
+    return '4321';
+  } });
+  assert.deepEqual(result, { ok: true, account, user, pid: 4321 });
+  assert.deepEqual(readdirSync(data), before);
+  assert.throws(() => open_account_shell(data, 'demo', { run: () => assert.fail('non-isolated account started') }), /不存在或未隔离/);
+  assert.throws(() => open_account_shell(data, 'missing', { run: () => assert.fail('unknown account started') }), /不存在或未隔离/);
+  assert.throws(() => open_account_shell(data, account, { run: () => 'desktop-required' }), /交互式 Windows 桌面/);
+  assert.throws(() => open_account_shell(data, account, { run: () => 'not-a-pid' }), /进程编号/);
+});
+
+test('PowerShell leaves no job or script if the private ACL cannot be applied', { skip: process.platform !== 'win32' }, () => {
+  let job;
+  assert.throws(() => run_powershell('# test only', { spawn(program, [path]) {
+    assert.equal(program, 'icacls');
+    job = path;
+    assert.deepEqual(readdirSync(path), []);
+    return { status: 1 };
+  } }), /未能保护 PowerShell 临时作业目录/);
+  assert.ok(job);
+  assert.equal(existsSync(job), false);
+});
+
+test('a real Windows PowerShell launcher returns before its interactive child exits', { skip: process.platform !== 'win32' }, async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'panel-shell-detach-'));
+  folders.push(folder);
+  const receipt = join(folder, 'pid'), streams = join(folder, 'streams');
+  const literal = text => `'${text.replaceAll("'", "''")}'`;
+  const command = Buffer.from(`$output = [Console]::IsInputRedirected, [Console]::IsOutputRedirected, [Console]::IsErrorRedirected
+[IO.File]::WriteAllText(${literal(streams)}, ($output -join ','))`, 'utf16le').toString('base64');
+  let pid;
+  try {
+    const at = performance.now();
+    pid = Number(run_account_shell_launcher(`$exe = Join-Path $PSHOME 'powershell.exe'
+$process = Start-Process -FilePath $exe -LoadUserProfile -WorkingDirectory $env:SystemRoot -WindowStyle Normal -PassThru -ArgumentList @('-NoProfile','-NoExit','-EncodedCommand','${command}')
+[IO.File]::WriteAllText(${literal(receipt)}, [string]$process.Id)
+$process.Id`));
+    assert.ok(performance.now() - at < 8000, 'the launcher took too long to return');
+    const recorded = existsSync(receipt) ? Number(readFileSync(receipt, 'utf8').trim()) : 0;
+    assert.ok(Number.isSafeInteger(recorded) && recorded > 0);
+    assert.equal(pid, recorded);
+    const until = Date.now() + 4000;
+    while (!existsSync(streams) && Date.now() < until) await new Promise(done => setTimeout(done, 25));
+    assert.equal(readFileSync(streams, 'utf8'), 'False,False,False');
+    assert.equal(process.kill(recorded, 0), true);
+  } finally {
+    const child = (existsSync(receipt) && Number(readFileSync(receipt, 'utf8').trim())) || pid;
+    if (child) try { process.kill(child); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  }
+  assert.throws(() => run_account_shell_launcher('exit 1'), /未能启动托管账号终端/);
+  assert.throws(() => run_account_shell_launcher('1', { spawn: () => ({ status: 1 }) }), /未能启动托管账号终端/);
+  assert.throws(() => run_account_shell_launcher('throw [System.ComponentModel.Win32Exception]::new(1326)'), /凭据认证失败/);
+  assert.throws(() => run_account_shell_launcher('throw [System.Security.Cryptography.CryptographicException]::new("bad dpapi")'), /凭据认证失败/);
+  assert.equal(run_account_shell_launcher("'desktop-required'"), 'desktop-required');
+});
+
+test('admin shell requires a named isolated account and posts to the same panel action', async () => {
+  const { data, ops } = fixture();
+  const calls = [];
+  const expected = { ok: true, account: 'demo', user: 'cd-demo', pid: 4321 };
+  const { api } = create_panel({ data, key: KEY, port: 0, ops: { ...ops,
+    open_account_shell(home, account, { locale }) { calls.push([home, account, locale]); return expected; },
+  } });
+  const run = (...args) => admin_cli(['shell', ...args], { print: () => {},
+    client: async () => (path, body) => {
+      const url = new URL('/api/' + path, 'http://localhost');
+      return api('POST', url.pathname, body, url.searchParams.get('lang'));
+    },
+  });
+  await assert.rejects(admin_cli(['shell'], { client: () => assert.fail('opened panel without a target') }), /缺少参数/);
+  const cli = fileURLToPath(new URL('../runner/codiscuss.mjs', import.meta.url));
+  const english = spawnSync(process.execPath, [cli, 'admin', 'shell'], {
+    encoding: 'utf8', env: { ...process.env, CODISCUSS_LANG: 'en' },
+  });
+  assert.equal(english.status, 1);
+  assert.match(english.stderr, /Missing argument: account/);
+  assert.doesNotMatch(english.stderr, /\p{Script=Han}/u);
+  await assert.rejects(run('unknown'), /账号不存在/);
+  if (process.platform !== 'win32') {
+    await assert.rejects(run('demo'), /仅支持 Windows/);
+    assert.deepEqual(calls, []);
+    return;
+  }
+  await assert.rejects(run('demo'), /尚未隔离/);
+  assert.deepEqual(calls, []);
+  writeFileSync(join(data, 'os-users.json'), JSON.stringify({ demo: { user: 'cd-demo' } }));
+  assert.deepEqual(await api('POST', '/api/accounts/demo/shell', {}, 'en'), expected);
+  assert.deepEqual(await run('demo'), expected);
+  assert.deepEqual(calls, [[data, 'demo', 'en'], [data, 'demo', 'zh-CN']]);
+});
 
 test('panel and admin CLI keep official and library skill installs separate across accounts', async () => {
   const { data, ops } = fixture();
@@ -858,7 +976,6 @@ test('failures a hosted instance records reach the owner once each, and wait whi
 test('a rewritten, emptied or flooded outbox, or one bad record, never hides an account\'s new failures or another account\'s', async () => {
   const { data } = fixture();
   add_account(data, 'other');
-  folders.push(`${data}-other`);
   const outbox = name => { const service = instance_home(data, name); mkdirSync(service, { recursive: true }); return join(service, 'operator-events.jsonl'); };
   const line = (id, reason) => `${JSON.stringify({ id, kind: 'failed', member: 'Codex', reason, room: 'r1', title: '周报' })}\n`;
   const sent = [], keys = new Set();

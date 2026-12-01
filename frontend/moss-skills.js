@@ -13,7 +13,6 @@ const SKILL_LABELS = {
   "local-tts-setup": () => t("安装本机朗读"),
   "local-stt-setup": () => t("安装本机语音输入"),
   "notify-setup": () => t("配置通知渠道"),
-  "discuss-report": () => t("整理讨论报告"),
   "codiscuss-draft-cleanup": () => t("共议占用盘点与清理"),
   "cloudflare-deploy": () => t("部署线上站点"),
   "codiscuss-help": () => t("使用帮助与排障"),

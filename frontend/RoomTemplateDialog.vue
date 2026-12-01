@@ -4,6 +4,7 @@
  * choose whether it keeps the project directories and becomes the default. `source` says where the settings come from.
  */
 import { computed, inject, ref, watch } from "vue";
+import LoadingOrb from "./LoadingOrb.vue";
 import { format_duration } from "./LimitPicker.vue";
 import { t } from "./i18n.js";
 
@@ -186,7 +187,7 @@ async function save() {
             <UIcon name="i-lucide-circle-alert" /><span>{{ load_error }}</span>
             <UButton :label="t('重试')" icon="i-lucide-rotate-cw" size="xs" color="neutral" variant="soft" @click="refresh_draft" />
           </div>
-          <p v-else class="room-template-state"><UIcon name="i-lucide-loader-circle" class="animate-spin" />{{ t("正在读取设置…") }}</p>
+          <div v-else class="room-template-state"><LoadingOrb state="working" :size="20" inline :label="t('正在读取设置…')" /></div>
           <p class="room-template-note">{{ source === 'room' ? t('成员按当前的软件、模型与强度保存，不含专属提示词和预设来源；不保存话题名称、讨论目标、密钥与自动销毁。') : t('不保存话题名称、讨论目标、密钥与自动销毁。') }}</p>
         </section>
 

@@ -102,7 +102,7 @@ const account_status = computed(() => {
 /* The fixed entries, as Claude's sidebar: equal 32px rows, a 16px glyph and the label, a quiet fill on hover and a
    firmer one for the page on screen (user #15318). Each opens a page; the room list below keeps its own rows. */
 .channel-fixed-tools { display: grid; gap: 1px; flex-shrink: 0; padding: 10px 8px 6px; border-bottom: 1px solid var(--channel-line); }
-.channel-nav-item { display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; height: 32px; padding: 0 8px; border-radius: 8px; color: var(--ui-text-toned); font-size: var(--channel-nav-text); text-align: left; transition: background .12s, color .12s; }
+.channel-nav-item { display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; height: 32px; padding: 0 8px; border-radius: 8px; color: var(--ui-text-toned); font-size: var(--channel-nav-text); line-height: 20px; text-align: left; transition: background .12s, color .12s; }
 .channel-nav-item > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .channel-nav-item > :deep(svg) { flex-shrink: 0; width: 16px; height: 16px; color: var(--ui-text-muted); }
 @media (hover: hover) { .channel-nav-item:hover:not(:disabled) { background: var(--channel-ghost-hover); color: var(--ui-text-highlighted); } }
@@ -144,8 +144,8 @@ const account_status = computed(() => {
 }
 @media (max-width: 700px) {
   .channel-fixed-tools { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 10px 12px; }
-  .channel-nav-item { height: 36px; padding: 0 11px; gap: 8px; border: 1px solid var(--nav-tile-border); border-radius: 9px; background: var(--nav-tile-bg); box-shadow: var(--nav-tile-shadow); font-weight: 500; transition: background .12s, border-color .12s, color .12s, transform .08s; }
-  .channel-nav-item:active:not(:disabled) { transform: scale(.985); background: var(--nav-tile-active-bg); }
+  .channel-nav-item { height: 36px; padding: 0 11px; gap: 8px; border: 1px solid var(--nav-tile-border); border-radius: 9px; background: var(--nav-tile-bg); box-shadow: var(--nav-tile-shadow); font-weight: 500; transition: background .12s, border-color .12s, color .12s; }
+  .channel-nav-item:active:not(:disabled) { transform: scale(.985); transition: background .12s, border-color .12s, color .12s, transform .08s; background: var(--nav-tile-active-bg); }
   .channel-nav-item.active { background: var(--nav-tile-active-bg); border-color: var(--nav-tile-active-border); }
   .channel-nav-item > :deep(svg) { width: 15px; height: 15px; }
   .channel-nav-create { margin-bottom: 0; background: var(--nav-tile-create-bg); border-color: var(--nav-tile-create-border); box-shadow: var(--nav-tile-create-shadow); }

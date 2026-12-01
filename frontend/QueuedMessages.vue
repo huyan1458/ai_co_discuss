@@ -78,8 +78,9 @@ function rise_tray(height_before) {
   if (grown <= 0 || document.documentElement.dataset.motion === "off") return;
   const under_way = tray_rise ? new DOMMatrix(getComputedStyle(tray).transform).m42 : 0;
   tray_rise?.cancel();
-  tray_rise = tray.animate([{ transform: `translateY(${grown + under_way}px)` }, { transform: "translateY(0)" }], { duration: TRAY_RISE_MS, easing: TRAY_RISE_EASING });
-  tray_rise.onfinish = () => { tray_rise = null; };
+  const rise = tray.animate([{ transform: `translateY(${grown + under_way}px)` }, { transform: "none" }], { duration: TRAY_RISE_MS, easing: TRAY_RISE_EASING, fill: "none" });
+  tray_rise = rise;
+  rise.onfinish = () => { if (tray_rise === rise) tray_rise = null; };
 }
 
 const pending_rows = computed(() => view.value.queueing_previews.map(card => ({
@@ -196,8 +197,13 @@ function hold_scroll(event) {
 
 function release() {
   if (press) clearTimeout(press.timer);
+  const lifted = drag.value && press?.row;
   press = null;
   drag.value = null;
+  // Let TransitionGroup read the drop position first. A drag cancelled before Vue patches can leave a direct style write.
+  if (lifted) nextTick(() => {
+    if (!drag.value || press?.row !== lifted) lifted.style.removeProperty("transform");
+  });
   window.removeEventListener("pointermove", move_pointer);
   window.removeEventListener("pointerup", end_pointer);
   window.removeEventListener("pointercancel", cancel_pointer);
@@ -311,9 +317,9 @@ onBeforeUnmount(() => { release(); tray_rise?.cancel(); });
 .queued-leave-to { max-height: 0; opacity: 0; }
 .queued-leave-from { max-height: 40px; opacity: 1; }
 /* The tooltip's own fixed one-line height would let longer text spill out below its background. */
-:global(.queued-tooltip) { display: block; max-width: 360px; height: auto; padding: 6px 10px; text-align: center; white-space: normal; line-height: 1.4; }
+:global(.queued-tooltip) { display: block; max-width: 360px; height: auto; padding: 6px 10px; text-align: center; white-space: normal; line-height: 17px; }
 :global(.queued-tooltip-remedy) { opacity: .65; }
-:global(.queued-preview) { max-width: min(560px, 90vw); padding: 8px 12px; border-radius: 8px; font-size: 13px; line-height: 1.5; text-align: left; box-shadow: 0 6px 18px #0004; }
+:global(.queued-preview) { max-width: min(560px, 90vw); padding: 8px 12px; border-radius: 8px; font-size: 13px; line-height: 20px; text-align: left; box-shadow: 0 6px 18px #0004; }
 :global(.queued-failure) { margin-bottom: 4px; color: var(--ui-warning); }
 :global(.queued-preview-body) { max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 </style>

@@ -99,8 +99,51 @@ export function put_visual_result(visual, text) {
 /** Where an excerpt came from, as the composer's list shows it. */
 export function excerpt_source(excerpt) {
   if (excerpt.message_id) return `${excerpt.name} #${excerpt.message_id}`;
-  const lines = !excerpt.start ? "" : excerpt.start === excerpt.end ? t('第 {value1} 行', { value1: excerpt.start }) : t('第 {value1}–{value2} 行', { value1: excerpt.start, value2: excerpt.end });
+  const { start: value1, end: value2, diff_side } = excerpt;
+  const values = { value1, value2 };
+  const lines = !value1 ? "" : diff_side === "old"
+    ? (value1 === value2 ? t('旧第 {value1} 行（已删除）', values) : t('旧第 {value1}–{value2} 行（已删除）', values))
+    : diff_side === "patch"
+      ? (value1 === value2 ? t('差异第 {value1} 行', values) : t('差异第 {value1}–{value2} 行', values))
+      : (value1 === value2 ? t('第 {value1} 行', values) : t('第 {value1}–{value2} 行', values));
   return lines ? `${excerpt.path} · ${lines}` : excerpt.path;
+}
+
+/** Parse a stored patch without treating headers or newline markers as source lines. */
+export function patch_lines(patch) {
+  let old_line = 0, new_line = 0, in_hunk = false;
+  return String(patch || "").replace(/\n$/, "").split(/\r?\n/).map((line) => {
+    const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (hunk) {
+      old_line = Number(hunk[1]); new_line = Number(hunk[2]); in_hunk = true;
+      return { text: line, kind: "hunk" };
+    }
+    if (in_hunk && line.startsWith("+")) return { text: line, kind: "add", new_line: new_line++ };
+    if (in_hunk && line.startsWith("-")) return { text: line, kind: "del", old_line: old_line++ };
+    if (in_hunk && line.startsWith(" ")) return { text: line, kind: "ctx", old_line: old_line++, new_line: new_line++ };
+    return { text: line, kind: "hunk" };
+  });
+}
+
+/** Build a diff excerpt from inclusive patch indexes and the execution it came from. */
+export function diff_excerpt(lines, first, last, { path, execution_id, diff_member }) {
+  const low = Math.min(first, last), high = Math.max(first, last);
+  const selection = lines.slice(low, high + 1);
+  const head = selection[0], tail = selection.at(-1);
+  if (!(head?.old_line || head?.new_line) || !(tail?.old_line || tail?.new_line)) return null;
+  const old = selection.every((line) => line.kind === "del");
+  const current = selection.every((line) => line.new_line);
+  const diff_side = old ? "old" : current ? "new" : "patch";
+  const [start, end] = old ? [head.old_line, tail.old_line] : current ? [head.new_line, tail.new_line] : [low + 1, high + 1];
+  return { path, name: path.split("/").pop(), execution_id, diff_member, diff_side, start, end, text: selection.map((line) => line.text).join("\n") };
+}
+
+/** The one original member eligible for a review shortcut, if the draft has no explicit recipient. */
+export function diff_excerpt_recipient(excerpts, has_recipient) {
+  if (has_recipient) return "";
+  const comments = excerpts.filter((excerpt) => excerpt.diff_side);
+  const member = comments[0]?.diff_member;
+  return member && comments.every((excerpt) => excerpt.diff_member === member) ? member : "";
 }
 
 /** Characters of `root`'s text before a point inside it. */
@@ -442,13 +485,15 @@ export function modified_time(value) {
 }
 
 /** "第 41 行" or "第 41–42 行"; empty when the lines are unknown. */
-export function excerpt_lines({ start, end }) {
+export function excerpt_lines({ start, end, diff_side }) {
   if (!start) return "";
-  return start === end ? `第 ${start} 行` : `第 ${start}–${end} 行`;
+  const range = `第 ${start === end ? start : `${start}–${end}`} 行`;
+  return diff_side === "old" ? `旧${range}（已删除）` : diff_side === "patch" ? `差异${range}` : range;
 }
 
 /** Where an excerpt comes from: a message, a message attachment (its message and ID, to download it), or a project path. */
 function excerpt_origin(excerpt) {
+  if (excerpt.diff_side) return `\`${excerpt.path}\`（执行 #${excerpt.execution_id} · ${JSON.stringify(excerpt.diff_member || "")}）`;
   if (excerpt.message_id) return `${excerpt.name} 的消息 #${excerpt.message_id}`;
   if (excerpt.attachment_id) {
     const owner = excerpt.attachment_message_id ? `消息 #${excerpt.attachment_message_id} 的附件` : "附件";
@@ -463,7 +508,10 @@ function excerpt_origin(excerpt) {
  */
 export function excerpts_markdown(excerpts) {
   return excerpts.map((excerpt, index) => {
-    const quote = excerpt.text.split("\n").map(line => line.trim() ? `> ${line}` : ">").join("\n");
+    const quoted = excerpt.text.split("\n").map(line => excerpt.diff_side || line.trim() ? `> ${line}` : ">");
+    // Keep the final code line's spaces even when the message body is trimmed on send.
+    if (excerpt.diff_side) quoted.push(">");
+    const quote = quoted.join("\n");
     const lines = excerpt_lines(excerpt);
     const source = excerpt_origin(excerpt);
     return [`注释 ${index + 1}：${source}${lines ? ` ${lines}` : ""}`, quote, excerpt.comment ? `批注：${excerpt.comment}` : ""]
@@ -473,7 +521,26 @@ export function excerpts_markdown(excerpts) {
 
 const EXCERPT_HEAD = /^注释 (\d+)：(.*)$/;
 const EXCERPT_LINES = / 第 (\d+)(?:–(\d+))? 行$/;
+const DIFF_HEAD = /^`(.+)`（执行 #([1-9]\d*) · ("(?:[^"\\]|\\.)*")） (旧|差异)?第 ([1-9]\d*)(?:–([1-9]\d*))? 行(（已删除）)?$/;
 const COMMENT_PREFIX = "批注：";
+
+/** Read only a complete, structurally valid excerpt header. */
+function read_excerpt_head(line) {
+  const head = line?.match(EXCERPT_HEAD);
+  if (!head) return null;
+  const diff = head[2].match(DIFF_HEAD);
+  if (diff) {
+    const [, path, execution, member, side, first, last, deleted] = diff;
+    const start = Number(first), end = Number(last || first);
+    if ((side === "旧") !== Boolean(deleted) || end < start) return null;
+    let diff_member;
+    try { diff_member = JSON.parse(member); } catch { return null; }
+    return { number: Number(head[1]), fields: { path, name: path.split("/").pop(), execution_id: Number(execution), diff_member, diff_side: side === "旧" ? "old" : side === "差异" ? "patch" : "new", start, end } };
+  }
+  const range = head[2].match(EXCERPT_LINES);
+  const fields = origin_fields(range ? head[2].slice(0, range.index) : head[2]);
+  return fields && { number: Number(head[1]), fields: { ...fields, start: Number(range?.[1]) || 0, end: Number(range?.[2] || range?.[1]) || 0 } };
+}
 
 /** An excerpt's source fields from its `excerpt_origin` (lines already cut off); null when it is not one. */
 function origin_fields(origin) {
@@ -497,24 +564,21 @@ function read_excerpt_blocks(lines) {
   const excerpts = [];
   let index = 0;
   while (index < lines.length) {
-    const head = lines[index].match(EXCERPT_HEAD);
-    if (!head || Number(head[1]) !== excerpts.length + 1) return null;
-    const range = head[2].match(EXCERPT_LINES);
-    const fields = origin_fields(range ? head[2].slice(0, range.index) : head[2]);
-    if (!fields || lines[index + 1] !== "") return null;
+    const head = read_excerpt_head(lines[index]);
+    if (!head || head.number !== excerpts.length + 1 || lines[index + 1] !== "") return null;
     index += 2;
     const quote = [];
-    while (index < lines.length && lines[index].startsWith(">")) quote.push(lines[index++].replace(/^> ?/, ""));
+    while (lines[index] === ">" || lines[index]?.startsWith("> ")) quote.push(lines[index++].replace(/^> ?/, ""));
+    if (head.fields.diff_side && (quote.pop() !== "" || !quote.every(line => /^[ +\-@\\]/.test(line)))) return null;
     if (!quote.length) return null;
     const comment = [];
     if (lines[index] === "" && lines[index + 1]?.startsWith(COMMENT_PREFIX)) {
       comment.push(lines[index + 1].slice(COMMENT_PREFIX.length));
       index += 2;
-      while (index < lines.length && !(lines[index] === "" && EXCERPT_HEAD.test(lines[index + 1] ?? ""))) comment.push(lines[index++]);
+      while (index < lines.length && !(lines[index] === "" && read_excerpt_head(lines[index + 1])?.number === head.number + 1 && lines[index + 2] === "" && lines[index + 3]?.startsWith(">"))) comment.push(lines[index++]);
     }
     if (index < lines.length && lines[index++] !== "") return null;
-    const start = range ? Number(range[1]) : 0;
-    excerpts.push({ ...fields, start, end: range ? Number(range[2] || range[1]) : 0, text: quote.join("\n"), comment: comment.join("\n").trim() });
+    excerpts.push({ ...head.fields, text: quote.join("\n"), comment: comment.join("\n").trim() });
   }
   return excerpts;
 }

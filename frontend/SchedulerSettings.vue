@@ -1,4 +1,5 @@
 <script setup>
+import { use_model_search } from "./ModelEffortPicker.vue";
 /**
  * Optional smart scheduling: the new-room form edits the draft for the room to create; the room's settings (`room`) edit
  * the open room's own scheduling, shown `compact` as a switch with a one-line summary whose settings open on demand.
@@ -39,7 +40,8 @@ async function write(fields) {
   finally { if (room_draft.value === next) room_draft.value = null; }
 }
 const providers = computed(() => Object.entries(view.value.launch.scheduler_providers || {}).map(([value, item]) => ({ value, label: item.label })));
-const models = computed(() => (view.value.launch.scheduler_providers?.[scheduler.value.provider]?.models || []).map((id) => ({ label: id, value: id })));
+const models = computed(() => bridge.sort_model_items((view.value.launch.scheduler_providers?.[scheduler.value.provider]?.models || []).map((id) => ({ label: id, value: id }))));
+const { items: model_items, on_input: search_models, on_open: reset_model_search } = use_model_search(() => models.value);
 // Brand marks for the add row and card; OpenAI's mark reuses the Codex avatar colors.
 const PROVIDER_ICONS = { jev: { icon: "/icons/typesafe.png" }, decisions: { icon: "/icons/openai.svg", style: "codex" } };
 // Only one decision model per room fills a single slot: choosing another provider replaces the current one.
@@ -172,7 +174,7 @@ async function save_key() {
               :color="check.state === 'ok' ? 'success' : check.state === 'error' ? 'error' : 'neutral'" :loading="check.state === 'loading'"
               :disabled="!scheduler.api_key_ref || !scheduler.model || !view.launch.available" @click="check_config" />
           </div>
-          <div class="scheduler-field"><span>{{ t('模型') }}</span><UInputMenu mode="autocomplete" ignore-filter :model-value="scheduler.model || ''" :items="models" value-key="value" :aria-label="t('智能调度模型')" :placeholder="t('模型 ID')" size="xs" class="w-full" @update:model-value="write({ model: $event })" /></div>
+          <div class="scheduler-field"><span>{{ t('模型') }}</span><UInputMenu mode="autocomplete" ignore-filter :model-value="scheduler.model || ''" :items="model_items" value-key="value" @input="search_models" @update:open="reset_model_search" :aria-label="t('智能调度模型')" :placeholder="t('模型 ID')" size="xs" class="w-full" @update:model-value="write({ model: $event })" /></div>
           <div class="scheduler-field"><span>{{ t('密钥') }}</span>
             <!-- A text field masked by CSS keeps browsers from offering to generate or save a password. -->
             <UInput v-model="api_key" type="text" autocomplete="off" spellcheck="false" data-1p-ignore data-lpignore="true" :placeholder="scheduler.api_key_ref ? SAVED_MARK : t('填写所选供应商的 API Key')" :title="scheduler.api_key_ref &amp;&amp; !api_key ? t('已保存；本机不回传密钥，输入新 Key 可更换') : undefined" :aria-label="t('智能调度 API Key')" size="xs" class="w-full" :loading="saving" :ui="{ base: key_visible ? '' : 'scheduler-key-masked', trailing: 'pe-0.5' }" @change="save_key">

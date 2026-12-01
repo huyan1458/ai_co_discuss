@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS messages (
     UNIQUE(room_id, submission_id)
 );
 CREATE INDEX IF NOT EXISTS messages_room ON messages(room_id, id);
+CREATE INDEX IF NOT EXISTS messages_room_created ON messages(room_id, created_at);
 CREATE TABLE IF NOT EXISTS attachments (
     id TEXT PRIMARY KEY, room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
     message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
@@ -123,6 +124,9 @@ CREATE INDEX IF NOT EXISTS cloud_files_pending ON cloud_files(created_at)
 CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id, position);
 -- Applied to existing databases too by init_database, which reruns this schema at startup.
 CREATE INDEX IF NOT EXISTS attachments_room_message ON attachments(room_id, message_id);
+CREATE INDEX IF NOT EXISTS attachments_live_cloud_size ON attachments(size)
+    WHERE storage='object' AND object_name IS NOT NULL AND cleared_at IS NULL;
+CREATE INDEX IF NOT EXISTS cloud_files_live_size ON cloud_files(size) WHERE cleared_at IS NULL;
 CREATE TRIGGER IF NOT EXISTS validate_attachment_link BEFORE UPDATE OF message_id ON attachments
 WHEN NEW.message_id IS NOT NULL AND (
     (OLD.message_id IS NOT NULL AND OLD.message_id != NEW.message_id)
@@ -185,6 +189,8 @@ CREATE TABLE IF NOT EXISTS moss_delegations (
     updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS moss_delegation_destination ON room_relay_sends(target_room_id,room_id);
+CREATE INDEX IF NOT EXISTS room_relay_sends_room ON room_relay_sends(room_id);
+CREATE INDEX IF NOT EXISTS moss_delegations_state ON moss_delegations(state);
 -- Each rework is still its own dispatch and review. The first card follows the latest attempt.
 CREATE TABLE IF NOT EXISTS moss_reworks (
     message_id INTEGER PRIMARY KEY REFERENCES room_relay_sends(message_id) ON DELETE CASCADE,
@@ -587,8 +593,10 @@ CREATE INDEX IF NOT EXISTS execution_segments_by_phase ON execution_segments(sou
 CREATE UNIQUE INDEX IF NOT EXISTS one_member_execution ON member_executions(member_id)
     WHERE status IN ('dispatched','started');
 CREATE INDEX IF NOT EXISTS member_executions_member ON member_executions(member_id);
+CREATE INDEX IF NOT EXISTS member_executions_member_room ON member_executions(member_id,room_id,id);
 -- The client-id uniqueness index cannot satisfy ORDER BY id LIMIT on a room's history.
 CREATE INDEX IF NOT EXISTS member_executions_room_recent ON member_executions(room_id,id);
+CREATE INDEX IF NOT EXISTS member_executions_room_created ON member_executions(room_id,created_at);
 CREATE INDEX IF NOT EXISTS member_executions_room_changes ON member_executions(room_id,id) WHERE changes<>'';
 CREATE INDEX IF NOT EXISTS member_executions_room_live ON member_executions(room_id,id) WHERE status IN ('dispatched','started');
 CREATE TABLE IF NOT EXISTS member_requests (
@@ -610,6 +618,7 @@ CREATE TABLE IF NOT EXISTS member_requests (
 CREATE INDEX IF NOT EXISTS member_requests_open ON member_requests(member_id,status);
 CREATE INDEX IF NOT EXISTS member_requests_execution ON member_requests(execution_id);
 CREATE INDEX IF NOT EXISTS member_requests_answer ON member_requests(answer_id);
+CREATE INDEX IF NOT EXISTS member_requests_room_answer ON member_requests(room_id,answer_id);
 CREATE INDEX IF NOT EXISTS member_requests_room ON member_requests(room_id);
 CREATE INDEX IF NOT EXISTS member_requests_room_chain ON member_requests(room_id,chain_id);
 CREATE INDEX IF NOT EXISTS member_requests_room_status ON member_requests(room_id,status);
@@ -779,6 +788,8 @@ CREATE TABLE IF NOT EXISTS execution_usage (
     cache_write INTEGER NOT NULL DEFAULT 0,
     output INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS execution_usage_member ON execution_usage(member_id);
+CREATE INDEX IF NOT EXISTS execution_usage_room ON execution_usage(room_id);
 -- The latest usage limits (5-hour, 7-day and other windows) or prepaid balance one account showed, shared by every room on
 -- this site: a software's sign-in (`Claude`, `Codex`, ...) or a model API key reference (`api:<name>`). `quota` is JSON.
 CREATE TABLE IF NOT EXISTS account_quotas (
@@ -901,7 +912,10 @@ CREATE TABLE IF NOT EXISTS room_rewinds (
     room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
     message_id INTEGER NOT NULL,
     cuts TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    restore_files INTEGER NOT NULL DEFAULT 0 CHECK(restore_files IN (0,1)),
+    restore_executions TEXT NOT NULL DEFAULT '[]',
+    restore_result TEXT
 );
 -- What produced a decision (model, threshold, prompt and package versions), so ratings stay comparable across versions.
 CREATE TABLE IF NOT EXISTS scheduler_decision_context (
@@ -2000,6 +2014,7 @@ CREATE TABLE IF NOT EXISTS stored_texts (
     PRIMARY KEY (owner, owner_id, field)
 );
 CREATE INDEX IF NOT EXISTS room_events_room ON room_events(room_id,id);
+CREATE INDEX IF NOT EXISTS room_events_room_kind ON room_events(room_id,kind,id);
 CREATE INDEX IF NOT EXISTS room_events_kind_at ON room_events(kind,at);
 CREATE INDEX IF NOT EXISTS room_events_host_changes ON room_events(room_id,id)
     WHERE kind IN ('member.joined','member.changed');

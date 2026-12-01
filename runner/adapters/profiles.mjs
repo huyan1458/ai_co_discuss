@@ -1,3 +1,25 @@
+/** Built-in room-host advice, keyed by explicit standard model IDs only. */
+export const HOST_MODEL_RULES = Object.freeze([Object.freeze({
+  id: 'neon-ui-delivery', role: 'host', model: 'gemini-4-neon',
+  label: 'Gemini 4 Neon',
+  text: '界面活能由同一席实现并核验就一次交回。派前查工具、权限及可邀或请回席位，缺条件不单人硬扛。写清谁验、验哪些状态和签收证据；修复后查最终产物，不能漏验。同环境失败先确认条件有变再派。',
+})]);
+
+const HOST_MODEL_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+
+/** Whether delivery can apply the model configured on the member card. Project ownership alone is not a model choice. */
+export function uses_configured_model(profile, { inbox = false } = {}) {
+  const facts = adapter_profile(profile?.adapter);
+  return Boolean(facts && facts.kind !== 'app' && profile.project_access !== 'own' && !inbox);
+}
+
+/** Resolve declared variants without matching unrelated IDs or guessing aliases. */
+export function host_model_rules(model_identity, role) {
+  const id = model_identity?.id;
+  return HOST_MODEL_RULES.filter(rule => rule.role === role && (id === rule.model
+    || HOST_MODEL_EFFORTS.some(effort => id === `${rule.model}-${effort}`)));
+}
+
 /**
  * What each supported software is and can do, as plain data: the adapter layer's static facts. Imports nothing, so the
  * runner, the launch settings and the web page (bundled by Vite) all read the same table; behaviour lives in each
@@ -98,6 +120,8 @@ export const API_PROVIDERS = {
  */
 export const IMAGE_MODELS = ['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst', 'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst',
   'gpt-image-2', 'gpt-image-1.5', 'gpt-image-1-mini', 'chatgpt-image-latest'];
+/** Suggested model IDs for compatible video gateways; an installation can set a different ID. */
+export const VIDEO_MODELS = ['sora-2', 'sora-2-pro'];
 /** Model requests one model-API execution may make unless the room sets its own; 0 means no limit, up to the maximum. */
 export const DEFAULT_API_MAX_REQUESTS = 300;
 export const MAX_API_MAX_REQUESTS = 1000;
@@ -131,7 +155,7 @@ export const ADAPTER_PROFILES = {
     client: 'codex', adopt: 'session', host_existing: true, session_family: 'codex', browse_sessions: true, copy_bound: true,
     sandbox_needs_desktop: true,
     capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, enforces_read_only: true, limits_directories: true, sandbox_commands: true, ripgrep: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
-      windows_sandbox_separate_user: true, system_prompt: 'session',
+      windows_sandbox_separate_user: true, system_prompt: 'session', native_image_gen: true,
       // Codex CLI 0.163 records a command's output in its session about 0.1 s after reporting it done (2026-11-15).
       close_grace_ms: 1500 },
   },

@@ -47,10 +47,8 @@ const { page_open: invited_open } = use_invited_rooms();
 const { page_open: analytics_open } = use_analytics_page();
 const middle_page = computed(() => workflow_library_open.value || invited_open.value || analytics_open.value || props.stewardSetup);
 const project_rooms = computed(() => view.value.rooms.filter((room) => !room.system_kind));
-// The read sequence confirms optimistic read marks, but on its own it changes nothing in a row.
-function room_memo_key({ _read_seq, ...room }) {
-  return JSON.stringify(room);
-}
+const rooms_by_id = computed(() => new Map(project_rooms.value.map(room => [room.id, room])));
+const current_room = (room) => rooms_by_id.value.get(room.id) || room;
 // Rooms MOSS opened are children of its own room, which the directory never lists: they stand at the top level
 // (their parent is not among the rows) and carry MOSS's small picture instead (#15330).
 const moss_rooms = computed(() => new Set(view.value.rooms.filter((room) =>
@@ -265,10 +263,11 @@ function room_time_title(room) {
   return [room.title, room_speech_at(room) && t("最近发言 {time}", { time: format(room_speech_at(room)) }), room.created_at && t("创建于 {time}", { time: format(room.created_at) })]
     .filter(Boolean).join("\n");
 }
-// Everything a room row and its menus read besides the room itself, so a row re-renders only when this, the room or its
-// time label changes rather than on every view publish.
-const row_state = computed(() => JSON.stringify([view.value.directory_pending, view.value.archive_pending, view.value.destroying, view.value.backup_pending,
-  view.value.folders, view.value.room_site, manual_order.value, view.value.room?.id, middle_page.value, open_room_running.value]));
+// Share a stable key for the folder submenu across rows and across equivalent directory snapshots.
+const folder_menu_key = computed((previous) => {
+  const fields = (view.value.folders || []).flatMap(folder => [folder.id, folder.display_name || folder.name, folder.pending]);
+  return previous?.length === fields.length && fields.every((value, index) => Object.is(value, previous[index])) ? previous : fields;
+});
 /**
  * Plain values for one room row. They are read here, in the row's own render, because the menu and tooltip slots are run
  * by those components, which would otherwise track the view and re-render every row on each publish.
@@ -309,8 +308,21 @@ function archive_hint(room) {
   return t("约 {count} 小时后自动存档（有新消息会重新计时）；重命名或在菜单点“保留房间”即不再存档", { count: hours });
 }
 
-function room_row(room, index, count) {
-  return { items: actions(room), active: !middle_page.value && room.id === view.value.room?.id,
+const active_room_row = (room) => !middle_page.value && room.id === view.value.room?.id;
+/** Only visible row and menu inputs invalidate the slot; action payloads resolve the current room when invoked. */
+function room_memo_fields(room) {
+  const attention = row_attention(room);
+  const link = share_link(room);
+  return [room.title, room.message_count, room_speech_at(room), room.created_at, Boolean(room.latest_id), room.preset, room.pinned,
+    room.archived, room.folder_id, room.parent_room_id, room.detached, room.archive_after_days, active_room_row(room),
+    attention?.kind, attention?.label, attention?.running, is_unread(room), by_moss(room), moss_rooms.value.has(room.parent_room_id),
+    Boolean(unread_descendants(room).length), Boolean(link), link?.expired, room_time(room), archive_hint(room), view.value.backup_pending,
+    view.value.archive_pending.includes(room.id), view.value.destroying.includes(room.id), can_rename(room),
+    view.value.directory_pending.includes(`pin:${room.id}`), renaming_id.value === room.id, folder_menu_key.value];
+}
+
+function room_row(room) {
+  return { items: actions(room), active: active_room_row(room),
     archiving: view.value.archive_pending.includes(room.id), time: room_time(room), title: room_time_title(room),
     attention: row_attention(room), destroying: view.value.destroying.includes(room.id), archive_hint: archive_hint(room) };
 }
@@ -505,11 +517,13 @@ function toggle_child_list(parent_id) {
 /** Plain values for one folder's heading row, and the key it re-renders on; read here for the same reason as room_row. */
 function folder_head(folder, index) {
   const items = folder.id ? folder_actions(folder, index) : [];
-  const head = { items, collapsed: !folder_open(folder.id), active: view.value.room?.folder_id === folder.id,
-    creating: view.value.directory_pending.includes("create-room"), lamp: folder_open(folder.id) ? null : hidden_lamp(top_rooms(folder)),
-    waiting: folder_open(folder.id) ? 0 : folder.rooms.filter(is_waiting).length };
-  head.key = JSON.stringify([folder, head.collapsed, head.active, head.creating, head.lamp, head.waiting, items.map((group) => group.map((item) => [item.label, item.disabled]))],
-    (key, value) => key === "_read_seq" ? undefined : value);
+  const collapsed = !folder_open(folder.id);
+  const head = { items, collapsed, active: view.value.room?.folder_id === folder.id,
+    creating: view.value.directory_pending.includes("create-room"), lamp: collapsed ? hidden_lamp(top_rooms(folder)) : null,
+    waiting: collapsed ? folder.rooms.filter(is_waiting).length : 0 };
+  head.key = [folder.id, folder.order_id, folder.display_name || folder.name, folder.pending, collapsed, head.active,
+    head.creating, head.lamp?.kind, head.lamp?.label, head.lamp?.running, head.waiting,
+    ...items.flatMap(group => group.flatMap(item => [item.label, item.disabled]))];
   return head;
 }
 // Folders stay as the user left them. Opening a room whose folder is closed opens that folder once; nothing is ever
@@ -530,28 +544,30 @@ watch(() => view.value.creating_room?.folder_id, (folder) => {
 });
 /** Whether one folder's rooms are shown; the unfiled group is always shown. */
 function folder_open(id) { return !id || expanded.value.has(id); }
+const current_folder = (folder) => folders.value.find(item => item.order_id === folder.order_id) || folder;
 
 /** Keep folder editing and keyboard-equivalent movement on the folder's own menu. */
 function folder_actions(folder, index) {
   const ordering = view.value.directory_pending.includes("folder-order") || view.value.directory_pending.includes("create-folder");
-  return [...(folder.id ? [[{ label: t("编辑"), icon: "i-lucide-pencil", disabled: folder.pending || view.value.directory_pending.includes(`folder-name:${folder.id}`), onSelect: () => emit("manage-folder", folder) }]] : []), [
+  return [...(folder.id ? [[{ label: t("编辑"), icon: "i-lucide-pencil", disabled: folder.pending || view.value.directory_pending.includes(`folder-name:${folder.id}`), onSelect: () => emit("manage-folder", current_folder(folder)) }]] : []), [
     { label: t("上移"), icon: "i-lucide-arrow-up", disabled: ordering || index === 0, onSelect: () => act("move_folder", { id: folder.order_id, direction: -1 }) },
     { label: t("下移"), icon: "i-lucide-arrow-down", disabled: ordering || index === folders.value.length - 1, onSelect: () => act("move_folder", { id: folder.order_id, direction: 1 }) },
   ], [{ label: t("导入房间"), icon: "i-lucide-download", disabled: folder.pending || view.value.backup_pending, onSelect: () => choose_import_target(folder.id || null) },
     folder_export(folder)], ...(folder.id ? [[{ label: t("存档文件夹"), icon: "i-lucide-archive",
     disabled: folder.pending || !folder.rooms.length || folder.rooms.some(room => view.value.archive_pending.includes(room.id)),
-    onSelect: () => emit("archive-folder", folder) }, { label: t("移除文件夹"), icon: "i-lucide-folder-minus",
+    onSelect: () => emit("archive-folder", current_folder(folder)) }, { label: t("移除文件夹"), icon: "i-lucide-folder-minus",
     disabled: folder.pending || ordering || view.value.directory_pending.includes(`folder-name:${folder.id}`)
       || view.value.creating_room?.folder_id === folder.id
       || view.value.rooms.some(room => room.folder_id === folder.id && view.value.folder_pending.includes(room.id)),
-    onSelect: () => emit("delete-folder", folder) }]] : [])];
+    onSelect: () => emit("delete-folder", current_folder(folder)) }]] : [])];
 }
 
 /** Export every channel filed in a folder, archived ones included. */
 function folder_export(folder) {
-  const ids = project_rooms.value.filter((room) => (room.folder_id || "") === folder.id).map((room) => room.id);
-  return { label: t("导出文件夹"), icon: "i-lucide-upload", disabled: view.value.backup_pending || !ids.length,
-    onSelect: () => act("backup_rooms", { ids, name: folder.display_name || folder.name || t("未分组") }) };
+  const belongs = (room) => (room.folder_id || "") === folder.id;
+  return { label: t("导出文件夹"), icon: "i-lucide-upload", disabled: view.value.backup_pending || !project_rooms.value.some(belongs),
+    onSelect: () => act("backup_rooms", { ids: project_rooms.value.filter(belongs).map(room => room.id),
+      name: folder.display_name || folder.name || t("未分组") }) };
 }
 
 /** Open or close one folder for this page load; closing it also folds its lists back to the first batch. */
@@ -676,14 +692,14 @@ function actions(room) {
   const unread_tree = unread_descendants(room);
   return [[
     ...(unread_tree.length ? [{ label: t("标为已读（含子房间）"), icon: "i-lucide-check-check", onSelect: () => unread_descendants(room).forEach(item => mark_read(bridge, item, true)) }] : []),
-    ...(unread || ["new", "failed", "quota"].includes(state) || waiting ? [{ label: t("标为已读"), icon: "i-lucide-check-check", onSelect: () => mark_read(bridge, room, true, waiting) }] : []),
-    ...(!unread && state !== "new" && !waiting && room.latest_id ? [{ label: t("标为未读"), icon: "i-lucide-mail", onSelect: () => mark_unread(bridge, room) }] : []),
+    ...(unread || ["new", "failed", "quota"].includes(state) || waiting ? [{ label: t("标为已读"), icon: "i-lucide-check-check", onSelect: () => mark_read(bridge, current_room(room), true, waiting) }] : []),
+    ...(!unread && state !== "new" && !waiting && room.latest_id ? [{ label: t("标为未读"), icon: "i-lucide-mail", onSelect: () => mark_unread(bridge, current_room(room)) }] : []),
     { label: t("重命名"), icon: "i-lucide-pencil", disabled: !can_rename(room), onSelect: () => start_rename(room) },
     { label: t("分享"), icon: "i-lucide-share-2", children: [
       { label: t("分享房间"), icon: "i-lucide-share-2", onSelect: () => emit("manage", { room, action: "share_prepare" }) },
       { label: t("AI 制作分享卡"), icon: "i-lucide-sparkles", onSelect: () => bridge.request_steward("share-card", t("房间：{title}（ID {id}）", { title: room.title, id: room.id })) },
       ...(share_link(room) ? [...(share_link(room).expired ? [] : [{ label: t("复制分享链接"), icon: "i-lucide-link-2", onSelect: () => act("share_copy", room.id) }]),
-        { label: t("撤销分享链接"), icon: "i-lucide-link-2-off", onSelect: () => { revoking.value = room; } }] : []),
+        { label: t("撤销分享链接"), icon: "i-lucide-link-2-off", onSelect: () => { revoking.value = current_room(room); } }] : []),
       { label: t("导出对话"), icon: "i-lucide-upload", disabled: view.value.backup_pending, onSelect: () => act("backup", room.id) },
     ] },
   ], [
@@ -691,22 +707,21 @@ function actions(room) {
       { label: t("移出文件夹"), icon: "i-lucide-folder-minus", disabled: !room.folder_id, onSelect: () => act("manage_channel", { id: room.id, action: "folder", folder_id: null }) },
       ...(view.value.folders || []).map((folder) => ({ label: folder.display_name || folder.name, icon: "i-lucide-folder", disabled: folder.pending || room.folder_id === folder.id, onSelect: () => act("manage_channel", { id: room.id, action: "folder", folder_id: folder.id }) })),
     ] },
-    ...(room.preset === "task" || by_moss(room) ? [{ label: t("转为普通房间"), icon: "i-lucide-corner-up-left", onSelect: () => convert_room(room) }] : []),
+    ...(room.preset === "task" || by_moss(room) ? [{ label: t("转为普通房间"), icon: "i-lucide-corner-up-left", onSelect: () => convert_room(current_room(room)) }] : []),
     ...(room.parent_room_id && !moss_rooms.value.has(room.parent_room_id) && room.preset !== "task" ? [room.detached
       ? { label: t("放回父房间"), icon: "i-lucide-corner-down-right", onSelect: () => act("manage_channel", { id: room.id, action: "detach", detached: false }) }
       : { label: t("设为独立房间"), icon: "i-lucide-corner-up-left", onSelect: () => act("manage_channel", { id: room.id, action: "detach", detached: true }) }] : []),
     ...(room.archive_after_days && !room.archived ? [{ label: room.pinned ? t("保留房间") : t("保留房间（{count} 小时后存档）", { count: archive_hours(room) }), icon: "i-lucide-hourglass", onSelect: () => act("manage_channel", { id: room.id, action: "auto-archive", days: 0 }) }] : []),
     { label: room.pinned ? t("取消固定") : t("固定房间"), icon: room.pinned ? "i-lucide-pin-off" : "i-lucide-pin", disabled: view.value.directory_pending.includes(`pin:${room.id}`), onSelect: () => act("manage_channel", { id: room.id, action: "pin", pinned: !room.pinned }) },
   ], [
-    { label: room.archived ? t("恢复房间") : t("存档房间"), icon: room.archived ? "i-lucide-archive-restore" : "i-lucide-archive", disabled: view.value.archive_pending.includes(room.id) || (!room.archived && room.pinned), onSelect: () => emit("manage", { room, action: room.archived ? "restore" : "archive" }) },
-    { label: t("销毁房间"), icon: "i-lucide-flame", color: "error", disabled: view.value.directory_pending.includes(`rename:${room.id}`) || room.pinned, onSelect: () => emit("manage", { room, action: "delete" }) },
+    { label: room.archived ? t("恢复房间") : t("存档房间"), icon: room.archived ? "i-lucide-archive-restore" : "i-lucide-archive", disabled: view.value.archive_pending.includes(room.id) || (!room.archived && room.pinned), onSelect: () => emit("manage", { room: current_room(room), action: room.archived ? "restore" : "archive" }) },
+    { label: t("销毁房间"), icon: "i-lucide-flame", color: "error", disabled: view.value.directory_pending.includes(`rename:${room.id}`) || room.pinned, onSelect: () => emit("manage", { room: current_room(room), action: "delete" }) },
   ]];
 }
 
 function unread_descendants(room) {
   if (!children.value.has(room.id)) return [];
-  const current = project_rooms.value.find(item => item.id === room.id) || room;
-  return with_descendants(current).filter(item => ["new", "failed", "quota"].includes(row_attention(item)?.kind));
+  return with_descendants(current_room(room)).filter(item => ["new", "failed", "quota"].includes(row_attention(item)?.kind));
 }
 
 </script>
@@ -740,12 +755,12 @@ function unread_descendants(room) {
       </div>
       <section v-for="(folder, folder_index) in folders" :key="folder.order_id" class="channel-folder-section" :data-room-folder="folder.id" :data-drag-folder="folder.order_id">
        <template v-for="head in [folder_head(folder, folder_index)]" :key="folder.order_id">
-       <MemoBlock v-if="folder.id" :deps="[head.key]">
+       <MemoBlock v-if="folder.id" :deps="head.key">
        <UContextMenu :items="head.items" :ui="{ content: 'channel-menu channel-topic-menu' }">
        <div class="channel-folder-row" :class="{ active: head.collapsed && head.active }">
        <button class="channel-folder-heading" data-drop-folder data-drag-handle type="button" :disabled="folder.pending" :aria-label="folder.display_name || folder.name" :aria-expanded="!head.collapsed" :title="t('拖动文件夹排序；上下方向键移动')" @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_folder', { id: folder.order_id, direction: -1 })" @keydown.down.prevent="act('move_folder', { id: folder.order_id, direction: 1 })" @click="toggle_folder(folder.id)"><UIcon :name="head.collapsed ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'" /><UIcon name="i-lucide-folder" /><span class="channel-folder-name">{{ folder.display_name || folder.name }}</span><small v-if="head.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: head.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: head.waiting }) }}</span><span aria-hidden="true">{{ head.waiting }}</span></small><small v-if="head.lamp && !folder.pending" class="channel-directory-count channel-room-attention" :data-attention="head.lamp.kind" :data-running="head.lamp.running || undefined" :title="head.lamp.label"><span class="sr-only">{{ head.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else-if="folder.pending" class="channel-directory-count" aria-hidden="true">{{ t('保存中') }}</small></button>
         <div class="channel-folder-actions">
-          <UTooltip :text="t('在{name}中新建房间', { name: folder.display_name || folder.name })"><UButton icon="i-lucide-plus" :aria-label="t('在{name}中新建房间', { name: folder.display_name || folder.name })" :disabled="folder.pending || head.creating" size="xs" color="neutral" variant="ghost" @click="emit('create', folder.id ? folder : null)" /></UTooltip>
+          <UTooltip :text="t('在{name}中新建房间', { name: folder.display_name || folder.name })"><UButton icon="i-lucide-plus" :aria-label="t('在{name}中新建房间', { name: folder.display_name || folder.name })" :disabled="folder.pending || head.creating" size="xs" color="neutral" variant="ghost" @click="emit('create', current_folder(folder))" /></UTooltip>
           <UDropdownMenu :items="head.items" :content="{ align: 'start', side: 'bottom', sideOffset: 6 }" :ui="{ content: 'channel-menu channel-topic-menu' }"><UButton icon="i-lucide-ellipsis" :aria-label="t('管理文件夹 {name}', { name: folder.display_name || folder.name })" :title="t('文件夹选项')" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
         </div>
        </div>
@@ -756,8 +771,8 @@ function unread_descendants(room) {
       <template v-for="entry in directory_rows(folder)" :key="entry.key">
       <button v-if="entry.toggle" type="button" class="channel-room-more" :style="{ marginInlineStart: `calc(${entry.depth} * var(--channel-nav-text, 13px))` }" @click="toggle_child_list(entry.parent_id)">{{ entry.label }}<small v-if="entry.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: entry.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: entry.waiting }) }}</span><span aria-hidden="true">{{ entry.waiting }}</span></small><small v-if="entry.lamp" class="channel-room-time channel-room-attention" :data-attention="entry.lamp.kind" :data-running="entry.lamp.running || undefined" :title="entry.lamp.label"><span class="sr-only">{{ entry.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small></button>
       <template v-else>
-      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in [entry]" :key="room.id" :deps="[display_timezone(), room_memo_key(room), index, count, depth, expanded, label, highlight, rollup?.kind, rollup?.running, row_attention(room)?.kind, row_attention(room)?.running, is_unread(room), by_moss(room), row_state, room_time(room), archive_hint(room), share_link(room)?.expired, Boolean(unread_descendants(room).length), renaming_id === room.id]">
-      <template v-for="row in [room_row(room, index, count)]" :key="room.id">
+      <MemoBlock v-for="{ room, depth, expanded, label, highlight, rollup } in [entry]" :key="room.id" :deps="[display_timezone(), ...room_memo_fields(room), depth, expanded, label, highlight, rollup?.kind, rollup?.running, rollup?.label]">
+      <template v-for="row in [room_row(room)]" :key="room.id">
       <UContextMenu :items="row.items" :content="{ onCloseAutoFocus: keep_rename_focus }" :ui="{ content: 'channel-menu channel-topic-menu' }">
         <div class="channel-room-row" :class="{ active: row.active || highlight, 'is-destroying': row.destroying}" :style="{ marginInlineStart: depth ? `calc(${depth} * var(--channel-nav-text, 13px))` : undefined }" :data-drag-room="room.id" :inert="row.destroying || undefined">
           <button class="channel-room-grip" data-drag-handle :aria-label="t('拖动 {name}', { name: room.title })" :title="t('拖动排序；上下方向键移动')"  @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_channel', { id: room.id, direction: -1, folder_id: room.folder_id || null })" @keydown.down.prevent="act('move_channel', { id: room.id, direction: 1, folder_id: room.folder_id || null })"><UIcon name="i-lucide-grip-vertical" /></button>
@@ -765,7 +780,7 @@ function unread_descendants(room) {
             @keydown.enter="rename_enter($event, room)" @keydown.esc.prevent.stop="renaming_id = ''" @blur="commit_rename(room)" @click.stop @dblclick.stop @contextmenu.stop /></span><button v-else class="channel-room-select" data-drag-title :data-waiting="WAITING_KINDS.has((rollup || row.attention)?.kind) || (rollup || row.attention)?.kind === 'new' || undefined" :title="row.title" :aria-label="row.attention ? undefined : room.title" :aria-current="row.active ? 'page' : undefined" @pointerdown="bridge.start_drag($event)" @click="select_room($event, room)"><span class="channel-room-name"><span>{{ room.title }}</span><small class="channel-room-count">{{ room.message_count ?? 0 }}</small><UIcon v-if="room.preset === 'task'" name="i-lucide-clipboard-check" class="channel-room-mark channel-room-task" :title="t('任务房间：一位成员独立完成一件事，做完由程序回报')" :aria-label="t('任务房间')" /><img v-else-if="by_moss(room)" class="channel-room-mark channel-room-moss" :src="moss_mark" :title="t('由 MOSS 新建')" :alt="t('由 MOSS 新建')" /><UIcon v-if="room.pinned" name="i-lucide-pin" class="channel-room-pin" :aria-label="t('已固定')" /><UIcon v-else-if="row.archive_hint" name="i-lucide-hourglass" class="channel-room-expiring" :title="row.archive_hint" :aria-label="row.archive_hint" /></span><small v-if="rollup || row.attention" class="channel-room-time channel-room-attention" :data-attention="(rollup || row.attention).kind" :data-running="(rollup || row.attention).running || undefined" :title="(rollup || row.attention).label"><span class="sr-only">{{ (rollup || row.attention).label }}</span><span aria-hidden="true">{{ row.time }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else class="channel-room-time channel-room-attention" aria-hidden="true"><span>{{ row.time }}</span><span class="channel-room-dot" /></small></button></div>
           <div class="channel-room-actions">
             <UTooltip :text="room.archived ? t('恢复房间') : room.pinned ? t('已固定的房间不能存档') : t('存档房间')" :ui="{ content: 'channel-topic-tooltip' }">
-              <UButton :icon="room.archived ? 'i-lucide-archive-restore' : 'i-lucide-archive'" :aria-label="room.archived ? t('恢复 {name}', { name: room.title }) : t('存档 {name}', { name: room.title })" class="channel-room-archive" :class="{ 'is-restore': room.archived }" size="xs" color="neutral" variant="ghost" :disabled="row.archiving || (!room.archived && room.pinned)" @click="emit('manage', { room, action: room.archived ? 'restore' : 'archive' })" />
+              <UButton :icon="room.archived ? 'i-lucide-archive-restore' : 'i-lucide-archive'" :aria-label="room.archived ? t('恢复 {name}', { name: room.title }) : t('存档 {name}', { name: room.title })" class="channel-room-archive" :class="{ 'is-restore': room.archived }" size="xs" color="neutral" variant="ghost" :disabled="row.archiving || (!room.archived && room.pinned)" @click="emit('manage', { room: current_room(room), action: room.archived ? 'restore' : 'archive' })" />
             </UTooltip>
             <UDropdownMenu :items="row.items" :content="{ align: 'start', side: 'bottom', sideOffset: 6, onCloseAutoFocus: keep_rename_focus }" :ui="{ content: 'channel-menu channel-topic-menu' }"><UButton icon="i-lucide-ellipsis" :aria-label="t('管理 {name}', { name: room.title })" :title="t('更多操作')" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
           </div>
@@ -782,7 +797,13 @@ function unread_descendants(room) {
       </div>
        </div>
       </section>
-      <p v-if="!rooms.length" class="channel-directory-empty">{{ view.rooms_loading ? t("正在读取房间…") : t("暂无协作房间") }}</p>
+      <div v-if="!rooms.length && view.rooms_loading" :aria-label="t('正在读取房间…')" aria-busy="true">
+        <div class="channel-room-row pointer-events-none" aria-hidden="true">
+          <span></span>
+          <div class="channel-room-select"><USkeleton class="h-[17px] w-1/2" /><USkeleton class="ml-auto h-3 w-10 shrink-0" /></div>
+        </div>
+      </div>
+      <p v-else-if="!rooms.length" class="channel-directory-empty">{{ t("暂无协作房间") }}</p>
     </nav>
     <UButton v-show="rooms_open" icon="i-lucide-archive" color="neutral" variant="ghost" class="channel-archive-toggle" aria-haspopup="dialog" @click="emit('archives')"><span class="channel-archive-label">{{ t("已存档") }}</span><small v-if="archived_count" class="channel-archive-count">{{ archived_count }}</small></UButton>
     <UButton v-show="rooms_open && (shared_rooms.length || jobs.length)" :icon="active_job ? 'i-lucide-loader-circle' : 'i-lucide-share-2'" :ui="{ leadingIcon: active_job ? 'animate-spin' : '' }" color="neutral" variant="ghost" class="channel-archive-toggle" aria-haspopup="dialog" @click="shares_open = true"><span class="channel-archive-label">{{ t("已分享") }}</span><small class="channel-archive-count">{{ share_badge }}</small></UButton>

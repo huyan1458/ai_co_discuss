@@ -4,6 +4,7 @@
  * with a database icon; pressing it lists uncached input, cache reads, cache writes and output.
  */
 import { computed } from "vue";
+import { use_detail_popover } from "./detail-popover.js";
 import { t } from "./i18n.js";
 import { cache_hit, tokens, turn_total } from "./quota.js";
 
@@ -15,6 +16,7 @@ const props = defineProps({
   // The total alone beside the icon; the cache hit rate is read in the panel (the icon stays, user #17238).
   compact: Boolean,
 });
+const { open, content: popover_content, remember_trigger } = use_detail_popover();
 const total = computed(() => turn_total(props.usage));
 const hit = computed(() => cache_hit(props.usage));
 const label = computed(() => [t('{value1} tok', { value1: tokens(total.value) }), hit.value === null || props.compact ? "" : t('缓存命中 {value1}%', { value1: hit.value })].filter(Boolean).join(" · "));
@@ -24,8 +26,8 @@ const rows = computed(() => [
 </script>
 
 <template>
-  <UPopover v-if="total" :content="{ side: 'top', align: 'start', sideOffset: 6 }">
-    <button type="button" class="token-usage" :aria-label="label" @click.stop><UIcon name="i-lucide-database" /><span>{{ label }}</span></button>
+  <UPopover v-if="total" v-model:open="open" :content="popover_content">
+    <button type="button" class="token-usage" :aria-label="label" @pointerdown="remember_trigger" @focus="remember_trigger" @click.stop="remember_trigger"><UIcon name="i-lucide-database" /><span>{{ label }}</span></button>
     <template #content>
       <div class="context-meter-panel">
         <div class="context-meter-head"><span class="context-meter-muted">{{ title || t('Token 用量') }}</span><span class="context-meter-figures">{{ total.toLocaleString() }}</span></div>

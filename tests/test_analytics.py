@@ -87,7 +87,7 @@ class AnalyticsTests(HostRoomTests):
                 link = self.metric_message(db, room, stamp, "room_link")
                 db.execute("INSERT INTO room_links VALUES(?,?,'steward','parent','Codex')", (link, room))
         db.execute("UPDATE room_directory SET system_kind='steward' WHERE room_id='steward'")
-        db.execute("INSERT INTO moss_task_rooms VALUES('task'),('owner-task')")
+        db.execute("INSERT INTO moss_task_rooms(room_id) VALUES('task'),('owner-task')")
         existing = self.room["id"]
         db.execute("UPDATE rooms SET created_at=? WHERE id=?", (before, existing))
         for target, expect, date in ((existing, "reply", before), (existing, "reply", stamp), (existing, "none", stamp),
@@ -408,6 +408,45 @@ class AnalyticsTests(HostRoomTests):
         self.assertEqual((room["room_id"], room["running"], room["runs"], room["errors"], room["members"]),
                          (self.room["id"], 1, 2, 1, 2))
         self.assertEqual((live["errors"], len(live["timeline"]["points"]), live["timeline"]["step"]), (1, 60, 60))
+
+    def test_live_and_directory_agree_on_idle_round_limit_and_expired_questions(self):
+        chain = FreeRoomTests.say(self, "等待定时检查", to=["Codex"])[1]["message"]["id"]
+        room_id = self.room["id"]
+        now = int(time())
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("INSERT INTO free_chains VALUES (?,?,'budget')", (room_id, chain))
+            connection.execute("""INSERT INTO room_questions
+                (room_id,asker_id,asker,contract,blocking,items,status,submission_id,fingerprint,created_at,waiting_since,expires_at)
+                VALUES (?,0,'Codex','handoff',1,'[]','waiting_user','expired','',?,?,?)""", (room_id, now-60, now-60, now))
+        waiting = self.report("&range=live")["live"]["waiting"]
+        self.assertEqual([(item["kind"], item["message_id"]) for item in waiting], [("rounds", chain)])
+        self.assertEqual(self.request(self.path)[1]["attention"], "waiting_user")
+        directory = {room["id"]: room for room in self.request("/api/rooms")[1]["rooms"]}
+        self.assertEqual(directory[room_id]["waiting_user_since"], waiting[0]["since"])
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("""INSERT INTO messages(room_id,author,text,source,submission_id,created_at)
+                VALUES (?,'用户','继续','user','moved-on',?)""", (room_id, datetime.now(timezone.utc).isoformat()))
+        self.assertEqual(self.report("&range=live")["live"]["waiting"], [])
+        self.assertNotEqual(self.request(self.path)[1]["attention"], "waiting_user")
+
+    def test_all_time_share_totals_count_runs_seats_and_delivery_records(self):
+        run_ids = []
+        for _ in range(2):
+            FreeRoomTests.say(self, "Please deliver", to=["Codex"])
+            run_ids.append(self.work("Codex")["id"])
+        room_id = self.room["id"]
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("""UPDATE member_executions SET created_at=created_at-40*86400,
+                finished_at=finished_at-40*86400, delivered_files='[{"path":"report.md"}]' WHERE id=?""", (run_ids[0],))
+            for site_id, state in (("example", "active"), ("old", "taken_down")):
+                connection.execute("""INSERT INTO room_sites(site_id,room_id,url,status,created_at,updated_at)
+                    VALUES (?,?,'https://example.com',?,'2025-01-01T00:00:00Z','2025-01-01T00:00:00Z')""",
+                                   (site_id, room_id, state))
+        recent = self.report("&range=7d")
+        total = self.report("&range=all")
+        self.assertEqual(recent["share_totals"], {"executions": 1, "seats": 1, "files_and_sites": 0})
+        self.assertEqual(total["share_totals"], {"executions": 2, "seats": 1, "files_and_sites": 2})
+        self.assertIn("share_totals", total["scope"]["current_only"])
 
     def test_marked_wait_live_and_history_with_delivery_receipt(self):
         """Live lists two members waiting; history retains starts, owner replies and scoped delivery evidence."""

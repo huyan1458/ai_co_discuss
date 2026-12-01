@@ -53,7 +53,7 @@ function fake_child() {
  * A fake daemon: `daemon version` answers per `running`, `proxy` speaks WebSocket and JSON-RPC with `loaded` threads;
  * `on_turn(daemon, turn_id)` scripts the turn's notifications. Any other spawn is the usual delivery (the bridge).
  */
-function fake_daemon({ running = true, loaded = [THREAD], on_turn = () => {}, turn_error = '' } = {}) {
+function fake_daemon({ running = true, loaded = [THREAD], on_turn = () => {}, turn_error = '', hold_start = false } = {}) {
   const daemon = { requests: [], spawns: [], deliveries: [], proxies: 0, closed: 0 };
   daemon.spawn_process = (executable, args, settings) => {
     daemon.spawns.push(args.join(' '));
@@ -94,7 +94,8 @@ function fake_daemon({ running = true, loaded = [THREAD], on_turn = () => {}, tu
       else if (method === 'thread/resume') reply({ thread: { id: params.threadId } });
       else if (method === 'turn/start') {
         if (turn_error) return send({ jsonrpc: '2.0', id, error: { message: turn_error } });
-        reply({ turn: { id: 'turn-1', status: 'inProgress' } });
+        daemon.ack_start = () => reply({ turn: { id: 'turn-1', status: 'inProgress' } });
+        if (!hold_start) daemon.ack_start();
         setImmediate(() => on_turn(daemon, 'turn-1'));
       } else if (method === 'turn/steer') {
         reply({ turnId: params.expectedTurnId });
@@ -102,7 +103,8 @@ function fake_daemon({ running = true, loaded = [THREAD], on_turn = () => {}, tu
       } else if (method === 'turn/interrupt') {
         reply({});
         setImmediate(() => daemon.notify('turn/completed', { turn: { id: params.turnId, status: 'interrupted' } }));
-      } else send({ jsonrpc: '2.0', id, error: { message: `unknown ${method}` } });
+      } else if (method === 'thread/backgroundTerminals/terminate') reply({ terminated: true });
+      else send({ jsonrpc: '2.0', id, error: { message: `unknown ${method}` } });
     };
     child.stdin.on('data', chunk => {
       buffer = Buffer.concat([buffer, chunk]);
@@ -196,6 +198,35 @@ test('codex_cli chat stops a daemon turn with turn/interrupt', async t => {
   await closed;
   assert.deepEqual(daemon.requests.find(request => request.method === 'turn/interrupt').params, { threadId: THREAD, turnId: 'turn-1' });
   assert.match(seen.logs, /"type":"turn.failed"/);
+});
+
+test('codex_cli early stop waits for its turn id, then interrupts and terminates only its live terminals', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const turn_started = Promise.withResolvers();
+  const daemon = fake_daemon({ hold_start: true, on_turn: (d, turnId) => {
+    const item = (processId, status) => ({ id: processId, type: 'commandExecution', processId, status });
+    d.notify('item/started', { turnId: 'other-turn', item: item('other-terminal', 'inProgress') });
+    d.notify('item/started', { turnId, item: item('done-terminal', 'inProgress') });
+    d.notify('item/completed', { turnId, item: item('done-terminal', 'completed') });
+    d.notify('item/started', { turnId, item: item('live-terminal', 'inProgress') });
+    d.notify('item/completed', { turnId, item: item('live-terminal', 'failed') });
+    turn_started.resolve();
+  } });
+  const { task, seen } = chat_task(t);
+  const delivery = codex_cli.chat(config, { session_id: THREAD }, task, daemon.spawn_process, task.directory);
+  await turn_started.promise;
+  assert.equal(seen.processes[0].kill(), true);
+  t.mock.timers.tick(5_001);
+  assert.equal(daemon.closed, 0);
+  assert.ok(!daemon.methods().includes('turn/interrupt'));
+  daemon.ack_start();
+  await delivery;
+  assert.deepEqual(await seen.ended, { error: '已停止' });
+  assert.deepEqual(daemon.requests.find(request => request.method === 'initialize').params.capabilities, { experimentalApi: true });
+  assert.deepEqual(daemon.requests.slice(-2).map(({ method, params }) => [method, params]), [
+    ['turn/interrupt', { threadId: THREAD, turnId: 'turn-1' }],
+    ['thread/backgroundTerminals/terminate', { threadId: THREAD, processId: 'live-terminal' }],
+  ]);
 });
 
 test('codex_cli chat reports a failed daemon turn and a refused start', async t => {

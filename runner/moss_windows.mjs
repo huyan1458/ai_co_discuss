@@ -68,6 +68,8 @@ function window_text(value) {
   return value;
 }
 
+export const RETIRED_STEWARD_SKILL = 'discuss-report';
+
 /** Validate the owner's editable preferences without accepting room identity or usage from the caller. */
 export function moss_window_preferences(value = {}) {
   const { work_policy = 'small', daily_limit = DEFAULT_DAILY_LIMIT, daily_tasks = 5, adapter = '', model = '', effort = '', read_directory = '', skills = [] } = value;
@@ -79,7 +81,7 @@ export function moss_window_preferences(value = {}) {
         ['local-stt-setup', 'local-tts-setup', 'notify-setup', 'cloudflare-deploy'].includes(id.toLowerCase())) ||
       typeof model !== 'string' || typeof effort !== 'string') throw new Error(t('MOSS 群窗口设置无效。'));
   return { habit: window_text(value.habit ?? ''), about: window_text(value.about ?? ''), work_policy, daily_limit, daily_tasks,
-    adapter, model, effort, read_directories, read_directory: read_directories[0] || '', skills: [...new Set(skills)] };
+    adapter, model, effort, read_directories, read_directory: read_directories[0] || '', skills: [...new Set(skills.filter(id => id.toLowerCase() !== RETIRED_STEWARD_SKILL))] };
 }
 
 /** Resolve preferences at task time. An empty override uses the group default. */

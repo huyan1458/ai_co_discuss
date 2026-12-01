@@ -33,7 +33,7 @@ import { read_relay_health, request_relay_reconnect } from './relay_health.mjs';
 import { instance_recovery } from './instance_recovery.mjs';
 import { mark_backup_release, reserve_project_root, set_project_migration } from '../gateway/gateway.mjs';
 import { backup_operation, migration_folders, move_project_files } from './project_migration.mjs';
-import { require_idle_os_user } from './os_users.mjs';
+import { open_account_shell, require_idle_os_user } from './os_users.mjs';
 import { DIRECT_ACCOUNTS_FILE } from '../gateway/direct.mjs';
 import { hosted_cloud_base } from '../gateway/cloud_share.mjs';
 import { CLOUD_SHARE_BASE_HEADER } from '../backend/cloud_share_routes.mjs';
@@ -925,7 +925,7 @@ function wanted_port(data, name, flag_set) {
  *   ops: Injected for tests; defaults to the real account and Windows operations.
  */
 export function create_panel({ data, key, port, ops = {}, sessions = new Set() }) {
-  const op = { list_accounts, add_account, reset_password, set_account_disabled, remove_account, run_instance, create_os_user, remove_os_user, restrict_other_drives,
+  const op = { list_accounts, add_account, reset_password, set_account_disabled, remove_account, run_instance, create_os_user, remove_os_user, restrict_other_drives, open_account_shell,
     login_status, apply_login, logout, start_login, login_progress, submit_login, cancel_login, install_runtime, prepare_account, account_env, account_skills, account_workflows, owner_env, owner_skills, shared_cli_state,
     save_api_key, list_keys, remove_key, use_shared_programs, service_overview, run_owner_service, latest_version, check_package, begin_update,
     set_account_external, reconcile_external, autostart_enabled, set_autostart, entry_overview, start_entry, stop_entry, stop_tunnel, keep_tunnel, start_tunnel_setup, set_entry_way, set_relay_url, connect_site, make_access_code, join_relay, protect_account, start_verified, hand_over: () => {}, ...ops };
@@ -1161,6 +1161,14 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     }
     if (section !== 'accounts') throw panel_error('接口不存在');
     if (method === 'POST' && !name) { const added = await op.add_account(data, String(body.name || '').trim(), undefined, body.project_data_root); after_change(); return added; }
+    if (method === 'POST' && action === 'shell' && parts.length === 3) {
+      if (!Object.hasOwn(read_accounts(data), name)) throw panel_error('账号不存在：{value1}', { value1: name });
+      if (!windows) throw panel_error('打开托管账号终端仅支持 Windows');
+      const users = read_os_users(data);
+      if (!Object.hasOwn(users, name) || !users[name]?.user) throw panel_error('托管账号尚未隔离：{value1}', { value1: name });
+      const locale = ['en', 'zh-CN'].includes(lang) ? lang : undefined;
+      return op.open_account_shell(data, name, { locale });
+    }
     account();
     if (method === 'POST' && action === 'migrate-data') return recovery.manage(name, action,
       () => migrate_account_data(data, name, body.project_data_root, { stop: op.run_instance }));

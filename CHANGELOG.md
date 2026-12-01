@@ -2,6 +2,14 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.64 (2026-12-01 04:26)
+
+- New: The message box switches between "Text", "Image generation", and "Video generation" with "Media options" (supporting reference images, masks, and task resume), plus "Codex subscription image generation".
+- New: Editing and rewinding an older message adds "Also restore files changed by the rewound runs" to revert checkpointed project files untouched by later edits.
+- New: Viewing file diffs on an execution card lets you click or drag line numbers to add diff comments to the message box and optionally mention that member.
+- New: Opening images from the Files tab, answer cards, ZIP archives, or cloud space lets you browse sibling images in place (or swipe on phones).
+- Changed: Account quotas now show remaining capacity with a draggable "Display line" to pick accounts shown below the message box; Analytics "Share image" adds an all-time summary card and delivery totals.
+
 ## 0.5.63 (2026-11-30 21:40)
 
 - New: "Settings → Appearance" adds "Display time zone" with search by city, zone, or offset, immediately updating message dates, quota resets, and analytics periods.

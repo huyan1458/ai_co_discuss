@@ -10,6 +10,11 @@ import { t } from '../i18n.mjs';
 
 // The room defines which website subcommands a task may run; adapters turn them into each software's permission rules.
 export { TASK_SUBCOMMANDS };
+/** Only tasks carrying an external access context can run the remote project reader. */
+export function task_extra_commands(task) {
+  const commands = task.extra_commands || [];
+  return task.api_context?.external_access ? [...commands, 'repo'] : commands;
+}
 export const CALL_TIMEOUT_MS = 30_000;
 export const CLI_MAX_RUN_MS = 2 * 60 * 60_000;
 /** The shared headless process limit, including the operator's override. */
@@ -515,11 +520,15 @@ export function read_json(path) { return existsSync(path) ? JSON.parse(readFileS
  * being waited for: a service stopping many rooms would otherwise block on each tree in turn and miss its stop deadline.
  */
 export function kill_process_tree(child, plain_kill, platform = process.platform, run = spawn) {
-  if (platform === 'win32' && child.pid && child.exitCode === null && child.signalCode === null) {
+  if (child.pid === process.pid) return false;
+  const alive = () => child.exitCode == null && child.signalCode == null;
+  if (!alive()) return false;
+  if (platform === 'win32' && child.pid) {
+    const fallback = () => { if (alive()) plain_kill(); };
     try {
       const killer = run('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      killer.once('error', () => plain_kill());
-      killer.once('exit', code => { if (code !== 0) plain_kill(); });
+      killer.once('error', fallback);
+      killer.once('exit', code => { if (code !== 0) fallback(); });
       return true;
     } catch { /* Fall through to the plain kill. */ }
   }
@@ -713,7 +722,7 @@ export function json_line(line) {
 export function query_catalog(profile, args, reader, options = {}) {
   return new Promise((resolve_result, reject) => {
     const label = options.catalog_label || '模型';
-    const env = { ...process.env };
+    const env = { ...(options.env ?? process.env) };
     delete env.CLAUDECODE;
     const child = (options.spawn || spawn)(profile.executable, args, {
       cwd: options.cwd || tmpdir(), env, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],

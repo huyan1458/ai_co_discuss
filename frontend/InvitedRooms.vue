@@ -121,7 +121,12 @@ function confirmed() {
     <p v-if="!available" class="channel-directory-empty">{{ t("连接本机服务后查看") }}</p>
     <template v-else-if="!records.length">
       <p v-if="failure" class="channel-directory-empty" role="alert">{{ failure }}</p>
-      <p v-else-if="!loaded" class="channel-directory-empty" role="status">{{ t("读取中…") }}</p>
+      <div v-else-if="!loaded" :aria-label="t('读取中…')" aria-busy="true">
+        <div class="channel-room-row pointer-events-none" aria-hidden="true">
+          <span></span>
+          <div class="channel-room-select"><USkeleton class="h-[17px] w-1/2" /><USkeleton class="ml-auto h-3 w-10 shrink-0" /></div>
+        </div>
+      </div>
     </template>
   </nav>
   <ConfirmDialog v-model:open="confirm_open" :title="confirming?.kind === 'leave' ? t('退出「{room}」', { room: confirming.record.room_title || '' }) : t('删除「{room}」的记录', { room: confirming?.record.room_title || '' })"

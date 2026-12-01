@@ -141,7 +141,18 @@ function close_library() { library_open.value = false; load(); }
     </div>
 
     <p v-if="env?.error" class="panel-note is-amber"><UIcon name="i-lucide-circle-alert" />{{ env.error }}</p>
-    <p v-else-if="!env" class="env-line">{{ t('读取中…') }}</p>
+    <div v-else-if="!env" role="status" :aria-label="t('读取中…')">
+      <div v-if="!owner" class="env-line min-h-[62px]">
+        <USkeleton class="env-skeleton size-5 shrink-0 bg-accented" />
+        <div class="env-text"><USkeleton class="env-skeleton h-4 w-24 bg-accented" /><USkeleton class="env-skeleton h-3 w-40 max-w-full bg-accented" /></div>
+      </div>
+      <div class="env-block">
+        <USkeleton class="env-skeleton my-1 h-4 w-20 bg-accented" />
+        <div v-for="row in 2" :key="row" class="env-skill">
+          <USkeleton class="env-skeleton h-4 w-28 bg-accented" /><USkeleton class="env-skeleton h-3 w-20 bg-accented" />
+        </div>
+      </div>
+    </div>
     <template v-else>
       <div v-if="!owner" class="env-line">
         <UIcon :name="layout_ok ? 'i-lucide-circle-check' : 'i-lucide-circle-dashed'" :class="layout_ok ? 'is-ok' : 'is-warn'" />
@@ -207,6 +218,7 @@ function close_library() { library_open.value = false; load(); }
 </template>
 
 <style scoped>
+:global(html[data-motion="off"]) .env-skeleton { animation: none; }
 .env { display: flex; flex-direction: column; gap: 4px; }
 .env-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--panel-muted); font-size: 13px; font-weight: 500; }
 .env-head > span:first-child { min-width: 0; }

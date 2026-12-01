@@ -33,10 +33,10 @@ const FULL_REFRESH_MS = 60_000;
 const CLOCK_MS = 100;
 // Running bars grow this often: each tick recomputes and redraws every row, and at a frame each the page lagged
 // (2026-11-21); a bar on an axis of minutes moves well under a pixel in this time.
-const LIVE_CLOCK_MS = 250;
+const LIVE_CLOCK_MS = 1000;
 const SMOOTH_ROWS = 60;
 // A row that appears while watching slides in for this long.
-const ENTER_MS = 520;
+const ENTER_MS = 640;
 // A replay at "auto" speed lasts about this long, whatever the run's length; manual speeds are these multiples.
 const REPLAY_TARGET_MS = 20_000;
 const REPLAY_SPEEDS = [0, 1, 4, 16, 60];
@@ -58,6 +58,7 @@ const TICK_SPACING_PX = 90;
 const COMPACT_TICK_SPACING_PX = 64;
 const MIN_TICKS = 2;
 const MAX_TICKS = 8;
+const AXIS_SCROLL_GAP_PX = 8;
 const section_element = ref(null);
 const section_width = ref(0);
 const axis_element = ref(null);
@@ -597,16 +598,21 @@ function scroll_to_active() {
   const row_rect = label.getBoundingClientRect();
   const pane_rect = scroller.getBoundingClientRect();
   const row_bottom = row_rect.bottom + (compact.value ? 34 : 18);
-  const sticky_bottom = pane_rect.top + (controls_height.value || 0) + (axis_element.value?.offsetHeight || 30) + 8;
+  const sticky_bottom = pane_rect.top + (controls_height.value || 0) + (axis_element.value?.offsetHeight || 30) + AXIS_SCROLL_GAP_PX;
   let delta = 0;
   if (row_bottom > pane_rect.bottom - 12) delta = row_bottom - (pane_rect.bottom - 12);
   else if (row_rect.top < sticky_bottom) delta = row_rect.top - sticky_bottom;
-  if (Math.abs(delta) < 2) { if (last_auto_top === null) last_auto_top = scroller.scrollTop; return; }
-  const next_top = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, scroller.scrollTop + delta));
-  if (Math.abs(next_top - scroller.scrollTop) < 2) { if (last_auto_top === null) last_auto_top = scroller.scrollTop; return; }
-  last_auto_top = next_top;
+  const ratio = window.devicePixelRatio || 1;
+  const current_top = scroller.scrollTop;
+  const snapped_top = Math.round((current_top + delta) * ratio) / ratio;
+  const next_top = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, snapped_top));
+  if (Math.abs(delta) < 1 / ratio || next_top === current_top) {
+    if (last_auto_top === null) last_auto_top = current_top;
+    return;
+  }
   auto_scroll_until = performance.now() + 180;
   scroller.scrollTop = next_top;
+  last_auto_top = scroller.scrollTop;
 }
 watch(active_row_key, () => { if (replaying.value && follow.value) nextTick(scroll_to_active); }, { flush: "post" });
 
@@ -624,7 +630,7 @@ function toggle_follow() {
 }
 watch(axis, () => { if (replaying.value && follow.value) sync_follow(0); });
 
-// Live bars already update at 4 Hz. Only an actual replay needs a display-rate callback.
+// Live bars grow on the once-a-second clock. Only an actual replay needs a display-rate callback.
 watch(running, (live) => {
   clearInterval(live_clock);
   if (!live) return;
@@ -972,8 +978,22 @@ function focus_row(card) {
     opened.value = row.key;
     selected.value = null;
     note_texts_for(row);
-    nextTick(() => wf_element.value?.querySelector(`[data-row="${CSS.escape(row.key)}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" }));
+    nextTick(() => scroll_to_row(row.key));
   });
+}
+
+/** Align the target below the sticky axis without scrolling ancestors of the execution page. */
+function scroll_to_row(key) {
+  const scroller = scroll_pane || section_element.value?.closest(".content-page");
+  const label = wf_element.value?.querySelector(`.wf-label[data-row="${CSS.escape(key)}"]`);
+  const axis = axis_element.value;
+  if (!scroller || !label || !axis) return;
+  // The computed sticky inset already includes the replay controls, and can leave some of the pane's padding exposed.
+  const padding_top = parseFloat(getComputedStyle(scroller).paddingTop) || 0;
+  const axis_top = parseFloat(getComputedStyle(axis).top) || 0;
+  const axis_bottom = Math.max(0, padding_top + axis_top + axis.getBoundingClientRect().height);
+  const offset = label.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientTop;
+  scroller.scrollTo({ top: scroller.scrollTop + offset - axis_bottom - AXIS_SCROLL_GAP_PX, behavior: "smooth" });
 }
 
 function toggle(key) {
@@ -1212,8 +1232,10 @@ const selected_notes = computed(() => {
           </div>
           <div ref="axis_element" class="wf-axis" aria-hidden="true">
             <span v-for="tick in shown_ticks" :key="tick.at" class="wf-tick" :style="{ left: `${tick.x * 100}%` }">{{ tick_label(tick) }}</span>
-            <span v-for="fold in shown_folds" :key="`fold-${fold.start}`" class="wf-fold-label"
-              :style="{ left: `${(fold.from + fold.width / 2) * 100}%` }" :title="t('{value1} – {value2} 没有执行，已折叠', { value1: clock(fold.start), value2: clock(fold.end) })">⋯ {{ format_duration(fold.end - fold.start) }}</span>
+            <span v-for="fold in shown_folds" :key="`fold-${fold.start}`" class="wf-fold-anchor"
+              :style="{ '--wf-fold-center': `${fold.middle * 100}%` }">
+              <span class="wf-fold-label" :title="t('{value1} – {value2} 没有执行，已折叠', { value1: clock(fold.start), value2: clock(fold.end) })">⋯ {{ format_duration(fold.end - fold.start) }}</span>
+            </span>
             <span v-if="now_x !== null" class="wf-cursor-head" :style="{ left: `${now_x * 100}%` }"></span>
           </div>
           <span v-if="!compact" class="wf-axis-end">{{ t('用时') }}</span>
@@ -1276,7 +1298,7 @@ const selected_notes = computed(() => {
 
       <Transition name="wf-pop">
         <div v-if="detail_row && (compact || detail_anchor)" ref="detail_element" class="wf-detail" role="dialog" @mouseenter="hover_keep" @mouseleave="hover_leave" :aria-label="is_user_row(detail_row) ? t('{value1} 的这条消息', { value1: name(detail_row.item.member) }) : t('{value1} 的这次执行', { value1: name(detail_row.item.member) })"
-          :style="compact ? undefined : { top: `${detail_anchor.top}px`, left: `${detail_anchor.left}px`, width: `${detail_anchor.width}px`, transform: detail_anchor.flip ? 'translateY(-100%)' : undefined, maxHeight: `min(70vh, 600px, ${detail_anchor.max_height}px)` }">
+          :style="compact ? undefined : { top: detail_anchor.flip ? undefined : `${detail_anchor.top}px`, bottom: detail_anchor.flip ? `calc(100% - ${detail_anchor.top}px)` : undefined, left: `${detail_anchor.left}px`, width: `${detail_anchor.width}px`, maxHeight: `min(70vh, 600px, ${detail_anchor.max_height}px)` }">
           <header class="wf-detail-head">
             <UAvatar :src="bridge.identities[detail_row.item.member]?.icon" :text="bridge.identities[detail_row.item.member]?.initials" :alt="detail_row.item.member" size="sm" class="channel-avatar wf-avatar" :class="bridge.identities[detail_row.item.member]?.style" />
             <div class="wf-detail-title">
@@ -1449,7 +1471,7 @@ const selected_notes = computed(() => {
 .wf-run-body section { display: grid; gap: 6px; min-width: 0; }
 .wf-run-body h4 { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--wf-muted); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
 .wf-run-body h4 small { font-weight: 400; }
-.wf-run-text { margin: 0; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wf-run-text { margin: 0; line-height: 21px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .wf-run-text.is-muted { color: var(--wf-muted); }
 .wf-run-steps { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .wf-run-steps li { display: grid; gap: 2px; min-width: 0; }
@@ -1486,7 +1508,8 @@ const selected_notes = computed(() => {
 .wf-axis { height: 30px; margin: 0 12px; border-bottom: 1px solid var(--wf-border); color: var(--wf-muted); font-family: var(--wf-mono); font-size: 11px; }
 .wf-tick { position: absolute; top: 50%; padding-left: 4px; border-left: 1px solid var(--wf-guide); line-height: 14px; white-space: nowrap; transform: translateY(-50%); font-variant-numeric: tabular-nums; }
 /* A folded idle stretch says how long it was right on the axis, so evenly spaced ticks are never read as even time. */
-.wf-fold-label { position: absolute; top: 50%; padding: 0 4px; border-radius: 4px; background: var(--wf-surface); color: var(--wf-muted); font-size: 10px; line-height: 14px; white-space: nowrap; transform: translate(-50%, -50%); cursor: help; z-index: 1; }
+.wf-fold-anchor { position: absolute; top: 8px; left: var(--wf-fold-center); left: round(nearest, var(--wf-fold-center), 1px); width: max-content; pointer-events: none; z-index: 1; }
+.wf-fold-label { position: relative; display: block; left: -50%; left: round(nearest, -50%, 1px); padding: 0 4px; border-radius: 4px; background: var(--wf-surface); color: var(--wf-muted); font-size: 10px; line-height: 14px; white-space: nowrap; cursor: help; pointer-events: auto; }
 /* Now, while work runs: a dot on the axis and a line down through every lane. */
 .wf-cursor-head { position: absolute; bottom: -5px; width: 9px; height: 9px; border-radius: 50%; background: var(--wf-text); box-shadow: 0 0 0 2px var(--wf-surface); transform: translateX(-50%); z-index: 2; }
 .wf-axis-end { display: flex; align-items: center; justify-content: flex-end; height: 30px; padding-right: 16px; border-bottom: 1px solid var(--wf-border); color: var(--wf-muted); font-size: 12px; }
@@ -1507,7 +1530,7 @@ const selected_notes = computed(() => {
 .wf-segment-line .wf-text-button { flex: none; color: var(--wf-accent); }
 .wf-segment-line small { flex: none; color: var(--wf-muted); font-size: 12px; }
 .wf-segment-note, .wf-run-note { overflow: hidden; color: var(--wf-muted); font-size: 12px; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
-.wf-segment-asides { display: grid; gap: 4px; margin: 4px 0 0; padding: 0; list-style: none; font-size: 12px; line-height: 1.6; }
+.wf-segment-asides { display: grid; gap: 4px; margin: 4px 0 0; padding: 0; list-style: none; font-size: 12px; line-height: 19px; }
 .wf-segment-asides li { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; color: var(--ui-text); overflow-wrap: anywhere; }
 .wf-segment-asides time { color: var(--wf-muted); font-family: var(--wf-mono); font-variant-numeric: tabular-nums; }
 .wf-pill.is-aside { background: color-mix(in oklab, var(--wf-accent) 14%, transparent); color: var(--wf-accent); font-weight: 500; }
@@ -1602,7 +1625,7 @@ const selected_notes = computed(() => {
    who and how long, where the time went, what was asked, what came of it, then the story in time order. */
 .wf-detail { position: absolute; z-index: 20; display: grid; gap: 14px; width: min(560px, calc(100% - 16px)); max-height: min(70vh, 600px); padding: 14px 16px 16px; overflow: auto;
   border: 1px solid var(--channel-edge-float, var(--wf-border)); border-radius: 12px; background: var(--ui-bg-elevated); box-shadow: var(--channel-shadow-float, 0 12px 32px rgb(0 0 0 / .3));
-  font-size: 13px; line-height: 1.6; overscroll-behavior: contain; }
+  font-size: 13px; line-height: 21px; overscroll-behavior: contain; }
 /* The card fades in on opening and out on closing; moving between rows it changes at once, never glides behind the pointer. */
 .wf-pop-enter-active { transition: opacity .12s ease-out, transform .12s ease-out; }
 .wf-pop-leave-active { transition: opacity .1s ease-in; }
@@ -1620,7 +1643,7 @@ const selected_notes = computed(() => {
 .wf-state-pill.is-running { background: color-mix(in oklab, var(--wf-accent) 14%, transparent); color: var(--wf-accent); }
 .wf-state-pill.is-failed { background: color-mix(in oklab, var(--wf-failed) 14%, transparent); color: var(--wf-failed); }
 .wf-detail .wf-card-close { top: 50%; right: -8px; transform: translateY(-50%); }
-.wf-detail-status { margin: -4px 0 0; white-space: normal; line-height: 1.5; }
+.wf-detail-status { margin: -4px 0 0; white-space: normal; line-height: 18px; }
 .wf-detail-block { display: grid; gap: 8px; min-width: 0; }
 .wf-detail-block h4 { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--wf-muted); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
 .wf-detail-block h4 small { font-weight: 400; }
@@ -1635,7 +1658,7 @@ const selected_notes = computed(() => {
 :is(.wf-dist, .wf-dist-key) .is-other { background: color-mix(in oklab, var(--tone, var(--wf-plain)) 28%, var(--wf-surface)); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tone, var(--wf-plain)) 55%, transparent); }
 /* What was asked, as a quote in body type; a long task shows four lines until opened. */
 .wf-detail-task { display: -webkit-box; margin: 0; padding: 8px 12px; overflow: hidden; border-left: 2px solid color-mix(in oklab, var(--wf-text) 18%, transparent); border-radius: 0 6px 6px 0;
-  background: var(--wf-well); color: var(--ui-text); font-size: 14px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
+  background: var(--wf-well); color: var(--ui-text); font-size: 14px; line-height: 25px; white-space: pre-wrap; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 4; }
 .wf-detail-task.is-open { display: block; }
 .wf-detail-more { justify-self: start; margin: -4px 0 0 4px; color: var(--wf-accent); }
 .wf-detail-link { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; padding: 0 4px; border: 0; border-radius: 4px; background: none; color: var(--wf-accent); font: inherit; font-family: var(--wf-mono); font-weight: 500; cursor: pointer; }
@@ -1661,7 +1684,7 @@ const selected_notes = computed(() => {
 .wf-log-dur { color: var(--wf-text); font-family: var(--wf-mono); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; }
 .wf-log li.is-live .wf-log-dur { color: var(--wf-accent); font-family: inherit; }
 .wf-log time { grid-column: 1 / -1; color: var(--ui-text-dimmed); font-family: var(--wf-mono); font-size: 11px; line-height: 15px; font-variant-numeric: tabular-nums; }
-.wf-log-note { grid-column: 1 / -1; margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--wf-well); color: var(--ui-text); line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wf-log-note { grid-column: 1 / -1; margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--wf-well); color: var(--ui-text); line-height: 22px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .wf-log li.log-note time { margin-top: 3px; }
 /* A phase is one line: what, how long, when. */
 .wf-log li.log-phase { grid-template-columns: minmax(0, 1fr) auto 62px; }
@@ -1685,7 +1708,7 @@ const selected_notes = computed(() => {
 .wf-detail-piece strong { color: var(--wf-text); font-size: 13px; }
 .wf-detail-piece small { color: var(--wf-muted); font-variant-numeric: tabular-nums; }
 .wf-detail-piece-label { margin-top: 4px; }
-.wf-detail-piece ol { display: grid; gap: 6px; margin: 0; padding: 0; line-height: 1.6; list-style: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wf-detail-piece ol { display: grid; gap: 6px; margin: 0; padding: 0; line-height: 19px; list-style: none; white-space: pre-wrap; overflow-wrap: anywhere; }
 .wf-detail-piece time { margin-right: 6px; color: var(--ui-text-dimmed); font-variant-numeric: tabular-nums; }
 
 @keyframes wf-ping { from { opacity: .7; transform: scale(1); } 70%, to { opacity: 0; transform: scale(2.8); } }
@@ -1699,10 +1722,10 @@ const selected_notes = computed(() => {
 .is-running .wf-bar.is-work:not(.has-detail)::after, .wf-seg.is-live:not(.is-tail)::after { position: absolute; inset: 0 0 0 -64px; content: ""; pointer-events: none;
   background: linear-gradient(90deg, transparent, rgb(255 255 255 / .38), transparent) left / 64px 100% no-repeat; animation: wf-sweep 1.8s linear infinite; }
 @keyframes wf-sweep { to { transform: translateX(100%); } }
-.wf-row.is-entering > :not(.wf-detail) { animation: wf-enter 520ms cubic-bezier(.2, .8, .2, 1) both; }
-.wf-row.is-entering .wf-track > .wf-bar { transform-origin: left center; animation: wf-unroll 640ms cubic-bezier(.2, .8, .2, 1) both; }
+.wf-row.is-entering > :not(.wf-detail) { animation: wf-enter 520ms cubic-bezier(.2, .8, .2, 1); }
+.wf-row.is-entering .wf-track > .wf-bar { animation: wf-unroll 640ms cubic-bezier(.2, .8, .2, 1); }
 @keyframes wf-enter { from { opacity: 0; transform: translateY(8px); } }
-@keyframes wf-unroll { from { transform: scaleX(0); } }
+@keyframes wf-unroll { from { transform-origin: left center; transform: scaleX(0); } to { transform-origin: left center; transform: none; } }
 
 /* Narrow pages (a small window, or both rails open): a shorter label column, so the lanes keep room. */
 .execution-timeline { container: wf / inline-size; }
@@ -1736,6 +1759,7 @@ const selected_notes = computed(() => {
 .wf.is-compact .wf-run-line strong { display: -webkit-box; flex-basis: 100%; order: 3; line-height: 20px; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .wf.is-compact .wf-grid { grid-template-columns: minmax(0, 1fr); }
 .wf.is-compact .wf-axis { height: 26px; font-size: 10px; }
+.wf.is-compact .wf-fold-anchor { top: 6px; }
 .wf.is-compact .wf-fold-label { font-size: 9px; }
 .wf.is-compact .wf-gridline { opacity: .6; }
 .wf.is-compact .wf-row > :not(.wf-detail) { min-height: 0; }

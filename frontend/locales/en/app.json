@@ -1,4 +1,10 @@
 {
+  "已还原 {count} 个文件": "Restored {count} files",
+  "没有文件需要还原": "No files needed to be restored",
+  "无法确认部分文件的还原结果，请核对项目目录。": "Some file restore results could not be confirmed. Check the project folder.",
+  "已还原 {restored} 个文件，跳过 {files} 个文件和 {runs} 次执行。请手工核对。": "Restored {restored} files. Skipped {files} files and {runs} runs. Check them manually.",
+  "无法读取文件还原结果，请核对项目目录。": "Could not read the file restore result. Check the project folder.",
+  "无法确认相关执行已停止，未尝试还原文件。": "The related runs could not be confirmed stopped. No files were restored.",
   "站点版本 {site} 低于电脑 {computer}，请按部署文档更新站点": "This site runs version {site}, older than {computer} on your computer. Update the site as described in the deployment guide.",
   "电脑上的共议 {computer} 低于站点 {site}，请更新电脑上的共议": "CoDiscuss {computer} on your computer is older than this site ({site}). Update CoDiscuss on your computer.",
   "查看原图": "View original",
@@ -897,6 +903,11 @@
   "“{name}”下载较慢，已通过云盘下载": "“{name}” was slow to download and switched to cloud drive",
   "“{name}”上传较慢，已通过云盘上传（{days} 天后过期，可转存到云盘）": "“{name}” was slow to upload and switched to cloud drive (expires in {days} days, or keep it in cloud drive)",
   "正在通过云盘打开…": "Opening via cloud drive…",
+  "正在通过云盘加速打开…": "Opening faster via cloud drive…",
+  "正在加载原图…": "Loading the original…",
+  "正在通过云盘加速加载原图…": "Loading the original faster via cloud drive…",
+  "通过云盘下载": "Download via cloud drive",
+  "正在通过云盘下载“{name}”…": "Downloading “{name}” via cloud drive…",
   "图片保存失败，请重试": "Could not save image. Please try again",
   "主持策略未保存：{value1}": "Host strategy not saved: {value1}",
   "个人策略未保存：{value1}": "Personal strategies not saved: {value1}"

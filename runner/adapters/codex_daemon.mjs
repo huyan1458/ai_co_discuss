@@ -15,6 +15,7 @@ const VERSION_TIMEOUT_MS = 10_000;
 const CHAT_MAX_MS = 60 * 60_000;
 // After asking the turn to stop, how long to wait for the daemon's `interrupted` before ending on our side.
 const STOP_GRACE_MS = 5_000;
+const TERMINATE_TIMEOUT_MS = 2_000;
 const LIST_PAGE_LIMIT = 20;
 const CLIENT_INFO = { name: 'codiscuss', version: '0.1.0' };
 const WS_TEXT = 0x1, WS_CONTINUATION = 0x0, WS_CLOSE = 0x8, WS_PING = 0x9, WS_PONG = 0xa;
@@ -123,10 +124,10 @@ export async function open_daemon(executable, spawn_process) {
   child.once('close', () => close_link('与 Codex daemon 的连接中断'));
   child.stdin.write('GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
     + `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
-  const request = (method, params) => new Promise((resolve_result, reject) => {
+  const request = (method, params, timeout_ms = CALL_TIMEOUT_MS) => new Promise((resolve_result, reject) => {
     if (closed) { reject(new Error('与 Codex daemon 的连接中断')); return; }
     const id = ++next_id;
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Codex daemon ${method} 超时`)); }, CALL_TIMEOUT_MS);
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`Codex daemon ${method} 超时`)); }, timeout_ms);
     pending.set(id, { resolve: resolve_result, reject, timer });
     write(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
   });
@@ -139,7 +140,7 @@ export async function open_daemon(executable, spawn_process) {
     close: () => { close_link('连接已关闭'); child.stdin.end(); child.kill(); },
   };
   try {
-    await request('initialize', { clientInfo: CLIENT_INFO });
+    await request('initialize', { clientInfo: CLIENT_INFO, capabilities: { experimentalApi: true } });
     link.notify('initialized', {});
   } catch (error) { link.close(); throw error; }
   return link;
@@ -189,6 +190,36 @@ export function exec_item(item) {
   return null;
 }
 
+/** Keep only the turn's live command terminals. A failed item may still have a live terminal after interrupt. */
+function track_terminal(terminals, method, item) {
+  const process_id = item?.processId;
+  if (item?.type !== 'commandExecution' || typeof process_id !== 'string' || !process_id) return;
+  if (method === 'item/started') terminals.add(process_id);
+  else if (item.status === 'completed') terminals.delete(process_id);
+}
+
+/** Interrupt first, then terminate only the recorded terminals, never all terminals on the shared thread. */
+async function stop_daemon_turn(link, thread_id, turn_id, turn_ended, terminals) {
+  let timer;
+  const grace = new Promise(resolve_grace => { timer = setTimeout(resolve_grace, STOP_GRACE_MS); });
+  try {
+    await Promise.all([
+      link.request('turn/interrupt', { threadId: thread_id, turnId: turn_id }, STOP_GRACE_MS).catch(() => {}),
+      Promise.race([turn_ended, grace]),
+    ]);
+    const deadline = Date.now() + TERMINATE_TIMEOUT_MS;
+    const requested = new Set();
+    while (Date.now() < deadline) {
+      const next = [...terminals].filter(process_id => !requested.has(process_id));
+      if (!next.length) break;
+      await Promise.all(next.map(processId => {
+        requested.add(processId);
+        return link.request('thread/backgroundTerminals/terminate', { threadId: thread_id, processId }, Math.max(1, deadline - Date.now())).catch(() => {});
+      }));
+    }
+  } finally { clearTimeout(timer); }
+}
+
 /**
  * Run one private chat turn in a thread the daemon holds: subscribe with `thread/resume`, start the turn with the
  * thread's own model, effort and permissions (nothing is overridden, and they carry over to later turns), and report
@@ -198,61 +229,81 @@ export async function daemon_chat(link, thread_id, task) {
   const log_path = resolve(task.directory, `codex_cli-${task.id}.log`);
   const log = event => task.on_output?.(log_path, `${JSON.stringify(event)}\n`);
   const handle = new EventEmitter();
-  let turn_id = '', finished = false, stop_requested = false, stop_timer = null;
+  let turn_id = '', finished = false, starting = false, stop_reason = '', stopping = false;
+  const terminals = new Set();
+  const early = [];
+  const turn_ended = Promise.withResolvers();
   const finish = error => {
     if (finished) return;
     finished = true;
-    clearTimeout(limit_timer); clearTimeout(stop_timer);
+    clearTimeout(limit_timer);
+    turn_ended.resolve();
     link.close();
     if (error) task.on_failure?.(error); else task.on_exit?.();
     handle.emit('close', error ? 1 : 0);
   };
-  const interrupt = () => link.request('turn/interrupt', { threadId: thread_id, turnId: turn_id }).catch(() => {});
-  const limit_timer = setTimeout(() => { if (turn_id) interrupt(); finish(`私聊超过 ${Math.round(CHAT_MAX_MS / 60_000)} 分钟仍未结束，已中断`); }, CHAT_MAX_MS);
-  handle.kill = () => {
+  const stop = reason => {
     if (finished) return false;
-    stop_requested = true;
-    if (turn_id) interrupt();
-    stop_timer = setTimeout(() => finish('已停止'), STOP_GRACE_MS);
+    stop_reason ||= reason;
+    if (turn_id && !stopping) {
+      stopping = true;
+      void stop_daemon_turn(link, thread_id, turn_id, turn_ended.promise, terminals).then(() => finish(stop_reason));
+    }
     return true;
   };
+  const limit_timer = setTimeout(() => stop(`私聊超过 ${Math.round(CHAT_MAX_MS / 60_000)} 分钟仍未结束，已中断`), CHAT_MAX_MS);
+  handle.kill = () => stop('已停止');
   link.on_close(reason => finish(reason));
-  link.on_message(({ method, params = {} }) => {
-    if (finished || params.threadId !== thread_id) return;
-    if (params.turn?.id && turn_id && params.turn.id !== turn_id) return;
-    if (params.turnId && turn_id && params.turnId !== turn_id) return;
+  const observe = ({ method, params }) => {
+    if (finished || (params.turnId || params.turn?.id) !== turn_id) return;
     if (method === 'turn/started') log({ type: 'turn.started' });
     else if (method === 'item/started' || method === 'item/completed') {
+      track_terminal(terminals, method, params.item);
       const item = exec_item(params.item || {});
       if (!item) return;
       const done = method === 'item/completed';
       log({ type: done ? 'item.completed' : 'item.started', item });
       if (done && item.type === 'agent_message' && item.text.trim()) task.on_note?.(item.text.trim());
     } else if (method === 'turn/completed') {
+      turn_ended.resolve();
+      if (stop_reason) { log({ type: 'turn.failed', error: { message: stop_reason } }); return; }
       const turn = params.turn || {};
       if (turn.status === 'completed') { log({ type: 'turn.completed', usage: params.usage || {} }); finish(''); return; }
       const reason = turn.status === 'interrupted' ? '已停止' : turn.error?.message || 'Codex 本轮失败';
       log({ type: 'turn.failed', error: { message: reason } });
       finish(reason);
     }
+  };
+  link.on_message(({ method, params = {} }) => {
+    if (finished || params.threadId !== thread_id) return;
+    if (turn_id) observe({ method, params });
+    else if (starting && ['turn/started', 'turn/completed', 'item/started', 'item/completed'].includes(method)) early.push({ method, params });
   });
   task.on_process?.(handle);
   try {
     // Subscribing is what brings this client the turn's items; without it only polling would see them.
     await link.request('thread/resume', { threadId: thread_id, excludeTurns: true });
-    const started = await link.request('turn/start', { threadId: thread_id, input: [{ type: 'text', text: task.prompt }] });
-    turn_id = started?.turn?.id || '';
-    if (!turn_id) throw new Error('Codex daemon 未返回本轮编号');
+    if (stop_reason) finish(stop_reason);
+    else {
+      starting = true;
+      const started = await link.request('turn/start', { threadId: thread_id, input: [{ type: 'text', text: task.prompt }] });
+      turn_id = started?.turn?.id || '';
+      if (!turn_id) throw new Error('Codex daemon 未返回本轮编号');
+      // Another client can start a turn on this thread. Only the response identifies the one we own.
+      for (const event of early.splice(0)) observe(event);
+      if (stop_reason) stop(stop_reason);
+    }
   } catch (error) {
-    clearTimeout(limit_timer);
-    finished = true;
-    link.close();
-    handle.emit('close', 1);
+    if (!finished) {
+      clearTimeout(limit_timer);
+      finished = true;
+      link.close();
+      handle.emit('close', 1);
+    }
     throw error;
   }
-  if (stop_requested) interrupt();
   const steer = async text => {
-    if (finished) return false;
+    if (finished || stop_reason) return false;
     try { await link.request('turn/steer', { threadId: thread_id, expectedTurnId: turn_id, input: [{ type: 'text', text }] }); }
     catch { return false; }
     log({ type: 'codiscuss.interjection', text });

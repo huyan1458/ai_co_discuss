@@ -14,19 +14,32 @@ const entries = shallowRef([]);
 const file = shallowRef(null), target_file = shallowRef(null);
 const navigation = create_latest_guard();
 onBeforeUnmount(() => navigation.invalidate_all());
-const loading = ref(false), failure = ref("");
+const files_cache = new Map();
+const loading = ref(false), ready = ref(false), failure = ref("");
 const ERRORS = { guest_forbidden: t("房主没有开放项目文件。"), not_found: t("文件不存在或已被移动。") };
 
 async function call(query, apply) {
   const ticket = navigation.next();
   const current = () => navigation.is_current(ticket) && !props.visit.ended();
+  const endpoint = query.content ? "/files/content" : "/files";
+  const key = JSON.stringify([endpoint, query.params]);
+  const cached = files_cache.get(key);
+  ready.value = Boolean(cached);
+  if (cached) apply(cached);
   loading.value = true;
   failure.value = "";
   try {
-    const data = await props.visit.request("GET", query.content ? "/files/content" : "/files", { query: query.params });
-    if (current()) apply(data);
-  } catch (error) { if (current()) failure.value = ERRORS[error.code] || t("读取失败，可以再试一次。"); }
-  finally { if (current()) loading.value = false; }
+    const data = await props.visit.request("GET", endpoint, { query: query.params });
+    if (!current()) return;
+    files_cache.set(key, data);
+    apply(data);
+    ready.value = true;
+  } catch (error) {
+    if (!current()) return;
+    if (error.code === "guest_forbidden") files_cache.clear();
+    if (error.code === "not_found") files_cache.delete(key);
+    if (!cached || ERRORS[error.code]) failure.value = ERRORS[error.code] || t("读取失败，可以再试一次。");
+  } finally { if (current()) loading.value = false; }
 }
 function list_roots() {
   root.value = null;
@@ -63,7 +76,17 @@ const size = (bytes) => bytes == null ? "" : bytes < 1024 ? `${bytes} B` : bytes
       <template v-if="target_file"><span>/</span><b>{{ target_file.name }}</b><small v-if="target_file.size_bytes != null">{{ size(target_file.size_bytes) }}</small></template>
     </nav>
     <p v-if="failure" class="guest-empty" role="alert">{{ failure }}</p>
-    <p v-else-if="loading" class="guest-empty">{{ t("正在读取…") }}</p>
+    <div v-else-if="loading && !ready" role="status" :aria-label="t('正在读取…')">
+      <div v-if="target_file" class="guest-file-text grid gap-2">
+        <USkeleton v-for="row in 3" :key="row" class="guest-skeleton h-3 w-2/3 bg-accented" />
+      </div>
+      <ul v-else>
+        <li v-for="row in 3" :key="row" class="guest-file-skeleton">
+          <USkeleton class="guest-skeleton size-3.5 bg-accented" />
+          <USkeleton class="guest-skeleton h-3 w-32 bg-accented" />
+        </li>
+      </ul>
+    </div>
     <template v-else-if="file">
       <pre v-if="file.encoding === 'utf-8'" class="guest-file-text">{{ file.content }}</pre>
       <p v-else class="guest-empty">{{ t("二进制文件（{size}），不在页面中预览。", { size: size(file.size_bytes) }) }}</p>
@@ -90,6 +113,8 @@ const size = (bytes) => bytes == null ? "" : bytes < 1024 ? `${bytes} B` : bytes
 .guest-crumbs b { color: var(--ui-text-highlighted); }
 .guest-files ul { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .guest-files li button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 4px 8px; border-radius: 6px; color: var(--ui-text); font-size: 13px; text-align: left; }
+.guest-file-skeleton { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 8px; }
+:global(html[data-motion="off"]) .guest-skeleton { animation: none; }
 .guest-files li button:hover { background: var(--ui-bg-elevated); }
 .guest-files li button > span { flex: none; width: 14px; height: 14px; color: var(--ui-text-dimmed); }
 .guest-files li button small { margin-left: auto; color: var(--ui-text-dimmed); font-size: 11px; }

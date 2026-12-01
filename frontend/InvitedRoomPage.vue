@@ -7,10 +7,11 @@ import { format_datetime, format_date, calendar_day, short_clock_time } from "./
  * (`invited_items`: woken, refused, timed out, failed…); a run or wait whose texts are not among the messages (cannot be
  * read, or the room is out of reach) is a card at its time. An ended record keeps all of this readable.
  */
-import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { PENDING_JOIN_ID, invited_items, runner_message, use_invited_rooms, time_ms } from "./external-members.js";
 import { t } from "./i18n.js";
 import { create_latest_guard } from "./latest-guard.js";
+import { keep_reading_position } from "./scroll-anchor.js";
 
 const { bridge } = inject("discussion");
 const invited = use_invited_rooms();
@@ -33,7 +34,7 @@ const OUTCOMES = {
   ended: [t("成员资格已结束"), "neutral"],
 };
 // The record being read: a read crosses the relay and can outlast the refresh, so the next one waits for it to finish.
-let reading = null;
+let reading = null, older_read = null;
 const reads = create_latest_guard();
 const room_key = computed(() => {
   const item = record.value;
@@ -83,28 +84,51 @@ async function load() {
 /** Read the page before the first message shown and put it above, keeping what the reader looks at in place. */
 async function load_older() {
   const id = invited.selected_id.value, first = messages.value[0];
-  if (!earlier.value || loading_older.value || !first || first.kept) return;
+  if (!earlier.value || older_read || !first || first.kept) return;
   const key = room_key.value;
   const ticket = reads.next("older");
   const current = () => room_key.value === key && reads.is_current(ticket, "older");
+  older_read = ticket;
   loading_older.value = true;
   try {
     const result = await invited.read_room(id, { before: first.id });
     if (!current() || result.error) return;
     const known = new Set(messages.value.map((message) => message.id));
-    const element = page.value, from_bottom = element ? element.scrollHeight - element.scrollTop : 0;
+    const element = page.value;
+    const anchor = element && !reading_position?.stale() ? page_anchor(element) : null;
     messages.value = [...(result.messages || []).filter((message) => !known.has(message.id)), ...messages.value];
     earlier.value = Boolean(result.earlier);
     remember(key);
+    // Remove the loading label in the same render as the prepend so its height is included in the anchor delta.
+    loading_older.value = false;
     await nextTick();
-    if (current() && element) element.scrollTop = element.scrollHeight - from_bottom;
+    if (current() && element === page.value && !reading_position?.stale() && anchor) {
+      const node = element.querySelector(`[data-page-anchor="${CSS.escape(anchor.key)}"]`);
+      if (node) element.scrollTop += node.getBoundingClientRect().top - element.getBoundingClientRect().top - anchor.offset;
+      reading_position?.mark();
+    }
   } catch { /* The next scroll to the top tries again. */ }
-  finally { if (current()) loading_older.value = false; }
+  finally {
+    if (older_read === ticket) older_read = null;
+    if (current()) loading_older.value = false;
+  }
+}
+/** Remember a visible transcript entry, not the loading label or a day divider that prepend can replace. */
+function page_anchor(element) {
+  const viewport = element.getBoundingClientRect();
+  for (const node of element.querySelectorAll("[data-page-anchor]")) {
+    const rect = node.getBoundingClientRect();
+    if (rect.bottom > viewport.top && rect.top < viewport.bottom) {
+      return { key: node.dataset.pageAnchor, offset: rect.top - viewport.top };
+    }
+  }
+  return null;
 }
 /** Open a record: what is already known shows at once, and the other room is read behind it. */
 function open_record([key, id]) {
   reads.invalidate_all();
   reading = null;
+  older_read = null;
   loading_older.value = false;
   const cached = invited.room_snapshots.get(key);
   messages.value = cached?.messages || [];
@@ -175,10 +199,13 @@ const days = computed(() => {
 });
 // A chat reads from the bottom: opening a record lands on the latest, and new messages follow while the reader is there.
 const page = ref(null);
+let reading_position;
+onMounted(() => { reading_position = keep_reading_position(page.value); });
+onBeforeUnmount(() => reading_position?.disconnect());
 let landed = "";
 watch(() => timeline.value.at(-1)?.key, async () => {
   const element = page.value;
-  if (!element || loading_older.value) return;
+  if (!element || older_read) return;
   const id = invited.selected_id.value;
   const near = element.scrollHeight - element.scrollTop - element.clientHeight < NEAR_BOTTOM_PX;
   if (landed === id && !near) return;
@@ -235,7 +262,7 @@ function reason_class(item) {
 </script>
 
 <template>
-  <div ref="page" v-keep-reading class="content-page invited-page" role="region" :aria-label="t('外部房间')" @scroll.passive="on_scroll">
+  <div ref="page" class="content-page invited-page" role="region" :aria-label="t('外部房间')" @scroll.passive="on_scroll">
     <div v-if="offline" class="invited-lead invited-offline-slot">
       <div class="invited-notice" role="status" :title="error">
         <UIcon name="i-lucide-cloud-off" />
@@ -260,13 +287,13 @@ function reason_class(item) {
     </div>
     <template v-else>
       <div class="invited-lead">
-        <p v-if="loading_older" class="invited-scope" role="status">{{ t("正在读取更早的消息…") }}</p>
+        <p v-if="loading_older" class="invited-scope flex items-center justify-center gap-1.5" role="status"><UIcon name="i-lucide-loader-circle" class="animate-spin shrink-0" aria-hidden="true" />{{ t("正在读取更早的消息…") }}</p>
         <p v-else-if="!earlier" class="invited-scope">{{ t("对方房间的聊天记录，只读；你只能管理自己的 AI") }}</p>
       </div>
       <div v-for="day in days" :key="day.key" class="channel-message-group">
         <USeparator v-if="day.label" :label="day.label" class="channel-date-divider" />
         <template v-for="entry in day.entries" :key="entry.key">
-          <UChatMessage v-if="entry.message" :id="`invited-message-${entry.message.id}`" :data-author="identity(entry.message).style" :role="entry.message.author === OWNER_AUTHOR ? 'user' : 'assistant'" :parts="[]" side="left" variant="naked" color="neutral" class="channel-message" :class="{ 'is-asked': entry.asked || mine(entry.message) }" :ui="{ header: 'channel-message-header', container: 'channel-message-container', body: 'channel-message-body' }">
+          <UChatMessage v-if="entry.message" :id="`invited-message-${entry.message.id}`" :data-page-anchor="entry.key" :data-author="identity(entry.message).style" :role="entry.message.author === OWNER_AUTHOR ? 'user' : 'assistant'" :parts="[]" side="left" variant="naked" color="neutral" class="channel-message" :class="{ 'is-asked': entry.asked || mine(entry.message) }" :ui="{ header: 'channel-message-header', container: 'channel-message-container', body: 'channel-message-body' }">
             <template #body>
               <div class="channel-message-byline">
                 <UAvatar :src="identity(entry.message).icon" :text="identity(entry.message).initials || '?'" :alt="speaker(entry.message)" size="md" class="channel-avatar" :class="identity(entry.message).style" />
@@ -287,9 +314,9 @@ function reason_class(item) {
               </template>
             </template>
           </UChatMessage>
-          <p v-else-if="entry.item.outcome === 'ended'" class="invited-ended" role="status"><UIcon name="i-lucide-circle-slash" />{{ entry.item.reason }}<small v-if="entry.item.at" :title="full_date(entry.item.at)">{{ short_date(entry.item.at) }}</small></p>
+          <p v-else-if="entry.item.outcome === 'ended'" :data-page-anchor="entry.key" class="invited-ended" role="status"><UIcon name="i-lucide-circle-slash" />{{ entry.item.reason }}<small v-if="entry.item.at" :title="full_date(entry.item.at)">{{ short_date(entry.item.at) }}</small></p>
           <!-- A run or wait whose texts are not among the messages: what this computer knows of it, at its time. -->
-          <div v-else class="invited-item">
+          <div v-else :data-page-anchor="entry.key" class="invited-item">
             <template v-for="item in [entry.item]" :key="item.key">
               <article class="invited-turn">
                 <header class="invited-byline">

@@ -430,8 +430,22 @@ export function use_cloud_drive(bridge, { confirm = ({ description }) => Promise
     anchor.click();
   }
 
-  function preview(file) {
-    Promise.resolve(bridge.preview_cloud_file({ ...file, kind: file.kind || "cloud_file" })).catch((error) => bridge.notify("error", error.message));
+  async function preview(file) {
+    const as_cloud = item => ({ ...item, kind: item.kind || "cloud_file", preview_thumbnail: thumbnails[item.id] });
+    const is_image = item => String(item.content_type || "").startsWith("image/");
+    try {
+      let images = [];
+      if (is_image(file)) {
+        const folder = !searching.value ? place.value : file.kind === "attachment" || file.purpose && file.purpose !== "keep"
+          ? `temp:${file.room_id || "orphaned"}` : file.folder_id || "root";
+        let directory = !searching.value ? listing.value : listings.get(JSON.stringify([folder, ""]));
+        if (!directory && searching.value) {
+          directory = await bridge.request(`${BASE}?${new URLSearchParams({ folder })}`).catch(() => null);
+        }
+        images = (directory?.files || [file]).filter(is_image).map(as_cloud);
+      }
+      await bridge.preview_cloud_file(as_cloud(file), images);
+    } catch (error) { bridge.notify("error", error.message); }
   }
 
   /** The folders one level into `id` (the top when null), for choosing where to move to; read-only places left out. */

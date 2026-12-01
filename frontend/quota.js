@@ -12,7 +12,14 @@ export const QUOTA_WARN = 0.8;
 const WINDOW_LABELS = { five_hour: '5h', seven_day: '7d' };
 
 export const tokens = (count) => count >= 999_500 ? `${(count / 1e6).toFixed(1).replace(/\.0$/, '')}M` : count >= 1000 ? `${Math.round(count / 1000)}K` : String(count);
-const percent = (fraction) => `${Math.round(fraction * 100)}%`;
+/** The share left in a reported window, or null when there is no numeric reading. */
+export function remaining_fraction(used) {
+  return Number.isFinite(used) ? Math.max(0, Math.min(1, 1 - used)) : null;
+}
+const remaining_percent = (used) => {
+  const remaining = remaining_fraction(used);
+  return remaining === null ? '—' : `${remaining > 0 ? Math.max(1, Math.round(remaining * 100)) : 0}%`;
+};
 const clock = (seconds) => format_datetime(seconds * 1000, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 // A reset within a day reads as a time of day, a later one with its weekday (#15754).
 const DAY_SECONDS = 86400;
@@ -77,7 +84,7 @@ export function used_level(fraction) {
 /** The most used window as `{text: '7d 99%', level}`, or null when the quota has none. */
 export function quota_peak(quota) {
   const top = [...quota?.windows || []].sort((left, right) => right.used - left.used)[0];
-  return top ? { text: `${window_label(top)} ${percent(top.used)}`, level: used_level(top.used) } : null;
+  return top ? { text: `${window_label(top)} ${remaining_percent(top.used)}`, level: used_level(top.used) } : null;
 }
 
 function window_label(item) {
@@ -103,7 +110,7 @@ export function shown_windows(quota) {
     ? [{ kind: 'five_hour', minutes: 300, group, open: true }, ...items] : items);
 }
 
-const window_reading = (item) => item.open ? t('{name} 不限', { name: window_label(item) }) : `${window_label(item)} ${percent(item.used)}`;
+const window_reading = (item) => item.open ? t('{name} 不限', { name: window_label(item) }) : `${window_label(item)} ${remaining_percent(item.used)}`;
 
 /** One group's windows in a line, `5h 不限 · 7d 44%`; the group of the model a member uses when given `for_model`. */
 export function quota_line(quota) {
@@ -127,8 +134,8 @@ export function quota_title(quota) {
   const lines = (quota.windows || []).map((item) => {
     const name = `${item.group ? `${item.group} ` : ''}${window_label(item)}`;
     return item.resets_at
-      ? t('{name} 已用 {value1}，{time} 重置', { name, value1: percent(item.used), time: reset_time(item.resets_at) })
-      : t('{name} 已用 {value1}', { name, value1: percent(item.used) });
+      ? t('{name} 剩余 {value1}，{time} 重置', { name, value1: remaining_percent(item.used), time: reset_time(item.resets_at) })
+      : t('{name} 剩余 {value1}', { name, value1: remaining_percent(item.used) });
   });
   if (quota.balance) lines.push(t('余额 {amount} {currency}', { amount: quota.balance.amount, currency: quota.balance.currency }));
   if (quota.updated_at) lines.push(t('读取于 {time}', { time: clock(quota.updated_at) }));
@@ -145,7 +152,7 @@ export function quota_rows(quota) {
   if (!quota) return [];
   const rows = shown_windows(quota).map((item, index) => ({
     key: `window-${index}`, name: `${item.group ? `${item.group} ` : ''}${window_label(item)}`,
-    value: item.open ? t('不限') : t('已用 {value1}', { value1: percent(item.used) }), level: item.open ? '' : used_level(item.used),
+    value: cell_detail(item), level: item.open ? '' : used_level(item.used),
     note: item.resets_at ? t('{time} 重置', { time: reset_time(item.resets_at) }) : '',
   }));
   if (quota.balance) rows.push({ key: 'balance', name: t('余额'), value: `${quota.balance.amount} ${quota.balance.currency}`.trim(), note: '', level: '' });
@@ -192,7 +199,7 @@ export function account_peaks(view) {
   });
 }
 
-// How many lines stay under the message box; the owner picks which in the account panel (#15866).
+// Default before the owner has saved a selection in the account panel.
 export const PINNED_LINES = 3;
 
 /**
@@ -247,21 +254,27 @@ export function quota_lines(view) {
 }
 
 /**
- * Every line in the owner's order: the saved order first (lines it names that still exist), the rest after in their
- * usual order. The first PINNED_LINES of it are the ones under the message box (#16200: being on top is being pinned).
+ * Every account line, with lines above the display divider first and the rest in their usual order.
  */
 export function ordered_lines(view, lines = quota_lines(view)) {
-  const pins = Array.isArray(view?.quota_pins) ? view.quota_pins : [];
-  const first = pins.map((key) => lines.find((line) => line.key === key)).filter(Boolean);
+  const first = pinned_lines(view, lines);
   return [...first, ...lines.filter((line) => !first.includes(line))];
 }
 
-/** The lines under the message box: the first PINNED_LINES of the owner's order. */
+/** The existing lines above the display divider, in saved order (or the default when unset). */
 export function pinned_lines(view, lines = quota_lines(view)) {
-  return ordered_lines(view, lines).slice(0, PINNED_LINES);
+  if (!Array.isArray(view?.quota_pins)) return lines.slice(0, PINNED_LINES);
+  const by_key = new Map(lines.map((line) => [line.key, line]));
+  return view.quota_pins.map((key) => by_key.get(key)).filter(Boolean);
 }
 
 /** A window cell's text: `65%`, `∞` where there is no such limit, `—` where nothing was read. */
 export function cell_text(window) {
-  return window?.open ? '∞' : Number.isFinite(window?.used) ? percent(window.used) : '—';
+  return window?.open ? '∞' : remaining_percent(window?.used);
+}
+
+/** A compact window reading with its meaning spelled out for tooltips and screen readers. */
+export function cell_detail(window) {
+  if (window?.open) return t('不限');
+  return Number.isFinite(window?.used) ? t('剩余 {value1}', { value1: cell_text(window) }) : '—';
 }

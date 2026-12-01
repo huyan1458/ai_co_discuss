@@ -45,7 +45,9 @@ function settings_summary(value) {
   const saved = props.preview ? value.launch_summary : models?.room_id === value.id ? models : null;
   const items = [];
   if (saved?.scheduler) items.push(t('智能调度'));
-  if (saved?.image_generation) items.push(t('生图'));
+  if (saved?.image_generation) items.push(saved.image_mode === "codex" ? t('Codex 订阅生图')
+    : saved.image_mode === "both" ? t('API 与 Codex 订阅生图') : t('API 生图'));
+  if (saved?.video_generation) items.push(t('视频生成'));
   if (saved?.host_workflows) items.push(normalize_host_permissions(saved.host_permissions, true).items.length === HOST_ITEMS.length ? t('主持人完整权限') : t('主持人部分权限'));
   if (value.free?.max_rounds != null) items.push(value.free.max_rounds ? t('连续派活 {count} 轮', { count: value.free.max_rounds }) : t('连续派活不限'));
   const has_api = Object.values(saved?.participants || {}).some((member) => member?.adapter === "api");

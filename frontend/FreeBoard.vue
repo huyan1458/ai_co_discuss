@@ -21,6 +21,7 @@ import ProgressBoard from "./ProgressBoard.vue";
 import SpeakingOrder from "./SpeakingOrder.vue";
 import MemberDescriptionDialog from "./MemberDescriptionDialog.vue";
 import MemberNameEdit from "./MemberNameEdit.vue";
+import SpeedBadge from "./SpeedBadge.vue";
 import { busy, member_actions, project_files } from "./member-actions.js";
 import { member_quota, member_usage, quota_state } from "./quota.js";
 import ContextMeter from "./ContextMeter.vue";
@@ -122,27 +123,6 @@ const away_names = computed(() => (free.value.members || []).filter((member) => 
 
 // The room resends its conflicts on every refresh. Only pairs that appear while the page is open are announced:
 // conflicts already there on the first read were handed to the host as a room notice when they happened.
-const CONFLICT_FILE_PREVIEW = 2;
-const conflict_key = (item) => item.executions.join("-");
-const known_conflicts = new Map();
-/** Warn about conflicts that appeared since this page first read the room. */
-function announce_conflicts(room_id, conflicts) {
-  // Before the room view loads there is no list; treating it as empty would make every existing conflict look new.
-  if (!room_id || !Array.isArray(conflicts)) return;
-  const keys = conflicts.map(conflict_key);
-  const seen = known_conflicts.get(room_id);
-  known_conflicts.set(room_id, new Set([...(seen || []), ...keys]));
-  if (!seen) return;
-  for (const item of conflicts.filter((conflict) => !seen.has(conflict_key(conflict)))) {
-    // Both members' own edit tools wrote these files.
-    const listed = item.files;
-    const files = listed.slice(0, CONFLICT_FILE_PREVIEW).join("、") + (listed.length > CONFLICT_FILE_PREVIEW ? t(' 等') : "");
-    const members = item.members.map((name) => bridge.display_name(name)).join(t(' 与 '));
-    bridge.notify("warning", t('冲突：{value1} 同时编辑了 {value2} 个相同文件（{value3}），后保存的可能覆盖了先保存的，请核对', { value1: members, value2: listed.length, value3: files }));
-  }
-}
-watch(() => [room.value.id, free.value.conflicts], ([room_id, conflicts]) => announce_conflicts(room_id, conflicts), { immediate: true });
-
 /** Status dot colour, matching the discussion progress board. */
 const unregistered = awaiting_member;
 function member_tone(member) {
@@ -289,6 +269,8 @@ const task_expanded = computed({
 });
 watch(() => room.value.id, () => { task_expanded.value = false; });
 
+const member_speed_tier = member => bridge.participant_speed_tier(member.name, room.value, view.value.launch.room_models);
+
 /**
  * Everything one speaking-order row shows or its menu offers, as one string, so a row re-renders only when it changes
  * rather than on every view publish (each of which rebuilds the menu items and avatar props).
@@ -298,7 +280,7 @@ function member_row_key(member, state) {
   return JSON.stringify([member, state, discussion.value, member_tag(member), member_quota(view.value, member.name), member_setup(member), member_model(member),
     bridge.participant_session_hint(member.name, room.value, view.value.launch.room_models), bridge.display_name(member.name),
     room.value.descriptions?.[member.name], can_describe.value, external_declined.value.has(member.id), external_of(member) && Math.floor(clock.value / CLOCK_TICK_MS), in_workflow(member.name) && workflow.value.label, identity?.icon, identity?.initials, identity?.style,
-    view.value.access, room.value.session?.status, view.value.launch.available, protection_of(member)]);
+    view.value.access, room.value.session?.status, view.value.launch.available, protection_of(member), member_speed_tier(member)]);
 }
 
 /**
@@ -426,10 +408,12 @@ function card_enter(name, event) {
   const show = async () => {
     const rail = board.value?.getBoundingClientRect();
     if (!rail || board.value.closest(".progress-drawer") || rail.left - ANCHOR_GAP - ANCHOR_MARGIN < CARD_WIDTH) return;
-    card.value = { name, top: row.getBoundingClientRect().top, right: window.innerWidth - rail.left + ANCHOR_GAP };
+    const dpr = window.devicePixelRatio || 1;
+    const snap = value => Math.round(value * dpr) / dpr;
+    card.value = { name, top: snap(row.getBoundingClientRect().top), right: window.innerWidth - snap(rail.left - ANCHOR_GAP) };
     await nextTick();
     // Keep the whole card on screen.
-    if (card.value?.name === name) card.value.top = Math.max(ANCHOR_MARGIN, Math.min(card.value.top, window.innerHeight - (card_element.value?.offsetHeight || 0) - ANCHOR_MARGIN));
+    if (card.value?.name === name) card.value.top = snap(Math.max(ANCHOR_MARGIN, Math.min(card.value.top, window.innerHeight - (card_element.value?.offsetHeight || 0) - ANCHOR_MARGIN)));
   };
   if (card.value) show();
   else card_timer = setTimeout(show, CARD_OPEN_MS);
@@ -552,7 +536,7 @@ watch(() => room.value.id, () => { starting.value = false; });
             <div class="pb-member-body" :data-member="member.name">
               <div class="pb-member-name"><MemberNameEdit :name="member.name" :editable="can_describe" /><UIcon v-if="member.role === 'host'" name="i-lucide-crown" :title="t('主持人')" /><small translate="no" class="notranslate" :title="member_tag(member, false) || undefined">{{ member_tag(member) }}</small></div>
               <div v-if="member_setup(member) || in_workflow(member.name)" class="pb-member-model" :title="external_of(member) ? external_tag(member, clock, { full: true }) : bridge.participant_session_hint(member.name, room, view.launch.room_models)"><small v-if="in_workflow(member.name)" class="pb-workflow-member" :title="t('来自工作流「{value1}」', { value1: workflow.label })">{{ t('工作流') }}</small>{{ member_setup(member) }}</div>
-              <div class="pb-member-status" :class="`is-${member_tone(member)}`"><span class="pb-dot"></span><span class="pb-member-status-text" :title="member.execution?.status === 'failed' ? member.execution.result : member.held_until || protection_of(member)?.paused ? member_status(member, item.state) : undefined">{{ member_status(member, item.state) }}</span><span v-if="quota_state(member_quota(view, member.name))" class="pb-member-quota">{{ quota_state(member_quota(view, member.name)) }}</span><ContextMeter :usage="member_usage(view, member.name)" mode="row" class="pb-member-usage" /></div>
+              <div class="pb-member-status" :class="`is-${member_tone(member)}`"><span class="pb-dot"></span><span class="pb-member-status-text" :title="member.execution?.status === 'failed' ? member.execution.result : member.held_until || protection_of(member)?.paused ? member_status(member, item.state) : undefined">{{ member_status(member, item.state) }}</span><span v-if="quota_state(member_quota(view, member.name))" class="pb-member-quota">{{ quota_state(member_quota(view, member.name)) }}</span><SpeedBadge v-if="member_speed_tier(member)" class="pb-speed-badge" :tier="member_speed_tier(member)" size="xs" /><ContextMeter :usage="member_usage(view, member.name)" mode="row" class="pb-member-usage" /></div>
             </div>
             <UDropdownMenu :open="menu_open === member.name" @update:open="(open) => menu_open = open ? member.name : ''" :items="member_menu(member)" :content="{ align: 'end' }" :ui="{ content: 'channel-menu' }"><UButton icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="xs" class="pb-member-more" :aria-label="t('{value1} 的更多操作', { value1: member.name })" /></UDropdownMenu>
             </div></UContextMenu>
@@ -617,6 +601,8 @@ watch(() => room.value.id, () => { starting.value = false; });
 </template>
 
 <style scoped>
+.pb-member-status .pb-speed-badge { height: 15px; margin-left: auto; }
+.pb-member-status:has(.pb-speed-badge) :deep(.pb-member-usage) { margin-left: 0; }
 .pb-member-context { display: contents; }
 .pb-member.is-away { opacity: .6; }
 .pb-member.is-locatable { cursor: pointer; }
@@ -625,15 +611,15 @@ watch(() => room.value.id, () => { starting.value = false; });
 /* Same columns as a speaking-order row, with its empty place column, so avatars and names line up. */
 .pb-ended-members .pb-member { grid-template-columns: 18px auto minmax(0, 1fr) auto; gap: 8px; min-height: 0; padding: 4px 8px; }
 .pb-ended-members .pb-member::before { content: ""; }
-.pb-ended-members .pb-member-body { min-width: 0; line-height: 1.35; }
+.pb-ended-members .pb-member-body { min-width: 0; }
 /* A member from another computer: a dashed ring marks it apart from this computer's own AIs. */
 /* Laid out like the room status above it: the dot hangs at the edge, and everything else starts where the status text does. */
 .pb-goal-status { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .pb-goal-status.is-paused { color: var(--ui-text-muted); }
 .pb-goal > .pb-focus, .pb-goal > .pb-link { margin-left: 16px; }
 .pb-workflow-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.pb-workflow-heading > .pb-link { margin-top: 0; font-size: 11px; font-weight: 400; letter-spacing: 0; }
-.pb-goal-usage { margin: 4px 0 0 16px; color: var(--ui-text-muted); font-size: 11px; }
+.pb-workflow-heading > .pb-link { margin-top: 0; font-size: 11px; line-height: 17px; font-weight: 400; letter-spacing: 0; }
+.pb-goal-usage { margin: 4px 0 0 16px; color: var(--ui-text-muted); font-size: 11px; line-height: 17px; }
 .pb-goal-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0 16px; }
 .pb-goal-actions > * { min-width: 5.25rem; justify-content: center; }
 .pb-status-line { min-height: 26px; }
@@ -643,20 +629,21 @@ watch(() => room.value.id, () => { starting.value = false; });
 .pb-status-line > .pb-primary-slot { flex: 0 0 7rem; min-width: 0; height: 26px; justify-content: center; margin-inline-start: auto; white-space: nowrap; }
 .pb-continue-chain { font-size: 12px; }
 .pb-status-popover { display: grid; gap: 10px; width: min(19rem, calc(100vw - 24px)); max-height: 60dvh; overflow: auto; padding: 12px; }
-.pb-popover-note { margin: 0; color: var(--ui-text-toned); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.pb-popover-note { margin: 0; color: var(--ui-text-toned); font-size: 12px; line-height: 19px; overflow-wrap: anywhere; }
 .pb-status-popover .pb-checkin { margin: 0; }
 .pb-status-popover .pb-rounds.is-warning .pb-bar > i { background: #e5a50a; }
 @media (pointer: coarse) {
   .pb-status-line, .pb-status-line > .pb-primary-slot { min-height: 36px; }
 }
 /* Speaking-order rows stay compact: name, then the workflow tag and setup on one line, then the status. */
-.speaking-order-row .pb-member-body { line-height: 1.35; }
+.pb-member-body { line-height: 18px; }
+.pb-member-status { line-height: 16px; }
 .pb-workflow-member { color: var(--ui-text-muted); font-size: 10px; }
 .pb-workflow-member:not(:last-child)::after { content: " · "; }
 /* The member card: floats left of the rail beside the row pointed at, built like the execution timeline's detail card. */
 .pb-member-card { position: fixed; z-index: 60; display: grid; gap: 14px; width: 320px; max-height: min(70vh, 480px); padding: 14px 16px 16px; overflow: auto;
   border: 1px solid var(--channel-edge-float, var(--ui-border-muted)); border-radius: 12px; background: var(--ui-bg-elevated); box-shadow: var(--channel-shadow-float, 0 12px 32px rgb(0 0 0 / .3));
-  color: var(--ui-text); font-size: 13px; line-height: 1.6; overscroll-behavior: contain; }
+  color: var(--ui-text); font-size: 13px; line-height: 21px; overscroll-behavior: contain; }
 .pb-card-pop-enter-active { transition: opacity .12s ease-out, transform .12s ease-out; }
 .pb-card-pop-leave-active { transition: opacity .1s ease-in; }
 .pb-card-pop-enter-from { opacity: 0; transform: translateX(4px); }
@@ -665,20 +652,20 @@ watch(() => room.value.id, () => { starting.value = false; });
 .pb-card-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .pb-card-title { display: grid; flex: 1; gap: 1px; min-width: 0; }
 .pb-card-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.pb-card-name strong { overflow: hidden; color: var(--ui-text-highlighted); font-size: 15px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.pb-card-name strong { overflow: hidden; color: var(--ui-text-highlighted); font-size: 15px; font-weight: 650; line-height: 24px; text-overflow: ellipsis; white-space: nowrap; }
 .pb-card-name em { flex: none; padding: 0 6px; border-radius: 4px; background: color-mix(in oklab, var(--ui-text) 6%, transparent); color: var(--ui-text-muted); font-size: 11px; font-style: normal; line-height: 18px; }
 .pb-card-name em.is-host { background: color-mix(in oklab, var(--ui-warning, #f59e0b) 14%, transparent); color: var(--ui-warning, #f59e0b); }
-.pb-card-title small { color: var(--ui-text-muted); font-size: 12px; overflow-wrap: anywhere; }
+.pb-card-title small { color: var(--ui-text-muted); font-size: 12px; line-height: 19px; overflow-wrap: anywhere; }
 .pb-card-block { display: grid; gap: 8px; min-width: 0; }
-.pb-card-block h4 { margin: 0; color: var(--ui-text-muted); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+.pb-card-block h4 { margin: 0; color: var(--ui-text-muted); font-size: 12px; font-weight: 600; line-height: 19px; letter-spacing: .02em; }
 .pb-card-text { margin: 0; padding: 8px 12px; border-left: 2px solid color-mix(in oklab, var(--ui-text) 18%, transparent); border-radius: 0 6px 6px 0; background: color-mix(in oklab, var(--ui-text) 6%, transparent);
-  color: var(--ui-text); font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
+  color: var(--ui-text); font-size: 13px; line-height: 22px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .pb-card-text.is-empty { color: var(--ui-text-dimmed); }
 .pb-card-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .pb-card-chip { display: inline-flex; align-items: center; justify-self: start; gap: 6px; height: 30px; padding: 0 12px; border: 1px solid var(--ui-border-muted); border-radius: 8px;
   background: color-mix(in oklab, var(--ui-text) 6%, transparent); color: var(--ui-text-highlighted); font-size: 12px; cursor: pointer; }
 .pb-card-chip:hover { border-color: color-mix(in oklab, var(--ui-text) 14%, transparent); background: var(--channel-ghost-hover, color-mix(in oklab, var(--ui-text) 4%, transparent)); }
 .pb-card-chip :deep(svg) { width: 14px; height: 14px; }
-.pb-member-model { margin: 1px 0; color: var(--ui-text-muted); font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }
+.pb-member-model { margin: 1px 0; color: var(--ui-text-muted); font-size: 11px; line-height: 15px; overflow-wrap: anywhere; }
 
 </style>

@@ -7,6 +7,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { t } from "../i18n.js";
 import { create_visit, read_invitation } from "./guest-session.js";
+import LoadingOrb from "../LoadingOrb.vue";
 import GuestMessages from "./GuestMessages.vue";
 import GuestList from "./GuestList.vue";
 import GuestFiles from "./GuestFiles.vue";
@@ -83,9 +84,8 @@ const END_TEXTS = {
 
 <template>
   <div class="guest-page">
-    <main v-if="visit.phase.value === 'restoring'" class="guest-card" role="status">
-      <UIcon name="i-lucide-loader-circle" class="guest-waiting animate-spin" />
-      <p>{{ t("正在恢复访问…") }}</p>
+    <main v-if="visit.phase.value === 'restoring'" class="guest-card">
+      <LoadingOrb state="connecting" :size="64" :label="t('正在恢复访问…')" />
     </main>
 
     <main v-else-if="visit.phase.value === 'invalid'" class="guest-card">
@@ -115,7 +115,7 @@ const END_TEXTS = {
     </main>
 
     <main v-else-if="visit.phase.value === 'waiting'" class="guest-card" role="status">
-      <UIcon name="i-lucide-loader-circle" class="guest-waiting animate-spin" />
+      <LoadingOrb state="connecting" :size="64" :aria-label="t('即将进入“{room}”', { room: room_title })" />
       <h1>{{ t("即将进入“{room}”", { room: room_title }) }}</h1>
       <p>{{ t("房间里有任务正在运行，结束后自动进入；倒计时从进入房间起算。") }}</p>
       <p v-if="visit.offline.value" class="guest-warning">{{ t("暂时连不上对方电脑，正在重试…") }}</p>
@@ -144,9 +144,9 @@ const END_TEXTS = {
         <KeepAlive :key="visit_key">
           <GuestMessages v-if="tab === 'messages'" :visit="visit" />
           <GuestFiles v-else-if="tab === 'files' && !current_tab?.disabled" :visit="visit" />
+          <GuestList v-else-if="['private', 'executions', 'room'].includes(tab) && !current_tab?.disabled"
+            :key="tab" :visit="visit" :kind="tab" />
         </KeepAlive>
-        <GuestList v-if="['private', 'executions', 'room'].includes(tab) && !current_tab?.disabled"
-          :key="`${visit_key}:${tab}`" :visit="visit" :kind="tab" />
       </section>
     </div>
   </div>
@@ -179,7 +179,6 @@ const END_TEXTS = {
 .guest-tabs button.is-locked { opacity: .45; }
 .guest-locked { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 48px 16px; color: var(--ui-text-muted); }
 .guest-locked > span { width: 14px; height: 14px; }
-.guest-waiting { width: 28px; height: 28px; color: var(--ui-text-muted); }
 .guest-top > *, .guest-tabs { box-sizing: border-box; }
 .guest-top, .guest-tabs { padding-inline: max(16px, calc((100% - 960px) / 2)); }
 .guest-panel { flex: 1; min-height: 0; overflow: hidden; }

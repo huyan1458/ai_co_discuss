@@ -1,6 +1,7 @@
 <script setup>
 import { format_datetime, calendar_day } from "./timezone.js";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import LoadingOrb from "./LoadingOrb.vue";
 import ChannelDiscussion from "./ChannelDiscussion.vue";
 import WorkflowSaveControls from "./WorkflowSaveControls.vue";
 import TopicPanel from "./TopicPanel.vue";
@@ -196,6 +197,10 @@ const work_status = computed(() => {
     const entry = room.value?.free && Object.hasOwn(room.value, "attention")
       ? room.value : (view.value.rooms || []).find((item) => item.id === room.value?.id) || room.value;
     const own = entry && room_attention(entry, false);
+    if (room.value?.rounds_waiting_since && room.value.free?.halted_chains?.some((chain) => chain.reason === "budget")
+      && !wait_ended(entry)) {
+      return { tone: "warning", text: t("在等你"), members: [], title: t("在等你") };
+    }
     if ((own?.kind === "awaiting" && !wait_ended(entry)) || own?.kind === "waiting_user") {
       return { tone: "warning", text: own.label, members: [], title: own.label };
     }
@@ -788,7 +793,7 @@ function resize_nav_by_key(event) {
         </template>
         <template v-else>
         <h2>{{ t("先给 MOSS 选一个软件") }}</h2>
-        <p>{{ t("MOSS 用你选的 AI 软件工作。选好后点“开始对话”，它会先说说现在各房间的情况。") }}</p>
+        <p>{{ t("MOSS 用你选的 AI 软件工作。选好后点“开始对话”。") }}</p>
         <!-- What MOSS does, under the heading it explains; this page has no right column (#15685). -->
         <ul class="steward-setup-can">
           <li><UIcon name="i-lucide-layout-list" />{{ t("告诉你各房间现在怎么样、哪里在等你。") }}</li>
@@ -830,7 +835,7 @@ function resize_nav_by_key(event) {
         </div>
       </div>
       <div v-else-if="creating_preview && !middle_page" class="channel-body channel-body-discussion"><div class="channel-content"><section class="channel-conversation"><div class="channel-transcript" role="status" :aria-label="t('正在创建：{name}', { name: creating_preview.title })"><div class="channel-message-group channel-topic-group"><TopicCard :preview="creating_preview" /></div>
-        <div class="channel-empty"><UIcon name="i-lucide-hash" /><h2>{{ creating_preview.title }}</h2><p class="flex items-center gap-1.5"><UIcon name="i-lucide-loader-circle" class="size-3.5 animate-spin" />{{ t("正在创建房间…") }}</p></div></div>
+        <div class="channel-empty"><UIcon name="i-lucide-hash" /><h2>{{ creating_preview.title }}</h2><p class="flex items-center gap-1.5"><LoadingOrb state="working" :size="20" inline />{{ t("正在创建房间…") }}</p></div></div>
         <div class="channel-composer-dock"><div class="channel-composer-column">
           <UChatPrompt model-value="" disabled :autofocus="false" :rows="1" :placeholder="t('发消息到 # {value1}', { value1: creating_preview.title })" :aria-label="t('留言正文')" variant="outline" color="neutral" class="channel-composer" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }">
             <template #footer>
@@ -842,7 +847,7 @@ function resize_nav_by_key(event) {
           </UChatPrompt>
           <div class="channel-composer-note"><span>{{ creating_preview.recipient }}</span></div>
         </div></div></section></div></div>
-      <div v-else-if="view.rooms_loading && !middle_page" class="grid flex-1 place-content-center justify-items-center gap-3 text-muted" role="status"><UIcon name="i-lucide-loader-circle" class="size-6 animate-spin" /><span>{{ t("正在读取房间…") }}</span></div>
+      <div v-else-if="view.rooms_loading && !middle_page" class="grid flex-1 place-content-center text-muted"><LoadingOrb state="working" :size="64" :label="t('正在读取房间…')" /></div>
       <RoomWelcome v-else-if="!middle_page" />
     </main>
     <input ref="workflow_zip" type="file" accept=".zip,application/zip" hidden @change="workflow_library.on_zip" />

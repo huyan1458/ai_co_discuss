@@ -1,6 +1,7 @@
 <script setup>
 import { format_clock_time } from "./timezone.js";
 import { computed, shallowRef, watch } from "vue";
+import { use_detail_popover } from "./detail-popover.js";
 import { t } from "./i18n.js";
 import { execution_stages, format_duration, PHASE_KINDS, PHASE_LABELS, row_breakdown } from "./timeline-model.js";
 
@@ -11,7 +12,7 @@ const props = defineProps({
   elapsed: { type: Number, default: null },
   startedAt: Number,
 });
-const open = shallowRef(false);
+const { open, content: popover_content, remember_trigger } = use_detail_popover();
 const segments = shallowRef(null);
 const failed = shallowRef(false);
 const retry = shallowRef(0);
@@ -67,8 +68,8 @@ const percent = (share) => share < .01 ? "<1%" : `${Math.round(share * 100)}%`;
 </script>
 
 <template>
-  <UPopover v-model:open="open" :content="{ side: 'top', align: 'start', sideOffset: 6 }">
-    <button type="button" class="token-usage" @click.stop>{{ label }}</button>
+  <UPopover v-model:open="open" :content="popover_content">
+    <button type="button" class="token-usage" @pointerdown="remember_trigger" @focus="remember_trigger" @click.stop="remember_trigger">{{ label }}</button>
     <template #content>
       <div class="context-meter-panel">
         <div class="context-meter-head">
@@ -113,15 +114,15 @@ const percent = (share) => share < .01 ? "<1%" : `${Math.round(share * 100)}%`;
 </template>
 
 <style scoped>
-.run-detail-tools { display: flex; flex-wrap: wrap; gap: 0 8px; margin-block: 6px; overflow-wrap: anywhere; }
-.run-detail-steps { max-height: min(240px, 40vh); overflow: auto; overscroll-behavior: contain; }
+.run-detail-tools { flex: none; display: flex; flex-wrap: wrap; gap: 0 8px; margin-block: 6px; overflow-wrap: anywhere; }
+.run-detail-steps { flex: 0 1 auto; min-height: 0; max-height: min(240px, 40vh); overflow-y: auto; overscroll-behavior: contain; }
 .run-detail-steps li { display: flex; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
 .run-detail-steps li span:last-child { flex: none; font-variant-numeric: tabular-nums; }
-.run-detail-bar { display: flex; height: 6px; margin: 8px 0; overflow: hidden; border-radius: 3px; }
+.run-detail-bar { flex: none; display: flex; height: 6px; margin: 8px 0; overflow: hidden; border-radius: 3px; }
 .run-detail-bar span { min-width: 0; flex-basis: 0; background: var(--ui-border-accented); }
 .run-detail-bar span + span { border-inline-start: 1px solid var(--ui-bg); }
 .run-detail-bar [data-kind="model"] { background: var(--ui-primary); }
 .run-detail-bar [data-kind="tool"] { background: color-mix(in srgb, var(--ui-primary) 55%, var(--ui-bg)); }
 .run-detail-bar [data-kind="wait"] { background: var(--ui-text-dimmed); }
-.run-detail-clock { margin-top: 6px; font-variant-numeric: tabular-nums; }
+.run-detail-clock { flex: none; margin-top: 6px; font-variant-numeric: tabular-nums; }
 </style>

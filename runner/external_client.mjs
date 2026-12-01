@@ -872,7 +872,8 @@ async function start_run(home, record, execution, { confined, software, end, res
     execution_id: execution.id, requests, request_messages: requests.map(item => item.message_id), read_after: execution.read_until ?? null,
     role: 'member', cwd: null, project_access: 'read', draft_directory: drafts, open_level: record.open_level, directories,
     skills: ['discuss-participant/SKILL.md', 'discuss-participant/references/room.md'].map(file => join(skills_directory, file)),
-    cli, subcommands: TASK_SUBCOMMANDS, ...(bound_access ? { access_env: 'DISCUSS_ACCESS_FILE' } : { access_file: access_path }), instructions });
+    cli, subcommands: directories.length ? [...TASK_SUBCOMMANDS, 'repo'] : TASK_SUBCOMMANDS,
+    ...(bound_access ? { access_env: 'DISCUSS_ACCESS_FILE' } : { access_file: access_path }), instructions });
   // 不受限 means the AI works on this computer as usual (全放开): a sandbox would run its commands as another Windows
   // account, which cannot open the record's credential (DPAPI, current user), so its `codiscuss` calls would all fail.
   const profile = { adapter: record.ai.adapter, ...software, model: record.ai.model || software.model || '', effort: record.ai.effort, cwd: workdir, project_access: confined ? 'read' : 'full',

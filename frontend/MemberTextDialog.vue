@@ -35,7 +35,9 @@ const emit = defineEmits(["save"]);
 const near_limit = computed(() => draft.value.length >= props.max * 0.9);
 const content = computed(() => ({
   onInteractOutside: (event) => event.preventDefault(),
-  ...(props.anchor ? { style: { top: `${props.anchor.top}px`, right: `${props.anchor.right}px`, left: "auto", width: `${props.anchor.width}px`, translate: "none" } } : {}),
+  style: props.anchor
+    ? { top: `${props.anchor.top}px`, right: `${props.anchor.right}px`, left: "auto", width: `${props.anchor.width}px`, translate: "none" }
+    : { top: "clamp(12px, 10dvh, 96px)", bottom: "auto", translate: "-50% 0", maxHeight: "calc(100dvh - clamp(12px, 10dvh, 96px) - 12px)" },
 }));
 
 /** Saving an unchanged text would only close the dialog, so the button and the shortcut both wait for a change. */
@@ -45,7 +47,7 @@ function save() {
 </script>
 
 <template>
-  <UModal :content="content" v-model:open="open" :title="title" :description="description" :overlay="!anchor" :modal="!anchor" :ui="{ content: 'glass-panel studio-modal', body: 'dialog-body' }">
+  <UModal :content="content" v-model:open="open" :title="title" :description="description" :overlay="!anchor" :modal="!anchor" :ui="{ content: 'glass-panel studio-modal', body: anchor ? 'dialog-body' : 'dialog-body member-text-scroll' }">
     <template #body>
       <form class="member-text" @submit.prevent="save">
         <slot name="lead" />
@@ -80,6 +82,7 @@ function save() {
 </template>
 
 <style scoped>
+:global(.member-text-scroll) { min-height: 0; overflow-y: auto; }
 .member-text { display: grid; gap: 8px; }
 .member-text-fixed { border: 1px solid var(--ui-border); border-radius: 6px; color: var(--ui-text-dimmed); font-size: 12px; }
 .member-text-fixed > summary { display: flex; align-items: center; gap: 6px; padding: 6px 10px; cursor: pointer; list-style: none; user-select: none; }

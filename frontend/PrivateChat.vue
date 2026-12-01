@@ -100,9 +100,9 @@ const unread = ref(false);
 let touching = false;
 // The line at the top of the screen and its distance from the screen's top, as of the last scroll.
 let anchor = null;
-// The screen's scrollHeight and clientHeight as on_resize last saw them.
+// The screen and stream dimensions as on_resize last saw them.
 let last_height = 0;
-let last_client = 0;
+let last_layout = "";
 // The screen's scrollTop at the last scroll event, to tell the reader moving up from output arriving below.
 let last_top = 0;
 let anchor_frame = 0;
@@ -395,15 +395,19 @@ function update_away() {
   const element = screen.value;
   if (element) away.value = distance_to_bottom(element) > element.clientHeight;
 }
+/** Keep fractional layout changes visible even when scrollHeight and clientHeight round to the same values. */
+function screen_layout(element) {
+  const viewport = element.getBoundingClientRect(), stream = content.value.getBoundingClientRect();
+  return `${viewport.width}/${viewport.height}/${stream.width}/${stream.height}`;
+}
 /**
- * Remember the first line still showing at the top of the screen (lines sit in order, so a binary search finds it), with
- * the scrollTop it was seen at. Not while a size change waits for on_resize: the line would be read where the new
- * content already pushed it, and the push would never be undone; on_resize remembers it once it has corrected.
+ * Remember the first visible line and its turn, keeping any offset the browser could not represent after a restore.
+ * Do not record while a size change waits for on_resize, or the displaced line becomes the new baseline.
  */
-function remember_anchor() {
+function remember_anchor(remainder = 0) {
   anchor_frame = 0;
   const element = screen.value;
-  if (!element || !content.value || element.scrollHeight !== last_height || element.clientHeight !== last_client) return;
+  if (!element || !content.value || element.scrollHeight !== last_height || screen_layout(element) !== last_layout) return;
   const top = element.getBoundingClientRect().top;
   const lines = anchor_lines ||= content.value.querySelectorAll(".term-welcome, .term-turn > *");
   let low = 0, high = lines.length - 1, found = null;
@@ -411,7 +415,13 @@ function remember_anchor() {
     const middle = (low + high) >> 1;
     if (lines[middle].getBoundingClientRect().bottom > top) { found = lines[middle]; high = middle - 1; } else low = middle + 1;
   }
-  anchor = found ? { line: found, top: found.getBoundingClientRect().top - top, scroll_top: element.scrollTop } : null;
+  if (!found) { anchor = null; return; }
+  const rect = found.getBoundingClientRect();
+  const turn = found.closest(".term-turn[data-key]");
+  anchor = {
+    line: found, top: rect.top - top - remainder, height: rect.height, width: rect.width, scroll_top: element.scrollTop,
+    turn: turn ? { key: turn.dataset.key, top: turn.getBoundingClientRect().top - top - remainder } : null,
+  };
 }
 function on_scroll() {
   const element = screen.value;
@@ -423,7 +433,8 @@ function on_scroll() {
   last_top = element.scrollTop;
   if (stick) unread.value = false;
   update_away();
-  anchor_frame ||= requestAnimationFrame(remember_anchor);
+  // A scroll event from our own restore must not replace the offset just recorded by on_resize.
+  if (anchor?.scroll_top !== element.scrollTop) anchor_frame ||= requestAnimationFrame(() => remember_anchor());
 }
 /** A finger on the screen holds the following still until it lifts. */
 function set_touching(value) {
@@ -438,33 +449,53 @@ function on_wheel(event) {
   scrolled_at = performance.now();
   if (event.deltaY < 0) stick = false;
 }
+/** Measure the anchor's drift, using the turn if the recorded row was replaced by loaded steps. */
+function anchor_shift(element, max_top) {
+  if (!anchor) return 0;
+  const viewport_top = element.getBoundingClientRect().top;
+  // Exclude any scroll the browser already clamped after the range shrank.
+  const scrolled = element.scrollTop - Math.min(anchor.scroll_top, max_top);
+  if (element.contains(anchor.line)) {
+    const rect = anchor.line.getBoundingClientRect();
+    const offset = anchor.top - scrolled;
+    const rewrapped = rect.width !== anchor.width && anchor.line.matches(".term-line, .term-block");
+    const inside = offset < 0 && -offset < anchor.height;
+    const expected = rewrapped && inside ? offset / anchor.height * rect.height : offset;
+    return rect.top - viewport_top - expected;
+  }
+  if (!anchor.turn) return 0;
+  const turn = content.value.querySelector(`.term-turn[data-key="${CSS.escape(anchor.turn.key)}"]`);
+  return turn ? turn.getBoundingClientRect().top - viewport_top - anchor.turn.top + scrolled : 0;
+}
 /** The rendered height changed: follow to the bottom, or keep the reader's line in place. */
 function on_resize() {
   const element = screen.value;
-  if (!element) return;
-  if (content.value) {
-    const pad = parseFloat(getComputedStyle(content.value).paddingRight) || 0;
-    const free = element.getBoundingClientRect().left + element.clientWidth - content.value.getBoundingClientRect().right + pad;
-    aside.value = free >= ASIDE_PX;
-  }
+  if (!element || !content.value || !element.clientHeight) return;
+  const pad = parseFloat(getComputedStyle(content.value).paddingRight) || 0;
+  const free = element.getBoundingClientRect().left + element.clientWidth - content.value.getBoundingClientRect().right + pad;
+  aside.value = free >= ASIDE_PX;
   anchor_lines = null;
   const grew = element.scrollHeight > last_height;
   last_height = element.scrollHeight;
-  last_client = element.clientHeight;
+  last_layout = screen_layout(element);
+  let remainder = 0;
   if (stick) {
     if (!touching) element.scrollTop = element.scrollHeight;
   } else {
-    if (anchor?.line.isConnected) {
-      // Where the line would be had only the reader's own scrolling since it was remembered moved it.
-      const expected = anchor.top - (element.scrollTop - anchor.scroll_top);
-      const shift = anchor.line.getBoundingClientRect().top - element.getBoundingClientRect().top - expected;
-      if (Math.abs(shift) >= 1) element.scrollTop += shift;
+    const max_top = Math.max(0, element.scrollHeight - element.clientHeight);
+    const shift = anchor_shift(element, max_top);
+    if (shift) {
+      const target = element.scrollTop + shift;
+      element.scrollTop = target;
+      // Retain an in-range fraction even if the browser rounds it to zero, but not an out-of-range target.
+      if (target > 0 && target < max_top) remainder = target - element.scrollTop;
     }
     // Steps still arriving for the turns already there are not new output.
     if (grew && settled) unread.value = true;
   }
   update_away();
-  remember_anchor();
+  cancelAnimationFrame(anchor_frame);
+  remember_anchor(remainder);
 }
 /** Jump to the newest output and follow it again. */
 function to_bottom() {
@@ -608,7 +639,7 @@ function recall(event, step) {
     </nav>
     </div>
     <div class="term-stage">
-    <div ref="screen" v-keep-reading class="term-screen" :class="{ 'has-aside': aside }" @scroll.passive="on_scroll" @wheel.passive="on_wheel"
+    <div ref="screen" class="term-screen" :class="{ 'has-aside': aside }" @scroll.passive="on_scroll" @wheel.passive="on_wheel"
       @touchstart.passive="set_touching(true)" @touchend="set_touching(false)" @touchcancel="set_touching(false)">
       <div ref="content" class="term-content">
       <div v-if="member" class="term-welcome">

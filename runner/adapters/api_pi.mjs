@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { marked, prompt_text, remove_session_files, shell_written_paths, tree_killable } from './common.mjs';
+import { marked, not_sent, prompt_text, remove_session_files, shell_written_paths, tree_killable } from './common.mjs';
 import { WRITE_TOOLS } from './api_files.mjs';
 import { turn_log_entries, turn_log_offset } from './cli.mjs';
 import { room_text } from '../room_text.mjs';
@@ -245,7 +245,7 @@ export function recover_turn(record) {
   const last = entries.findLast(event => event.type === 'message_end' && event.message?.role === 'assistant')?.message;
   const outcomes = entries.filter(event => event.type === 'tool_execution_end').map(event => event.result?.details?.codiscuss);
   if (entries.some(event => event.type === 'codiscuss.pi_failure'
-    || (event.type === 'response' && event.success === false)
+    || (event.type === 'response' && event.success === false && event.command !== 'steer')
     || (event.type === 'compaction_end' && event.errorMessage)) || outcomes.some(outcome => outcome?.fatal)) return { status: 'failed', exact: true };
   if (settled?.aborted !== false || last?.stopReason === 'aborted') return unknown;
   if (last?.stopReason === 'error') return { status: 'failed', exact: true };
@@ -280,11 +280,13 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
   // without a project, Pi's own directory. Never the room's: Windows cannot remove a running process's directory.
   const log_path = resolve(task.directory, `api-${task.id}.log`);
   const offset = task.on_recovery ? turn_log_offset(log_path) : 0;
-  const child = tree_killable(spawn_process(process.execPath, args, { cwd: project_root || dirs.agent, windowsHide: true, shell: false,
+  let child;
+  try { child = tree_killable(spawn_process(process.execPath, args, { cwd: project_root || dirs.agent, windowsHide: true, shell: false,
     stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PI_CODING_AGENT_DIR: dirs.agent, PI_SKIP_VERSION_CHECK: '1',
       PI_TELEMETRY: '0', PI_OFFLINE: '1', CODISCUSS_PI_CONTEXT: context_file, CODISCUSS_PI_KEY: key,
       // The room credential, as a CLI member gets it: its codiscuss commands take it from here.
-      ...(task.access_path ? { DISCUSS_ACCESS_FILE: task.access_path } : {}) } }));
+      ...(task.access_path ? { DISCUSS_ACCESS_FILE: task.access_path } : {}) } })); }
+  catch (error) { throw not_sent(error); }
   const redact = text => (key ? String(text).replaceAll(key, '[已隐藏]') : String(text));
   // An upstream error can echo the key back and the log is shown to the owner, so it never holds the key. A room
   // deleted while Pi still writes takes its directory along; that output is dropped.
@@ -356,7 +358,10 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
     handle_event(event);
   });
   function handle_event(event) {
-    if (event.type === 'response' && event.success === false) fail(`Pi 拒绝了 ${event.command} 命令：${event.error || ''}`);
+    if (event.type === 'response' && event.success === false) {
+      if (event.command === 'steer') task.on_diagnostic?.({ steer_rejected: true });
+      else if (!state.terminal) fail(`Pi 拒绝了 ${event.command} 命令：${event.error || ''}`);
+    }
     else if (event.type === 'turn_start') {
       state.turns += 1;
       if (max_requests && state.turns > max_requests) {

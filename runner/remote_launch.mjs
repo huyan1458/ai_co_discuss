@@ -27,15 +27,18 @@ export const COMMAND_WAIT_SECONDS = 20;
 const COMMAND_REQUEST_MARGIN_MS = 10000;
 // Matches LOCAL_LAUNCH_TIMEOUT in backend/server.py, which runs the same entrypoint for the local website.
 const COMMAND_TIMEOUT_MS = 60000;
+const MEDIA_TIMEOUT_MS = 960_000;
+const MEDIA_GENERATION_COMMANDS = ['image-generate', 'video-generate'];
+const MEDIA_ROOM_COMMANDS = [...MEDIA_GENERATION_COMMANDS, 'media-job'];
 const RELAY_CIPHER_INFO = 'codiscuss-relay-v1';
 const LAUNCH_SCRIPT = fileURLToPath(new URL('./discussion_launch.mjs', import.meta.url));
 // What a connected browser may ask the local bridge for, minus the folder dialog nobody would see and pairing itself.
-export const RELAYED_ACTIONS = new Set(['settings', 'templates', 'launch', 'wipe-histories', 'room-models', 'room-member', 'room-member-access', 'room-member-adapter',
+export const RELAYED_ACTIONS = new Set([...MEDIA_ROOM_COMMANDS, 'video-settings', 'video-check', 'settings', 'templates', 'launch', 'wipe-histories', 'room-models', 'room-member', 'room-member-access', 'room-member-adapter',
   'room-member-model', 'room-profiles', 'room-skills', 'room-files', 'share-job', 'room-page', 'room-media', 'execution-details', 'room-restore', 'room-fork', 'models', 'sessions', 'api-key', 'api-check', 'object-storage-settings', 'scheduler-check', 'image-check', 'image-settings', 'tts-settings', 'tts', 'tts-release', 'local-speech', 'stt', 'weixin', 'notify', 'projects', 'presets', 'workflows', 'room-workflow', 'room-settings', 'browse-directory', 'room-invite', 'room-invites', 'room-invite-revoke', 'guest-invite',
   'project-cloud', 'project-cloud-upload', 'project-cloud-land', 'project-cloud-status', 'storage', 'storage-clean', 'steward', 'steward-settings', 'steward-request', 'steward-history', 'steward-delete', 'steward-duty', 'steward-mute', 'steward-renew', 'steward-window-clear', 'steward-memory', 'site-stage', 'site-publish', 'site-list', 'site-diagnose', 'site-renew', 'site-rollback', 'site-revoke',
   // Rooms on other computers this one was invited to (runner/external_client.mjs): its paired devices manage them as here.
   'invited-list', 'invited-join', 'invited-trust', 'invited-ai', 'invited-pause', 'invited-approve', 'invited-refuse', 'invited-lend', 'invited-leave', 'invited-remove', 'invited-room']);
-export const ROOM_ACTIONS = new Set(['launch', 'room-models', 'room-member', 'room-member-access', 'room-member-adapter',
+export const ROOM_ACTIONS = new Set([...MEDIA_ROOM_COMMANDS, 'launch', 'room-models', 'room-member', 'room-member-access', 'room-member-adapter',
   'room-member-model', 'room-profiles', 'room-skills', 'room-files', 'share-job', 'room-page', 'room-media', 'execution-details', 'room-restore', 'room-fork', 'room-workflow', 'room-settings', 'workflows',
   'project-cloud', 'project-cloud-upload', 'project-cloud-land', 'site-stage', 'site-publish', 'site-list', 'site-diagnose', 'site-renew', 'site-rollback', 'site-revoke',
   // Invites to members on other computers: paired devices issue them as this computer does (PLAN §4.2 item 1).
@@ -286,12 +289,23 @@ export function run_launch_command({ command, input, browser, device }) {
     let stdout = '', stderr = '', timed_out = false;
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
-    const timer = setTimeout(() => { timed_out = true; child.kill(); }, COMMAND_TIMEOUT_MS);
+    const media = MEDIA_ROOM_COMMANDS.includes(command);
+    const long_media = MEDIA_GENERATION_COMMANDS.includes(command) && input?.async !== true;
+    const timer = setTimeout(() => { timed_out = true; child.kill(); }, long_media ? MEDIA_TIMEOUT_MS : COMMAND_TIMEOUT_MS);
     child.on('error', error => { clearTimeout(timer); resolve({ status: 400, body: { error: error.message } }); });
     child.on('close', code => {
       clearTimeout(timer);
-      if (timed_out) return resolve({ status: 400, body: { error: '启动结果未确认，请核对房间状态后沿用原配置重试' } });
-      try { resolve(code ? { status: 400, body: JSON.parse(stderr.trim()) } : { status: 200, body: JSON.parse(stdout) }); }
+      if (timed_out) return resolve(media ? { status: 504, body: { error: '媒体生成结果未确认，请勿直接重试',
+        error_text: { template: '媒体生成结果未确认，请勿直接重试', params: {} } } }
+        : { status: 400, body: { error: '启动结果未确认，请核对房间状态后沿用原配置重试' } });
+      try {
+        if (!code) return resolve({ status: 200, body: JSON.parse(stdout) });
+        const body = JSON.parse(stderr.trim());
+        const status = media && Number.isInteger(body.http_status) && body.http_status >= 400 && body.http_status < 600
+          ? body.http_status : 400;
+        if (media) delete body.http_status;
+        resolve({ status, body });
+      }
       catch { resolve({ status: 400, body: { error: stderr.trim() || '本机操作失败' } }); }
     });
     child.stdin.end(input === undefined ? '' : JSON.stringify(input));

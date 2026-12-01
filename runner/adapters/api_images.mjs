@@ -11,6 +11,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { in_draft_space } from '../account_space.mjs';
 import { site_fetch as entry_fetch } from '../entry_client.mjs';
+import { MODEL_ID, validate_image_limits } from '../image_service.mjs';
+import { t } from '../i18n.mjs';
 import { read_project_bytes, write_new_project_file } from './api_files.mjs';
 
 // Complex prompts, GIF frames and the higher qualities can take minutes.
@@ -26,7 +28,6 @@ const MAX_INPUT_IMAGES = 16;
 export const MAX_MESSAGE_ATTACHMENTS = 10;
 // Where a writing member's images are also kept inside its project (or its room's folder of the draft space).
 const IMAGE_FOLDER = 'images';
-const ERROR_EXCERPT_CHARS = 600;
 const ATTACHMENT_ID = /^[a-f0-9]{32}$/;
 const EXTENSIONS = { png: 'png', jpeg: 'jpg', webp: 'webp', gif: 'gif', svg: 'svg' };
 const IMAGE_TYPES = [[[0x89, 0x50, 0x4e, 0x47], 'image/png'], [[0xff, 0xd8, 0xff], 'image/jpeg'], [[0x47, 0x49, 0x46, 0x38], 'image/gif']];
@@ -45,6 +46,7 @@ const SOURCE = { type: 'object', additionalProperties: false, description: '二�
 function output_options(formats) {
   return {
     prompt: { ...TEXT, maxLength: 32000, description: '要画什么、怎么改；风格、构图、文字内容都写在这里' },
+    model: { ...TEXT, description: t('本次调用的图片模型 ID，省略时使用电脑版生图设置') },
     size: { ...TEXT, description: 'auto（默认）、1024x1024、1536x1024、1024x1536，或 GPT Image 2 及以后的任意 宽x高：两边都是 16 的倍数，长宽比 1:3 到 3:1，最长边 3840，总像素 655360 到 8294400，超过 2560x1440 为实验性' },
     quality: choice(['auto', 'low', 'medium', 'high', 'xhigh', 'max'], '渲染质量，默认 auto；xhigh、max 只有 2.5、2.6 系列支持；草稿用 low'),
     complexity: choice(['low', 'medium', 'high'], '规划强度（2.6 系列），与质量无关；文字多、版式密集时用 high（默认），越高越慢、越可能改动多余内容'),
@@ -95,16 +97,17 @@ function image_type(data) {
   return '';
 }
 
-/** Fetch one room path with this execution's member credential. */
+/** Fetch one room path with its member or owner credential. */
 async function site_fetch(context, path, init = {}) {
-  context.signal.throwIfAborted();
+  context.signal?.throwIfAborted();
+  const timeout = AbortSignal.timeout(SITE_TIMEOUT_MS);
   return entry_fetch(`${context.site}/api/rooms/${context.room}${path}`, { redirect: 'error', ...init,
     headers: { 'X-Discussion-Token': context.token, ...init.headers },
-    signal: AbortSignal.any([context.signal, AbortSignal.timeout(SITE_TIMEOUT_MS)]) });
+    signal: context.signal ? AbortSignal.any([context.signal, timeout]) : timeout });
 }
 
-/** Read one input image from a room attachment or a project file, as a data URL for the JSON edit request. */
-async function source_url(context, source, label) {
+/** Read a reference image from an authenticated attachment or a project file. */
+export async function read_media_reference(context, source, label) {
   if (!source || typeof source !== 'object') throw new Error(`${label} 须为 {attachment_id} 或 {file_path}`);
   const { attachment_id, file_path } = source;
   if (Boolean(attachment_id) === Boolean(file_path)) throw new Error(`${label} 须且只能填 attachment_id 或 file_path 之一`);
@@ -120,6 +123,12 @@ async function source_url(context, source, label) {
   }
   const type = image_type(data);
   if (!type) throw new Error(`${label} 不是 PNG、JPEG、WebP 或 GIF 图片`);
+  return { data, type };
+}
+
+/** Encode a JSON Images API reference. */
+async function source_url(context, source, label) {
+  const { data, type } = await read_media_reference(context, source, label);
   const url = `data:${type};base64,${data.toString('base64')}`;
   if (url.length > MAX_DATA_URL_CHARS) throw new Error(`${label} 太大（${data.length} 字节），请换一张约 15 MB 以内的图片`);
   return { image_url: url };
@@ -128,7 +137,10 @@ async function source_url(context, source, label) {
 /** The request body: model and documented options only, unset ones left to the API's defaults. */
 async function image_body(context, name, args) {
   if (typeof args.prompt !== 'string' || !args.prompt.trim()) throw new Error('prompt 不能为空');
-  const body = { model: context.image.model, prompt: args.prompt };
+  const model = args.model === undefined ? context.image.model : args.model;
+  if (typeof model !== 'string' || !MODEL_ID.test(model)) throw new Error(t('model 须为有效的模型 ID'));
+  args = validate_image_limits(args, context.image.limits);
+  const body = { model, prompt: args.prompt };
   for (const key of ['size', 'quality', 'complexity', 'background', 'output_format', 'output_compression', 'n', 'moderation',
     'frame_count', 'frame_duration_ms', 'input_fidelity']) if (args[key] !== undefined && args[key] !== null) body[key] = args[key];
   if (args.svg_reasoning_effort || args.svg_model) body.svg = { ...(args.svg_model ? { model: args.svg_model } : {}),
@@ -144,33 +156,36 @@ async function image_body(context, name, args) {
   return body;
 }
 
-/** Call the Images API; a refusal comes back with the provider's own reason so the model can correct the call. */
+/** Call the Images API without exposing raw provider errors. */
 async function images_request(context, name, path, body) {
   let response, data = null;
   const heartbeat = setInterval(() => context.on_activity?.('tool', name, undefined, { synthetic: true }), HEARTBEAT_MS);
   try {
     try {
+      const timeout = AbortSignal.timeout(IMAGE_TIMEOUT_MS);
       response = await fetch(`${context.image.base_url}${path}`, { method: 'POST', redirect: 'error',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${context.image.key}` }, body: JSON.stringify(body),
-        signal: AbortSignal.any([context.signal, AbortSignal.timeout(IMAGE_TIMEOUT_MS)]) });
-    } catch (error) {
-      context.signal.throwIfAborted();
+        signal: context.signal ? AbortSignal.any([context.signal, timeout]) : timeout });
+    } catch {
+      context.signal?.throwIfAborted();
       // The request may have been served and billed; the model decides whether to try again.
-      throw new Error(`图片接口请求超时或连接失败（结果不明，可能已计费）：${error.message}`);
+      throw new Error(t('图片接口请求超时或连接失败（结果不明，可能已计费）'));
     }
-    try { data = await response.json(); } catch { /* Not JSON. */ }
+    if (response.ok) {
+      try { data = await response.json(); } catch { /* Not JSON. */ }
+    } else {
+      await response.body?.cancel();
+    }
   } finally { clearInterval(heartbeat); }
-  if (!response.ok) {
-    const reason = data?.error ? [data.error.code, data.error.message].filter(Boolean).join('：') : '';
-    throw new Error(`图片接口返回 HTTP ${response.status}${reason ? `：${reason.slice(0, ERROR_EXCERPT_CHARS)}` : ''}`);
-  }
+  context.signal?.throwIfAborted();
+  if (!response.ok) throw new Error(t('图片接口返回 HTTP {status}', { status: response.status }));
   if (!Array.isArray(data?.data) || !data.data.length || data.data.some(item => typeof item.b64_json !== 'string')) throw new Error('图片接口没有返回图片');
   return data;
 }
 
 /** A file name the site accepts: no path or control characters, numbered when one call returns several. */
-function file_name(args, index, count, extension) {
-  const base = String(args.file_name || '').replace(/[/\\\x00-\x1f\x7f]/g, '').trim().slice(0, 80) || `image-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')}`;
+export function media_file_name(args, index, count, extension, prefix = 'image') {
+  const base = String(args.file_name || '').replace(/[/\\\x00-\x1f\x7f]/g, '').trim().slice(0, 80) || `${prefix}-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')}`;
   return `${base}${count > 1 ? `-${index + 1}` : ''}.${extension}`;
 }
 
@@ -203,14 +218,21 @@ export function forget_sent_images(context, ids) {
   save_unsent(context, left);
 }
 
-/** Upload one image as an attachment of this execution; the answer links it. */
-async function upload(context, name, data) {
-  const query = new URLSearchParams({ actor: context.participant, file_name: name, submission_id: randomUUID() });
+/** Upload generated bytes as the current member, or as the room owner for a direct call. */
+export async function upload_generated_media(context, name, data) {
+  const query = new URLSearchParams({ actor: context.participant || '用户', file_name: name, submission_id: randomUUID() });
   const response = await site_fetch(context, `/attachments?${query}`, { method: 'POST', body: data,
     headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(data.length) } });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(`图片已生成，但存为附件失败（HTTP ${response.status}${result.error ? `：${result.error}` : ''}）`);
+  if (!response.ok || !ATTACHMENT_ID.test(result.attachment?.id || '')) {
+    throw new Error(t('媒体已生成，但存为附件失败（HTTP {status}）', { status: response.status }));
+  }
   return result.attachment;
+}
+
+/** Strip literal credentials before returning errors or provider strings to users. */
+export function redact_media_text(value, ...secrets) {
+  return secrets.filter(Boolean).reduce((output, secret) => output.replaceAll(secret, '[已隐藏]'), String(value));
 }
 
 /**
@@ -221,6 +243,7 @@ export async function run_image_tool(context, name, args) {
   // Images already saved stay listed when a later one fails, since they are attached to the answer regardless.
   const images = [];
   try {
+    if (!is_image_tool(name)) throw new Error(t('action 须为 generate 或 edit'));
     if (args.save_path !== undefined && !context.project?.writable) throw new Error('save_path 需要可写的项目目录');
     // Without a requested path, a copy is kept under images/ so the room's files hold what was drawn: by a member that
     // may write its project, and in a room's own folder of the draft space whatever the member's access.
@@ -230,27 +253,33 @@ export async function run_image_tool(context, name, args) {
     const body = await image_body(context, name, args);
     const data = await images_request(context, name, name === 'edit_image' ? '/images/edits' : '/images/generations', body);
     const format = data.output_format || body.output_format || 'png';
-    const extension = EXTENSIONS[format] || format;
+    if (!Object.hasOwn(EXTENSIONS, format)) throw new Error(t('图片格式无效'));
+    const extension = EXTENSIONS[format];
     for (const [index, item] of data.data.entries()) {
       const bytes = Buffer.from(item.b64_json, 'base64');
       const image = { size: bytes.length };
-      const name = file_name(args, index, data.data.length, extension);
+      const name = media_file_name(args, index, data.data.length, extension);
       const kept = args.save_path ? numbered_path(args.save_path, index, data.data.length, extension) : keeper ? `${IMAGE_FOLDER}/${randomUUID().slice(0, 6)}-${name}` : '';
       if (kept) {
         const saved = write_new_project_file(args.save_path ? context.project : keeper, kept, bytes);
         context.on_edits?.([saved.path]);
         image.saved_path = saved.shown;
       }
-      const attachment = await upload(context, name, bytes);
-      context.generated_attachments.push(attachment.id);
-      save_unsent(context, [...unsent_images(context), { attachment_id: attachment.id, file_name: attachment.file_name, created_at: new Date().toISOString() }]);
-      images.push({ ...image, attachment_id: attachment.id, file_name: attachment.file_name, ...(item.revised_prompt ? { revised_prompt: item.revised_prompt } : {}) });
+      const attachment = await upload_generated_media(context, name, bytes);
+      context.generated_attachments?.push(attachment.id);
+      if (context.participant && context.directory) {
+        save_unsent(context, [...unsent_images(context), { attachment_id: attachment.id, file_name: attachment.file_name, created_at: new Date().toISOString() }]);
+      }
+      images.push({ ...image, attachment_id: attachment.id, file_name: attachment.file_name,
+        ...(typeof item.revised_prompt === 'string' ? { revised_prompt: redact_media_text(item.revised_prompt, context.image.key, context.token) } : {}) });
     }
-    return { images, output_format: format, ...Object.fromEntries(['size', 'quality', 'background', 'usage', 'svg_usage']
+    return { images, output_format: format, model: body.model, size: body.size ?? 'auto', quality: body.quality ?? 'auto',
+      background: body.background ?? 'auto', usage: null,
+      ...Object.fromEntries(['size', 'quality', 'background', 'usage', 'svg_usage']
       .filter(key => data[key] !== undefined).map(key => [key, data[key]])),
-    note: '图片已存为本次执行的附件，submit_chat 时自动随回答发出；你看不到图片内容，回答里不要描述没看到的细节' };
+      ...(context.participant ? { note: '图片已存为本次执行的附件，submit_chat 时自动随回答发出；你看不到图片内容，回答里不要描述没看到的细节' } : {}) };
   } catch (error) {
-    if (context.signal.aborted) throw error;
-    return { error: String(error.message || error).replaceAll(context.image.key, '[已隐藏]'), ...(images.length ? { images } : {}) };
+    if (context.signal?.aborted) throw error;
+    return { error: redact_media_text(error.message || error, context.image?.key, context.token), ...(images.length ? { images } : {}) };
   }
 }

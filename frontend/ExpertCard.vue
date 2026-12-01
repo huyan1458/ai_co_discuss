@@ -9,6 +9,7 @@ import { t } from './i18n.js';
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { motion, useSpring } from "motion-v";
 import ModelEffortPicker from "./ModelEffortPicker.vue";
+import SpeedBadge from "./SpeedBadge.vue";
 import ApiSettings from "./ApiSettings.vue";
 import MemberDescriptionDialog from "./MemberDescriptionDialog.vue";
 import MemberTextDialog from "./MemberTextDialog.vue";
@@ -143,6 +144,13 @@ const can_flip = computed(() => props.settingsOnly || !preset.value && automatic
 const card_label = computed(() => preset.value ? t('编辑 {value1} 的卡片', { value1: props.name }) : t('配置 {value1} 的启动方式', { value1: props.name }));
 const models = computed(() => bridge.launch_model_state(props.name, view.value.launch, profile.value, Boolean(preset.value)));
 const configurable = computed(() => Boolean(preset.value || automatic.value && models.value.supported));
+const speed_badge = computed(() => {
+  if (!configurable.value || !adapter_profile(profile.value.adapter)?.service_tiers?.length) return "";
+  const chosen = profile.value.service_tier;
+  const tier = chosen || models.value.defaults?.service_tier;
+  if (!chosen && models.value.speed_known && !models.value.service_tiers?.includes(tier)) return "";
+  return tier === "priority" || tier === "ultrafast" ? tier : "";
+});
 const configuration_note = computed(() => configurable.value && connection.value.length ? t('补齐上方连接后，可在这里选择模型与思考强度。')
   : profile.value.adapter ? t('模型与思考强度在 App 原聊天中选择，本页不覆盖 App 设置。') : t('先选择软件入口。支持启动参数的 CLI 可在这里设置模型与强度。'));
 const EFFORT_LABELS = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", ultra: "Ultra" };
@@ -446,7 +454,7 @@ const prompt_fixed = computed(() => {
   const windows = /Windows/.test(navigator.userAgent);
   const cli = windows ? adapter_profile(adapter)?.windows_command || "codiscuss.cmd" : "codiscuss";
   const read_rule = !windows ? "" : adapter === "codex_cli" ? READ_RULE : `（本机装有 rg 时附加）${READ_RULE}`;
-  const { prompt, instructions } = free_task_text({ name: props.name, role: props.host ? "host" : "member", discussion: false,
+  const { prompt, instructions } = free_task_text({ name: props.name, role: props.host ? "host" : "member", discussion: false, localize: t,
     profile: { ...profile.value, cwd: view.value.launch.workspace?.cwd || profile.value.cwd }, cli, room: "{房间}",
     messages: "#{消息编号}", read_after: "{已读编号}", execution_id: "{执行编号}", task_path: "{任务文件}",
     // Software that takes the credential from its environment (access_env) needs no file named on each command.
@@ -521,9 +529,10 @@ function choose_capability(event) {
   event.currentTarget.querySelector(`[data-mode="${next}"]`)?.focus();
 }
 
-/** Escape closes this face before it can close the surrounding create dialog. */
+/** Escape dismisses the innermost layer first: dropdown, card back, then surrounding dialog. */
 function escape(event) {
-  if (!back.value) return;
+  // Portaled dropdowns handle Escape at document level. Let the active layer receive the event.
+  if (!back.value || document.querySelector(OPEN_DROPDOWN_SELECTOR)) return;
   event.stopPropagation();
   event.preventDefault();
   cancel();
@@ -567,7 +576,7 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
           <span class="expert-card-identity">
             <UAvatar :src="bridge.identities[name]?.icon" :text="bridge.identities[name]?.initials" :alt="name" size="sm" class="channel-avatar expert-card-avatar" :class="bridge.identities[name]?.style" />
             <span class="expert-card-names">
-              <span :class="{ 'is-renaming': renaming }"><strong :title="can_rename ? t('双击改名') : undefined" @click="click_name" @dblclick.stop="start_rename">{{ manual ? t('{value1}（手动）', { value1: member_label }) : member_label }}</strong><span v-if="host && !hostable" class="expert-card-badge">{{ t('主持') }}</span></span>
+              <span :class="{ 'is-renaming': renaming }"><strong :title="can_rename ? t('双击改名') : undefined" @click="click_name" @dblclick.stop="start_rename">{{ manual ? t('{value1}（手动）', { value1: member_label }) : member_label }}</strong><span v-if="host && !hostable" class="expert-card-badge">{{ t('主持') }}</span><SpeedBadge v-if="speed_badge" class="expert-speed-badge" :tier="speed_badge" size="xs" /></span>
               <small v-if="description && !preset" :title="description">{{ description }}</small>
             </span>
           </span>
@@ -691,7 +700,8 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
 </template>
 
 <style scoped>
-.expert-card { min-width: 0; perspective: 900px; outline: none; container-type: inline-size; }
+.expert-card { min-width: 0; outline: none; container-type: inline-size; }
+.expert-card.is-turning { perspective: 900px; }
 /* Both faces keep one size; long settings scroll inside the back while its actions stay in place.
    Perspective makes the turn read as a flip rather than a squeeze; the faces stay flat, and
    the hidden one is switched by data-face at 90°, where the card is edge-on. */
@@ -700,9 +710,10 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
 .expert-card[data-face="front"] .expert-card-back, .expert-card[data-face="back"] .expert-card-front { visibility: hidden; }
 .expert-card.is-host .expert-card-front { border-color: color-mix(in srgb, #e0b44a 45%, var(--ui-border)); }
 .expert-card-front { position: relative; display: flex; flex-direction: column; }
-.expert-card-back { position: relative; display: flex; flex-direction: column; gap: 4px; padding: 10px 12px 8px; transform: rotateY(180deg); }
+.expert-card-back { position: relative; display: flex; flex-direction: column; gap: 4px; padding: 10px 12px 8px; }
+.expert-card.is-turning .expert-card-back { transform: rotateY(180deg); }
 /* At rest the card lies flat: both rotations cancel out, and dropping them keeps text out of a 3D layer. */
-.expert-card:not(.is-turning) .expert-card-turn, .expert-card:not(.is-turning) .expert-card-back { transform: none !important; }
+.expert-card:not(.is-turning) .expert-card-turn { transform: none !important; }
 .expert-card-back-body { display: flex; flex: 1; flex-direction: column; gap: 10px; min-height: 0; padding: 2px; overflow-y: auto; scrollbar-width: thin; }
 .expert-card-project-modes button:lang(en) { padding: 0 3px; font-size: 10px; line-height: 1; white-space: nowrap; }
 .expert-card:hover .expert-card-face { border-color: var(--ui-border-accented); }
