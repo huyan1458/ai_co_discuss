@@ -75,6 +75,7 @@ import { codex_cli } from './codex_cli.mjs';
 import { execution_marker, MODEL_PATTERN, not_sent } from './common.mjs';
 import { adapter_capabilities, adapter_profile, ADAPTER_IDS, lockdown_support, takes_images, uses_configured_model } from './profiles.mjs';
 
+export { close_log_worker } from './log_worker.mjs';
 export { execution_marker };
 export { adapter_capabilities as capabilities_of, lockdown_support, takes_images };
 
@@ -112,6 +113,16 @@ export function adoption_adapter(client, session_id, options = {}) {
   const candidates = Object.values(ADAPTERS).filter(adapter => adapter.client === client && adapter.adopt);
   return (candidates.find(adapter => adapter.session?.owns?.(session_id, options))
     || candidates.find(adapter => adapter.kind === 'cli') || candidates[0])?.id || '';
+}
+
+/** Resolve session ownership, offloading large metadata reads when the adapter supports it. */
+export async function resolve_adoption_adapter(client, session_id, options = {}) {
+  const candidates = Object.values(ADAPTERS).filter(adapter => adapter.client === client && adapter.adopt);
+  for (const adapter of candidates) {
+    const owns = adapter.session?.resolve_owns || adapter.session?.owns;
+    if (await owns?.(session_id, options)) return adapter.id;
+  }
+  return (candidates.find(adapter => adapter.kind === 'cli') || candidates[0])?.id || '';
 }
 
 /** Check one configured software member: a supported adapter, its installed software located, and what it alone requires. */
@@ -323,6 +334,21 @@ export function session_usage(adapter_id, session_id, options = {}) {
   if (!read || typeof session_id !== 'string' || !SESSION_PATTERN.test(session_id)) return null;
   try { return checked_usage(read(session_id, options)); }
   catch { return null; }
+}
+
+/** Read settings and optional normalized usage from one snapshot where the adapter supports it. */
+export async function observe_session(adapter_id, session_id, options = {}) {
+  const none = { settings: { model: '', effort: '' }, usage: null };
+  try {
+    if (typeof session_id !== 'string' || !SESSION_PATTERN.test(session_id)) return none;
+    const observe = adapter_of(adapter_id)?.session?.observe;
+    if (observe) {
+      const { settings, usage } = await observe(session_id, options);
+      return { settings: settings || none.settings, usage: checked_usage(usage) };
+    }
+    return { settings: session_settings(adapter_id, session_id, options),
+      usage: options.include_usage ? session_usage(adapter_id, session_id, options) : null };
+  } catch { return none; }
 }
 
 /** The account quota a configured profile draws on, read without an agent turn (see `quota`); null when unsupported or unreadable. */

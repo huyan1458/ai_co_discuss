@@ -1,6 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from "vue";
-import UPopover from "@nuxt/ui/components/Popover.vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import UTooltip from "@nuxt/ui/components/Tooltip.vue";
 import { t } from "./i18n.js";
 
@@ -16,8 +15,25 @@ const props = defineProps({
   disabled: Boolean,
 });
 const emit = defineEmits(["update:modelValue", "blocked-touch"]);
-const menu_open = ref(false);
 const slot_el = ref(null);
+
+// Phone (<= 700px) single-shell morphing state: resting 12×42 left wing <-> expanded rightward mode sheet.
+const phone_open = ref(false);
+const phone_pos = ref(0);
+const phone_trigger_el = ref(null);
+const phone_wing_el = ref(null);
+const phone_content_el = ref(null);
+const phone_metrics = ref({
+  x0: 6,
+  bottom0: 24,
+  w0: 12,
+  h0: 42,
+  x1: 20,
+  bottom1: 16,
+  w1: 336,
+  h1: 224,
+});
+let phone_resize_observer = null;
 
 // Feel physics models (m·x″ = −k·(x − target) − c·v, no hand-picked durations):
 // - Expand: Feel.words("snappy playful") -> m 1, f 2.97 Hz, ζ 0.635 (k 349.1, c 23.73), ~7.5% liquid bloom overshoot.
@@ -85,6 +101,7 @@ let touch_started = false;
 let touch_click = false;
 const hovered_index = ref(-1);
 const is_expanded = computed(() => pointer_inside.value || focus_inside.value || touch_pinned.value);
+const phone_portal_active = computed(() => phone_open.value || phone_pos.value > 0.0005);
 
 // Continuous physical state driven by one shared rAF loop that halts completely at rest.
 const morph_pos = ref(0);
@@ -97,6 +114,7 @@ const bodies = {
   puck: { x: active_index.value, v: 0, target: active_index.value },
   hover: { x: active_index.value, v: 0, target: active_index.value },
   pull: { x: 0, v: 0, target: 0 },
+  phone: { x: 0, v: 0, target: 0 },
 };
 
 let raf_id = 0;
@@ -125,7 +143,9 @@ function sync_refs() {
   puck_pos.value = bodies.puck.x;
   hover_pos.value = bodies.hover.x;
   pull_y.value = bodies.pull.x;
+  phone_pos.value = bodies.phone.x;
   if (!is_expanded.value && morph_pos.value === 0) touch_button_height.value = 0;
+  if (!phone_open.value && phone_pos.value === 0) detach_phone_listeners();
 }
 
 function tick(now) {
@@ -142,12 +162,14 @@ function tick(now) {
   last_time = now;
   let remaining = elapsed;
   const morph_spring = bodies.morph.target > 0.5 ? EXPAND_SPRING : COLLAPSE_SPRING;
+  const phone_spring = bodies.phone.target > 0.5 ? EXPAND_SPRING : COLLAPSE_SPRING;
   while (remaining > 1e-6) {
     const dt = Math.min(SUBSTEP, remaining);
     step_body(bodies.morph, morph_spring, dt, 0);
     step_body(bodies.puck, PUCK_SPRING, dt);
     step_body(bodies.hover, PUCK_SPRING, dt);
     step_body(bodies.pull, PULL_SPRING, dt);
+    step_body(bodies.phone, phone_spring, dt, 0);
     remaining -= dt;
   }
   let moving = false;
@@ -164,7 +186,6 @@ function tick(now) {
 }
 
 function ensure_loop() {
-  if (props.variant === "mobile") return;
   if (motion_off()) {
     for (const body of Object.values(bodies)) {
       body.x = body.target;
@@ -192,6 +213,109 @@ watch(active_index, idx => {
   if (hovered_index.value < 0) bodies.hover.target = idx;
   ensure_loop();
 });
+
+watch(phone_open, open => {
+  bodies.phone.target = open ? 1 : 0;
+  ensure_loop();
+});
+
+function measure_phone_anchor() {
+  if (typeof window === "undefined") return;
+  const vw = document.documentElement?.clientWidth || window.innerWidth || 390;
+  const vh = window.innerHeight || 844;
+  const wing = phone_wing_el.value;
+  const rect = wing ? wing.getBoundingClientRect() : null;
+  const has_rect = rect && rect.width > 0 && rect.height > 0;
+  const x0 = has_rect ? Math.max(0, rect.left) : 6;
+  const w0 = has_rect ? rect.width : 12;
+  const h0 = has_rect ? rect.height : 42;
+  const bottom0 = has_rect ? Math.max(6, vh - rect.bottom) : 24;
+
+  // Move rightward into the reading column while keeping peak ~7.6% spring overshoot strictly inside [0, vw - 6].
+  const x1 = Math.min(20, Math.max(14, x0 + 14));
+  const safe_max_w = Math.floor((vw - 6 - x0 - (x1 - x0) * 1.08 - w0) / 1.08 + w0);
+  const w1 = Math.min(352, Math.max(236, safe_max_w));
+
+  const measured_h = phone_content_el.value ? phone_content_el.value.offsetHeight + 2 : 0;
+  const h1 = Math.max(180, Math.min(vh - 24, measured_h || phone_metrics.value.h1 || 224));
+  const max_bottom = Math.max(8, vh - h1 - 12);
+  const bottom1 = Math.min(max_bottom, Math.max(16, bottom0 - 8));
+
+  phone_metrics.value = { x0, bottom0, w0, h0, x1, bottom1, w1, h1 };
+}
+
+function on_phone_viewport_change() {
+  if (typeof window === "undefined") return;
+  if (window.innerWidth > 700 && props.variant !== "mobile") {
+    phone_open.value = false;
+    bodies.phone.x = 0;
+    bodies.phone.v = 0;
+    bodies.phone.target = 0;
+    sync_refs();
+    return;
+  }
+  if (phone_portal_active.value) measure_phone_anchor();
+}
+
+function on_phone_keydown(event) {
+  if (event.key === "Escape" && phone_open.value) {
+    event.stopPropagation();
+    close_phone_panel(true);
+  }
+}
+
+function attach_phone_listeners() {
+  if (typeof window === "undefined") return;
+  window.addEventListener("resize", on_phone_viewport_change, { passive: true });
+  window.addEventListener("keydown", on_phone_keydown, true);
+  window.visualViewport?.addEventListener("resize", on_phone_viewport_change, { passive: true });
+  window.visualViewport?.addEventListener("scroll", on_phone_viewport_change, { passive: true });
+}
+
+function detach_phone_listeners() {
+  if (phone_resize_observer) {
+    phone_resize_observer.disconnect();
+    phone_resize_observer = null;
+  }
+  if (typeof window === "undefined") return;
+  window.removeEventListener("resize", on_phone_viewport_change);
+  window.removeEventListener("keydown", on_phone_keydown, true);
+  window.visualViewport?.removeEventListener("resize", on_phone_viewport_change);
+  window.visualViewport?.removeEventListener("scroll", on_phone_viewport_change);
+}
+
+function observe_phone_content() {
+  if (typeof ResizeObserver === "undefined" || !phone_content_el.value) return;
+  if (!phone_resize_observer) {
+    phone_resize_observer = new ResizeObserver(() => {
+      if (phone_portal_active.value) measure_phone_anchor();
+    });
+  }
+  phone_resize_observer.disconnect();
+  phone_resize_observer.observe(phone_content_el.value);
+}
+
+function open_phone_panel() {
+  measure_phone_anchor();
+  attach_phone_listeners();
+  phone_open.value = true;
+  nextTick(() => {
+    measure_phone_anchor();
+    observe_phone_content();
+  });
+}
+
+function close_phone_panel(restore_focus = false) {
+  if (!phone_open.value) return;
+  measure_phone_anchor();
+  phone_open.value = false;
+  if (restore_focus) phone_trigger_el.value?.focus?.();
+}
+
+function toggle_phone_panel() {
+  if (phone_open.value) close_phone_panel();
+  else open_phone_panel();
+}
 
 function on_slot_enter(event) {
   if (event.pointerType === "touch") return;
@@ -270,7 +394,7 @@ function on_slot_click_capture(event) {
 function pick(option) {
   if (!option.ready) return;
   emit("update:modelValue", option.value);
-  menu_open.value = false;
+  close_phone_panel();
   if (touch_pinned.value) unpin_touch();
 }
 
@@ -281,6 +405,7 @@ function pick_rail(option) {
 
 onBeforeUnmount(() => {
   if (raf_id) cancelAnimationFrame(raf_id);
+  detach_phone_listeners();
   if (typeof window !== "undefined") window.removeEventListener("pointerdown", close_touch_pin, true);
 });
 
@@ -347,6 +472,70 @@ const hover_puck_style = computed(() => ({
   opacity: show_hover_puck.value ? "1" : "0",
   transform: `translate3d(0, ${(hover_pos.value * slot_step.value).toFixed(2)}px, 0)`,
 }));
+
+// Phone single-shell trajectory: glides rightward from the 12×42 left wing and blooms into the full mode sheet,
+// then folds back leftward into the exact resting capsule on selection or outside tap.
+const phone_backdrop_style = computed(() => {
+  const clamped = Math.max(0, Math.min(1, phone_pos.value));
+  return {
+    opacity: clamped.toFixed(3),
+    pointerEvents: phone_open.value ? "auto" : "none",
+  };
+});
+
+const phone_shell_style = computed(() => {
+  const p = phone_pos.value;
+  const clamped = Math.max(0, Math.min(1, p));
+  const m = phone_metrics.value;
+  const left = m.x0 + (m.x1 - m.x0) * p;
+  const bottom = m.bottom0 + (m.bottom1 - m.bottom0) * p;
+  const width = Math.max(m.w0, m.w0 + (m.w1 - m.w0) * p);
+  const height = Math.max(m.h0, m.h0 + (m.h1 - m.h0) * p);
+  const radius = 6 + 10 * clamped;
+  return {
+    "--phone-p": clamped.toFixed(4),
+    left: `${left.toFixed(2)}px`,
+    bottom: `${bottom.toFixed(2)}px`,
+    width: `${width.toFixed(2)}px`,
+    height: `${height.toFixed(2)}px`,
+    borderRadius: `${radius.toFixed(2)}px`,
+    pointerEvents: phone_open.value ? "auto" : "none",
+  };
+});
+
+const phone_compact_style = computed(() => {
+  const p = phone_pos.value;
+  const clamped = Math.max(0, Math.min(1, p));
+  const opacity = Math.max(0, Math.min(1, 1 - p * 3.1));
+  const scale = 1 - 0.12 * clamped;
+  return {
+    opacity: opacity.toFixed(3),
+    transform: `scale(${scale.toFixed(3)})`,
+  };
+});
+
+const phone_expanded_style = computed(() => {
+  const p = phone_pos.value;
+  const m = phone_metrics.value;
+  const opacity = Math.max(0, Math.min(1, (p - 0.14) / 0.48));
+  const scale = p > 1
+    ? (m.w0 + (m.w1 - m.w0) * p) / Math.max(1, m.w1)
+    : 0.86 + 0.14 * Math.max(0, p);
+  return {
+    width: `${m.w1}px`,
+    opacity: opacity.toFixed(3),
+    transform: `scale(${scale.toFixed(4)})`,
+  };
+});
+
+function phone_item_style(index) {
+  const clamped = Math.max(0, Math.min(1, phone_pos.value));
+  const dx = (1 - clamped) * -10;
+  const dy = index * -4 * (1 - clamped);
+  return {
+    transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0)`,
+  };
+}
 </script>
 
 <template>
@@ -433,70 +622,114 @@ const hover_puck_style = computed(() => ({
       </div>
     </div>
 
-    <!-- Phone (<= 700px): ultra-slim 12×42 left spectral micro-wing with generous 22×76 outer touch zone & popover menu. -->
+    <!-- Phone (<= 700px): resting 12×42 left spectral micro-wing that hands off seamlessly to the morphing body shell. -->
     <div class="composer-mode-phone">
-      <UPopover v-model:open="menu_open" :content="{ side: 'top', align: 'start', sideOffset: 8, collisionPadding: 12 }" :ui="{ content: 'channel-menu mode-menu-popover' }">
-        <button
-          type="button"
-          class="mode-phone-wing-hit mode-mobile-trigger"
+      <button
+        ref="phone_trigger_el"
+        type="button"
+        class="mode-phone-wing-hit mode-mobile-trigger"
+        :class="{
+          'is-active': modelValue !== 'text',
+          'is-open': phone_open,
+          'is-busy': background_status === 'running',
+        }"
+        :aria-expanded="phone_open"
+        aria-haspopup="true"
+        :aria-label="t('输入模式：{mode}', { mode: active_option.menuTitle })"
+        :title="t('输入模式：{mode}', { mode: active_option.menuTitle })"
+        @click="toggle_phone_panel"
+      >
+        <span
+          ref="phone_wing_el"
+          class="mode-phone-wing"
           :class="{
-            'is-active': modelValue !== 'text',
-            'is-open': menu_open,
+            'is-media-active': modelValue !== 'text',
+            'is-open': phone_open,
             'is-busy': background_status === 'running',
+            'is-handed-off': phone_portal_active,
           }"
-          :aria-label="t('输入模式：{mode}', { mode: active_option.menuTitle })"
-          :title="t('输入模式：{mode}', { mode: active_option.menuTitle })"
+          aria-hidden="true"
         >
-          <span
-            class="mode-phone-wing"
-            :class="{
-              'is-media-active': modelValue !== 'text',
-              'is-open': menu_open,
-              'is-busy': background_status === 'running',
-            }"
-            aria-hidden="true"
-          >
-            <span class="island-dots is-phone">
-              <i
-                v-for="option in options"
-                :key="option.value"
-                class="island-dot"
-                :class="{
-                  'is-current': option.value === modelValue,
-                  'is-media': option.value !== 'text' && option.value === modelValue,
-                }"
-                :data-status="option.status || undefined"
-              />
-            </span>
-          </span>
-        </button>
-        <template #content>
-          <div class="mode-menu" role="group" :aria-label="t('输入模式')">
-            <div class="mode-menu-head">{{ t('输入模式') }}</div>
-            <button
+          <span class="island-dots is-phone">
+            <i
               v-for="option in options"
               :key="option.value"
-              type="button"
-              class="mode-menu-item"
-              :aria-pressed="option.value === modelValue"
-              :aria-disabled="!option.ready || undefined"
-              @click="pick(option)"
-            >
-              <span class="mode-menu-glyph" :class="{ 'is-media': option.value !== 'text' }">
-                <UIcon :name="option.icon" aria-hidden="true" />
+              class="island-dot"
+              :class="{
+                'is-current': option.value === modelValue,
+                'is-media': option.value !== 'text' && option.value === modelValue,
+              }"
+              :data-status="option.status || undefined"
+            />
+          </span>
+        </span>
+      </button>
+
+      <Teleport to="body">
+        <template v-if="phone_portal_active">
+          <div
+            class="mode-phone-backdrop"
+            :style="phone_backdrop_style"
+            aria-hidden="true"
+            @pointerdown.prevent="close_phone_panel()"
+            @click="close_phone_panel()"
+          />
+          <div
+            class="mode-phone-morph-shell"
+            :class="{
+              'is-media-active': modelValue !== 'text',
+              'is-expanded': phone_open,
+              'is-busy': background_status === 'running',
+            }"
+            :style="phone_shell_style"
+            role="group"
+            :aria-label="t('输入模式')"
+          >
+            <!-- Compact 3-dot constellation visible at p -> 0 so wing -> sheet -> wing reads as one continuous body. -->
+            <div class="phone-compact-face" :style="phone_compact_style" aria-hidden="true">
+              <span class="island-dots is-phone">
+                <i
+                  v-for="option in options"
+                  :key="option.value"
+                  class="island-dot"
+                  :class="{
+                    'is-current': option.value === modelValue,
+                    'is-media': option.value !== 'text' && option.value === modelValue,
+                  }"
+                  :data-status="option.status || undefined"
+                />
               </span>
-              <span class="mode-menu-copy">
-                <span class="mode-menu-title">
-                  <strong>{{ option.menuTitle }}</strong>
-                  <i v-if="option.status" class="mode-lamp" :data-status="option.status" aria-hidden="true" />
+            </div>
+
+            <!-- Expanded mode selection sheet anchored to bottom-left at fixed target width (zero text reflow). -->
+            <div ref="phone_content_el" class="phone-expanded-face mode-menu" :style="phone_expanded_style">
+              <div class="mode-menu-head">{{ t('输入模式') }}</div>
+              <button
+                v-for="(option, index) in options"
+                :key="option.value"
+                type="button"
+                class="mode-menu-item"
+                :style="phone_item_style(index)"
+                :aria-pressed="option.value === modelValue"
+                :aria-disabled="!option.ready || undefined"
+                @click="pick(option)"
+              >
+                <span class="mode-menu-glyph" :class="{ 'is-media': option.value !== 'text' }">
+                  <UIcon :name="option.icon" aria-hidden="true" />
                 </span>
-                <small>{{ option.desc }}</small>
-              </span>
-              <UIcon v-if="option.value === modelValue" name="i-lucide-check" class="mode-menu-check" aria-hidden="true" />
-            </button>
+                <span class="mode-menu-copy">
+                  <span class="mode-menu-title">
+                    <strong>{{ option.menuTitle }}</strong>
+                    <i v-if="option.status" class="mode-lamp" :data-status="option.status" aria-hidden="true" />
+                  </span>
+                  <small>{{ option.desc }}</small>
+                </span>
+                <UIcon v-if="option.value === modelValue" name="i-lucide-check" class="mode-menu-check" aria-hidden="true" />
+              </button>
+            </div>
           </div>
         </template>
-      </UPopover>
+      </Teleport>
     </div>
   </div>
 </template>
@@ -569,7 +802,8 @@ const hover_puck_style = computed(() => ({
 }
 
 /* Compact 22×46 Spectral Wing face: 3 vertical dots mirroring the 3 slots */
-.island-compact-face {
+.island-compact-face,
+.phone-compact-face {
   position: absolute;
   inset: 0;
   display: flex;
@@ -819,14 +1053,24 @@ const hover_puck_style = computed(() => ({
   inset: 0 -4px 0 0;
 }
 
-.mode-phone-wing {
+.mode-phone-wing,
+.mode-phone-morph-shell {
   --rail-bg: linear-gradient(180deg, #2f3138 0%, #26282e 100%);
+  --rail-bg-expanded: linear-gradient(180deg, rgb(50 53 62 / .96) 0%, rgb(39 41 48 / .97) 100%);
   --rail-border: #ffffff1f;
   --rail-border-media: color-mix(in srgb, var(--channel-accent) 48%, #ffffff1f);
   --rail-shadow: inset 0 1px 0 #ffffff17, 0 2px 8px rgb(0 0 0 / .28);
+  --rail-shadow-morph: inset 0 1px 0 #ffffff1a,
+    0 calc(2px + 14px * var(--phone-p, 0)) calc(8px + 32px * var(--phone-p, 0)) rgb(0 0 0 / calc(.28 + .24 * var(--phone-p, 0))),
+    0 3px 10px rgb(0 0 0 / calc(.28 * var(--phone-p, 0)));
   --rail-dot-idle: #ffffff33;
   --rail-dot-active: #e2e8f0;
+  --phone-glyph-bg: color-mix(in srgb, var(--ui-bg-elevated) 72%, transparent);
+  --phone-glyph-border: var(--channel-edge-control, var(--ui-border));
+  --phone-item-active-bg: color-mix(in srgb, var(--channel-accent) 14%, #ffffff05);
+}
 
+.mode-phone-wing {
   box-sizing: border-box;
   display: flex;
   align-items: center;
@@ -839,78 +1083,123 @@ const hover_puck_style = computed(() => ({
   box-shadow: var(--rail-shadow);
 }
 
-.mode-phone-wing.is-media-active {
+.mode-phone-wing.is-handed-off {
+  opacity: 0;
+}
+
+.mode-phone-wing.is-media-active,
+.mode-phone-morph-shell.is-media-active {
   border-color: var(--rail-border-media);
+}
+
+.mode-phone-wing.is-media-active {
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--channel-accent) 26%, #ffffff14),
     0 2px 10px color-mix(in srgb, var(--channel-accent) 18%, rgb(0 0 0 / .22));
 }
 
-.mode-phone-wing.is-busy {
+.mode-phone-wing.is-busy,
+.mode-phone-morph-shell.is-busy {
   border-color: color-mix(in srgb, var(--status-running, #22c55e) 46%, var(--rail-border));
 }
 
-.mode-phone-wing.is-open,
 .mode-phone-wing-hit:active .mode-phone-wing {
   border-color: color-mix(in srgb, var(--channel-accent) 52%, var(--rail-border));
 }
 
-.mode-menu {
+.mode-phone-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 58;
+  background: rgb(8 10 15 / .16);
+}
+
+.mode-phone-morph-shell {
+  box-sizing: border-box;
+  position: fixed;
+  z-index: 59;
+  overflow: hidden;
+  border: 1px solid var(--rail-border);
+  background: var(--rail-bg-expanded);
+  box-shadow: var(--rail-shadow-morph);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  backdrop-filter: blur(20px) saturate(165%);
+  user-select: none;
+  -webkit-user-select: none;
+  will-change: left, bottom, width, height, border-radius;
+}
+
+.phone-expanded-face {
+  box-sizing: border-box;
+  position: absolute;
+  top: 0;
+  left: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  width: min(17.5rem, calc(100vw - 24px));
-  padding: 5px;
+  gap: 3px;
+  padding: 6px;
+  transform-origin: left top;
+  will-change: transform, opacity;
 }
 
 .mode-menu-head {
-  padding: 4px 8px 5px;
+  padding: 5px 9px 6px;
   border-bottom: 1px solid var(--ui-border-muted);
   margin-bottom: 2px;
   color: var(--ui-text-dimmed);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: .02em;
 }
 
 .mode-menu-item {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) 16px;
+  grid-template-columns: 32px minmax(0, 1fr) 18px;
   align-items: center;
-  gap: 10px;
-  padding: 8px;
-  border-radius: 7px;
+  gap: 11px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
   text-align: left;
   color: var(--ui-text);
+  touch-action: manipulation;
+  will-change: transform;
 }
 
 .mode-menu-glyph {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  border: 1px solid var(--channel-edge-control, var(--ui-border));
-  background: color-mix(in srgb, var(--ui-bg-elevated) 65%, transparent);
+  width: 32px;
+  height: 32px;
+  border-radius: 8.5px;
+  border: 1px solid var(--phone-glyph-border);
+  background: var(--phone-glyph-bg);
   color: var(--ui-text-toned);
 }
 
 .mode-menu-glyph > [class*="icon"] {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
 }
 
 .mode-menu-item[aria-pressed="true"] {
-  background: color-mix(in srgb, var(--channel-accent) 12%, transparent);
+  background: var(--phone-item-active-bg);
 }
 
 .mode-menu-item[aria-pressed="true"] .mode-menu-glyph {
-  border-color: color-mix(in srgb, var(--channel-accent) 38%, transparent);
+  border-color: color-mix(in srgb, var(--channel-accent) 42%, transparent);
   background: color-mix(in srgb, var(--channel-accent) 16%, transparent);
   color: var(--channel-accent);
 }
 
-.mode-menu-item:not([aria-disabled="true"]):hover {
+.mode-menu-item:not([aria-disabled="true"]):hover,
+.mode-menu-item:not([aria-disabled="true"]):active {
   background: var(--channel-ghost-hover);
+}
+
+.mode-menu-item[aria-pressed="true"]:not([aria-disabled="true"]):hover,
+.mode-menu-item[aria-pressed="true"]:not([aria-disabled="true"]):active {
+  background: var(--phone-item-active-bg);
 }
 
 .mode-menu-item[aria-disabled="true"] {
@@ -933,7 +1222,7 @@ const hover_puck_style = computed(() => ({
 
 .mode-menu-title strong {
   color: var(--ui-text-highlighted);
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
   line-height: 1.25;
 }
@@ -944,13 +1233,13 @@ const hover_puck_style = computed(() => ({
 
 .mode-menu-copy small {
   color: var(--ui-text-muted);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.42;
 }
 
 .mode-menu-check {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   color: var(--channel-accent);
 }
 
@@ -971,7 +1260,7 @@ const hover_puck_style = computed(() => ({
 </style>
 
 <style>
-/* Unscoped theme tokens & portalled tooltip rules so Vue's scoped compiler never strips descendant selectors. */
+/* Unscoped theme tokens & portalled rules so Vue's scoped compiler never strips descendant selectors. */
 :root[data-theme="channel-light"] .composer-mode-rail {
   --rail-bg: #ffffff;
   --rail-bg-expanded: #ffffff;
@@ -993,13 +1282,29 @@ const hover_puck_style = computed(() => ({
   --rail-lamp-ring: #ffffff;
 }
 
-:root[data-theme="channel-light"] .mode-phone-wing {
+:root[data-theme="channel-light"] .mode-phone-wing,
+:root[data-theme="channel-light"] .mode-phone-morph-shell {
   --rail-bg: #ffffff;
+  --rail-bg-expanded: #ffffff;
   --rail-border: var(--channel-edge-panel, #c9c9c9);
   --rail-border-media: color-mix(in srgb, var(--channel-accent) 42%, var(--channel-edge-panel, #c9c9c9));
   --rail-shadow: var(--channel-shadow-control);
+  --rail-shadow-morph: inset 0 1px 0 #ffffff,
+    0 calc(3px + 11px * var(--phone-p, 0)) calc(12px + 24px * var(--phone-p, 0)) rgb(15 23 42 / calc(.09 + .06 * var(--phone-p, 0))),
+    0 3px 10px rgb(15 23 42 / calc(.07 * var(--phone-p, 0)));
   --rail-dot-idle: #cbd5e1;
   --rail-dot-active: #334155;
+  --phone-glyph-bg: #f4f6fa;
+  --phone-glyph-border: #dce3ee;
+  --phone-item-active-bg: color-mix(in srgb, var(--channel-accent) 10%, #ffffff);
+}
+
+:root[data-theme="channel-light"] .mode-phone-backdrop {
+  background: rgb(15 23 42 / .08);
+}
+
+:root[data-motion="off"] .island-dot[data-status="running"] {
+  animation: none;
 }
 
 .mode-rail-tooltip {

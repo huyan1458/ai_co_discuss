@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { CodexAppClient } from './codex_app_client.mjs';
-import { branch, codex_skills, codex_usage, desktop_thread, list_sessions, preview_session, remove_session, session_exists, session_path, session_settings } from './codex_cli.mjs';
+import { branch, codex_observe, codex_skills, codex_usage, desktop_thread, list_sessions, preview_session, remove_session, resolve_desktop_thread, session_exists, session_path, session_settings } from './codex_cli.mjs';
 import { BackgroundTasks, bind_access, CALL_TIMEOUT_MS, not_sent, read_json, run_program, same_path, shell_written_paths } from './common.mjs';
 
 // The desktop has no stop or interrupt tool (its tool list, checked 2026-10-30).
@@ -536,7 +536,7 @@ export const codex = {
   },
   deliver,
   chat: (config, binding, task) => codex_chat(config, binding, task),
-  session: { usage: codex_usage, path: session_path, exists: session_exists, owns: desktop_thread, branch, settings: session_settings,
+  session: { usage: codex_usage, observe: codex_observe, resolve_owns: resolve_desktop_thread, path: session_path, exists: session_exists, owns: desktop_thread, branch, settings: session_settings,
     list: list_sessions, preview: preview_session, remove: remove_session },
   models: null,
   skills: codex_skills,

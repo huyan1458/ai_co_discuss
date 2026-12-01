@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -126,6 +126,73 @@ test('owner media messages keep attachments and do not start a host request', as
   const queued = { ...ordinary, submission_id: randomUUID(), queue: true };
   assert.ok((await json(f.site, f.room + '/messages', queued, owner)).body.queued);
   assert.equal((await json(f.site, f.room + '/messages', { ...queued, no_wake: true }, owner)).status, 409);
+});
+
+function silent_media_message(metadata) {
+  return { author: '用户', text: 'generated media fixture', no_wake: true, submission_id: randomUUID(), media_request: metadata };
+}
+
+test('media request display metadata survives details and lists without retaining arbitrary request data', async t => {
+  const f = await media_room(t);
+  const owner = { 'X-Discussion-Token': f.config.token };
+  const path = f.room + '/messages';
+  const display = { mode: 'image', action: 'edit', model: 'custom/image-v2', size: '1536x1024',
+    quality: 'high', output_format: 'gif', n: 2, seconds: 4, background: 'opaque', complexity: 'medium',
+    moderation: 'low', frame_count: 8, frame_duration_ms: 120, input_fidelity: 'high' };
+  const secret = 'fixture-secret-not-for-storage';
+  const post = silent_media_message({ ...display, token: secret, api_key: secret,
+    images: [{ data: secret.repeat(200) }], unknown: secret });
+  assert_media_denied(await json(f.site, path, { ...post, author: 'Codex' }, { 'X-Discussion-Token': f.config.members.Codex.token }));
+  const written = await json(f.site, path, post, owner);
+  assert.equal(written.status, 201, JSON.stringify(written.body));
+  const { id } = written.body.message;
+  assert.deepEqual(written.body.message.media_request, display);
+  assert.equal(written.body.message.media_meta, undefined);
+  assert.deepEqual((await json(f.site, path + '/' + id)).body.media_request, display);
+  for (const suffix of ['', '?before=0&limit=10']) {
+    const list = await json(f.site, path + suffix);
+    assert.deepEqual(list.body.messages.find(message => message.id === id)?.media_request, display);
+  }
+  assert.equal((await json(f.site, path, { ...post, media_request: display }, owner)).status, 200);
+  assert.equal((await json(f.site, path, { ...post, media_request: { ...display, n: 3 } }, owner)).status, 409);
+  const dirty = silent_media_message({ mode: 'video', model: 'z'.repeat(129), size: '999999x1024', action: {},
+    quality: 'wrong', output_format: ['mp4'], n: true, seconds: '12', background: 'data:image/png;base64,x',
+    complexity: false, moderation: ' '.repeat(200), frame_count: 17, frame_duration_ms: 2000.5, input_fidelity: null });
+  const sanitized = await json(f.site, path, dirty, owner);
+  assert.equal(sanitized.status, 201);
+  assert.deepEqual(sanitized.body.message.media_request, { mode: 'video' });
+  const masked = await json(f.site, path, silent_media_message({ model: 'sk-provider-secret', action: 1 }), owner);
+  assert.equal(masked.status, 201);
+  assert.equal(masked.body.message.media_request, undefined);
+  const opaque = await json(f.site, path, silent_media_message({ mode: 'image', model: f.config.token }), owner);
+  assert.deepEqual(opaque.body.message.media_request, { mode: 'image' });
+  const ordinary = await json(f.site, path, { ...silent_media_message(display), no_wake: false }, owner);
+  assert.equal(ordinary.status, 201);
+  assert.equal(ordinary.body.message.media_request, undefined);
+  const audit = await json(f.site, f.room + '/events', undefined, owner);
+  assert.equal(JSON.stringify(audit.body).includes(secret), false);
+});
+
+test('startup migrates the old no-wake table without changing historical messages', async t => {
+  const f = await media_room(t);
+  const path = f.room + '/messages';
+  const post = silent_media_message(undefined);
+  const old = await json(f.site, path, post);
+  assert.equal(old.status, 201);
+  const database = join(f.home, 'site.sqlite3');
+  const db = new DatabaseSync(database);
+  db.exec('ALTER TABLE message_no_wake DROP COLUMN media_meta');
+  db.close();
+  const script = 'import sys; from backend.server import init_database; init_database(sys.argv[1], seed=False); init_database(sys.argv[1], seed=False)';
+  execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', script, database],
+    { cwd: ROOT, env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' }, windowsHide: true });
+  const historical = await json(f.site, path + '/' + old.body.message.id);
+  assert.equal(historical.status, 200);
+  assert.equal(historical.body.media_request, undefined);
+  assert.equal((await json(f.site, path, post)).status, 200);
+  assert.equal((await json(f.site, path, { ...post, no_wake: false })).status, 409);
+  const newer = await json(f.site, path, silent_media_message({ mode: 'video', output_format: 'mp4', seconds: 4 }));
+  assert.deepEqual(newer.body.message.media_request, { mode: 'video', output_format: 'mp4', seconds: 4 });
 });
 
 test('local video settings, verification and generation share the same owner route', async t => {

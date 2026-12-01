@@ -8,7 +8,8 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 
 import {
-  cleanup_room_checkpoints, commit_execution_checkpoint, prepare_checkpoint_base, prune_room_checkpoints,
+  cleanup_room_checkpoints, commit_execution_checkpoint, inspect_checkpoint_root, observe_checkpoint_write,
+  prepare_checkpoint_base, prune_room_checkpoints,
   restore_rewound_checkpoints,
 } from '../runner/file_checkpoint.mjs';
 
@@ -181,4 +182,44 @@ test('evicts oldest IDs by count and stored bytes and cleans only the selected r
   cleanup_room_checkpoints(work.storage, ROOM);
   assert.equal(existsSync(room), false);
   assert.equal(existsSync(join(work.storage, 'other', '1')), true);
+});
+
+test('lightweight root identity rejects linked ancestors and invalidates observations after root replacement', t => {
+  const work = fixture(t);
+  const parent = work.file('parent'), original = join(parent, 'project');
+  mkdirSync(original, { recursive: true });
+  writeFileSync(join(original, 'text.txt'), 'original\r\n');
+  const root = inspect_checkpoint_root(original);
+  assert.deepEqual(root, { root: original, stat: { dev: statSync(original, { bigint: true }).dev,
+    ino: statSync(original, { bigint: true }).ino } });
+  assert.match(observe_checkpoint_write(root, 'text.txt'), /^[0-9a-f]{64}$/);
+  assert.equal(inspect_checkpoint_root(join(original, 'missing')), null);
+  assert.equal(inspect_checkpoint_root(join(original, 'text.txt')), null);
+
+  const relocated = work.file('relocated');
+  renameSync(parent, relocated);
+  symlinkSync(relocated, parent, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(inspect_checkpoint_root(original), null);
+  assert.equal(observe_checkpoint_write(root, 'text.txt'), undefined);
+  assert.throws(() => prepare_checkpoint_base(original), /symlink/);
+  assert.equal(readFileSync(join(relocated, 'project', 'text.txt'), 'utf8'), 'original\r\n');
+});
+
+test('tainted paths are not used as rollback baselines even with matching observations', t => {
+  const work = fixture(t);
+  writeFileSync(work.file('overlap.txt'), 'overlapping write already happened\r\n');
+  writeFileSync(work.file('safe.txt'), 'original\r\n');
+  const base = work.prepare();
+  writeFileSync(work.file('overlap.txt'), 'latest write\r\n');
+  writeFileSync(work.file('safe.txt'), 'new\r\n');
+  const edited = ['overlap.txt', 'safe.txt'];
+  const observed = new Map(edited.map(path => [path, observe_checkpoint_write(base, path)]));
+  const tainted = process.platform === 'win32' ? new Set(['OVERLAP.TXT']) : ['overlap.txt'];
+  const manifest = commit_execution_checkpoint(work.storage, ROOM, 1, [{ base, edited, observed, tainted }]);
+  assert.deepEqual(manifest.roots[0].files[0], { path: 'overlap.txt', skipped_reason: 'changed_during_read' });
+  const result = work.restore([1]);
+  assert.deepEqual(result.restored.map(item => item.path), ['safe.txt']);
+  assert.deepEqual(result.skipped_modified.map(({ path, reason }) => [path, reason]), [['overlap.txt', 'changed_during_read']]);
+  assert.equal(readFileSync(work.file('overlap.txt'), 'utf8'), 'latest write\r\n');
+  assert.equal(readFileSync(work.file('safe.txt'), 'utf8'), 'original\r\n');
 });

@@ -621,9 +621,9 @@ export function newest_record(file, marker, pick) {
 const SESSION_EDGE_BYTES = 256 * 1024;
 // A preview shows the end of a conversation: its last messages, read from this much of the log, each cut to a readable length.
 const PREVIEW_TAIL_BYTES = 2 * 1024 * 1024;
-const PREVIEW_MESSAGES = 40;
-const PREVIEW_TEXT_LIMIT = 2000;
-const SESSION_TITLE_LIMIT = 120;
+export const PREVIEW_MESSAGES = 40;
+export const PREVIEW_TEXT_LIMIT = 2000;
+export const SESSION_TITLE_LIMIT = 120;
 export const SESSION_PAGE_SIZE = 30;
 // One listing request describes at most this many logs, so a search with few matches still answers quickly.
 const SESSION_SCAN_LIMIT = 600;

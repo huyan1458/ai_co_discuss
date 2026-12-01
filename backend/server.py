@@ -155,6 +155,19 @@ MEDIA_GENERATION_TIMEOUT = 960
 MEDIA_GENERATION_COMMANDS = ("image-generate", "video-generate")
 MEDIA_ROOM_COMMANDS = MEDIA_GENERATION_COMMANDS + ("media-job",)
 MEDIA_COMMANDS = MEDIA_ROOM_COMMANDS + ("video-settings", "video-check")
+MEDIA_META_CHOICES = {
+    "mode": {"image", "video"}, "action": {"generate", "edit"},
+    "quality": {"auto", "low", "medium", "high", "xhigh", "max"},
+    "output_format": {"png", "jpeg", "webp", "gif", "svg", "mp4"},
+    "background": {"auto", "opaque", "transparent"}, "complexity": {"low", "medium", "high"},
+    "moderation": {"auto", "low"}, "input_fidelity": {"low", "high"},
+}
+MEDIA_META_INTEGERS = {"n": (1, 10), "seconds": (1, 2**53 - 1), "frame_count": (2, 16), "frame_duration_ms": (20, 2000)}
+MEDIA_META_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
+MEDIA_META_SIZE = re.compile(r"(?:auto|[1-9][0-9]{0,4}x[1-9][0-9]{0,4})")
+MEDIA_META_SECRET = re.compile(
+    r"(?i)(?:sk[-_]|gsk_|gh[pousr]_|akia|aiza|eyJ[a-z0-9_-]*\.|data:)|[a-f0-9]{32,}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+)
 MACHINE_COMMAND_POLL_SECONDS = 0.5
 # Ordering and filing a channel only rearrange the shared directory, like folder edits, so they need no room credential.
 DIRECTORY_OPERATIONS = ("move", "folder", "detach")
@@ -319,6 +332,7 @@ MESSAGE_QUERY = """SELECT messages.*, COALESCE(details.kind,'opinion') AS kind,
 COALESCE(details.submitted_by, CASE WHEN messages.source IN ('cli','api','url','user')
 THEN messages.author ELSE '用户' END) AS submitted_by,
 COALESCE(summaries.text,'') AS summary, COALESCE(summaries.author,'') AS summary_by, timing.elapsed_seconds,
+media.message_id AS no_wake_id, media.media_meta,
 answered.execution_id, answered.request_message_id, answered.layout_after, answered.layout_at, COALESCE(withdrawn.kind,'') AS withdrawn,
 CASE WHEN messages.author='用户' THEN (
   SELECT CASE WHEN COUNT(parent_id)=COUNT(*) AND MIN(parent_id)=MAX(parent_id) THEN MIN(parent_id) END
@@ -357,6 +371,7 @@ COALESCE(NULLIF(relay.member,''),(SELECT name FROM room_members WHERE room_id=re
 CASE WHEN relay.message_id IS NOT NULL THEN (SELECT m.name FROM member_requests q JOIN room_members m ON m.id=q.member_id
     WHERE q.message_id=messages.id ORDER BY q.id LIMIT 1) END AS relay_to
 FROM messages LEFT JOIN message_details AS details ON details.message_id=messages.id
+LEFT JOIN message_no_wake AS media ON media.message_id=messages.id
 LEFT JOIN moss_channel_out AS outbound ON outbound.message_id=messages.id
 LEFT JOIN (SELECT message_id,target_room_id,host,target_message_id,queued_id,interrupted,state FROM room_relay_sends) AS sent
     ON sent.message_id=messages.id
@@ -818,8 +833,11 @@ def init_database(database, seed=True):
             moss_results.migrate_delegations(connection)
             connection.executescript(SCHEMA + cloud_shares.SCHEMA)
             connection.execute("""CREATE TABLE IF NOT EXISTS message_no_wake (
-                message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+                message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                media_meta TEXT
             )""")
+            if "media_meta" not in {row[1] for row in connection.execute("PRAGMA table_info(message_no_wake)")}:
+                connection.execute("ALTER TABLE message_no_wake ADD COLUMN media_meta TEXT")
             migrate_guest_cancel_reasons(connection)
             if "redirect_message_id" not in {row[1] for row in connection.execute("PRAGMA table_info(dispatch_withdrawals)")}:
                 connection.execute("ALTER TABLE dispatch_withdrawals ADD COLUMN redirect_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL")
@@ -2895,6 +2913,9 @@ def record_api_event(database, record):
                 data["execution_id"] = execution_id
             redacted_texts = {}
             payload_to_log = record["payload"]
+            if isinstance(payload_to_log, dict) and "media_request" in payload_to_log:
+                # Audit records include rejected writes. Never record the raw display metadata there.
+                payload_to_log = {key: value for key, value in payload_to_log.items() if key != "media_request"}
             if record["path"].startswith("/executions/") and isinstance(payload_to_log, dict):
                 payload_to_log = {key: value for key, value in payload_to_log.items() if key != "diagnostics"}
             if isinstance(payload_to_log, dict) and "host_strategy" in payload_to_log:
@@ -3472,6 +3493,8 @@ def renumbered_expected(expected, payload, previous):
 def message_with_attachments(connection, row):
     """Attach the published file list to an original message."""
     message = dict(row)
+    message.pop("no_wake_id", None)
+    media_meta = message.pop("media_meta", None)
     chain, origin, speak = (message.pop(key, None) for key in ("relay_chain", "relay_origin", "relay_speak"))
     if origin:
         message["relay_speak"] = bool(speak)
@@ -3497,6 +3520,8 @@ def message_with_attachments(connection, row):
     if message["withdrawn"] == "retracted":
         # The owner retracted it before anyone handled it: only the page that retracted it keeps the text.
         return {**message, "text": "", "summary": "", "suggestions": [], "attachments": []}
+    if media_meta:
+        message["media_request"] = json.loads(media_meta)
     message["texts"] = load_texts(connection, "message", message["id"])
     template = message["texts"].get("trigger", {}).get("template")
     if template in (STEWARD_PROACTIVE_TEMPLATE, STEWARD_SESSION_TEMPLATE, "steward_scheduled"):
@@ -4853,9 +4878,31 @@ def wake_group_window(connection, room_id, payload):
     return {"request_id": request_id, "message_id": message_id, "duplicate": False}
 
 
+def clean_media_request(raw):
+    """Keep only bounded, flat display values, without copying arbitrary request fields."""
+    if not isinstance(raw, dict):
+        return None
+    cleaned = {}
+    for key, choices in MEDIA_META_CHOICES.items():
+        value = raw.get(key)
+        if isinstance(value, str) and value in choices:
+            cleaned[key] = value
+    for key, (minimum, maximum) in MEDIA_META_INTEGERS.items():
+        value = raw.get(key)
+        if type(value) is int and minimum <= value <= maximum:
+            cleaned[key] = value
+    for key, pattern in (("model", MEDIA_META_MODEL), ("size", MEDIA_META_SIZE)):
+        value = raw.get(key)
+        if isinstance(value, str) and len(value) <= 128 and pattern.fullmatch(value):
+            if key != "model" or not MEDIA_META_SECRET.match(value):
+                cleaned[key] = value
+    return json.dumps(cleaned, separators=(",", ":"), sort_keys=True) if cleaned else None
+
+
 def append_free_message(connection, room, payload, actor):
     """Append a free-room message: the owner's creates requests, a member's completes its execution."""
     no_wake = payload.get("no_wake") is True
+    media_meta = clean_media_request(payload.get("media_request")) if no_wake else None
     awaiting_user = awaiting_user_flag(payload, actor)
     silent = actor != "用户" and payload.get("execution_id") is not None and room.get("system_kind") == "steward_group"
     if payload.get("kind") == "moderation":
@@ -4886,13 +4933,13 @@ def append_free_message(connection, room, payload, actor):
     identifiers = attachment_ids(payload)
     previous = connection.execute(f"{MESSAGE_QUERY} WHERE room_id=? AND submission_id=?", (room_id, room_id, submission_id)).fetchone()
     if previous:
+        same_media = no_wake == bool(previous["no_wake_id"]) and media_meta == previous["media_meta"]
         previous = message_with_attachments(connection, previous)
         if ((previous.get("relay_room") or None) != (payload.get("relay") or {}).get("room_id")
                 or any(previous[key] != renumbered_expected(expected, payload, previous)[key] for key in ("author", "text", "reply_to", "kind", "submitted_by", "summary", "summary_by"))
                 or [item["id"] for item in previous["attachments"]] != identifiers
                 or silent != previous.get("silent", False)
-                or (actor == "用户" and no_wake != bool(connection.execute(
-                    "SELECT 1 FROM message_no_wake WHERE message_id=?", (previous["id"],)).fetchone()))
+                or (actor == "用户" and not same_media)
                 or awaiting_user != bool(connection.execute("SELECT 1 FROM room_waits WHERE message_id=?", (previous["id"],)).fetchone())):
             raise FileExistsError(Text('这个提交编号已被另一条内容使用，请为新发言生成新编号'))
         check_review_retry(connection, room_id, previous["id"], payload)
@@ -4927,7 +4974,7 @@ def append_free_message(connection, room, payload, actor):
     connection.execute("INSERT INTO message_details (message_id,kind,submitted_by) VALUES (?,?,?)",
                        (cursor.lastrowid, "chat", submitted_by))
     if no_wake:
-        connection.execute("INSERT INTO message_no_wake(message_id) VALUES(?)", (cursor.lastrowid,))
+        connection.execute("INSERT INTO message_no_wake(message_id,media_meta) VALUES(?,?)", (cursor.lastrowid, media_meta))
     if silent:
         connection.execute("INSERT INTO moss_silent_answers(message_id) VALUES(?)", (cursor.lastrowid,))
     connection.execute("INSERT INTO message_summaries (message_id,text,author) VALUES (?,?,?)",

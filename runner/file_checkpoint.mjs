@@ -177,6 +177,15 @@ function scan_baseline(base, directory, git_base) {
   }
 }
 
+/** Inspect a writable root without collecting a baseline, for immediate write observations. */
+export function inspect_checkpoint_root(directory) {
+  if (!directory) return null;
+  try {
+    const root = resolve(directory), stat = inspect(root);
+    return stat?.isDirectory() ? { root, stat: { dev: stat.dev, ino: stat.ino } } : null;
+  } catch { return null; }
+}
+
 /** Capture one execution's writable root before delivery. The opaque baseline stays in memory until commit. */
 export function prepare_checkpoint_base(directory) {
   const root = resolve(directory), stat = inspect(root);
@@ -222,7 +231,8 @@ export function observe_checkpoint_write(base, path) {
   } catch { return undefined; }
 }
 
-function put_file(stage, base, path, observed) {
+function put_file(stage, base, path, observed, tainted) {
+  if (tainted?.has(path_key(path))) return { path, skipped_reason: 'changed_during_read' };
   try {
     if (!same_inode(base.stat, inspect(base.root))) throw failed('root_changed');
     const file = project_path(base.root, path);
@@ -238,6 +248,13 @@ function put_file(stage, base, path, observed) {
   } catch (error) { return { path, skipped_reason: reason_of(error) }; }
 }
 
+/** Persist attributed edits, recording tainted paths without taking a potentially unsafe baseline. */
+function checkpoint_files(stage, { base, edited, observed, tainted }) {
+  const excluded = tainted && new Set([...tainted].map(path_key));
+  const unique = new Map([...edited].map(path => [path_key(path), path]));
+  return [...unique.values()].map(path => put_file(stage, base, path, observed, excluded)).filter(Boolean);
+}
+
 /** Persist only attributed edits. Pass [{ base, edited: string[] }] for the execution's writable roots. */
 export function commit_execution_checkpoint(checkpoints, room, execution_id, roots) {
   const directory = room_directory(checkpoints, room);
@@ -248,10 +265,9 @@ export function commit_execution_checkpoint(checkpoints, room, execution_id, roo
   const stage = join(directory, `.${randomUUID()}`);
   mkdirSync(stage, { mode: 0o700 });
   try {
-    const manifest = { execution_id, roots: roots.map(({ base, edited, observed }) => ({
-      root: base.root, dev: String(base.stat.dev), ino: String(base.stat.ino),
-      files: [...new Map([...edited].map(path => [path_key(path), path])).values()]
-        .map(path => put_file(stage, base, path, observed)).filter(Boolean),
+    const manifest = { execution_id, roots: roots.map(item => ({
+      root: item.base.root, dev: String(item.base.stat.dev), ino: String(item.base.stat.ino),
+      files: checkpoint_files(stage, item),
     })) };
     writeFileSync(join(stage, MANIFEST), JSON.stringify(manifest), { flag: 'wx', mode: 0o600 });
     renameSync(stage, destination);

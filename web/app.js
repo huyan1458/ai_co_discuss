@@ -4918,6 +4918,8 @@ async function upload_draft(room_id, actor, item) {
   request.signal.addEventListener("abort", () => transfer?.stop(), { once: true });
   let result;
   try {
+    transfer?.preflight();
+    request.signal.throwIfAborted();
     result = await post_room_file(`/api/rooms/${room_id}/attachments?${params}`, item.file, direct ? null : localStorage.getItem(`discuss-access:${room_id}`),
       (share, in_flight, bytes) => {
         if (request.signal.aborted) return;
@@ -5191,6 +5193,19 @@ async function upload_message_attachments(room_id, actor, drafts) {
     }
   }
   return identifiers;
+}
+
+/** Give only this request card its own in-memory copies of draft preview URLs. */
+function snapshot_media_references(ids, roles) {
+  return ids.flatMap(id => {
+    const draft = state.attachment_drafts.find(item => item.id === id);
+    return draft ? [{ id, name: draft.file.name, role: roles[id], type: draft.file.type, src: URL.createObjectURL(draft.file) }] : [];
+  });
+}
+
+/** Preview an input reference without fetching or publishing it as a message attachment. */
+function preview_media_reference(item) {
+  state.image_viewer?.([{ id: item.id, file_name: item.name, content_type: item.type, local_url: item.src }], 0);
 }
 
 /** Keep the selected draft files available until the media job has finished using them. */
@@ -7403,6 +7418,8 @@ async function relay_file_part(path, offset, signal) {
  */
 async function relay_room_bytes(path, { parallel = 1, size = 0, signal, on_progress } = {}) {
   if (SHARE) return share_file_blob(path);
+  const record = relay_attachment_path(path) ? sample_attachment_direct("read") : null;
+  const finish = blob => { if (!signal?.aborted) record?.(blob.size); return blob; };
   let total = size, in_flight_bytes = 0, completed_bytes = 0, part_bytes = RELAY_EXPECTED_PART_BYTES;
   const spans = [];
   const progress = () => {
@@ -7456,7 +7473,7 @@ async function relay_room_bytes(path, { parallel = 1, size = 0, signal, on_progr
     await Promise.all(ahead.values());
     ahead.clear();
   }
-  if (step >= first.total) return new Blob([first.bytes], { type: first.type });
+  if (step >= first.total) return finish(new Blob([first.bytes], { type: first.type }));
   if (!step) throw new Error(t('文件读取失败'));
   const offsets = [];
   for (let offset = step; offset < first.total; offset += step) offsets.push(offset);
@@ -7473,7 +7490,7 @@ async function relay_room_bytes(path, { parallel = 1, size = 0, signal, on_progr
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(parallel, offsets.length)) }, read_rest));
-  return new Blob([first.bytes, ...parts], { type: first.type });
+  return finish(new Blob([first.bytes, ...parts], { type: first.type }));
 }
 
 /** Send one part of an upload, again after a loss on the way (network, timeout, the relay reconnecting). */
@@ -7504,6 +7521,8 @@ async function relay_upload(path, data, on_progress, signal) {
   if (upload?.path !== path || upload.total !== total) relay_uploads.set(data, upload = { path, total, id: crypto.randomUUID(), done: new Set() });
   const part_size = index => Math.max(0, Math.min(RELAY_UPLOAD_PART_BYTES, bytes.length - index * RELAY_UPLOAD_PART_BYTES));
   let completed = Array.from(upload.done, part_size).reduce((sum, value) => sum + value, 0), in_flight = 0;
+  const prior = completed;
+  const record = sample_attachment_direct("upload");
   const progress = () => {
     if (!signal?.aborted) on_progress?.(bytes.length ? completed / bytes.length : 1, in_flight, completed);
   };
@@ -7533,7 +7552,11 @@ async function relay_upload(path, data, on_progress, signal) {
       }
     };
     await Promise.all(Array.from({ length: Math.min(RELAY_UPLOAD_PARALLEL, queue.length) }, send));
-    if (finished) { relay_uploads.delete(data); return finished; }
+    if (finished) {
+      relay_uploads.delete(data);
+      if (!signal?.aborted) record(bytes.length - prior);
+      return finished;
+    }
     if (failure) throw failure;
     if (missing) for (const index of missing) upload.done.delete(index);
     else relay_uploads.set(data, upload = { path, total, id: crypto.randomUUID(), done: new Set() });
@@ -7606,6 +7629,7 @@ if (typeof document !== "undefined" && document.addEventListener) document.addEv
 /** Send file bytes to a room route on this website, or on the paired computer while its rooms are shown. */
 async function post_room_file(path, body, token, on_progress, { direct = false, signal } = {}) {
   if (state.remote_rooms) return relay_upload(path, body, on_progress, signal);
+  const record = sample_attachment_direct("upload");
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(signal.reason); return; }
     const xhr = new XMLHttpRequest();
@@ -7615,14 +7639,22 @@ async function post_room_file(path, body, token, on_progress, { direct = false, 
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     if (token) xhr.setRequestHeader("X-Discussion-Token", token);
     if (direct) xhr.setRequestHeader("X-CoDiscuss-Local", "1");
-    xhr.upload.onprogress = event => { if (event.lengthComputable && event.total) on_progress?.(event.loaded / event.total); };
+    let recorded = false;
+    const remember = bytes => { if (!recorded) { recorded = true; record(bytes); } };
+    xhr.upload.onprogress = event => {
+      if (!event.lengthComputable || !event.total || signal?.aborted) return;
+      if (event.loaded === event.total) remember(event.loaded);
+      on_progress?.(event.loaded / event.total);
+    };
     xhr.onloadend = () => signal?.removeEventListener("abort", abort);
     xhr.onabort = () => reject(signal?.reason || new DOMException("Aborted", "AbortError"));
     xhr.onerror = () => reject(new Error(t('附件上传失败')));
     xhr.onload = () => {
       const result = xhr.response;
-      if (xhr.status >= 200 && xhr.status < 300 && result) resolve(result);
-      else reject(new Error(server_text(result?.error_text, result?.error) || t('附件上传失败')));
+      if (xhr.status >= 200 && xhr.status < 300 && result) {
+        remember(body.size ?? body.byteLength ?? 0);
+        resolve(result);
+      } else reject(new Error(server_text(result?.error_text, result?.error) || t('附件上传失败')));
     };
     signal?.addEventListener("abort", abort, { once: true });
     xhr.send(body);
@@ -7649,9 +7681,12 @@ async function read_room_file(path) {
     }
     return new Uint8Array(await (await relay_room_bytes(path)).arrayBuffer());
   }
+  const record = relay_attachment_path(path) ? sample_attachment_direct("read") : null;
   const response = await fetch(path, { cache: "no-store" });
   if (!response.ok) throw new Error(t('附件读取失败'));
-  return new Uint8Array(await response.arrayBuffer());
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  record?.(bytes.byteLength);
+  return bytes;
 }
 
 // IndexedDB is origin-isolated. Keep Blob bodies separate from small LRU records so a hit only updates metadata.
@@ -7833,15 +7868,13 @@ function relay_box_distance(box) {
     rect.top - Math.min(window.innerHeight, viewport?.bottom ?? window.innerHeight));
 }
 
-let relay_original_batch = 0;
-
 function queue_relay_file(path, read, urgent, box, interest) {
   const kind = path.endsWith("/thumbnail") ? "thumbnail" : "original";
   const limit = kind === "thumbnail" ? RELAY_THUMBNAIL_CONCURRENCY : RELAY_FILE_CONCURRENCY;
   return new Promise((resolve, reject) => {
     const start = (priority, size) => {
-      if (!priority && relay_file_running[kind]++ === 0 && kind === "original") relay_original_batch++;
-      read(priority ? RELAY_URGENT_PARTS : 1, size, priority ? "" : relay_original_batch).then(resolve, reject).finally(() => {
+      if (!priority) relay_file_running[kind]++;
+      read(priority ? RELAY_URGENT_PARTS : 1, size).then(resolve, reject).finally(() => {
         if (priority) return;
         relay_file_running[kind]--;
         let next, best = Infinity;
@@ -7901,12 +7934,10 @@ function relay_file_url(path, { urgent = false, size = 0, box = null, cloud = nu
     const scope = relay_attachment_path(path) ? attachment_cache_scope() : "";
     const cacheable = scope && !removed_attachment_path(path);
     const interest = controller.interest = { urgent, size, boxes: new Set(box ? [box] : []), pinned: !box };
-    const read_network = () => queue_relay_file(path, (parallel, promoted_size, batch) => {
+    const read_network = () => queue_relay_file(path, (parallel, promoted_size) => {
       if (PROJECT_MEDIA_PATH.test(path)) return read_project_media(path);
       const read = (read_signal, progress) => relay_room_bytes(path, { parallel, size: promoted_size || interest.size, signal: read_signal, on_progress: progress });
-      return cloud ? adaptive_attachment_read(cloud.file, signal, read, {
-        ...cloud, batch: batch ? JSON.stringify([cloud.file.room_id, batch]) : "",
-      }) : read(signal, on_progress);
+      return cloud ? adaptive_attachment_read(cloud.file, signal, read, cloud) : read(signal, on_progress);
     }, interest.urgent, box, interest);
     const read = async () => {
       if (SHARE && !PROJECT_MEDIA_PATH.test(path)) return relay_room_bytes(path, { signal });
@@ -8372,11 +8403,14 @@ function attachment_link_file(control) {
     file_name: data.fileName, content_type: data.contentType, storage: data.storage };
 }
 
-const CLOUD_LOAD_HINT_MS = 12_000, HOSTED_DOWNLOAD_MEMORY_LIMIT = 64 * 1024 * 1024;
+const CLOUD_LOAD_HINT_MS = 6_000, HOSTED_DOWNLOAD_MEMORY_LIMIT = 64 * 1024 * 1024;
 const CLOUD_SWITCH = Symbol("slow attachment cloud switch");
 const ADAPTIVE_MIB = 1024 * 1024, ADAPTIVE_MIN = 256 * 1024;
-const ADAPTIVE_IDLE_MS = 15 * 60_000, ADAPTIVE_BREAK_MS = 90_000, ADAPTIVE_PREFERENCE_MS = 30_000;
+const ADAPTIVE_IDLE_MS = 15 * 60_000, ADAPTIVE_BREAK_MS = 90_000, ADAPTIVE_REPROBE_MS = 30_000;
+const DIRECT_SAMPLE_BYTES = 32 * 1024, DIRECT_SAMPLE_MS = 50, DIRECT_STREAM_PROBE = 128 * 1024;
+const DIRECT_REPROBE_EVERY = 4;
 const attachment_network_windows = new Map();
+let direct_sample_epoch = 0, direct_resource_after = 0;
 globalThis.navigator?.connection?.addEventListener?.("change", reset_attachment_network);
 globalThis.addEventListener?.("offline", reset_attachment_network);
 globalThis.addEventListener?.("online", reset_attachment_network);
@@ -8393,7 +8427,8 @@ function attachment_network_window(direction) {
   }
   let item = attachment_network_windows.get(key);
   if (!item) {
-    item = { samples: new Map(), rates: new Map(), first: new Map(), preferences: new Map(), active: 0, exploring: false, known: false, pause_until: 0 };
+    item = { samples: new Map(), rates: new Map(), first: new Map(), active: 0, exploring: false, known: false, pause_until: 0,
+      direct_rate: 0, direct_at: 0, probe_at: 0, predictions: 0 };
     attachment_network_windows.set(key, item);
   }
   item.last = now;
@@ -8402,10 +8437,45 @@ function attachment_network_window(direction) {
 
 function reset_attachment_network() {
   attachment_network_windows.clear();
+  direct_sample_epoch++;
+  direct_resource_after = globalThis.performance?.now() ?? 0;
 }
 
+function keep_attachment_direct_rate(direction, bytes, elapsed, at = Date.now()) {
+  if (bytes < DIRECT_SAMPLE_BYTES || elapsed < DIRECT_SAMPLE_MS || !Number.isFinite(bytes / elapsed)) return;
+  const { item } = attachment_network_window(direction);
+  const rate = bytes * 1000 / elapsed;
+  item.direct_rate = item.direct_rate ? 0.7 * item.direct_rate + 0.3 * rate : rate;
+  item.direct_at = at;
+}
+
+function sample_attachment_direct(direction) {
+  const key = attachment_network_key(direction), epoch = direct_sample_epoch, started = Date.now();
+  return bytes => {
+    if (epoch === direct_sample_epoch && key === attachment_network_key(direction)) {
+      keep_attachment_direct_rate(direction, bytes, Date.now() - started);
+    }
+  };
+}
+
+function observe_direct_attachment_images() {
+  if (!globalThis.PerformanceObserver?.supportedEntryTypes?.includes("resource")) return;
+  new PerformanceObserver(list => {
+    if (SHARE || state.remote_rooms) return;
+    for (const entry of list.getEntries()) {
+      if (entry.initiatorType !== "img" || !entry.transferSize || entry.responseStatus === 304
+          || entry.transferSize < entry.encodedBodySize || entry.startTime < direct_resource_after) continue;
+      const url = new URL(entry.name, location.origin);
+      if (url.origin !== location.origin || !relay_attachment_path(url.pathname)) continue;
+      keep_attachment_direct_rate("read", entry.encodedBodySize, entry.responseEnd - entry.requestStart);
+    }
+  }).observe({ type: "resource" });
+}
+
+observe_direct_attachment_images();
+
 function cloud_savings_required(direct) {
-  return Math.max(8, 0.5 * direct);
+  return Math.max(3, 0.5 * direct);
 }
 
 function cloud_saves_enough(direct, cloud) {
@@ -8415,7 +8485,7 @@ function cloud_saves_enough(direct, cloud) {
 function attachment_cloud_model(item, direction, hot) {
   const key = hot ? "hot" : "cold";
   if (!item.samples.has(key)) {
-    const [base, rate] = direction === "upload" ? [1.5, 1.5] : hot ? [0.8, 2.5] : [1.8, 1.2];
+    const [base, rate] = direction === "upload" ? [1, 3] : hot ? [0.5, 6] : [1.2, 3];
     item.samples.set(key, { base, pace: 1 / rate });
   }
   return item.samples.get(key);
@@ -8449,19 +8519,20 @@ function attachment_read_rate(read, item, bytes, count) {
     read.window = { count, at: now, bytes };
   }
   // Let actual part arrivals set the sample interval. Between arrivals decay only beyond ordinary relay spacing.
-  const idle = Math.max(0, (now - read.at) / 1000 - Math.max(4, 1.5 * (item.gap || 0)));
-  return read.rate * 2 ** (-idle / 3);
+  const idle = Math.max(0, (now - read.at) / 1000 - Math.max(2.5, 1.5 * (item.gap || 0)));
+  return read.rate * 2 ** (-idle / 2);
 }
 
 /** Measure one network read, holding any exploration slot until the cloud result is known. */
-function attachment_switch(file, direction, on_switch, { hot = false, batch = "" } = {}) {
+function attachment_switch(file, direction, on_switch, { hot = false } = {}) {
   const size = Number(file.size);
   if (!(size > 0)) return null;
   const { item, live } = attachment_network_window(direction);
   const model = attachment_cloud_model(item, direction, hot), now = Date.now(), mib = size / ADAPTIVE_MIB;
   const read = { start: now, at: now, bytes: 0, rate: 0, window: { at: now, bytes: 0, count: ++item.active } };
-  const session = { item, live, model, size, mib, batch, hot };
-  let bytes = 0, pending = 0, last_byte = now, hits = 0, timer, running = true;
+  const session = { item, live, model, size, mib, hot };
+  const probe = Math.min(size, direction === "read" && state.remote_rooms ? RELAY_EXPECTED_PART_BYTES : DIRECT_STREAM_PROBE);
+  let bytes = 0, last_byte = now, hits = 0, timer, running = true;
   const estimate = () => model.base + mib * model.pace;
   const stop = () => {
     if (!running) return;
@@ -8469,10 +8540,12 @@ function attachment_switch(file, direction, on_switch, { hot = false, batch = ""
     item.active--;
     clearTimeout(timer);
   };
+  const available = () => live() && Date.now() >= item.pause_until && (item.known || !item.exploring);
   const start_cloud = direct => {
-    if (!live() || Date.now() < item.pause_until || (!item.known && item.exploring)) return false;
+    if (!available()) return false;
     Object.assign(session, { direct, cloud_at: Date.now(), owns_probe: !item.known });
     if (session.owns_probe) item.exploring = true;
+    if (bytes) keep_attachment_direct_rate(direction, bytes, last_byte - now, last_byte);
     stop();
     on_switch();
     return true;
@@ -8480,18 +8553,18 @@ function attachment_switch(file, direction, on_switch, { hot = false, batch = ""
   const tick = () => {
     if (!running || !live()) { stop(); return; }
     const elapsed = (Date.now() - now) / 1000;
-    const rate = bytes && elapsed >= 1.5 ? attachment_read_rate(read, item, bytes, item.active) : 0;
-    const left = size < ADAPTIVE_MIN ? null : rate > 0 ? (size - bytes) / rate
-      : !bytes && pending > 0 && pending < size && elapsed >= 2.5 ? elapsed * (size - pending) / pending : null;
-    hits = left != null && cloud_saves_enough(left, estimate()) ? hits + 1 : 0;
-    const has_parts = size >= ADAPTIVE_MIN && pending > 0 && pending < size;
-    const stall = (Date.now() - last_byte) / 1000 >= (item.gap ? Math.max(10, 3 * item.gap) : 12);
-    const quiet = stall && !has_parts;
-    const fallback = Math.max(12, estimate() + 8, estimate() * 2);
-    if ((hits >= 2 || quiet) && start_cloud(quiet ? Math.max(left ?? 0, fallback) : left)) return;
-    timer = setTimeout(tick, 1000);
+    const smoothed = bytes ? attachment_read_rate(read, item, bytes, item.active) : 0;
+    const rate = bytes && elapsed <= 2 ? bytes / elapsed : smoothed;
+    const left = rate > 0 ? (size - bytes) / rate : (!bytes && elapsed <= 2 ? size * elapsed / probe : null);
+    hits = elapsed > 2 && size >= ADAPTIVE_MIN && left != null && cloud_saves_enough(left, estimate()) ? hits + 1 : 0;
+    const early = elapsed <= 2 && size >= ADAPTIVE_MIN && left != null && cloud_saves_enough(left, estimate());
+    const stale = (Date.now() - last_byte) / 1000 >= Math.min(12, Math.max(6, 2.5 * (item.gap || 0)));
+    const quiet = stale && (left == null || left >= 3);
+    const fallback = Math.max(6, estimate() + 3, estimate() * 2);
+    if ((early || hits >= 2 || quiet) && start_cloud(quiet ? Math.max(left ?? 0, fallback) : left)) return;
+    timer = setTimeout(tick, elapsed < 3 ? 500 : 1000);
   };
-  const progress = (share, in_flight = 0, completed = share * size) => {
+  const progress = (share, _in_flight = 0, completed = share * size) => {
     if (!running || !live()) return;
     if (completed > bytes) {
       const gap = (Date.now() - last_byte) / 1000;
@@ -8499,18 +8572,22 @@ function attachment_switch(file, direction, on_switch, { hot = false, batch = ""
       last_byte = item.last = Date.now();
     }
     bytes = Math.max(bytes, Math.min(size, completed));
-    pending = in_flight;
     if (bytes >= size) stop();
   };
-  const reuse = item.preferences.get(batch), preferred_direct = reuse ? reuse.direct * size / reuse.size : 0;
-  if (size >= ADAPTIVE_MIN && batch && reuse?.until > now && ++reuse.count % 4 !== 0 && cloud_saves_enough(preferred_direct, estimate())) {
-    timer = setTimeout(() => { if (running && !start_cloud(preferred_direct)) tick(); }, 0);
-  } else timer = setTimeout(tick, 1000);
-  return { progress, stop, finish: (result, elapsed) => finish_attachment_switch(session, result, elapsed) };
+  const preflight = () => {
+    if (!running || size < ADAPTIVE_MIN || !item.direct_rate || !available()) return;
+    const predicted = size / item.direct_rate;
+    if (!cloud_saves_enough(predicted, estimate())) return;
+    const reprobe = ++item.predictions % DIRECT_REPROBE_EVERY === 0 || now - Math.max(item.direct_at, item.probe_at) >= ADAPTIVE_REPROBE_MS;
+    if (reprobe) { item.probe_at = now; return; }
+    start_cloud(predicted);
+  };
+  timer = setTimeout(tick, 1000);
+  return { preflight, progress, stop, finish: (result, elapsed) => finish_attachment_switch(session, result, elapsed) };
 }
 
 function finish_attachment_switch(read, result, elapsed) {
-  const { item, live, model, size, mib, batch, hot, direct, cloud_at, owns_probe } = read;
+  const { item, live, model, size, mib, hot, direct, cloud_at, owns_probe } = read;
   if (cloud_at == null || !live() || read.finished) return;
   read.finished = true;
   if (owns_probe) item.exploring = false;
@@ -8531,20 +8608,19 @@ function finish_attachment_switch(read, result, elapsed) {
   }
   if (result === "failed" || (!native && !useful) || native_spent) {
     item.pause_until = now + ADAPTIVE_BREAK_MS;
-    item.preferences.clear();
-  } else if (useful && batch && size >= ADAPTIVE_MIN && !(item.preferences.get(batch)?.until > now)) {
-    item.preferences.set(batch, { until: now + ADAPTIVE_PREFERENCE_MS, count: 0, direct, size });
   }
 }
 
 /** On a winning switch, keep the caller's queue slot and transfer the result, never a cached signed URL. */
-async function adaptive_attachment_read(file, signal, read, { batch, paint, native = false, on_cloud, on_cloud_transfer, on_progress } = {}) {
+async function adaptive_attachment_read(file, signal, read, { paint, native = false, on_cloud, on_cloud_transfer, on_progress } = {}) {
   const original = new AbortController();
   const stop = () => original.abort(signal.reason);
   signal.throwIfAborted();
-  const transfer = attachment_switch(file, "read", () => original.abort(CLOUD_SWITCH), { hot: cloud_copied.has(file.id), batch });
+  const transfer = attachment_switch(file, "read", () => original.abort(CLOUD_SWITCH), { hot: cloud_copied.has(file.id) });
   signal.addEventListener("abort", stop, { once: true });
   try {
+    transfer?.preflight();
+    original.signal.throwIfAborted();
     const bytes = await read(original.signal, (...progress) => {
       if (original.signal.aborted) return;
       transfer?.progress(...progress);
@@ -8603,7 +8679,10 @@ function attachment_first_hint(file, ready, { kind = "preview", cloud = false, s
   if (!can_cloud_load_attachment(file)) return () => {};
   const { item, live } = attachment_network_window("read");
   const direct = item.first.get(kind), remote = item.first.get(kind + ":cloud");
-  const deadline = direct == null || remote == null ? CLOUD_LOAD_HINT_MS : Math.max(4500, 1.5 * direct, remote + 2500);
+  const size = Number(file.size), model = attachment_cloud_model(item, "read", cloud_copied.has(file.id));
+  const estimate = model.base + size / ADAPTIVE_MIB * model.pace;
+  const worth_hinting = size >= ADAPTIVE_MIN && item.direct_rate && cloud_saves_enough(size / item.direct_rate, estimate);
+  const deadline = worth_hinting ? 0 : direct == null || remote == null ? CLOUD_LOAD_HINT_MS : Math.max(4500, 1.5 * direct, remote + 2500);
   let finished = false;
   const timer = cloud ? null : setTimeout(() => {
     if (live() && !signal?.aborted && !ready()) notify("info", t("附件加载较慢，可手动通过云盘打开或下载"));
@@ -8621,7 +8700,8 @@ function attachment_first_hint(file, ready, { kind = "preview", cloud = false, s
 
 /** Read hosted downloads with progress and a hard bound even if the response size differs from its metadata. */
 async function hosted_attachment_blob(path, signal, on_progress) {
-  const response = await fetch(path, { signal });
+  const record = sample_attachment_direct("read");
+  const response = await fetch(path, { signal, cache: "no-store" });
   if (!response.ok || !response.body) throw new Error(t('文件下载失败'));
   const total = Number(response.headers.get("Content-Length")), parts = [];
   const reader = response.body.getReader();
@@ -8634,6 +8714,7 @@ async function hosted_attachment_blob(path, signal, on_progress) {
     parts.push(value);
     on_progress?.(total > 0 ? received / total : 0, 0, received);
   }
+  if (!signal?.aborted) record(received);
   return new Blob(parts, { type: response.headers.get("Content-Type") || "" });
 }
 
@@ -8655,6 +8736,8 @@ async function timed_attachment_download(file, path) {
   const request = new AbortController();
   const transfer = attachment_switch(file, "read", () => request.abort(CLOUD_SWITCH), { hot: cloud_copied.has(file.id) });
   try {
+    transfer?.preflight();
+    request.signal.throwIfAborted();
     const blob = paired ? await relay_room_bytes(path, { parallel: RELAY_URGENT_PARTS, size, signal: request.signal, on_progress: transfer?.progress })
       : await hosted_attachment_blob(path, request.signal, transfer?.progress);
     request.signal.throwIfAborted();
@@ -13349,7 +13432,7 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   save_quota_pins, save_quota_plan, launch_model_state, sort_model_items, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,
   attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
-  upload_composer_media_inputs, release_composer_media_inputs, write_create_media,
+  upload_composer_media_inputs, release_composer_media_inputs, snapshot_media_references, preview_media_reference, write_create_media,
   save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_relay_fallback, can_cloud_load_attachment, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
   attachment_first_hint,
   attachment_preview_download_url, download_attachment_via_cloud, open_attachment_local,

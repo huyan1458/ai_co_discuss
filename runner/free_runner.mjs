@@ -5,15 +5,16 @@ import { appendFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, re
 import { get as http_get } from 'node:http';
 import { get as https_get } from 'node:https';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { adapter_profile, API_PROVIDERS, host_model_rules, quota_account } from './adapters/profiles.mjs';
-import { account_quota, adapter_of, BRANCHABLE_ADAPTERS, lockdown_support, branch_session, capabilities_of, chosen_settings, cleanup_room, deliver_task, delivery_model_identity, delivery_receipt, preflight_stoppable, readonly_artifact_directories, reads_quota, recover_turn, session_exists, session_settings, session_usage, software_defaults_stamp, stored_delivery, takes_images } from './adapters/index.mjs';
+import { account_quota, adapter_of, BRANCHABLE_ADAPTERS, lockdown_support, branch_session, capabilities_of, chosen_settings, cleanup_room, deliver_task, delivery_model_identity, delivery_receipt, preflight_stoppable, readonly_artifact_directories, reads_quota, recover_turn, session_exists, observe_session, software_defaults_stamp, stored_delivery, takes_images } from './adapters/index.mjs';
 import { api as raw_api, overlapping_directories, read_rule, room_draft_key } from './discussion_runner.mjs';
 import { SegmentLog } from './execution_progress.mjs';
-import { capture_base, file_diffs } from './file_diff.mjs';
-import { cleanup_room_checkpoints, commit_execution_checkpoint, observe_checkpoint_write, prepare_checkpoint_base, restore_rewound_checkpoints } from './file_checkpoint.mjs';
+import { cwd_key } from './file_diff.mjs';
+import { capture_workspace, commit_workspace_checkpoint, diff_workspace, discard_workspace } from './workspace_worker.mjs';
+import { cleanup_room_checkpoints, inspect_checkpoint_root, observe_checkpoint_write, restore_rewound_checkpoints } from './file_checkpoint.mjs';
 import { CODEX_IMAGE_PRESET, correctable_refusals, free_task_text, HOST_MODEL_RULE_HEADING, HOST_MODEL_RULE_REPLACED, HOST_MODEL_RULE_REVOKED, HOST_STRATEGY_HEADING, HOST_STRATEGY_REVOKED, MAX_REFUSAL_RETRIES, PROMPTS_REPLACED, PROMPTS_REVOKED, refusal_retry_prompt, restart_resume_prompt, runs_commands, system_text, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
 import { host_skill_digest } from './discussion_skills.mjs';
 import { entry_access, owner_key_file, site_fetch } from './entry_client.mjs';
@@ -90,17 +91,17 @@ const RESTART_REASON = room_text("重启后无法确认上次执行结果");
 // Recognize older versions' pending restart retries so upgrading cannot redeliver them.
 const RESTART_REASON_CODE = 'runner_restarted';
 const MAX_RETRY_REASON = 500;
+export { changed_between, cwd_key, edited_changes, workspace_snapshot } from './file_diff.mjs';
+
 export const LIVE = ['reserving', 'delivering', 'sidecar_pending', 'running', 'retry_wait', 'storage_stopping'];
 // The longest private chat reply the site keeps.
 const CHAT_REPLY_LIMIT = 20000;
 export const STEWARD_CONTINUATION = 'steward-continuation';
-const MAX_HASHED_BYTES = 5 * 1024 * 1024;
 // Attachments of the messages that woke an execution are fetched before delivery; one slow file fails alone.
 const ATTACHMENT_TIMEOUT_MS = 60_000;
 const MAX_MESSAGE_FILES = 10;
 // The image types the site accepts that a model reads as an image; other files go to the member by path only.
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-const GIT_TIMEOUT_MS = 15_000;
 // How much of the room's goal or original request a host task quotes; the rest is read from the room.
 const ROOM_GOAL_CHARS = 500;
 
@@ -203,64 +204,6 @@ function kill_pid_tree(pid) {
   else try { process.kill(pid); } catch { /* Already gone. */ }
 }
 
-/** Identify a working directory consistently, so executions in the same cwd can be compared. */
-export function cwd_key(directory) {
-  if (!directory) return '';
-  const path = resolve(directory).replaceAll('\\', '/');
-  return process.platform === 'win32' ? path.toLowerCase() : path;
-}
-
-/**
- * Record each changed or untracked file's Git status and content hash in a Git working tree.
- * Returns null outside Git: free rooms then provide no automatic overlap detection.
- */
-export function workspace_snapshot(directory) {
-  if (!directory) return null;
-  const options = { encoding: 'utf8', windowsHide: true, timeout: GIT_TIMEOUT_MS };
-  const prefix = spawnSync('git', ['-C', directory, 'rev-parse', '--show-prefix'], options);
-  if (prefix.status !== 0) return null;
-  const folder = prefix.stdout.replace(/[\r\n]+$/, '');
-  const result = spawnSync('git', ['-C', directory, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'],
-    { encoding: 'utf8', windowsHide: true, timeout: GIT_TIMEOUT_MS });
-  if (result.status !== 0) return null;
-  const entries = new Map();
-  const fields = result.stdout.split('\0').filter(Boolean);
-  for (let index = 0; index < fields.length; index++) {
-    const status = fields[index].slice(0, 2), name = fields[index].slice(3);
-    if (status[0] === 'R' || status[0] === 'C') index++; // The original path of a rename follows.
-    if (!name.startsWith(folder)) continue;
-    const path = name.slice(folder.length);
-    let content = 'missing';
-    try {
-      const file = join(directory, path);
-      const size = statSync(file).size;
-      content = size > MAX_HASHED_BYTES ? `size:${size}` : createHash('sha256').update(readFileSync(file)).digest('hex');
-    } catch { /* Deleted files keep the marker. */ }
-    entries.set(path, `${status}:${content}`);
-  }
-  return entries;
-}
-
-/** Paths whose status or content differ between two snapshots of one working tree. */
-export function changed_between(before, after) {
-  const paths = new Set([...before.keys(), ...after.keys()]);
-  return [...paths].filter(path => before.get(path) !== after.get(path)).sort();
-}
-
-/**
- * The changed paths (relative, as git lists them) that the agent edited with its own tools, given the paths those tools
- * named, resolved against the execution working directory.
- */
-export function edited_changes(changes, claimed, directory, platform = process.platform) {
-  const paths = platform === 'win32' ? win32 : posix;
-  const normal = path => {
-    const absolute = paths.resolve(directory, path);
-    return platform === 'win32' ? absolute.toLowerCase() : absolute;
-  };
-  const named = new Set([...claimed].map(normal));
-  return changes.filter(path => named.has(normal(path)));
-}
-
 /**
  * The room's project directories a member works with besides its own cwd, each `{path, access}`: a member working in
  * the room's project keeps explicit room grants. Legacy path strings follow the member's main project access.
@@ -351,22 +294,12 @@ function managed_read_support(profile) {
     : lockdown_support(profile.adapter, profile);
 }
 
-/** A changed path in an extra directory, reported in full so it cannot be mistaken for one in the main directory. */
-function extra_snapshot(directory) {
-  return workspace_baseline(directory, true);
-}
-
 const FILE_REWIND_STOP_GRACE_MS = 10_000;
 const FILE_REWIND_DETAIL_LIMIT = 100;
 
-function workspace_baseline(directory, writable, checkpoint = false) {
-  const before = writable ? workspace_snapshot(directory) : null;
-  let checkpoint_base;
-  if (directory && writable && checkpoint) {
-    try { checkpoint_base = prepare_checkpoint_base(directory); } catch { /* No safe baseline for this root. */ }
-  }
-  return { directory, before, base: capture_base(directory, before), checkpoint_base,
-    ...(checkpoint_base ? { checkpoint_observed: new Map() } : {}) };
+function workspace_root(key, directory, writable, checkpoint) {
+  return { key, directory, writable, checkpoint, checkpoint_observed: new Map(), tainted: new Set(),
+    checkpoint_base: writable && checkpoint ? inspect_checkpoint_root(directory) : null };
 }
 
 /** Use only explicitly attributed paths, including in a non-Git project. Assign nested roots once. */
@@ -384,7 +317,7 @@ function checkpoint_roots(snapshot, claimed = snapshot.edited) {
       edited.push(name.split(sep).join('/'));
       paths[index] = null;
     }
-    return { base, edited, observed: tree.checkpoint_observed };
+    return { key: tree.key, base, edited, observed: tree.checkpoint_observed, tainted: tree.tainted };
   });
 }
 
@@ -401,10 +334,6 @@ function public_file_rewind(result) {
 
 function skipped_file_rewind(ids, reason) {
   return { restored: [], skipped_modified: [], skipped_untracked: ids.map(execution_id => ({ execution_id, reason })) };
-}
-
-function extra_change(directory, path) {
-  return `${cwd_key(directory)}/${path}`;
 }
 
 /** Write a non-secret task and a member-only credential file for one execution. */
@@ -1193,6 +1122,11 @@ export class FreeRoomRunner {
     this.failure_classes = new Map();
     this.snapshots = new Map();
     this.session_observations = new Map();
+    this.observing = new Map();
+    this.delivering = new Set();
+    this.workspace_activity = new Set();
+    this.workspace = { capture_workspace, commit_workspace_checkpoint, diff_workspace, discard_workspace };
+    this.read_session_observation = observe_session;
     // Execution id -> { phase, at, sent_phase, sent_at }: what the member's software last showed it doing.
     this.activity = new Map();
     this.diagnostics = new Map();
@@ -1237,6 +1171,7 @@ export class FreeRoomRunner {
     this.store.db.prepare('DELETE FROM free_deliveries WHERE member=?').run(name);
     this.context_errors.delete(name);
     this.session_observations.delete(name);
+    this.observing.delete(name);
     this.config_dirty = true;
   }
   /**
@@ -1897,7 +1832,14 @@ export class FreeRoomRunner {
     await this.invoke(member, execution);
   }
   /** Hand the execution to the member's software; only proven non-delivery is released for retry. */
-  async invoke(member, execution, { resume = '', network_binding = '' } = {}) {
+  async invoke(member, execution, options) {
+    if (this.delivering.has(execution.id)) return;
+    this.delivering.add(execution.id);
+    try { return await this.invoke_execution(member, execution, options); }
+    finally { this.delivering.delete(execution.id); }
+  }
+
+  async invoke_execution(member, execution, { resume = '', network_binding = '' } = {}) {
     // A local recovery or retry can reach delivery even when the inbox looked like an ordinary running execution.
     if (this.room_snapshot?.reused) this.use_room_snapshot(await this.room_for_tick({}, false));
     const saved = this.config.participants[member.name];
@@ -1936,27 +1878,39 @@ export class FreeRoomRunner {
     if (reason) return this.fail(member.name, execution.id, reason);
     if (this.context_errors.has(member.name)) return this.fail(member.name, execution.id, this.context_errors.get(member.name));
     const directory = capabilities_of(adapter.adapter).project ? adapter.cwd ?? this.config.cwd : undefined;
-    // A read-only member's software cannot write the project, so files changing meanwhile were written by someone else.
-    // A resumed execution keeps the snapshot of its first delivery, so changes made before the pause are reported too.
-    // One with nothing to watch (read-only, no git) is still tracked, so its end reports an empty list and the page stops
-    // waiting for one (user 2026-11-20, #5956).
-    if (!this.snapshots.has(execution.id)) {
-      const extras = member_extra_directories(this.config, adapter, protection).filter(item => item.access === 'write')
-        .map(item => workspace_baseline(item.path, true, !resume)).filter(item => item.before || item.checkpoint_base);
-      const baseline = workspace_baseline(directory, adapter.project_access !== 'read', !resume);
-      this.snapshots.set(execution.id, { ...baseline, member: member.name, project_access: adapter.project_access, extras });
-    }
+    let captured;
+    const needs_capture = !this.snapshots.has(execution.id);
     const generation = (this.generations.get(execution.id) || 0) + 1;
     this.generations.set(execution.id, generation);
     // The turn's events follow it when a keep_working dispatch moves it onto a new execution.
     const live = () => this.live_id(execution.id);
     const listener_key = `schedule-listener:${execution.id}:${randomUUID()}`;
     const current = () => this.generations.get(live()) === generation;
+    const current_row = () => {
+      const row = this.row(member.name);
+      return current() && row?.execution_id === execution.id && row.status === 'delivering';
+    };
+    const owns_capture = () => captured && this.snapshots.get(execution.id) === captured;
+    const still_delivering = () => current_row() && (!captured || owns_capture());
+    const drop_capture = () => owns_capture() ? this.drop_workspace(execution.id) : undefined;
+    const settle_unstarted = latest => this.settle_unstarted_delivery(member.name, execution.id, latest, { current_row, drop_capture });
     const binding = this.store.binding(member.name);
     let invoked = false;
     // Remarks before the software shows any work (an adapter's own "not started yet") are never its reply.
     let worked = false;
     try {
+      if (needs_capture) {
+        const extras = member_extra_directories(this.config, adapter, protection)
+          .filter(item => item.access === 'write').map(item => item.path);
+        captured = this.start_workspace(execution.id, { member: member.name, directory, project_access: adapter.project_access },
+          extras, !resume);
+        await captured.capture;
+        if (!still_delivering()) return drop_capture();
+        const latest = await this.workspace_delivery_status(execution.id);
+        if (!still_delivering()) return drop_capture();
+        if (!['dispatched', 'started'].includes(latest?.status) || latest.paused_at || latest.retry?.stopped)
+          return settle_unstarted(latest);
+      }
       // A member whose session a rewind restarted is bound to '' and must not fall back to the session it was invited with.
       await this.bind_invited(member.name, adapter, binding);
       // A resumed execution's session was already cut at its first delivery.
@@ -1978,11 +1932,10 @@ export class FreeRoomRunner {
       this.workflow_error = workflow?.error || '';
       const { attachments, attachment_cache_lease } = group ? { attachments: [] } : await this.delivery_attachments(member, execution);
       if (attachments.some(item => item.storage === 'object')) {
-        const latest = await api(this.config, `/executions/${execution.id}`);
-        if (!['dispatched', 'started'].includes(latest.status) || latest.retry?.stopped) {
-          this.save(member.name, { status: 'idle' });
-          return;
-        }
+        const latest = await this.workspace_delivery_status(execution.id);
+        if (!still_delivering()) return drop_capture();
+        if (!['dispatched', 'started'].includes(latest?.status) || latest.paused_at || latest.retry?.stopped)
+          return settle_unstarted(latest);
       }
       const request_texts = member.role === 'host' ? await user_request_texts(this.config, execution) : [];
       const model_change = this.model_change(member.name);
@@ -2026,6 +1979,7 @@ export class FreeRoomRunner {
       this.store.db.prepare('DELETE FROM metadata WHERE key IN (?,?)').run(`recovery:${execution.id}`, `recovery-denied:${execution.id}`);
       if (task.scratch_created) this.store.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)')
         .run(`scratch:${execution.id}`, JSON.stringify({ member: member.name, id: execution.id }));
+      if (captured && !still_delivering()) return drop_capture();
       invoked = true;
       const current_snapshot = this.snapshots.get(execution.id);
       if (current_snapshot) current_snapshot.writer_ended = false;
@@ -2106,11 +2060,7 @@ export class FreeRoomRunner {
         on_edits: paths => {
           const snapshot = this.snapshots.get(live());
           if (!snapshot || !current()) return;
-          const edited = snapshot.edited ||= new Set();
-          paths.forEach(path => edited.add(path));
-          for (const root of checkpoint_roots(snapshot, paths)) for (const path of root.edited) {
-            root.observed.set(path, observe_checkpoint_write(root.base, path));
-          }
+          this.record_workspace_edits(snapshot, paths);
         },
         // A stopped process may report after the next execution started; only its own execution takes the result.
         on_failure: (error, { not_started = false, retryable = true, failure_class = '', resets = '', reset_at = 0, resume_session = '' } = {}) => {
@@ -2180,6 +2130,7 @@ export class FreeRoomRunner {
         this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`settings-applied:${member.name}`, String(Date.now()));
       }
     } catch (error) {
+      if (!invoked || error.delivery_status === 'not_sent') await drop_capture();
       if (review_request && error.delivery_status === 'not_sent') return this.reject_review(member, execution, error.message);
       if (network_binding) return this.fail(member.name, execution.id, room_text("投递失败：{value1}", { value1: error.message }));
       // This includes hosted windows: an uncertain write must never enter their delayed retry path.
@@ -2442,10 +2393,9 @@ export class FreeRoomRunner {
     for (const set of [this.denied, this.not_started, this.not_retryable, this.turn_ended]) if (set.delete(old)) set.add(id);
     if (this.failure_classes.has(old)) { this.failure_classes.set(id, this.failure_classes.get(old)); this.failure_classes.delete(old); }
     const snapshot = this.snapshots.get(old);
-    if (snapshot) this.snapshots.set(id, { member: snapshot.member, project_access: snapshot.project_access, detached: snapshot.detached,
-      ...workspace_baseline(snapshot.directory, snapshot.project_access !== 'read', true),
-      extras: (snapshot.extras || []).map(item => workspace_baseline(item.directory, true, true)),
-      ...(snapshot.edited ? { edited: new Set() } : {}) });
+    const next = snapshot ? this.start_workspace(id, { member: snapshot.member, directory: snapshot.directory,
+      project_access: snapshot.project_access, detached: snapshot.detached, ...(snapshot.edited ? { edited: new Set() } : {}) },
+    (snapshot.extras || []).map(item => item.directory), true) : this.watch_workspace(name, id);
     for (const prefix of ['owner', 'delivery']) {
       const value = this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(`${prefix}:${old}`)?.value;
       if (!value) continue;
@@ -2459,6 +2409,7 @@ export class FreeRoomRunner {
     if (workflow) this.record_diagnostics(id, { workflow });
     this.segments.start(id);
     this.save(name, { execution_id: id, last_renew: 0, ...(this.row(name)?.status === 'storage_stopping' ? { status: 'running', error: '' } : {}) });
+    await next?.capture;
   }
   /**
    * Stop a member's software once its execution has ended, except a handle its adapter keeps for background work that
@@ -2603,7 +2554,6 @@ export class FreeRoomRunner {
     await this.carry_on(name, source, execution.id);
     for (const store of [this.exited, this.replies, this.failure_classes, this.refusal_hints]) store.delete(execution.id);
     for (const store of [this.denied, this.not_started, this.not_retryable, this.turn_ended]) store.delete(execution.id);
-    this.watch_workspace(name, execution.id);
     for (const [member, kept] of this.lingering) {
       kept.delete(handle);
       if (!kept.size) this.lingering.delete(member);
@@ -2613,7 +2563,7 @@ export class FreeRoomRunner {
     this.save(name, { execution_id: execution.id, status: 'running', started: Date.now(), last_renew: 0, error: '' });
     if (execution.host_version) {
       const profile = this.config.participants[name];
-      const settings = profile && this.observe_session_settings(name, profile);
+      const settings = profile && (await this.observe_session_settings(name, profile, execution.id)).settings;
       this.report_model(execution.id, settings || {}, execution.host_version);
     }
     if (!steer) this.steers.delete(execution.id);
@@ -2628,11 +2578,78 @@ export class FreeRoomRunner {
     const adapter = this.config.participants[name];
     if (!adapter || this.snapshots.has(execution_id)) return;
     const directory = capabilities_of(adapter.adapter).project ? adapter.cwd ?? this.config.cwd : undefined;
-    const before = adapter.project_access === 'read' ? null : workspace_snapshot(directory);
-    const extras = member_extra_directories(this.config, adapter).filter(item => item.access === 'write')
-      .map(item => extra_snapshot(item.path)).filter(item => item.before);
-    this.snapshots.set(execution_id, { member: name, directory, project_access: adapter.project_access, before, extras, base: capture_base(directory, before) });
+    const extras = member_extra_directories(this.config, adapter).filter(item => item.access === 'write').map(item => item.path);
+    return this.start_workspace(execution_id, { member: name, directory, project_access: adapter.project_access }, extras, true);
   }
+
+  /** Install the new execution before awaiting a baseline so a live writer can still report its edits. */
+  start_workspace(id, owner, extras, checkpoint) {
+    const main = workspace_root('main', owner.directory, owner.project_access !== 'read', checkpoint);
+    const snapshot = { ...owner, ...main,
+      extras: extras.map((directory, index) => workspace_root('extra:' + index, directory, true, checkpoint)) };
+    this.snapshots.set(id, snapshot);
+    const roots = [snapshot, ...snapshot.extras];
+    snapshot.capture = this.track_workspace(this.workspace.capture_workspace({ roots: roots.map(({ key, directory, writable, checkpoint }) =>
+      ({ key, directory, writable, checkpoint })) }).then(async result => {
+      if (this.snapshots.get(id) !== snapshot) return this.workspace.discard_workspace(result.handle);
+      snapshot.handle = result.handle;
+      for (const root of roots) {
+        const base = result.roots[root.key]?.checkpoint_root;
+        const prior = root.checkpoint_base;
+        if (prior && base && (prior.stat.dev !== base.stat.dev || prior.stat.ino !== base.stat.ino)) {
+          root.checkpoint_observed.clear();
+        }
+        root.checkpoint_base = base;
+      }
+    }).catch(error => this.log('Workspace capture unavailable: ' + error.message))
+      .finally(() => { snapshot.capture = null; }));
+    return snapshot;
+  }
+
+  /** Keep the rewind barrier even if cancellation removed the snapshot while the worker was busy. */
+  track_workspace(pending) {
+    this.workspace_activity.add(pending);
+    return pending.finally(() => this.workspace_activity.delete(pending));
+  }
+
+  /** Observe each edit at the time it was reported, even while capture is in flight. */
+  record_workspace_edits(snapshot, paths) {
+    const edited = snapshot.edited ||= new Set();
+    paths.forEach(path => edited.add(path));
+    for (const root of checkpoint_roots(snapshot, paths)) for (const path of root.edited) {
+      if (snapshot.capture) root.tainted.add(path);
+      root.observed.set(path, observe_checkpoint_write(root.base, path));
+    }
+  }
+
+  /** Release ownership on every exit path, including capture that completes after cancellation. */
+  async drop_workspace(id) {
+    const snapshot = this.snapshots.get(id);
+    if (!snapshot) return;
+    this.snapshots.delete(id);
+    await snapshot.capture;
+    await snapshot.finalizing?.catch(() => {});
+    if (snapshot.handle) await this.workspace.discard_workspace(snapshot.handle);
+  }
+
+  /** Drop only the unstarted attempt's fresh baseline, then reconcile the still-current local delivery. */
+  async settle_unstarted_delivery(name, execution_id, latest, { current_row, drop_capture }) {
+    await drop_capture();
+    if (!current_row()) return;
+    if (!['dispatched', 'started'].includes(latest?.status)) return this.save(name, { status: 'idle', error: '' });
+    if (latest.retry?.stopped)
+      return this.fail(name, execution_id, room_text("{value1}（已停止自动重试）", { value1: latest.retry.reason }));
+    if (latest.paused_at) return this.save(name, { status: 'running', error: '' });
+  }
+
+  /** Check execution eligibility after asynchronous work and immediately before starting the writer. */
+  workspace_delivery_status(id) {
+    return api(this.config, `/executions/${id}`).catch(error => {
+      if (error.status !== 404 && error.status !== 409) throw error;
+      return null;
+    });
+  }
+
   /**
    * An execution the owner paused from the private chat, or that takes an interjection only by a pause: stop its
    * software turn and keep the execution live; once that turn has ended and the owner's words wait, resume the same
@@ -2685,13 +2702,24 @@ export class FreeRoomRunner {
   }
 
   /** Retain a model observation only from an existing session read, never from a delivery report. */
-  observe_session_settings(name, profile, session_id = this.store.binding(name).session_id) {
-    const settings = session_settings(profile.adapter, session_id);
+  async observe_session_settings(name, profile, execution_id, include_usage = false) {
+    const adapter = profile.adapter;
+    const session_id = this.store.binding(name).session_id;
+    const observation = { name, adapter, session_id, execution_id };
+    this.observing.set(name, observation);
+    const log_path = include_usage ? join(this.config.directory, `${adapter}-free-${execution_id}.log`) : undefined;
+    const result = await this.read_session_observation(adapter, session_id, { profile, include_usage, log_path });
+    if (this.observing.get(name) !== observation) return result;
+    this.observing.delete(name);
+    const roster = this.room?.members;
+    if (this.config.participants[name]?.adapter !== adapter || this.store.binding(name).session_id !== session_id
+        || (Array.isArray(roster) && !roster.some(member => member.name === name && member.status !== 'removed'))) return result;
+    const { settings } = result;
     if (session_id && (settings.model || settings.effort || settings.service_tier)) {
-      this.session_observations.set(name, { adapter: profile.adapter, session_id, actual_model: settings.model,
+      this.session_observations.set(name, { adapter, session_id, actual_model: settings.model,
         actual_effort: settings.effort, actual_service_tier: settings.service_tier });
     } else this.session_observations.delete(name);
-    return settings;
+    return result;
   }
 
   /** Gather application state and cached observations, without reading any software session logs. */
@@ -2727,15 +2755,13 @@ export class FreeRoomRunner {
    * member worked, never on a timer (user #17254: agy's timed reads opened sign-in pages): where the turn's output
    * carried none, the adapter that can ask its software (agy's /usage, an API's balance) is asked once now.
    */
-  report_usage(execution_id, profile, session_id) {
+  report_usage(execution_id, profile, usage) {
     const account = quota_account(profile);
-    const log_path = join(this.config.directory, `${profile.adapter}-free-${execution_id}.log`);
-    const usage = account ? session_usage(profile.adapter, session_id, { log_path, profile }) : null;
     if (account && !usage?.account?.windows?.length && reads_quota(profile)) {
       account_quota(profile, { service_home: this.config.api_home }).then(quota => quota && api(this.config, '/quotas', { account, quota }))
         .catch(error => this.log(`${account} 的额度未能读取：${error.message}`));
     }
-    if (!usage) return;
+    if (!account || !usage) return;
     api(this.config, `/executions/${execution_id}`, { action: 'usage', account, ...(usage.context && { context: usage.context }),
       ...(usage.account && { quota: usage.account }), ...(usage.turn && { turn: usage.turn }) })
       .catch(error => this.log(`执行 #${execution_id} 的用量未能上报：${error.message}`));
@@ -2973,27 +2999,27 @@ export class FreeRoomRunner {
       if (running) snapshot.reported_early = true;
       try {
         await this.report_finished_snapshot(execution_id, snapshot, running);
-        if (!running) this.snapshots.delete(execution_id);
+        if (!running) await this.drop_workspace(execution_id);
       } catch (error) {
         this.log(`执行 #${execution_id} 上报未完成：${error.message}`);
         if (running) continue;
         snapshot.report_attempts = (snapshot.report_attempts || 0) + 1;
-        if (!retryable_finished_report(error) || snapshot.report_attempts >= MAX_FINISHED_REPORT_ATTEMPTS) this.snapshots.delete(execution_id);
+        if (!retryable_finished_report(error) || snapshot.report_attempts >= MAX_FINISHED_REPORT_ATTEMPTS) await this.drop_workspace(execution_id);
       }
     }
   }
 
   /** Only checkpoint an attributed result after the writer ends, never on an early answer/report. */
-  finalize_checkpoint(execution_id, snapshot) {
-    if (snapshot.checkpoint_finalized) return;
+  async finalize_checkpoint(execution_id, snapshot) {
+    if (!snapshot.handle) return;
     if (!snapshot.writer_ended && (snapshot.detached || this.execution_processes.get(execution_id)?.size !== 0)) return;
     if (this.has_lingering_writer(execution_id)) return;
-    const roots = checkpoint_roots(snapshot);
+    const roots = checkpoint_roots(snapshot).map(({ key, edited, observed, tainted }) =>
+      ({ key, edited, observed: [...observed], tainted: [...tainted] }));
     if (!roots.length) return;
-    try {
-      commit_execution_checkpoint(this.checkpoints, this.config.room, execution_id, roots);
-      snapshot.checkpoint_finalized = true;
-    } catch (error) { this.log('File checkpoint unavailable: ' + (error.reason || error.code || 'io_error')); }
+    const result = await this.workspace.commit_workspace_checkpoint({ handle: snapshot.handle,
+      checkpoints_dir: this.checkpoints, room: this.config.room, execution_id, roots });
+    if (!result.committed) this.log('File checkpoint unavailable: ' + result.reason);
   }
 
   has_lingering_writer(execution_id) {
@@ -3005,7 +3031,8 @@ export class FreeRoomRunner {
     for (const job of jobs) {
       const ids = new Set(job.execution_ids);
       let busy = this.chat_turns.size > 0 || (job.unconfirmed_stops ?? job.execution_ids).length > 0
-        || [...this.execution_processes.values()].some(handles => handles.size);
+        || [...this.execution_processes.values()].some(handles => handles.size)
+        || this.workspace_activity.size > 0;
       for (const id of ids) {
         busy ||= this.orphan(id)?.alive === true;
         for (const child of this.execution_processes.get(id) || []) {
@@ -3053,15 +3080,7 @@ export class FreeRoomRunner {
 
   /** Send a final report, keeping Git changes independent of optional delivery metadata. */
   async report_finished_snapshot(execution_id, snapshot, running) {
-    if (!running) this.finalize_checkpoint(execution_id, snapshot);
-    if (!running && !snapshot.report_attempts) {
-      const profile = this.config.participants[snapshot.member];
-      if (profile) {
-        const session = this.store.binding(snapshot.member).session_id;
-        this.report_model(execution_id, this.observe_session_settings(snapshot.member, profile, session));
-        this.report_usage(execution_id, profile, session);
-      }
-    }
+    const changes = !snapshot.changes_reported && await this.finished_workspace_changes(execution_id, snapshot, running);
     let lookup_error;
     if (!running && !Object.hasOwn(snapshot, 'delivered_files')) {
       try { snapshot.delivered_files = await this.final_delivered_files(execution_id, snapshot); }
@@ -3071,7 +3090,6 @@ export class FreeRoomRunner {
         else snapshot.delivered_files = undefined;
       }
     }
-    const changes = !snapshot.changes_reported && this.finished_workspace_changes(execution_id, snapshot, running);
     const delivered_files = running ? undefined : snapshot.delivered_files;
     if (changes || delivered_files !== undefined) {
       const report = fields => api(this.config, `/executions/${execution_id}`, { action: 'report', ...(running ? { provisional: true } : {}), ...fields });
@@ -3089,35 +3107,45 @@ export class FreeRoomRunner {
   }
 
   /** Compute the final/provisional Git payload, or null if no Git workspace was observed. */
-  finished_workspace_changes(execution_id, snapshot, running) {
-    const after = snapshot.before ? workspace_snapshot(snapshot.directory) : null;
-    let workspace_observed = Boolean(after);
-    const extra = (snapshot.extras || []).flatMap(item => {
-      const current = item.before ? workspace_snapshot(item.directory) : null;
-      if (current) workspace_observed = true;
-      return current ? changed_between(item.before, current).map(path => extra_change(item.directory, path)) : [];
-    });
-    if (!workspace_observed) return null;
-    const own = after ? changed_between(snapshot.before, after) : [];
-    const observed = [...new Set([...own, ...extra])];
-    const attributed = new Set(edited_changes(observed, snapshot.edited || [], snapshot.directory));
-    const changes = [...attributed, ...observed.filter(path => !attributed.has(path))].slice(0, 200);
-    // `edited` is sent only when the adapter tracked edits; without it the site cannot tell who wrote a shared file.
-    const edited = snapshot.edited ? { edited: changes.filter(path => attributed.has(path)) } : {};
-    const diagnostics = { ...(this.diagnostics.get(execution_id) || snapshot.diagnostics),
-      file_attribution: { tracked: Boolean(snapshot.edited), provisional: running,
-        omitted: Math.max(0, own.length + extra.length - changes.length) } };
-    // Line counts and patches of the files in the member's own working tree, for the card's "edited N files".
-    let diffs = [];
-    const files = edited.edited || [];
-    for (const tree of [snapshot, ...(snapshot.extras || [])]) {
-      const prefix = tree === snapshot ? '' : extra_change(tree.directory, '');
-      const paths = files.filter(path => prefix ? path.startsWith(prefix) : own.includes(path)).map(path => path.slice(prefix.length));
-      try {
-        diffs.push(...file_diffs(tree.directory, paths, tree.base).map(item => ({ ...item, path: prefix + item.path })));
-      } catch { /* The card then lists names only. */ }
+  async finished_workspace_changes(execution_id, snapshot, running) {
+    if (running) return this.workspace_changes(execution_id, snapshot, true);
+    if (Object.hasOwn(snapshot, 'final_changes')) return snapshot.final_changes;
+    snapshot.finalizing ||= this.track_workspace((async () => {
+      await snapshot.capture;
+      await this.finalize_checkpoint(execution_id, snapshot);
+      await this.report_finished_observation(execution_id, snapshot);
+      snapshot.final_changes = await this.workspace_changes(execution_id, snapshot, false);
+      return snapshot.final_changes;
+    })().finally(() => { snapshot.finalizing = null; }));
+    return snapshot.finalizing;
+  }
+
+  /** Update the locally observed binding before starting the execution-specific reports. */
+  async report_finished_observation(execution_id, snapshot) {
+    if (snapshot.observation_reported) return;
+    const profile = this.config.participants[snapshot.member];
+    if (profile) {
+      const { settings, usage } = await this.observe_session_settings(snapshot.member, profile, execution_id, true);
+      this.report_model(execution_id, settings);
+      this.report_usage(execution_id, profile, usage);
     }
-    return { changes, ...edited, ...(diffs.length ? { diffs } : {}), diagnostics };
+    snapshot.observation_reported = true;
+  }
+
+  /** Ask the worker for a payload without consuming the retained baseline. */
+  async workspace_changes(execution_id, snapshot, provisional) {
+    await snapshot.capture;
+    if (!snapshot.handle) return null;
+    const extra_keys = (snapshot.extras || []).map(({ key }) => ({ key }));
+    const tainted = Object.fromEntries([snapshot, ...snapshot.extras].map(root => [root.key, [...root.tainted]]));
+    try {
+      return await this.workspace.diff_workspace({ handle: snapshot.handle, extra_keys, tainted,
+        edited: snapshot.edited ? [...snapshot.edited] : null, provisional,
+        diagnostics: this.diagnostics.get(execution_id) || snapshot.diagnostics });
+    } catch (error) {
+      this.log('Workspace diff unavailable: ' + error.message);
+      return null;
+    }
   }
   /**
    * Check the website before reading local evidence. Recovery never sends the task again or schedules a retry; a turn
@@ -3571,5 +3599,8 @@ export class FreeRoomRunner {
    * Stop every process this runner created, except a handle whose stop only the owner asks for (`stop_on_shutdown:
    * false`, e.g. a stop that changes the user's App): that turn runs on in the software and is not reported.
    */
-  stop_children() { for (const child of this.children) if (child.stop_on_shutdown !== false) this.request_stop(child); }
+  stop_children() {
+    for (const child of this.children) if (child.stop_on_shutdown !== false) this.request_stop(child);
+    return Promise.all([...this.snapshots.keys()].map(id => this.drop_workspace(id)));
+  }
 }

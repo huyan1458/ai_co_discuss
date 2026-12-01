@@ -8,9 +8,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { adapter_of, capabilities_of, validate_participant } from './adapters/index.mjs';
+import { adapter_of, capabilities_of, close_log_worker, validate_participant } from './adapters/index.mjs';
 import { adapter_profile, MAX_API_MAX_REQUESTS, same_session_family } from './adapters/profiles.mjs';
 import { read_api_key } from './discussion_api.mjs';
+import { close_workspace_worker } from './workspace_worker.mjs';
 import { access_levels, PROJECT_ACCESS, READ_RULE } from './expert_prompts.mjs';
 import { validate_scheduler } from './scheduler.mjs';
 import { bind_room_workflow } from './workflows.mjs';
@@ -294,7 +295,9 @@ export async function main(args = process.argv.slice(2)) {
       try { await pause_if_running(config); }
       catch (error) { process.stderr.write(`停止回执未确认；租约到期后拒绝写入：${error.message}\n`); }
     }
-    runner.stop_children(); store.close(); release();
+    await runner.stop_children();
+    await Promise.all([close_workspace_worker(), close_log_worker()]);
+    store.close(); release();
     process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
   }
 }

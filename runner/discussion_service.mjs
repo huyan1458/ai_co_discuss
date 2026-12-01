@@ -8,8 +8,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { cleanup_room, sweep_adapters } from './adapters/index.mjs';
+import { cleanup_room, close_log_worker, sweep_adapters } from './adapters/index.mjs';
 import { cleanup_room_checkpoints } from './file_checkpoint.mjs';
+import { close_workspace_worker } from './workspace_worker.mjs';
 import { same_session_family } from './adapters/profiles.mjs';
 import { room_directories } from './project_files.mjs';
 import { ensure_global_experts_migrated } from './experts.mjs';
@@ -441,11 +442,12 @@ class RoomWorker {
       if (member.access !== 'manual' || member.status !== 'active' || !member.registered_at || !member.reported_session || this.adopt_failed.has(key)
         || this.config.keep_manual?.includes(member.name)) continue;
       try {
-        const { adopt_member_profile } = await import('./discussion_launch.mjs');
+        const { adopt_member_profile_async } = await import('./discussion_launch.mjs');
         const member_token = `${randomUUID()}${randomUUID()}`;
         // A removed member's name stays in the local configuration; a manual member invited under it again is another member.
         if (member.name in this.config.participants) this.runner.forget_member?.(member.name);
-        const adapter = adopt_member_profile(this.home, this.path, member.name, member.reported_session, member.reported_client, member_token);
+        const adapter = await adopt_member_profile_async(this.home, this.path, { name: member.name,
+          session_id: member.reported_session, client: member.reported_client, member_token });
         await api(this.config, `/members/${member.id}`, { action: 'adopt', adapter, session_id: member.reported_session, token: member_token });
         // Its window can speak proactively at once, before any task hands it a credential.
         write_proactive_access(this.config, member.name, member_token, member.reported_session);
@@ -508,7 +510,7 @@ class RoomWorker {
       try { await pause_if_running(this.config); }
       catch (error) { this.log(`${this.config.room}: 停止回执未确认；租约到期后拒绝写入：${error.message}`); }
     }
-    this.runner.stop_children();
+    await this.runner.stop_children();
     this.store.close();
     this.release();
     this.runner = null;
@@ -1055,6 +1057,7 @@ export class DiscussionService {
     for (const worker of this.workers.values()) await worker.close(true);
     try { this.write_status({ stopped: true }); } catch (error) { this.log(error.message); }
     this.workers.clear();
+    await Promise.all([close_workspace_worker(), close_log_worker()]);
   }
 }
 

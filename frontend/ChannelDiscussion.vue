@@ -9,6 +9,13 @@ const open_working_notes = module_ref(new Set());
 const execution_notes = module_ref(new Map());
 const composer_media_drafts = module_ref(new Map());
 const composer_media_jobs = module_ref(new Map());
+const media_reveals = module_ref(new Set());
+const media_published_references = module_ref(new Map());
+const MAX_MEDIA_REFERENCE_SNAPSHOTS = 6;
+const MEDIA_DISPLAY_FIELDS = [
+  "mode", "action", "model", "size", "quality", "output_format", "n", "seconds", "background", "complexity",
+  "moderation", "frame_count", "frame_duration_ms", "input_fidelity",
+];
 const MEDIA_STORAGE_PREFIX = "discuss-media-job:";
 const MEDIA_MODES = ["image", "video"];
 const MEDIA_ARGUMENTS = [
@@ -19,10 +26,10 @@ const MEDIA_ARGUMENTS = [
 
 /** Persist only the browser-owned media fields. Room and connection credentials never enter this record. */
 function store_media_job(key, job) {
-  const { mode, request, reply_to, job_id, attachment_ids, message_submission_id, partial, terminal, unconfirmed } = job;
+  const { mode, request, reply_to, job_id, attachment_ids, message_submission_id, partial, terminal, unconfirmed, media_request } = job;
   localStorage.setItem(MEDIA_STORAGE_PREFIX + key, JSON.stringify({
     mode, request: Object.fromEntries(MEDIA_ARGUMENTS.filter(field => Object.hasOwn(request, field)).map(field => [field, request[field]])),
-    reply_to, job_id, attachment_ids, message_submission_id, partial, terminal, unconfirmed,
+    reply_to, job_id, attachment_ids, message_submission_id, partial, terminal, unconfirmed, media_request,
   }));
 }
 
@@ -46,6 +53,7 @@ import { format_datetime, format_date, format_clock_time, calendar_day, short_cl
 import AccountQuotas from "./AccountQuotas.vue";
 import ComposerModeSwitch from "./ComposerModeSwitch.vue";
 import ComposerMediaBar from "./ComposerMediaBar.vue";
+import MediaRequestCard from "./MediaRequestCard.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import { room_image_mode } from "./use-discussion.js";
 import { cached_media_settings, read_media_settings } from "./ImageService.vue";
@@ -1324,7 +1332,65 @@ const media_key_for = (scope, mode) => JSON.stringify([scope, mode]);
 const media_key = computed(() => media_key_for(composer_media_scope.value, composer_mode.value));
 const media_job = computed(() => composer_media_jobs.value.get(media_key.value));
 const media_discard = ref(null);
-watch(media_key, () => { media_discard.value = null; });
+const visible_media_jobs = computed(() => {
+  if (!media_can_manage.value || view.value.query || view.value.source_filter) return [];
+  const messages = view.value.messages;
+  return MEDIA_MODES.flatMap(mode => {
+    const key = media_key_for(composer_media_scope.value, mode);
+    const job = composer_media_jobs.value.get(key);
+    return job && !messages.some(message => media_message_matches(job, message)) ? [{ key, job }] : [];
+  }).sort((left, right) => (left.job.created_at || "").localeCompare(right.job.created_at || ""));
+});
+
+function media_message_matches(job, message) {
+  return Boolean((job.message_submission_id && job.message_submission_id === message.submission_id)
+    || (job.published_id && job.published_id === message.id));
+}
+
+function media_display_request(mode, args, action) {
+  const meta = { ...args, mode, action };
+  return Object.fromEntries(MEDIA_DISPLAY_FIELDS.filter(field => meta[field] !== undefined).map(field => [field, meta[field]]));
+}
+
+function media_message_items(message) {
+  return (message.attachments || []).filter(file => /^(image|video)\//.test(file.content_type || "") && !file.cleared_at)
+    .map(file => ({ id: file.id, file, reveal: media_reveals.value.has(file.id) }));
+}
+
+function remember_media_references(job) {
+  if (!job.references?.length || media_published_references.value.has(job.message_submission_id)) return;
+  const snapshots = media_published_references.value;
+  snapshots.set(job.message_submission_id, job.references);
+  if (snapshots.size <= MAX_MEDIA_REFERENCE_SNAPSHOTS) return;
+  const oldest = snapshots.keys().next().value;
+  for (const item of snapshots.get(oldest)) URL.revokeObjectURL(item.src);
+  snapshots.delete(oldest);
+}
+
+function open_media_reference(item) {
+  if (item.src) bridge.preview_media_reference(item);
+}
+
+function open_media_item({ item }) {
+  if (item?.file) void act("preview_attachment", item.file);
+}
+function release_media_reveal(item) {
+  if (item) media_reveals.value.delete(item.id);
+}
+
+function pending_media_items(job) {
+  const format = job.media_request?.output_format || job.request?.output_format || "png";
+  const type = job.mode === "video" ? "video/mp4" : "image/" + (format === "svg" ? "svg+xml" : format);
+  return (job.attachment_ids || []).map(id => ({
+    id, ...(job.publishing ? { loading: true } : { file: { room_id: room.value.id, id, content_type: type } }),
+  }));
+}
+
+function media_job_status(job) {
+  if (job.publishing || job.published_id) return "publishing";
+  if (job.running) return "running";
+  return job.attachment_ids?.length ? "partial" : "failed";
+}
 const has_media_job = mode => composer_media_jobs.value.has(media_key_for(composer_media_scope.value, mode));
 function media_mode_status(mode) {
   const job = composer_media_jobs.value.get(media_key_for(composer_media_scope.value, mode));
@@ -1358,8 +1424,8 @@ const media_attachments = computed(() => view.value.attachment_drafts.map(file =
   ...file, content_type: file.content_type || (file.preview_url ? "image/*" : ""),
 })));
 const composer_send_ready = computed(() => composer_mode.value === "text" ? has_draft.value
-  : media_can_manage.value && !media_job.value?.running && !media_job.value?.terminal && (Boolean(media_job.value?.message_submission_id || media_job.value?.request)
-    || Boolean(media_prompt() && (composer_mode.value === "image" ? image_ready.value : video_ready.value))));
+  : media_can_manage.value && !media_job.value
+    && Boolean(media_prompt() && (composer_mode.value === "image" ? image_ready.value : video_ready.value)));
 const media_send_label = computed(() => media_job.value?.partial ? t("发布已生成附件")
   : media_job.value?.message_submission_id ? t("重试发布媒体")
     : media_job.value?.request ? t("继续查询媒体任务") : t("生成媒体"));
@@ -3232,12 +3298,17 @@ function transcript_key(message) {
 const mounted_rows = stable_computed(() => (gesture_window.value?.history ?? transcript_rows.value)
   .slice(render_window.value.start, render_window.value.end));
 /** The sending card sits outside the day groups, so it carries its own divider when it opens a new day. */
-const sending_day_label = computed(() => {
-  const preview = view.value.sending_preview;
-  if (!preview) return "";
-  const date = new Date(preview.created_at);
-  return transcript_rows.value.at(-1)?.day === calendar_day(date) ? "" : format_date(date, { month: "long", day: "numeric", weekday: "long" });
-});
+function next_day_label(created_at, last_day) {
+  if (!created_at) return "";
+  const date = new Date(created_at);
+  return last_day === calendar_day(date) ? "" : format_date(date, { month: "long", day: "numeric", weekday: "long" });
+}
+const sending_day_label = computed(() => next_day_label(view.value.sending_preview?.created_at, transcript_rows.value.at(-1)?.day));
+function pending_media_day(index) {
+  const previous = index && visible_media_jobs.value[index - 1].job.created_at;
+  return next_day_label(visible_media_jobs.value[index].job.created_at,
+    previous ? calendar_day(new Date(previous)) : transcript_rows.value.at(-1)?.day);
+}
 
 /** Preserve room-wide round boundaries while navigating filtered history. */
 const navigation_groups = computed(() => {
@@ -4739,7 +4810,7 @@ async function collect_media_result(job, connection, computer, key) {
   const files = job.mode === "image" ? result?.images : [result?.video];
   const ids = (files || []).map(file => file?.attachment_id).filter(Boolean);
   const reason = error || t("媒体生成结果未确认，请勿直接重试");
-  if (status === "failed" || status === "completed") release_media_inputs(job, connection.room_id);
+  if (status === "completed" || ids.length) release_media_inputs(job, connection.room_id);
   if (status === "failed" && !ids.length) {
     job.terminal = true;
     store_media_job(key, job);
@@ -4748,6 +4819,7 @@ async function collect_media_result(job, connection, computer, key) {
   job.attachment_ids = ids;
   job.message_submission_id = `media-${job.request.submission_id}`;
   job.partial = status === "failed";
+  if (job.partial) job.error = error || reason;
   store_media_job(key, job);
   if (job.partial) bridge.notify("warning", t("已保留 {count} 张图片。其余图片未能保存：{reason}", { count: ids.length, reason }));
   return !job.partial;
@@ -4762,75 +4834,94 @@ function release_media_inputs(job, room_id) {
 async function publish_media_job(job, connection, computer) {
   const { room_id, token } = connection;
   if (bridge.snapshot().file_cache_scope !== computer) throw new Error(t("请切回原电脑发布生成结果。"));
-  await bridge.request(`/api/rooms/${encodeURIComponent(room_id)}/messages`, {
+  const result = await bridge.request(`/api/rooms/${encodeURIComponent(room_id)}/messages`, {
     author: "用户", submitted_by: "用户", kind: "chat", no_wake: true, text: job.request.prompt,
+    media_request: job.media_request,
     attachment_ids: job.attachment_ids, submission_id: job.message_submission_id, ...(job.reply_to ? { reply_to: job.reply_to } : {}),
   }, token);
+  return result.message?.id;
 }
 
 /** Journal before either write, and leave the last valid state available after a network failure. */
 async function run_composer_media(job, connection, computer, key) {
-  let persisted = false;
   try {
     store_media_job(key, job);
-    persisted = true;
     if (!job.message_submission_id && !await collect_media_result(job, connection, computer, key)) {
       composer_media_jobs.value.set(key, { ...job, running: false });
-      return false;
+      return;
     }
-    await publish_media_job(job, connection, computer);
-    remove_media_job(key);
-    return true;
+    for (const id of job.attachment_ids) media_reveals.value.add(id);
+    remember_media_references(job);
+    composer_media_jobs.value.set(key, { ...job, publishing: true });
+    const published_id = await publish_media_job(job, connection, computer);
+    if (composer_media_jobs.value.has(key)) composer_media_jobs.value.set(key, { ...job, published_id, publishing: true });
+    if (bridge.snapshot().room?.id === connection.room_id) void act("refresh");
   } catch (error) {
-    if (job.initial_rejected || (!persisted && !job.job_id && !job.message_submission_id && !saved_media_job(key, job.mode))) {
-      release_media_inputs(job, connection.room_id);
-      try { remove_media_job(key); } catch { composer_media_jobs.value.delete(key); }
-    } else {
-      if (job.terminal) {
-        release_media_inputs(job, connection.room_id);
-        if (job.unconfirmed) {
-          try { store_media_job(key, job); } catch (storage_error) { bridge.notify("error", storage_error.message); }
-        }
-      }
-      composer_media_jobs.value.set(key, { ...job, running: false });
+    if (job.initial_rejected || job.unconfirmed) {
+      job.terminal = true;
+      try { store_media_job(key, job); } catch { /* Leave the failure visible when storage is unavailable. */ }
     }
+    composer_media_jobs.value.set(key, { ...job, error: error.message, running: false, publishing: false });
     bridge.notify("error", error.message);
-    return false;
   }
 }
 
-/** Generate and publish without blocking other composers or modes. */
+/** Keep the placeholder until the same published message appears in the transcript snapshot. */
+watch([() => view.value.messages, composer_media_scope], ([messages, scope]) => {
+  for (const mode of MEDIA_MODES) {
+    const key = media_key_for(scope, mode);
+    const job = composer_media_jobs.value.get(key);
+    if (job && messages.some(message => media_message_matches(job, message))) remove_media_job(key);
+  }
+}, { flush: "post" });
+
+function composer_media_connection() {
+  return { site: view.value.room_site, room_id: room.value.id, token: media_token.value };
+}
+
+/** Snapshot a request and reserve its attachment uploads before detaching the draft. */
 async function send_media() {
-  if (!composer_send_ready.value) return;
-  const key = media_key.value, mode = composer_mode.value, scope = composer_media_scope.value;
-  const room_id = room.value.id, site = view.value.room_site, computer = view.value.file_cache_scope;
-  const token = media_token.value, reply_to = view.value.reply_to;
-  const draft = text.value, prompt_text = media_prompt(), params = media_params.value, files = media_attachments.value;
-  const previous = media_job.value || saved_media_job(key, mode);
-  let job = previous && { ...previous };
-  if (job?.terminal) return;
-  composer_media_jobs.value.set(key, { running: true });
+  if (!composer_send_ready.value || media_job.value) return;
+  const key = media_key.value, mode = composer_mode.value, params = media_params.value;
+  const connection = composer_media_connection(), computer = view.value.file_cache_scope;
+  const files = media_attachments.value, images = files.filter(file => file.content_type.startsWith("image/"));
+  const prompt_text = media_prompt(), reply_to = view.value.reply_to;
+  const selected = mode === "video" ? images.slice(0, 1) : images;
+  const action = selected.length ? "edit" : "generate";
+  const defaults = mode === "image" ? image_settings.value : video_settings.value;
+  const media_request = media_display_request(mode, {
+    model: defaults?.model, size: defaults?.size, ...(mode === "image" ? { n: 1 } : {}), ...params,
+  }, action);
+  const roles = mode === "image" && selected.length > 1 ? params.attachment_roles || {} : {};
+  const references = bridge.snapshot_media_references(selected.map(file => file.id), roles);
+  const job = { mode, media_request, references, prompt_text, reply_to, created_at: new Date().toISOString(), running: true };
+  const preparation = prepare_media_job(mode, connection.room_id, params, images, prompt_text);
+  composer_media_jobs.value.set(key, job);
+  if (files.length) void act("remove_attachment", files.map(file => file.id));
+  text.value = "";
+  if (reply_to) void act("cancel_reply");
+  if (!follow_tail.value) follow_tail.value = true;
+  void follow_messages();
   try {
-    if (!job) {
-      job = await prepare_media_job(mode, room_id, params, files.filter(file => file.content_type.startsWith("image/")), prompt_text);
-      job.reply_to = reply_to;
-    }
+    Object.assign(job, await preparation);
+    await run_composer_media(job, connection, computer, key);
   } catch (error) {
-    composer_media_jobs.value.delete(key);
+    composer_media_jobs.value.set(key, { ...job, terminal: true, error: error.message, running: false });
     bridge.notify("error", error.message);
-    return;
   }
-  if (!await run_composer_media(job, { site, room_id, token }, computer, key)) return;
-  if (composer_media_scope.value !== scope) return;
-  const same_files = files.map(file => file.id).join(",") === view.value.attachment_drafts.map(file => file.id).join(",");
-  const all_used = files.every(file => file.content_type.startsWith("image/")) && (mode === "image" || files.length <= 1);
-  const other_job = composer_media_jobs.value.get(media_key_for(scope, mode === "image" ? "video" : "image"));
-  if (!previous && !other_job?.running && text.value === draft && same_files && all_used && composer_mode.value === mode && media_params.value === params) {
-    if (files.length) bridge.remove_attachment(files.map(file => file.id));
-    text.value = "";
-    if (view.value.reply_to === reply_to && reply_to) void act("cancel_reply");
+}
+
+/** Resume the same request unless a definitive failure permits deliberate regeneration. */
+function resume_media_card(key) {
+  const prior = composer_media_jobs.value.get(key);
+  if (!media_can_manage.value || prior?.running || !prior?.request || prior.unconfirmed) return;
+  const job = { ...prior, error: "", running: true };
+  if (job.terminal && !job.message_submission_id) {
+    Object.assign(job, { terminal: false, initial_rejected: false, job_id: null,
+      request: { ...job.request, submission_id: crypto.randomUUID() } });
   }
-  void act("refresh");
+  composer_media_jobs.value.set(key, job);
+  void run_composer_media(job, composer_media_connection(), view.value.file_cache_scope, key);
 }
 
 /** Restore each pending mode independently. A saved publication always waits for an explicit send. */
@@ -4850,39 +4941,41 @@ function restore_composer_media() {
       continue;
     }
     composer_media_jobs.value.set(key, { ...job, running: true });
-    void run_composer_media({ ...job }, connection, computer, key).then(posted => {
-      if (posted && composer_media_scope.value === scope) void act("refresh");
-    });
+    if (!job.media_request) job.media_request = media_display_request(mode, job.request, job.request.action || (job.request.input_reference ? "edit" : "generate"));
+    void run_composer_media({ ...job, running: true }, connection, computer, key);
   }
 }
 
 watch([composer_media_scope, media_can_manage, media_token, media_connected, composer_blocked], restore_composer_media, { immediate: true });
 
 /** Stop tracking this draft's media task without touching the room or re-running generation. */
-function discard_composer_media() {
-  const job = media_job.value;
+function discard_composer_media(key) {
+  const job = composer_media_jobs.value.get(key);
   if (!job || job.running) return;
   try {
-    remove_media_job(media_key.value);
+    remove_media_job(key);
     release_media_inputs(job, room.value.id);
+    media_published_references.value.delete(job.message_submission_id);
+    for (const reference of job.references || []) URL.revokeObjectURL(reference.src);
+    for (const id of job.attachment_ids || []) media_reveals.value.delete(id);
   } catch (error) { bridge.notify("error", error.message); }
 }
 
 /** Ask before abandoning a request that may already have reached the media provider. */
-function request_discard_media() {
-  const job = media_job.value;
+function request_discard_media(key) {
+  const job = composer_media_jobs.value.get(key);
   if (!job || job.running) return;
   if (job.request && !job.message_submission_id && (!job.terminal || job.unconfirmed)) {
-    media_discard.value = { key: media_key.value, submission_id: job.request.submission_id };
+    media_discard.value = { key, submission_id: job.request.submission_id };
     return;
   }
-  discard_composer_media();
+  discard_composer_media(key);
 }
 
 function confirm_discard_media() {
   const pending = media_discard.value;
   media_discard.value = null;
-  if (pending?.key === media_key.value && pending.submission_id === media_job.value?.request?.submission_id) discard_composer_media();
+  if (pending && pending.submission_id === composer_media_jobs.value.get(pending.key)?.request?.submission_id) discard_composer_media(pending.key);
 }
 
 /** Send the shared draft through the established idempotent controller. */
@@ -5011,7 +5104,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       <UIcon name="i-lucide-loader" class="animate-spin" aria-hidden="true" />
       <span>{{ t('正在读取更早的消息…') }}</span>
     </div>
-    <div ref="transcript" v-memo="transcript_memo([display_timezone(), fold_area, expanded_rewinds.size, opened_folded, open_notice_groups, quiet_checkins, notice_runs, mounted_rows, render_window, top_topic_visible, view.has_earlier, view.messages_loading, view.messages_failure, sending_previews, failed_sends, message_round_labels, free, session, can_manage, expanded_answers.size, reader.state.message_id, room.title, view.query, view.source_filter, view.authors, view.card_kinds, topic_anchor, end_anchor, request_badges, execution_reports, recommendations, adopting, mute_open, mute_sending, muted_answers.size, proactive_requests.size, scheduler_decisions, host_arrangements, is_running('rewind_and_send'), is_running('skip_turn'), is_running('pause_discussion'), is_running('retry_delivery'), open_working_notes, editing, rewound_runs, retracting_id, armed_cards.size, menu_open_id, stopping_member, late_answers, has_draft, view.sending_message, routing_messages, speaking_turn, free_shape, excerpt_marks])" class="channel-transcript" :aria-label="t('聊天记录')" @click.capture="keep_toggle_place" @click="open_message_ref" @scroll="schedule_track_scroll" @wheel.passive="resume_tracking($event); stop_following($event)" @touchstart.passive="resume_tracking" @touchmove.passive="stop_following" @touchend.passive="end_touch" @touchcancel.passive="end_touch" @pointerdown="stop_following" @keydown="resume_tracking($event); stop_following($event)" @codiscuss-visual-input="on_visual_input">
+    <div ref="transcript" v-memo="transcript_memo([display_timezone(), fold_area, expanded_rewinds.size, opened_folded, open_notice_groups, quiet_checkins, notice_runs, mounted_rows, render_window, top_topic_visible, view.has_earlier, view.messages_loading, view.messages_failure, sending_previews, failed_sends, visible_media_jobs, message_round_labels, free, session, can_manage, expanded_answers.size, reader.state.message_id, room.title, view.query, view.source_filter, view.authors, view.card_kinds, topic_anchor, end_anchor, request_badges, execution_reports, recommendations, adopting, mute_open, mute_sending, muted_answers.size, proactive_requests.size, scheduler_decisions, host_arrangements, is_running('rewind_and_send'), is_running('skip_turn'), is_running('pause_discussion'), is_running('retry_delivery'), open_working_notes, editing, rewound_runs, retracting_id, armed_cards.size, menu_open_id, stopping_member, late_answers, has_draft, view.sending_message, routing_messages, speaking_turn, free_shape, excerpt_marks])" class="channel-transcript" :aria-label="t('聊天记录')" @click.capture="keep_toggle_place" @click="open_message_ref" @scroll="schedule_track_scroll" @wheel.passive="resume_tracking($event); stop_following($event)" @touchstart.passive="resume_tracking" @touchmove.passive="stop_following" @touchend.passive="end_touch" @touchcancel.passive="end_touch" @pointerdown="stop_following" @keydown="resume_tracking($event); stop_following($event)" @codiscuss-visual-input="on_visual_input">
       <div ref="before_window" aria-hidden="true" :style="{ height: render_window.before + 'px', overflowAnchor: 'none' }" />
       <div v-if="top_topic_visible && !is_moss && !is_group_window" class="channel-message-group channel-topic-group"><TopicCard :ref="(card) => topic_card = card" @edit="emit('edit')" /></div>
       <div v-for="{ message, divider } in mounted_rows" :key="transcript_key(message)" v-measure-row :data-transcript-row="message.id" class="channel-message-group transcript-row" :class="{ 'transcript-row-windowed': !is_share }">
@@ -5296,6 +5389,12 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                 <UButton type="submit" :label="t('回退并发送')" size="xs" color="primary" :disabled="!card.editing_plan" :loading="card.editing_pending" />
               </div>
             </form>
+            <MediaRequestCard v-else-if="message.media_request" embedded :request="message.media_request"
+              :prompt="message.text" :items="media_message_items(message)" :load-source="bridge.open_attachment_url"
+              :references="media_published_references.get(message.submission_id) || []"
+              @open="open_media_item" @revealed="(index) => release_media_reveal(media_message_items(message)[index])"
+              @stage-error="({ index }) => release_media_reveal(media_message_items(message)[index])"
+              @open-reference="open_media_reference" />
             <div v-else class="channel-answer">
               <MessageVisualBody v-if="card.visuals?.length" :markup="card.body_html" :blocks="card.visuals" :message="message" />
               <div v-else :id="`channel-answer-${message.id}`" class="channel-message-text markdown-body" v-html="card.body_html"></div>
@@ -5305,7 +5404,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <div v-if="message.summary" class="channel-answer-summary"><small>{{ t('回答摘要') }}<span v-if="message.summary_by && message.summary_by !== message.author"> {{ t('· {value1} 整理', { value1: bridge.display_name(message.summary_by) }) }}</span></small><div class="channel-message-text markdown-body" v-html="message.rendered_summary"></div></div>
             <!-- What the reader takes away (summary, attachments, delivered files), then the run's record as labelled rows:
                  notes and steps, changed files, what ended it, refused operations (user 2026-11-21, #6448). -->
-            <div v-if="card.attachments?.length" v-html="bridge.attachment_markup(card.attachments)"></div>
+            <div v-if="!message.media_request && card.attachments?.length" v-html="bridge.attachment_markup(card.attachments)"></div>
             <AnswerFiles v-if="!is_share" :staged-only="!card.execution_started_at" :message="message" :room-id="current_room_id" :started-at="card.execution_started_at" :finished-at="card.execution_finished_at" :delivered-files="card.delivered_files" :attachments="card.attachments || []" />
             <AnswerSites :message="message" :room-id="current_room_id" :execution-id="message.execution_id || 0" />
             <!-- How long it took sits with the run's other costs at the foot, not in the head (Fable #17111): on a phone the head's
@@ -5443,6 +5542,28 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
         </UChatMessage>
         <SchedulerDecision v-if="card.routing && !card.waiting && !card.retrying && card.files.every(file => !file.id || file.uploaded)" :free="free" />
       </motion.div>
+      <div v-for="({ key, job }, index) in visible_media_jobs" :key="key" class="channel-message-group transcript-row">
+        <USeparator v-if="pending_media_day(index)" :label="pending_media_day(index)" class="channel-date-divider" />
+        <UChatMessage role="user" :parts="[]" side="left" variant="naked" color="neutral" class="channel-message"
+          :data-author="message_identity({ author: '用户' })?.style"
+          :ui="{ header: 'channel-message-header', container: 'channel-message-container', body: 'channel-message-body' }">
+          <template #body>
+            <MediaRequestCard transcript-shell :mode="job.mode"
+              :prompt="job.request?.prompt || job.prompt_text" :request="job.media_request || job.request" :status="media_job_status(job)"
+              :error-text="job.error || (job.terminal ? t('媒体任务失败') : '')" :references="job.references"
+              :items="pending_media_items(job)" :load-source="bridge.open_attachment_url" @open="open_media_item"
+              :author-name="message_name({ author: '用户' })" :avatar-src="message_identity({ author: '用户' })?.icon"
+              :avatar-text="message_identity({ author: '用户' })?.initials" :avatar-style="message_identity({ author: '用户' })?.style"
+              :time-label="job.created_at && short_clock_time(job.created_at)" :reply-to="job.reply_to || 0"
+              :can-retry="!job.running && !job.attachment_ids?.length && Boolean(job.request) && !job.unconfirmed"
+              :can-publish="!job.running && Boolean(job.attachment_ids?.length)"
+              :status-text="!job.running && !job.partial && job.attachment_ids?.length ? t('重试发布媒体') : ''"
+              :can-discard="!job.running" :busy="job.running" @retry="resume_media_card(key)"
+              @publish="resume_media_card(key)" @discard="request_discard_media(key)" @open-reply="emit('detail', $event)"
+              @open-reference="open_media_reference" />
+          </template>
+        </UChatMessage>
+      </div>
       <div v-if="(topic_anchor === 'end' || end_anchor === 'end') && !view_query && !view_source_filter" class="channel-message-group">
         <TopicCard v-if="topic_anchor === 'end'" :ref="(card) => topic_card = card" @edit="emit('edit')" />
         <DiscussionEndCard v-if="end_anchor === 'end'" />
@@ -5450,7 +5571,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       <div v-if="view.messages_loading && !transcript_messages.length" class="channel-message-group channel-loading-skeleton grid gap-6 py-6" role="status" :aria-label="t('正在读取消息')"><div v-for="row in 3" :key="row" class="grid gap-3"><USkeleton class="h-5 w-28" /><USkeleton class="h-4 w-full" /><USkeleton class="h-4 w-2/3" /></div></div>
       <div v-else-if="view.messages_failure && !transcript_messages.length" class="channel-empty" role="status"><p>{{ view.messages_failure }}</p><UButton :label="t('重新读取消息')" icon="i-lucide-refresh-cw" color="neutral" variant="soft" @click="act('refresh')" /></div>
       <div v-else-if="is_moss && !view_query && !view_source_filter && !view.messages_loading && !transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length" class="channel-empty is-moss"><img class="moss-avatar" :class="`is-${moss_picture.state}`" :src="moss_picture.src" :title="moss_picture.title" alt="" /><template v-if="is_private_window"><h2>{{ t("这是你给 MOSS 的私信") }}</h2><p>{{ t("你在各聊天渠道里发给 MOSS 的私信都汇到这里，它和主理人的对话、记忆互不相通；之前渠道里的私信记录留在主理人里。安装、部署和配置请到主理人。") }}</p></template><template v-else><h2>{{ t("我是 MOSS，有什么可以帮你？") }}</h2><p>{{ t("问我各房间现在怎么样、有什么等你处理；平台的安装、部署和配置也可以交给我。") }}</p></template></div>
-      <div v-else-if="!transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length" class="channel-empty"><UIcon :name="view_query || view_source_filter ? 'i-lucide-search' : 'i-lucide-hash'" /><h2>{{ view_query || view_source_filter ? t('没有找到消息') : room.title }}</h2><p>{{ view_query || view_source_filter ? t('试试其他关键词，或清除筛选。') : bridge.empty_discussion_message(room) }}</p></div>
+      <div v-else-if="!transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length && !visible_media_jobs.length" class="channel-empty"><UIcon :name="view_query || view_source_filter ? 'i-lucide-search' : 'i-lucide-hash'" /><h2>{{ view_query || view_source_filter ? t('没有找到消息') : room.title }}</h2><p>{{ view_query || view_source_filter ? t('试试其他关键词，或清除筛选。') : bridge.empty_discussion_message(room) }}</p></div>
       <div ref="transcript_end" aria-hidden="true" style="overflow-anchor: none" />
     </div>
     <!-- Back from the background: the opening load covers the old cards until the room is read again (state.resuming). -->
@@ -5534,12 +5655,6 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
         <ComposerModeSwitch v-if="media_controls" variant="rail" class="composer-media-rail" :model-value="composer_mode" :image-ready="image_ready" :image-hint="image_hint" :image-status="media_mode_status('image')" :video-ready="video_ready" :video-hint="video_hint" :video-status="media_mode_status('video')" @update:model-value="select_composer_mode" @blocked-touch="bridge.notify('info', $event)" />
         <UChatPrompt ref="prompt" v-model="text" :submit-on-enter="ENTER_SENDS" :enterkeyhint="ENTER_SENDS ? 'send' : 'enter'" :autofocus="false" :rows="1" :maxrows="EDITOR_MAX_ROWS" :placeholder="composer_placeholder" :aria-label="t('留言正文')" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" :aria-expanded="!!mention_context" :aria-controls="mention_context ? 'channel-mention-list' : undefined" :aria-activedescendant="mention_context && mention_active ? `channel-mention-${mention_options.indexOf(mention_active)}` : undefined" variant="outline" color="neutral" class="channel-composer" :class="{ 'has-mentions': mention_mirror, 'is-media-mode': composer_mode !== 'text' }" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }" @submit="send">
         <template #header>
-          <div v-if="composer_mode !== 'text' && !media_job?.running && (media_job?.message_submission_id || media_job?.terminal || media_job?.request)" class="channel-reply-draft composer-media-job" :class="{ 'is-error': media_job?.terminal }" role="status">
-            <UIcon :name="media_job?.terminal ? 'i-lucide-circle-alert' : media_job?.message_submission_id ? 'i-lucide-images' : 'i-lucide-rotate-cw'" />
-            <span>{{ media_job?.message_submission_id ? t('{count} 个已生成附件待发布', { count: media_job.attachment_ids.length }) : media_job?.terminal ? t('媒体任务失败') : t('上次媒体任务尚未完成，可继续查询结果') }}</span>
-            <UButton v-if="!media_job?.terminal && composer_send_ready" type="button" size="xs" color="primary" variant="soft" :label="media_send_label" @click="send" />
-            <UButton type="button" size="xs" color="neutral" variant="ghost" :label="t('放弃媒体任务')" @click="request_discard_media" />
-          </div>
           <div v-if="view.attachment_drafts.length || file_refs.length || excerpts.length" class="attachment-drafts">
             <UButton v-if="excerpt_recipient" type="button" size="xs" variant="soft" color="neutral"
               :label="t('点名 {member}', { member: bridge.display_name(excerpt_recipient) })" @click="mention_excerpt_recipient" />

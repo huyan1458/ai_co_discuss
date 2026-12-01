@@ -2,6 +2,12 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.66 (2026-12-01 11:06)
+
+- Fixed: Very large Codex logs or scanning large project workspaces could stall the local service, dropping remote connections or losing usage readings and previews.
+- Changed: Generating images or video from the composer now clears the draft immediately and shows a generation card with option tags, smoothly revealing finished images from blur to crisp with "Retry generation" on failure.
+- Changed: Remote attachment uploads, downloads, and original-image previews now estimate speedup from observed transfer rates before switching to cloud drive; setups without cloud space are unaffected.
+
 ## 0.5.65 (2026-12-01 08:41)
 
 - Changed: The composer's "Text / Image generation / Video generation" switcher now stays tucked on the side (expanding on hover on desktop, or via a side handle on phones), freeing bottom-bar space.

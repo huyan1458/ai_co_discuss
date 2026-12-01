@@ -5844,6 +5844,29 @@ test("a slow image switches the thumbnail capsule in place and hides the old ima
   viewer.options.hidden();
 });
 
+test("native attachment timing ignores browser cache hits and stale or external responses", () => {
+  const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8");
+  const start = source.indexOf("function observe_direct_attachment_images()");
+  const end = source.indexOf("function cloud_savings_required", start);
+  const samples = [];
+  let observe;
+  vm.runInNewContext(source.slice(start, end), {
+    URL, SHARE: false, state: { remote_rooms: false }, location: { origin: "https://local.test" }, direct_resource_after: 100,
+    relay_attachment_path: path => path === "/api/rooms/r/attachments/a/thumbnail",
+    keep_attachment_direct_rate: (...sample) => samples.push(sample),
+    PerformanceObserver: class {
+      static supportedEntryTypes = ["resource"];
+      constructor(callback) { observe = entries => callback({ getEntries: () => entries }); }
+      observe() {}
+    },
+  });
+  const image = { name: "https://local.test/api/rooms/r/attachments/a/thumbnail", initiatorType: "img",
+    transferSize: 70_000, encodedBodySize: 69_000, startTime: 120, requestStart: 130, responseEnd: 330 };
+  observe([image, { ...image, transferSize: 0 }, { ...image, transferSize: 150, responseStatus: 304 }, { ...image, startTime: 20 },
+    { ...image, name: image.name.replace("local.test", "cloud.test") }, { ...image, initiatorType: "fetch" }]);
+  assert.deepEqual(samples, [["read", 69_000, 200]]);
+});
+
 test("native file preview hints without interrupting its renderer or a silent refresh", async () => {
   const component = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
   const items = reactive([{ id: "first", attachment: {}, request: 1, loading: true }, { id: "second", attachment: {}, request: 1, loading: true }]);

@@ -5,16 +5,17 @@
  */
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
-import { StringDecoder } from 'node:string_decoder';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { cli_delivery } from './cli.mjs';
 import { daemon_chat, daemon_link } from './codex_daemon.mjs';
-import { BackgroundTasks, background_state, CALL_TIMEOUT_MS, edge_entries, launch_directory, log_entries, marked, model_entry, json_line, newest_record, not_sent,
-  page_sessions, preview_messages, project_directory, prompt_text, prompt_title, query_catalog, remove_session_files, same_path, shell_written_paths, tree_killable, typed_prompt } from './common.mjs';
+import { BackgroundTasks, background_state, CALL_TIMEOUT_MS, launch_directory, log_entries, model_entry, json_line, not_sent,
+  page_sessions, project_directory, prompt_title, query_catalog, remove_session_files, same_path, shell_written_paths, tree_killable, trim_preview } from './common.mjs';
+import { codex_limits, describe_rollout, preview_rollout, rollout_desktop, scan_observation } from './codex_rollout.mjs';
+import { log_scan } from './log_worker.mjs';
 import { adapter_capabilities } from './profiles.mjs';
 
 /** Codex exec may linger after its final event; the finished turn is already saved, so stop it to free the session. */
@@ -373,16 +374,6 @@ export function remove_session(session_id, { env = process.env, home = homedir()
   return { removed, kept: ['shared_stores'] };
 }
 
-/** One rollout entry as a conversation message; the instructions and context Codex puts in as user messages are left out. */
-function thread_message(entry) {
-  const payload = entry.payload || {};
-  if (entry.type !== 'response_item' || payload.type !== 'message' || !['user', 'assistant'].includes(payload.role)) return null;
-  const parts = Array.isArray(payload.content) ? payload.content : [];
-  const raw = parts.filter(part => ['input_text', 'output_text', 'text'].includes(part?.type)).map(part => part.text || '').join('\n').trim();
-  const text = payload.role === 'assistant' ? raw : raw.startsWith('# AGENTS.md instructions') ? '' : typed_prompt(raw);
-  return text ? { role: payload.role, text, at: entry.timestamp || '' } : null;
-}
-
 /** The names Codex gave its threads, from its index (`session_index.jsonl`; a later line replaces an earlier one). */
 function thread_names(root) {
   const names = new Map();
@@ -394,11 +385,10 @@ function thread_names(root) {
 
 /** What a browsing window shows of one thread; null for a thread Codex started itself (a subagent, a review). */
 function describe_thread({ file, updated_at, size }, names) {
-  const { head } = edge_entries(file);
-  const meta = head.find(entry => entry.type === 'session_meta')?.payload;
-  if (!meta?.id || (meta.thread_source && meta.thread_source !== 'user')) return null;
-  const title = names.get(meta.id) || prompt_title(head.map(thread_message).find(message => message?.role === 'user')?.text);
-  return { id: meta.id, title: String(title || ''), cwd: String(meta.cwd || ''), updated_at, size };
+  let meta;
+  try { meta = describe_rollout(file, names); } catch { return null; }
+  if (!meta) return null;
+  return { id: meta.id, title: names.has(meta.id) ? String(meta.title || '') : prompt_title(meta.title), cwd: String(meta.cwd || ''), updated_at, size };
 }
 
 /**
@@ -428,20 +418,7 @@ export function preview_session(session_id, { env = process.env, home = homedir(
   const info = statSync(file);
   const described = describe_thread({ file, updated_at: info.mtime.toISOString(), size: info.size }, thread_names(env.CODEX_HOME || join(home, '.codex')));
   if (!described) throw new Error(`Codex 会话 ${session_id} 不是可续接的对话`);
-  return { ...described, ...preview_messages(file, thread_message) };
-}
-
-/** Codex turns in order, and the index of the first turn whose user prompt carries a marker (-1 when none does). */
-function codex_turns(file, markers) {
-  const turns = [];
-  let cut = -1;
-  for (const entry of log_entries(file)) {
-    const payload = entry.payload || {};
-    if (entry.type === 'event_msg' && payload.type === 'task_started' && payload.turn_id) turns.push(payload.turn_id);
-    else if (cut < 0 && turns.length && entry.type === 'response_item' && payload.type === 'message' && payload.role === 'user'
-      && marked(prompt_text(payload.content), markers)) cut = turns.length - 1;
-  }
-  return { turns, cut };
+  return { ...described, ...trim_preview(preview_rollout(file)) };
 }
 
 /** Ask Codex's app server to fork a thread, through `last_turn` when given; returns the new thread's ID. */
@@ -482,18 +459,23 @@ function codex_fork(profile, thread_id, last_turn, spawn_process) {
 export async function branch(profile, session_id, markers, { always, env, home, spawn_process = spawn }) {
   const file = session_path(session_id, env, home);
   if (!file) throw new Error(`本机找不到 Codex 会话 ${session_id}`);
-  const { turns, cut } = codex_turns(file, markers);
+  const { turns, cut } = await log_scan('turns', file, markers);
   if (cut < 0 && !always) return null;
   if (cut === 0) return { session_id: '' };
   return { session_id: await codex_fork(profile, session_id, cut > 0 ? turns[cut - 1] : '', spawn_process) };
 }
 
-/** Whether a stored thread was started in the Codex desktop, which resumes it through the App rather than the CLI. */
+/** Whether the first rollout record identifies a desktop thread. */
 export function desktop_thread(session_id, options = {}) {
   const file = session_path(session_id, options.env, options.home);
+  return Boolean(file && rollout_desktop(file));
+}
+
+/** Use the worker when the metadata does not fit in one read. */
+export async function resolve_desktop_thread(session_id, options = {}) {
+  const file = session_path(session_id, options.env, options.home);
   if (!file) return false;
-  for (const line of rollout_lines(file)) return /"originator":"Codex Desktop"/.test(line);
-  return false;
+  return rollout_desktop(file, true) ?? await log_scan('desktop', file);
 }
 
 /** Whether Codex stored a thread by that ID on this machine. */
@@ -501,17 +483,16 @@ export function session_exists(session_id, { env = process.env, home = homedir()
   return Boolean(session_id && session_path(session_id, env, home));
 }
 
-/** The model and effort a thread last ran with, from its rollout; no turn is started. Shared by the App adapter. */
-export function session_settings(session_id, { env = process.env, home = homedir() } = {}) {
+/** The model and effort a thread last ran with, shared by the App adapter. */
+export function session_settings(session_id, { env, home } = {}) {
   const file = session_path(session_id, env, home);
-  if (!file) return null;
-  const settings = newest_record(file, '"turn_context"', record => record.type === 'turn_context' && typeof record.payload?.model === 'string'
-    ? { model: record.payload.model, effort: String(record.payload.effort || record.payload.collaboration_mode?.settings?.reasoning_effort || ''),
-      ...(typeof record.payload.service_tier === 'string' ? { service_tier: record.payload.service_tier } : {}) } : null);
-  if (!settings || settings.service_tier !== undefined) return settings;
-  const last = newest_record(file, '"thread_settings_applied"', record => record.type === 'event_msg' &&
-    record.payload?.type === 'thread_settings_applied' ? record.payload.thread_settings || {} : null);
-  return typeof last?.service_tier === 'string' ? { ...settings, service_tier: last.service_tier, service_tier_source: 'thread' } : settings;
+  return file ? scan_observation(file).settings : null;
+}
+
+/** Observe one rollout snapshot off the service thread. */
+export async function codex_observe(session_id, { env, home, include_usage, log_path } = {}) {
+  const file = session_path(session_id, env, home);
+  return file ? log_scan('observe', file, { session_id, include_usage, log_path }) : { settings: null, usage: null };
 }
 
 /** Read the string keys of a TOML file by table; Codex settings need nothing richer. */
@@ -602,130 +583,18 @@ async function chat(config, binding, task, spawn_process, user_home) {
   return daemon_chat(link, binding.session_id, task);
 }
 
-/** Recover only the recorded root turn in its thread; other turns and incomplete evidence cannot supply an answer. */
-function recover_turn(record) {
+/** Recover only the recorded root turn in its thread. */
+async function recover_turn(record) {
   const unknown = { status: 'unknown', exact: false };
   if (record?.kind !== 'codex_turn' || !record.thread_id || !record.turn_id) return unknown;
   const file = record.rollout_path || session_path(record.thread_id);
-  if (!file) return unknown;
-  const entries = readFileSync(file, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line));
-  const meta = entries.find(entry => entry.type === 'session_meta')?.payload;
-  if (meta?.id !== record.thread_id || typeof meta.source === 'object') return unknown;
-  const turns = entries.filter(entry => entry.type === 'event_msg' && entry.payload?.turn_id === record.turn_id).map(entry => entry.payload);
-  const starts = turns.filter(event => event.type === 'task_started');
-  const ends = turns.filter(event => ['task_complete', 'turn_aborted'].includes(event.type));
-  if (starts.length !== 1 || ends.length !== 1) return unknown;
-  if ([starts[0], ends[0]].some(event => event.root_turn_id !== record.turn_id || event.parent_turn_id)) return unknown;
-  if (turns.indexOf(ends[0]) < turns.indexOf(starts[0])) return unknown;
-  if (ends[0].type === 'turn_aborted') return { status: 'interrupted', exact: true };
-  if (ends[0].error != null) {
-    const error = ends[0].error;
-    return typeof error === 'object' && !Array.isArray(error)
-      && (typeof error.message === 'string' || typeof error.codex_error_info === 'string' || typeof error.codexErrorInfo === 'string')
-      ? { status: 'failed', exact: true } : unknown;
-  }
-  if (ends[0].last_agent_message != null && typeof ends[0].last_agent_message !== 'string') return unknown;
-  return { status: 'completed', exact: true, text: ends[0].last_agent_message || '' };
-}
-
-function codex_limits(limits, reset_credits) {
-  const windows = [];
-  for (const item of [limits?.primary, limits?.secondary]) {
-    const percent = item?.used_percent ?? item?.usedPercent;
-    if (!Number.isFinite(percent)) continue;
-    const minutes = item.window_minutes ?? item.windowDurationMins;
-    const kind = minutes === 300 ? 'five_hour' : minutes === 10080 ? 'seven_day' : 'other';
-    windows.push({ kind, minutes, used: percent / 100, resets_at: item.resets_at ?? item.resetsAt });
-  }
-  return windows.length ? { windows, plan: limits.planType ?? limits.plan_type,
-    reset_credits: reset_credits && { available: reset_credits.availableCount } } : null;
-}
-
-const USAGE_TAIL_BYTES = 256 * 1024;
-const ROLLOUT_CHUNK_BYTES = 64 * 1024;
-
-/** Read a snapshot of a log by chunks, skipping an incomplete first line when starting inside the file. */
-function* rollout_lines(file, start = 0) {
-  const fd = openSync(file, 'r');
-  try {
-    const size = fstatSync(fd).size;
-    const buffer = Buffer.allocUnsafe(ROLLOUT_CHUNK_BYTES);
-    const decoder = new StringDecoder('utf8');
-    let partial = '', skip = start > 0;
-    for (let pos = start; pos < size;) {
-      const length = readSync(fd, buffer, 0, Math.min(buffer.length, size - pos), pos);
-      if (!length) break;
-      pos += length;
-      const lines = (partial + decoder.write(buffer.subarray(0, length))).split('\n');
-      partial = lines.pop();
-      for (const line of lines) {
-        if (skip) skip = false;
-        else yield line;
-      }
-      if (skip) partial = '';
-    }
-    if (!skip && partial) yield partial + decoder.end();
-  } finally { closeSync(fd); }
-}
-
-/** Locate the turn binding in the execution log without parsing tool output. */
-function usage_turn_id(log_path, id) {
-  for (const line of rollout_lines(log_path)) {
-    if (!line.includes('codiscuss.turn') && !line.includes('codiscuss.entry')) continue;
-    const entry = json_line(line);
-    if (['codiscuss.turn', 'codiscuss.entry'].includes(entry?.type) && entry.thread_id === id && entry.turn_id) return entry.turn_id;
-  }
-  return null;
-}
-
-/** Difference between the cumulative counters immediately before and at the end of the identified turn. */
-function codex_turn_usage(file, turn_id, start) {
-  let latest = null, before = null, end = null, first = null, first_call = null, active = false;
-  for (const line of rollout_lines(file, start)) {
-    if (!line.includes('event_msg') || !/task_started|token_count|task_complete|turn_aborted/.test(line)) continue;
-    const entry = json_line(line);
-    if (entry?.type !== 'event_msg') continue;
-    const event = entry.payload;
-    if (event?.type === 'task_started') {
-      if (active) break;
-      active = event.turn_id === turn_id;
-      if (active) before = latest;
-    } else if (event?.type === 'token_count' && event.info?.total_token_usage) {
-      latest = event.info.total_token_usage;
-      if (active) {
-        if (!first) { first = latest; first_call = event.info.last_token_usage; }
-        end = latest;
-      }
-    } else if (active && ['task_complete', 'turn_aborted'].includes(event?.type)) break;
-  }
-  // A clipped tail without the prior counter cannot distinguish an inherited counter from a missing record.
-  if (!end || (!before && (start || !first_call))) return null;
-  // A fork can inherit counters without retaining the preceding token_count.
-  const delta = key => before ? (end[key] || 0) - (before[key] || 0)
-    : (end[key] || 0) - (first[key] || 0) + (first_call[key] || 0);
-  const cache_read = delta('cached_input_tokens');
-  const input = delta('input_tokens') - cache_read;
-  const output = delta('output_tokens');
-  return Math.min(input, cache_read, output) >= 0 ? { input, cache_read, cache_write: 0, output } : null;
-}
-
-/** Prefer the recent tail. Older turns or baselines outside it fall back to a chunked scan. */
-function codex_turn(file, id, log_path) {
-  if (!log_path || !existsSync(log_path)) return null;
-  const turn_id = usage_turn_id(log_path, id);
-  if (!turn_id) return null;
-  const start = Math.max(0, statSync(file).size - USAGE_TAIL_BYTES);
-  return (start && codex_turn_usage(file, turn_id, start)) || codex_turn_usage(file, turn_id, 0);
+  return file ? log_scan('recover', file, { thread_id: record.thread_id, turn_id: record.turn_id }) : unknown;
 }
 
 /** Read the last model call from a rollout shared by the CLI and desktop app. */
-export function codex_usage(id, { env, home, log_path } = {}) {
-  const file = session_path(id, env, home);
-  const event = file && newest_record(file, 'token_count', entry =>
-    entry.type === 'event_msg' && entry.payload?.type === 'token_count' && entry.payload);
-  if (!event) return null;
-  return { context: { used: event.info?.last_token_usage?.input_tokens, window: event.info?.model_context_window },
-    account: codex_limits(event.rate_limits), turn: codex_turn(file, id, log_path) };
+export function codex_usage(session_id, { env, home, log_path } = {}) {
+  const file = session_path(session_id, env, home);
+  return file ? scan_observation(file, { session_id, log_path, include_usage: true, include_settings: false }).usage : null;
 }
 
 /** Ask the app-server for this account's current rate limits without starting a thread. */
@@ -756,7 +625,8 @@ export const codex_cli = {
   chat,
   invocation, lifecycle, exit_error, events,
   on_stderr: remember_writer_conflict,
-  session: { usage: codex_usage, path: session_path, exists: session_exists, owns: (id, options) => session_exists(id, options) && !desktop_thread(id, options),
+  session: { usage: codex_usage, observe: codex_observe, path: session_path, exists: session_exists, owns: (id, options) => session_exists(id, options) && !desktop_thread(id, options),
+    resolve_owns: () => false, // For async adoption, let the desktop adapter check first; CLI is the fallback.
     branch, settings: session_settings, list: list_sessions, preview: preview_session, remove: remove_session, history: codex_history },
   models: { list: models, defaults },
   skills: codex_skills,

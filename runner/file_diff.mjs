@@ -4,8 +4,9 @@
  * Git version when it was clean then). Node built-ins only; large or binary files report no lines.
  */
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, posix, resolve, win32 } from 'node:path';
 
 // Files larger than this are listed without lines; patches are kept short enough to travel with the room.
 // 1 MiB: the project's own largest sources (about 290 KB) still get lines (user 2026-11-17).
@@ -19,6 +20,7 @@ const GIT_BLOB_BATCH_SIZE = 8;
 const DIFF_FILE_BATCH_SIZE = 16;
 const CONTEXT_LINES = 3;
 const GIT_TIMEOUT_MS = 15_000;
+const MAX_HASHED_BYTES = 5 * 1024 * 1024;
 
 /** A file's text, or a marker why it has no lines: missing, too large, or binary. */
 function read_text(file) {
@@ -221,4 +223,62 @@ function* diff_batches(directory, paths, base) {
         ...(before.missing ? { created: true } : {}), ...(after.missing ? { deleted: true } : {}) };
     }
   }
+}
+
+/** Identify a working directory consistently, so executions in the same cwd can be compared. */
+export function cwd_key(directory) {
+  if (!directory) return '';
+  const path = resolve(directory).replaceAll('\\', '/');
+  return process.platform === 'win32' ? path.toLowerCase() : path;
+}
+
+/**
+ * Record each changed or untracked file's Git status and content hash in a Git working tree.
+ * Returns null outside Git: free rooms then provide no automatic overlap detection.
+ */
+export function workspace_snapshot(directory) {
+  if (!directory) return null;
+  const options = { encoding: 'utf8', windowsHide: true, timeout: GIT_TIMEOUT_MS };
+  const prefix = spawnSync('git', ['-C', directory, 'rev-parse', '--show-prefix'], options);
+  if (prefix.status !== 0) return null;
+  const folder = prefix.stdout.replace(/[\r\n]+$/, '');
+  const result = spawnSync('git', ['-C', directory, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'],
+    { encoding: 'utf8', windowsHide: true, timeout: GIT_TIMEOUT_MS });
+  if (result.status !== 0) return null;
+  const entries = new Map();
+  const fields = result.stdout.split('\0').filter(Boolean);
+  for (let index = 0; index < fields.length; index++) {
+    const status = fields[index].slice(0, 2), name = fields[index].slice(3);
+    if (status[0] === 'R' || status[0] === 'C') index++; // The original path of a rename follows.
+    if (!name.startsWith(folder)) continue;
+    const path = name.slice(folder.length);
+    let content = 'missing';
+    try {
+      const file = join(directory, path);
+      const size = statSync(file).size;
+      content = size > MAX_HASHED_BYTES ? `size:${size}` : createHash('sha256').update(readFileSync(file)).digest('hex');
+    } catch { /* Deleted files keep the marker. */ }
+    entries.set(path, `${status}:${content}`);
+  }
+  return entries;
+}
+
+/** Paths whose status or content differ between two snapshots of one working tree. */
+export function changed_between(before, after) {
+  const paths = new Set([...before.keys(), ...after.keys()]);
+  return [...paths].filter(path => before.get(path) !== after.get(path)).sort();
+}
+
+/**
+ * The changed paths (relative, as git lists them) that the agent edited with its own tools, given the paths those tools
+ * named, resolved against the execution working directory.
+ */
+export function edited_changes(changes, claimed, directory, platform = process.platform) {
+  const paths = platform === 'win32' ? win32 : posix;
+  const normal = path => {
+    const absolute = paths.resolve(directory, path);
+    return platform === 'win32' ? absolute.toLowerCase() : absolute;
+  };
+  const named = new Set([...claimed].map(normal));
+  return changes.filter(path => named.has(normal(path)));
 }

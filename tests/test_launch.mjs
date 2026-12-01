@@ -1038,37 +1038,68 @@ function adaptive_attachment_fixture() {
   const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
   const policy = source.slice(source.indexOf('const CLOUD_LOAD_HINT_MS'), source.indexOf('/** Read hosted downloads'));
   const { clock, advance } = attachment_test_clock();
-  const state = { remote_rooms: true }, switches = [];
-  const queue = source.slice(source.indexOf('let relay_original_batch'), source.indexOf('// An image a project Markdown'));
-  const { attachment_switch, cloud_saves_enough, attachment_network_window, queue_relay_file } = runInNewContext(
-    policy + queue + '({ attachment_switch, cloud_saves_enough, attachment_network_window, queue_relay_file })', {
+  const state = { remote_rooms: true }, switches = [], notices = [];
+  const queue = source.slice(source.indexOf('function queue_relay_file('), source.indexOf('// An image a project Markdown'));
+  const { attachment_switch, attachment_first_hint, cloud_saves_enough, attachment_network_window, keep_attachment_direct_rate: record, queue_relay_file } = runInNewContext(
+    policy + queue + '({ attachment_switch, attachment_first_hint, cloud_saves_enough, attachment_network_window, keep_attachment_direct_rate, queue_relay_file })', {
       ...clock, state, room_site: () => 'https://test', relay_file_running: { original: 0, thumbnail: 0 }, relay_file_queue: [],
-      RELAY_FILE_CONCURRENCY: 2, RELAY_THUMBNAIL_CONCURRENCY: 1, RELAY_URGENT_PARTS: 3,
+      RELAY_FILE_CONCURRENCY: 2, RELAY_THUMBNAIL_CONCURRENCY: 1, RELAY_URGENT_PARTS: 3, RELAY_EXPECTED_PART_BYTES: 700 * 1024,
+      can_cloud_load_attachment: () => true, cloud_copied: new Set(), notify: (...notice) => notices.push(notice), t: String,
     });
-  const begin = (name, size = 8 * 1024 * 1024, options, direction = 'read') =>
-    attachment_switch({ size }, direction, () => switches.push(name), options);
-  return { advance, begin, switches, cloud_saves_enough, state, attachment_network_window, queue_relay_file };
+  const begin = (name, size = 8 * 1024 * 1024, options, direction = 'read') => {
+    const transfer = attachment_switch({ size }, direction, () => switches.push(name), options);
+    transfer.preflight();
+    return transfer;
+  };
+  return { advance, begin, switches, cloud_saves_enough, state, attachment_network_window, record, queue_relay_file, attachment_first_hint, notices };
 }
 
-test('adaptive attachment switches require both savings thresholds, two ticks, and actual in-flight bytes', () => {
-  const f = adaptive_attachment_fixture(), part = 700 * 1024;
-  assert.equal(f.cloud_saves_enough(16, 8), true);
-  assert.equal(f.cloud_saves_enough(14, 6), true);
-  assert.equal(f.cloud_saves_enough(14, 6.01), false, 'less than eight seconds');
-  assert.equal(f.cloud_saves_enough(20, 10), true);
-  assert.equal(f.cloud_saves_enough(20, 10.01), false, 'over eight seconds, but under half');
-  const preview = f.begin('four parts');
-  preview.progress(0, 4 * part, 0);
-  f.advance(4_000);
-  assert.deepEqual(f.switches, [], 'four parts are not counted as one');
-  preview.stop();
-  const slow = f.begin('one part');
-  slow.progress(0, part, 0);
-  f.advance(3_000);
-  assert.deepEqual(f.switches, [], 'one sample does not switch');
-  f.advance(1_000);
-  assert.deepEqual(f.switches, ['one part']);
+test('adaptive attachment uses both three-second and half-time thresholds in the first second', () => {
+  const f = adaptive_attachment_fixture(), mib = 1024 * 1024;
+  assert.equal(f.cloud_saves_enough(5, 2), true);
+  assert.equal(f.cloud_saves_enough(5, 2.01), false, 'less than three seconds');
+  assert.equal(f.cloud_saves_enough(10, 5), true);
+  assert.equal(f.cloud_saves_enough(10, 5.01), false, 'more than three seconds, but less than half');
+  const fast = f.begin('fast', 5 * mib), small = f.begin('small', 128 * 1024);
+  const slow = f.begin('no first part', 5 * mib);
+  fast.progress(0.8);
+  slow.progress(0, 4 * 700 * 1024, 0);
+  f.advance(999);
+  assert.deepEqual(f.switches, []);
+  f.advance(1);
+  assert.deepEqual(f.switches, ['no first part']);
+  fast.stop();
+  small.stop();
   slow.finish('cancelled');
+  const observed = f.begin('one slow fragment', 2 * mib);
+  observed.progress(0, 0, 64 * 1024);
+  f.advance(1000);
+  assert.deepEqual(f.switches, ['no first part', 'one slow fragment']);
+  observed.finish('cancelled');
+});
+
+test('adaptive attachment rechecks an optimistic direct prediction before waiting for a stall', () => {
+  const f = adaptive_attachment_fixture();
+  f.record('read', 40 * 1024, 55);
+  const slow = f.begin('slower than sampled', 3 * 1024 * 1024);
+  assert.deepEqual(f.switches, [], 'the prior speed predicts insufficient savings at zero seconds');
+  f.advance(1000);
+  assert.deepEqual(f.switches, []);
+  f.advance(500);
+  assert.deepEqual(f.switches, ['slower than sampled'], 'no first part by 1.5 seconds overrides the prior speed');
+  slow.finish('cancelled');
+});
+
+test('adaptive attachment rechecks an original when the first cloud probe releases its slot', () => {
+  const f = adaptive_attachment_fixture();
+  f.record('read', 100 * 1024, 1000);
+  const first = f.begin('first cloud', 4 * 1024 * 1024), second = f.begin('second cloud', 4 * 1024 * 1024);
+  assert.deepEqual(f.switches, ['first cloud'], 'only one cold probe starts at zero seconds');
+  f.advance(800);
+  first.finish('complete');
+  f.advance(200);
+  assert.deepEqual(f.switches, ['first cloud', 'second cloud']);
+  second.finish('cancelled');
 });
 
 test('adaptive attachment cold start is single-flight, and sending all bytes waits for the receipt', () => {
@@ -1076,10 +1107,10 @@ test('adaptive attachment cold start is single-flight, and sending all bytes wai
   const first = f.begin('one'), second = f.begin('two');
   const upload = f.begin('all bytes sent', 1024 * 1024, {}, 'upload');
   upload.progress(1);
-  f.advance(12_000);
+  f.advance(1_000);
   assert.deepEqual(f.switches, ['one']);
   first.finish('complete');
-  f.advance(1_000);
+  f.advance(500);
   assert.deepEqual(f.switches, ['one', 'two']);
   second.finish('cancelled');
 });
@@ -1101,16 +1132,16 @@ test('adaptive attachment slow cloud trips the same savings threshold for ninety
 test('adaptive attachment native download releases exploration without crediting unobserved bytes', () => {
   const f = adaptive_attachment_fixture();
   const first = f.begin('signed'), second = f.begin('eligible');
-  f.advance(12_000);
+  f.advance(1_000);
   const bucket = f.attachment_network_window('read').item;
   const cold = bucket.samples.get('cold');
   first.finish('native', 0.5);
   assert.equal(bucket.known, false);
-  assert.equal(cold.pace, 1 / 1.2);
-  f.advance(1_000);
+  assert.equal(cold.pace, 1 / 3);
+  f.advance(500);
   assert.deepEqual(f.switches, ['signed', 'eligible']);
   second.finish('native', 20);
-  assert.equal(bucket.pause_until, 103_000);
+  assert.equal(bucket.pause_until, 91_500);
   assert.equal(cold.pace, 20 / 8, 'only a measured copy lower bound raises the cost');
 });
 
@@ -1121,7 +1152,7 @@ test('adaptive attachment models isolate routes, hot copies and direction, and c
   f.advance(1_000);
   warm.finish('complete');
   const relay = f.attachment_network_window('read').item;
-  assert.notEqual(relay.samples.get('hot').pace, 1 / 2.5);
+  assert.notEqual(relay.samples.get('hot').pace, 1 / 6);
   const measured = f.begin('cold', 128 * 1024);
   let received = 0;
   const sample = (bytes, seconds) => {
@@ -1160,8 +1191,8 @@ test('adaptive attachment does not mistake steady relay pieces for a network cha
   stream.stop();
 
   const g = adaptive_attachment_fixture(), stalled = g.begin('stalled', 3 * 1024 * 1024);
-  g.advance(2_000);
-  stalled.progress(0, 0, part);
+  g.advance(500);
+  stalled.progress(1 / 3);
   g.advance(3_000);
   assert.deepEqual(g.switches, []);
   g.advance(11_000);
@@ -1169,43 +1200,126 @@ test('adaptive attachment does not mistake steady relay pieces for a network cha
   stalled.finish('cancelled');
 });
 
-test('adaptive attachment batch holds two slots across a cloud transfer and probes every fourth queued image', async () => {
+test('adaptive attachment intervenes on continued mid-transfer slowdown but not near the receipt', () => {
+  const f = adaptive_attachment_fixture(), mib = 1024 * 1024;
+  const slow = f.begin('slowdown', 4 * mib);
+  let bytes = 2 * mib;
+  f.advance(500);
+  slow.progress(0, 0, bytes);
+  f.advance(1500);
+  assert.deepEqual(f.switches, []);
+  for (let i = 0; i < 12 && !f.switches.length; i++) {
+    slow.progress(0, 0, bytes += 16 * 1024);
+    f.advance(1000);
+  }
+  assert.deepEqual(f.switches, ['slowdown'], 'fresh bytes rule out a quiet fallback');
+  slow.finish('cancelled');
+
+  const g = adaptive_attachment_fixture(), close = g.begin('near completion', 4 * mib);
+  g.advance(500);
+  close.progress(0.99);
+  g.advance(3000);
+  assert.deepEqual(g.switches, [], 'the projected remaining time is shorter than the minimum savings');
+  close.progress(1);
+  g.advance(10_000);
+  assert.deepEqual(g.switches, []);
+});
+
+test('adaptive attachment predicts before I/O and permits every fourth or stale direct probe', () => {
+  const f = adaptive_attachment_fixture(), kib = 1024;
+  f.record('read', 31 * kib, 1000);
+  f.record('read', 32 * kib, 49);
+  const bucket = f.attachment_network_window('read').item;
+  assert.equal(bucket.direct_rate, 0);
+  f.record('read', 64 * kib, 1000);
+  f.record('read', 128 * kib, 1000);
+  assert.equal(bucket.direct_rate, (0.7 * 64 + 0.3 * 128) * kib);
+  for (const name of ['a', 'b', 'c']) f.begin(name).finish('cancelled');
+  assert.deepEqual(f.switches, ['a', 'b', 'c'], 'eligible originals switch at zero time');
+  f.begin('fourth').stop();
+  f.advance(30_000);
+  f.begin('stale').stop();
+  f.begin('next').finish('cancelled');
+  assert.deepEqual(f.switches, ['a', 'b', 'c', 'next'], 'only one stale-rate probe is let through');
+  assert.equal(f.attachment_network_window('upload').item.direct_rate, 0);
+});
+
+test('adaptive attachment with in-flight parts still takes the six-second quiet fallback', () => {
+  const f = adaptive_attachment_fixture(), bucket = f.attachment_network_window('read').item;
+  bucket.exploring = true;
+  const transfer = f.begin('three MiB', 3 * 1024 * 1024);
+  transfer.progress(0, 2 * 700 * 1024, 0);
+  f.advance(3_000);
+  bucket.exploring = false;
+  f.advance(2_999);
+  assert.deepEqual(f.switches, []);
+  f.advance(1);
+  assert.deepEqual(f.switches, ['three MiB']);
+  transfer.finish('cancelled');
+});
+
+test('adaptive attachment native previews only hint at six seconds or immediately with slow measured speed', () => {
+  const f = adaptive_attachment_fixture(), file = { size: 5 * 1024 * 1024 };
+  const request = new AbortController();
+  const finish = f.attachment_first_hint(file, () => false, { signal: request.signal });
+  f.advance(5999);
+  assert.deepEqual(f.notices, []);
+  f.advance(1);
+  assert.equal(f.notices[0][0], 'info');
+  assert.equal(request.signal.aborted, false);
+  finish(true);
+  f.record('read', 64 * 1024, 1000);
+  const next = f.attachment_first_hint(file, () => false);
+  f.advance(0);
+  assert.equal(f.notices.length, 2);
+  assert.deepEqual(f.switches, []);
+  next(false);
+});
+
+test('adaptive attachment queue retains both slots while cloud transfers run', async () => {
   const f = adaptive_attachment_fixture(), active = new Map();
-  const settled = () => new Promise(resolve => setImmediate(resolve));
-  const enqueue = name => f.queue_relay_file('/' + name + '/content', (_parallel, _size, batch) => {
-    const transfer = f.begin(name, 1024 * 1024, { batch });
+  const enqueue = name => f.queue_relay_file('/' + name + '/content', () => {
+    const transfer = f.begin(name);
     const { promise, resolve } = Promise.withResolvers();
-    active.set(name, { transfer, resolve });
+    active.set(name, () => { transfer.stop(); transfer.finish('cancelled'); resolve(name); });
     return promise;
   }, false, null);
-  const pending = 'abcdef'.split('').map(enqueue);
+  const pending = 'abc'.split('').map(enqueue);
+  f.advance(1_000);
   assert.deepEqual([...active.keys()], ['a', 'b']);
-  active.get('b').transfer.progress(1);
-  f.advance(12_000);
   assert.deepEqual(f.switches, ['a']);
-  assert.deepEqual([...active.keys()], ['a', 'b'], 'a cloud transfer still owns its original slot');
-  for (const name of 'acde') {
-    f.advance(1_000);
-    const { transfer, resolve } = active.get(name);
-    transfer.finish('complete');
-    resolve(name);
-    await settled();
-    f.advance(0);
-  }
-  assert.deepEqual(f.switches, ['a', 'c', 'd', 'e']);
-  assert.ok(active.has('f'), 'the fourth queued image starts on the direct route');
-  active.get('f').transfer.progress(1);
-  const expired = enqueue('expired');
-  f.advance(30_000);
-  active.get('b').resolve('b');
-  await settled();
-  f.advance(0);
-  assert.equal(f.switches.includes('expired'), false);
-  for (const name of ['f', 'expired']) {
-    active.get(name).transfer.stop();
-    active.get(name).resolve(name);
-  }
-  await Promise.all([...pending, expired]);
+  active.get('a')();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...active.keys()], ['a', 'b', 'c']);
+  active.get('b')();
+  active.get('c')();
+  await Promise.all(pending);
+});
+
+test('adaptive attachment learns from a relay thumbnail and skips the predicted original read', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const policy = source.slice(source.indexOf('const CLOUD_LOAD_HINT_MS'), source.indexOf('/** Read hosted downloads'));
+  const relay = source.slice(source.indexOf('async function relay_room_bytes('), source.indexOf('/** Send one part'));
+  const { clock, advance } = attachment_test_clock();
+  const size = 64 * 1024, signed = 'https://cloud.example/original';
+  let network_reads = 0, reply;
+  const { relay_room_bytes, adaptive_attachment_read } = runInNewContext(
+    policy + relay + '({ relay_room_bytes, adaptive_attachment_read })', {
+      ...clock, state: { remote_rooms: true }, room_site: () => 'https://test', AbortController, Blob, SHARE: false,
+      RELAY_EXPECTED_PART_BYTES: 700 * 1024, relay_attachment_path: () => true, relay_whole_file_limit: () => 64 * 1024 * 1024,
+      relay_file_part: () => new Promise(resolve => { network_reads++; reply = resolve; }),
+      base64_to_bytes: () => new Uint8Array(size),
+      cloud_copied: new Set(), wait_for_attachment_read: promise => promise, temporary_attachment_url: async () => signed,
+    });
+  const thumbnail = relay_room_bytes('/api/rooms/r/attachments/a/thumbnail', { size });
+  advance(1000);
+  reply({ status: 200, body_base64: 'bytes', total: size, content_type: 'image/webp' });
+  assert.equal((await thumbnail).size, size);
+  let direct = 0;
+  const result = await adaptive_attachment_read({ size: 3 * 1024 * 1024 }, new AbortController().signal, () => { direct++; });
+  assert.equal(result, signed);
+  assert.equal(direct, 0);
+  assert.equal(network_reads, 1);
 });
 
 test('relay progress includes all in-flight parts and publishes out-of-order completed bytes', async () => {
@@ -1214,7 +1328,7 @@ test('relay progress includes all in-flight parts and publishes out-of-order com
   const requests = new Map(), progress = [];
   const read = runInNewContext(script + 'relay_room_bytes', {
     SHARE: false, Blob, RELAY_EXPECTED_PART_BYTES: 3, RELAY_FIRST_PARTS: 4,
-    relay_attachment_path: () => true, relay_whole_file_limit: () => 100,
+    relay_attachment_path: () => true, relay_whole_file_limit: () => 100, sample_attachment_direct: () => () => {},
     base64_to_bytes: value => new Uint8Array(Buffer.from(value, 'base64')),
     relay_file_part: (_path, offset) => new Promise(resolve => requests.set(offset, resolve)),
   });
@@ -1252,7 +1366,7 @@ test('direct attachment XHR preserves submission, upload bytes and abort reason'
   const sent = [], headers = new Map(), progress = [];
   let xhr;
   const upload = runInNewContext(script + 'post_room_file', {
-    state: { remote_rooms: false },
+    state: { remote_rooms: false }, sample_attachment_direct: () => () => {},
     XMLHttpRequest: class {
       upload = {};
       constructor() { xhr = this; }
@@ -1311,7 +1425,7 @@ test('slow downloads switch once after silence, with a bounded hosted path', asy
     script + '({ download_attachment_link, download_attachment_via_cloud })', {
     state, can_cloud_load_attachment: () => true, t: text => text, AbortController, Blob, Response,
     RELAY_URGENT_PARTS: 2, relay_whole_file_limit: () => 200 * 1024 * 1024, relay_files: new Map(),
-    ...clock, room_site: () => 'https://site.example', cloud_copied: new Set(),
+    ...clock, room_site: () => 'https://site.example', cloud_copied: new Set(), RELAY_EXPECTED_PART_BYTES: 700 * 1024,
     notify: (kind, message, options) => notices.push([kind, message, options]),
     relay_room_bytes: (_path, options) => {
       ({ on_progress: progress, signal } = options);
@@ -1614,7 +1728,7 @@ function paired_image_card_fixture({ use_observer = true } = {}) {
   };
   const app = runInNewContext(
     section('async function attachment_url(', 'async function relay_room_range(') +
-    section('let relay_original_batch', '/** Show images of the computer') +
+    section('function queue_relay_file(', '/** Show images of the computer') +
     section('function attachment_link_file(', '/** Read hosted downloads') +
     '({ load_relay_media, watch_relay_media, release_relay_media, open_attachment_url, attachment_url, relay_file_url, abort_relay_file, CLOUD_SWITCH })', {
       state: { remote_rooms: true, object_storage: true, object_threshold_mib: 20 },
@@ -1636,7 +1750,7 @@ function paired_image_card_fixture({ use_observer = true } = {}) {
       } : undefined,
       RELAY_MEDIA_MARGIN: '0px', RELAY_MEDIA_TIMEOUT_MS: 90_000, room_site: () => 'https://paired.example',
       cloud_copied: new Set(), Image: class { decode() { return Promise.resolve(); } },
-      RELAY_FILE_CONCURRENCY: 1, RELAY_THUMBNAIL_CONCURRENCY: 1, RELAY_URGENT_PARTS: 3, relay_box_distance: () => 0,
+      RELAY_FILE_CONCURRENCY: 1, RELAY_THUMBNAIL_CONCURRENCY: 1, RELAY_URGENT_PARTS: 3, RELAY_EXPECTED_PART_BYTES: 700 * 1024, relay_box_distance: () => 0,
       relay_files, relay_file_queue, relay_cache_checks, relay_file_reads: new Map(), relay_file_running: { original: 0, thumbnail: 0 },
       relay_attachment_path: route => /^\/api\/rooms\/[^/]+\/attachments\/[^/]+\/(content|thumbnail)$/.test(route),
       attachment_cache_scope: () => 'paired', removed_attachment_path: () => false, lookup_cached_attachment: async () => ({ epoch: 1 }),

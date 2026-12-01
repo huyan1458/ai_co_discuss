@@ -26,7 +26,7 @@ import { delete_entry, make_folder, paste_entry, read_text, rename_entry, save_t
 import { guard_remote_request, list_remote_directories, remote_allows, remote_roots } from './remote_policy.mjs';
 import { pairing_origins, list_devices, machine_fingerprint, revoke_device, start_pairing } from './device_auth.mjs';
 import { setup_sidecar } from './adapters/antigravity_app.mjs';
-import { adapter_of, adoption_adapter, BRANCHABLE_ADAPTERS, branch_session, execution_details, session_preview, session_settings, software_defaults, software_defaults_stamp, software_effort, software_models, software_sessions, software_skills, wipe_software_histories } from './adapters/index.mjs';
+import { adapter_of, adoption_adapter, BRANCHABLE_ADAPTERS, branch_session, execution_details, observe_session, resolve_adoption_adapter, session_preview, software_defaults, software_defaults_stamp, software_effort, software_models, software_sessions, software_skills, wipe_software_histories } from './adapters/index.mjs';
 import { ADAPTER_IDS, ADAPTER_PROFILES, HOST_MODEL_RULES, adapter_capabilities, adapter_profile, DEFAULT_API_MAX_REQUESTS, inherited_access, lockdown_support, managed_project_access, MAX_API_MAX_REQUESTS, platform_adapters, project_access_rank, same_session_family } from './adapters/profiles.mjs';
 import { API_PROVIDERS, api_check, api_models, managed_api_keys, save_api_key, saved_api_keys, validate_api_profile } from './discussion_api.mjs';
 import { account_object_storage } from './attachment_policy.mjs';
@@ -552,7 +552,7 @@ export function launch_settings(home) {
  * `actual_model` / `actual_effort` (present only when known) are what each member's session last ran with, read from the software's own session log.
  * With `quick`, agy's default model is not queried and its entry is marked `defaults_pending`.
  */
-export async function room_models(home, raw, { read_defaults = profile => cached_software_defaults(home, profile), read_session = session_settings, restricted = false } = {}) {
+export async function room_models(home, raw, { read_defaults = profile => cached_software_defaults(home, profile), read_session = async (adapter, id) => (await observe_session(adapter, id)).settings, restricted = false } = {}) {
   const input = launch_input({ ...raw, entry: 'web' });
   if (!input.room_id) throw new Error('读取本场模型须提供 room_id');
   const paths = read_registry(home).filter(path => {
@@ -573,7 +573,7 @@ export async function room_models(home, raw, { read_defaults = profile => cached
     // A software read by running it to name its default model takes seconds; a quick read leaves that to a later full read.
     const pending = input.quick === true && Boolean(facts?.defaults_by_query);
     const defaults = pending ? { model: '', effort: '' } : await read_defaults(profile);
-    const actual = read_session(profile.adapter, sessions[name] || profile.session_id);
+    const actual = await read_session(profile.adapter, sessions[name] || profile.session_id);
     // A changed model or effort not yet started with; while the member works in its own open window, that window's model runs.
     const model_pending = card_model && Number(profile.model_changed_at) > (applied[name] || 0);
     const in_window = model_pending && Boolean(adapter_of(profile.adapter)?.into_window?.(profile, { session_id: sessions[name] || profile.session_id }));
@@ -2295,11 +2295,20 @@ function member_adapter_profile({ config, path, host }, name, adapter) {
  * Returns the adapter used. Throws when the local software is not configured or the session is not found on this machine; the member then stays manual.
  */
 export function adopt_member_profile(home, path, name, session_id, client, member_token) {
+  return save_adopted_profile(home, path, { name, session_id, client, member_token }, adoption_adapter(client, session_id));
+}
+
+/** Discover the session owner before taking the configuration edit lock. */
+export async function adopt_member_profile_async(home, path, member, resolve_adapter = resolve_adoption_adapter) {
+  const adapter = await resolve_adapter(member.client, member.session_id);
+  return save_adopted_profile(home, path, member, adapter);
+}
+
+function save_adopted_profile(home, path, { name, session_id, client, member_token }, adapter) {
   const release = acquire_lock(join(dirname(path), 'configuration-edit'));
   try {
     const config = configuration_snapshot(path).config;
     // The adapter whose store holds the session: a desktop chat is resumed through its App, others through the CLI.
-    const adapter = adoption_adapter(client, session_id);
     if (!adapter) throw new Error(`${name}：本机不能接管 ${client} 的会话`);
     // An App conversation is reached through this room's own Sidecar, which the App starts as soon as it is configured.
     const sidecar = adapter_profile(adapter).location === 'ipc_directory' ? { ipc_directory: join(dirname(path), 'agy-app-sidecar') } : {};

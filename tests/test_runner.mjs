@@ -28,7 +28,7 @@ import { promisify } from 'node:util';
 import { listen_local } from './local_port.mjs';
 import { DiscussionStore, load_config, service_drafts, validate_config } from '../runner/discussion_runner.mjs';
 import { slash_insertion } from '../runner/slash_names.mjs';
-import { chat_task_files, cwd_key, edited_changes, expert_prompt_delivery, free_task_files, FreeRoomRunner, process_started, named_workflows, request_attachments, member_drafts, member_extra_directories, member_folders, review_capability_version, room_goal, user_request_texts, WAIT_COOLDOWN_MS, WAIT_NOTICE_MS, workspace_snapshot } from '../runner/free_runner.mjs';
+import { chat_task_files, cwd_key, edited_changes, expert_prompt_delivery, free_task_files, FreeRoomRunner, process_started, named_workflows, request_attachments, member_drafts, member_extra_directories, member_folders, review_capability_version, room_goal, user_request_texts, WAIT_COOLDOWN_MS, WAIT_NOTICE_MS } from '../runner/free_runner.mjs';
 import { HOST_MODEL_RULES, host_model_rules } from '../runner/adapters/profiles.mjs';
 import { model_catalog_key, unknown_model } from '../runner/model_catalog.mjs';
 import { host_skill_digest } from '../runner/discussion_skills.mjs';
@@ -618,7 +618,7 @@ test('host room_roster joins by member ID and projects only safe current setting
   }
 });
 
-test('host room_roster separates pending card settings from cached observations of the bound session', t => {
+test('host room_roster separates pending card settings from cached observations of the bound session', async t => {
   const { config } = task_fixture(t);
   config.participants.Codex = { adapter: 'codex_cli', model: 'model_b', effort: 'high', service_tier: 'ultrafast', model_changed_at: 20 };
   const member = { id: 1, name: 'Codex', label: 'Host', role: 'host', adapter: 'codex_cli', access: 'runner', status: 'active' };
@@ -635,8 +635,8 @@ test('host room_roster separates pending card settings from cached observations 
       { room: runner.room, roster_runtime: runner.roster_runtime() });
     return JSON.parse(readFileSync(task.task_path, 'utf8')).room_roster[0];
   };
-  const observe = t.mock.method(adapter_of('codex_cli').session, 'settings', () => ({ model: 'model_a', effort: 'medium', service_tier: 'priority' }));
-  runner.observe_session_settings('Codex', config.participants.Codex);
+  const observe = t.mock.method(runner, 'read_session_observation', async () => ({ settings: { model: 'model_a', effort: 'medium', service_tier: 'priority' } }));
+  await runner.observe_session_settings('Codex', config.participants.Codex, 1);
   assert.deepEqual(seat(), { ...member, project_access: 'read', held_until: 0, quota_until: 0,
     model: 'model_b', effort: 'high', service_tier: 'ultrafast', model_pending: 'next',
     actual_model: 'model_a', actual_effort: 'medium', actual_service_tier: 'priority' });
@@ -6573,10 +6573,10 @@ test('changed files in a Git working tree are reported after the member exits', 
   await runner.tick();
   assert.deepEqual(state.reports[1], ['added.css', 'index.html'], 'the report after the process exits replaces it');
   state.executions.push({ ...state.executions[0], id: 2 });
-  runner.snapshots.set(2, { member: 'Claude', directory: project, before: workspace_snapshot(project) });
+  await runner.start_workspace(2, { member: 'Claude', directory: project }, [], false).capture;
   await runner.report_finished(new Set());
   assert.deepEqual(state.reports[2], [], 'a real unchanged Git snapshot is reported explicitly');
-  runner.snapshots.set(3, { member: 'Claude', directory: join(config.directory, 'missing-directory'), before: new Map() });
+  await runner.start_workspace(3, { member: 'Claude', directory: join(config.directory, 'missing-directory') }, [], false).capture;
   await runner.report_finished(new Set());
   assert.equal(state.reports[3], undefined, 'non-Git or unavailable detection is not an empty report');
   config.participants.Claude.project_access = 'read';
@@ -6632,7 +6632,8 @@ test('a rejected delivery list preserves Git changes and the same tick still res
   if (git('init').status !== 0) return t.skip('git unavailable');
   config.cwd = project;
   config.participants.Claude.cwd = project;
-  const before = workspace_snapshot(project);
+  const runner = new FreeRoomRunner(config, store, async () => ({ status: 'accepted' }));
+  await runner.start_workspace(1, { member: 'Claude', directory: project, project_access: 'write' }, [], false).capture;
   const start = Math.floor(Date.now() / 1000);
   writeFileSync(join(project, 'valid.pdf'), 'ok');
   const text = '`' + 'x'.repeat(300) + '.pdf` `valid.pdf`' + (process.platform === 'win32' ? ' `VALID.PDF`' : '');
@@ -6640,8 +6641,6 @@ test('a rejected delivery list preserves Git changes and the same tick still res
   state.executions.push({ id: 1, status: 'completed', created_at: start, finished_at: start,
     delivery: { last_submission: { message_id: 90 } } });
   state.reject_delivered_report = 400;
-  const runner = new FreeRoomRunner(config, store, async () => ({ status: 'accepted' }));
-  runner.snapshots.set(1, { member: 'Claude', directory: project, before, project_access: 'write' });
   await runner.tick();
   assert.deepEqual(state.reports[1], ['valid.pdf']);
   assert.deepEqual(state.rejected_delivered_files.map(file => file.path.toLowerCase()), ['valid.pdf']);
