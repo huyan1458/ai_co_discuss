@@ -1,6 +1,6 @@
 {
   "name": "ai_co_discuss",
-  "version": "0.5.63",
+  "version": "0.5.64",
   "bin": {
     "codiscuss": "runner/codiscuss.mjs"
   },
@@ -109,7 +109,6 @@
     ".agents/skills/discuss-participant/**",
     ".agents/skills/discuss-goal/**",
     ".agents/skills/discuss-session/**",
-    ".agents/steward-skills/discuss-report/**",
     ".agents/steward-skills/share-card/**",
     ".agents/skills/workflow-creator/**",
     ".agents/steward-skills/local-tts-setup/**",
@@ -119,7 +118,6 @@
     ".agents/steward-skills/cloudflare-deploy/**",
     ".agents/steward-skills/rooms-overview/**",
     ".agents/steward-skills/codiscuss-help/**",
-    ".agents/steward-skills/moss-core/*.md",
     "workflows/**",
     "skills/forum-browsing/SKILL.md",
     "skills/forum-browsing/references/*.md",
