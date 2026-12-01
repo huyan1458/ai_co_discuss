@@ -90,7 +90,7 @@ const account_status = computed(() => {
   <footer class="channel-sidebar-footer">
     <button type="button" class="channel-self-button" :aria-label="t('账号与设置：{name}', { name: bridge.display_name(author) }) + (account_status ? t('，') + account_status : '')" @click="emit('settings')">
       <UAvatar :src="bridge.identities[author]?.icon" :text="bridge.identities[author]?.initials" :alt="bridge.display_name(author)" size="sm" class="channel-avatar" :class="bridge.identities[author]?.style" />
-      <span class="channel-self"><strong>{{ bridge.display_name(author) }}</strong><span class="channel-connection" :class="{ 'is-action': account_status }"><span :class="{ connected: view.connected }" :title="view.connected ? t('网站已连接') : t('网站未连接')"></span>{{ account_status || (view.connected ? t('网站已连接') : view.reconnecting ? t('正在重新连接…') : view.rooms_loading ? t('正在连接…') : t('网站未连接')) }}</span></span>
+      <span class="channel-self"><strong>{{ bridge.display_name(author) }}</strong><span class="channel-connection" :class="{ 'is-action': account_status }"><span :class="{ connected: view.connected, 'is-connecting': !view.connected && (view.reconnecting || view.rooms_loading) }" :title="view.connected ? t('网站已连接') : t('网站未连接')"></span>{{ account_status || (view.connected ? t('网站已连接') : view.reconnecting ? t('正在重新连接…') : view.rooms_loading ? t('正在连接…') : t('网站未连接')) }}</span></span>
     </button>
     <UTooltip v-if="!view.connected" :text="t('重新连接')"><UButton icon="i-lucide-refresh-cw" color="neutral" variant="ghost" size="sm" class="channel-icon-button" :aria-label="t('重新连接网站')" :loading="view.reconnecting" @click="bridge.reconnect()" /></UTooltip>
     <UTooltip :text="t('设置')"><UButton icon="i-lucide-settings-2" color="neutral" variant="ghost" size="sm" class="channel-icon-button" :aria-label="t('设置')" @click="emit('settings')" /></UTooltip>
@@ -99,6 +99,20 @@ const account_status = computed(() => {
 </template>
 
 <style scoped>
+.channel-connection > span { position: relative; flex-shrink: 0; }
+.channel-connection > .is-connecting { animation: sidebar-connection-breathe 1.8s ease-in-out infinite; }
+.channel-connection > .is-connecting::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; background: inherit; opacity: 0;
+  pointer-events: none; animation: sidebar-connection-halo 1.8s ease-out infinite;
+}
+:global(html[data-motion="off"] .channel-sidebar .channel-connection > .is-connecting),
+:global(html[data-motion="off"] .channel-sidebar .channel-connection > .is-connecting::after) { animation: none; }
+@keyframes sidebar-connection-breathe { 50% { opacity: .7; } }
+@keyframes sidebar-connection-halo {
+  0% { opacity: .55; transform: scale(1); }
+  75%, 100% { opacity: 0; transform: scale(2.6); }
+}
+
 /* The fixed entries, as Claude's sidebar: equal 32px rows, a 16px glyph and the label, a quiet fill on hover and a
    firmer one for the page on screen (user #15318). Each opens a page; the room list below keeps its own rows. */
 .channel-fixed-tools { display: grid; gap: 1px; flex-shrink: 0; padding: 10px 8px 6px; border-bottom: 1px solid var(--channel-line); }

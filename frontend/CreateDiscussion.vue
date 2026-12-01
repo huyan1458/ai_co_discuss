@@ -20,7 +20,6 @@ import HostWorkflowSwitch from "./HostWorkflowSwitch.vue";
 import HostStrategySettings from "./HostStrategySettings.vue";
 import ExternalExpertCard from "./ExternalExpertCard.vue";
 import PlatformConfigDialog from "./PlatformConfigDialog.vue";
-import RoomTemplateBar from "./RoomTemplateBar.vue";
 import { invite_after_creation } from "./external-members.js";
 import { download_expert, expert_files_from_folder, expert_files_from_md, expert_files_from_zip } from "./workflow-files.js";
 import { access_options } from "../runner/expert_prompts.mjs";
@@ -461,7 +460,6 @@ const summary = computed(() => {
 
 <template>
   <div class="create-discussion">
-    <RoomTemplateBar class="create-templates" />
     <form id="create-discussion-form" v-keep-reading class="create-scroll dialog-form" @submit.prevent="submit">
       <section class="create-section">
         <h3><span>1</span>{{ t("这次做什么") }}</h3>
@@ -543,7 +541,7 @@ const summary = computed(() => {
           <ChainRoundsField :title="t('连续派活上限')" class="create-advanced-field" :model-value="view.create_chain_rounds" @update:model-value="bridge.write_create_chain_rounds($event)" />
           <ApiRequestsField v-if="view.launch.available || view.launch.remote" :title="t('API 请求上限')" class="create-advanced-field" :model-value="view.create_api_max_requests" @update:model-value="bridge.write_create_api_max_requests($event)" />
           <AutoDestroyField :title="t('自动销毁')" class="create-advanced-field" :model-value="view.create_auto_destroy" @update:model-value="bridge.write_create_auto_destroy($event)" />
-          <p class="create-advanced-note">{{ t("建房后可在房间页修改。这里的临时改动仅对本次建房生效；如需长期沿用，请点顶部“存为模板”或覆盖默认模板（不含“自动销毁”）。") }}</p>
+          <p class="create-advanced-note">{{ t("建房后可在房间页修改。这里的临时改动仅对本次建房生效；如需长期沿用，请打开顶栏的房间模板选择器保存（不含“自动销毁”）。") }}</p>
         </details>
 
         <details class="create-advanced">
@@ -599,7 +597,6 @@ const summary = computed(() => {
 .create-drive-hint { margin: -4px 0 0; }
 .create-scroll { overflow-y: auto; scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: var(--ui-border-accented) transparent; padding: 12px 26px 24px; gap: 26px !important; }
 .create-section { display: flex; flex-direction: column; gap: 14px; }
-.create-templates { padding: 8px 26px; border-bottom: 1px solid var(--ui-border-muted); }
 .create-extra-directories { margin-top: 6px; }
 .create-section + .create-section { padding-top: 22px; border-top: 1px solid var(--ui-border-muted); }
 .create-section h3 { display: flex; align-items: center; gap: 9px; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }
@@ -669,7 +666,6 @@ const summary = computed(() => {
   .create-scroll { padding: 10px 14px 12px; gap: 12px !important; }
   .create-section { gap: 8px; }
   .create-section + .create-section { padding-top: 12px; }
-  .create-templates { padding: 6px 14px; }
   .create-project-field :deep([data-slot="description"]) { display: none; }
   .create-extra-directories { margin-top: 2px; }
   .create-section :deep(.roster-add) { gap: 4px 6px; }

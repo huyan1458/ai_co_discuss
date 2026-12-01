@@ -4,9 +4,9 @@ import { speech_switches, take_speech_switches, use_read_aloud } from "./read-al
 import ExcerptEditCard from "./ExcerptEditCard.vue";
 import MediaViewer from "./MediaViewer.vue";
 import { open_image_viewer } from "./image-viewer.js";
-import { moves_sideways, side_swipe } from "./side-swipe.js";
+import { moves_sideways } from "./side-swipe.js";
 import OfficeViewer from "./OfficeViewer.vue";
-import PreviewLoading from "./PreviewLoading.vue";
+import PreviewLoading from "./loading/PreviewLoading.vue";
 import ZipViewer from "./ZipViewer.vue";
 import Papa from "papaparse";
 import { gunzip } from "fflate";
@@ -15,7 +15,7 @@ import { t } from './i18n.js';
 import { bind_tree_preview, multi_page_notice, open_deploy, open_tree_preview_tab, sites_state } from "./sites.js";
 import { expiry_of } from "./cloud-drive.js";
 import { transfer } from "./transfers.js";
-import { write_tab_loading } from "./tab-loading.js";
+import { write_tab_loading } from "./loading/static-shell.js";
 import { INLINE_VISUAL_SANDBOX, RELAY_FRAME, relay_frame_loaded, inline_visual_document, inline_visual_theme, observe_visual_theme, open_html_preview_tab, send_visual_theme } from "./inline-visual.js";
 
 // The file preview window: several files open as tabs; it folds into a floating button that keeps every tab, its mode
@@ -213,6 +213,21 @@ const showing_source = computed(() => preview.value?.text != null && !tab.value?
 // Whether the HTML frame has drawn the current page; until then the loading view covers its blank white.
 const frame_ready = ref(false);
 watch(() => [html_preview.value, page_url.value], () => { frame_ready.value = Boolean(RELAY_FRAME); });
+const html_frame_waiting = computed(() => !(tab.value?.page?.tree ? tab.value.page.frame_ready : frame_ready.value));
+const file_loading_label = computed(() => tab.value?.loading_cloud ? t('正在通过云盘加速打开…')
+  : tab.value?.attachment && !(tab.value.attachment.url || tab.value.resolved_url) ? t('正在读取附件…') : t('正在读取文件…'));
+// Keep the same overlay mounted as one tab moves from reading to drawing.
+const html_loading = computed(() => {
+  const item = tab.value;
+  if (item?.page?.tree_opening) return { label: t('正在载入页面引用的文件…') };
+  if (format.value !== "html" || source.value) return null;
+  if (page_url.value) return html_frame_waiting.value ? { label: t('正在打开…'), drawing: true } : null;
+  if (!preview.value) return item?.loading ? { label: file_loading_label.value, cloud: Boolean(item.loading_cloud) } : null;
+  if (item?.loading && !item.page) return { label: t('正在载入页面引用的文件…') };
+  if (!can_render.value || frame_ready.value) return null;
+  const cloud = Boolean(item?.loaded_via_cloud);
+  return { label: cloud ? t('正在通过云盘加速打开…') : t('正在打开…'), drawing: true, cloud };
+});
 // A project's text file can be edited from its source view; the computer reads it again in full to edit.
 // A file past the preview's first part is read whole when editing starts; the computer refuses one over its edit limit.
 const can_edit = computed(() => showing_source.value && !themed_html.value && !tab.value?.edit);
@@ -385,23 +400,33 @@ const can_cloud_load_tab = computed(() => Boolean(
   tab.value?.attachment && !tab.value.archive
   && bridge.can_cloud_open_attachment?.(tab.value.attachment)
 ));
+const attachment_preview_status = computed(() => {
+  const item = tab.value, request = item?.request, streaming = media_kind.value || office_kind.value === "pdf";
+  return status => {
+    if (!item || item.request !== request || tab.value !== item) return;
+    item.preview_status = status;
+    if (status === "ready" || status === "failed") {
+      finish_attachment_preview(item, status === "ready" ? (streaming ? "native" : "complete") : "failed");
+    }
+  };
+});
+
 const pending_cloud_hint = computed(() => {
   const item = tab.value;
-  if (!preview_visible.value || !can_cloud_load_tab.value || !item || item.loading_cloud || item.loaded_via_cloud
-    || item.error || item.refreshing_preview || item.auto_cloud_attempted) return false;
-  if (item.loading) return true;
-  if (!source.value && (media_kind.value || office_kind.value)) return Boolean(item.media && !["ready", "failed"].includes(item.preview_status));
-  return !source.value && format.value === "html" && can_render.value && !frame_ready.value;
+  if (!preview_visible.value || !can_cloud_load_tab.value || !item || item.loading_cloud
+    || item.error || item.refreshing_preview) return false;
+  if (!source.value && item.media && !["ready", "failed"].includes(item.preview_status)) {
+    return Boolean(item.media.range || (item.media.url && !item.media.url.startsWith("blob:")));
+  }
+  return false;
 });
 watch([active_id, () => tab.value?.request, pending_cloud_hint], ([, , pending], _previous, cleanup) => {
   if (!pending) return;
   const item = tab.value;
-  const timer = setTimeout(() => {
-    if (tab.value !== item || !pending_cloud_hint.value) return;
-    item.auto_cloud_attempted = true;
-    load(item, { via_cloud: true });
-  }, bridge.cloud_load_hint_ms);
-  cleanup(() => clearTimeout(timer));
+  const hint = bridge.attachment_first_hint(item.attachment, () => tab.value !== item || !pending_cloud_hint.value,
+    { kind: office_kind.value || media_kind.value || "preview",
+      cloud: item.loaded_via_cloud, started: item.loaded_via_cloud ? item.attachment_cloud_started : undefined });
+  cleanup(() => hint(item.preview_status === "ready"));
 }, { flush: "sync", immediate: true });
 
 function load_tab_via_cloud() {
@@ -589,7 +614,8 @@ async function load(item, { via_cloud = false } = {}) {
   const signal = attachment_read?.signal;
   const request = (item.request || 0) + 1;
   Object.assign(item, { refreshing_preview: !via_cloud && Boolean(item.data), loading_cloud: via_cloud,
-    request, loading: true, error: "", resolved_url: "", loaded_via_cloud: false, preview_status: "" });
+    request, loading: true, error: "", resolved_url: "", loaded_via_cloud: false, preview_status: "",
+    attachment_cloud_started: via_cloud ? Date.now() : undefined });
   if (via_cloud && item.attachment) {
     item.media = null;
     item.data = null;
@@ -630,13 +656,33 @@ async function load(item, { via_cloud = false } = {}) {
     const pdf_range = !via_cloud && item.attachment && !item.attachment.url && !item.archive && document_kind_of(item.path) === "pdf"
       ? bridge.attachment_range_reader(item.attachment, { signal }) : null;
     if (item.attachment && (!item.attachment.url || via_cloud) && !item.archive && !pdf_range) {
-      const url = via_cloud ? await bridge.attachment_url(item.attachment, { via_cloud: true }) : await bridge.open_attachment_url(item.attachment, { signal });
+      const on_cloud = (enabled = true) => {
+        if (request !== item.request || signal?.aborted) return;
+        item.auto_cloud_attempted = true;
+        item.loading_cloud = enabled;
+        item.attachment_cloud_started = enabled ? Date.now() : undefined;
+      };
+      const on_cloud_transfer = finish => {
+        if (request !== item.request || signal?.aborted) { finish("cancelled"); return; }
+        item.auto_cloud_attempted = true;
+        item.attachment_cloud_finish = finish;
+        signal?.addEventListener("abort", () => finish("cancelled"), { once: true });
+      };
+      const url = via_cloud ? await bridge.attachment_url(item.attachment, { via_cloud: true })
+        : await bridge.open_attachment_url(item.attachment, {
+          signal, on_cloud, whole: !media_of(item.path) && !document_kind_of(item.path),
+          ...(!item.auto_cloud_attempted && !item.refreshing_preview ? { on_cloud_transfer } : {}),
+        });
       if (request !== item.request) return;
       item.resolved_url = url;
       item.loaded_via_cloud = via_cloud || bridge.attachment_url_is_external(url);
     }
     const url = item.attachment ? (item.resolved_url || item.attachment.url || "") : "";
-    const relay_fallback = via_cloud ? null : bridge.attachment_relay_fallback(item.attachment, url, { signal });
+    const original_fallback = via_cloud ? null : bridge.attachment_relay_fallback(item.attachment, url, { signal });
+    const relay_fallback = original_fallback && (() => {
+      if (item.request === request) finish_attachment_preview(item, "failed");
+      return original_fallback();
+    });
     // An Office attachment is read whole by its preview, never decoded as text.
     const binary = media_of(item.path) || document_kind_of(item.path);
     const svg = /\.svg$/i.test(item.path);
@@ -658,15 +704,23 @@ async function load(item, { via_cloud = false } = {}) {
     await page_read;
     if (item.request === request && !item.attachment && (media_of(item.path) || document_kind_of(item.path))) await load_media(item, request);
     if (item.request === request && item.attachment && binary) item.media = { url, blob: false, relay_fallback, ...(pdf_range ? { range: pdf_range } : {}) };
+    if (item.request === request && !binary) finish_attachment_preview(item, "complete");
     if (item.request === request && document_kind_of(item.path) === "prproj" && item.media) await unpack_project(item, request);
   } catch (error) {
     await page_read;
     if (item.request === request) {
+      finish_attachment_preview(item, "failed");
       item.error = is_project_html ? (item.page ? "" : item.page_error || error.message) : error.message;
       if (item.metadata?.local_link && item.error) bridge.notify("warning", item.error);
     }
   } finally { if (item.request === request) { item.loading = false; item.loading_cloud = false; } }
 }
+
+function finish_attachment_preview(item, result) {
+  item.attachment_cloud_finish?.(result);
+  item.attachment_cloud_finish = null;
+}
+
 
 /** Resolve the HTML preview beside the source read so neither waits for the other. */
 /** SVG is shown as an image by default, with the same source view as other text files. */
@@ -1190,11 +1244,11 @@ watch(open, (value) => { if (!value) cancel_frame_motion(); }, { flush: "sync" }
 watch(frame, (_current, previous) => { if (previous) cancel_frame_motion(previous); }, { flush: "sync" });
 
 /** Style the window frame; `transition` false applies it at once (following a finger). */
-function set_frame(transform, { opacity = "", radius = "", transition = true } = {}) {
+function set_frame(transform, { opacity = "", radius = "", transition = true, timing = `${FOLD_MS}ms ease` } = {}) {
   const element = frame.value;
   if (!element) return;
   frame_revision++;
-  Object.assign(element.style, { transformOrigin: "0 0", transition: transition ? `transform ${FOLD_MS}ms ease, opacity ${FOLD_MS}ms ease, border-radius ${FOLD_MS}ms ease` : "none",
+  Object.assign(element.style, { transformOrigin: "0 0", transition: transition ? `transform ${timing}, opacity ${timing}, border-radius ${timing}` : "none",
     transform, opacity, borderRadius: radius, willChange: "transform" });
 }
 
@@ -1276,10 +1330,6 @@ async function toggle_dock() {
  * Not while text is selected, so moving selection handles never folds the window.
  */
 function pull_start(event) {
-  if (event.touches.length > 1 && !folding && (pull?.active || fold_corner.value)) {
-    fold_corner.value = null;
-    settle_frame();
-  }
   pull = null;
   if (folding || docked.value || event.touches.length !== 1 || !window.matchMedia("(pointer: coarse)").matches || commenting.value) return;
   if (event.target.closest?.("input, textarea, .file-selection-offer, .file-listen-dock")) return;
@@ -1320,46 +1370,145 @@ function pull_end(cancelled = false) {
   else settle_frame();
 }
 
-// On a touch screen a swipe to the right anywhere on the window goes back: the window follows the finger, and once let
-// go far or fast enough it slides away, the file closes and the file list shows its folder. A swipe to the left does
-// nothing: going forward is for folders only (user 2026-11-27, #13918). Images and media keep their own gestures.
-// As in WeChat, a quarter circle shows in the bottom-right corner while swiping: letting go with the finger in it folds
-// the window into the floating button instead, the file kept open (user 2026-11-27, #14172).
-const FOLD_CORNER_RADIUS = 150;
-// While the finger is in the corner the window shrinks to this, to show it will fold.
-const FOLD_CORNER_SCALE = 0.9;
-// `{ active }` while a swipe to the right shows the corner; `active` while the finger is in it.
+const PREVIEW_SWIPE_LOCK = 10;
+const SYSTEM_BACK_EDGE = 24;
+const PREVIEW_BACK_EDGE = 76;
+const BACK_SWIPE_SHARE = 0.3;
+const BACK_FLICK_SPEED = 0.5;
+const BACK_FLICK_MIN = 40;
+const BACK_FLICK_MAX_AGE = 80;
+const FOLD_CORNER_RADIUS = 140;
+const FOLD_CORNER_SCALE = 0.48;
+const FOLD_CORNER_MIN_X = 6;
+const FOLD_CORNER_MAX_SLOPE = 5;
+// A critical spring (44/s) settles to within 2% in about 136 ms.
+const FOLD_SNAP_RATE = 44;
+const FOLD_SNAP_LIMIT = 6;
 const fold_corner = ref(null);
-const in_fold_corner = (point) => Math.hypot(window.innerWidth - point.x, window.innerHeight - point.y) < FOLD_CORNER_RADIUS;
+let preview_gesture = null;
 
-const swipe = side_swipe({
-  start: (event) => open.value && !docked.value && !folding && !commenting.value && !media_kind.value
-    && !event.target.closest?.(".project-editor-head, .file-selection-offer, .file-listen-dock")
-    && !moves_sideways(event.target, frame.value),
-  move: (dx, point) => {
-    const width = frame.value?.offsetWidth || window.innerWidth, shown = Math.max(0, dx);
-    const active = shown > 0 && in_fold_corner(point);
-    fold_corner.value = shown ? { active } : null;
-    const transform = shown ? `translateX(${shown}px)${active ? ` scale(${FOLD_CORNER_SCALE})` : ""}` : "";
-    if (transform) set_frame(transform, { opacity: String(1 - Math.min(1, shown / width) / 2), radius: active ? "14px" : "", transition: false });
-    else settle_frame();
-  },
-  end(dx, passed, point) {
-    const into_corner = Boolean(fold_corner.value) && dx > 0 && in_fold_corner(point);
-    fold_corner.value = null;
-    if (into_corner) { fold(); return; }
-    if (!passed || dx <= 0) { settle_frame(); return; }
-    settle_frame(`translateX(${frame.value?.offsetWidth || window.innerWidth}px)`, { opacity: "0" }, back_to_folder);
-  },
-});
+/** Leave the outermost edge, selection and embedded controls to their owners. */
+function preview_touch_start(event) {
+  if (event.touches.length !== 1) { cancel_touch(); return; }
+  if (!open.value || docked.value || folding || commenting.value || !window.matchMedia("(pointer: coarse)").matches) return;
+  const touch = event.touches[0];
+  if (touch.clientX < SYSTEM_BACK_EDGE || document.getSelection()?.isCollapsed === false) return;
+  pull_start(event);
+  if (media_kind.value || event.target.closest?.(".project-editor-head, .file-selection-offer, .file-listen-dock")
+      || moves_sideways(event.target, frame.value)) return;
+  const rect = frame.value.getBoundingClientRect();
+  preview_gesture = { x: touch.clientX, y: touch.clientY, dx: 0, speed: 0, time: event.timeStamp, mode: "", rect };
+}
+
+/** Keep the hit area and the visible target within the visual viewport, clear of browser chrome. */
+function fold_target(touch) {
+  const viewport = window.visualViewport;
+  const right = viewport ? viewport.offsetLeft + viewport.width : window.innerWidth;
+  const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+  const distance = Math.hypot(Math.max(0, right - touch.clientX), Math.max(0, bottom - touch.clientY));
+  return { right, bottom, right_inset: window.innerWidth - right, bottom_inset: window.innerHeight - bottom, active: distance <= FOLD_CORNER_RADIUS };
+}
+
+/** A tall screen needs a steeper diagonal, but a near-vertical scroll still belongs to the browser. */
+function aims_at_corner(gesture, target, dx, dy) {
+  const slope = (target.bottom - gesture.y) / Math.max(FOLD_CORNER_MIN_X, target.right - gesture.x);
+  const steepest = Math.min(FOLD_CORNER_MAX_SLOPE, Math.max(1.8, slope + 0.5));
+  return dx >= FOLD_CORNER_MIN_X && dy >= dx * 0.25 && dy <= dx * steepest;
+}
+
+/** Blend the two-axis drag pose into the card tucked just above the highlighted corner. */
+function draw_corner_drag(gesture) {
+  gesture.snap_frame = 0;
+  if (preview_gesture !== gesture) return;
+  const { touch, target, from, to, since } = gesture.snap;
+  const elapsed = (performance.now() - since) * FOLD_SNAP_RATE / 1000;
+  const settled = from === to || elapsed >= FOLD_SNAP_LIMIT || motion_disabled();
+  const blend = settled ? to : to + (from - to) * (1 + elapsed) * Math.exp(-elapsed);
+  gesture.snap.blend = blend;
+  const { rect, x, y } = gesture;
+  const free_scale = 1 - 0.28 * Math.min(1, Math.hypot(touch.clientX - x, touch.clientY - y) / (rect.height / 2));
+  const free_left = touch.clientX - (x - rect.left) * free_scale;
+  const free_top = touch.clientY - (y - rect.top) * free_scale;
+  const scale = free_scale + (FOLD_CORNER_SCALE - free_scale) * blend;
+  const left = free_left + (target.right - rect.width * FOLD_CORNER_SCALE - free_left) * blend;
+  const top = free_top + (target.bottom - rect.height * FOLD_CORNER_SCALE - FOLD_CORNER_RADIUS / 2 - free_top) * blend;
+  fold_corner.value = { ...target, blend };
+  set_frame(`translate(${left - rect.left}px, ${top - rect.top}px) scale(${scale})`, { radius: "18px", transition: false });
+  if (!settled) gesture.snap_frame = requestAnimationFrame(() => draw_corner_drag(gesture));
+}
+
+/** Keep following the current touch throughout the spring, including when it reverses mid-snap. */
+function show_corner_drag(gesture, touch, target) {
+  const to = Number(target.active), old = gesture.snap;
+  gesture.snap = old?.to === to
+    ? { ...old, touch, target }
+    : { touch, target, to, from: old?.blend ?? 0, since: performance.now() };
+  if (gesture.snap_frame) cancelAnimationFrame(gesture.snap_frame);
+  draw_corner_drag(gesture);
+}
+
+/** Claim only an edge-right swipe or a diagonal drag. Once it turns toward the corner, Back is disarmed. */
+function preview_touch_move(event) {
+  if (event.touches.length !== 1) { cancel_touch(); return; }
+  const gesture = preview_gesture, touch = event.touches[0];
+  if (!gesture) { pull_move(event); return; }
+  const dx = touch.clientX - gesture.x, dy = touch.clientY - gesture.y;
+  if (!gesture.mode && Math.abs(dx) + Math.abs(dy) < PREVIEW_SWIPE_LOCK) return;
+  const target = fold_target(touch);
+  const diagonal = aims_at_corner(gesture, target, dx, dy);
+  if (diagonal || (target.active && dx > 0 && dy >= PREVIEW_SWIPE_LOCK && gesture.mode === "back")) {
+    gesture.mode = "corner";
+  } else if (!gesture.mode && gesture.x <= PREVIEW_BACK_EDGE && dx > Math.abs(dy) * 1.5) {
+    gesture.mode = "back";
+  }
+  if (!gesture.mode || !event.cancelable) {
+    cancel_preview_drag(gesture.mode && gesture.dx !== 0);
+    if (!gesture.mode) pull_move(event);
+    return;
+  }
+  event.preventDefault();
+  pull = null;
+  gesture.speed = (dx - gesture.dx) / Math.max(1, event.timeStamp - gesture.time);
+  gesture.dx = dx;
+  gesture.time = event.timeStamp;
+  if (gesture.mode === "corner") { show_corner_drag(gesture, touch, target); return; }
+  set_frame(`translateX(${Math.max(0, dx)}px)`, { transition: false });
+}
+
+// Unit mass, critically damped (22/s); sample the step response up to 2% remaining displacement.
+const PREVIEW_RETURN_RATE = 22;
+const PREVIEW_RETURN_STEPS = 16;
+const PREVIEW_RETURN_LIMIT = 6;
+const preview_return = `${PREVIEW_RETURN_LIMIT / PREVIEW_RETURN_RATE}s linear(${Array.from({ length: PREVIEW_RETURN_STEPS + 1 }, (_, index) => {
+  const time = PREVIEW_RETURN_LIMIT * index / PREVIEW_RETURN_STEPS;
+  return index === PREVIEW_RETURN_STEPS ? 1 : 1 - (1 + time) * Math.exp(-time);
+}).join(", ")})`;
+
+/** Release commits only the action shown during the drag. Touch cancellation never commits. */
+function preview_touch_end(event) {
+  const gesture = preview_gesture, target = fold_corner.value;
+  preview_gesture = null;
+  fold_corner.value = null;
+  if (!gesture?.mode) { pull_end(); return; }
+  const touch = event.changedTouches[0];
+  if (gesture.mode === "corner" && target?.active && touch && fold_target(touch).active) { fold(); return; }
+  const dx = touch ? touch.clientX - gesture.x : gesture.dx;
+  const fresh_flick = event.timeStamp - gesture.time < BACK_FLICK_MAX_AGE && gesture.speed > BACK_FLICK_SPEED && dx > BACK_FLICK_MIN;
+  const horizontal = !touch || dx > Math.abs(touch.clientY - gesture.y) * 1.5;
+  if (gesture.mode === "back" && horizontal && (dx > gesture.rect.width * BACK_SWIPE_SHARE || fresh_flick)) {
+    settle_frame(`translateX(${window.innerWidth}px)`, { opacity: "0" }, back_to_folder);
+  } else settle_frame("", { timing: preview_return });
+}
+
+function cancel_preview_drag(active = Boolean(preview_gesture?.mode)) {
+  preview_gesture = null;
+  fold_corner.value = null;
+  if (active && !folding) settle_frame("", { timing: preview_return });
+}
 
 function cancel_touch() {
+  cancel_preview_drag();
   pull_end(true);
-  swipe.touchstart({ touches: [] });
-  if (fold_corner.value) {
-    fold_corner.value = null;
-    settle_frame();
-  }
 }
 
 /** Close the file shown and show its folder in the room's file list; the window folds away with any other files. */
@@ -1712,7 +1861,7 @@ onMounted(() => {
   bridge.set_text_preview(open_attachment);
   bridge.set_image_viewer((files, index) => open_image_viewer(files, index, bridge.open_attachment_url, (file) => bridge.attachment_thumbnail_url(file),
     { block: (file) => bridge.attachment_cloud_block(file), save: (file) => bridge.save_attachment_to_cloud(file),
-      can_load: bridge.can_cloud_open_attachment, hint_ms: bridge.cloud_load_hint_ms, is_external: bridge.attachment_url_is_external,
+      can_load: bridge.can_cloud_open_attachment, first_hint: bridge.attachment_first_hint, is_external: bridge.attachment_url_is_external,
       load: (file) => bridge.attachment_url(file, { via_cloud: true }),
       download: bridge.attachment_preview_download_url,
       local_open: (file, action) => bridge.open_attachment_local(file.room_id, file.id, action),
@@ -1766,11 +1915,15 @@ onBeforeUnmount(() => {
   <UModal :open="preview_visible" :title="preview_name" :description="active_path" :content="modal_content" :modal="!can_dock" :overlay="!can_dock" :transition="!can_dock"
     :ui="{ content: `project-editor${can_dock ? ' is-switchable' : ''}${docked ? ' is-docked' : ''}` }" @update:open="value => value ? (open = true) : fold()">
     <template #content>
-     <div ref="frame" class="project-editor-frame" :class="{ 'is-docked': docked }" :style="{ '--file-device-pixel': `${1 / device_ratio}px` }" :data-preview-room="tab?.room_id" @touchstart.passive="pull_start($event); swipe.touchstart($event)" @touchmove="pull_move($event); swipe.touchmove($event)"
-       @touchend="pull_end(); swipe.touchend()" @touchcancel="cancel_touch">
+     <div ref="frame" class="project-editor-frame" :class="{ 'is-docked': docked }" :style="{ '--file-device-pixel': `${1 / device_ratio}px` }" :data-preview-room="tab?.room_id" @touchstart.passive="preview_touch_start" @touchmove="preview_touch_move"
+       @touchend="preview_touch_end" @touchcancel="cancel_touch">
       <Teleport to="body">
-        <div v-if="fold_corner" class="file-fold-corner" :class="{ 'is-active': fold_corner.active }" aria-hidden="true">
-          <UIcon name="i-lucide-chevron-down" /><span>{{ t('收起') }}</span>
+        <div v-if="fold_corner" class="file-fold-corner" :class="{ 'is-active': fold_corner.active }"
+          :style="{ width: FOLD_CORNER_RADIUS + 'px', height: FOLD_CORNER_RADIUS + 'px',
+            right: fold_corner.right_inset + 'px', bottom: fold_corner.bottom_inset + 'px',
+            '--fold-snap': fold_corner.blend }" aria-hidden="true">
+          <UIcon :name="fold_corner.active ? 'i-lucide-check' : 'i-lucide-arrow-down-right'" />
+          <span>{{ fold_corner.active ? t('松手最小化') : t('拖到此处最小化') }}</span>
         </div>
       </Teleport>
       <div v-if="docked" class="file-dock-resizer" role="separator" tabindex="0" aria-orientation="vertical" :aria-label="t('调整文件预览宽度')" :aria-valuemin="DOCK_MIN" :aria-valuemax="dock_max" :aria-valuenow="dock_width"
@@ -1850,18 +2003,16 @@ onBeforeUnmount(() => {
       <p v-else-if="preview?.truncated && !awaiting_page && !(format === 'html' && tab?.page && !source) && !(media_kind && !source) && !office_kind" class="project-editor-banner"><UIcon name="i-lucide-info" />{{ t('文件较大，仅显示前 {value1}（共 {value2}）', { value1: file_size(preview.limit), value2: file_size(preview.size) }) }}<template v-if="format === 'html' && !tab?.page && !source">{{ t('，HTML 不渲染不完整的内容') }}</template></p>
 
       <div ref="editor_body" class="project-editor-body" :style="{ '--file-font-scale': font_scale }">
-        <PreviewLoading v-if="tab?.page?.tree_opening" :label="t('正在载入页面引用的文件…')" />
-        <template v-else-if="page_url && !source">
-          <PreviewLoading v-if="tab.page.tree ? !tab.page.frame_ready : !frame_ready" class="project-html-loading" :label="t('正在打开…')" />
-          <iframe ref="html_frame" class="project-html-preview" :class="{ 'is-drawing': tab.page.tree ? !tab.page.frame_ready : !frame_ready }"
-            :key="page_url" allow="fullscreen" referrerpolicy="no-referrer" :src="preview_frame_url()" :title="t('HTML 文件预览')" @load="html_frame_loaded"></iframe>
-        </template>
+        <PreviewLoading v-if="html_loading" :key="tab.id" class="project-html-loading" :cloud="html_loading.cloud" :label="html_loading.label" />
+        <iframe v-if="page_url && !source && !tab?.page?.tree_opening" ref="html_frame" class="project-html-preview" :class="{ 'is-drawing': html_frame_waiting }"
+          :key="page_url" allow="fullscreen" referrerpolicy="no-referrer" :src="preview_frame_url()" :title="t('HTML 文件预览')" @load="html_frame_loaded"></iframe>
         <MediaViewer v-else-if="media_kind === 'image' && !source" key="image-preview" kind="image" :url="tab.media?.url || ''" :name="preview_name"
           :request="tab.request" :read-error="tab.media_error || tab.error" :progress="tab.media_progress" :retry-read="() => load(tab)"
           :save-original="tab.media?.preview ? download_current_file : null" :cloud-load="can_cloud_load_tab ? load_tab_via_cloud : null"
           :cloud-loading="Boolean(tab.loading_cloud || tab.loaded_via_cloud)" :active="preview_visible"
-          :gallery="image_gallery" :gallery-preview="preview_neighbor" :gallery-select="select_image" @status="tab.preview_status = $event" />
-        <PreviewLoading v-else-if="tab?.loading && !preview" :cloud="Boolean(tab?.loading_cloud)" :label="tab?.loading_cloud ? t('正在通过云盘加速打开…') : tab?.attachment &amp;&amp; !(tab.attachment.url || tab.resolved_url) ? t('正在读取附件…') : t('正在读取文件…')" />
+          :gallery="image_gallery" :gallery-preview="preview_neighbor" :gallery-select="select_image" @status="attachment_preview_status" />
+        <template v-else-if="html_loading && !html_loading.drawing"></template>
+        <PreviewLoading v-else-if="tab?.loading && !preview" :cloud="Boolean(tab?.loading_cloud)" :label="file_loading_label" />
         <div v-else-if="tab?.error && !preview" class="project-editor-state">
           <UIcon name="i-lucide-circle-alert" />
           <p>{{ tab.error }}</p>
@@ -1873,12 +2024,12 @@ onBeforeUnmount(() => {
         <template v-else-if="media_kind && !source">
           <div v-if="tab.media_error" class="project-editor-state"><UIcon name="i-lucide-circle-alert" /><p>{{ tab.media_error }}</p><UButton :label="t('重试')" color="neutral" variant="outline" class="pb-action" size="sm" @click="load(tab)" /></div>
           <MediaViewer v-else-if="tab.media" :key="tab.id + ':' + tab.request" :kind="media_kind" :url="tab.media.url" :name="preview_name" :save-original="tab.media.preview ? download_current_file : null"
-            :cloud-load="can_cloud_load_tab ? load_tab_via_cloud : null" :cloud-loading="Boolean(tab.loaded_via_cloud)" @status="tab.preview_status = $event" />
+            :cloud-load="can_cloud_load_tab ? load_tab_via_cloud : null" :cloud-loading="Boolean(tab.loaded_via_cloud)" @status="attachment_preview_status" />
           <PreviewLoading v-else :label="tab.media_progress ? t('正在经电脑读取… {value1}%', { value1: Math.round(tab.media_progress * 100) }) : t('正在打开…')" :progress="tab.media_progress || 0" />
         </template>
         <template v-else-if="office_kind">
           <div v-if="tab.media_error" class="project-editor-state"><UIcon name="i-lucide-circle-alert" /><p>{{ tab.media_error }}</p><UButton :label="t('重试')" color="neutral" variant="outline" class="pb-action" size="sm" @click="load(tab)" /></div>
-          <OfficeViewer v-else-if="tab.media" :key="tab.id + ':' + tab.request" :kind="office_kind" :url="tab.media.url" :range="tab.media.range || null" :relay-fallback="tab.media.relay_fallback || null" :cloud-load="can_cloud_load_tab ? load_tab_via_cloud : null" :cloud-loading="Boolean(tab.loaded_via_cloud)" :retry="tab.attachment && !tab.archive ? () => load(tab) : null" :scale="font_scale" @status="tab.preview_status = $event" />
+          <OfficeViewer v-else-if="tab.media" :key="tab.id + ':' + tab.request" :kind="office_kind" :url="tab.media.url" :range="tab.media.range || null" :relay-fallback="tab.media.relay_fallback || null" :cloud-load="can_cloud_load_tab ? load_tab_via_cloud : null" :cloud-loading="Boolean(tab.loaded_via_cloud)" :retry="tab.attachment && !tab.archive ? () => load(tab) : null" :scale="font_scale" @status="attachment_preview_status" />
           <PreviewLoading v-else :label="tab.media_progress ? t('正在经电脑读取… {value1}%', { value1: Math.round(tab.media_progress * 100) }) : t('正在打开…')" :progress="tab.media_progress || 0" />
         </template>
         <template v-else-if="document_kind === 'zip'">
@@ -1909,12 +2060,9 @@ onBeforeUnmount(() => {
             <tr v-for="(cue, index) in cues" :key="index"><td class="project-table-number">{{ index + 1 }}</td><td>{{ cue.start }}</td><td>{{ cue.end }}</td><td class="is-text">{{ cue.text }}</td></tr>
           </tbody></table>
         </div>
-        <PreviewLoading v-else-if="preview && format === 'html' && tab?.loading && !tab.page" :label="t('正在载入页面引用的文件…')" />
-        <template v-else-if="preview && format === 'html' && can_render">
-          <PreviewLoading v-if="!frame_ready" class="project-html-loading" :cloud="Boolean(tab?.loaded_via_cloud)" :label="tab?.loaded_via_cloud ? t('正在通过云盘加速打开…') : t('正在打开…')" />
-          <iframe ref="html_frame" class="project-html-preview" :class="{ 'is-themed-attachment': themed_html, 'is-drawing': !frame_ready }"
-            :key="RELAY_FRAME ? html_preview : tab.id" :sandbox="tab.visual ? INLINE_VISUAL_SANDBOX : HTML_SANDBOX" referrerpolicy="no-referrer" :src="RELAY_FRAME || undefined" :srcdoc="RELAY_FRAME ? undefined : html_preview" :title="t('HTML 文件预览')" @load="html_frame_loaded"></iframe>
-        </template>
+        <iframe v-else-if="preview && format === 'html' && can_render" ref="html_frame" class="project-html-preview"
+          :class="{ 'is-themed-attachment': themed_html, 'is-drawing': !frame_ready }"
+          :key="RELAY_FRAME ? html_preview : tab.id" :sandbox="tab.visual ? INLINE_VISUAL_SANDBOX : HTML_SANDBOX" referrerpolicy="no-referrer" :src="RELAY_FRAME || undefined" :srcdoc="RELAY_FRAME ? undefined : html_preview" :title="t('HTML 文件预览')" @load="html_frame_loaded"></iframe>
         <div v-else-if="preview" ref="markdown_scroll" v-keep-reading class="project-markdown-scroll" tabindex="0" @scroll.passive="schedule_offer" @scroll.capture.passive="follow_inner_scroll" @click="open_mark_at"
           @wheel.passive="stop_following" @touchmove.passive="stop_following" @keydown="stop_following" @pointerdown="stop_following"><div ref="markdown_body" class="markdown-body project-markdown-preview" @click="open_markdown_image" v-html="rendered"></div>
           <button v-for="mark in file_marks" :key="mark.id" type="button" class="excerpt-mark" :style="{ left: `${mark.left}px`, top: `${mark.top}px` }" :title="t('注释 {value1}：点击修改批注', { value1: mark.number })" :aria-label="t('修改注释 {value1} 的批注', { value1: mark.number })" @click="open_mark(mark.id)">{{ mark.number }}</button></div>
@@ -2067,9 +2215,10 @@ onBeforeUnmount(() => {
 .file-comment { position: absolute; z-index: 4; max-width: calc(100% - 16px); }
 .file-comment.is-docked { inset: auto 0 0; max-width: none; padding-bottom: calc(var(--keyboard-inset, 0px) + 12px); }
 .file-listen-dock { position: absolute; inset: auto 0 12px; z-index: 3; display: flex; justify-content: center; gap: 8px; pointer-events: none; }
-.project-html-preview { display: block; flex: 1; width: 100%; border: 0; background: white; }
-/* Drawn behind the loading view until it has loaded, so no blank white shows first. */
-.project-html-preview.is-drawing { flex: 0 0 0; height: 0; visibility: hidden; }
+.project-html-loading { position: absolute; inset: 0; pointer-events: none; }
+.project-html-preview { display: block; flex: 1; width: 100%; min-width: 0; border: 0; background: white; }
+/* Keep the rendering viewport at its final size without showing its blank first paint. */
+.project-html-preview.is-drawing { visibility: hidden; }
 .project-html-preview.is-themed-attachment { box-sizing: border-box; padding: 16px 20px; background: var(--ui-bg-elevated); }
 .project-editor-status { display: flex; align-items: center; gap: 16px; flex-shrink: 0; height: 26px; padding: 0 14px; font-size: 11.5px; color: var(--ui-text-muted);
   background: var(--ui-bg-elevated); border-top: 1px solid var(--ui-border); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
@@ -2077,12 +2226,15 @@ onBeforeUnmount(() => {
 
 /* Folded window: stuck to the screen's right edge by default, below the room header, like a mini-program's floating window. */
 /* The corner a swipe can fold the window into; drawn above the window, never taking a touch. */
-.file-fold-corner { position: fixed; right: 0; bottom: 0; z-index: 80; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
-  width: 150px; height: 150px; padding: 34px 0 0 34px; border-top-left-radius: 150px; color: #fff; background: #2a2d35eb; font-size: 12px; pointer-events: none;
-  transform-origin: 100% 100%; animation: file-fold-corner-in .16s ease-out; transition: transform .12s ease, background .12s ease; }
-.file-fold-corner > span:first-child { width: 28px; height: 28px; }
-.file-fold-corner.is-active { transform: scale(1.12); background: #3d414deb; }
-@keyframes file-fold-corner-in { from { transform: scale(.4); opacity: 0; } }
+.file-fold-corner { position: fixed; z-index: 80; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+  padding: 35px max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(32px, env(safe-area-inset-left));
+  border-top-left-radius: 100%; color: light-dark(#505050, #bcbcbc);
+  background: color-mix(in srgb, light-dark(#d0d0d0, #3b3b3b) calc(var(--fold-snap) * 100%), light-dark(#e8e8e8, #242424));
+  font-size: 12px; pointer-events: none; transform-origin: 100% 100%;
+  transform: scale(calc(1 + .14 * var(--fold-snap))); }
+.file-fold-corner > span:first-child { width: 24px; height: 24px; color: light-dark(#262626, #f2f2f2); }
+.file-fold-corner > span:last-child { text-align: center; }
+.file-fold-corner.is-active { color: light-dark(#262626, #f2f2f2); font-weight: 700; }
 .file-float { position: fixed; z-index: 45; display: flex; align-items: center; height: 40px; padding: 0 4px 0 12px; border: 1px solid var(--ui-border-accented);
   border-left: 0; border-radius: 0 999px 999px 0; background: var(--ui-bg-elevated); box-shadow: 0 6px 20px #0006; animation: file-float-in .2s ease-out;
   touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }

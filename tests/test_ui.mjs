@@ -520,18 +520,24 @@ test("reopening a source tab as a multi-file preview keeps its shell and fallbac
   const tab = ref(item);
   const modes = vm.runInNewContext(component.slice(start, end) + "\n({ preview, remote_multi, source })", { computed, tab });
   const render = template => new Function("Vue", compile(template, { prefixIdentifiers: true, isCustomElement: () => true }).code)(vue_runtime);
-  const body_start = component.indexOf('<PreviewLoading v-if="tab?.page?.tree_opening"');
-  const body_end = component.indexOf('<PreviewLoading v-else-if="tab?.loading && !preview"', body_start);
+  const loading_start = component.indexOf("const html_frame_waiting = computed(");
+  const loading_end = component.indexOf("// A project's text file can be edited", loading_start);
+  const page_url = computed(() => tab.value.page.url || "");
+  const loader = vm.runInNewContext(component.slice(loading_start, loading_end) + "\n({ html_loading, html_frame_waiting })",
+    { computed, tab, t, page_url, source: modes.source, preview: modes.preview, format: ref("html"), frame_ready: ref(false) });
+  const body_start = component.indexOf('<PreviewLoading v-if="html_loading"');
+  const body_end = component.indexOf('<MediaViewer v-else-if="media_kind', body_start);
   const body = render(component.slice(body_start, body_end));
   const notices = render(component.match(/<div v-if="tab\?\.edit" class="project-editor-banner[\s\S]*?(?=<div ref="editor_body")/)[0]);
   const view = () => ({ t, tab: tab.value, source: modes.source.value, preview: modes.preview.value, remote_multi: modes.remote_multi.value,
-    page_url: tab.value.page.url || "", preview_frame_url: () => tab.value.page.url, html_frame_loaded() {},
+    page_url: page_url.value, html_loading: loader.html_loading.value, html_frame_waiting: loader.html_frame_waiting.value,
+    preview_frame_url: () => tab.value.page.url, html_frame_loaded() {},
     multi_page_notice: () => "preview unavailable", deploy_preview() {} });
   modes.source.value = true;
   assert.equal(modes.source.value, true);
   tab.value.page = { multi_file: true, tree_opening: true };
   assert.equal(modes.source.value, false);
-  assert.equal(body(view(), []).props.label, t("正在载入页面引用的文件…"));
+  assert.equal(body(view(), []).children.find(node => node.type === "PreviewLoading").props.label, t("正在载入页面引用的文件…"));
   tab.value.page = { multi_file: true, url: "https://preview.test/__codiscuss_shell", tree: true, frame_ready: true };
   const shell = body(view(), []).children.find(node => node.type === "iframe");
   assert.equal(shell.props.src, tab.value.page.url);
@@ -539,6 +545,33 @@ test("reopening a source tab as a multi-file preview keeps its shell and fallbac
   assert.equal(modes.source.value, false);
   assert.equal(modes.remote_multi.value, true);
   assert.match(JSON.stringify(notices(view(), []).children), /preview unavailable/);
+});
+
+test("HTML preview keeps one keyed loading overlay across file, references, and frame stages", () => {
+  const component = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const start = component.indexOf("const html_frame_waiting = computed(");
+  const end = component.indexOf("// A project's text file can be edited", start);
+  const template = component.match(/<PreviewLoading v-if="html_loading"[^>]+\/>/)[0];
+  const render = new Function("Vue", compile(template, { prefixIdentifiers: true, isCustomElement: () => true }).code)(vue_runtime);
+  for (const multi of [true, false]) {
+    const tab = ref({ id: "html", loading: true }), frame_ready = ref(false);
+    const preview = computed(() => tab.value.data), page_url = computed(() => tab.value.page?.url || "");
+    const html_loading = vm.runInNewContext(component.slice(start, end) + "\nhtml_loading",
+      { computed, t, tab, preview, page_url, frame_ready, source: ref(false), format: ref("html"), can_render: ref(true) });
+    const snapshot = () => render({ tab: tab.value, html_loading: html_loading.value }, []);
+    const reading = snapshot();
+    if (multi) tab.value.page = { tree_opening: true };
+    else tab.value.data = { text: "<h1>HTML</h1>" };
+    const references = snapshot();
+    tab.value.page = multi ? { tree: true, url: "https://preview.test/", frame_ready: false } : { text: "<h1>HTML</h1>" };
+    const opening = snapshot();
+    assert.deepEqual([reading, references, opening].map(node => [node.type, node.props.key, node.props.label]),
+      [["PreviewLoading", "html", t("正在读取文件…")], ["PreviewLoading", "html", t("正在载入页面引用的文件…")],
+        ["PreviewLoading", "html", t("正在打开…")]]);
+    if (multi) tab.value.page.frame_ready = true;
+    else frame_ready.value = true;
+    assert.equal(html_loading.value, null);
+  }
 });
 
 test("direct HTML preview preserves the page error and leaves no source-read error", async () => {
@@ -744,6 +777,16 @@ function send_scroll_fixture() {
   };
   return { context, element, save() { view.value = { messages: [{ id: 7, submission_id: "send" }] }; } };
 }
+
+test("waiting and working clocks display whole elapsed seconds", () => {
+  const context = vm.createContext({ t: (template, values) => template.replace(/\{(\w+)\}/g, (_, name) => values[name]) });
+  for (const name of ["format_elapsed", "working_elapsed"]) {
+    const start = discussion_source.indexOf(`function ${name}(`);
+    vm.runInContext(discussion_source.slice(start, discussion_source.indexOf("\n}", start) + 2), context);
+  }
+  assert.equal(context.working_elapsed({ queued: true, created_at: 100.619 }, 101), "已等 0秒");
+  assert.equal(context.working_elapsed({ created_at: 100.619 }, 161), "已用 1分00秒");
+});
 
 test("short send follows the new bottom after its execution mounts", () => {
   const { context, element, save } = send_scroll_fixture();
@@ -1237,13 +1280,13 @@ test("execution placement finds exact and preceding roots without binding to his
   assert.equal(context.root_at_or_before([], 100), undefined);
 });
 
-test("live execution timeline updates at one second intervals only during work", async () => {
+test("live execution timeline updates every 250 ms only during work", async () => {
   const timeline = readFileSync(new URL("../frontend/ExecutionTimeline.vue", import.meta.url), "utf8");
   const start = timeline.indexOf("// Live bars grow");
   const running = ref(false), now = ref(0);
   let tick;
   const context = vm.createContext({ watch, running, now, live_clock: 0, document: { hidden: false }, Date: { now: () => 2000 },
-    setInterval: (callback, ms) => { assert.equal(ms, 1000); tick = callback; return 1; },
+    setInterval: (callback, ms) => { assert.equal(ms, 250); tick = callback; return 1; },
     clearInterval: () => { tick = null; } });
   vm.runInContext(timeline.match(/const LIVE_CLOCK_MS = \d+;/)[0] + timeline.slice(start, timeline.indexOf("/** Drive replay", start)), context);
   assert.equal(tick, null);
@@ -1305,6 +1348,31 @@ function attachment_fixture() {
   context.link_attachment_placeholders = html => html;
   return { context, state, element, posts, uploads, revoked, notified, diagnostics, succeed() { fail = false; }, drop(times) { fail = times; } };
 }
+
+test("smart routing binds history received before the send receipt and holds through an empty snapshot", () => {
+  const timers = [];
+  const context = vm.createContext({
+    state: { room: { id: "test" } }, setTimeout: callback => timers.push(callback), publish_view() {},
+    stable_computed: callback => callback,
+    room: { value: { scheduler_routing: [], free: { requests: [] } } }, view: { value: {} }, all_decisions: { value: [] }
+  });
+  vm.runInContext(source.slice(source.indexOf("const send_queue = [];"), source.indexOf("/** A receipt starts a new generation.")), context);
+  vm.runInContext(discussion_source.slice(discussion_source.indexOf("const routing_messages ="), discussion_source.indexOf("/** The host's own plans")), context);
+  vm.runInContext(`send_queue.push({ id: "submit-1", room_id: "test", preview: { routing: true } });
+    bind_send_history([{ id: 42, submission_id: "submit-1" }], "another-room");
+    if (send_queue[0].preview.saved_id) throw new Error("bound to the wrong room");
+    bind_send_history([{ id: 42, submission_id: "submit-1" }], "test");
+    view.value.routing_previews = [...routing_previews.values()].map(entry => entry.message_id);`, context);
+  assert.equal(vm.runInContext("send_queue[0].preview.saved_id", context), 42);
+  assert.equal(vm.runInContext("routing_messages().has(42)", context), true);
+  context.room.value.free.requests = [{ purpose: "route", message_id: 42, status: "delivering" }];
+  assert.equal(vm.runInContext("routing_messages().has(42)", context), true);
+  context.all_decisions.value = [{ after_message_id: 42 }];
+  assert.equal(vm.runInContext("routing_messages().has(42)", context), false);
+  assert.equal(timers.length, 1);
+  timers[0]();
+  assert.equal(vm.runInContext("routing_previews.size", context), 0);
+});
 
 test("browser diagnostics link an optimistic send to its receipt without capturing message text", async () => {
   const fixture = attachment_fixture();
@@ -2529,10 +2597,15 @@ test('a relayed upload resends only lost parts, and a try after a failure carrie
   const first = Uint8Array.from({ length: 5 * 128 * 1024 + 10 }, (_, offset) => offset % 251);
   lose = (payload) => payload.index === 1 && sent.filter((index) => index === 1).length === 1;
   const shares = [];
-  const done = await context.relay_upload('/api/rooms/r/attachments?submission_id=a', first, (share) => shares.push(share));
+  const done = await context.relay_upload('/api/rooms/r/attachments?submission_id=a', first, (share, pending, bytes) => shares.push({ share, pending, bytes }));
   assert.equal(peak, 4, "four transfers overlap and queued parts wait for a slot");
   assert.deepEqual([...sent].sort(), [0, 1, 1, 2, 3, 4, 5]);
-  assert.deepEqual(shares, [0, 1/6, 2/6, 3/6, 4/6, 5/6, 1], 'progress counts the parts the computer confirmed');
+  const part = 128 * 1024;
+  assert.deepEqual([...new Set(shares.map(item => item.bytes))], [0, part, 2 * part, 3 * part, 4 * part, 5 * part, first.length],
+    'progress counts confirmed bytes including the short final part');
+  assert.ok(shares.some(item => item.bytes === 0 && item.pending === 4 * part), 'four actual parts are reported in flight');
+  assert.equal(shares.at(-1).share, 1);
+  assert.equal(shares.at(-1).pending, 0);
   assert.ok(whole(done.attachment.id).equals(Buffer.from(first)));
 
   // A part that keeps getting lost fails the try; the next try of the same file sends only what the computer lacks.
@@ -4466,8 +4539,11 @@ test("relayed reads are asked again after a lost answer, writes never; a dropped
 
 test("relayed room files are read two at a time, a file the user opens at once, and each only once", async () => {
   const f = update_fixture(), started = [], finish = new Map();
-  f.context.URL = class extends URL { static createObjectURL(blob) { return `blob:${blob}`; } };
-  f.context.relay_room_bytes = (path, { parallel }) => { started.push(`${path}:${parallel}`); return new Promise((resolve) => finish.set(path, () => resolve(path))); };
+  f.context.URL = class extends URL { static createObjectURL(blob) { return `blob:${blob.path}`; } };
+  f.context.relay_room_bytes = (path, { parallel }) => {
+    started.push(`${path}:${parallel}`);
+    return new Promise(resolve => finish.set(path, () => resolve(Object.assign(new Blob([path]), { path }))));
+  };
   const reads = ["a", "b", "c", "d"].map((name) => f.context.relay_file_url(`/files/${name}`));
   assert.equal(started.join(), "/files/a:1,/files/b:1", "a room full of images does not read them all at once");
   const opened = f.context.relay_file_url("/files/opened", { urgent: true });
@@ -5397,7 +5473,7 @@ test("the file preview download uses the displayed address and never opens it wh
 });
 
 test("preview loading keeps one skeleton and uses an inline icon for cloud mode", () => {
-  const source = readFileSync(new URL("../frontend/PreviewLoading.vue", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../frontend/loading/PreviewLoading.vue", import.meta.url), "utf8");
   const template = source.split("<template>")[1].split("</template>")[0];
   const render = new Function("Vue", compile(template, { prefixIdentifiers: true }).code)({ ...vue_runtime, renderSlot: () => null });
   const props = { compact: false, progress: 0, label: "waiting", $slots: {} };
@@ -5648,7 +5724,7 @@ test("a slow image switches the thumbnail capsule in place and hides the old ima
   for (const thumbnail of ["", "https://site.example/thumb"]) {
     const compact = Boolean(thumbnail);
     open(files, 0, () => external_address, () => thumbnail, external_cloud);
-    assert.ok(hint());
+    assert.equal(hint(), undefined, "viewer does not arm a fixed fallback");
     if (compact) viewer.finish();
     await Promise.resolve();
     assert.equal(hint(), undefined, "a cloud address cancels the fallback before the original loads");
@@ -5673,7 +5749,7 @@ test("a slow image switches the thumbnail capsule in place and hides the old ima
   for (const thumbnail of ["", "https://site.example/thumb"]) {
     const { promise, resolve } = Promise.withResolvers();
     open(files, 0, (_file, { on_cloud }) => {
-      assert.ok(hint(), "the fallback was scheduled before the source reported cloud");
+      assert.equal(hint(), undefined, "only the network reader decides if it should switch");
       on_cloud();
       assert.equal(hint(), undefined);
       assert.equal(rendered.props.cloud, true, "cloud state is rendered synchronously, before the copy resolves");
@@ -5690,8 +5766,12 @@ test("a slow image switches the thumbnail capsule in place and hides the old ima
     viewer.options.hidden();
   }
 
-  let original_signal;
-  open(files, 0, (_file, { signal }) => { original_signal = signal; return "https://site.example/original"; }, () => "https://site.example/thumb", cloud);
+  let report_cloud;
+  const { promise: original, resolve: resolve_original } = Promise.withResolvers();
+  open(files, 0, (_file, { on_cloud, on_cloud_transfer }) => {
+    report_cloud = () => { on_cloud(); on_cloud_transfer(() => {}); };
+    return original;
+  }, () => "https://site.example/thumb", cloud);
   viewer.finish();
   await Promise.resolve();
   assert.equal(viewer.image.src, "https://site.example/thumb");
@@ -5699,17 +5779,15 @@ test("a slow image switches the thumbnail capsule in place and hides the old ima
   assert.equal(rendered.props.class, "viewer-original-status");
   assert.equal(rendered.props.label, "正在加载原图…");
   assert.equal(rendered.props.cloud, false);
-  const first_preload = preloads.at(-1);
-  assert.equal(first_preload.src, "https://site.example/original");
   assert.equal(cloud_reads, 0);
-  hint().fn();
-  assert.equal(original_signal.aborted, true);
-  await Promise.resolve();
-  assert.equal(first_preload.src, "");
+  report_cloud();
+  assert.equal(rendered.props.cloud, true);
+  resolve_original("https://cloud.example/switched");
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(viewer.image.src, "https://site.example/thumb");
   const replacement = preloads.at(-1);
   assert.equal(replacement.src, "https://cloud.example/switched");
-  assert.equal(cloud_reads, 1);
+  assert.equal(cloud_reads, 0, "viewer does not start a second cloud copy");
   assert.equal(rendered.props.class, "viewer-original-status");
   assert.equal(rendered.props.label, "正在通过云盘加速加载原图…");
   assert.equal(rendered.props.cloud, true);
@@ -5766,44 +5844,43 @@ test("a slow image switches the thumbnail capsule in place and hides the old ima
   viewer.options.hidden();
 });
 
-test("file preview waits for the renderer and switches once, never during a silent refresh", async () => {
+test("native file preview hints without interrupting its renderer or a silent refresh", async () => {
   const component = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
   const items = reactive([{ id: "first", attachment: {}, request: 1, loading: true }, { id: "second", attachment: {}, request: 1, loading: true }]);
   const active_id = ref("first"), preview_visible = ref(true), office_kind = ref("pdf");
   const tab = computed(() => items.find(item => item.id === active_id.value));
   let timer;
-  const calls = [], notices = [];
+  const notices = [];
   const start = component.indexOf("const pending_cloud_hint =");
   const end = component.indexOf("function load_tab_via_cloud()", start);
   vm.runInNewContext(component.slice(start, end), {
     tab, active_id, preview_visible, office_kind, ref, computed, watch, source: ref(false), media_kind: ref(""), format: ref("text"),
-    can_cloud_load_tab: ref(true), t, bridge: { cloud_load_hint_ms: 5000, notify: (...args) => notices.push(args) },
-    load: (item, { via_cloud }) => {
-      calls.push([item.id, via_cloud]);
-      Object.assign(item, { request: item.request + 1, loaded_via_cloud: true, loading: false, preview_status: "loading" });
-    },
-    setTimeout: (fn, ms) => { assert.equal(ms, 5000); timer = fn; return fn; },
-    clearTimeout: fn => { if (timer === fn) timer = null; },
+    can_cloud_load_tab: ref(true),
+    bridge: { attachment_first_hint: (_file, ready, { kind }) => {
+      timer = () => { if (!ready()) notices.push(kind); };
+      return () => { timer = null; };
+    } },
   });
-  const first_timer = timer;
-  Object.assign(items[0], { media: { url: "/pdf" }, loading: false, preview_status: "loading" });
-  assert.equal(timer, first_timer, "the original five seconds include rendering");
+  assert.equal(timer, undefined, "do not time the address lookup");
+  Object.assign(items[0], { media: { range: {} }, loading: false, preview_status: "loading" });
+  assert.ok(timer, "start when the range reader reaches the renderer");
   items[0].preview_status = "ready";
   assert.equal(timer, null);
   Object.assign(items[0], { data: {}, refreshing_preview: true, loading: true });
   assert.equal(timer, null);
   active_id.value = "second";
+  Object.assign(items[1], { media: { url: "/pdf" }, loading: false, preview_status: "loading" });
   assert.ok(timer);
   preview_visible.value = false;
   assert.equal(timer, null);
   preview_visible.value = true;
-  await timer();
-  assert.deepEqual(calls, [["second", true]]);
-  assert.equal(timer, null);
-  assert.equal(notices.length, 0, "a cloud address is not a successfully rendered document");
+  timer();
+  assert.deepEqual(notices, ["pdf"]);
+  assert.equal(items[1].request, 1, "the renderer keeps loading its original request");
   items[1].preview_status = "ready";
   await nextTick();
-  assert.equal(notices.length, 0, "finishing the preview does not emit an after-the-fact notice");
+  assert.equal(timer, null);
+  assert.equal(notices.length, 1, "finishing the preview does not emit a second notice");
 });
 
 test("switching or collapsing attachment tabs aborts original reads and refreshes their cancelled ranges", () => {

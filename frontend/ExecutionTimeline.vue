@@ -33,7 +33,7 @@ const FULL_REFRESH_MS = 60_000;
 const CLOCK_MS = 100;
 // Running bars grow this often: each tick recomputes and redraws every row, and at a frame each the page lagged
 // (2026-11-21); a bar on an axis of minutes moves well under a pixel in this time.
-const LIVE_CLOCK_MS = 1000;
+const LIVE_CLOCK_MS = 250;
 const SMOOTH_ROWS = 60;
 // A row that appears while watching slides in for this long.
 const ENTER_MS = 640;
@@ -630,7 +630,7 @@ function toggle_follow() {
 }
 watch(axis, () => { if (replaying.value && follow.value) sync_follow(0); });
 
-// Live bars grow on the once-a-second clock. Only an actual replay needs a display-rate callback.
+// Live bars grow at 4 Hz. Only an actual replay needs a display-rate callback.
 watch(running, (live) => {
   clearInterval(live_clock);
   if (!live) return;

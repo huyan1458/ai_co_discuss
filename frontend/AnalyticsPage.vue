@@ -2136,6 +2136,7 @@ async function copy_share_card() {
 .analytics-live-error { color: var(--ui-error); }
 .analytics-live-icon.is-error { color: var(--ui-error); }
 .analytics-live-icon.is-done { color: var(--ui-success); }
+@media (prefers-reduced-motion: reduce) { .analytics-live-dot.is-running, .analytics-live-dot.is-running::after { animation: none; } }
 .analytics-live-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 18px; border: 0; background: none; text-align: left; cursor: pointer; }
 .analytics-live-row:hover { background: color-mix(in srgb, var(--ui-text) 4%, transparent); }
 .analytics-live-icon { width: 16px; height: 16px; color: var(--ui-text-muted); }

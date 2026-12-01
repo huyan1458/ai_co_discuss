@@ -1,5 +1,5 @@
 <script setup>
-import { t } from './i18n.js';
+import { t } from '../i18n.js';
 /**
  * What the file preview shows while a file is read or rendered: a page-shaped placeholder with a soft shimmer, so the
  * window appears at once and the wait reads as progress. `progress` (0–1) adds a bar when the share read is known.

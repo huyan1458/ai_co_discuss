@@ -2,13 +2,24 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.65 (2026-12-01 08:41)
+
+- Changed: The composer's "Text / Image generation / Video generation" switcher now stays tucked on the side (expanding on hover on desktop, or via a side handle on phones), freeing bottom-bar space.
+- Changed: On phones, file preview supports swiping right from the left edge to close and dragging freely to the bottom-right corner with "Release to minimize" (preserving open files and scroll position); image preview backdrop blur is softer.
+- Changed: The new-room template picker moves into the header bar, combining switching, setting default, updating, and "Save as new template…" in one popover to free form height.
+- Changed: On phones, quota rings move left of voice playback and the quota popover centers at full width; exhausted `0%` bars now use an empty track with red text for clear contrast.
+- Fixed: Reduced layout flicker after sending messages, restored pulse and wave activity animations alongside unified loading visuals, and fixed shaking webpage preview loaders and extra transcript whitespace.
+
 ## 0.5.64 (2026-12-01 04:26)
 
-- New: The message box switches between "Text", "Image generation", and "Video generation" with "Media options" (supporting reference images, masks, and task resume), plus "Codex subscription image generation".
-- New: Editing and rewinding an older message adds "Also restore files changed by the rewound runs" to revert checkpointed project files untouched by later edits.
-- New: Viewing file diffs on an execution card lets you click or drag line numbers to add diff comments to the message box and optionally mention that member.
-- New: Opening images from the Files tab, answer cards, ZIP archives, or cloud space lets you browse sibling images in place (or swipe on phones).
-- Changed: Account quotas now show remaining capacity with a draggable "Display line" to pick accounts shown below the message box; Analytics "Share image" adds an all-time summary card and delivery totals.
+- New: The message box switches between "Text", "Image generation", and "Video generation" with "Media options" (supporting reference images, masks, and task resume); image generation supports both "API image generation" and "Codex subscription image generation".
+- New: Editing and rewinding an older message adds "Also restore files changed by the rewound runs" to revert checkpointed project files untouched by later edits, reporting restored and skipped files.
+- New: Viewing file diffs on an execution card lets you click or drag line numbers to add comments to the message box, optionally mention that member, and restore comments when withdrawing a message.
+- New: Opening images from the Files tab, answer cards, ZIP archives, or cloud space lets you smoothly browse sibling images in place; also fixes desktop message images with thumbnails opening too small.
+- New: Attachments add "Download via cloud drive"; slow loading of unthumbnailed originals (such as GIFs) on other devices now auto-switches to cloud acceleration with progress, and the viewer reuses the same transfer.
+- Changed: Account quotas now show remaining capacity with a draggable "Display line" to choose accounts shown under the message box; members using Fast or Ultrafast show a speed badge, and "Share image" under all-time analytics downloads a full summary card.
+- Changed: Local file links in messages now open in the in-app preview; model pickers sort naturally by name with live search; "Display time zone" trims to 39 common cities (including Beijing/Shanghai), and "Local room preferences" moves to its own collapsed section.
+- Fixed: Faster directory and page loading with unified loading animations; fixes text jitter while scrolling, overlapping detail popovers, inaccurate hints when @-mentioning the host, and missing status lights for exhausted rounds or failed handovers.
 
 ## 0.5.63 (2026-11-30 21:40)
 

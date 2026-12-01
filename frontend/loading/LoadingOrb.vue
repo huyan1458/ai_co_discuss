@@ -1,7 +1,7 @@
 <script setup>
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { t } from "./i18n.js";
-import { mount_loading_orb } from "./loading-orb-engine.js";
+import { t } from "../i18n.js";
+import { mount_loading_orb } from "./orb-engine.js";
 
 const props = defineProps({
   state: { type: String, default: "working" },

@@ -38,7 +38,6 @@
 html[data-theme^="channel"] body { margin: 0; font: 14px/1.5 var(--font-sans); color: var(--ui-text); -webkit-font-smoothing: antialiased; }
 html[data-theme^="channel"] button { cursor: pointer; }
 html[data-theme^="channel"] button:disabled { cursor: not-allowed; }
-html[data-theme^="channel"] .animate-spin { animation-duration: 1s; }
 /* Focus uses neutral control edges; selection is conveyed by fill, text and checkmarks. */
 html[data-theme^="channel"] :focus {
   outline: none !important;
@@ -191,6 +190,9 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 /* Pinned to the row's right edge so swapping time ↔ actions on hover does not move it. */
 /* A room at work shows the dot in its time's place: the name keeps its width and the actions stay lined up across rows,
    and "just now" says nothing a working room's dot does not. */
+/* Breathing (with its glow) lays over any lamp colour: each dot draws in its `--lamp`, so the glow follows it. */
+@keyframes channel-room-breathe { 50% { opacity: .35; } }
+@keyframes channel-room-halo { 50% { opacity: 0; } }
 /* A room's state is a dot after its time, in a slot every row keeps (empty when nothing to show), so times line up
    and the dot never pushes the time aside (user #16181). Only what asks for the user is coloured. */
 .channel-room-attention { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -201,8 +203,12 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-room-attention[data-attention="failed"] .channel-room-dot { --lamp: var(--status-error); }
 .channel-room-attention[data-attention="quota"] .channel-room-dot { background: none; box-shadow: inset 0 0 0 1.5px var(--status-idle); }
 .channel-room-attention[data-running]:not([data-attention="quota"]) .channel-room-dot,
-.is-primary > .pb-dot, .is-primary .pb-status-line .pb-dot, .analytics-live-dot.is-running {
-  box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent);
+.is-primary > .pb-dot, .is-primary .pb-status-line .pb-dot, .analytics-live-dot.is-running { position: relative; animation: channel-room-breathe 2s ease-in-out infinite; }
+/* The glow is rasterized once; only the opacity of the dot and its glow changes. */
+.channel-room-attention[data-running]:not([data-attention="quota"]) .channel-room-dot::after,
+.is-primary > .pb-dot::after, .is-primary .pb-status-line .pb-dot::after, .analytics-live-dot.is-running::after {
+  position: absolute; inset: 0; border-radius: inherit; pointer-events: none; content: "";
+  box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-halo 2s ease-in-out infinite;
 }
 .channel-room-select[data-waiting] .channel-room-name > span:not([class*="icon"]) { color: var(--ui-text-highlighted); -webkit-text-stroke: .2px currentColor; }
 .channel-room-select > span:not([class*="icon"]) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
@@ -304,7 +310,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
    scroll frame (measured ~14x more frame time on long rooms), so a fixed gradient over the same grid cell draws the fade. */
 /* The composer floats over the transcript's lower edge: the transcript runs under it, padded by the composer's height,
    and only the strip below the composer fades out, so cards scroll on right up to the composer's top edge. */
-.channel-conversation .channel-transcript { grid-row: 2 / 4; padding-bottom: calc(var(--channel-composer-height, 0px) + 28px + var(--visual-tail-space, 0px)); }
+.channel-conversation .channel-transcript { grid-row: 2 / 4; padding-bottom: calc(var(--channel-composer-height, 0px) + var(--visual-tail-space, 0px)); }
 .channel-debug { position: fixed; inset: 0 0 auto auto; z-index: 9999; width: min(38rem, 100%); padding: 4px 8px;
   background: rgba(0, 0, 0, .88); color: #e3f5e8; font: 11px/1.4 ui-monospace, monospace; }
 .channel-debug button { padding: 4px 6px; border: 1px solid currentColor; border-radius: 4px; cursor: pointer; }
@@ -368,6 +374,9 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .share-dialog-file-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; color: var(--ui-text-muted); font-size: 12px; }
 .share-dialog-file-meta button { color: var(--ui-primary); cursor: pointer; }
 .viewer-container.viewer-fixed { pointer-events: auto; }
+.viewer-fixed.viewer-backdrop { background-color: rgb(8 10 14 / 76%); -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); }
+:root:not([data-effects="reduced"]) body.viewer-open .project-editor { filter: blur(12px); }
+:root[data-effects="reduced"] .viewer-fixed.viewer-backdrop { background-color: rgb(8 10 14); }
 .channel-inline-html > iframe.is-waiting { visibility: hidden; }
 .channel-inline-html > .channel-inline-html-loading { position: absolute; inset: 0; }
 .channel-visual-slot, .channel-message-visual { display: block; min-width: 0; }
@@ -429,7 +438,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-answer .markdown-body tr:where(:not(.markdown-folded-row)) > :is(th, td) { padding-block: 7px; padding-block: round(nearest, .45em, 1px); line-height: 24px; line-height: round(nearest, calc(1em * var(--channel-body-leading)), 1px); }
 .channel-answer .markdown-body th { background: #ffffff03; }
 .channel-header { display: flex; align-items: center; gap: 10px; padding: 0 20px; height: 56px; flex-shrink: 0; border-bottom: 1px solid var(--channel-topbar-divider); }
-.channel-title-icon { display: grid; place-items: center; color: #89909c; font-size: 24px; flex-shrink: 0; }
+.channel-title-icon { display: grid; place-items: center; width: 24px; height: 24px; overflow: visible; color: #89909c; font-size: 24px; flex-shrink: 0; }
 .channel-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .channel-title > :not(.channel-title-copy) { flex-shrink: 0; }
 .channel-title-copy { display: grid; gap: 1px; min-width: 0; }
@@ -719,7 +728,9 @@ html[data-theme^="channel"] .moss-join-modal { top: min(12dvh, 96px) !important;
 .channel-map-track { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 100%; flex: none; }
 .channel-map-round { position: relative; display: grid; grid-template-columns: 38px minmax(0, 1fr); grid-template-rows: repeat(var(--round-message-count), var(--nav-entry-height)); width: 100%; flex: none; }
 .channel-map-round + .channel-map-round::before { content: ''; position: absolute; top: -3px; left: 20px; width: 28px; border-top: 1px dashed #b5bbc52e; pointer-events: none; }
-.channel-working-jump .channel-jump-tick { box-shadow: 0 0 5px var(--status-running); }
+.channel-working-jump .channel-jump-tick { animation: channel-working-tick 1.4s ease-in-out infinite; }
+@keyframes channel-working-tick { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+html[data-motion="off"] .channel-working-jump .channel-jump-tick { opacity: .6; }
 .channel-round-range { position: relative; grid-column: 1; grid-row: 1 / -1; padding: 0; border-radius: 2px; }
 .channel-round-number { position: absolute; top: calc(50% - 6px); top: round(nearest, calc(50% - 6px), 1px); right: 12px; color: #9299a5; font-size: 11px; line-height: 12px; font-variant-numeric: tabular-nums; }
 .channel-message-jump { grid-column: 2; display: flex; align-items: center; justify-content: flex-start; width: 100%; height: var(--nav-entry-height); min-height: var(--nav-entry-height); padding: 0 0 0 4px; border-radius: 2px; }
@@ -862,7 +873,9 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-retried-note > [class*="icon"] { width: 13px; height: 13px; }
 /* Stopped, voided or skipped work: the ordinary card with a stop badge; the reason sits behind a left rule. */
 .channel-message-text.channel-stop-reason { display: flex; align-items: center; gap: 8px; margin: 0; padding: 1px 0 1px 12px; border-left: 2px solid var(--ui-border-accented, #ffffff24); color: var(--ui-text-muted); font-size: calc(14px * var(--card-text-scale, 1)); line-height: var(--channel-reason-line); }
-.channel-stop-note { font-size: 14px; color: #b3bdcc; }
+.channel-stop-state-button { display: inline-flex; align-items: center; gap: 3px; cursor: pointer; }
+.channel-stop-state-button [class*="icon"] { width: 12px; height: 12px; }
+.channel-stop-state-detail { max-width: min(300px, 85vw); margin: 0; padding: 10px 12px; font-size: 13px; line-height: 1.5; }
 .channel-late-answer { white-space: pre-wrap; font-size: 14px; color: #b3bdcc; }
 .channel-failure-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 16px; }
 .channel-failure-error { margin: 0; color: var(--ui-error); font-size: 13px; overflow-wrap: anywhere; }
@@ -919,11 +932,18 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 /* The sending card reads like the saved one it becomes; only its status word is quieter. */
 .channel-sending-status { color: #929aa7; }
 .channel-empty { flex: 1; min-height: 230px; width: 100%; max-width: var(--channel-reading-width); margin-inline: auto; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; padding: 32px; }
-.channel-empty > [class*="icon"] { font-size: 32px; color: #9aa4bc; margin-bottom: 14px; }
+.channel-empty > [class*="icon"], .channel-empty > .channel-empty-orb { font-size: 32px; color: #9aa4bc; margin-bottom: 14px; }
+.channel-empty > .channel-empty-orb { width: 32px; height: 32px; flex: none; }
+.channel-empty-orb > canvas { max-width: 100%; max-height: 100%; }
 .channel-empty h2 { color: #f1f3f7; font-size: 23px; line-height: 35px; font-weight: 650; }
 .channel-empty p { color: #a9b1c0; font-size: 14px; margin: 9px 0 22px; }
-/* MOSS at work wears a static green dot behind the transparent picture (#15610). */
-.moss-avatar.is-running { background: radial-gradient(circle at 88% 88%, #22c55e 0 18%, transparent 20%); }
+/* MOSS at work breathes; reduced motion or effects uses a green corner dot instead (#15610). */
+.moss-avatar.is-running { animation: moss-breathe 2s ease-in-out infinite; }
+@keyframes moss-breathe { 50% { opacity: .5; transform: scale(.92); } }
+@media (prefers-reduced-motion: reduce) {
+  .moss-avatar.is-running { animation: none; background: radial-gradient(circle at 88% 88%, #22c55e 0 18%, transparent 20%); }
+}
+:root[data-effects="reduced"] .moss-avatar.is-running { animation: none; background: radial-gradient(circle at 88% 88%, #22c55e 0 18%, transparent 20%); }
 /* MOSS greets from the middle of its page, as Claude's welcome does; the composer stays where it always is. */
 .channel-empty.is-moss { align-items: center; text-align: center; }
 .channel-empty.is-moss > img { width: 64px; height: 64px; margin-bottom: 12px; object-fit: contain; }
@@ -931,7 +951,8 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 /* A phone shows the empty state as a short note right under the topic card, not a large heading floating mid-screen. */
 @media (max-width: 700px) {
   .channel-empty { flex: none; min-height: 0; justify-content: flex-start; padding: 20px 16px 16px; }
-  .channel-empty > [class*="icon"] { font-size: 22px; margin-bottom: 8px; }
+  .channel-empty > [class*="icon"], .channel-empty > .channel-empty-orb { font-size: 22px; margin-bottom: 8px; }
+  .channel-empty > .channel-empty-orb { width: 22px; height: 22px; }
   .channel-empty h2 { font-size: 18px; line-height: 27px; }
   .channel-empty p { font-size: 13px; line-height: 21px; margin: 6px 0 12px; }
 }
@@ -1069,7 +1090,8 @@ html[data-theme^="channel"] .channel-round-button:active:not(:disabled) { transf
 /* Narrower than the full layout (a tablet, a small window), the hint and three accounts no longer fit on one line and the
    hint was cut short (#16935): there the accounts move into the box as the phone's ring button, and the hint keeps the line. */
 @media (max-width: 1100px) {
-  .channel-quota-ring { display: inline-flex; max-width: 100%; min-width: 0; }
+  .channel-quota-ring:has(button) { display: inline-flex; max-width: 100%; min-width: 0; margin-left: auto; }
+  .channel-quota-ring:has(button) ~ :is(.channel-voice-button, .channel-round-button) { margin-left: 0; }
   .channel-composer-note .channel-composer-quota { display: none; }
 }
 .channel-draft-length .is-near-limit { color: #f0b232; }
@@ -1522,8 +1544,6 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-composer-dock { grid-column: 1 / -1; }
   .channel-filter-summary { padding: 6px 16px; font-size: 11px; }
   .channel-transcript { padding-top: 2px; }
-  /* Phone: the last card's own margin is the gap above the composer; the desktop's extra 28px read as a blank band (#16825). */
-  .channel-conversation .channel-transcript { padding-bottom: calc(var(--channel-composer-height, 0px) + var(--visual-tail-space, 0px)); }
   .channel-date-divider { padding: 12px 16px; }
   .channel-message { margin: 0 8px 14px !important; padding: 14px 15px 16px !important; }
   .channel-locate.is-outside { margin-inline: 8px; }
@@ -1579,7 +1599,6 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-composer-footer { padding: 0 6px 5px !important; gap: 3px !important; }
   .channel-share-composer.is-group-window .channel-composer-footer { padding: 0 6px 5px !important; }
   .channel-composer-note { display: none; }
-  .channel-quota-ring { display: inline-flex; }
   html[data-theme^="channel"] .content-page { padding: 24px 18px; }
 }
 @media (hover: none), (pointer: coarse) {
@@ -1642,7 +1661,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-current-focus > span, .channel-reading-setting h3, .channel-setting-row h3, .channel-editor,
   .info-section p, .topic-brief p, .turn-question, .message-prose, .access-address code { color: var(--ui-text); }
   /* Failure, stop and late notes stay secondary to the answers around them, as in the dark theme. */
-  :is(.channel-failure-reason, .channel-stop-reason, .channel-stop-note, .channel-late-answer) { color: var(--ui-text-muted); }
+  :is(.channel-failure-reason, .channel-stop-reason, .channel-late-answer) { color: var(--ui-text-muted); }
   .channel-brand-text > span, .channel-directory-heading,
   .channel-room-row,
   .channel-connection, .channel-room-grip,
@@ -1941,7 +1960,12 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 .channel-schedule-card { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -6px 16px 20px; padding: 8px 14px; border: 1px dashed color-mix(in srgb, var(--channel-accent) 45%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--channel-accent) 6%, transparent); color: var(--ui-text-toned); font-size: 12px; line-height: 18px; }
 .channel-schedule-card small { margin-left: 8px; color: var(--ui-text-dimmed); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .channel-schedule-icon { flex-shrink: 0; width: 13px; height: 13px; color: var(--channel-accent); }
+.channel-schedule-icon.loading-orb { overflow: visible; }
 .channel-schedule-text { flex: 1; min-width: 0; }
+.channel-routing-slot { min-height: 40px; }
+.channel-routing-slot .channel-schedule-text { display: flex; align-items: center; }
+.channel-routing-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.channel-routing-stats { flex: none; white-space: nowrap; }
 .channel-schedule-toggle { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--ui-text-dimmed); cursor: pointer; }
 .channel-schedule-correction { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -14px 16px 20px; padding: 8px 14px; border: 1px dashed var(--ui-border); border-radius: 8px; font-size: 12px; color: var(--ui-text-muted); }
 .channel-schedule-correction label { display: inline-flex; align-items: center; gap: 6px; }
@@ -2044,6 +2068,12 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   /* On a phone the figures (置信度, 耗时) start their own line under the decision instead of wrapping mid-phrase. */
   .channel-schedule-text > small:first-of-type { margin-left: 0; }
   .channel-schedule-text > small:first-of-type::before { content: "\A"; white-space: pre; }
+  .channel-routing-slot { min-height: 54px; }
+  .channel-routing-slot .channel-schedule-text { display: block; min-height: 36px; }
+  .channel-routing-slot.is-analysing .channel-schedule-text { display: flex; }
+  .channel-routing-label { display: block; }
+  .channel-routing-stats { display: flex; align-items: center; height: 18px; }
+  .channel-routing-stats > small:first-child { margin-left: 0; }
   .channel-schedule-correction { margin: -10px 8px 14px; }
 }
 @media (max-width: 767px) {
@@ -2079,12 +2109,14 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 .channel-working-strip .channel-avatar { flex-shrink: 0; width: var(--working-avatar); height: var(--working-avatar); font-size: 9px; }
 /* The head is the answered card's byline (user 2026-11-20, #6140): same name size, plain tags, time, and the elapsed
    time at the right end. It keeps the strip's tight spacing, and its gap matches the status line's indent below. */
-.channel-working-head > .channel-message-byline { flex: 1; min-width: 0; margin-bottom: 0; column-gap: 8px; }
+.channel-working-head > .channel-message-byline { flex: 1; min-width: 0; margin-bottom: 0; column-gap: 8px; flex-wrap: nowrap; }
+.channel-working-head .channel-message-meta { flex-wrap: nowrap; overflow: hidden; }
+.channel-working-head .channel-message-author { flex: none; flex-wrap: nowrap; }
+.channel-working-head .channel-message-model { flex: 1 1 auto; overflow: hidden; }
 @media (min-width: 701px) { .channel-working-head > .channel-message-byline { padding-right: 0; } }
 .channel-working-main { display: flex; align-items: center; gap: 8px; min-height: 24px; margin-top: 4px; padding-left: calc(var(--working-avatar) + 8px); }
+@media (pointer: coarse) { .channel-working-main { min-height: 28px; } }
 .channel-working-status { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--ui-text-highlighted); font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
-/* Concurrent working cards must settle between progress updates. Keep the text's one-shot output highlight. */
-.channel-conversation .working-text :is(.working-chars span, .working-dots i) { animation: none !important; opacity: 1; }
 .channel-working-strip .channel-working-actions { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; }
 .channel-working-tools { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: 4px 0 0; padding: 0 34px 0 calc(var(--working-avatar) + 8px); color: var(--ui-text-dimmed); font-size: 12px; line-height: 20px; list-style: none; font-variant-numeric: tabular-nums; }
 .channel-working-tools li { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
@@ -2259,6 +2291,7 @@ button.file-ref-chip:hover { border-color: color-mix(in srgb, var(--ui-primary) 
 /* A message's request status: one line in the card's header, however many members it went to. */
 .channel-request-status { display: inline-flex; align-items: center; gap: 3px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .channel-request-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.channel-message-facts:has(> .channel-request-status) { flex-wrap: nowrap; }
 .channel-request-status.is-link { cursor: pointer; }
 .channel-request-status.is-link:hover { color: var(--ui-text-highlighted) !important; }
 .channel-request-status > [class*="icon"] { flex-shrink: 0; width: 12px; height: 12px; }

@@ -13,7 +13,8 @@ import { http_result } from './network_log.mjs';
 import { adapter_profile } from './adapters/profiles.mjs';
 import { atomic_json } from './files.mjs';
 import { saved_api_keys } from './discussion_api.mjs';
-import { launch_projects, launch_settings } from './discussion_launch.mjs';
+import { launch_projects, launch_settings, paired_media_payload } from './discussion_launch.mjs';
+import { service_home } from './discussion_service.mjs';
 import { claim_relayed_command } from './remote_policy.mjs';
 import { audit, DEVICE_ACTIONS, device_command, open_signed_request, signed_device_list } from './device_auth.mjs';
 import { answer_external, external_entries, is_external_request } from './external_gateway.mjs';
@@ -274,12 +275,43 @@ export function relayed_command(site, action, payload) {
   }
   // A path names a folder on the computer itself; another device sends the files it opened.
   if (action === 'workflows' && payload.folder) throw new Error('其他设备请选择 zip 或文件夹导入工作流');
-  return { command: action === 'launch' ? 'start' : action, input, browser: action === 'launch' };
+  const member_credential = MEDIA_ROOM_COMMANDS.includes(action) && ('access_file' in payload || '_moss_owner' in payload);
+  return { command: action === 'launch' ? 'start' : action, input, browser: action === 'launch',
+    ...(member_credential ? { member_credential: true } : {}) };
+}
+
+function refuse_media_owner() {
+  const template = '媒体生成须使用房间控制凭据';
+  return { status: 403, body: { code: 'media_owner_required', error: template, error_text: { template, params: {} } } };
+}
+
+/** Keep the stable media refusal after a decrypted request fails pairing verification. */
+export async function open_relay_request(home, id, sealed, machine_id) {
+  try { return await open_signed_request(home, id, sealed, machine_id); }
+  catch (error) {
+    let request;
+    try { request = JSON.parse(sealed?.body); } catch { throw error; }
+    const { action, payload } = request || {};
+    if (MEDIA_ROOM_COMMANDS.includes(action) || (action === 'room-api' && payload?.method === 'POST'
+        && /^\/api\/rooms\/[^/]+\/messages$/.test(payload.path || '') && payload.body?.no_wake === true)) {
+      error.media_refusal = refuse_media_owner();
+      if (error.need) error.media_refusal.body.need = error.need;
+    }
+    throw error;
+  }
 }
 
 /** Run the local entrypoint as the local website does, under the limits for other devices, and answer in its HTTP shape. */
-export function run_launch_command({ command, input, browser, device }) {
+export function run_launch_command({ command, input, browser, device, member_credential }) {
   return new Promise(resolve => {
+    const media = MEDIA_ROOM_COMMANDS.includes(command);
+    if (media && (member_credential || process.env.DISCUSS_ACCESS_FILE)) return resolve(refuse_media_owner());
+    if (media && !device && (input?.token === '' || input?.token === undefined)) return resolve(refuse_media_owner());
+    if (media && device && input) {
+      try { input = paired_media_payload(service_home(), input); }
+      catch { return resolve(refuse_media_owner()); }
+      if (!input) return resolve(refuse_media_owner());
+    }
     if (device && input?.room_id && !input.token && ['room-member-access', 'room-member-model', 'room-member-adapter', 'room-settings'].includes(command)) {
       input = { ...input, _moss_owner: true };
     }
@@ -289,7 +321,6 @@ export function run_launch_command({ command, input, browser, device }) {
     let stdout = '', stderr = '', timed_out = false;
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
-    const media = MEDIA_ROOM_COMMANDS.includes(command);
     const long_media = MEDIA_GENERATION_COMMANDS.includes(command) && input?.async !== true;
     const timer = setTimeout(() => { timed_out = true; child.kill(); }, long_media ? MEDIA_TIMEOUT_MS : COMMAND_TIMEOUT_MS);
     child.on('error', error => { clearTimeout(timer); resolve({ status: 400, body: { error: error.message } }); });
@@ -324,14 +355,14 @@ async function answer_command(home, site, link, { id, envelope }, { run, log, he
     // An external member may only redeem an invite this way; external_gateway.mjs answers it and nothing else runs.
     if (is_external_request(sealed)) ({ response } = await answer_external(home, { machine_id: link.id, link, on_change: () => sync_remote_launches(home) }, id, sealed));
     else {
-      const { request, device_id } = await open_signed_request(home, id, sealed, link.id);
+      const { request, device_id } = await open_relay_request(home, id, sealed, link.id);
       claim_relayed_command(home, id, request.sent_at);
       response = DEVICE_ACTIONS.has(request.action) ? await device_command(home, { site, machine_id: link.id, device_id, on_change: () => sync_remote_launches(home) }, request.action, request.payload)
         : await run({ ...relayed_command(site, request.action, request.payload), device: device_id });
       if (!DEVICE_ACTIONS.has(request.action)) audit(home, { event: 'command', action: request.action, route: '', device: device_id, status: response.status });
     }
   }
-  catch (error) { response = { status: 400, body: { error: error.message, ...(error.need ? { need: error.need } : {}) } }; }
+  catch (error) { response = error.media_refusal || { status: 400, body: { error: error.message, ...(error.need ? { need: error.need } : {}) } }; }
   try { await machine_request(site, link, `/commands/${encodeURIComponent(id)}`, { envelope: await seal(key, response, `${id}:response`) }, { health, home, log }); }
   catch { /* machine_request recorded the failed delivery. */ }
 }

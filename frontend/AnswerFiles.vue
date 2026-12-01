@@ -32,7 +32,7 @@ import { t } from "./i18n.js";
 import { file_preview, local_file_path } from "./file-preview.js";
 import { answer_file_key, answer_stages, direct_stage_preview, legacy_stage_entry, merge_answer_files, open_tree_preview_tab, open_deploy, resolve_staged_entry, sites_state } from "./sites.js";
 import { open_html_preview_tab } from "./inline-visual.js";
-import { write_tab_loading } from "./tab-loading.js";
+import { write_tab_loading } from "./loading/static-shell.js";
 
 import { DELIVERED_GRACE_SECONDS, named_deliverable_paths } from "../runner/share_shared.mjs";
 // Start reading well before the card scrolls into view, measured against the transcript that scrolls it: against the

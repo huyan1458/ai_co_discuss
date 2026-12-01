@@ -425,6 +425,8 @@
   "切换为悬浮窗口": "Switch to floating window",
   "切换为右侧分屏": "Switch to split view",
   "收起预览": "Minimize preview",
+  "拖到此处最小化": "Drag here to minimize",
+  "松手最小化": "Release to minimize",
   "关闭预览": "Close preview",
   "文件位置": "File location",
   "在列表中打开此文件夹": "Open this folder in the file list",

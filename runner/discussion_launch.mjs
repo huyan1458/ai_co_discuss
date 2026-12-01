@@ -3556,10 +3556,36 @@ export async function draw_image(home, { access_file, request }) {
   return { ...result, note: '图片已存为你的附件；回答时用 message post --attachment 附件ID 附上（可重复，最多 10 个）' };
 }
 
+function media_room_site(home, site, room_id) {
+  if (typeof site !== 'string' || registered_room_path(home, site, room_id)) return site;
+  const url = new URL(site);
+  if (url.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(url.hostname) || url.origin !== site) return site;
+  url.hostname = url.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+  return registered_room_path(home, url.origin, room_id) ? url.origin : site;
+}
+
+/** Fill an absent room token only at the live, authenticated pairing boundary. */
+export function paired_media_payload(home, raw) {
+  if (typeof raw.room_id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(raw.room_id)) return null;
+  const local = `http://127.0.0.1:${local_settings(home).port || 8765}`;
+  for (const origin of [raw.site, local]) {
+    const site = media_room_site(home, origin, raw.room_id);
+    if (typeof site !== 'string') continue;
+    const path = registered_room_path(home, site, raw.room_id);
+    if (!path) continue;
+    const { config } = configuration_snapshot(path);
+    if (typeof config.token === 'string' && config.token) {
+      const token = raw.token === '' || raw.token === undefined ? config.token : raw.token;
+      return { ...raw, site, token };
+    }
+  }
+  return null;
+}
+
 async function media_room_owner(home, raw) {
-  if (!raw?.room_id || typeof raw.token !== 'string' || !raw.token.trim() || raw.access_file || raw._moss_owner)
+  if (!raw?.room_id || typeof raw.token !== 'string' || !raw.token.trim() || Object.hasOwn(raw, 'access_file') || raw._moss_owner)
     throw media_job_failure('media_owner_required', '媒体生成须使用房间控制凭据', 403);
-  try { return await member_room_context(home, raw); }
+  try { return await member_room_context(home, { ...raw, site: media_room_site(home, raw.site, raw.room_id) }); }
   catch (error) {
     if (error.status === 403) Object.assign(error, { code: 'media_owner_required', details: {}, http_status: 403 });
     throw error;
@@ -3753,7 +3779,8 @@ async function media_job_status(home, raw) {
 
 /** Route media configuration, checks and generation through the local service implementation. */
 export async function media_command(home, command, input) {
-  if (process.env.DISCUSS_ACCESS_FILE) throw new Error(t('房间成员凭据不能管理本机媒体服务'));
+  if (process.env.DISCUSS_ACCESS_FILE)
+    throw media_job_failure('media_owner_required', '媒体生成须使用房间控制凭据', 403);
   if (command === 'image-settings') return input && Object.keys(input).length ? save_image_settings(home, input) : image_settings(home);
   if (command === 'image-check') return image_check(home);
   if (command === 'video-settings') return input && Object.keys(input).length ? save_video_settings(home, input) : video_settings(home);
@@ -6033,7 +6060,8 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   else if (positionals[0] === 'storage-clean') result = await (await import('./admin_storage.mjs')).clean_storage(home, input || {});
   else if (positionals[0] === 'image-settings') result = input && Object.keys(input).length ? save_image_settings(home, input) : image_settings(home);
   else if (['image-generate', 'video-settings', 'video-check', 'video-generate', 'media-job'].includes(positionals[0])) {
-    if (values['access-file']) throw new Error(t('房间成员凭据不能管理本机媒体服务'));
+    if (values['access-file'] !== undefined)
+      throw media_job_failure('media_owner_required', '媒体生成须使用房间控制凭据', 403);
     result = await media_command(home, positionals[0], input);
   }
   else if (positionals[0] === 'tts-settings') result = input && Object.keys(input).length ? save_tts_settings(home, input) : tts_settings(home);

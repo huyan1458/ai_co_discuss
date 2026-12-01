@@ -6,7 +6,7 @@
  * `url` is an attachment's address, a stream of the computer's website, or a Blob URL read through the relay.
  */
 import { computed, ref, watch } from "vue";
-import PreviewLoading from "./PreviewLoading.vue";
+import PreviewLoading from "./loading/PreviewLoading.vue";
 import { file_size, file_type, media_of, modified_time } from "./file-preview.js";
 import { t } from "./i18n.js";
 import { zip_entries } from "./workflow-files.js";

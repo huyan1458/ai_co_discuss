@@ -8,6 +8,7 @@
   "排队中：等上一轮结束": "Queued: waiting for the previous round to finish",
   "正在唤醒": "Waking up",
   "等待开始…": "Waiting to start…",
+  "执行尚未创建，暂不能停止": "Cannot stop before the run is created",
   "排队中，等它做完当前工作": "Queued until this member finishes its current work",
   "等它在自己的会话里接入": "Waiting for it to pick up in its own session",
   "额度已用尽，预计 {time} 恢复": "Out of quota, expected back at {time}",

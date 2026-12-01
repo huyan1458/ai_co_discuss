@@ -5,6 +5,7 @@ import { SHARE_DAYS, SHARE_DEFAULT_DAYS, SHARE_SITE_FILES_MAX_BYTES } from "../r
 import { t } from "./i18n.js";
 import { build_default_share_copy, draw_share_card, encode_cover, resolve_share_copy, share_card_blob, share_card_diagnostic } from "./share-card.js";
 import { file_preview } from "./file-preview.js";
+import LoadingOrb from "./loading/LoadingOrb.vue";
 
 const { view, bridge, act } = inject("discussion");
 // The share page read and cleaned, waiting for the owner to confirm; what looks sensitive in it is listed first.
@@ -440,8 +441,7 @@ function close_share(open) {
           </div>
             <p v-if="share_draft.files.included" class="share-dialog-muted">{{ t("已选 {size}；发布链接最多带 300 MB 附件（单个 100 MB），网页文件最多 100 MB。", { size: bridge.attachment_size(share_draft.files.carried) }) }}</p>
           <p v-if="share_draft.files.included && share_draft.files.site_left_out.length" class="share-dialog-muted">{{ t("{names} 不能放到分享站：发布链接时不带，消息里显示“未包含在分享中”；下载网页文件仍会带上。", { names: share_draft.files.site_left_out.slice(0, 3).join("、") + (share_draft.files.site_left_out.length > 3 ? t(" 等 {count} 个", { count: share_draft.files.site_left_out.length }) : "") }) }}</p>
-          <p v-if="share_phase === 'checking'" class="share-dialog-muted">{{ t("正在检查文本类附件…") }}</p>
-          <p v-else class="share-dialog-muted">{{ share_draft.files.included ? t("附件原样公开。文本类附件已一并检查；图片、视频和其他文件的内容程序查不了，请自己核对。") : t("不包含时，消息里的附件标记显示为“未包含在分享中”。") }}</p>
+          <p class="share-dialog-muted" :class="{ 'share-check-note-pending': share_phase === 'checking' }">{{ share_draft.files.included ? t("附件原样公开。文本类附件已一并检查；图片、视频和其他文件的内容程序查不了，请自己核对。") : t("不包含时，消息里的附件标记显示为“未包含在分享中”。") }}</p>
         </section>
         <section v-if="share_phase === 'preparing'" class="share-dialog-section" aria-hidden="true">
           <USkeleton class="h-4 w-28" />
@@ -450,9 +450,16 @@ function close_share(open) {
         </section>
         <section v-else class="share-dialog-section">
           <h3>{{ share_spots.length ? t("发出前请核对（{count} 处）", { count: share_spot_total }) : t("发出前请核对") }}</h3>
-          <p v-if="!share_spots.length" class="share-dialog-clear"><UIcon name="i-lucide-circle-check" />{{ t("没有找到疑似密钥、令牌或联系方式。正文会原样公开，程序查不全，仍请自己看一遍。") }}</p>
-          <template v-else>
-            <p class="share-dialog-muted">{{ t("疑似密钥、令牌、邮箱或手机号，正文会原样公开：") }}</p>
+          <div class="share-dialog-clear" role="status">
+            <LoadingOrb v-if="share_phase === 'checking'" state="searching" :size="20" inline class="share-inline-orb" aria-hidden="true" />
+            <UIcon v-else-if="!share_spots.length" name="i-lucide-circle-check" aria-hidden="true" />
+            <div class="share-review-copy">
+              <p v-if="share_phase === 'checking'">{{ t("正在检查文本类附件…") }}</p>
+              <p v-if="!share_spots.length" :class="{ 'share-check-note-pending': share_phase === 'checking' }">{{ t("没有找到疑似密钥、令牌或联系方式。正文会原样公开，程序查不全，仍请自己看一遍。") }}</p>
+              <p v-else :class="{ 'share-check-note-pending': share_phase === 'checking' }" class="share-dialog-muted">{{ t("疑似密钥、令牌、邮箱或手机号，正文会原样公开：") }}</p>
+            </div>
+          </div>
+          <template v-if="share_spots.length">
             <ul class="share-dialog-spots">
               <li v-for="spot in share_spots.slice(0, SHARE_SPOTS_SHOWN)" :key="spot.where"><b>{{ spot.where }}</b><span v-if="spot.count > 1" class="share-dialog-count">{{ t("{count} 处", { count: spot.count }) }}</span><code>{{ spot.text }}</code></li>
             </ul>
@@ -476,7 +483,7 @@ function close_share(open) {
         </div>
         <div class="share-dialog-loading" role="status">
           <template v-if="['preparing', 'publishing', 'downloading'].includes(share_phase)">
-            <UIcon name="i-lucide-loader-circle" class="animate-spin" />
+            <LoadingOrb state="working" :size="20" inline aria-hidden="true" />
             {{ share_phase === 'preparing' ? t("正在整理房间：读取消息与执行记录，去掉本机信息…") : share_phase === 'downloading' ? t('正在生成网页文件…') : share_draft.upload ? t('正在上传附件 {done}/{total}', share_draft.upload) : t('正在上传…') }}
           </template>
         </div>
@@ -554,8 +561,12 @@ function close_share(open) {
 .share-dialog-section h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; color: var(--ui-text-highlighted); }
 .share-dialog-section p { margin: 0; }
 .share-dialog-muted { color: var(--ui-text-muted); font-size: 12px; }
-.share-dialog-clear { display: flex; align-items: flex-start; gap: 6px; }
-.share-dialog-clear .iconify { flex-shrink: 0; margin-top: 3px; color: var(--ui-success); }
+.share-check-note-pending { visibility: hidden; }
+.share-dialog-clear { display: flex; align-items: flex-start; gap: 6px; min-height: 1.6em; }
+.share-review-copy { display: grid; min-width: 0; }
+.share-review-copy > p { grid-area: 1 / 1; }
+.share-inline-orb { flex: none; width: 16px; height: 20px; overflow: visible; }
+.share-dialog-clear .iconify { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--ui-success); }
 .share-dialog-spots { display: grid; gap: 4px; max-height: 180px; overflow-y: auto; margin: 2px 0 0; padding: 0; list-style: none; }
 .share-dialog-spots li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: baseline; gap: 6px; padding: 4px 8px; border-radius: 6px; background: var(--ui-bg-elevated); font-size: 12px; }
 .share-dialog-spots b { font-weight: 600; color: var(--ui-text-highlighted); white-space: nowrap; }

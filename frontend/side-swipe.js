@@ -1,6 +1,6 @@
 /**
  * A sideways swipe anywhere on a touch screen, as in reading apps (user 2026-11-27, #13918), not only from the screen's
- * edge: the file list steps back and forward with it, the file preview goes back to the file's folder.
+ * edge: the file list steps back and forward with it.
  *
  * `side_swipe({ start, move, end })` returns touch handlers for one element. `start(event)` says whether a touch may
  * become a swipe; `move(dx, point)` follows the finger once the touch is plainly sideways; `end(dx, passed, point)`

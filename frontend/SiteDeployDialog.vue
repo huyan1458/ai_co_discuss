@@ -2,7 +2,7 @@
 import { format_datetime } from "./timezone.js";
 import { computed, inject, ref, watch } from "vue";
 import { t } from "./i18n.js";
-import LoadingOrb from "./LoadingOrb.vue";
+import LoadingOrb from "./loading/LoadingOrb.vue";
 import { close_deploy, confirm_deploy, generate_site_password, sites_state, valid_site_password } from "./sites.js";
 
 const { bridge } = inject("discussion");

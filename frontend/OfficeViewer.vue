@@ -8,7 +8,7 @@
  * `url` is a stream address of the computer's website, an attachment's address, or a Blob URL read through the relay.
  */
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import PreviewLoading from "./PreviewLoading.vue";
+import PreviewLoading from "./loading/PreviewLoading.vue";
 import { attach_pinch_zoom } from "./pinch-zoom.js";
 import { read_preview_bytes } from "./file-preview.js";
 import { t } from './i18n.js';

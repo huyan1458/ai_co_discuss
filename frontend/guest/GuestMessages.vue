@@ -7,7 +7,7 @@ import { format_clock_time } from "../timezone.js";
 import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, shallowRef } from "vue";
 import { render_markdown } from "../markdown.mjs";
 import { ENTER_SENDS } from "../enter-sends.js";
-import LoadingOrb from "../LoadingOrb.vue";
+import LoadingOrb from "../loading/LoadingOrb.vue";
 import { t } from "../i18n.js";
 
 const props = defineProps({ visit: { type: Object, required: true } });

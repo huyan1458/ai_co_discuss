@@ -7,7 +7,7 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { t } from "../i18n.js";
 import { create_visit, read_invitation } from "./guest-session.js";
-import LoadingOrb from "../LoadingOrb.vue";
+import LoadingOrb from "../loading/LoadingOrb.vue";
 import GuestMessages from "./GuestMessages.vue";
 import GuestList from "./GuestList.vue";
 import GuestFiles from "./GuestFiles.vue";

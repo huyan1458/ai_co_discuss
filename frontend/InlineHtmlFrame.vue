@@ -2,7 +2,7 @@
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { file_preview, put_visual_result } from "./file-preview.js";
 import { INLINE_VISUAL_SANDBOX, VISUAL_RESULT_LIMIT, inline_visual_document, inline_visual_height, inline_visual_input, inline_visual_theme, observe_inline_visual, observe_visual_theme, remember_visual_height, remembered_visual_height, send_visual_theme, visual_result } from "./inline-visual.js";
-import PreviewLoading from "./PreviewLoading.vue";
+import PreviewLoading from "./loading/PreviewLoading.vue";
 import { t } from "./i18n.js";
 
 const props = defineProps({ visual: { type: Object, required: true } });

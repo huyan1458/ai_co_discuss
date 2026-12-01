@@ -39,7 +39,7 @@ onBeforeUnmount(() => observer?.disconnect());
 
 <template>
   <div class="channel-schedule-card" :class="{ 'is-skipped': skipped || plain, 'is-open': open }" :title="title" :aria-label="label">
-    <UIcon :name="icon" class="channel-schedule-icon" />
+    <slot name="icon"><UIcon :name="icon" class="channel-schedule-icon" /></slot>
     <button v-if="toggleLine" type="button" class="channel-schedule-text" :aria-expanded="open" :aria-label="toggleLabel" @click="open = !open"><slot name="text" /></button>
     <span v-else class="channel-schedule-text"><span v-if="fold" ref="line" class="channel-checkin-line"><slot name="text" /></span><slot v-else name="text" /></span>
     <span class="channel-schedule-actions"><slot name="actions" /></span>

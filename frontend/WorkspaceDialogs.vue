@@ -2,6 +2,7 @@
 import { format_datetime } from "./timezone.js";
 import { computed, inject, ref, watch } from "vue";
 import CreateDiscussion from "./CreateDiscussion.vue";
+import RoomTemplateBar from "./RoomTemplateBar.vue";
 import DiscussionLimits from "./DiscussionLimits.vue";
 import ExtraDirectoriesField from "./ExtraDirectoriesField.vue";
 import ProjectDirectoryField from "./ProjectDirectoryField.vue";
@@ -293,6 +294,9 @@ const keep_open = (event) => event.preventDefault();
 
 <template>
   <UModal v-model:open="open" :title="final_confirm ? t('再次确认销毁') : titles[rendered_mode] || t('讨论')" :description="final_confirm ? undefined : descriptions[rendered_mode]" :ui="{ content: ['glass-panel studio-modal', folder_dialog && 'channel-folder-modal', ['restore', 'delete'].includes(rendered_mode) && 'channel-folder-modal channel-manage-modal', rendered_mode === 'archives' && 'channel-archive-modal', rendered_mode === 'settings' && 'channel-settings-modal', rendered_mode === 'create' && 'channel-create-modal'], body: 'dialog-body' }" :content="{ onInteractOutside: keep_open }" @after:leave="finish_theme_change">
+    <template #actions>
+      <RoomTemplateBar v-if="rendered_mode === 'create'" />
+    </template>
     <template #body>
       <section v-if="final_confirm" class="dialog-form">
         <p class="channel-destroy-final">{{ final_confirm.count === 1 ? t("确定销毁此房间？记录、附件、AI 会话与草稿将永久删除，无法恢复。") : t("确定销毁这 {count} 个房间？记录、附件、AI 会话与草稿将永久删除，无法恢复。", { count: final_confirm.count }) }}</p>

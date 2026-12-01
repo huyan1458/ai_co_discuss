@@ -4,7 +4,7 @@
  */
 import Viewer from "viewerjs";
 import { h, render } from "vue";
-import PreviewLoading from "./PreviewLoading.vue";
+import PreviewLoading from "./loading/PreviewLoading.vue";
 import "viewerjs/dist/viewer.css";
 import { t } from './i18n.js';
 
@@ -539,7 +539,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
   const title = () => files.length > 1 ? t('{name} · {index}/{total}', { name: file_name(), index: current + 1, total: files.length }) : file_name();
   const can_cloud_load = (file) => Boolean(cloud?.can_load?.(file) && cloud?.load);
   cover.style.cssText = "position:absolute;inset:40px 0 70px;display:flex;justify-content:center;pointer-events:none;z-index:1";
-  let strip, cloud_timer = 0, hint_timer = 0, preload = null, auto_attempted = false;
+  let strip, cloud_timer = 0, first_hint, cloud_transfer, preload = null, auto_attempted = false;
   let original_read = null, failed_image = false;
   // The button is there for every image or none, so stepping between images never moves the tools.
   const with_cloud = Boolean(cloud) && cloud.block(files[index]) !== null;
@@ -617,7 +617,13 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
   }
   /** Show full skeleton before any picture arrives, or a compact top bar over a thumbnail while the original loads. */
   function clear_load_hint() {
-    clearTimeout(hint_timer);
+    first_hint?.(false);
+    first_hint = null;
+  }
+
+  function finish_cloud_transfer(result) {
+    cloud_transfer?.(result);
+    cloud_transfer = null;
   }
 
   function cancel_preload() {
@@ -637,7 +643,9 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     pending_original = null;
     showing_thumbnail = false;
     if (viewer.image) viewer.image.style.visibility = "";
-    clear_load_hint();
+    first_hint?.(true);
+    first_hint = null;
+    finish_cloud_transfer("complete");
     render(null, cover);
   }
 
@@ -691,6 +699,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     hidden() {
       closed = true;
       clear_load_hint();
+      finish_cloud_transfer("cancelled");
       cancel_preload();
       original_read?.abort();
       clearInterval(cloud_timer);
@@ -716,6 +725,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
   function failed(error) {
     if (closed) return;
     clear_load_hint();
+    finish_cloud_transfer("failed");
     cancel_preload();
     original_read?.abort();
     reading++;
@@ -783,6 +793,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
   async function load(via_cloud = false) {
     const read = ++reading, file = files[current];
     clear_load_hint();
+    finish_cloud_transfer("cancelled");
     cancel_preload();
     original_read?.abort();
     original_read = via_cloud ? null : new AbortController();
@@ -791,27 +802,31 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     loading_via_cloud = via_cloud;
     if (!via_cloud || !viewer.viewed || viewer.image?.style.visibility === "hidden") showing_thumbnail = false;
     render_loading(via_cloud);
-    if (!via_cloud && !auto_attempted && can_cloud_load(file)) {
-      hint_timer = setTimeout(() => {
-        if (closed || read !== reading || loaded_url) return;
-        auto_attempted = true;
-        load(true);
-      }, cloud.hint_ms);
-    }
     const show_thumbnail = url => {
       if (url && !closed && read === reading && !loaded_url && !pending_original) {
         showing_thumbnail = true;
         show(url);
       }
     };
-    const on_cloud = () => {
-      if (closed || read !== reading || loaded_url || loading_via_cloud) return;
+    let cloud_started = via_cloud ? Date.now() : undefined;
+    const on_cloud = (enabled = true) => {
+      if (closed || read !== reading || loaded_url || loading_via_cloud === enabled) return;
+      auto_attempted = true;
+      cloud_started = enabled ? Date.now() : undefined;
       clear_load_hint();
-      loading_via_cloud = true;
-      render_loading(true);
+      loading_via_cloud = enabled;
+      render_loading(enabled);
     };
     try {
-      const original = via_cloud ? cloud.load(file) : load_url(file, { signal: original_read.signal, on_cloud });
+      const on_cloud_transfer = finish => {
+        if (closed || read !== reading) { finish("cancelled"); return; }
+        auto_attempted = true;
+        cloud_transfer = finish;
+      };
+      const original = via_cloud ? cloud.load(file) : load_url(file, {
+        signal: original_read.signal, on_cloud,
+        ...(!auto_attempted && can_cloud_load(file) ? { on_cloud_transfer } : {}),
+      });
       if (!via_cloud && !failed_image) {
         const preview = load_thumbnail(file);
         if (typeof preview === "string") show_thumbnail(preview);
@@ -820,6 +835,10 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
       const address = await original;
       if (closed || read !== reading) return;
       if (!via_cloud && cloud?.is_external?.(address)) on_cloud();
+      if (!/^(blob|data):/i.test(address)) {
+        first_hint = cloud?.first_hint?.(file, () => closed || read !== reading || Boolean(loaded_url),
+          { kind: "image", cloud: loading_via_cloud, signal: original_read?.signal, started: cloud_started });
+      }
       show_original(address, read);
     } catch (error) { if (read === reading) failed(error); }
   }

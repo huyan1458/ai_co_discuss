@@ -77,7 +77,7 @@ from .message_queue import drain as drain_queue, enqueue, enqueue_share, queue_a
 from .room_import import import_room, imported_attachment
 from .object_storage import (DOWNLOAD_SECONDS, OBJECT_MAX_BYTES, ObjectMissing, StorageUnavailable, configured_storage,
                              object_storage_quota_mib, object_storage_retention_days, object_storage_threshold_mib,
-                             storage_http_error)
+                             storage_http_error, storage_url)
 from .free_room import save_relay_receipt
 from .room_links import list_links
 from .free_room import insert_request, require_owner_or_host
@@ -2452,8 +2452,9 @@ DESTRUCTION_LIST_LIMIT = 20
 def destruction_cloud_objects(connection, room_id):
     """Snapshot the room's object keys before cascades remove their records."""
     # Older manual attachment cleanup could set cleared_at even if the provider failed.
-    rows = connection.execute(f"""SELECT id,object_name,size,stored_at FROM attachments
-        WHERE room_id=? AND storage='object' AND object_name IS NOT NULL
+    rows = connection.execute(f"""SELECT id,object_name,size,
+        CASE WHEN storage='object' THEN stored_at ELSE created_at END AS stored_at FROM attachments
+        WHERE room_id=? AND (storage='object' AND object_name IS NOT NULL OR {PENDING_VIA_CLOUD_ATTACHMENT})
         UNION ALL
         SELECT id,object_name,size,stored_at FROM cloud_files
         WHERE room_id=? AND purpose!='keep' AND cleared_at IS NULL""", (room_id, room_id))
@@ -3531,7 +3532,7 @@ def query_attachments(connection, room_id, params, token=""):
         where += " AND (message_id IS NULL OR message_id<=?)"
         values.append(cutoff)
     if "submission_id" in params:
-        where += " AND submission_id=?"
+        where += " AND submission_id=? AND NOT (message_id IS NULL AND cleared_at IS NOT NULL)"
         values.append(submission_value(params["submission_id"]))
     else:
         where += " AND message_id IS NOT NULL"
@@ -3550,7 +3551,7 @@ def query_attachments(connection, room_id, params, token=""):
 def get_attachment(connection, room_id, identifier, params=None, token="", content=False):
     """Resolve a file only within the explicitly selected room, and within the caller's reading boundary."""
     row = connection.execute("SELECT * FROM attachments WHERE room_id=? AND id=?", (room_id, identifier)).fetchone()
-    if not row:
+    if not row or (row["message_id"] is None and row["cleared_at"]):
         raise LookupError(Text('附件不存在'))
     cutoff = attachment_cutoff(connection, room_id, params or {}, token, content)
     if cutoff is not None and row["message_id"] is not None and row["message_id"] > cutoff:
@@ -3961,13 +3962,20 @@ def store_attachment(connection, database, room_id, metadata, body, *, token, wr
         temporary = Path(staging) / "content"
         with temporary.open("xb", buffering=0) as target:
             stream_upload(source, target, length, digest, write_chunk=write_chunk)
-        with temporary.open("rb") as incoming:
-            content_type = attachment_content_type(incoming.read(max(128, SVG_SNIFF_BYTES)))
-            incoming.seek(0)
-            width, height = image_size(incoming) if content_type in SIZED_IMAGE_TYPES else (None, None)
-        info = {"size": length, "sha256": digest.hexdigest(), "content_type": content_type}
+        properties = staged_attachment_properties(temporary)
+        info = {"size": length, "sha256": digest.hexdigest(), "content_type": properties["content_type"]}
         authorize_attachment_upload(connection, room_id, token, metadata)
-        return save_staged_attachment(connection, database, room_id, metadata, (temporary, info, width, height))
+        return save_staged_attachment(connection, database, room_id, metadata,
+                                      (temporary, info, properties["width"], properties["height"]))
+
+
+def staged_attachment_properties(path):
+    """Report the type and image dimensions from staged bytes, not the upload declaration."""
+    with path.open("rb") as incoming:
+        content_type = attachment_content_type(incoming.read(max(128, SVG_SNIFF_BYTES)))
+        incoming.seek(0)
+        width, height = image_size(incoming) if content_type in SIZED_IMAGE_TYPES else (None, None)
+    return {"content_type": content_type, "width": width, "height": height}
 
 
 def save_staged_attachment(connection, database, room_id, metadata, staged):
@@ -3979,7 +3987,8 @@ def save_staged_attachment(connection, database, room_id, metadata, staged):
     previous = connection.execute("SELECT * FROM attachments WHERE room_id=? AND submission_id=?",
                                   (room_id, metadata["submission_id"])).fetchone()
     if previous:
-        if any(previous[key] != value for key, value in expected.items()):
+        if (previous["cleared_at"] or previous["storage"] is not None
+                or any(previous[key] != value for key, value in expected.items())):
             raise FileExistsError(Text('这个附件提交编号已被其他文件使用'))
         return {"attachment": attachment_view(connection, previous), "duplicate": True}
     prune_unsent_attachments(connection, database, room_id)
@@ -4014,12 +4023,18 @@ def object_upload_metadata(payload, actor):
 
 # Imported records have no object in this account. Pending uploads already reserve their full declared size.
 LIVE_CLOUD_ATTACHMENTS = "storage='object' AND object_name IS NOT NULL AND cleared_at IS NULL"
+PENDING_VIA_CLOUD_ATTACHMENT = "storage IS NULL AND object_scope='via_cloud' AND object_name IS NOT NULL"
+
+
+def pending_via_cloud_attachment(row):
+    """The local file is settled, but the provider has not confirmed deletion of its temporary copy."""
+    return row["storage"] is None and row["object_scope"] == "via_cloud" and row["object_name"] is not None
 
 
 def object_storage_used_bytes(connection):
     """Count all live objects and upload reservations in this account's database."""
     return connection.execute(f"""SELECT
-        (SELECT COALESCE(SUM(size),0) FROM attachments WHERE {LIVE_CLOUD_ATTACHMENTS}) +
+        (SELECT COALESCE(SUM(size),0) FROM attachments WHERE {LIVE_CLOUD_ATTACHMENTS} OR {PENDING_VIA_CLOUD_ATTACHMENT}) +
         (SELECT COALESCE(SUM(size),0) FROM cloud_files WHERE cleared_at IS NULL) +
         (SELECT COALESCE(SUM(json_extract(object.value,'$.size')),0) FROM room_destructions AS d,
          json_each(d.items) AS item, json_each(item.value,'$.objects') AS object WHERE d.status='cleaning')""").fetchone()[0]
@@ -4044,23 +4059,27 @@ def object_storage_limits(connection, database, attachment_limit):
     }
 
 
-def reserve_object_attachment(connection, database, room_id, metadata, *, allow_small=False, require_via_cloud=None):
+def reserve_object_attachment(connection, database, room_id, metadata, *, require_via_cloud, allow_small=False):
     """Reserve a room-owned path; only the same submission can recover the reservation."""
     begin_write(connection)
     previous = connection.execute("SELECT * FROM attachments WHERE room_id=? AND submission_id=?",
                                   (room_id, metadata["submission_id"])).fetchone()
     if previous:
+        if previous["object_scope"] == "via_cloud":
+            require_via_cloud()
+            if previous["storage"] is None:
+                if previous["cleared_at"] or any(previous[key] != metadata[key] for key in ("file_name", "actor", "size")):
+                    raise FileExistsError(Text("这个附件提交编号已被其他文件使用"))
+                return dict(previous)
         if (previous["storage"] != "object" or not previous["object_name"] or previous["cleared_at"]
                 or any(previous[key] != value for key, value in metadata.items())):
             raise FileExistsError(Text("这个附件提交编号已被其他文件使用"))
-        if previous["object_scope"] == "via_cloud" and require_via_cloud:
-            require_via_cloud()
         return dict(previous)
     threshold = object_storage_threshold_mib(database, attachment_limit_mib(database))
     is_small = metadata["size"] <= threshold * BYTES_PER_MIB
     if is_small and not allow_small:
         raise ValueError(Text("仅超过 {limit} MiB 的附件使用对象存储", limit=threshold))
-    if is_small and require_via_cloud:
+    if is_small:
         require_via_cloud()
     require_cloud_quota(connection, database, metadata["size"])
     identifier = uuid.uuid4().hex
@@ -4177,6 +4196,38 @@ def verify_object_size(client, record):
         raise FileExistsError(Text("对象存储尚未收到文件")) from None
     if size != record["size"]:
         raise FileExistsError(Text("对象存储中的文件大小与上传声明不一致"))
+
+
+def stage_cloud_attachment(client, record, temporary, *, write_chunk):
+    """Stream a signed object download to private staging and verify its length."""
+    digest = hashlib.sha256()
+    name, size = record["object_name"], record["size"]
+    try:
+        verify_object_size(client, record)
+        # Resource-center clients sign via download_request; S3 signs the same GET locally.
+        url = client.download(name)["url"]
+        if not storage_url(url, https_only=True):
+            raise StorageUnavailable()
+        target = urlsplit(url)
+        route = (target.path or "/") + ("?" + target.query if target.query else "")
+        with closing(HTTPSConnection(target.hostname, target.port, timeout=CLOUD_COPY_TIMEOUT_SECONDS)) as remote:
+            remote.request("GET", route)
+            with remote.getresponse() as incoming, temporary.open("xb", buffering=0) as destination:
+                if incoming.status in (404, 410):
+                    raise FileExistsError(Text("对象存储尚未收到文件"))
+                if incoming.status != 200:
+                    raise StorageUnavailable()
+                try:
+                    stream_upload(incoming, destination, size, digest, write_chunk=write_chunk)
+                except ValueError:
+                    raise FileExistsError(Text("对象存储中的文件大小与上传声明不一致")) from None
+                if incoming.read(1):
+                    raise FileExistsError(Text("对象存储中的文件大小与上传声明不一致"))
+    except FileExistsError:
+        raise
+    except (HTTPException, OSError, ValueError):
+        raise StorageUnavailable() from None
+    return {**staged_attachment_properties(temporary), "sha256": digest.hexdigest()}
 
 
 def require_temporary_file_fresh(expires_at, cleared_at=None):
@@ -4366,7 +4417,7 @@ def queued_attachment_ids(connection, room_id):
 def unsent_attachment_rows(connection, room_id):
     """Files uploaded in this room that no message took and no queued message is waiting to send."""
     queued = queued_attachment_ids(connection, room_id)
-    return [row for row in connection.execute("SELECT * FROM attachments WHERE room_id=? AND message_id IS NULL", (room_id,))
+    return [row for row in connection.execute("SELECT * FROM attachments WHERE room_id=? AND message_id IS NULL AND cleared_at IS NULL", (room_id,))
             if row["id"] not in queued]
 
 
@@ -4408,10 +4459,36 @@ def delete_remote_attachments(database, rows):
     return sum(not delete_remote_attachment(database, row, client) for row in rows)
 
 
+def settle_via_cloud_attachment(connection, database, row, client):
+    """Keep the cleanup key and quota until the provider confirms deletion."""
+    if not delete_remote_attachment(database, row, client):
+        return
+    with connection:
+        connection.execute(f"""UPDATE attachments SET object_name=NULL
+            WHERE id=? AND room_id=? AND object_name=? AND {PENDING_VIA_CLOUD_ATTACHMENT}""",
+            (row["id"], row["room_id"], row["object_name"]))
+        connection.execute("""DELETE FROM attachments WHERE id=? AND room_id=? AND storage IS NULL
+            AND object_scope='via_cloud' AND object_name IS NULL AND message_id IS NULL AND cleared_at IS NOT NULL""",
+            (row["id"], row["room_id"]))
+
+
+def sweep_via_cloud_attachments(connection, database):
+    """Retry temporary cloud copies left behind by an interrupted completion."""
+    rows = connection.execute(f"SELECT id,room_id,object_name FROM attachments WHERE {PENDING_VIA_CLOUD_ATTACHMENT}").fetchall()
+    if rows:
+        client = configured_storage(database)
+        for row in rows:
+            settle_via_cloud_attachment(connection, database, row, client)
+
+
 def remove_attachment_files(connection, database, rows):
-    """Delete unsent uploads and their bytes; the caller commits."""
+    """Delete unsent uploads and their bytes; retain an unsettled cloud cleanup key."""
     for row in rows:
-        connection.execute("DELETE FROM attachments WHERE id=? AND message_id IS NULL", (row["id"],))
+        if pending_via_cloud_attachment(row):
+            connection.execute("UPDATE attachments SET cleared_at=? WHERE id=? AND message_id IS NULL",
+                               (utc_iso_now(), row["id"]))
+        else:
+            connection.execute("DELETE FROM attachments WHERE id=? AND message_id IS NULL", (row["id"],))
         attachment_path(database, row).unlink(missing_ok=True)
         thumbnail_path(database, row).unlink(missing_ok=True)
 
@@ -4519,16 +4596,22 @@ def sweep_attachments(database, *, expire_objects=True):
         with closing(connect_db(database)) as connection:
             with connection:
                 begin_write(connection)
-                rooms = connection.execute("SELECT DISTINCT room_id FROM attachments WHERE message_id IS NULL").fetchall()
+                pending_expired = []
+                rooms = connection.execute("SELECT DISTINCT room_id FROM attachments WHERE message_id IS NULL AND cleared_at IS NULL").fetchall()
                 for room in rooms:
                     for row in expired_unsent_attachments(connection, room[0]):
                         if row["storage"] == "object" and row["object_name"] and not row["cleared_at"]:
                             cloud_drafts.add(row["id"])
+                        elif pending_via_cloud_attachment(row):
+                            pending_expired.append(row)
                         else:
                             expired.add(row["id"])
                 connection.executemany("DELETE FROM attachments WHERE id=? AND message_id IS NULL", ((key,) for key in expired))
+                if pending_expired:
+                    remove_attachment_files(connection, database, pending_expired)
             sweep_unsent_object_attachments(connection, database, cloud_drafts)
             if expire_objects:
+                sweep_via_cloud_attachments(connection, database)
                 sweep_cloud_file_drafts(connection, database)
                 sweep_cloud_transfers(connection, database)
                 cloud_drive.sweep_trash(connection, database)
@@ -4539,7 +4622,8 @@ def sweep_attachments(database, *, expire_objects=True):
             # Uploads acquire this same write lock before creating their file. Hold it from the ID snapshot through unlink.
             with connection:
                 begin_write(connection)
-                registered = {os.path.normcase(row[0]) for row in connection.execute("SELECT id FROM attachments")}
+                registered = {os.path.normcase(row[0]) for row in connection.execute(
+                    "SELECT id FROM attachments WHERE NOT (message_id IS NULL AND cleared_at IS NOT NULL)")}
                 registered.update("cloud-" + row[0] for row in connection.execute(
                     "SELECT id FROM cloud_files WHERE thumbnail_type IS NOT NULL AND cleared_at IS NULL"))
                 cutoff = time.time() - ORPHAN_ATTACHMENT_GRACE_SECONDS
@@ -4572,7 +4656,9 @@ def discard_attachment(connection, database, room_id, identifier, token):
         raise FileExistsError(Text('附件已随消息发出或正在排队，不能撤下'))
     remove_attachment_files(connection, database, [row])
     connection.commit()
-    if row["storage"] == "object" and row["object_name"]:
+    if pending_via_cloud_attachment(row):
+        settle_via_cloud_attachment(connection, database, row, configured_storage(database))
+    elif row["storage"] == "object" and row["object_name"]:
         delete_remote_attachments(database, [row])
     return {"discarded": identifier}
 
@@ -4632,6 +4718,8 @@ def check_message_attachments(connection, room_id, actor, identifiers):
         attachment = get_attachment(connection, room_id, identifier)
         if attachment["actor"] != actor or attachment["message_id"] is not None:
             raise FileExistsError(Text('附件已用于其他消息，或不属于本次实际提交者'))
+        if attachment["cleared_at"]:
+            raise LookupError(Text("附件不存在"))
         if attachment.get("storage") == "object" and not attachment["stored"]:
             raise ValueError(Text("附件尚未完成上传"))
 
@@ -6689,7 +6777,9 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return False
         self.close_connection = True
         # Sent directly, not through respond(): a refused caller leaves nothing in any room's event log.
-        message = Text("这个工作台只接受经入口的访问；本机管理员请从任务栏图标或桌面“共议”打开")
+        parts = parsed.path.strip("/").split("/")
+        message = (self.media_owner_required() if self.media_command_post(parts, method) or self.no_wake_post(parts, method, read=True)
+                   else Text("这个工作台只接受经入口的访问；本机管理员请从任务栏图标或桌面“共议”打开"))
         self.send_payload(403, "application/json", json.dumps(error_body(message), ensure_ascii=False).encode("utf-8"))
         return True
 
@@ -6729,6 +6819,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
     def dispatch_routes(self, method, parsed, params, parts, text_mode):
         """Route one request and map validation, permission and lookup errors to their status codes."""
         open_database = self.request_database(method, parts)
+        body_drained = False
         try:
             if self.headers.get("X-Discussion-Token") or self.headers.get(ACTING_MEMBER_HEADER) or guest_path(parts):
                 with open_database() as guard_connection:
@@ -6748,7 +6839,11 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 guard_external_route(open_database, self.headers, parts)
             except PermissionError:
                 # Read the unread body first, or the refusal can reach the gateway as a reset connection.
-                self.rfile.read(min(int(self.headers.get("Content-Length") or 0), MAX_BODY_BYTES))
+                if self.no_wake_post(parts, method, read=True):
+                    raise self.media_owner_required() from None
+                if not self.message_post_route(parts, method):
+                    self.rfile.read(min(int(self.headers.get("Content-Length") or 0), MAX_BODY_BYTES))
+                body_drained = True
                 self.close_connection = True
                 raise
             self.bridged = self.relay_bridge(parts)
@@ -6784,6 +6879,9 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         except PermissionError as error:
             if getattr(error, "details", {}).get("code", "").startswith("guest_"):
                 self.close_connection = True
+            if self.media_command_post(parts, method) or self.no_wake_post(parts, method, read=not body_drained):
+                self.close_connection = True
+                error = self.media_owner_required()
             return self.respond(self.request_error(error, parts), 403)
         except (ValueError, TypeError) as error:
             return self.respond(self.plain_error(error) if text_mode else self.request_error(error, parts), 400,
@@ -6800,6 +6898,33 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         except Exception:
             logging.exception("Request failed")
             return self.respond(error_body(Text("服务器内部错误")), 500)
+
+    @staticmethod
+    def media_owner_required():
+        """Use one machine-readable refusal across media commands and silent publication."""
+        return BoundaryError(Text("需要本房间的控制凭据；没有凭据只能阅读"), code="media_owner_required")
+
+    @staticmethod
+    def media_command_post(parts, method):
+        return method == "POST" and len(parts) == 3 and parts[:2] == ["api", "local"] and parts[2] in MEDIA_ROOM_COMMANDS
+
+    @staticmethod
+    def message_post_route(parts, method):
+        return method == "POST" and (
+            len(parts) == 4 and parts[:2] == ["api", "rooms"] and parts[3] == "messages"
+            or guest_path(parts) and parts[5:] == ["messages"])
+
+    def no_wake_post(self, parts, method, *, read=False):
+        """Recognize a silent publish even when an earlier guest or member guard denied it."""
+        if not self.message_post_route(parts, method):
+            return False
+        payload = self.payload_cache
+        if payload is None and read:
+            try:
+                payload = self.read_payload()
+            except ValueError:
+                return False
+        return bool(payload and payload.get("no_wake") is True)
 
     @staticmethod
     def group_window_room(parts):
@@ -7417,19 +7542,37 @@ class DiscussionHandler(BaseHTTPRequestHandler):
 
     def handle_local_media_command(self, command, site):
         """Pin media commands to the authenticated origin and keep provider calls in the runner."""
-        if self.read_only_request() or self.headers.get(ACTING_MEMBER_HEADER) or self.entry_member_request():
+        if self.read_only_request() or self.headers.get(ACTING_MEMBER_HEADER):
             raise PermissionError(Text('需要管理员登录'))
         if self.headers.get_content_type() != "application/json":
             raise ValueError(Text('本机操作须使用 application/json'))
         payload = self.read_payload()
         if command in MEDIA_ROOM_COMMANDS:
-            payload.pop("access_file", None)
-            payload.pop("_moss_owner", None)
+            if "access_file" in payload or "_moss_owner" in payload:
+                raise self.media_owner_required()
             payload.update(site=site, entry="web")
-            if not payload.get("token") and not self.bridge_origin:
+            header = self.headers.get("X-Discussion-Token", "")
+            token = payload.get("token", "")
+            if not isinstance(token, str):
+                raise self.media_owner_required()
+            token = token or header
+            if self.bridge_origin:
+                if not token or (header and header != token):
+                    raise self.media_owner_required()
+            else:
+                room_id = payload.get("room_id", "")
+                if not isinstance(room_id, str) or not room_id:
+                    raise self.media_owner_required()
                 with closing(connect_db(self.server.database)) as connection:
-                    self.admin_as_owner(connection, payload.get("room_id", ""))
-                    payload["token"] = self.headers.get("X-Discussion-Token", "")
+                    if header:
+                        require_owner(connection, room_id, header)
+                    if not token:
+                        self.admin_as_owner(connection, room_id)
+                        token = self.headers.get("X-Discussion-Token", "")
+                    require_owner(connection, room_id, token if isinstance(token, str) else "")
+            payload["token"] = token
+        elif self.entry_member_request():
+            raise PermissionError(Text('需要管理员登录'))
         return self.run_local_command(command, payload, remote=bool(self.bridge_origin))
 
     def issue_media_ticket(self, payload):
@@ -8615,7 +8758,14 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         elif method == "POST" and parts[3:] == ["limits"] and current_session(connection, room_id, active_only=True):
             pass
         elif method == "POST":
-            free_actor = authorize_free_write(connection, room_id, token, parts[3] if len(parts) > 3 else "", self.read_payload())
+            payload = self.read_payload()
+            if self.no_wake_post(parts, method):
+                if self.headers.get(ACTING_MEMBER_HEADER) or "access_file" in payload:
+                    raise self.media_owner_required()
+                if payload.get("token", "") != "":
+                    require_owner(connection, room_id, payload["token"] if isinstance(payload["token"], str) else "")
+                require_owner(connection, room_id, token)
+            free_actor = authorize_free_write(connection, room_id, token, parts[3] if len(parts) > 3 else "", payload)
         if (parts[3:] == ["backup"] and method == "GET") or (len(parts) == 4 and parts[3] in DIRECTORY_OPERATIONS and method == "POST"):
             self.require_entry_owner(connection, room_id, token)
         if parts[3:] == ["backup"] and method == "GET":
@@ -8691,8 +8841,6 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if method == "GET":
                 return self.respond(query_messages(connection, room_id, params, token, search_database=self.server.database))
             payload = self.read_payload()
-            if payload.get("no_wake") is True and self.headers.get(ACTING_MEMBER_HEADER):
-                raise PermissionError(Text("需要本房间的控制凭据"))
             if free_actor == "用户":
                 room = require_room(connection, room_id)
                 if room["system_kind"] == moss_window_messages.GROUP_KIND:
@@ -9135,55 +9283,121 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             raise PermissionError(Text("附件上传者须与凭据身份一致"))
         require_room(connection, room_id)
         database = self.server.database
-        threshold = object_storage_threshold_mib(database, attachment_limit_mib(database)) * BYTES_PER_MIB
-        via_cloud = payload.get("via_cloud") is True
-        allow_small = via_cloud and metadata["size"] <= threshold
+        limit = attachment_limit_mib(database)
+        threshold = object_storage_threshold_mib(database, limit) * BYTES_PER_MIB
+        via_cloud = payload.get("via_cloud") is True and metadata["size"] <= threshold
+        allow_small = via_cloud and metadata["size"] <= limit * BYTES_PER_MIB
         require_via_cloud = lambda: self.require_attachment_outbound_session(connection)
-        if allow_small:
+        if via_cloud:
             require_via_cloud()
-        client = configured_storage(self.server.database)
-        if not client:
+        client = configured_storage(database)
+        if not client and not connection.execute("""SELECT 1 FROM attachments
+                WHERE room_id=? AND submission_id=? AND object_scope='via_cloud' AND storage IS NULL""",
+                (room_id, metadata["submission_id"])).fetchone():
             raise FileExistsError(Text("对象存储未配置"))
         record = reserve_object_attachment(connection, database, room_id, metadata,
                                            allow_small=allow_small, require_via_cloud=require_via_cloud)
         connection.commit()
         try:
-            upload = None if record["stored_at"] else client.upload(record["object_name"], record["size"], record["content_type"])
+            upload = None if record["storage"] != "object" or record["stored_at"] else client.upload(
+                record["object_name"], record["size"], record["content_type"])
         except StorageUnavailable as error:
             failure = storage_http_error(error)
             failure.details = {"code": "object_reserved", "attachment_id": record["id"]}
             raise failure from None
         return self.respond({"attachment": attachment_view(connection, record), "upload": upload})
 
-    def complete_object_upload(self, connection, room_id, identifier):
-        """Verify size with the resource center and mark exactly the reserved row as stored."""
+    def object_upload_for_completion(self, connection, room_id, identifier):
+        """Recheck uploader, trusted session and draft state under the write lock."""
+        begin_write(connection)
+        record = connection.execute("SELECT * FROM attachments WHERE room_id=? AND id=?", (room_id, identifier)).fetchone()
+        if record is None or (record["storage"] != "object" and record["object_scope"] != "via_cloud"):
+            raise LookupError(Text("附件不存在"))
         token = self.headers.get("X-Discussion-Token", "")
-        record = get_object_attachment(connection, room_id, identifier)
         actor = authorize_free_write(connection, room_id, token, "attachments", {"author": record["actor"]})
         if (actor if isinstance(actor, str) else actor["name"]) != record["actor"]:
             raise PermissionError(Text("只能确认自己上传的附件"))
-        if record["cleared_at"] or not record["object_name"]:
+        if record["object_scope"] == "via_cloud":
+            self.require_attachment_outbound_session(connection)
+        if record["message_id"] is None and record["cleared_at"]:
+            raise LookupError(Text("附件不存在"))
+        if record["cleared_at"] or (record["storage"] == "object" and not record["object_name"]):
             raise AdminError(Text("文件已不在对象存储中"), 410)
-        if record["stored_at"]:
+        return record
+
+    def complete_object_upload(self, connection, room_id, identifier):
+        """Verify one reservation, returning a local receipt for a temporary cloud upload."""
+        record = self.object_upload_for_completion(connection, room_id, identifier)
+        via_cloud = record["object_scope"] == "via_cloud"
+        if record["storage"] is None or (record["stored_at"] and not via_cloud):
             return self.respond({"attachment": attachment_view(connection, record)})
         connection.commit()
         client = configured_storage(self.server.database)
         if not client:
             raise AdminError(Text("对象存储暂不可用"), 503)
+        if via_cloud:
+            return self.complete_via_cloud_upload(connection, record, client)
         try:
-            size = client.file_size(record["object_name"])
-        except ObjectMissing:
-            raise FileExistsError(Text("对象存储尚未收到文件")) from None
+            verify_object_size(client, record)
         except StorageUnavailable as error:
             raise storage_http_error(error) from None
-        if size != record["size"]:
-            raise FileExistsError(Text("对象存储中的文件大小与上传声明不一致"))
+        token = self.headers.get("X-Discussion-Token", "")
         authorize_free_write(connection, room_id, token, "attachments", {"author": record["actor"]})
         connection.execute("UPDATE attachments SET stored_at=? WHERE room_id=? AND id=? AND cleared_at IS NULL AND stored_at IS NULL",
                            (utc_now(), room_id, identifier))
         result = get_object_attachment(connection, room_id, identifier)
         connection.commit()
         return self.respond({"attachment": attachment_view(connection, result)})
+
+    def complete_via_cloud_upload(self, connection, record, client):
+        """Stage an admitted local copy, then clean up its durable cloud reservation."""
+        database = self.server.database
+        size = record["size"]
+        with self.attachment_upload_reservation(size, size > attachment_limit_mib(database) * BYTES_PER_MIB) as writer:
+            if writer is None:
+                raise AdminError(self.attachment_budget_error(), 413)
+            updated = self.install_via_cloud_attachment(connection, record, client, writer)
+        if updated is not None:
+            try:
+                generate_attachment_thumbnail(connection, database, updated)
+            finally:
+                settle_via_cloud_attachment(connection, database, record, client)
+        return self.respond({"attachment": get_attachment(connection, record["room_id"], record["id"])})
+
+    def install_via_cloud_attachment(self, connection, record, client, write_chunk):
+        """Stream outside the SQLite write lock, then publish only while the draft still matches."""
+        database = self.server.database
+        room_id, identifier = record["room_id"], record["id"]
+        path = attachment_path(database, record)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".upload-") as directory:
+            temporary = Path(directory) / "content"
+            try:
+                properties = stage_cloud_attachment(client, record, temporary, write_chunk=write_chunk)
+            except (FileExistsError, StorageUnavailable) as error:
+                # A concurrent completion can delete the remote object before this download reaches it.
+                current = self.object_upload_for_completion(connection, room_id, identifier)
+                if current["storage"] is None:
+                    return None
+                if isinstance(error, StorageUnavailable):
+                    raise storage_http_error(error) from None
+                raise
+            current = self.object_upload_for_completion(connection, room_id, identifier)
+            if current["storage"] is None:
+                return None
+            if current["object_name"] != record["object_name"] or current["size"] != record["size"]:
+                raise FileExistsError(Text("这个附件提交编号已被其他文件使用"))
+            temporary.replace(path)
+            try:
+                connection.execute("""UPDATE attachments SET storage=NULL, stored_at=NULL,
+                    sha256=:sha256, content_type=:content_type, width=:width, height=:height
+                    WHERE room_id=:room_id AND id=:id AND storage='object' AND cleared_at IS NULL""",
+                    {**properties, "room_id": room_id, "id": identifier})
+                connection.commit()
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
+        return {**dict(current), **properties}
 
     def import_attachment(self, connection, room_id, attachment_id):
         """Store the original bytes of an attachment recorded by an import; an existing file is kept."""
@@ -9493,6 +9707,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
 
     def handle_guest_projection(self, connection, parts, params, method):
         """Commit a guest write before notifying room subscribers."""
+        if self.message_post_route(parts, method) and self.read_payload().get("no_wake") is True:
+            raise self.media_owner_required()
         data = guest_projection(connection, parts, method, self.headers.get("X-Discussion-Token", ""), params, self.read_payload)
         connection.commit()
         if method == "POST":

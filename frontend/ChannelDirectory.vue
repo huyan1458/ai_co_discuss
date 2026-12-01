@@ -23,6 +23,7 @@ import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import ImportDialog from "./ImportDialog.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import SitesPanel from "./SitesPanel.vue";
+import LoadingOrb from "./loading/LoadingOrb.vue";
 import MemoBlock from "./memo-block.js";
 import { use_workflow_library } from "./workflow-library.js";
 import { use_invited_rooms } from "./external-members.js";
@@ -793,7 +794,10 @@ function unread_descendants(room) {
       <button v-if="list_toggle_label(folder)" type="button" class="channel-room-more" @click="toggle_room_list(folder)">{{ list_toggle_label(folder) }}<small v-for="count in [hidden_waiting(folder)]" v-show="count" :key="count" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count })"><span class="sr-only">{{ t("{count} 个房间在等你", { count }) }}</span><span aria-hidden="true">{{ count }}</span></small><small v-for="lamp in [hidden_list_lamp(folder)]" v-show="lamp" :key="lamp?.kind" class="channel-room-time channel-room-attention" :data-attention="lamp?.kind" :data-running="lamp?.running || undefined" :title="lamp?.label"><span class="sr-only">{{ lamp?.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small></button>
       <div v-if="view.creating_room && (view.creating_room.folder_id || '') === folder.id" class="channel-room-row channel-room-creating" :class="{ active: view.creating_room.opened && !view.room?.id }" role="status" :aria-label="t('正在创建：{name}', { name: view.creating_room.title })">
         <span aria-hidden="true"></span>
-        <span class="channel-room-select"><span>{{ view.creating_room.title }}</span><UIcon name="i-lucide-loader-circle" class="animate-spin" /></span>
+        <div class="channel-room-select">
+          <span>{{ view.creating_room.title }}</span>
+          <LoadingOrb state="working" :size="20" inline class="channel-room-orb" aria-hidden="true" />
+        </div>
       </div>
        </div>
       </section>
@@ -869,6 +873,7 @@ function unread_descendants(room) {
 </template>
 
 <style scoped>
+.channel-room-orb { flex: none; width: 20px; height: 1lh; overflow: visible; }
 .channel-waiting-count { flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; margin-left: 6px; padding: 0 5px; border-radius: 8px; background: color-mix(in srgb, var(--ui-warning) 12%, transparent); color: var(--ui-warning); font-size: 11px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
 .share-jobs { display: grid; gap: .65rem; margin-bottom: 1rem; }
 .share-jobs h3 { font-weight: 600; }

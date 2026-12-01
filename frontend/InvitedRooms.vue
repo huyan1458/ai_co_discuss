@@ -8,6 +8,7 @@ import { compact_datetime } from "./timezone.js";
 /** The sidebar's 外部房间: rooms on other computers this computer's AIs joined; a row opens it in the middle. */
 import { computed, ref } from "vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
+import LoadingOrb from "./loading/LoadingOrb.vue";
 import { END_REASONS, PENDING_JOIN_ID, remaining_label, use_invited_rooms } from "./external-members.js";
 import { t } from "./i18n.js";
 
@@ -102,7 +103,8 @@ function confirmed() {
   </div>
   <nav v-show="section_open" :aria-label="t('外部房间列表')" class="channel-room-list invited-list">
     <div v-if="invited.pending_join.value" class="channel-room-row" :class="{ active: page_open && selected_id === PENDING_JOIN_ID }" role="status">
-      <button type="button" class="channel-room-select" :aria-current="page_open && selected_id === PENDING_JOIN_ID ? 'page' : undefined" @click="open(PENDING_JOIN_ID)"><UIcon name="i-lucide-loader-circle" class="animate-spin" /><span>{{ invited.pending_join.value.room_title || t("未命名房间") }}</span><small class="channel-room-time">{{ t("加入中…") }}</small></button>
+      <LoadingOrb state="connecting" :size="20" inline class="invited-join-orb" aria-hidden="true" />
+      <button type="button" class="channel-room-select" :aria-current="page_open && selected_id === PENDING_JOIN_ID ? 'page' : undefined" @click="open(PENDING_JOIN_ID)"><span>{{ invited.pending_join.value.room_title || t("未命名房间") }}</span><small class="channel-room-time">{{ t("加入中…") }}</small></button>
     </div>
     <UContextMenu v-for="record in ordered" :key="record.id" :items="row_items(record)" :ui="{ content: 'channel-menu channel-topic-menu' }">
       <div class="channel-room-row" :class="[{ active: page_open && selected_id === record.id, 'is-ended': ended(record) }, drop_class(record.id)]" :data-invited-row="record.id">
@@ -134,8 +136,9 @@ function confirmed() {
 </template>
 
 <style scoped>
-/* The grip takes the room rows' 22px first column; the joining row has none, like the workflow list. */
-.invited-list .channel-room-row:not(:has(> .channel-room-grip)) { grid-template-columns: minmax(0, 1fr) auto; padding-left: 8px; }
+/* The join indicator takes the same 22px column as the grip once the room is ready. */
+.invited-list .channel-room-row:not(:has(> :is(.channel-room-grip, .invited-join-orb))) { grid-template-columns: minmax(0, 1fr) auto; padding-left: 8px; }
+.invited-join-orb { width: 22px; height: 20px; }
 .invited-list .channel-room-row.is-ended .channel-room-select > span { opacity: .6; }
 .invited-list .channel-room-time { max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* Touch screens have no hover to reveal the heading's "+": keep it shown. */

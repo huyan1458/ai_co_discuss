@@ -7,7 +7,7 @@
  */
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { IMAGE_ZOOM, Viewer, image_strip, image_toolbar } from "./image-viewer.js";
-import PreviewLoading from "./PreviewLoading.vue";
+import PreviewLoading from "./loading/PreviewLoading.vue";
 import "./media-players.js";
 
 

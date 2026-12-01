@@ -104,12 +104,11 @@ html[data-theme="channel-light"] .markdown-body {
 .attachment-image[data-image-badge]::before { content: attr(data-image-badge); position: absolute; top: 6px; left: 6px; z-index: 1;
   padding: 1px 6px; border-radius: 4px; background: rgba(15, 17, 23, .72); color: #f3f5f8; font: 600 11px/1.45 system-ui, sans-serif;
   font-variant-numeric: tabular-nums; pointer-events: none; }
-/* An image still coming through the relay (no src yet) shows a grey box with a spinning circle instead of its bare
-   file name, at the image's own size when known; a failed one keeps the box and says so. */
-.attachment-image:has(img[data-relay-src]:not([src])) { position: relative; display: grid; place-items: center;
+/* Pending and failed images keep their measured box, or 160 × 120 if the size is unknown. */
+.attachment-image:is([data-img-loading], [data-img-failed], :has(img[data-relay-src]:not([src]))) { position: relative; display: grid; place-items: center;
   width: min(var(--image-width, 160px), 100%); aspect-ratio: var(--image-ratio, 4 / 3);
   color: inherit; background: color-mix(in srgb, currentColor 8%, transparent); }
-.attachment-inline-grid .attachment-image:has(img[data-relay-src]:not([src])) {
+.attachment-inline-grid .attachment-image:is([data-img-loading], [data-img-failed], :has(img[data-relay-src]:not([src]))) {
   width: min(var(--inline-image-cap), var(--image-natural-width, 160px), calc(var(--inline-image-max-height) * var(--image-ratio-num, 100))); }
 @media (max-width: 700px) {
   .attachment-inline-grid { --inline-image-max-height: 220px; --inline-image-gap: 8px; }
@@ -119,10 +118,14 @@ html[data-theme="channel-light"] .markdown-body {
   .attachment-inline-grid { --inline-image-max-height: 260px; --inline-image-cap: 100%; }
 }
 .attachment-image img[data-relay-src]:not([src]) { display: none; }
-.attachment-image:has(img[data-relay-src]:not([src]):not([data-relay-failed]))::after { content: ""; width: 24px; height: 24px;
+.attachment-image:is([data-img-loading], :has(img[data-relay-src]:not([src]):not([data-relay-failed])))::after { content: ""; width: 24px; height: 24px;
   border: 2px solid color-mix(in srgb, currentColor 25%, transparent); border-top-color: color-mix(in srgb, currentColor 70%, transparent);
   border-radius: 50%; animation: attachment-spin .8s linear infinite; }
 .attachment-image:has(img[data-relay-failed])::after { content: "图片加载失败"; font-size: 12px; opacity: .6; }
+.attachment-image:is([data-img-loading], [data-img-failed]) > img { opacity: 0; width: 100%; height: 100%; }
+.attachment-image:is([data-img-loading], [data-img-failed])::after { position: absolute; inset: 0; margin: auto; pointer-events: none; }
+.attachment-image[data-img-failed]::after { content: attr(data-img-failed); display: grid; place-items: center; font-size: 12px; opacity: .6; }
+html[data-motion="off"] .attachment-image[data-img-loading]::after { animation: none; }
 /* Audio and video attachments play in place; the name below links the original for a download. */
 .attachment-media { display: grid; gap: 4px; width: min(400px, 100%); }
 .attachment-media video { display: block; width: 100%; background: #000; }

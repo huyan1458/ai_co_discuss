@@ -18,9 +18,9 @@ import { t } from './i18n.mjs';
 import { granted_projects, room_share_job, remote_execution_details, remote_room_files, remote_room_media, remote_room_page, remote_site_preview } from './discussion_launch.mjs';
 import { acquire_lock } from './discussion_runner.mjs';
 import { local_settings } from './discussion_setup.mjs';
-import { machine_links, relay_cipher, save_machine_links, relayed_command, ROOM_ACTIONS, run_launch_command, synced_relay_region, sync_remote_launches, unseal } from './remote_launch.mjs';
+import { machine_links, open_relay_request, relay_cipher, save_machine_links, relayed_command, ROOM_ACTIONS, run_launch_command, synced_relay_region, sync_remote_launches, unseal } from './remote_launch.mjs';
 import { claim_relayed_command, guard_remote_directories } from './remote_policy.mjs';
-import { audit, DEVICE_ACTIONS, device_command, open_signed_request } from './device_auth.mjs';
+import { audit, DEVICE_ACTIONS, device_command } from './device_auth.mjs';
 import { answer_external, INVITE_COMMANDS, is_external_request, refresh_guest_entries } from './external_gateway.mjs';
 import { site_fetch } from './entry_client.mjs';
 import { entry_settings } from '../gateway/gateway.mjs';
@@ -392,7 +392,7 @@ export async function answer_request(home, site, link, frame, { run = run_launch
   }
   try {
     // Only a paired device's signed request runs; an unpaired browser may only prove a pairing code.
-    const opened = await open_signed_request(home, id, sealed, link.id);
+    const opened = await open_relay_request(home, id, sealed, link.id);
     request = opened.request;
     const { action, payload, target } = request;
     const cloud_action = PROJECT_CLOUD_WRITES.get(action)
@@ -412,7 +412,7 @@ export async function answer_request(home, site, link, frame, { run = run_launch
     if (timing?.local_request_at !== undefined) timing.local_response_at = performance.now();
   } catch (error) {
     if (timing && (error.cause || error.name === 'TimeoutError')) timing.transport = network_code(error);
-    response = { status: 400, body: { error: error.message, ...(error.need ? { need: error.need } : {}), ...(error.error_text ? { error_text: error.error_text } : {}) } }; }
+    response = error.media_refusal || { status: 400, body: { error: error.message, ...(error.need ? { need: error.need } : {}), ...(error.error_text ? { error_text: error.error_text } : {}) } }; }
   // Remote writes go to this computer's audit log: kind, route, device and outcome, never content. Reads are not logged.
   if (request.action && request.action !== 'timing-report' && request.action !== 'project-cloud-status' && project_cloud_method(request.action) !== 'GET' && !(request.action === 'room-api' && (request.payload?.method || 'GET') === 'GET') && !DEVICE_ACTIONS.has(request.action) && request.action !== 'computer-site') {
     audit(home, { event: 'command', action: request.action, route: typeof request.payload?.path === 'string' ? request.payload.path.split('?')[0] : '',

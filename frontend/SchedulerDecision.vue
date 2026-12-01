@@ -6,11 +6,12 @@ import { t } from './i18n.js';
  */
 import { computed, inject, ref } from "vue";
 import ScheduleCard from "./ScheduleCard.vue";
+import LoadingOrb from "./loading/LoadingOrb.vue";
 import FeedbackPreview from "./FeedbackPreview.vue";
 import { feedback_client, send_feedback } from "./feedback.js";
 
 const props = defineProps({
-  decision: { type: Object, required: true },
+  decision: Object,
   /** Free collaboration: every decision is advisory, and the correction can also pick everyone or no one. */
   free: Boolean,
 });
@@ -25,7 +26,7 @@ const option_name = (name) => DECISION_OPTIONS[name]
 const ESCAPE_REGEX = /[.*+?^${}()|[\]\\]/g;
 /** Replace stored member IDs inside a saved decision label with their current display names. */
 const decision_label = computed(() => {
-  const raw = String(props.decision.label || "");
+  const raw = String(props.decision?.label || "");
   if (!raw) return raw;
   const ids = new Set([
     ...(view.value.room?.members || []).map((member) => member.name),
@@ -155,13 +156,14 @@ const correction_options = computed(() => [{ label: t('未指定'), value: UNSET
 </script>
 
 <template>
-  <ScheduleCard icon="i-lucide-zap" :skipped="free ? true : !decision.applied" :title="decision.title" :label="t('智能调度决策')" :toggle-label="t('展开或收起判断详情')" :expandable="Boolean(decision.detail?.length)">
-    <template #text>{{ t('智能调度：{value1}', { value1: decision_label }) }}<small v-if="decision.confidence !== null">{{ t('置信度 {value1}', { value1: Number(decision.confidence).toFixed(2) }) }}</small><small v-if="decision.duration">{{ t('耗时 {value1}', { value1: decision.duration }) }}</small></template>
+  <ScheduleCard class="channel-routing-slot" :class="{ 'is-analysing': !decision }" icon="i-lucide-zap" :skipped="free || !decision?.applied" :title="decision?.title" :label="decision ? t('智能调度决策') : t('智能调度分析中')" :toggle-label="t('展开或收起判断详情')" :expandable="Boolean(decision?.detail?.length)">
+    <template v-if="!decision" #icon><LoadingOrb state="searching" :size="20" inline class="channel-schedule-icon" aria-hidden="true" /></template>
+    <template #text><span class="channel-routing-label" :title="decision_label || undefined">{{ decision ? t('智能调度：{value1}', { value1: decision_label }) : t('智能调度：正在分析') }}</span><span v-if="decision" class="channel-routing-stats"><small v-if="decision.confidence !== null">{{ t('置信度 {value1}', { value1: Number(decision.confidence).toFixed(2) }) }}</small><small v-if="decision.duration">{{ t('耗时 {value1}', { value1: decision.duration }) }}</small></span></template>
     <template #actions>
-      <button v-if="view.access?.can_manage" type="button" class="channel-schedule-rate" :class="{ 'is-on': feedback === 'good' }" :aria-pressed="feedback === 'good'" :aria-label="t('这次调度判断得好')" :title="t('判断得好')" @click="rate('good')"><UIcon name="i-lucide-thumbs-up" /></button>
-      <button v-if="view.access?.can_manage" type="button" class="channel-schedule-rate" :class="{ 'is-on': feedback === 'bad' }" :aria-pressed="feedback === 'bad'" :aria-label="t('这次调度判断得不好')" :title="t('判断得不好')" @click="rate('bad')"><UIcon name="i-lucide-thumbs-down" /></button>
+      <button v-if="decision && view.access?.can_manage" type="button" class="channel-schedule-rate" :class="{ 'is-on': feedback === 'good' }" :aria-pressed="feedback === 'good'" :aria-label="t('这次调度判断得好')" :title="t('判断得好')" @click="rate('good')"><UIcon name="i-lucide-thumbs-up" /></button>
+      <button v-if="decision && view.access?.can_manage" type="button" class="channel-schedule-rate" :class="{ 'is-on': feedback === 'bad' }" :aria-pressed="feedback === 'bad'" :aria-label="t('这次调度判断得不好')" :title="t('判断得不好')" @click="rate('bad')"><UIcon name="i-lucide-thumbs-down" /></button>
     </template>
-    <div class="channel-schedule-meta">
+    <div v-if="decision" class="channel-schedule-meta">
       <div class="channel-schedule-odds-list">
         <p v-for="(item, index) in decision.detail" :key="index" class="channel-schedule-odds">
           <b v-if="decision.detail.length > 1">{{ t('第 {value1} 题', { value1: index + 1 }) }}</b>

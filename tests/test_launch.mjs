@@ -1011,47 +1011,307 @@ test('hosted attachments prefer cloud for large files and keep small files on HT
   assert.equal(await attachment_url(large), signed);
 });
 
-test('requested inline media waits for metadata and ignores the original after switching', async () => {
+function attachment_test_clock() {
+  let now = 0, serial = 0;
+  const timers = new Map();
+  const clock = {
+    Date: class extends Date { static now() { return now; } },
+    setTimeout(fn, delay) { timers.set(++serial, { fn, delay, at: now + delay }); return serial; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  function advance(ms) {
+    const end = now + ms;
+    for (;;) {
+      const next = [...timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next) break;
+      const [id, timer] = next;
+      now = timer.at;
+      timers.delete(id);
+      timer.fn();
+    }
+    now = end;
+  }
+  return { clock, timers, advance };
+}
+
+function adaptive_attachment_fixture() {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const policy = source.slice(source.indexOf('const CLOUD_LOAD_HINT_MS'), source.indexOf('/** Read hosted downloads'));
+  const { clock, advance } = attachment_test_clock();
+  const state = { remote_rooms: true }, switches = [];
+  const queue = source.slice(source.indexOf('let relay_original_batch'), source.indexOf('// An image a project Markdown'));
+  const { attachment_switch, cloud_saves_enough, attachment_network_window, queue_relay_file } = runInNewContext(
+    policy + queue + '({ attachment_switch, cloud_saves_enough, attachment_network_window, queue_relay_file })', {
+      ...clock, state, room_site: () => 'https://test', relay_file_running: { original: 0, thumbnail: 0 }, relay_file_queue: [],
+      RELAY_FILE_CONCURRENCY: 2, RELAY_THUMBNAIL_CONCURRENCY: 1, RELAY_URGENT_PARTS: 3,
+    });
+  const begin = (name, size = 8 * 1024 * 1024, options, direction = 'read') =>
+    attachment_switch({ size }, direction, () => switches.push(name), options);
+  return { advance, begin, switches, cloud_saves_enough, state, attachment_network_window, queue_relay_file };
+}
+
+test('adaptive attachment switches require both savings thresholds, two ticks, and actual in-flight bytes', () => {
+  const f = adaptive_attachment_fixture(), part = 700 * 1024;
+  assert.equal(f.cloud_saves_enough(16, 8), true);
+  assert.equal(f.cloud_saves_enough(14, 6), true);
+  assert.equal(f.cloud_saves_enough(14, 6.01), false, 'less than eight seconds');
+  assert.equal(f.cloud_saves_enough(20, 10), true);
+  assert.equal(f.cloud_saves_enough(20, 10.01), false, 'over eight seconds, but under half');
+  const preview = f.begin('four parts');
+  preview.progress(0, 4 * part, 0);
+  f.advance(4_000);
+  assert.deepEqual(f.switches, [], 'four parts are not counted as one');
+  preview.stop();
+  const slow = f.begin('one part');
+  slow.progress(0, part, 0);
+  f.advance(3_000);
+  assert.deepEqual(f.switches, [], 'one sample does not switch');
+  f.advance(1_000);
+  assert.deepEqual(f.switches, ['one part']);
+  slow.finish('cancelled');
+});
+
+test('adaptive attachment cold start is single-flight, and sending all bytes waits for the receipt', () => {
+  const f = adaptive_attachment_fixture();
+  const first = f.begin('one'), second = f.begin('two');
+  const upload = f.begin('all bytes sent', 1024 * 1024, {}, 'upload');
+  upload.progress(1);
+  f.advance(12_000);
+  assert.deepEqual(f.switches, ['one']);
+  first.finish('complete');
+  f.advance(1_000);
+  assert.deepEqual(f.switches, ['one', 'two']);
+  second.finish('cancelled');
+});
+
+test('adaptive attachment slow cloud trips the same savings threshold for ninety seconds', () => {
+  const f = adaptive_attachment_fixture();
+  const first = f.begin('slow cloud');
+  f.advance(12_000);
+  f.advance(12_000);
+  first.finish('complete');
+  const same = f.begin('after pause');
+  f.advance(89_000);
+  assert.deepEqual(f.switches, ['slow cloud']);
+  f.advance(1_000);
+  assert.deepEqual(f.switches, ['slow cloud', 'after pause']);
+  same.finish('cancelled');
+});
+
+test('adaptive attachment native download releases exploration without crediting unobserved bytes', () => {
+  const f = adaptive_attachment_fixture();
+  const first = f.begin('signed'), second = f.begin('eligible');
+  f.advance(12_000);
+  const bucket = f.attachment_network_window('read').item;
+  const cold = bucket.samples.get('cold');
+  first.finish('native', 0.5);
+  assert.equal(bucket.known, false);
+  assert.equal(cold.pace, 1 / 1.2);
+  f.advance(1_000);
+  assert.deepEqual(f.switches, ['signed', 'eligible']);
+  second.finish('native', 20);
+  assert.equal(bucket.pause_until, 103_000);
+  assert.equal(cold.pace, 20 / 8, 'only a measured copy lower bound raises the cost');
+});
+
+test('adaptive attachment models isolate routes, hot copies and direction, and clear on two comparable rate breaks', () => {
+  const f = adaptive_attachment_fixture();
+  const warm = f.begin('hot', 1024 * 1024, { hot: true });
+  f.advance(12_000);
+  f.advance(1_000);
+  warm.finish('complete');
+  const relay = f.attachment_network_window('read').item;
+  assert.notEqual(relay.samples.get('hot').pace, 1 / 2.5);
+  const measured = f.begin('cold', 128 * 1024);
+  let received = 0;
+  const sample = (bytes, seconds) => {
+    for (let i = 0; i < seconds; i++) {
+      measured.progress(0, 0, received += bytes);
+      f.advance(1000);
+    }
+  };
+  sample(1_000, 8);
+  relay.pause_until = 90_000;
+  sample(100, 8);
+  assert.equal(f.attachment_network_window('read').item, relay, 'one slow window is not a network change');
+  sample(100, 8);
+  assert.notEqual(f.attachment_network_window('read').item, relay, 'two comparable ≥3× drops invalidate the old window');
+  assert.equal(f.attachment_network_window('read').item.pause_until, 0);
+  assert.notEqual(f.attachment_network_window('upload').item, f.attachment_network_window('read').item);
+  f.state.remote_rooms = false;
+  const direct = f.attachment_network_window('read').item;
+  f.state.entry_account = { slug: 'account' };
+  assert.notEqual(f.attachment_network_window('read').item, direct);
+  f.advance(15 * 60_000);
+  f.state.entry_account = null;
+  assert.notEqual(f.attachment_network_window('read').item, direct);
+});
+
+test('adaptive attachment does not mistake steady relay pieces for a network change and escapes a first-piece stall', () => {
+  const f = adaptive_attachment_fixture(), window = f.attachment_network_window('read').item;
+  window.pause_until = 90_000;
+  const stream = f.begin('steady'), part = 700 * 1024;
+  for (let i = 1; i <= 5; i++) {
+    f.advance(7_000);
+    stream.progress(0, 0, i * part);
+  }
+  assert.equal(f.attachment_network_window('read').item, window);
+  assert.ok(window.rates.get(1).rate <= 100 * 1024, 'steady 100 KiB/s is not credited as one part per second');
+  stream.stop();
+
+  const g = adaptive_attachment_fixture(), stalled = g.begin('stalled', 3 * 1024 * 1024);
+  g.advance(2_000);
+  stalled.progress(0, 0, part);
+  g.advance(3_000);
+  assert.deepEqual(g.switches, []);
+  g.advance(11_000);
+  assert.deepEqual(g.switches, ['stalled']);
+  stalled.finish('cancelled');
+});
+
+test('adaptive attachment batch holds two slots across a cloud transfer and probes every fourth queued image', async () => {
+  const f = adaptive_attachment_fixture(), active = new Map();
+  const settled = () => new Promise(resolve => setImmediate(resolve));
+  const enqueue = name => f.queue_relay_file('/' + name + '/content', (_parallel, _size, batch) => {
+    const transfer = f.begin(name, 1024 * 1024, { batch });
+    const { promise, resolve } = Promise.withResolvers();
+    active.set(name, { transfer, resolve });
+    return promise;
+  }, false, null);
+  const pending = 'abcdef'.split('').map(enqueue);
+  assert.deepEqual([...active.keys()], ['a', 'b']);
+  active.get('b').transfer.progress(1);
+  f.advance(12_000);
+  assert.deepEqual(f.switches, ['a']);
+  assert.deepEqual([...active.keys()], ['a', 'b'], 'a cloud transfer still owns its original slot');
+  for (const name of 'acde') {
+    f.advance(1_000);
+    const { transfer, resolve } = active.get(name);
+    transfer.finish('complete');
+    resolve(name);
+    await settled();
+    f.advance(0);
+  }
+  assert.deepEqual(f.switches, ['a', 'c', 'd', 'e']);
+  assert.ok(active.has('f'), 'the fourth queued image starts on the direct route');
+  active.get('f').transfer.progress(1);
+  const expired = enqueue('expired');
+  f.advance(30_000);
+  active.get('b').resolve('b');
+  await settled();
+  f.advance(0);
+  assert.equal(f.switches.includes('expired'), false);
+  for (const name of ['f', 'expired']) {
+    active.get(name).transfer.stop();
+    active.get(name).resolve(name);
+  }
+  await Promise.all([...pending, expired]);
+});
+
+test('relay progress includes all in-flight parts and publishes out-of-order completed bytes', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const script = source.slice(source.indexOf('async function relay_room_bytes('), source.indexOf('/** Send one part'));
+  const requests = new Map(), progress = [];
+  const read = runInNewContext(script + 'relay_room_bytes', {
+    SHARE: false, Blob, RELAY_EXPECTED_PART_BYTES: 3, RELAY_FIRST_PARTS: 4,
+    relay_attachment_path: () => true, relay_whole_file_limit: () => 100,
+    base64_to_bytes: value => new Uint8Array(Buffer.from(value, 'base64')),
+    relay_file_part: (_path, offset) => new Promise(resolve => requests.set(offset, resolve)),
+  });
+  const waiting = read('/file', { parallel: 4, size: 12, on_progress: (...args) => progress.push(args) });
+  assert.deepEqual(progress.at(-1), [0, 12, 0]);
+  const deliver = offset => requests.get(offset)({ total: 12, body_base64: 'YWJj', content_type: 'text/plain' });
+  deliver(6);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(progress.at(-1), [0.25, 9, 3], 'the first part is still outstanding');
+  for (const offset of [0, 3, 9]) deliver(offset);
+  assert.equal((await waiting).size, 12);
+  assert.deepEqual(progress.at(-1), [1, 0, 12]);
+});
+
+test('attachment copy returns completed receipts immediately and polls at 250, 500 and 1000 ms', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const script = source.slice(source.indexOf('async function wait_for_attachment_copy('), source.indexOf('/**\n * A reader of byte ranges'));
+  const delays = [], calls = [], file = { id: 'ready' };
+  const results = [{ status: 'completed', cloud_file: file }];
+  const wait = runInNewContext(script + 'wait_for_attachment_copy', {
+    CLOUD_COPY_POLL_LIMIT_MS: 30_000, setTimeout: (fn, delay) => { delays.push(delay); fn(); },
+    request_json: async (_route, body) => { calls.push(body === undefined ? 'poll' : 'start'); return results.shift(); },
+  });
+  assert.equal(await wait('/copy'), file);
+  assert.deepEqual(delays, []);
+  results.push(...Array.from({ length: 4 }, () => ({ status: 'running' })), { status: 'completed', cloud_file: file });
+  assert.equal(await wait('/copy'), file);
+  assert.deepEqual(delays, [250, 500, 1000, 1000]);
+  assert.deepEqual(calls, ['start', 'start', 'poll', 'poll', 'poll', 'poll']);
+});
+
+test('direct attachment XHR preserves submission, upload bytes and abort reason', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const script = source.slice(source.indexOf('async function post_room_file('), source.indexOf('/** Read the bytes of a room file'));
+  const sent = [], headers = new Map(), progress = [];
+  let xhr;
+  const upload = runInNewContext(script + 'post_room_file', {
+    state: { remote_rooms: false },
+    XMLHttpRequest: class {
+      upload = {};
+      constructor() { xhr = this; }
+      open(method, path) { assert.equal(method, 'POST'); assert.equal(path, '/attachment?submission_id=same'); }
+      setRequestHeader(name, value) { headers.set(name, value); }
+      send(body) { sent.push(body); }
+      abort() { this.onabort(); this.onloadend(); }
+    },
+  });
+  const request = new AbortController(), body = new Blob(['1234']), cancelled = new Error('switch');
+  const pending = upload('/attachment?submission_id=same', body, 'owner', value => progress.push(value), { signal: request.signal });
+  xhr.upload.onprogress({ lengthComputable: true, loaded: 3, total: 4 });
+  assert.deepEqual(progress, [0.75]);
+  assert.equal(headers.get('X-Discussion-Token'), 'owner');
+  assert.deepEqual(sent, [body]);
+  request.abort(cancelled);
+  await assert.rejects(pending, error => error === cancelled);
+});
+
+test('native inline media hints without switching or aborting before metadata', async () => {
   const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
   const script = source.slice(source.indexOf('function open_requested_attachment_media('), source.indexOf('function attachment_link_file('));
   const events = new Map(), notices = [];
-  let release_original, timer, original_signal;
+  let hint, original_signal;
   const open = runInNewContext(script + 'open_requested_attachment_media', {
-    CLOUD_LOAD_HINT_MS: 5000, AbortController, t: String, can_cloud_load_attachment: () => true, attachment_url_is_external: url => url.startsWith('https:'),
-    files_by_blob: () => true,
-    setTimeout: (fn, delay) => { assert.equal(delay, 5000); timer = fn; return fn; }, clearTimeout: () => { timer = null; },
-    open_attachment_url: (_file, { signal }) => { original_signal = signal; return new Promise(resolve => { release_original = resolve; }); },
-    attachment_url: async () => 'https://cloud.example/media',
-    notify: (...args) => notices.push(args),
+    AbortController, t: String, attachment_url_is_external: url => url.startsWith('https:'),
+    files_by_blob: () => false,
+    open_attachment_url: async (_file, { signal }) => { original_signal = signal; return '/original'; },
+    attachment_url: async () => assert.fail('native preview must not switch'),
+    attachment_first_hint: (_file, ready) => {
+      hint = () => { if (!ready()) notices.push('manual cloud hint'); };
+      return () => { hint = null; };
+    },
   });
-  const media = { isConnected: true, addEventListener: (event, fn) => events.set(event, fn), removeEventListener: event => events.delete(event), load() {} };
+  const media = { isConnected: true, tagName: 'VIDEO', addEventListener: (event, fn) => events.set(event, fn), removeEventListener: event => events.delete(event), load() {} };
   const button = { dataset: {} };
   open(media, { dataset: {} }, button, { file_name: 'video.mp4' });
-  assert.equal(notices.length, 0);
-  timer();
-  assert.equal(original_signal.aborted, true);
   await new Promise(resolve => setImmediate(resolve));
-  release_original('/original');
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(media.src, 'https://cloud.example/media');
-  assert.equal(notices.length, 0);
-  events.get('loadedmetadata')();
+  assert.equal(media.src, '/original');
+  hint();
+  assert.equal(original_signal.aborted, false);
   assert.equal(notices.length, 1);
+  events.get('loadedmetadata')();
+  assert.equal(hint, null);
   assert.equal(button.disabled, false);
 });
 
-test('slow downloads automatically switch once, only below 60%, with a bounded hosted path', async () => {
+test('slow downloads switch once after silence, with a bounded hosted path', async () => {
   const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
   const script = source.slice(source.indexOf('const CLOUD_LOAD_HINT_MS'), source.indexOf('function download_relay_file('));
   const notices = [], saved = [];
   const state = { remote_rooms: true };
-  let read, progress, signal, timer, signs = 0, fetches = 0, sign_failure = false;
+  const { clock, advance } = attachment_test_clock();
+  let read, progress, signal, signs = 0, fetches = 0, sign_failure = false;
   const { download_attachment_link: download, download_attachment_via_cloud } = runInNewContext(
     script + '({ download_attachment_link, download_attachment_via_cloud })', {
     state, can_cloud_load_attachment: () => true, t: text => text, AbortController, Blob, Response,
     RELAY_URGENT_PARTS: 2, relay_whole_file_limit: () => 200 * 1024 * 1024, relay_files: new Map(),
-    setTimeout: (fn, ms) => { if (ms === 5000) timer = fn; return fn; },
-    clearTimeout: fn => { if (fn === timer) timer = null; },
+    ...clock, room_site: () => 'https://site.example', cloud_copied: new Set(),
     notify: (kind, message, options) => notices.push([kind, message, options]),
     relay_room_bytes: (_path, options) => {
       ({ on_progress: progress, signal } = options);
@@ -1078,18 +1338,15 @@ test('slow downloads automatically switch once, only below 60%, with a bounded h
   let pending = download(file, '/original');
   read(new Blob());
   await pending;
-  assert.equal(timer, null);
-
   pending = download(file, '/original');
-  progress(0.60);
-  timer();
+  progress(1);
+  advance(12_000);
   assert.equal(signal.aborted, false);
   read(new Blob());
   await pending;
 
   pending = download(file, '/original');
-  progress(0.59);
-  timer();
+  advance(12_000);
   assert.equal(signal.aborted, true);
   read(new Blob()); // A late original must never trigger save.
   await pending;
@@ -1099,7 +1356,7 @@ test('slow downloads automatically switch once, only below 60%, with a bounded h
 
   state.remote_rooms = false;
   pending = download(file, '/original');
-  timer();
+  advance(12_000);
   await pending;
   assert.equal(signal.aborted, true);
   assert.equal(signs, 2);
@@ -1128,21 +1385,24 @@ test('slow downloads automatically switch once, only below 60%, with a bounded h
   assert.equal(fetches, 1, 'explicit cloud download never starts an original read');
 });
 
-test('a slow upload aborts the original and reserves a new object submission only below 60%', async () => {
+test('a slow upload aborts the original after silence and preserves draft recovery', async () => {
   const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
   const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
-  let timer, progress, original, signal, serial = 0, failure_stage, reserve_error;
-  const requests = [], notices = [];
-  const upload = runInNewContext(section('function bind_draft_upload(', '// The largest file') +
+  const { clock, advance, timers } = attachment_test_clock();
+  let progress, original, signal, serial = 0, failure_stage, reserve_error, recovered, completed, transfers = 0;
+  const requests = [], notices = [], thumbnails = [];
+  const { upload_draft: upload, discard_draft_upload: discard, reset_attachment_network: reset } = runInNewContext(
+    section('function bind_draft_upload(', '// The largest file') +
     section('async function upload_object_draft(', '/**\n * Post the file') +
-    section('const CLOUD_LOAD_HINT_MS', '/** Read hosted downloads') + 'upload_draft', {
+    section('const media_draft_holds', '/** Upload once per actual uploader') +
+    section('const CLOUD_LOAD_HINT_MS', '/** Read hosted downloads') + '({ upload_draft, discard_draft_upload, reset_attachment_network })', {
     prepare_draft_file: async () => {}, goes_to_object_storage: () => false, can_open_local: () => false,
     can_use_attachment_cloud: () => true, OBJECT_MAX_BYTES: 2 ** 31, UPLOAD_PERCENT_BEFORE_SAVED: 99,
     URLSearchParams, AbortController, localStorage: { getItem: () => 'room-owner' },
-    setTimeout: (fn, ms) => { assert.equal(ms, 5000); timer = fn; return fn; },
-    clearTimeout: fn => { if (fn === timer) timer = null; },
+    ...clock, room_site: () => 'https://site.example',
     report_upload_percent: (item, value) => { item.upload_percent = value; },
-    post_room_file: (_path, _file, _token, on_progress, options) => {
+    post_room_file: (path, _file, _token, on_progress, options) => {
+      assert.equal(new URL(path, 'https://test').searchParams.get('submission_id'), 'before');
       progress = on_progress;
       signal = options.signal;
       return new Promise((resolve, reject) => {
@@ -1150,15 +1410,25 @@ test('a slow upload aborts the original and reserves a new object submission onl
         signal.addEventListener('abort', () => reject(signal.reason));
       });
     },
-    new_submission_id: () => 'new-' + ++serial, state: {}, t: text => text,
+    new_submission_id: () => 'new-' + ++serial, state: { attachment_limit_mib: 50 }, t: text => text,
+    createImageBitmap: async file => ({ file }),
+    store_attachment_thumbnail: (attachment, bitmap) => thumbnails.push({ attachment, bitmap }),
     send_to_object_storage: async () => {
+      transfers++;
       if (failure_stage === 'transfer') throw new Error('bucket offline');
     }, notify: (_level, message) => notices.push(message),
     request_json: async (path, payload, token) => {
       requests.push({ path, payload, token });
       if (path.endsWith('/object') && reserve_error) throw reserve_error;
+      if (path.endsWith('/complete') && failure_stage === 'committed') {
+        recovered = { id: 'committed', storage: null, stored: true };
+        throw new Error('receipt lost');
+      }
       if (path.endsWith('/complete') && failure_stage === 'complete') throw new Error('complete lost');
-      return { attachment: { id: 'object' }, upload: {} };
+      if (path.includes('?submission_id=')) return { attachments: recovered ? [recovered] : [] };
+      if (path.endsWith('/complete') && completed) return { attachment: completed };
+      if (path.endsWith('/object') && recovered) return { attachment: recovered, upload: null };
+      return { attachment: { id: 'object', storage: 'object' }, upload: {} };
     },
   });
   const draft = () => ({ id: 'before', file: { name: 'tiny.txt', size: 7 } });
@@ -1167,14 +1437,14 @@ test('a slow upload aborts the original and reserves a new object submission onl
   await new Promise(resolve => setImmediate(resolve));
   original();
   await pending;
-  assert.equal(timer, null);
+  assert.equal(timers.size, 0);
   assert.equal(quick.uploaded, 'direct');
 
   const almost = draft();
   pending = upload('room', '用户', almost);
   await new Promise(resolve => setImmediate(resolve));
-  progress(0.60);
-  timer();
+  progress(1);
+  advance(12_000);
   assert.equal(signal.aborted, false);
   original();
   await pending;
@@ -1183,8 +1453,7 @@ test('a slow upload aborts the original and reserves a new object submission onl
   const slow = draft();
   pending = upload('room', '用户', slow);
   await new Promise(resolve => setImmediate(resolve));
-  progress(0.59);
-  timer();
+  advance(12_000);
   await pending;
   assert.equal(signal.aborted, true);
   assert.equal(slow.uploaded, 'object');
@@ -1194,38 +1463,19 @@ test('a slow upload aborts the original and reserves a new object submission onl
   assert.equal(slow.upload_submission, 'before');
   assert.equal(requests[0].token, false);
   assert.equal(requests[1].token, false);
-  assert.equal(notices.length, 1);
+  assert.deepEqual(notices, ['“{name}”上传较慢，已通过云盘上传（{days} 天后过期，可转存到云盘）']);
 
   const removed = draft();
   pending = upload('room', '用户', removed);
   await new Promise(resolve => setImmediate(resolve));
   removed.removed = true;
-  timer();
-  assert.equal(signal.aborted, false);
   removed.upload_request.abort();
+  advance(12_000);
   await pending;
   assert.equal(requests.length, 2);
 
-  const rejected = draft();
-  reserve_error = Object.assign(new Error('quota full'), { status: 409 });
-  pending = upload('room', '用户', rejected);
-  await new Promise(resolve => setImmediate(resolve));
-  timer();
-  assert.equal(rejected.auto_cloud_attempted, true);
-  await assert.rejects(pending, /quota full/);
-  assert.equal(rejected.use_object_upload, false);
-  assert.equal(rejected.upload_submission, 'before');
-  reserve_error = null;
-  const before_retry = requests.length;
-  pending = upload('room', '用户', rejected);
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(timer, null, 'the same file does not start the fallback timer again');
-  original();
-  await pending;
-  assert.equal(rejected.uploaded, 'direct');
-  assert.equal(requests.length, before_retry);
-
   for (const stage of ['network', 'reserved', 'transfer', 'complete']) {
+    reset();
     const interrupted = draft();
     failure_stage = stage;
     if (stage === 'network') reserve_error = new TypeError('reserve response lost');
@@ -1234,19 +1484,70 @@ test('a slow upload aborts the original and reserves a new object submission onl
     });
     pending = upload('room', '用户', interrupted);
     await new Promise(resolve => setImmediate(resolve));
-    timer();
-    await assert.rejects(pending);
-    assert.equal(interrupted.use_object_upload, true);
+    const previous_signal = signal;
+    advance(12_000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.notEqual(signal, previous_signal, 'original upload was resumed immediately');
+    assert.equal(signal.aborted, false);
+    assert.equal(interrupted.auto_cloud_attempted, true);
+    assert.equal(interrupted.use_object_upload, false);
+    assert.equal(interrupted.cloud_upload_submission, null);
     assert.equal(interrupted.upload_submission, 'before');
-    const submission = interrupted.cloud_upload_submission;
-    if (stage !== 'network') assert.equal(interrupted.pending_object, 'object');
+    assert.equal(timers.size, 0, 'retry does not arm a second cloud switch');
+    if (stage !== 'network') assert.equal(requests.at(-1).path, '/api/rooms/room/attachments/object/discard');
+    original();
+    await pending;
+    assert.equal(interrupted.uploaded, 'direct');
     reserve_error = failure_stage = null;
-    const before_resume = requests.length;
-    await upload('room', '用户', interrupted);
-    assert.equal(requests[before_resume].payload.submission_id, submission);
-    assert.equal(requests[before_resume].payload.via_cloud, true);
-    assert.equal(interrupted.uploaded, 'object');
   }
+
+  reset();
+  const receipt = draft();
+  failure_stage = 'committed';
+  pending = upload('room', '用户', receipt);
+  await new Promise(resolve => setImmediate(resolve));
+  const committed_signal = signal;
+  advance(12_000);
+  await pending;
+  assert.equal(receipt.uploaded, 'committed');
+  assert.equal(signal, committed_signal, 'a lost receipt must not cause a duplicate direct upload');
+  failure_stage = recovered = null;
+
+  reset();
+  completed = { id: 'local', storage: null, stored: true, content_type: 'image/png' };
+  const picture = draft();
+  picture.file = { name: 'image.png', size: 1024 };
+  pending = upload('room', '用户', picture);
+  await new Promise(resolve => setImmediate(resolve));
+  advance(12_000);
+  await pending;
+  assert.equal(picture.uploaded, 'local');
+  assert.equal(notices.at(-1), '“{name}”上传较慢，已通过云盘上传');
+  assert.equal(thumbnails.length, 1);
+  assert.equal(thumbnails[0].attachment, completed);
+  assert.equal(thumbnails[0].bitmap.file, picture.file);
+  discard(picture);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.at(-1).path, '/api/rooms/room/attachments/local/discard');
+  assert.equal(requests.at(-1).token, false);
+
+  recovered = { ...completed, thumbnail_url: '/thumb' };
+  const resumed = { ...draft(), use_object_upload: true, auto_cloud_attempted: true, cloud_completion_pending: true, cloud_upload_submission: 'recovered' };
+  const before_recovered = requests.length, before_transfer = transfers;
+  await upload('room', '用户', resumed);
+  assert.equal(resumed.uploaded, 'local');
+  assert.equal(requests.length, before_recovered + 1, 'a landed reservation does not call complete again');
+  assert.equal(transfers, before_transfer);
+  assert.equal(thumbnails.length, 1, 'do not replace a server thumbnail');
+
+  discard({ id: 'unknown', room_id: 'room', use_object_upload: true, auto_cloud_attempted: true, cloud_upload_submission: 'recovered' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.at(-2).path, '/api/rooms/room/attachments?submission_id=recovered');
+  assert.equal(requests.at(-1).path, '/api/rooms/room/attachments/local/discard');
+
+  discard({ id: 'unfinished', room_id: 'room', use_object_upload: true, auto_cloud_attempted: true, pending_object: 'object' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.at(-1).path, '/api/rooms/room/attachments/object/discard');
 });
 
 
@@ -1291,16 +1592,17 @@ function paired_image_card_fixture({ use_observer = true } = {}) {
   const file = { room_id: 'room', id: 'animation', file_name: 'card.gif', content_type: 'image/gif', size: 3200 };
   const path = '/api/rooms/room/attachments/animation/content';
   const signed = 'https://storage.example/card.gif?signature=short-lived';
-  const cards = [], reads = [], stored = [], cloud = [], timers = new Map(), watched = [], unwatched = [];
+  const { clock, timers, advance } = attachment_test_clock();
+  const cards = [], reads = [], stored = [], cloud = [], watched = [], unwatched = [];
   let intersect;
   const relay_files = new Map(), relay_file_queue = [], relay_cache_checks = new Map();
-  const CLOUD_SWITCH = Symbol('switch to cloud');
-  const card = (source_path = path) => {
-    const box = { dataset: { attachmentRoom: file.room_id, previewAttachment: file.id,
-      fileName: file.file_name, contentType: file.content_type, fileSize: file.size } };
+  const card = (source_path = path, tagName = 'IMG') => {
+    const dataset = { attachmentRoom: file.room_id, previewAttachment: file.id,
+      fileName: file.file_name, contentType: tagName === 'VIDEO' ? 'video/mp4' : file.content_type, fileSize: file.size };
+    const box = { dataset, querySelector: selector => selector === '[data-attachment-more]' ? { dataset } : null };
     const events = new Map();
     const media = {
-      isConnected: true, tagName: 'IMG', dataset: { relaySrc: source_path },
+      isConnected: true, tagName, dataset: { relaySrc: source_path },
       closest: selector => selector === '.attachment-image, .attachment-media' ? box : null,
       getAttribute(name) { return this[name] ?? null; },
       removeAttribute(name) { delete this[name]; },
@@ -1312,52 +1614,62 @@ function paired_image_card_fixture({ use_observer = true } = {}) {
   };
   const app = runInNewContext(
     section('async function attachment_url(', 'async function relay_room_range(') +
-    section('function queue_relay_file(', '/** Show images of the computer') +
-    section('function attachment_link_file(', 'const CLOUD_LOAD_HINT_MS') +
-    '({ load_relay_media, watch_relay_media, release_relay_media, open_attachment_url, attachment_url, relay_file_url, abort_relay_file })', {
+    section('let relay_original_batch', '/** Show images of the computer') +
+    section('function attachment_link_file(', '/** Read hosted downloads') +
+    '({ load_relay_media, watch_relay_media, release_relay_media, open_attachment_url, attachment_url, relay_file_url, abort_relay_file, CLOUD_SWITCH })', {
       state: { remote_rooms: true, object_storage: true, object_threshold_mib: 20 },
       SHARE: false, AbortController, t: String, opened_on_this_computer: () => false, files_by_blob: () => true,
       OBJECT_MAX_BYTES: 2048 * 1024 * 1024, relay_whole_file_limit: () => 200 * 1024 * 1024, is_text_attachment: () => false,
-      URL: class extends URL { static createObjectURL(blob) { return 'blob:' + blob; } },
+      URL: class extends URL { static createObjectURL(blob) { return 'blob:' + blob.label; } },
       CSS: { escape: String }, location: { origin: 'https://paired.example' },
-      document: { querySelectorAll: selector => cards.filter(item => item.isConnected && !item.src && selector.includes('"' + item.dataset.relaySrc + '"')) },
+      document: {
+        querySelectorAll: selector => cards.filter(item => item.isConnected && !item.src && selector.includes('"' + item.dataset.relaySrc + '"')),
+        createElement: tag => {
+          assert.equal(tag, 'VIDEO');
+          return { set src(_url) { this.onloadedmetadata(); }, removeAttribute() {}, load() {} };
+        },
+      },
       IntersectionObserver: use_observer ? class {
         constructor(callback) { intersect = callback; }
         observe(box) { watched.push(box); }
         unobserve(box) { unwatched.push(box); }
       } : undefined,
-      RELAY_MEDIA_MARGIN: '0px', RELAY_MEDIA_TIMEOUT_MS: 90_000, CLOUD_LOAD_HINT_MS: 5000, CLOUD_SWITCH,
+      RELAY_MEDIA_MARGIN: '0px', RELAY_MEDIA_TIMEOUT_MS: 90_000, room_site: () => 'https://paired.example',
+      cloud_copied: new Set(), Image: class { decode() { return Promise.resolve(); } },
       RELAY_FILE_CONCURRENCY: 1, RELAY_THUMBNAIL_CONCURRENCY: 1, RELAY_URGENT_PARTS: 3, relay_box_distance: () => 0,
       relay_files, relay_file_queue, relay_cache_checks, relay_file_reads: new Map(), relay_file_running: { original: 0, thumbnail: 0 },
       relay_attachment_path: route => /^\/api\/rooms\/[^/]+\/attachments\/[^/]+\/(content|thumbnail)$/.test(route),
       attachment_cache_scope: () => 'paired', removed_attachment_path: () => false, lookup_cached_attachment: async () => ({ epoch: 1 }),
-      keep_cached_attachment: (...args) => stored.push(args), cached_attachment() {},
-      relay_room_bytes: (route, { parallel, signal }) => new Promise((resolve, reject) => reads.push({ route, parallel, signal, resolve, reject })),
+      keep_cached_attachment: (scope, route, blob, epoch) => stored.push([scope, route, blob.label, epoch]), cached_attachment() {},
+      relay_room_bytes: (route, { parallel, signal }) => new Promise((resolve, reject) => {
+        reads.push({ route, parallel, signal, resolve: label => resolve(Object.assign(new Blob([label]), { label })), reject });
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }),
       request_json: (route, data) => new Promise((resolve, reject) => cloud.push({ route, data, resolve, reject })),
-      setTimeout: (fn, delay) => { const id = Symbol(); timers.set(id, { fn, delay }); return id; },
-      clearTimeout: id => timers.delete(id),
+      ...clock,
     });
   const settle = () => new Promise(resolve => setImmediate(resolve));
   const start = async media => { if (use_observer) app.watch_relay_media(media); app.load_relay_media(media); await settle(); };
   const fire_switch = () => {
-    const timer = [...timers].find(([, { delay }]) => delay === 5000);
-    assert.ok(timer, 'an eligible original has a five-second timer');
-    timers.delete(timer[0]);
-    return timer[1].fn();
+    assert.ok([...timers.values()].some(timer => timer.delay === 1000), 'eligible originals are evaluated every second');
+    const pending = relay_files.get(path);
+    advance(12_000);
+    return pending;
   };
   const visibility = (media, isIntersecting) => intersect([{ target: media.closest('.attachment-image, .attachment-media'), isIntersecting }]);
   return { app, file, path, signed, card, reads, stored, cloud, timers, watched, unwatched, visibility,
-    relay_files, relay_file_queue, relay_cache_checks, CLOUD_SWITCH, start, settle, fire_switch };
+    relay_files, relay_file_queue, relay_cache_checks, CLOUD_SWITCH: app.CLOUD_SWITCH, start, settle, fire_switch, advance };
 }
 
-test('a paired image card switches after five seconds and backfills its duplicates without caching a cloud URL', async () => {
+test('a stalled paired image card shares the cloud switch without caching a cloud URL', async () => {
   const f = paired_image_card_fixture(), first = f.card(), duplicate = f.card(), thumb = f.card(f.path.replace('/content', '/thumbnail'));
   await f.start(first);
   await f.start(duplicate);
   assert.equal(f.reads.length, 1, 'both cards share one background read');
   const switching = f.fire_switch();
   assert.equal(f.reads[0].signal.reason, f.CLOUD_SWITCH);
-  assert.equal(f.relay_files.has(f.path), false);
+  assert.equal(typeof f.relay_files.get(f.path).then, 'function', 'the slot keeps the shared read pending');
+  await f.settle();
   assert.equal(f.cloud[0].route, f.path.replace('/content', '/cloud-copy?purpose=outbound'));
   f.cloud[0].resolve({ status: 'completed', cloud_file: { id: 'cloud' } });
   await f.settle();
@@ -1396,6 +1708,7 @@ test('a paired image viewer reuses a card cloud copy without starting a second r
   const f = paired_image_card_fixture(), card = f.card();
   await f.start(card);
   const switching = f.fire_switch();
+  await f.settle();
   let cloud_notices = 0;
   const viewed = f.app.open_attachment_url(f.file, {
     signal: new AbortController().signal, on_cloud: () => { cloud_notices++; },
@@ -1418,11 +1731,11 @@ test('a paired image viewer reuses a card cloud copy without starting a second r
   assert.equal(f.stored.length, 0);
 });
 
-test('paired image prefetch cancels its own wait but leaves the card relay and its five-second switch running', async () => {
+test('paired image prefetch cancels its own wait but leaves the card relay and its adaptive switch running', async () => {
   const f = paired_image_card_fixture(), card = f.card();
   await f.start(card);
   const card_read = f.relay_files.get(f.path);
-  const [switch_timer] = [...f.timers].find(([, timer]) => timer.delay === 5000);
+  const [switch_timer] = [...f.timers].find(([, timer]) => timer.delay === 1000);
   const controller = new AbortController();
   const preview = f.app.open_attachment_url(f.file, { signal: controller.signal, takeover: false });
   assert.equal(f.relay_files.get(f.path), card_read);
@@ -1433,10 +1746,12 @@ test('paired image prefetch cancels its own wait but leaves the card relay and i
   assert.ok(f.timers.has(switch_timer));
   const switching = f.fire_switch();
   assert.equal(f.reads[0].signal.reason, f.CLOUD_SWITCH, 'only the card timer can cancel this read');
+  await f.settle();
   f.cloud[0].resolve({ status: 'completed', cloud_file: { id: 'cloud' } });
   await f.settle();
   f.cloud[1].resolve({ url: f.signed });
   await switching;
+  await f.settle();
   f.reads[0].resolve('late');
   assert.equal(card.src, f.signed);
 });
@@ -1527,13 +1842,29 @@ test('paired image cloud downloads do not fill cards and relay-only viewer fallb
   await f.settle();
 });
 
-test('paired cards cancel queued reads and cloud timers offscreen, and do not retry failed cloud copies', async () => {
+test('paired inline video can switch to cloud without treating metadata as a whole-file sample', async () => {
+  const f = paired_image_card_fixture(), video = f.card(f.path, 'VIDEO');
+  await f.start(video);
+  const switching = f.fire_switch();
+  await f.settle();
+  assert.equal(f.reads[0].signal.reason, f.CLOUD_SWITCH);
+  f.cloud[0].resolve({ status: 'completed', cloud_file: { id: 'video' } });
+  await f.settle();
+  f.cloud[1].resolve({ url: f.signed });
+  await switching;
+  await f.settle();
+  assert.equal(video.src, f.signed);
+  assert.equal(f.relay_files.has(f.path), false);
+});
+
+test('paired cards cancel offscreen work and resume the original once after cloud failure', async () => {
   const f = paired_image_card_fixture(), card = f.card(), thumbnail = f.card(f.path.replace('/content', '/thumbnail'));
   await f.start(thumbnail);
-  assert.ok([...f.timers.values()].every(timer => timer.delay !== 5000), 'thumbnail loads never switch');
+  assert.ok([...f.timers.values()].every(timer => timer.delay !== 1000), 'thumbnail loads never switch');
   await f.start(card);
   f.app.release_relay_media(card);
-  assert.ok([...f.timers.values()].every(timer => timer.delay !== 5000), 'offscreen originals clear their cloud timer');
+  await f.settle();
+  assert.ok([...f.timers.values()].every(timer => timer.delay !== 1000), 'offscreen originals clear their evaluation timer');
   await f.start(card);
   const queued_path = f.path.replace('/animation/', '/queued/');
   const queued = f.app.relay_file_url(queued_path);
@@ -1544,17 +1875,22 @@ test('paired cards cancel queued reads and cloud timers offscreen, and do not re
   assert.equal(f.relay_file_queue.length, 0);
   assert.equal(f.relay_cache_checks.has(queued_path), false);
   const switching = f.fire_switch();
-  f.cloud[0].reject(new Error('cloud unavailable'));
-  await switching;
-  assert.equal(card.dataset.relayFailed, '1');
-  await f.start(card);
-  assert.equal(f.cloud.length, 1);
-  assert.equal(f.reads.length, 2, 'no new read after failure');
-  f.reads[0].resolve('thumbnail');
-  f.reads[1].resolve('late');
   await f.settle();
-  assert.equal(card.src, undefined);
+  f.cloud[0].reject(new Error('cloud unavailable'));
+  await f.settle();
+  assert.equal(card.dataset.relayFailed, undefined);
+  assert.equal(f.reads.length, 4, 'an unfinished card resumes its original route');
+  f.reads[3].resolve('recovered');
+  await switching;
+  f.reads[0].resolve('thumbnail');
+  await f.settle();
+  assert.equal(card.src, 'blob:recovered');
   assert.equal(thumbnail.src, 'blob:thumbnail');
+  assert.equal(f.cloud.length, 1);
+  const other = f.card(f.path.replace('/animation/', '/other/'));
+  await f.start(other);
+  f.advance(89_000);
+  assert.equal(f.cloud.length, 1, 'read direction remains in its 90 s breaker');
 });
 
 test('paired previews recover from blocked cloud fetches without relaying oversized files', async () => {

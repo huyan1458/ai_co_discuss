@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import UPopover from "@nuxt/ui/components/Popover.vue";
 import UTooltip from "@nuxt/ui/components/Tooltip.vue";
 import { t } from "./i18n.js";
@@ -15,18 +15,34 @@ const props = defineProps({
   videoStatus: { type: String, default: "" },
   disabled: Boolean,
 });
-const emit = defineEmits(["update:modelValue"]);
+const emit = defineEmits(["update:modelValue", "blocked-touch"]);
 const menu_open = ref(false);
+const slot_el = ref(null);
+
+// Feel physics models (m·x″ = −k·(x − target) − c·v, no hand-picked durations):
+// - Expand: Feel.words("snappy playful") -> m 1, f 2.97 Hz, ζ 0.635 (k 349.1, c 23.73), ~7.5% liquid bloom overshoot.
+// - Collapse: Feel.words("crisp") -> m 1, f 3.8 Hz, ζ 0.92 (k 570.1, c 43.93), clean settle with floor wall at 0.
+// - Slot puck & hover glider: Feel.words("snappy") -> m 1, f 3.4 Hz, ζ 0.82 (k 456.4, c 35.04), tactile detent snap.
+// - Magnetic pointer pull: Feel.words("quick") -> m 1, f 3.6 Hz, ζ 0.95 (k 511.6, c 42.98).
+const EXPAND_SPRING = { mass: 1, stiffness: 349.1, damping: 23.73 };
+const COLLAPSE_SPRING = { mass: 1, stiffness: 570.1, damping: 43.93 };
+const PUCK_SPRING = { mass: 1, stiffness: 456.4, damping: 35.04 };
+const PULL_SPRING = { mass: 1, stiffness: 511.6, damping: 42.98 };
+const MAX_DT = 1 / 30;
+const SUBSTEP = 1 / 240;
+const DESKTOP_BUTTON_HEIGHT = 26;
+const TOUCH_BUTTON_HEIGHT = 40;
+const SLOT_GAP = 3;
 
 const options = computed(() => {
-  const img_fallback = props.imageHint || t("请先开启并配置本房间的 API 生图");
-  const vid_fallback = props.videoHint || t("请先开启并配置本房间的视频生成");
+  const img_fallback = props.imageHint || t("未开启，请到顶部“房间”页开启并设置 API 生图");
+  const vid_fallback = props.videoHint || t("未开启，请到顶部“房间”页开启并设置视频生成");
   return [
     {
       value: "text",
       icon: "i-lucide-message-square",
       menuTitle: t("文字"),
-      desc: t("发消息或 @ 成员协作"),
+      desc: t("正常发消息、@ 成员对话"),
       ready: !props.disabled,
       hint: "",
       status: "",
@@ -35,7 +51,7 @@ const options = computed(() => {
       value: "image",
       icon: "i-lucide-image",
       menuTitle: t("生图"),
-      desc: props.imageReady ? t("输入提示词生成或编辑图片") : img_fallback,
+      desc: props.imageReady ? t("直接生成或修改图片，不唤醒成员") : img_fallback,
       ready: !props.disabled && props.imageReady,
       hint: img_fallback,
       status: props.imageStatus,
@@ -44,7 +60,7 @@ const options = computed(() => {
       value: "video",
       icon: "i-lucide-clapperboard",
       menuTitle: t("视频生成"),
-      desc: props.videoReady ? t("输入提示词或参考图生成视频") : vid_fallback,
+      desc: props.videoReady ? t("直接生成视频，不唤醒成员") : vid_fallback,
       ready: !props.disabled && props.videoReady,
       hint: vid_fallback,
       status: props.videoStatus,
@@ -52,164 +68,641 @@ const options = computed(() => {
   ];
 });
 
-const active_option = computed(() => options.value.find(item => item.value === props.modelValue) || options.value[0]);
+const active_index = computed(() => Math.max(0, options.value.findIndex(item => item.value === props.modelValue)));
+const active_option = computed(() => options.value[active_index.value] || options.value[0]);
 const background_status = computed(() => {
   if (props.imageStatus === "running" || props.videoStatus === "running") return "running";
   if (props.imageStatus || props.videoStatus) return "pending";
   return "";
 });
 
+// Interactive expansion state (hover, keyboard focus, or coarse-pointer tap).
+const pointer_inside = ref(false);
+const focus_inside = ref(false);
+const touch_pinned = ref(false);
+const touch_button_height = ref(0);
+let touch_started = false;
+let touch_click = false;
+const hovered_index = ref(-1);
+const is_expanded = computed(() => pointer_inside.value || focus_inside.value || touch_pinned.value);
+
+// Continuous physical state driven by one shared rAF loop that halts completely at rest.
+const morph_pos = ref(0);
+const puck_pos = ref(active_index.value);
+const hover_pos = ref(active_index.value);
+const pull_y = ref(0);
+
+const bodies = {
+  morph: { x: 0, v: 0, target: 0 },
+  puck: { x: active_index.value, v: 0, target: active_index.value },
+  hover: { x: active_index.value, v: 0, target: active_index.value },
+  pull: { x: 0, v: 0, target: 0 },
+};
+
+let raf_id = 0;
+let last_time = 0;
+
+function motion_off() {
+  return typeof document !== "undefined" && document.documentElement.dataset.motion === "off";
+}
+
+function step_body(body, spring, dt, floor = null) {
+  const force = -spring.stiffness * (body.x - body.target) - spring.damping * body.v;
+  body.v += (force / spring.mass) * dt;
+  body.x += body.v * dt;
+  if (floor !== null && body.x < floor) {
+    body.x = floor;
+    if (body.v < 0) body.v = 0;
+  }
+}
+
+function is_settled(body, eps = 0.0012) {
+  return Math.abs(body.x - body.target) < eps && Math.abs(body.v) < eps * 4;
+}
+
+function sync_refs() {
+  morph_pos.value = bodies.morph.x;
+  puck_pos.value = bodies.puck.x;
+  hover_pos.value = bodies.hover.x;
+  pull_y.value = bodies.pull.x;
+  if (!is_expanded.value && morph_pos.value === 0) touch_button_height.value = 0;
+}
+
+function tick(now) {
+  raf_id = 0;
+  if (motion_off()) {
+    for (const body of Object.values(bodies)) {
+      body.x = body.target;
+      body.v = 0;
+    }
+    sync_refs();
+    return;
+  }
+  const elapsed = last_time ? Math.min(MAX_DT, Math.max(0.001, (now - last_time) / 1000)) : 1 / 60;
+  last_time = now;
+  let remaining = elapsed;
+  const morph_spring = bodies.morph.target > 0.5 ? EXPAND_SPRING : COLLAPSE_SPRING;
+  while (remaining > 1e-6) {
+    const dt = Math.min(SUBSTEP, remaining);
+    step_body(bodies.morph, morph_spring, dt, 0);
+    step_body(bodies.puck, PUCK_SPRING, dt);
+    step_body(bodies.hover, PUCK_SPRING, dt);
+    step_body(bodies.pull, PULL_SPRING, dt);
+    remaining -= dt;
+  }
+  let moving = false;
+  for (const [key, body] of Object.entries(bodies)) {
+    if (!is_settled(body, key === "pull" ? 0.02 : 0.0012)) moving = true;
+    else {
+      body.x = body.target;
+      body.v = 0;
+    }
+  }
+  sync_refs();
+  if (moving) raf_id = requestAnimationFrame(tick);
+  else last_time = 0;
+}
+
+function ensure_loop() {
+  if (props.variant === "mobile") return;
+  if (motion_off()) {
+    for (const body of Object.values(bodies)) {
+      body.x = body.target;
+      body.v = 0;
+    }
+    sync_refs();
+    return;
+  }
+  if (!raf_id && typeof requestAnimationFrame === "function") {
+    raf_id = requestAnimationFrame(tick);
+  }
+}
+
+watch(is_expanded, open => {
+  bodies.morph.target = open ? 1 : 0;
+  if (!open) {
+    hovered_index.value = -1;
+    bodies.pull.target = 0;
+  }
+  ensure_loop();
+});
+
+watch(active_index, idx => {
+  bodies.puck.target = idx;
+  if (hovered_index.value < 0) bodies.hover.target = idx;
+  ensure_loop();
+});
+
+function on_slot_enter(event) {
+  if (event.pointerType === "touch") return;
+  pointer_inside.value = true;
+}
+
+function on_slot_move(event) {
+  if (event.pointerType === "touch" || !slot_el.value) return;
+  pointer_inside.value = true;
+  const rect = slot_el.value.getBoundingClientRect();
+  const rel = (event.clientY - (rect.top + rect.height / 2)) / Math.max(1, rect.height / 2);
+  bodies.pull.target = Math.max(-1, Math.min(1, rel)) * 2.2;
+  ensure_loop();
+}
+
+function on_slot_leave(event) {
+  if (event.pointerType === "touch") return;
+  pointer_inside.value = false;
+}
+
+function on_focus_in() {
+  if (!touch_started && !touch_pinned.value) focus_inside.value = true;
+}
+
+function on_focus_out(event) {
+  if (slot_el.value?.contains(event.relatedTarget)) return;
+  focus_inside.value = false;
+}
+
+function on_btn_enter(index, event) {
+  if (event.pointerType === "touch") return;
+  if (hovered_index.value < 0) {
+    bodies.hover.x = index;
+    bodies.hover.v = 0;
+    hover_pos.value = index;
+  }
+  hovered_index.value = index;
+  bodies.hover.target = index;
+  ensure_loop();
+}
+
+function on_btn_leave(event) {
+  if (event.pointerType === "touch") return;
+  hovered_index.value = -1;
+}
+
+function unpin_touch() {
+  touch_pinned.value = false;
+  window.removeEventListener("pointerdown", close_touch_pin, true);
+}
+
+function close_touch_pin(event) {
+  if (!slot_el.value?.contains(event.target)) unpin_touch();
+}
+
+function on_slot_pointerdown(event) {
+  touch_started = event.pointerType === "touch";
+}
+
+function on_slot_click_capture(event) {
+  // Some browsers expose tap clicks as MouseEvent. Their preceding pointerdown still identifies the finger.
+  touch_click = event.pointerType === "touch" || (event.detail > 0 && touch_started);
+  touch_started = false;
+  if (!touch_click || touch_pinned.value) return;
+  event.stopPropagation();
+  event.preventDefault();
+  const scale = window.visualViewport?.scale || 1;
+  touch_button_height.value = Math.ceil(TOUCH_BUTTON_HEIGHT / Math.min(1, scale));
+  pointer_inside.value = false;
+  focus_inside.value = false;
+  bodies.pull.target = 0;
+  touch_pinned.value = true;
+  window.addEventListener("pointerdown", close_touch_pin, true);
+}
+
 function pick(option) {
   if (!option.ready) return;
   emit("update:modelValue", option.value);
   menu_open.value = false;
+  if (touch_pinned.value) unpin_touch();
 }
+
+function pick_rail(option) {
+  if (!option.ready && touch_click) emit("blocked-touch", option.hint);
+  else pick(option);
+}
+
+onBeforeUnmount(() => {
+  if (raf_id) cancelAnimationFrame(raf_id);
+  if (typeof window !== "undefined") window.removeEventListener("pointerdown", close_touch_pin, true);
+});
+
+const button_height = computed(() => touch_button_height.value || DESKTOP_BUTTON_HEIGHT);
+const slot_step = computed(() => button_height.value + SLOT_GAP);
+
+// Touch changes the spring's reachable height, not the physics or the input dock.
+const shell_style = computed(() => {
+  const p = morph_pos.value;
+  const clamped = Math.max(0, Math.min(1, p));
+  const width = 22 + 18 * p;
+  const touch_growth = 3 * (button_height.value - DESKTOP_BUTTON_HEIGHT);
+  const height = 46 + (46 + touch_growth) * p;
+  const radius = 11 + clamped;
+  return {
+    "--island-p": p.toFixed(4),
+    "--rail-button-height": `${button_height.value}px`,
+    width: `${width.toFixed(2)}px`,
+    height: `${height.toFixed(2)}px`,
+    borderRadius: `${radius.toFixed(2)}px`,
+    transform: `translate3d(0, calc(-50% + ${(pull_y.value - touch_growth * p / 2).toFixed(2)}px), 0)`,
+  };
+});
+
+const compact_style = computed(() => {
+  const p = morph_pos.value;
+  const opacity = Math.max(0, Math.min(1, 1 - p * 2.7));
+  const scale = 1 - 0.14 * Math.min(1, Math.max(0, p));
+  return {
+    opacity: opacity.toFixed(3),
+    transform: `scale(${scale.toFixed(3)})`,
+  };
+});
+
+const expanded_style = computed(() => {
+  const p = morph_pos.value;
+  const opacity = Math.max(0, Math.min(1, (p - 0.14) / 0.52));
+  return {
+    opacity: opacity.toFixed(3),
+  };
+});
+
+function slot_item_style(index) {
+  const p = morph_pos.value;
+  const spread = 1 - Math.min(1.06, Math.max(0, p));
+  const dy = (1 - index) * 16 * spread;
+  const scale = 0.8 + 0.2 * Math.min(1, Math.max(0, p));
+  return {
+    transform: `translate3d(0, ${dy.toFixed(2)}px, 0) scale(${scale.toFixed(3)})`,
+  };
+}
+
+const active_puck_style = computed(() => ({
+  transform: `translate3d(0, ${(puck_pos.value * slot_step.value).toFixed(2)}px, 0)`,
+}));
+
+const show_hover_puck = computed(() =>
+  hovered_index.value >= 0
+  && hovered_index.value !== active_index.value
+  && Boolean(options.value[hovered_index.value]?.ready),
+);
+
+const hover_puck_style = computed(() => ({
+  opacity: show_hover_puck.value ? "1" : "0",
+  transform: `translate3d(0, ${(hover_pos.value * slot_step.value).toFixed(2)}px, 0)`,
+}));
 </script>
 
 <template>
-  <!-- Desktop (> 700px): tactile vertical side-rail docked outside the composer's left edge, keeping the box interior free. -->
-  <div
-    v-if="variant === 'rail'"
-    class="composer-mode-rail"
-    :class="{ 'is-media-active': modelValue !== 'text' }"
-    role="group"
-    :aria-label="t('输入模式')"
-  >
-    <UTooltip
-      v-for="option in options"
-      :key="option.value"
-      :delay-duration="120"
-      :content="{ side: 'left', sideOffset: 8, collisionPadding: 12 }"
-      :ui="{ content: 'channel-key-tip mode-rail-tooltip' }"
+  <div class="composer-mode-host" :class="{ 'is-touch-sized': touch_button_height }">
+    <!-- Desktop & Tablet (> 700px): Dynamic Island C-wing (22×46 resting -> 40×92 hover / 40×134 touch). -->
+    <div
+      v-if="variant !== 'mobile'"
+      ref="slot_el"
+      class="composer-mode-rail-slot"
+      @pointerenter="on_slot_enter"
+      @pointermove="on_slot_move"
+      @pointerleave="on_slot_leave"
+      @pointerdown="on_slot_pointerdown"
+      @pointercancel="touch_started = false"
+      @focusin="on_focus_in"
+      @focusout="on_focus_out"
+      @click.capture="on_slot_click_capture"
     >
-      <button
-        type="button"
-        class="mode-rail-btn"
-        :class="{ 'is-media': option.value !== 'text' }"
-        :aria-label="option.menuTitle"
-        :aria-disabled="!option.ready || undefined"
-        :aria-pressed="modelValue === option.value"
-        @click="pick(option)"
+      <div
+        class="composer-mode-rail"
+        :class="{
+          'is-media-active': modelValue !== 'text',
+          'is-expanded': is_expanded,
+          'is-busy': background_status === 'running',
+        }"
+        :style="shell_style"
+        role="group"
+        :aria-label="t('输入模式')"
       >
-        <UIcon :name="option.icon" class="mode-rail-icon" aria-hidden="true" />
-        <i v-if="option.status" class="mode-lamp is-rail-corner" :data-status="option.status" aria-hidden="true" />
-      </button>
-      <template #content>
-        <span class="mode-rail-tip-title">{{ option.menuTitle }}</span>
-        <span class="mode-rail-tip-desc">{{ option.desc }}</span>
-      </template>
-    </UTooltip>
-  </div>
-
-  <!-- Mobile (<= 700px): one quiet button next to the paperclip; tap to switch, never a persistent bar. -->
-  <div v-else class="composer-mode-mobile">
-    <UPopover v-model:open="menu_open" :content="{ side: 'top', align: 'start', sideOffset: 8, collisionPadding: 12 }" :ui="{ content: 'channel-menu mode-menu-popover' }">
-      <button
-        type="button"
-        class="mode-mobile-trigger"
-        :class="{ 'is-active': modelValue !== 'text', 'is-open': menu_open }"
-        :aria-label="t('输入模式：{mode}', { mode: active_option.menuTitle })"
-        :title="t('输入模式：{mode}', { mode: active_option.menuTitle })"
-      >
-        <UIcon :name="modelValue === 'text' ? 'i-lucide-sparkles' : active_option.icon" class="mode-mobile-icon" aria-hidden="true" />
-        <i v-if="background_status" class="mode-lamp is-corner" :data-status="background_status" aria-hidden="true" />
-      </button>
-      <template #content>
-        <div class="mode-menu" role="group" :aria-label="t('输入模式')">
-          <div class="mode-menu-head">{{ t('输入模式') }}</div>
-          <button
-            v-for="option in options"
-            :key="option.value"
-            type="button"
-            class="mode-menu-item"
-            :aria-pressed="option.value === modelValue"
-            :aria-disabled="!option.ready || undefined"
-            @click="pick(option)"
-          >
-            <span class="mode-menu-glyph" :class="{ 'is-media': option.value !== 'text' }">
-              <UIcon :name="option.icon" aria-hidden="true" />
-            </span>
-            <span class="mode-menu-copy">
-              <span class="mode-menu-title">
-                <strong>{{ option.menuTitle }}</strong>
-                <i v-if="option.status" class="mode-lamp" :data-status="option.status" aria-hidden="true" />
-              </span>
-              <small>{{ option.desc }}</small>
-            </span>
-            <UIcon v-if="option.value === modelValue" name="i-lucide-check" class="mode-menu-check" aria-hidden="true" />
-          </button>
+        <!-- Compact resting face (C · 22×46 3-dot spectral wing): vertical 3-mode constellation mapped 1:1 to slots. -->
+        <div class="island-compact-face" :style="compact_style" aria-hidden="true">
+          <span class="island-dots">
+            <i
+              v-for="option in options"
+              :key="option.value"
+              class="island-dot"
+              :class="{
+                'is-current': option.value === modelValue,
+                'is-media': option.value !== 'text' && option.value === modelValue,
+              }"
+              :data-status="option.status || undefined"
+            />
+          </span>
         </div>
-      </template>
-    </UPopover>
+
+        <!-- Expanded 3-slot rail face: fluid spring puck + fanned mode keys. -->
+        <div class="island-expanded-face" :style="expanded_style">
+          <span class="mode-rail-hover-puck" :style="hover_puck_style" aria-hidden="true" />
+          <span
+            class="mode-rail-puck"
+            :class="{ 'is-media': modelValue !== 'text' }"
+            :style="active_puck_style"
+            aria-hidden="true"
+          />
+          <UTooltip
+            v-for="(option, index) in options"
+            :key="option.value"
+            :disabled="!is_expanded || touch_pinned"
+            :delay-duration="80"
+            :content="{ side: 'left', sideOffset: 8, collisionPadding: 12 }"
+            :ui="{ content: 'channel-key-tip mode-rail-tooltip' }"
+          >
+            <button
+              type="button"
+              class="mode-rail-btn"
+              :class="{ 'is-media': option.value !== 'text' }"
+              :style="slot_item_style(index)"
+              :aria-label="option.menuTitle"
+              :aria-disabled="!option.ready || undefined"
+              :aria-pressed="modelValue === option.value"
+              @pointerenter="on_btn_enter(index, $event)"
+              @pointerleave="on_btn_leave"
+              @click.stop="pick_rail(option)"
+            >
+              <UIcon :name="option.icon" class="mode-rail-icon" aria-hidden="true" />
+              <i v-if="option.status" class="mode-lamp is-rail-corner" :data-status="option.status" aria-hidden="true" />
+            </button>
+            <template #content>
+              <span class="mode-rail-tip-title">{{ option.menuTitle }}</span>
+              <span class="mode-rail-tip-desc">{{ option.desc }}</span>
+            </template>
+          </UTooltip>
+        </div>
+      </div>
+    </div>
+
+    <!-- Phone (<= 700px): ultra-slim 12×42 left spectral micro-wing with generous 22×76 outer touch zone & popover menu. -->
+    <div class="composer-mode-phone">
+      <UPopover v-model:open="menu_open" :content="{ side: 'top', align: 'start', sideOffset: 8, collisionPadding: 12 }" :ui="{ content: 'channel-menu mode-menu-popover' }">
+        <button
+          type="button"
+          class="mode-phone-wing-hit mode-mobile-trigger"
+          :class="{
+            'is-active': modelValue !== 'text',
+            'is-open': menu_open,
+            'is-busy': background_status === 'running',
+          }"
+          :aria-label="t('输入模式：{mode}', { mode: active_option.menuTitle })"
+          :title="t('输入模式：{mode}', { mode: active_option.menuTitle })"
+        >
+          <span
+            class="mode-phone-wing"
+            :class="{
+              'is-media-active': modelValue !== 'text',
+              'is-open': menu_open,
+              'is-busy': background_status === 'running',
+            }"
+            aria-hidden="true"
+          >
+            <span class="island-dots is-phone">
+              <i
+                v-for="option in options"
+                :key="option.value"
+                class="island-dot"
+                :class="{
+                  'is-current': option.value === modelValue,
+                  'is-media': option.value !== 'text' && option.value === modelValue,
+                }"
+                :data-status="option.status || undefined"
+              />
+            </span>
+          </span>
+        </button>
+        <template #content>
+          <div class="mode-menu" role="group" :aria-label="t('输入模式')">
+            <div class="mode-menu-head">{{ t('输入模式') }}</div>
+            <button
+              v-for="option in options"
+              :key="option.value"
+              type="button"
+              class="mode-menu-item"
+              :aria-pressed="option.value === modelValue"
+              :aria-disabled="!option.ready || undefined"
+              @click="pick(option)"
+            >
+              <span class="mode-menu-glyph" :class="{ 'is-media': option.value !== 'text' }">
+                <UIcon :name="option.icon" aria-hidden="true" />
+              </span>
+              <span class="mode-menu-copy">
+                <span class="mode-menu-title">
+                  <strong>{{ option.menuTitle }}</strong>
+                  <i v-if="option.status" class="mode-lamp" :data-status="option.status" aria-hidden="true" />
+                </span>
+                <small>{{ option.desc }}</small>
+              </span>
+              <UIcon v-if="option.value === modelValue" name="i-lucide-check" class="mode-menu-check" aria-hidden="true" />
+            </button>
+          </div>
+        </template>
+      </UPopover>
+    </div>
   </div>
 </template>
 
 <style scoped>
-/* Desktop vertical side-rail: 40px wide × 92px tall (2px border + 6px padding + 3×26px buttons + 2×3px gaps = 92px,
-   matching the 1-row composer height pixel-for-pixel). */
+.composer-mode-host {
+  display: block;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Invisible 40×92 sensing zone anchored beside the composer so approaching from top/bottom wakes the island smoothly
+   without jitter or layout shifts. */
+.composer-mode-rail-slot {
+  position: relative;
+  display: block;
+  width: 40px;
+  height: 92px;
+}
+
+/* Single morphing Dynamic Island shell: right-aligned to keep an exact 8px gap from the composer edge while blooming. */
 .composer-mode-rail {
-  --rail-bg: linear-gradient(180deg, #35373e 0%, #2f3137 100%);
-  --rail-border: var(--channel-edge-panel, var(--ui-border));
-  --rail-border-media: color-mix(in srgb, var(--channel-accent) 32%, var(--channel-edge-panel, var(--ui-border)));
+  --rail-bg: linear-gradient(180deg, #2e3037 0%, #26282e 100%);
+  --rail-bg-expanded: linear-gradient(180deg, #35373e 0%, #2e3036 100%);
+  --rail-border: #ffffff1c;
+  --rail-border-media: color-mix(in srgb, var(--channel-accent) 44%, #ffffff1c);
+  --rail-shadow: inset 0 1px 0 #ffffff17, 0 4px 14px rgb(0 0 0 / .28), 0 1px 3px rgb(0 0 0 / .22);
   --rail-btn-fg: #9ba3b1;
+  --rail-dot-idle: #ffffff30;
+  --rail-dot-active: #dce2ee;
+  --rail-hover-puck: #ffffff0c;
   --rail-active-fg: var(--ui-text-highlighted);
-  --rail-active-bg: linear-gradient(180deg, #454852 0%, #3b3e47 100%);
-  --rail-active-shadow: inset 0 1px 0 #ffffff1a, 0 1px 2px rgb(0 0 0 / .32);
+  --rail-active-bg: linear-gradient(180deg, #464954 0%, #3b3e47 100%);
+  --rail-active-shadow: inset 0 1px 0 #ffffff1c, 0 1px 2px rgb(0 0 0 / .34);
   --rail-active-pip: #d5dce8;
   --rail-media-fg: #ffffff;
   --rail-media-bg: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--channel-accent) 26%, #414550) 0%,
+    color-mix(in srgb, var(--channel-accent) 28%, #414550) 0%,
     color-mix(in srgb, var(--channel-accent) 16%, #363942) 100%
   );
-  --rail-media-shadow: inset 0 1px 0 color-mix(in srgb, var(--channel-accent) 42%, #ffffff1f), 0 1px 3px rgb(0 0 0 / .36);
-  --rail-media-icon: color-mix(in srgb, var(--channel-accent) 72%, #ffffff);
+  --rail-media-shadow: inset 0 1px 0 color-mix(in srgb, var(--channel-accent) 44%, #ffffff1f), 0 1px 3px rgb(0 0 0 / .36);
+  --rail-media-icon: color-mix(in srgb, var(--channel-accent) 75%, #ffffff);
   --rail-lamp-ring: #32343b;
 
   box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 3px;
-  width: 40px;
-  padding: 3px;
+  position: absolute;
+  inset-inline-end: 0;
+  top: 50%;
+  overflow: hidden;
   border: 1px solid var(--rail-border);
-  border-radius: 12px;
   background: var(--rail-bg);
-  box-shadow: var(--channel-shadow-panel, 0 1px 3px rgb(0 0 0 / .2));
-  transition: border-color .15s ease, box-shadow .15s ease;
+  box-shadow: var(--rail-shadow);
+  will-change: width, height, transform, border-radius;
+}
+
+.composer-mode-rail.is-expanded {
+  background: var(--rail-bg-expanded);
 }
 
 .composer-mode-rail.is-media-active {
   border-color: var(--rail-border-media);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--channel-accent) 26%, #ffffff14),
+    0 4px 16px color-mix(in srgb, var(--channel-accent) 14%, rgb(0 0 0 / .24)),
+    0 1px 3px rgb(0 0 0 / .18);
 }
 
-.mode-rail-btn {
+.composer-mode-rail.is-busy {
+  border-color: color-mix(in srgb, var(--status-running, #22c55e) 42%, var(--rail-border));
+}
+
+/* Compact 22×46 Spectral Wing face: 3 vertical dots mirroring the 3 slots */
+.island-compact-face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transform-origin: center center;
+}
+
+.island-dots {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.island-dots.is-phone {
+  gap: 3.5px;
+}
+
+.island-dot {
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 999px;
+  background: var(--rail-dot-idle);
+}
+
+.island-dots.is-phone .island-dot {
+  width: 3px;
+  height: 3px;
+}
+
+.island-dot.is-current {
+  width: 3.5px;
+  height: 9.5px;
+  background: var(--rail-dot-active);
+}
+
+.island-dots.is-phone .island-dot.is-current {
+  width: 3px;
+  height: 9px;
+}
+
+.island-dot.is-media {
+  background: var(--channel-accent);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--channel-accent) 60%, transparent);
+}
+
+.island-dot[data-status="pending"] {
+  width: 4.5px;
+  height: 4.5px;
+  background: var(--status-waiting, #e5a50a);
+}
+
+.island-dots.is-phone .island-dot[data-status="pending"] {
+  width: 4px;
+  height: 4px;
+}
+
+.island-dot.is-current[data-status="pending"] {
+  width: 3.5px;
+  height: 9.5px;
+}
+
+.island-dots.is-phone .island-dot.is-current[data-status="pending"] {
+  width: 3px;
+  height: 9px;
+}
+
+.island-dot[data-status="running"] {
+  width: 4.5px;
+  height: 4.5px;
+  background: var(--status-running, #22c55e);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--status-running, #22c55e) 70%, transparent);
+  animation: island-pulse 1.8s ease-in-out infinite;
+}
+
+.island-dots.is-phone .island-dot[data-status="running"] {
+  width: 4px;
+  height: 4px;
+}
+
+.island-dot.is-current[data-status="running"] {
+  width: 3.5px;
+  height: 9.5px;
+}
+
+.island-dots.is-phone .island-dot.is-current[data-status="running"] {
+  width: 3px;
+  height: 9px;
+}
+
+@keyframes island-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .48; transform: scale(.82); }
+}
+
+/* Expanded 3-slot face (3px inset, 3×26px buttons + 2×3px gaps = 84px inner + 6px pad + 2px border = 92px) */
+.island-expanded-face {
   box-sizing: border-box;
-  position: relative;
-  display: grid;
-  place-items: center;
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 3px;
+}
+
+.mode-rail-puck,
+.mode-rail-hover-puck {
+  position: absolute;
+  top: 3px;
+  left: 3px;
   width: 32px;
-  height: 26px;
-  padding: 0;
+  height: var(--rail-button-height, 26px);
   border-radius: 8.5px;
-  color: var(--rail-btn-fg);
-  transition: background-color .14s ease, color .14s ease, box-shadow .14s ease;
+  pointer-events: none;
+  will-change: transform, opacity;
 }
 
-.mode-rail-icon {
-  width: 15.5px;
-  height: 15.5px;
-  transition: transform .14s ease, color .14s ease;
+.mode-rail-hover-puck {
+  background: var(--rail-hover-puck);
 }
 
-.mode-rail-btn:not([aria-disabled="true"]):hover {
-  color: var(--ui-text-highlighted);
-  background: var(--channel-ghost-hover);
+.mode-rail-puck {
+  background: var(--rail-active-bg);
+  box-shadow: var(--rail-active-shadow);
 }
 
-/* Tactile left indicator pip for the active slot. */
-.mode-rail-btn::before {
+.mode-rail-puck::before {
   content: "";
   position: absolute;
   left: 2px;
@@ -217,32 +710,53 @@ function pick(option) {
   width: 2.5px;
   height: 11px;
   border-radius: 999px;
-  background: transparent;
-  transform: translateY(-50%) scaleY(.4);
-  opacity: 0;
-  transition: opacity .14s ease, transform .14s ease, background-color .14s ease;
-}
-
-.mode-rail-btn[aria-pressed="true"] {
-  color: var(--rail-active-fg);
-  background: var(--rail-active-bg);
-  box-shadow: var(--rail-active-shadow);
-}
-
-.mode-rail-btn[aria-pressed="true"]::before {
   background: var(--rail-active-pip);
-  opacity: .95;
-  transform: translateY(-50%) scaleY(1);
+  transform: translateY(-50%);
 }
 
-.mode-rail-btn.is-media[aria-pressed="true"] {
-  color: var(--rail-media-fg);
+.mode-rail-puck.is-media {
   background: var(--rail-media-bg);
   box-shadow: var(--rail-media-shadow);
 }
 
-.mode-rail-btn.is-media[aria-pressed="true"]::before {
+.mode-rail-puck.is-media::before {
   background: var(--channel-accent);
+}
+
+.mode-rail-btn {
+  box-sizing: border-box;
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: var(--rail-button-height, 26px);
+  padding: 0;
+  border-radius: 8.5px;
+  color: var(--rail-btn-fg);
+  background: transparent;
+  will-change: transform;
+}
+
+.mode-rail-icon {
+  width: 15.5px;
+  height: 15.5px;
+}
+
+.is-touch-sized .mode-rail-btn {
+  flex: none;
+}
+
+.mode-rail-btn:not([aria-disabled="true"]):hover {
+  color: var(--ui-text-highlighted);
+}
+
+.mode-rail-btn[aria-pressed="true"] {
+  color: var(--rail-active-fg);
+}
+
+.mode-rail-btn.is-media[aria-pressed="true"] {
+  color: var(--rail-media-fg);
 }
 
 .mode-rail-btn.is-media[aria-pressed="true"] .mode-rail-icon {
@@ -279,54 +793,72 @@ function pick(option) {
   box-shadow: 0 0 0 1.5px var(--rail-lamp-ring), 0 0 6px color-mix(in srgb, var(--status-running, #22c55e) 60%, transparent);
 }
 
-.mode-lamp.is-corner {
-  position: absolute;
-  top: 5px;
-  right: 5px;
-}
-
-/* Mobile single button beside paperclip */
-.composer-mode-mobile {
+/* Phone ultra-slim left spectral wing: 12×42px visual pill inside an 18×76px (+4px right gap = 22×76px) outer hit target */
+.composer-mode-phone {
   display: none;
   align-items: center;
-  flex-shrink: 0;
 }
 
-.mode-mobile-trigger {
+.mode-phone-wing-hit {
   position: relative;
-  display: inline-flex;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 18px;
+  height: 76px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  touch-action: manipulation;
+}
+
+/* Extend touch hit area across the 4px gap right up to the composer's outer border without entering the input box. */
+.mode-phone-wing-hit::after {
+  content: "";
+  position: absolute;
+  inset: 0 -4px 0 0;
+}
+
+.mode-phone-wing {
+  --rail-bg: linear-gradient(180deg, #2f3138 0%, #26282e 100%);
+  --rail-border: #ffffff1f;
+  --rail-border-media: color-mix(in srgb, var(--channel-accent) 48%, #ffffff1f);
+  --rail-shadow: inset 0 1px 0 #ffffff17, 0 2px 8px rgb(0 0 0 / .28);
+  --rail-dot-idle: #ffffff33;
+  --rail-dot-active: #e2e8f0;
+
+  box-sizing: border-box;
+  display: flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  padding: 0;
-  border-radius: 8px;
-  color: var(--ui-text-muted);
-  transition: background-color .12s ease, color .12s ease, box-shadow .12s ease;
+  width: 12px;
+  height: 42px;
+  border-radius: 999px;
+  border: 1px solid var(--rail-border);
+  background: var(--rail-bg);
+  box-shadow: var(--rail-shadow);
 }
 
-.mode-mobile-icon {
-  width: 16px;
-  height: 16px;
+.mode-phone-wing.is-media-active {
+  border-color: var(--rail-border-media);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--channel-accent) 26%, #ffffff14),
+    0 2px 10px color-mix(in srgb, var(--channel-accent) 18%, rgb(0 0 0 / .22));
 }
 
-.mode-mobile-trigger:hover,
-.mode-mobile-trigger.is-open {
-  background: var(--channel-ghost-hover);
-  color: var(--ui-text-highlighted);
+.mode-phone-wing.is-busy {
+  border-color: color-mix(in srgb, var(--status-running, #22c55e) 46%, var(--rail-border));
 }
 
-.mode-mobile-trigger.is-active {
-  color: var(--channel-accent);
-  background: color-mix(in srgb, var(--channel-accent) 14%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--channel-accent) 32%, transparent);
+.mode-phone-wing.is-open,
+.mode-phone-wing-hit:active .mode-phone-wing {
+  border-color: color-mix(in srgb, var(--channel-accent) 52%, var(--rail-border));
 }
 
 .mode-menu {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  width: min(18rem, calc(100vw - 28px));
+  width: min(17.5rem, calc(100vw - 24px));
   padding: 5px;
 }
 
@@ -345,11 +877,10 @@ function pick(option) {
   grid-template-columns: 28px minmax(0, 1fr) 16px;
   align-items: center;
   gap: 10px;
-  padding: 7px 8px;
+  padding: 8px;
   border-radius: 7px;
   text-align: left;
   color: var(--ui-text);
-  transition: background-color .12s ease;
 }
 
 .mode-menu-glyph {
@@ -383,7 +914,7 @@ function pick(option) {
 }
 
 .mode-menu-item[aria-disabled="true"] {
-  opacity: .55;
+  opacity: .56;
   cursor: not-allowed;
 }
 
@@ -414,7 +945,7 @@ function pick(option) {
 .mode-menu-copy small {
   color: var(--ui-text-muted);
   font-size: 11.5px;
-  line-height: 1.4;
+  line-height: 1.42;
 }
 
 .mode-menu-check {
@@ -424,36 +955,33 @@ function pick(option) {
 }
 
 @media (pointer: coarse) {
-  .mode-rail-btn {
-    height: 28px;
-  }
-  .mode-mobile-trigger {
-    width: 38px;
-    height: 38px;
-  }
-  .mode-lamp.is-corner {
-    top: 7px;
-    right: 7px;
+  .composer-mode-rail-slot {
+    height: 98px;
   }
 }
 
 @media (max-width: 700px) {
-  .composer-mode-rail {
+  .composer-mode-rail-slot {
     display: none;
   }
-  .composer-mode-mobile {
-    display: inline-flex;
+  .composer-mode-phone {
+    display: flex;
   }
 }
 </style>
 
 <style>
-/* Unscoped theme tokens & portalled tooltip rules so Vue's scoped compiler never strips descendant selectors after :global(). */
+/* Unscoped theme tokens & portalled tooltip rules so Vue's scoped compiler never strips descendant selectors. */
 :root[data-theme="channel-light"] .composer-mode-rail {
   --rail-bg: #ffffff;
+  --rail-bg-expanded: #ffffff;
   --rail-border: var(--channel-edge-panel, #c9c9c9);
-  --rail-border-media: color-mix(in srgb, var(--channel-accent) 34%, var(--channel-edge-panel, #c9c9c9));
+  --rail-border-media: color-mix(in srgb, var(--channel-accent) 38%, var(--channel-edge-panel, #c9c9c9));
+  --rail-shadow: var(--channel-shadow-panel);
   --rail-btn-fg: #647084;
+  --rail-dot-idle: #cbd5e1;
+  --rail-dot-active: #334155;
+  --rail-hover-puck: #0f172a0b;
   --rail-active-fg: #171a1f;
   --rail-active-bg: #eef2f7;
   --rail-active-shadow: inset 0 0 0 1px #d8e0eb, inset 0 1px 0 #ffffff;
@@ -463,6 +991,15 @@ function pick(option) {
   --rail-media-shadow: inset 0 0 0 1px color-mix(in srgb, var(--channel-accent) 28%, transparent), 0 1px 2px rgb(9 105 218 / .08);
   --rail-media-icon: var(--channel-accent);
   --rail-lamp-ring: #ffffff;
+}
+
+:root[data-theme="channel-light"] .mode-phone-wing {
+  --rail-bg: #ffffff;
+  --rail-border: var(--channel-edge-panel, #c9c9c9);
+  --rail-border-media: color-mix(in srgb, var(--channel-accent) 42%, var(--channel-edge-panel, #c9c9c9));
+  --rail-shadow: var(--channel-shadow-control);
+  --rail-dot-idle: #cbd5e1;
+  --rail-dot-active: #334155;
 }
 
 .mode-rail-tooltip {

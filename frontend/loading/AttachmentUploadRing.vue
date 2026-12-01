@@ -3,8 +3,8 @@
  * The upload state over an image thumbnail, in the composer and on the sending card alike: the image dims under a ring
  * that fills with the percent, and everything fades away once the file is in.
  */
-import { t } from "./i18n.js";
-import UploadPercent from "./UploadPercent.vue";
+import { t } from "../i18n.js";
+import UploadPercent from "../UploadPercent.vue";
 
 defineProps({
   /** The draft file's id. */

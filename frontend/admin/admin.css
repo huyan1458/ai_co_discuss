@@ -1,5 +1,6 @@
 @import "tailwindcss" source(none);
 @import "@nuxt/ui";
+@import "../loading/loading.css";
 @source "./";
 
 /* Override @nuxt/ui scale-in/scale-out (.95 ↔ 1) to avoid glyph distortion and end-of-animation snap at 1x DPI. */

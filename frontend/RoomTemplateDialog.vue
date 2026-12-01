@@ -4,7 +4,7 @@
  * choose whether it keeps the project directories and becomes the default. `source` says where the settings come from.
  */
 import { computed, inject, ref, watch } from "vue";
-import LoadingOrb from "./LoadingOrb.vue";
+import LoadingOrb from "./loading/LoadingOrb.vue";
 import { format_duration } from "./LimitPicker.vue";
 import { t } from "./i18n.js";
 
@@ -13,6 +13,7 @@ const props = defineProps({
   source: { type: String, default: "create" },
   // The source's main project directory; without one the directory checkbox is not offered.
   directory: { type: String, default: "" },
+  start_new: { type: Boolean, default: false },
 });
 const open = defineModel("open", { type: Boolean, default: false });
 const { view, bridge } = inject("discussion");
@@ -71,10 +72,9 @@ watch(open, (value) => {
   saving.value = false;
   if (!value) return;
   opened_room_id = props.source === "room" ? view.value.room?.id || "" : "";
-  target.value = active.value ? "overwrite" : "new";
-  name.value = active_label.value;
-  include_directories.value = Boolean(active.value?.include_directories && props.directory);
-  set_default.value = Boolean(active.value && active.value.id === default_id.value);
+  const overwrite = Boolean(active.value && !props.start_new);
+  choose_target(overwrite ? "overwrite" : "new");
+  include_directories.value = Boolean(overwrite && active.value.include_directories && props.directory);
   draft.value = null;
   refresh_draft();
 });

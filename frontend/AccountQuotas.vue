@@ -17,7 +17,13 @@ import { cell_detail, cell_text, ordered_lines, pinned_lines, quota_lines, remai
 // each pinned line in the owner's order, as the desktop line shows them (#17091; a balance has no ring), and a dot when
 // an account not shown runs low; the same table opens on a tap.
 const props = defineProps({ pill: Boolean, ring: Boolean, account: { type: String, default: "" } });
-const { open: quota_open, content: popover_content, remember_trigger } = use_detail_popover({ align: () => (props.ring ? "start" : "end") });
+const { open: quota_open, content: popover_content, remember_trigger } = use_detail_popover({ align: "end" });
+// Fill the phone viewport while keeping the shared vertical clearance above the composer.
+const quota_content = computed(() => {
+  const content = popover_content.value;
+  if (!window.matchMedia("(max-width: 700px)").matches) return content;
+  return { ...content, collisionPadding: { ...content.collisionPadding, left: 0, right: 0 } };
+});
 const { view, bridge } = inject("discussion");
 const lines = computed(() => quota_lines(view.value).filter((line) => !props.account || line.account === props.account));
 const ordered = computed(() => props.account ? lines.value : ordered_lines(view.value, lines.value));
@@ -116,7 +122,7 @@ function move_by_key(line, step, event) {
 </script>
 
 <template>
-  <UPopover v-if="(pill || ring) && lines.length" v-model:open="quota_open" :content="popover_content">
+  <UPopover v-if="(pill || ring) && lines.length" v-model:open="quota_open" :content="quota_content">
     <button v-if="ring" type="button" class="account-quota-ring" :aria-label="ring_label" :title="ring_label" @pointerdown="remember_trigger" @focus="remember_trigger" @click="remember_trigger">
       <UIcon v-if="!ringed.length" name="i-lucide-gauge" aria-hidden="true" />
       <svg v-for="line in ringed" :key="line.key" viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
@@ -167,7 +173,7 @@ function move_by_key(line, step, event) {
                     <td v-for="window in [line.five, line.seven]" :key="window === line.five ? 'five' : 'seven'" :title="reading_title(window)" :aria-label="reading_title(window)">
                       <strong :class="level_of(window) && `is-${level_of(window)}`">{{ cell_text(window) }}</strong>
                       <small v-if="reset_short(window)">{{ reset_short(window) }}</small>
-                      <span v-if="Number.isFinite(window?.used)" class="account-quota-bar" :class="{ 'is-error': level_of(window) === 'error' }" aria-hidden="true"><i :class="{ 'is-warn': level_of(window) === 'warn' }" :style="{ width: `${remaining_fraction(window.used) * 100}%` }" /></span>
+                      <span v-if="Number.isFinite(window?.used)" class="account-quota-bar" aria-hidden="true"><i :class="{ 'is-warn': level_of(window) === 'warn' }" :style="{ width: `${remaining_fraction(window.used) * 100}%` }" /></span>
                     </td>
                   </template>
                   <td v-if="plan_column" class="account-quota-plan-cell">
@@ -196,7 +202,7 @@ function move_by_key(line, step, event) {
           <td v-for="window in [line.five, line.seven]" :key="window === line.five ? 'five' : 'seven'" :title="reading_title(window)" :aria-label="reading_title(window)">
             <strong :class="level_of(window) && `is-${level_of(window)}`">{{ cell_text(window) }}</strong>
             <small v-if="reset_short(window)">{{ reset_short(window) }}</small>
-            <span v-if="Number.isFinite(window?.used)" class="account-quota-bar" :class="{ 'is-error': level_of(window) === 'error' }" aria-hidden="true"><i :class="{ 'is-warn': level_of(window) === 'warn' }" :style="{ width: `${remaining_fraction(window.used) * 100}%` }" /></span>
+            <span v-if="Number.isFinite(window?.used)" class="account-quota-bar" aria-hidden="true"><i :class="{ 'is-warn': level_of(window) === 'warn' }" :style="{ width: `${remaining_fraction(window.used) * 100}%` }" /></span>
           </td>
         </template>
       </tr>
@@ -265,16 +271,19 @@ function move_by_key(line, step, event) {
 .account-quota-table td strong.is-warn { color: var(--quota-warn); }
 .account-quota-table td strong.is-error { color: var(--quota-error); }
 .account-quota-table td small { margin-left: 4px; color: var(--ui-text-dimmed); font-size: 11px; }
-/* The bar is a 2px rule along the cell's foot, not a layer of its own. */
+/* The bar is a 2px rule along the cell's foot, not a layer of its own. At 0% it stays an empty track while the red 0%
+   numeral carries the warning, so 0% reads as empty beside a full 100% bar (#20827, #20841). */
 .account-quota-bar { position: absolute; right: 10px; bottom: 1px; left: 0; height: 2px; overflow: hidden; border-radius: 1px; background: var(--ui-border); }
 .account-quota-table td:last-child > .account-quota-bar { right: 0; }
 .account-quota-bar i { display: block; height: 100%; background: var(--ui-text-dimmed); }
 .account-quota-bar i.is-warn { background: var(--quota-warn); }
-.account-quota-bar.is-error { background: var(--quota-error); }
 .account-quota-table .account-quota-handle { width: 1%; padding-right: 3px; }
 .account-quota-handle button { display: inline-grid; place-items: center; width: 16px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--ui-text-dimmed); cursor: grab; touch-action: none; }
 .account-quota-handle button:hover, .account-quota-handle button:focus-visible { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); }
 .account-quota-handle .iconify { width: 12px; height: 12px; }
+@media (max-width: 700px) {
+  .account-quota-panel, .account-quota-panel.has-plan-column { width: var(--reka-popover-content-available-width, 100vw); }
+}
 @media (pointer: coarse) {
   .account-quota-handle button, .account-quota-plan-cell button { width: 32px; height: 32px; }
   .account-quota-divider button { min-height: 32px; }

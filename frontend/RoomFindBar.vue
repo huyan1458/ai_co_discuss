@@ -4,6 +4,7 @@ import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, 
 import { clear_matches, paint_matches, search_params, search_pattern, snippet_parts } from "./search.js";
 import { t } from "./i18n.js";
 import { create_latest_guard } from "./latest-guard.js";
+import LoadingOrb from "./loading/LoadingOrb.vue";
 
 /**
  * The room's find bar, in VSCode's shape (Ctrl+F): case, whole word and regex switches inside the box, a match count,
@@ -279,7 +280,11 @@ onBeforeUnmount(() => {
 <template>
   <UButton icon="i-lucide-search" color="neutral" :variant="bar_open || has_query ? 'soft' : 'ghost'" size="sm" class="channel-icon-button channel-find-toggle" :aria-label="t('在房间内查找')" :aria-expanded="bar_open" :disabled="disabled" @click="bar_open = !bar_open; bar_open && nextTick(() => input?.inputRef?.focus())" />
   <div class="channel-search channel-find" :class="{ 'is-open': bar_open }" role="search" :title="disabled ? t('请在消息标签使用搜索和筛选') : undefined">
-    <UInput ref="input" v-model="query" icon="i-lucide-search" variant="none" size="sm" :placeholder="all_rooms ? t('在全部房间中查找') : t('查找')" :aria-label="all_rooms ? t('在全部房间中查找') : t('在房间内查找')" :disabled="disabled" class="channel-search-input channel-find-input" @keydown="on_keydown" @click="reopen_panel">
+    <UInput ref="input" v-model="query" variant="none" size="sm" :placeholder="all_rooms ? t('在全部房间中查找') : t('查找')" :aria-label="all_rooms ? t('在全部房间中查找') : t('在房间内查找')" :disabled="disabled" class="channel-search-input channel-find-input" @keydown="on_keydown" @click="reopen_panel">
+      <template #leading>
+        <LoadingOrb v-if="result.loading && result.searched !== key()" state="searching" :size="20" inline class="channel-find-orb" aria-hidden="true" />
+        <UIcon v-else name="i-lucide-search" class="size-4 text-dimmed" aria-hidden="true" />
+      </template>
       <template #trailing>
         <UButton icon="i-lucide-case-sensitive" color="neutral" :variant="options.case ? 'soft' : 'ghost'" size="xs" class="channel-find-switch" @mousedown.prevent :aria-label="t('区分大小写')" :title="t('区分大小写')" :aria-pressed="options.case" :disabled="disabled" @click="toggle('case')" />
         <UButton icon="i-lucide-whole-word" color="neutral" :variant="options.word ? 'soft' : 'ghost'" size="xs" class="channel-find-switch" @mousedown.prevent :aria-label="t('全字匹配')" :title="t('全字匹配')" :aria-pressed="options.word" :disabled="disabled" @click="toggle('word')" />
@@ -294,7 +299,7 @@ onBeforeUnmount(() => {
     <UButton icon="i-lucide-x" color="neutral" variant="ghost" size="xs" class="channel-find-button" :aria-label="t('清除查找')" :title="t('清除查找（Esc）')" :disabled="disabled || (!has_query && !filtering && !bar_open)" @click="close_bar" />
     <!-- Over every room the results float under the bar, as VSCode's widgets float over the editor; nothing moves aside. -->
     <div v-if="show_panel" ref="panel" class="channel-find-results" role="listbox" :aria-label="t('全部房间的查找结果')">
-      <p v-if="result.loading && result.searched !== key()" class="channel-find-results-note"><UIcon name="i-lucide-loader-circle" class="animate-spin" />{{ t("正在搜索…") }}</p>
+      <p v-if="result.loading && result.searched !== key()" class="channel-find-results-note">{{ t("正在搜索…") }}</p>
       <p v-else-if="result.error" class="channel-find-results-note is-error">{{ result.error }}</p>
       <p v-else-if="!result.rooms.length" class="channel-find-results-note">{{ t("全部房间都没有找到") }}</p>
       <section v-for="room in result.rooms" :key="room.room_id" class="channel-find-room">
@@ -309,3 +314,7 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.channel-find-orb { flex: none; width: 14px; height: 14px; overflow: visible; }
+</style>

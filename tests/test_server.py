@@ -33,7 +33,9 @@ from unittest.mock import patch
 from backend.entry_guard import browser_cookie_name, proof
 from backend.object_storage import (DEFAULT_RETENTION_DAYS, QUOTA_NAME, SETTINGS_NAME, ManagedStorageOffline,
                                     StorageUnavailable, configured_storage)
-from backend.server import ATTACHMENT_POLICY, DiscussionServer, HttpReadConnections, attachment_path, page_host, connect_db, create_room, expired_rooms, image_size, init_database, require_room, sweep_attachments
+from backend.server import (ATTACHMENT_POLICY, DiscussionServer, HttpReadConnections, attachment_path, page_host,
+                            connect_db, create_room, expired_rooms, image_size, init_database, require_room,
+                            sweep_attachments, thumbnail_path)
 from backend.texts import Text, incoming_text, load_texts, save_text
 
 
@@ -1068,6 +1070,9 @@ class DiscussionTests(unittest.TestCase):
         hosted = {**anonymous, "Cookie": f"{browser_cookie_name(self.server.server_port)}={proof(key, 'browser', 'site')}"}
         with patch.object(self.server.entry_policy, "path", key_file):
             payload = {**draft, "via_cloud": True}
+            with (patch("backend.server.attachment_limit_mib", return_value=1),
+                  patch("backend.server.object_storage_threshold_mib", return_value=3)):
+                self.assertEqual(upload(hosted, {**payload, "size": 2 * 1024 * 1024})[0], 400)
             self.assertEqual(upload({**hosted, "X-Discussion-Token": self.owner}, payload)[0], 403)
             self.assertEqual(upload({**hosted, "X-Discussion-Token": self.member_tokens["Codex"]},
                                     {**payload, "actor": "Codex"})[0], 403)
@@ -1082,6 +1087,344 @@ class DiscussionTests(unittest.TestCase):
             self.assertEqual(upload({**hosted, "X-Discussion-Token": self.owner}, payload)[0], 403)
             self.assertEqual(upload({**hosted, "X-Discussion-Token": self.owner}, draft)[0], 403)
             self.assertEqual(upload(hosted, payload)[1]["attachment"]["id"], receipt["attachment"]["id"])
+
+    def trusted_cloud_attachment_browser(self):
+        """Use a protected browser session without an explicit room credential."""
+        if self.external:
+            self.skipTest("Requires a protected entry and fake cloud storage")
+        self.server.local_site = True
+        key = "b" * 64
+        key_file = self.database.with_name("entry.json")
+        key_file.write_text(json.dumps({"key": key}), encoding="utf-8")
+        guard = patch.object(self.server.entry_policy, "path", key_file)
+        guard.start()
+        self.addCleanup(guard.stop)
+        headers = {"Content-Type": "application/json",
+                   "Cookie": f"{browser_cookie_name(self.server.server_port)}={proof(key, 'browser', 'site')}"}
+
+        def request(route, payload=None, *, token=None):
+            raw = isinstance(payload, (bytes, bytearray))
+            options = {**headers, "Content-Type": "application/octet-stream"} if raw else dict(headers)
+            if token is not None:
+                options["X-Discussion-Token"] = token
+            data = bytes(payload) if raw else (None if payload is None else json.dumps(payload).encode())
+            try:
+                response = urlopen(Request(self.base + route, data, options), timeout=10)
+            except HTTPError as error:
+                response = error
+            with response:
+                body = response.read()
+                if response.headers.get_content_type() == "application/json":
+                    body = json.loads(body)
+                return response.status, body
+
+        return request
+
+    def reserve_small_cloud_attachment(self, browser, data, *, name="upload.bin"):
+        """Create a staged object and return both API routes and the provider key."""
+        base = f"/api/rooms/{self.room['id']}/attachments"
+        payload = {"file_name": name, "size": len(data), "content_type": "application/octet-stream",
+                   "submission_id": "via-cloud-" + uuid.uuid4().hex, "via_cloud": True}
+        status, result = browser(base + "/object", payload)
+        self.assertEqual(status, 200, result)
+        return base, payload, result["attachment"], result["upload"]["fields"]["key"]
+
+    @staticmethod
+    def cloud_attachment_response(data):
+        """Present a signed content response without network I/O."""
+        response = io.BytesIO(data)
+        response.status = 200
+        return response
+
+    def test_via_cloud_attachment_becomes_local_with_verified_metadata_and_idempotent_receipts(self):
+        browser = self.trusted_cloud_attachment_browser()
+        objects, attempts = {}, []
+        self.mock_cloud_files(objects, attempts)
+        width, height = 900, 300
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        pixels = (bytes([0]) + b"abc" * width) * height
+        data = (bytes.fromhex("89504e470d0a1a0a") + chunk(b"IHDR", header)
+                + chunk(b"IDAT", zlib.compress(pixels, 0)) + chunk(b"IEND", b""))
+        base, payload, draft, name = self.reserve_small_cloud_attachment(browser, data, name="image.png")
+        complete = base + f"/{draft['id']}/complete"
+        self.assertEqual(browser(complete, {}, token=self.owner)[0], 403)
+        objects[name] = len(data)
+        self.assertEqual(browser("/api/attachment-limit")[1]["object_storage_used_bytes"], len(data))
+        with patch("backend.server.HTTPSConnection") as https:
+            https.return_value.getresponse.return_value = self.cloud_attachment_response(data)
+            status, receipt = browser(complete, {})
+            self.assertEqual(status, 200, receipt)
+            https.return_value.request.assert_called_once_with("GET", "/read")
+        attachment = receipt["attachment"]
+        self.assertEqual(attachment["id"], draft["id"])
+        self.assertEqual((attachment["storage"], attachment["stored"]), (None, True))
+        self.assertNotIn("expires_at", attachment)
+        self.assertEqual(attachment["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual((attachment["content_type"], attachment["width"], attachment["height"]), ("image/png", width, height))
+        self.assertEqual(browser(attachment["url"]), (200, data))
+        if os.name == "nt":
+            status, preview = browser(attachment["thumbnail_url"])
+            self.assertEqual(status, 200)
+            self.assertEqual(image_size(io.BytesIO(preview)), (720, 240))
+        self.assertEqual(attempts.count(("DELETE", "/file", name)), 1)
+        self.assertNotIn(name, objects)
+        self.assertEqual(browser("/api/attachment-limit")[1]["object_storage_used_bytes"], 0)
+
+        before = list(attempts)
+        self.database.with_name(SETTINGS_NAME).unlink()
+        self.assertEqual(browser(complete, {}), (200, receipt))
+        self.assertEqual(browser(base + "/object", payload), (200, {**receipt, "upload": None}))
+        self.assertEqual(browser(base + "/object", {**payload, "file_name": "different.png"})[0], 409)
+        self.assertEqual(browser(base + "/object", {**payload, "size": len(data) + 1})[0], 409)
+        self.assertEqual(browser(complete, {}, token=self.owner)[0], 403)
+        self.assertEqual(browser(base + "/object", payload, token=self.owner)[0], 403)
+        self.assertEqual(attempts, before, "local receipt retries do not touch the provider")
+
+    def test_via_cloud_attachment_download_failures_leave_a_clean_retryable_draft(self):
+        browser = self.trusted_cloud_attachment_browser()
+        objects, attempts = {}, []
+        self.mock_cloud_files(objects, attempts)
+        data = b"%PDF-1.7\nnew file"
+        base, _, draft, name = self.reserve_small_cloud_attachment(browser, data)
+        complete = base + f"/{draft['id']}/complete"
+        path = attachment_path(self.database, draft)
+        objects[name] = len(data) - 1
+        with patch("backend.server.HTTPSConnection") as https:
+            self.assertEqual(browser(complete, {})[0], 409)
+            https.assert_not_called()
+            objects[name] = len(data)
+            for body, expected in ((data[:-1], 409), (data + b"x", 409), (OSError("connection closed"), 503)):
+                with self.subTest(body=body):
+                    https.return_value.getresponse.side_effect = (
+                        body if isinstance(body, OSError) else [self.cloud_attachment_response(body)])
+                    self.assertEqual(browser(complete, {})[0], expected)
+                    self.assertFalse(path.exists())
+                    self.assertEqual(list(path.parent.glob(".upload-*")), [])
+                    self.assertEqual(objects[name], len(data))
+                    self.assertNotIn(("DELETE", "/file", name), attempts)
+                    status, pending = browser(draft["url"].removesuffix("/content"))
+                    self.assertEqual(status, 200)
+                    self.assertEqual((pending["storage"], pending["stored"]), ("object", False))
+            https.return_value.getresponse.side_effect = None
+            https.return_value.getresponse.return_value = self.cloud_attachment_response(data)
+            status, result = browser(complete, {})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["attachment"]["content_type"], "application/pdf")
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_via_cloud_attachment_cannot_become_local_after_a_concurrent_discard(self):
+        browser = self.trusted_cloud_attachment_browser()
+        objects, attempts = {}, []
+        self.mock_cloud_files(objects, attempts)
+        data = b"slow test download"
+        base, _, draft, name = self.reserve_small_cloud_attachment(browser, data)
+        objects[name] = len(data)
+        route = base + f"/{draft['id']}"
+        started, release = threading.Event(), threading.Event()
+
+        def download():
+            started.set()
+            self.assertTrue(release.wait(5))
+            return self.cloud_attachment_response(data)
+
+        with patch("backend.server.HTTPSConnection") as https, ThreadPoolExecutor(max_workers=2) as pool:
+            https.return_value.getresponse.side_effect = download
+            pending = pool.submit(browser, route + "/complete", {})
+            try:
+                self.assertTrue(started.wait(5))
+                discard = pool.submit(browser, route + "/discard", {})
+                self.assertEqual(discard.result(timeout=3)[0], 200, "the download must not hold the SQLite write lock")
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=5)[0], 404)
+        path = attachment_path(self.database, draft)
+        self.assertFalse(path.exists())
+        self.assertEqual(list(path.parent.glob(".upload-*")), [])
+        self.assertEqual(attempts.count(("DELETE", "/file", name)), 1)
+
+    def test_concurrent_via_cloud_attachment_completion_keeps_one_local_file(self):
+        browser = self.trusted_cloud_attachment_browser()
+        objects, attempts = {}, []
+        self.mock_cloud_files(objects, attempts)
+        data = b"two callers, one file"
+        base, _, draft, name = self.reserve_small_cloud_attachment(browser, data)
+        objects[name] = len(data)
+        complete = base + f"/{draft['id']}/complete"
+        started, release = threading.Event(), threading.Event()
+
+        def first_read():
+            started.set()
+            self.assertTrue(release.wait(5))
+            raise OSError("object deleted by the successful completion")
+
+        with patch("backend.server.HTTPSConnection") as https, ThreadPoolExecutor(max_workers=2) as pool:
+            def downloads():
+                if not started.is_set():
+                    return first_read()
+                return self.cloud_attachment_response(data)
+
+            https.return_value.getresponse.side_effect = downloads
+            first = pool.submit(browser, complete, {})
+            try:
+                self.assertTrue(started.wait(5))
+                status, receipt = pool.submit(browser, complete, {}).result(timeout=3)
+                self.assertEqual(status, 200, receipt)
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=5), (200, receipt))
+        path = attachment_path(self.database, draft)
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(list(path.parent.glob(".upload-*")), [])
+        self.assertEqual(attempts.count(("DELETE", "/file", name)), 1)
+
+    def test_via_cloud_attachment_sql_failure_unlinks_bytes_but_cloud_delete_failure_keeps_them(self):
+        browser = self.trusted_cloud_attachment_browser()
+        objects, attempts = {}, []
+        self.mock_cloud_files(objects, attempts)
+        data = b"retained after cloud delete fails"
+        base, _, draft, name = self.reserve_small_cloud_attachment(browser, data)
+        objects[name] = len(data)
+        complete = base + f"/{draft['id']}/complete"
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("""CREATE TRIGGER fail_stage_update BEFORE UPDATE OF storage ON attachments
+                                  BEGIN SELECT RAISE(ABORT, 'test forced update error'); END""")
+        path = attachment_path(self.database, draft)
+        with patch("backend.server.HTTPSConnection") as https:
+            https.return_value.getresponse.return_value = self.cloud_attachment_response(data)
+            self.assertEqual(browser(complete, {})[0], 500)
+            self.assertFalse(path.exists())
+            self.assertEqual(list(path.parent.glob(".upload-*")), [])
+            self.assertNotIn(("DELETE", "/file", name), attempts)
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("DROP TRIGGER fail_stage_update")
+
+        def provider_delete_fails():
+            objects[name] = -1
+            return self.cloud_attachment_response(data)
+
+        with patch("backend.server.HTTPSConnection") as https:
+            https.return_value.getresponse.side_effect = provider_delete_fails
+            status, receipt = browser(complete, {})
+            self.assertEqual(status, 200, receipt)
+        self.assertEqual(receipt["attachment"]["storage"], None)
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(attempts.count(("DELETE", "/file", name)), 1)
+        with closing(connect_db(self.database)) as connection:
+            event = connection.execute("SELECT data FROM room_events WHERE room_id=? AND kind='attachment.object_delete_failed'",
+                                       (self.room["id"],)).fetchone()
+            self.assertEqual(json.loads(event["data"]), {"attachment_id": draft["id"]})
+            from backend.server import destruction_cloud_objects
+            pending = destruction_cloud_objects(connection, self.room["id"])
+            self.assertEqual(pending, [{"id": draft["id"], "object_name": name, "size": len(data), "room_id": self.room["id"]}])
+            key = connection.execute("SELECT object_name FROM attachments WHERE id=?", (draft["id"],)).fetchone()[0]
+            self.assertEqual(key, name)
+        self.assertNotIn("object_name", receipt["attachment"])
+        self.assertEqual(browser("/api/attachment-limit")[1]["object_storage_used_bytes"], len(data))
+        self.assertEqual(browser(receipt["attachment"]["url"]), (200, data))
+        objects[name] = len(data)
+        sweep_attachments(self.database)
+        self.assertEqual(attempts.count(("DELETE", "/file", name)), 2)
+        self.assertNotIn(name, objects)
+        with closing(connect_db(self.database)) as connection:
+            row = connection.execute("SELECT storage,object_name,cleared_at FROM attachments WHERE id=?", (draft["id"],)).fetchone()
+            self.assertEqual(tuple(row), (None, None, None))
+        self.assertEqual(browser("/api/attachment-limit")[1]["object_storage_used_bytes"], 0)
+        self.assertEqual(browser(complete, {}), (200, receipt))
+
+    def test_discarded_via_cloud_attachment_preserves_its_pending_cleanup_key(self):
+        browser = self.trusted_cloud_attachment_browser()
+        objects, attempts = {}, []
+        self.mock_cloud_files(objects, attempts)
+        data = b"discard before provider reconnects"
+        base, _, draft, name = self.reserve_small_cloud_attachment(browser, data)
+        route = base + f"/{draft['id']}"
+        objects[name] = len(data)
+
+        def provider_delete_fails():
+            objects[name] = -1
+            return self.cloud_attachment_response(data)
+
+        with self.assertLogs(level="WARNING"), patch("backend.server.HTTPSConnection") as https:
+            https.return_value.getresponse.side_effect = provider_delete_fails
+            self.assertEqual(browser(route + "/complete", {})[0], 200)
+            self.assertEqual(browser(route + "/discard", {})[0], 200)
+        self.assertFalse(attachment_path(self.database, draft).exists())
+        self.assertEqual(browser(route)[0], 404)
+        self.assertEqual(browser(route + "/complete", {})[0], 404)
+        self.assertEqual(browser(draft["url"])[0], 404)
+        self.assertEqual(browser(base + "?" + urlencode({"submission_id": draft["submission_id"]}))[1]["attachments"], [])
+        self.assertEqual(browser(route + "/discard", {})[0], 404)
+        self.assertEqual(browser(route + "/thumbnail", b"RIFF\x00\x00\x00\x00WEBP", token=self.owner)[0], 404)
+        self.assertFalse(thumbnail_path(self.database, draft).exists())
+        duplicate_params = urlencode({"actor": "用户", "file_name": draft["file_name"], "submission_id": draft["submission_id"]})
+        self.assertEqual(browser(base + "?" + duplicate_params, data, token=self.owner)[0], 409)
+        message = {"author": "用户", "text": "", "attachment_ids": [draft["id"]], "submission_id": "discarded-cloud"}
+        self.assertEqual(browser(base.removesuffix("/attachments") + "/messages", message)[0], 404)
+        self.assertEqual(browser("/api/attachment-limit")[1]["object_storage_used_bytes"], len(data))
+        objects[name] = len(data)
+        sweep_attachments(self.database)
+        self.assertNotIn(name, objects)
+        self.assertEqual(browser(route)[0], 404)
+        self.assertEqual(browser(route + "/complete", {})[0], 404)
+        self.assertEqual(browser("/api/attachment-limit")[1]["object_storage_used_bytes"], 0)
+
+    def test_expired_via_cloud_draft_clears_local_file_while_cloud_delete_is_offline(self):
+        browser = self.trusted_cloud_attachment_browser()
+        objects, attempts = {}, []
+        self.mock_cloud_files(objects, attempts)
+        data = b"expired draft waiting for remote delete"
+        base, _, draft, name = self.reserve_small_cloud_attachment(browser, data)
+        route = base + f"/{draft['id']}"
+        objects[name] = len(data)
+
+        def provider_delete_fails():
+            objects[name] = -1
+            return self.cloud_attachment_response(data)
+
+        with self.assertLogs(level="WARNING"), patch("backend.server.HTTPSConnection") as https:
+            https.return_value.getresponse.side_effect = provider_delete_fails
+            self.assertEqual(browser(route + "/complete", {})[0], 200)
+        expired_at = "2000-01-01T00:00:00+00:00"
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("UPDATE attachments SET created_at=? WHERE id=?", (expired_at, draft["id"]))
+        with self.assertLogs(level="WARNING"):
+            sweep_attachments(self.database)
+        self.assertFalse(attachment_path(self.database, draft).exists())
+        self.assertEqual(browser(route)[0], 404)
+        self.assertEqual(browser(route + "/complete", {})[0], 404)
+        self.assertEqual(browser(draft["url"])[0], 404)
+        message = {"author": "用户", "text": "", "attachment_ids": [draft["id"]], "submission_id": "expired-cloud"}
+        self.assertEqual(browser(base.removesuffix("/attachments") + "/messages", message)[0], 404)
+        self.assertEqual(browser("/api/attachment-limit")[1]["object_storage_used_bytes"], len(data))
+        objects[name] = len(data)
+        sweep_attachments(self.database)
+        self.assertNotIn(name, objects)
+        self.assertEqual(browser(route + "/complete", {})[0], 404)
+        self.assertEqual(browser("/api/attachment-limit")[1]["object_storage_used_bytes"], 0)
+
+        # When the provider is already back online, one sweep clears both local bytes and tombstone row.
+        second_data = b"expired draft settled in one sweep"
+        _, _, second, second_name = self.reserve_small_cloud_attachment(browser, second_data)
+        second_route = base + f"/{second['id']}"
+        objects[second_name] = len(second_data)
+        def second_delete_fails():
+            objects[second_name] = -1
+            return self.cloud_attachment_response(second_data)
+        with self.assertLogs(level="WARNING"), patch("backend.server.HTTPSConnection") as https:
+            https.return_value.getresponse.side_effect = second_delete_fails
+            self.assertEqual(browser(second_route + "/complete", {})[0], 200)
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("UPDATE attachments SET created_at=? WHERE id=?", (expired_at, second["id"]))
+        objects[second_name] = len(second_data)
+        sweep_attachments(self.database)
+        self.assertFalse(attachment_path(self.database, second).exists())
+        self.assertNotIn(second_name, objects)
+        self.assertEqual(browser(second_route)[0], 404)
+        with closing(connect_db(self.database)) as connection:
+            self.assertIsNone(connection.execute("SELECT id FROM attachments WHERE id=?", (second["id"],)).fetchone())
+        self.assertEqual(browser("/api/attachment-limit")[1]["object_storage_used_bytes"], 0)
 
     def test_object_attachment_reservation_survives_a_higher_threshold(self):
         """Existing ordinary reservations remain resumable, but explicit small uploads still require session proof."""
@@ -1684,6 +2027,105 @@ class DiscussionTests(unittest.TestCase):
                         worker.join(6)
                     self.assertEqual(statuses, [201])
                     self.assertEqual((self.server.pending_attachment_bytes, self.server.oversized_uploads), (0, 0))
+
+    def cloud_attachment_budget_case(self):
+        """Use small sizes while running the real local upload budget checks."""
+        browser = self.trusted_cloud_attachment_browser()
+        self.server.local_launch = True
+        objects, attempts, observed = {}, [], []
+        self.mock_cloud_files(objects, attempts)
+        data, large_size = bytes(16), 21
+        base, _, draft, name = self.reserve_small_cloud_attachment(browser, data)
+        objects[name] = len(data)
+
+        def fits(_home, root, pending):
+            staged = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
+            observed.append((staged, pending))
+            return staged + pending <= large_size + len(data) - 1
+
+        for observer in (patch("backend.server.attachment_limit_mib", return_value=1),
+                         patch("backend.server.BYTES_PER_MIB", 20),
+                         patch("backend.server.UPLOAD_BLOCK_BYTES", 8),
+                         patch("backend.server.local_chat_attachment_fits", side_effect=fits)):
+            observer.start()
+            self.addCleanup(observer.stop)
+        return browser, draft, data, large_size, objects, observed
+
+    def upload_oversized_attachment_with_entry_proof(self, size):
+        """Exercise the real, authenticated local CLI path."""
+        from runner.discuss import open_protected
+
+        base = f"/api/rooms/{self.room['id']}/attachments"
+        query = urlencode({"actor": "Codex", "file_name": "local.bin", "submission_id": uuid.uuid4().hex})
+        headers = {"X-Discussion-Token": self.member_tokens["Codex"], "Content-Type": "application/octet-stream",
+                   "Content-Length": str(size)}
+        try:
+            response = open_protected(self.base + base + "?" + query, "POST", bytes(size), headers, 10, "b" * 64)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.load(response)
+
+    def test_attachment_budget_refuses_cloud_download_during_an_oversized_local_upload(self):
+        from backend.server import store_attachment
+
+        browser, draft, data, large_size, _, observed = self.cloud_attachment_budget_case()
+        complete = draft["url"].removesuffix("/content") + "/complete"
+        entered, resume = threading.Event(), threading.Event()
+
+        def hold_local(*args, **kwargs):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return store_attachment(*args, **kwargs)
+
+        with (patch("backend.server.HTTPSConnection") as https, ThreadPoolExecutor(max_workers=2) as pool,
+              patch("backend.server.store_attachment", side_effect=hold_local)):
+            local = pool.submit(self.upload_oversized_attachment_with_entry_proof, large_size)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(self.server.pending_attachment_bytes, large_size)
+                self.assertEqual(browser(complete, {})[0], 413)
+                https.assert_not_called()
+                self.assertEqual(observed[-1], (0, large_size + len(data)))
+            finally:
+                resume.set()
+            status, receipt = local.result(timeout=5)
+            self.assertEqual(status, 201, receipt)
+        self.assertEqual((self.server.pending_attachment_bytes, self.server.oversized_uploads), (0, 0))
+
+    def test_attachment_budget_counts_staged_cloud_chunks_once_and_releases_reservation_on_failure(self):
+        browser, draft, data, large_size, objects, observed = self.cloud_attachment_budget_case()
+        complete = draft["url"].removesuffix("/content") + "/complete"
+        entered, resume = threading.Event(), threading.Event()
+
+        class PausingResponse(io.BytesIO):
+            status = 200
+
+            def read(self, size=-1):
+                if self.tell() == 8:
+                    entered.set()
+                    if not resume.wait(5):
+                        raise TimeoutError("download not resumed")
+                    raise OSError("connection was interrupted")
+                return super().read(size)
+
+        with patch("backend.server.HTTPSConnection") as https, ThreadPoolExecutor(max_workers=2) as pool:
+            https.return_value.getresponse.return_value = PausingResponse(data)
+            cloud = pool.submit(browser, complete, {})
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(self.server.pending_attachment_bytes, 8)
+                self.assertEqual(self.upload_oversized_attachment_with_entry_proof(large_size)[0], 413)
+                self.assertEqual(observed[-1], (8, 8 + large_size))
+            finally:
+                resume.set()
+            self.assertEqual(cloud.result(timeout=5)[0], 503)
+            self.assertEqual((self.server.pending_attachment_bytes, self.server.oversized_uploads), (0, 0))
+            self.assertEqual(list(attachment_path(self.database, draft).parent.glob(".upload-*")), [])
+            self.assertEqual(len(objects), 1, "a failed local transfer keeps its remote object for retry")
+            https.return_value.getresponse.return_value = self.cloud_attachment_response(data)
+            self.assertEqual(browser(complete, {})[0], 200)
+            self.assertEqual((self.server.pending_attachment_bytes, self.server.oversized_uploads), (0, 0))
 
     def test_attachment_budget_counts_only_unwritten_bytes_of_concurrent_upload(self):
         """The next upload sees staged bytes in the directory and only the remainder in the reservation."""

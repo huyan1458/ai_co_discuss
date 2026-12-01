@@ -1,5 +1,6 @@
 @import "tailwindcss" source(none);
 @import "@nuxt/ui";
+@import "./loading/loading.css";
 @source "./";
 /* Unused Nuxt UI components (ChangelogVersion, User) generate `:is(:where(.group):has(:focus-visible) *)`, which any
    element may match: every DOM change then restyles the whole page (measured ~1s per room refresh on long rooms). */

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -14,13 +14,18 @@ import { load_config } from '../runner/discussion_runner.mjs';
 import { save_api_key } from '../runner/discussion_api.mjs';
 import { save_image_settings } from '../runner/image_service.mjs';
 import { admin_cli } from '../runner/admin_cli.mjs';
-import { relayed_command, run_launch_command } from '../runner/remote_launch.mjs';
+import { open_relay_request, relayed_command, run_launch_command } from '../runner/remote_launch.mjs';
 import { guard_remote_request } from '../runner/remote_policy.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const LOCAL = { 'X-CoDiscuss-Local': '1' };
 
-async function media_room(t, media = {}, fail_upload = '') {
+function assert_media_denied(response) {
+  assert.equal(response.status, 403, JSON.stringify(response.body));
+  assert.equal(response.body.code, 'media_owner_required', JSON.stringify(response.body));
+}
+
+async function media_room(t, media = {}, fail_upload = '', implicit_owner = true) {
   const tmp = join(ROOT, '.test-tmp');
   mkdirSync(tmp, { recursive: true });
   const home = mkdtempSync(join(tmp, 'media-routes-'));
@@ -38,12 +43,14 @@ server = DiscussionServer(('127.0.0.1', 0), sys.argv[1], local_launch=True)
 while server.server_port <= 10080:
     server.server_close()
     server = DiscussionServer(('127.0.0.1', 0), sys.argv[1], local_launch=True)
+server.local_site = sys.argv[3] == "local"
 print(server.server_port, flush=True)
 server.serve_forever()`;
   const env = { ...process.env, DISCUSS_SERVICE_HOME: home, PYTHONDONTWRITEBYTECODE: '1' };
   delete env.DISCUSS_ACCESS_FILE;
   delete env.DISCUSS_ENTRY_KEY_FILE;
-  const child = spawn(process.platform === 'win32' ? 'python' : 'python3', ['-u', '-c', script, join(home, 'site.sqlite3'), fail_upload],
+  const child = spawn(process.platform === 'win32' ? 'python' : 'python3',
+    ['-u', '-c', script, join(home, 'site.sqlite3'), fail_upload, implicit_owner ? 'local' : 'session'],
     { cwd: ROOT, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   const closed = new Promise(resolve => child.once('close', resolve));
   t.after(async () => { child.kill(); await closed; rmSync(home, { recursive: true, force: true }); });
@@ -90,16 +97,17 @@ test('owner media messages keep attachments and do not start a host request', as
   const route = '/api/local/image-generate', member = { 'X-Discussion-Token': f.config.members.Codex.token };
   const owner = { 'X-Discussion-Token': f.config.token };
   const draw = { ...f.proof, action: 'generate', prompt: 'isolated image fixture' };
-  assert.equal((await json(f.site, route, draw)).status, 403);
+  assert_media_denied(await json(f.site, route, draw));
   const denied = await json(f.site, route, { ...draw, token: f.config.members.Codex.token }, LOCAL);
-  assert.match(denied.body.error, /403/);
-  const generated = await json(f.site, route, { ...draw, site: 'https://invalid.test' }, LOCAL);
+  assert_media_denied(denied);
+  const host = `localhost:${new URL(f.site).port}`;
+  const generated = await json(`http://${host}`, route, { ...draw, site: 'https://invalid.test', token: '' }, LOCAL);
   assert.equal(generated.status, 200, JSON.stringify(generated.body));
   const id = generated.body.images[0].attachment_id;
   const post = { author: '用户', text: '@Codex [图片 #1]', attachment_ids: [id], no_wake: true, submission_id: randomUUID() };
-  assert.equal((await json(f.site, f.room + '/messages', { ...post, author: 'Codex' }, member)).status, 403);
+  assert_media_denied(await json(f.site, f.room + '/messages', { ...post, author: 'Codex' }, member));
   assert.equal((await json(f.site, f.room + '/messages', { ...post, no_wake: 'true' }, owner)).status, 400);
-  const sent = await json(f.site, f.room + '/messages', post, owner);
+  const sent = await json(f.site, f.room + '/messages', post);
   assert.equal(sent.status, 201, JSON.stringify(sent.body));
   assert.equal(sent.body.message.attachments[0].id, id);
   assert.equal((await json(f.site, f.room + '/messages', post, owner)).status, 200);
@@ -191,34 +199,51 @@ test('async media deduplicates concurrent local and paired submissions and keeps
   assert.equal(provider.calls.length, 0);
   const saved_home = process.env.DISCUSS_SERVICE_HOME;
   process.env.DISCUSS_SERVICE_HOME = f.home;
-  const relay = (action, body) => run_launch_command(relayed_command(f.site, action, body));
+  const paired_site = 'https://paired.test';
+  const bridge = 'b'.repeat(64);
+  writeFileSync(join(f.home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(f.site).port) }));
+  writeFileSync(join(f.home, 'site-connections.json'), JSON.stringify({ sites: { [paired_site]: {
+    bridge_hash: createHash('sha256').update(bridge).digest('hex') } } }));
+  const relay = (action, body, paired = true) => run_launch_command({
+    ...relayed_command(paired ? paired_site : f.site, action, body), ...(paired ? { device: 'authenticated-fixture' } : {}) });
   t.after(() => {
     if (saved_home === undefined) delete process.env.DISCUSS_SERVICE_HOME;
     else process.env.DISCUSS_SERVICE_HOME = saved_home;
   });
-  const [local, remote] = await Promise.all([submit({}), relay('video-generate', input)]);
+  assert_media_denied(await relay('video-generate', { ...input, token: '' }, false));
+  assert_media_denied(await relay('video-generate', { ...input, token: '', access_file: 'untrusted' }));
+  assert_media_denied(await relay('video-generate', { ...input, token: f.config.members.Codex.token }, false));
+  assert_media_denied(await relay('video-generate', { ...input, token: f.config.members.Codex.token }));
+  const [local, remote] = await Promise.all([submit({ token: undefined }), relay('video-generate', { ...input, token: '' })]);
   assert.equal(local.status, 200, JSON.stringify(local.body));
   assert.deepEqual(remote, local);
   assert.equal(local.body.status, 'running');
   await provider.started;
   const { job_id } = local.body;
   const query = { ...f.proof, job_id };
-  assert.deepEqual(await relay('media-job', query), local);
+  assert.deepEqual(await relay('media-job', { ...query, token: undefined }), local);
   assert.equal((await poll({ ...other.proof, job_id })).status, 404);
-  assert.equal((await relay('media-job', { ...other.proof, job_id })).status, 404);
-  assert.equal((await poll({ ...query, token: f.config.members.Codex.token })).status, 403);
+  assert.equal((await relay('media-job', { ...other.proof, job_id, token: '' })).status, 404);
+  assert_media_denied(await poll({ ...query, token: f.config.members.Codex.token }));
   assert.equal((await submit({ prompt: 'changed' })).status, 409);
   assert.deepEqual(provider.calls, ['/v1/videos']);
   provider.release();
   let done;
   for (let attempt = 0; attempt < 15; attempt++) {
-    done = await poll(query);
+    done = await poll({ ...query, token: '' });
     if (done.body.status !== 'running') break;
     await delay(60);
   }
   assert.equal(done.status, 200);
   assert.equal(done.body.status, 'completed', JSON.stringify(done.body));
   assert.match(done.body.result.video.attachment_id, /^[a-f0-9]{32}$/);
+  const post = { author: '用户', text: 'paired media', no_wake: true,
+    attachment_ids: [done.body.result.video.attachment_id], submission_id: randomUUID() };
+  const headers = { 'X-CoDiscuss-Bridge': bridge, 'X-CoDiscuss-Bridge-Site': paired_site };
+  const sent = await json(f.site, f.room + '/messages', post, headers);
+  assert.equal(sent.status, 201, JSON.stringify(sent.body));
+  assert.equal(sent.body.message.attachments.length, 1);
+  assert.deepEqual((await json(f.site, f.room)).body.free.requests, []);
   assert.deepEqual(await submit({}), done);
   const file = join(f.home, 'owner-job.json');
   writeFileSync(file, JSON.stringify(query));
@@ -233,6 +258,69 @@ test('async media deduplicates concurrent local and paired submissions and keeps
   assert.equal(expired.body.status, 'failed');
   assert.equal(expired.body.result, undefined);
   assert.deepEqual(provider.calls, ['/v1/videos', '/v1/videos/async-fixture/content']);
+});
+
+test('guest, member headers, cross-site callers and task access files cannot borrow local ownership', async t => {
+  const f = await media_room(t);
+  const guest = 'g'.repeat(64), now = Date.now();
+  const db = new DatabaseSync(join(f.home, 'site.sqlite3'));
+  db.prepare(`INSERT INTO room_guest_visits
+    (invite_id,room_id,guest_id,token_hash,label,scope,private_chat,requested_mode,duration_seconds,created_at,invite_expires_at,joined_at,expires_at)
+    VALUES (?,?,?,?, 'Guest','public',0,'read',300,?,?,?,?)`)
+    .run(randomUUID(), f.config.room, randomUUID(), createHash('sha256').update(guest).digest('hex'),
+      now, now + 300000, now, now + 300000);
+  db.close();
+  const guest_headers = { 'X-Discussion-Token': guest };
+  const member_headers = { 'X-Discussion-Token': f.config.members.Codex.token };
+  const base = { room_id: f.config.room };
+  for (const command of ['image-generate', 'video-generate', 'media-job']) {
+    const route = '/api/local/' + command;
+    assert_media_denied(await json(f.site, route, base, { ...LOCAL, ...guest_headers }));
+    assert_media_denied(await json(f.site, route, { ...base, token: guest }, LOCAL));
+    assert_media_denied(await json(f.site, route, base, { ...LOCAL, ...member_headers }));
+    assert_media_denied(await json(f.site, route, { ...base, access_file: 'untrusted' }, LOCAL));
+    assert_media_denied(await json(f.site, route, base, { ...LOCAL, Origin: 'https://unpaired.test' }));
+  }
+  const post = { author: '用户', text: 'no owner', no_wake: true, submission_id: randomUUID() };
+  assert_media_denied(await json(f.site, f.room + '/messages', post, guest_headers));
+  assert_media_denied(await json(f.site, f.room + '/messages', post, member_headers));
+  assert_media_denied(await json(f.site, f.room + '/messages', { ...post, access_file: 'untrusted' }));
+  assert_media_denied(await json(f.site, f.room + '/messages', post, { Origin: 'https://unpaired.test' }));
+  assert_media_denied(await json(f.site, `/api/external/rooms/${f.config.room}/guest/messages`, post, guest_headers));
+});
+
+test('a signed-in administrator browser needs no room token when implicit loopback ownership is off', async t => {
+  const f = await media_room(t, {}, '', false);
+  const token = 'c'.repeat(64), now = Math.floor(Date.now() / 1000);
+  const db = new DatabaseSync(join(f.home, 'site.sqlite3'));
+  db.prepare('INSERT INTO admin_logins (token_hash, created_at, last_seen) VALUES (?,?,?)')
+    .run(createHash('sha256').update(token).digest('hex'), now, now);
+  db.close();
+  const admin = { ...LOCAL, Cookie: `codiscuss_admin=${token}` };
+  const lookup = { room_id: f.config.room, job_id: randomUUID() };
+  assert_media_denied(await json(f.site, '/api/local/media-job', lookup, LOCAL));
+  const absent = await json(f.site, '/api/local/media-job', lookup, admin);
+  assert.equal(absent.status, 404, JSON.stringify(absent.body));
+  assert.equal(absent.body.code, 'media_job_not_found');
+  const post = { author: '用户', text: 'admin media', no_wake: true, submission_id: randomUUID() };
+  assert_media_denied(await json(f.site, f.room + '/messages', post));
+  const sent = await json(f.site, f.room + '/messages', post, admin);
+  assert.equal(sent.status, 201, JSON.stringify(sent.body));
+});
+
+test('unauthenticated media relay and silent publication return the owner refusal before execution', async () => {
+  const requests = [
+    { action: 'image-generate', payload: {} },
+    { action: 'media-job', payload: {} },
+    { action: 'room-api', payload: { method: 'POST', path: '/api/rooms/example/messages', body: { no_wake: true } } },
+  ];
+  for (const request of requests) {
+    await assert.rejects(open_relay_request('unused', randomUUID(), { body: JSON.stringify(request) }, 'fixture-machine'), error => {
+      assert_media_denied(error.media_refusal);
+      assert.equal(error.media_refusal.body.need, 'pairing');
+      return true;
+    });
+  }
 });
 
 test('a failed async image job does not expose a provider error body or charge on retry', { timeout: 15000 }, async t => {

@@ -4,7 +4,7 @@
  * member whose session was restored on this machine. It cannot be closed until the import ends.
  */
 import { computed, inject } from "vue";
-import LoadingOrb from "./LoadingOrb.vue";
+import LoadingOrb from "./loading/LoadingOrb.vue";
 import { t } from './i18n.js';
 
 const open = defineModel("open", { type: Boolean, default: false });

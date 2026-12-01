@@ -1,7 +1,7 @@
 <script setup>
 import { format_datetime, calendar_day } from "./timezone.js";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
-import LoadingOrb from "./LoadingOrb.vue";
+import LoadingOrb from "./loading/LoadingOrb.vue";
 import ChannelDiscussion from "./ChannelDiscussion.vue";
 import WorkflowSaveControls from "./WorkflowSaveControls.vue";
 import TopicPanel from "./TopicPanel.vue";
@@ -743,7 +743,11 @@ function resize_nav_by_key(event) {
           </template>
           <div v-else-if="moss_tabs" class="channel-moss-tabs"><MossWindowList tabs @open-room="choose_room" @notify-settings="open_settings()" @all="moss_windows_open = true" /></div>
           <template v-else>
-            <span class="channel-title-icon"><img v-if="room?.system_kind?.startsWith('steward')" class="channel-moss-title moss-avatar" :class="`is-${moss_title.state}`" :src="moss_title.src" :title="moss_title.title" :alt="moss_title.title" /><UIcon v-else name="i-lucide-hash" /></span>
+            <div class="channel-title-icon">
+              <img v-if="room?.system_kind?.startsWith('steward')" class="channel-moss-title moss-avatar" :class="`is-${moss_title.state}`" :src="moss_title.src" :title="moss_title.title" :alt="moss_title.title" />
+              <LoadingOrb v-else-if="creating_preview || (view.messages_loading && !view.messages?.length)" state="working" :size="20" inline class="channel-title-orb" aria-hidden="true" />
+              <UIcon v-else name="i-lucide-hash" />
+            </div>
             <div class="channel-title"><div class="channel-title-copy"><h1 :title="room?.system_kind?.startsWith('steward') ? moss_page_title : room?.title || creating_title">{{ room?.system_kind?.startsWith('steward') ? moss_page_title : room?.title || creating_title || t('共议') }}</h1></div><UBadge v-if="room?.archived" color="neutral" variant="subtle" size="sm">{{ t("已存档") }}</UBadge></div>
           </template>
           <span v-if="room && !middle_page && !steward_room" class="channel-header-context">{{ tabs.find((item) => item.value === view.tab)?.label }}<span>·</span>{{ t("{count} 条记录", { count: room.message_count }) }}<template v-if="created_label"><span>·</span><time :datetime="room.created_at" :title="format_datetime(room.created_at, { hour12: false })">{{ created_label }}</time></template><template v-if="busy_label"><span>·</span><span :title="t('房间忙碌的累计时间：成员执行时段合并计算，不含空闲与等待')">{{ busy_label }}</span></template></span>
@@ -835,7 +839,11 @@ function resize_nav_by_key(event) {
         </div>
       </div>
       <div v-else-if="creating_preview && !middle_page" class="channel-body channel-body-discussion"><div class="channel-content"><section class="channel-conversation"><div class="channel-transcript" role="status" :aria-label="t('正在创建：{name}', { name: creating_preview.title })"><div class="channel-message-group channel-topic-group"><TopicCard :preview="creating_preview" /></div>
-        <div class="channel-empty"><UIcon name="i-lucide-hash" /><h2>{{ creating_preview.title }}</h2><p class="flex items-center gap-1.5"><LoadingOrb state="working" :size="20" inline />{{ t("正在创建房间…") }}</p></div></div>
+        <div class="channel-empty">
+          <LoadingOrb state="working" :size="64" class="channel-empty-orb" aria-hidden="true" />
+          <h2>{{ creating_preview.title }}</h2>
+          <p>{{ t("正在创建房间…") }}</p>
+        </div></div>
         <div class="channel-composer-dock"><div class="channel-composer-column">
           <UChatPrompt model-value="" disabled :autofocus="false" :rows="1" :placeholder="t('发消息到 # {value1}', { value1: creating_preview.title })" :aria-label="t('留言正文')" variant="outline" color="neutral" class="channel-composer" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }">
             <template #footer>

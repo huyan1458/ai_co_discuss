@@ -1,5 +1,6 @@
 @import "tailwindcss" source(none);
 @import "@nuxt/ui";
+@import "../loading/loading.css";
 @import "../markdown.css";
 @source "./";
 
