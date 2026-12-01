@@ -2,7 +2,7 @@
 /**
  * The software one MOSS window runs on, the same for 主理人, the private chat and a group (#16489): a single-choice row of
  * this computer's configured software (shown when choosing or changing), then a card with the chosen one's model and
- * strength (the expert card's `ModelEffortPicker`) and 更换软件. A group lists only software that can run confined
+ * strength (the expert card's `ModelEffortPicker`) and 更换软件. A group lists only software that the runner can start read-only
  * (`lockdown`, `lockdown_support`). `fallback` is the software used while nothing is chosen (a group follows 主理人).
  *
  * Props: `value` (`{adapter, model, effort}`), `choosing` (MOSS's first page: the row always, a hint before a pick),
@@ -22,7 +22,7 @@ const adapters = computed(() => {
   const result = new Map();
   for (const [platform, { adapter }] of Object.entries(view.value.launch.saved_profiles || {})) {
     const software = adapter_profile(adapter);
-    if (!software || result.has(adapter) || (props.lockdown && !lockdown_support(adapter).supported)) continue;
+    if (!software || result.has(adapter) || (props.lockdown && !lockdown_support(adapter, { no_desktop: Boolean(view.value.launch.full_access_only?.includes(adapter)) }).supported)) continue;
     const name = software.platform || bridge.platform_of(platform);
     result.set(adapter, { ...bridge.identities[name], platform: name, value: adapter, name: software.platform ? t(software.label) : bridge.default_name(name) });
   }
@@ -48,7 +48,7 @@ function choose(adapter) {
         <UAvatar :src="item.icon" :text="item.initials" size="2xs" class="channel-avatar" :class="item.style" /><span>{{ item.name }}</span>
       </button>
     </div>
-    <p v-else-if="!candidates.length && view.launch.available" class="fine-print">{{ lockdown ? t("这台电脑没有能在群里收窄运行的 AI 软件。") : t("这台电脑还没有配置可用的 AI 软件。") }}</p>
+    <p v-else-if="!candidates.length && view.launch.available" class="fine-print">{{ lockdown ? t("这台电脑没有能在群窗口以只读档运行的 AI 软件。") : t("这台电脑还没有配置可用的 AI 软件。") }}</p>
     <div v-if="chosen" class="steward-software-card">
       <div class="steward-software-name"><UAvatar :src="chosen.icon" :text="chosen.initials" size="sm" class="channel-avatar" :class="chosen.style" /><strong>{{ chosen.name }}</strong>
         <small v-if="!value.adapter && fallback" class="steward-software-follow">{{ t("跟主理人相同") }}</small></div>

@@ -68,6 +68,7 @@ function validate_template(template) {
         room_limit: integer(0, Number.MAX_SAFE_INTEGER) }, 'host_permissions');
       return Array.isArray(value.items);
     },
+    host_strategy: value => typeof value === 'string' && value.length <= 4000,
     image_generation: boolean, drive: one_of('free', 'discussion', 'goal'), named_followup: boolean, host_workflows: boolean,
     ...Object.fromEntries(Object.entries(LIMITS).map(([key, range]) => [key, integer(...range)])),
   }, 'template');

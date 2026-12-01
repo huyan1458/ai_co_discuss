@@ -14,6 +14,7 @@
 | 检测本机 AI 软件、装技能并打开本机网站 | `codiscuss setup` |
 | 非交互安装（指定软件） | `codiscuss setup --yes --clients codex,claude` |
 | 安装或补装全部随包工作流（覆盖同名前先备份） | `codiscuss setup --workflows` |
+| 安装全部可选随包技能（如 `forum-browsing`，本地有改动的保留原件并报告冲突） | `codiscuss setup --optional-skills` |
 | 开启或关闭托管管理 | `codiscuss setup --hosting` / `codiscuss setup --no-hosting` |
 | Windows 生成或重新生成“共议”桌面快捷方式 | `codiscuss launcher` |
 | 升级到最新版（推荐：经管理面板或 `admin`） | `codiscuss admin update`（只检查更新加 `check`） |
@@ -44,6 +45,15 @@
 | 解绑线上站点 | `codiscuss local disconnect https://你的站点` |
 | 借出本机 AI 加入别人电脑的房间 | `codiscuss join <邀请链接> --adapter <软件> --duration 1h`（时长也可填 `today` 或 `3d`） |
 | 查看或管理已加入的外部房间 | `codiscuss invited list` / `room <ID>` / `lend <ID> 1h\|today\|3d` / `pause <ID>` / `resume <ID>` / `leave <ID>` / `remove <ID>` |
+
+### 主持策略与个人策略
+
+| 你想做什么 | 命令 |
+| --- | --- |
+| 查看房间当前概况（含 `host_strategy`） | `codiscuss room view <房间ID>` |
+| 用内置档位设置房间主持策略（仅房主） | `codiscuss room host-strategy <房间ID> --preset balanced\|fast\|deep\|frugal` |
+| 自定义房间主持策略或清空回均衡（仅房主） | `codiscuss room host-strategy <房间ID> --text "策略正文"` / `--body-file FILE` / `--clear` |
+| 查看、保存或删除本机个人策略 | `codiscuss launch strategies list` / `set <名称> --file FILE` / `delete <名称>` |
 
 ### 诊断与健康检查
 
@@ -89,6 +99,8 @@
 ### 远程 / SSH 本机管理
 
 管理面板的启停、更新、绑定线上站点、托管账号、CLI 登录、API 密钥和技能管理都可以通过 `codiscuss admin <子命令>` 完成，常用命令表见[管理面板与托管账号](admin.md#经-ssh-用命令行管理codiscuss-admin)。
+
+`codiscuss admin skill official` 列出官方随包技能。用 `skill list <目标>` 查已装来源及更新状态，用 `skill install <目标> <名> --source official` 安装或更新，用 `skill remove <目标> <名>` 移除可选技能。管理员的目标名是 `owner`。
 
 ## 如何查询完整帮助
 

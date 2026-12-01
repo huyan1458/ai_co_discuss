@@ -15,6 +15,7 @@ import SchedulerSettings from "./SchedulerSettings.vue";
 import ImageService from "./ImageService.vue";
 import WebSearchSettings from "./WebSearchSettings.vue";
 import HostWorkflowSwitch from "./HostWorkflowSwitch.vue";
+import HostStrategySettings from "./HostStrategySettings.vue";
 import ExternalExpertCard from "./ExternalExpertCard.vue";
 import PlatformConfigDialog from "./PlatformConfigDialog.vue";
 import RoomTemplateBar from "./RoomTemplateBar.vue";
@@ -507,6 +508,10 @@ const summary = computed(() => {
 
       <section class="create-section">
         <h3><span>3</span>{{ t("协作方式（可选）") }}</h3>
+        <div class="create-strategy">
+          <span>{{ t("主持策略") }}</span>
+          <HostStrategySettings loose :model-value="view.create_host_strategy || ''" @update:model-value="bridge.write_create_host_strategy?.($event)" />
+        </div>
         <div class="create-drive">
           <span>{{ t("创建后") }}</span>
           <div class="expert-card-modes" role="radiogroup" :aria-label="t('创建后的推进方式')">
@@ -555,6 +560,10 @@ const summary = computed(() => {
 .create-scroll { flex: 1; min-height: 0; }
 .create-drive { display: flex; align-items: center; gap: 10px; color: var(--ui-text-dimmed); font-size: 12px; }
 .create-drive > span { flex-shrink: 0; }
+/* 主持策略 takes the same label column as 创建后 below it; its chips and note fill the rest. */
+.create-strategy { display: flex; align-items: flex-start; gap: 10px; color: var(--ui-text-dimmed); font-size: 12px; }
+.create-strategy > span { flex-shrink: 0; line-height: 28px; }
+.create-strategy > .host-strategy { flex: 1; }
 .create-project-spacer { flex-shrink: 0; width: 24px; }
 .create-drive > .expert-card-modes { width: 300px; max-width: 100%; }
 .create-drive-hint { margin: -4px 0 0; }

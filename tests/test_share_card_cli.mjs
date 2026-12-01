@@ -476,7 +476,7 @@ test('render_share_card_html handles % filenames, malformed percent-escapes, fai
   await assert.rejects(fetch(failed_url), 'ephemeral static server must be closed after render failure');
 });
 
-test('share_card_cli blocks restricted runs, rejects --browser, has complete English translations, and exposes bilingual help', async () => {
+test('share_card_cli has complete English translations', () => {
   assert.ok(TASK_SUBCOMMANDS.includes('share-card'), 'member TASK_SUBCOMMANDS must include share-card');
 
   // Verify every t(...) literal in runner/share_card.mjs and runner/codiscuss.mjs has an English entry in runner/i18n_en.mjs.
@@ -491,11 +491,13 @@ test('share_card_cli blocks restricted runs, rejects --browser, has complete Eng
     }
   }
   assert.deepEqual(missing, [], `Missing English CLI translations: ${missing.join(', ')}`);
+});
 
+test('share_card_cli blocks external members and rejects --browser', async () => {
   let err_out = '';
   const prev_exit = process.exitCode;
   await share_card_cli(['materials', 'room1'], {
-    env: { CODISCUSS_TOOL_LOCKDOWN: '1' },
+    env: { DISCUSS_ACCESS: JSON.stringify({ transport: 'external', record: 'synthetic-external-record' }) },
     stdout: { write() {} },
     stderr: { write(chunk) { err_out += chunk; } },
   });
@@ -511,7 +513,9 @@ test('share_card_cli blocks restricted runs, rejects --browser, has complete Eng
   process.exitCode = prev_exit;
   assert.equal(JSON.parse(flag_err).ok, false);
   assert.equal(JSON.parse(flag_err).error.code, 'invalid_option');
+});
 
+test('share_card_cli exposes bilingual help', () => {
   const zh_help = spawnSync(process.execPath, [CLI, 'share-card', '--help'], { encoding: 'utf8', env: { ...process.env, CODISCUSS_LANG: 'zh-CN' } });
   assert.equal(zh_help.status, 0, zh_help.stderr);
   assert.match(zh_help.stdout, /share-card materials/);

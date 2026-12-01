@@ -222,20 +222,18 @@ class CliTests(unittest.TestCase):
         access.update(attachment_directory=str(directory), file_scope={"read": [str(member), str(project)], "write": []})
         args = ("attachment", "download", self.room, identifier, "--access-file", access_file)
         cache = root / "service" / "attachment-cache" / identifier / source.name
-        for lockdown in (False, True):
-            with self.subTest(lockdown=lockdown):
-                access.update(tool_lockdown=lockdown, draft_directory=str(root / "drafts"))
-                access_file.write_text(json.dumps(access), encoding="utf-8")
+        access_file.write_text(json.dumps(access), encoding="utf-8")
+        for reused in (False, True):
+            with self.subTest(reused=reused):
                 fetched = self.cli(*args)
                 self.assertEqual(Path(fetched["path"]), target)
                 self.assertEqual(target.read_bytes(), source.read_bytes())
                 self.assertTrue(target.samefile(cache))
-                if lockdown:
-                    self.assertTrue(fetched["reused"])
-                self.rejected([*args, "--dest", member / "forbidden.txt"])
-                result = self.invoke(["--site", self.base, *args, "--dest", "-"], cwd=project)
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertFalse((project / "-").exists())
+                self.assertEqual(fetched.get("reused", False), reused)
+        self.rejected([*args, "--dest", member / "forbidden.txt"])
+        result = self.invoke(["--site", self.base, *args, "--dest", "-"], cwd=project)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse((project / "-").exists())
 
     def test_default_attachment_download_uses_bound_task_scratch_or_cache(self):
         """The same room download uses task-owned scratch only when a matching execution task exists."""
@@ -367,7 +365,7 @@ class CliTests(unittest.TestCase):
                                           "file_scope": {"read": [str(project), str(drafts), str(member)],
                                                          "write": [str(drafts)], "deny_read": [str(private)],
                                                          "deny_write": [str(protected)]}}), encoding="utf-8")
-            check = lambda **values: discuss.check_lockdown_files(Namespace(access_file=str(access), **values))
+            check = lambda **values: discuss.check_task_files(Namespace(access_file=str(access), **values))
             # Its own drafts and project files can be posted, and an attachment saved in its drafts.
             check(body_file=str(drafts / "answer.md"))
             check(file=str(project / "chart.png"))
@@ -546,10 +544,9 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("跨房间原文", events.stdout, "the event log leaves message text to the message commands")
         self.assertIn(other, [room["id"] for room in json.loads(read("room", "list").stdout)["data"]["rooms"]])
 
-        for refused in (read("message", "post", other, "--as", "用户", "--body", "越权", "--submission-id", str(uuid.uuid4())),
-                        read("room", "view", other, CODISCUSS_TOOL_LOCKDOWN="1")):
-            self.assertNotEqual(refused.returncode, 0)
-            self.assertIn("凭据文件不属于", refused.stderr)
+        refused = read("message", "post", other, "--as", "用户", "--body", "越权", "--submission-id", str(uuid.uuid4()))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("凭据文件不属于", refused.stderr)
 
         for path in ("inbox", "external-members", "members/1/chat"):
             plan = discuss.RequestPlan(f"/api/rooms/{other}/{path}")
@@ -678,6 +675,14 @@ class CliTests(unittest.TestCase):
                          ("Grok", ["Antigravity", "Claude", "DeepSeek", "Qwen"]))
         self.rejected(["turn", "create", self.room, "--plan-file", "-", "--expert", "Codex", "--as", "Codex",
                        "--roster", "stale", "--submission-id", str(uuid.uuid4())])
+
+    def test_room_host_strategy_cli(self):
+        """Explicit writes and reads use the bound owner credential."""
+        self.assertEqual(self.cli("room", "host-strategy", self.room, "--text", "  Verify first  ")["host_strategy"],
+                         "Verify first")
+        self.assertEqual(self.cli("room", "host-strategy", self.room)["host_strategy"], "Verify first")
+        self.assertTrue(self.cli("room", "host-strategy", self.room, "--preset", "fast")["host_strategy"])
+        self.assertEqual(self.cli("room", "host-strategy", self.room, "--clear")["host_strategy"], "")
 
     def test_long_messages_page_within_output_budget_without_gaps(self):
         """A page stops at the output budget and next_after resumes exactly after the last shown message."""
@@ -1016,15 +1021,12 @@ class AttachmentCacheTests(unittest.TestCase):
             result = {"path": str(source), "cached": True}
             for error in (PermissionError(errno.EACCES, "denied"), OSError(errno.EXDEV, "cross-volume")):
                 with self.subTest(error=error), patch.object(discuss.os, "link", side_effect=error):
-                    for scope, lockdown, warned in ((None, False, True),
-                                                      ({"read": [str(root)]}, False, False),
-                                                      ({"read": []}, False, True),
-                                                      ({"read": [str(root)]}, True, True)):
-                        plan.attachment_read_scope, plan.attachment_lockdown = scope, lockdown
+                    for scope, warned in ((None, True), ({"read": [str(root)]}, False), ({"read": []}, True)):
+                        plan.attachment_read_scope = scope
                         fallback = discuss.project_cached_attachment(plan, {"file_name": "file.txt"}, result)
                         self.assertEqual(fallback["path"], result["path"])
                         self.assertEqual("--dest" in fallback.get("note", ""), warned)
-                    plan.attachment_read_scope, plan.attachment_lockdown = None, False
+                    plan.attachment_read_scope = None
             self.assertFalse((root / "dl-7" / identifier / "file.txt").exists())
 
     def test_attachment_projection_reuses_a_concurrent_link(self):

@@ -59,7 +59,7 @@ watch([sites_ready, open], ([ready, shown], [was_ready] = []) => {
       <ul class="shared-rooms">
         <li v-for="site in live" :key="site.site_id" class="shared-room" :class="{ 'is-soon': soon(site) }">
           <div class="shared-room-main">
-            <strong>{{ site.title || host(site) }}</strong>
+            <strong class="site-title-row"><span class="site-title-label" :title="site.title || host(site)">{{ site.title || host(site) }}</span><UBadge v-if="site.password_protected" class="site-password-badge" color="neutral" variant="soft" size="xs">{{ t('需密码') }}</UBadge></strong>
             <a class="shared-room-url" :href="site.url" target="_blank" rel="noopener noreferrer" :title="site.url">{{ host(site) }}</a>
             <small class="site-source">{{ t("来自「{room}」#{message} · {count} 个文件 · {size}", { room: site.room_title || site.room_id, message: site.message_id || "-", count: site.file_count, size: size_label(site.bytes) }) }}</small>
           </div>

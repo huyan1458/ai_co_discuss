@@ -1,8 +1,8 @@
 /**
  * The Pi harness (`@earendil-works/pi-coding-agent`) that runs model API members. Each execution starts one
  * `pi --mode rpc` process: Pi owns the agent loop, the provider protocols, retries, compaction and a persistent session;
- * our extension (api_pi_extension.mjs) gives it the room, project file, command and image tools and nothing else (no
- * built-in tools, no shell). codiscuss installs and updates Pi itself (pi_runtime.mjs); the runner only spawns it (red line 7).
+ * our extension (api_pi_extension.mjs) guards file and shell access by tier and adds public web tools.
+ * codiscuss installs and updates Pi itself (pi_runtime.mjs); the runner only spawns it (red line 7).
  *
  * Facts measured on Pi 1.5.2 (2026-11-11), see Ref_外部软件通信.md:
  * - `--session-id` finds a session only from the directory it was made in and silently starts an empty one with the same
@@ -42,7 +42,6 @@ const IDLE_MINUTES = 15;
 const PROGRESS_EVENTS = new Set(['turn_start', 'message_update', 'message_end', 'tool_execution_start',
   'tool_execution_update', 'tool_execution_end', 'compaction_start', 'compaction_end']);
 const DIAGNOSTIC_CHARS = 1200;
-const REPLY_EXCERPT_CHARS = 300;
 // What a tool call's progress note shows of its arguments: what it targets, never content it writes.
 const NOTE_ARGS = ['id', 'file_path', 'path', 'pattern', 'query', 'url', 'after', 'page', 'batch_id', 'request_id', 'command'];
 const NOTE_VALUE_CHARS = 80;
@@ -54,11 +53,6 @@ export function tool_note(name, args = {}) {
   return [name, ...shown].join(' ');
 }
 
-// A reply cut at the output cap (often all of it spent thinking) is not the end: the model is asked, in the same
-// session, to stop deliberating and submit; only after this many cuts in one execution does it fail.
-export const OUTPUT_CUT_REMINDER = '上一次回复超过单次输出上限被截断，没有完成任何操作。请不要再长篇推理，直接调用工具完成剩下的步骤并提交结果；内容很长时分段写入。';
-const MAX_OUTPUT_CUTS = 2;
-export const NO_TOOL_REMINDER = '普通文本不会被保存。请调用写入工具提交真实结果；确实无法继续才不调用工具直接结束。';
 const API_CALL = { stoppable: true, progress: true };
 
 /** Pi's private directories under the service directory: its config (kept apart from the user's own Pi) and sessions. */
@@ -134,7 +128,6 @@ function session_settings(session_id, options = {}) {
   return change ? { model: String(change.modelId || ''), effort: '' } : null;
 }
 
-/** Pi's timestamped session file name. */
 /**
  * The tool loadout a session restores when resumed, as Pi rebuilds it (agent-session.js _restoreToolsFromTranscript):
  * the tools its system messages added and removed, in order; null when it records none, so Pi keeps the current tools.
@@ -154,14 +147,11 @@ export function session_tools(file) {
   return tools;
 }
 
-/**
- * Whether a run can resume this session with the tools it needs: a native run needs Pi's shell for codiscuss, a confined
- * run our room tools (submit_chat). The session's tools are what Pi will restore, not what its prompt says.
- */
-export function session_fits(file, native) {
+/** Whether the saved session can resume with the shell tool required for codiscuss. */
+export function session_fits(file) {
   try {
     const tools = session_tools(file);
-    return !tools || tools.has(native ? 'bash' : 'submit_chat');
+    return !tools || tools.has('bash');
   } catch { return true; /* An unreadable session is resumed as before; Pi reports what is wrong with it. */ }
 }
 
@@ -245,34 +235,27 @@ function on_records(stream, handle) {
  *   `service_home` (the service directory, whose `pi` folder holds Pi's config and sessions), `spawn_process`.
  * @returns {{status: string, session_id: string, capabilities: object, steer: function}}
  */
-export function pi_delivery({ cli, profile, key, binding, task, context_file, system_file, prompt, images = [], max_requests, project_root, native_shell = false, native = false,
+export function pi_delivery({ cli, profile, key, binding, task, context_file, system_file, prompt, images = [], max_requests, project_root,
   skill_directories = [], service_home, spawn_process = spawn }) {
   const dirs = pi_home(service_home);
   for (const path of Object.values(dirs)) mkdirSync(path, { recursive: true });
-  // A session keeps the system prompt and tool loadout it started with (Pi stores both in the transcript's first system
-  // message): a native run in a session the confined run started has no shell and is told not to use codiscuss (found
-  // 2026-11-25, room fdc15d1b0f79, executions 7734 and 8364), and a confined run in a native session keeps Pi's prompt.
-  // Either way it starts a new session instead.
+  // A session created by the retired run mode may lack the shell, so it cannot run codiscuss.
   const found = session_file(dirs.sessions, binding.session_id);
-  const existing = found && session_fits(found, native) ? found : '';
+  const existing = found && session_fits(found) ? found : '';
   const session_id = existing ? binding.session_id : randomUUID();
   // The member loses what that session held, so its card says why rather than leaving it to look forgetful.
   if (found && !existing) task.on_note?.(room_text('旧会话与当前运行方式不兼容，已改用新会话'));
-  // Native runs keep Pi's tools at every access tier, with the extension checking each tool call. Add room and
-  // project skills via --skill and append the owner's prompt. Confined external runs keep our own prompt and tools.
-  const resources = native ? [...skill_directories.flatMap(path => ['--skill', path]), ...(system_file ? ['--append-system-prompt', system_file] : [])]
-    : [...(native_shell ? [] : ['--no-builtin-tools']), '--no-context-files', '--no-skills', '--no-prompt-templates', '--no-mcp'];
+  const resources = [...skill_directories.flatMap(path => ['--skill', path]), ...(system_file ? ['--append-system-prompt', system_file] : [])];
   const args = [cli, '--mode', 'rpc', ...resources, '--no-themes', '--no-approve', '-e', EXTENSION, '--session-dir', dirs.sessions,
     ...(existing ? ['--session', existing] : ['--session-id', session_id]),
-    '--provider', PI_PROVIDER, '--model', profile.model, ...(pi_thinking(profile) ? ['--thinking', pi_thinking(profile)] : []),
-    ...(native ? [] : ['--system-prompt', system_file])];
+    '--provider', PI_PROVIDER, '--model', profile.model, ...(pi_thinking(profile) ? ['--thinking', pi_thinking(profile)] : [])];
   // Pi tells the model its working directory, so it is the project root our file tools resolve relative paths against;
   // without a project, Pi's own directory. Never the room's: Windows cannot remove a running process's directory.
   const child = tree_killable(spawn_process(process.execPath, args, { cwd: project_root || dirs.agent, windowsHide: true, shell: false,
     stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PI_CODING_AGENT_DIR: dirs.agent, PI_SKIP_VERSION_CHECK: '1',
       PI_TELEMETRY: '0', PI_OFFLINE: '1', CODISCUSS_PI_CONTEXT: context_file, CODISCUSS_PI_KEY: key,
       // The room credential, as a CLI member gets it: its codiscuss commands take it from here.
-      ...(native && task.access_path ? { DISCUSS_ACCESS_FILE: task.access_path } : {}) } }));
+      ...(task.access_path ? { DISCUSS_ACCESS_FILE: task.access_path } : {}) } }));
   const log_path = resolve(task.directory, `api-${task.id}.log`);
   const redact = text => (key ? String(text).replaceAll(key, '[已隐藏]') : String(text));
   // An upstream error can echo the key back and the log is shown to the owner, so it never holds the key. A room
@@ -280,8 +263,8 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
   const log = text => {
     try { task.on_output?.(log_path, redact(text)); } catch { /* The room's directory is gone. */ }
   };
-  const state = { running: true, terminal: false, stopped: false, failure: '', failure_details: {}, reminded: false, cuts: 0, used_tools: false,
-    turns: 0, last_text: '', last_error: '', last_stop: '', last_output: 0, compaction_error: '', diagnostic: '', tools: new Map() };
+  const state = { running: true, terminal: false, stopped: false, failure: '', failure_details: {},
+    turns: 0, last_error: '', compaction_error: '', diagnostic: '', tools: new Map() };
   const handle = new EventEmitter();
   const send = value => { if (child.stdin.writable) child.stdin.write(`${JSON.stringify(value)}\n`); };
   const finish = () => {
@@ -340,7 +323,6 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
         send({ type: 'abort' });
       } else task.on_activity?.('thinking');
     } else if (event.type === 'tool_execution_start') {
-      state.used_tools = true;
       state.tools.set(event.toolCallId, { name: String(event.toolName || ''), args: event.args || {} });
       task.on_activity?.(WRITE_TOOLS.includes(event.toolName) ? 'editing' : 'tool', String(event.toolName || ''));
       // The model rarely writes between tool calls, so each call is its progress note: the tool and what it targets.
@@ -365,10 +347,8 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
       }
     } else if (event.type === 'message_end' && event.message?.role === 'assistant') {
       const text = (event.message.content || []).filter(part => part?.type === 'text').map(part => part.text || '').join('').trim();
-      if (text) { state.last_text = text; task.on_note?.(text); }
+      if (text) task.on_note?.(text);
       state.last_error = event.message.stopReason === 'error' ? String(event.message.errorMessage || '模型请求失败') : '';
-      state.last_stop = String(event.message.stopReason || '');
-      state.last_output = Number(event.message.usage?.output) || 0;
     } else if (event.type === 'compaction_end' && event.errorMessage && !state.compaction_error) {
       // Pi asks the same model for the summary under the same output cap, and the rolling summary grows with every
       // compaction; once one fails, every later request only grows the context until the cap leaves 1 output token.
@@ -379,41 +359,10 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
   }
   function settled(event) {
     if (event.aborted || state.terminal || state.failure) return finish();
-    // A native run ends as a CLI turn does: the runner looks for the answer it submitted, or takes its last remark.
-    if (native) {
-      if (state.compaction_error) fail(room_text('会话上下文压缩失败（{reason}），下次执行将改用新会话；请缩短输入或拆分任务后重试',
-        { reason: state.compaction_error }), { failure_class: 'compaction_failed', retryable: false });
-      else if (state.last_error) fail(`模型请求失败：${state.last_error}`);
-      else state.terminal = true;
-      return finish();
-    }
-    if (state.compaction_error) {
-      fail(room_text('会话上下文压缩失败（{reason}），下次执行将改用新会话；请缩短输入或拆分任务后重试',
-        { reason: state.compaction_error }), { failure_class: 'compaction_failed', retryable: false });
-      return finish();
-    }
-    if (state.last_error) { fail(`模型请求失败：${state.last_error}`); return finish(); }
-    const reply = state.last_text.slice(0, REPLY_EXCERPT_CHARS);
-    // The provider stopped the reply at its output cap: say so as it happened, without guessing why (V14-V16).
-    if (state.last_stop === 'length' && state.cuts < MAX_OUTPUT_CUTS) {
-      state.cuts += 1;
-      task.on_note?.(room_text('回复在 {tokens} 个 token 处达到输出上限被截断，已提醒模型直接提交（第 {count} 次）', { tokens: state.last_output, count: state.cuts }));
-      return send({ type: 'prompt', message: OUTPUT_CUT_REMINDER });
-    }
-    if (state.last_stop === 'length') {
-      fail(room_text('模型输出在 {tokens} 个 token 处达到输出上限后结束，未提交结果{reply}',
-        { tokens: state.last_output, reply: reply ? `：${reply}` : '' }), { failure_class: 'output_truncated' });
-      return finish();
-    }
-    // Some models answer in plain text mid-run; one reminder avoids pausing on a recoverable slip.
-    if (!state.reminded) {
-      state.reminded = true;
-      return send({ type: 'prompt', message: NO_TOOL_REMINDER });
-    }
-    // What happened, not a guess at why: the end reason and output size come from the model's last reply.
-    const facts = { tokens: state.last_output, stop: state.last_stop || 'unknown', reply: reply ? `：${reply}` : '' };
-    fail(state.used_tools ? room_text('模型结束了本次执行，没有提交结果（最后一次回复输出 {tokens} 个 token，结束原因 {stop}）{reply}', facts)
-      : room_text('模型结束了本次执行，没有调用房间工具保存结果（最后一次回复输出 {tokens} 个 token，结束原因 {stop}）{reply}', facts));
+    if (state.compaction_error) fail(room_text('会话上下文压缩失败（{reason}），下次执行将改用新会话；请缩短输入或拆分任务后重试',
+      { reason: state.compaction_error }), { failure_class: 'compaction_failed', retryable: false });
+    else if (state.last_error) fail(`模型请求失败：${state.last_error}`);
+    else state.terminal = true;
     finish();
   }
   child.stderr.setEncoding('utf8');

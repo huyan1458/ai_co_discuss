@@ -151,21 +151,18 @@ Ctrl+C 停止服务
 }
 
 /**
- * A restricted run (`CODISCUSS_TOOL_LOCKDOWN=1`) uses only the credential file its process was started with: an
- * `--access-file` naming another file (its own drafts are writable) or inline `DISCUSS_ACCESS` would let it act without
- * its task credential, which the local website takes as this computer's administrator (#14924 item 1). The Python
- * commands check the same again and also refuse an empty credential (runner/discuss.py `lockdown_access`). Throws.
+ * A task must use its process-bound credential, not a different file or an invalid credential.
+ * The Python room commands independently use the same bound file, ignoring any ambient inline credential.
  */
-export function lockdown_access_guard(args, env = process.env) {
-  const lockdown = env.CODISCUSS_TOOL_LOCKDOWN === '1';
+export function bound_access_guard(args, env = process.env) {
   const bound = env.DISCUSS_ACCESS_FILE || '';
-  if (!lockdown && !bound) return;
+  if (!bound) return;
   const refuse = () => { throw new Error(t('本次运行已收窄，只能使用本次任务绑定的凭据（DISCUSS_ACCESS_FILE），不能改用其他凭据文件、空凭据或 DISCUSS_ACCESS')); };
-  if ((lockdown && env.DISCUSS_ACCESS) || !bound) refuse();
+  let access;
   try {
-    const parsed = JSON.parse(readFileSync(bound, 'utf8').replace(/^\uFEFF/, ''));
-    const valid = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      && (typeof parsed.token === 'string' && parsed.token || parsed.transport === 'external' && typeof parsed.record === 'string' && parsed.record.trim());
+    access = JSON.parse(readFileSync(bound, 'utf8').replace(/^\uFEFF/, ''));
+    const valid = access && typeof access === 'object' && !Array.isArray(access)
+      && (typeof access.token === 'string' && access.token || access.transport === 'external' && typeof access.record === 'string' && access.record.trim());
     if (!valid) refuse();
   } catch { refuse(); }
   const same = value => { try { return realpathSync(value) === realpathSync(bound); } catch { return false; } };
@@ -173,6 +170,7 @@ export function lockdown_access_guard(args, env = process.env) {
     const [flag, inline] = arg.split(/=(.*)/s);
     if (flag === '--access-file' && !same(inline ?? args[index + 1] ?? '')) refuse();
   });
+  return access;
 }
 
 /** Both restricted MOSS windows use the original task credential, not a caller's replacement flag. */
@@ -183,7 +181,7 @@ async function moss_window_guard(args) {
   const { readFileSync } = await import('node:fs');
   const { window, private_chat } = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   if (!['private', 'group'].includes(window)) return;
-  lockdown_access_guard(args, { CODISCUSS_TOOL_LOCKDOWN: '1', DISCUSS_ACCESS_FILE: file, DISCUSS_ACCESS: process.env.DISCUSS_ACCESS });
+  bound_access_guard(args, { DISCUSS_ACCESS_FILE: file });
   const [command, sub, action] = args;
   if (window === 'group' && private_chat) {
     if (['help', '--help', '-h'].includes(command) || (command === 'room' && sub === 'view') ||
@@ -212,12 +210,11 @@ async function moss_window_guard(args) {
 async function main(args = process.argv.slice(2)) {
   const [command] = args;
   if (['--help', '-h', 'help'].includes(command)) return process.stdout.write(HELP + '\n  ' + t('analytics  查看全房间协作统计') + '\n  ' + t('steward  查看、配置或请求MOSS') + '\n  ' + t('search  搜索单个或全部房间') + '\n');
-  lockdown_access_guard(args);
+  const access = bound_access_guard(args);
   await moss_window_guard(args);
   if (command === 'service') return service_cli(args.slice(1));
-  if (command === 'launch') {
-    // A restricted run (子Task5 CONTRACT §5) may not read local files through launch commands.
-    (await import('./external_client.mjs')).lockdown_launch_guard(args.slice(1));
+  if (command === 'launch' && access?.transport === 'external' && access.file_scope) {
+    throw new Error(t('外部成员的只读任务不能使用本机 launch 命令。'));
   }
   if (command === 'launch') return launch_main(args.slice(1));
   if (command === 'channel' && args[1] === 'send') {

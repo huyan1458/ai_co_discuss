@@ -523,8 +523,9 @@ async function write_stage_record(home, { room_id, site, write_token }, { real_t
   const title = (input.title || display_dir || '未命名站点').slice(0, 200);
   const index = scan.files.find(file => file.path === 'index.html');
   const entry_path = kind === 'file' ? display_dir : (display_dir === '.' ? entry_name : display_dir + '/' + entry_name);
-  const entry = index && Number.isInteger(root) ? { root, path: entry_path,
-    html_kind: scan.file_count > 1 ? 'multi' : project_html_kind(index.abs_path) } : null;
+  const project_entry = index && Number.isInteger(root);
+  const html_kind = project_entry ? (scan.file_count > 1 ? 'multi' : project_html_kind(index.abs_path)) : null;
+  const entry = project_entry ? { root, path: entry_path, ...(html_kind ? { html_kind } : {}) } : null;
   const payload = {
     action: 'stage',
     stage_id,
@@ -536,7 +537,8 @@ async function write_stage_record(home, { room_id, site, write_token }, { real_t
     kind,
     file_count: scan.file_count,
     bytes: scan.bytes,
-    files: scan.public_files.map(({ path, bytes, content_type }) => ({ path, bytes, content_type, ...(path === 'index.html' ? { entry } : {}) })),
+    // The room manifest needs a known kind for an entry. Without it, leave the location for the existing resolver.
+    files: scan.public_files.map(({ path, bytes, content_type }) => ({ path, bytes, content_type, ...(path === 'index.html' && (!entry || html_kind) ? { entry } : {}) })),
     spots: scan.spots,
     rejected_files: scan.rejected_files,
     ready: scan.ready,
@@ -573,7 +575,7 @@ async function remote_diagnostics(origin, site_id, token, fetcher) {
     if (!site) throw error;
     return { status: site.status, url: site.url, source_room: site.source?.room,
       active_version: site.status === 'active' ? site.current_version || null : null,
-      manifest: null, samples: null, details_available: false };
+      manifest: null, samples: null, details_available: false, ...password_metadata(site) };
   }
 }
 
@@ -604,7 +606,7 @@ function public_site_origin(origin, site_id, url) {
 }
 
 /** Hash the anonymous response in a bounded stream and discard the body. */
-async function check_public_file(origin, path, digest, fetcher) {
+async function check_public_file(origin, path, digest, fetcher, protected_site) {
   const checked = { path, expected_sha256: SHA256_PATTERN.test(digest || '') ? digest : null,
     actual_sha256: null, http_status: null, status: 'unavailable' };
   if (!origin) return checked;
@@ -614,7 +616,7 @@ async function check_public_file(origin, path, digest, fetcher) {
     checked.http_status = response.status;
     if (response.status !== 200) {
       await response.body?.cancel();
-      return { ...checked, status: 'http_error' };
+      return { ...checked, status: response.status === 401 && protected_site ? 'protected' : 'http_error' };
     }
     const hash = createHash('sha256');
     let bytes = 0;
@@ -639,7 +641,8 @@ function confirmed_stage(remote, registration_matches, probes) {
   }
   if (!remote.active_version) return 'inactive';
   if (!registration_matches) return 'remote_activated';
-  if (probes.entry?.status === 'match' && (!probes.asset || probes.asset.status === 'match')) return 'public_samples_verified';
+  if (remote.password_protected && probes.entry?.status === 'protected' && (!probes.asset || probes.asset.status === 'protected')) return 'protected';
+  if (!remote.password_protected && probes.entry?.status === 'match' && (!probes.asset || probes.asset.status === 'match')) return 'public_samples_verified';
   return 'room_registered';
 }
 
@@ -654,16 +657,16 @@ async function diagnose_site(home, conn, site_id, { origin, token, fetcher }) {
   const public_origin = public_site_origin(origin, site_id, remote.url);
   const asset_path = remote.samples?.asset?.path;
   const [entry, asset] = remote.active_version ? await Promise.all([
-    check_public_file(public_origin, '/', remote.samples?.entry?.sha256, fetcher),
+    check_public_file(public_origin, '/', remote.samples?.entry?.sha256, fetcher, remote.password_protected),
     typeof asset_path === 'string' && inspect_local_path(asset_path).ok
       ? check_public_file(public_origin, '/' + asset_path.split('/').map(encodeURIComponent).join('/'),
-        remote.samples.asset.sha256, fetcher) : null,
+        remote.samples.asset.sha256, fetcher, remote.password_protected) : null,
   ]) : [null, null];
   const probes = { entry, asset };
   const registration_matches_active = remote.active_version && registration.state === 'observed'
     ? registration.version === remote.active_version && registration.status === 'active' : null;
   return { site_id, url: public_origin || null, registration, remote: { status: remote.status, active_version: remote.active_version,
-    manifest: remote.manifest, details_available: remote.details_available }, registration_matches_active, probes,
+    manifest: remote.manifest, details_available: remote.details_available, ...password_metadata(remote) }, registration_matches_active, probes,
     last_confirmed_stage: confirmed_stage(remote, registration_matches_active, probes) };
 }
 
@@ -757,7 +760,25 @@ function resolve_stage_preview(home, conn, stage_id) {
     // Keep the default entry distinct from an explicitly selected homepage when publishing later.
     save_local_stage(home, stage_id, { ...staged, root, entry_name: recorded_name, default_entry });
   }
-  return { stage_id, previewable: true, entry: { root, path, html_kind: kind === 'directory' ? 'multi' : project_html_kind(file) } };
+  const html_kind = kind === 'directory' ? 'multi' : project_html_kind(file);
+  return { stage_id, previewable: true, entry: { root, path, ...(html_kind ? { html_kind } : {}) } };
+}
+
+function publish_password(password) {
+  if (password === undefined || password === null || password === '') return password;
+  if (typeof password !== 'string' || password.length > 64 || [...password].length < 4 || [...password].length > 32
+    || /[\x00-\x1f\x7f]/.test(password) || !password.trim()) {
+    throw new SiteCommandError(t('访问密码须为 4–32 个字符，不能全为空白或包含控制字符'), { code: 'invalid', http_status: 400 });
+  }
+  return password;
+}
+
+function password_state_conflict() {
+  return new SiteCommandError(t('托管端访问密码状态与预期不符，请刷新后核对网站状态'), { code: 'conflict', http_status: 409 });
+}
+
+function password_metadata(site) {
+  return typeof site.password_protected === 'boolean' ? { password_protected: site.password_protected } : {};
 }
 
 /** Execute a local site command. */
@@ -768,6 +789,12 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
 
   if (command === 'site-stage') {
     if (input.resolve === true) return resolve_stage_preview(home, conn, input.stage_id);
+    if (input.stage_id && input.preview === true) {
+      const { staged, target } = resolve_local_stage(home, conn, input.stage_id);
+      const exclude = staged.exclude || [];
+      const scan = scan_site_source(target.real_target, target.kind, exclude, target.entry_name);
+      return write_stage_record(home, conn, target, scan, { ...input, title: staged.title, exclude }, fetcher);
+    }
     const target = resolve_target_path(home, conn.config, input);
     target.entry_name = site_entry_name(target, input.entry_name);
     const scan = scan_site_source(target.real_target, target.kind, input.exclude, target.entry_name);
@@ -775,6 +802,11 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
   }
 
   if (command === 'site-publish') {
+    const password = publish_password(input.password);
+    const keep_password = input.keep_password === true;
+    if (keep_password && (password !== undefined || !input.site_id)) {
+      throw new SiteCommandError(t('保留访问密码只适用于更新已有网站，且不能同时设置或取消密码'), { code: 'invalid', http_status: 400 });
+    }
     await refuse_publish_with_guest(conn, input, fetcher);
     let target;
     let effective_exclude = Array.isArray(input.exclude) ? input.exclude : [];
@@ -783,7 +815,7 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
       const resolved = resolve_local_stage(home, conn, input.stage_id);
       const { staged } = resolved;
       target = resolved.target;
-      if (!effective_exclude.length && Array.isArray(staged.exclude)) effective_exclude = staged.exclude;
+      if (Array.isArray(staged.exclude)) effective_exclude = [...new Set([...staged.exclude, ...effective_exclude])];
       if (!effective_title) effective_title = staged.title;
     } else {
       target = resolve_target_path(home, conn.config, input);
@@ -833,6 +865,16 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
       site_id = created.id;
     }
 
+    const expected_password = keep_password ? true : password === undefined ? undefined : Boolean(password);
+    if (expected_password !== undefined) {
+      const capability = await worker_api(origin, `/api/sites/${site_id}/diagnostics`, {
+        token: identity.device_token, fetcher, signal: AbortSignal.timeout(DIAGNOSTIC_TIMEOUT_MS),
+      }).catch(error => { if (error.http_status === 404) return {}; throw error; });
+      if (typeof capability.password_protected !== 'boolean') {
+        throw new SiteCommandError(t('托管服务尚不支持访问密码'), { code: 'invalid', http_status: 400 });
+      }
+      if (keep_password && !capability.password_protected) throw password_state_conflict();
+    }
     const version_res = await worker_api(origin, `/api/sites/${site_id}/versions`, {
       method: 'POST',
       token: identity.device_token,
@@ -853,15 +895,23 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
       });
     }
 
-    const activated = await worker_api(origin, `/api/sites/${site_id}/versions/${version}/activate`, {
+    const activate_action = expected_password !== undefined ? 'activate-v2' : 'activate';
+    const activated = await worker_api(origin, `/api/sites/${site_id}/versions/${version}/${activate_action}`, {
       method: 'POST',
       token: identity.device_token,
-      body: {},
+      body: keep_password ? { require_password_protected: true } : password === undefined ? {} : { password },
       fetcher,
+    }).catch(error => {
+      if (expected_password !== undefined && error.http_status === 404) {
+        throw new SiteCommandError(t('托管服务尚不支持访问密码'), { code: 'invalid', http_status: 400 });
+      }
+      throw error;
     });
+    if (expected_password !== undefined && activated.password_protected !== expected_password) throw password_state_conflict();
 
     const version_entry = {
       version: activated.current_version,
+      ...(input.stage_id ? { stage_id: input.stage_id } : {}),
       file_count: activated.file_count,
       bytes: activated.bytes,
       message_id: input.message_id ?? null,
@@ -900,6 +950,7 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
           bytes: activated.bytes,
           status: activated.status,
           expires_at: activated.expires_at,
+          ...password_metadata(activated),
           versions,
           files: public_files,
           stage_id: input.stage_id || '',
@@ -920,6 +971,7 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
       bytes: activated.bytes,
       status: activated.status,
       expires_at: activated.expires_at,
+      ...password_metadata(activated),
       versions,
       files: public_files,
     };
@@ -942,11 +994,14 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
         for (const site_row of local_data.sites) {
           const remote = by_id.get(site_row.site_id);
           if (!remote) continue;
-          if (remote.status !== site_row.status || remote.expires_at !== site_row.expires_at || remote.current_version !== site_row.current_version) {
+          const extra = password_metadata(remote);
+          if (remote.status !== site_row.status || remote.expires_at !== site_row.expires_at || remote.current_version !== site_row.current_version
+            || (Object.hasOwn(extra, 'password_protected') && extra.password_protected !== site_row.password_protected)) {
             site_row.status = remote.status;
             site_row.expires_at = remote.expires_at;
             site_row.current_version = remote.current_version;
             site_row.previous_version = remote.previous_version;
+            Object.assign(site_row, extra);
             const target_room = site_row.room_id || conn.room_id;
             const target_cfg = find_room_config(home, target_room, conn.site);
             await room_api_request(conn.site, `/api/rooms/${encodeURIComponent(target_room)}/sites`, {
@@ -959,6 +1014,7 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
                 expires_at: remote.expires_at,
                 current_version: remote.current_version,
                 previous_version: remote.previous_version,
+                ...extra,
               },
               fetcher,
             }).catch(() => {});
@@ -993,11 +1049,11 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
       await room_api_request(conn.site, `/api/rooms/${encodeURIComponent(conn.room_id)}/sites`, {
         method: 'POST',
         token: conn.write_token,
-        body: { action: 'update_status', site_id, status: res.status, expires_at: res.expires_at },
+        body: { action: 'update_status', site_id, status: res.status, expires_at: res.expires_at, ...password_metadata(res) },
         fetcher,
       }).catch(() => {});
     }
-    return { site_id, url: res.url, expires_at: res.expires_at, status: res.status };
+    return { site_id, url: res.url, expires_at: res.expires_at, status: res.status, ...password_metadata(res) };
   }
 
   if (command === 'site-rollback') {
@@ -1017,13 +1073,14 @@ export async function site_command(home, command, input = {}, { fetcher = fetch,
           previous_version: res.previous_version,
           file_count: res.file_count,
           bytes: res.bytes,
+          ...password_metadata(res),
         },
         fetcher,
       }).catch(() => {});
     }
     return {
       site_id, url: res.url, current_version: res.current_version, previous_version: res.previous_version,
-      file_count: res.file_count, bytes: res.bytes, status: res.status, expires_at: res.expires_at,
+      file_count: res.file_count, bytes: res.bytes, status: res.status, expires_at: res.expires_at, ...password_metadata(res),
     };
   }
 
@@ -1051,7 +1108,7 @@ const SITE_CLI_HELP = () => t(`AI CoDiscuss 网站部署
 
 用法：
   codiscuss site stage (--dir 目录 | --file 文件.html) [--room 房间] [--title 标题] [--exclude 路径]
-  codiscuss site publish (--dir 目录 | --file 文件.html | --stage 编号) [--site 站点编号] [--room 房间] [--title 标题] [--exclude 路径]
+  codiscuss site publish (--dir 目录 | --file 文件.html | --stage 编号) [--site 站点编号] [--room 房间] [--title 标题] [--exclude 路径] [--password TEXT | --clear-password]
   codiscuss site list [--room 房间]
   codiscuss site diagnose <站点编号> [--room 房间]
   codiscuss site renew <站点编号> [--days 1|3|7] [--room 房间]
@@ -1066,6 +1123,8 @@ const SITE_CLI_HELP = () => t(`AI CoDiscuss 网站部署
   --file PATH           要发布的单个 HTML 文件
   --stage ID            对已预检的待部署编号执行发布
   --site ID             更新已有 10 位站点编号
+  --password TEXT       设置或更换访问密码（4–32 个字符）
+  --clear-password      取消访问密码（省略两项则保留原设置）
   --title TEXT          站点标题
   --exclude PATH        排除的相对文件路径（可重复传多次）
   --version N           回滚目标版本号（省略则回滚到上一版）
@@ -1115,6 +1174,8 @@ export async function site_cli(args, { home = service_home(), fetcher = fetch } 
       version: { type: 'string' },
       days: { type: 'string' },
       'sites-origin': { type: 'string' },
+      password: { type: 'string' },
+      'clear-password': { type: 'boolean' },
       json: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -1154,8 +1215,13 @@ export async function site_cli(args, { home = service_home(), fetcher = fetch } 
     version: values.version !== undefined ? Number(values.version) : undefined,
     days: values.days !== undefined ? Number(values.days) : undefined,
     sites_origin: values['sites-origin'] || undefined,
+    password: values['clear-password'] ? null : values.password,
   };
   try {
+    if ((values.password !== undefined || values['clear-password']) && (sub !== 'publish'
+      || (values.password !== undefined && (values['clear-password'] || values.password === '')))) {
+      throw new SiteCommandError(t('--password 与 --clear-password 互斥，仅可用于 site publish，设置密码时不得留空'), { code: 'invalid', http_status: 400 });
+    }
     if ((access.room && values.room !== undefined && values.room !== access.room)
         || (access.site && values.url !== undefined && values.url.replace(/\/+$/, '') !== access.site.replace(/\/+$/, ''))) {
       throw new SiteCommandError(t('网站部署命令须使用凭据绑定的房间和网站'), { code: 'auth', http_status: 403 });

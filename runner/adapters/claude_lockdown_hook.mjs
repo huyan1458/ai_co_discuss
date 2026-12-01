@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Claude Code PreToolUse hook for read/write and confined tasks: a Bash or PowerShell command runs only when it
+ * Claude Code PreToolUse hook for read/write tasks: a Bash or PowerShell command runs only when it
  * is one plain `codiscuss <listed subcommand> …` call. Claude Code 2.1.332 approves its own read-only commands (`echo`,
  * `whoami`, `hostname`, `date`, `netstat`, `Write-Output`, `Get-Location`, and `ls` / `cat` inside the working
  * directories) whatever the allow list and permission mode say (measured 2026-11-27, Ref_外部软件通信.md §2.11); a hook's
@@ -87,9 +87,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   let event = null;
   try { event = JSON.parse(readFileSync(0, 'utf8').replace(/^﻿/, '')); } catch { /* Refused below. */ }
   let extra = [];
-  try { extra = JSON.parse(process.env.CODISCUSS_LOCKDOWN_COMMANDS || '[]'); } catch { /* No extra permission. */ }
-  const commands = ['channel send', 'launch host-control create-room', 'launch host-control room-post', 'memory view', 'memory append', 'memory replace']
-    .filter(command => process.argv[2] !== '--room-only' && Array.isArray(extra) && extra.includes(command));
+  try { extra = JSON.parse(process.env.CODISCUSS_EXTRA_COMMANDS || '[]'); } catch { /* No extra permission. */ }
+  const commands = Array.isArray(extra) ? extra.filter(command => typeof command === 'string' && /^[a-z][a-z0-9-]*(?: [a-z][a-z0-9-]*)*$/.test(command)) : [];
   const { code, message } = event ? decide(event, commands) : { code: 2, message: 'unreadable hook input' };
   if (message) process.stderr.write(`${message}\n`);
   process.exitCode = code;

@@ -54,7 +54,7 @@ async function load() {
     if (open.value && seq === load_seq && !original.value) { bridge.notify("error", error.message); open.value = false; }
   }
 }
-watch(() => [open.value, scope.value, view.value.room?.id], ([value]) => {
+watch([open, scope, () => view.value.room?.id], ([value]) => {
   if (value) load();
   else load_seq += 1;
 }, { immediate: true });
@@ -64,7 +64,7 @@ const adapter_of = (choice) => choice.adapter || fallback.value;
 const changes = computed(() => {
   if (!original.value) return {};
   const differs = (key) => key === "adapter" ? adapter_of(draft.value) !== adapter_of(original.value) : (draft.value[key] || "") !== (original.value[key] || "");
-  return Object.fromEntries(["adapter", "model", "effort"].filter((key) => touched.has(key) && differs(key)).map((key) => [key, draft.value[key] || ""]));
+  return Object.fromEntries(["adapter", "model", "effort"].filter((key) => differs(key) && touched.has(key)).map((key) => [key, draft.value[key] || ""]));
 });
 const changed = computed(() => Object.keys(changes.value).length > 0);
 const software_changed = computed(() => original.value && adapter_of(draft.value) !== adapter_of(original.value));
@@ -135,6 +135,7 @@ async function save_choice(renew) {
 .moss-software-dialog { display: grid; gap: 12px; min-width: 0; }
 .moss-software-dialog :deep(.steward-software-card) { width: 100%; }
 .moss-software-note { margin: 0; min-height: calc(1.6em * 3); color: var(--ui-text-muted); font-size: 12px; line-height: 1.6; }
+@media (max-width: 520px) { .moss-software-note { min-height: calc(1.6em * 5); } }
 .moss-software-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .clear-action { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--ui-border); padding-top: 12px; }
 .clear-action p { margin: 0; font-size: 12px; color: var(--ui-text-muted); }

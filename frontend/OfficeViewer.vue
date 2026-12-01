@@ -19,6 +19,7 @@ import { t } from './i18n.js';
 const props = defineProps({ kind: { type: String, required: true }, url: { type: String, required: true }, scale: { type: Number, default: 1 },
   range: { type: Object, default: null }, relayFallback: { type: Function, default: null }, cloudLoad: { type: Function, default: null },
   cloudLoading: { type: Boolean, default: false }, retry: { type: Function, default: null } });
+const emit = defineEmits(["status"]);
 const MODULES = { docx: "/office/docx.js", sheet: "/office/xlsx.js", slides: "/office/pptx.js", pdf: "/pdfjs/pdf.min.mjs" };
 const LABELS = { docx: t('正在排版 Word 文档…'), sheet: t('正在读取表格…'), slides: t('正在绘制幻灯片…'), pdf: t('正在打开 PDF…') };
 // The Word frame may be reached from this page to lay the document out, but runs no scripts of its own.
@@ -234,6 +235,7 @@ async function render() {
   }
 }
 
+watch(state, status => emit("status", status), { immediate: true });
 watch(() => [props.kind, props.url, props.range, props.relayFallback], render, { immediate: true });
 watch(() => props.scale, () => (props.kind === "docx" ? fit_docx() : scale_sheet()));
 onMounted(() => {
@@ -263,11 +265,9 @@ onBeforeUnmount(() => { version++; detach_pinch?.(); release(); });
     <div v-else-if="kind === 'pdf'" ref="pdf_host" class="office-viewer-pages" tabindex="0" :aria-label="t('PDF 页面')"></div>
     <div v-else ref="slides_host" class="office-viewer-slides"></div>
     <Transition name="office-viewer-fade">
-      <PreviewLoading v-if="state === 'loading'" class="office-viewer-cover" :label="cloudLoading ? t('正在通过云盘加载…') : LABELS[kind]">
-        <UButton v-if="cloudLoad" :label="t('通过云盘加载')" color="neutral" variant="outline" size="xs" :disabled="cloudLoading" @click="cloudLoad" />
-      </PreviewLoading>
+      <PreviewLoading v-if="state === 'loading'" class="office-viewer-cover" :label="cloudLoading ? t('正在通过云盘打开…') : LABELS[kind]" />
     </Transition>
-    <div v-if="state === 'failed'" class="office-viewer-cover office-viewer-failed"><UIcon name="i-lucide-circle-alert" /><p>{{ t('无法预览这个文件：{value1}。可能是加密、损坏，或旧版 .doc / .ppt 格式；请下载后用本机软件打开。', { value1: error }) }}</p><UButton :label="t('重试')" icon="i-lucide-refresh-cw" color="neutral" variant="soft" @click="retry ? retry() : render()" /><UButton v-if="cloudLoad" :label="t('通过云盘加载')" color="neutral" variant="outline" size="sm" @click="cloudLoad" /></div>
+    <div v-if="state === 'failed'" class="office-viewer-cover office-viewer-failed"><UIcon name="i-lucide-circle-alert" /><p>{{ t('无法预览这个文件：{value1}。可能是加密、损坏，或旧版 .doc / .ppt 格式；请下载后用本机软件打开。', { value1: error }) }}</p><UButton :label="t('重试')" icon="i-lucide-refresh-cw" color="neutral" variant="soft" @click="retry ? retry() : render()" /><UButton v-if="cloudLoad" :label="t('通过云盘打开')" color="neutral" variant="outline" size="sm" @click="cloudLoad" /></div>
   </div>
 </template>
 

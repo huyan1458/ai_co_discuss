@@ -1,6 +1,6 @@
 /** npm bootstrap and per-user setup; never logs in or starts an AI conversation. */
 import { spawn, spawnSync } from 'node:child_process';
-import { accessSync, constants, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -8,9 +8,10 @@ import { parseArgs } from 'node:util';
 import { Worker } from 'node:worker_threads';
 
 import { atomic_json } from './files.mjs';
+import { is_legacy_codiscuss_agy_rule } from './adapters/antigravity_cli.mjs';
 import { launch_settings, save_launch_settings } from './discussion_launch.mjs';
 import { assert_shared_home, service_home } from './discussion_service.mjs';
-import { SKILLS, install_skills, install_workflows, remove_legacy_skills, retire_steward_skills, shipped_workflows } from './discussion_skills.mjs';
+import { SKILLS, install_optional_skills, install_skills, install_workflows, remove_legacy_skills, retire_steward_skills, shipped_optional_skills, shipped_workflows } from './discussion_skills.mjs';
 import { ask, checkbox_prompt, intro, outro, pad, short_path, spinner, step, styled, text_width, tone, tree_prompt } from './discussion_tui.mjs';
 import { launcher_installed } from './launcher.mjs';
 import { ask_hosting, configure_hosting, finish_hosting, hosting_requested } from './hosting_setup.mjs';
@@ -38,7 +39,7 @@ const CLIENTS = {
 const OPTIONS = { yes: { type: 'boolean' }, clients: { type: 'string' }, python: { type: 'string' },
   codex: { type: 'string' }, claude: { type: 'string' }, antigravity: { type: 'string' }, cursor: { type: 'string' },
   port: { type: 'string' }, prefix: { type: 'string' }, 'skills-home': { type: 'string' },
-  'no-start': { type: 'boolean' }, hosting: { type: 'boolean' }, 'no-hosting': { type: 'boolean' }, 'no-open': { type: 'boolean' }, workflows: { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+  'no-start': { type: 'boolean' }, hosting: { type: 'boolean' }, 'no-hosting': { type: 'boolean' }, 'no-open': { type: 'boolean' }, workflows: { type: 'boolean' }, 'optional-skills': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   'public-host': { type: 'string' }, 'tunnel-name': { type: 'string' }, 'entry-port': { type: 'string' } };
 const HELP = t(`用法：codiscuss install [选项] / codiscuss setup [选项]
 install 将当前 npm 包安装为持久命令，再运行 setup；setup 配置已有安装。
@@ -56,6 +57,8 @@ install 将当前 npm 包安装为持久命令，再运行 setup；setup 配置�
                             在浏览器里授权 Cloudflare、建固定隧道并添加域名记录，隧道由管理面板运行
   --tunnel-name NAME        Cloudflare 隧道名，默认 codiscuss
   --workflows               安装全部随包工作流，已有同名的覆盖为最新版（原来的先备份到服务目录 backups/）；
+                            交互运行时也可在“安装配置”里逐个勾选；不选则不安装，选择不会记住
+  --optional-skills         安装全部可选随包技能（如 forum-browsing）到已选软件的技能目录；本地已有改动的保留原件并报告冲突；
                             交互运行时也可在“安装配置”里逐个勾选；不选则不安装，选择不会记住
 Antigravity（显示名 Gemini）使用 agy；Grok 使用 Cursor CLI（agent / cursor-agent）。仅检测 CLI。
 Cursor 当前只安装技能，可手动参与；全自动接入尚未提供。已有软件设置保留。
@@ -188,17 +191,33 @@ async function selected_clients(options, detected) {
  * unchecked (to rebuild) once both exist; a non-interactive run never builds it (`codiscuss launcher` does).
  * Hosting components: offered unchecked on Windows, unless an explicit option already selects or skips them.
  */
-async function install_choices(options, home) {
+/** Build the unchecked interactive tree group for optional shipped skills in the current CLI language. */
+export function optional_skill_group(skills = shipped_optional_skills( undefined ), locale) {
+  const list = locale ? shipped_optional_skills(locale) : skills;
+  return {
+    key: 'optional_skills',
+    label: t('可选随包技能', undefined, locale),
+    description: t('把安装包附带的可选技能装进已选软件的技能目录；本地已存在且有改动时保留原件并报告冲突，不静默覆盖', undefined, locale),
+    items: list.map(item => ({ label: item.label, hint: item.name, description: item.description, checked: false })),
+  };
+}
+
+async function install_choices(options, home, has_clients = true) {
+  const optional_skills = shipped_optional_skills();
   const shipped = shipped_workflows();
   const windows = process.platform === 'win32';
+  const offer_optional_skills = options['optional-skills'] === undefined && optional_skills.length > 0 && has_clients;
   const offer_workflows = options.workflows === undefined && shipped.length;
   const offer_hosting = windows && !(options.hosting || options['no-hosting'] || options['public-host'] || options['entry-port']);
-  const defaults = { workflows: options.workflows ? shipped.map(item => item.name) : [], launcher: false,
+  const defaults = { optional_skills: options['optional-skills'] ? optional_skills.map(item => item.name) : [],
+    workflows: options.workflows ? shipped.map(item => item.name) : [], launcher: false,
     hosting: hosting_requested(options) };
   // The tree needs key-by-key input; a terminal that cannot give it keeps the default.
-  if (options.yes || !process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function' || (!offer_workflows && !windows)) return defaults;
+  if (options.yes || !process.stdin.isTTY || typeof process.stdin.setRawMode !== 'function'
+    || (!offer_optional_skills && !offer_workflows && !windows)) return defaults;
   const installed = windows && launcher_installed(home);
   const groups = [];
+  if (offer_optional_skills) groups.push(optional_skill_group(optional_skills));
   if (offer_workflows) groups.push({ key: 'workflows', label: t('随包工作流'),
     description: t('把安装包自带的工作流装进本机工作流库；已有同名的覆盖为最新版，原来那份先备份到服务目录 backups/workflows/'),
     items: shipped.map(item => ({ label: item.label, hint: item.name, description: item.description, checked: false })) });
@@ -213,6 +232,7 @@ async function install_choices(options, home) {
   const picked = await tree_prompt(t('安装配置'), groups);
   const chosen = key => picked[groups.findIndex(group => group.key === key)];
   return {
+    optional_skills: offer_optional_skills ? optional_skills.filter((_, index) => chosen('optional_skills')[index]).map(item => item.name) : defaults.optional_skills,
     workflows: offer_workflows ? shipped.filter((_, index) => chosen('workflows')[index]).map(item => item.name) : defaults.workflows,
     launcher: windows && chosen('launcher')[0],
     hosting: offer_hosting ? chosen('hosting')[0] : defaults.hosting,
@@ -284,21 +304,24 @@ async function choose_profile(client, current, options) {
  */
 export function remove_legacy_agy_rules(home, user_home) {
   const record = join(home, AGY_RULE_RECORD);
-  if (!existsSync(record)) return null;
+  const has_record = existsSync(record);
   const path = join(user_home, ...AGY_SETTINGS);
-  const saved = JSON.parse(readFileSync(record, 'utf8'));
+  if (!has_record && !existsSync(path)) return null;
+  const saved = has_record ? JSON.parse(readFileSync(record, 'utf8')) : {};
   const legacy = saved.rules || (saved.rule ? [saved.rule] : []);
   let settings = {};
   try { if (existsSync(path)) settings = JSON.parse(readFileSync(path, 'utf8')); }
-  catch { return { client: 'Antigravity', status: 'invalid', path }; }
+  catch { return has_record ? { client: 'Antigravity', status: 'invalid', path } : null; }
   const allow = settings.permissions?.allow ?? [];
-  if (!Array.isArray(allow)) return { client: 'Antigravity', status: 'invalid', path };
-  const next = allow.filter(rule => !legacy.includes(rule));
+  if (!Array.isArray(allow)) return has_record ? { client: 'Antigravity', status: 'invalid', path } : null;
+  const next = allow.filter(rule => !legacy.includes(rule) && !is_legacy_codiscuss_agy_rule(rule));
   if (next.length !== allow.length) {
+    mkdirSync(home, { recursive: true });
     copyFileSync(path, join(home, AGY_SETTINGS_BACKUP));
     atomic_json(path, { ...settings, permissions: { ...settings.permissions, allow: next } });
   }
-  rmSync(record);
+  if (has_record) rmSync(record);
+  if (!has_record && next.length === allow.length) return null;
   return { client: 'Antigravity', status: next.length !== allow.length ? 'removed' : 'unchanged', path };
 }
 
@@ -341,9 +364,9 @@ function skill_targets(selected, user_home) {
 }
 
 /** Save the selected effective profiles and copy complete skills without overwriting edits. */
-async function configure_clients(home, selected, options, existing) {
+async function configure_clients(home, selected, options, existing, optional_skill_names = []) {
   const participants = { ...existing };
-  const skills = [], profiles = [];
+  const skills = [], optional_skills = [], profiles = [];
   const user_home = resolve(options['skills-home'] || homedir());
   const record = join(home, SKILL_RECORD), installed = new Map();
   for (const { client, directory, own } of skill_targets(selected, user_home)) {
@@ -351,17 +374,20 @@ async function configure_clients(home, selected, options, existing) {
     profiles.push(profile);
     if (profile.status === 'configured') participants[client.name] = { ...participants[client.name], ...profile.effective };
     if (!installed.has(directory)) installed.set(directory, {
-      retired: retire_steward_skills(directory, record), results: install_skills(directory, record),
+      retired: retire_steward_skills(directory, record),
+      results: install_skills(directory, record),
+      optional: optional_skill_names.length ? install_optional_skills(directory, record, optional_skill_names) : [],
     });
     const retired = [client.legacy_skills && real_directory(join(user_home, ...client.legacy_skills)), own]
       .filter(path => path && path !== directory);
     const current = installed.get(directory);
     skills.push({ client: client.name, results: current.results,
       legacy: [...current.retired, ...retired.flatMap(path => [...retire_steward_skills(path, record), ...remove_legacy_skills(path, record)])] });
+    if (current.optional.length) optional_skills.push({ client: client.name, results: current.optional });
   }
   save_launch_settings(home, { participants });
   const legacy = remove_legacy_agy_rules(home, user_home);
-  return { skills, profiles, permissions: legacy ? [legacy] : [] };
+  return { skills, ...(optional_skills.length ? { optional_skills } : {}), profiles, permissions: legacy ? [legacy] : [] };
 }
 
 /** Exclude npm exec's temporary command wrappers when checking persistent availability. */
@@ -396,7 +422,7 @@ export function check_command(search_path = persistent_search_path()) {
 function setup_issues(result) {
   const issues = result.profiles.filter(profile => profile.status === 'pending')
     .map(profile => t('{value1} 保留了与检测结果不同的配置。{value2}', { value1: profile.client, value2: profile.action }));
-  for (const group of result.skills) for (const skill of group.results) {
+  for (const group of [...result.skills, ...(result.optional_skills || [])]) for (const skill of group.results) {
     if (skill.status === 'conflict') issues.push(t('{value1} 技能冲突，已保留 {value2}；请核对并移走需替换的旧副本，再运行 setup。', { value1: group.client, value2: skill.path }));
   }
   for (const group of result.skills) for (const skill of group.legacy) {
@@ -429,9 +455,9 @@ async function setup(options) {
     ? detected.map(item => `${pad(item.name, width)}  ${tone.dim(item.executable ? short_path(item.executable) : t('未检测到 CLI'))}`) : [];
   scan.done(t('检测到 {value1} 个可接入的 CLI', { value1: detected.filter(item => item.executable).length }), listed);
   const selected = await selected_clients(options, detected);
-  const choices = await install_choices(options, home);
+  const choices = await install_choices(options, home, selected.length > 0);
   const workflow_names = choices.workflows;
-  const configured = await configure_clients(home, selected, options, launch_settings(home).participants);
+  const configured = await configure_clients(home, selected, options, launch_settings(home).participants, choices.optional_skills);
   // The remote entry is retired: a saved remote_port from an older version is dropped here.
   const { remote_port: retired, ...kept } = local_settings(home);
   atomic_json(join(home, 'local-settings.json'), { ...kept, python, port });
@@ -513,6 +539,18 @@ function workflow_summary(workflows) {
   return workflows.map(item => `${item.name} ${WORKFLOW_STATUS[item.status]}${item.backup ? `：${item.backup}` : ''}`).join(' · ');
 }
 
+/** One line naming each selected optional skill and its status across configured clients. */
+function optional_skill_summary(groups) {
+  const status_labels = {
+    installed: t('已安装'),
+    updated: t('已更新'),
+    unchanged: t('已是最新'),
+    conflict: t('冲突，已保留原件'),
+  };
+  return groups.map(group => `${group.client} ${group.results.map(item =>
+    t('{value1}（{value2}）', { value1: item.name, value2: status_labels[item.status] })).join(', ')}`).join(' · ');
+}
+
 /** Print a concise human receipt while keeping stdout machine-readable. */
 function report_setup(result, options = {}) {
   if (styled) return report_styled(result, options);
@@ -526,6 +564,7 @@ function report_setup(result, options = {}) {
     if (permission.status === 'removed') lines.push(t('{value1}：已移除旧版全局放行规则（{value2}）', { value1: permission.client, value2: permission.path }));
   }
   for (const group of result.skills) lines.push(t('{value1} Skill：{value2}/{value3} 份文件就绪，目录 {value4}', { value1: group.client, value2: group.results.filter(skill => skill.status !== 'conflict').length, value3: group.results.length, value4: dirname(group.results[0].path) }));
+  if (result.optional_skills?.length) lines.push(t('可选技能：{value1}', { value1: optional_skill_summary(result.optional_skills) }));
   if (result.workflows.length) lines.push(t('内置工作流：{value1}', { value1: workflow_summary(result.workflows) }));
   if (result.launcher) lines.push(t('快捷方式：{value1}（双击启动共议）', { value1: result.launcher }));
   if (result.hosting) lines.push(t('托管管理：已打开，在管理面板中可用'));
@@ -554,6 +593,7 @@ function report_styled(result, options) {
     if (permission.status === 'removed') rows.push([permission.client, t('已移除旧版全局放行规则'), short_path(permission.path)]);
   }
   if (result.skills.length) rows.push([t('技能'), result.skills.map(group => `${group.client} ${group.results.filter(skill => skill.status !== 'conflict').length}/${group.results.length}`).join(' · '), SKILLS.join(' · ')]);
+  if (result.optional_skills?.length) rows.push([t('可选技能'), optional_skill_summary(result.optional_skills), '']);
   if (result.workflows.length) rows.push([t('工作流'), workflow_summary(result.workflows), '']);
   if (result.launcher) rows.push([t('快捷方式'), t('双击“共议”启动'), short_path(result.launcher)]);
   if (result.hosting) rows.push([t('托管管理'), t('已打开'), t('在管理面板中可用')]);

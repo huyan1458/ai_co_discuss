@@ -2,6 +2,14 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.61 (2026-11-30 16:43)
+
+- New: Rooms add "Host strategy" ("Balanced", "Fast", "Thorough", "Save tokens"), plus custom text and "Save as personal strategy" for reuse across rooms and room templates.
+- New: "Deploy as website" adds "Require an access password" (marked "Password required") and "Deploy a new version" to update live sites; multi-file pages show source online with a deploy option.
+- New: MOSS group windows add an input box to send "Owner instruction" messages from the web (with attachments and queuing); replies stay in the window unless you ask MOSS to post to the group.
+- Changed: When cloud space is set up, slow attachment opens, downloads, and uploads on other devices automatically switch to cloud drive after 5 seconds, with "Open via cloud drive" on failure.
+- Changed: Setup adds optional bundled skills (such as `forum-browsing`); MOSS group windows now use standard read-only mode, supporting Claude Code, Codex, Antigravity, and model APIs.
+
 ## 0.5.60 (2026-11-30 06:04)
 
 - Changed: The Analytics header uses a more compact layout and reports load faster.

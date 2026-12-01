@@ -3,14 +3,14 @@
 // website are stand-ins, so the official service code (codiscuss_site) is not needed here.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { drafts_root } from "../runner/account_space.mjs";
 import { relayed_command } from "../runner/remote_launch.mjs";
-import { bundle_project_page, project_html_kind } from "../runner/project_files.mjs";
+import { PAGE_FILE_MAX_BYTES, project_html_kind, read_project_page } from "../runner/project_files.mjs";
 import { site_cli, site_command } from "../runner/site_deploy.mjs";
 import { t as runner_text } from "../runner/i18n.mjs";
 
@@ -60,6 +60,84 @@ function fake_network({ guest_phase = "" } = {}) {
   };
   return { fetcher, calls, files };
 }
+
+test("password validation blocks before upload and older hosts cannot publish a requested protected version", async t => {
+  const { base, home } = setup();
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const net = fake_network();
+  let diagnostics_status = 200;
+  const fetcher = (url, init) => String(url).endsWith("/diagnostics")
+    ? Response.json({ status: "draft" }, { status: diagnostics_status }) : net.fetcher(url, init);
+  const publish = password => site_command(home, "site-publish", { room_id: ROOM, dir: "dist", password },
+    { fetcher, sites_origin: ORIGIN });
+  for (const invalid of ["123", "    ", "abc" + String.fromCharCode(10), "x".repeat(33), 1234]) {
+    await assert.rejects(publish(invalid), error => error.code === "invalid");
+  }
+  assert.equal(net.calls.length, 0);
+  const unsupported = error => error.code === "invalid" && error.message === runner_text("托管服务尚不支持访问密码");
+  await assert.rejects(publish("A73KMX"), unsupported);
+  diagnostics_status = 404;
+  await assert.rejects(publish("A73KMX"), unsupported);
+  assert.ok(net.calls.every(call => !call.path.includes("/versions")), "the old host receives no upload or activation");
+});
+
+test("keeping a password uses versioned activation, rejects mixed old hosts before switching, and checks receipts", async t => {
+  const { home, base } = setup();
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const net = fake_network();
+  let supported = false, v2_activate = false, protected_site = false, remote_active_version = 1, next_version = 2;
+  const fetcher = async (url, init) => {
+    const { pathname } = new URL(url);
+    if (pathname.endsWith("/diagnostics")) return Response.json(supported ? { password_protected: true } : {});
+    if (pathname.endsWith("/versions")) return Response.json({ version: next_version++ });
+    if (pathname.endsWith("/activate")) {
+      remote_active_version = Number(pathname.split("/versions/")[1].split("/")[0]);
+      return net.fetcher(url, init);
+    }
+    if (pathname.endsWith("/activate-v2")) {
+      if (!v2_activate) return Response.json({ error: "not found", code: "missing" }, { status: 404 });
+      assert.deepEqual(JSON.parse(init.body), { require_password_protected: true });
+      const version = Number(pathname.split("/versions/")[1].split("/")[0]);
+      remote_active_version = version;
+      return Response.json({ url: "https://abcdefghij.sites.test", current_version: version, previous_version: 1,
+        file_count: net.files.size, bytes: 40, status: "active", expires_at: new Date(Date.now() + 7 * 864e5).toISOString(),
+        password_protected: protected_site });
+    }
+    return net.fetcher(url, init);
+  };
+  const publish = () => site_command(home, "site-publish", {
+    room_id: ROOM, dir: "dist", site_id: "abcdefghij", keep_password: true,
+  }, { fetcher, sites_origin: ORIGIN });
+  const saved = () => net.calls.filter(call => call.origin === SITE && call.method === "POST");
+  await assert.rejects(publish(), { code: "invalid" });
+  assert.ok(net.calls.every(call => !call.path.includes("/versions")));
+  supported = true;
+  await assert.rejects(publish(), error => error.code === "invalid" && error.message === runner_text("托管服务尚不支持访问密码"));
+  assert.equal(remote_active_version, 1, "old activate endpoint is never called so remote active version stays unchanged");
+  assert.equal(saved().length, 0);
+  v2_activate = true;
+  await assert.rejects(publish(), { code: "conflict" });
+  assert.equal(saved().length, 0);
+  protected_site = true;
+  assert.equal((await publish()).password_protected, true);
+  assert.equal(saved().length, 1);
+});
+
+test("rechecking a published stage reads current files and does not create a room draft", async t => {
+  const { base, home, project } = setup();
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const net = fake_network();
+  const opts = { fetcher: net.fetcher, sites_origin: ORIGIN };
+  const staged = await site_command(home, "site-stage", { room_id: ROOM, dir: "dist" }, opts);
+  writeFileSync(join(project, "dist", "latest.js"), `const key = '${["sk", "live", "1234567890abcdefghijklmno"].join("_")}';`);
+  const before = net.calls.length;
+  const fresh = await site_command(home, "site-stage", { room_id: ROOM, stage_id: staged.stage_id, preview: true }, opts);
+  assert.equal(fresh.stage_id, staged.stage_id);
+  assert.equal(fresh.file_count, staged.file_count + 1);
+  assert.ok(fresh.bytes > staged.bytes);
+  assert.ok(fresh.spots.some(spot => spot.path === "latest.js"));
+  assert.equal(net.calls.length, before);
+});
 
 test("a member stages and publishes a built folder of its room", async () => {
   const { base, home, runtime } = setup();
@@ -179,6 +257,10 @@ test("HTML classification counts local resources but not links, fragments, comme
     + '<svg><use href="#home"/><use xlink:href="https://example.test/icons.svg#home"/><image href="data:image/png;base64,x"/></svg>'
     + '<script type="module">/* export * from "./ignored.js" */ const example = "export * from \\\'./ignored.js\\\'";</script>');
   assert.equal(project_html_kind(page), "single");
+  for (const data of ["data:image/svg+xml,%3Csvg%3E", "https://example.test/diagram.svg", "#diagram"]) {
+    writeFileSync(page, `<object data="${data}" type="image/svg+xml"></object>`);
+    assert.equal(project_html_kind(page), "single", data);
+  }
   for (const element of ['<link rel="stylesheet" href="./site.css">', '<script src="/js/app.js"></script>',
     '<img src="images/photo.png">', '<iframe src="other.html"></iframe>',
     '<style>@font-face {src: url(./font.woff2)}</style>', '<style>@import "site.css";</style>',
@@ -203,11 +285,14 @@ test("HTML classification counts local resources but not links, fragments, comme
   }
 });
 
-test("SVG use and commented module re-exports route through classification into the deployment manifest", async t => {
+test("SVG, object data and commented module re-exports route through classification into the deployment manifest", async t => {
   for (const [html, extras, expected] of [
     ['<svg><use href="./icons.svg#home"/></svg><script type="module">export * from "./app.js";</script>',
       { "icons.svg": '<svg xmlns="http://www.w3.org/2000/svg"><symbol id="home"/></svg>', "app.js": 'export const app = 1;' },
       ["app.js", "icons.svg", "index.html"]],
+    ['<object data="./diagram.svg" type="image/svg+xml"></object>',
+      { "diagram.svg": '<svg xmlns="http://www.w3.org/2000/svg"/>' },
+      ["diagram.svg", "index.html"]],
     ['<script type="module">export * from /* shared */ "./app.js"</script>',
       { "app.js": 'export const app = 1;' },
       ["app.js", "index.html"]],
@@ -230,6 +315,24 @@ test("SVG use and commented module re-exports route through classification into 
     await site_command(home, "site-publish", { room_id: ROOM, stage_id: stage.stage_id }, options);
     assert.deepEqual([...net.files.keys()].sort(), expected, html);
   }
+});
+
+test("an unclassified HTML entry can be staged as a file and resolved without an html_kind", async t => {
+  const { base, home, project } = setup();
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const path = "large.html";
+  const file = join(project, path);
+  writeFileSync(file, "<h1>Standalone</h1>");
+  truncateSync(file, PAGE_FILE_MAX_BYTES + 1);
+  const options = { fetcher: fake_network().fetcher, sites_origin: ORIGIN };
+  const stage = await site_command(home, "site-stage", { room_id: ROOM, path }, options);
+  assert.equal(stage.kind, "file");
+  assert.deepEqual(stage.files.map(item => item.path), ["index.html"]);
+  assert.equal(Object.hasOwn(stage.files[0], "entry"), false);
+  assert.deepEqual(stage.entry, { root: 0, path });
+  const resolved = await site_command(home, "site-stage", { room_id: ROOM, stage_id: stage.stage_id, resolve: true }, options);
+  assert.equal(resolved.previewable, true);
+  assert.deepEqual(resolved.entry, { root: 0, path });
 });
 
 test("legacy stages resolve their real project root, reject out-of-room paths, and can still publish", async t => {
@@ -278,19 +381,16 @@ test("legacy stages resolve their real project root, reject out-of-room paths, a
   assert.equal(String(net.files.get("index.html")), "<h1>Draft</h1>");
 });
 
-test("bundled preview lists relative HTML iframes and replaces their src without touching external frames", t => {
+test("a remote multi-file preview returns a marker without resolving its relative references", t => {
   const { base, project } = setup();
   t.after(() => rmSync(base, { recursive: true, force: true }));
   writeFileSync(join(project, "dist", "index.html"),
-    '<iframe title="x > src=fake.html" src=./sub.HTM?mode=1#main></iframe>'
-    + '<iframe src="https://example.test/sub.html"></iframe>'
-    + '<img alt="src=not-an-attribute.html" src="#fragment">');
-  const page = bundle_project_page(project, "dist/index.html");
-  assert.deepEqual(page.skipped, ["dist/sub.HTM"]);
-  assert.deepEqual(page.missing, []);
-  assert.match(page.bytes.toString(), /title="x > src=fake.html" src="about:blank"/);
-  assert.doesNotMatch(page.bytes.toString(), /src=\.\/sub/);
-  assert.match(page.bytes.toString(), /src="https:\/\/example\.test\/sub\.html"/);
+    '<iframe title="x > src=fake.html" src=./sub.HTM?mode=1#main></iframe>');
+  const page = read_project_page(project, "dist/index.html");
+  assert.equal(page.html_kind, "multi");
+  assert.equal(page.multi_file, true);
+  assert.equal(page.bytes.length, 0);
+  assert.equal(page.version, "");
 });
 
 test("deployment input errors have their own CLI localization", () => {

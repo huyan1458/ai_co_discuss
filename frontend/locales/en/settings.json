@@ -995,5 +995,8 @@
   "项目内可写：可编辑主项目与可写额外目录，强制保护只读目录；命令行仅放行房间子命令": "Writable project: can edit the main project and writable extra directories while enforcing read-only directory protection; shell commands are restricted to room subcommands",
   "全放开：放开全部读写与命令行（无沙箱；原生编辑工具仍拦截只读额外目录，命令行不受限）": "Full access: enables all file access and shell commands (no sandbox; native edit tools still block read-only extra directories, while shell commands are unrestricted)",
   "Pi 没有命令安全分类器与系统沙箱，不支持自动审批档位": "Pi has no command safety classifier or OS sandbox, so auto-approval is not supported",
-  "该软件不支持此档位": "This software does not support this access level"
+  "该软件不支持此档位": "This software does not support this access level",
+  "Windows 沙箱使用独立系统账号，无法读取当前账号加密保存的外部房间密钥": "The Windows sandbox uses a separate system account and cannot read the external-room key encrypted for the signed-in account",
+  "当前运行环境未启用文件沙箱": "Filesystem sandboxing is not enabled in the current environment",
+  "你的 AI 在这台电脑上能做什么：按只读档在空目录里参与对方房间，或像平时一样读写本机文件、联网。": "What your AI can do on this computer: join the other room read-only in an empty workspace, or read/write local files and access the network as usual."
 }

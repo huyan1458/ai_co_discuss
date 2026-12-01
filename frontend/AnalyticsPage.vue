@@ -98,6 +98,7 @@ const copied_image = ref(false);
 const report_guard = create_latest_guard();
 onBeforeUnmount(() => report_guard.invalidate_all());
 let report_key = "";
+let entered = false;
 let regrow = true;
 
 const can_copy_image = typeof ClipboardItem !== "undefined" && Boolean(navigator.clipboard?.write);
@@ -318,15 +319,15 @@ const stall_events = computed(() => {
 });
 const visible_stalls = computed(() => stalls_expanded.value ? stall_events.value : stall_events.value.slice(0, STALL_PREVIEW));
 
-watch(report, (data, before) => {
+watch(report, (data) => {
   if (!data) return;
-  if (!before) enter.to(0);
+  if (!entered) { entered = true; enter.to(0); }
   if (regrow) { grow.jump(0); grow.to(1); regrow = false; }
   task_count.to(Number(data.overview?.initiated || 0));
   unassisted_percent.to(unassisted.value.percent ?? 0);
   peak_members.to(Number(peak.value.members || 0));
   execution_total.to(execution_seconds.value);
-});
+}, { immediate: true });
 
 /**
  * One line under the title, built by a fixed template (no model). The page leads with figures and a chart; the

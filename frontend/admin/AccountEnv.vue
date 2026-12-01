@@ -1,3 +1,7 @@
+<script>
+const environment_cache = new Map();
+let catalog_cache;
+</script>
 <script setup>
 /**
  * The skills of one account, and for a hosted account with its own Windows user its whole AI environment: one skills
@@ -10,38 +14,76 @@
 import { computed, inject, onMounted, ref, watch } from "vue";
 import { call } from "./api.js";
 import SkillLibrary from "./SkillLibrary.vue";
-import { t } from '../i18n.js';
+import { locale, t } from '../i18n.js';
 
 const props = defineProps({ account: { type: String, required: true } });
 const { reload, notify, refreshed } = inject("panel");
-const env = ref(null), library = ref([]), loading = ref(false), busy = ref(""), prompt = ref(""), prompt_open = ref(false), library_open = ref(false);
+const env = ref(null), library = ref([]), official = ref([]), search = ref(""), loading = ref(false);
+const busy = ref(""), pending = ref(new Map()), prompt = ref(""), prompt_open = ref(false), library_open = ref(false);
 const owner = computed(() => !props.account);
 const base = computed(() => (owner.value ? "owner/env" : `accounts/${props.account}/env`));
-
+let load_version = 0;
 async function load() {
+  const target = base.value, version = ++load_version;
   loading.value = true;
   try {
-    const [status, skills] = await Promise.all([call(base.value), call("skill-library")]);
-    // An unsaved edit of the prompt survives a refresh.
+    const [status, skills, shipped] = await Promise.all([call(target), call("skill-library"), call(`official-skills?lang=${locale}`)]);
+    if (version !== load_version || target !== base.value) return;
     if (!env.value || env.value.error || prompt.value === env.value.prompt) prompt.value = status.prompt;
-    env.value = status; library.value = skills;
-  } catch (failure) { env.value = { error: failure.message }; }
-  finally { loading.value = false; }
+    env.value = status; library.value = skills; official.value = shipped;
+    environment_cache.set(target, { status });
+    catalog_cache = { skills, shipped };
+  } catch (failure) {
+    if (version === load_version && target === base.value && (!env.value || env.value.error)) env.value = { error: failure.message };
+  } finally { if (version === load_version && target === base.value) loading.value = false; }
 }
-onMounted(load);
+function open_account() {
+  const cached = environment_cache.get(base.value);
+  env.value = cached?.status || null;
+  if (catalog_cache) {
+    library.value = catalog_cache.skills;
+    official.value = catalog_cache.shipped;
+  }
+  prompt.value = cached?.status?.prompt || "";
+  load();
+}
+onMounted(open_account);
 watch(refreshed, load);
-watch(() => props.account, load);
-
-const library_names = computed(() => new Set(library.value.map((skill) => skill.name)));
+watch(() => props.account, open_account);
 /** Where an installed skill came from, and whether it can be removed here (room skills stay; the owner's own too). */
 function source(skill) {
   if (skill.discussion) return { label: t('共议内置'), tag: "is-blue", removable: false };
-  if (library_names.value.has(skill.name)) return { label: t('技能库'), tag: "is-green", removable: true };
+  if (skill.official) return { label: t('官方随包'), tag: "is-blue", removable: true };
+  if (skill.library) return { label: t('技能库'), tag: "is-green", removable: true };
   return { label: owner.value ? t('手动安装') : t('账号自行安装'), tag: "is-gray", removable: !owner.value };
 }
-const installed = computed(() => [...(env.value?.skills || [])].sort((left, right) => Number(right.discussion) - Number(left.discussion) || left.name.localeCompare(right.name)));
-const installed_names = computed(() => new Set(installed.value.map((skill) => skill.name)));
-const available = computed(() => library.value.filter((skill) => !installed_names.value.has(skill.name)));
+const skill_key = name => name.toLowerCase();
+const operation_key = name => `${base.value}/${skill_key(name)}`;
+function with_skill(skills, name, replacement) {
+  const rest = skills.filter(skill => skill_key(skill.name) !== skill_key(name));
+  return replacement ? [...rest, replacement] : rest;
+}
+const installed = computed(() => {
+  let skills = env.value?.skills || [];
+  for (const { target, name, replacement } of pending.value.values()) {
+    if (target === base.value) skills = with_skill(skills, name, replacement);
+  }
+  return [...skills].sort((left, right) => Number(right.discussion) - Number(left.discussion) || left.name.localeCompare(right.name));
+});
+const by_name = computed(() => new Map(installed.value.map(skill => [skill_key(skill.name), skill])));
+const official_by_name = computed(() => new Map(official.value.map(skill => [skill_key(skill.name), skill])));
+const installed_skill = name => by_name.value.get(skill_key(name));
+const official_skill = name => official_by_name.value.get(skill_key(name));
+const replacing = name => Boolean(installed_skill(name) && !installed_skill(name).official);
+const description = skill => (skill.official && official_skill(skill.name)?.description) || skill.description;
+const available = computed(() => library.value.filter(skill => {
+  const current = installed_skill(skill.name);
+  return !current?.library && !current?.discussion;
+}));
+const filtered = computed(() => {
+  const query = search.value.trim().toLowerCase();
+  return official.value.filter(skill => [skill.name, skill.label, skill.description].some(value => value.toLowerCase().includes(query)));
+});
 // The installed list is long (the owner's often holds dozens), so it starts folded with a count per source.
 const installed_open = ref(false);
 const summary = computed(() => {
@@ -58,17 +100,26 @@ async function init() {
   finally { busy.value = ""; }
 }
 
-/** Install one library skill or remove one skill. */
-async function change(name, install) {
-  busy.value = name;
+/** Keep independent skill changes interactive, and roll back only the item that failed. */
+async function change(skill, origin) {
+  const { name } = skill, target = base.value, key = operation_key(name);
+  if (pending.value.has(key)) return;
+  const update = origin === 'official' && installed_skill(name)?.outdated;
+  const replacement = origin ? { ...skill, official: origin === 'official', library: origin === 'library', outdated: false } : null;
+  pending.value.set(key, { target, name, replacement });
   try {
-    await call(`${base.value}/skills`, install ? { install: [name], remove: [] } : { install: [], remove: [name] });
-    notify("info", `${install ? t('已安装') : t('已移除')} ${name}`);
-    await load();
+    await call(`${target}/skills`, origin ? { install: [name], source: origin } : { remove: [name] });
+    const cached = environment_cache.get(target);
+    if (cached) {
+      cached.status = { ...cached.status, skills: with_skill(cached.status.skills, name, replacement) };
+      if (target === base.value) env.value = cached.status;
+    }
+    notify("info", update ? t('已更新技能 {value1}', { value1: name })
+      : origin ? t('已安装技能 {value1}', { value1: name }) : t('已移除技能 {value1}', { value1: name }));
+    if (target === base.value) load();
   } catch (failure) { notify("error", failure.message); }
-  finally { busy.value = ""; }
+  finally { pending.value.delete(key); }
 }
-
 async function save_prompt() {
   busy.value = "prompt";
   try { await call(`${base.value}/prompt`, { text: prompt.value }); notify("info", t('系统提示词已保存，下次唤醒成员起生效')); await load(); }
@@ -105,9 +156,9 @@ function close_library() { library_open.value = false; load(); }
           <strong>{{ t('已安装（{value1}）', { value1: installed.length }) }}</strong><small>{{ installed.length ? summary : t('暂无已安装技能') }}</small>
           <UIcon v-if="installed.length" :name="installed_open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" /></button>
         <div v-for="skill in installed_open ? installed : []" :key="skill.name" class="env-skill">
-          <span><b>{{ skill.name }}</b><em :class="source(skill).tag">{{ source(skill).label }}</em><small :title="skill.description">{{ skill.description || t('（SKILL.md 没写描述）') }}</small></span>
-          <button v-if="source(skill).removable" type="button" class="panel-button is-plain is-small" :disabled="Boolean(busy)" @click="change(skill.name, false)">
-            <UIcon v-if="busy === skill.name" name="i-lucide-loader" class="animate-spin" />{{ t('移除') }}</button>
+          <span><b>{{ skill.name }}</b><em :class="source(skill).tag">{{ source(skill).label }}</em><small :title="description(skill)">{{ description(skill) || t('（SKILL.md 没写描述）') }}</small></span>
+          <button v-if="skill.outdated" type="button" class="panel-button is-outline is-small" :disabled="pending.has(operation_key(skill.name))" @click="change(official_skill(skill.name) || skill, 'official')">{{ t('更新') }}</button>
+          <button v-if="source(skill).removable" type="button" class="panel-button is-plain is-small" :disabled="pending.has(operation_key(skill.name))" @click="change(skill)">{{ t('移除') }}</button>
         </div>
       </div>
 
@@ -117,11 +168,24 @@ function close_library() { library_open.value = false; load(); }
         <p v-else-if="!available.length" class="env-empty">{{ t('技能库中的技能均已安装。') }}</p>
         <div v-for="skill in available" :key="skill.name" class="env-skill">
           <span><b>{{ skill.name }}</b><small :title="skill.description">{{ skill.description || t('（SKILL.md 没写描述）') }}</small></span>
-          <button type="button" class="panel-button is-outline is-small" :disabled="Boolean(busy)" @click="change(skill.name, true)">
-            <UIcon :name="busy === skill.name ? 'i-lucide-loader' : 'i-lucide-plus'" :class="{ 'animate-spin': busy === skill.name }" />{{ t('安装') }}</button>
+          <button type="button" class="panel-button is-outline is-small" :disabled="pending.has(operation_key(skill.name))" @click="change(skill, 'library')">
+            <UIcon name="i-lucide-plus" />{{ t('安装') }}</button>
         </div>
       </div>
-
+      <div class="env-block">
+        <strong>{{ t('官方随包技能') }}</strong>
+        <input v-model="search" class="panel-input" type="search" :placeholder="t('搜索技能名称或描述')" :aria-label="t('搜索技能名称或描述')" />
+        <p v-if="!filtered.length" class="env-empty">{{ t('没有匹配的官方随包技能') }}</p>
+        <div v-for="skill in filtered" :key="skill.name" class="env-skill env-official">
+          <span><b>{{ skill.label }}</b><small :title="skill.description">{{ skill.name }} · {{ skill.description }}</small>
+            <small v-if="replacing(skill.name)" class="env-backup-note">{{ t('内容不同时，替换前会自动备份已安装的副本') }}</small></span>
+          <button type="button" class="panel-button is-outline is-small"
+            :disabled="pending.has(operation_key(skill.name)) || (installed_skill(skill.name)?.official && !installed_skill(skill.name)?.outdated)"
+            :title="replacing(skill.name) ? t('内容不同时，替换前会自动备份已安装的副本') : undefined"
+            @click="change(skill, 'official')">
+            {{ installed_skill(skill.name)?.outdated ? t('更新') : installed_skill(skill.name)?.official ? t('已安装') : replacing(skill.name) ? t('替换安装') : t('安装') }}</button>
+        </div>
+      </div>
       <div v-if="!owner" class="env-block">
         <button type="button" class="env-toggle" @click="prompt_open = !prompt_open">
           <strong>{{ t('系统提示词') }}</strong><small>{{ t('发给该账号由共议唤醒的所有成员，不写入 CLAUDE.md、AGENTS.md') }}</small>
@@ -144,9 +208,11 @@ function close_library() { library_open.value = false; load(); }
 
 <style scoped>
 .env { display: flex; flex-direction: column; gap: 4px; }
-.env-head { display: flex; align-items: center; justify-content: space-between; color: var(--panel-muted); font-size: 13px; font-weight: 500; }
+.env-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--panel-muted); font-size: 13px; font-weight: 500; }
+.env-head > span:first-child { min-width: 0; }
 .env-head small { margin-left: 6px; color: var(--panel-faint); font-weight: 400; }
-.env-tools { display: flex; align-items: center; gap: 6px; }
+.env-tools { display: flex; align-items: center; gap: 6px; margin-inline-start: auto; }
+.env-tools, .env-tools > button, .env-skill > button { flex-shrink: 0; white-space: nowrap; }
 .env-line { display: flex; align-items: center; gap: 12px; padding: 12px 4px; border-top: 1px solid var(--panel-line); font-size: 13px; }
 .env-line > [class*="icon"] { width: 20px; height: 20px; flex-shrink: 0; }
 .env-line .is-ok { color: var(--panel-green); }
@@ -159,7 +225,9 @@ function close_library() { library_open.value = false; load(); }
 .env-empty { margin: 0; color: var(--panel-faint); font-size: 13px; }
 .env-skill { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 6px 10px; border-radius: 10px; }
 .env-skill:hover { background: var(--panel-tint); }
-.env-skill > span { display: flex; flex: 1; align-items: baseline; gap: 8px; min-width: 0; font-size: 13px; }
+.env-skill > span { display: flex; flex: 1; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; font-size: 13px; }
+.env-official > span { flex-direction: column; align-items: stretch; gap: 2px; }
+.env-official .env-backup-note { white-space: normal; }
 .env-skill b { flex-shrink: 0; font-weight: 600; }
 .env-skill em { flex-shrink: 0; padding: 1px 6px; border-radius: 6px; font-size: 11px; font-style: normal; }
 .env-skill em.is-blue { background: var(--panel-blue-soft); color: var(--panel-blue); }
@@ -172,4 +240,12 @@ function close_library() { library_open.value = false; load(); }
 .env-toggle small { flex: 1; color: var(--panel-faint); font-size: 12px; }
 .env-toggle > [class*="icon"] { width: 16px; height: 16px; align-self: center; color: var(--panel-faint); }
 .env-prompt { height: 220px; padding: 12px 14px; resize: vertical; font-family: ui-monospace, Consolas, monospace; font-size: 13px; line-height: 1.6; }
+@media (max-width: 640px) {
+  .env-skill { flex-wrap: wrap; align-items: flex-start; gap: 6px 10px; }
+  .env-skill > span { flex-basis: 100%; }
+  .env-skill:not(.env-official) > span { flex-wrap: wrap; gap: 4px 8px; }
+  .env-skill b, .env-skill em { max-width: 100%; overflow-wrap: anywhere; }
+  .env-skill small { width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .env-skill > button:first-of-type { margin-inline-start: auto; }
+}
 </style>

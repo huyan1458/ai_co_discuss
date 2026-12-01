@@ -84,7 +84,7 @@ test('project access ranks runner-managed levels and leaves independent sessions
   assert.equal(managed_project_access(undefined, 'full'), null);
 });
 import { read_only_enforced } from '../runner/project_files.mjs';
-import { adopted_fork, claude_api_error, claude_auth_plan, claude_input, claude_lockdown, claude_permissions, claude_exit_error, claude_inbox_ready, claude_rule_path, post_inbox, standalone_claude_env, watch_window_turn } from '../runner/adapters/claude.mjs';
+import { adopted_fork, claude_api_error, claude_auth_plan, claude_input, claude_permissions, claude_exit_error, claude_inbox_ready, claude_rule_path, post_inbox, standalone_claude_env, watch_window_turn } from '../runner/adapters/claude.mjs';
 import { session_settings as codex_session_settings, codex_developer_instructions, codex_permissions, codex_sandbox_missing, codex_sandbox_refusal } from '../runner/adapters/codex_cli.mjs';
 import { agy_rule, prepare_agy_project, remove_agy_projects, sweep_legacy_agy_projects } from '../runner/adapters/antigravity_cli.mjs';
 import { kill_process_tree, run_program, shell_written_paths, TASK_SUBCOMMANDS, watch_events } from '../runner/adapters/common.mjs';
@@ -405,6 +405,25 @@ function session_task(config, { role = 'host', ...options } = {}, binding = {}) 
     { session: { id: 3, status: 'active', phase: 'initial' }, process_access: false, ...options });
 }
 
+test('the host strategy is in the wake prompt and only its own layer is revoked', t => {
+  const { config } = task_fixture(t);
+  const binding = { session_id: 's1' };
+  const make = (role, room, host_strategy_record = null) => free_task_files(config, { name: 'Codex', role },
+    { id: 1, read_until: 0, requests: [{ message_id: 7, purpose: 'ask', created_by: 'user' }] }, binding,
+    { room, host_strategy_record });
+  for (const access of ['read', 'own']) {
+    config.participants.Codex.project_access = access;
+    const active = make('host', { host_strategy: 'Verify first.' });
+    assert.match(active.prompt, /message view[\s\S]*Verify first\./);
+    assert.equal(active.host_strategy, 'Verify first.');
+    const revoked = make('host', {}, { session_id: 's1', hash: active.host_strategy_hash });
+    assert.match(revoked.prompt, /此前主持策略已撤销/);
+    assert.doesNotMatch(revoked.prompt, /已全部撤销/);
+    assert.doesNotMatch(make('host', {}, { session_id: 's1', hash: '' }).prompt, /主持策略已撤销/);
+    assert.doesNotMatch(make('member', { host_strategy: 'Verify first.' }).prompt, /Verify first/);
+  }
+});
+
 test('the occasional skill page is listed only when a request carries a relay or a question (coverage item 1)', () => {
   const config = { site: 'http://127.0.0.1:1', room: 'r', directory: mkdtempSync(join(tmpdir(), 'situations-')), project: resolve('.'),
     members: { Codex: { token: 'm'.repeat(32) } }, participants: { Codex: { adapter: 'codex' } } };
@@ -582,8 +601,7 @@ test('woken messages bring their attachments: local copies by placeholder, image
     assert.ok(access.file_scope.read.includes(delivered.member_directory));
     assert.ok(!access.file_scope.write.includes(delivered.member_directory) && !access.file_scope.write.includes(ordinary_cache));
   }
-  assert.ok(protected_task.lockdown_read_directories.includes(ordinary_cache));
-  assert.ok(!protected_task.lockdown_read_directories.includes(cache_root));
+  assert.equal(protected_task.profile.project_access, 'read');
   const command = JSON.parse(readFileSync(claude.task_path, 'utf8')).attachments[3].download_command;
   assert.match(command, /attachment download room d{32}/);
   assert.doesNotMatch(command, /--dest/);
@@ -619,16 +637,15 @@ test('attachment projections are readable in restricted adapters but not writabl
         { id: ++id, read_until: 0, requests: [{ id, message_id: 9 }] }, {}, { protection: level });
       const folder = task.member_directory;
       if (adapter === 'claude') {
-        const args = task.tool_lockdown ? claude_lockdown(task) : claude_permissions(task.profile, task);
+        const args = claude_permissions(task.profile, task);
         assert.ok(args.slice(args.indexOf('--add-dir') + 1, args.indexOf('--allowedTools')).includes(folder));
         const rule = `Edit(${claude_rule_path(folder)}/**)`;
         assert.ok(!args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--disallowedTools')).includes(rule));
-        if (!task.tool_lockdown) assert.ok(args.slice(args.indexOf('--disallowedTools') + 1).includes(rule));
+        assert.ok(args.slice(args.indexOf('--disallowedTools') + 1).includes(rule));
       } else {
         const { settings_path } = prepare_agy_project(task.profile, {}, task, home);
         const { permissions } = JSON.parse(readFileSync(settings_path, 'utf8'));
-        const rule = task.tool_lockdown ? folder : task.directory;
-        assert.ok(permissions.deny.includes(`write_file(${resolve(rule).replaceAll('\\', '/')})`));
+        assert.ok(permissions.deny.includes(`write_file(${resolve(task.directory).replaceAll('\\', '/')})`));
         assert.ok(!permissions.allow.includes(`write_file(${resolve(folder).replaceAll('\\', '/')})`));
       }
     }
@@ -1139,6 +1156,26 @@ async function fixture(t) {
   return { store, request, member, observers, room, calls, config, limits, failures, executions, add_request, finish_execution, diagnostics_reports,
     current_execution: () => [...executions.values()].at(-1) };
 }
+
+test('host strategy recovery retains the first delivery strategy after a switch', async t => {
+  const f = await fixture(t);
+  const deliveries = [];
+  const deliver = async (_profile, _binding, task) => {
+    deliveries.push(task.prompt);
+    task.on_binding('host-session');
+    return { status: 'accepted' };
+  };
+  f.room.host_strategy = 'Original strategy';
+  await new FreeRoomRunner(f.config, f.store, deliver).tick();
+  const execution = f.current_execution();
+  f.room.host_strategy = 'Updated strategy';
+  const restarted = new FreeRoomRunner(f.config, f.store, deliver);
+  restarted.room = f.room;
+  await restarted.invoke(f.member, execution, { resume: 'Continue the interrupted task.' });
+  assert.match(deliveries[0], /Original strategy/);
+  assert.match(deliveries[1], /^Continue the interrupted task[\s\S]*Original strategy/);
+  assert.doesNotMatch(deliveries[1], /Updated strategy/);
+});
 
 test('execution diagnostics distinguish adapter progress, a synthetic pulse, and a matching interjection receipt', async t => {
   const fixture_run = await fixture(t);
@@ -2532,6 +2569,22 @@ test('agy refuses inherited shell bypasses before invoking a model and leaves se
   writeFileSync(shared_path, JSON.stringify({ userSettings: { globalPermissionGrants: { allow: ['read_url(https://example.com)'] } } }));
   writeFileSync(outside_path, JSON.stringify({ id: 'outside-of-project', permissionGrants: { permissionGrants: { allow: ['command(git status)'] } } }));
   assert.equal(prepare_agy_project({}, {}, task, user_home).project_id, 'outside-of-project');
+  // Broad saved codiscuss rules that would poison session deny rules fail upfront at read access.
+  const legacy_regex = "command(regex:^(\\$env:DISCUSS_ACCESS='[^']*'; )?codiscuss(\\.cmd)?( [^;&|]*)?(; codiscuss(\\.cmd)?( [^;&|]*)?)*$)";
+  for (const broad_rule of [legacy_regex, 'command(codiscuss *)', 'command(codiscuss.cmd *)']) {
+    writeFileSync(cli_path, JSON.stringify({ permissions: { allow: [broad_rule] } }));
+    await assert.rejects(deliver_task({ adapter: 'antigravity_cli', project_access: 'read' }, {}, task,
+      () => assert.fail('must reject before spawning'), user_home),
+      error => error.delivery_status === 'not_sent' && /codiscuss setup/.test(error.message));
+    assert.equal(prepare_agy_project({ project_access: 'full' }, {}, task, user_home).project_id, 'outside-of-project');
+  }
+  // Specific literal multi-command entries stay denied without blocking valid room commands.
+  const literal_compound = "command($env:DISCUSS_ACCESS = '{\"room\":\"r\"}'; codiscuss room view r)";
+  writeFileSync(cli_path, JSON.stringify({ permissions: { allow: [literal_compound, 'command(git status)'] } }));
+  const read = prepare_agy_project({ project_access: 'read' }, {}, task, user_home);
+  const read_grants = JSON.parse(readFileSync(read.settings_path, 'utf8')).permissions;
+  assert.ok(read_grants.deny.includes(literal_compound));
+  assert.ok(new RegExp(agy_rule().slice('command(regex:'.length, -1)).test('codiscuss.cmd message view 18747'));
 });
 
 test('claude allows only codiscuss website subcommands, web search and draft writes at read/write, ignoring legacy allowed_tools', async t => {
@@ -2540,7 +2593,7 @@ test('claude allows only codiscuss website subcommands, web search and draft wri
   const args = f.calls[0].args;
   assert.deepEqual(f.errors, []);
   assert.ok(!args.some(arg => arg.startsWith('--dangerously') || arg === '--permission-mode'));
-  assert.ok(args.includes('--settings') && args[args.indexOf('--settings') + 1].includes('--room-only'));
+  assert.equal(JSON.parse(args[args.indexOf('--settings') + 1]).hooks.PreToolUse[0].matcher, 'Bash|PowerShell');
   const directories = args.indexOf('--add-dir');
   // Only the member's own runtime folder is added, never the runtime directory holding every member's credential.
   assert.deepEqual(args.slice(directories + 1, directories + 4), [f.task.member_directory, f.task.draft_directory, f.task.skill_directories[0]]);

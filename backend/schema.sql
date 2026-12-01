@@ -1,4 +1,5 @@
 CREATE TABLE IF NOT EXISTS rooms (
+    host_strategy TEXT NOT NULL DEFAULT '',
     id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL,
     state_text TEXT NOT NULL DEFAULT '', state_until INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
@@ -82,7 +83,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     thumbnail_type TEXT,
     -- When the owner cleared the original bytes to free space (the record and thumbnail stay); NULL while kept.
     cleared_at TEXT,
-    storage TEXT, object_name TEXT, stored_at TEXT,
+    storage TEXT, object_name TEXT, stored_at TEXT, object_scope TEXT,
     UNIQUE(room_id, submission_id)
 );
 CREATE TABLE IF NOT EXISTS cloud_folders (
@@ -2346,7 +2347,8 @@ CREATE TABLE IF NOT EXISTS room_sites (
     files_json TEXT NOT NULL DEFAULT '[]',
     expires_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    password_protected INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS room_sites_room ON room_sites(room_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS room_sites_status ON room_sites(status, expires_at);

@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 
-import { api_lockdown } from '../runner/adapters/api.mjs';
-import { claude_lockdown, claude_rule_path } from '../runner/adapters/claude.mjs';
+import { native_pi_permissions } from '../runner/adapters/api.mjs';
+import { confined_call } from '../runner/adapters/api_pi_extension.mjs';
+import { claude_permissions, claude_rule_path } from '../runner/adapters/claude.mjs';
+import { ADAPTER_IDS, adapter_capabilities, lockdown_support } from '../runner/adapters/profiles.mjs';
 import { createServer } from 'node:http';
 
 import { chat_task_files, free_task_files, FreeRoomRunner, protection_pause } from '../runner/free_runner.mjs';
@@ -40,9 +42,27 @@ test('the host’s withheld controls are refused, reads and the kept controls ar
   for (const action of ['stop', 'stop-all', 'steer', 'retry', 'withdraw', 'order', 'away', 'remove', 'label', 'guest-disconnect']) assert.ok(!guest_withheld(action), action);
 });
 
-test('in the conservative level software that cannot be confined is paused; the trusted level pauses no one', () => {
+test('managed read eligibility includes Codex CLI but not apps, adopted projects or incompatible DPAPI setups', () => {
+  const eligible = adapter_capabilities('codex_cli').no_sandbox ? ['antigravity_cli', 'api', 'claude'] : ['antigravity_cli', 'api', 'claude', 'codex_cli'];
+  for (const id of [...ADAPTER_IDS, 'unknown']) {
+    const support = lockdown_support(id);
+    assert.equal(support.supported, eligible.includes(id), id);
+    if (!support.supported) assert.ok(support.reason, id);
+  }
+  assert.equal(lockdown_support('claude', { project_access: 'own' }).supported, false);
+  assert.equal(lockdown_support('antigravity_cli', { session_id: 'existing' }).supported, false);
+  assert.equal(lockdown_support('codex_cli', { no_desktop: true }).supported, false);
+  assert.equal(lockdown_support('codex_cli', { dpapi_current_user: true, platform: 'win32' }).supported, false);
+  if (!adapter_capabilities('codex_cli').no_sandbox) {
+    assert.equal(lockdown_support('codex_cli', { dpapi_current_user: true, platform: 'linux' }).supported, true);
+  }
+});
+
+test('the conservative level uses ordinary managed read when available; the trusted level pauses no one', () => {
   assert.equal(protection_pause({ adapter: 'claude', project_access: 'full' }, 'conservative'), '');
-  assert.match(protection_pause({ adapter: 'codex_cli', project_access: 'read' }, 'conservative'), /暂停接单/);
+  const codex = protection_pause({ adapter: 'codex_cli', project_access: 'read' }, 'conservative');
+  if (adapter_capabilities('codex_cli').no_sandbox) assert.match(codex, /暂停接单/);
+  else assert.equal(codex, '');
   assert.match(protection_pause({ adapter: 'codex', project_access: 'write' }, 'conservative'), /暂停接单/);
   assert.match(protection_pause({ adapter: 'claude', project_access: 'own' }, 'conservative'), /暂停接单/);
   assert.equal(protection_pause({ adapter: 'codex_cli', project_access: 'full' }, 'trust'), '');
@@ -57,12 +77,12 @@ test('a conservative run is confined to reading the project in both the task fil
   assert.equal(written.protection.level, 'conservative');
   assert.equal(task.profile.project_access, 'read');
   assert.equal(config.participants.Claude.project_access, 'write', 'the owner’s setting is not rewritten');
-  assert.ok(task.tool_lockdown && task.lockdown_read_directories.includes(project));
-  const args = claude_lockdown(task);
+  assert.equal(task.profile.cwd, project);
+  const args = claude_permissions(task.profile, task);
   const rule = claude_rule_path(project);
-  assert.ok(args.includes(`Read(${rule}/**)`), 'the project is readable');
-  assert.ok(!args.some(arg => arg.startsWith(`Edit(${rule}`)), 'the project is not writable');
+  assert.ok(args.slice(args.indexOf('--disallowedTools') + 1).includes(`Edit(${rule}/**)`));
   assert.ok(!args.includes('Bash') && !args.includes('PowerShell'), 'no command beyond codiscuss');
+  assert.ok(args.includes('Bash(codiscuss room *)'));
   assert.ok(args.includes('WebFetch') && args.includes('WebSearch'));
   // The codiscuss CLI may name project files only to read them.
   const scope = JSON.parse(readFileSync(task.access_path, 'utf8')).file_scope;
@@ -70,19 +90,22 @@ test('a conservative run is confined to reading the project in both the task fil
   // Trusted, or no external user: the member's own setting, no confinement.
   const trusted = free_task_files(config, { name: 'Claude', role: 'member' }, execution(2), {}, { protection: 'trust' });
   assert.equal(trusted.profile.project_access, 'write');
-  assert.equal(trusted.tool_lockdown, undefined);
+  assert.ok(JSON.parse(readFileSync(trusted.access_path, 'utf8')).file_scope.write.includes(project));
 });
 
-test('a conservative model API run keeps read-only project file tools and no web', () => {
-  const task = api_lockdown({ tool_lockdown: true, lockdown_read_directories: ['/p'],
-    api_context: { cwd: '/p', project_access: 'write', extra_directories: [{ path: '/q', access: 'write' }], commands: { list: ['x'] } } });
-  assert.equal(task.api_context.cwd, '/p');
-  assert.equal(task.api_context.project_access, 'read');
-  assert.deepEqual(task.api_context.extra_directories, [{ path: '/q', access: 'read' }]);
-  assert.equal(task.api_context.commands, undefined);
-  assert.ok(task.api_context.no_web);
-  // A member lent to another computer's room still gets no project at all.
-  assert.equal(api_lockdown({ tool_lockdown: true, api_context: { cwd: '/p' } }).api_context.cwd, undefined);
+test('a conservative model API run keeps native Pi read access without project writes', t => {
+  const { config, project } = fixture(t);
+  config.participants.Claude.adapter = 'api';
+  const task = free_task_files(config, { name: 'Claude', role: 'member' }, execution(1), {}, { protection: 'conservative' });
+  const { confine } = native_pi_permissions(task.profile, {
+    ...task, api_context: { cwd: project, home: config.directory },
+  }, project, config.directory);
+  const path = join(project, 'probe.txt');
+  assert.equal(confined_call(confine, { toolName: 'read', input: { path } }, project), undefined);
+  assert.equal(confined_call(confine, { toolName: 'write', input: { path } }, project).block, true);
+  const channel = { toolName: 'bash', input: { command: 'codiscuss channel send --body-file reply.md' } };
+  assert.equal(confined_call(confine, channel, project).block, true);
+  assert.equal(confined_call({ ...confine, extra_commands: ['channel send'] }, channel, project), undefined);
 });
 
 test('a wrapped, bare or nested guest State reads the same, and an unreadable answer is not taken for "no guest"', () => {
@@ -96,9 +119,9 @@ test('a private chat in a conservative room runs in the protected level too', t 
   const { config, project } = fixture(t);
   const chat = chat_task_files(config, { name: 'Claude', role: 'member' }, { id: 5, text: '看看这个文件' }, {}, { protection: 'conservative' });
   assert.equal(chat.profile.project_access, 'read');
-  assert.ok(chat.tool_lockdown && chat.lockdown_read_directories.includes(project));
-  assert.match(chat.prompt, /外部用户在场/);
-  assert.equal(chat_task_files(config, { name: 'Claude', role: 'member' }, { id: 6, text: 'x' }, {}, {}).tool_lockdown, undefined);
+  const scope = JSON.parse(readFileSync(chat.access_path, 'utf8')).file_scope;
+  assert.ok(scope.read.includes(project) && !scope.write.includes(project));
+  assert.equal(chat_task_files(config, { name: 'Claude', role: 'member' }, { id: 6, text: 'x' }, {}, {}).profile.project_access, 'write');
 });
 
 /** A website answering the guest routes from `answers`, recording each POST. */
@@ -173,9 +196,9 @@ test('a member cannot publish a site while an external user is in the room; a fa
   await assert.rejects(site_command(home, 'site-publish', input, { fetcher: failed }), error => error.code === 'guest_present');
 });
 
-/** Run the codiscuss CLI as a restricted member would: lockdown on, its task credential bound by environment. */
-function restricted_cli(t, command, { bound_token = 'b'.repeat(40), env = {} } = {}) {
-  const folder = mkdtempSync(join(tmpdir(), 'guest-lockdown-'));
+/** Run the codiscuss CLI with a synthetic task credential bound by environment. */
+function bound_cli(t, command, { bound_token = 'b'.repeat(40) } = {}) {
+  const folder = mkdtempSync(join(tmpdir(), 'guest-bound-'));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const bound = join(folder, 'task.access.json');
   writeFileSync(bound, JSON.stringify({ site: 'http://127.0.0.1:9', room: 'own', member: 'Claude', token: bound_token }));
@@ -183,24 +206,21 @@ function restricted_cli(t, command, { bound_token = 'b'.repeat(40), env = {} } =
   writeFileSync(empty, '{}');
   const args = command({ bound, empty });
   const result = spawnSync(process.execPath, [resolve('runner/codiscuss.mjs'), ...args], { encoding: 'utf8', timeout: 60_000,
-    env: { ...process.env, CODISCUSS_LANG: 'zh-CN', DISCUSS_ACCESS: '', CODISCUSS_TOOL_LOCKDOWN: '1', CODISCUSS_LOCKDOWN_DIRECTORY: folder, DISCUSS_ACCESS_FILE: bound, ...env } });
+    env: { ...process.env, CODISCUSS_LANG: 'zh-CN', DISCUSS_ACCESS: '', DISCUSS_ACCESS_FILE: bound } });
   return { ...result, output: `${result.stdout}${result.stderr}` };
 }
 
-test('a restricted run cannot swap its task credential for an empty file, inline credentials or another room', t => {
+test('a bound task rejects credential replacement and cannot write into another room', t => {
   // Node commands (launch, site) and the Python ones refuse another --access-file before any request.
   for (const args of [({ empty }) => ['site', 'publish', '--dir', '.', '--access-file', empty],
     ({ empty }) => ['launch', 'host-control', 'stop-all', '--access-file', empty],
     ({ empty }) => ['room', 'view', 'other', '--access-file', empty]]) {
-    const result = restricted_cli(t, args);
+    const result = bound_cli(t, args);
     assert.notEqual(result.status, 0);
     assert.match(result.output, /只能使用本次任务绑定的凭据/, result.output);
   }
-  // Inline credentials, and a bound file without a valid token, are refused too.
-  assert.match(restricted_cli(t, () => ['room', 'view', 'own'], { env: { DISCUSS_ACCESS: '{"site":"http://127.0.0.1:9"}' } }).output, /只能使用本次任务绑定的凭据/);
-  assert.match(restricted_cli(t, () => ['room', 'view', 'own'], { bound_token: '' }).output, /只能使用本次任务绑定的凭据/);
-  // With its own credential, another room is still not readable while restricted.
-  const other = restricted_cli(t, () => ['room', 'view', 'other']);
+  assert.match(bound_cli(t, () => ['room', 'view', 'own'], { bound_token: '' }).output, /只能使用本次任务绑定的凭据/);
+  const other = bound_cli(t, () => ['message', 'post', 'other', '--body', 'fixture']);
   assert.notEqual(other.status, 0);
   assert.match(other.output, /凭据文件不属于本次站点和房间/, other.output);
 });
@@ -227,7 +247,7 @@ test('the confined Claude hook lets through only one codiscuss subcommand whose 
   assert.deepEqual(literal_words('codiscuss message post --body-file="D:\\a b\\x.md"'), ['codiscuss', 'message', 'post', '--body-file=D:\\a b\\x.md']);
   // Refused: other programs, prefixes, chaining, expansion of any kind, and any other character even inside quotes (#15153).
   for (const command of ['echo hi', 'whoami', 'netstat -an', 'Write-Output x', 'Get-Location', 'curl http://127.0.0.1:8765',
-    'CODISCUSS_TOOL_LOCKDOWN=0 codiscuss schema', "$env:CODISCUSS_TOOL_LOCKDOWN='0'; codiscuss schema", 'codiscuss schema && echo x',
+    'FIXTURE_VAR=0 codiscuss schema', "$env:FIXTURE_VAR='0'; codiscuss schema", 'codiscuss schema && echo x',
     'codiscuss schema | more', 'codiscuss room view $(whoami)', 'codiscuss service stop', 'codiscuss schema\necho x', 'codiscuss\tschema', '',
     'codiscuss message post --body (Get-Content C:/Windows/win.ini)', 'codiscuss message post --body $env:USERPROFILE', 'codiscuss message post @args',
     'codiscuss message post --body "a`nb"', 'codiscuss message post --body {Get-Content x}', 'codiscuss message post --body "$(Get-Content x)"',

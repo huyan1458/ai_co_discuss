@@ -4,7 +4,7 @@
  */
 import { computed, inject, onMounted, ref } from "vue";
 import { locale, t } from "./i18n.js";
-import { load_room_sites, renew_items, site_command, sites_state } from "./sites.js";
+import { load_room_sites, open_deploy, renew_items, site_command, sites_state } from "./sites.js";
 
 const props = defineProps({
   message: { type: Object, required: true },
@@ -42,7 +42,17 @@ async function run(site, action, payload = {}) {
   finally { busy.value = ""; }
 }
 
+function update_stage(site) {
+  const linked = record.value?.stages?.find(stage => stage.site_id === site.site_id);
+  if (linked) return linked;
+  const stage_id = site.versions?.find(version => version.version === site.current_version)?.stage_id;
+  return stage_id ? { ...site, stage_id } : null;
+}
+
 const menu = (site) => [[
+  ...(site.status === "active" && update_stage(site) ? [{ label: t("部署新版本"), icon: "i-lucide-rocket",
+    onSelect: () => open_deploy(bridge, { room_id: props.roomId, message_id: props.message.id, execution_id: props.executionId,
+      member: site.member, stage: update_stage(site) }) }] : []),
   { label: t("续期"), icon: "i-lucide-timer-reset", disabled: site.status !== "active" && !site.renewable, children: [renew_items((days) => run(site, "renew", { days }))] },
   ...(site.previous_version ? [{ label: t("回滚到上一版"), icon: "i-lucide-undo-2", disabled: site.status !== "active", onSelect: () => run(site, "rollback", { version: site.previous_version }) }] : []),
 ], [{ label: t("撤销网站"), icon: "i-lucide-link-2-off", color: "error", disabled: site.status !== "active", onSelect: () => run(site, "revoke") }]];
@@ -63,7 +73,7 @@ onMounted(() => load_room_sites(bridge, props.roomId, props.message.id));
       </div>
       <div class="site-card-body">
         <div class="site-card-text">
-          <strong>{{ site.title || host(site) }}</strong>
+          <strong class="site-title-row"><span class="site-title-label" :title="site.title || host(site)">{{ site.title || host(site) }}</span><UBadge v-if="site.password_protected" class="site-password-badge" color="neutral" variant="soft" size="xs">{{ t('需密码') }}</UBadge></strong>
           <small>{{ t("第 {version} 版 · {count} 个文件 · {size}", { version: site.current_version, count: site.file_count, size: size_label(site.bytes) }) }}<template v-if="site.status === 'active'"> · {{ t("{time} 到期", { time: expiry_text(site) }) }}</template></small>
         </div>
         <span class="site-card-actions">
@@ -99,7 +109,7 @@ a.site-card-address:hover { color: var(--ui-text-highlighted); }
 .site-card-badge.is-taken_down { color: var(--ui-error); background: color-mix(in srgb, var(--ui-error) 12%, transparent); }
 .site-card-body { display: flex; align-items: center; gap: 12px; padding: 12px 12px 13px 14px; }
 .site-card-text { flex: 1; min-width: 0; display: grid; gap: 3px; }
-.site-card-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; color: var(--ui-text-highlighted); }
+.site-card-text strong { font-size: 14px; font-weight: 600; color: var(--ui-text-highlighted); }
 .site-card-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--ui-text-muted); }
 .site-card.is-soon .site-card-text small { color: var(--ui-warning); }
 .site-card-actions { flex-shrink: 0; display: inline-flex; align-items: center; gap: 2px; }

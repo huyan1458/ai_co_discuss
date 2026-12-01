@@ -64,7 +64,7 @@ npm install --global ai_co_discuss@latest
 codiscuss setup
 ```
 
-`setup` 检测本机 AI 软件、安装讨论技能，并打开本机网站 <http://127.0.0.1:8765>。在 Windows 上，服务启动后任务栏会出现“共议”图标，点开即**管理面板**（服务启停与更新、AI 软件登录、自建中转绑定与中转地区；加 `--hosting` 运行 setup 还会开启托管账号），见[管理面板与托管账号](docs/guide/admin.md)；macOS 与 Linux 暂无管理面板。然后：
+`setup` 检测本机 AI 软件、安装讨论技能（也可在“安装配置”里勾选，或加 `--optional-skills` / `--workflows` 安装 `forum-browsing` 等可选随包技能与工作流），并打开本机网站 <http://127.0.0.1:8765>。在 Windows 上，服务启动后任务栏会出现“共议”图标，点开即**管理面板**（服务启停与更新、AI 软件登录、自建中转绑定与中转地区；加 `--hosting` 运行 setup 还会开启托管账号），见[管理面板与托管账号](docs/guide/admin.md)；macOS 与 Linux 暂无管理面板。然后：
 
 1. 点击 **新建房间**，添加 AI 成员。
 2. 点皇冠指定主持人，按需填写项目目录。

@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import { ensure_tunnel, stop_tunnel } from '../runner/hosting_tunnel.mjs';
 import { add_account, entry_status, start_entry, instance_home, read_accounts, save_entry_settings, set_account_disabled, set_instance_wanted, stop_entry } from '../gateway/gateway.mjs';
 import { managed_api_keys, save_api_key } from '../runner/discussion_api.mjs';
-import { create_panel, instance_conforms, instance_state, list_keys, protect_account, relay_operator_events, update_step } from '../runner/admin_panel.mjs';
-import { blocking_paths, instance_key_file, os_user_name, place_instance_key, secure_folder, secure_shared_root } from '../runner/os_users.mjs';
+import { account_skill_runtime, create_panel, instance_conforms, instance_state, list_keys, protect_account, relay_operator_events, update_step } from '../runner/admin_panel.mjs';
+import { blocking_paths, execute_account_job, instance_key_file, os_user_name, place_instance_key, read_output, secure_folder, secure_shared_root, sync_shared_skills } from '../runner/os_users.mjs';
 import { tray_script } from '../runner/tray.mjs';
 import { admin_cli } from '../runner/admin_cli.mjs';
 import { read_relay_health, reconnect_reader, relay_health_writer, request_relay_reconnect } from '../runner/relay_health.mjs';
@@ -63,8 +64,33 @@ test('admin hosting changes the switch in order with the same service restart as
 });
 
 const KEY = 'owner-key';
+const ENV_SCRIPT = fileURLToPath(new URL('../runner/account_env.mjs', import.meta.url));
 const folders = [];
 after(() => { for (const folder of folders) rmSync(folder, { recursive: true, force: true }); });
+
+function test_account_env(home, action, request, copies = {}, stale = '') {
+  const job = mkdtempSync(join(tmpdir(), 'panel-skill-job-'));
+  folders.push(job);
+  mkdirSync(request.home, { recursive: true });
+  writeFileSync(join(job, 'request.json'), JSON.stringify(request));
+  for (const [target, source] of Object.entries(copies)) cpSync(source, join(job, target), { recursive: true });
+  const shared = join(job, 'shared');
+  const old_script = join(shared, 'account_env.mjs');
+  if (stale) {
+    mkdirSync(shared);
+    cpSync(ENV_SCRIPT, old_script);
+    if (stale === 'old') writeFileSync(join(shared, 'discussion_skills.mjs'), 'export {};');
+  }
+  const runtime = stale ? account_skill_runtime(old_script) : {};
+  for (const [file, contents] of Object.entries(runtime)) writeFileSync(join(job, file), contents);
+  const script = stale ? join(job, 'account_env.mjs') : ENV_SCRIPT;
+  const result = spawnSync(process.execPath, [script, action, job], {
+    encoding: 'utf8', env: { ...process.env, USERPROFILE: home, HOME: home },
+  });
+  const output = JSON.parse(result.stdout);
+  if (result.status !== 0) throw new Error(output.error || result.stderr);
+  return output;
+}
 
 function fixture() {
   const data = mkdtempSync(join(tmpdir(), 'panel-')), folder = `${data}-demo`;
@@ -75,6 +101,125 @@ function fixture() {
   const ops = { list_accounts: async () => [{ name: 'demo' }], shared_cli_state: () => ({}), service_overview: () => ({ running: true }), autostart_enabled: () => false };
   return { data, ops };
 }
+
+test('panel and admin CLI keep official and library skill installs separate across accounts', async () => {
+  const { data, ops } = fixture();
+  const owner = mkdtempSync(join(tmpdir(), 'panel-skill-owner-'));
+  const tenant = mkdtempSync(join(tmpdir(), 'panel-skill-tenant-'));
+  folders.push(owner, tenant);
+  const { api } = create_panel({ data, key: KEY, port: 0, ops: { ...ops,
+    owner_env: (...args) => test_account_env(owner, ...args),
+    account_env: (_data, name, action, request, copies) => {
+      assert.equal(name, 'demo');
+      return test_account_env(tenant, action, request, copies, action === 'status' ? 'missing' : 'old');
+    },
+  } });
+  const run = (...args) => admin_cli(['skill', ...args], { print: () => {},
+    client: async () => (path, body) => {
+      const url = new URL('/api/' + path, 'http://localhost');
+      return api(body === undefined ? 'GET' : 'POST', url.pathname, body, url.searchParams.get('lang'));
+    },
+  });
+  const name = 'forum-browsing';
+  for (const action of ['install', 'remove']) await assert.rejects(run(action, 'owner'), /缺少参数/);
+  await assert.rejects(api('POST', '/api/owner/env/skills', { install: [], remove: [] }), /请指定/);
+  const official = (await run('official')).find(skill => skill.name === name);
+  assert.deepEqual([official.source, Boolean(official.label), Boolean(official.description)], ['official', true, true]);
+  assert.notEqual((await api('GET', '/api/official-skills', undefined, 'en')).find(skill => skill.name === name).label, official.label);
+  assert.deepEqual(await api('GET', '/api/skill-library'), []);
+  await run('install', 'owner', name);
+  const library = join(data, 'skill-library', name);
+  mkdirSync(library, { recursive: true });
+  writeFileSync(join(library, 'SKILL.md'), '---\nname: forum-browsing\ndescription: Custom copy\n---\n');
+  await assert.rejects(run('install', 'demo', name), /同名/);
+  await run('install', 'demo', name, '--source', 'library');
+  assert.equal((await run('list', 'demo')).find(skill => skill.name === name).source_label, '技能库');
+  assert.equal((await run('list', 'owner')).find(skill => skill.name === name).source_label, '官方随包');
+  const skill_folder = join(tenant, '.agents', 'skills', name);
+  await api('POST', '/api/accounts/demo/env/skills', { install: [name], source: 'official' });
+  writeFileSync(join(skill_folder, 'maintenance.md'), 'A tenant edit');
+  assert.equal((await run('list', 'demo')).find(skill => skill.name === name).outdated, true);
+  await run('install', 'demo', name, '--source', 'official');
+  const backups = join(instance_home(data, 'demo'), 'backups', 'skills');
+  assert.ok(readdirSync(backups).some(folder => {
+    const file = join(backups, folder, 'maintenance.md');
+    return existsSync(file) && readFileSync(file, 'utf8') === 'A tenant edit';
+  }));
+  assert.equal((await run('list', 'demo')).find(skill => skill.name === name).outdated, false);
+  await run('remove', 'demo', name);
+  assert.ok(!existsSync(skill_folder));
+  assert.equal((await run('list', 'owner')).find(skill => skill.name === name).official, true);
+  const owner_skills = join(owner, '.agents', 'skills');
+  const personal = join(owner_skills, 'personal-skill');
+  mkdirSync(personal);
+  writeFileSync(join(personal, 'SKILL.md'), '# Personal');
+  await assert.rejects(run('remove', 'owner', name, 'personal-skill'), /不能移除管理员手动安装/);
+  assert.ok(existsSync(join(owner_skills, name, 'SKILL.md')));
+  assert.equal(readFileSync(join(personal, 'SKILL.md'), 'utf8'), '# Personal');
+  writeFileSync(join(owner_skills, name, 'maintenance.md'), 'An owner edit');
+  await run('remove', 'owner', name);
+  const owner_backups = join(data, 'backups', 'skills');
+  assert.ok(readdirSync(owner_backups).some(folder => {
+    const file = join(owner_backups, folder, 'maintenance.md');
+    return existsSync(file) && readFileSync(file, 'utf8') === 'An owner edit';
+  }));
+  assert.equal((await run('list', 'owner')).find(skill => skill.name === 'personal-skill').source_label, '手动安装');
+  assert.ok(!existsSync(join(owner_skills, name)));
+});
+
+test('a failed copy while preparing an isolated account job reclaims its directory', () => {
+  const job = mkdtempSync(join(tmpdir(), 'panel-unprepared-job-'));
+  folders.push(job);
+  const run = () => assert.fail('the job must not start without its inputs');
+  assert.throws(() => execute_account_job(job, {}, '', {
+    files: { 'request.json': '{}' }, folders: { skills: join(job, 'missing-source') }, wait: false, run,
+  }), { code: 'ENOENT' });
+  assert.ok(!existsSync(job));
+});
+
+test('an account job reads ordinary results in either encoding and refuses oversized output', () => {
+  const job = mkdtempSync(join(tmpdir(), 'panel-job-output-'));
+  folders.push(job);
+  const file = join(job, 'output.txt');
+  writeFileSync(file, '\ufeff结果', 'utf16le');
+  assert.equal(read_output(file), '结果');
+  writeFileSync(file, '\ufeffresult', 'utf8');
+  assert.equal(read_output(file), 'result');
+  writeFileSync(file, Buffer.alloc(2 * 1024 * 1024 + 1));
+  assert.throws(() => read_output(file), /2 MiB/);
+});
+
+test('a PowerShell job can write the pinned result without reopening it as administrator', { skip: process.platform !== 'win32' }, () => {
+  const job = mkdtempSync(join(tmpdir(), 'panel-pinned-result-'));
+  folders.push(job);
+  mkdirSync(join(job, 'out'));
+  const user = spawnSync('whoami', { encoding: 'utf8' }).stdout.trim();
+  const result = execute_account_job(job, { user, secret: 'test-only' }, '', {
+    run: () => {
+      const path = join(job, 'output.txt').replaceAll("'", "''");
+      const result = spawnSync('powershell.exe', ['-NoProfile', '-Command', `Write-Output 'result' *> '${path}'`], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      return '123';
+    },
+  });
+  assert.equal(result, 'result');
+  assert.ok(!existsSync(job));
+});
+
+test('syncing shared packaged skills removes files withdrawn from the package', () => {
+  const job = mkdtempSync(join(tmpdir(), 'panel-shared-skills-'));
+  folders.push(job);
+  const source = join(job, 'source'), target = join(job, 'target');
+  for (const folder of [source, target]) mkdirSync(join(folder, 'skill'), { recursive: true });
+  writeFileSync(join(source, 'skill', 'SKILL.md'), '# Current');
+  writeFileSync(join(target, 'skill', 'SKILL.md'), '# Previous');
+  writeFileSync(join(target, 'skill', 'retired.md'), '# Retired');
+  sync_shared_skills(source, target);
+  assert.equal(readFileSync(join(target, 'skill', 'SKILL.md'), 'utf8'), '# Current');
+  assert.ok(!existsSync(join(target, 'skill', 'retired.md')));
+  sync_shared_skills(join(job, 'package-without-skills'), target);
+  assert.ok(!existsSync(target));
+});
 
 test('only a pong on the current socket confirms the relay; HTTP successes cannot refresh it', { timeout: 15_000 }, async context => {
   const { data } = fixture(), bound = { site: 'https://health.example', machine: 'test-machine' };

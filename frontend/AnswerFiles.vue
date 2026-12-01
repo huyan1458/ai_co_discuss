@@ -30,7 +30,7 @@ function save(scope, key, files) {
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { t } from "./i18n.js";
 import { file_preview } from "./file-preview.js";
-import { answer_file_key, answer_stages, legacy_stage_entry, merge_answer_files, open_deploy, resolve_staged_entry, sites_state } from "./sites.js";
+import { answer_file_key, answer_stages, legacy_stage_entry, merge_answer_files, multi_page_notice, open_deploy, resolve_staged_entry, sites_state } from "./sites.js";
 import { open_html_preview_tab } from "./inline-visual.js";
 
 import { DELIVERED_GRACE_SECONDS, named_deliverable_paths } from "../runner/share_shared.mjs";
@@ -164,7 +164,9 @@ async function open_file(file) {
   const room_id = props.roomId;
   if (!file.path) file = await preview_file(file, room_id);
   if (!file || room_id !== props.roomId) return;
-  file_preview.open?.(file.path, directories.value[file.root] || "", file.root, { ...file, room_id });
+  file_preview.open?.(file.path, directories.value[file.root] || "", file.root, {
+    ...file, room_id, message_id: props.message.id, execution_id: props.message.execution_id || 0, member: props.message.author,
+  });
 }
 // "在本地打开" and "在文件夹中显示" only on the administrator's local page; `view` is read so the menu follows the settings.
 const local_open = computed(() => Boolean(view.value.launch?.local_open) && bridge.can_open_local());
@@ -178,7 +180,10 @@ const file_menu = (file) => [[
   ...(file.path ? [{ label: t("下载"), icon: "i-lucide-download", disabled: file.html_kind === "multi",
     description: file.html_kind === "multi" ? t("多文件网页含外部资源，请在“文件”页下载整个文件夹") : undefined,
     onSelect: () => download_file(file) }] : []),
-  ...((file.path && deployable(file)) || legacy_stage_entry(file.stage) ? [{ label: t("在新标签页打开"), icon: "i-lucide-square-arrow-out-up-right", onSelect: () => open_tab(file) }] : []),
+  ...((file.path && deployable(file)) || legacy_stage_entry(file.stage) ? [{
+    label: t("在新标签页打开"), icon: "i-lucide-square-arrow-out-up-right", disabled: remote_multi_file(file),
+    description: remote_multi_file(file) ? multi_page_notice() : undefined, onSelect: () => open_tab(file),
+  }] : []),
 ], ...(local_open.value && file.path ? [[
   { label: t("在本地打开"), icon: "i-lucide-monitor", disabled: bridge.is_local_open_blocked(file.name), onSelect: () => open_local(file, "open") },
   { label: t("在文件夹中显示"), icon: "i-lucide-folder-open", onSelect: () => open_local(file, "reveal") },
@@ -197,11 +202,13 @@ async function download_file(file) {
   catch (error) { bridge.notify("error", t('下载失败：{value1}', { value1: error.message })); }
 }
 
-/**
- * Show an HTML file in a new tab, sandboxed as the preview shows it: the tab opens at the click and receives the page
- * once the computer has put it together (user 2026-11-26, #12386).
- */
+function remote_multi_file(file) {
+  return file.html_kind === "multi" && !bridge.opened_on_this_computer();
+}
+
+/** Open the local ticket or the original bytes of a self-contained HTML file in a sandboxed new tab. */
 async function open_tab(file) {
+  if (remote_multi_file(file)) return;
   const room_id = props.roomId;
   const target = window.open("", "_blank");
   if (target) {
@@ -215,15 +222,17 @@ async function open_tab(file) {
       return;
     }
     // On this computer the page opens from disk with the files beside it, without passing through the network.
-    const local = await bridge.local_page_url(room_id, file.path, file.root);
+    const local = await bridge.local_page_url(room_id, file.path, file.root).catch(() => null);
     if (local) {
       if (target && !target.closed) target.location.replace(local);
       else window.open(local, "_blank");
       return;
     }
-    const page = await bridge.read_room_page(room_id, file.path, file.root);
-    if (file.html_kind === "multi" || page.missing?.length || page.skipped?.length) {
-      bridge.notify("warning", t("线上预览可能缺少部分资源。请在电脑本机打开或部署为网站。"));
+    const page = file.html_kind === "multi" ? { multi_file: true } : await bridge.read_room_page(room_id, file.path, file.root);
+    if (page.multi_file) {
+      target?.close();
+      await open_file(file);
+      return;
     }
     open_html_preview_tab(file.name, page.text, null, false, target);
   } catch (error) {

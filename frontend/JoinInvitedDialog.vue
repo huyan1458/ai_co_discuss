@@ -73,7 +73,7 @@ const card_status = computed(() => bridge.platform_configured(platform.value) ? 
 const is_link = computed(() => /^https?:\/\//i.test(text.value.trim()));
 // Software that cannot be confined to codiscuss commands can only run unrestricted: choosing it switches to 不受限, and
 // choosing other software again puts back 只在房间里发言.
-const lockdown = computed(() => lockdown_problem(profile.value.adapter, profile.value));
+const lockdown = computed(() => lockdown_problem(profile.value.adapter, { ...profile.value, platform: view.value.launch?.os_platform }));
 let forced = false;
 watch(lockdown, (reason) => {
   if (reason && trust.value.confined) {

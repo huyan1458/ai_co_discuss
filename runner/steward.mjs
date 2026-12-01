@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { account_space } from './account_space.mjs';
-import { adapter_profile, lockdown_support } from './adapters/profiles.mjs';
+import { adapter_capabilities, adapter_profile, lockdown_support } from './adapters/profiles.mjs';
 import { moss_queue_receipts } from './channels.mjs';
 import { moss_habits_patch, moss_windows_patch } from './moss_windows.mjs';
 import { acquire_lock, api, check_extra_directories } from './discussion_runner.mjs';
@@ -77,7 +77,7 @@ export function steward_status(home, settings, room_id) {
       ...steward_private_defaults(home, settings), room_id: settings.steward?.private?.room_id || null } },
     duty_runs, channel_queue_receipts: moss_queue_receipts(home), group_skills: steward_group_skill_choices(),
     group_adapters: [...new Set(Object.values(settings.participants || {}).map(profile => profile.adapter)
-      .filter(adapter => lockdown_support(adapter, { project_access: 'read' }).supported))],
+      .filter(adapter => !adapter_capabilities(adapter).no_sandbox && lockdown_support(adapter, { project_access: 'read' }).supported))],
     skills: SKILLS.map(id => ({ id, available: Boolean(steward_skill(id)), allowed: view.skills.includes(id), platform: platform_skill(id) })) };
 }
 

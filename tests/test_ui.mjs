@@ -14,7 +14,7 @@ import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import { slash_insertion } from "../runner/slash_names.mjs";
 import { format_duration, replay_follow_window, snapshot_at, step_follow_window, timeline_axis, timeline_rows, timeline_segments, timeline_summary } from "../frontend/timeline-model.js";
 import { t } from "../frontend/i18n.js";
-import { answer_stages, close_deploy, deploy_source, legacy_stage_entry, load_room_sites, merge_answer_files, open_deploy, resolve_staged_entry, sites_state } from "../frontend/sites.js";
+import { answer_stages, close_deploy, confirm_deploy, deploy_source, generate_site_password, legacy_stage_entry, valid_site_password, load_room_sites, merge_answer_files, open_deploy, resolve_staged_entry, sites_state } from "../frontend/sites.js";
 import { compare_versions, version_mismatch_notice } from "../frontend/version-notice.js";
 import { member_protection } from "../frontend/external-guests.js";
 import { profile_quota, quota_peak, quota_text, quota_title } from "../frontend/quota.js";
@@ -54,6 +54,16 @@ test("failed relay observations survive an offline feedback attempt and are ackn
   assert.equal(sent.at(-1).timing_reports[0].connection, "first");
   assert.equal(sent.at(-1).timing_reports[0].relay_close, "unresponsive");
   assert.equal(pending.length, 0);
+  const read = new AbortController();
+  context.request_json = (_path, _body, _token, _trace, _record, { signal }) => new Promise((_resolve, reject) => {
+    assert.equal(signal, read.signal);
+    signal.addEventListener("abort", () => reject(signal.reason));
+  });
+  const interrupted = context.relay_exchange("room-api", {}, undefined, undefined, read.signal);
+  await new Promise(resolve => setImmediate(resolve));
+  read.abort();
+  await assert.rejects(interrupted, { name: "AbortError" });
+  assert.equal(pending.length, 0, "an intentional switch does not report an outage");
 });
 
 test("one offline notice per outage until the computer replies", () => {
@@ -91,7 +101,7 @@ test("offline notices name the computer when known and read as a whole sentence 
 const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8").replace(/\r\n/g, "\n").replace(/\nrestore_theme\(\);[\s\S]*$/, "");
 const discussion_source = readFileSync(new URL("../frontend/ChannelDiscussion.vue", import.meta.url), "utf8");
 
-test("project HTML preview uses a local ticket only on this computer and reads the bundled page elsewhere", async () => {
+test("project HTML preview uses a local ticket, serves remote single files, and only shows multi-file source", async () => {
   const calls = [], url = "http://p0123456789abcdef.localhost:8765/api/local/page/ticket/index.html";
   const html = "<p>preview</p>";
   const state = { admin: { local: true }, launch: {}, entry_account: "", remote_rooms: false };
@@ -104,23 +114,31 @@ test("project HTML preview uses a local ticket only on this computer and reads t
       calls.push(action);
       if (payload.page) {
         if (context.refuse) throw Object.assign(new Error("not direct"), { status: 403 });
-        return { url };
+        return { url, html_kind: context.ticket_kind };
+      }
+      if (context.fail_page) throw new Error("read failed");
+      if (context.multi_file) return { multi_file: true, total: 0, data: "" };
+      if (context.parts) {
+        context.versions.push(payload.version);
+        return { data: Buffer.from(payload.offset ? html.slice(4) : html.slice(0, 4)).toString("base64"),
+          total: Buffer.byteLength(html), version: "bundle-id" };
       }
       return { data: Buffer.from(html).toString("base64"), total: Buffer.byteLength(html) };
     },
     selection_bridge: () => "",
   });
   const component = name => readFileSync(new URL(`../frontend/${name}.vue`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  for (const [script, name] of [[source, "opened_on_this_computer"], [source, "local_page_url"],
-    [source, "read_room_page"], [component("FilePreview"), "load_page"], [component("AnswerFiles"), "open_tab"]]) {
+  for (const [script, name] of [[source, "opened_on_this_computer"], [source, "local_page_info"], [source, "local_page_url"], [source, "read_room_page"],
+    [component("FilePreview"), "load_page"], [component("AnswerFiles"), "remote_multi_file"], [component("AnswerFiles"), "open_tab"]]) {
     const start = script.indexOf(`function ${name}(`);
     const declaration = script.slice(start - 6, start) === "async " ? start - 6 : start;
     vm.runInContext(script.slice(declaration, script.indexOf("\n}", start) + 2), context);
   }
-  context.bridge = { local_page_url: context.local_page_url, read_room_page: context.read_room_page };
-  async function preview_html(expected_calls) {
+  context.bridge = { local_page_info: context.local_page_info, local_page_url: context.local_page_url, read_room_page: context.read_room_page,
+    opened_on_this_computer: context.opened_on_this_computer };
+  async function preview_html(expected_calls, metadata) {
     calls.length = 0;
-    const item = { room_id: "room", path: "index.html", request: 1 };
+    const item = { room_id: "room", path: "index.html", request: 1, metadata };
     await context.load_page(item, 1);
     assert.deepEqual(calls, expected_calls);
     assert.equal(item.page_error, "");
@@ -142,9 +160,94 @@ test("project HTML preview uses a local ticket only on this computer and reads t
   context.refuse = true;
   assert.equal((await preview_html(["room-media", "room-page"])).text, html);
 
+  const metadata = { html_kind: "multi", stage: { file_count: 542, bytes: 48_129_638 } };
+  context.refuse = false;
+  assert.equal((await preview_html(["room-media"], metadata)).url, url);
+  const local_pages = [];
+  for (const kind of ["multi", "single", undefined]) {
+    context.ticket_kind = kind;
+    const page = await preview_html(["room-media"]);
+    assert.equal(page.url, url);
+    assert.equal(page.html_kind, kind);
+    assert.equal(await context.local_page_url("room", "index.html"), url, "new tab callers still receive a string");
+    local_pages.push(page);
+  }
   location.hostname = "vega.example";
+  const small = { html_kind: "multi", stage: { file_count: 2, bytes: 500 } };
+  for (const file of [metadata, small, { html_kind: "multi" }]) assert.equal((await preview_html([], file)).multi_file, true);
+  context.multi_file = true;
+  const marked = await preview_html(["room-page"]);
+  assert.equal(marked.multi_file, true);
+  assert.equal(marked.text, null);
+  context.multi_file = false;
+  context.parts = true;
+  context.versions = [];
+  assert.equal((await preview_html(["room-page", "room-page"])).text, html);
+  assert.deepEqual(context.versions, [undefined, "bundle-id"]);
+  context.parts = false;
+
+  context.fail_page = true;
+  const item = { room_id: "room", path: "dist/index.html", request: 1, data: { truncated: true, text: "x".repeat(128 * 1024) } };
+  await context.load_page(item, 1);
+  assert.equal(item.page_error, "read failed");
+  const file_preview = component("FilePreview");
+  const preview = { ...item.data, limit: 128 * 1024, size: 264 * 1024 };
+  const preview_state = { tab: item, format: "html", source: false, preview, remote_multi: false, t };
+  Object.assign(context, { tab: ref(item), format: ref("html"), preview: ref(preview), media_kind: ref(""), computed, t });
+  const notice_start = file_preview.indexOf("const html_notice = computed(");
+  const end = file_preview.indexOf("\n});", notice_start) + 4;
+  preview_state.html_notice = vm.runInContext(file_preview.slice(notice_start, end) + "; html_notice.value", context);
+  const render = template => new Function("Vue", compile(template, { prefixIdentifiers: true, isCustomElement: () => true }).code)(vue_runtime);
+  const banners = file_preview.match(/<div v-if="tab\?\.edit" class="project-editor-banner[\s\S]*?(?=<div ref="editor_body")/)[0];
+  assert.match(render(banners)(preview_state, []).props.title, /网页预览失败.*read failed/);
+
+  const modes_start = file_preview.indexOf("const remote_multi = computed(");
+  vm.runInContext(file_preview.slice(modes_start, file_preview.indexOf("// A file opened from a zip", modes_start)), context);
+  const render_start = file_preview.indexOf("const can_render = computed(");
+  vm.runInContext(file_preview.slice(render_start, file_preview.indexOf("// Whether the HTML frame", render_start)), context);
+  const modes = vm.runInContext("({ remote_multi, source, can_render, showing_source })", context);
+  const download_start = file_preview.indexOf("const download_block = computed(");
+  const download_end = file_preview.indexOf(' : "");', download_start) + ' : "");'.length;
+  const download_block = vm.runInContext(file_preview.slice(download_start, download_end) + ";download_block", context);
+  for (const [metadata, page, blocked] of [[small, null, true], [null, marked, true], [{ html_kind: "single" }, { text: html }, false],
+    ...local_pages.map(page => [null, page, page.html_kind === "multi"])]) {
+    context.tab.value = { ...item, metadata, page };
+    assert.equal(Boolean(download_block.value), blocked);
+    if (page?.url) {
+      assert.equal(modes.remote_multi.value, false, "local multi-file HTML still renders on its sandboxed origin");
+      assert.equal(modes.can_render.value, true);
+    }
+  }
+  for (const file of [metadata, small, null]) {
+    context.tab.value = { ...item, metadata: file, page: marked, page_error: "" };
+    assert.equal(modes.can_render.value, false);
+    assert.equal(modes.showing_source.value, true);
+    assert.equal(modes.source.value, true);
+    let deployed = false;
+    const banner = render(banners)({ ...preview_state, source: true, remote_multi: modes.remote_multi.value,
+      file_size: size => (size / 1024).toFixed(1) + " KB", multi_page_notice: () => "多文件网页线上仅查看源码",
+      deploy_preview: () => { deployed = true; } }, []);
+    assert.ok(banner.props.class.includes("project-resource-notice"));
+    const actions = banner.children.flatMap(child => Array.isArray(child.children) ? child.children : [child]);
+    const deploy = actions.find(child => child.props?.label === "部署为网站");
+    assert.ok(deploy);
+    assert.ok(!actions.some(child => child.props?.label === "经云盘下载文件夹"));
+    deploy.props.onClick();
+    assert.equal(deployed, true);
+  }
+
+  const visible_start = file_preview.indexOf("const preview_visible = computed(");
+  const visible_end = file_preview.indexOf("\n", visible_start);
+  Object.assign(context, { open: ref(true), deploying_from_preview: ref(true), docked: ref(true) });
+  const visible = vm.runInContext(file_preview.slice(visible_start, visible_end) + ";preview_visible", context);
+  assert.equal(visible.value, true, "deployment does not unmount a docked file");
+  context.docked.value = false;
+  assert.equal(visible.value, false, "deployment replaces a floating modal");
+
+  context.fail_page = false;
+
   calls.length = 0;
-  const target = { document: { body: {} } };
+  const target = { document: { body: {} }, close: () => calls.push("close") };
   context.window = { open: () => target };
   context.props = { roomId: "room" };
   context.open_html_preview_tab = (...args) => calls.push(args);
@@ -154,9 +257,12 @@ test("project HTML preview uses a local ticket only on this computer and reads t
   assert.deepEqual(calls, ["room-page", ["index.html", html, null, false, target]]);
   calls.length = 0;
   await context.open_tab({ ...file, html_kind: "multi" });
-  assert.equal(calls[0], "room-page");
-  assert.equal(calls[1][0], "warning");
-  assert.match(calls[1][1], /部署为网站/);
+  assert.deepEqual(calls, []);
+  context.multi_file = true;
+  context.open_file = file => calls.push(file);
+  await context.open_tab(file);
+  assert.deepEqual(calls, ["room-page", "close", file]);
+  context.multi_file = false;
   location.hostname = "localhost";
   context.refuse = false;
   target.location = { replace: value => calls.push(value) };
@@ -283,7 +389,7 @@ function mention_fixture() {
   const controller = theme_fixture();
   controller.context.test_state.room = room.value;
   const editor = { value: "", selectionStart: 0, selectionEnd: 0, focus() {}, setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; } };
-  const context = vm.createContext({ computed, ref, watch, nextTick, text, room, free, free_members, ENTER_SENDS: true, slash_insertion,
+  const context = vm.createContext({ computed, ref, watch, nextTick, text, room, free, free_members, is_group_window: ref(false), ENTER_SENDS: true, slash_insertion,
     view: ref({ tab: "messages" }), prompt: ref({ textareaRef: editor }), bridge: controller.context.window.discuss_view,
     // Drag listeners in the same stretch of the component register on mount; there is no mount here.
     onMounted() {}, onBeforeUnmount() {},
@@ -485,7 +591,20 @@ function attachment_fixture() {
   element("author-select").value = "用户";
   const state = { room: { id: "one", host: "Codex" }, attachment_drafts: [], failed_sends: [], messages: [], message_total: 0 };
   let identifier = 0, fail = true;
-  const context = vm.createContext({ state, element, room_timing_mark() {}, SEND_RETRY_MS: [2000, 5000, 10000], setTimeout: (callback) => callback(), MAX_MESSAGE_LENGTH: 30000, MAX_SUMMARY_LENGTH: 1000,
+  const context = vm.createContext({ state, element, room_timing_mark() {}, SEND_RETRY_MS: [2000, 5000, 10000], setTimeout: (callback) => callback(), clearTimeout() {}, MAX_MESSAGE_LENGTH: 30000, MAX_SUMMARY_LENGTH: 1000,
+    AbortController, can_open_local: () => false, can_use_attachment_cloud: () => false,
+    XMLHttpRequest: class {
+      upload = {};
+      open(_method, path) { this.path = path; }
+      setRequestHeader() {}
+      send(body) {
+        uploads.push([this.path, { body }]);
+        this.status = 200;
+        this.response = { attachment: { id: "a".repeat(32) } };
+        this.onload();
+        this.onloadend();
+      }
+    },
     CustomEvent, document: { getElementById: () => null, dispatchEvent: event => diagnostics.push(event.detail) },
     MAX_MESSAGE_ATTACHMENTS: 10, URLSearchParams, message_history_key: (room_id, query = "") => `${room_id}?${query}`,
     new_submission_id: () => String(++identifier), escape_html: text => text, relay_files: new Map(), prefetched: new Map(),
@@ -694,11 +813,11 @@ test("saving host permissions keeps the settings rows, member model and expanded
   const room = { id: "one" };
   const saved = { room_id: room.id, registered: true, participants: { Codex: { model: "m1" } }, host_permissions: { items: [], room_limit: 8 } };
   const state = { room, launch: { available: true, room_models: saved } };
-  const context = vm.createContext({ state, preloaded_room_models: new Map(), members_seen: null, SHARE: null,
+  const context = vm.createContext({ state, preloaded_room_models: new Map(), recent_room_models: new Map(), room_config_versions: new Map(), room_config_version: () => 0, members_seen: null, SHARE: null,
     localStorage: { getItem: () => "" }, publish_view() {}, shallowReactive: reactive,
     local_launch_request: async (action, payload) => action === "room-workflow"
       ? { host_permissions: payload.permissions, host_workflows: true } : read.promise });
-  for (const [from, to] of [["function room_models_fields(", "/** Read a directory or file"], ["function update_room_models(", "/** What the new room"], ["async function set_room_host_workflows(", "// Workflows:"]]) {
+  for (const [from, to] of [["async function write_room_configuration(", "/** Give a room"], ["function room_models_fields(", "/** Read a directory or file"], ["function update_room_models(", "/** What the new room"], ["async function set_room_host_workflows(", "// Workflows:"]]) {
     vm.runInContext(source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from))), context);
   }
   const component = name => readFileSync(new URL(`../frontend/${name}.vue`, import.meta.url), "utf8");
@@ -706,10 +825,11 @@ test("saving host permissions keeps the settings rows, member model and expanded
   vm.runInContext(host.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/^import .*;$/gm, ""), context);
   const open_rooms = vm.runInContext("open_rooms", context);
   const render = template => new Function("Vue", compile(template, { prefixIdentifiers: true, isCustomElement: () => true }).code)(vue_runtime);
-  const settings = render(component("RoomOverview").match(/<dl class="overview-settings">[\s\S]*?<\/dl>/)[0]);
-  const details = render(host.match(/<details [\s\S]*?<\/details>/)[0]);
-  const props = { roomId: room.id, current: saved.host_permissions, HOST_ITEMS: [], open_rooms, t };
-  details(props, []).props.onToggle({ target: { open: true } });
+  const settings = render(component("RoomOverview").match(/<dl v-else class="overview-settings">[\s\S]*?<\/dl>/)[0].replace(" v-else", ""));
+  const checklist = host.match(/<SettingChecklistRow [\s\S]*?(?=\s*<template #head>)/)[0].replace(/>$/, " />");
+  const details = render(checklist);
+  const props = { roomId: room.id, current: saved.host_permissions, host_items: [], HOST_ITEMS: [], open_rooms, t };
+  details(props, []).props.onToggle(true);
   const rows = () => settings({ room, saved: state.launch.room_models, free: true, view: { launch: {}, access: {} }, t }, []).children.filter(row => row.type === "div").length;
   const count = rows();
   const verify = () => {
@@ -921,7 +1041,7 @@ test("a file over the limit goes to object storage: reserve, post the form as gi
   assert.equal(state.attachment_drafts.length, 1, "configured object storage takes a file over the limit");
   assert.deepEqual([...await context.upload_message_attachments("one", "用户", state.attachment_drafts)], ["b".repeat(32)]);
   assert.deepEqual(JSON.parse(JSON.stringify(posts)), [
-    ["/api/rooms/one/attachments/object", { file_name: "录像.mkv", size: file.size, content_type: "application/octet-stream", submission_id: state.attachment_drafts[0].upload_submission, actor: "用户" }],
+    ["/api/rooms/one/attachments/object", { file_name: "录像.mkv", size: file.size, content_type: "application/octet-stream", submission_id: state.attachment_drafts[0].cloud_upload_submission, actor: "用户" }],
     [`/api/rooms/one/attachments/${"b".repeat(32)}/complete`, {}]]);
   assert.deepEqual(sent.map(([method, url, parts]) => [method, url, parts.map(([key, value]) => [key, value])]), [["POST", "https://cos.test/", [["key", "k"], ["policy", "p"], ["file", file]]]], "the storage's fields go as given, the file last");
   context.add_attachments([{ name: "太大", size: 3 * 1024 ** 3 }]);
@@ -1096,14 +1216,16 @@ test("a permanent deletion asks again until the site says none remain, and stops
 
 test("an attachment's copy remembers the site's task, and a reload follows it at the attachment's route", async () => {
   const remembered = [];
-  const context = vm.createContext({ notify() {}, CSS: { escape: String }, CustomEvent, setTimeout: callback => callback(),
+  const context = vm.createContext({ t, notify() {}, CSS: { escape: String }, CustomEvent, setTimeout: callback => callback(),
     document: { querySelectorAll: () => [], dispatchEvent: (event) => { event.detail.accepted = true; context.handed = event.detail; } },
     request_json: async (url, payload) => payload ? { task_id: "t9", status: "running", progress: 0 } : { status: "completed" } });
   // The menu item words live with the menu, in another slice; these tests follow the task.
   context.cloud_copy_item = () => ["cloud", "", false, ""];
   vm.runInContext(source.slice(source.indexOf("// Attachments being copied to the cloud space"), source.indexOf("/**\n * Act on an attachment's")), context);
-  await context.copy_attachment_to_cloud("one", "a", "录像.mp4");
-  await context.handed.run({ progress() {}, task: (task_id, where) => remembered.push([task_id, where]) });
+  const copying = context.copy_attachment_to_cloud("one", "a", "录像.mp4");
+  const result = await context.handed.run({ progress() {}, task: (task_id, where) => remembered.push([task_id, where]) });
+  context.handed.done(result);
+  await copying;
   assert.deepEqual(JSON.parse(JSON.stringify(remembered)), [["t9", { room_id: "one", attachment_id: "a" }]]);
 
   const stored = new Map([["codiscuss-transfers", JSON.stringify([{ name: "录像.mp4", kind: "copy", task_id: "t9", source: { room_id: "one", attachment_id: "a" } }])]]);
@@ -1275,10 +1397,10 @@ test("deleting in the panel says what went to the recycle bin and frees space on
 
 test("bringing a message back into the composer leaves object storage files out and says so", async () => {
   const read = [], notified = [];
-  const context = vm.createContext({ state: { messages: [] }, File, URL, notify: (level, message) => notified.push([level, message]),
+  const context = vm.createContext({ state: { messages: [] }, File, URL, t, RELAY_CACHE_LIMIT: 200 * 1024 * 1024, can_open_local: () => false, notify: (level, message) => notified.push([level, message]),
     read_room_file: async path => { read.push(path); return new Uint8Array([1]); }, measure_draft_image: draft => draft, new_submission_id: () => "draft" });
   vm.runInContext(source.slice(source.indexOf("function local_attachments("), source.indexOf("/** Fill the composer with drafts")), context);
-  const message = { attachments: [{ id: "big", number: 1, file_name: "录像.mkv", storage: "object", stored: true }, { id: "small", number: 2, file_name: "图.txt", content_type: "text/plain" }] };
+  const message = { attachments: [{ id: "big", number: 1, file_name: "录像.mkv", storage: "object", stored: true }, { id: "small", number: 2, file_name: "图.txt", content_type: "text/plain", size: 1 }] };
   const { drafts } = await context.message_draft_parts("one", message, "[文件 #1] [文件 #2]");
   assert.deepEqual([...read], ["/api/rooms/one/attachments/small/content"], "the object storage file is not read back");
   assert.deepEqual(JSON.parse(JSON.stringify(drafts.map(draft => [draft.file.name, draft.placeholder]))), [["图.txt", "[文件 #2]"]]);
@@ -1287,14 +1409,15 @@ test("bringing a message back into the composer leaves object storage files out 
 
 test("changing the uploader never reuses an earlier actor's receipt after upload failure", async () => {
   const { context, state, uploads } = attachment_fixture();
+  context.CLOUD_SWITCH = new Error("unexpected storage switch");
   context.add_attachments([{ name: "文件", size: 1 }]);
   await context.upload_message_attachments("one", "用户", state.attachment_drafts);
-  const original_fetch = context.fetch;
-  context.fetch = async () => { throw new Error("断线"); };
+  const original_xhr = context.XMLHttpRequest;
+  context.XMLHttpRequest = class extends original_xhr { send() { throw new Error("断线"); } };
   await assert.rejects(context.upload_message_attachments("one", "Codex", state.attachment_drafts), /断线/);
   assert.equal(state.attachment_drafts[0].uploaded, null);
   const submission = state.attachment_drafts[0].upload_submission;
-  context.fetch = original_fetch;
+  context.XMLHttpRequest = original_xhr;
   await context.upload_message_attachments("one", "Codex", state.attachment_drafts);
   assert.equal(uploads.length, 2);
   assert.equal(state.attachment_drafts[0].upload_submission, submission);
@@ -3277,15 +3400,40 @@ test("history reads one latest page, prepends on demand and reaches a jump targe
   const earlier = fixture.context.load_earlier_messages();
   assert.equal(earlier, fixture.context.load_earlier_messages(), "the same page already in flight is not requested twice");
   assert.equal(await earlier, true);
-  assert.equal(fixture.state.messages[0].id, 11);
-  assert.match(fixture.requests.at(-1), /before=211$/);
+  assert.equal(fixture.state.messages[0].id, 131);
+  assert.match(fixture.requests.at(-1), /limit=80.*before=211$/);
   assert.equal(await fixture.context.load_messages_until(3), true);
   assert.equal(fixture.state.message_history.has_earlier, false);
-  assert.match(fixture.requests.at(-1), /before=11$/);
+  assert.match(fixture.requests.at(-1), /limit=200.*before=131$/);
   records.push({ id: 251, room: "scale50", text: "新发言" });
   const refreshed = await fixture.load();
   assert.match(fixture.requests.at(-1), /after=250$/);
   assert.deepEqual(Array.from(refreshed.messages, message => message.id), records.map(message => message.id));
+});
+
+test("prefetched older history applies without a second request and stays quiet on failure", async () => {
+  const records = Array.from({ length: 140 }, (_, index) => ({ id: index + 1, room: "scale50", text: "发言" }));
+  const { context, state, requests, load } = history_fixture(records);
+  await load();
+  assert.equal(requests.length, 1);
+  await context.prefetch_earlier_messages("scale50");
+  assert.equal(requests.length, 2);
+  assert.match(requests[1], /limit=80.*before=101$/);
+  assert.equal(state.messages[0].id, 101, "prefetch must not mutate visible messages before scroll");
+  assert.equal(await context.load_earlier_messages(), true);
+  assert.equal(requests.length, 2, "resolved prefetch is consumed with zero extra requests");
+  assert.equal(state.messages[0].id, 21);
+
+  const base_request = context.request_json;
+  let reject_prefetch;
+  context.request_json = () => new Promise((_, reject) => { reject_prefetch = reject; });
+  context.prefetch_earlier_messages("scale50");
+  const joined = context.load_earlier_messages();
+  reject_prefetch(new Error("relay lost"));
+  await assert.rejects(joined, /relay lost/, "explicit scroll joining an in-flight prefetch still reports errors");
+  context.request_json = base_request;
+  assert.equal(await context.load_earlier_messages(), true);
+  assert.equal(state.messages[0].id, 1);
 });
 
 test("an obsolete request cannot replace history after a room or filter change", async () => {
@@ -3560,7 +3708,7 @@ test("relayed reads are asked again after a lost answer, writes never; a dropped
 
 test("relayed room files are read two at a time, a file the user opens at once, and each only once", async () => {
   const f = update_fixture(), started = [], finish = new Map();
-  f.context.URL = { createObjectURL: (blob) => `blob:${blob}` };
+  f.context.URL = class extends URL { static createObjectURL(blob) { return `blob:${blob}`; } };
   f.context.relay_room_bytes = (path, { parallel }) => { started.push(`${path}:${parallel}`); return new Promise((resolve) => finish.set(path, () => resolve(path))); };
   const reads = ["a", "b", "c", "d"].map((name) => f.context.relay_file_url(`/files/${name}`));
   assert.equal(started.join(), "/files/a:1,/files/b:1", "a room full of images does not read them all at once");
@@ -3713,7 +3861,7 @@ test("document byte reads retain no object URL and repair missing stored bytes o
   const { context } = paired_attachment_fixture(), path = "/api/rooms/r/attachments/a/content";
   const scope = context.attachment_cache_scope();
   let reads = 0;
-  context.URL = { createObjectURL() { assert.fail("byte-only reads must not pin an object URL"); } };
+  context.URL = class extends URL { static createObjectURL() { assert.fail("byte-only reads must not pin an object URL"); } };
   context.relay_room_bytes = async () => new Blob([reads++ ? "new" : "original"]);
   assert.equal(Buffer.from(await context.read_room_file(path)).toString(), "original");
   assert.equal(Buffer.from(await context.read_room_file(path)).toString(), "original");
@@ -3755,7 +3903,7 @@ test("relay attachment LRU evicts by access across computers and rejects stale p
 test("thumbnail slots are independent, queued boxes yield to the viewport and can re-enter", async () => {
   const f = update_fixture(), started = [], finish = new Map();
   f.context.window.innerHeight = 900;
-  f.context.URL = { createObjectURL: path => "blob:" + path };
+  f.context.URL = class extends URL { static createObjectURL(path) { return "blob:" + path; } };
   f.context.relay_room_bytes = path => {
     started.push(path);
     return new Promise(resolve => finish.set(path, () => resolve(path)));
@@ -4064,10 +4212,10 @@ test("opening a share job shows its title before reads finish and leaves a close
   const draft = () => vm.runInContext("share_draft", context);
   const reads = [];
   context.share_job_request = () => { const read = Promise.withResolvers(); reads.push(read); return read.promise; };
-  const open = () => context.share_job_action({ op: "open", job });
+  const open = (current = job) => context.share_job_action({ op: "open", job: current });
   const opening = open();
-  assert.equal(draft().title, "Room");
-  assert.equal(draft().phase, "preparing");
+  assert.equal(draft().title, "Prepared room");
+  assert.equal(draft().phase, "ready");
   await new Promise(resolve => setImmediate(resolve));
   reads[0].resolve({ job });
   await opening;
@@ -4079,7 +4227,9 @@ test("opening a share job shows its title before reads finish and leaves a close
   reads[1].resolve({ job });
   await closed;
   assert.equal(draft(), null);
-  const lost = open();
+  const lost = open({ ...job, id: "cold", room_id: "cold-room", phase: "preparing", summary: null });
+  assert.equal(draft().title, "Room");
+  assert.equal(draft().phase, "preparing");
   await new Promise(resolve => setImmediate(resolve));
   reads[2].reject(new Error("read refused"));
   await lost;
@@ -4308,6 +4458,7 @@ test("legacy stages confirm deployment immediately and recover previews and menu
     notify: (...args) => notifications.push(args),
     local_request: (command, payload) => { requests.push([command, payload]); return pending.promise; },
     is_local_open_blocked: () => false,
+    opened_on_this_computer: () => true,
     local_page_url: async (_room, path, root) => { actions.push(["tab", root, path]); return "about:blank#extra"; },
     request: async () => ({ stages: [{ ...stage, entry: null, legacy_entry: true }] }),
   };
@@ -4318,12 +4469,12 @@ test("legacy stages confirm deployment immediately and recover previews and menu
   const stop = component.indexOf('// "在本地打开"', start);
   const menu_start = component.indexOf("const file_menu =");
   const menu_stop = component.indexOf("/** Open the file", menu_start);
-  const tab_start = component.indexOf("async function open_tab(");
+  const tab_start = component.indexOf("function remote_multi_file(");
   const tab_stop = component.indexOf("onMounted(", tab_start);
   const state = vm.runInNewContext(component.slice(start, stop) + component.slice(menu_start, menu_stop)
     + component.slice(tab_start, tab_stop)
     + "\n({open_file,file_menu})", {
-    t, bridge, file_preview, legacy_stage_entry, resolve_staged_entry, props: { roomId: "room" },
+    t, bridge, file_preview, legacy_stage_entry, resolve_staged_entry, props: { roomId: "room", message: { id: 42 } },
     directories: { value: ["main", "extra"] }, local_open: { value: true }, deployable: () => true,
     window: { open: () => { actions.push(["opening"]); return popup; } },
     open_local: (entry, action) => actions.push([action, entry.root, entry.path]),
@@ -4364,6 +4515,50 @@ test("legacy stages confirm deployment immediately and recover previews and menu
   assert.equal(opened.length, 1);
 });
 
+test("site deployment forwards set, keep and clear password choices without storing the secret in dialog state", async t => {
+  const previous_storage = globalThis.localStorage;
+  globalThis.localStorage = { getItem: () => "fixture" };
+  const room_id = "password-room";
+  t.after(() => { globalThis.localStorage = previous_storage; delete sites_state.rooms[room_id]; close_deploy(); });
+  const stage = { stage_id: "password-stage", site_id: "abcdefghij" };
+  const site = { site_id: stage.site_id, password_protected: true };
+  sites_state.rooms[room_id] = { sites: [site], stages: [stage], read_for: 0 };
+  const calls = [];
+  const bridge = {
+    request: async () => ({ sites: [site], stages: [stage] }),
+    local_request: async (action, input) => {
+      calls.push({ action, input });
+      return action === "site-stage" ? { stage_id: stage.stage_id, file_count: 3, bytes: 1024, spots: [{ path: "latest.js" }] } : site;
+    },
+  };
+  const generated = generate_site_password();
+  assert.match(generated, /^[A-HJ-NP-Z2-9]{6}$/);
+  assert.equal(valid_site_password(generated), true);
+  assert.equal(valid_site_password("    "), false);
+  for (const password of [generated, undefined, null]) {
+    const checking = open_deploy(bridge, { room_id, stage });
+    assert.equal(sites_state.dialog.phase, "checking");
+    await checking;
+    assert.equal(calls.at(-1).action, "site-stage");
+    assert.equal(calls.at(-1).input.preview, true);
+    assert.equal(calls.at(-1).input.stage_id, stage.stage_id);
+    assert.equal(sites_state.dialog.original_password, true);
+    assert.equal(sites_state.dialog.stage.file_count, 3);
+    assert.equal(sites_state.dialog.stage.bytes, 1024);
+    await confirm_deploy(bridge, { password, keep_password: password === undefined });
+    const { action, input } = calls.at(-1);
+    assert.equal(action, "site-publish");
+    assert.equal(input.site_id, site.site_id);
+    assert.deepEqual(input.exclude, ["latest.js"]);
+    assert.equal(input.keep_password, password === undefined ? true : undefined);
+    assert.equal(input.password, password);
+    assert.equal(Object.hasOwn(input, "password"), password !== undefined);
+    assert.equal(Object.hasOwn(sites_state.dialog, "password"), false);
+    assert.equal(sites_state.dialog.phase, "done");
+    close_deploy();
+  }
+});
+
 test("multi-file HTML preview keeps download disabled with a reason", async () => {
   const component = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
   const forms = [
@@ -4382,10 +4577,241 @@ test("multi-file HTML preview keeps download disabled with a reason", async () =
   assert.equal(menu_download().description, state.download_block.value);
   await menu_download().onSelect();
   assert.deepEqual(downloads, []);
-  tab.value = { ...tab.value, metadata: { html_kind: "single" } };
-  assert.equal(menu_download().disabled, false);
-  await menu_download().onSelect();
-  assert.deepEqual(downloads, [["room", "dist/index.html", 0]]);
+  const toolbar = component.match(/<UButton icon="i-lucide-download"[^>]*\/>/)[0];
+  const render_download = new Function("Vue", compile(toolbar, { prefixIdentifiers: true, isCustomElement: () => true }).code)(vue_runtime);
+  for (const [kind, blocked] of [["multi", true], ["single", false], [undefined, false]]) {
+    tab.value = { ...tab.value, metadata: undefined, page: { url: "http://p0123456789abcdef.localhost:8765/", html_kind: kind } };
+    assert.equal(menu_download().disabled, blocked);
+    assert.equal(render_download({ tab: tab.value, download_block: state.download_block.value, t,
+      download_current_file: state.download_current_file }, []).props.disabled, blocked);
+    await menu_download().onSelect();
+  }
+  assert.deepEqual(downloads, [["room", "dist/index.html", 0], ["room", "dist/index.html", 0]]);
+});
+
+test("the file preview download uses the displayed address and never opens it when signing fails", async () => {
+  const source = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
+  const start = source.indexOf("async function download_current_file()"), end = source.indexOf('// "转存到云盘" in the head', start);
+  const file = { file_name: "big.pdf", url: "/original" };
+  const resolved_url = "https://cloud.example/preview";
+  const saved = [], notices = [];
+  let fail = false;
+  const download = vm.runInNewContext(source.slice(start, end) + "download_current_file", {
+    tab: { value: { attachment: file, resolved_url, loaded_via_cloud: false } }, download_block: { value: "" },
+    bridge: {
+      attachment_preview_download_url: async (attachment, url) => {
+        assert.equal(attachment, file);
+        assert.equal(url, resolved_url);
+        if (fail) throw new Error("cannot sign");
+        return "https://cloud.example/download";
+      },
+      notify: (level, message) => notices.push([level, message]),
+    },
+    document: { createElement: () => ({ click() { saved.push(this.href); } }) },
+  });
+  await download();
+  fail = true;
+  await download();
+  assert.deepEqual(saved, ["https://cloud.example/download"]);
+  assert.deepEqual(notices, [["error", "cannot sign"]]);
+});
+
+test("a slow image aborts the original, and keeps the old thumbnail hidden on failure and retry", async () => {
+  const source = readFileSync(new URL("../frontend/image-viewer.js", import.meta.url), "utf8");
+  const start = source.indexOf("function open_image_viewer("), end = source.indexOf("export { Viewer }", start);
+  const node = () => ({ style: {}, events: {}, append() {}, setAttribute() {}, getAttribute() { return ""; }, removeEventListener() {}, classList: { remove() {}, add() {} },
+    addEventListener(type, fn) { this.events[type] = fn; } });
+  const events = {}, timers = new Map(), preloads = [];
+  const saved = [], notices = [];
+  let viewer, rendered, serial = 0, cloud_reads = 0, save_tool, sign_failure = false;
+  const open = vm.runInNewContext(source.slice(start, end) + "open_image_viewer", {
+    EMPTY_IMAGE: "data:image/gif,", IMAGE_ZOOM: {}, STEP_IDLE_MS: 2000,
+    document: { createElement: tag => tag === "a" ? { click() { saved.push(this.href); } } : node(),
+      addEventListener: (type, fn) => { events[type] = fn; }, removeEventListener() {} },
+    AbortController, Image: class { constructor() { preloads.push(this); } },
+    window: node(), location: { href: "https://site.example/" }, URL,
+    Viewer: class {
+      constructor(image, options) { Object.assign(this, { source: image, options, viewer: node() }); viewer = this; }
+      show() { this.options.shown(); }
+      update() {}
+      view() { this.image = { ...node(), src: this.source.src }; this.viewed = false; }
+      finish() { this.viewed = true; this.options.viewed(); }
+      destroy() {}
+    },
+    Fragment: "fragment", PreviewLoading: "skeleton", h: (tag, props, children) => ({ tag, props, children }),
+    render: value => { rendered = value; }, image_toolbar: get => { save_tool = () => get().save?.(); return {}; }, t: value => value, clearInterval() {},
+    setTimeout: (fn, ms) => { timers.set(++serial, { fn, ms }); return serial; },
+    clearTimeout: id => timers.delete(id),
+  });
+  const hint = () => [...timers.values()].find(timer => timer.ms === 5000);
+  const files = [{ file_name: "first.png" }, { file_name: "second.png" }];
+  const cloud = {
+    block: () => null, can_load: () => true, hint_ms: 5000,
+    load: () => { cloud_reads++; return "https://cloud.example/switched"; },
+    download: async (file, url) => {
+      assert.equal(url, `https://cloud.example/${file.file_name}`);
+      if (sign_failure) throw new Error("cannot sign");
+      return "https://cloud.example/download";
+    },
+    notify: (level, message) => notices.push([level, message]),
+  };
+  open(files, 0, file => `https://cloud.example/${file.file_name}`, () => "", cloud);
+  await Promise.resolve();
+  assert.equal(cloud_reads, 0);
+  viewer.finish();
+  assert.equal(hint(), undefined);
+  await save_tool();
+  sign_failure = true;
+  await save_tool();
+  assert.deepEqual(saved, ["https://cloud.example/download"]);
+  assert.deepEqual(notices, [["error", "cannot sign"]]);
+  viewer.options.hidden();
+
+  let original_signal;
+  open(files, 0, (_file, { signal }) => { original_signal = signal; return "https://site.example/original"; }, () => "https://site.example/thumb", cloud);
+  viewer.finish();
+  await Promise.resolve();
+  assert.equal(viewer.image.src, "https://site.example/thumb");
+  const first_preload = preloads.at(-1);
+  assert.equal(first_preload.src, "https://site.example/original");
+  assert.equal(cloud_reads, 0);
+  hint().fn();
+  assert.equal(original_signal.aborted, true);
+  await Promise.resolve();
+  assert.equal(first_preload.src, "");
+  assert.equal(viewer.image.src, "https://site.example/thumb");
+  const replacement = preloads.at(-1);
+  assert.equal(replacement.src, "https://cloud.example/switched");
+  assert.equal(cloud_reads, 1);
+  replacement.onerror();
+  assert.equal(rendered.props.class, "viewer-failed");
+  assert.equal(viewer.image.style.visibility, "hidden");
+  assert.equal(hint(), undefined);
+  const [retry, switch_cloud] = rendered.children[1].children;
+  retry.props.onClick();
+  assert.equal(viewer.image.style.visibility, "hidden");
+  switch_cloud.props.onClick();
+  assert.equal(viewer.image.style.visibility, "hidden");
+  assert.equal(hint(), undefined, "ordinary retry does not auto-switch this image twice");
+  viewer.options.hidden();
+
+  open(files, 0, () => "https://site.example/original", () => "https://site.example/thumb", cloud);
+  viewer.finish();
+  await Promise.resolve();
+  const previous = preloads.at(-1);
+  events.keydown({ key: "ArrowRight", preventDefault() {}, stopImmediatePropagation() {} });
+  assert.equal(previous.src, "");
+  viewer.finish();
+  await Promise.resolve();
+  const current = preloads.at(-1);
+  current.onload();
+  assert.equal(viewer.image.src, "https://site.example/original");
+  viewer.image.events.load();
+  assert.equal(viewer.image.style.visibility, "");
+  assert.equal(hint(), undefined);
+  viewer.options.hidden();
+});
+
+test("file preview waits for the renderer and switches once, never during a silent refresh", async () => {
+  const component = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
+  const items = reactive([{ id: "first", attachment: {}, request: 1, loading: true }, { id: "second", attachment: {}, request: 1, loading: true }]);
+  const active_id = ref("first"), preview_visible = ref(true), office_kind = ref("pdf");
+  const tab = computed(() => items.find(item => item.id === active_id.value));
+  let timer;
+  const calls = [], notices = [];
+  const start = component.indexOf("const pending_cloud_hint =");
+  const end = component.indexOf("function load_tab_via_cloud()", start);
+  vm.runInNewContext(component.slice(start, end), {
+    tab, active_id, preview_visible, office_kind, ref, computed, watch, source: ref(false), media_kind: ref(""), format: ref("text"),
+    can_cloud_load_tab: ref(true), t, bridge: { cloud_load_hint_ms: 5000, notify: (...args) => notices.push(args) },
+    load: (item, { via_cloud, announce_cloud }) => {
+      calls.push([item.id, via_cloud]);
+      Object.assign(item, { request: item.request + 1, loaded_via_cloud: true, announce_cloud, loading: false, preview_status: "loading" });
+    },
+    setTimeout: (fn, ms) => { assert.equal(ms, 5000); timer = fn; return fn; },
+    clearTimeout: fn => { if (timer === fn) timer = null; },
+  });
+  const first_timer = timer;
+  Object.assign(items[0], { media: { url: "/pdf" }, loading: false, preview_status: "loading" });
+  assert.equal(timer, first_timer, "the original five seconds include rendering");
+  items[0].preview_status = "ready";
+  assert.equal(timer, null);
+  Object.assign(items[0], { data: {}, refreshing_preview: true, loading: true });
+  assert.equal(timer, null);
+  active_id.value = "second";
+  assert.ok(timer);
+  preview_visible.value = false;
+  assert.equal(timer, null);
+  preview_visible.value = true;
+  await timer();
+  assert.deepEqual(calls, [["second", true]]);
+  assert.equal(timer, null);
+  assert.equal(notices.length, 0, "a cloud address is not a successfully rendered document");
+  items[1].preview_status = "ready";
+  await nextTick();
+  assert.equal(notices.length, 1);
+});
+
+test("switching or collapsing attachment tabs aborts original reads and refreshes their cancelled ranges", () => {
+  const source = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
+  const start = source.indexOf("function stop_attachment_read("), end = source.indexOf("// A temporary file's expiry", start);
+  const first_read = new AbortController(), second_read = new AbortController(), reopened = [];
+  const first = reactive({ attachment_read: first_read, request: 1, loading: true });
+  const second = reactive({ attachment_read: second_read, request: 2, loading: false, media: { range: {} } });
+  const tab = ref(first), open = ref(true);
+  vm.runInNewContext(source.slice(start, end), { tab, open, watch, load: item => reopened.push(item) });
+  tab.value = second;
+  assert.equal(first_read.signal.aborted, true);
+  assert.equal(first.reload_cancelled_attachment, true);
+  open.value = false;
+  assert.equal(second_read.signal.aborted, true);
+  assert.equal(second.reload_cancelled_attachment, true);
+  open.value = true;
+  assert.deepEqual(reopened, [second]);
+});
+
+test("switching a file preview to cloud aborts its original attachment read", async () => {
+  const source = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8");
+  const stop = source.slice(source.indexOf("function stop_attachment_read("), source.indexOf("watch([tab, open]"));
+  const start = source.indexOf("async function load(item");
+  const end = source.indexOf("async function load_page", start);
+  let original_signal;
+  const load = vm.runInNewContext(stop + source.slice(start, end) + "load", {
+    AbortController, document_kind_of: () => "", media_of: () => "",
+    read_attachment: async file => ({ text: file.url }),
+    bridge: {
+      open_attachment_url: (_file, { signal }) => {
+        original_signal = signal;
+        return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+      },
+      attachment_url: async () => "https://cloud.example/preview", attachment_url_is_external: () => true,
+    },
+  });
+  const item = { attachment: { file_name: "notes.txt" }, path: "notes.txt" };
+  const original = load(item);
+  await load(item, { via_cloud: true });
+  await original;
+  assert.equal(original_signal.aborted, true);
+  assert.equal(item.data.text, "https://cloud.example/preview");
+  assert.equal(item.error, "");
+});
+
+test("removing an upload with a lost reservation response finds and discards the same draft", async () => {
+  const { context } = theme_fixture();
+  const calls = [];
+  context.request_json = async (path, payload, token) => {
+    calls.push([path, payload, token]);
+    if (payload === undefined) return { attachments: [{ storage: "object", id: "reserved" }] };
+    return {};
+  };
+  const item = { room_id: "room", auto_cloud_attempted: true, use_object_upload: true, cloud_upload_submission: "object-draft" };
+  context.discard_draft_upload(item);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.map(([path, , token]) => [path, token]), [
+    ["/api/rooms/room/attachments?submission_id=object-draft", false],
+    ["/api/rooms/room/attachments/reserved/discard", false],
+  ]);
+  assert.equal(item.removed, true);
 });
 
 test("legacy HTML cards do not claim to be single-file without metadata", () => {
@@ -4677,11 +5103,11 @@ test("share attachment filters open above the cap, sort without changing selecti
   });
   const component = readFileSync(new URL("../frontend/ShareDialog.vue", import.meta.url), "utf8");
   vm.runInContext(component.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*;$/gm, ""), context);
-  const [included, update] = watches.find(([source]) => typeof source === "function" && source() === true);
-  update(included());
+  const [sources, update] = watches.find(([source]) => Array.isArray(source) && source.every(entry => typeof entry === "function") && source[0]() === true);
+  update(sources.map(source => source()));
   assert.equal(vm.runInContext("filters_open.value", context), false);
   view.value.share_draft.files.bytes++;
-  update(included());
+  update(sources.map(source => source()));
   assert.equal(vm.runInContext("filters_open.value", context), true);
   const files = [{ message_id: 2, size: 5, selected: true }, { message_id: 1, size: 12, selected: false, project: { path: "report.md", root: 1 } }];
   context.files = files;
@@ -4797,4 +5223,75 @@ test("a self-hosted site opened through an SSH tunnel on 127.0.0.1 still compare
   assert.equal(await read({ local: false }), "0.5.49", "the host name alone does not make it the local site");
   assert.equal(await read({ local: true }), "", "the server reporting itself as the local site shows nothing");
   assert.equal(await read({ local: false, computer_rooms: true }), "", "the Cloudflare online site shows nothing");
+});
+
+test("a new room never inherits an unlimited chain or a host strategy from preferences, while a template keeps both", () => {
+  const state = { launch: { scheduler_providers: {}, api_keys: {} }, create_goal: null };
+  const context = vm.createContext({ state, DEFAULT_CHAIN_ROUNDS: 10, DEFAULT_API_MAX_REQUESTS: 0, GOAL_IDLE_SECONDS: 120,
+    default_scheduler: () => ({ enabled: false, provider: "", model: "", api_key_ref: "" }), element: () => null });
+  vm.runInContext(source.slice(source.indexOf("function apply_create_preferences"), source.indexOf("/** Remember only changed preference fields")), context);
+  context.apply_create_preferences({ chain_rounds: 0, host_strategy: "只用 Codex" });
+  assert.equal(state.create_chain_rounds, 10, "an unlimited chain from an earlier room falls back to the bounded default");
+  assert.equal(state.create_host_strategy, "", "remembered preferences never carry a strategy");
+  context.apply_create_preferences({ chain_rounds: 4 });
+  assert.equal(state.create_chain_rounds, 4, "a bounded remembered limit still applies");
+  context.apply_create_preferences({ chain_rounds: 0, host_strategy: "深入" }, true);
+  assert.equal(state.create_chain_rounds, 0, "a template's explicit unlimited chain is kept");
+  assert.equal(state.create_host_strategy, "深入", "a template brings its strategy text");
+  context.apply_create_preferences({ chain_rounds: 6 }, true);
+  assert.equal(state.create_host_strategy, "", "a template without a strategy clears the previous one");
+});
+
+test("one room's host strategy saves go out in order, and only the latest decides the row and its refusal notice", async () => {
+  const state = { room: { id: "r1", host_strategy: "" }, host_strategy_writes: new Map(), host_strategy_chains: new Map() };
+  const sent = [], gates = [], notices = [];
+  const context = vm.createContext({ state, t, publish_view() {}, notify: (level, message) => notices.push([level, message]),
+    request_json: (path, body) => new Promise((resolve, reject) => { sent.push(body.host_strategy); gates.push({ resolve, reject }); }) });
+  vm.runInContext(source.slice(source.indexOf("async function set_room_host_strategy"), source.indexOf("/** Save the whole personal list")), context);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const first = context.set_room_host_strategy("深入"), second = context.set_room_host_strategy("求快");
+  await settle();
+  assert.deepEqual(sent, ["深入"], "the second save waits for the first");
+  gates[0].resolve({ host_strategy: "深入" });
+  assert.equal(await first, true);
+  await settle();
+  assert.deepEqual(sent, ["深入", "求快"]);
+  assert.equal(state.room.host_strategy, "深入", "the room takes each answer in turn");
+  assert.equal(state.host_strategy_writes.get("r1").value, "求快", "the newest choice stays on screen until answered");
+  gates[1].reject(new Error("被拒绝"));
+  assert.equal(await second, false);
+  assert.equal(state.host_strategy_writes.has("r1"), false);
+  assert.equal(state.room.host_strategy, "深入", "a refusal goes back to what the room confirmed last");
+  assert.equal(notices.length, 1);
+  // An earlier refusal must not speak for, or undo, a newer choice on its way.
+  const older = context.set_room_host_strategy("省 Token"), newer = context.set_room_host_strategy("均衡");
+  await settle();
+  gates[2].reject(new Error("慢"));
+  assert.equal(await older, false);
+  await settle();
+  gates[3].resolve({ host_strategy: "" });
+  assert.equal(await newer, true);
+  assert.equal(notices.length, 1, "no notice for the superseded save");
+  assert.equal(state.room.host_strategy, "");
+});
+
+test("personal host strategy names are compared without letter case, in the page and in the saved list", async () => {
+  const saved = [];
+  const state = { launch: { host_strategies: [{ name: "Mine", text: "旧" }] }, host_strategy_presets_pending: 0 };
+  const context = vm.createContext({ state, publish_view() {}, notify() {}, t, host_strategy_presets_chain: Promise.resolve(),
+    local_launch_request: async (action, input) => { saved.push(input.host_strategies); return { host_strategies: input.host_strategies }; } });
+  vm.runInContext(source.slice(source.indexOf("function write_host_strategy_presets"), source.indexOf("/** What the new room's host may do")), context);
+  assert.equal(await context.save_host_strategy_preset("mine", "新"), true);
+  assert.equal(JSON.stringify(state.launch.host_strategies), JSON.stringify([{ name: "mine", text: "新" }]), "the same name in another case overwrites in place");
+  assert.equal(await context.delete_host_strategy_preset("MINE"), true);
+  assert.equal(JSON.stringify(state.launch.host_strategies), "[]");
+  assert.equal(JSON.stringify(saved.map(list => list.length)), "[1,0]");
+  const component = readFileSync(new URL("../frontend/HostStrategySettings.vue", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const reserved = component.slice(component.indexOf("const RESERVED_NAMES"), component.indexOf("const builtins"));
+  const naming = component.slice(component.indexOf("const name_key"), component.indexOf("/** Save the box's text under"));
+  const page = vm.createContext({ t, MAX_NAME: 40, MAX_PRESETS: 20, personal: { value: [{ name: "Mine" }] } });
+  vm.runInContext(`${reserved}\n${naming}`, page);
+  assert.match(page.name_problem("save tokens"), /内置/, "a lower-case English built-in name is refused");
+  assert.match(page.name_problem("省 token"), /内置/);
+  assert.equal(page.name_problem("MINE"), "", "an existing personal name in another case is an overwrite, not a clash");
 });

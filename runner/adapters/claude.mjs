@@ -207,8 +207,9 @@ export function claude_permissions(config, task, user_home = homedir()) {
   const protected_dirs = [...(task.skill_directories || []), ...claude_skill_directories(user_home), ...(task.attachment_directories || [])];
   const added = new Set([task.member_directory, task.draft_directory, task.knowledge_directory, ...protected_dirs, ...extras.map(item => item.path)].filter(Boolean));
   const mode = unrestricted_commands ? ['--permission-mode', project_access === 'full' ? 'bypassPermissions' : 'auto']
-    : ['--settings', command_hook_settings('--room-only')];
-  const commands = TASK_SUBCOMMANDS.flatMap(command => ['codiscuss', 'codiscuss.cmd'].flatMap(program =>
+    : ['--settings', COMMAND_HOOK_SETTINGS];
+  const subcommands = unrestricted_commands ? TASK_SUBCOMMANDS : [...TASK_SUBCOMMANDS, ...(task.extra_commands || [])];
+  const commands = subcommands.flatMap(command => ['codiscuss', 'codiscuss.cmd'].flatMap(program =>
     [`Bash(${program} ${command} *)`, `PowerShell(${program} ${command} *)`]));
   const writable = [task.draft_directory, task.knowledge_directory, ...writable_extras, project_access === 'write' && project].filter(Boolean);
   const project_skills = [project, ...writable_extras].filter(Boolean).flatMap(path => ['.agents', '.claude'].map(name => join(path, name, 'skills')));
@@ -217,59 +218,9 @@ export function claude_permissions(config, task, user_home = homedir()) {
     ...writable.map(directory => `Edit(${claude_rule_path(directory)}/**)`), ...edit_denial(task, [...protected_dirs, ...project_skills], read_only_project)];
 }
 
-/**
- * A task confined to the codiscuss subcommands (`task.tool_lockdown`): only Bash / PowerShell running those commands,
- * Read on the skills, the drafts and this member's own runtime folder, and Edit on the drafts. `--restricted` drops the
- * user's settings and confines the file tools to these working directories, and `dontAsk` refuses anything not listed.
- * `--permission-prompts none` refuses whatever would still ask: with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB set, Claude Code
- * 2.1.325 turns `dontAsk` back into `default`. The member's project, the room's other directories and the owner's own
- * allowed tools are ignored, except the directories of `task.lockdown_read_directories` (the protected level), which are
- * added for Read, Glob and Grep only. Measured on Claude Code 2.1.325, 2026-11-16 (.dev/plans/远程协作与多人房间/
- * VERIFY_浏览器验收.md, “收窄实测”).
- *
- * Claude Code 2.1.332 still runs its own read-only commands (`echo`, `whoami`, `hostname`, `date`, `netstat`,
- * `Write-Output`, `Get-Location`, `ls` / `cat` inside the working directories) whatever the allow list or mode says, so
- * every Bash / PowerShell call first passes our PreToolUse hook (claude_lockdown_hook.mjs), which lets through only one
- * plain codiscuss subcommand. `--safe-mode` would turn that hook off too, so it is left out and what it covered is turned
- * off one by one: CLAUDE.md and memory by environment (`claude_lockdown_env`), skills and agents by `--tools`, slash
- * commands and MCP by their own flags, the user's plugins and hooks by `--restricted` (measured 2026-11-27,
- * Ref_外部软件通信.md §2.11).
- */
-/** Install the shell guard, optionally ignoring command extensions reserved for external tasks. */
-function command_hook_settings(option = '') {
-  const node = process.execPath.replaceAll('\\', '/');
-  const hook = fileURLToPath(new URL('./claude_lockdown_hook.mjs', import.meta.url)).replaceAll('\\', '/');
-  const command = `"${node}" "${hook}"${option ? ` ${option}` : ''}`;
-  return JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash|PowerShell', hooks: [{ type: 'command', command }] }] } });
-}
-
-export function claude_lockdown(task) {
-  // The protected level (an external user in the room) also reads the room's project directories, never writes them.
-  const project = task.lockdown_read_directories || [];
-  const readable = [task.member_directory, task.draft_directory, ...(task.skill_directories || []), ...project].filter(Boolean);
-  const commands = [...TASK_SUBCOMMANDS, ...(task.lockdown_commands || [])].flatMap(command => [`Bash(codiscuss ${command} *)`, `PowerShell(codiscuss ${command} *)`]);
-  const tools = project.length ? 'Bash,PowerShell,Read,Write,Edit,Glob,Grep' : 'Bash,PowerShell,Read,Write,Edit';
-  return ['--restricted', '--settings', command_hook_settings(), '--tools', tools, '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
-    '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--disable-slash-commands', '--no-chrome', '--add-dir', ...readable,
-    '--allowedTools', ...commands, ...readable.map(directory => `Read(${claude_rule_path(directory)}/**)`),
-    `Edit(${claude_rule_path(task.draft_directory)}/**)`, '--disallowedTools', 'WebFetch', 'WebSearch'];
-}
-
-/**
- * The environment of a confined Claude process. `--restricted` ignores the user's settings, so their `env` (such as a
- * third-party provider's base URL) is passed in directly; the codiscuss CLI is told it runs confined and where its draft
- * files may be, and Claude is asked to keep its own credentials out of the commands it runs.
- */
-export function claude_lockdown_env(task, env = process.env, home = homedir()) {
-  let settings = {};
-  try { settings = JSON.parse(readFileSync(join(env.CLAUDE_CONFIG_DIR || join(home, '.claude'), 'settings.json'), 'utf8')).env || {}; }
-  catch { /* No readable user settings. */ }
-  const own = Object.fromEntries(Object.entries(settings).filter(([, value]) => typeof value === 'string'));
-  // Without --safe-mode (see claude_lockdown), CLAUDE.md and memory are turned off here.
-  return { ...own, CODISCUSS_TOOL_LOCKDOWN: '1', CODISCUSS_LOCKDOWN_DIRECTORY: task.draft_directory, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
-    CODISCUSS_LOCKDOWN_COMMANDS: JSON.stringify(task.lockdown_commands || []),
-    CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_ORG_MEMORY: '1' };
-}
+/** Install the shell guard that also checks Claude?s built-in read-only commands. */
+const COMMAND_HOOK_SETTINGS = JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash|PowerShell', hooks: [{ type: 'command',
+  command: `"${process.execPath.replaceAll('\\', '/')}" "${fileURLToPath(new URL('./claude_lockdown_hook.mjs', import.meta.url)).replaceAll('\\', '/')}"` }] }] } });
 
 /**
  * Skill folders (the shared skills and an enabled workflow) are read, never edited, and so are the room's project
@@ -1072,12 +1023,12 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
   // The prompt goes in as the first stdin message and stdin stays open, so an interjection can follow while the turn runs.
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', ...fork,
     ...(config.model ? ['--model', config.model] : []), ...(config.effort ? ['--effort', config.effort] : []),
-    ...(task.tool_lockdown ? claude_lockdown(task) : claude_permissions(config, task, user_home)), ...system];
+    ...claude_permissions(config, task, user_home), ...system];
   let child;
   try {
     child = spawn_process(config.executable, args, {
-      cwd: task.tool_lockdown ? task.draft_directory : launch_directory(config, task), windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...standalone_claude_env(), ...(task.tool_lockdown ? claude_lockdown_env(task) : {}), DISCUSS_ACCESS_FILE: task.access_path },
+      cwd: launch_directory(config, task), windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...standalone_claude_env(), CODISCUSS_EXTRA_COMMANDS: JSON.stringify(task.extra_commands || []), DISCUSS_ACCESS_FILE: task.access_path },
     });
   } catch (error) { throw not_sent(error); }
   tree_killable(child);

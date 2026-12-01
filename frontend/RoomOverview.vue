@@ -20,6 +20,7 @@ import { SpeedTierSwitch } from "./ModelEffortPicker.vue";
 import ExtraDirectoriesField from "./ExtraDirectoriesField.vue";
 import ProjectDirectoryField from "./ProjectDirectoryField.vue";
 import HostWorkflowSwitch from "./HostWorkflowSwitch.vue";
+import HostStrategySettings from "./HostStrategySettings.vue";
 import InviteDialog from "./InviteDialog.vue";
 import WorkflowControl from "./WorkflowControl.vue";
 import { active_workflow } from "./workflow-state.js";
@@ -54,6 +55,8 @@ const unregistered = awaiting_member;
 const CODEX_OPTIONS = [{ value: "codex_cli", label: "CLI" }, { value: "codex", label: "App" }];
 const ADAPTER_LABELS = { api: "API", codex: "App", antigravity: "App" };
 const room = computed(() => view.value.room);
+// A save on its way shows at once; the room's own value comes back once the website confirms it.
+const room_host_strategy = computed(() => view.value.host_strategy_pending?.[room.value?.id] ?? room.value?.host_strategy ?? "");
 const free = computed(() => !["active", "paused"].includes(room.value.session?.status));
 const saved = computed(() => view.value.launch.room_models?.room_id === room.value.id ? view.value.launch.room_models : null);
 // MOSS's three windows use this page too (#16882): the member card, project folders and storage as in any room, and
@@ -69,6 +72,16 @@ function access_choices(member) {
   if (!allowed) return options;
   const hint = room.value.system_kind === "steward_group" ? t("群窗口固定只读") : t("私信窗口只能只读或自动");
   return options.map((option) => allowed.includes(option.value) ? option : { ...option, disabled: true, hint });
+}
+/** Explain the active group software's read boundary, not just its read-only project tier. */
+function group_access_hint(member) {
+  if (room.value.system_kind !== "steward_group") return "";
+  const adapter = saved.value?.participants?.[member.name]?.adapter;
+  const profile = adapter_profile(adapter);
+  if (!profile?.access_levels?.includes("read")) return "";
+  return profile.capabilities?.confines_reads
+    ? t("这个软件在群里固定只读，读不到本机其他文件。")
+    : t("这个软件在群里固定只读，但仍能读到本机其他文件，程序拦不住；介意的话换一个软件。");
 }
 // 软件与模型 on MOSS's card opens the same dialog as its rail (#17383).
 const software_dialog = ref(false);
@@ -763,6 +776,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
               </div>
               <span v-else class="overview-muted" :title="files(member).hint">{{ files(member).text }}</span>
             </dd></div>
+            <div v-if="group_access_hint(member)" class="overview-group-note overview-muted">{{ group_access_hint(member) }}</div>
             <!-- The context at the card's end, always; it moves up beside the name only once it runs low (#15303). -->
             <div v-if="member_usage(view, member.name)?.context_used" class="overview-context"><dt>{{ t("上下文") }}</dt><dd><ContextMeter :usage="member_usage(view, member.name)" mode="full" /></dd></div>
             </template>
@@ -909,6 +923,8 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
       </dl>
       <dl v-else class="overview-settings">
         <div><dt>{{ t("主持人") }}</dt><dd>{{ room.host ? bridge.display_name(room.host) : t('未指定') }}</dd></div>
+        <div><dt>{{ t("主持策略") }}</dt><dd>
+          <HostStrategySettings :model-value="room_host_strategy" :disabled="!view.access?.can_manage || room.archived" @update:model-value="bridge.set_room_host_strategy?.($event)" /></dd></div>
         <div><dt>{{ t("智能调度") }}</dt><dd>
           <SchedulerSettings v-if="saved?.registered" room compact :free="free" :disabled="!view.access?.can_manage || room.archived" />
           <template v-else>{{ scheduler }}</template></dd></div>
@@ -1098,7 +1114,8 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .member-card-actions > div { display: flex; flex-wrap: wrap; gap: 2px; }
 .member-card-more { display: none; }
 .overview-address { display: flex; align-items: center; gap: 4px; min-width: 0; }
-/* Spans the whole facts row so a long directory path is not squeezed into the narrow 项目文件 column. */
+/* Spans the whole facts row so a long directory path or group read-boundary note is not squeezed into the narrow 项目文件 column. */
+.overview-group-note { grid-column: 1 / -1; margin-top: -8px; font-size: 12px; line-height: 1.45; }
 .overview-outside { grid-column: 1 / -1; display: flex; align-items: center; gap: 4px; min-width: 0; margin-top: -8px; color: var(--ui-warning, #d9a441); font-size: 12px; }
 .overview-outside > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .overview-outside > [class*="icon"] { flex-shrink: 0; width: 12px; height: 12px; }
@@ -1161,7 +1178,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
   .member-card-facts > .overview-files { flex-wrap: wrap; }
   .member-card-facts > .overview-files dd { flex: 1 1 auto; }
   .overview-switch button { padding: 0 8px; }
-  .overview-outside { margin-top: 0; }
+  .overview-group-note, .overview-outside { margin-top: 0; }
   .member-card-actions { flex-wrap: nowrap; align-items: center; gap: 4px; padding: 2px 6px; }
   .member-card-actions > div { flex-wrap: nowrap; }
   .member-card-tool { display: none; }

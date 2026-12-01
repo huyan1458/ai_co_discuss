@@ -1127,5 +1127,6 @@
   "这条派活还没有评价": "This dispatch has not been rated yet",
   "临时文件已过期": "This temporary file has expired",
   "已删除": "Deleted",
-  "已在回收站，请先还原": "This file is in the recycle bin. Restore it first."
+  "已在回收站，请先还原": "This file is in the recycle bin. Restore it first.",
+  "外部用户在场，保守档下无法按只读档运行，暂停接单：{reason}": "An external user is present; this member cannot run in read-only mode under conservative protection and is paused: {reason}"
 }

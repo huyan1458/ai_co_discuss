@@ -14,12 +14,13 @@
 import { object_quota_path, policy_path } from './attachment_policy.mjs';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { NO_DESKTOP_VARIABLE } from './adapters/profiles.mjs';
+import { t } from './i18n.mjs';
 
 const USERS_FILE = 'os-users.json';
 const USER_PREFIX = 'cd-';
@@ -35,7 +36,7 @@ const COMMAND_ROOT = join(SHARED_ROOT, 'bin');
 const CODEX_PACKAGE_FILE = 'codex-package.json';
 const PACKAGE_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 // What an account's instance runs from the shared copy of this program.
-const APP_PARTS = ['package.json', 'server.py', 'runner', 'gateway', 'backend', 'web', 'frontend/locales/en', '.agents', 'workflows'];
+const APP_PARTS = ['package.json', 'server.py', 'runner', 'gateway', 'backend', 'web', 'frontend/locales/en', '.agents', 'workflows', 'skills'];
 // Parts of a Python installation the website does not need; site-packages is most of its size.
 const PYTHON_SKIP = new Set(['site-packages', 'Doc', 'include', 'libs', 'tcl', 'share', 'Scripts', 'test', 'idlelib', 'tkinter', 'turtledemo', '__pycache__']);
 const JOB_ROOT = join(SHARED_ROOT, 'jobs');
@@ -48,6 +49,8 @@ const MACHINE_SECRET = 'machine:';
 const SECRET_ENTROPY = 'AI CoDiscuss hosted account';
 const DEFAULT_TIMEOUT_MS = 120_000;
 const ELEVATED_TIMEOUT_MS = 300_000;
+const JOB_OUTPUT_LIMIT = 2 * 1024 * 1024;
+const PIN_NEW_READ_ONLY = constants.O_RDONLY | constants.O_CREAT | constants.O_EXCL;
 
 /** Where the owner's own copies of the command-line programs are, and where the shared copy of each goes. */
 export function cli_sources(home = homedir(), env = process.env) {
@@ -302,16 +305,23 @@ function job_folder(user, { run = run_powershell } = {}) {
   mkdirSync(JOB_ROOT, { recursive: true });
   const folder = join(JOB_ROOT, `${user}-${randomBytes(6).toString('hex')}`);
   mkdirSync(folder);
-  const me = process.env.USERNAME || 'Administrator';
-  const sealed = spawnSync('icacls', [folder, '/inheritance:r', '/grant:r', `${me}:(OI)(CI)F`, `${user}:(OI)(CI)RX`, 'SYSTEM:(OI)(CI)F'], { windowsHide: true });
-  const out = join(folder, 'out');
-  mkdirSync(out);
-  const opened = spawnSync('icacls', [out, '/grant', `${user}:(OI)(CI)M`], { windowsHide: true });
-  if (sealed.status !== 0 || opened.status !== 0) {
-    rmSync(folder, { recursive: true, force: true });
-    throw new Error('作业目录的权限没有设置成功，已停止');
+  try {
+    const me = process.env.USERNAME || 'Administrator';
+    const sealed = spawnSync('icacls', [folder, '/inheritance:r', '/grant:r', `${me}:(OI)(CI)F`, `${user}:(OI)(CI)RX`, 'SYSTEM:(OI)(CI)F'], { windowsHide: true });
+    if (sealed.status !== 0) throw new Error('作业目录的权限没有设置成功，已停止');
+    const out = join(folder, 'out');
+    mkdirSync(out);
+    const opened = spawnSync('icacls', [out, '/grant', `${user}:(OI)(CI)M`], { windowsHide: true });
+    if (opened.status !== 0) throw new Error('作业目录的权限没有设置成功，已停止');
+    return folder;
+  } catch (error) {
+    clean_account_job(folder);
+    throw error;
   }
-  return folder;
+}
+
+function clean_account_job(folder) {
+  try { rmSync(folder, { recursive: true, force: true }); } catch { /* a process can hold it open until the next cleanup */ }
 }
 
 /**
@@ -327,10 +337,38 @@ export function run_as_user(data, account, script, { files = {}, folders = {}, v
   const record = read_os_users(data)[account];
   if (!record) throw new Error(`账号 ${account} 还没有 Windows 用户，请先隔离这个账号`);
   const folder = job_folder(record.user, { run });
-  for (const [name, text] of Object.entries(files)) writeFileSync(join(folder, name), text, 'utf8');
-  for (const [name, source] of Object.entries(folders)) cpSync(source, join(folder, name), { recursive: true });
-  const job = join(folder, 'job.ps1'), output = join(folder, 'out', 'output.txt');
-  writeFileSync(job, `\ufeff[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$Job = ${quote(folder)}\n$Out = ${quote(join(folder, 'out'))}\n${script}\n`, 'utf8');
+  return execute_account_job(folder, record, script, { files, folders, visible, wait, timeout, run });
+}
+
+/** Prepare and execute a job in its already secured directory, cleaning it unless a background job took it over. */
+export function execute_account_job(folder, record, script, { files = {}, folders = {}, visible = false, wait = true, timeout = DEFAULT_TIMEOUT_MS, run = run_powershell } = {}) {
+  const job = join(folder, 'job.ps1');
+  // The account cannot rename entries in the job root. The result gets a separate write grant, without delete access.
+  const output = wait ? join(folder, 'output.txt') : join(folder, 'out', 'output.txt');
+  let handed_off = false, fd;
+  try {
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(folder, name), text, 'utf8');
+    for (const [name, source] of Object.entries(folders)) cpSync(source, join(folder, name), { recursive: true });
+    writeFileSync(job, `\ufeff[Console]::OutputEncoding = [Text.Encoding]::UTF8\n$Job = ${quote(folder)}\n$Out = ${quote(join(folder, 'out'))}\n${script}\n`, 'utf8');
+    if (wait && !visible) {
+      // Out-File allows readers but not other writers. Create the file exclusively with a read-only handle.
+      fd = openSync(output, PIN_NEW_READ_ONLY);
+      const grant = spawnSync('icacls', [output, '/grant:r', `${record.user}:W`], { windowsHide: true });
+      if (grant.status !== 0) throw job_output_error('账号作业结果文件的权限设置失败');
+    }
+    const started = start_account_job(folder, record, { job, output, visible, wait, timeout, run });
+    if (!wait) {
+      handed_off = true;
+      return { folder, output, pid: Number(String(started).trim().split(/\s+/).pop()) || 0 };
+    }
+    return fd === undefined ? '' : read_output(output, fd).trim();
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    if (!handed_off) clean_account_job(folder);
+  }
+}
+
+function start_account_job(folder, record, { job, output, visible, wait, timeout, run }) {
   const command = visible ? `-NoProfile -ExecutionPolicy Bypass -NoExit -File ${quote(job)}`
     : `-NoProfile -ExecutionPolicy Bypass -Command & ${quote(job)} *> ${quote(output)}`;
   // Start-Process -Credential hands the new process this PowerShell's standard output and error, which are the pipes the
@@ -342,23 +380,51 @@ export function run_as_user(data, account, script, { files = {}, folders = {}, v
 $process = Start-Process ${POWERSHELL} -Credential $credential -LoadUserProfile -WorkingDirectory ${quote(folder)} -PassThru ${visible ? '' : '-WindowStyle Hidden'} ${detach} -ArgumentList ${quote(command)}
 ${wait ? `if (-not $process.WaitForExit(${timeout})) { $process.Kill(); throw '运行超时' }` : ''}
 $process.Id`;
-  try {
-    const started = run(start, { timeout: timeout + 10_000 });
-    // Not waiting: the started process's id comes back too (the last line the start printed).
-    if (!wait) return { folder, output, pid: Number(String(started).trim().split(/\s+/).pop()) || 0 };
-    return existsSync(output) ? read_output(output).trim() : '';
-  } finally {
-    // A program the script started may still hold the folder; the job's result does not depend on removing it.
-    if (wait) try { rmSync(folder, { recursive: true, force: true }); } catch { /* left for the next cleanup */ }
+  return run(start, { timeout: timeout + 10_000 });
+}
+
+function job_output_error(template) {
+  return Object.assign(new Error(t(template)), { error_text: { template, params: {} } });
+}
+
+function output_file(path) {
+  const parent = lstatSync(dirname(path));
+  if (!parent.isDirectory() || parent.isSymbolicLink()) throw job_output_error('账号作业结果路径无效');
+  const file = lstatSync(path, { bigint: true });
+  if (!file.isFile() || file.isSymbolicLink() || file.nlink !== 1n) {
+    throw job_output_error('账号作业结果路径无效');
   }
+  return file;
 }
 
 /**
  * What a job script printed. Windows PowerShell 5.1 writes `*>` redirections as UTF-16 with a byte-order mark; anything
  * else is read as UTF-8.
  */
-export function read_output(path) {
-  const bytes = readFileSync(path);
+export function read_output(path, pinned) {
+  const expected = output_file(path);
+  const fd = pinned ?? openSync(path, 'r');
+  try {
+    const file = fstatSync(fd, { bigint: true });
+    if (!file.isFile() || file.nlink !== 1n || file.dev !== expected.dev || file.ino !== expected.ino) {
+      throw job_output_error('账号作业结果路径无效');
+    }
+    if (file.size > BigInt(JOB_OUTPUT_LIMIT)) throw job_output_error('账号作业结果超过 2 MiB');
+    const buffer = Buffer.allocUnsafe(Number(file.size) + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const count = readSync(fd, buffer, length, buffer.length - length, length);
+      if (!count) break;
+      length += count;
+    }
+    if (length > JOB_OUTPUT_LIMIT || fstatSync(fd, { bigint: true }).size > BigInt(JOB_OUTPUT_LIMIT)) {
+      throw job_output_error('账号作业结果超过 2 MiB');
+    }
+    return decode_output(buffer.subarray(0, length));
+  } finally { if (pinned === undefined) closeSync(fd); }
+}
+
+function decode_output(bytes) {
   if (bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.subarray(2).toString('utf16le');
   return bytes.toString('utf8').replace(/^﻿/, '');
 }
@@ -523,6 +589,25 @@ function copy_over(source, target, filter) {
   catch (error) { return error.code === 'EBUSY' || error.code === 'EPERM' ? '部分文件正被运行中的实例使用，停止实例后再更新一次' : error.message; }
 }
 
+/** Replace the packaged skills tree, including removals, while keeping the old copy if the swap fails. */
+export function sync_shared_skills(source, target) {
+  const stage = mkdtempSync(join(dirname(target), '.shipped-skills-'));
+  const next = join(stage, 'next'), old = join(stage, 'previous');
+  let moved_old = false;
+  try {
+    const packaged = existsSync(source);
+    if (packaged) cpSync(source, next, { recursive: true });
+    if (existsSync(target)) { renameSync(target, old); moved_old = true; }
+    if (packaged) renameSync(next, target);
+    moved_old = false;
+  } catch (error) {
+    if (moved_old) { renameSync(old, target); moved_old = false; }
+    throw error;
+  } finally {
+    if (!moved_old) try { rmSync(stage, { recursive: true, force: true }); } catch { /* a service may still hold the old copy */ }
+  }
+}
+
 /**
  * Copy what an account's own Windows user needs to run to a folder every user can read: the owner's command-line
  * programs, this program (the owner's npm folder is inside the owner's profile, which other users cannot open) and the
@@ -545,7 +630,12 @@ export function install_shared_runtime(python_source = '', { run = run_powershel
     if (failed || legacy_failed) warnings.push(`${cli.label}：${failed || legacy_failed}`); else installed.push(cli.label);
   }
   mkdirSync(APP_ROOT, { recursive: true });
-  const app_failed = APP_PARTS.filter(part => existsSync(join(PACKAGE_ROOT, part))).map(part => copy_over(join(PACKAGE_ROOT, part), join(APP_ROOT, part))).find(Boolean);
+  let app_failed = APP_PARTS.filter(part => part !== 'skills' && existsSync(join(PACKAGE_ROOT, part)))
+    .map(part => copy_over(join(PACKAGE_ROOT, part), join(APP_ROOT, part))).find(Boolean);
+  if (!app_failed) {
+    try { sync_shared_skills(join(PACKAGE_ROOT, 'skills'), join(APP_ROOT, 'skills')); }
+    catch (error) { app_failed = error.message; }
+  }
   if (app_failed) warnings.push(`共议程序：${app_failed}`); else installed.push('共议程序');
   // The owner's npm command is inside the owner's profile, out of reach of an account's Windows user.
   mkdirSync(COMMAND_ROOT, { recursive: true });

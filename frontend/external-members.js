@@ -59,20 +59,19 @@ export const SCOPES = [{ value: true, label: t("只在房间里发言") }, { val
 export const WAKE_LABELS = Object.fromEntries(WAKES.map((item) => [item.value, item.label]));
 export const scope_label = (confined) => SCOPES.find((item) => item.value === (confined !== false)).label;
 
-// Why an adapter cannot be confined to the codiscuss subcommands (runner/adapters/profiles.mjs `lockdown_hint` and
-// `lockdown_support`), in the page language; text the adapter layer adds later shows as written until listed here.
+// Localize the reasons an adapter cannot be started in the managed read-only tier.
 const LOCKDOWN_REASONS = {
-  "沙箱只读档仍可读整个磁盘、运行任意只读命令，无法只放行 codiscuss 命令": t("沙箱只读档仍可读整个磁盘、运行任意只读命令，无法只放行 codiscuss 命令"),
+  "Windows 沙箱使用独立系统账号，无法读取当前账号加密保存的外部房间密钥": t("Windows 沙箱使用独立系统账号，无法读取当前账号加密保存的外部房间密钥"),
+  "当前运行环境未启用文件沙箱": t("当前运行环境未启用文件沙箱"),
   "权限由 App 决定，接入程序无法逐次收窄": t("权限由 App 决定，接入程序无法逐次收窄"),
-  "文件读取、网页读取与搜索工具是否全部受权限规则约束尚未核实，无法保证只放行 codiscuss 命令": t("文件读取、网页读取与搜索工具是否全部受权限规则约束尚未核实，无法保证只放行 codiscuss 命令"),
   "不支持的软件适配器": t("不支持的软件适配器"),
   "托管的已有会话沿用它自己的权限，无法收窄": t("托管的已有会话沿用它自己的权限，无法收窄"),
 };
 
-/** "" when this software can be confined to the codiscuss subcommands, else why not, in the page language. */
+/** "" when this software supports managed read-only runs, else why not, in the page language. */
 export function lockdown_problem(adapter, config = {}) {
   if (!adapter) return "";
-  const { supported, reason } = lockdown_support(adapter, config);
+  const { supported, reason } = lockdown_support(adapter, { dpapi_current_user: true, ...config });
   return supported ? "" : LOCKDOWN_REASONS[reason] || reason || t("不能收窄");
 }
 
@@ -257,11 +256,13 @@ let runner_templates = null;
 /** A runner `{ template, params }` (`error_text`, `reason_text`) in the page language, else `runner_text(fallback)`. */
 export function runner_message(localized, fallback = "") {
   if (!localized?.template) return runner_text(fallback);
+  if (Object.hasOwn(LOCKDOWN_REASONS, localized.template)) return LOCKDOWN_REASONS[localized.template];
   const source = locale === "zh-CN" ? localized.template : runner_english[localized.template] || localized.template;
   return source.replace(/\{(\w+)\}/g, (match, name) => (name in (localized.params || {}) ? runner_text(String(localized.params[name])) : match));
 }
 export function runner_text(text) {
   if (!text || locale === "zh-CN") return text || "";
+  if (Object.hasOwn(LOCKDOWN_REASONS, text)) return LOCKDOWN_REASONS[text];
   if (runner_english[text]) return runner_english[text];
   runner_templates ||= Object.entries(runner_english).filter(([source]) => /\{\w+\}/.test(source)).map(([source, english]) => {
     const names = [];

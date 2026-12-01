@@ -17,8 +17,6 @@ def validate_message_flags(room, payload, actor):
         raise ValueError(Text("请用两步发送向群发言，窗口回答无需 silent"))
     if not group:
         return
-    if actor == "用户" and "external" not in payload:
-        raise ValueError(Text("群窗口的外部消息须带 external 来源"))
     if actor != "用户" and "external" in payload:
         raise PermissionError(Text("只有本房间的控制凭据能提交外部消息"))
     if payload.get("proactive") is True or payload.get("steward_proactive") is True:

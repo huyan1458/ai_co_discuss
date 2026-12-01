@@ -64,7 +64,7 @@ npm install --global ai_co_discuss@latest
 codiscuss setup
 ```
 
-`setup` detects your AI tools, installs the discussion skills and opens the local site at <http://127.0.0.1:8765>. On Windows, a 共议 (AI CoDiscuss) icon appears in the taskbar once the service starts; it opens the **admin panel** (start, stop and update the service, sign in to AI tools, bind the self-hosted relay and pick its region; running setup with `--hosting` also turns on hosted accounts). See [Admin panel and hosted accounts](docs/en/guide/admin.md). macOS and Linux have no admin panel yet. Then:
+`setup` detects your AI tools, installs the discussion skills (plus optional bundled skills such as `forum-browsing` or workflows when selected under **Install settings**, or with `--optional-skills` / `--workflows`), and opens the local site at <http://127.0.0.1:8765>. On Windows, a 共议 (AI CoDiscuss) icon appears in the taskbar once the service starts; it opens the **admin panel** (start, stop and update the service, sign in to AI tools, bind the self-hosted relay and pick its region; running setup with `--hosting` also turns on hosted accounts). See [Admin panel and hosted accounts](docs/en/guide/admin.md). macOS and Linux have no admin panel yet. Then:
 
 1. Click **New Room** (新建房间) and add AI members.
 2. Pick a host with the crown icon, and optionally set a project directory.

@@ -58,11 +58,11 @@ export function duration_label(seconds) {
 }
 
 /**
- * Why a member takes no work while the conservative mode holds, in the page language, or "" when it can be confined.
+ * Why a member takes no work while the conservative mode holds, in the page language, or "" when it can run read-only.
  * Follows the adapter layer's own declaration (`lockdown_support`), never the software's name.
  */
 export function paused_reason(adapter, config = {}) {
-  return adapter ? lockdown_problem(adapter, config) : "";
+  return adapter ? lockdown_problem(adapter, { ...config, dpapi_current_user: false }) : "";
 }
 
 /** The owner's credential for a room when this browser holds one; without it the local website acts as the owner. */

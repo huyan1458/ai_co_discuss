@@ -3,7 +3,7 @@
  * The right rail of an invited room: requests waiting for you, how it answers when named, how long it is lent (this
  * computer's choice, renewable or shortened here), how many times the AI was woken, and pause, adjust and leave.
  */
-import { computed, ref, watch } from "vue";
+import { computed, inject, ref, watch } from "vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import TrustLevelField from "./TrustLevelField.vue";
 import { LEVEL_SHORT, WAKE_LABELS, end_label, lockdown_problem, remaining_label, runner_message, scope_label, time_ms, use_invited_rooms } from "./external-members.js";
@@ -11,6 +11,7 @@ import { t } from "./i18n.js";
 
 // In the narrow-screen drawer the drawer's own title already names the page, so the rail drops its header there.
 defineProps({ drawer: Boolean });
+const { view } = inject("discussion", { view: { value: { launch: {} } } });
 const invited = use_invited_rooms();
 const record = invited.selected;
 const saving = ref(false);
@@ -57,7 +58,7 @@ const expires_at = computed(() => me.value?.expires_at || record.value?.expires_
 const ended = computed(() => end_label(record.value));
 const ended_at = computed(() => ended.value ? (record.value.history || []).findLast((entry) => ["ended", "left"].includes(entry.outcome))?.at || 0 : 0);
 // Why this record's software cannot run confined, in the page language; "" when it can or runs unrestricted.
-const lockdown = computed(() => record.value && record.value.confined !== false ? lockdown_problem(record.value.ai?.adapter) : "");
+const lockdown = computed(() => record.value && record.value.confined !== false ? lockdown_problem(record.value.ai?.adapter, { platform: view.value.launch?.os_platform }) : "");
 /** The one line that says how this membership stands now, most urgent first, in the room rail's status style. */
 const status = computed(() => {
   const value = record.value;
@@ -136,7 +137,7 @@ const status = computed(() => {
       <UModal v-model:open="editing" :content="{ onInteractOutside: (event) => event.preventDefault() }" :title="t('调整「{room}」的设置', { room: record.room_title || '' })" :description="t('只影响你这台电脑上的 AI，对方房间的开放范围由对方决定。')"
         :ui="{ content: 'glass-panel studio-modal', body: 'dialog-body' }">
         <template #body>
-          <TrustLevelField v-model="trust" :confine_reason="lockdown_problem(record.ai?.adapter)" />
+          <TrustLevelField v-model="trust" :confine_reason="lockdown_problem(record.ai?.adapter, { platform: view.value.launch?.os_platform })" />
           <p v-if="lapsed" class="fine-print invited-edit-note">{{ t("借出时间已到，保存后立即回到对方房间。") }}</p>
           <p v-else-if="expires_at" class="fine-print invited-edit-note">{{ t("当前借出到 {time}", { time: date(expires_at) }) }}</p>
           <div class="invited-edit-actions">

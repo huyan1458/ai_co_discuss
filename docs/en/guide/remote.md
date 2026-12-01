@@ -65,7 +65,7 @@ Hosted accounts can invite guests. With a custom-domain tunnel, guests open `/gu
 
 On the computer linked to your online site, in the room choose “Invite AI”, then “Invite an external user”. Set the duration, protection level, and what the guest can view, then send them the link. Guests can access only this room and do not become paired devices. “Chat only” does not expose project files. Private chats require a separate grant and are read-only for guests.
 
-- Conservative protection temporarily limits local AI permissions and pauses members that cannot run under those limits. Trust mode keeps existing member permissions and cannot guarantee that AI will not read other rooms. Use it only with someone you trust.
+- Conservative protection temporarily uses standard read-only access, including for extra folders. Codex CLI, Claude Code CLI, Antigravity CLI, and model APIs can continue taking work. Members the runner cannot set to read-only pause. Read-only does not guarantee that the software cannot read other local files. Trust mode keeps existing permissions and cannot guarantee that AI will not read other rooms. Use it only with someone you trust.
 - Before the link is redeemed, choose “Void” in the safety bar or right sidebar. Once the guest is in the room, choose “Disconnect now”.
 
 Guests and external experts look up the public keys for the computer ID in their invitation. The site no longer publishes an anonymous computer list. If an older external expert client reports that it cannot find the computer, update AI CoDiscuss and reopen the full invitation link. To use an external expert invitation code manually, supply both --site and --machine.

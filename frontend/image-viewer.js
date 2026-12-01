@@ -163,8 +163,8 @@ const SWIPE_SIDEWAYS_RATIO = 1.5;
  * and the original takes its place once read. `cloud`, for a message's images:
  * `{ block(file), save(file), can_load?(file), load?(file), download?(file), notify?(level, msg) }`, where `block` says
  * why "转存到云盘" is greyed out for that image ("" when it is not) or null when there is no such button, and
- * `can_load`/`load`/`download` let a paired browser manually load and save a local image through the temporary cloud
- * route when the relay is slow.
+ * `can_load`/`load` let a remote browser switch to the temporary cloud route. `download` resolves the save URL from the
+ * displayed address and re-signs cloud links as downloads.
  */
 export function open_image_viewer(files, index, load_url, load_thumbnail = () => Promise.resolve(""), cloud = null) {
   const image = document.createElement("img");
@@ -172,7 +172,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
   source.append(image);
   image.src = EMPTY_IMAGE;
   // `shown_url` is the address on screen (a smaller copy for a moment), `loaded_url` the original, the one saved.
-  let closed = false, loaded_url = "", shown_url = "", loaded_via_cloud = false, current = index, reading = 0;
+  let closed = false, loaded_url = "", shown_url = "", current = index, reading = 0;
   let showing_thumbnail = false, pending_original = null, loading_via_cloud = false;
   const file_name = () => files[current].file_name || "";
   const title = () => files.length > 1 ? t('{name} · {index}/{total}', { name: file_name(), index: current + 1, total: files.length }) : file_name();
@@ -187,7 +187,8 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     button.addEventListener("click", () => go(step));
     return button;
   }) : [];
-  let idle_timer = 0, swipe = null, cloud_timer = 0;
+  let idle_timer = 0, swipe = null, cloud_timer = 0, hint_timer = 0, preload = null, auto_attempted = false;
+  let original_read = null, failed_image = false;
   // The button is there for every image or none, so stepping between images never moves the tools.
   const with_cloud = Boolean(cloud) && cloud.block(files[index]) !== null;
   /** Grey out the cloud button for an image it does not apply to, its tooltip saying why. */
@@ -245,51 +246,55 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     event.stopImmediatePropagation();
     go(event.key === "ArrowLeft" ? -1 : 1);
   };
-  function save_via_cloud(file) {
-    const name = file.file_name || "";
-    Promise.resolve(cloud.download(file)).then((url) => {
+  async function save_attachment(file, displayed_url) {
+    try {
+      const url = await cloud.download(file, displayed_url);
       if (!url) return;
       const link = document.createElement("a");
       link.href = url;
-      link.download = name;
+      link.download = file.file_name || "";
       link.rel = "noopener";
       link.click();
-    }).catch((error) => {
+    } catch (error) {
       cloud?.notify?.("error", error?.message || t("图片保存失败，请重试"));
-    });
+    }
   }
   /** Show full skeleton before any picture arrives, or a compact top bar over a thumbnail while the original loads. */
+  function clear_load_hint() {
+    clearTimeout(hint_timer);
+  }
+
+  function cancel_preload() {
+    if (!preload) return;
+    preload.onload = preload.onerror = null;
+    preload.src = "";
+    preload = null;
+  }
+
+  function hide_image() {
+    if (viewer.image) viewer.image.style.visibility = "hidden";
+  }
+
+  function finish_original(url, automatic) {
+    loaded_url = url;
+    pending_original = null;
+    showing_thumbnail = false;
+    if (viewer.image) viewer.image.style.visibility = "";
+    clear_load_hint();
+    render(null, cover);
+    if (automatic) cloud?.notify?.("info", t('“{name}”打开较慢，已通过云盘打开', { name: file_name() }));
+  }
+
   function render_loading(via_cloud) {
     if (closed) return;
-    const cloud_available = can_cloud_load(files[current]);
-    if (showing_thumbnail && !loaded_url) {
-      if (!cloud_available) { render(null, cover); return; }
-      render(h("div", { class: "viewer-original-bar", role: "status" }, [
-        h("span", via_cloud ? t("正在通过云盘加载原图…") : t("正在载入原图…")),
-        h("button", {
-          type: "button",
-          class: "viewer-cloud-load is-compact",
-          disabled: via_cloud,
-          onClick: () => load(true),
-        }, t("通过云盘加载")),
-      ]), cover);
-      return;
-    }
-    const loading_slot = cloud_available ? {
-      default: () => h("button", {
-        type: "button",
-        class: "viewer-cloud-load",
-        disabled: via_cloud,
-        onClick: () => load(true),
-      }, t("通过云盘加载")),
-    } : null;
-    render(h(PreviewLoading, { label: via_cloud ? t("正在通过云盘加载…") : t("正在载入图片…") }, loading_slot), cover);
+    const thumbnail_visible = showing_thumbnail && viewer.viewed && viewer.image?.style.visibility !== "hidden";
+    render(thumbnail_visible ? null : h(PreviewLoading, { label: via_cloud ? t("正在通过云盘打开…") : t("正在载入图片…") }), cover);
   }
   const viewer = new Viewer(image, { navbar: false, title: [1, title],
     toolbar: image_toolbar(() => ({
       url: loaded_url,
       name: file_name(),
-      ...(loaded_via_cloud && cloud?.download ? { save: () => save_via_cloud(files[current]) } : {}),
+      ...(loaded_url && cloud?.download ? { save: () => save_attachment(files[current], loaded_url) } : {}),
     }), with_cloud ? save_to_cloud : null),
     transition: false, toggleOnDblclick: true, ...IMAGE_ZOOM,
     shown() {
@@ -302,12 +307,9 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     },
     viewed() {
       if (pending_original && pending_original.read === reading && viewer.image?.src === pending_original.url) {
-        loaded_url = pending_original.url;
-        loaded_via_cloud = pending_original.via_cloud;
-        pending_original = null;
-        showing_thumbnail = false;
-        render(null, cover);
+        finish_original(pending_original.url, pending_original.automatic);
       } else if (showing_thumbnail && !loaded_url && shown_url && viewer.image?.src === shown_url) {
+        viewer.image.style.visibility = "";
         render_loading(loading_via_cloud);
       } else if (loaded_url && viewer.image?.src === loaded_url) {
         render(null, cover);
@@ -315,6 +317,9 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     },
     hidden() {
       closed = true;
+      clear_load_hint();
+      cancel_preload();
+      original_read?.abort();
       clearTimeout(idle_timer);
       clearInterval(cloud_timer);
       for (const type of pointer_events) window.removeEventListener(type, on_pointer, true);
@@ -327,10 +332,13 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     const next = current + step;
     if (closed || next < 0 || next >= files.length) return;
     current = next;
+    hide_image();
+    auto_attempted = false;
+    failed_image = false;
+    clear_load_hint();
     showing_thumbnail = false;
     pending_original = null;
     loaded_url = "";
-    loaded_via_cloud = false;
     shown_url = "";
     show_steps();
     show_cloud_state();
@@ -342,17 +350,21 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
   }
   function failed(error) {
     if (closed) return;
+    clear_load_hint();
+    cancel_preload();
+    original_read?.abort();
     reading++;
     pending_original = null;
     loaded_url = "";
     shown_url = "";
-    loaded_via_cloud = false;
     showing_thumbnail = false;
+    failed_image = true;
+    hide_image();
     const actions = [
       h("button", { type: "button", class: "viewer-retry", onClick: () => load(false) }, t('重新读取图片')),
     ];
     if (can_cloud_load(files[current])) {
-      actions.push(h("button", { type: "button", class: "viewer-cloud-load", onClick: () => load(true) }, t('通过云盘加载')));
+      actions.push(h("button", { type: "button", class: "viewer-cloud-load", onClick: () => load(true) }, t('通过云盘打开')));
     }
     render(h("div", { class: "viewer-failed" }, [
       h("p", error.message || t('图片读取失败')),
@@ -367,14 +379,55 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     viewer.update();
     viewer.view(0);
   }
-  async function load(via_cloud = false) {
+  function display_original(address, read, automatic) {
+    if (closed || read !== reading) return;
+    const on_error = () => { if (!closed && read === reading) failed(new Error(t('图片读取失败'))); };
+    if (showing_thumbnail && viewer.viewed && viewer.image) {
+      const target = viewer.image;
+      const on_load = () => { if (!closed && read === reading) finish_original(target.src, automatic); };
+      if (target.src === new URL(address, location.href).href && target.complete && target.naturalWidth > 0) { on_load(); return; }
+      target.addEventListener("load", on_load, { once: true });
+      target.addEventListener("error", on_error, { once: true });
+      image.src = target.src = address;
+      shown_url = target.src;
+      return;
+    }
+    image.src = address;
+    pending_original = { read, url: image.src, automatic };
+    show(address);
+    viewer.image?.addEventListener("error", on_error, { once: true });
+  }
+
+  function show_original(address, read, automatic) {
+    if (!showing_thumbnail || /^(blob|data):/i.test(address)) { display_original(address, read, automatic); return; }
+    const original = preload = new Image();
+    original.onload = () => {
+      if (preload !== original) return;
+      preload = null;
+      display_original(address, read, automatic);
+    };
+    original.onerror = () => { if (preload === original && read === reading) failed(new Error(t('图片读取失败'))); };
+    original.src = address;
+  }
+
+  async function load(via_cloud = false, automatic = false) {
     const read = ++reading, file = files[current];
+    clear_load_hint();
+    cancel_preload();
+    original_read?.abort();
+    original_read = via_cloud ? null : new AbortController();
     loaded_url = "";
-    loaded_via_cloud = false;
     pending_original = null;
     loading_via_cloud = via_cloud;
-    if (!via_cloud) showing_thumbnail = false;
+    if (!via_cloud || !viewer.viewed || viewer.image?.style.visibility === "hidden") showing_thumbnail = false;
     render_loading(via_cloud);
+    if (!via_cloud && !auto_attempted && can_cloud_load(file)) {
+      hint_timer = setTimeout(() => {
+        if (closed || read !== reading || loaded_url) return;
+        auto_attempted = true;
+        load(true, true);
+      }, cloud.hint_ms);
+    }
     const show_thumbnail = url => {
       if (url && !closed && read === reading && !loaded_url && !pending_original) {
         showing_thumbnail = true;
@@ -382,43 +435,16 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
       }
     };
     try {
-      const original = via_cloud ? cloud.load(file) : load_url(file);
-      if (!via_cloud) {
+      const original = via_cloud ? cloud.load(file) : load_url(file, { signal: original_read.signal });
+      if (!via_cloud && !failed_image) {
         const preview = load_thumbnail(file);
         if (typeof preview === "string") show_thumbnail(preview);
         else Promise.resolve(preview).then(show_thumbnail).catch(() => {});
       }
       const address = await original;
       if (closed || read !== reading) return;
-      // The original takes the smaller copy's place where it is, keeping any zoom or turn made meanwhile.
-      if (showing_thumbnail && viewer.image) {
-        const target = viewer.image;
-        const on_load = () => {
-          if (closed || read !== reading) return;
-          loaded_url = target.src;
-          loaded_via_cloud = via_cloud;
-          showing_thumbnail = false;
-          render(null, cover);
-        };
-        const on_error = () => {
-          if (closed || read !== reading) return;
-          failed(new Error(t('图片读取失败')));
-        };
-        const same = target.src === new URL(address, location.href).href;
-        if (same && target.complete && target.naturalWidth > 0) {
-          on_load();
-        } else {
-          target.addEventListener("load", on_load, { once: true });
-          target.addEventListener("error", on_error, { once: true });
-          image.src = target.src = address;
-          shown_url = target.src;
-        }
-      } else {
-        image.src = address;
-        pending_original = { read, url: image.src, via_cloud };
-        show(address);
-        viewer.image?.addEventListener("error", () => { if (!closed && read === reading) failed(new Error(t('图片读取失败'))); }, { once: true });
-      }
+      if (!via_cloud && cloud?.is_external?.(address)) clear_load_hint();
+      show_original(address, read, automatic);
       if (!via_cloud) {
         for (const neighbor of [files[current - 1], files[current + 1]]) {
           if (neighbor?.thumbnail_url) Promise.resolve(load_thumbnail({ ...neighbor, prefetch: true })).then(url => {

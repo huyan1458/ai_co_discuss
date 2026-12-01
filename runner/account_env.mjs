@@ -23,14 +23,14 @@
  *   site     bind the service home request.home to the online site request.site with the one-time child token
  *            request.setup_key, or remove that binding (request.unbind); the binding file is sealed for this user.
  */
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
-import { SKILLS, install_skills, install_workflows, remove_legacy_skills, shipped_workflows } from './discussion_skills.mjs';
+import { SKILLS, install_skills, install_workflows, optional_tree_hash, remove_legacy_skills, shipped_workflows } from './discussion_skills.mjs';
+import { atomic_json } from './files.mjs';
+import { t } from './i18n.mjs';
 import { workflow_directory } from './workflows.mjs';
-import { manage_attachment_cache } from './attachment_cache.mjs';
-import { local_settings } from './discussion_setup.mjs';
 
 const HOME = homedir();
 const SKILLS_DIR = join(HOME, '.agents', 'skills');
@@ -45,7 +45,9 @@ const PROMPT_BACKUPS = { [PROMPT]: 'account-prompt-backup.md', [PROMPT_LINKS[0]]
   [PROMPT_LINKS[1]]: 'account-prompt-backup-gemini.md' };
 const RECORD = 'skills-manifest.json';
 // Starts with a letter, digit or underscore: "." and ".." would name the folder above when joined and removed.
-const SKILL_NAME = /^\w[\w.-]{0,63}$/;
+const SKILL_NAME = /^(?!.*\.$)\w[\w.-]{0,63}$/;
+const core_skill = name => SKILLS.includes(name.toLowerCase());
+const skill_key = name => process.platform === 'win32' ? name.toLowerCase() : name;
 
 // ---- Layout ----
 
@@ -80,10 +82,10 @@ function list_for_agy() {
 }
 
 /** The administrator's prompt for every member of the account, from its service home; null while never set. */
-async function managed_prompt(home) {
+function managed_prompt(home) {
   if (!home) return null;
-  const { launch_settings } = await import('./discussion_launch.mjs');
-  const prompts = launch_settings(home).system_prompts || {};
+  const path = join(home, 'launch-settings.json');
+  const prompts = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).system_prompts || {} : {};
   return Object.hasOwn(prompts, 'managed') ? prompts.managed : null;
 }
 
@@ -111,7 +113,7 @@ async function migrate_prompt(home) {
     writeFileSync(join(home, PROMPT_BACKUPS[path]), `${text}\n`);
     first ||= text;
   }
-  if (first && await managed_prompt(home) === null) await save_managed(home, first);
+  if (first && managed_prompt(home) === null) await save_managed(home, first);
   for (const path of files) rmSync(path, { force: true });
 }
 
@@ -132,7 +134,7 @@ async function init(request) {
   list_for_agy();
   await migrate_prompt(request.home);
   // The default only where none was ever set: a prompt the administrator cleared stays cleared.
-  if (request.prompt && await managed_prompt(request.home) === null) await save_managed(request.home, request.prompt);
+  if (request.prompt && managed_prompt(request.home) === null) await save_managed(request.home, request.prompt);
   const results = install_skills(SKILLS_DIR, record);
   const missing = shipped_workflows().map(item => item.name).filter(name => !existsSync(workflow_directory(request.home, name)));
   const workflows = (missing.length ? install_workflows(request.home, missing) : []).map(({ name, status }) => ({ name, status }));
@@ -147,25 +149,144 @@ function describe(folder) {
   } catch { return ''; }
 }
 
-async function status(request) {
+function skill_manifest(home) {
+  const path = home && join(home, RECORD);
+  return path && existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
+}
+
+function installed_skill(name, manifest, { official_hashes = {}, library_hashes = {} }) {
+  const path = join(SKILLS_DIR, name), discussion = core_skill(name), key = skill_key(name);
+  const expected = Object.hasOwn(official_hashes, key) && official_hashes[key];
+  const recorded_library = manifest.library?.[SKILLS_DIR]?.includes(key);
+  const recorded_official = Object.hasOwn(manifest[SKILLS_DIR] || {}, key);
+  let hash;
+  if (expected || Object.hasOwn(library_hashes, key)) {
+    try { hash = optional_tree_hash(path); } catch { /* an unreadable copy cannot match */ }
+  }
+  const official = !discussion && !recorded_library && Boolean(expected && (recorded_official || hash === expected));
+  const library = !discussion && !official && Boolean(recorded_library || (hash && hash === library_hashes[key]));
+  return { name, discussion, official, library, outdated: official && hash !== expected, description: describe(path) };
+}
+
+function status(request) {
+  const manifest = skill_manifest(request.home);
   // Hidden folders (Codex keeps its own under .system) are not skills of this account.
   const skills = existsSync(SKILLS_DIR) ? readdirSync(SKILLS_DIR, { withFileTypes: true }).filter(entry => (entry.isDirectory() || entry.isSymbolicLink()) && !entry.name.startsWith('.'))
-    .map(entry => ({ name: entry.name, discussion: SKILLS.includes(entry.name), description: describe(join(SKILLS_DIR, entry.name)) })) : [];
-  return { skills, prompt: await managed_prompt(request.home) || '', layout: layout_status() };
+    .map(entry => installed_skill(entry.name, manifest, request)) : [];
+  return { skills, prompt: request.owner ? '' : managed_prompt(request.home) || '', layout: layout_status() };
+}
+
+function backup_skill(home, name, path) {
+  const root = join(home, 'backups', 'skills');
+  mkdirSync(root, { recursive: true });
+  const folder = mkdtempSync(join(root, `${name}-${Date.now()}-`));
+  try { cpSync(path, folder, { recursive: true }); }
+  catch (error) { clean_stage(folder); throw error; }
+}
+
+function clean_stage(folder) {
+  try { rmSync(folder, { recursive: true, force: true }); } catch { /* a locked staging folder can be cleaned later */ }
+}
+
+function skill_error(template, params) {
+  return Object.assign(new Error(t(template, params)), { error_text: { template, params } });
+}
+
+function skill_present(path, name) {
+  try {
+    if (!lstatSync(path).isDirectory()) throw skill_error('技能 {value1} 的路径不是普通目录', { value1: name });
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+function next_skill_record(manifest, name, source, hash) {
+  const key = skill_key(name);
+  const hashes = new Map(Object.entries(manifest[SKILLS_DIR] || {}));
+  const library = new Set(manifest.library?.[SKILLS_DIR]);
+  hashes.delete(key);
+  library.delete(key);
+  if (source === 'official') hashes.set(key, hash);
+  if (source === 'library') library.add(key);
+  return { ...manifest, [SKILLS_DIR]: Object.fromEntries(hashes), library: { ...manifest.library, [SKILLS_DIR]: [...library] } };
+}
+
+/** Stage and verify before swapping directories. Commit the manifest only after the swap. */
+function swap_skill(path, incoming, previous, commit) {
+  const stage = mkdtempSync(join(SKILLS_DIR, '.codiscuss-skill-'));
+  const next = join(stage, 'next'), old = join(stage, 'previous');
+  let moved_old = false, moved_new = false;
+  try {
+    if (incoming) {
+      cpSync(incoming.path, next, { recursive: true });
+      if (optional_tree_hash(next) !== incoming.hash) throw skill_error('技能暂存内容不一致');
+    }
+    if (previous) {
+      previous.backup?.();
+      renameSync(path, old);
+      moved_old = true;
+    }
+    if (incoming) { renameSync(next, path); moved_new = true; }
+    commit();
+  } catch (error) {
+    // If even rollback fails, keep the old directory intact for recovery.
+    let restored = false;
+    try {
+      if (moved_new) renameSync(path, next);
+      if (moved_old) renameSync(old, path);
+      restored = true;
+    } finally { if (restored) clean_stage(stage); }
+    throw error;
+  }
+  clean_stage(stage);
+}
+
+function install_account_skill(name, source, request, manifest) {
+  const path = join(SKILLS_DIR, name);
+  const hash = optional_tree_hash(source), present = skill_present(path, name);
+  const origin = request.sources?.[skill_key(name)] === 'official' ? 'official' : 'library';
+  const next = next_skill_record(manifest, name, origin, hash);
+  const commit = () => atomic_json(join(request.home, RECORD), next);
+  if (present && optional_tree_hash(path) === hash) commit();
+  else swap_skill(path, { path: source, hash }, present ? { backup: () => backup_skill(request.home, name, path) } : null, commit);
+  return next;
+}
+
+function remove_account_skill(name, request, manifest) {
+  const path = join(SKILLS_DIR, name);
+  const source = installed_skill(name, manifest, request);
+  const expected = request.library_hashes?.[skill_key(name)];
+  const changed = source.outdated || (source.library && (!expected || optional_tree_hash(path) !== expected));
+  const previous = changed ? { backup: () => backup_skill(request.home, name, path) } : {};
+  const next = next_skill_record(manifest, name);
+  swap_skill(path, null, previous, () => atomic_json(join(request.home, RECORD), next));
+  return next;
 }
 
 function skills(job, request) {
-  mkdirSync(SKILLS_DIR, { recursive: true });
   const incoming = join(job, 'skills'), installed = [], removed = [];
-  for (const name of existsSync(incoming) ? readdirSync(incoming) : []) {
-    if (!SKILL_NAME.test(name)) continue;
-    rmSync(join(SKILLS_DIR, name), { recursive: true, force: true });
-    cpSync(join(incoming, name), join(SKILLS_DIR, name), { recursive: true });
+  const names = existsSync(incoming) ? readdirSync(incoming) : [];
+  const removals = Array.isArray(request.remove) ? request.remove : [];
+  for (const name of [...names, ...removals]) {
+    if (typeof name !== 'string' || !SKILL_NAME.test(name)) throw skill_error('技能名无效');
+    if (core_skill(name)) throw skill_error('不能更改共议内置技能 {value1}', { value1: name });
+  }
+  let manifest = skill_manifest(request.home);
+  for (const name of removals) {
+    if (!skill_present(join(SKILLS_DIR, name), name)) continue;
+    const source = installed_skill(name, manifest, request);
+    if (request.owner && !source.official && !source.library) throw skill_error('不能移除管理员手动安装的技能 {value1}', { value1: name });
+  }
+  mkdirSync(SKILLS_DIR, { recursive: true });
+  for (const name of names) {
+    manifest = install_account_skill(name, join(incoming, name), request, manifest);
     installed.push(name);
   }
-  for (const name of Array.isArray(request.remove) ? request.remove : []) {
-    if (!SKILL_NAME.test(name) || !existsSync(join(SKILLS_DIR, name))) continue;
-    rmSync(join(SKILLS_DIR, name), { recursive: true, force: true });
+  for (const name of removals) {
+    if (!skill_present(join(SKILLS_DIR, name), name)) continue;
+    manifest = remove_account_skill(name, request, manifest);
     removed.push(name);
   }
   return { installed, removed };
@@ -191,16 +312,22 @@ async function direct(request) {
   return { machine: create_direct_link(request.home, request.site).id };
 }
 
+async function attachment_cache({ home, clear }) {
+  const { manage_attachment_cache } = await import('./attachment_cache.mjs');
+  const { local_settings } = await import('./discussion_setup.mjs');
+  return manage_attachment_cache(home, clear === true, local_settings(home).python);
+}
+
 async function main() {
   const [action, job] = process.argv.slice(2);
   const path = join(job, 'request.json');
   const request = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
   // The job folder is the owner's; the request goes when the owner removes it.
   try { rmSync(path, { force: true }); } catch { /* removed with the job folder */ }
-  const run = { init, status, skills: () => skills(job, request), prompt, site, direct,
-    'attachment-cache': ({ home, clear }) => manage_attachment_cache(home, clear === true, local_settings(home).python) }[action];
+  const run = { init, status, skills: () => skills(job, request), 'managed-skills': () => skills(job, request), prompt, site, direct,
+    'attachment-cache': attachment_cache }[action];
   if (!run) throw new Error(`未知操作：${action}`);
   process.stdout.write(`${JSON.stringify(await run(request))}\n`);
 }
 
-main().catch(error => { process.stdout.write(`${JSON.stringify({ error: error.message })}\n`); process.exitCode = 1; });
+main().catch(error => { process.stdout.write(`${JSON.stringify({ error: error.message, error_text: error.error_text })}\n`); process.exitCode = 1; });

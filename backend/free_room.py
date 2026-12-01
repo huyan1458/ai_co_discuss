@@ -1679,6 +1679,7 @@ def free_view(connection, room_id):
         WHERE room_id=? AND (status IN ('pending','delivering')
             OR id IN (SELECT id FROM member_requests WHERE room_id=? ORDER BY id DESC LIMIT ?))
         ORDER BY id DESC""", (room_id, room_id, RECENT_REQUESTS))]
+    tag_group_requests(connection, room_id, requests)
     chains = [dict(row) for row in connection.execute(
         "SELECT chain_id,reason FROM free_chains WHERE room_id=? ORDER BY chain_id DESC LIMIT 10", (room_id,))]
     max_rounds = chain_rounds(connection, room_id)
@@ -3302,6 +3303,9 @@ def after_free_message(connection, room_id, message_id, actor, payload):
             insert_request(connection, room_id, member_id, message_id, message_id, purpose, "user")
         return
     chain_id = answered_chain(connection, payload, actor)
+    if actor["role"] == "host":
+        connection.execute("""UPDATE free_host_checkins SET due_at=?+interval_seconds
+            WHERE room_id=? AND host_id=? AND due_at<=?""", (now, room_id, actor["id"], now))
     if actor["access"] == "manual":
         for request_id in payload.get("request_ids", []):
             connection.execute("UPDATE member_requests SET status='completed',answer_id=? WHERE id=?", (message_id, request_id))
@@ -3624,6 +3628,7 @@ def fire_host_checkin(connection, room_id):
         UNION SELECT 1 FROM free_sequences WHERE room_id=? AND status='running'""", (room_id, row["host_id"], room_id)).fetchone()
     chain_id = row["chain_id"]
     due_at = row["due_at"]
+    connection.execute("UPDATE free_host_checkins SET due_at=? WHERE room_id=?", (now + row["interval_seconds"], room_id))
     if not busy:
         if not out_of_rounds(connection, room_id, chain_id):
             if connection.execute("SELECT 1 FROM member_requests WHERE member_id=? AND status IN ('pending','delivering')", (row["host_id"],)).fetchone():
@@ -3638,7 +3643,6 @@ def fire_host_checkin(connection, room_id):
                                           (row["host_id"],)).fetchone()
         if not host_working:
             wake_host(connection, room_id, chain_id, Text("定时检查：房间里还有进行中的工作。读一下 room view 与各成员的执行进展，确认没有卡住、跑偏或失败未处理；没有需要处理的就直接结束本次执行，不发消息。"), f"checkin:{due_at}")
-    connection.execute("UPDATE free_host_checkins SET due_at=? WHERE room_id=?", (now + row["interval_seconds"], room_id))
 
 
 def inbox(connection, room_id, token):
@@ -4220,6 +4224,7 @@ def execution_detail(connection, row):
             request["origin"] = origin
     requests = [{**request, **review_request_context(connection, request), **sequence_request_context(connection, request), **handoff_outcome(connection, request),
                  **questions.request_context(connection, request), "texts": request_texts(connection, request["id"], request.get("session_request_id"))} for request in requests]
+    tag_group_requests(connection, row["room_id"], requests)
     detail = public_execution(row)
     detail["texts"] = execution_texts(connection, row["id"])
     quota = quota_failure(connection, row["id"])
@@ -5455,9 +5460,18 @@ def check_relay(connection, room_id, relay):
     return host
 
 
-def relay_execution_roots(connection, room_id, member_id, execution_id):
+def tag_group_requests(connection, room_id, requests):
+    """Expose group provenance on both room reads and execution claims."""
+    if requests and connection.execute("SELECT 1 FROM room_directory WHERE room_id=? AND system_kind='steward_group'",
+                                       (room_id,)).fetchone():
+        from .moss_delegation import tag_requests
+        tag_requests(connection, room_id, requests)
+
+
+def relay_execution_roots(connection, room_id, member_id, execution_id, *, request_ids=None):
     """Resolve each request through its question history, so an answer never starts a new owner root."""
-    return connection.execute("""WITH RECURSIVE
+    scope = "member_id=:member AND execution_id=:execution" if request_ids is None else "id IN (SELECT value FROM json_each(:requests))"
+    return connection.execute(f"""WITH RECURSIVE
         question_messages(question_id,message_id,host_reply) AS (
             SELECT q.id,m.value,m.key=2 OR (m.key=0 AND json_extract(NULLIF(q.answer,''),'$.action')='decided')
             FROM room_questions q
@@ -5490,12 +5504,13 @@ def relay_execution_roots(connection, room_id, member_id, execution_id):
         lineage(id,root,report) AS (
             SELECT id,COALESCE(NULLIF(chain_id,0),message_id),
                    purpose IN ('followup','keep_working') OR (purpose='notice' AND message_id!=chain_id)
-            FROM member_requests WHERE room_id=:room AND member_id=:member AND execution_id=:execution
+            FROM member_requests WHERE room_id=:room AND {scope}
             UNION
             SELECT l.id,q.root,l.report OR q.report FROM lineage l JOIN questions q
                 ON l.root=q.message_id AND q.root<l.root
         )
-        SELECT r.message_id,r.status,l.root,m.author,m.source,relay.chain,relay.origin,
+        SELECT r.id AS request_id,r.message_id,r.status,l.root,m.author,m.source,relay.chain,relay.origin,
+               r.purpose, EXISTS(SELECT 1 FROM question_messages qm WHERE qm.message_id=r.message_id) AS question_message,
                l.report OR EXISTS (SELECT 1 FROM question_messages qm WHERE qm.message_id=l.root) AS report,
                d.system_kind AS relay_kind,s.owner AS external_owner,t.template,
                EXISTS (SELECT 1 FROM message_withdrawals w WHERE w.message_id IN (l.root,r.message_id)) AS withdrawn
@@ -5507,7 +5522,7 @@ def relay_execution_roots(connection, room_id, member_id, execution_id):
         LEFT JOIN stored_texts t ON t.owner='message' AND t.owner_id=m.id AND t.field='trigger'
         WHERE NOT EXISTS (SELECT 1 FROM questions q WHERE l.root=q.message_id AND q.root<l.root)
         ORDER BY r.id,l.root DESC""",
-        {"room": room_id, "member": member_id, "execution": execution_id}).fetchall()
+        {"room": room_id, "member": member_id, "execution": execution_id, "requests": json.dumps(request_ids)}).fetchall()
 
 
 def relay_provenance(connection, room_id, member_id, execution_id, roots=None):

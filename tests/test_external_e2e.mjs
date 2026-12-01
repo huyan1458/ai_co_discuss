@@ -339,7 +339,7 @@ function fake_delivery(a, fake) {
   const deliver = async (profile, binding, task) => {
     tasks.push({ profile, task });
     const child = spawn(process.execPath, [fake.script], { windowsHide: true, stdio: 'ignore', env: { ...process.env, DISCUSS_SERVICE_HOME: a.home,
-      DISCUSS_ACCESS_FILE: task.access_path, CODISCUSS_LANG: 'zh-CN', ...(task.tool_lockdown ? { CODISCUSS_TOOL_LOCKDOWN: '1' } : {}) } });
+      DISCUSS_ACCESS_FILE: task.access_path, CODISCUSS_LANG: 'zh-CN' } });
     child.once('close', code => (code === 0 ? task.on_exit() : task.on_failure(new Error(`fake AI exited ${code}`))));
     return { session_id: '' };
   };
@@ -353,7 +353,7 @@ test('A chain: join by link; at the default level a request waits for A, and A r
   const record = await cli_join(a, b);
   assert.equal(record.wake, 'auto');
   await invited_command(a.home, 'invited-trust', { id: record.id, trust: 'default' });
-  assert.equal(record.lockdown, true);
+  assert.equal(record.confined, true);
   assert.equal(record.fingerprint_checked, true, 'the link\'s fingerprint was checked against B\'s keys');
   assert.equal(record.machine, b.link.id);
   const stored = readFileSync(join(a.home, 'external', 'invited.json'), 'utf8');
@@ -411,10 +411,10 @@ test('A chain: borrowed, A\'s fake AI reads B\'s file with codiscuss repo and an
   assert.equal(post.status, 0, post.stderr);
 
   const [{ task, profile }] = delivery.tasks;
-  assert.equal(task.tool_lockdown, true, 'a borrowed AI runs narrowed to codiscuss commands');
   assert.equal(profile.project_access, 'read');
   const access = JSON.parse(readFileSync(task.access_path, 'utf8'));
   assert.equal(access.transport, 'external');
+  assert.deepEqual(access.file_scope.read, [task.draft_directory]);
   assert.ok(!('token' in access), 'the AI never holds the member credential');
   assert.ok(!readdirSync(task.directory).some(name => /secret/i.test(name)));
 

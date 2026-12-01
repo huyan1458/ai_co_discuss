@@ -71,9 +71,12 @@ def room_statements(tables, room, maps, control_hash):
     """Room, directory and the importer's ownership; the room arrives unfiled."""
     messages, room_id = maps["messages"], room["id"]
     directory = (tables.get("room_directory") or [{}])[0]
-    statements = [("INSERT INTO rooms (id,title,goal,state_text,state_until,created_at) VALUES (?,?,?,?,?,?)",
+    # The owner's host strategy; older backups and share packs have none or a stripped one.
+    host_strategy = room.get("host_strategy")
+    host_strategy = host_strategy[:4000] if isinstance(host_strategy, str) else ""
+    statements = [("INSERT INTO rooms (id,title,goal,state_text,state_until,created_at,host_strategy) VALUES (?,?,?,?,?,?,?)",
                    (room_id, room["title"], remap_text(room["goal"], messages), remap_text(room.get("state_text"), messages),
-                    remap_until(room.get("state_until"), messages), room["created_at"])),
+                    remap_until(room.get("state_until"), messages), room["created_at"], host_strategy)),
                   ("UPDATE room_directory SET archived=? WHERE room_id=?", (int(bool(directory.get("archived"))), room_id)),
                   ("INSERT INTO room_modes (room_id,mode,control_hash) VALUES (?,'free',?)", (room_id, control_hash))]
     return statements

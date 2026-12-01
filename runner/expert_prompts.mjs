@@ -8,6 +8,35 @@ import { adapter_capabilities, adapter_profile } from './adapters/profiles.mjs';
 
 export const MAX_EXPERT_PROMPT = 4000;
 
+export const HOST_STRATEGY_HEADING = '本次房间主持策略（随房间生效，仅调节推进节奏与可选投入，替换本房间此前策略）：';
+export const HOST_STRATEGY_REVOKED = '本房间此前主持策略已撤销，恢复沿用全局做法。';
+export const BUILTIN_HOST_STRATEGIES = [
+  {
+    id: 'balanced',
+    label: '均衡',
+    summary: '按事情大小，主持人按全局提示词自行拿捏',
+    text: '',
+  },
+  {
+    id: 'fast',
+    label: '求快',
+    summary: '先拿到可用结果，单人一轮直出、常规免审',
+    text: '时间优先：轻量改动直接做完；需要外派时只派一位最快能胜任的成员一轮交付，同一需求不拆给多人并行。常规改动不另派独立审查，由执行者自检后直接交（触碰权限、数据、协议底线时仅做 1 名跨厂快审锁清单加最多 1 次定点复验）。做完即交付，不自行追加检查轮。',
+  },
+  {
+    id: 'deep',
+    label: '深入',
+    summary: '不赶时间一次做对，长考整包、双快审加终验',
+    text: '质量优先、不赶时间：正式功能先通读上下游调用链、测试与文档规范再动手；主刀选综合完成度最高、允许长考的模型整包一次做全，不切碎轮次。功能改动交两家不同厂商的快速审查模型并行首审并一次锁死必改清单（不用长考慢模型跑同步审查），仅高危破坏与回归派修且按增量最多复验 2 次封顶。涉及界面或跨端联动时，在静态审查清零后的最终签收阶段做一次真实浏览器或真机核验。',
+  },
+  {
+    id: 'frugal',
+    label: '省 Token',
+    summary: '严控开销，轻活自做、多步固定单人保缓存',
+    text: '省用优先：数步内无需重跑测试套件的轻量改动直接自做；多步编码与测试固定外派同一位高性价比可写成员复用会话一轮完成，不并行独立观点。只读目标文件与直接调用签名，不通读无关目录；常规改动只自检，不用高单价模型（触碰权限、数据、协议底线时仅做 1 名跨厂快审加最多 1 次定点复验）。',
+  },
+];
+
 // A software's must-know rules are fixed by the runner (its adapter profile's task_rules, API in its system prompt), so no preset is needed now.
 export const EXPERT_PROMPT_PRESETS = {};
 
@@ -144,17 +173,17 @@ export function refusal_retry_prompt(execution_id, refusals, attempt = 1) {
 
 /**
  * The task text for a member woken on this computer for a room on another computer (an external member): the project
- * lives over there and is read only through `repo`; a locked-down run (`lockdown`) may run only codiscuss subcommands and
- * write only in `draft_directory`. `access_file` is the run's external access file. `directories` are what the other
+ * lives over there and is read only through `repo`. `access_file` is the run's external access file when not passed by environment. `directories` are what the other
  * side opens now (`[{root, name}]`), empty when it opens no project (only discussion).
  */
-export function external_task_text({ name, messages, requests = [], cli, access_file, task_path, lockdown, draft_directory, directories = [] }) {
-  const access = ` --access-file ${access_file}`;
+export function external_task_text({ name, messages, requests = [], cli, access_file, task_path, confined, draft_directory, directories = [] }) {
+  const quoted = access_file && /[\s\\]/.test(access_file) ? `"${access_file}"` : access_file;
+  const access = quoted ? ` --access-file ${quoted}` : '';
   const opened = directories.map(item => `${item.root} ${item.name}`).join('、');
   const reading = directories.length
     ? `项目在对方电脑上，本机没有它的文件；对方开放的目录（序号 名称）：${opened}。用 ${cli} repo ls 目录 --root 序号${access}、${cli} repo read 文件 --root 序号${access}、${cli} repo grep 关键词 --root 序号${access} 只读查看；读不到的（范围外、敏感文件、配额用尽）如实说明，不猜测内容。`
     : '对方这次只请你参与讨论，没有开放项目文件，不要用 repo 读取；需要看代码时在回答里说明。';
-  const limits = lockdown ? `本次只能运行 ${cli} 子命令，只能在 ${draft_directory} 写草稿，不能读写其他本机文件或联网。` : '';
+  const limits = confined ? `本次以普通只读档运行，草稿写入 ${draft_directory}。其他本机权限与联网能力以所用软件的只读档为准。` : '';
   const instructions = `你作为外部成员参加另一台电脑上的房间，只读对方开放的项目，不修改任何文件。命令只用 subcommands 列出的 ${cli} 子命令。${limits}${reading}`;
   const prompt = `${wake_opening(requests, name)}（来自另一台电脑上的房间），对应消息 ${messages}。${instructions}`
     + `用 ${cli} message view 消息编号${access} 看原文，${cli} room view${access} 看房间概况。`

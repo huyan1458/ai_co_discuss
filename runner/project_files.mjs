@@ -269,19 +269,10 @@ export function read_project_folders(cwd, folders) {
   return answers;
 }
 
-// An HTML page with the files it refers to inlined stays within this size; references past it are left as they are.
-export const PAGE_MAX_BYTES = 8 * 1024 * 1024;
-// The largest HTML file shown in full; a self-contained page (images inlined) is often far past PAGE_MAX_BYTES itself,
-// and then nothing it refers to is inlined (2026-11-26: a 38 MB catalogue page only showed its first 128 KB as text).
+// A self-contained page can be larger than the ordinary text preview's first 128 KiB.
 export const PAGE_FILE_MAX_BYTES = 64 * 1024 * 1024;
-// Media types of the files a page may refer to; others are left as they are.
-const PAGE_TYPES = {
-  css: 'text/css', js: 'text/javascript', mjs: 'text/javascript', json: 'application/json', txt: 'text/plain', csv: 'text/csv',
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', svg: 'image/svg+xml',
-  ico: 'image/x-icon', bmp: 'image/bmp', woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf',
-  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4', mp4: 'video/mp4', webm: 'video/webm',
-};
-// Script and style bodies are kept apart so only real tags are rewritten; comments are left alone.
+const MARKDOWN_MAX_BYTES = 8 * 1024 * 1024;
+// Script and style bodies are scanned separately from HTML tags. Comments are ignored.
 const PAGE_PARTS = /(<script(?=\s|>)(?:"[^"]*"|'[^']*'|[^"'>])*>)([\s\S]*?)(<\/script\s*>)|(<style(?=\s|>)(?:"[^"]*"|'[^']*'|[^"'>])*>)([\s\S]*?)(<\/style\s*>)|(<!--[\s\S]*?-->)|(<[a-zA-Z](?:"[^"]*"|'[^']*'|[^"'>])*>)/gi;
 const TAG_ATTRIBUTE = /(\s+)([^\s/"'<=>]+)(?:(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gi;
 const CSS_URL = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
@@ -300,136 +291,104 @@ function page_reference(base, reference) {
   return posix.normalize(path.startsWith('/') ? path.slice(1) : posix.join(base, path));
 }
 
-/** A referenced project file as a data URL (a style sheet with its own references inlined), or null when it is left as written. */
-function page_resource(path, state, depth) {
-  if (path === null) return null;
-  if (state.inlined.has(path)) return state.inlined.get(path);
-  const type = PAGE_TYPES[posix.extname(path).slice(1).toLowerCase()];
-  if (!type) return null;
-  let bytes;
-  try {
-    if (path.startsWith('..')) throw new Error('outside');
-    const target = project_path(state.root, path);
-    if (!statSync(target).isFile()) throw new Error('not a file');
-    bytes = readFileSync(target);
-  } catch { state.missing.add(path); return null; }
-  if (type === 'text/css' && depth < 4) bytes = Buffer.from(page_css(bytes.toString('utf8'), posix.dirname(path), path => page_resource(path, state, depth + 1)));
-  const url = `data:${type};base64,${bytes.toString('base64')}`;
-  if (url.length > state.budget) { state.skipped.add(path); return null; }
-  state.budget -= url.length;
-  state.inlined.set(path, url);
-  return url;
-}
-
-/** Inline the files a style sheet refers to; `base` is the folder its relative URLs start from. */
-function page_css(css, base, resource) {
-  return css.replace(CSS_IMPORT, (whole, quote, reference) => {
-    const url = resource(page_reference(base, reference));
-    return url ? `@import url(${url})` : whole;
-  }).replace(CSS_URL, (whole, quote, reference) => {
-    const url = resource(page_reference(base, reference));
-    return url ? `url(${url})` : whole;
-  });
+/** Test style declarations without rewriting the document or resolving resources on disk. */
+function style_refers_to_file(css) {
+  return [CSS_IMPORT, CSS_URL].some(pattern => [...css.matchAll(pattern)].some(match => page_reference('.', match[2]) !== null));
 }
 
 /** Inspect the URLs in a srcset without treating commas inside data URLs as candidate separators. */
-function page_srcset(value, base, resource) {
+function srcset_refers_to_file(value) {
   let rest = value;
   while (rest) {
     const [, url, next] = /^[\s,]*(\S+)([\s\S]*)$/.exec(rest) || [];
-    if (!url) return;
-    resource(page_reference(base, url.replace(/,+$/, '')));
+    if (!url) break;
+    if (page_reference('.', url.replace(/,+$/, '')) !== null) return true;
     rest = url.endsWith(',') ? next : next.slice((next.indexOf(',') + 1) || next.length);
   }
+  return false;
 }
 
-/** Inline the files one tag refers to: `src`/`poster` of any tag, `href` of style sheets and icons, URLs in `style`. */
-function page_tag(tag, base, resource, classify) {
+function tag_refers_to_file(tag) {
   const name = /^<([a-zA-Z][\w-]*)/.exec(tag)[1].toLowerCase();
-  const rel = name === 'link' ? [...tag.matchAll(TAG_ATTRIBUTE)].find(match => match[2].toLowerCase() === 'rel') : null;
-  const linked = (rel?.[4] ?? rel?.[5] ?? rel?.[6] ?? '').toLowerCase().split(/\s+/)
-    .some(kind => ['stylesheet', 'icon'].includes(kind) || (classify && ['modulepreload', 'preload', 'manifest'].includes(kind)));
-  return tag.replace(TAG_ATTRIBUTE, (whole, space, attribute, equals, double, single, bare) => {
-    const value = double ?? single ?? bare;
-    const key = attribute.toLowerCase();
-    if (value === undefined) return whole;
-    if (key === 'srcset' && classify) page_srcset(value, base, resource);
-    if (key === 'style') {
-      const css = page_css(value, base, resource);
-      return css === value ? whole : `${space}${attribute}${equals}"${css.replace(/"/g, '&quot;')}"`;
-    }
-    if (classify && (name === 'use' || name === 'image') && (key === 'href' || key === 'xlink:href')) {
-      resource(page_reference(base, value));
-      return whole;
-    }
-    if (key !== 'src' && key !== 'poster' && (key !== 'href' || !linked)) return whole;
-    const url = resource(page_reference(base, value), name === 'iframe' && key === 'src');
-    return url ? `${space}${attribute}${equals}"${url}"` : whole;
+  const attributes = [...tag.matchAll(TAG_ATTRIBUTE)].map(match => [match[2].toLowerCase(), match[4] ?? match[5] ?? match[6]]);
+  const linked = name === 'link' && (attributes.find(([key]) => key === 'rel')?.[1] || '').toLowerCase()
+    .split(/\s+/).some(kind => ['stylesheet', 'icon', 'modulepreload', 'preload', 'manifest'].includes(kind));
+  return attributes.some(([key, value]) => {
+    if (value === undefined) return false;
+    if (key === 'srcset') return srcset_refers_to_file(value);
+    if (key === 'style') return style_refers_to_file(value);
+    if (key === 'src' || key === 'poster' || (key === 'href' && linked) || (name === 'object' && key === 'data')
+      || ((name === 'use' || name === 'image') && (key === 'href' || key === 'xlink:href'))) return page_reference('.', value) !== null;
+    return false;
   });
 }
 
-function rewrite_page(html, base, resource, classify = false) {
-  return html.replace(PAGE_PARTS, (whole, script_open, script_body, script_close, style_open, style_body, style_close, comment, tag) => {
-    if (script_open) {
-      if (classify) {
-        const script = script_body.replace(SCRIPT_COMMENTS, token => (token[0] === '/' ? ' ' : token));
-        for (const match of script.matchAll(SCRIPT_IMPORT)) {
-          if (match[2]) resource(page_reference(base, match[2]));
-        }
-      }
-      return page_tag(script_open, base, resource, classify) + script_body + script_close;
-    }
-    if (style_open) return style_open + page_css(style_body, base, resource) + style_close;
-    return comment ?? page_tag(tag, base, resource, classify);
-  });
+function classify_project_html(html) {
+  for (const [, script, body, , style, css, , , tag] of html.matchAll(PAGE_PARTS)) {
+    if (script && (tag_refers_to_file(script) || [...body.replace(SCRIPT_COMMENTS, token => token[0] === '/' ? ' ' : token)
+      .matchAll(SCRIPT_IMPORT)].some(match => match[2]))) return 'multi';
+    if ((style && style_refers_to_file(css)) || (tag && tag_refers_to_file(tag))) return 'multi';
+  }
+  return 'single';
 }
 
-/** Classify a local HTML file without reading its dependencies. Large or unreadable pages are treated as multi-file. */
+/** Classify a local HTML file without reading dependencies, or return null when the entry cannot be inspected. */
 export function project_html_kind(file) {
   try {
-    if (statSync(file).size > PAGE_FILE_MAX_BYTES) return 'multi';
-    let kind = 'single';
-    rewrite_page(readFileSync(file, 'utf8'), '.', path => {
-      if (path !== null) kind = 'multi';
-      return null;
-    }, true);
-    return kind;
-  } catch { return 'multi'; }
+    if (statSync(file).size > PAGE_FILE_MAX_BYTES) return null;
+    return classify_project_html(readFileSync(file, 'utf8'));
+  } catch { return null; }
 }
 
-/**
- * One HTML file of a project with the style sheets, scripts, images, fonts and media it refers to by relative path
- * inlined as data URLs, so it shows in full where only its text can be sent (another device, through the relay).
- * Only files inside the project directory are read; references that are missing, outside it or past the size limit
- * are listed. Relative HTML iframes are replaced with a blank document instead of requesting the host website.
- * Resources a script asks for while running are not included.
- */
-export function bundle_project_page(cwd, path) {
-  const root = project_root(cwd);
-  const target = project_path(root, path);
+function page_version(info) { return `${info.mtimeMs}:${info.size}:${info.ctimeMs}`; }
+
+/** Send the original bytes of self-contained HTML only. The first part classifies the entry; continuations use its version. */
+export function read_project_page(cwd, path, { offset = 0, limit = Infinity, version = '' } = {}) {
+  const target = project_path(project_root(cwd), path);
   if (!/\.html?$/i.test(target)) throw new Error('只能打开 HTML 文件');
-  const info = statSync(target);
-  if (!info.isFile()) throw new Error('只能预览普通文件');
-  if (info.size > PAGE_FILE_MAX_BYTES) throw new Error('HTML 文件超过 64 MiB，无法完整显示');
-  const normalized = path.replaceAll('\\', '/').split('/').filter(part => part && part !== '.').join('/');
-  const base = posix.dirname(normalized);
-  const state = { root, budget: Math.max(0, PAGE_MAX_BYTES - info.size), inlined: new Map(), missing: new Set(), skipped: new Set() };
-  const html = rewrite_page(readFileSync(target, 'utf8'), base, (reference, iframe) => {
-    if (iframe && reference !== null && /\.html?$/i.test(reference)) {
-      state.skipped.add(reference);
-      return 'about:blank';
+  if (!statSync(target).isFile()) throw new Error('只能预览普通文件');
+  const fd = openSync(target, 'r');
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error('只能预览普通文件');
+    const current = page_version(info);
+    const continuing = offset > 0 && Boolean(version);
+    if (continuing && current !== version) throw new Error('页面在读取时发生了变化，请重试');
+    const normalized = path.replaceAll('\\', '/').split('/').filter(part => part && part !== '.').join('/');
+    const page = { path: normalized, modified_at: info.mtime.toISOString() };
+    if (info.size > PAGE_FILE_MAX_BYTES) throw new Error('HTML 文件超过 64 MiB，无法完整显示，请在电脑本机打开');
+    if (!continuing && classify_project_html(readFileSync(fd, 'utf8')) === 'multi') {
+      return { ...page, html_kind: 'multi', multi_file: true, bytes: Buffer.alloc(0), version: '', total: 0, offset: 0 };
     }
-    return page_resource(reference, state, 0);
-  });
-  const bytes = Buffer.from(html, 'utf8');
-  return { path: normalized, bytes, version: createHash('sha256').update(bytes).digest('hex').slice(0, 16), modified_at: info.mtime.toISOString(),
-    missing: [...state.missing], skipped: [...state.skipped] };
+    const bytes = Buffer.alloc(Math.max(0, Math.min(limit, info.size - offset)));
+    const count = readSync(fd, bytes, 0, bytes.length, offset);
+    if (count !== bytes.length || page_version(fstatSync(fd)) !== current) throw new Error('页面在读取时发生了变化，请重试');
+    return { ...page, html_kind: 'single', bytes, version: current, total: info.size, offset };
+  } finally { closeSync(fd); }
 }
 
 // Images a Markdown file shows: inline `![alt](path "title")`, `![alt](<path with spaces>)` and reference definitions `[id]: path`.
 const MARKDOWN_IMAGE = /!\[[^\]]*\]\(\s*(?:<([^>]+)>|([^)\s]+))/g;
 const MARKDOWN_DEFINITION = /^ {0,3}\[[^\]]+\]:\s*(?:<([^>]+)>|(\S+))/gm;
-const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'bmp', 'ico'];
+const MARKDOWN_IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'bmp', 'ico']);
+
+function add_markdown_image(path, state) {
+  if (path === null || state.inlined.has(path)) return;
+  const ext = posix.extname(path).slice(1).toLowerCase();
+  if (!MARKDOWN_IMAGE_EXTENSIONS.has(ext)) return;
+  try {
+    const file = project_path(state.root, path);
+    const info = statSync(file);
+    if (!info.isFile()) throw new Error('not a file');
+    const prefix = `data:${MEDIA_TYPES[ext]};base64,`;
+    const length = prefix.length + 4 * Math.ceil(info.size / 3);
+    if (length > state.budget) { state.skipped.add(path); return; }
+    const url = prefix + readFileSync(file).toString('base64');
+    if (url.length > state.budget) { state.skipped.add(path); return; }
+    state.budget -= url.length;
+    state.inlined.set(path, url);
+  } catch { state.missing.add(path); }
+}
 
 /**
  * The project images one Markdown file refers to by relative path, as `{project path: data URL}` (JSON bytes, sent
@@ -443,15 +402,15 @@ export function bundle_project_markdown(cwd, path) {
   if (!/\.(md|markdown)$/i.test(target)) throw new Error('只能打开 Markdown 文件');
   const info = statSync(target);
   if (!info.isFile()) throw new Error('只能预览普通文件');
-  if (info.size > PAGE_MAX_BYTES) throw new Error('Markdown 文件超过 8 MiB，图片不载入');
+  if (info.size > MARKDOWN_MAX_BYTES) throw new Error('Markdown 文件超过 8 MiB，图片不载入');
   const normalized = path.replaceAll('\\', '/').split('/').filter(part => part && part !== '.').join('/');
   const base = posix.dirname(normalized);
-  const state = { root, budget: PAGE_MAX_BYTES, inlined: new Map(), missing: new Set(), skipped: new Set() };
+  const state = { root, budget: MARKDOWN_MAX_BYTES, inlined: new Map(), missing: new Set(), skipped: new Set() };
   const text = readFileSync(target, 'utf8');
   for (const match of [...text.matchAll(MARKDOWN_IMAGE), ...text.matchAll(MARKDOWN_DEFINITION)]) {
     const reference = page_reference(base, match[1] ?? match[2]);
     // A definition may name a link rather than an image; only image files are read.
-    if (reference !== null && IMAGE_EXTENSIONS.includes(posix.extname(reference).slice(1).toLowerCase())) page_resource(reference, state, 0);
+    add_markdown_image(reference, state);
   }
   const bytes = Buffer.from(JSON.stringify(Object.fromEntries(state.inlined)), 'utf8');
   return { path: normalized, bytes, version: createHash('sha256').update(bytes).digest('hex').slice(0, 16), modified_at: info.mtime.toISOString(),

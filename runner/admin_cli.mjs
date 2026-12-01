@@ -25,7 +25,7 @@ import { relay_health_text } from './relay_health_text.mjs';
 import { stop_tunnel } from './hosting_tunnel.mjs';
 import { launcher_path } from './launcher.mjs';
 import { running_elevated } from './os_users.mjs';
-import { t } from './i18n.mjs';
+import { resolve_locale, t } from './i18n.mjs';
 
 const STATE_FILE = 'admin-panel.json';
 const OWNER = 'owner';
@@ -110,7 +110,8 @@ API 密钥、技能、工作流、系统提示词（目标同上）
   + t('  account add <名> --project-data-root <目录>   将新账号的项目、工作区和成员草稿放在指定目录') + '\n'
   + t('  account migrate-data <名> --project-data-root <目录>   停止实例并迁移项目数据') + '\n'
   + t('  account migration-backups <名>   查看各迁移备份的位置与字节数') + '\n'
-  + t('  account release-backup <名> <迁移编号> <目录类别> --confirm   停止实例并释放指定备份') + '\n';
+  + t('  account release-backup <名> <迁移编号> <目录类别> --confirm   停止实例并释放指定备份') + '\n'
+  + t('  skill official  查看官方随包技能；skill install <目标> <名>... [--source official|library]  安装或更新，同名时需指定来源') + '\n';
 
 /** A client of the running panel: enters with the owner key and keeps the session for the requests that follow. */
 export async function panel_client(data) {
@@ -249,8 +250,9 @@ function folder_files(folder) {
   return files;
 }
 
-async function skill_command(call, [action, who, ...names]) {
+async function skill_command(call, [action, who, ...names], source) {
   if (action === 'library') return call('skill-library');
+  if (action === 'official') return call(`official-skills?lang=${resolve_locale()}`);
   if (action === 'import') {
     const path = need(who, t('文件夹或 .zip'));
     const body = statSync(path).isDirectory() ? { name: basename(path), files: folder_files(path) } : { zip: readFileSync(path).toString('base64') };
@@ -258,8 +260,14 @@ async function skill_command(call, [action, who, ...names]) {
   }
   if (action === 'delete') return call(`skill-library/${need(who, t('名'))}/remove`, {});
   const base = is_owner(need(who, t('目标'))) ? 'owner/env' : `accounts/${who}/env`;
-  if (action === 'list') return (await call(base)).skills;
-  if (action === 'install' || action === 'remove') return call(`${base}/skills`, { [action]: names });
+  if (action === 'list') return (await call(base)).skills.map(skill => ({
+    ...skill, source_label: skill.discussion ? t('共议内置') : skill.official ? t('官方随包')
+      : skill.library ? t('技能库') : is_owner(who) ? t('手动安装') : t('账号自行安装'),
+  }));
+  if (action === 'install' || action === 'remove') {
+    need(names[0], t('名'));
+    return call(`${base}/skills`, action === 'install' ? { install: names, source } : { remove: names });
+  }
   throw new Error(HELP);
 }
 
@@ -533,10 +541,11 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     'quota-mib': { type: 'string' }, 'threshold-mib': { type: 'string' },
     days: { type: 'string' }, purge: { type: 'boolean' }, folder: { type: 'boolean' },
     set: { type: 'string', multiple: true }, 'base-url': { type: 'string' }, key: { type: 'string' }, file: { type: 'string' }, group: { type: 'string' },
-    full: { type: 'boolean' }, config: { type: 'string' }, site: { type: 'string' },
+    full: { type: 'boolean' }, config: { type: 'string' }, site: { type: 'string' }, source: { type: 'string' },
   } });
   const [command, ...rest] = positionals;
   if (!command || values.help || command === 'help') return print(HELP);
+  if (values.source !== undefined && !(command === 'skill' && rest[0] === 'install')) throw new Error(HELP);
   const cloud_action = command === 'storage' && rest[0] === 'object' ? rest[1] : null;
   if (values.purge && cloud_action !== 'delete' || values.folder && cloud_action !== 'restore') throw new Error(HELP);
   const data = data_home(values.data);
@@ -634,7 +643,7 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     login: () => login_command(call, rest, values),
     logout: () => call(`logins/${is_owner(need(rest[0], t('目标'))) ? '_' : rest[0]}/${need(rest[1], t('程序'))}/logout`, {}),
     key: () => key_command(call, rest, values),
-    skill: () => skill_command(call, rest),
+    skill: () => skill_command(call, rest, values.source),
     workflow: () => workflow_command(call, rest),
     prompt: () => prompt_command(call, rest, values),
   };

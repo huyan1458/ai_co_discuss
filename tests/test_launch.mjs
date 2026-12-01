@@ -21,10 +21,10 @@ import { room_templates_command } from '../runner/room_templates.mjs';
 // Saves that replace a saved workflow on purpose; a save naming the version it edited is tested on its own.
 const REPLACE = { overwrite: true };
 import { API_PROVIDERS, save_api_key } from '../runner/discussion_api.mjs';
-import { read_project_files } from '../runner/project_files.mjs';
+import { PAGE_FILE_MAX_BYTES, project_html_kind, read_project_files } from '../runner/project_files.mjs';
 import { api, DiscussionStore, load_config } from '../runner/discussion_runner.mjs';
 import { ATTACHMENT_MAX_BYTES, create_cache_lease, download_cached_attachment } from '../runner/attachment_cache.mjs';
-import { FreeRoomRunner, free_task_files, request_attachments, user_request_texts } from '../runner/free_runner.mjs';
+import { FreeRoomRunner, free_task_files, request_attachments, stat_delivered_files, user_request_texts } from '../runner/free_runner.mjs';
 import { DiscussionService, read_registry } from '../runner/discussion_service.mjs';
 import { host_permissions } from '../runner/host_permissions.mjs';
 import { save_site_connection } from '../runner/discussion_local.mjs';
@@ -880,7 +880,7 @@ test('paired large videos wait for explicit load and large downloads use signed 
     section('function relay_whole_file_limit(', '\n}') + '\n}' +
     '({ attachment_markup, requested_attachment_url, attachment_range_reader })', {
     state, SHARE: false, RELAY_CACHE_LIMIT: 200 * mib, OBJECT_MAX_BYTES: 2048 * mib,
-    relay_files: new Map(), files_by_blob: () => true, customElements: { get() {} },
+    relay_files: new Map(), files_by_blob: () => true, opened_on_this_computer: () => false, customElements: { get() {} },
     escape_html: String, t: String, attachment_size: String, attachment_preview_attributes: () => '',
     attachment_download_attributes: () => '', attachment_data_attributes: () => '', attachment_actions: () => '',
     relay_file_url: async path => { calls.push(['relay', path]); return 'blob:relay'; },
@@ -919,6 +919,326 @@ test('paired large videos wait for explicit load and large downloads use signed 
   await assert.rejects(requested_attachment_url({ ...file, size: 2049 * mib }, '/content'), /本地网页下载/);
 });
 
+test('hosted attachments prefer cloud for large files and keep small files on HTTP unless requested', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  const mib = 1024 * 1024, calls = [];
+  const state = { remote_rooms: false, entry_account: 'hosted', object_threshold_mib: 20, object_storage: true };
+  let fail = false;
+  const { attachment_url, attachment_download_link, can_cloud_load_attachment, attachment_relay_fallback, attachment_preview_download_url } = runInNewContext(
+    section('function attachment_download_link(', 'function attachment_download_attributes(') +
+    section('async function attachment_url(', 'async function relay_room_range(') +
+    '({ attachment_url, attachment_download_link, can_cloud_load_attachment, attachment_relay_fallback, attachment_preview_download_url })', {
+      state, SHARE: false, OBJECT_MAX_BYTES: 2048 * mib, opened_on_this_computer: () => false,
+      files_by_blob: () => state.remote_rooms, location: { origin: 'https://hosted.example' }, URL, t: String,
+      request_json: async (route, body, access_token) => {
+        assert.equal(access_token, false, 'outbound requests use the browser session, not a remembered room credential');
+        calls.push(route);
+        if (fail) throw new Error('cloud unavailable');
+        return body ? { status: 'completed', cloud_file: { id: 'temp' } } : { url: 'https://storage.example/signed' };
+      },
+    });
+  const small = { id: 'clip', room_id: 'room', file_name: 'clip.mp4', size: mib };
+  const large = { ...small, size: 30 * mib };
+  const path = '/api/rooms/room/attachments/clip/content';
+  const signed = 'https://storage.example/signed';
+  assert.equal(await attachment_url(small), path);
+  assert.equal(attachment_download_link(small)['data-relay-href'], path);
+  assert.equal(attachment_download_link(small)['data-attachment-id'], small.id, 'direct media links retain cloud action metadata');
+  assert.equal(calls.length, 0);
+  assert.equal(can_cloud_load_attachment(small), true);
+  assert.equal(await attachment_url(small, { via_cloud: true }), signed);
+  assert.equal(attachment_download_link(large)['data-relay-href'], path, 'plain clicks are intercepted for large downloads');
+  assert.equal(await attachment_url(large, { download: true }), signed);
+  assert.equal(calls.at(-1), '/api/rooms/room/cloud-files/temp/content?link=1&download=1');
+  const preview_url = await attachment_url(large);
+  assert.equal(preview_url, signed);
+  assert.equal(calls.at(-1), '/api/rooms/room/cloud-files/temp/content?link=1&download=0');
+  assert.equal(await attachment_preview_download_url(large, preview_url), signed);
+  assert.equal(calls.at(-1), '/api/rooms/room/cloud-files/temp/content?link=1&download=1');
+  const before_local_save = calls.length;
+  assert.equal(attachment_preview_download_url(large, 'blob:cached'), 'blob:cached');
+  assert.equal(attachment_preview_download_url(large, 'https://hosted.example/content'), 'https://hosted.example/content');
+  assert.equal(calls.length, before_local_save);
+  assert.equal(await attachment_relay_fallback(large, signed)(), path);
+  fail = true;
+  await assert.rejects(attachment_preview_download_url(large, preview_url), /cloud unavailable/);
+  assert.equal(await attachment_url(large), path);
+  assert.equal(await attachment_url(large, { download: true }), path + '?download=1');
+  state.object_storage = false;
+  assert.equal(await attachment_url(large), path);
+
+  fail = false;
+  state.object_storage = true;
+  state.entry_account = '';
+  state.admin = { logged_in: false };
+  const before_owner = calls.length;
+  assert.equal(can_cloud_load_attachment(small), false);
+  assert.equal(attachment_download_link(large)['data-relay-href'], undefined);
+  assert.equal(await attachment_url(large), path);
+  assert.equal(await attachment_url(large, { download: true }), path + '?download=1');
+  await assert.rejects(attachment_url(small, { via_cloud: true }), /需要管理员登录/);
+  assert.equal(calls.length, before_owner, 'only a room credential cannot start an outbound cloud copy');
+
+  state.admin.logged_in = true;
+  assert.equal(can_cloud_load_attachment(small), true);
+  assert.equal(await attachment_url(large), signed);
+});
+
+test('requested inline media waits for metadata and ignores the original after switching', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const script = source.slice(source.indexOf('function open_requested_attachment_media('), source.indexOf('function attachment_link_file('));
+  const events = new Map(), notices = [];
+  let release_original, timer, original_signal;
+  const open = runInNewContext(script + 'open_requested_attachment_media', {
+    CLOUD_LOAD_HINT_MS: 5000, AbortController, t: String, can_cloud_load_attachment: () => true, attachment_url_is_external: url => url.startsWith('https:'),
+    setTimeout: (fn, delay) => { assert.equal(delay, 5000); timer = fn; return fn; }, clearTimeout: () => { timer = null; },
+    open_attachment_url: (_file, { signal }) => { original_signal = signal; return new Promise(resolve => { release_original = resolve; }); },
+    attachment_url: async () => 'https://cloud.example/media',
+    notify: (...args) => notices.push(args),
+  });
+  const media = { isConnected: true, addEventListener: (event, fn) => events.set(event, fn), removeEventListener: event => events.delete(event), load() {} };
+  const button = { dataset: {} };
+  open(media, { dataset: {} }, button, { file_name: 'video.mp4' });
+  assert.equal(notices.length, 0);
+  timer();
+  assert.equal(original_signal.aborted, true);
+  await new Promise(resolve => setImmediate(resolve));
+  release_original('/original');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(media.src, 'https://cloud.example/media');
+  assert.equal(notices.length, 0);
+  events.get('loadedmetadata')();
+  assert.equal(notices.length, 1);
+  assert.equal(button.disabled, false);
+});
+
+test('slow downloads automatically switch once, only below 60%, with a bounded hosted path', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const script = source.slice(source.indexOf('const CLOUD_LOAD_HINT_MS'), source.indexOf('function download_relay_file('));
+  const notices = [], saved = [];
+  const state = { remote_rooms: true };
+  let read, progress, signal, timer, signs = 0, fetches = 0, sign_failure = false;
+  const download = runInNewContext(script + 'download_attachment_link', {
+    state, can_cloud_load_attachment: () => true, t: text => text, AbortController, Blob, Response,
+    RELAY_URGENT_PARTS: 2, relay_whole_file_limit: () => 200 * 1024 * 1024, relay_files: new Map(),
+    setTimeout: (fn, ms) => { if (ms === 5000) timer = fn; return fn; },
+    clearTimeout: fn => { if (fn === timer) timer = null; },
+    notify: (_kind, message) => notices.push(message),
+    relay_room_bytes: (_path, options) => {
+      ({ on_progress: progress, signal } = options);
+      return new Promise(resolve => { read = resolve; });
+    },
+    fetch: async (_path, options) => {
+      fetches++;
+      return new Promise((resolve, reject) => {
+        signal = options.signal;
+        signal.addEventListener('abort', () => reject(signal.reason));
+        read = () => resolve(new Response('hosted'));
+      });
+    },
+    attachment_url: async (_file, { via_cloud, download }) => {
+      assert.equal(via_cloud && download, true);
+      signs++;
+      if (sign_failure) throw new Error('cannot sign');
+      return 'https://storage.example/download';
+    },
+    URL: { createObjectURL: () => 'blob:original' },
+    document: { createElement: () => ({ click() { saved.push(this.href); } }) },
+  });
+  const file = { file_name: 'notes.txt', size: 1024 };
+  let pending = download(file, '/original');
+  read(new Blob());
+  await pending;
+  assert.equal(timer, null);
+
+  pending = download(file, '/original');
+  progress(0.60);
+  timer();
+  assert.equal(signal.aborted, false);
+  read(new Blob());
+  await pending;
+
+  pending = download(file, '/original');
+  progress(0.59);
+  timer();
+  assert.equal(signal.aborted, true);
+  read(new Blob()); // A late original must never trigger save.
+  await pending;
+  assert.deepEqual(saved, ['blob:original', 'blob:original', 'https://storage.example/download']);
+  assert.equal(notices.length, 1);
+  assert.equal(signs, 1);
+
+  state.remote_rooms = false;
+  pending = download(file, '/original');
+  timer();
+  await pending;
+  assert.equal(signal.aborted, true);
+  assert.equal(signs, 2);
+  await download({ ...file, size: 65 * 1024 * 1024 }, '/original');
+  assert.equal(signs, 3);
+  assert.equal(fetches, 1, 'a large hosted download never buffers the original');
+  sign_failure = true;
+  await download({ ...file, size: 65 * 1024 * 1024 }, '/original');
+  assert.equal(saved.at(-1), '/original?download=1');
+  assert.equal(fetches, 1);
+});
+
+test('a slow upload aborts the original and reserves a new object submission only below 60%', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+  let timer, progress, original, signal, serial = 0, failure_stage, reserve_error;
+  const requests = [], notices = [];
+  const upload = runInNewContext(section('function bind_draft_upload(', '// The largest file') +
+    section('async function upload_object_draft(', '/**\n * Post the file') +
+    section('const CLOUD_LOAD_HINT_MS', '/** Read hosted downloads') + 'upload_draft', {
+    prepare_draft_file: async () => {}, goes_to_object_storage: () => false, can_open_local: () => false,
+    can_use_attachment_cloud: () => true, OBJECT_MAX_BYTES: 2 ** 31, UPLOAD_PERCENT_BEFORE_SAVED: 99,
+    URLSearchParams, AbortController, localStorage: { getItem: () => 'room-owner' },
+    setTimeout: (fn, ms) => { assert.equal(ms, 5000); timer = fn; return fn; },
+    clearTimeout: fn => { if (fn === timer) timer = null; },
+    report_upload_percent: (item, value) => { item.upload_percent = value; },
+    post_room_file: (_path, _file, _token, on_progress, options) => {
+      progress = on_progress;
+      signal = options.signal;
+      return new Promise((resolve, reject) => {
+        original = () => resolve({ attachment: { id: 'direct', content_type: 'text/plain' } });
+        signal.addEventListener('abort', () => reject(signal.reason));
+      });
+    },
+    new_submission_id: () => 'new-' + ++serial, state: {}, t: text => text,
+    send_to_object_storage: async () => {
+      if (failure_stage === 'transfer') throw new Error('bucket offline');
+    }, notify: (_level, message) => notices.push(message),
+    request_json: async (path, payload, token) => {
+      requests.push({ path, payload, token });
+      if (path.endsWith('/object') && reserve_error) throw reserve_error;
+      if (path.endsWith('/complete') && failure_stage === 'complete') throw new Error('complete lost');
+      return { attachment: { id: 'object' }, upload: {} };
+    },
+  });
+  const draft = () => ({ id: 'before', file: { name: 'tiny.txt', size: 7 } });
+  const quick = draft();
+  let pending = upload('room', '用户', quick);
+  await new Promise(resolve => setImmediate(resolve));
+  original();
+  await pending;
+  assert.equal(timer, null);
+  assert.equal(quick.uploaded, 'direct');
+
+  const almost = draft();
+  pending = upload('room', '用户', almost);
+  await new Promise(resolve => setImmediate(resolve));
+  progress(0.60);
+  timer();
+  assert.equal(signal.aborted, false);
+  original();
+  await pending;
+  assert.equal(almost.uploaded, 'direct');
+
+  const slow = draft();
+  pending = upload('room', '用户', slow);
+  await new Promise(resolve => setImmediate(resolve));
+  progress(0.59);
+  timer();
+  await pending;
+  assert.equal(signal.aborted, true);
+  assert.equal(slow.uploaded, 'object');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].payload.via_cloud, true);
+  assert.equal(requests[0].payload.submission_id, 'new-1');
+  assert.equal(slow.upload_submission, 'before');
+  assert.equal(requests[0].token, false);
+  assert.equal(requests[1].token, false);
+  assert.equal(notices.length, 1);
+
+  const removed = draft();
+  pending = upload('room', '用户', removed);
+  await new Promise(resolve => setImmediate(resolve));
+  removed.removed = true;
+  timer();
+  assert.equal(signal.aborted, false);
+  removed.upload_request.abort();
+  await pending;
+  assert.equal(requests.length, 2);
+
+  const rejected = draft();
+  reserve_error = Object.assign(new Error('quota full'), { status: 409 });
+  pending = upload('room', '用户', rejected);
+  await new Promise(resolve => setImmediate(resolve));
+  timer();
+  assert.equal(rejected.auto_cloud_attempted, true);
+  await assert.rejects(pending, /quota full/);
+  assert.equal(rejected.use_object_upload, false);
+  assert.equal(rejected.upload_submission, 'before');
+  reserve_error = null;
+  const before_retry = requests.length;
+  pending = upload('room', '用户', rejected);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(timer, null, 'the same file does not start the fallback timer again');
+  original();
+  await pending;
+  assert.equal(rejected.uploaded, 'direct');
+  assert.equal(requests.length, before_retry);
+
+  for (const stage of ['network', 'reserved', 'transfer', 'complete']) {
+    const interrupted = draft();
+    failure_stage = stage;
+    if (stage === 'network') reserve_error = new TypeError('reserve response lost');
+    if (stage === 'reserved') reserve_error = Object.assign(new Error('signing unavailable'), {
+      status: 503, code: 'object_reserved', attachment_id: 'object',
+    });
+    pending = upload('room', '用户', interrupted);
+    await new Promise(resolve => setImmediate(resolve));
+    timer();
+    await assert.rejects(pending);
+    assert.equal(interrupted.use_object_upload, true);
+    assert.equal(interrupted.upload_submission, 'before');
+    const submission = interrupted.cloud_upload_submission;
+    if (stage !== 'network') assert.equal(interrupted.pending_object, 'object');
+    reserve_error = failure_stage = null;
+    const before_resume = requests.length;
+    await upload('room', '用户', interrupted);
+    assert.equal(requests[before_resume].payload.submission_id, submission);
+    assert.equal(requests[before_resume].payload.via_cloud, true);
+    assert.equal(interrupted.uploaded, 'object');
+  }
+});
+
+
+test('paired attachment opens abort part reads and cache only a completed live read', async () => {
+  const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
+  const start = source.indexOf('async function open_attachment_url('), end = source.indexOf('const temporary_attachment_copies', start);
+  const cache = new Map();
+  let settle, read_signal, reads = 0;
+  const open = runInNewContext(source.slice(start, end) + 'open_attachment_url', {
+    can_cloud_open_attachment: () => true, files_by_blob: () => true, SHARE: false, relay_whole_file_limit: () => 200,
+    relay_files: cache, attachment_cache_scope: () => 'pc', removed_attachment_path: () => false,
+    lookup_cached_attachment: async () => null, RELAY_URGENT_PARTS: 2, t: String,
+    relay_room_bytes: (_path, { signal }) => {
+      reads++;
+      read_signal = signal;
+      return new Promise(resolve => { settle = resolve; });
+    },
+    URL: { createObjectURL: () => 'blob:finished' },
+  });
+  const file = { room_id: 'room', id: 'file', size: 100 };
+  let control = new AbortController(), pending = open(file, { signal: control.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(read_signal, control.signal);
+  control.abort();
+  settle(new Blob());
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(cache.size, 0);
+  control = new AbortController();
+  pending = open(file, { signal: control.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  settle(new Blob());
+  assert.equal(await pending, 'blob:finished');
+  assert.equal(await open(file, { signal: control.signal }), 'blob:finished');
+  assert.equal(reads, 2);
+});
+
 test('paired previews recover from blocked cloud fetches without relaying oversized files', async () => {
   const app = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
   const preview = readFileSync(join(ROOT, 'frontend', 'file-preview.js'), 'utf8');
@@ -929,7 +1249,7 @@ test('paired previews recover from blocked cloud fetches without relaying oversi
   const { read_preview_bytes, attachment_relay_fallback } = runInNewContext(
     main + limiter + '\n' + reader + '({ read_preview_bytes, attachment_relay_fallback })', {
     state: { remote_rooms: true, object_threshold_mib: 20 }, SHARE: false, RELAY_CACHE_LIMIT: 200 * mib,
-    location: { origin: 'https://paired.example' }, URL, t: String, files_by_blob: () => true,
+    location: { origin: 'https://paired.example' }, URL, t: String, files_by_blob: () => true, opened_on_this_computer: () => false,
     relay_file_url: async path => { calls.push(path); return 'blob:relay'; },
     fetch: async url => {
       calls.push(url);
@@ -954,13 +1274,14 @@ test('paired small attachments stay on relay by default and allow manual tempora
   const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
   const calls = [], mib = 1024 * 1024;
   const state = { remote_rooms: true, object_threshold_mib: 20, object_storage: true };
+  let on_computer = false;
   const { attachment_url, can_cloud_load_attachment } = runInNewContext(
     section('async function attachment_url(', 'async function relay_room_range(') +
     section('function relay_whole_file_limit(', '\n}') + '\n}' +
     '({ attachment_url, can_cloud_load_attachment })', {
     state, SHARE: false, RELAY_CACHE_LIMIT: 200 * mib, OBJECT_MAX_BYTES: 2048 * mib,
     CLOUD_COPY_POLL_MS: 1, CLOUD_COPY_POLL_LIMIT_MS: 5000,
-    files_by_blob: () => true, t: String, server_text: (_, fallback) => fallback,
+    files_by_blob: () => state.remote_rooms, opened_on_this_computer: () => on_computer, t: String, server_text: (_, fallback) => fallback,
     relay_file_url: async path => { calls.push(['relay', path]); return 'blob:relay'; },
     request_json: async (path, body) => {
       calls.push([path, body !== undefined]);
@@ -969,7 +1290,7 @@ test('paired small attachments stay on relay by default and allow manual tempora
   });
   const small = { id: 'shot', room_id: 'room', file_name: 'shot.png', content_type: 'image/png', size: mib };
   assert.equal(can_cloud_load_attachment(small), true);
-  assert.equal(can_cloud_load_attachment({ ...small, size: 25 * mib }), false, 'large attachments already use cloud automatically');
+  assert.equal(can_cloud_load_attachment({ ...small, size: 25 * mib }), true, 'temporary cloud also accepts large attachments within its limit');
   assert.equal(can_cloud_load_attachment({ ...small, storage: 'object' }), false);
   assert.equal(can_cloud_load_attachment({ ...small, size: 0 }), false);
   assert.equal(await attachment_url(small), 'blob:relay', 'default load does not consume cloud transfer');
@@ -987,6 +1308,7 @@ test('paired small attachments stay on relay by default and allow manual tempora
   await assert.rejects(attachment_url(small, { via_cloud: true }), /对象存储未配置/);
   state.object_storage = true;
   state.remote_rooms = false;
+  on_computer = true;
   assert.equal(can_cloud_load_attachment(small), false);
 });
 
@@ -1219,49 +1541,68 @@ test('room skills require owner authentication and ignore caller supplied softwa
   assert.equal(relayed_command(f.site, 'room-skills', { ...input, access_file: 'ignored' }).input.access_file, undefined);
 });
 
-test('a room page inlines only the project files it refers to, for the owner, in parts through the relay', async t => {
+test('a room HTML preview serves the original single-file bytes and only a marker for multi-file HTML', async t => {
   const f = await fixture(t);
   const project = join(f.directory, 'project');
-  mkdirSync(join(project, 'site', 'img'), { recursive: true });
-  writeFileSync(join(f.directory, 'secret.css'), 'body{color:red}');
-  writeFileSync(join(project, 'site', 'style.css'), 'body{background:url("img/bg.png")}');
-  writeFileSync(join(project, 'site', 'img', 'bg.png'), Buffer.from([137, 80, 78, 71]));
-  writeFileSync(join(project, 'site', 'app.js'), 'document.title = "ok";');
-  writeFileSync(join(project, 'site', 'index.html'), '<link rel="stylesheet" href="style.css"><link rel="stylesheet" href="../../secret.css">'
-    + '<script src="app.js"></script><script>const s = "<img src=\'app.js\'>";</script><img src="img/missing.png"><a href="app.js">源码</a>');
+  mkdirSync(join(project, 'site'), { recursive: true });
+  const source = join(project, 'site', 'single.html');
+  const html = Buffer.from('<!doctype html><p>自包含 HTML</p><!--' + 'x'.repeat(9 * 1024 * 1024) + '-->');
+  writeFileSync(source, html);
+  writeFileSync(join(project, 'site', 'multi.html'), '<link rel="stylesheet" href="style.css"><img src="outside.png">');
+  writeFileSync(join(project, 'site', 'style.css'), 'body{background:url("private.png")}');
   const launched = await launch_discussion(f.home, { ...f.input, cwd: project }, f.options);
   const config = load_config(launched.config_path);
-  const input = { site: f.site, room_id: config.room, token: config.token, path: 'site/index.html' };
-  const page = await room_page(f.home, input);
-  const html = Buffer.from(page.data, 'base64').toString('utf8');
-  const inlined = (text) => `data:text/css;base64,${Buffer.from(text).toString('base64')}`;
-  assert.ok(html.includes(`href="${inlined(`body{background:url(data:image/png;base64,${Buffer.from([137, 80, 78, 71]).toString('base64')})}`)}"`), 'a style sheet comes with its own references');
-  assert.ok(html.includes(`src="data:text/javascript;base64,${Buffer.from('document.title = "ok";').toString('base64')}"`));
-  assert.ok(html.includes('href="../../secret.css"'), 'a file outside the project is never read');
-  assert.ok(html.includes('const s = "<img src=\'app.js\'>";') && html.includes('<a href="app.js">'), 'script text and links stay as written');
-  assert.deepEqual(page.missing.sort(), ['../secret.css', 'site/img/missing.png'].sort());
-  assert.equal(page.total, Buffer.byteLength(html));
-  await assert.rejects(room_page(f.home, { ...input, path: '../secret.css' }), /相对路径/);
-  await assert.rejects(room_page(f.home, { ...input, path: 'site/app.js' }), /HTML/);
-  await assert.rejects(room_page(f.home, { ...input, token: 'invalid-owner' }), /403/);
-  // Through the relay the page comes in parts that join into the same bytes.
-  writeFileSync(join(project, 'site', 'img', 'bg.png'), Buffer.alloc(600 * 1024, 1));
+  const input = { site: f.site, room_id: config.room, token: config.token, path: 'site/single.html' };
   const whole = await room_page(f.home, input);
+  assert.equal(whole.html_kind, 'single');
+  assert.ok(Buffer.from(whole.data, 'base64').equals(html));
+
   const parts = [];
-  for (let offset = 0; offset < whole.total;) {
-    const part = await room_page(f.home, { ...input, offset }, { trust: true, parts: true });
+  const relay = (extra = {}) => room_page(f.home, { ...input, ...extra }, { trust: true, parts: true });
+  for (let offset = 0, version; offset < html.length;) {
+    const part = await relay({ offset, version });
+    assert.equal(part.offset, offset);
     assert.equal(part.version, whole.version);
-    parts.push(Buffer.from(part.data, 'base64'));
-    offset += parts.at(-1).length;
+    assert.equal(part.total, html.length);
+    const bytes = Buffer.from(part.data, 'base64');
+    assert.equal(bytes.length, Math.min(512 * 1024, html.length - offset));
+    parts.push(bytes);
+    offset += bytes.length;
+    version = part.version;
   }
-  assert.ok(parts.length > 1);
-  assert.equal(Buffer.concat(parts).toString('base64'), whole.data);
-  // A self-contained page past 8 MiB still shows whole; what it refers to is no longer inlined.
-  const big = `<!doctype html><img src="img/bg.png"><p>${'x'.repeat(9 * 1024 * 1024)}</p>`;
-  writeFileSync(join(project, 'site', 'big.html'), big);
-  const large = await room_page(f.home, { ...input, path: 'site/big.html' });
-  assert.equal(large.total, Buffer.byteLength(big));
-  assert.deepEqual(large.skipped, ['site/img/bg.png']);
+  assert.ok(parts.length > 1 && Buffer.concat(parts).equals(html));
+  writeFileSync(source, '<p>changed</p>');
+  await assert.rejects(relay({ offset: 512 * 1024, version: whole.version }), /页面在读取时发生了变化/);
+  const multi = await relay({ path: 'site/multi.html' });
+  assert.deepEqual({ ...multi, modified_at: '' }, {
+    room_id: config.room, root: 0, path: 'site/multi.html', html_kind: 'multi', multi_file: true,
+    total: 0, offset: 0, data: '', version: '', modified_at: '',
+  });
+  assert.ok(Date.parse(multi.modified_at));
+  const huge = join(project, 'site', 'huge.html');
+  writeFileSync(huge, '<!doctype html><p>Standalone</p>');
+  truncateSync(huge, PAGE_FILE_MAX_BYTES + 1);
+  assert.equal(project_html_kind(huge), null);
+  assert.equal(project_html_kind(join(project, 'missing.html')), null);
+  await assert.rejects(relay({ path: 'site/huge.html' }), /HTML 文件超过 64 MiB，无法完整显示.*电脑本机打开/);
+  const written = statSync(huge).mtimeMs / 1000;
+  const delivered = stat_delivered_files({ text: '交付 `site/huge.html`' }, { created_at: written - 1, finished_at: written + 1 },
+    project, [{ path: project, access: 'write' }]);
+  assert.equal(delivered.length, 1);
+  assert.equal(Object.hasOwn(delivered[0], 'html_kind'), false);
+  const ticket_file = path => room_media(f.home, { ...input, path, page: true, download: true });
+  for (const [path, kind] of [['site/multi.html', 'multi'], ['site/single.html', 'single'], ['site/huge.html', undefined]]) {
+    const ticket = await ticket_file(path);
+    assert.equal(ticket.file, join(project, ...path.split('/')));
+    assert.equal(ticket.html_kind, kind);
+    assert.equal(Object.hasOwn(ticket, 'html_kind'), Boolean(kind));
+  }
+  const ordinary = await room_media(f.home, { ...input, path: 'site/multi.html', download: true });
+  assert.equal(Object.hasOwn(ordinary, 'html_kind'), false);
+  assert.equal(existsSync(join(f.home, '.page-cache')), false);
+  await assert.rejects(room_page(f.home, { ...input, path: '../secret.css' }), /相对路径/);
+  await assert.rejects(room_page(f.home, { ...input, path: 'site/style.css' }), /HTML/);
+  await assert.rejects(room_page(f.home, { ...input, token: 'invalid-owner' }), /403/);
 });
 
 test('a Markdown preview gets the project images it shows, keyed as the page resolves the rendered image paths', async t => {
@@ -1645,7 +1986,7 @@ test('new-room preferences persist separately from software defaults through loc
     workflow_id: 'writing', host_project_access: 'full', scheduler: { enabled: false, provider: 'jev', model: 'jev-latest', mode: 'stable' } };
   const saved = await request(f.site, '/api/local/settings', { create_preferences: preferences }, { 'X-CoDiscuss-Local': '1' });
   assert.equal(saved.status, 200, saved.body.error);
-  assert.deepEqual(launch_settings(f.home), { participants: f.input.participants, create_preferences: preferences });
+  assert.deepEqual(launch_settings(f.home), { participants: f.input.participants, host_strategies: [], create_preferences: preferences });
   const remote = spawnSync(process.execPath, [join(ROOT, 'runner/discussion_launch.mjs'), 'settings', '--remote', '--stdin'], {
     input: JSON.stringify({ create_preferences: { chain_rounds: 9 } }), encoding: 'utf8',
     env: { ...process.env, DISCUSS_SERVICE_HOME: f.home }, windowsHide: true,
@@ -1654,7 +1995,7 @@ test('new-room preferences persist separately from software defaults through loc
   assert.equal(JSON.parse(remote.stdout).create_preferences.chain_rounds, 9);
   const updated = { ...preferences, chain_rounds: 9 };
   save_launch_settings(f.home, { participants: { Codex: f.input.participants.Codex } });
-  assert.deepEqual(launch_settings(f.home), { participants: { Codex: f.input.participants.Codex }, create_preferences: updated });
+  assert.deepEqual(launch_settings(f.home), { participants: { Codex: f.input.participants.Codex }, host_strategies: [], create_preferences: updated });
   // A model or effort picked on a platform card merges into that platform's saved software; empty goes back to its default.
   save_launch_settings(f.home, { participant_choices: { Codex: { model: 'gpt-6-astra', effort: 'high' } } });
   save_launch_settings(f.home, { participant_choices: { Codex: { effort: '' } } });
@@ -1691,6 +2032,18 @@ test('expert preset speed survives writing and reloading the expert library', as
   assert.equal(expert_presets(f.home).presets.find(item => item.name === preset.name)?.service_tier, 'ultrafast');
 });
 
+test('personal host strategies persist with normalized contents and reject reserved names', async t => {
+  const f = await fixture(t);
+  assert.deepEqual(launch_settings(f.home).host_strategies, []);
+  save_launch_settings(f.home, { host_strategies: [{ name: ' My strategy ', text: ' Verify first. ' }] });
+  assert.deepEqual(launch_settings(f.home).host_strategies, [{ name: 'My strategy', text: 'Verify first.' }]);
+  assert.throws(() => save_launch_settings(f.home, { host_strategies: [{ name: 'Fast', text: 'Custom.' }] }));
+  assert.equal(launch_settings(f.home).host_strategies.length, 1);
+  const { create_share_core } = await import('../runner/share_shared.mjs');
+  const { share_clean } = create_share_core({});
+  assert.deepEqual(share_clean({ id: 'room', host_strategy: 'Private directions' }), { id: 'room' });
+});
+
 test('room templates roundtrip through HTTP, enforce an allowlist, and respect remote and hosted grants', async t => {
   const f = await fixture(t);
   const headers = { 'X-CoDiscuss-Local': '1' };
@@ -1701,7 +2054,7 @@ test('room templates roundtrip through HTTP, enforce an allowlist, and respect r
     });
   assert.deepEqual((await write({ action: 'list' })).body, { default_id: '', templates: [] });
   const template = { members: [{ name: 'Codex', mode: 'cli', adapter: 'codex_cli', model: 'demo', service_tier: 'priority', project_access: 'read' }],
-    host: 'Codex', scheduler: { enabled: false, provider: '', model: '' }, chain_rounds: 0 };
+    host: 'Codex', scheduler: { enabled: false, provider: '', model: '' }, chain_rounds: 0, host_strategy: 'Verify first.' };
   const save = { action: 'save', name: '  日常  ', template, set_default: true };
   const created = await write(save);
   assert.equal(created.status, 200, created.body.error);
@@ -1709,6 +2062,7 @@ test('room templates roundtrip through HTTP, enforce an allowlist, and respect r
   assert.ok(updated_at);
   assert.equal(created.body.template.members[0].service_tier, 'priority');
   assert.equal(created.body.template.name, '日常');
+  assert.equal(created.body.template.host_strategy, 'Verify first.');
   const settings = await request(f.site, '/api/local/settings', undefined, headers);
   assert.equal(settings.body.default_room_template_id, id);
   assert.deepEqual(settings.body.room_templates, created.body.templates);

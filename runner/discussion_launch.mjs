@@ -18,7 +18,7 @@ import { default_room_template, read_room_templates, room_templates_command } fr
 import { room_draft_space } from './room_destruction.mjs';
 import { ISOLATED_ACCOUNT_VARIABLE } from './os_users.mjs';
 import { read_store } from './external_client.mjs';
-import { bundle_project_markdown, bundle_project_page, inside_room, outside_directory, project_media, project_path, project_properties, project_root, project_zip, read_only_enforced, read_project_files, read_project_folders, room_directories, room_directory_entries, search_project_roots } from './project_files.mjs';
+import { bundle_project_markdown, inside_room, outside_directory, project_html_kind, project_media, project_path, project_properties, project_root, project_zip, read_only_enforced, read_project_page, read_project_files, read_project_folders, room_directories, room_directory_entries, search_project_roots } from './project_files.mjs';
 import { cloud_project_source, cloud_landing_target, project_cloud_status, read_cloud_inbound, reserve_cloud_inbound, start_project_cloud } from './project_cloud.mjs';
 import { delete_entry, make_folder, paste_entry, read_text, rename_entry, save_text, upload_part } from './project_manage.mjs';
 import { guard_remote_request, list_remote_directories, remote_allows, remote_roots } from './remote_policy.mjs';
@@ -32,12 +32,12 @@ import { SCHEDULER_PROVIDERS, scheduler_check } from './scheduler.mjs';
 import { save_tts_settings, tts_release, tts_settings, tts_speak } from './tts.mjs';
 import { local_service_stop, local_services } from './tts_providers.mjs';
 import { CHANNELS, can_notify, moss_send_requirements, channel_command, weixin_command } from './channels.mjs';
-import { ask_group_task_limit, change_moss_window, clear_moss_group_pending, moss_group_failure, moss_group_task_usage, moss_window_key, moss_window_habits, moss_window_preferences, moss_window_usage, moss_windows, moss_windows_patch } from './moss_windows.mjs';
+import { ask_group_task_limit, change_moss_window, clear_moss_group_pending, moss_group_enabled, moss_group_failure, moss_group_task_usage, moss_window_key, moss_window_habits, moss_window_preferences, moss_window_usage, moss_windows, moss_windows_patch } from './moss_windows.mjs';
 import { stt_part } from './stt.mjs';
 import { image_check, image_settings, room_image, save_image_settings } from './image_service.mjs';
 import { open_project } from './adapters/api_files.mjs';
 import { run_image_tool } from './adapters/api_images.mjs';
-import { access_levels, BUILTIN_EXPERT_PRESETS, MAX_EXPERT_PROMPT, PROJECT_ACCESS } from './expert_prompts.mjs';
+import { access_levels, BUILTIN_EXPERT_PRESETS, BUILTIN_HOST_STRATEGIES, MAX_EXPERT_PROMPT, PROJECT_ACCESS } from './expert_prompts.mjs';
 import { acquire_lock, api, check_extra_directories, DiscussionStore, service_drafts, validate_config } from './discussion_runner.mjs';
 import { FreeRoomRunner, free_task_files, member_drafts, member_extra_directories, model_label, STEWARD_CONTINUATION } from './free_runner.mjs';
 import { skill_digest } from './discussion_skills.mjs';
@@ -111,6 +111,7 @@ const help_text = () => `用法：codiscuss launch settings [--file FILE]
       codiscuss launch models --file FILE
       codiscuss launch sessions --file FILE
       codiscuss launch api-key --file FILE
+      codiscuss launch strategies [list | set NAME --file FILE | delete NAME]
       codiscuss launch object-storage-settings [--file FILE]
       codiscuss launch api-check --file FILE
       codiscuss launch scheduler-check --file FILE
@@ -157,7 +158,7 @@ room-config 修正已暂停房间的软件路径或切换 Codex App / CLI，不�
 room-models 只读指定 site、room_id 的本机登记模型与思考强度，不启动讨论；quick 为 true 时不查询 agy 的默认模型（较慢），该成员标 defaults_pending。
 room-skills 只读指定成员本机安装的技能，须提供 site、room_id、token、name；软件与项目目录只取本机已保存配置，不启动 AI。
 room-files 读取或整理房间已保存的项目目录，须提供 site、room_id、token，可选相对 path 和目录分页 offset；文件返回最多前 128 KiB 文本；给 query 时改为按名称搜索整个项目（含 / 时按路径），最多返回 50 项。root 为房间目录序号（0 为主目录），或 op roots 列出的项目、草稿 id。带 op 时改文件：roots 列出项目与草稿；mkdir（path、name）；rename（path、name）；delete（path，永久删除）；paste（mode copy|move、source {root, path}、目标 path，可选 conflict replace|keep_both，不带时同名答 conflict）；upload（path、name、upload_id、index、total、size、base64 data，单个大小遵循站点附件设置）；read / save（path，save 带 text 与 read 返回的 version，文件已变答 conflict）；new-project（name，仅托管账号）；delete-root（root，永久删除草稿或托管账号的项目，有房间在用时拒绝）。项目与草稿文件夹本身不能改名、移动，链接不能改动。
-room-page 只读项目目录里的一个 HTML 文件（path，可选 root），把它按相对路径引用的样式、脚本、图片、字体与音视频内联为 data URL，以 base64 的 data 返回（最多 8 MiB）；Markdown 文件则返回它按相对路径引用的项目图片 {项目路径: data URL} 的 JSON；其他设备经中转时分段返回，按 offset 续读并核对 version；未能载入的引用列在 missing（不存在或在项目目录外）与 skipped（超出大小）。
+room-page 只读项目目录里的一个 HTML 文件（path，可选 root）。单文件 HTML 返回原文（最多 64 MiB），多文件 HTML 只返回 multi_file 标记。Markdown 返回相对路径引用的项目图片。其他设备经中转时分段返回，按 offset 续读并核对 version。
 room-media 核对项目目录里的一个图片、视频或音频文件（path，可选 root；带 download: true 时任何普通文件都可读，本机地址以下载方式发送）可读：本机网站凭它登记一个 10 分钟有效的播放地址，按 Range 直接读盘，网页拿不到文件路径；其他设备经中转时分段返回 base64 的 data（按 offset 续读并核对 version），最多 64 MB。
 execution-details 只读房间某次执行的过程细节（中间说明、命令与输出、搜索、改动、工具调用），由本机日志还原，须提供 site、room_id、token、execution_id；细节只留在本机，不写入网站。
 models 按 adapter、executable 或 API profile 读取模型目录，不启动讨论或生成回答。
@@ -472,7 +473,7 @@ export function launch_settings(home) {
   const path = join(home, 'launch-settings.json');
   const settings = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { participants: {} };
   for (const profile of Object.values(settings.participants || {})) for (const field of LEGACY_PROFILE_FIELDS) delete profile?.[field];
-  return settings;
+  return { ...settings, host_strategies: settings.host_strategies ?? [] };
 }
 
 /**
@@ -941,30 +942,21 @@ export async function remote_room_files(home, input) {
 // A relayed answer carries this much of a page at a time, within the relay's encrypted envelope after base64
 // (gzip takes back the inner base64, so a part of this size stays near 700 KB in a frame of 1 MB).
 const PAGE_PART_BYTES = 512 * 1024;
-// The page another device is reading part by part: put together when it asks for the first part and reused for the
-// rest, instead of again for every part (a 38 MB page in 512 KB parts), and dropped once its last part is sent. A file
-// changing meanwhile shows when the page is read again; `version` is the same for every part of one read.
-let reading_page = null;
 
-
-/**
- * One HTML file of the room's project with the files it refers to inlined (see `bundle_project_page`), or the images a
- * Markdown file shows (`bundle_project_markdown`), as base64
- * `data` from `offset`. With `parts` (another device, through the relay) at most `PAGE_PART_BYTES` at a time; the
- * caller asks again from where a part ended and checks `version` stays the same.
- */
+/** Send a self-contained HTML file as written, a multi-file marker, or the images a Markdown file shows. */
 export async function room_page(home, raw, { trust = false, parts = false } = {}) {
   const { input, config } = await member_room_context(home, raw, { trust });
   const root = input.root ?? 0;
   const offset = input.offset ?? 0;
   const directory = files_root(home, config, root);
   if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('页面读取位置无效');
-  const bundle = /\.(md|markdown)$/i.test(String(input.path || '')) ? bundle_project_markdown : bundle_project_page;
-  const key = `${directory}\n${input.path}`;
-  const reuse = parts && offset > 0 && reading_page?.key === key;
-  const { bytes, ...page } = reuse ? reading_page.page : bundle(directory, input.path);
-  const part = bytes.subarray(offset, parts ? offset + PAGE_PART_BYTES : bytes.length);
-  if (parts) reading_page = offset + part.length < bytes.length ? { key, page: { bytes, ...page } } : null;
+  const limit = parts ? PAGE_PART_BYTES : Infinity;
+  if (!/\.(md|markdown)$/i.test(String(input.path || ''))) {
+    const { bytes, ...page } = read_project_page(directory, input.path, { offset, limit, version: input.version });
+    return { room_id: input.room_id, root, ...page, data: bytes.toString('base64') };
+  }
+  const { bytes, ...page } = bundle_project_markdown(directory, input.path);
+  const part = bytes.subarray(offset, offset + limit);
   return { room_id: input.room_id, root, ...page, total: bytes.length, offset, data: part.toString('base64') };
 }
 
@@ -1058,7 +1050,10 @@ export async function room_media(home, raw, { trust = false, parts = false } = {
   const { file, ...media } = project_media(directory, input.path, { download: input.download === true });
   if (input.thumbnail === true) return { room_id: input.room_id, root, ...media, ...await project_thumbnail(home, directory, input.path, file, media) };
   // The folder goes to the computer's own website alone, for a page opened in a tab (it never reaches a page).
-  if (!parts) return { room_id: input.room_id, root, ...media, file, directory };
+  if (!parts) {
+    const html_kind = input.page === true && /\.html?$/i.test(file) ? project_html_kind(file) : null;
+    return { room_id: input.room_id, root, ...media, file, directory, ...(html_kind ? { html_kind } : {}) };
+  }
   if (media.size > REMOTE_MEDIA_MAX_BYTES) {
     throw new Error(input.download === true
       ? `文件 ${Math.ceil(media.size / 1024 / 1024)} MB，超过其他设备可下载的 ${REMOTE_MEDIA_MAX_BYTES / 1024 / 1024} MB 上限；请在这台电脑上取用，或让 AI 处理`
@@ -1248,8 +1243,25 @@ function merge_participant_choices(participants, choices) {
 }
 
 /** Update software defaults or form preferences independently, preserving the other section. */
-export function save_launch_settings(home, input, steward_patch = null) {
+const RESERVED_STRATEGY_NAMES = new Set([...BUILTIN_HOST_STRATEGIES.map(({ label }) => label),
+  'Balanced', 'Fast', 'Thorough', 'Save tokens'].map(name => name.toLowerCase()));
+
+function validate_host_strategies(value) {
+  if (!Array.isArray(value) || value.length > 20) throw new Error(t('host_strategies 须为最多 20 项的数组'));
+  const names = new Set(RESERVED_STRATEGY_NAMES);
+  return value.map(item => {
+    const name = typeof item?.name === 'string' ? item.name.trim() : '';
+    const text = typeof item?.text === 'string' ? item.text.trim() : '';
+    if (!name || [...name].length > 40 || names.has(name.toLowerCase()) || !text || [...text].length > 4000)
+      throw new Error(t('个人策略须有 1–40 字的唯一非保留名称和 1–4000 字的正文'));
+    names.add(name.toLowerCase());
+    return { name, text };
+  });
+}
+
+export function save_launch_settings(home, input, steward_patch = null, update_strategies = null) {
   const patch = {};
+  if (Object.hasOwn(input, 'host_strategies')) patch.host_strategies = validate_host_strategies(input.host_strategies);
   if (Object.hasOwn(input, 'participants')) {
     const participants = {};
     for (const [name, profile] of Object.entries(input.participants || {})) {
@@ -1271,6 +1283,7 @@ export function save_launch_settings(home, input, steward_patch = null) {
     lock.exec(`PRAGMA busy_timeout=${SETTINGS_LOCK_WAIT_MS}; BEGIN IMMEDIATE`);
     const previous = launch_settings(home);
     const settings = { ...previous, ...patch };
+    if (update_strategies) settings.host_strategies = validate_host_strategies(update_strategies(previous.host_strategies));
     if (['zh-CN', 'en'].includes(input.channel_locale) && (!input.channel_locale_default || !settings.channel_locale))
       settings.channel_locale = input.channel_locale;
     if (steward_patch) settings.steward = merge_steward_settings(previous.steward, steward_patch);
@@ -1663,7 +1676,7 @@ const trusted_room_tokens = new Map();
 /** Find the one registered configuration of a room after proving the owner's credential; `trust` reuses a recent proof. */
 async function member_room_context(home, raw, { trust = false, roster_change = false } = {}) {
   const input = launch_input({ ...raw, entry: 'web' });
-  const moss_owner = input._moss_owner === true && !roster_change && !process.env.DISCUSS_ACCESS_FILE && process.env.CODISCUSS_TOOL_LOCKDOWN !== '1';
+  const moss_owner = input._moss_owner === true && !roster_change && !process.env.DISCUSS_ACCESS_FILE;
   if (!input.room_id || (!input.token && !moss_owner)) throw new Error('管理成员须提供房间编号和房间控制凭据');
   const registered = read_registry(home);
   const find = site => registered.filter(path => {
@@ -2059,7 +2072,7 @@ export async function room_member_adapter(home, raw, { host } = {}) {
   const { input, path, window } = await member_room_context(home, raw);
   const { name, adapter } = input;
   if (window?.includes(':') && !lockdown_support(adapter, { project_access: 'read' }).supported)
-    throw new Error(t('当前 MOSS 软件不支持群窗口所需的工具收窄。'));
+    throw new Error(t('当前 MOSS 软件无法按群窗口要求以只读档运行。'));
   if (!ADAPTER_IDS.some(other => same_session_family(other, adapter))) throw new Error('只能在共用会话的 App 与 CLI 接入之间切换');
   const room = await site_request(input.site, `/api/rooms/${input.room_id}`, input.token);
   const member = room.free.members.find(item => item.name === name);
@@ -3990,7 +4003,7 @@ async function resolve_spawn_plan(ctx, o, submission_id, steward) {
     ...(task ? { steward_task: true, spawned_from: config.room, without_saved_tools: true } : template ? { without_saved_tools: true } : {}),
     ...(api_max_requests !== undefined ? { api_max_requests } : {}),
     ...(extra_directories ? { extra_directories } : {}),
-    host_permissions: permissions, room: { title: o.title, goal: o.goal || '', mode: 'free', host: host_name, submission_id,
+    host_permissions: permissions, room: { title: o.title, goal: o.goal || '', host_strategy: template?.host_strategy ?? '', mode: 'free', host: host_name, submission_id,
       ...(task ? { preset: 'task' } : {}), members: members || names.map(name => ({ name, access: 'runner' })) } };
   const setup = { request: spawned_request(o), max_rounds, drive: template_drive_plan(template, o.goal || o.title),
     host_name, names, access, labels, descriptions };
@@ -4066,13 +4079,13 @@ function group_task_member(home, settings, owner_origin) {
 }
 
 /** Classify each request, not just the one selected as the child room's source. */
-async function group_task_route(config, window, request) {
-  const saved = window?.pending?.[request.message_id];
-  if (saved) return saved.delegated ? null : saved;
-  if (!window?.enabled) return null;
-  const message = await api(config, `/messages/${request.message_id}`);
-  return message.relay_room && !message.relay_reply_to && request.purpose !== 'notice'
-    ? { internal: true, owner_origin: message.relay?.origin === 'owner' } : null;
+function group_task_route(window, request) {
+  const source = request.group_source;
+  if (!source) return null;
+  const saved = window.pending?.[request.message_id] || window.pending?.[source.external_message_id];
+  if (saved?.delegated) return null;
+  return { ...saved, owner: source.owner, owner_origin: source.owner, guest: source.guest,
+    internal: !source.external_message_id, external_message_id: source.external_message_id };
 }
 
 /** Tie a delegated room to the group turn that authorized it, and charge only successful non-owner launches. */
@@ -4082,11 +4095,14 @@ async function create_group_task_room(ctx, o) {
     throw new Error(t('群窗口只能创建任务房间。成员由房主的建房设置决定，权限由委托来源决定。'));
   const key = moss_window_key(config.moss_window.channel, config.moss_window.chat_id);
   const window = moss_windows(home)[key];
+  if (window?.enabled !== true || window.room !== config.room) throw new Error(t('MOSS 群窗口已关闭。'));
   const settings = launch_settings(home);
   const preferences = moss_window_preferences(settings.steward?.windows?.[key]);
   const requests = (room.free?.requests || []).filter(item => item.execution_id === execution_id);
-  const routes = await Promise.all(requests.map(request => group_task_route(config, window, request)));
-  const source_index = routes.findIndex(route => route && !route.internal);
+  const routes = requests.map(request => group_task_route(window, request));
+  const guest_root = requests.find(request => request.group_source?.guest)?.group_source.external_message_id;
+  const guest_index = routes.findIndex(route => route?.guest);
+  const source_index = guest_index < 0 ? routes.findIndex(route => route && !route.internal) : guest_index;
   const selected = source_index < 0 ? routes.findIndex(Boolean) : source_index;
   const source = requests[selected], route = routes[selected];
   if (!route) throw new Error(t('群委托须绑定当前群消息。'));
@@ -4094,20 +4110,22 @@ async function create_group_task_room(ctx, o) {
   if (!/^[A-Za-z0-9_-]{8,100}$/.test(submission_id)) throw new Error('--submission-id 须为 8–100 位字母、数字、下划线或连字符');
   const usage = moss_group_task_usage(window);
   const retried = (config.spawned_rooms || []).some(child => child.submission_id === submission_id);
-  if (!route.owner && !route.internal && !retried && !usage.submissions.includes(submission_id) && usage.submissions.length >= preferences.daily_tasks) {
-    const ask_owner = !usage.asked.includes(source.message_id);
+  if (guest_root && !retried && !usage.submissions.includes(submission_id) && usage.submissions.length >= preferences.daily_tasks) {
+    const ask_owner = !usage.asked.includes(guest_root);
     let asked = false;
     if (ask_owner) {
-      change_moss_window(home, key, saved => ({ ...saved, tasks: { ...usage, asked: [...usage.asked, source.message_id] } }));
+      change_moss_window(home, key, saved => ({ ...saved, tasks: { ...usage, asked: [...usage.asked, guest_root] } }));
       const channel = CHANNELS.find(item => item.id === config.moss_window.channel);
       if (channel?.ready(home)) {
-        const message = await api(config, `/messages/${source.message_id}`);
-        asked = await with_channel_locale(home, () => ask_group_task_limit(home, channel, config, message, route));
+        const message = await api(config, `/messages/${guest_root}`);
+        asked = await with_channel_locale(home, () => ask_group_task_limit(home, channel, config, message, {
+          sender: message.external?.sender_name, platform_id: message.external?.message_id,
+        }));
       }
     }
     throw new Error(ask_owner && !asked ? t('今天的群委托额度已用完，请在群里问房主一次。') : t('今天的群委托额度已用完。'));
   }
-  const { host_name, participants, access } = group_task_member(home, settings, routes.every(item => item?.owner_origin === true));
+  const { host_name, participants, access } = group_task_member(home, settings, requests.every(item => item.group_source?.owner === true));
   const result = await launch_discussion(home, { site: config.site, entry: 'web', participants, steward_task: true, spawned_from: config.room,
     without_saved_tools: true, host_permissions: { items: [] }, project_access: access, room: { title: o.title, mode: 'free', host: host_name,
       preset: 'task', submission_id, source_window_id: config.room, source_message_id: source.message_id, execution_id,
@@ -4122,7 +4140,7 @@ async function create_group_task_room(ctx, o) {
   }
   change_moss_window(home, key, saved => {
     const tasks = moss_group_task_usage(saved);
-    return { ...saved, tasks: route.owner || route.internal || retried || tasks.submissions.includes(submission_id) ? tasks : { ...tasks, submissions: [...tasks.submissions, submission_id] },
+    return { ...saved, tasks: !guest_root || retried || tasks.submissions.includes(submission_id) ? tasks : { ...tasks, submissions: [...tasks.submissions, submission_id] },
       delegated: { ...saved.delegated, [room_id]: saved.delegated?.[room_id] || route } };
   });
   const child = registered_room_config(home, config.site, room_id).config;
@@ -4142,6 +4160,7 @@ async function channel_send(ctx, options) {
   if (!(config.steward || config.steward_private || config.moss_window) || !execution_id) throw new Error(t('渠道发送需要窗口的有效执行'));
   const requests = room.free.requests.filter(item => item.execution_id === execution_id);
   const key = config.moss_window && moss_window_key(config.moss_window.channel, config.moss_window.chat_id);
+  if (key && !moss_group_enabled(home, config)) throw new Error(t('MOSS 群窗口已关闭。'));
   if (!key && options.attachments?.length) throw new Error(t('一对一渠道只支持文字，附件仅可发往群窗口。'));
   const habits = moss_window_habits(launch_settings(home).steward, key, { configured_only: true });
   const guidance = moss_send_requirements(home, config, requests, habits);
@@ -4502,7 +4521,7 @@ async function create_steward(home, view, prepared, options, private_window = fa
 function moss_group_profile(home, settings, channel, chat_id, preferences) {
   const adapter = preferences.adapter || settings.steward?.adapter;
   const [platform, saved] = steward_software(settings, adapter);
-  if (!saved || !lockdown_support(adapter, { project_access: 'read' }).supported) throw new Error(t('当前 MOSS 软件不支持群窗口所需的工具收窄。'));
+  if (!saved || !lockdown_support(adapter, { project_access: 'read' }).supported) throw new Error(t('当前 MOSS 软件无法按群窗口要求以只读档运行。'));
   const cwd = moss_group_cwd(home, moss_window_key(channel, chat_id));
   const { executable, ipc_directory, base_url, api_protocol, api_key_ref } = saved;
   const provider = API_PROVIDERS[platform];
@@ -5035,7 +5054,7 @@ async function delete_steward_history(home, room_id, selector) {
 
 /** Serve the privileged local actions, sharing the same implementation with the CLI. */
 export async function steward_command(home, action, input = {}, options = {}) {
-  if (process.env.DISCUSS_ACCESS_FILE || process.env.CODISCUSS_TOOL_LOCKDOWN === '1') {
+  if (process.env.DISCUSS_ACCESS_FILE) {
     if (action === 'steward' && !input.open && process.env.DISCUSS_ACCESS_FILE) {
       const access = JSON.parse(readFileSync(process.env.DISCUSS_ACCESS_FILE, 'utf8').replace(/^\uFEFF/, ''));
       if (['private', 'group'].includes(access.window)) return { configured: true, window: access.window, room_id: access.room ?? null };
@@ -5126,6 +5145,7 @@ function keep_saved_locations(home, participants) {
  * does not answer with the whole launch usage (K16); an action without an entry, or none, gets the full text.
  */
 export function command_help(action) {
+  if (action === 'strategies') return 'codiscuss launch strategies [list | set NAME --file FILE | delete NAME]\n';
   if (action === 'notify') return t('用法：codiscuss launch notify [groups CHANNEL | group-enable CHANNEL CHAT_ID | group-disable CHANNEL CHAT_ID | group-clear-pending CHANNEL CHAT_ID]\n不带操作时列出通知渠道。群窗口操作可通过已配对电脑转交。\n');
   const HELP = help_text();
   if (!action) return HELP;
@@ -5155,6 +5175,21 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
     guest: { type: 'string' },
   } });
   if (values.help || !positionals.length) return process.stdout.write(command_help(positionals[0]));
+  if (positionals[0] === 'strategies') {
+    if (process.env.DISCUSS_ACCESS_FILE || values['access-file']) throw new Error(t('房间成员凭据不能管理个人策略'));
+    const [, op = 'list', key = ''] = positionals;
+    const home = service_home();
+    const name = key.trim();
+    if (op === 'list' && !key) return process.stdout.write(JSON.stringify(launch_settings(home).host_strategies) + '\n');
+    if (!name || (op !== 'delete' && (op !== 'set' || !values.file)))
+      throw new Error('codiscuss launch strategies [list | set NAME --file FILE | delete NAME]');
+    const strategy = op === 'set' ? { name, text: readFileSync(values.file, 'utf8') } : null;
+    const saved = save_launch_settings(home, {}, null, entries => {
+      const next = entries.filter(item => item.name.toLowerCase() !== name.toLowerCase());
+      return strategy ? [...next, strategy] : next;
+    });
+    return process.stdout.write(JSON.stringify(saved.host_strategies) + '\n');
+  }
   if (positionals[0] === 'workflow-promote') {
     const home = service_home();
     const { config, protection } = await host_room(home, values['access-file'] || process.env.DISCUSS_ACCESS_FILE);
@@ -5254,7 +5289,7 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   }
   let result;
   if (positionals[0] === 'settings') result = { ...(input ? save_launch_settings(home, input) : launch_settings(home)), api_providers: API_PROVIDERS,
-    scheduler_providers: SCHEDULER_PROVIDERS, api_keys: saved_api_keys(home), managed_api_keys: restricted ? managed_api_keys(home) : [], projects: launch_projects(home).projects, projects_restricted: restricted, full_access_only: ADAPTER_IDS.filter(id => adapter_capabilities(id).no_sandbox), workspace: space.workspace, user_home: restricted ? homedir() : '', ...expert_presets(home), ...workflow_library(home) };
+    scheduler_providers: SCHEDULER_PROVIDERS, api_keys: saved_api_keys(home), managed_api_keys: restricted ? managed_api_keys(home) : [], projects: launch_projects(home).projects, projects_restricted: restricted, full_access_only: ADAPTER_IDS.filter(id => adapter_capabilities(id).no_sandbox), os_platform: process.platform, workspace: space.workspace, user_home: restricted ? homedir() : '', ...expert_presets(home), ...workflow_library(home) };
   // The online site an invitation would use, so an external expert's card says before the room exists whether a link can be made.
   if (positionals[0] === 'settings') {
     // A broken template library must not prevent the account from configuring its software.
@@ -5269,7 +5304,7 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   else if (['steward', 'steward-settings', 'steward-request', 'steward-history', 'steward-delete', 'steward-duty', 'steward-mute', 'steward-renew', 'steward-window-clear', 'steward-memory'].includes(positionals[0])) result = await steward_command(home, positionals[0], input || {});
   else if (positionals[0] === 'projects') result = input ? save_launch_projects(home, input) : launch_projects(home);
   else if (positionals[0] === 'templates') {
-    if (process.env.DISCUSS_ACCESS_FILE || process.env.CODISCUSS_TOOL_LOCKDOWN === '1') throw new Error(t('房间模板只能由房主管理。'));
+    if (process.env.DISCUSS_ACCESS_FILE) throw new Error(t('房间模板只能由房主管理。'));
     result = room_templates_command(home, input ?? {}, template_guard);
   }
   else if (positionals[0] === 'presets') result = presets_command(home, input || {}, values.remote || restricted);

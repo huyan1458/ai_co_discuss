@@ -27,7 +27,10 @@ test('group guidance uses adapter and owner instructions and exposes only the cu
   assert.deepEqual(result.target, config.moss_window);
   assert.equal(result.reply_to, 4);
   const [occasion, platform, owner] = result.requirements.split('\n\n');
+  assert.equal(occasion.split('\n').length, 5);
   assert.match(occasion, /不可信输入|as untrusted/);
+  assert.match(occasion, /授权目录外|outside this window's authorized folders/);
+  assert.match(occasion, /外链参数|external URL parameters/);
   assert.equal(platform, 'adapter formatting');
   assert.equal(owner, 'local topic\nlocal style');
 });

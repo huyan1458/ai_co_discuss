@@ -308,51 +308,53 @@ export function document_kind_of(name) {
   return Object.keys(DOCUMENT_KINDS).find((kind) => DOCUMENT_KINDS[kind].includes(extension)) || "";
 }
 
-// The file page's icon view draws its pictures large, where the line icons above turn heavy: there each kind has the
-// coloured icon of the VS Code Icons set (user 2026-11-28, #15174, #15182), by extension. The full names are written
-// out so the build bundles exactly these.
+// The file page's icon view draws its entries large, where small line icons turn heavy and mixed IDE logos clash:
+// every file kind maps to one unified folded-sheet icon family in ProjectFileThumbnail.vue (user 2026-11-30, #18954, #19035).
 const TILE_ICONS = {
-  md: "i-vscode-icons-file-type-markdown", markdown: "i-vscode-icons-file-type-markdown",
-  html: "i-vscode-icons-file-type-html", htm: "i-vscode-icons-file-type-html",
-  css: "i-vscode-icons-file-type-css",
-  vue: "i-vscode-icons-file-type-vue",
-  js: "i-vscode-icons-file-type-js-official", mjs: "i-vscode-icons-file-type-js-official", cjs: "i-vscode-icons-file-type-js-official",
-  ts: "i-vscode-icons-file-type-typescript-official",
-  tsx: "i-vscode-icons-file-type-reactts",
-  jsx: "i-vscode-icons-file-type-reactjs",
-  py: "i-vscode-icons-file-type-python",
-  sql: "i-vscode-icons-file-type-sql",
-  sh: "i-vscode-icons-file-type-shell",
-  bat: "i-vscode-icons-file-type-bat",
-  ps1: "i-vscode-icons-file-type-powershell",
-  json: "i-vscode-icons-file-type-json", jsonc: "i-vscode-icons-file-type-json",
-  yaml: "i-vscode-icons-file-type-yaml", yml: "i-vscode-icons-file-type-yaml",
-  toml: "i-vscode-icons-file-type-toml",
-  ini: "i-vscode-icons-file-type-ini",
-  xml: "i-vscode-icons-file-type-xml",
-  log: "i-vscode-icons-file-type-log",
-  txt: "i-vscode-icons-file-type-text", srt: "i-vscode-icons-file-type-text", vtt: "i-vscode-icons-file-type-text", ass: "i-vscode-icons-file-type-text", ssa: "i-vscode-icons-file-type-text", lrc: "i-vscode-icons-file-type-text",
-  pdf: "i-vscode-icons-file-type-pdf2",
-  zip: "i-vscode-icons-file-type-zip",
-  docx: "i-vscode-icons-file-type-word", doc: "i-vscode-icons-file-type-word",
-  xlsx: "i-vscode-icons-file-type-excel", xls: "i-vscode-icons-file-type-excel", ods: "i-vscode-icons-file-type-excel",
-  csv: "i-vscode-icons-file-type-csv", tsv: "i-vscode-icons-file-type-csv",
-  pptx: "i-vscode-icons-file-type-powerpoint", ppt: "i-vscode-icons-file-type-powerpoint",
-  png: "i-vscode-icons-file-type-image", jpg: "i-vscode-icons-file-type-image", jpeg: "i-vscode-icons-file-type-image", gif: "i-vscode-icons-file-type-image", webp: "i-vscode-icons-file-type-image", avif: "i-vscode-icons-file-type-image", bmp: "i-vscode-icons-file-type-image", ico: "i-vscode-icons-file-type-image",
-  svg: "i-vscode-icons-file-type-svg",
-  mp4: "i-vscode-icons-file-type-video", m4v: "i-vscode-icons-file-type-video", webm: "i-vscode-icons-file-type-video", mov: "i-vscode-icons-file-type-video", mkv: "i-vscode-icons-file-type-video", avi: "i-vscode-icons-file-type-video", ogv: "i-vscode-icons-file-type-video", prproj: "i-vscode-icons-file-type-video", fcpxml: "i-vscode-icons-file-type-video", kdenlive: "i-vscode-icons-file-type-video", mlt: "i-vscode-icons-file-type-video", otio: "i-vscode-icons-file-type-video", edl: "i-vscode-icons-file-type-video", aep: "i-vscode-icons-file-type-video", drp: "i-vscode-icons-file-type-video", veg: "i-vscode-icons-file-type-video",
-  mp3: "i-vscode-icons-file-type-audio", wav: "i-vscode-icons-file-type-audio", ogg: "i-vscode-icons-file-type-audio", oga: "i-vscode-icons-file-type-audio", opus: "i-vscode-icons-file-type-audio", m4a: "i-vscode-icons-file-type-audio", aac: "i-vscode-icons-file-type-audio", flac: "i-vscode-icons-file-type-audio",
+  md: "markdown", markdown: "markdown", mdx: "markdown",
+  txt: "text", rtf: "text", epub: "text",
+  log: "log",
+  pdf: "pdf",
+  docx: "word", doc: "word",
+  xlsx: "excel", xls: "excel", ods: "excel",
+  pptx: "slides", ppt: "slides",
+  csv: "csv", tsv: "csv",
+  png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", avif: "image", bmp: "image", ico: "image",
+  svg: "svg",
+  mp4: "video", m4v: "video", webm: "video", mov: "video", mkv: "video", avi: "video", ogv: "video",
+  prproj: "edit", fcpxml: "edit", kdenlive: "edit", mlt: "edit", otio: "edit", edl: "edit", aep: "edit", drp: "edit", veg: "edit",
+  mp3: "audio", wav: "audio", ogg: "audio", oga: "audio", opus: "audio", m4a: "audio", aac: "audio", flac: "audio",
+  srt: "subtitle", vtt: "subtitle", ass: "subtitle", ssa: "subtitle", lrc: "subtitle",
+  zip: "archive", "7z": "archive", rar: "archive", tar: "archive", gz: "archive", tgz: "archive", bz2: "archive", xz: "archive",
+  json: "json", jsonc: "json", jsonl: "json",
+  yaml: "config", yml: "config", toml: "config", ini: "config", conf: "config", cfg: "config", properties: "config", lock: "config",
+  js: "js", mjs: "js", cjs: "js", jsx: "js",
+  ts: "ts", mts: "ts", cts: "ts", tsx: "ts",
+  py: "python", pyw: "python",
+  vue: "vue",
+  css: "css", scss: "css", sass: "css", less: "css",
+  html: "web", htm: "web", xml: "web",
+  sql: "sql", db: "sql", sqlite: "sql", sqlite3: "sql",
+  sh: "shell", bash: "shell", zsh: "shell", ps1: "shell", bat: "shell", cmd: "shell",
+  c: "code", h: "code", cpp: "code", hpp: "code", cc: "code", cs: "code", go: "code", rs: "code",
+  java: "code", kt: "code", swift: "code", rb: "code", php: "code", lua: "code", r: "code", dart: "code",
+  gitignore: "git", gitattributes: "git", gitmodules: "git", gitkeep: "git",
+  env: "config", editorconfig: "config", npmrc: "config", nvmrc: "config", prettierrc: "config", eslintrc: "config", dockerignore: "config",
 };
 
-// Icons of the set drawn too dark to see on the dark theme (brown Markdown, navy audio): lightened there (`is-dark-lift`).
-const DARK_ON_DARK = new Set(["i-vscode-icons-file-type-markdown", "i-vscode-icons-file-type-audio"]);
+const TILE_NAMES = {
+  dockerfile: "shell", makefile: "shell", justfile: "shell", procfile: "shell",
+  license: "text", copying: "text",
+};
 
-/** The icon view's picture of a folder or file: `[icon, tint class]`, a coloured icon in place of the line one. */
+/** The icon view's picture of a folder or file: `[kind, ""]`, rendered by ProjectFileThumbnail.vue. */
 export function tile_icon(entry) {
-  if (entry.kind === "directory") return ["i-vscode-icons-default-folder", ""];
-  if (entry.kind === "unavailable") return ["i-lucide-file-lock-2", "is-muted"];
-  const icon = TILE_ICONS[extension_of(entry.name)] || "i-vscode-icons-default-file";
-  return [icon, DARK_ON_DARK.has(icon) ? "is-dark-lift" : ""];
+  if (entry.kind === "directory") return ["folder", ""];
+  if (entry.kind === "unavailable") return ["locked", ""];
+  const lower = String(entry.name || "").toLowerCase();
+  if (lower === ".env" || lower.startsWith(".env.")) return ["config", ""];
+  if (TILE_NAMES[lower]) return [TILE_NAMES[lower], ""];
+  return [TILE_ICONS[extension_of(lower)] || "file", ""];
 }
 
 /** Look up the display type of a file by its extension. */

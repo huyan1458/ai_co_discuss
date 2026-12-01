@@ -9,10 +9,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
+import { free_task_files } from '../runner/free_runner.mjs';
 import { external_task_text, TASK_SUBCOMMANDS } from '../runner/expert_prompts.mjs';
 import { agy_denial } from '../runner/adapters/antigravity_cli.mjs';
+import { allowed_command } from '../runner/adapters/claude_lockdown_hook.mjs';
 import { APPROVAL_TIMEOUT_MS, fingerprint_of, invite_proof, invited_command, key_id_of, member_api, MEMBER_API, parse_invite, poll_record, proxy_request,
-  lockdown_launch_guard, read_store, RENEW_MS, repo_command, use_plain_secrets } from '../runner/external_client.mjs';
+  read_store, RENEW_MS, repo_command, use_plain_secrets } from '../runner/external_client.mjs';
 
 use_plain_secrets();
 
@@ -298,7 +300,7 @@ test('a newly joined computer wakes when named, without asking again', async t =
   b.state.pending = [{ id: 7, message_id: 40, purpose: 'host_ask', created_by: 'host' }];
   const woke = await poll_record(home, record.id, deps(b, delivery));
   assert.equal(woke.execution_id, 100);
-  assert.equal(delivery.runs[0].task.tool_lockdown, true);
+  assert.equal(delivery.runs[0].profile.project_access, 'read');
   assert.deepEqual(read_store(home).records[record.id].approvals, []);
 });
 
@@ -314,7 +316,7 @@ test('joining can resume a conversation this computer holds, and an external mem
   assert.doesNotMatch(run.task.prompt, /在对方房间里说话谨慎些/);
 });
 
-test('default trust waits for consent; approving lets the service wake a locked-down run bound to its execution', async t => {
+test('default trust waits for consent; approving lets the service wake a read-only run bound to its execution', async t => {
   const b = fake_b(), delivery = fake_deliver();
   const { home, record } = await joined_asking(t, b);
   b.state.pending = [{ id: 7, message_id: 40, purpose: 'host_ask', created_by: 'host' }];
@@ -329,15 +331,15 @@ test('default trust waits for consent; approving lets the service wake a locked-
   const woke = await poll_record(home, record.id, deps(b, delivery));
   assert.equal(woke.execution_id, 100);
   const [run] = delivery.runs;
-  assert.equal(run.task.tool_lockdown, true);
   assert.equal(run.profile.project_access, 'read');
   const access = JSON.parse(readFileSync(run.task.access_path, 'utf8'));
-  assert.deepEqual({ transport: access.transport, record: access.record, execution_id: access.execution_id, tool_lockdown: access.tool_lockdown },
-    { transport: 'external', record: record.id, execution_id: 100, tool_lockdown: true });
-  assert.equal(access.draft_directory, run.task.draft_directory);
+  assert.deepEqual([access.transport, access.record, access.execution_id], ['external', record.id, 100]);
+  assert.deepEqual(access.file_scope, { read: [run.task.draft_directory], write: [run.task.draft_directory], deny_read: [run.task.access_path] });
   assert.ok(!JSON.stringify(access).includes(TOKEN));
   const task = JSON.parse(readFileSync(run.task.task_path, 'utf8'));
   assert.ok(task.subcommands.includes('repo'));
+  assert.equal(task.access_env, 'DISCUSS_ACCESS_FILE');
+  assert.doesNotMatch(run.task.prompt, /--access-file/);
   assert.match(run.task.prompt, /repo read 文件 --root/);
   assert.deepEqual(b.state.executions.map(item => item.action), ['delivery']);
   assert.equal(read_store(home).records[record.id].running.execution_id, 100);
@@ -457,7 +459,7 @@ test('answering at once has no wake limit, even for a room that had one before',
   writeFileSync(path, JSON.stringify(store));
   b.state.pending = [{ id: 10, message_id: 50 }];
   assert.equal((await poll_record(home, record.id, deps(b, delivery))).execution_id, 100);
-  assert.equal(delivery.runs[0].task.tool_lockdown, true);
+  assert.equal(delivery.runs[0].profile.project_access, 'read');
   delivery.runs[0].task.on_failure(new Error('模型额度用尽'));
   await wait_for(reported(b, 'fail'));
   assert.equal(b.state.executions.at(-1).reason, '模型额度用尽');
@@ -465,14 +467,14 @@ test('answering at once has no wake limit, even for a room that had one before',
   assert.equal(set.record.limits, null, 'changing the settings drops an old limit');
 });
 
-test('an unrestricted room wakes without lockdown; a room joined before keeps the level its computer had', async t => {
+test('an unrestricted room wakes with full project access; a room joined before keeps the level its computer had', async t => {
   const b = fake_b(), delivery = fake_deliver();
   const { home, record } = await joined(t, b);
   const set = await invited_command(home, 'invited-trust', { id: record.id, wake: 'auto', confined: false });
-  assert.deepEqual([set.record.wake, set.record.confined, set.record.lockdown], ['auto', false, false]);
+  assert.deepEqual([set.record.wake, set.record.confined], ['auto', false]);
   b.state.pending = [{ id: 12, message_id: 60 }];
   await poll_record(home, record.id, deps(b, delivery));
-  assert.equal(delivery.runs[0].task.tool_lockdown, false);
+  assert.equal(delivery.runs[0].profile.project_access, 'full');
   // Records from before these settings kept one level per inviting computer.
   const path = join(home, 'external', 'invited.json');
   const store = JSON.parse(readFileSync(path, 'utf8'));
@@ -484,12 +486,17 @@ test('an unrestricted room wakes without lockdown; a room joined before keeps th
   assert.deepEqual([shown.wake, shown.confined], ['ask', true]);
 });
 
-test('software that cannot be locked down is not started below the trusted level', async t => {
+test('only Windows rejects read-only external Codex delivery because of DPAPI', async t => {
   const b = fake_b(), delivery = fake_deliver();
   const { home, record } = await joined(t, b, { adapter: 'codex_cli' });
   await invited_command(home, 'invited-trust', { id: record.id, trust: 'borrow' });
   b.state.pending = [{ id: 13, message_id: 70 }];
   await poll_record(home, record.id, deps(b, delivery));
+  if (process.platform !== 'win32') {
+    assert.equal(delivery.runs[0].profile.project_access, 'read');
+    assert.equal(b.state.claims, 1);
+    return;
+  }
   assert.equal(delivery.runs.length, 0);
   assert.equal(b.state.claims, 0);
   assert.deepEqual(b.state.declines.at(-1), { request_ids: [13], outcome: 'declined' });
@@ -587,35 +594,40 @@ test('only a settled record can be deleted, and deleting removes its key and run
 
 test('the external task text points the AI at repo and its own access file', () => {
   assert.ok(TASK_SUBCOMMANDS.includes('repo'));
-  const { prompt } = external_task_text({ name: 'Claude-ext', messages: '#40', cli: 'codiscuss', access_file: '/x/a.json', task_path: '/x/t.json', lockdown: true,
+  const { prompt } = external_task_text({ name: 'Claude-ext', messages: '#40', cli: 'codiscuss', access_file: '/x/a.json', task_path: '/x/t.json', confined: true,
     draft_directory: '/x/drafts', directories: [{ root: 0, name: 'app' }] });
   assert.match(prompt, /codiscuss repo grep 关键词 --root 序号 --access-file \/x\/a\.json/);
   assert.match(prompt, /0 app/);
-  const discuss = external_task_text({ name: 'Claude-ext', messages: '#40', cli: 'codiscuss', access_file: '/x/a.json', task_path: '/x/t.json', lockdown: true, draft_directory: '/x/drafts' });
+  const discuss = external_task_text({ name: 'Claude-ext', messages: '#40', cli: 'codiscuss', access_file: '/x/a.json', task_path: '/x/t.json', confined: true, draft_directory: '/x/drafts' });
   assert.doesNotMatch(discuss.prompt, /repo read/);
   assert.match(discuss.prompt, /没有开放项目文件/);
-  assert.match(prompt, /只能在 \/x\/drafts 写草稿/);
+  assert.match(prompt, /普通只读档运行，草稿写入 \/x\/drafts/);
   // The quick inline answer stays, with the symbols a limited run refuses on the command line spelled out.
   assert.match(prompt, /可用 --body "回答"；--body 只用于不超过 200 字的短答，不能含反引号、英文括号/);
   assert.match(prompt, /codiscuss room view --access-file/, 'names a room command that exists');
+  const win = external_task_text({ name: 'Claude-ext', messages: '#40', cli: 'codiscuss.cmd', access_file: 'C:\\Users\\a\\external-1.access.json',
+    task_path: 'C:\\Users\\a\\t.json', confined: true, draft_directory: 'C:\\Users\\a\\drafts', directories: [{ root: 0, name: 'app' }] });
+  assert.match(win.prompt, /--access-file "C:\\Users\\a\\external-1\.access\.json"/);
+  assert.equal(allowed_command('codiscuss.cmd room view --access-file "C:\\Users\\a\\external-1.access.json"'), true);
+  const env_bound = external_task_text({ name: 'Claude-ext', messages: '#40', cli: 'codiscuss.cmd', access_file: '', task_path: 'C:\\Users\\a\\t.json',
+    confined: true, draft_directory: 'C:\\Users\\a\\drafts', directories: [{ root: 0, name: 'app' }] });
+  assert.doesNotMatch(env_bound.prompt, /--access-file/);
+  assert.equal(allowed_command('codiscuss.cmd room view'), true);
 });
 
-test('agy names refused commands and out-of-bounds file accesses with actionable retry_hint outside lockdown only', () => {
-  const refused = (command, options) => agy_denial({ state: 'ERROR', tool_name: 'run_command', tool_info: { parameters: { CommandLine: command },
-    error: { message: `permission check failed for unsandboxed "${command}": user denied permission to run command` } } }, options);
-  const inline = refused('codiscuss.cmd message post --body "可以看 `ai_co_discuss` (只读)" --access-file C:\\x\\a.json', { lockdown: true });
+test('agy names refused commands and out-of-bounds file accesses with actionable retry hints', () => {
+  const refused = (command) => agy_denial({ state: 'ERROR', tool_name: 'run_command', tool_info: { parameters: { CommandLine: command },
+    error: { message: `permission check failed for unsandboxed "${command}": user denied permission to run command` } } });
+  const inline = refused('codiscuss.cmd message post --body "可以看 `ai_co_discuss` (只读)" --access-file C:\\x\\a.json');
   assert.match(inline.retry_hint, /命令含有 ` \( \)/);
   assert.match(inline.retry_hint, /--body-file/);
-  assert.equal(refused('powershell Get-Content secret.txt', { lockdown: true }).retry_hint, undefined, 'confined tasks do not retry non-codiscuss commands');
   assert.match(refused('powershell Get-Content secret.txt').retry_hint, /codiscuss 房间子命令[\s\S]*原生文件工具/);
-  const bad_read = (options) => agy_denial({ state: 'ERROR', tool_name: 'read_file', tool_info: { parameters: { Path: 'C:/outside/secret.txt' },
-    error: { message: 'permission check failed for read_file(C:/outside/secret.txt)' } } }, options);
+  const bad_read = () => agy_denial({ state: 'ERROR', tool_name: 'read_file', tool_info: { parameters: { Path: 'C:/outside/secret.txt' },
+    error: { message: 'permission check failed for read_file(C:/outside/secret.txt)' } } });
   assert.match(bad_read().retry_hint, /不在本次授权可读目录内/);
-  assert.equal(bad_read({ lockdown: true }).retry_hint, undefined);
-  const bad_write = (options) => agy_denial({ state: 'ERROR', tool_name: 'write_file', tool_info: { parameters: { Path: 'C:/readonly/file.txt' },
-    error: { message: 'permission check failed for write_file(C:/readonly/file.txt)' } } }, options);
+  const bad_write = () => agy_denial({ state: 'ERROR', tool_name: 'write_file', tool_info: { parameters: { Path: 'C:/readonly/file.txt' },
+    error: { message: 'permission check failed for write_file(C:/readonly/file.txt)' } } });
   assert.match(bad_write().retry_hint, /禁止写入该路径/);
-  assert.equal(bad_write({ lockdown: true }).retry_hint, undefined);
 });
 
 test('a run refused for shell symbols resumes its session up to three times with what to change, then fails as before', async t => {
@@ -667,7 +679,45 @@ function run_cli(home, args, env = {}, program = ['-X', 'utf8', join(ROOT, 'runn
   });
 }
 
-test('discuss.py sends an external task\'s requests through the local entry, and keeps a locked-down run to its draft folder', async t => {
+test('local restricted repo reads only runner-bound project roots', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'local-repo-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const project = join(home, 'main'), extra = join(home, 'extra');
+  mkdirSync(project); mkdirSync(extra);
+  writeFileSync(join(project, 'main.txt'), 'main');
+  writeFileSync(join(extra, 'extra.txt'), 'needle from extra');
+  writeFileSync(join(home, 'outside.txt'), 'not granted');
+  writeFileSync(join(project, '.env'), 'not disclosed');
+  const config = { directory: join(home, 'runtime'), api_home: home, project, cwd: project,
+    site: 'http://127.0.0.1:8765', room: ROOM, members: { Codex: { token: TOKEN } },
+    participants: { Codex: { adapter: 'codex_cli', project_access: 'read', cwd: project } },
+    extra_directories: [{ path: extra, access: 'read' }] };
+  const task = free_task_files(config, { name: 'Codex', role: 'member' },
+    { id: 1, requests: [{ message_id: 40, purpose: 'ask' }] }, {});
+  const run = (args, access = task.access_path) => run_cli(home, ['repo', ...args],
+    { DISCUSS_ACCESS_FILE: access }, [join(ROOT, 'runner', 'codiscuss.mjs')], process.execPath);
+  const ls = await run(['ls']);
+  assert.equal(ls.status, 0, ls.stderr);
+  assert.deepEqual(JSON.parse(ls.stdout).directories, [{ root: 0, name: 'main' }, { root: 1, name: 'extra' }]);
+  const read = await run(['read', 'main.txt', '--root', '0']);
+  assert.equal(read.status, 0, read.stderr);
+  assert.equal(JSON.parse(read.stdout).text, 'main');
+  const grep = await run(['grep', 'needle', '--root', '1']);
+  assert.equal(grep.status, 0, grep.stderr);
+  assert.equal(JSON.parse(grep.stdout).matches[0].path, 'extra.txt');
+  const alternate = join(home, 'alternate.access.json');
+  writeFileSync(alternate, JSON.stringify({ token: TOKEN, execution_id: 1, file_scope: {}, repo_roots: [home] }));
+  for (const [args, access] of [
+    [['read', '../outside.txt', '--root', '0']],
+    [['read', '.env', '--root', '0']],
+    [['read', join(home, 'outside.txt'), '--root', '0']],
+    [['read', 'outside.txt', '--root', '2']],
+    [['ls', '--access-file', alternate]],
+    [['ls', '--access-file', alternate], ''],
+  ]) assert.notEqual((await run(args, access)).status, 0, args.join(' '));
+});
+
+test('discuss.py sends an external task\'s requests through the local entry, using the bound credential and its draft scope', async t => {
   const b = fake_b();
   const { home, record } = await joined(t, b);
   const server = http.createServer(async (request, response) => {
@@ -687,73 +737,46 @@ test('discuss.py sends an external task\'s requests through the local entry, and
   writeFileSync(path, JSON.stringify(store));
   const drafts = mkdtempSync(join(home, 'drafts-'));
   const access = join(home, 'access.json');
-  writeFileSync(access, JSON.stringify({ transport: 'external', record: record.id, site, room: ROOM, member: 'Claude-ext', execution_id: 100, tool_lockdown: true, draft_directory: drafts }));
-  const viewed = await run_cli(home, ['--access-file', access, 'message', 'view', '40']);
-  assert.equal(viewed.status, 0, viewed.stderr || viewed.stdout);
-  // The execution from the credential goes along, as for any member.
-  assert.equal(JSON.parse(viewed.stdout).data.path, `/api/external/rooms/${ROOM}/messages/40?execution_id=100`);
-  assert.ok(!viewed.stdout.includes(TOKEN));
-  // Real external restricted runs pass CODISCUSS_TOOL_LOCKDOWN=1 + DISCUSS_ACCESS_FILE (carrying record, no token).
-  const locked_env = { CODISCUSS_TOOL_LOCKDOWN: '1', DISCUSS_ACCESS_FILE: access, CODISCUSS_LOCKDOWN_DIRECTORY: drafts };
-  const locked_py = await run_cli(home, ['message', 'view', '40'], locked_env);
-  assert.equal(locked_py.status, 0, locked_py.stderr || locked_py.stdout);
-  const locked_node = await run_cli(home, ['message', 'view', '40'], locked_env, [join(ROOT, 'runner', 'codiscuss.mjs')], process.execPath);
-  assert.equal(locked_node.status, 0, locked_node.stderr || locked_node.stdout);
-  const help_node = await run_cli(home, ['--help'], { CODISCUSS_TOOL_LOCKDOWN: '1', DISCUSS_ACCESS_FILE: '' }, [join(ROOT, 'runner', 'codiscuss.mjs')], process.execPath);
-  assert.equal(help_node.status, 0, help_node.stderr || help_node.stdout);
-  const empty_bound = join(drafts, 'empty.access.json');
-  writeFileSync(empty_bound, '{}');
-  const refused_empty = await run_cli(home, ['message', 'view', '40'], { CODISCUSS_TOOL_LOCKDOWN: '1', DISCUSS_ACCESS_FILE: empty_bound }, [join(ROOT, 'runner', 'codiscuss.mjs')], process.execPath);
-  assert.notEqual(refused_empty.status, 0);
-  const outside = join(home, 'invited-copy.json');
-  writeFileSync(outside, 'secret');
-  const blocked = await run_cli(home, ['--access-file', access, 'message', 'post', '--body-file', outside]);
-  assert.equal(blocked.status, 2, blocked.stdout);
-  assert.equal(b.state.answers.length, 0);
-});
-
-test('a restricted run reads files only from its draft folder, never standard input, in every room command', async t => {
-  const home = home_dir(t), drafts = mkdtempSync(join(home, 'drafts-'));
-  const inside = join(drafts, 'answer.md'), outside = join(home, 'private.txt');
-  writeFileSync(inside, '回答');
-  writeFileSync(outside, 'secret');
-  const env = { CODISCUSS_TOOL_LOCKDOWN: '1', CODISCUSS_LOCKDOWN_DIRECTORY: drafts };
-  const common = ['--site', 'http://127.0.0.1:9', '--dry-run'];
-  const refused = /草稿目录|draft folder/;
-  for (const args of [
-    ['message', 'post', 'room00000001', '--as', 'Claude', '--body-file', outside],
-    ['message', 'post', 'room00000001', '--as', 'Claude', '--body', 'x', '--summary-file', outside],
-    ['attachment', 'upload', 'room00000001', '--file', outside],
-    ['question', 'ask', 'room00000001', '--file', outside],
-    ['api', '/api/rooms/room00000001/state', '--method', 'POST', '--input', outside],
-  ]) {
-    const result = await run_cli(home, [...common, ...args], env);
-    assert.equal(result.status, 2, args.join(' '));
-    assert.match(result.stdout + result.stderr, refused, args.join(' '));
+  const credential = { transport: 'external', record: record.id, site, room: ROOM, member: 'Claude-ext', execution_id: 100,
+    file_scope: { read: [drafts], write: [drafts], deny_read: [access] } };
+  writeFileSync(access, JSON.stringify(credential));
+  const env = { DISCUSS_ACCESS_FILE: access };
+  const node_cli = [join(ROOT, 'runner', 'codiscuss.mjs')];
+  const runners = [args => run_cli(home, args, env), args => run_cli(home, args, env, node_cli, process.execPath)];
+  const alternate = join(drafts, 'alternate.access.json');
+  writeFileSync(alternate, JSON.stringify(credential));
+  for (const run of runners) {
+    const viewed = await run(['message', 'view', '40']);
+    assert.equal(viewed.status, 0, viewed.stderr || viewed.stdout);
+    assert.equal(JSON.parse(viewed.stdout).data.path, '/api/external/rooms/' + ROOM + '/messages/40?execution_id=100');
+    assert.ok(!viewed.stdout.includes(TOKEN));
+    const replaced = await run(['message', 'view', '40', '--access-file', alternate]);
+    assert.notEqual(replaced.status, 0);
+    assert.match(replaced.stderr, /DISCUSS_ACCESS_FILE/);
   }
-  const piped = await run_cli(home, [...common, 'message', 'post', 'room00000001', '--as', 'Claude', '--body-file', '-'], env);
-  assert.match(piped.stdout + piped.stderr, /标准输入|standard input/);
-  const allowed = await run_cli(home, [...common, 'message', 'post', 'room00000001', '--as', 'Claude', '--body-file', inside], env);
-  assert.doesNotMatch(allowed.stdout + allowed.stderr, refused);
-  const unrestricted = await run_cli(home, [...common, 'message', 'post', 'room00000001', '--as', 'Claude', '--body-file', outside]);
-  assert.doesNotMatch(unrestricted.stdout + unrestricted.stderr, refused);
-});
-
-test('a restricted run cannot use launch image or launch files outside its draft folder', async t => {
-  const home = home_dir(t), drafts = mkdtempSync(join(home, 'drafts-'));
-  const env = { CODISCUSS_TOOL_LOCKDOWN: '1', CODISCUSS_LOCKDOWN_DIRECTORY: drafts };
-  assert.throws(() => lockdown_launch_guard(['image', '--file', join(drafts, 'a.json')], env), /launch image/);
-  assert.throws(() => lockdown_launch_guard(['workflow-adopt', '--draft', join(home, 'x')], env), /草稿目录|draft folder/);
-  assert.throws(() => lockdown_launch_guard(['workflow-adopt', `--draft=${join(home, 'x')}`], env), /草稿目录|draft folder/);
-  assert.throws(() => lockdown_launch_guard(['host-control', '--stdin'], env), /标准输入|standard input/);
-  lockdown_launch_guard(['workflow-adopt', '--draft', join(drafts, 'wf')], env);
-  lockdown_launch_guard(['image', '--file', join(home, 'a.json')], {});
-  // A restricted run always has its task credential bound; without it the CLI refuses before this check (#14924 item 1).
-  const bound = join(drafts, 'task.access.json');
-  writeFileSync(bound, JSON.stringify({ site: 'http://127.0.0.1:9', room: 'room00000001', member: 'Claude', token: 'b'.repeat(40) }));
-  const result = await run_cli(home, ['launch', 'image', '--file', join(drafts, 'a.json')], { ...env, DISCUSS_ACCESS_FILE: bound }, [join(ROOT, 'runner', 'codiscuss.mjs')], process.execPath);
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /launch image/);
+  const empty = join(drafts, 'empty.access.json');
+  writeFileSync(empty, '{}');
+  const missing = join(drafts, 'missing.access.json');
+  for (const path of [empty, missing]) {
+    const refused = await run_cli(home, ['message', 'view', '40'], { DISCUSS_ACCESS_FILE: path }, node_cli, process.execPath);
+    assert.notEqual(refused.status, 0);
+  }
+  const inside = join(drafts, 'answer.md');
+  const outside = join(home, 'outside.txt');
+  writeFileSync(inside, 'answer');
+  writeFileSync(outside, 'outside');
+  const blocked = await runners[0](['message', 'post', '--body-file', outside]);
+  assert.equal(blocked.status, 2, blocked.stdout);
+  assert.match(blocked.stderr, /获准读取的目录|outside its readable directories/);
+  const launch = await runners[1](['launch', 'image', '--file', inside]);
+  assert.equal(launch.status, 1, launch.stdout);
+  assert.match(launch.stderr, /外部成员的只读任务不能使用本机 launch|read-only.*launch/i);
+  for (const args of [['attachment', 'upload', ROOM, '--file', inside], ['attachment', 'download', ROOM, 'a'.repeat(32)]]) {
+    const result = await runners[0](args);
+    assert.equal(result.status, 2, result.stdout);
+    assert.match(result.stderr, /外部成员不支持上传或下载附件|External members cannot upload or download attachments/);
+  }
+  assert.equal(b.state.answers.length, 0);
 });
 
 test('approving one request claims only that one; others keep waiting for consent', async t => {
@@ -782,7 +805,7 @@ test('the room view carries the room\'s latest messages, and earlier pages befor
   assert.equal(view.room.me.name, 'Claude-ext');
 });
 
-test('a model API member joins and runs with its saved endpoint and an external context, never the credential', async t => {
+test('a model API member gets a native read-only delivery with its saved endpoint and bound external credential', async t => {
   const b = fake_b(), delivery = fake_deliver();
   const home = home_dir(t);
   writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ participants: { DeepSeek: { adapter: 'api', base_url: 'https://api.example.com/v1',
@@ -795,9 +818,14 @@ test('a model API member joins and runs with its saved endpoint and an external 
   const [run] = delivery.runs;
   assert.equal(run.profile.base_url, 'https://api.example.com/v1');
   assert.equal(run.profile.model, 'deepseek-chat');
-  assert.equal(run.task.tool_lockdown, true);
   const context = run.task.api_context;
   assert.equal(context.home, home);
+  assert.equal(run.profile.project_access, 'read');
+  assert.equal(context.project_access, 'read');
+  assert.equal(context.cwd, run.profile.cwd);
+  const bound = JSON.parse(readFileSync(run.task.access_path, 'utf8'));
+  assert.deepEqual(bound, context.external_access);
+  assert.deepEqual(bound.file_scope.read, [run.task.draft_directory]);
   assert.deepEqual([context.room, context.execution_id, context.external_access.transport, context.external_access.record], [ROOM, 100, 'external', record.id]);
   assert.ok(!JSON.stringify(run.task.api_context).includes(TOKEN));
   assert.ok(!('token' in context));

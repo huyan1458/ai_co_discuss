@@ -92,9 +92,9 @@ export class ShareCardError extends Error {
   }
 }
 
-/** Refuse share-card commands in tool-lockdown / external runs so restricted members cannot read local files or start browsers. */
-export function assert_share_card_allowed(access = {}, env = process.env) {
-  if (env.CODISCUSS_TOOL_LOCKDOWN === '1' || access?.tool_lockdown || access?.transport === 'external') {
+/** Refuse share-card for external members. */
+export function assert_share_card_allowed(access = {}) {
+  if (access?.transport === 'external') {
     throw new ShareCardError(t('本次运行已收窄，不能使用 share-card 命令'), { code: 'lockdown' });
   }
 }
@@ -338,7 +338,7 @@ export async function share_card_materials({
   fetcher = site_fetch,
   env = process.env,
 } = {}) {
-  assert_share_card_allowed(access, env);
+  assert_share_card_allowed(access);
   const target_room = room_id || access?.room || '';
   if (!target_room || !/^[A-Za-z0-9_-]+$/.test(target_room)) {
     throw new ShareCardError(t('请提供有效的房间编号（可经 --room 或任务凭据自动补齐）'), { code: 'invalid_room' });
@@ -1074,7 +1074,7 @@ export async function render_share_card_html({
   browser_resolver = () => find_browser({ env }),
   capture_override = null,
 } = {}) {
-  assert_share_card_allowed(access, env);
+  assert_share_card_allowed(access);
   if (!html_path) throw new ShareCardError(t('请指定要导出的本地 HTML 文件路径'), { code: 'invalid_option' });
   if (!out_path) throw new ShareCardError(t('请通过 --out 指定输出 PNG 文件路径'), { code: 'invalid_option' });
 
@@ -1293,7 +1293,7 @@ export async function share_card_cli(args, { home = service_home(), fetcher = si
   }
   try {
     const access = read_access_file(values['access-file'], env);
-    assert_share_card_allowed(access, env);
+    assert_share_card_allowed(access);
     let data;
     if (sub === 'materials') {
       const room_id = values.room || positionals[1] || access.room || '';

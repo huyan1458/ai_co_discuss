@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-import { install_skills, install_workflows, retire_steward_skills, SKILLS } from '../runner/discussion_skills.mjs';
+import { install_optional_skills, install_skills, install_workflows, retire_steward_skills, shipped_optional_skills, SKILLS } from '../runner/discussion_skills.mjs';
+import { push_skill_to_source, sync_skill_tree, validate_skill_tree } from '../scripts/sync_optional_skills.mjs';
 import { validate_preset } from '../runner/discussion_launch.mjs';
 import { get_workflow, preview_workflow } from '../runner/workflows.mjs';
 import { agy_rule } from '../runner/adapters/antigravity_cli.mjs';
-import { detect_clients, detect_python, remove_legacy_agy_rules } from '../runner/discussion_setup.mjs';
+import { detect_clients, detect_python, optional_skill_group, remove_legacy_agy_rules } from '../runner/discussion_setup.mjs';
 import { current_pi, install_pi, PI_VERSION, pi_outdated } from '../runner/pi_runtime.mjs';
 import { resolve_locale, t } from '../runner/i18n.mjs';
 
@@ -92,6 +93,16 @@ test('setup removes only the global agy rules earlier versions recorded, keeping
     assert.deepEqual(settings.permissions, { allow: ['command(git)'], deny: ['command(sudo)'] });
     assert.ok(existsSync(join(home, 'agy-settings.backup.json')));
     assert.equal(existsSync(join(home, 'agy-permission.json')), false);
+    assert.equal(remove_legacy_agy_rules(home, directory), null);
+    // Legacy CoDiscuss regex grants are also backed up and removed when agy-permission.json is already gone.
+    const unrecorded_regex = "command(regex:^(\\$env:DISCUSS_ACCESS='[^']*'; )?codiscuss(\\.cmd)?( [^;&|]*)?(; codiscuss(\\.cmd)?( [^;&|]*)?)*$)";
+    const literal_manual = "command($env:DISCUSS_ACCESS = '{\"room\":\"r\"}'; codiscuss room view r)";
+    rmSync(join(home, 'agy-settings.backup.json'));
+    writeFileSync(path, JSON.stringify({ model: 'Gemini 4 Carbon (Medium)', trustedWorkspaces: ['C:/Users/A'],
+      permissions: { allow: [unrecorded_regex, literal_manual, 'command(git)'] } }));
+    assert.equal(remove_legacy_agy_rules(home, directory).status, 'removed');
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).permissions.allow, [literal_manual, 'command(git)']);
+    assert.ok(existsSync(join(home, 'agy-settings.backup.json')));
     assert.equal(remove_legacy_agy_rules(home, directory), null);
     writeFileSync(join(home, 'agy-permission.json'), JSON.stringify({ rules: legacy }));
     writeFileSync(path, '{ broken');
@@ -220,11 +231,13 @@ test('setup configures native CLI, preserves existing profile and uses configure
     assert.equal(effective.cwd, directory);
     assert(!existsSync(join(env.DISCUSS_SERVICE_HOME, 'runner.lock')));
     assert(!existsSync(join(directory, '.agents/skills/discuss-report')));
-    // Shipped workflows go in only on a run that asks for them.
+    // Shipped workflows and optional skills go in only on a run that asks for them.
     assert(!existsSync(join(env.DISCUSS_SERVICE_HOME, 'workflows', 'story-serial')));
+    assert(!existsSync(join(directory, '.agents/skills/forum-browsing')));
     const asked = execute(['setup', ...options, '--workflows']);
     assert.deepEqual(JSON.parse(asked.stdout).workflows.map(item => [item.name, item.status]),
       ['decision-council', 'story-serial', 'task-dispatch', 'tri-model-dev', 'trpg-classic'].map(id => [id, 'installed']));
+    assert(!existsSync(join(directory, '.agents/skills/forum-browsing')));
     // Installing or skipping hosting components never changes the hosting service switch.
     if (process.platform === 'win32') {
       const path = join(env.DISCUSS_SERVICE_HOME, 'local-settings.json');
@@ -410,4 +423,195 @@ test('codiscuss installs the Pi release package.json pins, switching only to one
   assert.deepEqual([PI_VERSION, '9.0.0', '9.1.0'].map(version => existsSync(join(home, 'pi', 'runtime', version))), [false, true, true]);
   assert.match(current_pi(home, env), /9\.1\.0/);
   assert.equal(current_pi(home, { CODISCUSS_PI_CLI: '/given/cli.js' }), '/given/cli.js');
+});
+
+test('optional shipped skills stay out by default, install across clients on --optional-skills, and preserve local edits', t => {
+  const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'codiscuss-optional-skills-')));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const home = join(directory, 'service');
+  const codex = fixture_cli(directory, 'codex');
+  const claude = fixture_cli(directory, 'claude');
+  fixture_cli(directory, 'codiscuss');
+  const env = { ...process.env, DISCUSS_SERVICE_HOME: home, PATH: `${directory}${delimiter}${process.env.PATH || ''}`, PYTHONDONTWRITEBYTECODE: '1' };
+  const base = ['setup', '--yes', '--clients', 'codex,claude', '--codex', codex, '--claude', claude,
+    '--skills-home', directory, '--python', detect_python(), '--no-start'];
+  const execute = extra => spawnSync(process.execPath, [CLI, ...base, ...extra], { env, encoding: 'utf8', timeout: 40000 });
+
+  assert(shipped_optional_skills().some(item => item.name === 'forum-browsing' && item.label && item.description));
+  assert.deepEqual(SKILLS, ['discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session', 'workflow-creator']);
+
+  const plain = execute([]);
+  assert([0, 2].includes(plain.status), plain.stderr);
+  assert.equal(JSON.parse(plain.stdout).optional_skills, undefined);
+  assert(!existsSync(join(directory, '.agents/skills/forum-browsing')));
+  assert(!existsSync(join(directory, '.claude/skills/forum-browsing')));
+
+  const installed = execute(['--optional-skills']);
+  assert([0, 2].includes(installed.status), installed.stderr);
+  const first_receipt = JSON.parse(installed.stdout);
+  assert.deepEqual(first_receipt.optional_skills.map(group => [group.client, group.results[0].name, group.results[0].status]),
+    [['Codex', 'forum-browsing', 'installed'], ['Claude', 'forum-browsing', 'installed']]);
+  assert(existsSync(join(directory, '.agents/skills/forum-browsing/scripts/check.py')));
+  assert(existsSync(join(directory, '.claude/skills/forum-browsing/references/setup.md')));
+
+  const unchanged = execute(['--optional-skills']);
+  assert.deepEqual(JSON.parse(unchanged.stdout).optional_skills.map(group => group.results[0].status), ['unchanged', 'unchanged']);
+
+  // Regression 1: running Python on an installed optional skill generates __pycache__/*.pyc and must NOT cause a false conflict.
+  const python = detect_python();
+  const env_with_bytecode = { ...env };
+  delete env_with_bytecode.PYTHONDONTWRITEBYTECODE;
+  const check_help = spawnSync(python, [join(directory, '.agents/skills/forum-browsing/scripts/check.py'), '--help'],
+    { env: env_with_bytecode, encoding: 'utf8', timeout: 15000 });
+  assert.equal(check_help.status, 0, check_help.stderr);
+  assert(existsSync(join(directory, '.agents/skills/forum-browsing/scripts/__pycache__')));
+  const after_pycache = execute(['--optional-skills']);
+  assert.deepEqual(JSON.parse(after_pycache.stdout).optional_skills.map(group => group.results[0].status), ['unchanged', 'unchanged']);
+
+  // Regression 2: an existing unmanaged folder with identical bytes must report conflict and NOT be adopted into skills-manifest.json.
+  mkdirSync(join(directory, 'unmanaged-skills'), { recursive: true });
+  const unmanaged_root = realpathSync.native(join(directory, 'unmanaged-skills'));
+  const unmanaged_record = join(directory, 'unmanaged-manifest.json');
+  cpSync(fileURLToPath(new URL('../skills/forum-browsing', import.meta.url)), join(unmanaged_root, 'forum-browsing'), { recursive: true });
+  const unmanaged_result = install_optional_skills(unmanaged_root, unmanaged_record, ['forum-browsing']);
+  assert.deepEqual(unmanaged_result.map(item => [item.name, item.status]), [['forum-browsing', 'conflict']]);
+  assert.deepEqual(JSON.parse(readFileSync(unmanaged_record, 'utf8'))[unmanaged_root], {});
+
+  // Regression 3: English locale renders translated short labels/descriptions in both interactive choices and CLI summary.
+  const en_group = optional_skill_group(undefined, 'en');
+  assert.equal(en_group.label, 'Optional bundled skills');
+  const en_forum = en_group.items.find(item => item.hint === 'forum-browsing');
+  assert.equal(en_forum.label, 'Community & video browsing');
+  assert.match(en_forum.description, /12 community and video sites/);
+  assert.doesNotMatch(en_forum.label + en_forum.description, /[\u4e00-\u9fff]/);
+  const en_cli = spawnSync(process.execPath, [CLI, ...base, '--optional-skills'],
+    { env: { ...env, CODISCUSS_LANG: 'en' }, encoding: 'utf8', timeout: 40000 });
+  assert.match(en_cli.stderr, /Optional skills: Codex forum-browsing \(Up to date\)/);
+
+  // Editing one client's installed optional skill reports a conflict without overwriting it or remembering the flag.
+  const edited = join(directory, '.claude/skills/forum-browsing/SKILL.md');
+  writeFileSync(edited, '---\nname: forum-browsing\ndescription: local edit\n---\nmy custom copy\n');
+  const unasked = execute([]);
+  assert.equal(JSON.parse(unasked.stdout).optional_skills, undefined);
+  assert.equal(readFileSync(edited, 'utf8').includes('my custom copy'), true);
+
+  const conflict = execute(['--optional-skills']);
+  assert.equal(conflict.status, 2, conflict.stderr);
+  const conflict_receipt = JSON.parse(conflict.stdout);
+  assert.equal(conflict_receipt.status, 'needs_attention');
+  assert.deepEqual(conflict_receipt.optional_skills.map(group => group.results[0].status), ['unchanged', 'conflict']);
+  assert(conflict_receipt.issues.some(issue => issue.includes(join(directory, '.claude/skills/forum-browsing')) && issue.includes('技能冲突')));
+  assert.equal(readFileSync(edited, 'utf8').includes('my custom copy'), true);
+});
+
+test('sync_optional_skills strips local maintenance/test files and rejects maintainer residue', t => {
+  const work = mkdtempSync(join(tmpdir(), 'codiscuss-sync-skill-'));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const source = join(work, 'src'), target = join(work, 'dst');
+  mkdirSync(join(source, 'scripts', '__pycache__'), { recursive: true });
+  mkdirSync(join(source, 'references'), { recursive: true });
+  writeFileSync(join(source, 'SKILL.md'), '---\nname: demo-skill\ndescription: clean skill\n---\n# Demo\n');
+  writeFileSync(join(source, 'scripts', 'check.py'), 'print("ok")\n');
+  writeFileSync(join(source, 'scripts', 'test_x.py'), 'assert True\n');
+  writeFileSync(join(source, 'scripts', '__pycache__', 'check.cpython-312.pyc'), 'pyc');
+  writeFileSync(join(source, 'references', 'maintenance.md'), 'backup /home/ubuntu/.hermes and MOSS Profile 2\n');
+  writeFileSync(join(source, 'references', 'guide.md'), 'clean guide\n');
+
+  const synced = sync_skill_tree(source, target);
+  assert.equal(synced.files, 3);
+  assert(!existsSync(join(target, 'scripts', 'test_x.py')));
+  assert(!existsSync(join(target, 'scripts', '__pycache__')));
+  assert(!existsSync(join(target, 'references', 'maintenance.md')));
+  validate_skill_tree(target);
+
+  for (const leak of ['/home/ubuntu/foo', 'tested on MOSS server', 'restart Hermes service', 'authorized Profile 2', 'see maintenance.md', 'use social-reader']) {
+    writeFileSync(join(source, 'references', 'guide.md'), `${leak}\n`);
+    assert.throws(() => sync_skill_tree(source, target), /脱敏与完整性校验未通过/);
+  }
+  writeFileSync(join(source, 'references', 'guide.md'), 'clean guide\n');
+  sync_skill_tree(source, target);
+
+  // Regression 4a: --check catches residual __pycache__, nested subdirectory cookies, and unexpected files outside manifest.
+  mkdirSync(join(target, 'scripts', '__pycache__'), { recursive: true });
+  assert.throws(() => validate_skill_tree(target), /__pycache__/);
+  rmSync(join(target, 'scripts', '__pycache__'), { recursive: true, force: true });
+  mkdirSync(join(target, 'nested'), { recursive: true });
+  writeFileSync(join(target, 'nested', 'cookies_export.txt'), 'secret');
+  assert.throws(() => validate_skill_tree(target), /cookies_export\.txt/);
+  rmSync(join(target, 'nested'), { recursive: true, force: true });
+  writeFileSync(join(target, 'notes.md'), 'extra note\n');
+  assert.throws(() => validate_skill_tree(target, { manifest: ['SKILL.md', 'scripts/check.py', 'references/guide.md'] }), /不在允许随包发布的运行文件清单内/);
+  rmSync(join(target, 'notes.md'), { force: true });
+
+  // Regression 4b: --push-source updates only runtime manifest files and preserves source-only files (including user notes).
+  writeFileSync(join(source, 'notes.md'), 'keep my local note\n');
+  writeFileSync(join(target, 'references', 'guide.md'), 'updated from package\n');
+  push_skill_to_source(target, source, { manifest: ['SKILL.md', 'scripts/check.py', 'references/guide.md'] });
+  assert.equal(readFileSync(join(source, 'references', 'guide.md'), 'utf8'), 'updated from package\n');
+  assert.equal(readFileSync(join(source, 'notes.md'), 'utf8'), 'keep my local note\n');
+  assert.equal(existsSync(join(source, 'references', 'maintenance.md')), true);
+  assert.equal(existsSync(join(source, 'scripts', 'test_x.py')), true);
+
+  // Regression 4c: refuses overlapping/unrelated target folders and checks symlinks BEFORE writing anything outside.
+  assert.throws(() => sync_skill_tree(source, source), /重合或互相嵌套/);
+  assert.throws(() => sync_skill_tree(source, join(source, 'sub')), /重合或互相嵌套/);
+  const unrelated = join(work, 'unrelated');
+  mkdirSync(unrelated, { recursive: true });
+  writeFileSync(join(unrelated, 'important.txt'), 'do not delete');
+  assert.throws(() => sync_skill_tree(source, unrelated), /不含顶层 SKILL\.md/);
+  assert.equal(readFileSync(join(unrelated, 'important.txt'), 'utf8'), 'do not delete');
+
+  // Regression 4d: target with a valid SKILL.md belonging to ANOTHER skill is refused without touching its files.
+  const other_skill = join(work, 'other-skill');
+  mkdirSync(other_skill, { recursive: true });
+  writeFileSync(join(other_skill, 'SKILL.md'), '---\nname: other-skill\ndescription: unrelated skill\n---\n# Other\n');
+  writeFileSync(join(other_skill, 'keep.md'), 'keep other skill\n');
+  assert.throws(() => sync_skill_tree(source, other_skill), /属于其他技能/);
+  assert.equal(readFileSync(join(other_skill, 'keep.md'), 'utf8'), 'keep other skill\n');
+  assert.throws(() => push_skill_to_source(target, other_skill, { manifest: ['SKILL.md', 'scripts/check.py', 'references/guide.md'] }), /属于其他技能/);
+  assert.equal(readFileSync(join(other_skill, 'keep.md'), 'utf8'), 'keep other skill\n');
+
+  const sync_cli = fileURLToPath(new URL('../scripts/sync_optional_skills.mjs', import.meta.url));
+  const real_pkg_skill = fileURLToPath(new URL('../skills/forum-browsing', import.meta.url));
+  const wrong_target_cli = spawnSync(process.execPath, [sync_cli, '--source', real_pkg_skill, '--target', other_skill], { encoding: 'utf8' });
+  assert.notEqual(wrong_target_cli.status, 0);
+  assert.match(wrong_target_cli.stderr, /属于其他技能/);
+  assert.equal(readFileSync(join(other_skill, 'keep.md'), 'utf8'), 'keep other skill\n');
+  const wrong_source_cli = spawnSync(process.execPath, [sync_cli, '--source', source, '--target', join(work, 'cli-fresh-target')], { encoding: 'utf8' });
+  assert.notEqual(wrong_source_cli.status, 0);
+  assert.match(wrong_source_cli.stderr, /不是「forum-browsing」/);
+  assert(!existsSync(join(work, 'cli-fresh-target')));
+
+  const outside = join(work, 'outside');
+  mkdirSync(outside, { recursive: true });
+  writeFileSync(join(outside, 'guide.md'), 'untouched outside\n');
+  const linked_src = join(work, 'linked-src');
+  mkdirSync(linked_src, { recursive: true });
+  writeFileSync(join(linked_src, 'SKILL.md'), '---\nname: demo-skill\ndescription: clean\n---\n');
+  mkdirSync(join(linked_src, 'scripts'), { recursive: true });
+  writeFileSync(join(linked_src, 'scripts', 'check.py'), 'print("ok")\n');
+  symlinkSync(outside, join(linked_src, 'references'), 'junction');
+  assert.throws(() => push_skill_to_source(target, linked_src, { manifest: ['SKILL.md', 'scripts/check.py', 'references/guide.md'] }), /符号链接/);
+  assert.equal(readFileSync(join(outside, 'guide.md'), 'utf8'), 'untouched outside\n');
+
+  // Regression 5a: check.py redacts proxy credentials in both stdout and saved sites.json.
+  const state_dir = join(work, 'forum-state');
+  mkdirSync(state_dir, { recursive: true });
+  writeFileSync(join(state_dir, 'config.json'), JSON.stringify({ proxy: 'http://alice:s3cretPass@127.0.0.1:1' }));
+  const check_py = fileURLToPath(new URL('../skills/forum-browsing/scripts/check.py', import.meta.url));
+  const env_no_uv = { ...process.env, PYTHONDONTWRITEBYTECODE: '1', FORUM_STATE_DIR: state_dir, FORUM_PROXY: '' };
+  const probe = spawnSync(detect_python(), [check_py, '--site', 'v2ex'], { env: env_no_uv, encoding: 'utf8', timeout: 20000 });
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.equal(JSON.parse(probe.stdout).config.proxy, 'http://127.0.0.1:1');
+  assert.doesNotMatch(probe.stdout, /alice|s3cretPass/);
+  const saved_sites = readFileSync(join(state_dir, 'sites.json'), 'utf8');
+  assert.doesNotMatch(saved_sites, /alice|s3cretPass/);
+  assert.equal(JSON.parse(saved_sites).config.proxy, 'http://127.0.0.1:1');
+
+  // Regression 5b: malformed proxy without '@' falls back to generic label instead of echoing raw query/path.
+  writeFileSync(join(state_dir, 'config.json'), JSON.stringify({ proxy: 'http://127.0.0.1:badport/secret?token=xyz' }));
+  const malformed = spawnSync(detect_python(), [check_py, '--site', 'v2ex'], { env: env_no_uv, encoding: 'utf8', timeout: 20000 });
+  assert.equal(malformed.status, 0, malformed.stderr);
+  assert.equal(JSON.parse(malformed.stdout).config.proxy, '已配置');
+  assert.doesNotMatch(malformed.stdout, /secret|token=xyz/);
 });

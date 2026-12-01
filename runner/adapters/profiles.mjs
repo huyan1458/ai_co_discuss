@@ -34,9 +34,8 @@
  *   a project directory); `images` (a usual delivery takes the woken messages' images with the prompt, as a
  *   screenshot pasted into the software does; measured on Claude Code 2.1.325 and Codex CLI 0.163, 2026-11-14;
  *   `'configured'` when the member's own `image_input` setting says its model reads images, see `takes_images`); `access_env` (its process takes the credential file by environment); `enforces_read_only`
- *   (its sandbox enforces a read-only project); `confines_reads` (group tool lockdown confines local reads to the
- *   allowed directories); `lockdown_public_web` (can fetch public pages in group lockdown);
- *   `lockdown_draft_write` (can write its own drafts, not the read-only directory). Unverified defaults to false.
+ *   (its sandbox enforces a read-only project); `confines_reads` (the read tier confines local reads to the allowed directories);
+ *   `windows_sandbox_separate_user` (Windows sandbox commands cannot access the logged-in user's DPAPI secrets).
  *   `ripgrep` (bundles rg on Windows); `file_tools` (works on
  *   the project only through the runner's file tools, running no commands); `limits_directories` (a directory it may
  *   only read stays read-only at the write level); `sandbox_commands` (general commands at the write level run in a
@@ -46,18 +45,13 @@
  *   normal completion its process is left this long to record the receipt it got before it is stopped; measured per
  *   software, absent means it is stopped at once). `schedule_reports`: where a schedule the member set in its own
  *   software can be followed when it fires, so the host's comes into the room (`'window'`: only a delivery into its open
- *   window; absent: none). `tool_lockdown`: a task with `tool_lockdown: true` can be confined
- *   to the codiscuss subcommands, with no other local file access, no web and no MCP (see `lockdown_support`; not yet
- *   measured on real software, 2026-11-15). The protected level used while an external user is in the room is the same
- *   confinement plus reading the room's project directories (`task.lockdown_read_directories`); software without
- *   `tool_lockdown` is paused there instead.
+ *   window; absent: none).
  * - `capabilities.system_prompt`: where the member's own prompt can go into the software's system prompt: `session`
  *   (set when the runner starts a new session and kept by it after: Claude Code's snapshot, a Codex thread's developer
  *   instructions, the first system message of a Pi session, which a changed prompt only follows as an addendum the model
  *   may weigh below the original, measured 2026-11-25; a changed prompt then also goes into the next task text, saying it
  *   replaces the earlier one), `launch` (rebuilt at every launch, so always current; no software declares it now);
  *   absent when it cannot, and the prompt goes into the first task sent to each session instead.
- * - `lockdown_hint`: why it cannot be confined, shown when a confined task is refused.
  * - `session_family`: profiles sharing one session store; switching among them keeps the conversation.
  * - `windows_command`: how its shell names the codiscuss CLI on Windows.
  * - `task_rules(cli, {runs_commands})`: fixed task text this software needs, added by the runner so no member prompt drops it;
@@ -135,10 +129,9 @@ export const ADAPTER_PROFILES = {
       full: t('全放开：无沙箱、无审批（--dangerously-bypass-approvals-and-sandbox），不强制保护只读额外目录'),
     },
     client: 'codex', adopt: 'session', host_existing: true, session_family: 'codex', browse_sessions: true, copy_bound: true,
-    lockdown_hint: t('沙箱只读档仍可读整个磁盘、运行任意只读命令，无法只放行 codiscuss 命令'),
     sandbox_needs_desktop: true,
     capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, enforces_read_only: true, limits_directories: true, sandbox_commands: true, ripgrep: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
-      tool_lockdown: false, system_prompt: 'session',
+      windows_sandbox_separate_user: true, system_prompt: 'session',
       // Codex CLI 0.163 records a command's output in its session about 0.1 s after reporting it done (2026-11-15).
       close_grace_ms: 1500 },
   },
@@ -147,8 +140,7 @@ export const ADAPTER_PROFILES = {
     platform: 'Codex', label: 'Codex App', kind: 'app', location: 'executable', fields: ['source_thread_id', 'project_id', 'project_name'],
     efforts: null, models: false, access_levels: null,
     client: 'codex', adopt: 'session', host_existing: true, session_family: 'codex', browse_sessions: true,
-    lockdown_hint: t('权限由 App 决定，接入程序无法逐次收窄'),
-    capabilities: { delivery: IN_APP, rewind: 'cut', project: true, chat: true, capture: false, tool_lockdown: false },
+    capabilities: { delivery: IN_APP, rewind: 'cut', project: true, chat: true, capture: false },
   },
   claude: {
     plan_labels: CLAUDE_PLANS,
@@ -166,10 +158,8 @@ export const ADAPTER_PROFILES = {
     resume_command: session_id => `claude --resume ${session_id}`,
     // Claude Code runs commands through bash on Windows too, where the npm shim works without .cmd.
     windows_command: 'codiscuss',
-    // Confined by --restricted --tools, dontAsk and our PreToolUse hook, which alone stops its own read-only commands
-    // (claude_lockdown, 2.1.332 measured 2026-11-27); a taken-over manual member keeps its own window.
-    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, chat: true, resume: true, images: true, capture: FINAL_REMARK, tool_lockdown: true,
-      limits_directories: true, confines_reads: true, lockdown_draft_write: true, system_prompt: 'session',
+    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
+      limits_directories: true, confines_reads: true, system_prompt: 'session',
       // Only the window's session log marks a fire; a `-p` process loses its schedules when it exits (2.1.326).
       schedule_reports: 'window' },
     // The card shows only Claude's text between tool calls, not its thinking; without this rule it wrote one line per
@@ -193,8 +183,7 @@ export const ADAPTER_PROFILES = {
     unsupported_hints: { auto: t('agy 只在交互窗口提供自动模式，后台运行（-p）不支持') },
     // Only a conversation this tool created gets its session rules; an existing one keeps its own project and permissions.
     client: 'antigravity', adopt: 'session', host_existing: false, own_project_when_bound: true, browse_sessions: true, copy_bound: true,
-    // Confined by session rules that allow only the codiscuss commands and deny MCP and web reads (agy_lockdown_grants).
-    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, limits_directories: true, chat: true, capture: FINAL_REMARK, tool_lockdown: true },
+    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, limits_directories: true, confines_reads: true, chat: true, capture: FINAL_REMARK },
     // In read and write, agy allows only codiscuss commands and headless agy ends the turn on a denied one; agy streams no
     // thinking text, so without a word at each turning point the page cannot show how far it got.
     // A denied command ends headless agy's turn at once (1.5.16, 2026-11-25), so it must not list or read through the shell.
@@ -207,8 +196,7 @@ export const ADAPTER_PROFILES = {
     platform: 'Antigravity', label: 'Antigravity App', kind: 'app', location: 'ipc_directory', fields: ['project_id', 'project_name'],
     efforts: null, models: false, access_levels: null,
     client: 'antigravity', adopt: 'session', host_existing: true,
-    lockdown_hint: t('权限由 App 决定，接入程序无法逐次收窄'),
-    capabilities: { delivery: IN_APP, rewind: 'kept', project: true, chat: true, capture: false, tool_lockdown: false },
+    capabilities: { delivery: IN_APP, rewind: 'kept', project: true, chat: true, capture: false },
   },
   api: {
     platform: '', label: '模型 API', kind: 'api', location: '', fields: ['base_url', 'api_protocol', 'api_key_ref', 'image_input'],
@@ -224,12 +212,10 @@ export const ADAPTER_PROFILES = {
     // Runs as Pi itself (api_pi.mjs), like a CLI member (user 2026-11-25): Pi's own tools and skills, codiscuss in its
     // Git Bash with the credential in its environment, the last remark captured, a private chat a turn of its session.
     // Pi has no sandbox; directory limits are enforced by our extension's tool_call check. Whether a model reads images depends on the model, not
-    // the protocol: the owner says so on the card (`image_input`). Confined (lent to another computer's room), it keeps
-    // only our room tools (api_lockdown).
+    // the protocol: the owner says so on the card (`image_input`).
     windows_command: 'codiscuss',
-    // Group windows use tool_lockdown with bounded file tools and explicitly enabled public web tools, not native Pi.
-    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, limits_directories: true, confines_reads: true, lockdown_public_web: true,
-      chat: true, images: 'configured', capture: FINAL_REMARK, tool_lockdown: true, system_prompt: 'session' },
+    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, limits_directories: true, confines_reads: true,
+      chat: true, images: 'configured', capture: FINAL_REMARK, system_prompt: 'session' },
   },
 };
 
@@ -321,21 +307,27 @@ export function takes_images(profile) {
 }
 
 /**
- * Whether a task confined to the codiscuss subcommands (`tool_lockdown`) can run on a member: `{supported, reason}`.
- * A taken-over manual member keeps its own session's permissions and window, so it cannot be confined either.
+ * Whether the runner can deliver this task under the adapter's read-only tier: `{supported, reason}`.
  */
 export function lockdown_support(id, config = {}) {
   const profile = ADAPTER_PROFILES[id];
   if (!profile) return { supported: false, reason: t('不支持的软件适配器') };
-  if (!profile.capabilities.tool_lockdown) return { supported: false, reason: profile.lockdown_hint || '' };
-  if (config.project_access === 'own') return { supported: false, reason: t('托管的已有会话沿用它自己的权限，无法收窄') };
+  if (!profile.access_levels?.includes('read')) return { supported: false, reason: t('权限由 App 决定，接入程序无法逐次收窄') };
+  if (profile.sandbox_needs_desktop && (config.no_desktop || no_desktop())) return { supported: false, reason: t('当前运行环境未启用文件沙箱') };
+  if (config.project_access === 'own' || (profile.own_project_when_bound && config.session_id)) {
+    return { supported: false, reason: t('托管的已有会话沿用它自己的权限，无法收窄') };
+  }
+  const platform = config.platform || globalThis.process?.platform;
+  if (config.dpapi_current_user && platform === 'win32' && profile.capabilities.windows_sandbox_separate_user) {
+    return { supported: false, reason: t('Windows 沙箱使用独立系统账号，无法读取当前账号加密保存的外部房间密钥') };
+  }
   return { supported: true, reason: '' };
 }
 
 /** What an adapter can do; an unknown adapter can do nothing. */
 export function adapter_capabilities(id) {
   const profile = ADAPTER_PROFILES[id];
-  const group_defaults = { confines_reads: false, lockdown_public_web: false, lockdown_draft_write: false };
+  const group_defaults = { confines_reads: false };
   if (!profile) return { delivery: IN_APP, rewind: 'kept', project: false, capture: false, ...group_defaults };
   const capabilities = { ...group_defaults, ...profile.capabilities };
   return profile.sandbox_needs_desktop && no_desktop()

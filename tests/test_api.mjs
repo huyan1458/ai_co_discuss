@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { listen_local } from './local_port.mjs';
 import { API_PROVIDERS, api_base_url, api_check, api_generate, api_history, api_models, api_request, api_response, api_tool_results, read_api_key, save_api_key } from '../runner/discussion_api.mjs';
-import { api_lockdown, execute_tool, native_pi_permissions, participant_tools, system_prompt } from '../runner/adapters/api.mjs';
+import { execute_tool, native_pi_permissions, participant_tools, system_prompt } from '../runner/adapters/api.mjs';
 import { BASH_MISSING, find_bash, pi_delivery, session_fits, session_tools } from '../runner/adapters/api_pi.mjs';
 import { confined_call, pi_tool_path } from '../runner/adapters/api_pi_extension.mjs';
 import { fetch_page, html_text, is_private_address, run_web_tool, web_search_key } from '../runner/adapters/api_web.mjs';
@@ -227,20 +227,12 @@ test('API host tools read the latest roster and expose discussion actions only f
   assert.ok(!ordinary.includes('host_message') && !expert.includes('host_message'));
 });
 
-test('API web tools reach public pages only and stay off for tasks confined to the room', async t => {
+test('API web tools reach public pages only and are available at ordinary read access', async t => {
   const names = context => participant_tools({ mode: 'free', role: 'member', ...context }).map(item => item.name);
   for (const context of [{ project_access: 'read' }, { project_access: 'write', native_shell: true }]) {
     assert.ok(names({ ...context, web_search_key: 'key' }).includes('web_search') && names(context).includes('web_fetch'));
     assert.ok(!names(context).includes('web_search'), 'no DeepSeek key, no search');
   }
-  assert.ok(!names(api_lockdown({ tool_lockdown: true, api_context: {} }).api_context).includes('web_fetch'));
-  const group = api_lockdown({ tool_lockdown: true, api_context: {
-    role: 'member', allowed_room_tools: ['read_room'], allow_public_web: true,
-  } }).api_context;
-  const group_tools = participant_tools(group);
-  assert.ok(group_tools.some(tool => tool.name === 'web_fetch'));
-  await assert.rejects(execute_tool(group, { name: 'write', arguments: { path: 'probe.txt', content: 'synthetic' } }, group_tools), /不允许的工具/);
-  await assert.rejects(execute_tool(group, { name: 'edit', arguments: { path: 'probe.txt' } }, group_tools), /不允许的工具/);
   assert.ok(!names({ external_access: true, web_search_key: 'key' }).includes('web_search'));
 
   for (const address of ['127.0.0.1', '10.1.2.3', '100.71.206.50', '172.16.0.1', '192.168.1.1', '169.254.169.254', '::1', 'fd00::1', '::ffff:127.0.0.1']) assert.ok(is_private_address(address), address);
@@ -254,8 +246,9 @@ test('API web tools reach public pages only and stay off for tasks confined to t
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
   const origin = `http://127.0.0.1:${server.address().port}/`;
-  const group_fetch = await execute_tool(group, { name: 'web_fetch', arguments: { url: origin } }, group_tools);
-  assert.match(group_fetch.result.error, /本机或内网/);
+  const read_context = { mode: 'free', role: 'member', project_access: 'read' };
+  const read_fetch = await execute_tool(read_context, { name: 'web_fetch', arguments: { url: origin } }, participant_tools(read_context));
+  assert.match(read_fetch.result.error, /本机或内网/);
   await assert.rejects(run_web_tool('web_fetch', { url: origin }), /本机或内网/);
   await assert.rejects(run_web_tool('web_fetch', { url: `http://localhost:${server.address().port}/` }), /本机或内网/);
   await assert.rejects(run_web_tool('web_fetch', { url: 'file:///C:/Windows/win.ini' }), /http/);
@@ -704,7 +697,7 @@ test('a read-only check sees the path Pi would open: ~, @, file:// and Git Bash 
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('a session is resumed only if Pi restores the tools the run needs: shell for a native run, room tools for a confined one', async t => {
+test('a session is resumed only if Pi restores its native shell tools', async t => {
   const home = mkdtempSync(join(tmpdir(), 'codiscuss-pi-legacy-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const sessions = join(home, 'pi', 'sessions');
@@ -723,13 +716,13 @@ test('a session is resumed only if Pi restores the tools the run needs: shell fo
   assert.equal(session_fits(file('old-confined'), true), false);
   assert.equal(session_fits(file('old-native'), true), true);
   assert.equal(session_fits(file('shell-removed'), true), false);
-  const launch = (session_id, native = true) => {
+  const launch = session_id => {
     let args;
     const notes = [];
     const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
     child.kill = () => child.emit('close', null);
-    const result = pi_delivery({ cli: 'pi.js', profile: { model: 'm', api_protocol: 'chat' }, key: 'k', binding: { session_id }, service_home: home, native,
-      context_file: '', system_file: native ? '' : join(home, 'system.md'), prompt: 'go', task: { id: 'free-1', directory: home, on_note: note => notes.push(note) },
+    const result = pi_delivery({ cli: 'pi.js', profile: { model: 'm', api_protocol: 'chat' }, key: 'k', binding: { session_id }, service_home: home,
+      context_file: '', system_file: '', prompt: 'go', task: { id: 'free-1', directory: home, on_note: note => notes.push(note) },
       spawn_process: (_node, given) => { args = given; return child; } });
     child.emit('close', 0);
     return { args, notes, session_id: result.session_id };
@@ -741,9 +734,7 @@ test('a session is resumed only if Pi restores the tools the run needs: shell fo
   const resumed = launch('old-native');
   assert.equal(resumed.session_id, 'old-native', 'a native session is resumed');
   assert.ok(!resumed.notes.some(note => /旧会话/.test(note)));
-  // The other way round: a confined run (a member lent to another computer's room) does not resume a native session.
-  assert.notEqual(launch('old-native', false).session_id, 'old-native');
-  assert.equal(launch('old-confined', false).session_id, 'old-confined');
+  assert.notEqual(launch('shell-removed').session_id, 'shell-removed');
 });
 
 test('on Windows a model API member needs a Bash, found where Pi looks for one', t => {

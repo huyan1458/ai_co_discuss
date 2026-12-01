@@ -192,30 +192,47 @@ export function deploy_source(file) {
   return { dir: file.path.slice(0, slash), root: file.root, entry_name: file.path.slice(slash + 1) };
 }
 
+export const multi_page_notice = () => t("多文件网页线上仅查看源码，查看完整效果请部署为网站或在电脑本机打开");
+
 /**
  * Open the deploy dialog for a project file (`{ path, root }`) the answer delivered, or for a directory a member staged
  * (`stage`). A file is checked first (`site-stage`), so the owner sees what goes public before confirming.
  */
 export async function open_deploy(bridge, { room_id, message_id, execution_id, member = "", file = null, stage = null }) {
-  sites_state.dialog = { phase: stage ? "confirm" : "checking", room_id, message_id, execution_id, member, stage, site: null, error: "", files: [], exclude: [] };
-  if (stage) return;
+  const original_password = stage?.site_id && sites_state.rooms[room_id]?.sites?.find(site => site.site_id === stage.site_id)?.password_protected;
+  const site_id = stage?.site_id;
+  sites_state.dialog = { phase: stage && !site_id ? "confirm" : "checking", room_id, message_id, execution_id, member, stage, site: null,
+    original_password: original_password === true, error: "", files: [], exclude: [] };
+  if (stage && !site_id) return;
   const dialog = sites_state.dialog;
   try {
     // A preview: it stays on this computer, so only a confirmed deploy leaves a card under the answer.
-    dialog.stage = await site_command(bridge, "stage", room_id, { ...deploy_source(file), message_id, execution_id, member, preview: true });
+    const source = site_id ? { stage_id: stage.stage_id } : deploy_source(file);
+    const fresh = await site_command(bridge, "stage", room_id, { ...source, message_id, execution_id, member, preview: true });
+    dialog.stage = site_id ? { ...fresh, site_id } : fresh;
     dialog.phase = "confirm";
   } catch (error) { Object.assign(dialog, { phase: "error", error: error.message, files: error.files || [] }); }
 }
 
+export function generate_site_password() {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from(crypto.getRandomValues(new Uint8Array(6)), byte => alphabet[byte & 31]).join("");
+}
+
+export function valid_site_password(value) {
+  const count = [...value].length;
+  return count >= 4 && count <= 32 && !/[\x00-\x1f\x7f]/.test(value) && Boolean(value.trim());
+}
+
 /** Publish what the dialog shows; `ignore_spots` sends files the scan flagged as they are. */
-export async function confirm_deploy(bridge, { ignore_spots = false } = {}) {
+export async function confirm_deploy(bridge, { ignore_spots = false, password, keep_password = false } = {}) {
   const dialog = sites_state.dialog;
-  if (!dialog?.stage) return;
+  if (dialog?.phase !== "confirm" || !dialog.stage) return;
   const flagged = dialog.stage.spots?.length && !ignore_spots ? [...new Set(dialog.stage.spots.map((spot) => spot.path))] : [];
   dialog.phase = "publishing";
   try {
     dialog.site = await site_command(bridge, "publish", dialog.room_id, { stage_id: dialog.stage.stage_id, message_id: dialog.message_id, execution_id: dialog.execution_id,
-      member: dialog.member, ...(dialog.stage.site_id ? { site_id: dialog.stage.site_id } : {}), ...(flagged.length ? { exclude: flagged } : { ignore_spots: Boolean(dialog.stage.spots?.length) }) });
+      member: dialog.member, ...(keep_password ? { keep_password: true } : password === undefined ? {} : { password }), ...(dialog.stage.site_id ? { site_id: dialog.stage.site_id } : {}), ...(flagged.length ? { exclude: flagged } : { ignore_spots: Boolean(dialog.stage.spots?.length) }) });
     dialog.phase = "done";
   } catch (error) { Object.assign(dialog, { phase: "error", error: error.message, files: error.files || error.spots || [] }); }
 }

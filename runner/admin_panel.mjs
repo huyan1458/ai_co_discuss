@@ -9,7 +9,7 @@
  */
 import { CLOUD_STORAGE_RESERVED_NAME, attachment_limit, checked_quota, clear_object_storage, object_quota_path, object_storage_status, policy_path, save_attachment_limit, save_object_quota, save_object_storage, test_object_storage } from './attachment_policy.mjs';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { panel_clean, panel_clear_attachments, panel_room_attachments, panel_storage, panel_repair } from './admin_maintenance.mjs';
@@ -41,7 +41,7 @@ import { apply_login, cancel_login, LOGIN_METHODS, login_progress, login_status,
 import { clear_instance_flag, create_os_user, install_shared_runtime, restrict_other_drives, instance_flag_set, instance_key_file, instance_storage_token, place_instance_key, read_os_users, remove_os_user, run_as_user, shared_cli_state, shared_executables, shared_paths,
   start_instance_as_user } from './os_users.mjs';
 import { admin_storage_granted, create_object_storage_signer, grant_admin_storage } from './object_storage_signer.mjs';
-import { install_workflows, outdated_workflows, shipped_workflows } from './discussion_skills.mjs';
+import { SKILLS, install_workflows, optional_skill_directory, optional_tree_hash, outdated_workflows, shipped_optional_skills, shipped_workflows } from './discussion_skills.mjs';
 import { list_workflows, workflows_home } from './workflows.mjs';
 import { launch_settings, save_managed_prompt } from './discussion_launch.mjs';
 import { hosted_prompt, import_skill, library_root, list_library, remove_library_skill, save_hosted_prompt } from './skill_library.mjs';
@@ -441,19 +441,55 @@ function install_runtime(data) {
   return result;
 }
 
-/**
- * Run account_env.mjs as the account's own Windows user, from the shared copy, and return its JSON answer.
- * `folders` are folders of the owner's copied into the job folder for it (library skills).
- */
+const ACCOUNT_SKILL_RUNTIME = ['account_env.mjs', 'discussion_skills.mjs', 'files.mjs', 'i18n.mjs', 'i18n_en.mjs', 'workflows.mjs', 'workflow_flow.mjs'];
+
+/** Stage just the read/write skill runtime if the tenant's shared program has not yet been synced. */
+export function account_skill_runtime(env_script) {
+  const files = ACCOUNT_SKILL_RUNTIME.map(name => [name, readFileSync(join(ROOT, 'runner', name), 'utf8')]);
+  const hash = source => createHash('sha256').update(source).digest('hex');
+  const synced = files.every(([name, source]) => {
+    try { return hash(readFileSync(join(dirname(env_script), name))) === hash(source); }
+    catch { return false; }
+  });
+  return synced ? {} : Object.fromEntries(files);
+}
+
+function account_job_result(text, action) {
+  const line = text.split(/\r?\n/).reverse().find(item => item.trim().startsWith('{'));
+  if (!line) throw panel_error('没有读到结果');
+  let result;
+  try { result = JSON.parse(line); } catch { throw panel_error('账号作业返回了无效结果'); }
+  if (!result || typeof result !== 'object' || Array.isArray(result)) throw panel_error('账号作业返回了无效结果');
+  if (typeof result.error === 'string') {
+    const detail = result.error_text;
+    const params = detail?.params ?? {};
+    const error_text = typeof detail?.template === 'string' && typeof params === 'object' && !Array.isArray(params)
+      && Object.values(params).every(value => ['string', 'number', 'boolean'].includes(typeof value))
+      ? { template: detail.template, params } : undefined;
+    throw Object.assign(new Error(result.error), { error_text });
+  }
+  if (action === 'status' && (!Array.isArray(result.skills) || typeof result.prompt !== 'string'
+    || !['skills_folder', 'claude_linked', 'agy_listed'].every(key => typeof result.layout?.[key] === 'boolean')
+    || !result.skills.every(skill => skill && typeof skill.name === 'string' && typeof skill.description === 'string'
+      && ['discussion', 'official', 'library', 'outdated'].every(key => typeof skill[key] === 'boolean')))) {
+    throw panel_error('账号作业返回了无效结果');
+  }
+  if (action === 'managed-skills' && !['installed', 'removed'].every(key => Array.isArray(result[key])
+    && result[key].every(name => typeof name === 'string' && PANEL_SKILL_NAME.test(name)))) {
+    throw panel_error('账号作业返回了无效结果');
+  }
+  return result;
+}
+
+/** Run account_env.mjs as the account's own Windows user, staging sources in its read-only job folder. */
 function account_env(data, name, action, request = {}, folders = {}) {
   const { env_script } = shared_paths();
-  if (!existsSync(env_script)) throw panel_error('还没有安装隔离账号的程序副本，请先在“概览 → 本机 → 程序副本”中安装');
-  const text = run_as_user(data, name, `& ${ps_quote(process.execPath)} ${ps_quote(env_script)} ${action} $Job`,
-    { files: { 'request.json': JSON.stringify(request) }, folders, timeout: 120_000 });
-  const line = text.split(/\r?\n/).reverse().find(item => item.trim().startsWith('{'));
-  const result = line ? JSON.parse(line) : text.trim() ? { error: text.trim().slice(0, 300) } : error_body(panel_error('没有读到结果'));
-  if (result.error) throw Object.assign(new Error(result.error), { error_text: result.error_text });
-  return result;
+  const runtime = ['status', 'managed-skills'].includes(action) ? account_skill_runtime(env_script) : {};
+  if (!runtime['account_env.mjs'] && !existsSync(env_script)) throw panel_error('还没有安装隔离账号的程序副本，请先在“概览 → 本机 → 程序副本”中安装');
+  const script = runtime['account_env.mjs'] ? '(Join-Path $Job account_env.mjs)' : ps_quote(env_script);
+  const text = run_as_user(data, name, `& ${ps_quote(process.execPath)} ${script} ${action} $Job`,
+    { files: { 'request.json': JSON.stringify(request), ...runtime }, folders, timeout: 120_000 });
+  return account_job_result(text, action);
 }
 
 /**
@@ -472,19 +508,51 @@ function prepare_account(data, name) {
   return account_env(data, name, 'init', { home: service, prompt: hosted_prompt(data) });
 }
 
-/** The library folders of the skills to install, placed as account_env.mjs expects them in its job folder. */
-function library_folders(data, install) {
-  const library = library_root(data), folders = {};
-  for (const skill of install) {
-    if (!existsSync(join(library, String(skill), 'SKILL.md'))) throw panel_error('技能库里没有 {value1}', { value1: skill });
-    folders[join('skills', String(skill))] = join(library, String(skill));
-  }
-  return folders;
+const PANEL_SKILL_NAME = /^(?!.*\.$)\w[\w.-]{0,63}$/;
+const skill_key = name => process.platform === 'win32' ? name.toLowerCase() : name;
+
+function skill_catalogs(data) {
+  return {
+    official: new Map(shipped_optional_skills().map(({ name }) => [skill_key(name), [name, optional_skill_directory(name)]])),
+    library: new Map(list_library(data).map(({ name }) => [skill_key(name), [name, join(library_root(data), name)]])),
+  };
 }
 
-/** Install library skills for an account's own Windows user and remove others: { install: [name], remove: [name] }. */
-function account_skills(data, name, { install = [], remove = [] } = {}) {
-  return account_env(data, name, 'skills', { remove }, library_folders(data, install));
+function skill_status_request(data, home, owner = false) {
+  const catalogs = skill_catalogs(data);
+  const hashes = catalog => Object.fromEntries([...catalog.values()].flatMap(([name, folder]) => {
+    try { return [[skill_key(name), optional_tree_hash(folder)]]; } catch { return []; }
+  }));
+  return { home, owner, official_hashes: hashes(catalogs.official), library_hashes: hashes(catalogs.library) };
+}
+
+/** Resolve explicit sources, or use the only matching catalog in automatic mode. */
+function skill_job(data, home, { install = [], remove = [], source } = {}, owner = false) {
+  if (source !== undefined && !['official', 'library'].includes(source)) throw panel_error('技能来源必须是 official 或 library');
+  if (!Array.isArray(install) || !Array.isArray(remove)) throw panel_error('技能名无效');
+  if (!install.length && !remove.length) throw panel_error('请指定要安装或移除的技能名');
+  for (const name of [...install, ...remove]) {
+    if (typeof name !== 'string' || !PANEL_SKILL_NAME.test(name)) throw panel_error('技能名无效');
+    if (SKILLS.includes(name.toLowerCase())) throw panel_error('不能更改共议内置技能 {value1}', { value1: name });
+  }
+  const catalogs = skill_catalogs(data), folders = {}, sources = Object.create(null);
+  for (const name of install) {
+    const key = skill_key(name);
+    const official = catalogs.official.has(key), library = catalogs.library.has(key);
+    if (!source && official && library) throw panel_error('技能 {value1} 在两个来源中同名，请指定 official 或 library', { value1: name });
+    const selected = source || (official ? 'official' : 'library');
+    const entry = catalogs[selected].get(key);
+    if (!entry) throw panel_error('所选来源中没有技能 {value1}', { value1: name });
+    folders[join('skills', entry[0])] = entry[1];
+    sources[key] = selected;
+  }
+  const context = remove.length ? skill_status_request(data, home, owner) : { home, owner };
+  return { request: { ...context, remove, sources }, folders };
+}
+
+function account_skills(data, name, body, run_env = account_env) {
+  const { request, folders } = skill_job(data, instance_home(data, name), body);
+  return run_env(data, name, 'managed-skills', request, folders);
 }
 
 /**
@@ -493,16 +561,13 @@ function account_skills(data, name, { install = [], remove = [] } = {}) {
  * touched (no 'init' or 'prompt' here).
  */
 function owner_env(action, request = {}, folders = {}) {
-  if (!['status', 'skills'].includes(action)) throw panel_error('未知操作：{value1}', { value1: action });
+  if (!['status', 'managed-skills'].includes(action)) throw panel_error('未知操作：{value1}', { value1: action });
   const job = mkdtempSync(join(tmpdir(), 'codiscuss-env-'));
   try {
     writeFileSync(join(job, 'request.json'), JSON.stringify(request));
     for (const [target, source] of Object.entries(folders)) cpSync(source, join(job, target), { recursive: true });
     const result = spawnSync(process.execPath, [join(ROOT, 'runner', 'account_env.mjs'), action, job], { encoding: 'utf8', windowsHide: true, timeout: OWNER_ENV_TIMEOUT_MS });
-    const line = String(result.stdout || '').split(/\r?\n/).reverse().find(item => item.trim().startsWith('{'));
-    const parsed = line ? JSON.parse(line) : result.stderr?.trim() ? { error: result.stderr.trim().slice(0, 300) } : error_body(panel_error('没有读到结果'));
-    if (parsed.error) throw Object.assign(new Error(parsed.error), { error_text: parsed.error_text });
-    return parsed;
+    return account_job_result(result.stdout || '', action);
   } finally { rmSync(job, { recursive: true, force: true }); }
 }
 
@@ -517,8 +582,9 @@ export function account_workflows(home) {
     outdated: installed.size ? outdated_workflows(home) : [] };
 }
 
-function owner_skills(data, { install = [], remove = [] } = {}) {
-  return owner_env('skills', { remove }, library_folders(data, install));
+function owner_skills(data, body, run_env = owner_env) {
+  const { request, folders } = skill_job(data, data, body, true);
+  return run_env('managed-skills', request, folders);
 }
 
 const ps_quote = text => `'${String(text).replaceAll("'", "''")}'`;
@@ -907,7 +973,7 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     probe: ops.instance_state || instance_state, start: name => op.start_verified(data, name), now: ops.now,
     on_block(name) { if (read_os_users(data)[name]) (ops.clear_instance_flag || clear_instance_flag)(name); } });
 
-  async function api(method, path, body) {
+  async function api(method, path, body, lang) {
     const parts = path.split('/').filter(Boolean).slice(1);
     const [section, name, action, extra] = parts;
     const account = () => { if (!read_accounts(data)[name]) throw panel_error('账号不存在：{value1}', { value1: name }); return name; };
@@ -995,8 +1061,8 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     }
     // The owner as an account: its skills (from its own folder, library skills installed or removed) and API keys.
     if (section === 'owner') {
-      if (method === 'GET' && name === 'env') return op.owner_env('status');
-      if (method === 'POST' && name === 'env' && action === 'skills') return op.owner_skills(data, { install: body.install || [], remove: body.remove || [] });
+      if (method === 'GET' && name === 'env') return op.owner_env('status', skill_status_request(data, data, true));
+      if (method === 'POST' && name === 'env' && action === 'skills') return op.owner_skills(data, body, op.owner_env);
       if (method === 'GET' && name === 'workflows') return op.account_workflows(data);
       // Only the shipped workflows the owner's library lacks: an existing one, edited or not, is kept.
       if (method === 'POST' && name === 'workflows' && action === 'install') { install_workflows(data, op.account_workflows(data).missing); return op.account_workflows(data); }
@@ -1006,6 +1072,10 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
       if (method === 'POST' && name === 'keys' && action === 'remove') { op.remove_key(data, String(body.ref || '')); return { ok: true }; }
       if (method === 'POST' && name === 'keys') return op.save_api_key(data, { base_url: body.base_url, api_key: body.api_key });
       throw panel_error('接口不存在');
+    }
+    if (method === 'GET' && section === 'official-skills' && !name) {
+      const locale = ['en', 'zh-CN'].includes(lang) ? lang : undefined;
+      return shipped_optional_skills(locale).map(skill => ({ ...skill, source: 'official' }));
     }
     // The skill library is the owner's, for the owner and the hosted accounts alike.
     if (section === 'skill-library') {
@@ -1132,8 +1202,8 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     }
     // Its AI environment: set up (safe to repeat), what is installed, chosen library skills, its system prompt.
     if (method === 'POST' && action === 'env' && extra === 'init') return op.prepare_account(data, name);
-    if (method === 'GET' && action === 'env') return op.account_env(data, name, 'status', { home: instance_home(data, name) });
-    if (method === 'POST' && action === 'env' && extra === 'skills') return op.account_skills(data, name, { install: body.install || [], remove: body.remove || [] });
+    if (method === 'GET' && action === 'env') return op.account_env(data, name, 'status', skill_status_request(data, instance_home(data, name)));
+    if (method === 'POST' && action === 'env' && extra === 'skills') return op.account_skills(data, name, body, op.account_env);
     if (method === 'POST' && action === 'env' && extra === 'prompt') return op.account_env(data, name, 'prompt', { home: instance_home(data, name), prompt: String(body.text ?? '') });
     const service = instance_home(data, name);
     if (action === 'storage' && extra === 'cache' && (method === 'GET' && parts.length === 4
@@ -1198,7 +1268,7 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
         }
         // A dropped skill arrives whole (its files in base64), so that one request may be large.
         const body = request.method === 'POST' ? await read_body(request, url.pathname === '/api/skill-library' ? UPLOAD_LIMIT : BODY_LIMIT) : {};
-        return send_json(response, 200, await api(request.method, url.pathname, body));
+        return send_json(response, 200, await api(request.method, url.pathname, body, url.searchParams.get('lang')));
       }
       const name = STATIC_FILES[url.pathname] || (url.pathname.startsWith('/icons/') && /^\/icons\/[\w.-]+$/.test(url.pathname) ? url.pathname.slice(1) : '');
       if (!name) return send_json(response, 404, error_body(panel_error('页面不存在')));

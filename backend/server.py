@@ -392,6 +392,7 @@ def room_backup(connection, room_id):
         (room_id, room_id, room_id, room_id, room_id, room_id, room_id))]
     for attachment in tables["attachments"]:
         attachment.pop("object_name", None)
+        attachment.pop("object_scope", None)
     if not tables["rooms"]:
         raise LookupError(Text('房间不存在'))
     return {"format": "ai-codiscuss-room-backup", "version": 2,
@@ -574,6 +575,7 @@ class RoomConnection(sqlite3.Connection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.moss_updates = set()
+        self.service_home = None
 
 
 def connect_db(database):
@@ -712,6 +714,8 @@ def init_database(database, seed=True):
                 connection.execute("PRAGMA auto_vacuum = INCREMENTAL")
             connection.execute("PRAGMA journal_mode = WAL")
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "rooms" in tables and "host_strategy" not in {row[1] for row in connection.execute("PRAGMA table_info(rooms)")}:
+                connection.execute("ALTER TABLE rooms ADD COLUMN host_strategy TEXT NOT NULL DEFAULT ''")
             if "room_members" in tables:
                 columns = {row[1] for row in connection.execute("PRAGMA table_info(room_members)")}
                 if "access" not in columns:
@@ -719,6 +723,10 @@ def init_database(database, seed=True):
                 if "session_mode" not in columns:
                     connection.execute("ALTER TABLE room_members ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'new'")
             migrate_legacy_discussion(connection, tables)
+            if "room_sites" in tables:
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(room_sites)")}
+                if "password_protected" not in columns:
+                    connection.execute("ALTER TABLE room_sites ADD COLUMN password_protected INTEGER NOT NULL DEFAULT 0")
             # The recent-changes partial index needs this early column before schema is applied.
             if "member_executions" in tables:
                 columns = {row[1] for row in connection.execute("PRAGMA table_info(member_executions)")}
@@ -734,7 +742,7 @@ def init_database(database, seed=True):
                         connection.execute(f"ALTER TABLE room_goals ADD COLUMN {name} {kind}")
             if "attachments" in tables:
                 columns = {row[1] for row in connection.execute("PRAGMA table_info(attachments)")}
-                for column in ("storage", "object_name", "stored_at"):
+                for column in ("storage", "object_name", "stored_at", "object_scope"):
                     if column not in columns:
                         connection.execute(f"ALTER TABLE attachments ADD COLUMN {column} TEXT")
             if "cloud_files" in tables:
@@ -967,7 +975,9 @@ def require_room(connection, room_id):
     room["host_arrangements"] = host_arrangements(connection, room_id, room["scheduler_decisions"])
     room["cancelled_turns"] = cancelled_turns(connection, room_id)
     room["free"] = free_view(connection, room_id)
-    if room.get("system_kind") in ("steward", "steward_private", "steward_group"):
+    if room.get("system_kind") == moss_window_messages.GROUP_KIND:
+        room["channel_pending"] = moss_delegation.channel_pending(connection, room_id)
+    elif room.get("system_kind") in ("steward", "steward_private"):
         room["channel_pending"] = [dict(row) for row in connection.execute("""SELECT o.message_id,o.channel,
             (SELECT MIN(q.message_id) FROM member_requests q WHERE q.answer_id=o.message_id) AS request_id
             FROM moss_channel_out o JOIN messages m ON m.id=o.message_id WHERE m.room_id=? AND o.state='pending'
@@ -1690,6 +1700,7 @@ def _site_public_row(row, now_iso):
         "url": row["url"], "directory": row["directory"],
         "current_version": row["current_version"], "previous_version": row["previous_version"],
         "file_count": row["file_count"], "bytes": row["bytes"], "status": status,
+        "password_protected": bool(row["password_protected"]),
         "versions": _json_list(row["versions_json"]), "files": _json_list(row["files_json"]),
         "expires_at": row["expires_at"], "created_at": row["created_at"], "updated_at": row["updated_at"],
     }
@@ -1742,11 +1753,58 @@ def list_all_sites(connection):
     return {"sites": [_site_public_row(row, now_iso) for row in rows]}
 
 
-def save_room_site(connection, room_id, payload):
-    """Persist public website or stage metadata written by local runner commands; never accepts device_token."""
-    require_room(connection, room_id)
-    if not isinstance(payload, dict) or "device_token" in payload:
+SITE_SECRET_FIELDS = {"device_token", "password", "password_hash"}
+SITE_METADATA_FIELDS = {
+    "files": ("path", "bytes", "content_type"),
+    "versions": ("version", "stage_id", "file_count", "bytes", "message_id", "member", "created_at"),
+    "spots": ("path", "kind", "count", "text"),
+    "rejected_files": ("path", "bytes", "reason"),
+}
+
+
+def check_site_metadata(payload):
+    """Reject credentials anywhere in the payload, including fields that will be discarded."""
+    if not isinstance(payload, dict):
         raise ValueError("Invalid site payload")
+    pending = [payload]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if SITE_SECRET_FIELDS & value.keys():
+                raise ValueError("Invalid site payload")
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+
+
+def site_metadata_json(payload, key):
+    """Keep only scalar public fields and the explicitly shaped HTML entry."""
+    def fields(item, allowed):
+        return {name: item[name] for name in allowed if name in item and type(item[name]) in (str, int, bool, type(None))}
+
+    values = payload.get(key)
+    rows = []
+    for item in values if isinstance(values, list) else []:
+        if not isinstance(item, dict):
+            continue
+        row = fields(item, SITE_METADATA_FIELDS[key])
+        if key == "files" and "entry" in item:
+            entry = item["entry"]
+            if entry is None:
+                row["entry"] = None
+            elif isinstance(entry, dict):
+                row["entry"] = fields(entry, ("root", "path", "html_kind"))
+        rows.append(row)
+    return json.dumps(rows, ensure_ascii=False)
+
+
+def save_room_site(connection, room_id, payload):
+    """Persist only public metadata for a hosted site or stage."""
+    require_room(connection, room_id)
+    check_site_metadata(payload)
+    password_protected = payload.get("password_protected")
+    if "password_protected" in payload and type(password_protected) is not bool:
+        raise ValueError("Invalid password_protected")
     action = payload.get("action")
     now_iso = utc_iso_now()
     if action == "stage":
@@ -1768,9 +1826,8 @@ def save_room_site(connection, room_id, payload):
             (stage_id, room_id, payload.get("execution_id"), payload.get("message_id"),
              str(payload.get("member") or "")[:120], str(payload.get("title") or "")[:200],
              str(payload.get("directory") or "")[:300], kind, int(payload.get("file_count") or 0),
-             int(payload.get("bytes") or 0), json.dumps(payload.get("files") or [], ensure_ascii=False),
-             json.dumps(payload.get("spots") or [], ensure_ascii=False),
-             json.dumps(payload.get("rejected_files") or [], ensure_ascii=False),
+             int(payload.get("bytes") or 0), site_metadata_json(payload, "files"),
+             site_metadata_json(payload, "spots"), site_metadata_json(payload, "rejected_files"),
              1 if payload.get("ready", True) else 0, str(payload.get("site_id") or "")[:32], now_iso, now_iso))
         row = connection.execute("SELECT * FROM room_site_stages WHERE id=?", (stage_id,)).fetchone()
         return {"stage": _stage_public_row(row)}
@@ -1782,8 +1839,8 @@ def save_room_site(connection, room_id, payload):
             raise ValueError("Invalid site metadata")
         connection.execute(
             """INSERT INTO room_sites
-               (site_id,room_id,message_id,execution_id,member,title,url,directory,current_version,previous_version,file_count,bytes,status,versions_json,files_json,expires_at,created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               (site_id,room_id,message_id,execution_id,member,title,url,directory,current_version,previous_version,file_count,bytes,status,versions_json,files_json,expires_at,created_at,updated_at,password_protected)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(site_id) DO UPDATE SET
                message_id=COALESCE(excluded.message_id, room_sites.message_id),
                execution_id=COALESCE(excluded.execution_id, room_sites.execution_id),
@@ -1794,14 +1851,15 @@ def save_room_site(connection, room_id, payload):
                current_version=excluded.current_version,previous_version=excluded.previous_version,
                file_count=excluded.file_count,bytes=excluded.bytes,status=excluded.status,
                versions_json=excluded.versions_json,files_json=excluded.files_json,
-               expires_at=excluded.expires_at,updated_at=excluded.updated_at""",
+               expires_at=excluded.expires_at,updated_at=excluded.updated_at,
+               password_protected=COALESCE(?,room_sites.password_protected)""",
             (site_id, room_id, payload.get("message_id"), payload.get("execution_id"),
              str(payload.get("member") or "")[:120], str(payload.get("title") or "")[:200],
              url, str(payload.get("directory") or "")[:300], int(payload.get("current_version") or 1),
              int(payload.get("previous_version") or 0), int(payload.get("file_count") or 0),
-             int(payload.get("bytes") or 0), status, json.dumps(payload.get("versions") or [], ensure_ascii=False),
-             json.dumps(payload.get("files") or [], ensure_ascii=False), str(payload.get("expires_at") or ""),
-             str(payload.get("created_at") or now_iso), now_iso))
+             int(payload.get("bytes") or 0), status, site_metadata_json(payload, "versions"),
+             site_metadata_json(payload, "files"), str(payload.get("expires_at") or ""),
+             str(payload.get("created_at") or now_iso), now_iso, int(bool(password_protected)), password_protected))
         if payload.get("stage_id"):
             connection.execute("UPDATE room_site_stages SET site_id=?, updated_at=? WHERE id=? AND room_id=?",
                                (site_id, now_iso, str(payload["stage_id"]), room_id))
@@ -1819,9 +1877,12 @@ def save_room_site(connection, room_id, payload):
             if key in payload and payload[key] is not None:
                 updates.append(f"{col}=?")
                 values.append(payload[key])
+        if password_protected is not None:
+            updates.append("password_protected=?")
+            values.append(password_protected)
         if "versions" in payload and isinstance(payload["versions"], list):
             updates.append("versions_json=?")
-            values.append(json.dumps(payload["versions"], ensure_ascii=False))
+            values.append(site_metadata_json(payload, "versions"))
         values.extend([site_id, room_id])
         connection.execute(f"UPDATE room_sites SET {', '.join(updates)} WHERE site_id=? AND room_id=?", values)
         row = connection.execute("SELECT * FROM room_sites WHERE site_id=? AND room_id=?", (site_id, room_id)).fetchone()
@@ -2596,6 +2657,8 @@ def record_api_event(database, record):
             payload_to_log = record["payload"]
             if record["path"].startswith("/executions/") and isinstance(payload_to_log, dict):
                 payload_to_log = {key: value for key, value in payload_to_log.items() if key != "diagnostics"}
+            if isinstance(payload_to_log, dict) and "host_strategy" in payload_to_log:
+                payload_to_log = {**payload_to_log, "host_strategy": bool(payload_to_log["host_strategy"])}
             redacted_payload = redact_payload(payload_to_log, redacted_texts)
             data.setdefault("texts", {}).update({field: text_payload(value) for field, value in redacted_texts.items()})
             payload = json.dumps(redacted_payload, ensure_ascii=False)
@@ -2660,6 +2723,24 @@ def is_active_steward_member(connection, token):
     return bool(member and member["active"] and member["system_kind"] == "steward")
 
 
+def host_strategy_text(value):
+    """Validate and normalize the room owner's strategy."""
+    if not isinstance(value, str) or len(value.strip()) > 4000:
+        raise ValueError(Text("{field} 须为不超过 {limit} 字的文本", field="host_strategy", limit=4000))
+    return value.strip()
+
+
+def set_host_strategy(connection, room_id, token, payload):
+    """Save one room strategy under the owner credential."""
+    require_owner(connection, room_id, token)
+    strategy = host_strategy_text(payload.get("host_strategy"))
+    begin_write(connection)
+    if connection.execute("SELECT archived FROM room_directory WHERE room_id=?", (room_id,)).fetchone()[0]:
+        raise ValueError(Text("房间已存档；恢复后才能修改话题资料"))
+    connection.execute("UPDATE rooms SET host_strategy=? WHERE id=?", (strategy, room_id))
+    return {"host_strategy": strategy}
+
+
 def create_room(connection, payload, control_token="", *, delegation=None, moss_created=False):
     """Create a credential-protected collaboration room, binding retries to the original credentials."""
     if payload.get("mode", "free") != "free":
@@ -2684,6 +2765,7 @@ def create_room(connection, payload, control_token="", *, delegation=None, moss_
         raise ValueError(Text("任务房间必须是只有一位新会话托管成员的普通房间"))
     payload = {**payload, "experts": {member["name"]: "cli" for member in members}}
     settings = topic_values(payload)
+    strategy = host_strategy_text(payload.get("host_strategy", ""))
     if system_kind in ("steward_private", moss_window_messages.GROUP_KIND) and (
             members[0]["access"] != "runner" or settings["host"] != members[0]["name"]):
         raise ValueError(Text("私聊或群窗口须由唯一托管成员担任主持人"))
@@ -2697,6 +2779,8 @@ def create_room(connection, payload, control_token="", *, delegation=None, moss_
     if system_kind and folder_id is not None:
         raise ValueError(Text('系统房间不参与目录管理或自动销毁'))
     request_text = creation_request(settings, limits)
+    if strategy:
+        request_text += ":host_strategy:" + json.dumps(strategy, ensure_ascii=False)
     request_text += ":access:" + token_hash(control_token) + ":" + json.dumps(
         [[member["name"], member["adapter"], member["access"], "",
           member["session_mode"], token_hash(member["token"])] for member in members], ensure_ascii=False)
@@ -2742,7 +2826,8 @@ def create_room(connection, payload, control_token="", *, delegation=None, moss_
     elif folder_id is not None and connection.execute("SELECT 1 FROM topic_folders WHERE id=?", (folder_id,)).fetchone() is None:
         raise ValueError(Text('文件夹不存在'))
     room_id = uuid.uuid4().hex[:12]
-    connection.execute("INSERT INTO rooms (id,title,goal,created_at) VALUES (?,?,?,?)", (room_id, settings["title"], settings["goal"], utc_now()))
+    connection.execute("INSERT INTO rooms (id,title,goal,created_at,host_strategy) VALUES (?,?,?,?,?)",
+                       (room_id, settings["title"], settings["goal"], utc_now(), strategy))
     if system_kind:
         connection.execute("UPDATE room_directory SET system_kind=?,position=0 WHERE room_id=?", (system_kind, room_id))
     if window:
@@ -3084,6 +3169,7 @@ def attachment_view(connection, row):
     """Return attachment metadata and room-scoped content URLs."""
     result = dict(row)
     result.pop("object_name", None)
+    result.pop("object_scope", None)
     stored_at = result.pop("stored_at", None)
     is_object = result.get("storage") == "object"
     result["stored"] = not is_object or stored_at is not None
@@ -3687,7 +3773,7 @@ def object_storage_limits(connection, database, attachment_limit):
     }
 
 
-def reserve_object_attachment(connection, database, room_id, metadata):
+def reserve_object_attachment(connection, database, room_id, metadata, *, allow_small=False, require_via_cloud=None):
     """Reserve a room-owned path; only the same submission can recover the reservation."""
     begin_write(connection)
     previous = connection.execute("SELECT * FROM attachments WHERE room_id=? AND submission_id=?",
@@ -3696,17 +3782,23 @@ def reserve_object_attachment(connection, database, room_id, metadata):
         if (previous["storage"] != "object" or not previous["object_name"] or previous["cleared_at"]
                 or any(previous[key] != value for key, value in metadata.items())):
             raise FileExistsError(Text("这个附件提交编号已被其他文件使用"))
+        if previous["object_scope"] == "via_cloud" and require_via_cloud:
+            require_via_cloud()
         return dict(previous)
     threshold = object_storage_threshold_mib(database, attachment_limit_mib(database))
-    if metadata["size"] <= threshold * BYTES_PER_MIB:
+    is_small = metadata["size"] <= threshold * BYTES_PER_MIB
+    if is_small and not allow_small:
         raise ValueError(Text("仅超过 {limit} MiB 的附件使用对象存储", limit=threshold))
+    if is_small and require_via_cloud:
+        require_via_cloud()
     require_cloud_quota(connection, database, metadata["size"])
     identifier = uuid.uuid4().hex
     record = {**metadata, "id": identifier, "room_id": room_id, "storage": "object",
-              "object_name": cloud_drive.object_key(f"codiscuss/{room_id}/{identifier}/", metadata["file_name"]), "stored_at": None, "created_at": utc_now()}
+              "object_name": cloud_drive.object_key(f"codiscuss/{room_id}/{identifier}/", metadata["file_name"]),
+              "stored_at": None, "object_scope": "via_cloud" if is_small else None, "created_at": utc_now()}
     connection.execute("""INSERT INTO attachments
-        (id,room_id,file_name,actor,submission_id,size,sha256,content_type,created_at,storage,object_name)
-        VALUES (:id,:room_id,:file_name,:actor,:submission_id,:size,'',:content_type,:created_at,:storage,:object_name)""", record)
+        (id,room_id,file_name,actor,submission_id,size,sha256,content_type,created_at,storage,object_name,object_scope)
+        VALUES (:id,:room_id,:file_name,:actor,:submission_id,:size,'',:content_type,:created_at,:storage,:object_name,:object_scope)""", record)
     return dict(connection.execute("SELECT * FROM attachments WHERE id=?", (identifier,)).fetchone())
 
 
@@ -4451,7 +4543,9 @@ def append_free_message(connection, room, payload, actor):
     check_message_attachments(connection, room_id, submitted_by, identifiers)
     # `/goal` and `/discuss` are commands: checked before saving and not routed to members. A start wakes the host, so it
     # queues as a message to the host would (user 2026-11-28, #16666); the other subcommands act at once and never queue.
-    mode_command = check_mode_command(connection, room_id, payload) if actor == "用户" and not payload.get("relay") else None
+    mode_command = (check_mode_command(connection, room_id, payload)
+                    if actor == "用户" and not payload.get("relay") and room.get("system_kind") != moss_window_messages.GROUP_KIND
+                    else None)
     waiting = queue_split(connection, room_id, payload) if actor == "用户" and (not mode_command or mode_command[1] == "start") else None
     if waiting == "all":
         return {**enqueue(connection, room_id, payload), "queue": queue_view(connection, room_id)}
@@ -4782,11 +4876,11 @@ def post_moss_report(connection, host, payload, execution_id, delegation):
 
 def append_room_message(connection, room, payload, actor):
     """Append to a resolved room under the current write lock."""
-    if room["system_kind"] == moss_window_messages.GROUP_KIND and actor == "用户" and payload.get("relay"):
-        return append_free_message(connection, room, {**payload, "queue": True}, actor)
     moss_window_messages.validate_message_flags(room, payload, actor)
     if room["system_kind"] == moss_window_messages.GROUP_KIND and actor == "用户":
-        return append_external_group_message(connection, room, payload)
+        if "external" in payload:
+            return append_external_group_message(connection, room, payload)
+        return append_free_message(connection, room, {**payload, "queue": True} if payload.get("relay") else payload, actor)
     room_id = room["id"]
     if not payload.get("relay"):
         return append_free_message(connection, room, payload, actor)
@@ -4819,7 +4913,8 @@ def append_room_message(connection, room, payload, actor):
 def post_queued(connection, room_id, payload, actor):
     """Post a queued owner message through the normal path; the queue already checked that the room is not archived."""
     message_values(payload)
-    return append_free_message(connection, {"id": room_id, "archived": False}, payload, actor)
+    kind = connection.execute("SELECT system_kind FROM room_directory WHERE room_id=?", (room_id,)).fetchone()[0]
+    return append_free_message(connection, {"id": room_id, "archived": False, "system_kind": kind}, payload, actor)
 
 
 def check_queued(payload):
@@ -4829,8 +4924,31 @@ def check_queued(payload):
 
 def drain_room_queue(connection, room_id):
     """Post queued owner messages that may go now; called after writes that can leave the room idle."""
-    drain_queue(connection, room_id, post_queued)
+    drain_queue(connection, room_id, post_queued, ready=group_queue_ready)
     moss_results.reconcile_delegations(connection, room_id)
+
+
+def group_window_enabled(service_home, room):
+    """Read the runner's current group binding, not merely the channel's enabled flag."""
+    window = room.get("window")
+    if room["archived"] or not service_home or not window:
+        return False
+    try:
+        saved = json.loads((service_home / "notify" / "moss-windows.json").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return False
+    entry = saved.get(f"{window['channel']}:{window['chat_id']}", {})
+    return entry.get("enabled") is True and entry.get("room") == room["id"]
+
+
+def group_queue_ready(connection, room_id):
+    """Hold the queue if its group window was disabled or replaced."""
+    row = connection.execute("""SELECT d.archived,w.channel,w.chat_id FROM room_directory d
+        LEFT JOIN moss_windows w ON w.room_id=d.room_id WHERE d.room_id=? AND d.system_kind='steward_group'""",
+        (room_id,)).fetchone()
+    return not row or group_window_enabled(connection.service_home, {
+        "id": room_id, "archived": row["archived"], "window": dict(row) if row["channel"] else None,
+    })
 
 
 def rate_scheduler_decision(connection, room_id, decision_id, token, payload):
@@ -5476,7 +5594,7 @@ def query_messages(connection, room_id, params, token="", *, search_database=Non
         # Agent reads drop empty fields first: most of a message's metadata is unused relay and link fields, which would
         # otherwise take about half the budget and end a page after a few answers.
         messages = [without_empty_fields(message) for message in messages]
-        fitted = fit_messages(messages, output_budget(params["max_output_chars"]))
+        fitted = fit_messages(messages, output_budget(params["max_output_chars"]), ensure_first="after" in params)
         budget_stopped, has_more = len(fitted) < len(messages) or fitted[-1:] != messages[-1:], has_more or len(fitted) < len(messages)
         messages = fitted
     # `total`/`pages` count what matches the filters, cursor and reading boundary, so they shrink as `after` advances;
@@ -5524,7 +5642,7 @@ def without_empty_fields(message):
     return {key: value for key, value in message.items() if key == "text" or value not in (None, "", [], {})}
 
 
-def fit_messages(messages, budget):
+def fit_messages(messages, budget, *, ensure_first=False):
     """Keep whole messages while they fit the budget; a first message too long to fit becomes an honest preview."""
     kept, used = [], 0
     for message in messages:
@@ -5535,6 +5653,13 @@ def fit_messages(messages, budget):
             continue
         if not kept:
             room = budget - compact_chars(slice_message_text({**message, "text": ""}, 0, 0)) - PREVIEW_NUMBER_CHARS
+            if room <= 0 and ensure_first:
+                # Advance the cursor with attachment references; message view still has the full metadata.
+                if message.get("attachments"):
+                    message = {**message, "attachments": [{"id": attachment["id"]} for attachment in message["attachments"]]}
+                room = budget - compact_chars(slice_message_text({**message, "text": ""}, 0, 0)) - PREVIEW_NUMBER_CHARS
+                if room <= 0:
+                    return [slice_message_text(message, 0, 0)]
             if room <= 0:
                 error = ValueError(Text('max_output_chars 太小，放不下一条消息的必要信息；请调大后重试'))
                 error.details = {"code": "budget_too_small", "min_chars": budget - room + 1}
@@ -6328,6 +6453,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if method == "GET" and parsed.path == "/robots.txt":
                 return self.respond("User-agent: *\nAllow: /\n", content_type="text/plain")
             with closing(connect_db(self.server.database)) as connection:
+                connection.service_home = self.server.service_home
                 with connection:
                     self.guard_private_window_access(connection, parts, method)
                     self.guard_group_window_request(connection, parts, method)
@@ -6963,7 +7089,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         inject = payload.get("inject") or ""
         if not isinstance(inject, str) or len(inject.encode("utf-8")) > MAX_PAGE_INJECT_BYTES:
             raise ValueError(Text('页面附加脚本无效'))
-        status, result = self.local_command_result("room-media", {**{key: value for key, value in payload.items() if key not in ("page", "inject")}, "download": True})
+        status, result = self.local_command_result("room-media", {**{key: value for key, value in payload.items() if key != "inject"}, "download": True})
         if status != 200:
             return self.respond(result, status)
         root, path = Path(result["directory"]).resolve(), Path(result["file"]).resolve()
@@ -6979,7 +7105,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             # preview's selection bridge, so a passage chosen in the page can go into the conversation).
             tickets[ticket] = (root, now + PAGE_TICKET_SECONDS, path, inject)
         relative = "/".join(quote(part) for part in path.relative_to(root).parts)
-        return self.respond({"url": f"http://{page_host(root, self.server.server_port)}/api/local/page/{ticket}/{relative}"})
+        answer = {"url": f"http://{page_host(root, self.server.server_port)}/api/local/page/{ticket}/{relative}"}
+        if result.get("html_kind") in ("single", "multi"):
+            answer["html_kind"] = result["html_kind"]
+        return self.respond(answer)
 
     def page_host_request(self):
         """Whether a loopback request names a page origin; such a host reaches nothing of this site but page files."""
@@ -7327,6 +7456,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if steward is None:
             return
         if route in (["archive"], ["restore"], ["delete"]):
+            require_owner(connection, room_id, token)
+            return
+        if steward["system_kind"] == moss_window_messages.GROUP_KIND and len(route) == 3 and route[0] == "channel-sends" and route[2] == "result":
+            # A replaced window still needs to settle its own durable transport records.
             require_owner(connection, room_id, token)
             return
         if route in (["members"], ["external-members"], ["guest", "invite"]):
@@ -7707,7 +7840,14 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 (room_id, int(time.time()*1000), data, room_id, data))
             return self.respond({"skipped": True})
         if parts[3:4] == ["channel-sends"] and method == "POST":
-            result, status = moss_channel_sends.channel_action(connection, require_room(connection, room_id), parts[4:],
+            room = require_room(connection, room_id)
+            if (parts[4:] in ([], ["ticket"]) and self.server.service_home
+                    and room["system_kind"] == moss_window_messages.GROUP_KIND):
+                begin_write(connection)
+                require_owner(connection, room_id, token)
+                if not group_window_enabled(self.server.service_home, room):
+                    raise FileExistsError(Text("MOSS 群窗口已关闭。"))
+            result, status = moss_channel_sends.channel_action(connection, room, parts[4:],
                 self.read_payload(), (token, self.headers.get(ACTING_MEMBER_HEADER)), append_free_message, get_message)
             connection.commit()
             return self.respond(result, status)
@@ -7782,6 +7922,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return self.respond(result)
         if parts[3:] == ["labels"] and method == "POST":
             result = label_members(connection, room_id, token, self.read_payload())
+            connection.commit()
+            return self.respond(result)
+        if parts[3:] == ["host-strategy"] and method == "POST":
+            result = set_host_strategy(connection, room_id, token, self.read_payload())
             connection.commit()
             return self.respond(result)
         if parts[3:] == ["budget"] and method == "POST":
@@ -7872,7 +8016,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             connection.commit()
             return self.respond(result)
         if parts[3:] == ["queue"] and method == "POST":
-            result = queue_action(connection, room_id, token, self.read_payload(), post_queued, check_queued, interrupt_for_message)
+            result = queue_action(connection, room_id, token, self.read_payload(), post_queued, check_queued,
+                                  interrupt_for_message, ready=group_queue_ready)
             connection.commit()
             return self.respond(result)
         if parts[3:] == ["executions", "changes"] and method == "GET":
@@ -7940,7 +8085,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 result["destruction"] = destruction_view(connection, room_id)
             return self.respond(result)
         if len(parts) == 3 and method == "GET":
-            return self.respond(room_read_view(connection, require_room(connection, room_id), token))
+            room = require_room(connection, room_id)
+            if room["system_kind"] == moss_window_messages.GROUP_KIND:
+                room["group_enabled"] = group_window_enabled(self.server.service_home, room)
+            return self.respond(room_read_view(connection, room, token))
         if parts[3:] == ["conclusion"] and method == "GET":
             require_room(connection, room_id)
             conclusion = session_conclusion_view(connection, room_id)
@@ -7982,8 +8130,18 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if method == "GET":
                 return self.respond(query_messages(connection, room_id, params, token, search_database=self.server.database))
             payload = self.read_payload()
-            if free_actor == "用户" and "external" in payload and require_room(connection, room_id)["system_kind"] == moss_window_messages.GROUP_KIND:
-                self.require_group_ingress_owner(connection, room_id)
+            if free_actor == "用户":
+                room = require_room(connection, room_id)
+                if room["system_kind"] == moss_window_messages.GROUP_KIND:
+                    if "external" in payload:
+                        self.require_group_ingress_owner(connection, room_id)
+                    else:
+                        if "relay" in payload:
+                            raise PermissionError(Text("窗口传话须通过主持人传话接口"))
+                        if self.headers.get(ACTING_MEMBER_HEADER):
+                            raise PermissionError(Text("需要本房间的控制凭据"))
+                        if not room["archived"] and not group_window_enabled(self.server.service_home, room):
+                            raise FileExistsError(Text("MOSS 群窗口已关闭。"))
             result = append_message(connection, room_id, payload, free_actor)
             receipt = message_receipt(connection, room_id, result)
             if receipt:
@@ -8043,6 +8201,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             row = get_cloud_file(connection, route[0], room_id)
             if row["purpose"] != "keep":
                 self.authorize_cloud_write(connection, room_id)
+                if row["purpose"] == "outbound" and row["source_kind"] == "attachment":
+                    self.require_attachment_outbound_session(connection)
                 download = self.request_params.get("download") == "1"
                 return self.respond_cloud_link(sign_cloud_file_download(connection, database, row, download))
             token = self.headers.get("X-Discussion-Token", "")
@@ -8092,7 +8252,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         """Save the original room attachment to a separate cloud record."""
         self.authorize_cloud_write(connection, room_id)
         self.read_payload()
-        purpose, copy_id = self.attachment_copy_scope(identifier)
+        purpose, copy_id = self.attachment_copy_scope(connection, identifier)
         if purpose == "outbound":
             require_relay_attachment(connection, room_id, identifier)
         now = utc_now()
@@ -8130,7 +8290,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
     def read_cloud_copy_job(self, connection, room_id, source_id, task_id=None):
         """Read the task bound to this room and source, optionally pinned to a task ID."""
         self.authorize_cloud_write(connection, room_id)
-        purpose, copy_id = self.attachment_copy_scope(source_id)
+        purpose, copy_id = self.attachment_copy_scope(connection, source_id)
         if task_id is None:
             record = connection.execute("""SELECT * FROM cloud_files
                 WHERE room_id=? AND submission_id=? AND cleared_at IS NULL""", (room_id, copy_id)).fetchone()
@@ -8143,13 +8303,24 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         require_cloud_file_fresh(record)
         return self.respond(self.server.cloud_copies.status(connection, record["id"]))
 
-    def attachment_copy_scope(self, source_id):
-        """Separate a paired device's temporary download from a permanent cloud save."""
+    def attachment_copy_scope(self, connection, source_id):
+        """Separate a remote temporary download from a permanent cloud save."""
         if self.request_params.get("purpose") != "outbound":
             return "keep", f"cloud-copy-{source_id}"
-        if not self.bridged:
-            raise PermissionError(Text('需要管理员登录'))
+        self.require_attachment_outbound_session(connection)
         return "outbound", f"relay-copy-{source_id}"
+
+    def require_attachment_outbound_session(self, connection):
+        """After room authorization, require a trusted remote session rather than a room credential."""
+        if not (self.has_explicit_room_token or self.headers.get(ACTING_MEMBER_HEADER)) and (
+            self.bridged
+            # Entry protection already admitted this request. An owner proxy token inserted during
+            # routing is not an explicit room credential and must not be confused with one.
+            or self.server.entry_policy.enabled
+            or session_valid(connection, self.admin_token())
+        ):
+            return
+        raise PermissionError(Text('需要管理员登录'))
 
     def handle_attachments(self, connection, parts, params, method, *, local_attachment=False):
         """Handle bounded upload, discovery, metadata, and binary download."""
@@ -8381,15 +8552,25 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if (authorized if isinstance(authorized, str) else authorized["name"]) != actor:
             raise PermissionError(Text("附件上传者须与凭据身份一致"))
         require_room(connection, room_id)
+        database = self.server.database
+        threshold = object_storage_threshold_mib(database, attachment_limit_mib(database)) * BYTES_PER_MIB
+        via_cloud = payload.get("via_cloud") is True
+        allow_small = via_cloud and metadata["size"] <= threshold
+        require_via_cloud = lambda: self.require_attachment_outbound_session(connection)
+        if allow_small:
+            require_via_cloud()
         client = configured_storage(self.server.database)
         if not client:
             raise FileExistsError(Text("对象存储未配置"))
-        record = reserve_object_attachment(connection, self.server.database, room_id, metadata)
+        record = reserve_object_attachment(connection, database, room_id, metadata,
+                                           allow_small=allow_small, require_via_cloud=require_via_cloud)
         connection.commit()
         try:
             upload = None if record["stored_at"] else client.upload(record["object_name"], record["size"], record["content_type"])
         except StorageUnavailable as error:
-            raise storage_http_error(error) from None
+            failure = storage_http_error(error)
+            failure.details = {"code": "object_reserved", "attachment_id": record["id"]}
+            raise failure from None
         return self.respond({"attachment": attachment_view(connection, record), "upload": upload})
 
     def complete_object_upload(self, connection, room_id, identifier):

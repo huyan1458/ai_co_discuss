@@ -1,18 +1,15 @@
 /**
  * Pi extension loaded into the `pi --mode rpc` process of one model API execution (api_pi.mjs starts it). It registers
- * the member's provider and exactly the tools the old in-runner loop offered: room tools bound to this execution,
- * project file tools, registered commands and image tools (api.mjs, api_files.mjs, api_commands.mjs, api_images.mjs).
- * A native room run instead uses Pi's own read, bash, edit and write checked against the member's access tier.
+ * the member's provider and web tools. Pi's own read, bash, edit and write tools are checked against the access tier.
  *
  * Input: `CODISCUSS_PI_CONTEXT` names the execution's private context file; `CODISCUSS_PI_KEY` holds the API key, which
- * the model never sees. Output to the runner: each tool result's `details.codiscuss` says whether it saved the answer
- * (`terminal`) or hit an uncertain write that must end the run (`fatal`).
+ * the model never sees. Fatal tool errors go to the runner in the tool result's `details.codiscuss`.
  */
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execute_tool, extension_context, participant_tools, wrap_up_note } from './api.mjs';
+import { execute_tool, extension_context } from './api.mjs';
 import { PI_PROVIDER, pi_provider } from './api_pi.mjs';
 import { web_tools } from './api_web.mjs';
 import { allowed_command } from './claude_lockdown_hook.mjs';
@@ -98,7 +95,7 @@ export function confined_call(confine, event, cwd = process.cwd()) {
   }
   if (confine.full) return undefined;
   if (['bash', 'powershell'].includes(event.toolName)) {
-    return allowed_command(input.command) ? undefined
+    return allowed_command(input.command, confine.extra_commands || []) ? undefined
       : { block: true, reason: '命令只能是单条 codiscuss 任务子命令，参数必须是字面值。正文含特殊符号时请通过 --body-file 提交 / Only one codiscuss task command with literal arguments is allowed. Use --body-file for text with special characters' };
   }
   return confine.tools.includes(event.toolName) ? undefined
@@ -119,8 +116,8 @@ export default function codiscuss_room(pi) {
   const context = extension_context(setup, key);
   pi.registerProvider(PI_PROVIDER, pi_provider(setup.profile, setup.base_url, key));
   // A native run reaches the room through codiscuss and works with Pi's own tools; only web reading is added.
-  const definitions = setup.native ? web_tools(context) : participant_tools(context);
-  if (setup.confine) pi.on('tool_call', (event, ctx) => confined_call({ ...setup.confine, tools: definitions.map(item => item.name) }, event, ctx.cwd));
+  const definitions = web_tools(context);
+  if (setup.confine) pi.on('tool_call', (event, ctx) => confined_call({ ...setup.confine, extra_commands: setup.extra_commands || [], tools: definitions.map(item => item.name) }, event, ctx.cwd));
   for (const definition of definitions) {
     pi.registerTool({
       name: definition.name, label: definition.name, description: definition.description,
@@ -147,14 +144,4 @@ export default function codiscuss_room(pi) {
       },
     });
   }
-  // With few requests left, the model is told once per turn to submit what it has, as before.
-  let turns = 0;
-  let noted = 0;
-  pi.on('turn_start', () => { turns += 1; });
-  pi.on('tool_result', event => {
-    const note = setup.native || noted === turns ? '' : wrap_up_note(context, turns);
-    if (!note) return undefined;
-    noted = turns;
-    return { content: [...(event.content || []), { type: 'text', text: note }] };
-  });
 }

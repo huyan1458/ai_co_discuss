@@ -80,7 +80,7 @@ KINDS = ("opinion", "moderation", "chat")
 ROOM_ID_LENGTH = 12
 OVERVIEW_FIELDS = ("id", "title", "goal", "host", "phase", "focus", "message_count",
                    "latest_id", "state_until", "current_turn", "queued_turns", "held_since", "limits", "completed_rounds", "answered_turns", "duplicate", "submission_id",
-                   "mode", "members", "free", "descriptions", "experts", "field_notes")
+                   "mode", "members", "free", "descriptions", "experts", "field_notes", "host_strategy")
 # Agent tools cut long command output (Claude Code past 30000 characters, Codex CLI past 10000 tokens), so a page stays inside both.
 LIST_OUTPUT_CHARS = 8000
 # An attachment shown inside its message: identity, type, size, content hash and where to read it.
@@ -160,7 +160,6 @@ class RequestPlan:
     attachment_directory: str | None = None
     task_attachment_directory: Path | None = None
     attachment_read_scope: dict | None = None
-    attachment_lockdown: bool = False
 
 
 class JoinPreviousStep(argparse.Action):
@@ -387,6 +386,12 @@ def room_commands(subcommands, registry):
             parser.add_argument("--submission-id", type=submission_id, help="按建房提交编号精确查询")
         elif action in ("view", "brief"):
             parser.add_argument("--request", type=positive_int, help="手动成员：按自己的有效请求限制可读原文")
+    strategy = add_leaf(subcommands, registry, "room host-strategy", "读取或设置房间主持策略 / Read or set the room host strategy", True)
+    selection = strategy.add_mutually_exclusive_group()
+    selection.add_argument("--text")
+    selection.add_argument("--body-file")
+    selection.add_argument("--preset", choices=("balanced", "fast", "deep", "frugal"))
+    selection.add_argument("--clear", action="store_true")
     read_help = json.loads(os.getenv("CODISCUSS_OWNER_READ_HELP", "{}"))
     read = add_leaf(subcommands, registry, "room read", read_help.get("command", "更新房主的房间已读位置"), True)
     read.add_argument("--message", type=non_negative_int, help=read_help.get("message", "指定消息编号，省略时读取房间最新消息编号"))
@@ -751,35 +756,17 @@ def read_object(path):
     return value
 
 
-LOCKDOWN_ACCESS_ERROR = ("本次运行已收窄，只能使用本次任务绑定的凭据（DISCUSS_ACCESS_FILE），不能改用其他凭据文件、空凭据或 DISCUSS_ACCESS / "
+BOUND_ACCESS_ERROR = ("本次运行已收窄，只能使用本次任务绑定的凭据（DISCUSS_ACCESS_FILE），不能改用其他凭据文件、空凭据或 DISCUSS_ACCESS / "
                          "This run is restricted to the credential bound to its task (DISCUSS_ACCESS_FILE); another file, an empty credential or DISCUSS_ACCESS is refused")
 
 
-def valid_bound_identity(access, *, strict_token=False):
+def valid_bound_identity(access):
     """Return whether a bound credential carries a usable local token or external record."""
     if access.get("transport") == "external":
         record = access.get("record")
         return isinstance(record, str) and bool(record.strip())
     token = access.get("token")
-    if not isinstance(token, str) or not token:
-        return False
-    return 32 <= len(token) <= 256 if strict_token else True
-
-
-def lockdown_access(args):
-    """In a restricted run, only the credential file its process was started with, holding a valid identity.
-
-    A restricted member can write its draft folder, so without this it could name an empty file there with
-    ``--access-file``: the CLI would then send no credential, and the local website takes such a request from this
-    computer as its administrator (#14924 item 1). Inline ``DISCUSS_ACCESS`` is refused for the same reason.
-    """
-    bound = bound_access_path(args)
-    if os.getenv("DISCUSS_ACCESS", "").strip() or not bound:
-        raise CliError(LOCKDOWN_ACCESS_ERROR, 2)
-    access = read_object(bound)
-    if not valid_bound_identity(access, strict_token=True):
-        raise CliError(LOCKDOWN_ACCESS_ERROR, 2)
-    return access
+    return isinstance(token, str) and bool(token)
 
 
 def bound_access_path(args):
@@ -790,12 +777,12 @@ def bound_access_path(args):
     explicit = getattr(args, "access_file", None)
     try:
         if bound == "-" or explicit == "-":
-            raise CliError(LOCKDOWN_ACCESS_ERROR, 2)
+            raise CliError(BOUND_ACCESS_ERROR, 2)
         path = Path(bound).resolve()
         if explicit and Path(explicit).resolve() != path:
-            raise CliError(LOCKDOWN_ACCESS_ERROR, 2)
+            raise CliError(BOUND_ACCESS_ERROR, 2)
     except (OSError, RuntimeError, ValueError) as error:
-        raise CliError(LOCKDOWN_ACCESS_ERROR, 2) from error
+        raise CliError(BOUND_ACCESS_ERROR, 2) from error
     return path
 
 
@@ -803,14 +790,12 @@ def read_bound_access(bound):
     """Read and validate the process-bound credential, ignoring any ambient DISCUSS_ACCESS."""
     access = read_object(bound)
     if not valid_bound_identity(access):
-        raise CliError(LOCKDOWN_ACCESS_ERROR, 2)
+        raise CliError(BOUND_ACCESS_ERROR, 2)
     return access
 
 
 def load_access(args):
     """Use the bound credential where present, otherwise accept the manual file or inline credentials."""
-    if os.getenv("CODISCUSS_TOOL_LOCKDOWN") == "1":
-        return lockdown_access(args)
     bound = bound_access_path(args)
     if bound:
         return read_bound_access(bound)
@@ -937,6 +922,33 @@ def read_context_params(args):
     return {"execution_id": execution_id}
 
 
+def read_host_strategy_preset(preset):
+    """Read the shared runner preset without duplicating its text."""
+    module = Path(__file__).resolve().with_name("expert_prompts.mjs").as_uri()
+    code = ("const {BUILTIN_HOST_STRATEGIES} = await import(process.argv[1]);"
+            "process.stdout.write(BUILTIN_HOST_STRATEGIES.find(item => item.id === process.argv[2]).text);")
+    try:
+        return subprocess.run(["node", "--input-type=module", "-e", code, module, preset],
+                              check=True, capture_output=True, encoding="utf-8").stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        raise CliError("Cannot load the built-in host strategy / 无法读取内置主持策略") from error
+
+
+def plan_host_strategy(args, base):
+    """Read or save a single room strategy."""
+    if args.clear:
+        text = ""
+    elif args.preset:
+        text = read_host_strategy_preset(args.preset)
+    elif args.body_file is not None:
+        text = text_field(args, "body")
+    elif args.text is not None:
+        text = args.text
+    else:
+        return RequestPlan(base, view="overview", params=read_context_params(args))
+    return RequestPlan(base + "/host-strategy", "POST", {"host_strategy": text})
+
+
 def plan_room(args):
     """Translate room operations to one existing HTTP endpoint."""
     if args.action == "dispatches":
@@ -959,6 +971,8 @@ def plan_room(args):
             payload["folder_id"] = args.folder_id
         return RequestPlan("/api/rooms", "POST", payload, "overview")
     base = f"/api/rooms/{args.room}"
+    if args.action == "host-strategy":
+        return plan_host_strategy(args, base)
     if args.action == "read":
         return RequestPlan(base + "/owner-read", "POST", {"message_id": args.message, "unread": args.unread,
                            "dismiss_failure": args.dismiss_failure})
@@ -1772,7 +1786,7 @@ def replace_attachment_link(source, destination):
 
 def attachment_projection_fallback(plan, source, result):
     """Keep the cache result and flag it when the member may not be able to read it."""
-    if not plan.attachment_lockdown and isinstance(plan.attachment_read_scope, dict):
+    if isinstance(plan.attachment_read_scope, dict):
         try:
             roots = file_scope_roots(plan.attachment_read_scope, "read")
             if within(source.resolve(), roots):
@@ -2251,9 +2265,8 @@ def finish_creation_access(args, site, plan, value):
 
 
 def cross_room_read(access, site, method, target):
-    """Whether this is a plain read of another room on the credential's own site, outside a restricted run."""
-    restricted = os.getenv("CODISCUSS_TOOL_LOCKDOWN") == "1" or access.get("tool_lockdown")
-    return (method == "GET" and not restricted and access.get("site", "").rstrip("/") == site
+    """Whether this credential permits a plain read of another room on the same site."""
+    return (method == "GET" and access.get("window") != "group" and access.get("site", "").rstrip("/") == site
             and CROSS_ROOM_READ_PATH.fullmatch(target) is not None)
 
 
@@ -2269,7 +2282,7 @@ def access_headers(args, site, path, method="GET"):
     steward_dispatches = (access.get("steward") is True and method == "GET" and target == "/api/dispatches"
                           and getattr(args, "operation", "") == "room dispatches")
     site_search = (method == "GET" and target == "/api/search" and getattr(args, "operation", "") == "search"
-                   and os.getenv("CODISCUSS_TOOL_LOCKDOWN") != "1" and not access.get("tool_lockdown"))
+                   and access.get("window") != "group")
     room_path = target == expected or target.startswith(expected + "/") or target == reading or target.startswith(reading + "/")
     if access.get("site", "").rstrip("/") != site or not (creation or room_path or steward_dispatches or site_search):
         if cross_room_read(access, site, method, target):
@@ -2294,17 +2307,8 @@ def access_headers(args, site, path, method="GET"):
 EXTERNAL_PROXY_MARGIN = 30
 
 
-LOCKDOWN_STDIN_ERROR = ("本次运行已收窄，不能从标准输入读取；请先把内容写进草稿目录，再用文件参数传入 / "
-                        "This run is restricted and cannot read standard input; write the content in the draft folder and pass its path")
-
-
-def check_lockdown_files(args):
-    """In a restricted run, file arguments may name only its draft folder, and never standard input.
-
-    The signal is ``CODISCUSS_TOOL_LOCKDOWN=1`` with ``CODISCUSS_LOCKDOWN_DIRECTORY`` set by the adapter, or the
-    ``tool_lockdown`` / ``draft_directory`` fields the local service writes into an external task's access file, where
-    the AI cannot write (子Task5 CONTRACT §5). Otherwise a file argument could carry this computer's files into a room.
-    """
+def check_task_files(args):
+    """Validate group private-chat commands and file arguments against the task credential."""
     # Only an access file that already exists is an input here: `room create` names one it is about to write.
     bound = bound_access_path(args)
     path = getattr(args, "access_file", None)
@@ -2316,28 +2320,11 @@ def check_lockdown_files(args):
             access = read_object(path)
         except CliError:
             access = {}
-    if os.getenv("CODISCUSS_TOOL_LOCKDOWN") != "1" and not access.get("tool_lockdown"):
-        check_file_scope(args, access.get("file_scope"))
-        return
-    folder = os.getenv("CODISCUSS_LOCKDOWN_DIRECTORY") or access.get("draft_directory") or ""
-    root = Path(folder).resolve() if folder else None
-    scope = access.get("file_scope") or {}
-    denied_read, denied_write = (file_scope_roots(scope, name) for name in ("deny_read", "deny_write"))
-    for name, value in vars(args).items():
-        if not isinstance(value, str) or not (name.endswith("_file") or name in ("file", "input", "dest")):
-            continue
-        if value == "-":
-            raise CliError(LOCKDOWN_STDIN_ERROR, 2)
-        if name == "access_file":
-            continue
-        target = scoped_file_path(value)
-        check_credential_path(target, denied_read)
-        if name == "dest" and within(target, denied_write):
-            raise CliError("目录权限限制：附件只能下载到本次任务获准写入的目录 / "
-                           "Attachments can be saved only in directories this task may write", 2)
-        if root is None or (target != root and root not in target.parents):
-            raise CliError(f"本次运行已收窄，只能读取草稿目录 {folder or '（未指定）'} 里的文件 / "
-                           f"This run is restricted and can read files only in its draft folder {folder or '(not set)'}", 2)
+    if access.get("window") == "group" and access.get("private_chat") and getattr(args, "operation", "") not in (
+            "room view", "message view", "message list"):
+        raise CliError("群窗口的私聊只能读取房间和消息，不能从命令行发言或修改房间。 / "
+                       "Group-window private chats can only read the room and its messages from the command line.", 2)
+    check_file_scope(args, access.get("file_scope"))
 
 
 def within(target, roots):
@@ -2410,16 +2397,12 @@ def task_download_directory(args, access):
     folder = task.get("scratch_directory") or task.get("draft_directory")
     root = Path(folder) if isinstance(folder, str) and folder else None
     scope = access.get("file_scope")
-    lockdown = os.getenv("CODISCUSS_TOOL_LOCKDOWN") == "1" or access.get("tool_lockdown")
-    draft = os.getenv("CODISCUSS_LOCKDOWN_DIRECTORY") or access.get("draft_directory") or task.get("draft_directory")
     try:
         if not root or not root.is_absolute() or not unredirected(root).is_dir():
             raise CacheError("默认附件路径不安全，请明确指定 --dest")
         destination = unredirected(root / "attachments")
         if isinstance(scope, dict) and (not within(destination, file_scope_roots(scope, "write"))
                                        or within(destination, file_scope_roots(scope, "deny_write"))):
-            raise CacheError("默认附件路径不安全，请明确指定 --dest")
-        if lockdown and (not draft or not within(destination, [Path(draft).resolve()])):
             raise CacheError("默认附件路径不安全，请明确指定 --dest")
     except (CacheError, OSError, RuntimeError) as error:
         raise CliError(attachment_text("默认附件路径不安全，请明确指定 --dest"), 2) from error
@@ -2482,8 +2465,7 @@ def run(args, registry):
     """Execute a parsed command, with schema and previews remaining offline."""
     if args.resource == "schema":
         return {"ok": True, "data": command_schema(args, registry)}
-    # Before any file is read: a restricted run reads only its draft folder.
-    check_lockdown_files(args)
+    check_task_files(args)
     plan = build_plan(args)
     site = resolve_site(args)
     timeout = getattr(args, "timeout", DEFAULT_TIMEOUT)
@@ -2507,7 +2489,6 @@ def run(args, registry):
         if plan.download_file == "" and access.get("transport") != "external":
             plan.task_attachment_directory = task_download_directory(args, access)
         plan.attachment_read_scope = access.get("file_scope")
-        plan.attachment_lockdown = os.getenv("CODISCUSS_TOOL_LOCKDOWN") == "1" or bool(access.get("tool_lockdown"))
         key_file = access.get("entry_key_file")
         if isinstance(key_file, str) and key_file and not os.getenv(ENTRY_KEY_VARIABLE):
             os.environ[ENTRY_KEY_VARIABLE] = key_file

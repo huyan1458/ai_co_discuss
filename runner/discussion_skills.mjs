@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { atomic_json } from './files.mjs';
+import { t } from './i18n.mjs';
 import { WORKFLOW_ID_PATTERN, install_workflow_folder, parse_markdown, workflow_directory } from './workflows.mjs';
 
 const SOURCE = fileURLToPath(new URL('../.agents/skills/', import.meta.url));
@@ -154,7 +155,105 @@ export function remove_legacy_skills(directory, record) {
   return results;
 }
 
+const OPTIONAL_SKILL_SOURCE = fileURLToPath(new URL('../skills/', import.meta.url));
 const WORKFLOW_SOURCE = fileURLToPath(new URL('../workflows/', import.meta.url));
+const OPTIONAL_SKILL_CATALOG = {
+  'forum-browsing': locale => ({
+    label: t('社区与视频站查逛', undefined, locale),
+    description: t('检索 Linux.do、V2EX、HN、Reddit、X、小红书、B 站、YouTube、知乎等 12 个站点的讨论、字幕与评论（按需配置登录态）', undefined, locale),
+  }),
+};
+
+/** Reject symbolic links inside skipped cache folders before ignoring them in optional skill hashes. */
+function assert_no_symlinks(directory) {
+  if (lstatSync(directory).isSymbolicLink()) throw new Error('技能目录包含符号链接');
+  for (const name of readdirSync(directory)) {
+    const path = join(directory, name);
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) throw new Error('技能目录包含符号链接');
+    if (stat.isDirectory()) assert_no_symlinks(path);
+  }
+}
+
+/** Hash an optional Python skill's tree while ignoring `__pycache__` and `.pyc`/`.pyo` interpreter bytecode. */
+export function optional_tree_hash(directory) {
+  if (lstatSync(directory).isSymbolicLink()) throw new Error('技能目录包含符号链接');
+  const hash = createHash('sha256');
+  for (const name of readdirSync(directory).sort()) {
+    const path = join(directory, name);
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) throw new Error('技能目录包含符号链接');
+    if (stat.isDirectory() && name === '__pycache__') { assert_no_symlinks(path); continue; }
+    if (!stat.isDirectory() && /\.py[co]$/i.test(name)) continue;
+    hash.update(`${name}\0${stat.isDirectory() ? 'directory' : 'file'}\0`);
+    hash.update(stat.isDirectory() ? optional_tree_hash(path) : readFileSync(path));
+  }
+  return hash.digest('hex');
+}
+
+/**
+ * Install or update an optional skill only when absent or recorded in the manifest and unmodified.
+ * An existing folder with no manifest entry (`!previous`) is kept as `'conflict'` even when its bytes match the package.
+ */
+function install_optional_skill(root, name, previous) {
+  const source = join(OPTIONAL_SKILL_SOURCE, name);
+  const destination = resolve(root, name);
+  const hash = optional_tree_hash(source);
+  if (existsSync(destination)) {
+    if (!previous) return { name, status: 'conflict', path: destination };
+    let current;
+    try { current = optional_tree_hash(destination); } catch { return { name, status: 'conflict', path: destination }; }
+    if (current === hash && current === previous) return { name, status: 'unchanged', path: destination, hash };
+    if (current !== previous) return { name, status: 'conflict', path: destination };
+    if (destination !== join(resolve(root), name)) throw new Error('技能目标路径无效');
+    rmSync(destination, { recursive: true });
+  }
+  cpSync(source, destination, { recursive: true });
+  return { name, status: previous ? 'updated' : 'installed', path: destination, hash };
+}
+
+/** Optional skills shipped under `skills/`, offered unchecked in setup with localized short label and purpose text. */
+export function shipped_optional_skills(locale) {
+  if (!existsSync(OPTIONAL_SKILL_SOURCE)) return [];
+  return readdirSync(OPTIONAL_SKILL_SOURCE)
+    .filter(name => WORKFLOW_ID_PATTERN.test(name) && existsSync(join(OPTIONAL_SKILL_SOURCE, name, 'SKILL.md')))
+    .sort()
+    .map(name => {
+      const { fields, body } = parse_markdown(readFileSync(join(OPTIONAL_SKILL_SOURCE, name, 'SKILL.md'), 'utf8'), `${name}/SKILL.md`);
+      const heading = body.match(/^#\s+(.+)$/m)?.[1]?.trim() || '';
+      const raw_label = (fields.metadata && typeof fields.metadata === 'object' ? fields.metadata.label : '')
+        || (typeof fields.label === 'string' ? fields.label : '') || heading || name;
+      const localized = OPTIONAL_SKILL_CATALOG[name]?.(locale);
+      return {
+        name,
+        label: localized?.label || raw_label,
+        description: localized?.description || (typeof fields.description === 'string' ? fields.description : ''),
+      };
+    });
+}
+
+/** Resolve one validated name from the optional skill catalog. */
+export function optional_skill_directory(name) {
+  return join(OPTIONAL_SKILL_SOURCE, name);
+}
+
+/**
+ * Install selected optional shipped skills into one client skill directory, keeping locally modified or unmanaged copies
+ * untouched (`status: 'conflict'`) using `skills-manifest.json`.
+ */
+export function install_optional_skills(directory, record, names = shipped_optional_skills().map(item => item.name)) {
+  const available = new Set(shipped_optional_skills().map(item => item.name));
+  const picked = [...new Set(names)].filter(name => available.has(name));
+  if (!picked.length) return [];
+  const root = resolve(directory);
+  mkdirSync(root, { recursive: true });
+  const { data, previous } = recorded_hashes(record, root);
+  const results = picked.map(name => install_optional_skill(root, name, previous[name]));
+  const managed = { ...previous };
+  for (const result of results) if (result.hash) managed[result.name] = result.hash;
+  save_record(record, root, { ...data, [root]: managed });
+  return results.map(({ hash, ...result }) => result);
+}
 
 /** The workflows this package ships, with the name and description their SKILL.md gives, for setup to offer. */
 export function shipped_workflows() {

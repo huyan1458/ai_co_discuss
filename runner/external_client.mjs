@@ -9,15 +9,16 @@ import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 
-import { adapter_profile, API_PROVIDERS, lockdown_support } from './adapters/profiles.mjs';
+import { adapter_capabilities, adapter_profile, API_PROVIDERS, lockdown_support } from './adapters/profiles.mjs';
 import { correctable_refusals, external_task_text, MAX_REFUSAL_RETRIES, refusal_retry_prompt, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
 import { atomic_json } from './files.mjs';
 import { t } from './i18n.mjs';
+import { repo_grep, repo_list, repo_read } from './repo_read.mjs';
 
 export const WAKES = ['auto', 'ask'];
 // The single level records had before `wake` and `confined`, still accepted by `invited-trust` as a shorthand.
@@ -785,15 +786,15 @@ function software_profile(home, ai) {
  */
 export async function wake(home, id, request_ids, deps = {}, { only = false } = {}) {
   const store = read_store(home), record = find_record(store, id);
-  const lockdown = record_view(record, store).lockdown;
+  const confined = record_settings(record, store).confined;
   const refuse = async (reason, template, params) => {
     change_record(home, id, (current, now) => remember(current, { request_ids, outcome: reason, reason: t(template, params), reason_text: { template, params } }, now));
     await decline(home, id, request_ids, reason, deps);
     return null;
   };
-  const support = lockdown_support(record.ai.adapter);
-  if (lockdown && !support.supported) {
-    return refuse('lockdown_unsupported', '该软件不能收窄到只用 codiscuss 命令，只能在“信任设备”等级下服务：{reason}', { reason: support.reason });
+  const support = lockdown_support(record.ai.adapter, { dpapi_current_user: true });
+  if (confined && !support.supported) {
+    return refuse('lockdown_unsupported', '该软件不能在本机以只读档服务，只能在“信任设备”等级下服务：{reason}', { reason: support.reason });
   }
   const software = deps.software ?? software_profile(home, record.ai);
   if (!software) return refuse('ai_unavailable', '这台电脑还没有配置 {adapter}', { adapter: adapter_profile(record.ai.adapter)?.label || record.ai.adapter });
@@ -824,12 +825,12 @@ export async function wake(home, id, request_ids, deps = {}, { only = false } = 
     current.approvals = (current.approvals || []).filter(item => item.status === 'waiting' && !item.request_ids.every(request => claimed_ids.includes(request)));
     remember(current, { request_ids: claimed_ids, message_ids: (execution.requests || []).map(item => item.message_id), outcome: 'woken', execution_id: execution.id, request_texts }, now);
   });
-  await deliver_external(home, find_record(read_store(home), id), execution, { lockdown, software }, deps);
+  await deliver_external(home, find_record(read_store(home), id), execution, { confined, software }, deps);
   return execution.id;
 }
 
 /** Write this run's files and hand it to the adapter layer; the run ends through its callbacks or a failure here. */
-async function deliver_external(home, record, execution, { lockdown, software, tried = { attempts: 0, refusals: [] } }, deps) {
+async function deliver_external(home, record, execution, { confined, software, tried = { attempts: 0, refusals: [] } }, deps) {
   let settled = false, refusals = [];
   const end = reason => {
     if (settled) return;
@@ -838,44 +839,44 @@ async function deliver_external(home, record, execution, { lockdown, software, t
     // resumed with every such refusal so far, up to MAX_REFUSAL_RETRIES times.
     const next = { attempts: tried.attempts + 1, refusals: [...tried.refusals, ...refusals] };
     const retry = refusals.length && tried.attempts < MAX_REFUSAL_RETRIES ? () => deliver_external(home, find_record(read_store(home), record.id), execution,
-      { lockdown, software, tried: next }, deps) : null;
+      { confined, software, tried: next }, deps) : null;
     finish(home, record.id, execution.id, reason, deps, retry).catch(error => deps.log?.(error.message));
   };
   const take_denials = denials => { refusals = correctable_refusals(denials); };
   const resume = tried.attempts ? refusal_retry_prompt(execution.id, tried.refusals, tried.attempts) : '';
-  try { await start_run(home, record, execution, { lockdown, software, end, resume, take_denials }, deps); }
+  try { await start_run(home, record, execution, { confined, software, end, resume, take_denials }, deps); }
   catch (error) { end(error.message || t('执行失败')); }
 }
 
-async function start_run(home, record, execution, { lockdown, software, end, resume, take_denials }, deps) {
+async function start_run(home, record, execution, { confined, software, end, resume, take_denials }, deps) {
   const base = join(external_home(home), 'runtime', record.id);
-  // A fresh empty folder each run: nothing of this computer is in reach of the AI's own file tools. A locked-down run
-  // works in its draft folder instead (子Task5 CONTRACT §1), which holds only its own drafts.
+  // Remote repository roots are identifiers for repo commands, never local paths to mount.
   const workdir = join(external_home(home), 'work', record.id, String(execution.id));
   const drafts = join(external_home(home), 'drafts', record.id);
   for (const directory of [base, workdir, drafts]) mkdirSync(directory, { recursive: true });
   const access_path = join(base, `external-${execution.id}.access.json`);
   const task_path = join(base, `external-${execution.id}.task.json`);
-  // Read by discuss.py: which record to go through, and, when locked down, the only folder its file arguments may name.
+  // Read by discuss.py to route room commands and bound local file arguments in read-only runs.
   const access = { transport: 'external', record: record.id, site: record.site, room: record.room, member: record.member,
-    execution_id: execution.id, session_id: record.session_id || '', ...(lockdown ? { tool_lockdown: true, draft_directory: drafts } : {}) };
+    execution_id: execution.id, session_id: record.session_id || '',
+    ...(confined ? { file_scope: { read: [drafts], write: [drafts], deny_read: [access_path] } } : {}) };
   atomic_json(access_path, access);
   const adapter = adapter_profile(record.ai.adapter);
+  const bound_access = Boolean(adapter_capabilities(record.ai.adapter).access_env);
   const cli = process.platform === 'win32' ? adapter?.windows_command || 'codiscuss.cmd' : 'codiscuss';
   const requests = execution.requests || [];
   const messages = requests.map(item => `#${item.message_id}`).join('、');
   const directories = record.open_level === 'read' ? record.directories || [] : [];
-  const { instructions, prompt } = external_task_text({ name: record.member, messages, requests, cli, access_file: access_path, task_path, lockdown, draft_directory: drafts, directories });
+  const { instructions, prompt } = external_task_text({ name: record.member, messages, requests, cli, access_file: bound_access ? '' : access_path, task_path, confined, draft_directory: drafts, directories });
   const skills_directory = join(PACKAGE_ROOT, '.agents', 'skills');
   atomic_json(task_path, { site: record.site, room: record.room, mode: 'free', member: record.member, external: true,
     execution_id: execution.id, requests, request_messages: requests.map(item => item.message_id), read_after: execution.read_until ?? null,
     role: 'member', cwd: null, project_access: 'read', draft_directory: drafts, open_level: record.open_level, directories,
     skills: ['discuss-participant/SKILL.md', 'discuss-participant/references/room.md'].map(file => join(skills_directory, file)),
-    cli, subcommands: TASK_SUBCOMMANDS, access_file: access_path, tool_lockdown: lockdown, instructions });
+    cli, subcommands: TASK_SUBCOMMANDS, ...(bound_access ? { access_env: 'DISCUSS_ACCESS_FILE' } : { access_file: access_path }), instructions });
   // 不受限 means the AI works on this computer as usual (全放开): a sandbox would run its commands as another Windows
   // account, which cannot open the record's credential (DPAPI, current user), so its `codiscuss` calls would all fail.
-  // A locked-down run is confined by the tool rules instead and keeps read-only.
-  const profile = { adapter: record.ai.adapter, ...software, model: record.ai.model || software.model || '', effort: record.ai.effort, cwd: workdir, project_access: lockdown ? 'read' : 'full',
+  const profile = { adapter: record.ai.adapter, ...software, model: record.ai.model || software.model || '', effort: record.ai.effort, cwd: workdir, project_access: confined ? 'read' : 'full',
     // No own prompt, not even one left in an older record or in this software's local settings.
     system_prompt: '' };
   const log_path = join(base, `external-${execution.id}.log`);
@@ -883,11 +884,11 @@ async function start_run(home, record, execution, { lockdown, software, end, res
   const result = await deliver(profile, { session_id: record.session_id || '' }, {
     id: `external-${execution.id}`, participant: record.member, directory: base, member_directory: base, task_path, access_path,
     draft_directory: drafts, extra_directories: [], skill_directories: [skills_directory], prompt: resume || prompt, profile, images: [],
-    tool_lockdown: lockdown, room_title: record.room_title,
+    room_title: record.room_title,
     // For the model API: its room and repo tools go through `proxy_request` / `repo_command` with `external_access`;
     // no member credential or key is passed (CONTRACT §5.1).
     api_context: { home, site: record.site, room: record.room, mode: 'free', role: 'member', execution_id: execution.id, requests,
-      read_after: execution.read_until ?? null, cwd: null, project_access: 'read', extra_directories: [], external_access: access },
+      read_after: execution.read_until ?? null, cwd: workdir, project_access: profile.project_access, extra_directories: [], external_access: access },
     on_binding: session => bind_session(home, record.id, session),
     on_process: handle => run_processes.set(execution.id, { handle, end }), on_activity: () => {}, on_note: () => {}, on_edits: () => {}, on_denials: take_denials,
     on_output: (path, chunk) => appendFileSync(log_path, chunk, { mode: 0o600 }),
@@ -1107,6 +1108,22 @@ const REPO_REASONS = {
   binary: '二进制或不支持的编码，不能读取', invalid_query: '搜索词须为 1–256 个字符且不含换行', invalid_path: '路径格式不对', scope_unavailable: '对方电脑暂时无法确定开放范围',
 };
 
+async function local_repo_command(op, { root, path = '', query, ...limits }, roots) {
+  if (!['ls', 'read', 'grep'].includes(op)) throw failure('repo_usage', '用法：codiscuss repo ls [目录] | read 文件 | grep 关键词');
+  if (op === 'ls' && root === undefined && !path) {
+    return { directories: roots.map((directory, index) => ({ root: index, name: basename(directory) || directory })) };
+  }
+  const directory = Number.isSafeInteger(root) && root >= 0 ? roots[root] : undefined;
+  let canonical = '';
+  try { if (typeof directory === 'string' && isAbsolute(directory)) canonical = realpathSync.native(directory); }
+  catch { /* A removed or redirected root can no longer be used. */ }
+  if (!canonical || canonical !== directory) throw failure('bad_root', '这个目录没有对你开放', undefined, { reason: 'bad_root' });
+  const result = await (op === 'ls' ? repo_list(directory, path, limits) : op === 'read'
+    ? repo_read(directory, path, limits) : repo_grep(directory, query, { ...limits, path }));
+  if (!result.ok) throw failure(`repo_${result.reason}`, '读取被拒绝（{reason}）', { reason: result.reason }, { reason: result.reason });
+  return result;
+}
+
 /** `codiscuss repo ls|read|grep`: read the other computer's opened project through its relay (子Task2 CONTRACT §4.3). */
 export async function repo_command(home, op, options, access, deps = {}) {
   external_access(access);
@@ -1118,30 +1135,6 @@ export async function repo_command(home, op, options, access, deps = {}) {
     throw REPO_REASONS[reason] ? failure(`repo_${reason}`, REPO_REASONS[reason], undefined, { reason }) : remote_failure(body, 'repo_refused', '读取被拒绝', undefined, { reason });
   }
   return body;
-}
-
-// ---- Restricted runs (子Task5 CONTRACT §5) ----
-
-const LAUNCH_FILE_FLAGS = new Set(['--file', '--draft', '--dir']);
-
-/**
- * `codiscuss launch …` in a restricted run (`CODISCUSS_TOOL_LOCKDOWN=1`): `launch image` reads local files and is refused;
- * other file flags must name a path inside `CODISCUSS_LOCKDOWN_DIRECTORY`, and standard input is refused. Throws.
- */
-export function lockdown_launch_guard(args, env = process.env) {
-  if (env.CODISCUSS_TOOL_LOCKDOWN !== '1') return;
-  if (args[0] === 'image') throw failure('lockdown_image', '本次运行已收窄，不能使用 launch image（它会读取本机文件）');
-  if (args.includes('--stdin')) throw failure('lockdown_stdin', '本次运行已收窄，不能从标准输入读取；请先把内容写进草稿目录，再用文件参数传入');
-  const real = path => { try { return realpathSync(path); } catch { return resolve(path); } };
-  const folder = env.CODISCUSS_LOCKDOWN_DIRECTORY ? real(env.CODISCUSS_LOCKDOWN_DIRECTORY) : '';
-  args.forEach((arg, index) => {
-    const [flag, inline] = arg.split(/=(.*)/s);
-    if (!LAUNCH_FILE_FLAGS.has(flag)) return;
-    const value = inline ?? args[index + 1] ?? '';
-    const target = value === '-' ? '' : real(value);
-    const inside = folder && target && (target === folder || target.startsWith(`${folder}${sep}`));
-    if (!inside) throw failure('lockdown_path', '本次运行已收窄，只能读取草稿目录 {folder} 里的文件', { folder: folder || '-' });
-  });
 }
 
 // ---- Command line ----
@@ -1182,13 +1175,13 @@ const HELP = () => t(`外部房间（本机 AI 作为外部成员参加另一台
   codiscuss invited room ID
 
 被点名时：auto 直接回答；ask 每次先问你。
-本机权限：默认只在房间里发言（只能运行共议命令）；--unconfined 不受限，可读本机文件、联网。
+本机权限：默认按只读档在空目录里参与对方房间（可查公开网页，不读写本机项目）；--unconfined 不受限，可读写本机文件与运行命令。
 借出时间：加入时用 --duration 选择（默认 1h），之后用 lend 从现在起重新计算，最长 3 天。
 --session 续接这个软件已有的会话（带着原上下文加入）。
 同意后由本机服务唤醒 AI，请保持 codiscuss 服务运行。加 --json 输出 JSON。
 `);
 
-const REPO_HELP = () => t(`只读查看对方电脑开放的项目（仅外部成员的任务中可用）
+const REPO_HELP = () => t(`只读查看任务授权的项目（本机受限只读任务或外部成员）
 
 用法：
   codiscuss repo ls                        列出开放目录（序号即 --root）
@@ -1218,7 +1211,13 @@ export async function external_main(command, args, { home, deps = {}, write = te
       ...(op === 'grep' ? { query: target, ...(values.path ? { path: values.path } : {}), case_sensitive: Boolean(values['case-sensitive']),
         ...(values['max-results'] ? { max_results: integer(values['max-results']) } : {}) } : target !== undefined ? { path: target } : {}),
       ...(values.limit ? { limit: integer(values.limit) } : {}), ...(values['max-bytes'] ? { max_bytes: integer(values['max-bytes']) } : {}) };
-    return out(await repo_command(service, op, options, load_access(values['access-file']), deps));
+    const access = load_access(values['access-file']);
+    if (access.transport !== 'external' && process.env.DISCUSS_ACCESS_FILE) {
+      const bound = load_access(process.env.DISCUSS_ACCESS_FILE);
+      if (bound.execution_id && bound.file_scope && Array.isArray(bound.repo_roots))
+        return out(await local_repo_command(op, options, bound.repo_roots));
+    }
+    return out(await repo_command(service, op, options, access, deps));
   }
   if (values.help || (command === 'invited' && !positionals.length) || (command === 'join' && !positionals.length)) return write(HELP());
   const ai = { ...(values.adapter ? { adapter: values.adapter } : {}), ...(values.model !== undefined ? { model: values.model } : {}), ...(values.effort !== undefined ? { effort: values.effort } : {}) };

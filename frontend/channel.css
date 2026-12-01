@@ -107,6 +107,9 @@ html[data-theme^="channel"] .channel-new-conversation:active:not(:disabled) { ba
 .shared-room:hover { background: color-mix(in srgb, var(--ui-text) 5%, transparent); border-color: var(--ui-border); }
 .shared-room-main { display: grid; gap: 3px; min-width: 0; }
 .shared-room-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; color: var(--ui-text-highlighted); }
+.site-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.site-title-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.site-password-badge { flex-shrink: 0; }
 .shared-room-url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ui-text-muted); font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-decoration: none; }
 .shared-room-url:hover { color: var(--ui-text-toned); text-decoration: underline; }
 .shared-room-side { display: grid; justify-items: end; gap: 6px; }
@@ -694,6 +697,16 @@ html[data-theme^="channel"] .moss-join-modal { top: min(12dvh, 96px) !important;
 .channel-locating { grid-column: 2; grid-row: 2; z-index: 3; display: flex; align-items: center; justify-content: center; gap: 8px;
   background: var(--ui-bg); color: var(--ui-text-muted); font-size: 13px; }
 .channel-locating > [class*="icon"] { width: 16px; height: 16px; }
+/* Floating pill below the top bar while older history loads: never shifts cards, never collides with raw text,
+   and stays steady during iOS rubber-band overscroll. */
+.channel-history-loading { grid-column: 2; grid-row: 2; align-self: start; justify-self: center; z-index: 3;
+  margin-top: calc(var(--channel-topbar-height, 0px) + 16px); display: inline-flex; align-items: center; gap: 7px;
+  height: 30px; padding: 0 13px 0 11px; border: 1px solid #ffffff24; border-radius: 999px; background: #292b30;
+  color: #d8dce3; font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap;
+  box-shadow: 0 2px 8px #0004; pointer-events: none; animation: channel-history-loading-in .14s ease-out; }
+.channel-history-loading > [class*="icon"] { width: 14px; height: 14px; flex-shrink: 0; color: var(--ui-primary); }
+@keyframes channel-history-loading-in { from { opacity: 0; transform: translateY(-4px); } }
+.channel-body-discussion .channel-conversation.is-filtered .channel-history-loading { margin-top: 10px; }
 /* The card a locate landed on, outlined for a moment. */
 [data-located] { animation: channel-located 1.6s ease-out; }
 @keyframes channel-located { 0%, 40% { outline: 2px solid var(--channel-accent); outline-offset: 2px; } 100% { outline: 2px solid transparent; outline-offset: 2px; } }
@@ -1522,6 +1535,8 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-date-divider { padding: 12px 16px; }
   .channel-message { margin: 0 8px 14px !important; padding: 14px 15px 16px !important; }
   .channel-locate.is-outside { margin-inline: 8px; }
+  .channel-history-loading { margin-top: calc(var(--channel-topbar-height, 0px) + 14px); height: 28px; padding: 0 11px 0 10px; font-size: 12px; }
+  .channel-body-discussion .channel-conversation.is-filtered .channel-history-loading { margin-top: 8px; }
   .channel-loading-skeleton { padding-inline: 23px; }
   /* Phone byline, beside an avatar centered on its height. Flex wrap rather than a grid: a name row spanning grid
      columns widened the time column in iOS Safari and pushed the elapsed time to the middle of the card. */
@@ -1786,6 +1801,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-message-toolbar { border-radius: 8px; box-shadow: 0 3px 12px #0000000a; }
   .channel-latest-button { color: #555555; border-color: #dedede; box-shadow: 0 3px 12px #0000000a; }
   .channel-listen-pill { color: #333; background: #fff; border-color: #dedede; box-shadow: 0 3px 12px #0000000f; }
+  .channel-history-loading { color: #555; background: rgba(255, 255, 255, .92); border-color: #dedede; box-shadow: 0 3px 12px #0000000f; -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
   .channel-room-grip:active { color: var(--channel-accent); }
   .channel-room-row.drop-before::before, .channel-room-row.drop-after::after { background: var(--channel-accent); }
   .channel-topic-tooltip { background: #242424; color: #ffffff; border-color: #ffffff14; }
@@ -1899,8 +1915,8 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 .channel-message-jump[data-author="relay"] { --navigation-tick-fill: #9074c6; }
 :root[data-theme^="channel"] .channel-message.channel-topic-card { box-shadow: inset 3px 0 0 var(--channel-accent), var(--channel-shadow-panel); }
 :root[data-theme^="channel"] .channel-composer { box-shadow: var(--channel-shadow-panel) !important; }
-:root[data-theme^="channel"] :is(.channel-menu, .channel-select-menu, .channel-topic-menu, .channel-nav-preview, .channel-message-toolbar, .channel-latest-button, .channel-listen-pill, .channel-navigation-drawer, .progress-drawer, .glass-panel) { border-color: var(--channel-edge-float); box-shadow: var(--channel-shadow-float); }
-:root[data-theme="channel"] :is(.channel-menu, .channel-select-menu, .channel-topic-menu, .channel-nav-preview, .channel-message-toolbar, .channel-latest-button, .channel-listen-pill, .channel-navigation-drawer, .progress-drawer, .glass-panel) { background: var(--channel-glass-bg) !important; -webkit-backdrop-filter: var(--channel-glass-filter); backdrop-filter: var(--channel-glass-filter); }
+:root[data-theme^="channel"] :is(.channel-menu, .channel-select-menu, .channel-topic-menu, .channel-nav-preview, .channel-message-toolbar, .channel-latest-button, .channel-listen-pill, .channel-history-loading, .channel-navigation-drawer, .progress-drawer, .glass-panel) { border-color: var(--channel-edge-float); box-shadow: var(--channel-shadow-float); }
+:root[data-theme="channel"] :is(.channel-menu, .channel-select-menu, .channel-topic-menu, .channel-nav-preview, .channel-message-toolbar, .channel-latest-button, .channel-listen-pill, .channel-history-loading, .channel-navigation-drawer, .progress-drawer, .glass-panel) { background: var(--channel-glass-bg) !important; -webkit-backdrop-filter: var(--channel-glass-filter); backdrop-filter: var(--channel-glass-filter); }
 /* 消息操作按钮使用频率低：去掉浮层底色、边框与阴影，仅保留淡色图标。 */
 :root[data-theme^="channel"] .channel-message-toolbar { background: transparent !important; border-color: transparent; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 :root[data-theme^="channel"] .channel-message-actions button { color: var(--ui-text-dimmed); }
@@ -2277,7 +2293,6 @@ button.file-ref-chip:hover { border-color: color-mix(in srgb, var(--ui-primary) 
 .viewer-container .viewer-cloud-load:focus-visible { outline: 2px solid #5865f2; outline-offset: 2px; }
 .viewer-container .viewer-cloud-load:disabled { opacity: .55; cursor: default; }
 @media (pointer: coarse) { .viewer-container .viewer-cloud-load { min-height: 36px; padding: 8px 16px; } .viewer-container .viewer-cloud-load.is-compact { min-height: 30px; padding: 4px 12px; } }
-.viewer-container .viewer-original-bar { align-self: flex-start; display: inline-flex; align-items: center; gap: 10px; margin-top: 8px; padding: 6px 12px; border: 1px solid #ffffff1f; border-radius: 999px; background: #1e2024eb; color: #e6e8ec; font-size: 12px; box-shadow: 0 6px 20px #00000059; -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
 .viewer-container .viewer-failed { align-self: center; display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; color: #e6e8ec; padding: 16px; }
 .viewer-container .viewer-failed p { margin: 0; font-size: 13px; }
 .viewer-container .viewer-failed-actions { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 12px; }

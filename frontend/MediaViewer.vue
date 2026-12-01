@@ -16,7 +16,10 @@ const props = defineProps({
   url: { type: String, required: true },
   name: { type: String, default: "" },
   saveOriginal: Function,
+  cloudLoad: Function,
+  cloudLoading: Boolean,
 });
+const emit = defineEmits(["status"]);
 const image = ref(null), failed = ref(false);
 const loading = ref(true);
 const attempt = ref(0);
@@ -40,14 +43,15 @@ function retry() {
 }
 
 onMounted(mount_viewer);
+watch(() => failed.value ? "failed" : loading.value ? "loading" : "ready", status => emit("status", status), { immediate: true });
 watch(() => [props.kind, props.url], () => { failed.value = false; loading.value = true; nextTick(mount_viewer); });
 onBeforeUnmount(() => viewer?.destroy());
 </script>
 
 <template>
   <div :key="attempt" class="media-viewer" :class="`is-${kind}`">
-    <p v-if="failed" class="media-viewer-error">{{ kind === 'image' ? t('图片读取失败，请重试或下载后打开。') : t('浏览器无法播放这个文件的格式（例如 AVI、WMV 或特殊编码的 MOV），请下载后用本机软件打开。') }}<UButton :label="t('重试')" color="neutral" variant="link" size="xs" @click="retry" /></p>
-    <Transition name="media-ready"><PreviewLoading v-if="loading && !failed" class="media-viewer-loading" :label="kind === 'image' ? t('正在载入图片…') : t('正在载入媒体…')" /></Transition>
+    <p v-if="failed" class="media-viewer-error">{{ kind === 'image' ? t('图片读取失败，请重试或下载后打开。') : t('浏览器无法播放这个文件的格式（例如 AVI、WMV 或特殊编码的 MOV），请下载后用本机软件打开。') }}<UButton :label="t('重试')" color="neutral" variant="link" size="xs" @click="retry" /><UButton v-if="cloudLoad" :label="t('通过云盘打开')" color="neutral" variant="link" size="xs" @click="cloudLoad" /></p>
+    <Transition name="media-ready"><PreviewLoading v-if="loading && !failed" class="media-viewer-loading" :label="cloudLoading ? t('正在通过云盘打开…') : kind === 'image' ? t('正在载入图片…') : t('正在载入媒体…')" /></Transition>
     <div v-if="kind === 'image'" class="media-viewer-image"><img ref="image" :src="url" :alt="name" @error="failed = true"></div>
     <div v-else-if="failed" class="media-viewer-player"></div>
     <div v-else-if="kind === 'video'" class="media-viewer-player">

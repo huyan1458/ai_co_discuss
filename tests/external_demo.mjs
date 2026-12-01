@@ -59,7 +59,7 @@ const FAKE_PLAN = [
 function fake_delivery(a_home, fake) {
   return async (profile, binding, task) => {
     const child = spawn(process.execPath, [fake.script], { windowsHide: true, stdio: 'ignore', env: { ...process.env, DISCUSS_SERVICE_HOME: a_home,
-      DISCUSS_ACCESS_FILE: task.access_path, ...(task.tool_lockdown ? { CODISCUSS_TOOL_LOCKDOWN: '1' } : {}) } });
+      DISCUSS_ACCESS_FILE: task.access_path } });
     child.once('close', code => (code === 0 ? task.on_exit() : task.on_failure(new Error(`假 AI 退出码 ${code}（有一步被拒属正常，详见 ${fake.log}）`))));
     return { session_id: '' };
   };

@@ -31,7 +31,7 @@ npm install --global ai_co_discuss@latest
 codiscuss setup
 ```
 
-按提示确认检测到的软件并安装技能。在 Windows 的交互安装中，还可以选择创建“共议”快捷方式。默认配置完成后，浏览器打开 `http://127.0.0.1:8765`。如果只看到终端输出，手动打开它列出的本机地址；如果提示“待处理”，根据对应项目的提示修正后再运行 `codiscuss setup`。
+按提示确认检测到的软件并安装讨论技能。交互安装的“安装配置”中，还可按需勾选可选随包技能（如社区与视频站查逛技能 `forum-browsing`）、随包工作流，以及在 Windows 上创建“共议”快捷方式（非交互运行可用 `--optional-skills`、`--workflows`）。默认配置完成后，浏览器打开 `http://127.0.0.1:8765`。如果只看到终端输出，手动打开它列出的本机地址；如果提示“待处理”，根据对应项目的提示修正后再运行 `codiscuss setup`。
 
 以后打开房间用 `codiscuss local open`，查看状态用 `codiscuss local status`，停止本机站点及其管理的服务用 `codiscuss local stop`。
 

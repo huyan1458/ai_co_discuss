@@ -306,11 +306,13 @@ def next_queued(connection, room_id):
     return None, None
 
 
-def drain(connection, room_id, post):
+def drain(connection, room_id, post, *, ready=None):
     """Release what may go now, one row at a time, unless the queue is paused; stops at a failed message or when nothing may go."""
     if not connection.execute("SELECT 1 FROM queued_messages WHERE room_id=? LIMIT 1", (room_id,)).fetchone():
         return
     begin_write(connection)
+    if ready and not ready(connection, room_id):
+        return
     drop_taken_back(connection, room_id)
     archived = connection.execute("SELECT archived FROM room_directory WHERE room_id=?", (room_id,)).fetchone()
     if archived is None or archived[0] or connection.execute("SELECT 1 FROM queued_message_pauses WHERE room_id=?", (room_id,)).fetchone():
@@ -356,7 +358,7 @@ def reorder(connection, room_id, ids):
         connection.execute("UPDATE queued_messages SET position=? WHERE id=?", (position, item_id))
 
 
-def queue_action(connection, room_id, token, payload, post, check, interrupt):
+def queue_action(connection, room_id, token, payload, post, check, interrupt, *, ready=None):
     """The owner acts on the queue: send one now, edit, delete, reorder or resume it.
 
     `post(connection, room_id, payload, actor)` posts a message; `check(payload)` validates an edited one;
@@ -370,6 +372,8 @@ def queue_action(connection, room_id, token, payload, post, check, interrupt):
         raise ValueError(Text('action 须为 {value1} 之一', value1='、'.join(QUEUE_ACTIONS)))
     sent_message_id = None
     if action == "send":
+        if ready and not ready(connection, room_id):
+            raise FileExistsError(Text("MOSS 群窗口已关闭。"))
         row = queued_row(connection, room_id, payload.get("id"))
         connection.execute("UPDATE queued_messages SET failure='' WHERE id=?", (row["id"],))
         result = post_item(connection, room_id, row, post)
@@ -386,6 +390,6 @@ def queue_action(connection, room_id, token, payload, post, check, interrupt):
         reorder(connection, room_id, payload.get("ids"))
     else:
         connection.execute("DELETE FROM queued_message_pauses WHERE room_id=?", (room_id,))
-    drain(connection, room_id, post)
+    drain(connection, room_id, post, ready=ready)
     view = queue_view(connection, room_id)
     return {**view, "message_id": sent_message_id} if sent_message_id else view

@@ -30,7 +30,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from unittest.mock import patch
 
 from backend.entry_guard import browser_cookie_name, proof
-from backend.object_storage import DEFAULT_RETENTION_DAYS, QUOTA_NAME, SETTINGS_NAME, ManagedStorageOffline, configured_storage
+from backend.object_storage import (DEFAULT_RETENTION_DAYS, QUOTA_NAME, SETTINGS_NAME, ManagedStorageOffline,
+                                    StorageUnavailable, configured_storage)
 from backend.server import ATTACHMENT_POLICY, DiscussionServer, attachment_path, page_host, connect_db, create_room, expired_rooms, image_size, init_database, require_room, sweep_attachments
 from backend.texts import Text, incoming_text, load_texts, save_text
 
@@ -72,6 +73,59 @@ class DiscussionTests(unittest.TestCase):
             self.thread.start()
             self.base = f"http://127.0.0.1:{self.server.server_port}"
         self.room = self.request("/api/rooms", {"title": "测试议题", "goal": "保持完整记录"})[1]
+
+    def test_room_sites_store_only_password_protection_and_migrate_legacy_table(self):
+        if self.external:
+            self.skipTest("SQLite migration belongs to the local room service")
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("ALTER TABLE room_sites DROP COLUMN password_protected")
+        init_database(self.database, seed=False)
+        path = f"/api/rooms/{self.room['id']}/sites"
+        site_id = "abcdefghij"
+        publish = {"action": "upsert", "site_id": site_id, "url": f"https://{site_id}.bimcanvas.com"}
+        for key in ("password", "password_hash", "device_token"):
+            self.assertEqual(self.request(path, {**publish, key: "do-not-store"})[0], 400)
+        self.assertEqual(self.request(path, {**publish, "password_protected": "true"})[0], 400)
+        status, data = self.request(path, publish)
+        self.assertEqual(status, 200, data)
+        self.assertIs(data["site"]["password_protected"], False)
+        self.assertEqual(self.request(path, {**publish, "password_protected": True})[0], 200)
+        self.assertEqual(self.request(path, publish)[0], 200)
+        self.assertIs(self.request(path)[1]["sites"][0]["password_protected"], True)
+        status, data = self.request(path, {"action": "update_status", "site_id": site_id, "status": "active",
+                                          "password_protected": False})
+        self.assertEqual(status, 200, data)
+        self.assertIs(data["site"]["password_protected"], False)
+        self.assertNotIn("password", data["site"])
+
+    def test_room_site_metadata_rejects_nested_credentials_and_keeps_only_public_fields(self):
+        path = f"/api/rooms/{self.room['id']}/sites"
+        site_id, stage_id = "abcdefghij", "a1b2c3d4e5f6"
+        stage = {"action": "stage", "stage_id": stage_id}
+        publish = {"action": "upsert", "site_id": site_id, "url": f"https://{site_id}.bimcanvas.com"}
+        update = {"action": "update_status", "site_id": site_id, "status": "active"}
+        for operation, field, key in ((stage, "files", "password_hash"), (stage, "spots", "password"),
+                                      (stage, "rejected_files", "device_token"), (publish, "versions", "device_token"),
+                                      (update, "versions", "password")):
+            with self.subTest(field=field, key=key):
+                bad = {**operation, field: [{"extra": [{"entry": {key: "secret"}}]}]}
+                self.assertEqual(self.request(path, bad)[0], 400)
+        entry = {"root": 0, "path": "dist/index.html", "html_kind": "multi"}
+        status, result = self.request(path, {
+            **stage, "files": [{"path": "index.html", "entry": {**entry, "extra": 1}, "bytes": {"unknown": 1}}],
+            "spots": [{"path": "demo.js", "kind": "token", "extra": "discard"}],
+            "rejected_files": [{"path": ".env", "reason": "denied", "extra": ["discard"]}],
+        })
+        self.assertEqual(status, 200, result)
+        saved = result["stage"]
+        self.assertEqual(saved["files"], [{"path": "index.html", "entry": entry}])
+        self.assertEqual(saved["spots"], [{"path": "demo.js", "kind": "token"}])
+        self.assertEqual(saved["rejected_files"], [{"path": ".env", "reason": "denied"}])
+        for operation in (publish, update):
+            version = {"version": 1, "stage_id": stage_id}
+            status, result = self.request(path, {**operation, "versions": [{**version, "extra": {"discard": 1}}]})
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result["site"]["versions"], [version])
 
     def test_site_stage_exposes_numbered_entry_and_reads_legacy_manifest(self):
         path = f"/api/rooms/{self.room['id']}/sites"
@@ -979,6 +1033,76 @@ class DiscussionTests(unittest.TestCase):
             self.assertEqual(quota_file.read_text(encoding="utf-8"), "128")
             self.assertFalse(self.request("/api/attachment-limit")[1]["object_storage_enabled"])
             self.assertTrue((home / "api-keys" / (ref + ".json")).exists())
+
+    def test_small_object_attachment_requires_a_trusted_session_and_quota(self):
+        """A slow upload may use the same object lifecycle, without granting room credentials cloud authority."""
+        if self.external:
+            self.skipTest("Requires a protected entry and local loopback")
+        self.mock_cloud_files({}, [])
+        base = f"/api/rooms/{self.room['id']}/attachments/object"
+        draft = {"file_name": "tiny.txt", "actor": "用户", "size": 7, "content_type": "text/plain", "submission_id": "small-cloud"}
+        anonymous = {"Content-Type": "application/json"}
+        def upload(headers, fields):
+            request = Request(self.base + base, json.dumps(fields).encode(), headers)
+            try:
+                response = urlopen(request, timeout=10)
+            except HTTPError as error:
+                response = error
+            with response:
+                return response.status, json.load(response)
+
+        self.server.local_site = True
+        self.assertEqual(upload(anonymous, draft)[0], 400)
+        self.assertEqual(upload(anonymous, {**draft, "via_cloud": True})[0], 403)
+        key = "b" * 64
+        key_file = self.database.with_name("entry.json")
+        key_file.write_text(json.dumps({"key": key}), encoding="utf-8")
+        hosted = {**anonymous, "Cookie": f"{browser_cookie_name(self.server.server_port)}={proof(key, 'browser', 'site')}"}
+        with patch.object(self.server.entry_policy, "path", key_file):
+            payload = {**draft, "via_cloud": True}
+            self.assertEqual(upload({**hosted, "X-Discussion-Token": self.owner}, payload)[0], 403)
+            self.assertEqual(upload({**hosted, "X-Discussion-Token": self.member_tokens["Codex"]},
+                                    {**payload, "actor": "Codex"})[0], 403)
+            with patch("backend.server.require_cloud_quota", side_effect=ValueError("quota exhausted")) as quota:
+                self.assertEqual(upload(hosted, payload)[0], 400)
+                self.assertEqual(quota.call_args.args[-1], draft["size"])
+            status, receipt = upload(hosted, payload)
+            self.assertEqual(status, 200, receipt)
+            self.assertEqual(receipt["attachment"]["storage"], "object")
+            self.assertNotIn("object_scope", receipt["attachment"])
+            self.assertEqual(upload(hosted, {**draft, "submission_id": "new-small"})[0], 400)
+            self.assertEqual(upload({**hosted, "X-Discussion-Token": self.owner}, payload)[0], 403)
+            self.assertEqual(upload({**hosted, "X-Discussion-Token": self.owner}, draft)[0], 403)
+            self.assertEqual(upload(hosted, payload)[1]["attachment"]["id"], receipt["attachment"]["id"])
+
+    def test_object_attachment_reservation_survives_a_higher_threshold(self):
+        """Existing ordinary reservations remain resumable, but explicit small uploads still require session proof."""
+        self.mock_cloud_files({}, [])
+        route = f"/api/rooms/{self.room['id']}/attachments/object"
+        draft = {"file_name": "draft.pdf", "size": 2 * 1024 * 1024, "content_type": "application/pdf", "submission_id": "cross-threshold"}
+        with patch("backend.server.object_storage_threshold_mib", return_value=1):
+            status, first = self.request(route, draft)
+            self.assertEqual(status, 200, first)
+        with patch("backend.server.object_storage_threshold_mib", return_value=3):
+            status, resumed = self.request(route, draft)
+            self.assertEqual(status, 200, resumed)
+            self.assertEqual(first["attachment"]["id"], resumed["attachment"]["id"])
+            self.assertEqual(self.request(route, {**draft, "via_cloud": True})[0], 403)
+            self.assertEqual(self.request(route, {**draft, "submission_id": "new-object"})[0], 400)
+
+    def test_object_attachment_signing_failure_reports_the_reserved_id(self):
+        """A provider 503 after commitment is not a definitive refusal of the reservation."""
+        route = f"/api/rooms/{self.room['id']}/attachments/object"
+        draft = {"file_name": "draft.pdf", "size": 24 * 1024 * 1024, "content_type": "application/pdf", "submission_id": "signing-503"}
+        with patch("backend.server.configured_storage") as storage:
+            storage.return_value.upload.side_effect = StorageUnavailable()
+            status, failure = self.request(route, draft)
+        self.assertEqual(status, 503, failure)
+        self.assertEqual(failure["code"], "object_reserved")
+        self.mock_cloud_files({}, [])
+        status, resumed = self.request(route, draft)
+        self.assertEqual(status, 200, resumed)
+        self.assertEqual(resumed["attachment"]["id"], failure["attachment_id"])
 
     def test_object_attachment_verifies_before_publish_and_signs_download(self):
         """Room authorization, idempotence, MIME and size are enforced before a public record is written."""
@@ -2518,7 +2642,7 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(self.request(base + f"/attachments/{remote['attachment']['id']}/cloud-copy", {})[0], 404)
 
     def test_paired_attachment_download_uses_temporary_cloud_copy(self):
-        """Only a paired request opens an outbound copy of a published local attachment."""
+        """Only trusted remote sessions can create, poll, or sign an outbound attachment copy."""
         if self.external:
             self.skipTest("Requires simulated local pairing")
         base = f"/api/rooms/{self.room['id']}"
@@ -2536,8 +2660,9 @@ class DiscussionTests(unittest.TestCase):
             "bridge_hash": hashlib.sha256(proof.encode()).hexdigest(),
         }}}), encoding="utf-8")
         headers = {"X-CoDiscuss-Bridge": proof, "X-CoDiscuss-Bridge-Site": website,
-                   "Content-Type": "application/json"}
-        self.assertEqual(self.attachment_request(route, b"{}")[0], 403)
+                   "Content-Type": "application/json", "X-Discussion-Token": ""}
+        anonymous = {"X-Discussion-Token": "", "Content-Type": "application/json"}
+        self.assertEqual(self.attachment_request(route, b"{}", anonymous)[0], 403)
         with patch("backend.server.configured_storage", return_value=None):
             self.assertEqual(self.attachment_request(route, b"{}", headers)[0], 409)
         objects, attempts = {}, []
@@ -2564,12 +2689,14 @@ class DiscussionTests(unittest.TestCase):
             self.assertEqual((status, json.loads(signed)["url"]), (200, "https://cos.example/read"))
             self.assertEqual(self.attachment_request(route, b"{}", headers)[0], 200)
             transport.request.assert_called_once()
+        self.check_outbound_attachment_sessions(route, copied, anonymous, headers)
         self.assertEqual(self.attachment_request(path)[0], 404)
         self.assertEqual(self.attachment_request(source["url"])[2], original)
         with closing(connect_db(self.database)) as db, db:
             db.execute("UPDATE cloud_files SET source_kind='project_file' WHERE id=?", (copied["id"],))
         self.assertEqual(self.attachment_request(route, b"{}", headers)[0], 409)
         self.assertEqual(self.attachment_request(route, headers=headers)[0], 404)
+
         deadline = datetime.now(timezone.utc) + timedelta(seconds=90)
         with closing(connect_db(self.database)) as db, db:
             db.execute("UPDATE cloud_files SET source_kind='attachment',expires_at=? WHERE id=?",
@@ -2605,6 +2732,39 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(self.attachment_request(route, headers=headers)[0], 410)
         self.assertEqual(self.attachment_request(signed_route, headers=headers)[0], 410)
         self.assertEqual(drive_status(), 410)
+
+    def check_outbound_attachment_sessions(self, route, copied, anonymous, paired):
+        """Exercise the same authorization for all three steps without contacting external storage."""
+        link = copied["url"] + "?link=1"
+        def check(headers, expected):
+            for path, body in ((route, b"{}"), (route, None), (link, None)):
+                with self.subTest(path=path, method="POST" if body else "GET", expected=expected):
+                    self.assertEqual(self.attachment_request(path, body, headers)[0], expected)
+
+        check(anonymous, 403)
+        check({**paired, "X-Discussion-Token": self.owner}, 403)
+        key = "e" * 64
+        key_file = self.database.with_name("entry.json")
+        key_file.write_text(json.dumps({"key": key}), encoding="utf-8")
+        hosted = {**anonymous, "Cookie": f"{browser_cookie_name(self.server.server_port)}={proof(key, 'browser', 'site')}"}
+        with patch.object(self.server.entry_policy, "path", key_file):
+            check(hosted, 200)
+            check(anonymous, 403)
+            check({**hosted, "X-Discussion-Token": self.member_tokens["Codex"]}, 403)
+            check({**hosted, "X-Acting-Member-Token": self.member_tokens["Codex"]}, 403)
+
+        self.server.local_site = False
+        try:
+            registration = Request(self.base + "/api/admin/register", json.dumps({
+                "username": "TestAdmin", "password": "test-admin-password", "setup_key": self.server.admin_setup_key,
+            }).encode(), {"Content-Type": "application/json"})
+            with urlopen(registration, timeout=5) as response:
+                admin = {**anonymous, "Cookie": response.headers["Set-Cookie"].split(";", 1)[0]}
+            check(admin, 200)
+            check(anonymous, 403)
+            check({**admin, "X-Discussion-Token": self.member_tokens["Codex"]}, 403)
+        finally:
+            self.server.local_site = True
 
     def test_attachment_cloud_copy_failure_can_retry_same_task(self):
         """A COS failure is visible by polling, and the next POST reuses the quota reservation."""
@@ -3029,7 +3189,7 @@ class DiscussionTests(unittest.TestCase):
         root = self.database.parent
         page = root / "index.html"
         page.write_text("<p>preview</p>", encoding="utf-8")
-        result = {"file": str(page), "directory": str(root), "content_type": "text/html"}
+        result = {"file": str(page), "directory": str(root), "content_type": "text/html", "html_kind": "multi"}
         headers = {"Content-Type": "application/json", "X-CoDiscuss-Local": "1"}
 
         def request(extra_headers=None, *, page_ticket=True):
@@ -3055,6 +3215,13 @@ class DiscussionTests(unittest.TestCase):
                 status, body = request({"Host": f"{hostname}:{self.server.server_port}"})
                 self.assertEqual(status, 200, body)
                 self.assertRegex(body["url"], r"^http://p[0-9a-f]{16}\.localhost:\d+/api/local/page/.+/index\.html$")
+                self.assertEqual(body["html_kind"], "multi")
+                self.assertNotIn("file", body)
+                self.assertTrue(run.call_args.args[1]["page"])
+            del result["html_kind"]
+            status, body = request()
+            self.assertEqual(status, 200, body)
+            self.assertNotIn("html_kind", body)
             run.reset_mock()
             for header in ("X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Port", "CF-Connecting-IP",
                            "Forwarded", "X-Real-IP", "Via", "X-CoDiscuss-Entry"):
@@ -3940,6 +4107,63 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(self.request("/api/folders/__uncategorized__/delete", {})[0], 404)
         self.assertEqual(self.request("/api/rooms")[1], after)
 
+    def test_busy_host_checkin_moves_expired_due_time(self):
+        """An expired idle check does not wake a host that already has a pending request."""
+        from backend.free_room import fire_host_checkin
+
+        if self.external:
+            self.skipTest("The check-in clock is controlled in the local database")
+        self.configure_host()
+        room = self.room["id"]
+        self.post("Pending host work", "checkin-pending-host")
+        now = int(time.time())
+        with closing(connect_db(self.database)) as connection, connection:
+            host = connection.execute("SELECT id FROM room_members WHERE room_id=? AND role='host'", (room,)).fetchone()[0]
+            connection.execute("INSERT INTO free_host_checkins(room_id,host_id,chain_id,interval_seconds,due_at) VALUES (?,?,?,?,?)",
+                               (room, host, 0, 300, now - 1))
+            fire_host_checkin(connection, room)
+            due_at = connection.execute("SELECT due_at FROM free_host_checkins WHERE room_id=?", (room,)).fetchone()[0]
+            self.assertGreaterEqual(due_at, now + 300)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM member_requests WHERE member_id=? AND purpose='notice'",
+                                                (host,)).fetchone()[0], 0)
+
+    def test_host_strategy_migrates_existing_room(self):
+        """An existing room gets the balanced value when its database is reopened."""
+        if self.external:
+            self.skipTest("The migration runs on a local SQLite database")
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("ALTER TABLE rooms DROP COLUMN host_strategy")
+        init_database(self.database, seed=False)
+        room = self.request(f"/api/rooms/{self.room['id']}")[1]
+        self.assertEqual(room["host_strategy"], "")
+
+    def test_host_strategy_owner_contract(self):
+        """The strategy is normalized, owner-writable, and frozen at creation for replay."""
+        payload = {"title": "Strategy contract", "host_strategy": "  Fast then verify  ",
+                   "submission_id": uuid.uuid4().hex}
+        status, room = self.request("/api/rooms", payload)
+        self.assertEqual((status, room["host_strategy"]), (201, "Fast then verify"))
+        base = f"/api/rooms/{room['id']}"
+        self.assertEqual(self.request(base)[1]["host_strategy"], "Fast then verify")
+        self.assertEqual(self.request("/api/rooms", {**payload, "host_strategy": "different"})[0], 409)
+        for invalid in ({}, {"host_strategy": None}, {"host_strategy": "x" * 4001}):
+            self.assertEqual(self.request(base + "/host-strategy", invalid)[0], 400)
+        token = next(iter(self.member_tokens.values()))
+        self.assertEqual(self.request(base + "/host-strategy", {"host_strategy": ""}, token=token)[0], 403)
+        self.assertEqual(self.request(base + "/host-strategy", {"host_strategy": ""}), (200, {"host_strategy": ""}))
+        self.assertEqual(self.request(base + "/archive", {"actor": "用户"})[0], 200)
+        self.assertEqual(self.request(base + "/host-strategy", {"host_strategy": "fast"})[0], 400)
+
+    def test_incremental_budget_returns_first_message_with_large_attachment_metadata(self):
+        """An incremental reader can advance even when the attachment metadata exceeds its budget."""
+        from backend.server import fit_messages
+
+        attachments = [{"id": str(index), "file_name": "a" * 1000} for index in range(10)]
+        message = {"id": 11, "text": "hello", "attachments": attachments}
+        page = fit_messages([message, {"id": 12, "text": "next"}], 8000, ensure_first=True)
+        self.assertEqual([item["id"] for item in page], [11])
+        self.assertEqual([item["id"] for item in page[0]["attachments"]], [item["id"] for item in attachments])
+
     def test_create_room_in_folder_is_atomic_and_replayable(self):
         """Creation includes placement; retries never duplicate or move an existing room."""
         folder = self.request("/api/folders", {"name": "目标文件夹"})[1]["id"]
@@ -4056,6 +4280,115 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(create({**explicit, "title": "Changed request"})[0], 409)
         self.assertEqual(create({**explicit, "submission_id": "group-deleted-folder"})[0], 400)
         self.assertFalse(any(folder["system_kind"] == "moss" for folder in self.request("/api/rooms")[1]["folders"]))
+
+    def test_group_web_instruction_uses_owner_auth_and_the_normal_queue(self):
+        """The web instruction remains internal, including on a queued wake and answer."""
+        if self.external:
+            self.skipTest("Group windows require a local registry")
+        self.server.local_site = True
+        self.server.service_home = Path(self.directory.name)
+        owner, member = uuid.uuid4().hex, uuid.uuid4().hex
+        status, group = self.request("/api/rooms", {"title": "Group", "host": "Codex",
+            "members": [{"name": "Codex", "token": member, "access": "runner"}],
+            "system_kind": "steward_group", "window": {"channel": "test", "chat_id": "123"}}, token=owner)
+        self.assertEqual(status, 201, group)
+        base = f"/api/rooms/{group['id']}"
+        registry = self.server.service_home / "notify" / "moss-windows.json"
+        registry.parent.mkdir()
+        def enable(on, bound_room=None):
+            registry.write_text(json.dumps({"test:123": {"enabled": on, "room": bound_room or group["id"]}}), encoding="utf-8")
+
+        payload = {"author": "用户", "text": "Only in this window", "submission_id": "group-web-owner", "queue": True}
+        enable(True)
+        self.assertTrue(self.request(base, token=owner)[1]["group_enabled"])
+        for credential in (member, self.owner):
+            self.assertEqual(self.request(base + "/messages", payload, token=credential)[0], 403)
+        for field in ("proactive", "steward_proactive", "silent"):
+            self.assertIn(self.request(base + "/messages", {**payload, field: True}, token=owner)[0], (400, 403))
+        def web_post(values):
+            req = Request(self.base + base + "/messages", data=json.dumps(values).encode(),
+                          headers={"Content-Type": "application/json"})
+            try:
+                response = urlopen(req, timeout=5)
+            except HTTPError as error:
+                response = error
+            with response:
+                return response.status, json.load(response)
+
+        external = {"sender_id": "guest", "sender_name": "Guest", "message_id": "source", "mentioned": True, "owner": False}
+        self.assertEqual(web_post({**payload, "external": external})[0], 403)
+        status, first = web_post(payload)
+        self.assertEqual(status, 201, first)
+        self.assertFalse(first["message"].get("external"))
+        member_id = self.request(base, token=owner)[1]["free"]["members"][0]["id"]
+        def claim():
+            return self.request(base + "/executions", {"member_id": member_id, "client_id": uuid.uuid4().hex}, token=owner)[1]
+
+        initial = claim()
+        self.assertEqual(initial["requests"][0]["message_id"], first["message"]["id"])
+        upload = base + "/attachments?" + urlencode({"actor": "用户", "file_name": "instruction.txt",
+                                                       "submission_id": "group-web-attachment"})
+        status, _, raw = self.attachment_request(upload, b"Private instruction file", {"X-Discussion-Token": owner})
+        self.assertEqual(status, 201, raw)
+        attachment_id = json.loads(raw)["attachment"]["id"]
+        status, waiting = self.request(base + "/messages", {**payload, "text": "/goal ordinary text",
+            "submission_id": "group-web-queued", "attachment_ids": [attachment_id]}, token=owner)
+        self.assertEqual(status, 201)
+        self.assertTrue(waiting["queued"])
+
+        def answer(execution, key):
+            status, result = self.request(base + "/messages", {"author": "Codex", "text": "Internal answer",
+                "execution_id": execution["id"], "submission_id": key}, token=member)
+            self.assertEqual(status, 201, result)
+            self.assertTrue(result["message"]["silent"])
+            self.assertFalse(result["message"].get("channel_out"))
+
+        answer(initial, "group-web-answer")
+        next_run = claim()
+        next_message = self.request(base + f"/messages/{next_run['requests'][0]['message_id']}", token=owner)[1]
+        self.assertEqual(next_message["text"], "/goal ordinary text")
+        self.assertEqual([item["id"] for item in next_message["attachments"]], [attachment_id])
+        answer(next_run, "group-web-next-answer")
+        self.assertEqual(self.request(base + "/messages", {**payload, "submission_id": "group-web-explicit"}, token=owner)[0], 201)
+        explicit = claim()
+        target = {"channel": "test", "chat_id": "123"}
+        send_payload = {"execution_id": explicit["id"], "target": target}
+        headers = {"Content-Type": "application/json", "X-Discussion-Token": owner, "X-Acting-Member-Token": member}
+        status, _, raw = self.attachment_request(base + "/channel-sends/ticket", json.dumps(send_payload).encode(), headers)
+        self.assertEqual(status, 200, raw)
+        send_payload.update(ticket=json.loads(raw)["ticket"], submission_id="group-web-transport", text="Group announcement")
+        status, _, raw = self.attachment_request(base + "/channel-sends", json.dumps(send_payload).encode(), headers)
+        self.assertEqual(status, 201, raw)
+        sent = json.loads(raw)["message"]
+        pending = self.request(base, token=owner)[1]["channel_pending"]
+        self.assertEqual(pending, [{"message_id": sent["id"], "channel": "test",
+            "request_id": explicit["requests"][0]["message_id"], "owner_instruction": 1}])
+        self.assertEqual(self.request(base + "/messages", {**payload, "submission_id": "group-web-busy"}, token=owner)[0], 201)
+        busy = claim()
+        self.assertEqual(self.request(base + "/messages", {**payload, "submission_id": "group-web-held"}, token=owner)[0], 201)
+        held = self.request(base, token=owner)[1]["free"]["queued_messages"]["items"][0]["id"]
+        signed = {"execution_id": busy["id"], "target": target}
+        status, _, raw = self.attachment_request(base + "/channel-sends/ticket", json.dumps(signed).encode(), headers)
+        self.assertEqual(status, 200, raw)
+        signed.update(ticket=json.loads(raw)["ticket"], submission_id="group-web-disabled-send", text="Must not send")
+        enable(False)
+        self.assertFalse(self.request(base, token=owner)[1]["group_enabled"])
+        self.assertEqual(self.request(base + "/queue", {"action": "send", "id": held}, token=owner)[0], 409)
+        self.assertEqual(self.attachment_request(base + "/channel-sends", json.dumps(signed).encode(), headers)[0], 409)
+        answer(busy, "group-web-busy-answer")
+        quiet = self.request(base, token=owner)[1]["free"]
+        self.assertEqual([item["id"] for item in quiet["queued_messages"]["items"]], [held])
+        self.assertFalse(any(item["status"] in ("pending", "delivering") for item in quiet["requests"]))
+        enable(True, self.room["id"])
+        self.assertEqual(self.request(base + "/queue", {"action": "send", "id": held}, token=owner)[0], 409)
+        self.assertEqual(self.attachment_request(base + "/channel-sends/ticket", json.dumps(signed).encode(), headers)[0], 409)
+        new_message = {**payload, "submission_id": "group-web-disabled"}
+        self.assertEqual(self.request(base + "/messages", new_message, token=owner)[0], 409)
+        enable(True)
+        self.assertEqual(self.request(base + "/archive", {"actor": "用户"}, token=owner)[0], 200)
+        self.assertFalse(self.request(base, token=owner)[1]["group_enabled"])
+        self.assertEqual(self.request(base + "/messages", new_message, token=owner)[0], 400)
+        self.assertEqual(self.request(base + f"/channel-sends/{sent['id']}/result", {"state": "dropped"}, token=owner)[0], 200)
 
     def test_room_list_latest_speech_follows_the_owner_and_members(self):
         """The recent-activity order moves on the owner's messages and on a member's reply."""
@@ -4806,6 +5139,24 @@ class SessionGuardTests(unittest.TestCase):
                 connection.commit()
                 with self.assertRaises(ValueError),connection:
                     create_plan(connection,room["id"],{**payload,"submission_id":"paused-plan-001","roster":roster_view(connection,room["id"])["revision"]},room)
+
+
+class RoomImportHostStrategyTests(unittest.TestCase):
+    """A room's host strategy comes back from a backup; older backups and stripped share packs leave it empty."""
+
+    @staticmethod
+    def imported_strategy(room_fields):
+        from backend.room_import import room_statements
+        room = {"id": "strategy-room", "title": "标题", "goal": "目标", "created_at": "2026-11-30T00:00:00+00:00", **room_fields}
+        statements = room_statements({"room_directory": [{"archived": 0}]}, room, {"messages": {}}, "control-hash")
+        insert, values = statements[0]
+        return dict(zip(insert[insert.index("(") + 1:insert.index(")")].split(","), values))["host_strategy"]
+
+    def test_backup_keeps_the_strategy_and_older_backups_get_none(self):
+        self.assertEqual(self.imported_strategy({"host_strategy": "深入：不赶时间"}), "深入：不赶时间")
+        self.assertEqual(self.imported_strategy({}), "")
+        self.assertEqual(self.imported_strategy({"host_strategy": None}), "")
+        self.assertEqual(len(self.imported_strategy({"host_strategy": "字" * 5000})), 4000)
 
 
 if __name__ == "__main__":

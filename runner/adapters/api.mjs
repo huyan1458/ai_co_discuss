@@ -1,26 +1,23 @@
 /**
  * Model API adapter: a room execution runs in the Pi harness (api_pi.mjs), which calls the user's configured model API
- * and keeps the member's session; Pi gets only our tools (api_pi_extension.mjs): room-scoped tools, project file tools
- * (api_files.mjs) when the room has a project, the commands its workflow registered (api_commands.mjs) and image tools,
- * with the shared skills as its system prompt. A private chat still calls the API from the runner and keeps no session.
+ * and keeps the member's session. The extension checks native tool calls, adds web tools, and leaves room operations to
+ * the bound codiscuss CLI. A private chat is a turn of the same Pi session.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { api_base_url, api_generate, api_history, api_tool_results, read_api_key } from '../discussion_api.mjs';
-import { access_label, expert_prompt } from '../expert_prompts.mjs';
-import { command_tools, is_command_tool, run_command, runs_write_commands } from './api_commands.mjs';
+import { api_base_url, read_api_key } from '../discussion_api.mjs';
+import { access_label } from '../expert_prompts.mjs';
+import { command_tools, is_command_tool, run_command } from './api_commands.mjs';
 import { file_tools, is_file_tool, open_project, run_file_tool, WRITE_TOOLS } from './api_files.mjs';
 import { forget_sent_images, image_tools, is_image_tool, MAX_MESSAGE_ATTACHMENTS, run_image_tool, unsent_images } from './api_images.mjs';
 import { BASH_MISSING, events as pi_events, find_bash, pi_delivery, pi_home, session as pi_session } from './api_pi.mjs';
 import { is_web_tool, run_web_tool, web_search_key, web_tools } from './api_web.mjs';
 import { mark_question_public } from '../question_weixin.mjs';
 import { ensure_pi } from '../pi_runtime.mjs';
-import { execution_marker, log_entries, newest_record, not_sent } from './common.mjs';
+import { log_entries, newest_record, not_sent } from './common.mjs';
 import { API_PROVIDERS, DEFAULT_API_MAX_REQUESTS, takes_images } from './profiles.mjs';
 import { room_image } from '../image_service.mjs';
 import { t } from '../i18n.mjs';
@@ -29,11 +26,6 @@ import { site_fetch as entry_fetch } from '../entry_client.mjs';
 // API participants follow the same skills that local software loads, read fresh for every execution.
 const SKILLS = fileURLToPath(new URL('../../.agents/skills/', import.meta.url));
 const SITE_TIMEOUT_MS = 10_000;
-const REPLY_EXCERPT_CHARS = 300;
-const MODEL_RETRIES = 2;
-// With this many requests left the model is told to submit what it has, so a long run ends with an answer.
-const WRAP_UP_TURNS = 3;
-const MODEL_RETRY_DELAY_MS = 3000;
 const TEXT = { type: 'string' };
 const NUMBER = { type: 'integer', minimum: 1 };
 const ROOM_FIELDS = ['id', 'title', 'goal', 'host', 'user_request', 'background', 'boundaries', 'experts', 'phase', 'focus',
@@ -81,7 +73,7 @@ function tool(name, description, properties = {}, required = []) {
 const CROSS_ROOM_TOOLS = new Set(['read_room', 'read_messages', 'read_message', 'read_events', 'read_attachment']);
 
 function can_read_other_rooms(context) {
-  return !context.external_access && !context.tool_lockdown && process.env.CODISCUSS_TOOL_LOCKDOWN !== '1';
+  return !context.external_access;
 }
 
 function room_headers(context) {
@@ -668,7 +660,6 @@ ${subs.join('\n\n')}` : ''}`;
 
 /** Map the shared skills onto the API environment, which has room tools and, with a project, file tools. */
 export function system_prompt(context) {
-  if (context.tool_lockdown && context.task_system_prompt) return context.task_system_prompt;
   const host = context.role === 'host';
   const discussion = Boolean(context.discussion_request);
   const environment = `你是 AI CoDiscuss 房间中的 ${context.participant}，职责为 ${context.role}（${discussion ? '房间开启的讨论中的执行' : '房间请求'}）。使用中文。
@@ -706,62 +697,6 @@ function max_requests(context) {
   return Number.isInteger(context.max_requests) ? context.max_requests : DEFAULT_API_MAX_REQUESTS;
 }
 
-/** The note added to tool results once only a few model requests are left after `turns` of them, else ''. */
-export function wrap_up_note(context, turns) {
-  const left = max_requests(context) - turns;
-  return max_requests(context) && left > 0 && left <= WRAP_UP_TURNS
-    ? `本次执行只剩 ${left} 次模型请求。停止继续读取和修改，现在用 submit_chat 提交已完成的部分，写明未完成的事项。` : '';
-}
-
-/**
- * Add user text before the next request. The last message is the user's at that point (the prompt, tool results or a
- * reminder); protocols that keep one user message per turn take it into that message, a string prompt becoming a block.
- */
-function add_user_text(profile, history, text) {
-  const last = history.at(-1);
-  if (profile.api_protocol === 'anthropic' && last?.role === 'user') {
-    if (typeof last.content === 'string') last.content = [{ type: 'text', text: last.content }];
-    last.content.push({ type: 'text', text });
-  } else if (profile.api_protocol === 'gemini' && last?.role === 'user') last.parts.push({ text });
-  else history.push(profile.api_protocol === 'gemini' ? { role: 'user', parts: [{ text }] } : { role: 'user', content: text });
-}
-
-/** Plain text of the model's latest reply, so a stop without a write can show its stated reason. */
-function last_reply_text(history, limit = REPLY_EXCERPT_CHARS) {
-  const item = history.at(-1) || {};
-  const parts = item.parts || (Array.isArray(item.content) ? item.content : [{ text: item.content }]);
-  return parts.map(part => (typeof part === 'string' ? part : part.text || '')).join('').trim().slice(0, limit);
-}
-
-/** Retry a model request that failed before any room write; history is only extended on success. */
-async function generate_with_retry(profile, key, state, signal) {
-  for (let attempt = 0; ; attempt++) {
-    try { return await api_generate(profile, key, state, signal); }
-    catch (error) {
-      if (!error.retryable || attempt >= MODEL_RETRIES) throw error;
-      await setTimeout(MODEL_RETRY_DELAY_MS * (attempt + 1), undefined, { signal });
-    }
-  }
-}
-
-/**
- * The execution's prompt: the room as read now and the task. It names the execution marker, which is how a rewind finds
- * where this execution entered the member's Pi session.
- */
-async function task_prompt(context) {
-  const room = await read_room(context);
-  return `${JSON.stringify({ room, task: { role: context.role, execution_id: context.execution_id, requests: context.requests,
-    session: context.session, discussion_request: context.discussion_request, read_after: context.read_after,
-    ...(context.role === 'host' && context.workflow ? { workflow: {
-      id: context.workflow.id, label: context.workflow.label, members: context.workflow.members } } : {}),
-    ...(context.scheduler_suggestions?.length ? { scheduler_suggestions: context.scheduler_suggestions } : {}),
-    ...(context.review_handoffs?.length ? { review_handoffs: context.review_handoffs } : {}),
-    ...(context.attachments?.length ? { attachments: context.attachments } : {}),
-    // What the whole room is for, so a host taking over or finishing a goal does not mistake a step for the end (#3339).
-    ...(context.role === 'host' && context.room_goal ? { room_goal: context.room_goal } : {}),
-    ...(context.unsent_images?.length ? { unsent_images: context.unsent_images } : {}) } })}\n\n（执行标记 ${execution_marker(context.execution_id)}，无需处理）`;
-}
-
 // The largest image sent inline: the strictest provider (Anthropic) refuses one whose base64 form passes 5 MB.
 const MAX_INLINE_IMAGE_BYTES = 3_750_000;
 // The image types models take inline, as the woken messages' images are chosen (free_runner.mjs).
@@ -776,48 +711,6 @@ export function extension_context(setup, key) {
     web_search_key: web_search_key(setup.home, setup.profile, key) };
   if (context.image) context.unsent_images = unsent_images(context);
   return context;
-}
-
-/** Return immediately with an abortable handle; API work follows the same process callbacks as CLIs. */
-/**
- * Start one room execution in Pi. What it needs is written next to the task: the tool context for the extension and the
- * system prompt (too long for a Windows command line). A failure before Pi starts is reported as not sent.
- */
-export async function api_delivery(profile, binding, task, spawn_process) {
-  let key, prompt, context, cli, images;
-  try {
-    key = read_api_key(task.api_context.home, profile);
-    cli = await ensure_pi(task.api_context.home);
-    context = { ...task.api_context, participant: task.participant, directory: task.directory, task_id: task.id,
-      signal: AbortSignal.timeout(SITE_TIMEOUT_MS), expert_prompt: expert_prompt(profile),
-      ...(task.system_text !== undefined ? { system_text: task.system_text } : {}), image: room_image(task.api_context.home, task.api_context),
-      // The service home holds API keys and the task directory holds room credentials; neither is a project file.
-      project: open_project(task.api_context, [task.api_context.home, task.directory]) };
-    if (context.image) context.unsent_images = unsent_images(context);
-    context.image_input = takes_images(profile);
-    context.web_search_key = web_search_key(task.api_context.home, profile, key);
-    context.native_shell = Boolean(context.project?.writable);
-    prompt = await task_prompt(context);
-    images = (task.images || []).filter(image => image.size <= MAX_INLINE_IMAGE_BYTES)
-      .map(image => ({ type: 'image', data: readFileSync(image.path).toString('base64'), mimeType: image.content_type }));
-  } catch (error) {
-    const message = String(error.message || error);
-    throw not_sent(new Error(key ? message.replaceAll(key, '[已隐藏]') : message));
-  }
-  const setup = { ...task.api_context, participant: task.participant, directory: task.directory, task_id: task.id,
-    native_shell: context.native_shell, expert_prompt: context.expert_prompt, base_url: api_base_url(profile.base_url),
-    profile: Object.fromEntries(PROFILE_FIELDS.filter(field => profile[field] !== undefined).map(field => [field, profile[field]])) };
-  const context_file = join(task.directory, `${task.id}-pi-context.json`);
-  const system_file = join(task.directory, `${task.id}-pi-system.md`);
-  writeFileSync(context_file, JSON.stringify(setup), { mode: 0o600 });
-  writeFileSync(system_file, system_prompt(context), { mode: 0o600 });
-  // Without a command line, every file it writes goes through the write tools, so its edit list is complete; a registered
-  // command that changes files writes without telling, so then the list is left untracked.
-  // Pi's own tools (a writable member) are tracked as Claude's are: its write/edit by path and bash by the paths a writing
-  // command names.
-  if (context.project && (context.native_shell || !runs_write_commands(context.commands, context.project))) task.on_edits?.([]);
-  return pi_delivery({ cli, profile, key, binding, task, context_file, system_file, prompt, images, max_requests: max_requests(context),
-    project_root: context.project?.root || '', native_shell: context.native_shell, service_home: task.api_context.home, ...(spawn_process ? { spawn_process } : {}) });
 }
 
 /** Collect existing skill folders by real path so aliases do not load the same skills twice. */
@@ -877,8 +770,8 @@ async function native_delivery(profile, binding, task, spawn_process) {
     throw not_sent(new Error(key ? message.replaceAll(key, '[已隐藏]') : message));
   }
   const { confine, skill_directories } = native_pi_permissions(profile, task, project_root);
-  const setup = { ...task.api_context, participant: task.participant, directory: task.directory, task_id: task.id, native: true,
-    confine,
+  const setup = { ...task.api_context, participant: task.participant, directory: task.directory, task_id: task.id,
+    confine, extra_commands: task.extra_commands || [],
     base_url: api_base_url(profile.base_url), profile: Object.fromEntries(PROFILE_FIELDS.filter(field => profile[field] !== undefined).map(field => [field, profile[field]])) };
   const context_file = join(task.directory, `${task.id}-pi-context.json`);
   writeFileSync(context_file, JSON.stringify(setup), { mode: 0o600 });
@@ -891,96 +784,9 @@ async function native_delivery(profile, binding, task, spawn_process) {
     .map(image => ({ type: 'image', data: readFileSync(image.path).toString('base64'), mimeType: image.content_type }));
   // Its write and edit calls are tracked by path and its shell commands by the paths they write, as Claude's are.
   if (project_root) task.on_edits?.([]);
-  return pi_delivery({ cli, profile, key, binding, task, context_file, system_file, prompt: task.prompt, images, native: true,
+  return pi_delivery({ cli, profile, key, binding, task, context_file, system_file, prompt: task.prompt, images,
     max_requests: max_requests(task.api_context), project_root, skill_directories,
     service_home: task.api_context.home, ...(spawn_process ? { spawn_process } : {}) });
-}
-
-// The call is the runner's own, so it can be aborted and its tool steps are seen.
-const API_CALL = { stoppable: true, progress: true };
-// Tools a private chat may use: reading the room and the project; it answers in text, not through room writes.
-const CHAT_ROOM_TOOLS = ['read_room', 'read_messages', 'read_message', 'read_attachment'];
-
-/** One earlier private chat line and its reply as protocol messages, so the model keeps the conversation. */
-function chat_messages(profile, history) {
-  return history.flatMap(({ text, reply }) => profile.api_protocol === 'gemini'
-    ? [{ role: 'user', parts: [{ text }] }, { role: 'model', parts: [{ text: reply }] }]
-    : [{ role: 'user', content: text }, { role: 'assistant', content: reply }]);
-}
-
-/**
- * A private chat turn for a model API member, which keeps no session of its own: the earlier lines are its context.
- * It may read the room and the project with tools and answers in plain text; each tool step is logged as an entry
- * the chat page shows, and interjections join before the next model request.
- */
-async function api_chat(profile, binding, task) {
-  const key = read_api_key(task.api_context.home, profile);
-  const controller = new AbortController();
-  const child = new EventEmitter();
-  child.kill = () => { controller.abort(); return true; };
-  const context = { ...task.api_context, participant: task.participant, directory: task.directory, task_id: task.id,
-    signal: controller.signal, on_edits: task.on_edits, project: open_project(task.api_context, [task.api_context.home, task.directory]),
-    web_search_key: web_search_key(task.api_context.home, profile, key) };
-  const log_path = resolve(task.directory, `api-${task.id}.log`);
-  const log = entry => task.on_output?.(log_path, `${JSON.stringify({ type: 'codiscuss.entry', entry })}\n`);
-  const interjections = [];
-  let running = true;
-  task.on_process?.(child);
-  setImmediate(async () => {
-    try {
-      const tools = participant_tools(context).filter(item => CHAT_ROOM_TOOLS.includes(item.name) || is_file_tool(item.name) || is_web_tool(item.name));
-      const system = [`你是协作房间的成员 ${task.participant}。房主正在私聊窗口直接和你对话，其他成员看不到。直接用文字回答；需要时可以用工具读取房间消息${context.project ? '或项目文件' : ''}。`,
-        expert_prompt(profile)].filter(Boolean).join('\n\n');
-      const state = { system, tools, history: [...chat_messages(profile, task.chat_history || []), ...api_history(profile, task.prompt)] };
-      const turns = max_requests(context);
-      for (let index = 0; !turns || index < turns; index++) {
-        for (const text of interjections.splice(0)) add_user_text(profile, state.history, text);
-        task.on_activity?.('thinking');
-        const calls = await generate_with_retry(profile, key, state, controller.signal);
-        const remark = last_reply_text(state.history, Infinity);
-        if (!calls.length) {
-          if (!remark) throw new Error('模型没有给出文字回复');
-          task.on_note?.(remark);
-          return task.on_exit?.();
-        }
-        if (remark) log({ kind: 'message', body: remark });
-        const results = [];
-        for (const call of calls) {
-          controller.signal.throwIfAborted();
-          // A chat only reads, so a tool that fails (the site unreachable for a moment) goes back to the model as its
-          // result instead of ending the turn; a stop still ends it.
-          const outcome = await execute_tool(context, call, tools).catch(error => {
-            if (controller.signal.aborted) throw error;
-            return { result: { error: String(error.message || error).replaceAll(key, '[已隐藏]') } };
-          });
-          const body = typeof outcome.result === 'string' ? outcome.result : JSON.stringify(outcome.result);
-          log({ id: `call-${call.id}`, kind: WRITE_TOOLS.includes(call.name) ? 'edit' : 'tool', title: `${call.name} ${typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments || {})}`,
-            state: outcome.result?.error ? 'failed' : 'done', body });
-          results.push({ ...call, result: outcome.result });
-        }
-        api_tool_results(profile, state.history, results);
-      }
-      throw new Error(`私聊超过 ${turns} 次模型请求，已停止`);
-    } catch (error) {
-      task.on_failure?.(controller.signal.aborted ? '已停止' : error.message.replaceAll(key, '[已隐藏]'));
-    } finally { running = false; child.emit('close', 0); }
-  });
-  const steer = text => { if (!running) return false; interjections.push(text); return true; };
-  return { status: 'accepted', session_id: binding.session_id || '', capabilities: API_CALL, steer };
-}
-
-/**
- * A task confined to the codiscuss subcommands (`task.tool_lockdown`) keeps only the room tools, which reach the site
- * bound to this execution: no project file tools, no registered commands, no image tools and no web tools. Pi's own tools are off anyway.
- * With `task.lockdown_read_directories` (the protected level) it also keeps the read-only project file tools.
- */
-export function api_lockdown(task) {
-  if (!task.tool_lockdown) return task;
-  const { cwd, workdir, extra_directories, commands, image_generation, ...room } = task.api_context || {};
-  // The protected level (an external user in the room) keeps the read-only file tools on the room's project directories.
-  const project = task.lockdown_read_directories?.length && cwd
-    ? { cwd, extra_directories: (extra_directories || []).map(item => ({ ...item, access: 'read' })) } : {};
-  return { ...task, api_context: { ...room, ...project, tool_lockdown: true, project_access: 'read', no_web: room.allow_public_web !== true } };
 }
 
 /** Read a prepaid balance only from DeepSeek's official service. */
@@ -1019,10 +825,8 @@ function pi_usage(id, options) {
 export const api = {
   quota: api_quota,
   id: 'api',
-  // Only a run confined to the codiscuss subcommands (a member lent to another computer's room) keeps our own tools.
-  deliver: (profile, binding, task, spawn_process) => task.tool_lockdown ? api_delivery(profile, binding, api_lockdown(task), spawn_process)
-    : native_delivery(profile, binding, task, spawn_process),
-  chat: (profile, binding, task) => task.tool_lockdown ? api_chat(profile, binding, api_lockdown(task)) : native_delivery(profile, binding, task),
+  deliver: native_delivery,
+  chat: native_delivery,
   session: { ...pi_session, usage: pi_usage },
   events: pi_events,
   models: null,

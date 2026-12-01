@@ -52,6 +52,10 @@
   "我是 MOSS，有什么可以帮你？": "I'm MOSS. How can I help?",
   "问我各房间现在怎么样、有什么等你处理；平台的安装、部署和配置也可以交给我。": "Ask me how your rooms are doing or what is waiting for you. I can also take care of installing, deploying and configuring the platform.",
   "给 MOSS 发消息": "Message MOSS",
+  "给 MOSS 发指令（默认不发群）": "Instruct MOSS here (not sent to group)",
+  "房主指令": "Owner instruction",
+  "房主直接在网页下达的指令，不是群聊发言": "An instruction from the owner on the web, not a group chat message",
+  "MOSS 群窗口已关闭。": "The MOSS group window is disabled.",
   "允许 MOSS 新建房间": "Allow MOSS to create rooms",
   "MOSS 正在工作，换软件会在它空闲后生效": "MOSS is working. The software change takes effect once it is idle.",
   "由 MOSS 新建": "Created by MOSS",
@@ -305,5 +309,6 @@
   "只办事并回报上级窗口，回答不发到群里": "Only does the work and reports to the window above; nothing is posted in the group",
   "定时汇报 · {text}": "Scheduled report · {text}",
   "每天 {at}": "Every day at {at}",
-  "{days} {at}": "{days} at {at}"
+  "{days} {at}": "{days} at {at}",
+  "这台电脑没有能在群窗口以只读档运行的 AI 软件。": "No AI software on this computer can run read-only in group windows."
 }

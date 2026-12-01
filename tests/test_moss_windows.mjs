@@ -6,15 +6,16 @@ import { test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 import { t as translate } from '../runner/i18n.mjs';
 import { measure } from '../runner/storage_guard.mjs';
 import { save_api_key } from '../runner/discussion_api.mjs';
 import { activate_steward_for_delivery, host_control, launch_settings, moss_group_command, room_member, room_member_access, room_member_adapter, room_settings, save_launch_settings, steward_command, steward_task_memory } from '../runner/discussion_launch.mjs';
 import { api, DiscussionStore } from '../runner/discussion_runner.mjs';
 import { configuration_snapshot, DiscussionService, read_registry } from '../runner/discussion_service.mjs';
-import { FreeRoomRunner, free_task_files, member_drafts } from '../runner/free_runner.mjs';
-import { participant_tools } from '../runner/adapters/api.mjs';
-import { flush_moss_group, moss_window_delegation, moss_window_habits, moss_windows, route_moss_group, save_moss_window, send_moss_group_question } from '../runner/moss_windows.mjs';
+import { FreeRoomRunner, free_task_files, member_drafts, user_request_texts } from '../runner/free_runner.mjs';
+import { adapter_capabilities } from '../runner/adapters/profiles.mjs';
+import { answer_moss_group_question, flush_moss_group, moss_group_task_usage, moss_window_delegation, moss_window_habits, moss_windows, route_moss_group, save_moss_window, send_moss_group_question } from '../runner/moss_windows.mjs';
 import { group_public_text } from '../runner/channels.mjs';
 import { mark_question_public } from '../runner/question_weixin.mjs';
 import { relayed_command, run_launch_command } from '../runner/remote_launch.mjs';
@@ -50,14 +51,15 @@ function fixture(t) {
   return { home, config, chat, channel, ops, event, enable, sent, notices, errors, requests, receipts };
 }
 
-test('group settings require a bound channel and tool lockdown, and introduction is opt-in on enable', async t => {
+test('group settings require a bound channel and managed read, and introduction is opt-in on enable', async t => {
   const { home, channel, sent } = fixture(t);
   const command = (action, options = {}, input = {}) => moss_group_command(home, { action, channel: 'fake', chat_id: '7', ...input },
     { channels: [channel], ...options });
   channel.ready = () => false;
   await assert.rejects(command('group-enable'), /绑定|Bind/);
   channel.ready = () => true;
-  await assert.rejects(command('group-enable'), /收窄|restrictions/);
+  writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ steward: { adapter: 'codex' } }));
+  await assert.rejects(command('group-enable'), /只读|read-only/);
   writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ steward: { adapter: 'antigravity_cli' },
     participants: { Antigravity: { adapter: 'antigravity_cli' } } }));
   let creates = 0;
@@ -115,7 +117,8 @@ function configure_group_test_adapter(home) {
 
 test('group task access follows owner provenance and the selected adapter', async t => {
   for (const [scenario, expected] of [['owner', 'full'], ['owner-api', 'full'], ['guest', 'write'], ['mixed', 'write'],
-    ['question-guest', 'write'], ['question-owner', 'full'], ['confirmation', 'write']]) {
+    ['question-guest', 'write'], ['question-owner', 'full'], ['question-web', 'write'], ['confirmation', 'write'],
+    ['web-owner', 'full'], ['web-mixed', 'write'], ['web-mixed-reversed', 'write']]) {
     await t.test(scenario, async subtest => {
       const { home, channel, event } = fixture(subtest);
       await moss_test_site(subtest, home);
@@ -131,35 +134,73 @@ test('group task access follows owner provenance and the selected adapter', asyn
         ? { owner: true, sender: { id: 'owner', name: '房主' }, text: '可以继续' } : {}));
       const member = (await api(config, '')).free.members[0];
       const claim = () => api(config, '/executions', { member_id: member.id, client_id: `group-access-${scenario}` });
+      const mixed_web = scenario.startsWith('web-mixed');
+      const web = () => api(config, '/messages', { author: '用户', text: '只在窗口回答', submission_id: 'group-web-instruction' });
+      let group_message;
       if (scenario === 'confirmation') {
         ops.scheduler = { provider: 'jev' };
         ops.decide = async () => ({ action: 'owner', visibility: 'group' });
         await route('guest-request', false);
         await route('owner-confirmation', true);
       } else {
-        await route('request', ['owner', 'owner-api', 'question-owner', 'mixed'].includes(scenario));
-        if (scenario === 'mixed') {
+        if (scenario.startsWith('web-') && scenario !== 'web-mixed-reversed') await web();
+        else if (!scenario.startsWith('web-')) await route('request', ['owner', 'owner-api', 'question-owner', 'mixed'].includes(scenario));
+        if (scenario === 'mixed' || mixed_web) {
           await route('mixed-guest', false);
           const { messages } = await api(config, '/messages');
           const guest = messages.find(item => item.external?.message_id === 'mixed-guest');
+          group_message = guest.id;
           await api(config, '/window-wake', { message_id: guest.id });
+          if (scenario === 'web-mixed-reversed') await web();
+          // The normal queue isolates owner and group branches. Force one batch to test the mixed boundary.
+          if (mixed_web) {
+            const db = new DatabaseSync(join(home, 'db.sqlite3'));
+            try { db.prepare("UPDATE member_requests SET created_by='user' WHERE room_id=? AND message_id=?").run(config.room, guest.id); }
+            finally { db.close(); }
+          }
         }
       }
       let execution = await claim();
-      if (scenario === 'mixed') assert.equal(execution.requests.length, 2);
+      if (scenario === 'mixed' || mixed_web) assert.equal(execution.requests.length, 2);
       if (scenario.startsWith('question-')) {
-        execution = await resume_group_question(home, ops, execution, member, () => route('owner-answer', true));
+        execution = await resume_group_question(home, ops, execution, member, question => scenario === 'question-web'
+          ? api(config, `/questions/${question.question_id}/answer`, { version: question.version,
+            submission_id: 'web-owner-question-answer', action: 'other', text: 'Proceed' })
+          : route('owner-answer', true));
       }
+      if (scenario.startsWith('web-')) await user_request_texts(config, execution);
       const task = free_task_files(config, member, execution, {});
-      const child = await host_control(home, 'create-room', {
+      if (scenario.startsWith('web-') || scenario === 'question-web') {
+        const contract = JSON.parse(readFileSync(task.task_path, 'utf8'));
+        assert.equal(contract.window.owner_instruction, scenario === 'web-owner');
+        assert.equal(contract.window.mixed_owner_instruction, mixed_web);
+        const private_requirement = /默认只在窗口内处理|By default, handle it in this window/;
+        if (scenario === 'web-owner') assert.match(contract.instructions, private_requirement);
+        else assert.doesNotMatch(contract.instructions, private_requirement);
+        if (mixed_web) assert.match(contract.instructions, /不要把内部指令|Keep the instruction/);
+      }
+      const input = {
         title: 'Delegated access test', preset: 'task', access_file: task.access_path,
         ...(scenario === 'owner' ? { text: 'Run this owner task' } : {}),
-      }, service);
+      };
+      if (scenario === 'question-web') {
+        const followup = execution.requests[0];
+        assert.equal(followup.owner_instruction, false);
+        assert.equal(followup.group_source.guest, true);
+        assert.equal((await api(config, '')).free.requests.find(item => item.id === followup.id).group_source.owner, false);
+        save_launch_settings(home, {}, { windows: { 'fake:7': { daily_tasks: 0 } } });
+        await assert.rejects(host_control(home, 'create-room', input, service), /额度|limit/i);
+        save_launch_settings(home, {}, { windows: { 'fake:7': { daily_tasks: 1 } } });
+      }
+      const child = await host_control(home, 'create-room', input, service);
       const saved = read_registry(home).map(path => configuration_snapshot(path).config).find(item => item.room === child.room_id);
       assert.equal(child.project_access, expected);
       assert.equal(Object.values(saved.participants)[0].project_access, expected);
       assert.equal((await api(saved, '')).project_access, expected);
       if (scenario === 'owner') assert.ok(child.message_id);
+      if (scenario === 'web-owner') assert.deepEqual(moss_group_task_usage(moss_windows(home)['fake:7']).submissions, []);
+      if (scenario === 'question-web') assert.equal(moss_group_task_usage(moss_windows(home)['fake:7']).submissions.length, 1);
+      if (mixed_web) await check_mixed_output(home, ops, member, execution.id, group_message);
     });
   }
 });
@@ -174,10 +215,37 @@ async function resume_group_question(home, ops, execution, member, answer) {
   save_moss_window(home, key, { ...moss_windows(home)[key], pending_owner: {
     question: { id: question.question_id, version: question.version }, platform_id: 'request',
   } });
-  await answer();
+  await answer(question);
   const answered = await api(config, `/questions/${question.question_id}`);
   assert.equal(answered.status, 'answered');
   return api(config, '/executions', { member_id: member.id, client_id: 'group-access-question-followup' });
+}
+
+async function check_mixed_output(home, ops, member, execution_id, group_message) {
+  const { config, channel } = ops;
+  const send = async (suffix, body) => {
+    const response = await fetch(`${config.site}/api/rooms/${config.room}/channel-sends${suffix}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Discussion-Token': config.token,
+        'X-Acting-Member-Token': config.members[member.name].token }, body: JSON.stringify(body),
+    });
+    const result = await response.json();
+    assert.ok(response.ok, JSON.stringify(result));
+    return result;
+  };
+  const target = { channel: channel.id, chat_id: '7' };
+  const { ticket } = await send('/ticket', { execution_id, target });
+  const { message } = await send('', { execution_id, target, ticket, submission_id: 'mixed-batch-send', text: 'Answer' });
+  await api(config, '/messages', { author: '用户', source: 'external', text: 'A new group message',
+    submission_id: 'mixed-new-message', external: { sender_id: 'guest', sender_name: 'Guest', message_id: 'new',
+      owner: false, mentioned: false } });
+  const snapshot = await api(config, '');
+  assert.deepEqual(snapshot.channel_pending, [{ message_id: message.id, channel: channel.id,
+    request_id: group_message, owner_instruction: 0 }]);
+  let checked = 0;
+  await flush_moss_group(home, { ...ops, scheduler: { provider: 'jev' },
+    check_output: async () => { checked++; return { action: 'note', send: false }; } }, snapshot);
+  assert.equal(checked, 1);
+  assert.equal((await api(config, `/messages/${message.id}`)).channel_out.state, 'dropped');
 }
 
 test('a group turns on only from the web page, the owner can stop it over the channel, and the room round-trips a backend wake', async t => {
@@ -229,11 +297,12 @@ test('a group turns on only from the web page, the owner can stop it over the ch
   assert.equal(contract.untrusted_speakers, true);
   assert.deepEqual(contract.skills, []);
   assert.deepEqual(contract.host_permissions, ['create_rooms']);
-  assert.equal(task.tool_lockdown, true);
-  assert.deepEqual(task.lockdown_read_directories, [read_directory]);
+  assert.equal(task.profile.project_access, 'read');
+  assert.deepEqual(task.extra_directories, [{ path: read_directory, access: 'read' }]);
+  assert.ok(task.extra_commands.includes('channel send') && task.extra_commands.includes('launch host-control create-room'));
   assert.equal(JSON.parse(readFileSync(task.access_path, 'utf8')).window, 'group');
   assert.deepEqual(contract.steward_skill_catalog.map(skill => skill.id), ['share-card']);
-  assert.equal(contract.tool_lockdown, true);
+  assert.deepEqual(contract.extra_commands, task.extra_commands);
   assert.equal(contract.answer_capture, undefined);
   const delegate = (action, options) => host_control(home, action, { access_file: task.access_path, ...options },
     { start_service: async () => ({ running: true }) });
@@ -302,7 +371,7 @@ test('window memory follows the live owner request and survives replacing the gr
   await memory('replace', 'group keeps this');
   await memory('replace', 'main stays separate', 'main');
   await assert.rejects(command('group-settings', { read_directories: [config.cwd] }));
-  await assert.rejects(command('group-settings', { adapter: 'codex_cli' }), /收窄|restrictions/);
+  await assert.rejects(command('group-settings', { adapter: 'codex' }), /只读|read-only/);
   const directories = ['reference-a', 'reference-b'].map(name => join(home, name));
   for (const path of directories) mkdirSync(path);
   assert.deepEqual((await command('group-settings', { read_directories: directories })).read_directories, directories);
@@ -315,7 +384,7 @@ test('window memory follows the live owner request and survives replacing the gr
     return { execution, task };
   };
   const guest = await submit('not-owner');
-  assert.deepEqual(guest.task.lockdown_read_directories, directories);
+  assert.deepEqual(guest.task.extra_directories, directories.map(path => ({ path, access: 'read' })));
   assert.match(JSON.parse(readFileSync(guest.task.task_path, 'utf8')).instructions, /房主本人明确要求记住|owner explicitly asks you to remember/);
   assert.equal((await steward_task_memory(home, guest.task.access_path, 'view')).text, 'group keeps this');
   await assert.rejects(steward_task_memory(home, guest.task.access_path, 'append', { text: 'no' }), /房主本人|owner/);
@@ -389,7 +458,14 @@ test('MOSS room controls persist window settings and enforce group and private b
   const group_input = context(group.room_id);
   const private_input = context(direct.room_id);
   await assert.rejects(room_member_access(home, { ...group_input, project_access: 'write' }), /只读|read-only/);
-  await assert.rejects(room_member_adapter(home, { ...group_input, adapter: 'codex_cli' }), /收窄|restrictions/);
+  await assert.rejects(room_member_adapter(home, { ...group_input, adapter: 'codex' }), /只读|read-only/);
+  save_launch_settings(home, { participants: { ...launch_settings(home).participants,
+    Codex: { adapter: 'codex_cli', executable: process.execPath } } });
+  if (!adapter_capabilities('codex_cli').no_sandbox) {
+    const changed = await moss_group_command(home, { action: 'group-settings', channel: channel.id, chat_id: '7',
+      settings: { adapter: 'codex_cli' } }, options);
+    assert.equal(changed.adapter, 'codex_cli');
+  }
   await assert.rejects(room_member_access(home, { ...private_input, project_access: 'full' }), /自动档|automatic/);
   for (const action of ['add', 'rejoin', 'remove', 'away', 'role']) await assert.rejects(room_member(home, { ...group_input, action }), /成员名单|roster/);
   await assert.rejects(room_settings(home, { ...private_input, cwd: home }), /工作目录固定|working folder is fixed/);
@@ -495,12 +571,12 @@ test('a MOSS group private chat waits for the public turn and only answers in pr
   } finally { store.close(); }
   assert.equal(delivered.profile.project_access, 'read');
   assert.equal(delivered.binding.session_id, undefined);
-  assert.equal(delivered.task.tool_lockdown, true);
-  assert.deepEqual(delivered.task.lockdown_read_directories, [folder]);
+  assert.deepEqual(delivered.task.extra_directories, [{ path: folder, access: 'read' }]);
+  assert.deepEqual(JSON.parse(readFileSync(delivered.task.access_path, 'utf8')).file_scope, { read: [folder], write: [] });
   assert.notEqual(delivered.task.draft_directory, member_drafts(config, member.name));
-  assert.equal(delivered.task.api_context.allowed_room_tools.includes('submit_chat'), false);
+  assert.equal(delivered.task.extra_commands, undefined);
   const run_cli = (...args) => spawnSync(process.execPath, ['runner/codiscuss.mjs', ...args], { encoding: 'utf8',
-    env: { ...process.env, DISCUSS_ACCESS_FILE: delivered.task.access_path, CODISCUSS_TOOL_LOCKDOWN: '1' } });
+    env: { ...process.env, DISCUSS_ACCESS_FILE: delivered.task.access_path } });
   const refused = run_cli('message', 'post', '--proactive', '--body', '不应进群');
   assert.notEqual(refused.status, 0);
   assert.match(refused.stderr, /群窗口的私聊只能|Private chat in a group window/);
@@ -658,6 +734,149 @@ test('private approval belongs to its owner; group output is quoted, text-only, 
   assert.equal(errors.filter(text => text.includes('unknown provider receipt')).length, 1);
 });
 
+test('an explicit web instruction send has no mention, quote, or relevance check and records its receipt', async t => {
+  for (const state of ['sent', 'failed', 'dropped', 'rebound']) await t.test(state, async subtest => {
+    const { home, ops, enable, sent } = fixture(subtest);
+    enable();
+    const key = 'fake:7', receipts = [];
+    if (state === 'dropped') save_moss_window(home, key, { ...moss_windows(home)[key], enabled: false });
+    if (state === 'rebound') save_moss_window(home, key, { enabled: true, room: 'new-group-room',
+      pending: { 22: { platform_id: 'new-group-message' } } });
+    if (state === 'failed') ops.channel.deliver = async () => { throw new Error('transport failed'); };
+    ops.scheduler = { provider: 'jev' };
+    ops.request = async (_, path, payload) => {
+      if (path === '/messages/51') return { id: 51, text: 'Announcement', channel_out: { channel: 'fake', state: 'pending' } };
+      assert.equal(path, '/channel-sends/51/result');
+      receipts.push(payload.state);
+      return {};
+    };
+    await flush_moss_group(home, ops, { channel_pending: [{ request_id: 22, message_id: 51, owner_instruction: 1 }],
+      free: { requests: [{ id: 31, message_id: 22, answer_id: 51 }] } });
+    assert.deepEqual(receipts, [state === 'rebound' ? 'dropped' : state]);
+    if (state === 'rebound') assert.equal(moss_windows(home)[key].pending[22].platform_id, 'new-group-message');
+    assert.deepEqual(sent.map(item => item.options), state === 'sent' ? [{ chat: { kind: 'group', id: '7' } }] : []);
+  });
+});
+
+test('group question notices and answers stop and preserve new room state when disabled or rebound', async t => {
+  const new_pending = { question: { id: 90, version: 1 }, platform_id: 'new-msg' };
+  await t.test('already rebound before public question send', async subtest => {
+    const { home, config, ops, sent } = fixture(subtest);
+    save_moss_window(home, 'fake:7', { enabled: true, room: 'new-group-room', pending_owner: new_pending, pending: { 9: { platform_id: 'new-msg', waiting: false } } });
+    mark_question_public(home, config.room, 11, 1);
+    const result = await send_moss_group_question(home, ops, { key: 'q:11', question: { id: 11, version: 1 }, paragraphs: ['需要确认'] });
+    assert.equal(result.status, 'unbound');
+    assert.equal(sent.length, 0);
+    assert.deepEqual(moss_windows(home)['fake:7'].pending_owner, new_pending);
+  });
+  await t.test('rebound mid-delivery stops remaining parts and preserves new pending_owner', async subtest => {
+    const { home, config, ops, enable, sent } = fixture(subtest);
+    enable();
+    save_moss_window(home, 'fake:7', { ...moss_windows(home)['fake:7'], pending: { 5: { platform_id: 'old-msg', waiting: false } } });
+    mark_question_public(home, config.room, 12, 1);
+    ops.channel.deliver = async (_, text, options) => {
+      sent.push({ text, options });
+      save_moss_window(home, 'fake:7', { enabled: true, room: 'new-group-room', pending_owner: new_pending });
+      return ['part-1'];
+    };
+    const result = await send_moss_group_question(home, ops, { key: 'q:12', question: { id: 12, version: 1 }, paragraphs: ['问'.repeat(260)] });
+    assert.equal(result.status, 'sent');
+    assert.equal(sent.length, 1);
+    assert.deepEqual(moss_windows(home)['fake:7'].pending_owner, new_pending);
+  });
+  await t.test('rebound during private question notice preserves new pending_owner', async subtest => {
+    const { home, ops, enable, notices } = fixture(subtest);
+    enable();
+    ops.send = async (_, notice) => {
+      notices.push(notice);
+      save_moss_window(home, 'fake:7', { enabled: true, room: 'new-group-room', pending_owner: new_pending });
+      return { status: 'sent' };
+    };
+    const result = await send_moss_group_question(home, ops, { key: 'q:13', question: { id: 13, version: 1 }, paragraphs: ['私下确认'] });
+    assert.equal(result.status, 'sent');
+    assert.equal(notices.length, 1);
+    assert.deepEqual(moss_windows(home)['fake:7'].pending_owner, new_pending);
+  });
+  await t.test('rebound during question answer preserves new room state', async subtest => {
+    const { home, ops, enable } = fixture(subtest);
+    enable();
+    save_moss_window(home, 'fake:7', { ...moss_windows(home)['fake:7'], pending_owner: { question: { id: 14, version: 1 }, platform_id: 'old-msg' } });
+    let woke = false;
+    ops.wake = () => { woke = true; };
+    ops.request = async (_, path) => {
+      if (path === '/questions/14') return { id: 14, version: 1, questions: [] };
+      save_moss_window(home, 'fake:7', { enabled: true, room: 'new-group-room', pending_owner: new_pending, pending: {} });
+      return { message_id: 77, owner_origin: false };
+    };
+    await answer_moss_group_question(home, ops, { question_id: 14, version: 1, text: '继续' });
+    assert.equal(woke, false);
+    assert.deepEqual(moss_windows(home)['fake:7'].pending_owner, new_pending);
+    assert.equal(moss_windows(home)['fake:7'].pending[77], undefined);
+  });
+  await t.test('temporarily disabled during preparation does not swallow retry after re-enable', async subtest => {
+    const { home, config, ops, enable, sent } = fixture(subtest);
+    enable();
+    save_moss_window(home, 'fake:7', { ...moss_windows(home)['fake:7'], pending: { 6: { platform_id: 'old-msg', waiting: false } } });
+    mark_question_public(home, config.room, 15, 1);
+    const notice = { key: 'q:15', question: { id: 15, version: 1 }, paragraphs: ['需要确认一次'] };
+    let disable_once = true;
+    ops.channel.owner_id = () => {
+      if (disable_once) {
+        disable_once = false;
+        save_moss_window(home, 'fake:7', { ...moss_windows(home)['fake:7'], enabled: false });
+      }
+      return 'owner';
+    };
+    assert.equal((await send_moss_group_question(home, ops, notice)).status, 'unbound');
+    assert.equal(sent.length, 0);
+    assert.equal(moss_windows(home)['fake:7'].question_notice, undefined);
+    save_moss_window(home, 'fake:7', { ...moss_windows(home)['fake:7'], enabled: true });
+    assert.equal((await send_moss_group_question(home, ops, notice)).status, 'sent');
+    assert.equal(sent.length, 1);
+    assert.equal((await send_moss_group_question(home, ops, notice)).status, 'no_context');
+  });
+  await t.test('delivery error after rebind logs without writing last_failure to new room', async subtest => {
+    const { home, config, ops, enable, errors } = fixture(subtest);
+    enable();
+    save_moss_window(home, 'fake:7', { ...moss_windows(home)['fake:7'], pending: { 7: { platform_id: 'old-msg', waiting: false } } });
+    mark_question_public(home, config.room, 16, 1);
+    ops.channel.deliver = async () => {
+      save_moss_window(home, 'fake:7', { enabled: true, room: 'new-group-room', pending_owner: new_pending });
+      throw new Error('old room transport failure');
+    };
+    const result = await send_moss_group_question(home, ops, { key: 'q:16', question: { id: 16, version: 1 }, paragraphs: ['确认'] });
+    assert.equal(result.status, 'duplicate');
+    assert.ok(errors.some(text => text.includes('old room transport failure')));
+    assert.equal(moss_windows(home)['fake:7'].last_failure, undefined);
+    assert.deepEqual(moss_windows(home)['fake:7'].pending_owner, new_pending);
+  });
+  await t.test('disabled after claim before first deliver rolls back question_notice for retry', async subtest => {
+    const { home, config, ops, enable, sent } = fixture(subtest);
+    enable();
+    save_moss_window(home, 'fake:7', { ...moss_windows(home)['fake:7'], pending: { 8: { platform_id: 'old-msg', waiting: false } } });
+    mark_question_public(home, config.room, 17, 1);
+    const notice = { key: 'q:17', question: { id: 17, version: 1 }, paragraphs: ['零投递重开确认'] };
+    const target = config.moss_window;
+    let reads = 0;
+    Object.defineProperty(config, 'moss_window', {
+      configurable: true,
+      get() {
+        reads += 1;
+        // 3rd read is the first-part moss_group_enabled check immediately after claiming question_notice.
+        if (reads === 3) save_moss_window(home, 'fake:7', { ...moss_windows(home)['fake:7'], enabled: false });
+        return target;
+      },
+    });
+    assert.equal((await send_moss_group_question(home, ops, notice)).status, 'unbound');
+    assert.equal(sent.length, 0);
+    assert.equal(moss_windows(home)['fake:7'].question_notice, null);
+    Object.defineProperty(config, 'moss_window', { configurable: true, value: target, writable: true });
+    save_moss_window(home, 'fake:7', { ...moss_windows(home)['fake:7'], enabled: true });
+    assert.equal((await send_moss_group_question(home, ops, notice)).status, 'sent');
+    assert.equal(sent.length, 1);
+  });
+});
+
 test('group outbound attachments use channel capabilities, keep public links, and record each skip', async t => {
   const { home, ops, event, enable, requests, sent, errors } = fixture(t);
   enable();
@@ -744,15 +963,11 @@ test('only one request runs per group and a reply deemed obsolete stays in the w
   assert.deepEqual(requests, [receipts.get('first').id, receipts.get('second').id]);
 });
 
-test('window habits are scoped, and API groups have no cross-room, command or file tools', () => {
+test('window habits are scoped', () => {
   const settings = { habits: { private: '私聊', group: '默认群' }, windows: { 'fake:7': { habit: '群覆盖' } } };
   assert.equal(moss_window_habits(settings).habit, '私聊');
   assert.equal(moss_window_habits(settings, 'fake:7').habit, '群覆盖');
   assert.equal(moss_window_habits(settings, 'fake:8').habit, '默认群');
-  const tools = participant_tools({ tool_lockdown: true, role: 'member', silent_answer: true,
-    allowed_room_tools: ['read_room', 'read_messages', 'read_message', 'read_question', 'ask_question', 'submit_chat'] });
-  assert.equal(tools.find(item => item.name === 'submit_chat').parameters.properties.silent, undefined);
-  assert.ok(tools.every(item => !item.parameters.properties.room && !/command|file|repo/.test(item.name)));
 });
 
 test('a public group question tags the actual owner once; an unmarked question stays private', async t => {

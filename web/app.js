@@ -52,7 +52,7 @@ const SHARE_SITE_AS_TEXT = /\.(?:js|mjs|cjs|ps1|bat|cmd|vbs)$/i;
 // on the room and its members, the decision model's choices, messages still queued, attachments and refused commands.
 const SHARE_DROPPED_FIELDS = new Set(["cwd", "session_id", "reported_session", "reported_client", "client_id", "submission_id",
   "lease_until", "adopt_error", "token", "access_token", "descriptions", "extra_directories", "project_directory", "resets",
-  "dispatch_feedback", "delivered_files"]);
+  "dispatch_feedback", "delivered_files", "host_strategy"]);
 const SHARE_ZEROED_FIELDS = ["quota_until", "held_until"];
 const SHARE_EMPTIED_FIELDS = new Set(["scheduler_decisions", "scheduler_routing", "recommendations", "denials", "queued_messages",
   "ended_externals", "attachments"]);
@@ -592,9 +592,13 @@ const REFRESH_INTERVAL_MS = 60000;
 const FALLBACK_REFRESH_INTERVAL_MS = 12000;
 // The site caps one message batch at 200.
 const MESSAGE_HISTORY_BATCH = 200;
+// Interactive scroll-up uses a smaller batch so remote relay transfers and SQLite reads return faster.
+const MESSAGE_EARLIER_BATCH = 80;
 // A room read for the first time shows its latest messages after one small read, then reads the rest back to the start
 // (#8131): a 600-message room waited for four 200-message batches, 2.6 MB, before its first card showed.
 const MESSAGE_FIRST_BATCH = 40;
+// Warm one older batch quietly after the open room settles so scrolling up lands without waiting.
+const EARLIER_PREFETCH_DELAY_MS = 350;
 // A poll reads the room in full only when it changed or an AI is working in it; this full read still comes at least this often.
 const SAFETY_REFRESH_MS = 5 * 60 * 1000;
 const WORKING_STATUSES = ["dispatched", "started"];
@@ -855,6 +859,8 @@ const ROOM_MODELS_FRESH_MS = 30000;
 const ROOM_PRELOAD_LIMIT_MS = 4000;
 const message_histories = new Map();
 let earlier_read = null;
+let earlier_prefetch = null;
+let earlier_prefetch_timer = 0;
 let view_publish_pending = false;
 // Rooms kept current in the background, below ROOM_CACHE_LIMIT so these reads do not evict each other.
 const BACKGROUND_ROOM_LIMIT = 8;
@@ -941,6 +947,14 @@ state.archive_version = 0;
 // The open import's progress for the import dialog: { done, rooms: [{ title, status, members, error }], errors }.
 state.import_progress = null;
 state.directory_pending = new Map();
+// The new room's 主持策略 text: "" follows the host's global prompt; only a template brings one, it is never remembered.
+state.create_host_strategy = "";
+// 主持策略 saves on their way, by room: `{ value }`, shown over the room's own value until the website answers.
+state.host_strategy_writes = new Map();
+// The same room's saves go out one after another: the tail of each room's queue.
+state.host_strategy_chains = new Map();
+// How many saves of the personal strategy list are on their way; a settings read meanwhile keeps the list on screen.
+state.host_strategy_presets_pending = 0;
 // Rooms whose destruction this page started: listed, dimmed, until their receipt is complete; and the website's receipts.
 state.destroying = new Map();
 // Rooms whose destroy effect is playing right now.
@@ -1151,7 +1165,7 @@ function take_prefetch(path) {
 }
 
 /** Request JSON from the local or remotely hosted discussion service. */
-async function request_json(path, payload, access_token, trace, recording = null, { source_token } = {}) {
+async function request_json(path, payload, access_token, trace, recording = null, { source_token, signal } = {}) {
   // Only backend-owned fields with explicit templates are localized; original objects and user content stay intact.
   function localize(value) {
     if (Array.isArray(value)) return value.map(localize);
@@ -1197,9 +1211,10 @@ async function request_json(path, payload, access_token, trace, recording = null
   // An early read is this function's own answer, already localized.
   if (early) return early;
   trace?.log("started");
-  const options = { cache: "no-store" };
+  const options = { cache: "no-store", signal };
   const target_room = path.match(/^\/api\/rooms\/([^/?]+)/)?.[1];
-  const token = access_token || (target_room ? localStorage.getItem(`discuss-access:${target_room}`) : null);
+  // False opts out of a remembered room credential for routes that require the browser's account session.
+  const token = access_token === false ? null : access_token || (target_room ? localStorage.getItem(`discuss-access:${target_room}`) : null);
   options.headers = token ? { "X-Discussion-Token": token } : {};
   if (source_token) options.headers["X-Source-Discussion-Token"] = source_token;
   if (cached) options.headers["If-None-Match"] = cached.etag;
@@ -1213,14 +1228,18 @@ async function request_json(path, payload, access_token, trace, recording = null
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(payload);
   }
-  if (/^\/api\/(machines|admin)/.test(path)) options.signal = AbortSignal.timeout((Number.isInteger(payload?.wait) ? payload.wait : RELAY_DEFAULT_WAIT_MS) + MACHINE_REQUEST_MARGIN_MS);
+  if (/^\/api\/(machines|admin)/.test(path)) {
+    const timeout = AbortSignal.timeout((Number.isInteger(payload?.wait) ? payload.wait : RELAY_DEFAULT_WAIT_MS) + MACHINE_REQUEST_MARGIN_MS);
+    options.signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  }
   const response = await fetch(path, options);
   if (trace) trace.bytes = response.headers.has("Content-Length") ? Number(response.headers.get("Content-Length")) : null;
   if (response.status === 304 && cached) return cached.body;
   const result = await response.json();
   // The hosted account's session ended (signed out elsewhere, expired, password reset): back to the sign-in (#5688).
   if (response.status === 401 && result?.code === "entry_login") { keep_draft_for_login(); window.location.assign("/_entry/login"); throw Object.assign(new Error(t('请先登录')), { status: 401 }); }
-  if (!response.ok) throw Object.assign(new Error(server_text(result.error_text, result.error) || t('请求失败，请重试')), { preflight: response.status >= 400 && response.status < 500, status: response.status, code: result.code });
+  if (!response.ok) throw Object.assign(new Error(server_text(result.error_text, result.error) || t('请求失败，请重试')), { preflight: response.status >= 400 && response.status < 500, status: response.status, code: result.code,
+    ...(result.code === "object_reserved" ? { attachment_id: result.attachment_id } : {}) });
   record(result);
   return conditional ? remember(response.status, result, response.headers.get("ETag")) : localize(result);
 }
@@ -2418,8 +2437,75 @@ async function read_message_history(room_id, query, wanted, start_trace) {
   });
 }
 
+/** Drop any in-flight or prefetched older-page read when switching rooms, filters or sites. */
+function reset_earlier_reads() {
+  earlier_read = null;
+  earlier_prefetch = null;
+  if (earlier_prefetch_timer && typeof clearTimeout === "function") {
+    clearTimeout(earlier_prefetch_timer);
+    earlier_prefetch_timer = 0;
+  }
+}
+
+/** Merge a fetched older batch into the active unfiltered transcript cache and view. */
+function apply_earlier_batch(room_id, key, batch) {
+  // An incremental refresh may have appended records at the other end.
+  const current = message_history_for(key);
+  if (!current || state.room?.id !== room_id || state.query) return false;
+  const history = cache_message_history(key, {
+    messages: [...batch.messages, ...current.messages],
+    cards: batch.cards ? merge_history_cards(current.cards, batch.cards) : current.cards,
+    has_earlier: batch.has_earlier && batch.messages.length > 0,
+  });
+  if (!state.query) {
+    const newest = history.messages.at(-1)?.id || 0;
+    const sent = state.messages.filter(message => message.just_sent && message.id > newest);
+    render_messages(history);
+    if (sent.length) state.messages = [...state.messages, ...sent];
+  }
+  return batch.messages.length > 0;
+}
+
+/** Warm one older batch quietly in memory for the open room without mutating the transcript or showing a loader. */
+function schedule_earlier_prefetch(room_id = state.room?.id) {
+  if (earlier_prefetch_timer && typeof clearTimeout === "function") {
+    clearTimeout(earlier_prefetch_timer);
+    earlier_prefetch_timer = 0;
+  }
+  if (!room_id || SHARE || state.query || state.tab !== "discussion" || state.room?.id !== room_id || typeof setTimeout !== "function") return;
+  const key = message_history_key(room_id);
+  const base = message_history_for(key);
+  if (state.message_history?.key !== key || !base?.has_earlier || !base.messages.length) return;
+  const before = base.messages[0].id;
+  if (earlier_prefetch?.key === key && earlier_prefetch.before === before) return;
+  earlier_prefetch_timer = setTimeout(() => {
+    earlier_prefetch_timer = 0;
+    prefetch_earlier_messages(room_id);
+  }, EARLIER_PREFETCH_DELAY_MS);
+}
+
+/** Fetch the next older page ahead of scroll-up; quiet failures clear the slot so explicit reads still report errors. */
+function prefetch_earlier_messages(room_id = state.room?.id) {
+  if (!room_id || SHARE || state.query || state.tab !== "discussion" || state.room?.id !== room_id) return null;
+  const key = message_history_key(room_id);
+  if (earlier_read?.key === key) return null;
+  const base = message_history_for(key);
+  if (state.message_history?.key !== key || !base?.has_earlier || !base.messages.length) return null;
+  const before = base.messages[0].id;
+  if (earlier_prefetch?.key === key && earlier_prefetch.before === before) return earlier_prefetch.raw;
+  const raw = request_json(latest_batch_path(room_id, before, MESSAGE_EARLIER_BATCH));
+  const job = { key, before, batch: null, raw };
+  earlier_prefetch = job;
+  raw.then(batch => {
+    if (earlier_prefetch === job) job.batch = batch;
+  }, () => {
+    if (earlier_prefetch === job) earlier_prefetch = null;
+  });
+  return raw;
+}
+
 /** Load one older batch for the active unfiltered transcript. Concurrent requests share the same page. */
-function load_earlier_messages() {
+function load_earlier_messages(options = {}) {
   const room_id = state.room?.id;
   if (!room_id || state.query) return Promise.resolve(false);
   const key = message_history_key(room_id);
@@ -2427,25 +2513,23 @@ function load_earlier_messages() {
   const base = message_history_for(key);
   if (state.message_history?.key !== key || !base?.has_earlier) return Promise.resolve(false);
   const before = base.messages[0].id;
+  const prefetched = earlier_prefetch?.key === key && earlier_prefetch.before === before ? earlier_prefetch : null;
+  if (prefetched?.batch) {
+    earlier_prefetch = null;
+    const applied = apply_earlier_batch(room_id, key, prefetched.batch);
+    publish_view();
+    schedule_earlier_prefetch(room_id);
+    return Promise.resolve(applied);
+  }
+  const batch_size = options?.bulk ? MESSAGE_HISTORY_BATCH : MESSAGE_EARLIER_BATCH;
+  const request = prefetched ? (earlier_prefetch = null, prefetched.raw) : request_json(latest_batch_path(room_id, before, batch_size));
   const job = { key };
   earlier_read = job;
-  job.promise = request_json(latest_batch_path(room_id, before, MESSAGE_HISTORY_BATCH)).then(batch => {
+  job.promise = request.then(batch => {
     if (earlier_read !== job || state.room?.id !== room_id || state.query) return false;
-    // An incremental refresh may have appended records at the other end.
-    const current = message_history_for(key);
-    if (!current) return false;
-    const history = cache_message_history(key, {
-      messages: [...batch.messages, ...current.messages],
-      cards: batch.cards ? merge_history_cards(current.cards, batch.cards) : current.cards,
-      has_earlier: batch.has_earlier && batch.messages.length > 0,
-    });
-    if (!state.query) {
-      const newest = history.messages.at(-1)?.id || 0;
-      const sent = state.messages.filter(message => message.just_sent && message.id > newest);
-      render_messages(history);
-      if (sent.length) state.messages = [...state.messages, ...sent];
-    }
-    return batch.messages.length > 0;
+    const applied = apply_earlier_batch(room_id, key, batch);
+    if (applied) schedule_earlier_prefetch(room_id);
+    return applied;
   }, error => {
     if (earlier_read !== job || state.room?.id !== room_id || state.query) return false;
     throw error;
@@ -2473,20 +2557,20 @@ async function load_messages_until(message_id, wanted = () => true) {
     throw error;
   }
   while (current() && needs_page()) {
-    if (!await load_earlier_messages()) break;
+    if (!await load_earlier_messages({ bulk: true })) break;
   }
   return current() && loaded();
 }
 
 /** An explicit source filter needs every candidate, without looking up a synthetic jump target. */
 async function load_source_filter_history(authors) {
-  while (state.authors === authors && await load_earlier_messages()) { /* Keep reading while this filter is selected. */ }
+  while (state.authors === authors && await load_earlier_messages({ bulk: true })) { /* Keep reading while this filter is selected. */ }
 }
 
 /** Changing the search term relinquishes any in-flight prepend from the previous transcript. */
 function set_message_query(query, options = null) {
   const query_options = query && options ? { case: Boolean(options.case), word: Boolean(options.word), regex: Boolean(options.regex) } : null;
-  if (state.query !== query || JSON.stringify(state.query_options) !== JSON.stringify(query_options)) earlier_read = null;
+  if (state.query !== query || JSON.stringify(state.query_options) !== JSON.stringify(query_options)) reset_earlier_reads();
   state.query = query;
   state.query_options = query_options;
 }
@@ -2620,6 +2704,7 @@ async function refresh_room_content(room_id, version, versions, quiet_history = 
     if (details.status === "rejected") throw details.reason;
     if (transcript.status === "rejected") throw transcript.reason;
     publish_view();
+    if (transcript.value) schedule_earlier_prefetch(room_id);
     finish_traces("published");
   } catch (error) {
     finish_traces("discarded:read-failed");
@@ -2840,7 +2925,7 @@ async function select_room(room_id) {
   }
   state.messages = [];
   state.message_history = null;
-  earlier_read = null;
+  reset_earlier_reads();
   state.history_cards = null;
   element("message-input").value = "";
   element("search-input").value = "";
@@ -2868,7 +2953,7 @@ async function select_room(room_id) {
   render_rooms();
   if (cached) render_room();
   if (preloaded_room_models.has(room_id)) load_room_models();
-  if (cached_history) render_messages(cached_history);
+  if (cached_history) { render_messages(cached_history); schedule_earlier_prefetch(room_id); }
   publish_view();
   const reading = state.opening = refresh_room({ quiet_history: Boolean(cached_history) });
   try { await reading; }
@@ -3061,7 +3146,9 @@ function apply_create_preferences(preferences = state.launch.create_preferences 
   state.create_goal = preferences.drive === "goal" ? { objective: state.create_goal?.objective || "",
     max_continues: preferences.goal_max_continues ?? 0, max_minutes: preferences.goal_max_minutes ?? 0,
     idle_seconds: preferences.goal_idle_seconds ?? GOAL_IDLE_SECONDS } : null;
-  state.create_chain_rounds = preferences.chain_rounds ?? DEFAULT_CHAIN_ROUNDS;
+  // An unlimited chain is chosen per room or kept by a template, never carried silently into every later room (B3).
+  state.create_chain_rounds = templated ? (preferences.chain_rounds ?? DEFAULT_CHAIN_ROUNDS) : (preferences.chain_rounds || DEFAULT_CHAIN_ROUNDS);
+  state.create_host_strategy = templated && typeof preferences.host_strategy === "string" ? preferences.host_strategy : "";
   state.create_host_workflows = preferences.host_workflows ?? false;
   state.create_host_permissions = preferences.host_permissions ?? null;
   state.create_api_max_requests = preferences.api_max_requests ?? DEFAULT_API_MAX_REQUESTS;
@@ -3119,8 +3206,8 @@ async function refresh_create_preferences() {
     const settings = await local_launch_request("settings");
     if (epoch !== create_form_epoch) return;
     const template_changed = template_version === room_templates_version && read_room_template_settings(settings);
-    for (const field of ["api_keys", "scheduler_providers", "workflows"]) {
-      if (settings[field] !== undefined) state.launch[field] = settings[field];
+    for (const field of ["api_keys", "scheduler_providers", "workflows", "host_strategies"]) {
+      if (settings[field] !== undefined && !(field === "host_strategies" && state.host_strategy_presets_pending)) state.launch[field] = settings[field];
     }
     if (version === create_preferences_version) state.launch.create_preferences = { ...settings.create_preferences, ...create_preferences_pending };
     if (!create_form_edited && (template_changed || !active_room_template_id)) restore_create_defaults();
@@ -3211,7 +3298,9 @@ function capture_create_template_draft({ include_directories = false } = {}) {
     drive: goal ? "goal" : state.create_discussion ? "discussion" : "free", ...read_limits("new-room"), named_followup: Boolean(state.named_followup),
     goal_max_continues: goal?.max_continues ?? 0, goal_max_minutes: goal?.max_minutes ?? 0, goal_idle_seconds: goal?.idle_seconds ?? GOAL_IDLE_SECONDS,
     host_workflows: Boolean(state.create_host_workflows), ...template_permissions(state.create_host_permissions),
-    chain_rounds: state.create_chain_rounds, api_max_requests: state.create_api_max_requests };
+    chain_rounds: state.create_chain_rounds, api_max_requests: state.create_api_max_requests,
+    // The 主持策略 text only when there is one, so templates without it stay as they were.
+    ...(String(state.create_host_strategy || "").trim() ? { host_strategy: String(state.create_host_strategy).trim() } : {}) };
 }
 
 /** Capture current room settings; when the room changes during a read, return no draft. */
@@ -3230,13 +3319,16 @@ async function capture_room_template_draft({ include_directories = false, room_i
   const goal = current.goal_state?.goal;
   const drive = ["active", "paused"].includes(goal?.status) ? "goal"
     : ["active", "paused"].includes(current.session?.status) ? "discussion" : "free";
+  // A 主持策略 save on its way counts as the room's text; templates keep the text only when there is one.
+  const host_strategy = String(state.host_strategy_writes?.get(current.id)?.value ?? current.host_strategy ?? "").trim();
   return { members, host: members.some(item => item.name === current.host && item.mode === "cli") ? current.host : "",
     ...template_directories({ cwd: snapshot.project_directory, extra_directories: snapshot.extra_directory_entries || snapshot.extra_directories }, include_directories),
     scheduler: template_scheduler(snapshot.scheduler), image_generation: Boolean(snapshot.image_generation), drive,
     max_rounds: current.limits?.max_rounds ?? 0, max_minutes: current.limits?.max_minutes ?? 0, named_followup: Boolean(current.named_followup),
     goal_max_continues: goal?.max_continues ?? 0, goal_max_minutes: goal?.max_minutes ?? 0, goal_idle_seconds: goal?.idle_seconds ?? GOAL_IDLE_SECONDS,
     host_workflows: Boolean(snapshot.host_workflows), ...template_permissions(snapshot.host_permissions),
-    chain_rounds: current.free?.max_rounds ?? DEFAULT_CHAIN_ROUNDS, api_max_requests: snapshot.api_max_requests ?? DEFAULT_API_MAX_REQUESTS };
+    chain_rounds: current.free?.max_rounds ?? DEFAULT_CHAIN_ROUNDS, api_max_requests: snapshot.api_max_requests ?? DEFAULT_API_MAX_REQUESTS,
+    ...(host_strategy ? { host_strategy } : {}) };
 }
 
 /** Keep writes to the same template or default in order without blocking unrelated templates. */
@@ -4712,24 +4804,52 @@ function measure_draft_image(draft) {
 }
 
 /** Upload one draft file as `actor`; an earlier upload under another actor is replaced by a fresh submission. */
+function bind_draft_upload(room_id, actor, item) {
+  if ((item.actor && item.actor !== actor) || (item.room_id && item.room_id !== room_id)
+      || (item.upload_file && item.upload_file !== item.file)) {
+    if (!item.uploaded && item.use_object_upload) discard_draft_upload({ ...item, uploading: null, upload_request: null });
+    Object.assign(item, { upload_submission: new_submission_id(), cloud_upload_submission: null,
+      uploaded: null, pending_object: null, use_object_upload: false, auto_cloud_attempted: false });
+  }
+  item.upload_submission ??= item.id;
+  Object.assign(item, { room_id, actor, upload_file: item.file });
+}
+
 async function upload_draft(room_id, actor, item) {
   await prepare_draft_file(item);
   // Taken out of the composer while it was compressing: nothing goes up.
   if (item.removed) return;
-  item.upload_submission ??= item.id;
-  if (item.actor && item.actor !== actor) { item.upload_submission = new_submission_id(); item.uploaded = null; }
-  item.actor = actor;
-  item.room_id = room_id;
-  if (goes_to_object_storage(item.file)) return upload_object_draft(room_id, actor, item);
+  bind_draft_upload(room_id, actor, item);
+  if (item.use_object_upload) return upload_object_draft(room_id, actor, item, { via_cloud: item.auto_cloud_attempted });
+  if (!item.auto_cloud_attempted && goes_to_object_storage(item.file)) return upload_object_draft(room_id, actor, item);
   const params = new URLSearchParams({ file_name: item.file.name, actor, submission_id: item.upload_submission });
   // 100% is kept for the site having the file: every part can be in while the computer is still handing it over.
   const direct = actor === "用户" && can_open_local();
   const request = new AbortController();
   item.upload_request = request;
-  const result = await post_room_file(`/api/rooms/${room_id}/attachments?${params}`, item.file, direct ? null : localStorage.getItem(`discuss-access:${room_id}`),
-    (share) => report_upload_percent(item, Math.min(UPLOAD_PERCENT_BEFORE_SAVED, Math.floor(share * 100))), { direct, signal: request.signal })
-    .finally(() => { if (item.upload_request === request) item.upload_request = null; })
-    .catch((error) => { report_upload_percent(item, null); throw error; });
+  const timer = !item.auto_cloud_attempted && actor === "用户" && item.file.size > 0 && item.file.size <= OBJECT_MAX_BYTES && can_use_attachment_cloud()
+    ? switch_slow_attachment(request, () => {
+      if (item.removed || item.upload_phase !== "compress" && (item.upload_percent ?? 0) >= CLOUD_SWITCH_PERCENT) return false;
+      item.auto_cloud_attempted = true;
+      return true;
+    }) : null;
+  let result;
+  try {
+    result = await post_room_file(`/api/rooms/${room_id}/attachments?${params}`, item.file, direct ? null : localStorage.getItem(`discuss-access:${room_id}`),
+      (share) => { if (!request.signal.aborted) report_upload_percent(item, Math.min(UPLOAD_PERCENT_BEFORE_SAVED, Math.floor(share * 100))); },
+      { direct, signal: request.signal });
+    request.signal.throwIfAborted();
+  } catch (error) {
+    if (item.removed) return;
+    if (request.signal.reason !== CLOUD_SWITCH) { report_upload_percent(item, null); throw error; }
+    await upload_object_draft(room_id, actor, item, { via_cloud: true });
+    if (!item.removed && item.uploaded) notify("info", t('“{name}”上传较慢，已通过云盘上传（{days} 天后过期，可转存到云盘）',
+      { name: item.file.name, days: state.object_retention_days || 7 }));
+    return;
+  } finally {
+    clearTimeout(timer);
+    if (item.upload_request === request) item.upload_request = null;
+  }
   item.uploaded = result.attachment.id;
   if (item.upload_percent != null) report_upload_percent(item, 100);
   if (/^image\/(png|jpeg|webp)$/.test(result.attachment.content_type)) createImageBitmap(item.file).then(bitmap => store_attachment_thumbnail(result.attachment, bitmap)).catch(() => {});
@@ -4790,14 +4910,21 @@ function goes_to_object_storage(file) {
  * straight to the storage from this page (never through the relay), then the site checks it is there. Removing the draft
  * cancels the transfer; the site drops the unfinished attachment with the draft's other files.
  */
-async function upload_object_draft(room_id, actor, item) {
+async function upload_object_draft(room_id, actor, item, { via_cloud = false } = {}) {
   const base = `/api/rooms/${encodeURIComponent(room_id)}/attachments`;
-  const token = localStorage.getItem(`discuss-access:${room_id}`);
+  const token = via_cloud ? false : localStorage.getItem(`discuss-access:${room_id}`);
+  item.cloud_upload_submission ??= new_submission_id();
+  const already_bound = item.use_object_upload;
+  item.use_object_upload = true;
+  let reserved = false;
   report_upload_percent(item, 0);
   try {
     const { attachment, upload } = await request_json(`${base}/object`, { file_name: item.file.name, size: item.file.size,
-      content_type: item.file.type || "application/octet-stream", submission_id: item.upload_submission, actor }, token);
+      content_type: item.file.type || "application/octet-stream", submission_id: item.cloud_upload_submission, actor,
+      ...(via_cloud ? { via_cloud: true } : {}) }, token);
+    reserved = true;
     item.pending_object = attachment.id;
+    if (item.removed) { discard_draft_upload(item); return; }
     // A repeated submission whose file already went up has nothing left to send.
     if (!attachment.stored) await send_to_object_storage(upload, item);
     if (item.removed) return;
@@ -4806,6 +4933,10 @@ async function upload_object_draft(room_id, actor, item) {
     item.uploaded = attachment.id;
     report_upload_percent(item, 100);
   } catch (error) {
+    if (error.code === "object_reserved") item.pending_object = error.attachment_id || item.pending_object;
+    else if (!reserved && !already_bound && ([400, 401, 403, 404, 409, 413, 422].includes(error.status)
+        || error.code === "object_unreserved")) item.use_object_upload = false;
+    if (item.removed) discard_draft_upload(item);
     report_upload_percent(item, null);
     throw error;
   }
@@ -4881,13 +5012,23 @@ function discard_draft_upload(item) {
   item.object_request?.abort();
   item.upload_request?.abort();
   // An object storage file stopped part way has its attachment on the site, though not yet `uploaded`.
+  if (item.uploading || !item.room_id) return;
   const uploaded = item.uploaded || item.pending_object;
-  if (item.uploading || !uploaded || !item.room_id) return;
-  const path = `/api/rooms/${encodeURIComponent(item.room_id)}/attachments/${encodeURIComponent(uploaded)}/discard`;
+  const submission = !uploaded && item.use_object_upload ? item.cloud_upload_submission : null;
+  if (!uploaded && !submission) return;
+  const base = `/api/rooms/${encodeURIComponent(item.room_id)}/attachments`;
+  const token = item.auto_cloud_attempted && item.use_object_upload ? false : undefined;
   item.uploaded = null;
   item.pending_object = null;
+  item.use_object_upload = false;
   const scope = state.remote_rooms && attachment_cache_scope();
-  request_json(path, {}).then(() => { if (scope && scope === attachment_cache_scope()) remove_room_cache(path.slice(0, -7)); }).catch(() => null);
+  const recover = submission ? request_json(`${base}?submission_id=${encodeURIComponent(submission)}`, undefined, token)
+    .then(result => result.attachments.find(file => file.storage === "object" && !file.message_id)?.id) : Promise.resolve(uploaded);
+  recover.then(id => {
+    if (!id) return;
+    const path = `${base}/${encodeURIComponent(id)}`;
+    return request_json(`${path}/discard`, {}, token).then(() => { if (scope && scope === attachment_cache_scope()) remove_room_cache(path); });
+  }).catch(() => null);
 }
 
 /** Upload once per actual uploader, retaining receipts across ambiguous send failures. */
@@ -4896,7 +5037,7 @@ async function upload_message_attachments(room_id, actor, drafts) {
   for (const [index, item] of drafts.entries()) {
     // A file still uploading from the composer finishes first, so it is not sent twice.
     if (item.uploading) await item.uploading;
-    if (!item.uploaded || item.actor !== actor) {
+    if (!item.uploaded || item.actor !== actor || item.room_id !== room_id || (item.upload_file && item.upload_file !== item.file)) {
       if (state.room?.id === room_id) state.upload_status = t('正在上传 {value1}/{value2} · {value3}', { value1: index + 1, value2: drafts.length, value3: item.file.name });
       render_attachment_drafts();
       publish_view();
@@ -4946,11 +5087,14 @@ function attachment_preview_attributes(file) {
   return `data-preview-attachment="${escape_html(file.id)}" data-attachment-room="${escape_html(file.room_id)}" data-file-name="${name}" data-content-type="${escape_html(file.content_type)}" data-file-size="${Number(file.size) || 0}" data-created-at="${escape_html(file.created_at || "")}" data-message-id="${Number(file.message_id) || 0}"${file.thumbnail_url && !SHARE ? ' data-thumbnail="1"' : ""} aria-label="${escape_html(t("预览 {name}", { name: file.file_name }))}"`;
 }
 
-/** A download link's attributes; files of the computer's rooms are read through the relay. */
+/** A download link's attributes, including metadata for cloud loading and deferred downloads. */
 function attachment_download_link(file) {
   const url = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
-  return files_by_blob() ? { href: "#", "data-relay-href": url, "data-file-name": file.file_name, "data-attachment-room": file.room_id,
-    "data-attachment-id": file.id, "data-file-size": Number(file.size) || 0 } : { href: `${url}?download=1` };
+  const by_blob = files_by_blob();
+  return { href: by_blob ? "#" : `${url}?download=1`,
+    ...(by_blob || can_cloud_load_attachment(file) ? { "data-relay-href": url } : {}),
+    "data-file-name": file.file_name, "data-attachment-room": file.room_id,
+    "data-attachment-id": file.id, "data-file-size": Number(file.size) || 0, "data-storage": file.storage || "" };
 }
 
 function attachment_download_attributes(file) {
@@ -5465,14 +5609,9 @@ function attachment_action(event) {
     return;
   }
   if (action === "download") {
-    run_action(async () => {
-      const file = { room_id, id, file_name, size: Number(control.dataset.fileSize) || 0 };
-      const link = attachment_download_link(file);
-      const anchor = document.createElement("a");
-      anchor.href = link["data-relay-href"] ? await requested_attachment_url(file, link["data-relay-href"], true) : link.href;
-      anchor.download = file_name || "";
-      anchor.click();
-    });
+    const file = attachment_link_file(control);
+    const link = attachment_download_link(file);
+    run_action(() => download_attachment_link(file, link["data-relay-href"], link.href));
     return;
   }
   if (action !== "cloud" || cloud_copies.has(id)) return;
@@ -5585,10 +5724,11 @@ function close_attachment_preview() {
  */
 async function attachment_url(file, { relay_only = false, via_cloud = false, download = false } = {}) {
   // A cloud space file is read straight from the storage through a link the site signs when it is opened.
-  if (file.cloud_preview) return cloud_link(file);
+  if (file.cloud_preview) return cloud_link(file, download);
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
-  if (via_cloud && files_by_blob()) {
+  if (via_cloud) {
     if (!state.object_storage) throw new Error(t('对象存储未配置'));
+    if (!can_use_attachment_cloud()) throw new Error(t('需要管理员登录'));
     if (Number(file.size) > OBJECT_MAX_BYTES) {
       throw new Error(t('附件过大，无法通过中转整包读取，请在电脑的本地网页下载'));
     }
@@ -5600,28 +5740,77 @@ async function attachment_url(file, { relay_only = false, via_cloud = false, dow
     }
     return relay_file_url(path, { urgent: true, size: Number(file.size) });
   }
-  return files_by_blob() ? requested_attachment_url(file, path, download) : path;
+  return files_by_blob() || (!relay_only && large_relay_attachment(file))
+    ? requested_attachment_url(file, path, download) : path;
 }
 
-function attachment_relay_fallback(file, url) {
-  if (!file || !state.remote_rooms || SHARE || file.storage === "object" || !/^https?:\/\//i.test(url)
+function attachment_relay_fallback(file, url, { signal } = {}) {
+  if (!file || opened_on_this_computer() || SHARE || file.storage === "object" || !/^https?:\/\//i.test(url)
       || new URL(url).origin === location.origin) return null;
-  return () => attachment_url(file, { relay_only: true });
+  return () => open_attachment_url(file, { signal, relay_only: true });
+}
+
+/** Keep ordinary preview URLs, but sign an external cloud preview again with download disposition. */
+function attachment_url_is_external(url) {
+  return /^https?:\/\//i.test(url) && new URL(url).origin !== location.origin;
+}
+
+function attachment_preview_download_url(file, url) {
+  if (attachment_url_is_external(url)) {
+    return attachment_url(file, { via_cloud: true, download: true });
+  }
+  if (can_cloud_load_attachment(file)) {
+    const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
+    if (!url || new URL(url, location.origin).href === new URL(path, location.origin).href) return timed_attachment_download(file, path);
+  }
+  return url || attachment_url(file, { download: true });
 }
 
 function large_relay_attachment(file) {
   const limit = (state.object_threshold_mib || 20) * 1024 * 1024;
-  return Boolean(state.remote_rooms && !SHARE && file.storage !== "object" && Number(file.size) > limit);
+  return Boolean(!opened_on_this_computer() && !SHARE && file.storage !== "object" && Number(file.size) > limit);
 }
 
-/** Whether a paired browser can manually load a normal local attachment through the temporary outbound cloud route. */
+function can_use_attachment_cloud() {
+  return !opened_on_this_computer() && !SHARE && state.object_storage
+    && Boolean(state.remote_rooms || state.entry_account || state.admin?.logged_in);
+}
+
+/** Whether a remote browser can manually load a normal local attachment through the temporary outbound cloud route. */
 function can_cloud_load_attachment(file) {
-  if (!state.remote_rooms || SHARE || !state.object_storage || !file?.id || !file.room_id) return false;
+  if (!can_use_attachment_cloud() || !file?.id || !file.room_id) return false;
   if (file.storage === "object" || file.cloud_preview || file.local_url || file.cleared_at) return false;
   const size = Number(file.size);
-  if (file.size !== undefined && file.size !== null && !(size > 0)) return false;
-  if (size > OBJECT_MAX_BYTES) return false;
-  return !large_relay_attachment(file);
+  return size > 0 && size <= OBJECT_MAX_BYTES;
+}
+
+function can_cloud_open_attachment(file) {
+  return can_cloud_load_attachment(file) && file.html_kind !== "multi" && !/\.zip$/i.test(file.file_name)
+    && (is_text_attachment(file) || /^(image\/|video\/|audio\/|application\/pdf$)/i.test(file.content_type || ""));
+}
+
+async function open_attachment_url(file, { signal, relay_only = false } = {}) {
+  signal?.throwIfAborted();
+  const size = Number(file.size);
+  const ordinary = relay_only || can_cloud_open_attachment(file) && (!files_by_blob() || size <= relay_whole_file_limit());
+  if (!signal || !files_by_blob() || SHARE || file.cloud_preview || file.storage === "object" || size > relay_whole_file_limit() && !relay_only) {
+    return attachment_url(file, { relay_only: ordinary });
+  }
+  const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
+  const cached_url = relay_files.get(path);
+  if (typeof cached_url === "string") return cached_url;
+  const scope = attachment_cache_scope();
+  const cached = scope && !removed_attachment_path(path) ? await lookup_cached_attachment(scope, path) : null;
+  signal.throwIfAborted();
+  const blob = cached?.blob || await relay_room_bytes(path, { parallel: RELAY_URGENT_PARTS, size, signal });
+  signal.throwIfAborted();
+  if (scope !== attachment_cache_scope() || removed_attachment_path(path)) throw new Error(t('附件读取失败'));
+  const saved = relay_files.get(path);
+  if (typeof saved === "string") return saved;
+  const url = URL.createObjectURL(blob);
+  relay_files.set(path, url);
+  if (cached && !cached.blob) keep_cached_attachment(scope, path, blob, cached.epoch);
+  return url;
 }
 
 const temporary_attachment_copies = new Map();
@@ -5629,19 +5818,18 @@ const temporary_attachment_copies = new Map();
 /** Keep only the in-flight copy shared; the site reuses its temporary copy and signs each download afresh. */
 async function requested_attachment_url(file, path, download = false) {
   const size = Number(file.size);
-  const relay = () => relay_file_url(path, { urgent: true, size });
-  if (!large_relay_attachment(file)) return relay();
-  if (state.object_storage && size <= OBJECT_MAX_BYTES) {
-    try {
-      return await temporary_attachment_url(file, download);
-    } catch {
-      // Use the same whole-file relay that was available before the cloud copy.
+  const large = large_relay_attachment(file);
+  if (large && can_use_attachment_cloud() && size <= OBJECT_MAX_BYTES) {
+    try { return await temporary_attachment_url(file, download); }
+    catch {
+      // Use the original download route if the temporary copy is unavailable.
     }
   }
-  if (size > relay_whole_file_limit()) {
+  if (!files_by_blob()) return download ? `${path}?download=1` : path;
+  if (large && size > relay_whole_file_limit()) {
     throw new Error(t('附件过大，无法通过中转整包读取，请在电脑的本地网页下载'));
   }
-  return relay();
+  return relay_file_url(path, { urgent: true, size });
 }
 
 async function temporary_attachment_url(file, download) {
@@ -5653,18 +5841,18 @@ async function temporary_attachment_url(file, download) {
     temporary_attachment_copies.set(route, copy);
   }
   const cloud_file = await copy;
-  const status = await request_json(`/api/rooms/${room}/cloud-files/${encodeURIComponent(cloud_file.id)}/content?link=1&download=${download ? 1 : 0}`);
+  const status = await request_json(`/api/rooms/${room}/cloud-files/${encodeURIComponent(cloud_file.id)}/content?link=1&download=${download ? 1 : 0}`, undefined, false);
   return status.url;
 }
 
 async function wait_for_attachment_copy(route) {
   const started = Date.now();
-  let result = await request_json(route, {});
+  let result = await request_json(route, {}, false);
   while (result.status !== "completed" || !result.cloud_file) {
     if (result.status === "failed") throw new Error(server_text(result.error_text, result.error) || t('转存到云盘失败'));
     if (Date.now() - started > CLOUD_COPY_POLL_LIMIT_MS) throw new Error(t('附件临时中转超时，请重试'));
     await new Promise(resolve => setTimeout(resolve, CLOUD_COPY_POLL_MS));
-    result = await request_json(route);
+    result = await request_json(route, undefined, false);
   }
   return result.cloud_file;
 }
@@ -5673,23 +5861,26 @@ async function wait_for_attachment_copy(route) {
  * A reader of byte ranges of an attachment of the computer's rooms through the relay ({ length, read(begin, end) }, `read`
  * resolving to a Uint8Array), or null where the file is read whole (this website, a share page).
  */
-function attachment_range_reader(file) {
+function attachment_range_reader(file, { signal } = {}) {
   if (!state.remote_rooms || SHARE || !(Number(file.size) > 0)) return null;
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
-  return { length: Number(file.size), read: (begin, end) => relay_room_range(path, begin, end) };
+  return { length: Number(file.size), read: (begin, end) => signal ? relay_room_range(path, begin, end, signal) : relay_room_range(path, begin, end) };
 }
 
 /** Read bytes `begin` up to `end` of a room file through the relay, in as many parts as the relay's frame needs. */
-async function relay_room_range(path, begin, end) {
+async function relay_room_range(path, begin, end, signal) {
+  signal?.throwIfAborted();
   const scope = relay_attachment_path(path) && attachment_cache_scope();
   if (scope && !removed_attachment_path(path)) {
     const cached = await lookup_cached_attachment(scope, path);
+    signal?.throwIfAborted();
     if (scope !== attachment_cache_scope() || removed_attachment_path(path)) throw new Error(t('附件读取失败'));
     if (cached?.blob) return new Uint8Array(await cached.blob.slice(begin, end).arrayBuffer());
   }
   const parts = [];
   for (let offset = begin; offset < end;) {
-    const answer = await relay_file_part(path, offset);
+    const answer = await relay_file_part(path, offset, signal);
+    signal?.throwIfAborted();
     if (answer.status >= 400) throw Object.assign(new Error(server_text(answer.body?.error_text, answer.body?.error) || t('文件读取失败')), { status: answer.status });
     if (typeof answer.body_base64 !== "string") throw new Error(t('文件读取失败'));
     const bytes = base64_to_bytes(answer.body_base64).subarray(0, end - offset);
@@ -5755,7 +5946,7 @@ async function preview_attachment(input) {
     state.image_viewer(index >= 0 ? images : [file], Math.max(0, index));
     return;
   }
-  file.url = file.download_url = files_by_blob() ? await attachment_url(file) : file.url || await attachment_url(file);
+  file.url = file.download_url = files_by_blob() || large_relay_attachment(file) ? await attachment_url(file) : file.url || await attachment_url(file);
   if (state.attachment_preview !== preview) return;
   if (is_text_attachment(file)) {
     state.attachment_preview = null;
@@ -5940,7 +6131,8 @@ function room_creation_payload(folder_id) {
     host: element("new-room-host").value, user_request: element("new-room-user_request").value,
     experts: read_expert_inputs("new-expert-modes"), limits: read_limits("new-room"), folder_id };
   // Rooms carry their task in the conversation, so no opening brief is sent.
-  return { ...common, user_request: "", mode: "free", host: common.host || "用户" };
+  return { ...common, user_request: "", mode: "free", host: common.host || "用户",
+    ...(String(state.create_host_strategy || "").trim() ? { host_strategy: String(state.create_host_strategy).trim() } : {}) };
 }
 
 /** Retain an unresolved creation instead of silently replacing it with a new request. */
@@ -6713,7 +6905,7 @@ async function open_relay_response(key, id, sealed, purpose = "response") {
  * Hand one request to the paired computer over its open relay connection. A computer that is not connected fails at once;
  * one that does not answer within `wait` leaves the outcome unconfirmed, and nothing is resent automatically.
  */
-async function relay_exchange(action, payload, wait, trace) {
+async function relay_exchange(action, payload, wait, trace, signal) {
   const machine = relay_machine;
   if (!machine) throw new Error(t('没有可用的已配对电脑，请在电脑上运行 codiscuss 并连接网站'));
   const id = crypto.randomUUID();
@@ -6732,8 +6924,10 @@ async function relay_exchange(action, payload, wait, trace) {
     if (action !== "timing-report") queue_relay_report(machine, { id, at: Date.now(), operation: action, failure, connection: result.connection, relay_close: result.relay_close, worker: result.worker_ms, rpc: result.rpc_ms, status: result.status,
       total: Math.round(performance.now() - sent) });
   }
-  const result = await request_json(`/api/machines/${encodeURIComponent(machine.id)}/relay`, { id, envelope, ...(wait ? { wait } : {}) })
+  signal?.throwIfAborted();
+  const result = await request_json(`/api/machines/${encodeURIComponent(machine.id)}/relay`, { id, envelope, ...(wait ? { wait } : {}) }, undefined, undefined, null, { signal })
     .catch(error => {
+      signal?.throwIfAborted();
       report_failure(error.status ? "site_http" : ["TimeoutError", "AbortError"].includes(error.name) ? "browser_timeout" : "fetch_failed", { status: error.status });
       // A request given up in the network may still have reached the computer, so its outcome is unconfirmed. Safari
       // reports the timeout as a plain AbortError ("Fetch is aborted"); the timeout is this request's only abort.
@@ -6832,7 +7026,8 @@ async function relay_room_request_once(path, payload, etag, trace, token = null)
     }
   }
   if (answer.status >= 400) throw Object.assign(new Error(server_text(answer.body?.error_text, answer.body?.error) || t('请求失败，请重试')),
-    { preflight: answer.status < 500, status: answer.status, code: answer.body?.code, need: answer.body?.need, room_id: answer.body?.room_id });
+    { preflight: answer.status < 500, status: answer.status, code: answer.body?.code, need: answer.body?.need, room_id: answer.body?.room_id,
+      ...(answer.body?.code === "object_reserved" ? { attachment_id: answer.body.attachment_id } : {}) });
   return answer;
 }
 
@@ -6840,14 +7035,15 @@ async function relay_room_request_once(path, payload, etag, trace, token = null)
  * Read one part of a room file through the relay, asked again after a dropped or timed-out exchange as other reads
  * are: a large image takes several parts, and one lost frame would otherwise leave it failed until the page reloads.
  */
-async function relay_file_part(path, offset) {
+async function relay_file_part(path, offset, signal) {
   const scope = attachment_cache_scope();
   for (let attempt = 0; ; attempt += 1) {
     try {
-      const answer = await relay_exchange("room-api", { method: "GET", path, offset });
+      const answer = await relay_exchange("room-api", { method: "GET", path, offset }, undefined, undefined, signal);
       if (answer.status >= 400 && answer.body?.need) throw Object.assign(new Error(server_text(answer.body.error_text, answer.body.error)), { need: answer.body.need });
       return answer;
     } catch (error) {
+      signal?.throwIfAborted();
       if (error.need === "pairing" || error.need === "renew") {
         if (scope && scope === attachment_cache_scope()) {
           if (error.need === "pairing") {
@@ -6872,13 +7068,15 @@ async function relay_file_part(path, offset) {
  * size. `parallel` parts after the first are asked at once: a file the user opened waits for the network once per
  * round, not once per part (2026-11-26: a phone opening a 1 MB screenshot or a large PDF waited part after part).
  */
-async function relay_room_bytes(path, { parallel = 1, size = 0 } = {}) {
+async function relay_room_bytes(path, { parallel = 1, size = 0, signal, on_progress } = {}) {
   if (SHARE) return share_file_blob(path);
   const read_part = async (offset) => {
-    const answer = await relay_file_part(path, offset);
+    signal?.throwIfAborted();
+    const answer = await relay_file_part(path, offset, signal);
     if (answer.status >= 400) throw Object.assign(new Error(server_text(answer.body?.error_text, answer.body?.error) || t('文件读取失败')), { status: answer.status });
     if (typeof answer.body_base64 !== "string") throw new Error(t('文件读取失败'));
-    return { bytes: base64_to_bytes(answer.body_base64), total: answer.total, type: answer.content_type };
+    const bytes = base64_to_bytes(answer.body_base64);
+    return { bytes, total: answer.total, type: answer.content_type };
   };
   const attachment = relay_attachment_path(path);
   const limit = relay_whole_file_limit();
@@ -6890,6 +7088,8 @@ async function relay_room_bytes(path, { parallel = 1, size = 0 } = {}) {
     }
   }
   const first = await first_read, step = first.bytes.length;
+  let received = step;
+  if (first.total > 0) on_progress?.(received / first.total);
   // Whole-file relay reads hold a Blob in this browser. Range-capable previews use their own reader.
   if (attachment && first.total > limit) {
     throw new Error(t('附件过大，无法通过中转整包读取，请在电脑的本地网页下载'));
@@ -6912,6 +7112,8 @@ async function relay_room_bytes(path, { parallel = 1, size = 0 } = {}) {
       const part = prefetched?.part ?? await read_part(offsets[index]);
       if (part.total !== first.total || part.bytes.length !== Math.min(step, first.total - offsets[index])) throw new Error(t('文件读取失败'));
       parts[index] = part.bytes;
+      received += part.bytes.length;
+      on_progress?.(received / first.total);
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(parallel, offsets.length)) }, read_rest));
@@ -6919,10 +7121,11 @@ async function relay_room_bytes(path, { parallel = 1, size = 0 } = {}) {
 }
 
 /** Send one part of an upload, again after a loss on the way (network, timeout, the relay reconnecting). */
-async function relay_upload_part(payload) {
+async function relay_upload_part(payload, signal) {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      const answer = await relay_exchange("room-upload", payload, RELAY_UPLOAD_WAIT_MS);
+      signal?.throwIfAborted();
+      const answer = await relay_exchange("room-upload", payload, RELAY_UPLOAD_WAIT_MS, undefined, signal);
       if (answer.status >= 400) throw Object.assign(new Error(server_text(answer.body?.error_text, answer.body?.error) || t('附件上传失败')), { status: answer.status, refused: true });
       return answer;
     } catch (error) {
@@ -6938,7 +7141,7 @@ async function relay_upload_part(payload) {
  * Parts it already has are not sent again when the same file is tried again (relay_uploads). `on_progress` gets the
  * share of parts the computer has confirmed, from where a resumed try starts.
  */
-async function relay_upload(path, data, on_progress) {
+async function relay_upload(path, data, on_progress, signal) {
   const bytes = new Uint8Array(data instanceof Blob ? await data.arrayBuffer() : data);
   const total = Math.max(1, Math.ceil(bytes.length / RELAY_UPLOAD_PART_BYTES));
   let upload = relay_uploads.get(data);
@@ -6956,7 +7159,7 @@ async function relay_upload(path, data, on_progress) {
         const payload = { id: upload.id, path, index, total, size: bytes.length,
           data: bytes_to_base64(bytes.subarray(index * RELAY_UPLOAD_PART_BYTES, (index + 1) * RELAY_UPLOAD_PART_BYTES)) };
         try {
-          const answer = await relay_upload_part(payload);
+          const answer = await relay_upload_part(payload, signal);
           upload.done.add(index);
           on_progress?.(upload.done.size / total);
           if (answer.body?.attachment) finished = answer.body;
@@ -7036,7 +7239,7 @@ if (typeof document !== "undefined" && document.addEventListener) document.addEv
 
 /** Send file bytes to a room route on this website, or on the paired computer while its rooms are shown. */
 async function post_room_file(path, body, token, on_progress, { direct = false, signal } = {}) {
-  if (state.remote_rooms) return relay_upload(path, body, on_progress);
+  if (state.remote_rooms) return relay_upload(path, body, on_progress, signal);
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(signal.reason); return; }
     const xhr = new XMLHttpRequest();
@@ -7502,9 +7705,10 @@ function show_attachment_media_error(media, message) {
     text.textContent = message;
   }
   box.dataset.failed = "1";
-  let load = box.querySelector("[data-attachment-load]");
+  const retry = box.querySelector("[data-attachment-load]");
+  let load = box.querySelector("[data-cloud-load]");
   if (!load && label) {
-    const link = box.querySelector(".attachment-media-bar a[data-relay-href]");
+    const link = box.querySelector(".attachment-media-bar a[data-attachment-id]");
     const file = link ? attachment_link_file(link) : null;
     if (file && can_cloud_load_attachment(file)) {
       load = document.createElement("button");
@@ -7513,10 +7717,11 @@ function show_attachment_media_error(media, message) {
       load.dataset.attachmentLoad = "";
       load.dataset.cloudLoad = "1";
       Object.assign(load.dataset, { attachmentRoom: file.room_id, attachmentId: file.id, fileName: file.file_name || "", fileSize: String(file.size || 0), storage: "" });
-      load.textContent = t("通过云盘加载");
+      load.textContent = t("通过云盘打开");
       label.append(load);
     }
   }
+  if (retry) retry.hidden = false;
   if (load) load.hidden = false;
 }
 
@@ -7528,45 +7733,148 @@ function load_requested_attachment_media(event) {
   if (!media) return;
   event.preventDefault();
   const file = attachment_link_file(button);
-  const via_cloud = button.dataset.cloudLoad === "1";
+  open_requested_attachment_media(media, box, button, file);
+}
+
+/** Time only a requested inline open, not media that a message happens to preload. */
+function open_requested_attachment_media(media, box, button, file) {
+  const manual_cloud = button.dataset.cloudLoad === "1";
   const label_text = button.textContent;
   button.disabled = true;
-  if (via_cloud) button.textContent = t("正在通过云盘加载…");
-  const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
-  const resolve_url = via_cloud ? attachment_url(file, { via_cloud: true }) : requested_attachment_url(file, path);
-  resolve_url.then(url => {
-    if (!media.isConnected || (via_cloud && media.getAttribute("src") && !box.dataset.failed)) return;
-    delete box.dataset.failed;
-    button.hidden = true;
-    media.preload = "metadata";
-    media.src = url;
-    media.load();
-  }).catch(error => {
-    if (!media.isConnected || (via_cloud && media.getAttribute("src") && !box.dataset.failed)) return;
-    show_attachment_media_error(media, error.message || t("媒体加载失败，请重试或下载。"));
-  }).finally(() => {
+  if (manual_cloud) button.textContent = t("正在通过云盘打开…");
+  let timer, attempt = 0, ready_for_cloud = false, automatic = false;
+  const original = new AbortController();
+  const observe = typeof MutationObserver === "function" ? new MutationObserver(() => { if (!media.isConnected) release(); }) : null;
+  const release = () => {
+    clearTimeout(timer);
+    original.abort();
+    observe?.disconnect();
+    globalThis.removeEventListener?.("pagehide", release);
+    media.removeEventListener("loadedmetadata", success);
+    media.removeEventListener("error", failed);
     button.disabled = false;
-    if (via_cloud) button.textContent = label_text;
-  });
+    if (manual_cloud) button.textContent = label_text;
+  };
+  const success = () => {
+    if (automatic && !ready_for_cloud) return;
+    release();
+    if (automatic) notify("info", t('“{name}”打开较慢，已通过云盘打开', { name: file.file_name }));
+  };
+  const failed = () => { if (!automatic || ready_for_cloud) release(); };
+  const show = async (via_cloud) => {
+    const read = ++attempt;
+    try {
+      const url = via_cloud ? await attachment_url(file, { via_cloud: true }) : await open_attachment_url(file, { signal: original.signal });
+      if (read !== attempt || !media.isConnected) return;
+      if (attachment_url_is_external(url)) clearTimeout(timer);
+      ready_for_cloud = via_cloud;
+      delete box.dataset.failed;
+      button.hidden = true;
+      media.preload = "metadata";
+      media.src = url;
+      media.load();
+    } catch (error) {
+      if (read !== attempt || !media.isConnected) return;
+      release();
+      show_attachment_media_error(media, error.message || t("媒体加载失败，请重试或下载。"));
+    }
+  };
+  media.addEventListener("loadedmetadata", success);
+  media.addEventListener("error", failed);
+  observe?.observe(document.body, { subtree: true, childList: true });
+  globalThis.addEventListener?.("pagehide", release);
+  if (!manual_cloud && can_cloud_load_attachment(file)) timer = setTimeout(() => {
+    if (!media.isConnected) { release(); return; }
+    automatic = true;
+    show(true);
+    original.abort();
+  }, CLOUD_LOAD_HINT_MS);
+  show(manual_cloud);
 }
 
 function attachment_link_file(control) {
   const data = control.dataset;
-  return { room_id: data.attachmentRoom, id: data.attachmentId, size: Number(data.fileSize) || 0, file_name: data.fileName, storage: data.storage };
+  return { room_id: data.attachmentRoom, id: data.attachmentId, size: Number(data.fileSize) || 0,
+    file_name: data.fileName, content_type: data.contentType, storage: data.storage };
 }
 
-/** Download a file of the computer's rooms through the relay instead of from this website. */
+const CLOUD_LOAD_HINT_MS = 5000;
+const CLOUD_SWITCH_PERCENT = 60, HOSTED_DOWNLOAD_MEMORY_LIMIT = 64 * 1024 * 1024;
+const CLOUD_SWITCH = Symbol("slow attachment cloud switch");
+
+function switch_slow_attachment(request, should_switch) {
+  return setTimeout(() => { if (!request.signal.aborted && should_switch()) request.abort(CLOUD_SWITCH); }, CLOUD_LOAD_HINT_MS);
+}
+
+/** Read hosted downloads with progress and a hard bound even if the response size differs from its metadata. */
+async function hosted_attachment_blob(path, signal, on_progress) {
+  const response = await fetch(path, { signal });
+  if (!response.ok || !response.body) throw new Error(t('文件下载失败'));
+  const total = Number(response.headers.get("Content-Length")), parts = [];
+  const reader = response.body.getReader();
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    received += value.byteLength;
+    if (received > HOSTED_DOWNLOAD_MEMORY_LIMIT) { await reader.cancel(); throw new Error(t('文件下载失败')); }
+    parts.push(value);
+    if (total > 0) on_progress(received / total);
+  }
+  return new Blob(parts, { type: response.headers.get("Content-Type") || "" });
+}
+
+/** Return exactly one download address after the original read or its cloud replacement wins. */
+async function timed_attachment_download(file, path) {
+  const paired = Boolean(state.remote_rooms), size = Number(file.size);
+  const direct = `${path}?download=1`;
+  if (!can_cloud_load_attachment(file)) return paired ? requested_attachment_url(file, path, true) : direct;
+  if (size > (paired ? relay_whole_file_limit() : HOSTED_DOWNLOAD_MEMORY_LIMIT)) {
+    try { return await attachment_url(file, { via_cloud: true, download: true }); }
+    catch (error) { if (paired) throw error; return direct; }
+  }
+  const cached = paired && relay_files.get(path);
+  if (typeof cached === "string") return cached;
+  const request = new AbortController();
+  let percent = 0;
+  const on_progress = share => { percent = share * 100; };
+  const timer = switch_slow_attachment(request, () => percent < CLOUD_SWITCH_PERCENT);
+  try {
+    const blob = paired ? await relay_room_bytes(path, { parallel: RELAY_URGENT_PARTS, size, signal: request.signal, on_progress })
+      : await hosted_attachment_blob(path, request.signal, on_progress);
+    request.signal.throwIfAborted();
+    const url = URL.createObjectURL(blob);
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    return url;
+  } catch (error) {
+    if (request.signal.reason !== CLOUD_SWITCH) { if (paired) throw error; return direct; }
+    try {
+      const url = await attachment_url(file, { via_cloud: true, download: true });
+      notify("info", t('“{name}”下载较慢，已通过云盘下载', { name: file.file_name }));
+      return url;
+    } catch (failure) {
+      if (paired) return relay_file_url(path, { urgent: true, size });
+      return direct;
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function download_attachment_link(file, relay_path, direct_path) {
+  const anchor = document.createElement("a");
+  anchor.href = relay_path ? await timed_attachment_download(file, relay_path) : direct_path;
+  anchor.download = file.file_name || "";
+  anchor.click();
+}
+
+/** Download through the temporary cloud route when applicable, with the original route as fallback. */
 function download_relay_file(event) {
   const link = event.target.closest?.("a[data-relay-href]");
   if (!link) return;
   event.preventDefault();
   event.stopPropagation();
-  run_action(async () => {
-    const anchor = document.createElement("a");
-    anchor.href = await requested_attachment_url(attachment_link_file(link), link.dataset.relayHref, true);
-    anchor.download = link.dataset.fileName || "";
-    anchor.click();
-  });
+  run_action(() => download_attachment_link(attachment_link_file(link), link.dataset.relayHref));
 }
 
 /** The website of the rooms shown: the computer's own local website while its rooms are shown, otherwise this one. */
@@ -7609,7 +7917,7 @@ async function show_computer_rooms(remote) {
   preloaded_room_models.clear();
   state.launch.room_models = null;
   message_histories.clear();
-  earlier_read = null;
+  reset_earlier_reads();
   reset_background_reads();
   state.remote_online = null;
   state.rooms = [];
@@ -7849,6 +8157,9 @@ async function load_launch_settings({ relay_known = () => {} } = {}) {
       .catch(error => notify("error", error.message));
     // Software this computer can run only without its sandbox starts every new card at the one level it offers.
     state.launch.full_access_only = settings.full_access_only || [];
+    state.launch.os_platform = settings.os_platform || "";
+    // The user's own 主持策略, offered as chips after the built-in ones; a save on its way keeps the list it showed.
+    if (!state.host_strategy_presets_pending) state.launch.host_strategies = Array.isArray(settings.host_strategies) ? settings.host_strategies : [];
     for (const profile of Object.values(settings.participants || {})) if (full_only_hint(profile.adapter)) profile.project_access = "full";
     // Keep the saved machine defaults so every new form can start from them again.
     state.launch.saved_profiles = JSON.parse(JSON.stringify(settings.participants || {}));
@@ -8495,7 +8806,7 @@ async function read_media_parts(first, input, on_progress) {
  * it, sandboxed (the local website's page ticket); null where the page is not this computer's own (another device, a
  * connected website), which reads the page through `read_room_page` instead (user 2026-11-26, #12397).
  */
-async function local_page_url(room_id, path, root = 0, inject = "") {
+async function local_page_info(room_id, path, root = 0, inject = "") {
   if (!opened_on_this_computer() || SHARE || state.entry_account || state.launch.projects_restricted || local_connection || relay_machine) return null;
   let answer;
   try {
@@ -8506,18 +8817,24 @@ async function local_page_url(room_id, path, root = 0, inject = "") {
     throw error;
   }
   // The computer's website names the page on its own origin (a *.localhost host), so it is opened as given.
-  return /^http:\/\/p[0-9a-f]{16}\.localhost:\d+\/api\/local\/page\//.test(answer.url || "") ? answer.url : null;
+  return /^http:\/\/p[0-9a-f]{16}\.localhost:\d+\/api\/local\/page\//.test(answer.url || "")
+    ? { url: answer.url, html_kind: answer.html_kind } : null;
+}
+
+/** Old callers opening a tab only need the address. */
+async function local_page_url(room_id, path, root = 0, inject = "") {
+  return (await local_page_info(room_id, path, root, inject))?.url ?? null;
 }
 
 /**
- * Read one HTML file of the room's project with the files it refers to inlined by the computer, in parts when it comes
- * through the relay; `{ text, missing, skipped, modified_at }`.
+ * Read an HTML entry as written through the relay, or get a marker that its resources require local preview.
  */
 async function read_room_page(room_id, path, root = 0) {
   const parts = [];
   let offset = 0, answer, version = "";
   do {
-    answer = await local_launch_request("room-page", { room_id, path, root, offset, token: localStorage.getItem(`discuss-access:${room_id}`) });
+    answer = await local_launch_request("room-page", { room_id, path, root, offset, ...(offset > 0 && version ? { version } : {}), token: localStorage.getItem(`discuss-access:${room_id}`) });
+    if (answer.multi_file === true) return { multi_file: true, html_kind: "multi", text: null, modified_at: answer.modified_at };
     if (version && answer.version !== version) throw new Error(t('页面在读取时发生了变化，请重试'));
     version = answer.version;
     const bytes = base64_to_bytes(answer.data || "");
@@ -9038,6 +9355,88 @@ function update_room_models(room_id, fields) {
   if (state.launch.room_models?.room_id !== room_id) return;
   Object.assign(state.launch.room_models, fields);
   publish_view();
+}
+
+// Personal strategy saves go out one after another, so a slower earlier save cannot overwrite a later list.
+let host_strategy_presets_chain = Promise.resolve();
+
+/** The new room's 主持策略 text; a choice for this room only, so it marks the form edited instead of being remembered. */
+function write_create_host_strategy(text) {
+  state.create_host_strategy = String(text ?? "");
+  create_form_edited = true;
+  publish_view();
+}
+
+/**
+ * Save this room's 主持策略 text ("" goes back to the global prompt); only the owner may. Shows at once. Saves of one room
+ * go out one after another, so over a slow relay a later choice is never overtaken by an earlier one; the room takes each
+ * answer in turn, and only the latest save decides what the row shows meanwhile and goes back with its reason on a refusal.
+ * Resolves to false when it was not saved.
+ */
+async function set_room_host_strategy(text) {
+  const room_id = state.room?.id;
+  if (!room_id) return false;
+  const write = { value: String(text ?? "").trim() };
+  state.host_strategy_writes.set(room_id, write);
+  publish_view();
+  const queue = state.host_strategy_chains;
+  const send = (queue.get(room_id) || Promise.resolve())
+    .then(() => request_json(`/api/rooms/${encodeURIComponent(room_id)}/host-strategy`, { host_strategy: write.value }));
+  queue.set(room_id, send.catch(() => {}));
+  try {
+    const result = await send;
+    if (state.room?.id === room_id) state.room.host_strategy = typeof result?.host_strategy === "string" ? result.host_strategy : write.value;
+    return true;
+  } catch (error) {
+    // An earlier refusal must not undo a newer choice that is still on its way.
+    if (state.host_strategy_writes.get(room_id) === write) notify("error", t('主持策略未保存：{value1}', { value1: error.message }));
+    return false;
+  } finally {
+    if (state.host_strategy_writes.get(room_id) === write) {
+      state.host_strategy_writes.delete(room_id);
+      queue.delete(room_id);
+    }
+    publish_view();
+  }
+}
+
+/** Save the whole personal list after `previous`, in order; a refusal puts back the list it replaced, unless a later save already changed it. */
+function write_host_strategy_presets(next, previous) {
+  state.launch.host_strategies = next;
+  state.host_strategy_presets_pending++;
+  publish_view();
+  const run = host_strategy_presets_chain.then(() => local_launch_request("settings", { host_strategies: next }));
+  host_strategy_presets_chain = run.catch(() => {});
+  return run.then(result => {
+    if (Array.isArray(result?.host_strategies) && state.launch.host_strategies === next) state.launch.host_strategies = result.host_strategies;
+    return true;
+  }, error => {
+    if (state.launch.host_strategies === next) state.launch.host_strategies = previous;
+    notify("error", t('个人策略未保存：{value1}', { value1: error.message }));
+    return false;
+  }).finally(() => {
+    state.host_strategy_presets_pending--;
+    publish_view();
+  });
+}
+
+/** Keep `text` as a personal strategy called `name`; the same name, in any letter case, overwrites it in place (as the computer compares). */
+function save_host_strategy_preset(name, text) {
+  const label = String(name ?? "").trim(), body = String(text ?? "").trim(), key = label.toLowerCase();
+  if (!label || !body) return Promise.resolve(false);
+  const previous = state.launch.host_strategies || [];
+  const next = previous.some(item => item.name.trim().toLowerCase() === key)
+    ? previous.map(item => item.name.trim().toLowerCase() === key ? { name: label, text: body } : item)
+    : [...previous, { name: label, text: body }];
+  return write_host_strategy_presets(next, previous);
+}
+
+/** Drop one personal strategy; rooms using its text keep their copy. */
+function delete_host_strategy_preset(name) {
+  const previous = state.launch.host_strategies || [];
+  const key = String(name ?? "").trim().toLowerCase();
+  if (!previous.some(item => item.name.trim().toLowerCase() === key)) return Promise.resolve(false);
+  return write_host_strategy_presets(previous.filter(item => item.name.trim().toLowerCase() !== key), previous);
 }
 
 /** What the new room's host may do by itself: the ticked items as `{ items, room_limit }`, or true / false for all the single switch covered. */
@@ -9811,7 +10210,7 @@ async function retract_latest() {
     if (state.room?.id !== room_id) return;
   }
   const latest = () => state.messages.findLast(item => item.author === "用户" && !item.relay_room && !item.withdrawn);
-  while (!latest() && await load_earlier_messages()) {
+  while (!latest() && await load_earlier_messages({ bulk: true })) {
     if (state.room?.id !== room_id) return;
   }
   if (state.room?.id !== room_id) return;
@@ -10791,7 +11190,9 @@ function view_snapshot() {
       days: share_draft.days || SHARE_DEFAULT_DAYS, linked: Boolean(share_draft.linked || share_link(share_draft.room_id)), link: share_draft.link || null, cover_images: share_draft.cover_images || [], sites: share_draft.sites || [], card_defaults: share_draft.card_defaults || null, upload: share_draft.upload ? { ...share_draft.upload } : null } : null,
     share_links: SHARE ? {} : share_links(), share_days: SHARE_DAYS,
     tab: state.tab, snapshot_id: state.snapshot_id, context_dirty: state.context_dirty,
-    theme: document.documentElement.dataset.theme, fields, experts, launch, active_room_template_id: launch.room_templates.some(item => item.id === active_room_template_id) ? active_room_template_id : "", named_followup: state.named_followup, create_discussion: state.create_discussion, create_goal: state.create_goal, create_chain_rounds: state.create_chain_rounds, create_host_workflows: state.create_host_workflows, create_host_permissions: state.create_host_permissions, create_api_max_requests: state.create_api_max_requests, create_auto_destroy: state.create_auto_destroy || 0, create_relay_rounds: state.create_relay_rounds ?? 0, create_image_generation: state.create_image_generation };
+    theme: document.documentElement.dataset.theme, fields, experts, launch, active_room_template_id: launch.room_templates.some(item => item.id === active_room_template_id) ? active_room_template_id : "", named_followup: state.named_followup, create_discussion: state.create_discussion, create_goal: state.create_goal, create_chain_rounds: state.create_chain_rounds, create_host_workflows: state.create_host_workflows, create_host_permissions: state.create_host_permissions, create_api_max_requests: state.create_api_max_requests, create_auto_destroy: state.create_auto_destroy || 0, create_relay_rounds: state.create_relay_rounds ?? 0, create_image_generation: state.create_image_generation,
+    create_host_strategy: state.create_host_strategy || "", host_strategies: state.launch.host_strategies || [],
+    host_strategy_pending: Object.fromEntries([...(state.host_strategy_writes || [])].map(([room_id, write]) => [room_id, write.value])) };
 }
 
 /** Update a shared draft using the same input events as the original controls; `publish: false` leaves the views to keep their own copy. */
@@ -10860,7 +11261,7 @@ async function filter_view({ query = state.query, options = state.query_options,
     && JSON.stringify(query.trim() && options ? { case: Boolean(options.case), word: Boolean(options.word), regex: Boolean(options.regex) } : null) === JSON.stringify(state.query_options);
   if (mention !== state.mention_only || host !== state.host_only
       || JSON.stringify(authors) !== JSON.stringify(state.authors)
-      || JSON.stringify(kinds) !== JSON.stringify(state.card_kinds)) earlier_read = null;
+      || JSON.stringify(kinds) !== JSON.stringify(state.card_kinds)) reset_earlier_reads();
   set_message_query(query.trim(), options);
   state.mention_only = mention;
   state.host_only = host;
@@ -11933,15 +12334,19 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,
   attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
   save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_relay_fallback, can_cloud_load_attachment, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
+  cloud_load_hint_ms: CLOUD_LOAD_HINT_MS,
+  attachment_preview_download_url,
+  can_cloud_open_attachment, open_attachment_url, attachment_url_is_external,
   write_expert: write_view_expert, add_instance: add_view_instance, add_preset: add_preset_instance, platform_of, execute: execute_view_action, theme: change_view_theme,
   reload_workflows, save_card_preset, import_expert, workflow_preset, write_create_host_workflows, write_create_api_max_requests, write_create_auto_destroy, write_create_image_generation, set_room_api_max_requests, set_room_image_generation, set_room_scheduler, set_room_extra_directories, set_room_project_directory,
+  write_create_host_strategy, set_room_host_strategy, save_host_strategy_preset, delete_host_strategy_preset,
   admin: { register: register_admin, login: login_admin, logout: logout_admin,
     update_profile: update_admin_profile, avatar_from_file: admin_avatar_from_file, validate: validate_admin_form,
     sessions: admin_sessions, revoke: revoke_admin_sessions, change_password: change_admin_password },
   device: { recent_timings: () => recent_relay_times.slice(), request: device_request, pair: pair_this_device, take_scanned: take_scanned_pairing, invite: invite_device, renew: renew_this_device, forget: forget_pairing,
     label: device_label, prompt_confirm: () => state.device.prompt?.run(), prompt_cancel: () => state.device.prompt?.cancel() },
   request: request_json, rewind_plan, load_earlier_messages, load_messages_until, can_retract_message, identities: IDENTITIES, platform_identity: name => PLATFORM_IDENTITIES[name], display_name, mention_handles, mentioned_members, render_room_markdown, sources: SOURCE_LABELS,
-  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, service_tier_label, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_url, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
+  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, service_tier_label, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_info, local_page_url, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
   turn_label, turn_guidance, round_groups, limit_rounds, progress_speaker, brief_meta, max_message_length: MAX_MESSAGE_LENGTH, provenance: message_provenance, format_time,
   rooms_read_seq: () => state.rooms_read_seq || 0 };
 

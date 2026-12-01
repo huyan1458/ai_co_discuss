@@ -266,7 +266,7 @@ export function write_fake_ai(dir, plan, { name = 'fake-ai' } = {}) {
 import { appendFileSync } from 'node:fs';
 const plan = ${JSON.stringify(plan)};
 const fill = value => value.replace(/\\{([A-Z0-9_]+)\\}/g, (_, key) => process.env[key] ?? '');
-appendFileSync(${JSON.stringify(log)}, JSON.stringify({ started: true, argv: process.argv.slice(2), lockdown: process.env.CODISCUSS_TOOL_LOCKDOWN ?? null }) + '\\n');
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ started: true, argv: process.argv.slice(2), bound_task: Boolean(process.env.DISCUSS_ACCESS_FILE) }) + '\\n');
 let failed = 0;
 for (const step of plan) {
   const args = step.map(fill);
