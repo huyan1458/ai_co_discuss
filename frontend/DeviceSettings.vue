@@ -50,6 +50,7 @@ function normalize_device_snapshot(result, at = Date.now()) {
 </script>
 
 <script setup>
+import { format_datetime } from "./timezone.js";
 /** Paired devices: pair this browser with a code from a trusted screen, add another device by QR code, create or renew this
  * device's passkey, and revoke devices or their remote write grants. The paired computer decides; this only asks it. */
 import { computed, inject, onUnmounted, ref, watch } from "vue";
@@ -57,7 +58,7 @@ import { renderSVG } from "uqr";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import { cache_scope, create_latest_guard } from "./latest-guard.js";
 import { use_qr_camera } from "./qr-scan.js";
-import { locale, t } from './i18n.js';
+import { t } from './i18n.js';
 
 const { view, bridge } = inject("discussion");
 const source = computed(() => cache_scope(view.value));
@@ -250,7 +251,7 @@ const device_audit = (id) => shown_audit.value.filter((entry) => entry.device ==
 const revoked_audit = computed(() => shown_audit.value.filter((entry) => !devices.value?.some((item) => item.id === entry.device)));
 const toggle_audit = (key) => { audit_open.value = audit_open.value === key ? "" : key; };
 const room_title = (room_id) => view.value.rooms?.find((room) => room.id === room_id)?.title || room_id;
-const date = (time) => new Date(time).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const date = (time) => format_datetime(time, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 </script>
 
 <template>

@@ -84,6 +84,7 @@ html { scrollbar-gutter: stable; }
 a.panel-link:hover { text-decoration: underline; }
 .panel-sub { overflow: hidden; color: var(--panel-faint); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
 .panel-side { display: flex; flex-shrink: 0; align-items: center; gap: 6px; }
+.panel-side-timezone { min-width: 0; max-width: 52%; }
 
 .panel-tag { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border-radius: 8px; font-size: 12px; font-weight: 500; }
 .panel-tag > [class*="icon"] { width: 13px; height: 13px; }

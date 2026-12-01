@@ -1,9 +1,10 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 /**
  * Published websites under an answer, with their address, state and actions.
  */
 import { computed, inject, onMounted, ref } from "vue";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 import { load_room_sites, open_deploy, renew_items, site_command, sites_state } from "./sites.js";
 
 const props = defineProps({
@@ -19,7 +20,7 @@ const busy = ref("");
 const copied = ref("");
 
 const size_label = (bytes) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
-const expiry_text = (site) => new Date(site.expires_at).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+const expiry_text = (site) => format_datetime(site.expires_at, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 const status_text = (site) => ({ active: t("已上线"), expired: t("已过期"), revoked: t("已撤销"), taken_down: t("已被运营方下架") }[site.status] || site.status);
 // A site lives seven days from its last deploy or renewal: how much is left, for the bar along the card's foot.
 const LIFETIME_MS = 7 * 864e5;

@@ -19,6 +19,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { marked, prompt_text, remove_session_files, shell_written_paths, tree_killable } from './common.mjs';
 import { WRITE_TOOLS } from './api_files.mjs';
+import { turn_log_entries, turn_log_offset } from './cli.mjs';
 import { room_text } from '../room_text.mjs';
 import { adapter_profile, takes_images } from './profiles.mjs';
 
@@ -227,6 +228,31 @@ function on_records(stream, handle) {
   });
 }
 
+/** Extract only the assistant's text, not its reasoning or tool calls. */
+function assistant_text(message) {
+  return (message?.content || []).filter(part => part?.type === 'text').map(part => part.text || '').join('').trim();
+}
+
+/** Recover a settled Pi turn without reopening the session or repeating its tools. */
+export function recover_turn(record) {
+  const unknown = { status: 'unknown', exact: false };
+  const entries = turn_log_entries(record, 'pi_process');
+  // RPC command acknowledgements may arrive after the last agent event.
+  const lifecycle = entries.filter(event => event.type !== 'response' && event.type !== 'codiscuss.pi_failure');
+  const endings = lifecycle.filter(event => event.type === 'agent_settled');
+  if (endings.length > 1 || (endings.length && lifecycle.at(-1) !== endings[0])) return unknown;
+  const settled = endings[0];
+  const last = entries.findLast(event => event.type === 'message_end' && event.message?.role === 'assistant')?.message;
+  const outcomes = entries.filter(event => event.type === 'tool_execution_end').map(event => event.result?.details?.codiscuss);
+  if (entries.some(event => event.type === 'codiscuss.pi_failure'
+    || (event.type === 'response' && event.success === false)
+    || (event.type === 'compaction_end' && event.errorMessage)) || outcomes.some(outcome => outcome?.fatal)) return { status: 'failed', exact: true };
+  if (settled?.aborted !== false || last?.stopReason === 'aborted') return unknown;
+  if (last?.stopReason === 'error') return { status: 'failed', exact: true };
+  const text = outcomes.some(outcome => outcome?.terminal) || last?.stopReason === 'toolUse' ? '' : assistant_text(last);
+  return { status: 'completed', exact: true, text };
+}
+
 /**
  * Start one execution in Pi and follow it until the answer is saved, the process ends or the owner stops it.
  *
@@ -243,6 +269,7 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
   const found = session_file(dirs.sessions, binding.session_id);
   const existing = found && session_fits(found) ? found : '';
   const session_id = existing ? binding.session_id : randomUUID();
+  if (binding.session_id && !existing) task.on_binding?.('');
   // The member loses what that session held, so its card says why rather than leaving it to look forgetful.
   if (found && !existing) task.on_note?.(room_text('旧会话与当前运行方式不兼容，已改用新会话'));
   const resources = [...skill_directories.flatMap(path => ['--skill', path]), ...(system_file ? ['--append-system-prompt', system_file] : [])];
@@ -251,12 +278,13 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
     '--provider', PI_PROVIDER, '--model', profile.model, ...(pi_thinking(profile) ? ['--thinking', pi_thinking(profile)] : [])];
   // Pi tells the model its working directory, so it is the project root our file tools resolve relative paths against;
   // without a project, Pi's own directory. Never the room's: Windows cannot remove a running process's directory.
+  const log_path = resolve(task.directory, `api-${task.id}.log`);
+  const offset = task.on_recovery ? turn_log_offset(log_path) : 0;
   const child = tree_killable(spawn_process(process.execPath, args, { cwd: project_root || dirs.agent, windowsHide: true, shell: false,
     stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PI_CODING_AGENT_DIR: dirs.agent, PI_SKIP_VERSION_CHECK: '1',
       PI_TELEMETRY: '0', PI_OFFLINE: '1', CODISCUSS_PI_CONTEXT: context_file, CODISCUSS_PI_KEY: key,
       // The room credential, as a CLI member gets it: its codiscuss commands take it from here.
       ...(task.access_path ? { DISCUSS_ACCESS_FILE: task.access_path } : {}) } }));
-  const log_path = resolve(task.directory, `api-${task.id}.log`);
   const redact = text => (key ? String(text).replaceAll(key, '[已隐藏]') : String(text));
   // An upstream error can echo the key back and the log is shown to the owner, so it never holds the key. A room
   // deleted while Pi still writes takes its directory along; that output is dropped.
@@ -273,6 +301,17 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
   };
   // `details` is the adapter's classification of the failure (`failure_class`, ...), passed to `on_failure` with it.
   const fail = (reason, details = {}) => { if (!state.failure) { state.failure = reason; state.failure_details = details; } };
+  // Record local limits that Pi's events cannot explain. A bare process exit is not proof the turn failed.
+  const fail_limit = (reason, details) => {
+    fail(reason, details);
+    log(`${JSON.stringify({ type: 'codiscuss.pi_failure' })}\n`);
+  };
+  let bound = false;
+  const bind = () => {
+    bound = true;
+    task.on_binding?.(session_id);
+    task.on_recovery?.({ kind: 'pi_process', session_id, log_path, offset });
+  };
   handle.kill = () => {
     state.stopped = true;
     send({ type: 'abort' });
@@ -289,7 +328,7 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
     if (deadline || now - last_progress >= IDLE_MINUTES * MINUTE_MS) {
       clearInterval(heartbeat);
       if (!state.terminal) task.on_diagnostic?.({ timeout_kind: deadline ? 'total' : 'idle' });
-      if (!state.terminal) fail(deadline ? room_text('API 执行达到 {minutes} 分钟上限，已停止', { minutes: EXECUTION_MINUTES })
+      if (!state.terminal) fail_limit(deadline ? room_text('API 执行达到 {minutes} 分钟上限，已停止', { minutes: EXECUTION_MINUTES })
         : room_text('API 执行连续 {minutes} 分钟没有模型或工具进展，已停止', { minutes: IDLE_MINUTES }),
       { failure_class: 'execution_timeout', retryable: false });
       send({ type: 'abort' });
@@ -304,6 +343,8 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
     const event = json(line);
     if (!event) return;
     if (PROGRESS_EVENTS.has(event.type)) {
+      // A session header and an RPC acknowledgement do not prove that the prompt started a turn.
+      if (!bound && session_file(dirs.sessions, session_id)) bind();
       last_progress = Date.now();
       task.on_diagnostic?.({ last_activity_at: last_progress });
     }
@@ -319,7 +360,7 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
     else if (event.type === 'turn_start') {
       state.turns += 1;
       if (max_requests && state.turns > max_requests) {
-        fail(`API 执行超过 ${max_requests} 次模型请求，已停止并保留原文；可在「成员与设置 → 协作设置」调高上限`);
+        fail_limit(`API 执行超过 ${max_requests} 次模型请求，已停止并保留原文；可在「成员与设置 → 协作设置」调高上限`);
         send({ type: 'abort' });
       } else task.on_activity?.('thinking');
     } else if (event.type === 'tool_execution_start') {
@@ -346,7 +387,7 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
         if (written.length) task.on_edits?.(written);
       }
     } else if (event.type === 'message_end' && event.message?.role === 'assistant') {
-      const text = (event.message.content || []).filter(part => part?.type === 'text').map(part => part.text || '').join('').trim();
+      const text = assistant_text(event.message);
       if (text) task.on_note?.(text);
       state.last_error = event.message.stopReason === 'error' ? String(event.message.errorMessage || '模型请求失败') : '';
     } else if (event.type === 'compaction_end' && event.errorMessage && !state.compaction_error) {
@@ -368,7 +409,7 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
   child.stderr.setEncoding('utf8');
   child.stderr.on('data', chunk => {
     state.diagnostic = (state.diagnostic + chunk).slice(-DIAGNOSTIC_CHARS);
-    log(chunk);
+    log(task.on_recovery ? `${JSON.stringify({ type: 'codiscuss.stderr', text: chunk })}\n` : chunk);
   });
   child.stdin.on('error', () => { /* The process has gone; its close reports why. */ });
   child.once('error', error => fail(`无法启动 Pi：${error.message}`));
@@ -380,7 +421,7 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
     handle.emit('close', 0);
     task.on_exit?.();
   });
-  task.on_binding?.(session_id);
+  if (existing) bind();
   task.on_process?.(handle);
   send({ type: 'prompt', message: prompt, ...(images.length ? { images } : {}) });
   const steer = text => {
@@ -388,5 +429,5 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
     send({ type: 'steer', message: text });
     return true;
   };
-  return { status: 'accepted', session_id, capabilities: API_CALL, steer };
+  return { status: 'accepted', session_id: existing ? session_id : '', capabilities: API_CALL, steer };
 }

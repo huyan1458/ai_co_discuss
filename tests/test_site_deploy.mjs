@@ -2,16 +2,19 @@
 // launch configuration has the real shape (`cwd`, `participants` keyed by member name). The site service and the room
 // website are stand-ins, so the official service code (codiscuss_site) is not needed here.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { drafts_root } from "../runner/account_space.mjs";
+import { account_roots, room_site_preview } from "../runner/discussion_launch.mjs";
+import { seal_compressed } from "../runner/relay_channel.mjs";
 import { relayed_command } from "../runner/remote_launch.mjs";
 import { PAGE_FILE_MAX_BYTES, project_html_kind, read_project_page } from "../runner/project_files.mjs";
-import { site_cli, site_command } from "../runner/site_deploy.mjs";
+import { site_cli, site_command, site_preview_manifest } from "../runner/site_deploy.mjs";
 import { t as runner_text } from "../runner/i18n.mjs";
 
 const ROOM = "room0001";
@@ -121,6 +124,105 @@ test("keeping a password uses versioned activation, rejects mixed old hosts befo
   protected_site = true;
   assert.equal((await publish()).password_protected, true);
   assert.equal(saved().length, 1);
+});
+
+test("preview manifests freeze a dedicated root and hide staged exclusions and sensitive paths", async t => {
+  const { base, home, project, config } = setup();
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const profile = JSON.parse(readFileSync(config, "utf8"));
+  const dir = join(project, "dist");
+  mkdirSync(join(dir, "scene"));
+  mkdirSync(join(dir, ".git"));
+  writeFileSync(join(dir, ".git", "config.json"), "{}");
+  writeFileSync(join(dir, ".env-local.json"), "{}");
+  writeFileSync(join(dir, "device.pem"), "private");
+  writeFileSync(join(dir, "scene", "index.html"), "<p>Second page</p>");
+  writeFileSync(join(dir, "index.html"), '<a href="/scene/index.html">Next</a>');
+  writeFileSync(join(project, "index.html"), '<script src="/dist/assets/app.js"></script>');
+  const bare = path => site_preview_manifest(home, { room_id: ROOM, path }, profile, project);
+  assert.throws(() => bare("index.html"), { code: "invalid_path" });
+  const first = bare("dist/index.html");
+  assert.equal(first.entry, "index.html");
+  assert.deepEqual(Object.keys(first.files).sort(), ["assets/app.js", "index.html", "scene/index.html"]);
+  writeFileSync(join(dir, "assets", "app.js"), "console.log(22);");
+  assert.notEqual(bare("dist/index.html").files["assets/app.js"].version, first.files["assets/app.js"].version);
+  const net = fake_network();
+  const manifests = [];
+  for (const exclusion of ["assets/app.js", "/assets\\app.js"]) {
+    const { stage_id } = await site_command(home, "site-stage", { room_id: ROOM, dir: "dist", exclude: [exclusion] },
+      { fetcher: net.fetcher, sites_origin: ORIGIN });
+    manifests.push(site_preview_manifest(home, { room_id: ROOM, stage_id }, profile, null).files);
+    assert.throws(() => site_preview_manifest(home, { room_id: "another", stage_id }, profile, null), { code: "auth" });
+  }
+  assert.deepEqual(manifests[0], manifests[1]);
+  assert.deepEqual(Object.keys(manifests[0]).sort(), ["index.html", "scene/index.html"]);
+  const named = await site_command(home, "site-stage", { room_id: ROOM, dir: join(project, "dist", "scene") },
+    { fetcher: net.fetcher, sites_origin: ORIGIN });
+  assert.equal(site_preview_manifest(home, { room_id: ROOM, stage_id: named.stage_id }, profile, null).entry, "index.html");
+});
+
+test("preview parts bind owner and version and fit the encrypted relay frame", async t => {
+  const { base, home, project, config } = setup();
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const owner = createServer((request, response) => {
+    response.writeHead(request.headers["x-discussion-token"] === "owner-token" && request.url === "/api/rooms/room0001/inbox" ? 200 : 403,
+      { "Content-Type": "application/json" }).end("{}");
+  });
+  await new Promise(resolve => owner.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => owner.close(resolve)));
+  const site = "http://127.0.0.1:" + owner.address().port;
+  const profile = JSON.parse(readFileSync(config, "utf8"));
+  writeFileSync(config, JSON.stringify({ ...profile, site }));
+  const data = randomBytes(600 * 1024);
+  const file = join(project, "dist", "assets", "video.mp4");
+  writeFileSync(file, data);
+  const read = (input, options = {}) => room_site_preview(home, { room_id: ROOM, token: "owner-token", site, ...input },
+    { trust: true, ...options });
+  const foreign_project = join(base, "other-room-project");
+  const foreign_draft = join(home + "-workspace", "other-room");
+  for (const dir of [foreign_project, foreign_draft]) {
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    writeFileSync(join(dir, "dist", "index.html"), "<p>Sample deliverable</p>");
+  }
+  const foreign_config = join(base, "other-room.json");
+  writeFileSync(foreign_config, JSON.stringify({ ...profile, site, room: "room0002", token: "other-owner",
+    cwd: foreign_project, draft_directory: foreign_draft, extra_directories: [] }));
+  writeFileSync(join(home, "rooms.json"), JSON.stringify({ configs: [config, foreign_config] }));
+  writeFileSync(join(home, "launch-projects.json"), JSON.stringify({ projects: [{ path: project }, { path: foreign_project }] }));
+  const roots = account_roots(home);
+  for (const foreign of [foreign_project, foreign_draft]) {
+    const root = roots.find(item => item.path === foreign).id;
+    for (const manifest_only of [false, true]) {
+      await assert.rejects(read({ preview_op: "open", root, path: "dist/index.html" }, { manifest_only }),
+        { code: "auth", http_status: 403, message: runner_text("预览文件不在授权目录内") });
+    }
+  }
+  const own_account_root = roots.find(item => item.path === project).id;
+  assert.equal((await read({ preview_op: "open", root: own_account_root, path: "dist/index.html" })).entry, "index.html");
+  assert.equal((await read({ preview_op: "open", root: 1, path: "dist/index.html" })).entry, "index.html");
+  const net = fake_network();
+  const staged = await site_command(home, "site-stage", { room_id: ROOM, dir: "dist", exclude: ["/assets\\app.js"], site, preview: true },
+    { fetcher: net.fetcher, sites_origin: ORIGIN });
+  const scoped = await read({ preview_op: "open", stage_id: staged.stage_id });
+  const excluded = { preview_id: scoped.preview_id, preview_path: "assets/app.js" };
+  assert.equal((await read({ ...excluded, preview_op: "stat" })).status, 404);
+  assert.equal((await read({ ...excluded, preview_op: "read", version: "v1", offset: 0, length: 1 })).status, 404);
+  const { preview_id, part_bytes } = await read({ preview_op: "open", path: "dist/index.html" });
+  const resource = { preview_id, preview_path: "assets/video.mp4" };
+  const stat = await read({ ...resource, preview_op: "stat" });
+  assert.equal(stat.bytes, data.length);
+  assert.equal((await read({ ...resource, preview_op: "stat", preview_path: "../launch.json" })).status, 404);
+  const request = { ...resource, preview_op: "read", offset: 17, length: part_bytes, version: stat.version };
+  const part = await read(request);
+  assert.deepEqual(Buffer.from(part.data, "base64"), data.subarray(17, 17 + part_bytes));
+  const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+  const envelope = await seal_compressed(key, { status: 200, body: part }, "preview-test");
+  assert.ok(Buffer.byteLength(JSON.stringify({ type: "response", id: "preview-test", envelope })) < 1024 * 1024 - 1024);
+  assert.equal((await read({ ...request, length: part_bytes + 1 })).status, 416);
+  assert.equal((await read({ ...request, version: "old" })).status, 409);
+  await assert.rejects(read({ ...request, token: "not-owner" }));
+  writeFileSync(file, Buffer.from("changed"));
+  assert.equal((await read(request)).status, 409);
 });
 
 test("rechecking a published stage reads current files and does not create a room draft", async t => {
@@ -245,11 +347,11 @@ test("the deploy dialog's preview stage leaves no waiting card in the room until
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test("HTML classification counts local resources but not links, fragments, comments or external URLs", t => {
+test("HTML classification counts local subpages and resources but not other links, fragments or external URLs", t => {
   const { base, project } = setup();
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const page = join(project, "classify.htm");
-  writeFileSync(page, '<a href="other.html">link</a><a href="#top">top</a><!-- <img src="missing.png"> -->'
+  writeFileSync(page, '<a href="https://example.test/other.html">link</a><a href="notes.pdf">PDF</a><a href="#top">top</a><!-- <img src="missing.png"> -->'
     + '<img src="data:image/png;base64,x" srcset="data:image/png;base64,x 1x, https://example.test/img.png 2x">'
     + '<script src="https://example.test/main.js"></script>'
     + '<script type="module">/* import("./comment.js") */ const text = "import(\\\'./example.js\\\')";</script>'
@@ -263,6 +365,7 @@ test("HTML classification counts local resources but not links, fragments, comme
   }
   for (const element of ['<link rel="stylesheet" href="./site.css">', '<script src="/js/app.js"></script>',
     '<img src="images/photo.png">', '<iframe src="other.html"></iframe>',
+    '<a href="scene/index.html">Next</a>', '<a href="/scene/index.html?lang=en#intro">Next</a>',
     '<style>@font-face {src: url(./font.woff2)}</style>', '<style>@import "site.css";</style>',
     '<div style="background: url(./tile.png)"></div>',
     '<script type="module">import { run } from "./first.js";</script>',

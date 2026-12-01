@@ -101,20 +101,21 @@ test("offline notices name the computer when known and read as a whole sentence 
 const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8").replace(/\r\n/g, "\n").replace(/\nrestore_theme\(\);[\s\S]*$/, "");
 const discussion_source = readFileSync(new URL("../frontend/ChannelDiscussion.vue", import.meta.url), "utf8");
 
-test("project HTML preview uses a local ticket, serves remote single files, and only shows multi-file source", async () => {
-  const calls = [], url = "http://p0123456789abcdef.localhost:8765/api/local/page/ticket/index.html";
+test("project HTML preview uses local tickets and probes remote multi-file previews", async () => {
+  const calls = [], url = "http://p0123456789abcdef.localhost:8765/__codiscuss_start/ticket";
+  const view_url = new URL("/index.html", url).href, tree_url = "https://p-abcdefghijklmnop.preview.test/__codiscuss_shell";
   const html = "<p>preview</p>";
   const state = { admin: { local: true }, launch: {}, entry_account: "", remote_rooms: false };
   const location = { hostname: "127.0.0.1" };
   const context = vm.createContext({
-    state, location, SHARE: false, local_connection: null, relay_machine: null, TextDecoder,
+    state, location, SHARE: false, local_connection: null, relay_machine: null, TextDecoder, URL,
     localStorage: { getItem: () => null },
     base64_to_bytes: data => Buffer.from(data, "base64"),
     async local_launch_request(action, payload) {
-      calls.push(action);
-      if (payload.page) {
+      calls.push(payload.preview_op === "start-local" ? "start-local" : action);
+      if (payload.preview_op === "start-local") {
         if (context.refuse) throw Object.assign(new Error("not direct"), { status: 403 });
-        return { url, html_kind: context.ticket_kind };
+        return { url, view_url, html_kind: context.ticket_kind };
       }
       if (context.fail_page) throw new Error("read failed");
       if (context.multi_file) return { multi_file: true, total: 0, data: "" };
@@ -129,13 +130,17 @@ test("project HTML preview uses a local ticket, serves remote single files, and 
   });
   const component = name => readFileSync(new URL(`../frontend/${name}.vue`, import.meta.url), "utf8").replace(/\r\n/g, "\n");
   for (const [script, name] of [[source, "opened_on_this_computer"], [source, "local_page_info"], [source, "local_page_url"], [source, "read_room_page"],
-    [component("FilePreview"), "load_page"], [component("AnswerFiles"), "remote_multi_file"], [component("AnswerFiles"), "open_tab"]]) {
+    [component("FilePreview"), "load_page"], [component("FilePreview"), "mount_tree_preview"], [component("AnswerFiles"), "open_tab"]]) {
     const start = script.indexOf(`function ${name}(`);
     const declaration = script.slice(start - 6, start) === "async " ? start - 6 : start;
     vm.runInContext(script.slice(declaration, script.indexOf("\n}", start) + 2), context);
   }
   context.bridge = { local_page_info: context.local_page_info, local_page_url: context.local_page_url, read_room_page: context.read_room_page,
-    opened_on_this_computer: context.opened_on_this_computer };
+    opened_on_this_computer: context.opened_on_this_computer,
+    open_project_preview: async () => ({ url: tree_url, expires_at: Date.now() + 10000 }) };
+  let unbound = 0;
+  context.bind_tree_preview = (_session, _target, events) => { context.preview_events = events; return () => { unbound++; }; };
+  context.multi_page_notice = () => "preview unavailable";
   async function preview_html(expected_calls, metadata) {
     calls.length = 0;
     const item = { room_id: "room", path: "index.html", request: 1, metadata };
@@ -146,7 +151,7 @@ test("project HTML preview uses a local ticket, serves remote single files, and 
   }
   for (const hostname of ["127.0.0.1", "localhost"]) {
     location.hostname = hostname;
-    assert.equal((await preview_html(["room-media"])).url, url);
+    assert.equal((await preview_html(["start-local"])).url, url);
   }
   for (const [object, field, value] of [[location, "hostname", "vega.example"], [state, "entry_account", "alice"],
     [state.launch, "projects_restricted", true], [state, "remote_rooms", true], [context, "SHARE", true],
@@ -158,15 +163,15 @@ test("project HTML preview uses a local ticket, serves remote single files, and 
     object[field] = original;
   }
   context.refuse = true;
-  assert.equal((await preview_html(["room-media", "room-page"])).text, html);
+  assert.equal((await preview_html(["start-local", "room-page"])).text, html);
 
   const metadata = { html_kind: "multi", stage: { file_count: 542, bytes: 48_129_638 } };
   context.refuse = false;
-  assert.equal((await preview_html(["room-media"], metadata)).url, url);
+  assert.equal((await preview_html(["start-local"], metadata)).url, url);
   const local_pages = [];
   for (const kind of ["multi", "single", undefined]) {
     context.ticket_kind = kind;
-    const page = await preview_html(["room-media"]);
+    const page = await preview_html(["start-local"]);
     assert.equal(page.url, url);
     assert.equal(page.html_kind, kind);
     assert.equal(await context.local_page_url("room", "index.html"), url, "new tab callers still receive a string");
@@ -174,11 +179,39 @@ test("project HTML preview uses a local ticket, serves remote single files, and 
   }
   location.hostname = "vega.example";
   const small = { html_kind: "multi", stage: { file_count: 2, bytes: 500 } };
-  for (const file of [metadata, small, { html_kind: "multi" }]) assert.equal((await preview_html([], file)).multi_file, true);
+  for (const file of [metadata, small, { html_kind: "multi" }]) {
+    const page = await preview_html([], file);
+    assert.equal(page.url, tree_url);
+    assert.equal(page.frame_ready, false);
+    const item = { page };
+    const clean = context.mount_tree_preview(item, { contentWindow: {} });
+    context.preview_events.ready();
+    assert.equal(page.frame_ready, true);
+    clean();
+    assert.equal(page.frame_ready, false);
+    const remounted = context.mount_tree_preview(item, { contentWindow: {} });
+    assert.equal(page.frame_ready, false);
+    remounted();
+    page.session.expires_at = 0;
+    assert.equal(context.mount_tree_preview(item, { contentWindow: {} }), undefined);
+    assert.equal(item.page.url, undefined);
+    assert.equal(item.page_error, "preview unavailable");
+  }
+  assert.equal(unbound, 6);
+  const opening = Promise.withResolvers();
+  const open_tree = context.bridge.open_project_preview;
+  context.bridge.open_project_preview = () => opening.promise;
+  const in_flight = { room_id: "room", path: "index.html", request: 1, metadata };
+  const pending = context.load_page(in_flight, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(in_flight.page.tree_opening, true);
+  assert.equal(in_flight.page_error, "");
+  opening.resolve(await open_tree());
+  await pending;
+  context.bridge.open_project_preview = open_tree;
   context.multi_file = true;
-  const marked = await preview_html(["room-page"]);
-  assert.equal(marked.multi_file, true);
-  assert.equal(marked.text, null);
+  assert.equal((await preview_html(["room-page"])).url, tree_url);
+  const marked = { multi_file: true, html_kind: "multi", text: null };
   context.multi_file = false;
   context.parts = true;
   context.versions = [];
@@ -203,6 +236,7 @@ test("project HTML preview uses a local ticket, serves remote single files, and 
 
   const modes_start = file_preview.indexOf("const remote_multi = computed(");
   vm.runInContext(file_preview.slice(modes_start, file_preview.indexOf("// A file opened from a zip", modes_start)), context);
+  context.page_url = computed(() => context.tab.value?.page?.url || "");
   const render_start = file_preview.indexOf("const can_render = computed(");
   vm.runInContext(file_preview.slice(render_start, file_preview.indexOf("// Whether the HTML frame", render_start)), context);
   const modes = vm.runInContext("({ remote_multi, source, can_render, showing_source })", context);
@@ -218,6 +252,12 @@ test("project HTML preview uses a local ticket, serves remote single files, and 
       assert.equal(modes.can_render.value, true);
     }
   }
+  context.tab.value = { ...item, page: { local: true, cookie_blocked: true } };
+  assert.equal(modes.can_render.value, false);
+  assert.equal(modes.showing_source.value, true);
+  context.tab.value = { ...item, page: { multi_file: true, tree_opening: true } };
+  assert.equal(modes.remote_multi.value, false);
+  assert.equal(modes.showing_source.value, false);
   for (const file of [metadata, small, null]) {
     context.tab.value = { ...item, metadata: file, page: marked, page_error: "" };
     assert.equal(modes.can_render.value, false);
@@ -251,24 +291,54 @@ test("project HTML preview uses a local ticket, serves remote single files, and 
   context.window = { open: () => target };
   context.props = { roomId: "room" };
   context.open_html_preview_tab = (...args) => calls.push(args);
+  context.open_tree_preview_tab = (_bridge, _target, room, file) => calls.push(["tree", room, file.path]);
   const file = { name: "index.html", path: "index.html", root: 0 };
   context.bridge.notify = (level, message) => calls.push([level, message]);
   await context.open_tab(file);
   assert.deepEqual(calls, ["room-page", ["index.html", html, null, false, target]]);
   calls.length = 0;
   await context.open_tab({ ...file, html_kind: "multi" });
-  assert.deepEqual(calls, []);
+  assert.deepEqual(calls, [["tree", "room", file.path]]);
+  calls.length = 0;
   context.multi_file = true;
-  context.open_file = file => calls.push(file);
   await context.open_tab(file);
-  assert.deepEqual(calls, ["room-page", "close", file]);
+  assert.deepEqual(calls, ["room-page", ["tree", "room", file.path]]);
   context.multi_file = false;
   location.hostname = "localhost";
   context.refuse = false;
   target.location = { replace: value => calls.push(value) };
   calls.length = 0;
   await context.open_tab({ ...file, html_kind: "multi" });
-  assert.deepEqual(calls, ["room-media", url]);
+  assert.deepEqual(calls, ["start-local", url]);
+});
+
+test("closing a preview popup or all file tabs disposes their bindings", async () => {
+  const sites = readFileSync(new URL("../frontend/sites.js", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const listeners = new Map(), timers = new Set(), target = { closed: false, postMessage() {} };
+  let timer_id = 0, poll, closed = 0;
+  const context = vm.createContext({
+    Date, multi_page_notice: () => "", tree_port: () => ({ port: {}, close: notify => { if (notify) closed++; } }),
+    window: { addEventListener: (type, callback) => listeners.set(type, callback), removeEventListener: type => listeners.delete(type) },
+    setTimeout() { timers.add(++timer_id); return timer_id; }, clearTimeout: handle => timers.delete(handle),
+    setInterval(callback) { poll = callback; timers.add(++timer_id); return timer_id; }, clearInterval: handle => timers.delete(handle),
+  });
+  vm.runInContext(sites.slice(sites.indexOf("export function bind_tree_preview("), sites.indexOf("export async function open_tree_preview_tab(")).replace("export ", ""), context);
+  context.bind_tree_preview({ origin: "https://preview.test" }, () => target, { ready() {}, failed: assert.fail, watch_popup: true });
+  listeners.get("message")({ source: target, origin: "https://foreign.test", data: { type: "codiscuss-preview-port" } });
+  listeners.get("message")({ source: target, origin: "https://preview.test", data: { type: "codiscuss-preview-port" } });
+  target.closed = true;
+  poll();
+  assert.equal(closed, 1);
+  assert.equal(listeners.size + timers.size, 0);
+
+  const file = readFileSync(new URL("../frontend/FilePreview.vue", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const items = [{ request: 5, close_tree_preview: () => { closed++; } }];
+  const begin = file.indexOf("function close_all()");
+  Object.assign(context, { shown_tabs: { value: items }, tabs: { value: items }, active_id: {}, open: {},
+    stop_attachment_read() {}, release_media() {} });
+  vm.runInContext(file.slice(begin, file.indexOf("\n}", begin) + 2) + "\nclose_all()", context);
+  assert.equal(closed, 2);
+  assert.equal(context.tabs.value.length, 0);
 });
 
 function send_scroll_fixture() {
@@ -4514,7 +4584,7 @@ test("legacy stages confirm deployment immediately and recover previews and menu
   const stop = component.indexOf('// "在本地打开"', start);
   const menu_start = component.indexOf("const file_menu =");
   const menu_stop = component.indexOf("/** Open the file", menu_start);
-  const tab_start = component.indexOf("function remote_multi_file(");
+  const tab_start = component.indexOf("async function open_tab(");
   const tab_stop = component.indexOf("onMounted(", tab_start);
   const state = vm.runInNewContext(component.slice(start, stop) + component.slice(menu_start, menu_stop)
     + component.slice(tab_start, tab_stop)

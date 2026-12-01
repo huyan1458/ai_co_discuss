@@ -1,4 +1,5 @@
 <script setup>
+import { format_clock_time } from "../timezone.js";
 /**
  * The guest's message tab: the room's messages (API.md §3 G/messages), earlier pages on demand, new ones by polling,
  * and the one thing a guest may write: a message naming members, which the guest may withdraw until it is handled.
@@ -133,7 +134,7 @@ async function withdraw(message) {
     if (error.code === "guest_not_withdrawable") merge([{ ...message, can_withdraw: false, withdraw_note: t("已开始处理，不能撤回") }]);
   }
 }
-const time = (value) => value ? new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+const time = (value) => value ? format_clock_time(value, { hour: "2-digit", minute: "2-digit" }) : "";
 const handles = computed(() => members.value.map((member) => member.label));
 const html = (message) => render_markdown(message.text || "", handles.value);
 </script>

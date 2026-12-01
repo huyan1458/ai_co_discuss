@@ -1,6 +1,7 @@
 import { ref } from "vue";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
+import { calendar_day, display_timezone, format_clock_time, format_datetime } from "./timezone.js";
 
 const page_open = ref(false);
 
@@ -48,14 +49,6 @@ export function write_report_cache(key, data, at) {
   try { localStorage.setItem(REPORT_CACHE_STORAGE, JSON.stringify(entries)); } catch { /* storage full: memory only */ }
 }
 
-/** Browser's IANA time zone name, falling back to UTC when unavailable. */
-export function browser_timezone() {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  } catch {
-    return "UTC";
-  }
-}
 
 /** Add whole calendar days to a YYYY-MM-DD date string without local-DST drift. */
 function shift_iso_date(iso, days) {
@@ -66,18 +59,13 @@ function shift_iso_date(iso, days) {
 }
 
 /** Today's calendar date (YYYY-MM-DD) in a time zone. */
-export function today_in_zone(tz = browser_timezone()) {
+export function today_in_zone(tz = display_timezone()) {
   return date_in_zone(Date.now() / 1000, tz);
 }
 
 /** The local calendar date (YYYY-MM-DD) of a Unix timestamp in seconds, in a time zone. */
-export function date_in_zone(epoch_seconds, tz = browser_timezone()) {
-  const moment = new Date(epoch_seconds * 1000);
-  try {
-    return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(moment);
-  } catch {
-    return moment.toISOString().slice(0, 10);
-  }
+export function date_in_zone(epoch_seconds, tz = display_timezone()) {
+  return calendar_day(epoch_seconds * 1000, tz);
 }
 
 /** Shift a YYYY-MM-DD date by whole days. */
@@ -87,12 +75,12 @@ export const add_days = (iso, days) => shift_iso_date(iso, days);
 export const period_key = (period) => (typeof period === "string" ? period : `${period?.from || ""}~${period?.to || ""}`);
 
 /**
- * Build the `/api/analytics` query string in the browser timezone and room scope. `period` is a preset (24h, 7d, 30d,
+ * Build the `/api/analytics` query string in the display timezone and room scope. `period` is a preset (24h, 7d, 30d,
  * all) or an inclusive custom range of whole days `{ from, to }`; the backend's range is half-open, so `to` is sent as the
  * day after the last day. `compact` asks for the page's report without the per-room `members` and `insights` it never
  * reads (older backends ignore it); the MOSS and dispatch requests leave it off.
  */
-export function analytics_query(period, tz = browser_timezone(), scope = "all", { compact = false } = {}) {
+export function analytics_query(period, tz = display_timezone(), scope = "all", { compact = false } = {}) {
   const params = new URLSearchParams();
   if (period && typeof period === "object") {
     params.set("from", period.from);
@@ -108,7 +96,7 @@ export function analytics_query(period, tz = browser_timezone(), scope = "all", 
 
 /** A date without its year when it falls in the current year, for the page's one-line summary. */
 function short_date(iso, short) {
-  return short && String(iso).slice(0, 4) === String(new Date().getFullYear()) ? String(iso).slice(5) : iso;
+  return short && String(iso).slice(0, 4) === calendar_day(Date.now()).slice(0, 4) ? String(iso).slice(5) : iso;
 }
 
 /** Format an exclusive [from, to) calendar range as inclusive display text; `short` drops the current year. */
@@ -140,18 +128,10 @@ export function format_previous_range(range, short = false) {
 }
 
 /** Format a Unix timestamp in seconds as HH:MM in the report timezone. */
-export function format_clock(epoch_seconds, tz) {
-  if (!epoch_seconds) return "";
-  try {
-    return new Date(epoch_seconds * 1000).toLocaleTimeString(locale, {
-      timeZone: tz || undefined,
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-  } catch {
-    return new Date(epoch_seconds * 1000).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hour12: false });
-  }
+export function format_clock(epoch_seconds, tz = display_timezone()) {
+  return epoch_seconds == null ? "" : format_clock_time(epoch_seconds * 1000, {
+    timeZone: tz, hour: "2-digit", minute: "2-digit",
+  });
 }
 
 /**
@@ -181,20 +161,10 @@ export function format_scheduler_duration(milliseconds) {
 }
 
 /** Format a Unix timestamp in seconds using the browser locale and report timezone. */
-export function format_timestamp(epoch_seconds, tz) {
-  if (!epoch_seconds) return "";
-  try {
-    return new Date(epoch_seconds * 1000).toLocaleString(locale, {
-      timeZone: tz || undefined,
-      month: "numeric",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-  } catch {
-    return new Date(epoch_seconds * 1000).toLocaleString(locale, { hour12: false });
-  }
+export function format_timestamp(epoch_seconds, tz = display_timezone()) {
+  return epoch_seconds == null ? "" : format_datetime(epoch_seconds * 1000, {
+    timeZone: tz, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
+  });
 }
 
 /**

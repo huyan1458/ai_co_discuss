@@ -4,6 +4,7 @@ const section_open = module_ref(true);
 </script>
 
 <script setup>
+import { compact_datetime } from "./timezone.js";
 /** The sidebar's 外部房间: rooms on other computers this computer's AIs joined; a row opens it in the middle. */
 import { computed, ref } from "vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
@@ -15,10 +16,8 @@ const invited = use_invited_rooms();
 const { records, page_open, selected_id, available, loaded, failure } = invited;
 function open(id) { emit("open", id); }
 // Rooms joined from one inviter often share a title: name the row by the inviting computer and when it was joined.
-const pad = (value) => String(value).padStart(2, "0");
 function row_name(record) {
-  const at = new Date(record.joined_at || 0);
-  const stamp = record.joined_at ? `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}` : "";
+  const stamp = record.joined_at ? compact_datetime(record.joined_at) : "";
   return [record.machine_name || record.room_title || t("未命名房间"), stamp].filter(Boolean).join(" · ");
 }
 

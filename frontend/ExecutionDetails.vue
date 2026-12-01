@@ -1,6 +1,7 @@
 <script setup>
+import { format_clock_time } from "./timezone.js";
 import { computed, shallowRef, watch } from "vue";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 import { execution_stages, format_duration, PHASE_KINDS, PHASE_LABELS, row_breakdown } from "./timeline-model.js";
 
 const props = defineProps({
@@ -48,9 +49,7 @@ const tools = computed(() => {
   return [...counts.values()];
 });
 const end = computed(() => props.startedAt + props.elapsed);
-const formatter = computed(() => new Intl.DateTimeFormat(locale.value, {
-  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
-}));
+const time_fields = { hour: "2-digit", minute: "2-digit", second: "2-digit" };
 const parts = computed(() => {
   if (!steps.value.length) return [];
   // Segment offsets start at dispatch (member_executions.created_at). Keep the footer's existing end and exclude queue time.
@@ -106,7 +105,7 @@ const percent = (share) => share < .01 ? "<1%" : `${Math.round(share * 100)}%`;
           </ol>
         </template>
         <p v-if="is_elapsed && startedAt" class="context-meter-muted run-detail-clock">
-          <time>{{ formatter.format(startedAt * 1000) }}</time> – <time>{{ formatter.format(end * 1000) }}</time>
+          <time>{{ format_clock_time(startedAt * 1000, time_fields) }}</time> – <time>{{ format_clock_time(end * 1000, time_fields) }}</time>
         </p>
       </div>
     </template>

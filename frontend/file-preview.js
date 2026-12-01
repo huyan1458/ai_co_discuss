@@ -1,9 +1,10 @@
+import { format_datetime } from "./timezone.js";
 /**
  * What the file list, the floating file preview and the composer share within one room: the preview's entry points and
  * the excerpts quoted from project files for the next message.
  */
 import { reactive } from "vue";
-import { locale, t } from './i18n.js';
+import { t } from './i18n.js';
 
 export const ATTACHMENT_TEXT_LIMIT = 2 * 1024 * 1024;
 // Scripts run in an opaque origin, including when the preview is opened in a new tab.
@@ -437,7 +438,7 @@ export function file_size(size) {
 
 /** Format a file's local modification time for the directory and the preview status bar. */
 export function modified_time(value) {
-  return value ? new Date(value).toLocaleString(locale, { hour12: false, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+  return value ? format_datetime(value, { hour12: false, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
 }
 
 /** "第 41 行" or "第 41–42 行"; empty when the lines are unknown. */

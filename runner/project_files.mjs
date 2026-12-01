@@ -28,6 +28,17 @@ export function project_path(root, path) {
   return target;
 }
 
+/** Resolve a preview entry without accepting aliases or absolute paths as delivery names. */
+export function project_preview_entry(root, path) {
+  const real = realpathSync.native(root);
+  const entry = project_path(real, path);
+  const lexical = resolve(real, path);
+  const name = relative(real, entry).replaceAll('\\', '/');
+  if (relative(lexical, entry)) throw new Error(t('预览文件不在授权目录内'));
+  if (!/\.html?$/i.test(name) || !statSync(entry).isFile()) throw new Error(t('找不到可预览的 HTML 入口'));
+  return { project: real, entry, name };
+}
+
 /** Describe one entry; broken or external links remain visible but cannot be opened. */
 function directory_entry(root, path, entry) {
   const child = path ? `${path}/${entry.name}` : entry.name;
@@ -317,6 +328,7 @@ function tag_refers_to_file(tag) {
     if (value === undefined) return false;
     if (key === 'srcset') return srcset_refers_to_file(value);
     if (key === 'style') return style_refers_to_file(value);
+    if (name === 'a' && key === 'href') return /\.html?$/i.test(page_reference('.', value) || '');
     if (key === 'src' || key === 'poster' || (key === 'href' && linked) || (name === 'object' && key === 'data')
       || ((name === 'use' || name === 'image') && (key === 'href' || key === 'xlink:href'))) return page_reference('.', value) !== null;
     return false;

@@ -2,13 +2,14 @@
 import { computed, inject, ref, watch } from "vue";
 import { t } from "./i18n.js";
 import { format_duration } from "./timeline-model.js";
+import { format_datetime } from "./timezone.js";
 
 const props = defineProps({ room: { type: String, required: true }, execution: { type: Number, required: true } });
 const { bridge } = inject("discussion");
 const diagnostics = ref(null);
 const REFRESH_MS = 5000;
 const ACTIVE = new Set(["dispatched", "started"]);
-const time = (ms) => ms ? new Date(ms).toLocaleString() : t('未知');
+const time = (ms) => ms ? format_datetime(ms) : t('未知');
 const duration = (ms) => ms ? format_duration(ms) : t('未知');
 const timeout = computed(() => ({ total: t('总时限'), idle: t('无进展时限') }[diagnostics.value?.timeout_kind] || t('未知')));
 const layers = computed(() => ({ model: t('模型请求'), adapter: t('适配器重启'), runner: t('接入程序') }));

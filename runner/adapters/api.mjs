@@ -13,7 +13,7 @@ import { access_label } from '../expert_prompts.mjs';
 import { command_tools, is_command_tool, run_command } from './api_commands.mjs';
 import { file_tools, is_file_tool, open_project, run_file_tool, WRITE_TOOLS } from './api_files.mjs';
 import { forget_sent_images, image_tools, is_image_tool, MAX_MESSAGE_ATTACHMENTS, run_image_tool, unsent_images } from './api_images.mjs';
-import { BASH_MISSING, events as pi_events, find_bash, pi_delivery, pi_home, session as pi_session } from './api_pi.mjs';
+import { BASH_MISSING, events as pi_events, find_bash, pi_delivery, pi_home, recover_turn, session as pi_session } from './api_pi.mjs';
 import { is_web_tool, run_web_tool, web_search_key, web_tools } from './api_web.mjs';
 import { mark_question_public } from '../question_weixin.mjs';
 import { ensure_pi } from '../pi_runtime.mjs';
@@ -829,5 +829,6 @@ export const api = {
   chat: native_delivery,
   session: { ...pi_session, usage: pi_usage },
   events: pi_events,
+  recover_turn,
   models: null,
 };

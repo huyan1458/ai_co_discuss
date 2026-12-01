@@ -1,10 +1,10 @@
 <script setup>
+import { display_timezone, format_date, format_clock_time, local_midnight } from "./timezone.js";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   adapter_display_label,
   add_days,
   analytics_query,
-  browser_timezone,
   date_in_zone,
   failure_class_label,
   format_clock,
@@ -102,7 +102,7 @@ let entered = false;
 let regrow = true;
 
 const can_copy_image = typeof ClipboardItem !== "undefined" && Boolean(navigator.clipboard?.write);
-const tz = browser_timezone();
+const tz = computed(display_timezone);
 
 // Motion (see analytics-motion.js): `enter` falls 1→0 once and staggers the fade-in without moving the blocks;
 // `grow` rises 0→1 whenever the period or scope changes and drives every bar; the numbers are springs to their value.
@@ -131,14 +131,14 @@ const meta_title = computed(() => [report_heading.value, date_range_label.value,
 const custom_open = ref(false);
 const custom_from = ref("");
 const custom_to = ref("");
-const today = ref(today_in_zone(tz));
+const today = ref(today_in_zone(tz.value));
 const custom_valid = computed(() => Boolean(custom_from.value && custom_to.value && custom_from.value <= custom_to.value && custom_to.value <= today.value));
 /** The inclusive local days a report covers. A rolling window (24h) carries exact timestamps; its `from`/`to` only align
  * the sealed day, so its days come from `start_at` and `end_at - 1` in the report's zone. */
 function report_days(range) {
   if (!range) return null;
   if (range.start_at != null && range.end_at != null) {
-    const zone = range.tz || tz;
+    const zone = range.tz || tz.value;
     return { from: date_in_zone(range.start_at, zone), to: date_in_zone(Math.max(range.start_at, range.end_at - 1), zone) };
   }
   return range.from && range.to ? { from: range.from, to: add_days(range.to, -1) } : null;
@@ -146,7 +146,7 @@ function report_days(range) {
 /** Open the picker on the range in use: the applied custom one, else the dates the shown report covers, else 7 days. */
 function prepare_custom(open) {
   if (!open) return;
-  today.value = today_in_zone(tz);
+  today.value = today_in_zone(tz.value);
   const shown = report_days(report.value?.range);
   const applied = preset.value === "custom" ? custom_range.value : null;
   const start = applied?.from || (shown && shown.to >= shown.from ? shown.from : add_days(today.value, -6));
@@ -155,6 +155,7 @@ function prepare_custom(open) {
   custom_to.value = end;
 }
 watch(custom_open, prepare_custom);
+watch(tz, (zone) => { today.value = today_in_zone(zone); });
 function apply_custom() {
   if (!custom_valid.value) return;
   custom_range.value = { from: custom_from.value, to: custom_to.value };
@@ -242,9 +243,9 @@ function live_room_summary(room) {
     ? t("{running} 位在跑 · 最近 1 小时 {runs} 次运行 · {messages} 条消息", { running: room.running, runs: room.runs, messages: room.messages })
     : t("最近 1 小时 {runs} 次运行 · {messages} 条消息", { runs: room.runs, messages: room.messages });
 }
-const live_clock = (stamp) => new Date(stamp * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-const report_time = computed(() => (report_at.value ? format_timestamp(report_at.value / 1000, tz) : ""));
-const live_updated = computed(() => (live.value ? new Date(live.value.at * 1000).toLocaleTimeString() : ""));
+const live_clock = (stamp) => format_clock_time(stamp * 1000, { hour: "2-digit", minute: "2-digit" });
+const report_time = computed(() => (report_at.value ? format_timestamp(report_at.value / 1000, tz.value) : ""));
+const live_updated = computed(() => (live.value ? format_clock_time(live.value.at * 1000) : ""));
 // On a phone the “computed at” stamp leaves the subtitle (it would take a third line) and is read from the refresh button.
 const refresh_label = computed(() => (!is_live.value && report_time.value ? t("刷新统计（{time} 统计）", { time: report_time.value }) : t("刷新统计")));
 const live_note = computed(() => (live_updated.value ? t("每 10 秒自动刷新 · 更新于 {time}", { time: live_updated.value }) : t("每 10 秒自动刷新")));
@@ -258,7 +259,8 @@ function refresh(manual) {
 async function load(manual = false) {
   const ticket = report_guard.next();
   if (is_live.value) return;
-  const key = report_cache_key(source.value, period_id.value, scope.value, tz);
+  const zone = tz.value;
+  const key = report_cache_key(source.value, period_id.value, scope.value, zone);
   const may_restore = (view.value.admin?.local || view.value.admin?.logged_in || view.value.entry_account) && is_cached_period(period.value);
   const cached = may_restore ? read_report_cache(key) : null;
   if (cached) { report.value = cached.data; report_at.value = cached.at; }
@@ -267,7 +269,7 @@ async function load(manual = false) {
   loading.value = true;
   error.value = "";
   try {
-    const data = await bridge.request(analytics_query(period.value, tz, scope.value, { compact: true }));
+    const data = await bridge.request(analytics_query(period.value, zone, scope.value, { compact: true }));
     if (!report_guard.is_current(ticket)) return;
     report.value = data;
     report_at.value = Date.now();
@@ -282,7 +284,7 @@ async function load(manual = false) {
   }
 }
 
-watch([tab, period_id, scope, source], () => {
+watch([tab, period_id, scope, source, tz], () => {
   members_expanded.value = issues_expanded.value = stalls_expanded.value = false;
   open_issues.value = new Set();
   regrow = true;
@@ -427,7 +429,7 @@ const timeline = computed(() => {
   }
   if (report.value.range?.start_at != null) {
     const start_at = Number(report.value.range.start_at);
-    const zone = report.value.range.tz || tz;
+    const zone = report.value.range.tz || tz.value;
     const label_every = Math.max(1, Math.ceil(points.length / 6));
     return {
       ...shared,
@@ -438,38 +440,40 @@ const timeline = computed(() => {
       when: (index) => format_timestamp(start_at + index * series.step, zone),
     };
   }
-  const [year, month, day] = String(report.value.range.from).split("-").map(Number);
-  const origin = Date.UTC(year, month - 1, day);
-  const stamp = (index) => new Date(origin + index * series.step * 1000);
+  const zone = report.value.range.tz || tz.value;
+  const origin = local_midnight(report.value.range.from, zone);
+  const stamp = (index) => origin + index * series.step * 1000;
+  const date_label = (index) => format_date(stamp(index), { month: "numeric", day: "numeric", timeZone: zone });
   const label_every = Math.max(1, Math.ceil((points.length * series.step) / 86400 / AXIS_LABELS)) * Math.max(1, Math.round(86400 / series.step));
   return {
     ...shared, at: (index) => index, index_at: (stamp) => stamp,
     labels: points.map((_, index) => index).filter((index) => index % label_every === 0)
-      .map((index) => ({ x: (index / points.length) * 100, text: stamp(index).toLocaleDateString(undefined, { month: "numeric", day: "numeric", timeZone: "UTC" }) })),
-    when: (index) => {
-      const date = stamp(index);
-      const text = date.toLocaleDateString(undefined, { month: "numeric", day: "numeric", timeZone: "UTC" });
-      return series.step < 86400 ? `${text} ${String(date.getUTCHours()).padStart(2, "0")}:00` : text;
-    },
+      .map((index) => ({ x: (index / points.length) * 100, text: date_label(index) })),
+    when: (index) => series.step < 86400 ? format_timestamp(stamp(index) / 1000, zone) : date_label(index),
   };
 });
 // Hovering only previews a step: the rooms panel lets the pointer through, so it never blocks moving across the chart
 // (#17085). A click pins the step, and only a pinned panel takes the pointer so its rooms can be opened.
-// Place the panel behind the pointer's horizontal travel (left when moving right, right when moving left) so it stays
-// out of the way of the curve ahead, flipping only when that side has no room for the panel.
-const PANEL_FIT_WIDTH = 272;
+// Combine opposite-of-travel horizontal placement with chart-outside vertical selection (prefer below the card, flip
+// above when below lacks room, and extend the dashed selection line to connect to the panel so the curve stays clear).
+const PANEL_WIDTH = 260;
+const PANEL_GAP_X = 16;
+const PANEL_GAP_Y = 8;
+const PANEL_FIT_WIDTH = PANEL_WIDTH + PANEL_GAP_X;
 const PANEL_MAX_HEIGHT = 480;
-const PANEL_MIN_MAX_HEIGHT = 200;
+const PANEL_MIN_OUTSIDE_HEIGHT = 180;
+const PANEL_MIN_HEIGHT = 140;
 const PANEL_VIEWPORT_GAP = 16;
-const PANEL_UP_THRESHOLD = 320;
+const PANEL_UP_THRESHOLD = 240;
+const PANEL_CONNECTOR_INSET = 16;
 const HOVER_DIR_THRESHOLD = 6;
 const hover_dir = ref(null);
 const plot_width = ref(0);
-const panel_max_height = ref(0);
-const panel_flip_up = ref(false);
+const panel_layout = ref({ placement: "below", offset: 32, max_height: 0 });
 let hover_anchor_x = null;
 const pinned_at = ref(null);
 const pinned_panel_left = ref(null);
+const pinned_layout = ref(null);
 const pinned_slot = computed(() => {
   if (pinned_at.value == null || !timeline.value) return -1;
   const index = timeline.value.index_at(pinned_at.value);
@@ -480,8 +484,9 @@ const panel_slot = computed(() => (pinned_slot.value >= 0 ? pinned_slot.value : 
 function clear_pin() {
   pinned_at.value = null;
   pinned_panel_left.value = null;
+  pinned_layout.value = null;
 }
-watch([tab, period_id, scope], clear_pin);
+watch([tab, period_id, scope, tz], clear_pin);
 /** Track horizontal travel direction with hysteresis so tiny hand jitter does not flip the panel. */
 function update_hover_direction(client_x) {
   if (hover_anchor_x === null) {
@@ -508,34 +513,122 @@ function compute_panel_on_left(slot) {
   if (!plot_width.value) return want_left;
   const left_space = ratio * plot_width.value;
   const right_space = plot_width.value - left_space;
-  if (want_left) return left_space >= PANEL_FIT_WIDTH || left_space > right_space;
+  if (want_left) return left_space >= PANEL_FIT_WIDTH || left_space >= right_space;
   return right_space < PANEL_FIT_WIDTH && left_space > right_space;
 }
 const panel_on_left = computed(() => (pinned_slot.value >= 0 && pinned_panel_left.value !== null ? pinned_panel_left.value : compute_panel_on_left(panel_slot.value)));
-const panel_style = computed(() => {
-  const count = timeline.value?.points.length || 1;
-  return {
-    left: `${((panel_slot.value + 0.5) / count) * 100}%`,
-    ...(panel_max_height.value ? { maxHeight: `${panel_max_height.value}px` } : {}),
+/** Visible vertical range inside the window and any clipping scroll ancestor (such as .analytics-page). */
+function visible_band(element) {
+  let top = PANEL_VIEWPORT_GAP;
+  let bottom = window.innerHeight - PANEL_VIEWPORT_GAP;
+  for (let node = element?.parentElement; node && node !== document.body; node = node.parentElement) {
+    if (!/auto|scroll|hidden|clip/.test(getComputedStyle(node).overflowY)) continue;
+    const rect = node.getBoundingClientRect();
+    top = Math.max(top, rect.top + PANEL_VIEWPORT_GAP);
+    bottom = Math.min(bottom, rect.bottom - PANEL_VIEWPORT_GAP);
+  }
+  return { top, bottom };
+}
+/** Pick the clearest vertical zone for the rooms panel: outside the chart card when viewport space allows. */
+function update_panel_vertical(plot_el) {
+  const plot_box = plot_el.getBoundingClientRect();
+  const card_box = plot_el.closest(".analytics-timeline")?.getBoundingClientRect() || plot_box;
+  const band = visible_band(plot_el);
+  const below_offset = Math.max(24, Math.round(card_box.bottom - plot_box.bottom)) + PANEL_GAP_Y;
+  const above_offset = Math.max(24, Math.round(plot_box.top - card_box.top)) + PANEL_GAP_Y;
+  const space_below = band.bottom - (plot_box.bottom + below_offset);
+  const space_above = (plot_box.top - above_offset) - band.top;
+  if (space_below >= PANEL_UP_THRESHOLD || (space_below >= PANEL_MIN_OUTSIDE_HEIGHT && space_below >= space_above)) {
+    panel_layout.value = { placement: "below", offset: below_offset, max_height: Math.round(Math.min(PANEL_MAX_HEIGHT, space_below)) };
+    return;
+  }
+  if (space_above >= PANEL_MIN_OUTSIDE_HEIGHT && space_above > space_below) {
+    panel_layout.value = { placement: "above", offset: above_offset, max_height: Math.round(Math.min(PANEL_MAX_HEIGHT, space_above)) };
+    return;
+  }
+  if (Math.max(space_below, space_above) >= PANEL_MIN_HEIGHT) {
+    const use_above = space_above > space_below;
+    panel_layout.value = {
+      placement: use_above ? "above" : "below",
+      offset: use_above ? above_offset : below_offset,
+      max_height: Math.round(Math.min(PANEL_MAX_HEIGHT, use_above ? space_above : space_below)),
+    };
+    return;
+  }
+  const inside_down = band.bottom - plot_box.top;
+  const inside_up = plot_box.bottom - band.top;
+  const use_up = inside_up > inside_down;
+  panel_layout.value = {
+    placement: use_up ? "inside-up" : "inside-down",
+    offset: 4,
+    max_height: Math.round(Math.max(PANEL_MIN_HEIGHT, Math.min(PANEL_MAX_HEIGHT, use_up ? inside_up : inside_down))),
   };
+}
+/** Positioned styles for the rooms panel and the extended dashed connector joining it to the selection line. */
+const panel_geometry = computed(() => {
+  const count = timeline.value?.points.length || 0;
+  const slot = panel_slot.value;
+  if (!count || slot < 0) return null;
+  const ratio = (slot + 0.5) / count;
+  const layout = pinned_slot.value >= 0 && pinned_layout.value ? pinned_layout.value : panel_layout.value;
+  const panel_style = {
+    ...(layout.max_height ? { maxHeight: `${layout.max_height}px` } : {}),
+  };
+  if (layout.placement === "below") {
+    panel_style.top = `calc(100% + ${layout.offset}px)`;
+    panel_style.bottom = "auto";
+  } else if (layout.placement === "above") {
+    panel_style.bottom = `calc(100% + ${layout.offset}px)`;
+    panel_style.top = "auto";
+  } else if (layout.placement === "inside-up") {
+    panel_style.bottom = "4px";
+    panel_style.top = "auto";
+  } else {
+    panel_style.top = "4px";
+    panel_style.bottom = "auto";
+  }
+  const pw = plot_width.value;
+  if (!pw) {
+    panel_style.left = `${ratio * 100}%`;
+    return { panel_style, connector: null };
+  }
+  const width = Math.min(PANEL_WIDTH, Math.max(180, pw));
+  const line_x = ratio * pw;
+  const raw_left = panel_on_left.value ? line_x - PANEL_GAP_X - width : line_x + PANEL_GAP_X;
+  const panel_left = Math.max(0, Math.min(raw_left, Math.max(0, pw - width)));
+  const x = Math.round(line_x);
+  const p_left = Math.round(panel_left);
+  const p_width = Math.round(width);
+  const p_right = p_left + p_width;
+  panel_style.left = `${p_left}px`;
+  panel_style.width = `${p_width}px`;
+  let connector = null;
+  if (layout.placement === "below" || layout.placement === "above") {
+    const dir = layout.placement;
+    if (p_left > x) {
+      connector = { kind: `${dir}-right`, style: { left: `${x}px`, width: `${p_left - x}px`, height: `${layout.offset + PANEL_CONNECTOR_INSET}px` } };
+    } else if (p_right < x) {
+      connector = { kind: `${dir}-left`, style: { left: `${p_right}px`, width: `${x - p_right + 1}px`, height: `${layout.offset + PANEL_CONNECTOR_INSET}px` } };
+    } else {
+      connector = { kind: `${dir}-straight`, style: { left: `${x}px`, width: "0px", height: `${layout.offset}px` } };
+    }
+  }
+  return { panel_style, connector };
 });
-/** Size the rooms panel dynamically to fit its items without a scrollbar up to a viewport-safe height cap. */
-function update_panel_vertical(box) {
-  const below = window.innerHeight - box.top - PANEL_VIEWPORT_GAP;
-  const above = box.bottom - PANEL_VIEWPORT_GAP;
-  const up = below < PANEL_UP_THRESHOLD && above > below;
-  panel_flip_up.value = up;
-  const available = up ? above : below;
-  panel_max_height.value = Math.round(Math.max(PANEL_MIN_MAX_HEIGHT, Math.min(PANEL_MAX_HEIGHT, available)));
+/** Which time step a pointer event lands on, from its position across the chart. */
+function slot_from_pointer(event, box) {
+  const count = timeline.value?.points.length || 0;
+  if (!count || !box.width) return -1;
+  return Math.min(count - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * count)));
 }
 /** Which time step the pointer is over, from its position across the chart. */
 function hover_timeline(event) {
-  const box = event.currentTarget.getBoundingClientRect();
+  const plot_el = event.currentTarget;
+  const box = plot_el.getBoundingClientRect();
   plot_width.value = box.width;
-  update_panel_vertical(box);
+  if (pinned_slot.value < 0) update_panel_vertical(plot_el);
   update_hover_direction(event.clientX);
-  const count = timeline.value?.points.length || 0;
-  hovered_slot.value = count ? Math.min(count - 1, Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * count))) : -1;
+  hovered_slot.value = slot_from_pointer(event, box);
 }
 function leave_timeline() {
   hovered_slot.value = -1;
@@ -543,14 +636,22 @@ function leave_timeline() {
   hover_dir.value = null;
 }
 /** Pin the pointed step's rooms panel; clicking the pinned step again unpins it. */
-function pin_timeline() {
-  const slot = hovered_slot.value;
+function pin_timeline(event) {
+  const plot_el = event?.currentTarget;
+  let slot = hovered_slot.value;
+  if (plot_el) {
+    const box = plot_el.getBoundingClientRect();
+    plot_width.value = box.width;
+    if (slot < 0 && typeof event.clientX === "number") slot = slot_from_pointer(event, box);
+  }
   const has_rooms = slot >= 0 && timeline.value?.rooms?.[slot]?.rooms.length;
   if (!has_rooms || slot === pinned_slot.value) {
     clear_pin();
     return;
   }
+  if (plot_el) update_panel_vertical(plot_el);
   pinned_panel_left.value = compute_panel_on_left(slot);
+  pinned_layout.value = { ...panel_layout.value };
   pinned_at.value = timeline.value.at(slot);
 }
 function unpin_outside(event) {
@@ -743,8 +844,8 @@ let dispatch_serial = 0;
 function dispatch_request_scope() {
   const rooms = scope.value === "all" ? t("含已删除的房间") : t("仅现存的房间");
   return date_range_label.value && !is_live.value
-    ? t("范围：{period}（{dates}，时区 {tz}），{rooms}。", { period: report_heading.value, dates: date_range_label.value, tz, rooms })
-    : t("范围：{period}（时区 {tz}），{rooms}。", { period: report_heading.value, tz, rooms });
+    ? t("范围：{period}（{dates}，时区 {tz}），{rooms}。", { period: report_heading.value, dates: date_range_label.value, tz: tz.value, rooms })
+    : t("范围：{period}（时区 {tz}），{rooms}。", { period: report_heading.value, tz: tz.value, rooms });
 }
 
 /** Load the host dispatch section for the current period and scope; stale responses are dropped. */
@@ -753,7 +854,7 @@ async function load_dispatch() {
   dispatch_loading.value = true;
   dispatch_error.value = "";
   try {
-    const data = await bridge.request(`${analytics_query(period.value, tz, scope.value)}&dispatch=1`);
+    const data = await bridge.request(`${analytics_query(period.value, tz.value, scope.value)}&dispatch=1`);
     if (serial === dispatch_serial) dispatch_report.value = data.dispatch_quality || null;
   } catch (problem) {
     if (serial === dispatch_serial) dispatch_error.value = problem?.message || t("读取统计失败");
@@ -767,7 +868,7 @@ function toggle_dispatch(event) {
   refresh_steward_skills();
   if (!dispatch_report.value && !dispatch_loading.value) load_dispatch();
 }
-watch([period_id, scope, source], () => {
+watch([period_id, scope, source, tz], () => {
   dispatch_serial++;
   dispatch_report.value = null;
   dispatch_loading.value = false;
@@ -1055,13 +1156,17 @@ async function copy_share_card() {
                   <path v-if="timeline.room_points.length" class="analytics-room-line" :d="timeline.area(1).rooms" vector-effect="non-scaling-stroke" />
                   <line :x1="0" :x2="CHART_W" :y1="CHART_H" :y2="CHART_H" class="analytics-axis" vector-effect="non-scaling-stroke" />
                   <rect v-for="mark in timeline.marks" :key="mark.index" class="analytics-fail-mark" :x="mark.x" :y="CHART_H + 4" :width="Math.max(2, timeline.slot - 1)" :height="mark.h" />
-                  <line v-if="readout_slot >= 0" class="analytics-guide" vector-effect="non-scaling-stroke"
-                    :x1="(readout_slot + 0.5) * timeline.slot" :x2="(readout_slot + 0.5) * timeline.slot" y1="0" :y2="CHART_H + MARK_H + 6" />
+                  <line v-if="pinned_slot >= 0" class="analytics-guide is-pinned" vector-effect="non-scaling-stroke"
+                    :x1="(pinned_slot + 0.5) * timeline.slot" :x2="(pinned_slot + 0.5) * timeline.slot" y1="0" :y2="CHART_H + MARK_H + 6" />
+                  <line v-if="hovered_slot >= 0 && hovered_slot !== pinned_slot" class="analytics-guide" vector-effect="non-scaling-stroke"
+                    :x1="(hovered_slot + 0.5) * timeline.slot" :x2="(hovered_slot + 0.5) * timeline.slot" y1="0" :y2="CHART_H + MARK_H + 6" />
                 </svg>
                 <span v-for="label in timeline.labels" :key="label.x" class="analytics-axis-label" :style="{ left: `${label.x}%` }">{{ label.text }}</span>
                 <!-- Which rooms ran in the pointed step (#15959): a hover preview lets the pointer through, a click pins it so its rooms open. -->
+                <i v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length && panel_geometry?.connector" class="analytics-timeline-connector"
+                  :class="[`is-${panel_geometry.connector.kind}`, { 'is-pinned': pinned_slot >= 0 }]" :style="panel_geometry.connector.style" aria-hidden="true" />
                 <div v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length" class="analytics-timeline-panel"
-                  :class="{ 'is-left': panel_on_left, 'is-up': panel_flip_up, 'is-pinned': pinned_slot >= 0 }" :style="panel_style" @click.stop>
+                  :class="{ 'is-pinned': pinned_slot >= 0 }" :style="panel_geometry?.panel_style" @click.stop @mousemove.stop>
                   <strong>{{ t("{when} 在跑的房间", { when: timeline.when(panel_slot) }) }}</strong>
                   <button v-for="room in timeline.rooms[panel_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
                     <span>{{ room_label(room.room_id) }}</span><small>{{ room.members.join(" · ") }}</small>
@@ -1187,13 +1292,17 @@ async function copy_share_card() {
                 <path v-if="timeline.room_points.length" class="analytics-room-line" :d="timeline.area(grow.value.value).rooms" vector-effect="non-scaling-stroke" />
                 <line :x1="0" :x2="CHART_W" :y1="CHART_H" :y2="CHART_H" class="analytics-axis" vector-effect="non-scaling-stroke" />
                 <rect v-for="mark in timeline.marks" :key="mark.index" class="analytics-fail-mark" :x="mark.x" :y="CHART_H + 4" :width="Math.max(2, timeline.slot - 1)" :height="mark.h * grow.value.value" />
-                <line v-if="readout_slot >= 0" class="analytics-guide" vector-effect="non-scaling-stroke"
-                  :x1="(readout_slot + 0.5) * timeline.slot" :x2="(readout_slot + 0.5) * timeline.slot" y1="0" :y2="CHART_H + MARK_H + 6" />
+                <line v-if="pinned_slot >= 0" class="analytics-guide is-pinned" vector-effect="non-scaling-stroke"
+                  :x1="(pinned_slot + 0.5) * timeline.slot" :x2="(pinned_slot + 0.5) * timeline.slot" y1="0" :y2="CHART_H + MARK_H + 6" />
+                <line v-if="hovered_slot >= 0 && hovered_slot !== pinned_slot" class="analytics-guide" vector-effect="non-scaling-stroke"
+                  :x1="(hovered_slot + 0.5) * timeline.slot" :x2="(hovered_slot + 0.5) * timeline.slot" y1="0" :y2="CHART_H + MARK_H + 6" />
               </svg>
               <span v-for="label in timeline.labels" :key="label.x" class="analytics-axis-label" :style="{ left: `${label.x}%` }">{{ label.text }}</span>
                 <!-- Which rooms ran in the pointed step (#15959): a hover preview lets the pointer through, a click pins it so its rooms open. -->
+                <i v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length && panel_geometry?.connector" class="analytics-timeline-connector"
+                  :class="[`is-${panel_geometry.connector.kind}`, { 'is-pinned': pinned_slot >= 0 }]" :style="panel_geometry.connector.style" aria-hidden="true" />
                 <div v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length" class="analytics-timeline-panel"
-                  :class="{ 'is-left': panel_on_left, 'is-up': panel_flip_up, 'is-pinned': pinned_slot >= 0 }" :style="panel_style" @click.stop>
+                  :class="{ 'is-pinned': pinned_slot >= 0 }" :style="panel_geometry?.panel_style" @click.stop @mousemove.stop>
                   <strong>{{ t("{when} 在跑的房间", { when: timeline.when(panel_slot) }) }}</strong>
                   <button v-for="room in timeline.rooms[panel_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
                     <span>{{ room_label(room.room_id) }}</span><small>{{ room.members.join(" · ") }}</small>
@@ -1853,9 +1962,15 @@ async function copy_share_card() {
 .analytics-key.is-fail { background: var(--ui-error); }
 .analytics-key.is-room { height: 2px; border-radius: 0; background: var(--viz-4); }
 .analytics-timeline-plot { position: relative; height: 180px; cursor: crosshair; }
-.analytics-timeline-panel { position: absolute; top: 4px; z-index: 20; display: grid; gap: 2px; width: 260px; max-height: min(480px, 60vh); overflow-y: auto; padding: 8px; transform: translateX(6px); border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-bg-elevated); box-shadow: 0 8px 24px rgb(0 0 0 / .35); cursor: default; }
-.analytics-timeline-panel.is-up { top: auto; bottom: 4px; }
-.analytics-timeline-panel.is-left { transform: translateX(calc(-100% - 6px)); }
+.analytics-timeline-connector { position: absolute; z-index: 19; pointer-events: none; box-sizing: border-box; --connector-color: var(--ui-text-dimmed); }
+.analytics-timeline-connector.is-pinned { --connector-color: var(--channel-accent); }
+.analytics-timeline-connector.is-below-right { top: 100%; border-left: 1px dashed var(--connector-color); border-bottom: 1px dashed var(--connector-color); border-bottom-left-radius: 6px; }
+.analytics-timeline-connector.is-below-left { top: 100%; border-right: 1px dashed var(--connector-color); border-bottom: 1px dashed var(--connector-color); border-bottom-right-radius: 6px; }
+.analytics-timeline-connector.is-below-straight { top: 100%; border-left: 1px dashed var(--connector-color); }
+.analytics-timeline-connector.is-above-right { bottom: 100%; border-left: 1px dashed var(--connector-color); border-top: 1px dashed var(--connector-color); border-top-left-radius: 6px; }
+.analytics-timeline-connector.is-above-left { bottom: 100%; border-right: 1px dashed var(--connector-color); border-top: 1px dashed var(--connector-color); border-top-right-radius: 6px; }
+.analytics-timeline-connector.is-above-straight { bottom: 100%; border-left: 1px dashed var(--connector-color); }
+.analytics-timeline-panel { position: absolute; z-index: 20; display: grid; gap: 2px; width: 260px; max-height: min(480px, 60vh); overflow-y: auto; padding: 8px; border: 1px solid var(--ui-border); border-radius: 10px; background: var(--ui-bg-elevated); box-shadow: 0 8px 24px rgb(0 0 0 / .35); cursor: default; }
 .analytics-timeline-panel:not(.is-pinned) { pointer-events: none; }
 .analytics-timeline-panel.is-pinned { border-color: var(--channel-accent); }
 .analytics-timeline-panel > small.analytics-timeline-pin { padding-top: 4px; white-space: normal; font-size: 11px; }
@@ -1873,6 +1988,7 @@ async function copy_share_card() {
 .analytics-axis { stroke: var(--ui-border); stroke-width: 1px; }
 .analytics-fail-mark { fill: var(--ui-error); opacity: .85; }
 .analytics-guide { stroke: var(--ui-text-dimmed); stroke-width: 1px; stroke-dasharray: 3 3; }
+.analytics-guide.is-pinned { stroke: var(--channel-accent); }
 .analytics-axis-label { position: absolute; top: calc(100% + 4px); transform: translateX(-2px); font-size: 11px; color: var(--ui-text-dimmed); white-space: nowrap; }
 .analytics-calm { display: flex; align-items: center; gap: 8px; margin: 0; padding: 10px 14px; border: 1px dashed var(--ui-border); border-radius: 10px; font-size: 13px; color: var(--ui-text-muted); }
 .analytics-calm :deep([class*="icon"]) { width: 15px; height: 15px; color: var(--viz-up); }

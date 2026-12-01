@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +16,7 @@ import { execute_tool, native_pi_permissions, participant_tools, system_prompt }
 import { BASH_MISSING, find_bash, pi_delivery, session_fits, session_tools } from '../runner/adapters/api_pi.mjs';
 import { confined_call, pi_tool_path } from '../runner/adapters/api_pi_extension.mjs';
 import { fetch_page, html_text, is_private_address, run_web_tool, web_search_key } from '../runner/adapters/api_web.mjs';
-import { deliver_task, execution_details } from '../runner/adapters/index.mjs';
+import { deliver_task, execution_details, recover_turn } from '../runner/adapters/index.mjs';
 import { draw_image, launch_discussion, room_settings, validate_preset } from '../runner/discussion_launch.mjs';
 import { save_image_settings } from '../runner/image_service.mjs';
 import { t } from '../runner/i18n.mjs';
@@ -735,6 +735,52 @@ test('a session is resumed only if Pi restores its native shell tools', async t 
   assert.equal(resumed.session_id, 'old-native', 'a native session is resumed');
   assert.ok(!resumed.notes.some(note => /旧会话/.test(note)));
   assert.notEqual(launch('shell-removed').session_id, 'shell-removed');
+});
+
+for (const persisted of [false, true]) test(`Pi cold startup requires both persistence and turn progress (session header on disk: ${persisted})`, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'codiscuss-pi-startup-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() {} });
+  let session_id;
+  const bindings = [], records = [];
+  const result = pi_delivery({ cli: 'pi.js', profile: { model: 'm' }, key: '', binding: { session_id: 'not-on-disk' }, service_home: home,
+    context_file: '', prompt: 'original prompt', task: { id: 'free-1', directory: home, on_binding: id => bindings.push(id),
+      on_recovery: record => records.push(record), on_output: (path, chunk) => appendFileSync(path, chunk) },
+    spawn_process: (_node, args) => { session_id = args[args.indexOf('--session-id') + 1]; return child; } });
+  const emit = event => child.stdout.write(`${JSON.stringify(event)}\n`);
+  if (persisted) writeFileSync(join(home, 'pi', 'sessions', `session_${session_id}.jsonl`), `${JSON.stringify({ type: 'session', id: session_id })}\n`);
+  emit({ type: 'response', command: 'prompt', success: true });
+  assert.equal(result.session_id, '');
+  assert.deepEqual(bindings, [''], 'prompt acknowledgement does not bind the new session');
+  assert.deepEqual(records, []);
+  emit({ type: 'turn_start' });
+  child.emit('close', null);
+  assert.deepEqual(bindings, persisted ? ['', session_id] : ['']);
+  assert.deepEqual(records.map(record => record.session_id), persisted ? [session_id] : []);
+  if (persisted) assert.deepEqual(await recover_turn('api', records[0]), { status: 'unknown', exact: false });
+});
+
+test('Pi recovery distinguishes the final response, interruption, and explicit failures', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'codiscuss-pi-recovery-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const log_path = join(home, 'api-free-1.log');
+  const settled = { type: 'agent_settled', aborted: false };
+  const prefix = `${JSON.stringify(settled)}\n`;
+  const message = { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '最后的答案' }], stopReason: 'stop' } };
+  const record = { kind: 'pi_process', session_id: 'session', log_path, offset: Buffer.byteLength(prefix) };
+  const unknown = { status: 'unknown', exact: false }, failed = { status: 'failed', exact: true };
+  for (const [events, expected] of [
+    [[{ ...message, message: { ...message.message, stopReason: 'error' } }, message, settled,
+      { type: 'response', command: 'prompt', success: true }], { status: 'completed', exact: true, text: '最后的答案' }],
+    [[message], unknown], [[message, { ...settled, aborted: true }], unknown], [[message, settled, settled], unknown],
+    [[message, { ...message, message: { ...message.message, stopReason: 'error' } }, settled], failed],
+    [[message, { type: 'compaction_end', errorMessage: 'overflow' }, settled], failed],
+    [[message, { type: 'tool_execution_end', result: { details: { codiscuss: { fatal: 'tool failed' } } } }, settled], failed],
+    [[message, settled, { type: 'codiscuss.pi_failure' }], failed],
+  ]) {
+    writeFileSync(log_path, prefix + events.map(JSON.stringify).join('\n') + '\n');
+    assert.deepEqual(await recover_turn('api', record), expected);
+  }
 });
 
 test('on Windows a model API member needs a Bash, found where Pi looks for one', t => {

@@ -37,7 +37,7 @@ import { pi_provider } from '../runner/adapters/api_pi.mjs';
 import { glob_regex, open_project, run_file_tool } from '../runner/adapters/api_files.mjs';
 import { DiscussionService, migrate_platform_ids, migrate_service_home, persisted_env, read_registry, register_room, remove_room_files, service_pid, service_ready, start_service, sweep_service_home, unregister_room } from '../runner/discussion_service.mjs';
 import { host_control, restore_room, room_profiles, save_launch_settings } from '../runner/discussion_launch.mjs';
-import { adapter_of, capabilities_of, deliver_task, execution_details } from '../runner/adapters/index.mjs';
+import { adapter_of, capabilities_of, deliver_task, execution_details, recover_turn } from '../runner/adapters/index.mjs';
 import { inherited_access, managed_project_access, NO_DESKTOP_VARIABLE, project_access_rank } from '../runner/adapters/profiles.mjs';
 
 test('an ordinary host notice carries the child room and its delegated result', async t => {
@@ -247,6 +247,73 @@ test('review delivery refuses a changed local permission before contacting the s
   await assert.rejects(FreeRoomRunner.prototype.check_review_delivery.call({ config, context_errors: new Map() }, member, { review: proof }), /本机配置与预授权能力版本不符/);
 });
 
+test('smart scheduling bounds retries and keeps provider errors private', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'scheduler-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const jev = validate_scheduler(home, { provider: 'jev', model: 'jev-latest',
+    ...save_api_key(home, { base_url: SCHEDULER_PROVIDERS.jev.base_url, api_key: 'jev-key' }) });
+  const reset = () => new TypeError('fetch failed', { cause: Object.assign(new Error('private transport detail'), { code: 'ECONNRESET' }) });
+  const ok = () => Response.json({ answers: { urgent: { type: 'noul', noul: 0.2 } } });
+  const run = fetch_impl => decide(home, jev, '状态', [{ type: 'predicate', name: 'urgent', instructions: '是否紧急？' }], fetch_impl);
+  let calls = 0;
+  let first_signal;
+  const answers = await run(async (_url, { signal }) => {
+    first_signal ??= signal;
+    assert.equal(signal, first_signal);
+    calls += 1;
+    if (calls < 3) throw reset();
+    return ok();
+  });
+  assert.deepEqual(answers, { urgent: { probability: 0.2 } });
+  assert.equal(calls, 3);
+
+  for (const [name, respond, expected, attempts] of [
+    ['connection exhausted across request and body reads', count => {
+      if (count === 1) throw reset();
+      return { ok: true, json: async () => { throw reset(); } };
+    }, /连接失败（ECONNRESET）$/, 3],
+    ['request timeout', () => { throw new DOMException('private timeout detail', 'TimeoutError'); }, /请求超时（30 秒）$/, 1],
+    ['invalid JSON', () => new Response('private response detail'), /未返回可用答案/, 1],
+    ['invalid answer structure', () => Response.json({ answers: { urgent: null } }), /未返回可用答案/, 1],
+    ['unauthorized', () => ({ ok: false, status: 401, json: () => assert.fail('must not read the error payload') }), /HTTP 401/, 1],
+    ['non-gateway server error', () => new Response(null, { status: 500 }), /HTTP 500/, 1],
+    ['gateway exhausted', () => new Response('private response detail', { status: 504 }), /HTTP 504/, 3],
+  ]) {
+    await t.test(name, async () => {
+      let count = 0;
+      await assert.rejects(run(async () => respond(++count)), error => {
+        assert.match(error.message, expected);
+        assert.doesNotMatch(error.message, /private|jev-key/);
+        return true;
+      });
+      assert.equal(count, attempts);
+    });
+  }
+
+  calls = 0;
+  assert.deepEqual(await run(async () => ++calls < 3 ? new Response(null, { status: calls === 1 ? 502 : 503 }) : ok()), answers);
+  assert.equal(calls, 3);
+
+  for (const phase of ['backoff', 'response body']) {
+    await t.test(`deadline during ${phase}`, async subtest => {
+      const deadline = new AbortController();
+      subtest.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+      let count = 0;
+      await assert.rejects(run(async () => {
+        count += 1;
+        setImmediate(() => deadline.abort());
+        if (phase === 'backoff') throw reset();
+        return new Response(new ReadableStream({
+          start(controller) {
+            deadline.signal.addEventListener('abort', () => controller.error(deadline.signal.reason), { once: true });
+          },
+        }));
+      }), /请求超时（30 秒）$/);
+      assert.equal(count, 1);
+    });
+  }
+});
+
 test('smart scheduling maps one neutral question set to both providers and reads their answers alike', async t => {
   const home = mkdtempSync(join(tmpdir(), 'scheduler-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -263,21 +330,8 @@ test('smart scheduling maps one neutral question set to both providers and reads
     { type: 'predicate', name: 'urgent', instructions: '是否紧急？' }]);
   assert.deepEqual(scheduler_answers(decisions, { answers: [{ type: 'choice', name: 'handler', choice: 'Codex', confidence: 0.9, probabilities: [{ value: 'Codex', probability: 0.9 }, { value: '__host__', probability: 0.1 }] },
     { type: 'predicate', name: 'urgent', probability: 0.2 }] }), { handler: { choice: 'Codex', confidence: 0.9, probabilities: { Codex: 0.9, __host__: 0.1 } }, urgent: { probability: 0.2 } });
-  // A key saved for another root is refused, and a provider error exposes only its status.
+  // A key saved for another root is refused.
   assert.throws(() => validate_scheduler(home, { ...jev, provider: 'decisions' }), /Base URL 已变化/);
-  const failing = async () => ({ ok: false, status: 401, json: async () => ({ error: 'secret detail' }) });
-  await assert.rejects(decide(home, jev, '状态', questions, failing), error => /HTTP 401/.test(error.message) && !error.message.includes('secret detail'));
-  // A dropped connection is retried once and reports its cause; a timeout is reported as such without retrying.
-  let calls = 0;
-  const flaky = async () => { calls += 1; if (calls === 1) throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }); return { ok: true, json: async () => ({ answers: {} }) }; };
-  await decide(home, jev, '状态', questions, flaky);
-  assert.equal(calls, 2);
-  const reset = async () => { throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }); };
-  await assert.rejects(decide(home, jev, '状态', questions, reset), /连接失败（ECONNRESET）/);
-  let timeouts = 0;
-  const slow = async () => { timeouts += 1; throw new DOMException('timed out', 'TimeoutError'); };
-  await assert.rejects(decide(home, jev, '状态', questions, slow), /请求超时/);
-  assert.equal(timeouts, 1);
   // A free-room message moves only on a confident pick; everyone or no one needs the higher threshold, anything else stays with the host.
   const reply = (choice, confidence) => async () => ({ ok: true, json: async () => ({ answers: { handler: { type: 'choice', choice, confidence, probabilities: {} } } }) });
   const input = { title: '房间', context: [], message: { id: 3, author: '用户', text: '修一下登录', reply_to: 2 }, host: { name: 'Claude', description: 'Claude（Claude Code）' },
@@ -422,6 +476,82 @@ test('the host strategy is in the wake prompt and only its own layer is revoked'
     assert.doesNotMatch(make('host', {}, { session_id: 's1', hash: '' }).prompt, /主持策略已撤销/);
     assert.doesNotMatch(make('member', { host_strategy: 'Verify first.' }).prompt, /Verify first/);
   }
+});
+
+test('host room_roster joins by member ID and projects only safe current settings', t => {
+  const { config } = task_fixture(t);
+  config.api_home = config.directory;
+  config.cwd = join(config.directory, 'project');
+  const outside = join(config.directory, 'outside');
+  Object.assign(config.participants, {
+    Codex: { adapter: 'codex_cli', model: 'model_b', effort: 'high', cwd: outside, project_access: 'write',
+      system_prompt: 'private prompt', api_key_ref: 'private key reference', extra_directories: [outside] },
+    Window: { adapter: 'claude', cwd: outside, project_access: 'own' },
+    App: { adapter: 'codex', model: 'ignored', effort: 'ignored', cwd: outside, project_access: 'write' },
+  });
+  const member = (id, name, adapter, access = 'runner', status = 'active') => ({ id, name, label: name, adapter, access, status, role: 'member' });
+  const members = [member(1, 'Codex', 'codex_cli'), member(2, 'Window', 'claude'), member(3, 'App', 'codex'),
+    member(4, 'Borrowed', 'claude', 'external'), member(5, 'Manual', 'claude', 'manual', 'away'),
+    member(6, 'Removed', 'claude', 'manual', 'removed')];
+  Object.assign(members[0], { role: 'host', label: 'Host' });
+  const room = { members, free: { members: [{ id: 4, name: 'Codex', quota_until: 42 },
+    { id: 1, name: 'unrelated name', held_until: 11, quota_until: 10, execution: { model: 'model_b', effort: 'high' } }] } };
+  const write = (role, extra = {}, options = {}) => {
+    const task = free_task_files({ ...config, ...extra }, { name: 'Codex', role },
+      { id: 1, read_until: 0, requests: [{ message_id: 7, purpose: 'ask' }] }, {}, { room, ...options });
+    return JSON.parse(readFileSync(task.task_path, 'utf8'));
+  };
+  const roster = write('host').room_roster;
+  assert.deepEqual(roster[0], { ...members[0], model: 'model_b', effort: 'high', project_access: 'write',
+    held_until: 11, quota_until: 10, outside_directory: true, outside_enforced: true });
+  assert.deepEqual(roster[1], { ...members[1], model: '', effort: '', project_access: 'own', own_project: true,
+    held_until: 0, quota_until: 0, outside_directory: true, outside_enforced: false });
+  assert.deepEqual(roster[2], { ...members[2], model: '', effort: '', project_access: 'write',
+    held_until: 0, quota_until: 0, outside_directory: true, outside_enforced: false });
+  assert.deepEqual(roster.slice(3), [
+    { ...members[3], model: '', effort: '', project_access: null, held_until: 0, quota_until: 42 },
+    { ...members[4], model: '', effort: '', project_access: null, held_until: 0, quota_until: 0 },
+  ]);
+  const protected_window = write('host', {}, { protection: 'conservative' }).room_roster[1];
+  assert.equal(protected_window.project_access, 'read');
+  assert.equal(protected_window.outside_enforced, true);
+  assert.equal(Object.hasOwn(protected_window, 'own_project'), false);
+  assert.equal(Object.hasOwn(write('member'), 'room_roster'), false);
+  for (const special of [{ steward: true }, { steward_private: true }, { moss_window: { channel: 'weixin', chat_id: 'fixture' } }]) {
+    assert.equal(Object.hasOwn(write('host', special), 'room_roster'), false);
+  }
+});
+
+test('host room_roster separates pending card settings from cached observations of the bound session', t => {
+  const { config } = task_fixture(t);
+  config.participants.Codex = { adapter: 'codex_cli', model: 'model_b', effort: 'high', model_changed_at: 20 };
+  const member = { id: 1, name: 'Codex', label: 'Host', role: 'host', adapter: 'codex_cli', access: 'runner', status: 'active' };
+  const directory = mkdtempSync(join(tmpdir(), 'roster-store-'));
+  const store = new DiscussionStore(directory);
+  t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const runner = new FreeRoomRunner(config, store);
+  const applied = value => store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run('settings-applied:Codex', value);
+  store.bind('Codex', '11111111-1111-4111-8111-111111111111');
+  applied('10');
+  runner.room = { members: [member] };
+  const seat = () => {
+    const task = free_task_files(config, member, { id: 1, requests: [{ message_id: 7, purpose: 'ask' }] }, {},
+      { room: runner.room, roster_runtime: runner.roster_runtime() });
+    return JSON.parse(readFileSync(task.task_path, 'utf8')).room_roster[0];
+  };
+  const observe = t.mock.method(adapter_of('codex_cli').session, 'settings', () => ({ model: 'model_a', effort: 'medium' }));
+  runner.observe_session_settings('Codex', config.participants.Codex);
+  assert.deepEqual(seat(), { ...member, project_access: 'read', held_until: 0, quota_until: 0,
+    model: 'model_b', effort: 'high', model_pending: 'next', actual_model: 'model_a', actual_effort: 'medium' });
+  store.bind('Codex', '22222222-2222-4222-8222-222222222222');
+  applied('20');
+  assert.deepEqual(seat(), { ...member, project_access: 'read', held_until: 0, quota_until: 0, model: 'model_b', effort: 'high' });
+  const session_id = store.binding('Codex').session_id;
+  Object.assign(config.participants.Codex, { adapter: 'claude', session_id, project_access: 'own', model_changed_at: 30 });
+  t.mock.method(adapter_of('claude'), 'into_window', (profile, binding) => profile.project_access === 'own' && binding.session_id === session_id);
+  assert.equal(seat().model_pending, 'window');
+  assert.equal(runner.roster_runtime('conservative').get('Codex').model_pending, 'next');
+  assert.equal(observe.mock.callCount(), 1);
 });
 
 test('the occasional skill page is listed only when a request carries a relay or a question (coverage item 1)', () => {
@@ -1934,12 +2064,30 @@ async function cli_delivery_fixture(t, adapter, options = {}) {
     skill_directories: [join(directory, 'skills')],
     on_binding: session => bindings.push(session), on_process: () => {},
     on_output: (path, chunk) => appendFileSync(path, chunk), on_failure: (error, options) => { errors.push(error); failure_options.push(options); }, on_exit: () => { exits++; }, on_denials: list => denials.push(...list), on_activity: phase => activities.push(phase), on_background_tasks: list => background_lists.push(list),
+    ...(options.on_recovery ? { on_recovery: options.on_recovery } : {}),
     ...(options.on_followup ? { on_followup: options.on_followup } : {}) };
   const config = { adapter, executable: process.execPath, ...options.config };
   const result = await deliver_task(config, options.binding || {}, task, process_fixture.spawn_process, user_home);
   await process_fixture.calls[0].closed;
   return { directory, user_home, config, access_path, task, result, bindings, errors, failure_options, denials, exits, activities, background_lists, ...process_fixture };
 }
+
+test('agy records its initialized conversation for restart and preserves a denied step', async t => {
+  const records = [];
+  const run = await cli_delivery_fixture(t, 'antigravity_cli', { on_recovery: record => records.push(record), events: [
+    { event: 'init', conversation_id: 'agy-session' },
+    { event: 'step_update', step_update: { step_type: 'agent_response', step_index: 1, state: 'DONE', text_delta: 'Status before denial' } },
+    { event: 'step_update', step_update: { step_type: 'tool', state: 'ERROR', tool_name: 'run_command',
+      tool_info: { error: { message: 'permission check failed for command' }, parameters: { CommandLine: 'denied-command' } } } },
+    { event: 'result', result: { conversation_id: 'agy-session', status: 'SUCCESS' } },
+  ] });
+  assert.deepEqual(run.bindings, ['agy-session', 'agy-session']);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].session_id, 'agy-session');
+  assert.deepEqual(await recover_turn('antigravity_cli', records[0]), { status: 'completed', exact: true, text: 'Status before denial', denied: true });
+  appendFileSync(records[0].log_path, `${JSON.stringify({ event: 'result', result: { conversation_id: 'wrong-session', status: 'SUCCESS' } })}\n`);
+  assert.deepEqual(await recover_turn('antigravity_cli', records[0]), { status: 'unknown', exact: false });
+});
 
 test('Claude 2.1.332 quota errors in stream-json report the reset time without retrying', async t => {
   const resets = '4:10am (America/Los_Angeles)';
@@ -6151,6 +6299,23 @@ test('the wake-up opening says who asked: user, host, detached work, hand-back o
 });
 
 
+/** A recorded agy or Pi invocation, with an older completion before the invocation's byte boundary. */
+function restart_log(path, adapter, outcome) {
+  const session_id = 'session-id';
+  const agy = adapter === 'antigravity_cli';
+  const settled = agy ? { event: 'result', result: { conversation_id: session_id, status: outcome === 'failed' ? 'ERROR' : 'SUCCESS',
+    ...(outcome === 'denied' ? { denied_actions: [{ action: 'run_command' }] } : {}) } } : { type: 'agent_settled', aborted: false };
+  const prefix = `${JSON.stringify({ ...settled, old: '旧执行' })}\n`;
+  const entries = agy ? [{ event: 'init', conversation_id: session_id },
+    ...['Recovered ', 'answer'].map((text_delta, index) => ({ event: 'step_update', step_update: { step_type: 'agent_response', step_index: 1,
+      state: index ? 'DONE' : 'ACTIVE', text_delta } }))] : [{ type: 'agent_start' },
+    { type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Recovered answer' }], stopReason: outcome === 'failed' ? 'error' : 'stop' } }];
+  if (agy && outcome === 'completed') entries.push({ event: 'step_update', step_update: { step_type: 'agent_response', step_index: 2, state: 'DONE', text_delta: '' } });
+  if (outcome !== 'killed') entries.push(settled);
+  writeFileSync(path, prefix + entries.map(JSON.stringify).join('\n') + '\n');
+  return { kind: agy ? 'agy_process' : 'pi_process', session_id, log_path: path, offset: Buffer.byteLength(prefix) };
+}
+
 test('a turn a restart ended midway goes on once in its own session, never sent again whole', async t => {
   const codex_start = { type: 'event_msg', payload: { type: 'task_started', turn_id: 'current-turn', root_turn_id: 'current-turn' } };
   const codex_end = type => ({ type: 'event_msg', payload: { type, turn_id: 'current-turn', root_turn_id: 'current-turn' } });
@@ -6161,16 +6326,19 @@ test('a turn a restart ended midway goes on once in its own session, never sent 
     'codex-failed': [codex_start, { ...codex_end('task_complete'), payload: { ...codex_end('task_complete').payload, error: { message: 'model error' } } }],
     'claude-killed': [{ type: 'system', subtype: 'init', session_id: 'session-id' },
       { type: 'assistant', session_id: 'session-id', message: { content: [{ type: 'tool_use', name: 'Bash', input: {} }] } }],
+    'agy-killed': [], 'pi-killed': [], 'agy-failed': [], 'pi-failed': [],
   };
   for (const [scenario, events] of Object.entries(scenarios)) {
     const f = await free_fixture(t); const prompts = [];
     const is_codex = scenario.startsWith('codex');
-    f.config.participants.Claude.adapter = is_codex ? 'codex_cli' : 'claude';
+    const adapter = scenario.startsWith('agy') ? 'antigravity_cli' : scenario.startsWith('pi') ? 'api' : is_codex ? 'codex_cli' : 'claude';
+    f.config.participants.Claude.adapter = adapter;
     const path = join(f.config.directory, 'recovery.log');
     writeFileSync(path, [...(is_codex ? [{ type: 'session_meta', payload: { id: 'thread-id', source: 'cli' } }] : []), ...events]
       .map(JSON.stringify).join('\n') + '\n');
     const record = is_codex ? { kind: 'codex_turn', thread_id: 'thread-id', turn_id: 'current-turn', rollout_path: path }
-      : { kind: 'claude_process', session_id: 'session-id', log_path: path, offset: 0 };
+      : adapter === 'claude' ? { kind: 'claude_process', session_id: 'session-id', log_path: path, offset: 0 }
+        : restart_log(path, adapter, scenario.split('-')[1]);
     const deliver = async (adapter, binding, task) => {
       prompts.push(task.prompt);
       task.on_recovery(record);
@@ -6181,7 +6349,7 @@ test('a turn a restart ended midway goes on once in its own session, never sent 
     await new FreeRoomRunner(f.config, f.store, deliver).tick();
     const execution = f.state.executions[0];
     await new FreeRoomRunner(f.config, f.store, deliver).tick();
-    if (scenario === 'codex-failed') {
+    if (scenario.endsWith('-failed')) {
       assert.equal(prompts.length, 1, scenario);
       assert.match(execution.result, /重启后无法确认上次执行结果/, scenario);
       continue;
@@ -6198,10 +6366,11 @@ test('a turn a restart ended midway goes on once in its own session, never sent 
 });
 
 test('restart recovery captures only the exact completed delivery and never redelivers', async t => {
-  for (const scenario of ['codex', 'failed-turn', 'unknown-error', 'old-turn', 'child-turn', 'conflict', 'claude', 'wrong-session', 'denied', 'empty', 'answered', 'rejected', 'legacy-retry']) {
+  for (const scenario of ['codex', 'failed-turn', 'unknown-error', 'old-turn', 'child-turn', 'conflict', 'claude', 'wrong-session', 'denied', 'empty', 'answered', 'rejected', 'legacy-retry', 'agy', 'agy-denied', 'pi']) {
     const f = await free_fixture(t); let sent = 0;
     const is_codex = ['codex', 'failed-turn', 'unknown-error', 'old-turn', 'child-turn', 'conflict', 'empty'].includes(scenario);
-    f.config.participants.Claude.adapter = is_codex ? 'codex_cli' : 'claude';
+    const adapter = scenario.startsWith('agy') ? 'antigravity_cli' : scenario === 'pi' ? 'api' : is_codex ? 'codex_cli' : 'claude';
+    f.config.participants.Claude.adapter = adapter;
     const path = join(f.config.directory, 'recovery.log');
     const turn_id = scenario === 'old-turn' ? 'previous-turn' : 'current-turn';
     const root_turn_id = scenario === 'child-turn' ? 'parent-turn' : turn_id;
@@ -6220,7 +6389,8 @@ test('restart recovery captures only the exact completed delivery and never rede
     const prefix = is_codex ? '' : JSON.stringify({ type: 'result', session_id: 'old-session', subtype: 'success', is_error: false }) + '\n';
     writeFileSync(path, prefix + (is_codex ? codex : claude).map(JSON.stringify).join('\n') + '\n');
     const record = is_codex ? { kind: 'codex_turn', thread_id: 'thread-id', turn_id: 'current-turn', rollout_path: path }
-      : { kind: 'claude_process', session_id: 'session-id', log_path: path, offset: Buffer.byteLength(prefix) };
+      : adapter === 'claude' ? { kind: 'claude_process', session_id: 'session-id', log_path: path, offset: Buffer.byteLength(prefix) }
+        : restart_log(path, adapter, scenario === 'agy-denied' ? 'denied' : 'completed');
     const deliver = async (adapter, binding, task) => {
       sent++; task.on_recovery(record);
       task.on_process(Object.assign(new EventEmitter(), { kill() {} }));
@@ -6237,7 +6407,7 @@ test('restart recovery captures only the exact completed delivery and never rede
       execution.retry = { attempt: 1, retry_at: 1 };
     }
     await new FreeRoomRunner(f.config, f.store, deliver).tick();
-    const captured = ['codex', 'claude'].includes(scenario);
+    const captured = ['codex', 'claude', 'agy', 'pi'].includes(scenario);
     assert.equal(sent, 1, scenario);
     assert.equal(f.state.posts?.length || 0, captured ? 1 : 0, scenario);
     assert.equal(execution.status, captured || scenario === 'answered' ? 'completed' : 'failed', scenario);
@@ -6247,6 +6417,6 @@ test('restart recovery captures only the exact completed delivery and never rede
       assert.equal(f.state.posts[0].body.submission_id, `auto-capture-${execution.id}`);
     }
     if (['failed-turn', 'unknown-error', 'old-turn', 'child-turn', 'conflict', 'wrong-session', 'legacy-retry'].includes(scenario)) assert.match(execution.result, /重启后无法确认上次执行结果/, scenario);
-    if (['empty', 'denied'].includes(scenario)) assert.match(execution.result, /会话已结束，但未提交本次回答/, scenario);
+    if (['empty', 'denied', 'agy-denied'].includes(scenario)) assert.match(execution.result, /会话已结束，但未提交本次回答/, scenario);
   }
 });

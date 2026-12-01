@@ -1,4 +1,5 @@
 <script setup>
+import { short_clock_time } from "./timezone.js";
 /** Invite dialog shared by the discussion board and the free-room board: pick AIs, set up each card, then invite them one by one. */
 import { computed, inject, onBeforeUnmount, ref, watch } from "vue";
 import { renderSVG } from "uqr";
@@ -390,7 +391,7 @@ async function refresh_after(invited_any) {
           </li>
         </ul>
         <p v-if="invited_manual.length" class="fine-print">{{ t("指令含该成员的凭证，只交给对应的会话；关闭后仍可在参与者列表中复制。") }}</p>
-        <p v-if="invited_guest" class="fine-print">{{ t("{time} 前打开有效，只能用一次，绑定第一个打开的浏览器。对方进入后右栏显示在场卡，可随时断开。", { time: bridge.format_time(invited_guest.invite_expires_at) }) }}</p>
+        <p v-if="invited_guest" class="fine-print">{{ t("{time} 前打开有效，只能用一次，绑定第一个打开的浏览器。对方进入后右栏显示在场卡，可随时断开。", { time: short_clock_time(invited_guest.invite_expires_at) }) }}</p>
         <p v-if="invited_external.length || adding_seats.length" class="fine-print">{{ t("邀请链接只发给要邀请的人；关闭后仍可在输入框上方或成员菜单的“邀请详情”里复制。") }}</p>
       </div>
       <form v-else id="pb-invite-form" class="pb-invite" :aria-label="t('邀请专家')" @submit.prevent="invite">

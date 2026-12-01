@@ -22,7 +22,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPResponse
+from http.client import HTTPConnection, HTTPResponse
 from pathlib import Path
 from socket import create_connection
 from urllib.error import HTTPError
@@ -3243,12 +3243,16 @@ class DiscussionTests(unittest.TestCase):
         root = self.database.parent
         page = root / "index.html"
         page.write_text("<p>preview</p>", encoding="utf-8")
-        result = {"file": str(page), "directory": str(root), "content_type": "text/html", "html_kind": "multi"}
+        result = {"root": str(root), "entry": "index.html", "html_kind": "multi",
+                  "file": str(page), "directory": str(root), "content_type": "text/html",
+                  "files": {"index.html": {"bytes": page.stat().st_size, "content_type": "text/html", "version": "v1"}}}
         headers = {"Content-Type": "application/json", "X-CoDiscuss-Local": "1"}
 
         def request(extra_headers=None, *, page_ticket=True):
-            body = json.dumps({"room_id": self.room["id"], "path": page.name, "page": page_ticket}).encode()
-            req = Request(self.base + "/api/local/room-media", body, {**headers, **(extra_headers or {})})
+            argument = {"preview_op": "start-local"} if page_ticket else {}
+            body = json.dumps({"room_id": self.room["id"], "path": page.name, **argument}).encode()
+            endpoint = "/api/local/room-page" if page_ticket else "/api/local/room-media"
+            req = Request(self.base + endpoint, body, {**headers, **(extra_headers or {})})
             try:
                 response = urlopen(req, timeout=5)
             except HTTPError as error:
@@ -3264,18 +3268,29 @@ class DiscussionTests(unittest.TestCase):
         container_markers = (Path("/.dockerenv"), Path("/run/.containerenv"))
         with patch.object(Path, "exists", lambda path: path not in container_markers and path_exists(path)), \
                 patch("backend.server.hosted_instance", return_value=False) as hosted, \
-                patch("backend.server.DiscussionHandler.local_command_result", side_effect=lambda *_: (200, result.copy())) as run:
+                patch("backend.server.DiscussionHandler.local_command_result", side_effect=lambda *_, **_options: (200, result.copy())) as run:
             for hostname in ("127.0.0.1", "localhost"):
                 status, body = request({"Host": f"{hostname}:{self.server.server_port}"})
                 self.assertEqual(status, 200, body)
-                self.assertRegex(body["url"], r"^http://p[0-9a-f]{16}\.localhost:\d+/api/local/page/.+/index\.html$")
+                self.assertRegex(body["url"], r"^http://p[0-9a-f]{16}\.localhost:\d+/__codiscuss_start/[\w-]+$")
+                self.assertTrue(body["view_url"].endswith("/index.html"))
                 self.assertEqual(body["html_kind"], "multi")
                 self.assertNotIn("file", body)
-                self.assertTrue(run.call_args.args[1]["page"])
-            del result["html_kind"]
-            status, body = request()
-            self.assertEqual(status, 200, body)
-            self.assertNotIn("html_kind", body)
+                self.assertEqual(run.call_args.args[1]["preview_op"], "manifest")
+            first_host = urlsplit(body["url"]).hostname
+            for item in self.server.page_tickets.values():
+                item["expires"] = time.time() - 1
+            status, reopened = request({"Host": f"localhost:{self.server.server_port}"})
+            self.assertEqual(status, 200, reopened)
+            self.assertEqual(first_host, urlsplit(reopened["url"]).hostname)
+            for item in self.server.page_tickets.values():
+                item["expires"] = time.time() - 1
+            with (root / "sub.html").open("w", encoding="utf-8") as file:
+                file.write("other")
+            result["files"]["sub.html"] = {"bytes": 5, "content_type": "text/html", "version": "v2"}
+            status, wider = request({"Host": f"localhost:{self.server.server_port}"})
+            self.assertEqual(status, 200, wider)
+            self.assertNotEqual(first_host, urlsplit(wider["url"]).hostname)
             run.reset_mock()
             for header in ("X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Port", "CF-Connecting-IP",
                            "Forwarded", "X-Real-IP", "Via", "X-CoDiscuss-Entry"):
@@ -3302,26 +3317,109 @@ class DiscussionTests(unittest.TestCase):
             self.skipTest("page tickets belong to the local site")
         local_site, self.server.local_site = self.server.local_site, True
         self.addCleanup(setattr, self.server, "local_site", local_site)
+        from backend.server import DiscussionHandler
         root = Path(str(self.database) + ".page")
-        (root / "img").mkdir(parents=True)
-        (root / "index.html").write_text('<img src="img/a.png">', encoding="utf-8")
-        (root / "img" / "a.png").write_bytes(b"PNG")
-        Path(str(self.database) + ".secret").write_text("secret", encoding="utf-8")
-        self.server.page_tickets["good"] = (root.resolve(), time.time() + 60, (root / "index.html").resolve(), "<script>bridge()</script>")
-        self.server.page_tickets["old"] = (root.resolve(), time.time() - 1, None, "")
-        host = {"Host": page_host(root.resolve(), self.server.server_port)}
-        status, headers, body = self.attachment_request("/api/local/page/good/index.html", headers=host)
-        self.assertEqual((status, body), (200, b'<script>bridge()</script><img src="img/a.png">'), "the preview's script goes into the opened file alone")
-        self.assertTrue(headers["Content-Type"].startswith("text/html"))
-        self.assertIsNone(headers["Content-Security-Policy"], "a page runs as from disk, with its own storage")
-        self.assertEqual(self.attachment_request("/api/local/page/good/img/a.png", headers=host)[2], b"PNG")
-        self.assertEqual(self.attachment_request("/api/local/page/good/index.html")[0], 404, "never on the site's origin")
-        self.assertEqual(self.attachment_request(f"/api/rooms/{self.room['id']}", headers=host)[0], 404, "a page reaches no room")
-        other = {"Host": page_host(Path(str(self.database)).resolve(), self.server.server_port)}
-        self.assertEqual(self.attachment_request("/api/local/page/good/index.html", headers=other)[0], 404, "nor another folder's origin")
-        name = Path(str(self.database) + ".secret").name
-        for path in (f"/api/local/page/good/%2E%2E/{name}", f"/api/local/page/good/..%5C{name}", "/api/local/page/old/index.html", "/api/local/page/none/index.html"):
-            self.assertEqual(self.attachment_request(path, headers=host)[0], 404, path)
+        (root / "assets").mkdir(parents=True)
+        fixtures = {"index.html": (b'<a href="/assets/scene.html">Next</a><img src="/assets/a.png">', "text/html"),
+                    "assets/a.png": (b"PNG", "image/png"), "assets/scene.html": (b"<p>Next</p>", "text/html")}
+        for name, (data, _) in fixtures.items():
+            (root / name).write_bytes(data)
+        files = {name: {"bytes": len(data), "content_type": mime, "version": "v1"} for name, (data, mime) in fixtures.items()}
+        result = {"root": str(root), "entry": "index.html", "files": files}
+        preview = DiscussionHandler.prepare_project_preview(result, {"room_id": self.room["id"]})
+        ticket = "k" * 43
+        host = page_host(root.resolve(), self.server.server_port)
+        self.server.page_tickets[ticket] = {**preview, "host": host, "expires": time.time() + 60, "inject": "<script>bridge()</script>"}
+
+        def fetch(path, headers=None, method="GET"):
+            with closing(HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)) as connection:
+                connection.request(method, path, headers={"Host": host, **(headers or {})})
+                response = connection.getresponse()
+                return response.status, response.headers, response.read()
+
+        self.assertEqual(fetch("/assets/a.png")[0], 404, "no cookie")
+        prefix = "/__codiscuss_start/" + ticket
+        other = page_host(self.database.resolve(), self.server.server_port)
+        self.assertEqual(fetch(prefix, {"Host": other})[0], 404, "ticket bound to host")
+        status, headers, _ = fetch(prefix)
+        self.assertEqual((status, headers["Location"]), (303, "/index.html"))
+        self.assertIn("HttpOnly", headers["Set-Cookie"])
+        self.assertEqual(fetch(prefix)[0], 404, "cannot reuse a ticket")
+        cookie = {"Cookie": headers["Set-Cookie"].split(";")[0]}
+        self.assertEqual(fetch("/index.html", cookie)[2], b'<script>bridge()</script>' + fixtures["index.html"][0])
+        self.assertEqual(fetch("/assets/scene.html", cookie)[2], fixtures["assets/scene.html"][0])
+        self.assertEqual(fetch("/assets/a.png", {**cookie, "Range": "bytes=1-2"})[2], b"NG")
+        status, headers, body = fetch("/assets/a.png", cookie, "HEAD")
+        self.assertEqual((status, headers["Content-Length"], body), (200, "3", b""))
+        self.assertEqual(fetch("/assets/a.png", {**cookie, "Host": other})[0], 404)
+        for path in ("/api/rooms/" + self.room["id"], "/%2E%2E/secret", "/..%5Csecret", "/new.css"):
+            self.assertEqual(fetch(path, cookie)[0], 404, path)
+        (root / "assets" / "a.png").write_bytes(b"NEW")
+        self.assertEqual(fetch("/assets/a.png", cookie)[0], 404, "changed file no longer matches manifest")
+
+    def test_direct_site_preview_parts_are_room_bound_and_versioned(self):
+        if self.external:
+            self.skipTest("direct preview sessions belong to the Python service")
+        self.server.local_launch = self.server.local_site = False
+        root = self.database.parent / "preview-assets"
+        root.mkdir()
+        entry = root / "index.html"
+        entry.write_bytes(b"ABCDEF")
+        manifest = {"root": str(root), "entry": "index.html",
+                    "files": {"index.html": {"bytes": 6, "content_type": "text/html", "version": "stale-runner-version"}}}
+        host = f"preview-direct.example.test:{self.server.server_port}"
+        origin = f"http://{host}"
+
+        def call(op, token=self.owner, request_origin=origin, **extra):
+            data = {"preview_op": op, **extra}
+            request = Request(self.base + f"/api/rooms/{self.room['id']}/project-preview", json.dumps(data).encode(),
+                              {"Content-Type": "application/json", "Origin": request_origin,
+                               "Host": host, "X-Discussion-Token": token})
+            try:
+                result = urlopen(request, timeout=5)
+            except HTTPError as error:
+                result = error
+            with result:
+                return result.status, json.load(result)
+
+        runner_path = Path.is_file
+        with patch("backend.server.DiscussionHandler.local_command_result") as unavailable:
+            with patch.object(Path, "is_file", lambda path: path.name != "discussion_launch.mjs" and runner_path(path)):
+                status, result = call("open", path="index.html")
+                self.assertEqual((status, result["code"]), (503, "preview_unavailable"))
+                self.assertIn("codiscuss local connect", result["error"])
+                self.assertNotIn("preview_id", result)
+            with patch("backend.server.shutil.which", return_value=None):
+                status, result = call("open", path="index.html")
+                self.assertEqual((status, result["code"]), (503, "preview_unavailable"))
+                self.assertIn("Node.js 24+", result["error"])
+            unavailable.assert_not_called()
+
+        with patch("backend.server.DiscussionHandler.local_command_result", return_value=(200, manifest.copy())) as command:
+            self.assertEqual(call("open", path="index.html", request_origin="http://foreign.example.test")[0], 403)
+            self.assertEqual(call("open", path="index.html", token="another")[0], 403)
+            self.assertEqual(call("manifest", path="index.html")[0], 404)
+            status, opened = call("open", path="index.html")
+            self.assertEqual(status, 200, opened)
+            self.assertEqual(command.call_args.args[1]["site"], origin)
+        self.assertNotIn("files", opened)
+        resource = {"preview_id": opened["preview_id"], "preview_path": "index.html"}
+        version = call("stat", **resource)[1]["version"]
+        self.assertNotEqual(version, "stale-runner-version")
+        self.assertEqual(call("stat", **resource, token="another")[0], 403)
+        part = {**resource, "version": version, "offset": 1, "length": 3}
+        self.assertEqual(call("read", **part)[1]["data"], "QkNE")
+        self.assertEqual(call("read", **{**part, "offset": 5})[1]["status"], 416)
+        replacement = root / "replacement"
+        replacement.write_bytes(b"UVWXYZ")
+        replacement.replace(entry)
+        self.assertEqual(call("read", **part)[1]["status"], 409)
+        with patch("backend.server.DiscussionHandler.local_command_result", return_value=(200, manifest.copy())):
+            _, reopened = call("open", path="index.html")
+        resource["preview_id"] = reopened["preview_id"]
+        next_version = call("stat", **resource)[1]["version"]
+        self.assertNotEqual(version, next_version)
+        self.assertEqual(call("read", **{**part, **resource, "version": next_version})[1]["data"], "VldY")
 
     def test_media_ticket_streams_only_its_checked_file_until_it_expires_or_changes(self):
         """A local page plays a project file by a random ticket; an unknown, expired or outdated ticket reads nothing."""

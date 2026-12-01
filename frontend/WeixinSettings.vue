@@ -1,4 +1,5 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 /**
  * The settings' "Notifications" section, kept by the local service: Weixin (bound by QR code) and the bot channels
  * listed by `launch notify` (`BotChannelSettings`). A goal or question waiting for the owner's
@@ -186,7 +187,7 @@ async function act(action, message) {
                       <p class="fine-print">{{ t('用微信扫码并在手机上确认。') }}</p>
                     </template>
                     <p v-else-if="status.bound && !status.context_ready" class="fine-print weixin-warning">{{ t('请先在微信里给机器人发一条任意消息：微信要求先收到你的消息，才能给你发通知。') }}</p>
-                    <p v-if="status.last_failure" class="fine-print weixin-warning">{{ status.last_failure.at ? t('{value1} 发送失败：{value2}', { value1: new Date(status.last_failure.at).toLocaleString(), value2: weixin_failure_text(status.last_failure) }) : t('上次失败：{value1}', { value1: weixin_failure_text(status.last_failure) }) }}</p>
+                    <p v-if="status.last_failure" class="fine-print weixin-warning">{{ status.last_failure.at ? t('{value1} 发送失败：{value2}', { value1: format_datetime(status.last_failure.at), value2: weixin_failure_text(status.last_failure) }) : t('上次失败：{value1}', { value1: weixin_failure_text(status.last_failure) }) }}</p>
                     <div class="weixin-actions">
                       <UButton v-if="!status.bound" :label="t('扫码绑定')" icon="i-lucide-qr-code" size="xs" :loading="busy === 'bind'" :disabled="Boolean(busy)" @click="bind" />
                       <template v-else>

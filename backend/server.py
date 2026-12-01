@@ -1,6 +1,7 @@
 """AI CoDiscuss 的零依赖 HTTP / SQLite 概念验证服务。"""
 
 import argparse
+import base64
 import collections
 import copy
 import errno
@@ -13,6 +14,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import stat
@@ -26,7 +28,8 @@ import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from http.cookies import CookieError, SimpleCookie
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -172,7 +175,6 @@ FILE_CHUNK_BYTES = 1024 * 1024
 MEDIA_TICKET_SECONDS = 600
 # A project page the computer's own browser opens in a tab keeps reading the files beside it (lazy images, scripts) for
 # this long; its address is a random ticket naming the project folder, never a path.
-PAGE_TICKET_SECONDS = 12 * 3600
 # The most script the page may ask to put into the opened file (the preview's selection bridge).
 MAX_PAGE_INJECT_BYTES = 8 * 1024
 # A page is served on its own origin, `p<folder hash>.localhost:<port>` (browsers send *.localhost to this computer), so it
@@ -3459,9 +3461,38 @@ def attachment_path(database, attachment):
     return root / attachment["id"]
 
 
-def page_host(root, port):
-    """The origin host a project folder's pages are served on: one per folder, so pages of a folder keep their storage."""
-    return f"p{hashlib.sha256(str(root).lower().encode('utf-8')).hexdigest()[:16]}.localhost:{port}"
+def page_host(root, port, scope=()):
+    """Keep browser storage stable only for the same directory and authorization scope."""
+    key = json.dumps([str(root), scope], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return f"p{hashlib.sha256(key).hexdigest()[:16]}.localhost:{port}"
+
+
+PREVIEW_READ_BYTES = 384 * 1024
+
+
+def preview_owner_key(payload):
+    """Bind a direct file capability to the same room and credential that opened it."""
+    binding = [payload.get("site"), payload.get("room_id"), payload.get("token")]
+    return hashlib.sha256(json.dumps(binding, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def preview_stat_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def open_preview_file(root, name, file):
+    """Read through a verified descriptor, never reopen an authorized name after a check."""
+    path = root / name
+    if not path.is_relative_to(root) or path.resolve(strict=True) != path:
+        raise LookupError("File outside preview")
+    source = path.open("rb")
+    try:
+        if path.resolve(strict=True) != path or preview_stat_identity(os.fstat(source.fileno())) != file["identity"]:
+            raise LookupError("File changed")
+        return source
+    except BaseException:
+        source.close()
+        raise
 
 
 def thumbnail_path(database, attachment):
@@ -6297,6 +6328,7 @@ class DiscussionServer(ThreadingHTTPServer):
         self.media_tickets = {}
         # Project pages opened in a tab of the computer's own browser: ticket -> (project folder, expires).
         self.page_tickets = {}
+        self.page_sessions = {}
         self.media_lock = threading.Lock()
         self.local_site = not hub and address[0] in ("127.0.0.1", "::1", "localhost")
         self.admin_setup_key = os.getenv("DISCUSS_ADMIN_SETUP_KEY") or secrets.token_urlsafe(18)
@@ -6571,12 +6603,12 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 with open_database() as guard_connection:
                     self.guard_moss_window_access(guard_connection, parts, method)
                     guest_guard(guard_connection, self.headers, parts, method)
+            if self.page_host_request():
+                if method in ("GET", "HEAD") and self.headers.get("Service-Worker", "").lower() != "script":
+                    return self.serve_project_preview(parsed.path, method)
+                raise LookupError(Text('地址不存在'))
             if method == "HEAD" or (method == "OPTIONS" and parts[:2] != ["api", "local"]):
                 return self.respond({"error": Text("地址不存在")}, 404)
-            if self.page_host_request():
-                if parts[:3] == ["api", "local", "page"] and len(parts) >= 5 and method == "GET":
-                    return self.serve_page_ticket(parts[3], parts[4:])
-                raise LookupError(Text('地址不存在'))
             if method == "GET" and (share := cloud_shares.PUBLIC_PATH.fullmatch(parsed.path)):
                 return cloud_shares.redeem(self, share, connect_db, stored_object_download)
             if self.entry_refused(method, parsed):
@@ -7233,6 +7265,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return self.save_local_room_configuration(command, payload)
         if command == "room-media" and payload.get("page") is True:
             return self.issue_page_ticket(payload)
+        if command == "room-page" and "preview_op" in payload:
+            if payload.get("preview_op") == "start-local":
+                return self.issue_page_ticket(payload)
+            return self.handle_project_preview(payload)
         # The computer's own page plays a project media file straight from disk by a ticket, with ranges for seeking;
         # a thumbnail comes back whole, as to another device.
         if command == "room-media" and not self.bridge_origin and payload.get("thumbnail") is not True:
@@ -7267,70 +7303,202 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         return self.respond({**result, "url": f"/api/local/media/{ticket}"})
 
     def issue_page_ticket(self, payload):
-        """Open a project HTML file in a tab of this computer's browser straight from disk, with the files beside it.
-
-        The runner checks the member's access to the file as for media; the ticket names the project folder, and the
-        address mirrors the file's place in it, so relative references resolve inside the folder.
-        """
-        if not re.search(r"\.html?$", str(payload.get("path", "")), re.I):
-            raise ValueError(Text('只能打开 HTML 文件'))
+        """Freeze the delivery manifest from the room owner, and mint a loopback-only start address."""
+        if not self.can_open_local_files():
+            raise PermissionError(Text('地址不存在'))
         inject = payload.get("inject") or ""
         if not isinstance(inject, str) or len(inject.encode("utf-8")) > MAX_PAGE_INJECT_BYTES:
             raise ValueError(Text('页面附加脚本无效'))
-        status, result = self.local_command_result("room-media", {**{key: value for key, value in payload.items() if key != "inject"}, "download": True})
+        status, result = self.project_preview_manifest_result(payload)
         if status != 200:
             return self.respond(result, status)
-        root, path = Path(result["directory"]).resolve(), Path(result["file"]).resolve()
+        preview = self.prepare_project_preview(result, payload)
+        host = page_host(preview["root"], self.server.server_port, preview["scope"])
         ticket = secrets.token_urlsafe(32)
         now = time.time()
         with self.server.media_lock:
-            tickets = self.server.page_tickets
-            for key in [key for key, item in tickets.items() if item[1] <= now]:
-                del tickets[key]
-            while len(tickets) >= MAX_MEDIA_TICKETS:
-                del tickets[next(iter(tickets))]
-            # `inject`: a script the computer's own page asked to put into this file alone, after its doctype (the
-            # preview's selection bridge, so a passage chosen in the page can go into the conversation).
-            tickets[ticket] = (root, now + PAGE_TICKET_SECONDS, path, inject)
-        relative = "/".join(quote(part) for part in path.relative_to(root).parts)
-        answer = {"url": f"http://{page_host(root, self.server.server_port)}/api/local/page/{ticket}/{relative}"}
-        if result.get("html_kind") in ("single", "multi"):
-            answer["html_kind"] = result["html_kind"]
-        return self.respond(answer)
+            tickets, sessions = self.server.page_tickets, self.server.page_sessions
+            self.prune_project_previews(tickets, now)
+            self.prune_project_previews(sessions, now)
+            tickets[ticket] = {**preview, "host": host, "expires": now + 90, "inject": inject}
+        view_url = f"http://{host}/" + quote(preview["entry"], safe="/")
+        return self.respond({"url": f"http://{host}/__codiscuss_start/{ticket}", "view_url": view_url, "html_kind": result["html_kind"]})
+
+    @staticmethod
+    def prune_project_previews(items, now):
+        for key in [key for key, item in items.items() if item["expires"] <= now]:
+            del items[key]
+        while len(items) >= 24:
+            del items[next(iter(items))]
+
+    @staticmethod
+    def prepare_project_preview(result, payload):
+        root = Path(result["root"])
+        if root.resolve() != root:
+            raise PermissionError(Text('文件已变化，请重新打开'))
+        files = {}
+        for name, file in result["files"].items():
+            path = root / name
+            try:
+                if not path.is_relative_to(root) or path.resolve(strict=True) != path:
+                    continue
+                with path.open("rb") as source:
+                    info = os.fstat(source.fileno())
+                    if path.resolve(strict=True) != path:
+                        continue
+            except OSError:
+                continue
+            if info.st_size != file["bytes"] or not stat.S_ISREG(info.st_mode):
+                continue
+            identity = preview_stat_identity(info)
+            version = hashlib.sha256(json.dumps(identity).encode("ascii")).hexdigest()
+            files[name] = {**file, "identity": identity, "version": version}
+        if result["entry"] not in files:
+            raise LookupError(Text('找不到可预览的 HTML 入口'))
+        scope = (str(root), payload.get("room_id"), preview_owner_key(payload), tuple(sorted(files)))
+        return {"root": root, "entry": result["entry"], "files": files, "scope": scope, "owner": scope[2]}
+
+    def handle_room_project_preview(self, connection, room_id):
+        """Allow the current room owner to preview local deliverables on a direct server origin."""
+        origin = self.headers.get("Origin") or ""
+        parsed = urlsplit(origin)
+        if (parsed.scheme not in ("http", "https") or parsed.netloc != self.headers.get("Host")
+                or parsed.path or parsed.query or parsed.fragment or parsed.username is not None
+                or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"):
+            raise PermissionError(Text('本机启动只接受本机同源请求'))
+        if self.headers.get(ACTING_MEMBER_HEADER) or self.headers.get_content_type() != "application/json":
+            raise PermissionError(Text("需要本房间的控制凭据"))
+        self.admin_as_owner(connection, room_id)
+        token = self.headers.get("X-Discussion-Token", "")
+        require_owner(connection, room_id, token)
+        payload = self.read_payload()
+        if payload.get("preview_op") not in ("open", "stat", "read"):
+            raise LookupError(Text('地址不存在'))
+        safe = {key: payload[key] for key in ("preview_op", "path", "root", "stage_id", "preview_id", "preview_path",
+                                              "version", "offset", "length") if key in payload}
+        return self.handle_project_preview({**safe, "room_id": room_id, "token": token, "site": origin})
+
+    def project_preview_manifest_result(self, payload, *, remote=False):
+        """A room-only Python deployment has no project runner even if Node is on PATH."""
+        if not (ROOT / "runner" / "discussion_launch.mjs").is_file():
+            message = Text('此网站尚未连接本机；请运行 codiscuss local connect 站点地址')
+        elif shutil.which("node") is None:
+            message = Text('本机启动需要 Node.js 24+，请安装并加入 PATH')
+        else:
+            return self.local_command_result("room-page", {**payload, "preview_op": "manifest"}, remote=remote)
+        return 503, {**error_body(message), "code": "preview_unavailable"}
+
+    def handle_project_preview(self, payload):
+        """Serve the same narrow protocol for a directly connected self-hosted room."""
+        op = payload.get("preview_op")
+        sessions = self.server.page_sessions
+        if op == "open":
+            status, result = self.project_preview_manifest_result(payload, remote=bool(self.bridge_origin))
+            if status != 200:
+                return self.respond(result, status)
+            preview = self.prepare_project_preview(result, payload)
+            identifier = secrets.token_urlsafe(24)
+            with self.server.media_lock:
+                self.prune_project_previews(sessions, time.time())
+                sessions[identifier] = {**preview, "expires": time.time() + 1800}
+            return self.respond({"preview_id": identifier, "entry": preview["entry"], "part_bytes": PREVIEW_READ_BYTES,
+                                 "base": os.environ.get("CODISCUSS_PREVIEW_BASE") or "https://bimcanvas.com"})
+        with self.server.media_lock:
+            preview = sessions.get(str(payload.get("preview_id")))
+        if not preview or preview.get("host") or preview["expires"] <= time.time() or preview["owner"] != preview_owner_key(payload):
+            return self.respond({"status": 410})
+        name = payload.get("preview_path")
+        file = preview["files"].get(name) if isinstance(name, str) else None
+        if not file:
+            return self.respond({"status": 404})
+        if op == "stat":
+            return self.respond({"status": 200, **{key: file[key] for key in ("bytes", "version", "content_type")}})
+        if op != "read" or payload.get("version") != file["version"]:
+            return self.respond({"status": 409})
+        offset, length = payload.get("offset"), payload.get("length")
+        if (type(offset) is not int or offset < 0 or type(length) is not int
+                or not 1 <= length <= PREVIEW_READ_BYTES or offset + length > file["bytes"]):
+            return self.respond({"status": 416})
+        try:
+            with open_preview_file(preview["root"], name, file) as source:
+                source.seek(offset)
+                data = source.read(length)
+                if len(data) != length or preview_stat_identity(os.fstat(source.fileno())) != file["identity"]:
+                    return self.respond({"status": 409})
+        except (OSError, LookupError):
+            return self.respond({"status": 409})
+        return self.respond({"status": 200, "version": file["version"], "data": base64.b64encode(data).decode("ascii")})
 
     def page_host_request(self):
-        """Whether a loopback request names a page origin; such a host reaches nothing of this site but page files."""
-        match = PAGE_HOST.fullmatch(self.headers.get("Host", ""))
-        if not match:
+        """Isolate loopback preview origins from all other local API routes."""
+        host = self.headers.get("Host", "")
+        hostname = host.split(":", 1)[0].lower().rstrip(".")
+        if hostname == "localhost" or not hostname.endswith(".localhost"):
             return False
-        if not self.server.local_site or self.client_address[0] != "127.0.0.1" or int(match[2]) != self.server.server_port:
+        match = PAGE_HOST.fullmatch(host)
+        if (not match or not self.server.local_site or self.client_address[0] != "127.0.0.1"
+                or not match[2].isdigit() or int(match[2]) != self.server.server_port):
             raise LookupError(Text('地址不存在'))
         return True
 
-    def serve_page_ticket(self, ticket, parts):
-        """Serve one file of the project folder a page ticket names, on that folder's own origin; nothing outside it."""
+    def start_project_preview(self, path):
+        host = self.headers.get("Host")
+        ticket = path.rsplit("/", 1)[-1]
+        now = time.time()
         with self.server.media_lock:
             item = self.server.page_tickets.get(ticket)
-        if not item or item[1] <= time.time():
+            if not item or item["host"] != host or item["expires"] <= now:
+                raise LookupError(Text('页面地址已过期，请重新打开文件'))
+            del self.server.page_tickets[ticket]
+            key = secrets.token_urlsafe(32)
+            self.prune_project_previews(self.server.page_sessions, now)
+            self.server.page_sessions[key] = {**item, "expires": now + 1800}
+        framed = self.headers.get("Sec-Fetch-Dest") == "iframe"
+        policy = "SameSite=None; Secure" if framed else "SameSite=Lax"
+        self.send_response(303)
+        self.send_header("Set-Cookie", f"codiscuss_preview={key}; Path=/; HttpOnly; Max-Age=1800; {policy}")
+        self.send_header("Location", "/" + quote(item["entry"], safe="/"))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def serve_project_preview(self, encoded, method):
+        """Serve an authorized root path, without consulting the room HTTP routes."""
+        if method == "GET" and re.fullmatch(r"/__codiscuss_start/[A-Za-z0-9_-]{43}", encoded):
+            return self.start_project_preview(encoded)
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            pass
+        key = cookies.get("codiscuss_preview")
+        with self.server.media_lock:
+            item = self.server.page_sessions.get(key.value if key else "")
+        if not item or item.get("host") != self.headers.get("Host") or item["expires"] <= time.time():
+            if method == "GET" and self.headers.get("Sec-Fetch-Dest") == "iframe":
+                body = b'<meta charset=utf-8><script>if(parent!==window)parent.postMessage({type:"codiscuss-preview-cookie-blocked"},"*")</script>'
+                return self.send_payload(403, "text/html", body)
             raise LookupError(Text('页面地址已过期，请重新打开文件'))
-        root = item[0]
-        if self.headers.get("Host", "") != page_host(root, self.server.server_port):
-            raise LookupError(Text('文件不存在'))
-        names = [unquote(part) for part in parts]
-        if any(name in ("", ".", "..") or ":" in name or "\\" in name for name in names):
-            raise LookupError(Text('文件不存在'))
-        path = root.joinpath(*names).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
-            raise LookupError(Text('文件不存在'))
-        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        if content_type.startswith("text/") or content_type in ("application/javascript", "application/json"):
-            content_type += "; charset=utf-8"
-        if item[3] and path == item[2]:
-            text = path.read_bytes().decode("utf-8", errors="replace")
-            doctype = re.match(r"\ufeff?\s*<!doctype[^>]*>", text, re.I)
-            at = doctype.end() if doctype else 0
-            return self.send_file(None, content_type, path.name, "inline", data=(text[:at] + item[3] + text[at:]).encode("utf-8"), policy="")
-        self.send_file(path, content_type, path.name, "inline", policy="")
+        name = unquote(encoded[1:])
+        name = item["entry"] if not name else name + "index.html" if name.endswith("/") else name
+        file = item["files"].get(name)
+        if not file:
+            raise LookupError(Text('不在交付清单中，请用 codiscuss site stage --dir 登记正确的交付目录'))
+        try:
+            source = open_preview_file(item["root"], name, file)
+        except (OSError, LookupError):
+            raise LookupError(Text('文件已变化，请重新打开')) from None
+        with source:
+            content_type = file["content_type"]
+            policy = ""
+            if item["inject"] and name == item["entry"]:
+                raw = source.read().decode("utf-8", errors="replace")
+                doctype = re.match(r"\ufeff?\s*<!doctype[^>]*>", raw, re.I)
+                at = doctype.end() if doctype else 0
+                data = (raw[:at] + item["inject"] + raw[at:]).encode("utf-8")
+                return self.send_file(None, content_type, Path(name).name, "inline", data=data, policy=policy)
+            return self.send_file(None, content_type, Path(name).name, "inline", policy=policy, opened=(source, file["bytes"]))
 
     def serve_media_ticket(self, ticket):
         """Stream the project media file a ticket names, refusing it once expired or changed since it was checked."""
@@ -7958,6 +8126,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             connection.commit()
             return self.respond(result)
         self.refuse_read_only(parts, method)
+        if parts[3:] == ["project-preview"] and method == "POST":
+            return self.handle_room_project_preview(connection, room_id)
         if parts[3:] == ["window-clear"] and method == "POST":
             if self.headers.get(ACTING_MEMBER_HEADER):
                 raise PermissionError(Text("需要本房间的控制凭据"))
@@ -8969,12 +9139,12 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         disposition = "attachment" if download or attachment["content_type"] == "application/octet-stream" else "inline"
         self.send_file(path, attachment["content_type"], attachment["file_name"], disposition, {"X-Content-SHA256": attachment["sha256"]})
 
-    def send_file(self, path, content_type, file_name, disposition, extra=None, data=None, policy="default-src 'none'; sandbox"):
+    def send_file(self, path, content_type, file_name, disposition, extra=None, data=None, policy="default-src 'none'; sandbox", opened=None):
         """Send one stored file, or the single byte range a player asks for, never as executable content.
 
         `policy` is the Content-Security-Policy; none for a project page served on its own origin (PAGE_HOST).
         """
-        size = path.stat().st_size if data is None else len(data)
+        size = opened[1] if opened else path.stat().st_size if data is None else len(data)
         start, end, status = 0, size - 1, 200
         match = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "").strip())
         if match and (match[1] or match[2]) and (data is None or size > 0):
@@ -9004,10 +9174,12 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
+        if self.command == "HEAD":
+            return
         if data is not None:
             self.wfile.write(memoryview(data)[start:end + 1])
             return
-        with path.open("rb") as source:
+        with (nullcontext(opened[0]) if opened else path.open("rb")) as source:
             source.seek(start)
             left = end - start + 1
             while left > 0:

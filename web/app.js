@@ -1032,12 +1032,15 @@ function escape_html(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) => entities[character]);
 }
 
-// Building a formatter costs far more than using one, and every rendered message asks for its time.
-const TIME_FORMAT = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+/** Format a timestamp with the shared display preference. Standalone offline copies may lack i18n.js. */
+function format_display_datetime(value, fields) {
+  const i18n = window.codiscuss_i18n;
+  return i18n?.format_datetime ? i18n.format_datetime(value, i18n.locale, fields)
+    : new Date(value).toLocaleString("zh-CN", { ...fields, hourCycle: "h23" });
+}
 
-/** Format a server timestamp in the viewer's local timezone. */
 function format_time(value) {
-  return TIME_FORMAT.format(new Date(value));
+  return format_display_datetime(value, { hour: "2-digit", minute: "2-digit" });
 }
 
 /** Display operation feedback only in the classic renderer. */
@@ -2290,9 +2293,9 @@ function empty_discussion_message(room) {
 }
 
 /** Keep a saved brief's evidence cutoff visible next to the live assignment status. */
-function brief_meta(room) {
+function brief_meta(room, format = format_display_datetime) {
   const brief = room.host_brief;
-  return brief?.text ? t('{value1} 主持 · {value2} 更新 · 整理至 #{value3}', { value1: display_name(room.host), value2: new Date(brief.updated_at).toLocaleString("zh-CN"), value3: brief.until }) : t('{value1} 主持 · 尚未发布简报', { value1: display_name(room.host) });
+  return brief?.text ? t('{value1} 主持 · {value2} 更新 · 整理至 #{value3}', { value1: display_name(room.host), value2: format(brief.updated_at), value3: brief.until }) : t('{value1} 主持 · 尚未发布简报', { value1: display_name(room.host) });
 }
 
 /** Render the host's own concise account, independently from the full state editor. */
@@ -6099,7 +6102,12 @@ async function show_message(message_id) {
   element("detail-title").textContent = `#${message.id} · ${display_name(message.author)}`;
   const source = SOURCE_LABELS[message.source] || message.source;
   const summary = message.summary ? t('回答摘要 · {value1}\n{value2}\n\n完整正文\n', { value1: display_name(message.summary_by), value2: message.summary }) : "";
-  element("detail-body").textContent = `${source} · ${message_provenance(message)} · ${new Date(message.created_at).toLocaleString("zh-CN")}\n\n${summary}${message.text}`;
+  const detail = element("detail-body");
+  const time = document.createElement("time");
+  time.dateTime = message.created_at;
+  time.dataset.displayTime = "";
+  time.textContent = format_display_datetime(message.created_at);
+  detail.replaceChildren(`${source} · ${message_provenance(message)} · `, time, `\n\n${summary}${message.text}`);
   element("detail-body").insertAdjacentHTML("beforeend", attachment_markup(message.attachments));
   if (message.reply_to) {
     const link = document.createElement("button");
@@ -8549,7 +8557,7 @@ async function open_project_local(room_id, { path = "", root = 0, action = "open
 const pending_local_attachment_opens = new Map();
 async function open_attachment_local(room_id, attachment_id, action) {
   if (!can_open_local()) throw new Error(t('仅限在本机管理员本地网页中打开本地文件'));
-  const key = `${room_id}/${attachment_id}`;
+  const key = `${room_id}/${attachment_id}/${action}`;
   if (!pending_local_attachment_opens.has(key)) {
     const pending = local_launch_request("open-file", { room_id, attachment_id, action,
       token: localStorage.getItem(`discuss-access:${room_id}`) }).finally(() => pending_local_attachment_opens.delete(key));
@@ -8880,24 +8888,51 @@ async function read_media_parts(first, input, on_progress) {
  * it, sandboxed (the local website's page ticket); null where the page is not this computer's own (another device, a
  * connected website), which reads the page through `read_room_page` instead (user 2026-11-26, #12397).
  */
-async function local_page_info(room_id, path, root = 0, inject = "") {
+async function local_page_info(room_id, path, root = 0, inject = "", stage_id) {
   if (!opened_on_this_computer() || SHARE || state.entry_account || state.launch.projects_restricted || local_connection || relay_machine) return null;
   let answer;
   try {
-    answer = await local_launch_request("room-media", { room_id, path, root, page: true, ...(inject ? { inject } : {}), token: localStorage.getItem(`discuss-access:${room_id}`) });
+    answer = await local_launch_request("room-page", { room_id, path, root, preview_op: "start-local", ...(stage_id ? { stage_id } : {}), ...(inject ? { inject } : {}), token: localStorage.getItem(`discuss-access:${room_id}`) });
   } catch (error) {
     // A loopback address can still be a proxy. Let both preview callers fall back if the server refuses the ticket.
     if (error.status === 403) return null;
     throw error;
   }
   // The computer's website names the page on its own origin (a *.localhost host), so it is opened as given.
-  return /^http:\/\/p[0-9a-f]{16}\.localhost:\d+\/api\/local\/page\//.test(answer.url || "")
-    ? { url: answer.url, html_kind: answer.html_kind } : null;
+  return /^http:\/\/p[0-9a-f]{16}\.localhost:\d+\/__codiscuss_start\//.test(answer.url || "")
+    && typeof answer.view_url === "string" && new URL(answer.url).origin === new URL(answer.view_url).origin
+    ? { url: answer.url, view_url: answer.view_url, html_kind: answer.html_kind } : null;
 }
 
 /** Old callers opening a tab only need the address. */
-async function local_page_url(room_id, path, root = 0, inject = "") {
-  return (await local_page_info(room_id, path, root, inject))?.url ?? null;
+async function local_page_url(room_id, path, root = 0, inject = "", stage_id) {
+  return (await local_page_info(room_id, path, root, inject, stage_id))?.url ?? null;
+}
+
+/** Open the narrow file reader over the existing encrypted room-page transport. */
+function direct_project_preview() {
+  return !SHARE && !relay_machine && !local_connection && !["127.0.0.1", "localhost"].includes(location.hostname);
+}
+
+async function open_project_preview(room_id, path, root, stage_id) {
+  const token = localStorage.getItem(`discuss-access:${room_id}`);
+  const call = direct_project_preview()
+    ? payload => request_json(`/api/rooms/${encodeURIComponent(room_id)}/project-preview`, payload, token)
+    : payload => local_launch_request("room-page", { ...payload, room_id, token });
+  const result = await call({ preview_op: "open", ...(stage_id ? { stage_id } : { path, root }) });
+  let base;
+  try { base = new URL(result.base); } catch { /* Old runners do not return a preview base. */ }
+  if (!base || base.protocol !== "https:" || base.pathname !== "/" || base.username || base.password || base.search || base.hash
+      || !result.preview_id || !result.entry || !Number.isSafeInteger(result.part_bytes) || result.part_bytes < 1) throw new Error(t('未配置可用的 HTTPS 预览域名'));
+  const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+  const label = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => alphabet[byte & 31]).join("");
+  base.hostname = "p-" + label + "." + base.hostname;
+  const url = new URL("/__codiscuss_shell", base);
+  url.hash = new URLSearchParams({ room: location.origin, entry: "/" + result.entry.split("/").map(encodeURIComponent).join("/"),
+    lang: window.codiscuss_i18n?.locale?.startsWith("en") ? "en" : "zh" }).toString();
+  return { url: url.href, origin: url.origin, expires_at: Date.now() + 30 * 60 * 1000, part_bytes: Math.min(result.part_bytes, 384 * 1024),
+    call: (op, fields) => call({ ...fields, preview_id: result.preview_id, preview_op: op }),
+    decode: string => base64_to_bytes(string).buffer };
 }
 
 /**
@@ -12122,7 +12157,7 @@ async function share_publish(ttl_days = SHARE_DEFAULT_DAYS) {
       revision = result.revision;
     }
     // The link is out; keeping it with the room is what lets the owner renew or revoke it later, so a failure here is said.
-    const card = share_card(draft, link);
+    const card = { ...share_card(draft, link), expires: t("{time} 前有效", { time: format_display_datetime(link.expires_at) }) };
     const publication = card.publication = draft.publication = { revision, total: carried.length, ...(carried.length ? {} : { done: 0 }) };
     await save_share_link(draft.room_id, { ...link, card }).catch(error => notify("warning", t('链接已发布，但没能保存到房间，之后无法在这里续期或撤销：{value1}', { value1: error.message })));
     // The page is up; its attachments follow. A failed one leaves the link without it, and publishing again sends all anew.
@@ -12179,7 +12214,7 @@ async function share_renew({ room_id, days = SHARE_DEFAULT_DAYS }) {
       throw error;
     }
     await save_share_link(room_id, { ...link, expires_at: result.expires_at });
-    notify("info", t('已续期，{time} 前有效。', { time: new Date(result.expires_at).toLocaleString(undefined, { hour12: false }) }));
+    notify("info", t('已续期，{time} 前有效。', { time: format_display_datetime(result.expires_at) }));
   };
   try { await queue_share_change(room_id, preview, write); }
   catch (error) {
@@ -12399,10 +12434,14 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   device: { recent_timings: () => recent_relay_times.slice(), request: device_request, pair: pair_this_device, take_scanned: take_scanned_pairing, invite: invite_device, renew: renew_this_device, forget: forget_pairing,
     label: device_label, prompt_confirm: () => state.device.prompt?.run(), prompt_cancel: () => state.device.prompt?.cancel() },
   request: request_json, rewind_plan, load_earlier_messages, load_messages_until, can_retract_message, identities: IDENTITIES, platform_identity: name => PLATFORM_IDENTITIES[name], display_name, mention_handles, mentioned_members, render_room_markdown, sources: SOURCE_LABELS,
-  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, service_tier_label, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_info, local_page_url, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
+  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, service_tier_label, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_info, local_page_url, open_project_preview, direct_project_preview, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
   turn_label, turn_guidance, round_groups, limit_rounds, progress_speaker, brief_meta, max_message_length: MAX_MESSAGE_LENGTH, provenance: message_provenance, format_time,
   rooms_read_seq: () => state.rooms_read_seq || 0 };
 
+window.codiscuss_i18n?.on_timezone_change?.(() => {
+  const time = document.querySelector("#detail-body [data-display-time]");
+  if (time) time.textContent = format_display_datetime(time.dateTime);
+});
 restore_theme();
 restore_directory_sort();
 document.addEventListener("DOMContentLoaded", initialize);

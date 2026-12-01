@@ -1,7 +1,8 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { clear_matches, paint_matches, search_params, search_pattern, snippet_parts } from "./search.js";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 import { create_latest_guard } from "./latest-guard.js";
 
 /**
@@ -206,7 +207,7 @@ function flat_index(room, at) {
 
 function when(value) {
   const date = new Date(value || "");
-  return Number.isNaN(date.getTime()) ? "" : date.toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+  return Number.isNaN(date.getTime()) ? "" : format_datetime(date, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 // Marks follow the matches, the current row and every change to what the transcript has on screen.

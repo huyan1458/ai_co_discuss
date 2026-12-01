@@ -1,4 +1,5 @@
 <script setup>
+import { short_clock_time } from "./timezone.js";
 /**
  * The owner's controls while an external user is invited, waits or is in the room. `rail` is the card at the top of
  * the right rail (link, countdown, disconnect, protection, extend); `bar` is the one line above the composer, so a
@@ -33,7 +34,7 @@ const admit = () => run(() => operations.value.admit(guest.value.id));
 const revoke = () => run(() => operations.value.revoke(state.value.invite_id));
 const switch_mode = (mode) => mode !== state.value.mode && run(() => operations.value.protection(mode));
 const extend = (seconds) => run(() => operations.value.extend(Math.min(MAX_DURATION_S, guest.value.duration_seconds + seconds)));
-const invite_until = computed(() => bridge.format_time(time_ms(state.value?.invite_expires_at)));
+const invite_until = computed(() => short_clock_time(time_ms(state.value?.invite_expires_at)));
 
 // The link of the invitation now waiting to be opened, when this page generated it (guest_invites).
 const invite_version = ref(0);

@@ -1091,7 +1091,7 @@
   "{value1}，第 {value2} 位；拖动或用上下方向键调整顺序": "{value1}, position {value2}; drag or use the up and down keys to reorder",
   "官方": "Official",
   "拖动调整顺序；快速创建时选排在最前且可唤醒的作为主持人": "Drag to reorder; quick create picks the first one that can be woken as host",
-  "重置时间按本机时区": "Reset times in this device's time zone",
+  "重置时间按显示时区": "Reset times in the display time zone",
   "约 {count} 小时后自动存档（有新消息会重新计时）；重命名或在菜单点“保留房间”即不再存档": "Archives itself in about {count} h (a new message restarts the count); rename it or choose “Keep room” in its menu to keep it",
   "保留房间": "Keep room",
   "自动存档": "Auto-archive",

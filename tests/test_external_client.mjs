@@ -11,7 +11,7 @@ import { gzipSync } from 'node:zlib';
 
 import { free_task_files } from '../runner/free_runner.mjs';
 import { external_task_text, TASK_SUBCOMMANDS } from '../runner/expert_prompts.mjs';
-import { agy_denial } from '../runner/adapters/antigravity_cli.mjs';
+import { agy_denial, antigravity_cli } from '../runner/adapters/antigravity_cli.mjs';
 import { allowed_command } from '../runner/adapters/claude_lockdown_hook.mjs';
 import { APPROVAL_TIMEOUT_MS, fingerprint_of, invite_proof, invited_command, key_id_of, member_api, MEMBER_API, parse_invite, poll_record, proxy_request,
   read_store, RENEW_MS, repo_command, use_plain_secrets } from '../runner/external_client.mjs';
@@ -679,42 +679,42 @@ function run_cli(home, args, env = {}, program = ['-X', 'utf8', join(ROOT, 'runn
   });
 }
 
-test('local restricted repo reads only runner-bound project roots', async t => {
-  const home = mkdtempSync(join(tmpdir(), 'local-repo-'));
+test('local read-only tasks use native project access without repo_roots, and agy 1.5.20 silent command denials recover retry hints', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'local-read-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const project = join(home, 'main'), extra = join(home, 'extra');
   mkdirSync(project); mkdirSync(extra);
-  writeFileSync(join(project, 'main.txt'), 'main');
-  writeFileSync(join(extra, 'extra.txt'), 'needle from extra');
-  writeFileSync(join(home, 'outside.txt'), 'not granted');
-  writeFileSync(join(project, '.env'), 'not disclosed');
   const config = { directory: join(home, 'runtime'), api_home: home, project, cwd: project,
-    site: 'http://127.0.0.1:8765', room: ROOM, members: { Codex: { token: TOKEN } },
-    participants: { Codex: { adapter: 'codex_cli', project_access: 'read', cwd: project } },
+    site: 'http://127.0.0.1:8765', room: ROOM, members: { Agy: { token: TOKEN } },
+    participants: { Agy: { adapter: 'antigravity_cli', project_access: 'read', cwd: project } },
     extra_directories: [{ path: extra, access: 'read' }] };
-  const task = free_task_files(config, { name: 'Codex', role: 'member' },
+  const task = free_task_files(config, { name: 'Agy', role: 'member' },
     { id: 1, requests: [{ message_id: 40, purpose: 'ask' }] }, {});
-  const run = (args, access = task.access_path) => run_cli(home, ['repo', ...args],
-    { DISCUSS_ACCESS_FILE: access }, [join(ROOT, 'runner', 'codiscuss.mjs')], process.execPath);
-  const ls = await run(['ls']);
-  assert.equal(ls.status, 0, ls.stderr);
-  assert.deepEqual(JSON.parse(ls.stdout).directories, [{ root: 0, name: 'main' }, { root: 1, name: 'extra' }]);
-  const read = await run(['read', 'main.txt', '--root', '0']);
-  assert.equal(read.status, 0, read.stderr);
-  assert.equal(JSON.parse(read.stdout).text, 'main');
-  const grep = await run(['grep', 'needle', '--root', '1']);
-  assert.equal(grep.status, 0, grep.stderr);
-  assert.equal(JSON.parse(grep.stdout).matches[0].path, 'extra.txt');
-  const alternate = join(home, 'alternate.access.json');
-  writeFileSync(alternate, JSON.stringify({ token: TOKEN, execution_id: 1, file_scope: {}, repo_roots: [home] }));
-  for (const [args, access] of [
-    [['read', '../outside.txt', '--root', '0']],
-    [['read', '.env', '--root', '0']],
-    [['read', join(home, 'outside.txt'), '--root', '0']],
-    [['read', 'outside.txt', '--root', '2']],
-    [['ls', '--access-file', alternate]],
-    [['ls', '--access-file', alternate], ''],
-  ]) assert.notEqual((await run(args, access)).status, 0, args.join(' '));
+  const access = JSON.parse(readFileSync(task.access_path, 'utf8'));
+  const written = JSON.parse(readFileSync(task.task_path, 'utf8'));
+  assert.equal(access.repo_roots, undefined);
+  assert.doesNotMatch(written.instructions, /repo ls/);
+  const refused_repo = await run_cli(home, ['repo', 'ls'], { DISCUSS_ACCESS_FILE: task.access_path }, [join(ROOT, 'runner', 'codiscuss.mjs')], process.execPath);
+  assert.notEqual(refused_repo.status, 0);
+
+  // Replay agy 1.5.20's real stream shape (#12430): silent DONE run_command + result.denied_actions.
+  const state = { session_id: '', initialized: false, completed: false, error: '', denials: [] };
+  const bound = [];
+  const noop_task = { on_activity: () => {} };
+  antigravity_cli.lifecycle(state, { event: 'init', conversation_id: 'conv-1' }, noop_task, id => bound.push(id));
+  antigravity_cli.lifecycle(state, { event: 'step_update', step_update: { step_index: 6, state: 'DONE', step_type: 'tool', tool_name: 'run_command',
+    tool_info: { name: 'run_command', parameters: { CommandLine: 'codiscuss.cmd room view' }, output: 'Command exited with code 0.\n' } } }, noop_task, () => {});
+  const silent_step = { event: 'step_update', step_update: { step_index: 20, state: 'DONE', step_type: 'tool', tool_name: 'run_command',
+    tool_info: { name: 'run_command', parameters: { CommandLine: 'codiscuss.cmd repo grep "a|b" --root 0' } } } };
+  assert.deepEqual(antigravity_cli.events.edits(silent_step), []);
+  antigravity_cli.lifecycle(state, silent_step, noop_task, () => {});
+  assert.equal(state.denial, undefined, 'a silent DONE step without denied_actions (e.g. killed background task) is not a denial');
+  antigravity_cli.lifecycle(state, { event: 'result', result: { conversation_id: 'conv-1', status: 'SUCCESS',
+    denied_actions: [{ action: 'command', display_name: 'Bash' }] } }, noop_task, () => {});
+  assert.equal(state.denials.length, 1);
+  assert.equal(state.denials[0].detail, 'codiscuss.cmd repo grep "a|b" --root 0');
+  assert.match(state.denials[0].retry_hint, /命令含有 \|/);
+  assert.match(state.denial, /运行了未授权的命令「codiscuss\.cmd repo grep "a\|b" --root 0」/);
 });
 
 test('discuss.py sends an external task\'s requests through the local entry, using the bound credential and its draft scope', async t => {

@@ -1,3 +1,4 @@
+import { format_clock_time } from "./timezone.js";
 /**
  * Reading the generic background work list an execution carries (`[{id, kind, title, state, started_at, ended_at,
  * next_at, schedule}]`, times in ms, 0 when unknown) for the private chat: how an item is named and timed, and the
@@ -45,7 +46,7 @@ export function span_text(ms) {
 /** A running item's state in a few words: how long it has run, or a schedule's rule and next time. */
 export function running_text(task, now) {
   if (task.kind === "schedule") {
-    const next = task.next_at > now ? t('下次 {value1}', { value1: new Date(task.next_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }) : "";
+    const next = task.next_at > now ? t('下次 {value1}', { value1: format_clock_time(task.next_at, { hour: "2-digit", minute: "2-digit" }) }) : "";
     return [task.schedule, next].filter(Boolean).join(" · ");
   }
   return task.started_at ? t('运行中 · {value1}', { value1: span_text(now - task.started_at) }) : t('运行中');

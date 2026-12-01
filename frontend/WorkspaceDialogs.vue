@@ -1,14 +1,15 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 import { computed, inject, ref, watch } from "vue";
 import CreateDiscussion from "./CreateDiscussion.vue";
 import DiscussionLimits from "./DiscussionLimits.vue";
 import ExtraDirectoriesField from "./ExtraDirectoriesField.vue";
 import ProjectDirectoryField from "./ProjectDirectoryField.vue";
 import AccountSettings from "./AccountSettings.vue";
-import ChainRoundsField from "./ChainRoundsField.vue";
 import SpeechSettings from "./SpeechSettings.vue";
 import SystemPrompts from "./SystemPrompts.vue";
 import WeixinSettings from "./WeixinSettings.vue";
+import TimezonePicker from "./TimezonePicker.vue";
 import LanguagePicker from "./LanguagePicker.vue";
 import { t } from "./i18n.js";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
@@ -71,7 +72,7 @@ function filter_archived_channels(rooms, filters) {
 
 /** Format the available creation time without presenting it as an archive date. */
 function archive_created(value) {
-  return new Date(value).toLocaleString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  return format_datetime(value, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
 /** Prevent conflicting archive actions only for the affected channel. */
@@ -257,9 +258,6 @@ const details_open = ref(false);
 const topic_limits = ref(null);
 const limits_locked = computed(() => ["active", "paused"].includes(view.value.room?.session?.status));
 const pending_theme = ref(null);
-// The project access the first member of a new room (its host by default) starts with; kept in the local service's create preferences.
-const HOST_ACCESS_OPTIONS = [{ value: "read", label: t("只读") }, { value: "write", label: t("可写") }, { value: "auto", label: t("自动") }, { value: "full", label: t("全放开") }];
-const host_access = computed(() => view.value.launch.create_preferences?.host_project_access || "read");
 const themes = [{ value: "channel", title: t("协作频道"), description: t("深灰界面 · 房间导航 · 成员侧栏") }, { value: "channel-light", title: t("协作频道 · 浅色"), description: t("纯白界面 · 中性灰阶 · 清晰阅读") }];
 
 /** Map the topic form onto the existing controller's draft fields. */
@@ -390,6 +388,10 @@ const keep_open = (event) => event.preventDefault();
             <LanguagePicker />
           </section>
           <section class="channel-setting-row">
+            <h3>{{ t("显示时区") }}</h3>
+            <TimezonePicker />
+          </section>
+          <section class="channel-setting-row">
             <h3 id="channel-effects-label">{{ t("视觉效果") }}</h3>
             <div class="channel-reading-options channel-effect-options" role="group" aria-labelledby="channel-effects-label"><UButton v-for="option in effectOptions" :key="option.value" :label="option.label" color="neutral" variant="ghost" :class="{ chosen: effects === option.value }" :aria-pressed="effects === option.value" @click="effects = option.value" /></div>
           </section>
@@ -415,18 +417,6 @@ const keep_open = (event) => event.preventDefault();
           <section class="channel-setting-row">
             <h3 id="channel-fold-keep-label">{{ t("折叠后显示") }}</h3>
             <div class="channel-reading-options" role="group" aria-labelledby="channel-fold-keep-label"><UButton v-for="option in foldKeepOptions" :key="option.value" :label="option.label" color="neutral" variant="ghost" :class="{ chosen: fold_keep === option.value }" :aria-pressed="fold_keep === option.value" @click="fold_keep = option.value" /></div>
-          </section>
-        </div>
-        <h3 class="account-appearance-heading">{{ t("房间偏好") }}</h3>
-        <div class="channel-settings-group">
-          <section class="channel-setting-row channel-setting-wide">
-            <h3 id="channel-host-access-label">{{ t("主持人默认权限") }}</h3>
-            <div class="channel-reading-options channel-access-options" role="group" aria-labelledby="channel-host-access-label"><UButton v-for="option in HOST_ACCESS_OPTIONS" :key="option.value" :label="option.label" color="neutral" variant="ghost" :disabled="!view.launch.available" :class="{ chosen: host_access === option.value }" :aria-pressed="host_access === option.value" @click="bridge.write_create_preferences({ host_project_access: option.value })" /></div>
-            <p class="fine-print">{{ view.launch.available ? t("新建房间时主持人的项目权限；软件不支持时为只读。") : t("连接本机服务后可设置。") }}</p>
-          </section>
-          <section v-if="view.launch.available || view.launch.remote" class="channel-setting-row">
-            <h3>{{ t("关联房间互传上限") }}</h3>
-            <ChainRoundsField no-help :name="t('关联房间互传条数')" :unit="t('条')" :model-value="view.create_relay_rounds ?? 0" @update:model-value="bridge.write_create_relay_rounds($event)" />
           </section>
         </div>
         <SystemPrompts />

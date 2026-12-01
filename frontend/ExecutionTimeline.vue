@@ -3,7 +3,8 @@ const recent_timelines = new Map();
 </script>
 
 <script setup>
-import { t, locale } from './i18n.js';
+import { format_datetime, format_clock_time, display_timezone } from "./timezone.js";
+import { t } from './i18n.js';
 /**
  * The execution timeline: the room's run monitor. It answers what the message page cannot, since that page is linear
  * and says what was said: where each run's time went, who waited on whom, what held a round up, and whether running
@@ -427,12 +428,12 @@ const shown = computed(() => {
 const shown_runs = computed(() => shown.value?.executions.filter((item) => item.source !== "user").length || 0);
 const earlier_count = computed(() => timeline.value && !overview.value
   ? timeline.value.executions.length - shown_runs.value : 0);
-// One formatter each: toLocaleString makes a new one per call, and every progress note's label called it on each redraw
+// Shared cached formatters: every progress note's label called it on each redraw
 // (430 rows: ~0.5s of a scroll, #8227).
-const WHEN_FORMAT = new Intl.DateTimeFormat(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
-const CLOCK_FORMAT = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
-const SHORT_CLOCK_FORMAT = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hour12: false });
-const when = (ms) => WHEN_FORMAT.format(ms);
+const WHEN_FORMAT = { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false };
+const CLOCK_FORMAT = { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false };
+const SHORT_CLOCK_FORMAT = { hour: "2-digit", minute: "2-digit", hour12: false };
+const when = (ms) => format_datetime(ms, WHEN_FORMAT);
 const tasks = computed(() => view_mode.value === "tasks" ? task_overview(segments.value) : []);
 // Older executions are read a page at a time, so until the last page the first task may have begun before them.
 const truncated = computed(() => earlier.value);
@@ -1035,7 +1036,7 @@ function row_memo(row) {
   const head = segment_heads.value.get(row.key);
   // A row object is made afresh whenever any execution changes; what it shows comes from its execution (kept as the same
   // object while unchanged), its place in the tree and its times, which move with the clock only while it runs.
-  return [row.item, row.depth, row.has_children, row.ancestors.length, row.start, row.end, row.truncated, head && head_memo(head), head && shown_interjections.value.has(head.key), head && partial(head), opened.value === row.key, collapsed.value.has(row.key),
+  return [display_timezone(), row.item, row.depth, row.has_children, row.ancestors.length, row.start, row.end, row.truncated, head && head_memo(head), head && shown_interjections.value.has(head.key), head && partial(head), opened.value === row.key, collapsed.value.has(row.key),
     entering.value.has(row.key), compact.value, interjected.value.has(row.key), digest.value.slowest?.row === row.key,
     row.item.state === "running" ? status_time.value : 0, axis_memo.value, line_memo(lines.value.get(row.key)), now_x.value,
     // An identity is made afresh on every read, so it is compared by what the avatar shows.
@@ -1061,9 +1062,9 @@ async function note_texts_for(row) {
   } catch { /* The card says the notes could not be read. */ }
 }
 
-const clock = (ms) => CLOCK_FORMAT.format(ms);
-const short_clock = (ms) => SHORT_CLOCK_FORMAT.format(ms);
-const tick_label = (tick) => (tick.seconds ? CLOCK_FORMAT : SHORT_CLOCK_FORMAT).format(tick.at);
+const clock = (ms) => format_datetime(ms, CLOCK_FORMAT);
+const short_clock = (ms) => format_datetime(ms, SHORT_CLOCK_FORMAT);
+const tick_label = (tick) => format_clock_time(tick.at, tick.seconds ? CLOCK_FORMAT : SHORT_CLOCK_FORMAT);
 
 const piece_id = (row, piece) => `${row.key}:${piece.note ? "note" : piece.label}:${piece.start}`;
 const work_piece = (row) => ({ label: is_user_row(row) ? (row.work[1] > row.work[0] ? t('阅读与思考') : t('发出消息')) : has_phase_detail(row) ? t('执行') : t('执行 · 无阶段明细'), start: row.work[0], end: row.work[1], live: row.item.state === "running" });

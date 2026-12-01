@@ -1,4 +1,5 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 /**
  * Browse the conversations one AI software keeps on the computer and pick the one a new member resumes, as the
  * software's own resume list does: the list (newest first, searchable, one directory or all) beside a preview of the
@@ -113,7 +114,7 @@ function updated(session) {
 
 const size = (bytes) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 const folder = (path) => String(path || "").split(/[\\/]/).filter(Boolean).at(-1) || "";
-const clock = (at) => { const time = new Date(at || ""); return Number.isNaN(time.getTime()) ? "" : time.toLocaleString(); };
+const clock = (at) => { const time = new Date(at || ""); return Number.isNaN(time.getTime()) ? "" : format_datetime(time); };
 
 watch(open, (value) => {
   list_request++; preview_request++;

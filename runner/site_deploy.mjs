@@ -4,7 +4,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { drafts_root } from './account_space.mjs';
 import { parseArgs } from 'node:util';
 
@@ -13,7 +13,7 @@ import { site_fetch } from './entry_client.mjs';
 import { atomic_json } from './files.mjs';
 import { t } from './i18n.mjs';
 import { guest_state_of } from './host_permissions.mjs';
-import { project_html_kind, room_directories } from './project_files.mjs';
+import { project_html_kind, project_preview_entry, room_directories } from './project_files.mjs';
 
 export const SITES_DOMAIN = 'bimcanvas.com';
 
@@ -304,7 +304,7 @@ function resolve_target_path(home, config, input) {
 
 /** Collect manifest entries, rejected files and sensitive text spots for a directory or single HTML file. */
 export function scan_site_source(real_target, kind, exclude = [], entry_name = '') {
-  const excluded = new Set((Array.isArray(exclude) ? exclude : []).map((p) => String(p).replaceAll('\\', '/').replace(/^\/+/, '')));
+  const excluded = normalized_exclusions(exclude);
   const files = [];
   const rejected_files = [];
   const spots = [];
@@ -344,8 +344,7 @@ export function scan_site_source(real_target, kind, exclude = [], entry_name = '
         }
         const source_path = prefix ? prefix + '/' + entry.name : entry.name;
         const rel = source_path === entry_name ? 'index.html' : source_path;
-        if (excluded.has(source_path)) continue;
-        if (excluded.has(rel)) continue;
+        if (collected_path_is_excluded(excluded, source_path, rel)) continue;
         const stat = statSync(real_file);
         const inspected = inspect_local_path(source_path);
         if (!inspected.ok) {
@@ -396,6 +395,90 @@ export function scan_site_source(real_target, kind, exclude = [], entry_name = '
     entry_name,
     ready: files.length > 0 && rejected_files.length === 0 && quota_issues.length === 0 && spots.length === 0,
   };
+}
+
+const PREVIEW_RESERVED = /^__codiscuss(?:_|\/)/;
+const PREVIEW_MAX_FILES = 10000;
+
+function preview_path(path) {
+  return !PREVIEW_RESERVED.test(path) && !path.includes(':') && !path.split('/').some(part => /^(?:\.env|\.git$)/i.test(part));
+}
+
+function normalized_exclusions(exclude) {
+  return new Set((Array.isArray(exclude) ? exclude : []).map(path => String(path).replaceAll('\\', '/').replace(/^\/+/, '')));
+}
+
+function collected_path_is_excluded(excluded, path, alias = path) {
+  return excluded.has(path) || excluded.has(alias);
+}
+
+function collect_preview(root, entry, exclude, single, staged) {
+  const files = Object.create(null);
+  const excluded = normalized_exclusions(exclude);
+  let count = 0;
+  function walk(dir, prefix = '') {
+    for (const item of readdirSync(dir, { withFileTypes: true })) {
+      const path = prefix + item.name, absolute = join(dir, item.name);
+      if (!preview_path(path) || item.isSymbolicLink()) continue;
+      if (item.isDirectory()) {
+        if (!single && !SKIP_DIRECTORIES.has(item.name.toLowerCase()) && realpathSync.native(absolute) === absolute) walk(absolute, path + '/');
+        continue;
+      }
+      if (!item.isFile() || (single && path !== entry) || SKIP_FILES.has(item.name.toLowerCase())) continue;
+      if (collected_path_is_excluded(excluded, path, staged && path === entry ? 'index.html' : path)) continue;
+      const inspected = inspect_local_path(path);
+      if (!inspected.ok) continue;
+      const stat = statSync(absolute, { bigint: true });
+      const bytes = Number(stat.size);
+      if (!Number.isSafeInteger(bytes)) continue;
+      if (++count > PREVIEW_MAX_FILES) throw new SiteCommandError(t('预览文件过多，请缩小交付目录'), { code: 'invalid' });
+      files[path] = { bytes, content_type: inspected.content_type, version: preview_file_version(stat) };
+    }
+  }
+  walk(root);
+  if (!files[entry]) throw new SiteCommandError(t('找不到可预览的 HTML 入口'), { code: 'missing', http_status: 404 });
+  return files;
+}
+
+export function preview_file_version(stat) {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+}
+
+/** Resolve the candidate before scanning it, and keep it inside the room's own project or drafts. */
+function checked_preview_root(home, config, directory) {
+  let root;
+  try { if (directory) root = realpathSync.native(directory); } catch { /* No candidate to authorize. */ }
+  if (!root || !config || !room_allowed_roots(config, home).some(allowed => inside_directory(allowed, root))) {
+    throw new SiteCommandError(t('预览文件不在授权目录内'), { code: 'auth', http_status: 403 });
+  }
+  return root;
+}
+
+/** Build a metadata-only snapshot; read no file contents at open. */
+export function site_preview_manifest(home, input, config, project_directory) {
+  let root, entry, exclude = [], single = false;
+  if (input.stage_id) {
+    const { staged, target } = resolve_local_stage(home, { config, room_id: input.room_id }, input.stage_id);
+    if (!preview_path(target.display_dir) || !preview_path(target.real_target.replaceAll('\\', '/').replace(/^[A-Za-z]:/, ''))) {
+      throw new SiteCommandError(t('预览文件不在授权目录内'), { code: 'auth', http_status: 403 });
+    }
+    root = checked_preview_root(home, config, target.kind === 'file' ? dirname(target.real_target) : target.real_target);
+    entry = target.kind === 'file' ? basename(target.real_target) : target.entry_name || 'index.html';
+    exclude = Array.isArray(staged.exclude) ? staged.exclude : [];
+    single = target.kind === 'file';
+  } else {
+    const authorized = checked_preview_root(home, config, project_directory);
+    const { project, entry: real, name } = project_preview_entry(authorized, input.path);
+    if (project !== authorized || !preview_path(name)) {
+      throw new SiteCommandError(t('预览文件不在授权目录内'), { code: 'auth', http_status: 403 });
+    }
+    root = dirname(real);
+    entry = basename(real);
+    single = project_html_kind(real) !== 'multi';
+    if (!single && root === project) throw new SiteCommandError(t('请将网页和资源放进独立子目录，再用 codiscuss site stage --dir 登记'), { code: 'invalid_path', http_status: 400 });
+  }
+  if (!/\.html?$/i.test(entry)) throw new SiteCommandError(t('找不到可预览的 HTML 入口'), { code: 'missing', http_status: 404 });
+  return { root, entry, files: collect_preview(root, entry, exclude, single, Boolean(input.stage_id)), html_kind: single ? 'single' : 'multi' };
 }
 
 /** Annotate transport failures without exposing credentials or query parameters. */

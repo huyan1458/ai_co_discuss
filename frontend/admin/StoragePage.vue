@@ -1,4 +1,5 @@
 <script setup>
+import { format_date } from "../timezone.js";
 /**
  * Storage view in the management panel: total `.codiscuss` usage against the 10 GiB limit,
  * separate speech-model directories, per-room & per-member draft breakdown, and finished temp cleanup.
@@ -512,7 +513,7 @@ watch(refreshed, () => load_storage());
                   <span>{{ item.title || item.room_id }}</span>
                   <span class="panel-tag is-gray">{{ format_storage_bytes(item.bytes) }}</span>
                 </div>
-                <span class="panel-sub">{{ t("{count} 个附件 · 最近 {date}", { count: item.count, date: new Date(item.latest_at).toLocaleDateString() }) }}</span>
+                <span class="panel-sub">{{ t("{count} 个附件 · 最近 {date}", { count: item.count, date: format_date(item.latest_at) }) }}</span>
               </div>
               <div class="panel-side">
                 <button type="button" class="panel-button is-outline is-small" @click="attachment_room = attachment_room === item.room_id ? '' : item.room_id">

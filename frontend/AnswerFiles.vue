@@ -30,7 +30,7 @@ function save(scope, key, files) {
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { t } from "./i18n.js";
 import { file_preview, local_file_path } from "./file-preview.js";
-import { answer_file_key, answer_stages, legacy_stage_entry, merge_answer_files, multi_page_notice, open_deploy, resolve_staged_entry, sites_state } from "./sites.js";
+import { answer_file_key, answer_stages, legacy_stage_entry, merge_answer_files, open_tree_preview_tab, open_deploy, resolve_staged_entry, sites_state } from "./sites.js";
 import { open_html_preview_tab } from "./inline-visual.js";
 
 import { DELIVERED_GRACE_SECONDS, named_deliverable_paths } from "../runner/share_shared.mjs";
@@ -182,11 +182,10 @@ const file_menu = (file) => [[
     description: file.html_kind === "multi" ? t("多文件网页含外部资源，请在“文件”页下载整个文件夹") : undefined,
     onSelect: () => download_file(file) }] : []),
   ...((file.path && deployable(file)) || legacy_stage_entry(file.stage) ? [{
-    label: t("在新标签页打开"), icon: "i-lucide-square-arrow-out-up-right", disabled: remote_multi_file(file),
-    description: remote_multi_file(file) ? multi_page_notice() : undefined, onSelect: () => open_tab(file),
+    label: t("在新标签页打开"), icon: "i-lucide-square-arrow-out-up-right", onSelect: () => open_tab(file),
   }] : []),
 ], ...(local_open.value && file.path ? [[
-  { label: t("在本地打开"), icon: "i-lucide-monitor", disabled: bridge.is_local_open_blocked(file.name), onSelect: () => open_local(file, "open") },
+  { label: t("在本地打开"), icon: "i-lucide-external-link", disabled: bridge.is_local_open_blocked(file.name), onSelect: () => open_local(file, "open") },
   { label: t("在文件夹中显示"), icon: "i-lucide-folder-open", onSelect: () => open_local(file, "reveal") },
 ]] : [])];
 
@@ -203,13 +202,8 @@ async function download_file(file) {
   catch (error) { bridge.notify("error", t('下载失败：{value1}', { value1: error.message })); }
 }
 
-function remote_multi_file(file) {
-  return file.html_kind === "multi" && !bridge.opened_on_this_computer();
-}
-
 /** Open the local ticket or the original bytes of a self-contained HTML file in a sandboxed new tab. */
 async function open_tab(file) {
-  if (remote_multi_file(file)) return;
   const room_id = props.roomId;
   const target = window.open("", "_blank");
   if (target) {
@@ -223,16 +217,17 @@ async function open_tab(file) {
       return;
     }
     // On this computer the page opens from disk with the files beside it, without passing through the network.
-    const local = await bridge.local_page_url(room_id, file.path, file.root).catch(() => null);
+    const local = await bridge.local_page_url(room_id, file.path, file.root, "", file.stage?.stage_id).catch(() => null);
     if (local) {
-      if (target && !target.closed) target.location.replace(local);
-      else window.open(local, "_blank");
+      if (target && !target.closed) {
+        target.opener = null;
+        target.location.replace(local);
+      } else window.open(local, "_blank", "noopener");
       return;
     }
-    const page = file.html_kind === "multi" ? { multi_file: true } : await bridge.read_room_page(room_id, file.path, file.root);
+    const page = file.html_kind === "multi" || bridge.direct_project_preview?.() ? { multi_file: true } : await bridge.read_room_page(room_id, file.path, file.root);
     if (page.multi_file) {
-      target?.close();
-      await open_file(file);
+      await open_tree_preview_tab(bridge, target, room_id, file);
       return;
     }
     open_html_preview_tab(file.name, page.text, null, false, target);

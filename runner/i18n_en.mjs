@@ -1,6 +1,5 @@
 /** English CLI strings. */
 export default {
-  '只读查看授权项目：先用 codiscuss repo ls 查看目录序号，再用 repo ls、read 或 grep 加 --root 序号。': 'To read an authorized project, use codiscuss repo ls to find its index, then run repo ls, read, or grep with --root INDEX.',
   'host_strategies 须为最多 20 项的数组': 'host_strategies must be an array of at most 20 items',
   '个人策略须有 1–40 字的唯一非保留名称和 1–4000 字的正文': 'Personal strategies require a unique, non-reserved name of 1?40 characters and text of 1?4000 characters',
   '房间成员凭据不能管理个人策略': 'Room member credentials cannot manage personal strategies',
@@ -335,6 +334,7 @@ export default {
   "retry --execution N 重试失败的执行（含你自己的）；model --member [--model M] [--effort E] 改 CLI 或 API 成员的模型与强度（续接原会话；空值恢复默认；API 成员不填模型则保留原模型；换后房间留一条系统记录，成员下次任务带 model_change）；model --member M --list 列出该成员软件的可用模型；": "retry --execution N retries a failed execution, including your own. model --member [--model M] [--effort E] sets a CLI or API member’s model and effort; the member keeps its existing session. Empty values restore defaults. Omitting the API model keeps its current value. The room records the change and the next task includes model_change. model --member M --list lists available models.",
   "adapter --member --adapter ID 在同一软件的 App 与 CLI 间切换；access --member --access read|write|auto|full 调整项目权限（按任务需要给，软件不支持的档位会被拒绝）；": "adapter --member --adapter ID switches between the App and CLI of the same software. access --member --access read|write|auto|full changes project access. Grant what the task needs; a level the software lacks is refused.",
   "成员：invite --name 平台 [--access read|write|auto|full] [--model M] [--effort E] 用本机已配置的软件邀请，项目权限默认只读，离开中的同名成员改为请回，活跃同名自动编号新增；": "Members: invite --name PLATFORM [--access read|write|auto|full] [--model M] [--effort E] invites locally configured software. Project access defaults to read. An away member with the same name is brought back. If a member with that name is active, a new member is added with a numbered name.",
+  "invite --list 只读列出本机可邀请的平台及各自可授予的最高项目权限；需要管理成员名单权限，访客在场时不可用，不邀请成员也不留通知卡。": "invite --list lists locally configured platforms and the highest project access the host can grant each one. It requires the Manage the member list permission and is unavailable while a guest is present. It does not invite anyone or create a room notice.",
   "away / remove / back --member 暂离、移除、请回（暂离与移除会取消仍在等它的请求，返回 cancelled_pending 条数）；label --member [--label 显示名] [--description 描述]；": "away / remove / back --member marks a member away, removes it or brings it back. Away and remove cancel pending requests and return their count in cancelled_pending. label --member [--label NAME] [--description TEXT] edits its label and description.",
   "撤回：withdraw --message N 撤回自己的一次派活：接力或循环停下，未开始的请求取消，进行中的停止，不再交回；": "Withdrawal: withdraw --message N retracts your dispatch, stops its relay or loop, cancels pending requests and stops active work without a handoff.",
   "定时检查：处理任务时用 checkin --minutes N 设置每 N 分钟（5–120）唤醒一次；空闲时也继续，每次扣当前任务链一轮，有其他成员工作时不扣轮；空闲检查用完轮数、停止全部或换主持人时自动关闭，也可用 checkin --off 关闭。": "Check-ins: while working on a task, use checkin --minutes N to schedule a wake every N minutes (5–120). Each idle wake uses a round from the current task chain, while checks during other members’ work use none. Checks stop when the idle round budget runs out, all work is stopped, the host changes, or you run checkin --off.",
@@ -1073,6 +1073,10 @@ export default {
   "外部成员只能派命令行软件（如 Claude Code）或模型 API": "An external member must be command-line software (such as Claude Code) or a model API",
   "这台电脑还没有配置 {adapter}": "This computer has not configured {adapter}",
   "请把多文件 HTML 和资源放在独立子目录，再部署为网站": "Move the multi-file HTML and its resources into a dedicated subfolder before deploying.",
+  "预览文件过多，请缩小交付目录": "Too many files to preview. Choose a smaller delivery directory.",
+  "找不到可预览的 HTML 入口": "No HTML entry is available to preview.",
+  "预览文件不在授权目录内": "The preview file is outside the authorized directory.",
+  "请将网页和资源放进独立子目录，再用 codiscuss site stage --dir 登记": "Move the page and its assets into a dedicated subdirectory, then register it with codiscuss site stage --dir.",
   "找不到要部署的 HTML 入口": "The HTML entry to deploy was not found.",
   "目录已有其他 index.html，请将这份网页放在独立子目录后部署": "This folder already contains another index.html. Move this page into a dedicated subfolder before deploying.",
   "请指定要发布的目录（dir）或 HTML 文件（file）": "Specify a directory (dir) or HTML file (file) to deploy",

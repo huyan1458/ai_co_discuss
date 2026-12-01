@@ -7,6 +7,7 @@ import { computed, inject, onMounted, ref, watch } from "vue";
 import { call } from "./api.js";
 import EntryTabs from "./EntryTabs.vue";
 import OnlineSiteRow from "./OnlineSiteRow.vue";
+import TimezonePicker from "../TimezonePicker.vue";
 import LanguagePicker from "../LanguagePicker.vue";
 import { t } from '../i18n.js';
 
@@ -202,6 +203,11 @@ watch(refreshed, () => check(true));
           <span class="panel-sub">{{ t('管理面板的显示语言') }}</span>
         </div>
         <div class="panel-side"><LanguagePicker /></div>
+      </div>
+      <div class="panel-row">
+        <div class="panel-tile"><UIcon name="i-lucide-clock-3" /></div>
+        <div class="panel-main"><div class="panel-title">{{ t("显示时区") }}</div></div>
+        <div class="panel-side panel-side-timezone"><TimezonePicker /></div>
       </div>
     </div>
   </section>

@@ -1,4 +1,6 @@
 /** Optional smart scheduling: typed decisions from TypeSafe Jev or OpenAI Decisions, never generated text. */
+import { setTimeout as delay } from 'node:timers/promises';
+
 import { api_status_message, read_saved_api_key } from './discussion_api.mjs';
 import { room_text } from './room_text.mjs';
 
@@ -8,9 +10,12 @@ export const SCHEDULER_PROVIDERS = {
   decisions: { label: 'OpenAI Decisions', base_url: 'https://api.openai.com/v1', path: '/decisions', models: ['gpt-6-luna'] },
 };
 const REQUEST_TIMEOUT_MS = 30_000;
-/** A connection that fails before any response is tried this many times in total; timeouts are never retried. */
-const CONNECT_ATTEMPTS = 2;
+/** Transient failures can retry within a single deadline, including response reads and retry delays. */
+const CONNECT_ATTEMPTS = 3;
 const CONNECT_RETRY_DELAY_MS = 1_000;
+const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504]);
+const BODY_CONNECTION_CODES = new Set(['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET']);
+const INVALID_ANSWERS = '决策模型未返回可用答案，请核对供应商与模型';
 /** Below this confidence a Goal is not set to wait for the user, so the host is woken exactly as without scheduling. */
 export const GOAL_CONFIDENCE = 0.7;
 /**
@@ -88,36 +93,52 @@ export function scheduler_answers(scheduler, data) {
     : { probability: answer.probability }]));
 }
 
-/** Ask the configured provider once; errors carry only the HTTP status, never response bodies or keys. */
+/** Ask the provider within one deadline; errors never expose response bodies or keys. */
 export async function decide(home, scheduler, state, questions, fetch_impl = fetch) {
   const key = read_saved_api_key(home, scheduler.base_url, scheduler.api_key_ref);
-  const request = scheduler_request(scheduler, state, questions);
-  let response;
+  const { path, body } = scheduler_request(scheduler, state, questions);
   const started = Date.now();
-  for (let attempt = 1; !response; attempt += 1) {
+  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const init = { method: 'POST', redirect: 'error', signal,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` }, body: JSON.stringify(body) };
+  const timeout_error = () => new Error(`智能调度请求超时（${REQUEST_TIMEOUT_MS / 1000} 秒）`);
+  for (let attempt = 1; ; attempt += 1) {
+    let response;
     try {
-      response = await fetch_impl(`${scheduler.base_url}${request.path}`, { method: 'POST', redirect: 'error',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-        body: JSON.stringify(request.body), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      response = await fetch_impl(`${scheduler.base_url}${path}`, init);
+      signal.throwIfAborted();
+      if (response.ok) {
+        const answers = scheduler_answers(scheduler, await response.json());
+        signal.throwIfAborted();
+        // Non-enumerable so callers iterating by question name never see the timing.
+        Object.defineProperty(answers, 'elapsed_ms', { value: Date.now() - started });
+        return answers;
+      }
     } catch (error) {
-      if (error?.name === 'TimeoutError') throw new Error(`智能调度请求超时（${REQUEST_TIMEOUT_MS / 1000} 秒）`);
-      // A dropped connection (proxy hiccup, reset) usually clears within a second, so it is retried once; a timeout is not.
-      if (attempt >= CONNECT_ATTEMPTS) throw new Error(`智能调度连接失败（${error?.cause?.code || error?.cause?.message || error?.message || 'unknown'}）`);
-      await new Promise(resolve => setTimeout(resolve, CONNECT_RETRY_DELAY_MS));
+      if (signal.aborted || error?.name === 'TimeoutError') throw timeout_error();
+      const code = error?.cause?.code ?? error?.code;
+      if (response && !BODY_CONNECTION_CODES.has(code)) throw new Error(INVALID_ANSWERS);
+      if (attempt >= CONNECT_ATTEMPTS) {
+        const safe_code = typeof code === 'string' && /^(?:E[A-Z][A-Z0-9_]*|UND_ERR_[A-Z_]+)$/.test(code) ? code : 'unknown';
+        throw new Error(`智能调度连接失败（${safe_code}）`);
+      }
     }
+    if (response && !response.ok) {
+      // Release the error response without reading its payload or delaying a retry.
+      void response.body?.cancel().catch(() => {});
+      if (attempt >= CONNECT_ATTEMPTS || !RETRYABLE_HTTP_STATUSES.has(response.status)) {
+        throw new Error(api_status_message(response.status));
+      }
+    }
+    await delay(CONNECT_RETRY_DELAY_MS, undefined, { signal }).catch(() => { throw timeout_error(); });
   }
-  if (!response.ok) throw new Error(api_status_message(response.status));
-  const answers = scheduler_answers(scheduler, await response.json());
-  // Timing rides along without being an answer, so callers iterating answers by question name never see it.
-  Object.defineProperty(answers, 'elapsed_ms', { value: Date.now() - started });
-  return answers;
 }
 
 /** Send one tiny yes/no question so provider, model and key are checked together before a room relies on them. */
 export async function scheduler_check(home, input, fetch_impl = fetch) {
   const scheduler = validate_scheduler(home, input);
   const answers = await decide(home, scheduler, '这是一条连通性检查消息。', [{ type: 'predicate', name: 'check', instructions: '这条内容是否是连通性检查？' }], fetch_impl);
-  if (typeof answers.check?.probability !== 'number') throw new Error('决策模型未返回可用答案，请核对供应商与模型');
+  if (typeof answers.check?.probability !== 'number') throw new Error(INVALID_ANSWERS);
   return { ok: true };
 }
 

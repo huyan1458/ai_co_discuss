@@ -107,7 +107,7 @@ function move_by_key(line, step) {
     </button>
     <template #content>
       <div class="account-quota-panel" :class="{ 'has-plan-column': plan_column }">
-        <small v-if="time_zone()" class="account-quota-zone" :title="t('重置时间按本机时区')">{{ time_zone() }}</small>
+        <small v-if="time_zone()" class="account-quota-zone" :title="t('重置时间按显示时区')">{{ time_zone() }}</small>
         <table class="account-quota-table" :aria-label="t('账号额度')">
           <thead><tr><th v-if="can_order" /><th>{{ t("账号") }}</th><th>5h</th><th>7d</th><th v-if="plan_column" /></tr></thead>
           <tbody @pointermove="move_drag" @pointerup="finish_drag()" @pointercancel="finish_drag(true)">
@@ -147,7 +147,7 @@ function move_by_key(line, step) {
     </template>
   </UPopover>
   <table v-else-if="!pill && lines.length" class="account-quota-table is-standalone" :aria-label="t('账号额度')">
-    <caption class="account-quota-caption" :title="t('重置时间按本机时区')">{{ time_zone() }}</caption>
+    <caption class="account-quota-caption" :title="t('重置时间按显示时区')">{{ time_zone() }}</caption>
     <thead><tr><th>{{ t("账号") }}</th><th>5h</th><th>7d</th></tr></thead>
     <tbody>
       <tr v-for="line in lines" :key="line.key">

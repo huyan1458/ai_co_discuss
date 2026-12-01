@@ -1,5 +1,6 @@
 <script setup>
-import { t, locale } from './i18n.js';
+import { format_datetime } from "./timezone.js";
+import { t } from './i18n.js';
 /**
  * The room in real time (2026-11-23 user's request, #8032): one left-to-right axis, nothing folded, so idle and waiting
  * keep their true length. Above the axis, how many members worked at once, stacked by member in their timeline hues;
@@ -63,9 +64,9 @@ const ticks = computed(() => {
   }
   return kept;
 });
-const tick_label = (tick) => new Date(tick.at).toLocaleString(locale, { hour: "2-digit", minute: "2-digit", ...(tick.seconds ? { second: "2-digit" } : {}),
+const tick_label = (tick) => format_datetime(tick.at, { hour: "2-digit", minute: "2-digit", ...(tick.seconds ? { second: "2-digit" } : {}),
   ...(shown_span.value >= DATED_SPAN_MS ? { month: "numeric", day: "numeric" } : {}), hour12: false });
-const when = (ms) => new Date(ms).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+const when = (ms) => format_datetime(ms, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 
 // Replay: `position` is a time on the axis (null: not replaying); what began after it is not drawn yet.
 const position = ref(null);

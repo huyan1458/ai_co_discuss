@@ -1,5 +1,6 @@
 <script setup>
-import { t, locale } from './i18n.js';
+import { format_datetime, format_clock_time, calendar_day } from "./timezone.js";
+import { t } from './i18n.js';
 /** The room's discussions, newest first, each with the conclusion it ended with. */
 import { computed, inject, ref } from "vue";
 
@@ -10,8 +11,8 @@ const STATUS = { active: { label: t('进行中'), color: "primary" }, paused: { 
 const room = computed(() => view.value.room);
 const opened = ref(new Set());
 const render = (text) => bridge.render_room_markdown(text);
-const when = (value) => new Date(value).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
-const clock = (value) => new Date(value).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hour12: false });
+const when = (value) => format_datetime(value, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+const clock = (value) => format_clock_time(value, { hour: "2-digit", minute: "2-digit", hour12: false });
 
 /** Discussions newest first; counts come from the room's own messages. */
 const discussions = computed(() => (room.value.discussions || []).map((discussion, index) => ({ ...discussion, number: index + 1,
@@ -31,7 +32,7 @@ function conclusion(discussion) {
 /** Start to end; the end drops its date when it is the same day. */
 function time_span({ created_at: start, concluded_at: end }) {
   if (!end) return when(start);
-  return `${when(start)} – ${new Date(start).toDateString() === new Date(end).toDateString() ? clock(end) : when(end)}`;
+  return `${when(start)} – ${calendar_day(start) === calendar_day(end) ? clock(end) : when(end)}`;
 }
 
 /** The discussion's facts on one line. */

@@ -842,8 +842,10 @@ test('open local files checks paths and file types before spawning the desktop l
   assert.ok(!calls[0][1].join(' ').includes(target));
   assert.equal(calls[0][2].env.CODISCUSS_OPEN_PATH, target);
   await run({ action: 'reveal' }, 'win32');
-  assert.deepEqual(calls[1].slice(0, 2), ['explorer.exe', ['/select,"' + target + '"']]);
-  assert.equal(calls[1][2].windowsVerbatimArguments, true);
+  assert.equal(calls[1][0], 'powershell.exe');
+  assert.equal(calls[1][1][0], '-STA');
+  assert.ok(!calls[1][1].join(' ').includes(target));
+  assert.equal(calls[1][2].env.CODISCUSS_OPEN_PATH, target);
   await run({ action: 'reveal', path: 'run.CmD' }, 'darwin');
   assert.deepEqual(calls[2].slice(0, 2), ['open', ['-R', realpathSync(join(project, 'run.CmD'))]]);
   await run({ root: account_roots(f.home)[0].id, path: '', action: 'open' }, 'darwin');
@@ -851,7 +853,8 @@ test('open local files checks paths and file types before spawning the desktop l
   await run({ action: 'reveal' }, 'linux');
   assert.deepEqual(calls[4].slice(0, 2), ['xdg-open', [dirname(target)]]);
   await run({ path: folder }, 'win32');
-  assert.deepEqual(calls[5].slice(0, 2), ['explorer.exe', ['"' + realpathSync(join(project, folder)) + '\\"']]);
+  assert.equal(calls[5][0], 'powershell.exe');
+  assert.equal(calls[5][2].env.CODISCUSS_OPEN_PATH, realpathSync(join(project, folder)));
   exit_code = 1;
   for (const platform of ['win32', 'darwin', 'linux']) {
     await assert.rejects(run({}, platform), { code: 'local_file_launcher' });
@@ -2892,6 +2895,65 @@ test('host control checks roster grants and access limits without allowing self-
   const removed = await host_control(f.home, 'remove', { access_file: host_access, member: '评审' });
   assert.deepEqual({ ...removed, execution: undefined }, { ok: true, action: 'remove', member: invited.member, label: '评审', status: 'removed', pending: 0, cancelled_pending: 0, execution: undefined });
   assert.ok(!(await api(config, '')).free.members.some(member => member.name === invited.member && member.status === 'active'));
+});
+
+test('host invite list is read-only and leaves real invite and rejoin notices intact', async t => {
+  const f = await fixture(t);
+  const launched = await launch_discussion(f.home, { ...f.input, cwd: f.directory, project_access: 'auto',
+    room: { title: '邀请候选查询', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } }, f.options);
+  const config = load_config(launched.config_path);
+  const access_file = join(f.directory, 'host-invite-list.access.json');
+  writeFileSync(access_file, JSON.stringify({ site: f.site, room: config.room, member: 'Codex', token: config.members.Codex.token }));
+  const control = (action, options) => host_control(f.home, action, { access_file, ...options });
+  const list = () => control('invite', { list: true });
+  const grant = async items => {
+    const response = await request(f.site, '/api/local/room-workflow',
+      { room_id: config.room, action: 'host', permissions: { items } }, { 'X-CoDiscuss-Local': '1' });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+  };
+  const notices = async () => (await api(config, '/messages')).messages.filter(message => message.source === 'host_action');
+  const snapshot = async () => ({ members: (await api(config, '')).members, notices: await notices() });
+  const initial = await snapshot();
+  await assert.rejects(list(), /管理成员名单|Manage the member list/i);
+  assert.deepEqual(await snapshot(), initial);
+
+  await grant(['roster']);
+  assert.deepEqual(await list(), { platforms: [], default_access: 'read' });
+  assert.deepEqual(await snapshot(), initial);
+  save_launch_settings(f.home, { participants: f.input.participants });
+  save_api_key(f.home, { base_url: API_PROVIDERS.DeepSeek.base_url, api_key: 'invite-list-fixture-key' });
+  const candidates = [
+    { name: 'Codex', adapter: 'codex_cli', kind: 'cli', max_grantable_access: 'read' },
+    { name: 'Claude', adapter: 'claude', kind: 'cli', max_grantable_access: 'read' },
+    { name: 'DeepSeek', adapter: 'api', kind: 'api', max_grantable_access: 'read' },
+  ];
+  assert.deepEqual(await list(), { platforms: candidates, default_access: 'read' });
+  await grant(['roster', 'project_access']);
+  assert.deepEqual(await list(), { platforms: candidates.map(item => ({
+    ...item, max_grantable_access: item.kind === 'api' ? 'write' : 'auto',
+  })), default_access: 'read' });
+  assert.deepEqual(await snapshot(), initial);
+
+  const invited = await control('invite', { name: 'Claude' });
+  assert.equal(invited.project_access, 'read');
+  const invite_notices = await notices();
+  assert.equal(invite_notices.length, initial.notices.length + 1);
+  assert.match(invite_notices.at(-1).text, /邀请 Claude 加入/);
+  await control('away', { member: invited.member });
+  const away = await snapshot();
+  assert.deepEqual(await control('invite', { name: invited.member }), { member: invited.member, rejoined: true });
+  const back = await snapshot();
+  assert.equal(back.notices.length, away.notices.length + 1);
+  assert.match(back.notices.at(-1).text, /请回了 Claude/);
+
+  const { revision } = (await api(config, '/guest')).data;
+  await api(config, '/guest/invite', { revision, invite_id: 'invite-list-test' });
+  await api(config, '/guest/redeem', { invite_id: 'invite-list-test', guest_id: 'guest-list-test', key_id: 'key-list-test',
+    token_hash: createHash('sha256').update('guest-list-fixture-token').digest('hex') });
+  await api(config, '/guest/activate', { guest_id: 'guest-list-test' });
+  const active_guest = await snapshot();
+  await assert.rejects(list(), /外部用户在场|external user/i);
+  assert.deepEqual(await snapshot(), active_guest);
 });
 
 test('a host can switch adapters only within its project access limit', async t => {

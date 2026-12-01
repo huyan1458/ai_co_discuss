@@ -36,6 +36,7 @@ export function preload_moss_windows(bridge, rooms) {
 </script>
 
 <script setup>
+import { format_date, format_clock_time, calendar_day } from "./timezone.js";
 /**
  * MOSS's windows (`.dev/plans/MOSS对外窗口/` §12.2): 主理人 and 私聊 always first, then the groups turned on (one waiting
  * on the owner first, the rest by last activity), and 加入群 always last. Each card is one window's room, the same height
@@ -46,7 +47,7 @@ export function preload_moss_windows(bridge, rooms) {
 import { computed, inject, nextTick, ref, watch } from "vue";
 import MossJoinGroup from "./MossJoinGroup.vue";
 import { load_moss_steward, moss_avatar, moss_running, moss_steward, moss_window_key, room_attention, use_moss_scope } from "./moss.js";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 
 // `tabs`: a narrow screen's top bar (Fable #16822, #16829): the same windows in the same order as one row of tabs, name
 // and state dot only (主理人 keeps MOSS's picture), "+" last; a long press asks for the full list (`all`).
@@ -88,9 +89,9 @@ function time_of(room) {
   const at = activity(room);
   if (!at) return "";
   const date = new Date(at), now = new Date();
-  return date.toDateString() === now.toDateString()
-    ? date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hour12: false })
-    : date.toLocaleDateString(locale, { month: "numeric", day: "numeric" });
+  return calendar_day(date) === calendar_day(now)
+    ? format_clock_time(date, { hour: "2-digit", minute: "2-digit", hour12: false })
+    : format_date(date, { month: "numeric", day: "numeric" });
 }
 
 const joining = reactive(new Map());

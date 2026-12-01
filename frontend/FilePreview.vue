@@ -12,8 +12,9 @@ import Papa from "papaparse";
 import { gunzip } from "fflate";
 import { ATTACHMENT_TEXT_LIMIT, HTML_SANDBOX, add_excerpt as put_excerpt, crumbs_of, document_kind_of, excerpt_range, file_preview, file_size, file_type, hold_selection, html_document, inner_scroll_follower, local_file_path, media_of, project_markdown_images, modified_time, read_attachment, read_preview_bytes, scrolled_out, subtitle_cues, text_kind_of, text_offset } from "./file-preview.js";
 import { t } from './i18n.js';
-import { multi_page_notice, open_deploy, sites_state } from "./sites.js";
+import { bind_tree_preview, multi_page_notice, open_deploy, open_tree_preview_tab, sites_state } from "./sites.js";
 import { expiry_of } from "./cloud-drive.js";
+import { transfer } from "./transfers.js";
 import { INLINE_VISUAL_SANDBOX, RELAY_FRAME, relay_frame_loaded, inline_visual_document, inline_visual_theme, observe_visual_theme, open_html_preview_tab, send_visual_theme } from "./inline-visual.js";
 
 // The file preview window: several files open as tabs; it folds into a floating button that keeps every tab, its mode
@@ -88,7 +89,7 @@ const active_path = computed(() => tab.value?.path || "");
 const reference_path = computed(() => !tab.value?.root ? active_path.value
   : `${tab.value.directory.replace(/[\\/]+$/, "")}/${active_path.value}`);
 const preview = computed(() => tab.value?.data || null);
-const remote_multi = computed(() => tab.value?.page?.multi_file === true);
+const remote_multi = computed(() => tab.value?.page?.multi_file === true && !tab.value.page.tree_opening && !tab.value.page.url);
 const source = computed({ get: () => remote_multi.value || Boolean(tab.value?.source), set: (value) => { if (tab.value) tab.value.source = value; } });
 // A file opened from a zip names the archive and its folders, as text: they are not folders of the project.
 const preview_crumbs = computed(() => tab.value?.visual ? [{ name: t('交互式可视化'), path: "" }, { name: active_path.value, path: active_path.value }]
@@ -147,7 +148,7 @@ const themed_html = computed(() => Boolean(tab.value?.attachment || tab.value?.v
 const html_preview = computed(() => themed_html.value
   ? inline_visual_document(html_text.value, Boolean(tab.value?.visual), { extra: tab.value?.visual ? "" : selection_bridge(), measure: false })
   : html_document(html_text.value, selection_bridge()));
-const can_open_html = computed(() => format.value === "html" && can_render.value && !tab.value?.loading);
+const can_open_html = computed(() => format.value === "html" && (can_render.value || remote_multi.value || Boolean(page_url.value)) && !tab.value?.loading);
 
 function deploy_preview() {
   const { room_id, path, root, metadata } = tab.value;
@@ -170,17 +171,31 @@ const html_notice = computed(() => {
 });
 
 /** Show the HTML file in a new tab: a page of ours holding only the sandboxed file, so it never runs as this site. */
-function open_html_tab() {
-  if (page_url.value) { window.open(page_url.value, "_blank"); return; }
+async function open_html_tab({ automatic = false } = {}) {
+  const item = tab.value;
+  if (item?.page?.tree || item?.page?.local || remote_multi.value) {
+    const target = window.open("", "_blank");
+    if (automatic && !target) return;
+    try {
+      const file = { ...item.metadata, path: item.path, root: item.root ?? 0 };
+      const local = await bridge.local_page_url(item.room_id, file.path, file.root, "", file.stage?.stage_id);
+      if (local && target && !target.closed) {
+        target.opener = null;
+        target.location.replace(local);
+      } else if (local) throw new Error(t('浏览器阻止了新标签页，请允许弹窗后重试'));
+      else await open_tree_preview_tab(bridge, target, item.room_id, file);
+    } catch (error) { target?.close(); bridge.notify("error", error.message); }
+    return;
+  }
   const theme = themed_html.value ? inline_visual_theme(document.documentElement) : null;
   open_html_preview_tab(preview_name.value, html_text.value, theme, Boolean(tab.value?.visual));
 }
-const can_render = computed(() => !remote_multi.value && preview.value?.text != null && (format.value !== "text" || Boolean(media_kind.value)) && !(format.value === "html" && preview.value.truncated && !tab.value?.page));
+const can_render = computed(() => !tab.value?.page?.cookie_blocked && !tab.value?.page?.tree_opening && (Boolean(page_url.value) || !remote_multi.value && preview.value?.text != null && (format.value !== "text" || Boolean(media_kind.value)) && !(format.value === "html" && preview.value.truncated && !tab.value?.page)));
 // A large HTML file's first part arrives before the whole page: it waits behind the loading view rather than showing
 // as source and then turning into the page (2026-11-26 user #12529).
 const awaiting_page = computed(() => format.value === "html" && !source.value && Boolean(preview.value?.truncated) && Boolean(tab.value?.loading)
   && !tab.value?.page && !tab.value?.page_error);
-const showing_source = computed(() => preview.value?.text != null && (!can_render.value || source.value) && !awaiting_page.value);
+const showing_source = computed(() => preview.value?.text != null && !tab.value?.page?.tree_opening && (!can_render.value || source.value) && !awaiting_page.value);
 // Whether the HTML frame has drawn the current page; until then the loading view covers its blank white.
 const frame_ready = ref(false);
 watch(() => [html_preview.value, page_url.value], () => { frame_ready.value = Boolean(RELAY_FRAME); });
@@ -209,6 +224,8 @@ async function save_edit() {
     const answer = await bridge.manage_room_files(item.room_id, { op: "save", root: item.root || 0, path: item.path, text: edit.text, version: edit.version });
     if (answer.conflict) { bridge.notify("warning", t('文件在你编辑期间被修改过，未保存；你的内容仍在编辑框里，可复制后点“放弃修改”重新读取')); return; }
     item.edit = null;
+    item.cloud_revision = (item.cloud_revision || 0) + 1;
+    item.cloud_copied_key = "";
     bridge.notify("info", t('已保存 {value1}', { value1: name_of(item.path) }));
     load(item);
   } catch (error) { bridge.notify("error", t('保存失败：{value1}', { value1: error.message })); }
@@ -243,7 +260,28 @@ const FOLLOW_KEYS = ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"
 const editor_body = ref(null), markdown_scroll = ref(null), markdown_body = ref(null), code_scroll = ref(null), comment_input = ref(null), crumbs_nav = ref(null), code_text = ref(null), html_frame = ref(null);
 
 /** The HTML frame's load: on the share site the first load is the empty relay page, which is sent the document first. */
+function local_preview_message(event) {
+  const item = tab.value;
+  if (!item?.page?.local || !item.page.url || event.source !== html_frame.value?.contentWindow
+      || event.origin !== new URL(item.page.url).origin || event.data?.type !== "codiscuss-preview-cookie-blocked") return;
+  Object.assign(item.page, { url: "", cookie_blocked: true });
+  item.page_error = t('浏览器阻止了分屏预览，请在新标签页打开');
+  void open_html_tab({ automatic: true });
+}
+
+const redeemed_preview_urls = new Set();
+
+function preview_frame_url() {
+  const page = tab.value?.page;
+  return page?.local && redeemed_preview_urls.has(page.url) ? page.view_url : page_url.value;
+}
+
 function html_frame_loaded() {
+  const page = tab.value?.page;
+  if (page?.local && page.url) {
+    redeemed_preview_urls.add(page.url);
+    if (redeemed_preview_urls.size > 32) redeemed_preview_urls.delete(redeemed_preview_urls.values().next().value);
+  }
   frame_ready.value = true;
   if (relay_frame_loaded(html_frame.value, html_preview.value)) apply_attachment_theme();
 }
@@ -295,10 +333,12 @@ async function download_current_file() {
   } catch (error) { bridge.notify("error", error.message); }
 }
 
-// "转存到云盘" in the head, for a message's attachment, when the account has a cloud space (user 2026-11-28, #16463): the
-// button stays in place for every file, greyed out with the reason (a project file, one already there, a copy under
-// way). The copy's state lives in web/app.js, so it is read again every second while the window is open.
+// "转存到云盘" in the head, beside "下载" (cloud on the left, download on the right; user #16858, #19724, #19727), for both
+// message attachments and project files when the account has a cloud space. Attachment progress lives in web/app.js so it
+// is polled every second; project files use the same background copy task and transfer list as ProjectFiles.vue.
 const CLOUD_STATE_MS = 1000;
+const CLOUD_POLL_MS = 1000;
+const CLOUD_POLL_LIMIT_MS = 30 * 60 * 1000;
 const cloud_tick = ref(0);
 let cloud_timer = 0;
 watch(open, (value) => {
@@ -306,9 +346,20 @@ watch(open, (value) => {
   if (value) cloud_timer = setInterval(() => { cloud_tick.value++; }, CLOUD_STATE_MS);
 }, { immediate: true });
 onBeforeUnmount(() => clearInterval(cloud_timer));
+const project_cloud_key = (item) => `${item?.cloud_revision || 0}:${item?.data?.modified_at || ""}`;
 const cloud_block = computed(() => {
-  cloud_tick.value;
-  return bridge.attachment_cloud_block(tab.value?.attachment || null);
+  const item = tab.value;
+  if (!view.value.object_storage || view.value.share || !item || item.visual || item.archive) return null;
+  if (item.attachment) {
+    cloud_tick.value;
+    return bridge.attachment_cloud_block(item.attachment);
+  }
+  if (item.cloud_copying) {
+    const percent = Math.round((item.cloud_progress || 0) * 100);
+    return percent > 0 ? t("正在转存到云盘 {percent}%", { percent }) : t("正在转存到云盘…");
+  }
+  if (item.cloud_copied_key && item.cloud_copied_key === project_cloud_key(item)) return t("已转存到云盘");
+  return "";
 });
 const can_cloud_load_tab = computed(() => Boolean(
   tab.value?.attachment && !tab.value.archive
@@ -370,10 +421,44 @@ const expiry = computed(() => {
   cloud_tick.value;
   return expiry_of(tab.value?.attachment?.expires_at);
 });
-function save_current_to_cloud() {
-  if (cloud_block.value || !tab.value?.attachment) return;
-  bridge.save_attachment_to_cloud(tab.value.attachment);
-  cloud_tick.value++;
+async function follow_project_cloud_task(task_id, on_progress = () => {}) {
+  const started = Date.now();
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, CLOUD_POLL_MS));
+    const state = await bridge.project_cloud_status(task_id);
+    if (state.status === "failed") throw new Error(state.error_text?.template ? t(state.error_text.template, state.error_text.params) : state.error || t('转存到云盘失败'));
+    if (state.status === "completed") return state;
+    on_progress(Math.min(0.99, Number(state.progress) || 0));
+    if (Date.now() - started > CLOUD_POLL_LIMIT_MS) throw new Error(t('转存到云盘超时，请稍后在云空间里查看是否已完成'));
+  }
+}
+async function save_current_to_cloud() {
+  const item = tab.value;
+  if (cloud_block.value || !item || item.visual || item.archive) return;
+  if (item.attachment) {
+    bridge.save_attachment_to_cloud(item.attachment);
+    cloud_tick.value++;
+    return;
+  }
+  const name = name_of(item.path);
+  const started_key = project_cloud_key(item);
+  item.cloud_copying = true;
+  item.cloud_progress = 0;
+  try {
+    const outcome = await transfer(name, "copy", async ({ progress, task }) => {
+      const { task_id } = await bridge.save_project_to_cloud(item.room_id, { path: item.path, root: item.root ?? 0, kind: "file" });
+      task(task_id);
+      return follow_project_cloud_task(task_id, (share) => { item.cloud_progress = share; progress(share); });
+    }, { size: Number(item.data?.size) || 0 });
+    if (outcome.ok) {
+      if (project_cloud_key(item) === started_key) item.cloud_copied_key = started_key;
+      bridge.notify("info", t('“{name}”已转存到云盘', { name }));
+    } else if (!outcome.cancelled) {
+      bridge.notify("error", outcome.error?.message || t('转存到云盘失败'));
+    }
+  } finally {
+    item.cloud_copying = false;
+  }
 }
 
 // "在本地打开" and "在文件夹中显示", on the administrator's local page only (user 2026-11-30, #17469). They stay in place for
@@ -392,8 +477,8 @@ function attachment_expired(file) {
   return Number.isFinite(expires) && expires <= Date.now();
 }
 const local_block = computed(() => {
-  cloud_tick.value;
   const item = tab.value;
+  if (item?.attachment?.expires_at) cloud_tick.value;
   if (!item || item.visual || item.archive || item.attachment?.cloud_preview || item.attachment?.cleared_at || attachment_expired(item.attachment)) return t('只有本机文件可以在本地打开');
   if (item.local_open_pending) return t('正在打开…');
   return "";
@@ -430,12 +515,14 @@ const desktop_more_menu = computed(() => {
     ? { label: t('停止朗读'), icon: "i-lucide-square", onSelect: () => reader.stop() }
     : { label: t('朗读'), icon: "i-lucide-volume-2", onSelect: () => read_file() });
   if (view_items.length) groups.push(view_items);
+  if (local_open.value) groups.push([
+    { label: t("在本地打开"), icon: "i-lucide-external-link", disabled: Boolean(local_open_block.value),
+      description: local_open_block.value || undefined, onSelect: () => open_local("open") },
+    { label: t("在文件夹中显示"), icon: "i-lucide-folder-open", disabled: Boolean(local_block.value),
+      description: local_block.value || undefined, onSelect: () => open_local("reveal") },
+  ]);
   const secondary = [];
   if (tab.value?.media?.preview) secondary.push({ label: t("查看原图"), icon: tab.value.loading_original ? "i-lucide-loader-circle" : "i-lucide-image", disabled: tab.value.loading_original, onSelect: show_original });
-  if (local_open.value) secondary.push({ label: t("在文件夹中显示"), icon: "i-lucide-folder-open", disabled: Boolean(local_block.value),
-    description: local_block.value || undefined, onSelect: () => open_local("reveal") });
-  if (cloud_block.value !== null) secondary.push({ label: t("转存到云盘"), icon: "i-lucide-cloud-upload", disabled: Boolean(cloud_block.value),
-    description: cloud_block.value || undefined, onSelect: save_current_to_cloud });
   if (secondary.length) groups.push(secondary);
   return groups;
 });
@@ -458,7 +545,7 @@ const file_menu = computed(() => {
   if (tab.value) rest.push({ label: t("下载"), icon: "i-lucide-download", disabled: Boolean(download_block.value),
     description: download_block.value || undefined, onSelect: download_current_file });
   if (local_open.value) rest.push(
-    { label: t("在本地打开"), icon: "i-lucide-monitor", disabled: Boolean(local_open_block.value),
+    { label: t("在本地打开"), icon: "i-lucide-external-link", disabled: Boolean(local_open_block.value),
       description: local_open_block.value || undefined, onSelect: () => open_local("open") },
     { label: t("在文件夹中显示"), icon: "i-lucide-folder-open", disabled: Boolean(local_block.value),
       description: local_block.value || undefined, onSelect: () => open_local("reveal") });
@@ -551,19 +638,63 @@ async function load(item, { via_cloud = false, announce_cloud = false } = {}) {
 
 /** Resolve the HTML preview beside the source read so neither waits for the other. */
 async function load_page(item, request) {
+  item.close_tree_preview?.();
+  item.close_tree_preview = null;
   try {
     // On this computer a project page loads straight from disk on its own origin, with the selection bridge, instead
     // of being read whole and put together first (2026-11-26 user #12553: a 17 MB page kept the preview waiting).
-    const local = /\.html?$/i.test(item.path) ? await bridge.local_page_info(item.room_id, item.path, item.root || 0, selection_bridge()).catch(() => null) : null;
+    const stage_id = item.metadata?.stage?.stage_id;
+    const local = /\.html?$/i.test(item.path) ? await bridge.local_page_info(item.room_id, item.path, item.root || 0, selection_bridge(), stage_id).catch(() => null) : null;
     if (local) {
-      if (item.request === request) Object.assign(item, { page: { ...local, text: null, missing: [], skipped: [] }, page_error: "" });
+      if (item.request === request) Object.assign(item, { page: { ...local, local: true, text: null, missing: [], skipped: [] }, page_error: "" });
       return;
     }
     if (item.request !== request) return;
-    const page = item.metadata?.html_kind === "multi" ? { multi_file: true } : await bridge.read_room_page(item.room_id, item.path, item.root || 0);
-    if (item.request === request) Object.assign(item, { page, page_error: "" });
+    const page = item.metadata?.html_kind === "multi" || bridge.direct_project_preview?.() ? { multi_file: true } : await bridge.read_room_page(item.room_id, item.path, item.root || 0);
+    if (item.request !== request) return;
+    if (!page.multi_file) { Object.assign(item, { page, page_error: "" }); return; }
+    Object.assign(item, { page: { ...page, tree_opening: true }, page_error: "" });
+    try {
+      const session = await bridge.open_project_preview(item.room_id, item.path, item.root || 0, stage_id);
+      if (item.request !== request) return;
+      Object.assign(item, { page: { ...page, tree: true, session, url: session.url, frame_ready: false }, page_error: "" });
+    } catch (error) { if (item.request === request) Object.assign(item, { page, page_error: error.message }); }
   } catch (error) { if (item.request === request) Object.assign(item, { page: null, page_error: error.message }); }
 }
+
+/** Give each mounted shell its own handshake, without treating a hidden tab as a failed session. */
+function mount_tree_preview(item, frame) {
+  const page = item.page;
+  const failed = message => {
+    if (item.page !== page) return;
+    item.close_tree_preview = null;
+    const { tree, session, url, frame_ready, ...fallback } = page;
+    Object.assign(item, { page: fallback, page_error: message });
+  };
+  if (Date.now() >= page.session.expires_at) {
+    failed(multi_page_notice());
+    return undefined;
+  }
+  page.frame_ready = false;
+  const close = bind_tree_preview(page.session, () => frame.contentWindow, {
+    ready: () => { if (item.page === page) page.frame_ready = true; },
+    failed,
+  });
+  item.close_tree_preview = close;
+  return () => {
+    close();
+    if (item.close_tree_preview === close) item.close_tree_preview = null;
+    page.frame_ready = false;
+  };
+}
+
+watch([html_frame, active_id, preview_visible, source], ([frame, , visible, show_source], _previous, on_cleanup) => {
+  const item = tab.value;
+  if (frame && visible && !show_source && item?.page?.tree) {
+    const cleanup = mount_tree_preview(item, frame);
+    if (cleanup) on_cleanup(cleanup);
+  }
+}, { flush: "post" });
 
 /** Give a media tab its playable address: a stream of the computer's website, or the whole file through the relay. */
 async function show_original() {
@@ -714,6 +845,7 @@ function close_tab(id) {
   if (index < 0) return;
   const shown_index = shown_tabs.value.findIndex(item => item.id === id);
   stop_attachment_read(tabs.value[index]);
+  tabs.value[index].close_tree_preview?.();
   tabs.value[index].request++;
   release_media(tabs.value[index]);
   tabs.value.splice(index, 1);
@@ -1094,7 +1226,12 @@ async function back_to_folder() {
 
 function close_all() {
   const closing = new Set(shown_tabs.value);
-  for (const item of closing) { stop_attachment_read(item); item.request++; release_media(item); }
+  for (const item of closing) {
+    stop_attachment_read(item);
+    item.close_tree_preview?.();
+    item.request++;
+    release_media(item);
+  }
   tabs.value = tabs.value.filter((item) => !closing.has(item));
   active_id.value = "";
   open.value = false;
@@ -1420,6 +1557,7 @@ onMounted(() => {
   file_preview.open = open_file;
   file_preview.open_visual = open_visual;
   window.addEventListener("message", frame_selection);
+  window.addEventListener("message", local_preview_message);
   bridge.set_text_preview(open_attachment);
   bridge.set_image_viewer((files, index) => open_image_viewer(files, index, bridge.open_attachment_url, (file) => bridge.attachment_thumbnail_url(file),
     { block: (file) => bridge.attachment_cloud_block(file), save: (file) => bridge.save_attachment_to_cloud(file),
@@ -1449,6 +1587,8 @@ onBeforeUnmount(() => {
   if (file_preview.open === open_file) file_preview.open = null;
   if (file_preview.open_visual === open_visual) file_preview.open_visual = null;
   window.removeEventListener("message", frame_selection);
+  window.removeEventListener("message", local_preview_message);
+  for (const item of tabs.value) item.close_tree_preview?.();
   bridge.set_text_preview(null);
   bridge.set_image_viewer(null);
   window.removeEventListener("resize", measure_dock);
@@ -1508,8 +1648,8 @@ onBeforeUnmount(() => {
           </div>
           <span v-if="has_primary_view_action" class="project-editor-sep" aria-hidden="true"></span>
           <span v-if="expiry" class="project-editor-expiry" :class="`is-${expiry.tone}`" :title="tab.attachment.expires_at"><UIcon name="i-lucide-clock" />{{ expiry.text }}</span>
-          <span v-if="local_open" class="project-editor-tool" :title="local_open_block || undefined">
-            <UButton icon="i-lucide-monitor" color="neutral" variant="ghost" size="sm" :title="local_open_block ? undefined : t('在本地打开')" :aria-label="t('在本地打开')" :disabled="Boolean(local_open_block)" @click="open_local('open')" />
+          <span v-if="cloud_block !== null" class="project-editor-tool" :title="cloud_block || undefined">
+            <UButton icon="i-lucide-cloud-upload" color="neutral" variant="ghost" size="sm" :title="cloud_block ? undefined : t('转存到云盘')" :aria-label="t('转存到云盘')" :disabled="Boolean(cloud_block)" @click="save_current_to_cloud" />
           </span>
           <span class="project-editor-tool" :title="download_block || undefined">
             <UButton icon="i-lucide-download" color="neutral" variant="ghost" size="sm" :title="download_block ? undefined : t('下载')" :aria-label="t('下载')" :aria-description="download_block || undefined" :disabled="!tab || Boolean(download_block)" @click="download_current_file" />
@@ -1540,12 +1680,17 @@ onBeforeUnmount(() => {
       </div>
       <div v-else-if="remote_multi" class="project-editor-banner project-resource-notice">
         <UIcon name="i-lucide-info" />
-        <span class="project-editor-banner-text">{{ multi_page_notice() }}<template v-if="preview?.truncated">
+        <span class="project-editor-banner-text">{{ tab?.page_error || multi_page_notice() }}<template v-if="preview?.truncated">
           <br>{{ t('文件较大，仅显示前 {value1}（共 {value2}）', { value1: file_size(preview.limit), value2: file_size(preview.size) }) }}
         </template></span>
         <div class="project-page-banner-actions">
           <UButton class="project-page-deploy" icon="i-lucide-rocket" :label="t('部署为网站')" variant="soft" size="xs" @click="deploy_preview" />
         </div>
+      </div>
+      <div v-else-if="tab?.page?.cookie_blocked" class="project-editor-banner project-resource-notice">
+        <UIcon name="i-lucide-info" />
+        <span class="project-editor-banner-text">{{ tab.page_error }}</span>
+        <div class="project-page-banner-actions"><UButton :label="t('在新标签页打开')" variant="soft" size="xs" @click="open_html_tab" /></div>
       </div>
       <p v-else-if="html_notice && (!source || (format === 'html' && tab?.page_error))" class="project-editor-banner project-resource-notice" :title="html_notice">
         <UIcon name="i-lucide-info" /><span class="project-editor-banner-text">{{ html_notice }}</span>
@@ -1553,7 +1698,13 @@ onBeforeUnmount(() => {
       <p v-else-if="preview?.truncated && !awaiting_page && !(format === 'html' && tab?.page && !source) && !(media_kind && !source) && !office_kind" class="project-editor-banner"><UIcon name="i-lucide-info" />{{ t('文件较大，仅显示前 {value1}（共 {value2}）', { value1: file_size(preview.limit), value2: file_size(preview.size) }) }}<template v-if="format === 'html' && !tab?.page && !source">{{ t('，HTML 不渲染不完整的内容') }}</template></p>
 
       <div ref="editor_body" class="project-editor-body" :style="{ '--file-font-scale': font_scale }">
-        <PreviewLoading v-if="tab?.loading && !preview" :label="tab?.loading_cloud ? t('正在通过云盘打开…') : tab?.attachment &amp;&amp; !(tab.attachment.url || tab.resolved_url) ? t('正在读取附件…') : t('正在读取文件…')" />
+        <PreviewLoading v-if="tab?.page?.tree_opening" :label="t('正在载入页面引用的文件…')" />
+        <template v-else-if="page_url && !source">
+          <PreviewLoading v-if="tab.page.tree ? !tab.page.frame_ready : !frame_ready" class="project-html-loading" :label="t('正在打开…')" />
+          <iframe ref="html_frame" class="project-html-preview" :class="{ 'is-drawing': tab.page.tree ? !tab.page.frame_ready : !frame_ready }"
+            :key="page_url" allow="fullscreen" referrerpolicy="no-referrer" :src="preview_frame_url()" :title="t('HTML 文件预览')" @load="html_frame_loaded"></iframe>
+        </template>
+        <PreviewLoading v-else-if="tab?.loading && !preview" :label="tab?.loading_cloud ? t('正在通过云盘打开…') : tab?.attachment &amp;&amp; !(tab.attachment.url || tab.resolved_url) ? t('正在读取附件…') : t('正在读取文件…')" />
         <div v-else-if="tab?.error && !preview" class="project-editor-state">
           <UIcon name="i-lucide-circle-alert" />
           <p>{{ tab.error }}</p>
@@ -1602,11 +1753,9 @@ onBeforeUnmount(() => {
           </tbody></table>
         </div>
         <PreviewLoading v-else-if="preview && format === 'html' && tab?.loading && !tab.page" :label="t('正在载入页面引用的文件…')" />
-        <template v-else-if="preview && format === 'html'">
+        <template v-else-if="preview && format === 'html' && can_render">
           <PreviewLoading v-if="!frame_ready" class="project-html-loading" :label="t('正在打开…')" />
           <iframe ref="html_frame" class="project-html-preview" :class="{ 'is-themed-attachment': themed_html, 'is-drawing': !frame_ready }"
-            v-if="page_url" :key="page_url" referrerpolicy="no-referrer" :src="page_url" :title="t('HTML 文件预览')" @load="html_frame_loaded"></iframe>
-          <iframe v-else ref="html_frame" class="project-html-preview" :class="{ 'is-themed-attachment': themed_html, 'is-drawing': !frame_ready }"
             :key="RELAY_FRAME ? html_preview : tab.id" :sandbox="tab.visual ? INLINE_VISUAL_SANDBOX : HTML_SANDBOX" referrerpolicy="no-referrer" :src="RELAY_FRAME || undefined" :srcdoc="RELAY_FRAME ? undefined : html_preview" :title="t('HTML 文件预览')" @load="html_frame_loaded"></iframe>
         </template>
         <div v-else-if="preview" ref="markdown_scroll" v-keep-reading class="project-markdown-scroll" tabindex="0" @scroll.passive="schedule_offer" @scroll.capture.passive="follow_inner_scroll" @click="open_mark_at"

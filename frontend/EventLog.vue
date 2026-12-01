@@ -3,6 +3,7 @@ const recent_events = new Map();
 </script>
 
 <script setup>
+import { format_clock_time } from "./timezone.js";
 import { t } from './i18n.js';
 /**
  * The room event log: a simplified trajectory. The website writes every room state change (messages, requests and the
@@ -95,7 +96,7 @@ watch(cache_key, (key) => {
 watch(() => view.value.room, (room, previous) => { if (room?.id && room.id === previous?.id) load("newer"); });
 
 const name = (id) => (id && members.value[String(id)] ? bridge.display_name(members.value[String(id)]) : id ? t('成员 {value1}', { value1: id }) : "");
-const clock = (ms) => new Date(ms).toLocaleTimeString("zh-CN", { hour12: false }) + `.${String(ms % 1000).padStart(3, "0")}`;
+const clock = (ms) => format_clock_time(ms, { hour12: false }) + `.${String(ms % 1000).padStart(3, "0")}`;
 const entity_label = (key) => {
   const [kind, id] = key.split(":");
   return kind === "request" ? t('请求 R{value1}', { value1: id }) : kind === "execution" ? t('执行 E{value1}', { value1: id }) : `#${id}`;

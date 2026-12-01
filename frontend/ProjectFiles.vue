@@ -1,4 +1,5 @@
 <script setup>
+import { display_timezone } from "./timezone.js";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { file_preview, file_size, file_type, folder_listing_scope, folder_listings, local_file_path, modified_time, shown_folders, tile_icon } from "./file-preview.js";
 import { t } from './i18n.js';
@@ -771,7 +772,7 @@ function entry_menu(entry) {
   if (entry.kind === "file") items.push({ label: t('下载'), icon: "i-lucide-download", onSelect: () => download(entry) });
   if (entry.kind === "directory") items.push({ label: t('下载文件夹'), icon: "i-lucide-download", onSelect: () => download_folder(entry) });
   if (local_open.value && ["file", "directory"].includes(entry.kind)) items.push(
-    { label: t('在本地打开'), icon: "i-lucide-monitor", disabled: entry.kind === "file" ? bridge.is_local_open_blocked(entry.name) : /\.app$/i.test(entry.name), onSelect: () => open_local(entry, "open") },
+    { label: t('在本地打开'), icon: "i-lucide-external-link", disabled: entry.kind === "file" ? bridge.is_local_open_blocked(entry.name) : /\.app$/i.test(entry.name), onSelect: () => open_local(entry, "open") },
     { label: t('在文件夹中显示'), icon: "i-lucide-folder-open", onSelect: () => open_local(entry, "reveal") });
   items.push({ label: t('重命名'), icon: "i-lucide-pencil", onSelect: () => start_naming("rename", entry) });
   items.push({ label: t('复制'), icon: "i-lucide-copy", onSelect: () => take(entry, "copy") });
@@ -1501,7 +1502,7 @@ function open_entry(entry) {
           </UContextMenu>
         </div>
         <!-- Rows change only with the listing; the room's directories arrive as a new array on every view publish. -->
-        <div v-memo="[listing, loading, directory, root, busy, layout, menu_epoch, selected, tap_chooses, local_open, view.object_storage]" class="project-files-rows">
+        <div v-memo="[display_timezone(), listing, loading, directory, root, busy, layout, menu_epoch, selected, tap_chooses, local_open, view.object_storage]" class="project-files-rows">
           <template v-if="layout === 'list'">
           <UContextMenu v-for="entry in listing?.entries || []" :key="`${entry.path}#${menu_epoch}`" :disabled="entry.kind === 'unavailable' || busy" :items="entry_menu(entry)" :ui="{ content: 'channel-menu project-file-menu' }">
           <div class="project-file-row" :class="{ 'is-hidden': entry.name.startsWith('.'), 'is-unavailable': entry.kind === 'unavailable', 'is-chosen': selected.has(project_key(entry)) }">

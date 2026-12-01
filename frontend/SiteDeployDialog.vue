@@ -1,10 +1,11 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 import { computed, inject, ref, watch } from "vue";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 import { close_deploy, confirm_deploy, generate_site_password, sites_state, valid_site_password } from "./sites.js";
 
 const { bridge } = inject("discussion");
-const time_text = (value) => new Date(value).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+const time_text = (value) => format_datetime(value, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 const size_label = (bytes) => bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 
 // The deploy dialog.

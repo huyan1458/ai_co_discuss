@@ -1,5 +1,6 @@
 <script setup>
-import { t, locale } from './i18n.js';
+import { format_datetime, format_clock_time, calendar_day, compact_datetime, display_timezone } from "./timezone.js";
+import { t } from './i18n.js';
 /**
  * Private chat, shown as a terminal session with one room member, laid out as the CLIs print it: `>` for what the owner
  * said (in the room or here), `●` for the member's remarks and each tool step, `⎿` under a step for its first output
@@ -314,9 +315,7 @@ function to_date(value) {
 }
 /** `14:32` today, `11-05 14:32` on another day. */
 function short_time(date) {
-  const pad = (part) => String(part).padStart(2, "0");
-  const clock = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  return date.toDateString() === new Date().toDateString() ? clock : `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${clock}`;
+  return calendar_day(date) === calendar_day(Date.now()) ? format_clock_time(date, { hour: "2-digit", minute: "2-digit" }) : compact_datetime(date);
 }
 /** The turn's header: when it was sent, where it came from, and when the reply came. */
 function turn_meta(item) {
@@ -324,8 +323,8 @@ function turn_meta(item) {
   const replied = item.chat ? (item.chat.reply ? to_date(item.chat.updated_at) : null)
     : to_date(view.value.messages?.find((message) => message.id === item.execution.answer_id)?.created_at);
   return { source: item.chat ? t('私聊') : t('房间任务 #{value1}', { value1: item.execution.id }),
-    sent: sent ? short_time(sent) : "", sent_title: sent ? sent.toLocaleString(locale) : "",
-    replied: replied ? short_time(replied) : "", replied_title: replied ? replied.toLocaleString(locale) : "" };
+    sent: sent ? short_time(sent) : "", sent_title: sent ? format_datetime(sent) : "",
+    replied: replied ? short_time(replied) : "", replied_title: replied ? format_datetime(replied) : "" };
 }
 /** A turn's steps, without a remark that repeats its final reply. */
 function steps_of(item) {
@@ -345,10 +344,9 @@ function step_line(entry) {
 function step_time(entry) {
   const started = entry.at ? new Date(entry.at) : null;
   if (!started || Number.isNaN(started.getTime())) return null;
-  const pad = (part) => String(part).padStart(2, "0");
   const seconds = entry.ended_at ? Math.max(0, (new Date(entry.ended_at) - started) / 1000) : null;
   const took = seconds == null ? "" : seconds < 60 ? `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s` : elapsed(seconds);
-  return { clock: `${pad(started.getHours())}:${pad(started.getMinutes())}:${pad(started.getSeconds())}`, title: started.toLocaleString(locale),
+  return { clock: format_clock_time(started, { hour: "2-digit", minute: "2-digit", second: "2-digit" }), title: format_datetime(started),
     took, slow: seconds != null && seconds >= SLOW_STEP_S };
 }
 /** A diff line's tint: added or removed, as the CLI colours an edit. */
@@ -620,7 +618,7 @@ function recall(event, step) {
       <p v-else class="term-dim">{{ t('房间里还没有 AI 成员') }}</p>
       <div v-if="loading && !has_chat_snapshot && !shown_items.length" class="grid gap-4 py-4" role="status" :aria-label="t('正在读取私聊')"><USkeleton v-for="row in 4" :key="row" class="h-4" :class="row % 2 ? 'w-2/3' : 'w-full'" /></div>
       <section v-for="item in shown_items" :key="item.key" class="term-turn" :class="{ 'is-target': target === item.key }" :data-key="item.key"
-        v-memo="[item.at, item.prompt, item.reply, JSON.stringify(item.tail), running(item), item.chat && chat_note(item.chat), details.get(item.key), errors.get(item.key), open_output, target === item.key]">
+        v-memo="[display_timezone(), item.at, item.prompt, item.reply, JSON.stringify(item.tail), running(item), item.chat && chat_note(item.chat), details.get(item.key), errors.get(item.key), open_output, target === item.key]">
         <div v-for="meta in [turn_meta(item)]" :key="'meta'" class="term-meta">
           <time :title="meta.sent_title">{{ meta.sent }}</time><span>{{ meta.source }}</span>
           <span v-if="meta.replied" class="term-meta-end">{{ t('回复于') }} <time :title="meta.replied_title">{{ meta.replied }}</time></span>

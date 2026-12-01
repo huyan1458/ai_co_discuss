@@ -1,4 +1,5 @@
 <script setup>
+import { format_datetime } from "../timezone.js";
 /**
  * The guest's read-only tabs that are plain lists (API.md §3): private chat (only when opened), executions (summary
  * fields only) and the room (title and members). Re-read while shown; nothing here writes.
@@ -29,7 +30,7 @@ async function read() {
 }
 onMounted(read);
 onBeforeUnmount(() => { alive = false; clearTimeout(timer); });
-const time = (value) => value ? new Date(value).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+const time = (value) => value ? format_datetime(value, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
 </script>
 
 <template>

@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { API_PROVIDERS, quota_account } from './adapters/profiles.mjs';
+import { adapter_profile, API_PROVIDERS, quota_account } from './adapters/profiles.mjs';
 import { account_quota, adapter_of, BRANCHABLE_ADAPTERS, lockdown_support, branch_session, capabilities_of, chosen_settings, cleanup_room, deliver_task, delivery_receipt, preflight_stoppable, reads_quota, recover_turn, session_exists, session_settings, session_usage, stored_delivery, takes_images } from './adapters/index.mjs';
 import { api as raw_api, overlapping_directories, read_rule, room_draft_key } from './discussion_runner.mjs';
 import { SegmentLog } from './execution_progress.mjs';
@@ -20,7 +20,7 @@ import { ATTACHMENT_MAX_BYTES, CACHE_HEARTBEAT_MS, create_cache_lease, download_
 import { atomic_json } from './files.mjs';
 import { t, with_channel_locale } from './i18n.mjs';
 import { image_settings } from './image_service.mjs';
-import { outside_directory, project_html_kind, room_directories, room_directory_entries } from './project_files.mjs';
+import { outside_directory, project_html_kind, read_only_enforced, room_directories, room_directory_entries } from './project_files.mjs';
 import { DELIVERED_GRACE_SECONDS, named_deliverable_paths } from './share_shared.mjs';
 import { SessionDriver } from './session_driver.mjs';
 import { parse_slash_workflow, slash_names } from './slash_names.mjs';
@@ -599,9 +599,36 @@ function task_window(config, requests) {
   return null;
 }
 
+/** Project only the fields a room host needs for choosing a member. */
+function task_room_roster(config, room, protection, runtime) {
+  const by_id = new Map((room?.free?.members || []).map(item => [item.id, item]));
+  return (room?.members || []).filter(item => item.status !== 'removed').map(item => {
+    const { id, name, label, role, status, access } = item;
+    const profile = access === 'runner' ? config.participants[name] : null;
+    const adapter = profile?.adapter || item.adapter;
+    const facts = adapter_profile(adapter);
+    const card_model = profile && facts && facts.kind !== 'app';
+    const project = profile && facts?.capabilities.project;
+    const own = project && (profile.project_access === 'own' || (facts.own_project_when_bound && profile.session_id));
+    const project_access = !profile ? null : !project || protection === 'conservative' ? 'read'
+      : own ? 'own' : profile.project_access || config.project_access || 'read';
+    const { held_until = 0, quota_until = 0 } = by_id.get(id) || {};
+    const { model_pending, actual_model, actual_effort } = runtime?.get(name) || {};
+    return { id, name, label, role, status, adapter, access,
+      model: card_model ? profile.model || '' : '', effort: card_model && facts.efforts ? profile.effort || '' : '',
+      project_access, held_until, quota_until,
+      ...(profile && actual_model ? { actual_model } : {}), ...(profile && actual_effort ? { actual_effort } : {}),
+      ...(card_model && model_pending ? { model_pending } : {}),
+      ...(project_access === 'own' ? { own_project: true } : {}),
+      ...(project && outside_directory(config, profile) ? { outside_directory: true,
+        outside_enforced: read_only_enforced({ ...profile, project_access }) } : {}) };
+  });
+}
+
 export function free_task_files(config, member, execution, binding, { session = null, suggestions = [], reviews = [], stopped = [], process_access = true,
   workflow = null, room_members = [], goal = null, attachments = [], room = null, model_change = null, request_texts = [], linked_rooms = null,
-  prompt_record = null, prompt_layers = {}, host_strategy = room?.host_strategy || '', host_strategy_record = null, protection = '', attachment_cache_lease = undefined, steward_continuation = false } = {}) {
+  prompt_record = null, prompt_layers = {}, host_strategy = room?.host_strategy || '', host_strategy_record = null, protection = '', attachment_cache_lease = undefined,
+  steward_continuation = false, roster_runtime = null } = {}) {
   if (config.steward || config.steward_private || config.moss_window) member = { ...member, role: 'member' };
   const id = `free-${execution.id}`;
   const draft_directory = member_drafts(config, member.name);
@@ -637,16 +664,12 @@ export function free_task_files(config, member, execution, binding, { session = 
   const inbox = Boolean(adapter?.into_window?.(profile, binding));
   const bound_access = process_access && !inbox && Boolean(adapter?.capabilities.access_env);
   const steward_window = config.moss_window ? 'group' : config.steward_private ? 'private' : config.steward ? 'main' : '';
-  const repo_roots = bound_access && !steward_window && profile.project_access === 'read'
-    && !runs_commands(profile, extra_directories) && Boolean(adapter?.capabilities.project)
-    ? local_repo_roots(profile.cwd ?? config.cwd, extra_directories, [config.directory, config.api_home]) : [];
   const readonly_knowledge = read_only_knowledge(config, knowledge_directory);
   atomic_json(access_path, { ...entry_access(), site: config.site, room: config.room, member: member.name, token: config.members[member.name].token,
     ...(config.steward ? { steward: true } : {}),
     ...(config.steward_private ? { window: 'private' } : config.moss_window ? { window: 'group' } : {}),
     session_id: binding.session_id || '', execution_id: execution.id, attachment_cache_lease,
     attachment_directory: join(member_directory, `dl-${execution.id}`),
-    ...(repo_roots.length ? { repo_roots } : {}),
     ...file_scope(config, profile, { member_directory, draft_directory, access_path, readonly_knowledge,
       workflow_directory: workflow && !workflow.error ? workflow.directory : '',
       knowledge_directory: readonly_knowledge ? '' : knowledge_directory, extra_directories: readable_directories }) });
@@ -745,6 +768,7 @@ export function free_task_files(config, member, execution, binding, { session = 
   const selected_skills = config.moss_window ? [] : steward_window ? steward_task_skills(config, request_texts, catalog, steward_window) : skills.map(file => join(skills_directory, file));
   atomic_json(task_path, { site: config.site, room: config.room, mode: 'free', member: member.name,
     ...(window ? { window } : {}),
+    ...(member.role === 'host' ? { room_roster: task_room_roster(config, room, protection, roster_runtime) } : {}),
     ...(window_memory ? { memory_path: window_memory } : {}),
     ...(config.moss_window ? { untrusted_speakers: true, host_permissions: ['create_rooms'] } : {}),
     ...(steward_window ? { steward_skill_catalog: catalog } : {}),
@@ -786,7 +810,7 @@ export function free_task_files(config, member, execution, binding, { session = 
     cli, subcommands: config.moss_window ? ['room view', 'message list', 'message view', 'message post', 'question', ...GROUP_EXTRA_COMMANDS]
       : config.steward || config.steward_private ? [...TASK_SUBCOMMANDS, 'channel send', 'room dispatches', 'launch host-control create-room', 'launch host-control room-post', ...MEMORY_COMMANDS] : TASK_SUBCOMMANDS,
     ...(bound_access ? { access_env: 'DISCUSS_ACCESS_FILE' } : { access_file: access_path }),
-    instructions: repo_roots.length ? `${instructions} ${t('只读查看授权项目：先用 codiscuss repo ls 查看目录序号，再用 repo ls、read 或 grep 加 --root 序号。')}` : instructions });
+    instructions });
   const strategy = member.role === 'host' ? host_strategy : '';
   const strategy_hash = expert_prompt_hash(strategy);
   const prior_strategy = member.role === 'host' && binding.session_id && host_strategy_record?.session_id === binding.session_id && host_strategy_record.hash;
@@ -849,24 +873,6 @@ export function expert_prompt_delivery(prompt, profile, adapter, binding, inbox,
   // A resumed session may hold an earlier version (in its history or its system prompt): say this one replaces it.
   const lead = binding.session_id ? `${PROMPTS_REPLACED}\n` : '';
   return { prompt: `${prompt}\n\n${lead}${text}`, ...fixed, expert_prompt_in_task: true, expert_prompt_hash: hash };
-}
-
-/** Snapshot the canonical roots the bound local repo command may read. */
-function local_repo_roots(directory, extras, private_directories) {
-  const private_roots = private_directories.filter(Boolean).map(path => existsSync(path) ? realpathSync.native(path) : resolve(path));
-  const roots = new Set();
-  for (const path of [directory, ...extras.map(item => item.path)].filter(Boolean)) {
-    if (!isAbsolute(path)) continue;
-    try {
-      const root = realpathSync.native(path);
-      const contains_private = private_roots.some(path => {
-        const child = relative(root, path);
-        return !isAbsolute(child) && child !== '..' && !child.startsWith(`..${sep}`);
-      });
-      if (!contains_private && statSync(root).isDirectory()) roots.add(root);
-    } catch { /* Unavailable directories confer no read grant. */ }
-  }
-  return [...roots];
 }
 
 /** Scope file arguments when a member cannot run arbitrary commands. */
@@ -1056,6 +1062,7 @@ export class FreeRoomRunner {
     this.turn_ended = new Set();
     this.failure_classes = new Map();
     this.snapshots = new Map();
+    this.session_observations = new Map();
     // Execution id -> { phase, at, sent_phase, sent_at }: what the member's software last showed it doing.
     this.activity = new Map();
     this.diagnostics = new Map();
@@ -1099,6 +1106,7 @@ export class FreeRoomRunner {
     this.store.db.prepare('DELETE FROM bindings WHERE participant=?').run(name);
     this.store.db.prepare('DELETE FROM free_deliveries WHERE member=?').run(name);
     this.context_errors.delete(name);
+    this.session_observations.delete(name);
   }
   /**
    * Take a changed configuration while running: new members are added, but a member whose
@@ -1819,10 +1827,12 @@ export class FreeRoomRunner {
       const strategy_key = `host-strategy-execution:${member.name}`;
       const prior_strategy = member.role === 'host' ? this.host_strategy_execution(strategy_key, execution.id) : null;
       const host_strategy = prior_strategy?.text ?? (resume ? '' : this.room?.host_strategy || '');
+      const roster_runtime = member.role === 'host' && !group && !delivery_config.steward && !delivery_config.steward_private
+        ? this.roster_runtime(protection) : null;
       const task = free_task_files(delivery_config, member, execution, binding, {
         session, suggestions: scheduler_suggestions, reviews: review_handoffs, stopped, workflow, room_members: this.room?.members,
         goal: this.room?.goal_state?.goal || null, attachments, room: this.room, model_change, request_texts, linked_rooms,
-        host_strategy, host_strategy_record: this.prompt_record(member.name, 'host-strategy'),
+        host_strategy, host_strategy_record: this.prompt_record(member.name, 'host-strategy'), roster_runtime,
         prompt_record: this.prompt_record(member.name), prompt_layers: prompt_layers(this.config.api_home), protection, attachment_cache_lease, steward_continuation,
       });
       const base_hash = prior_strategy?.base_hash ?? task.expert_prompt_hash;
@@ -2393,7 +2403,7 @@ export class FreeRoomRunner {
     this.save(name, { execution_id: execution.id, status: 'running', started: Date.now(), last_renew: 0, error: '' });
     if (execution.host_version) {
       const profile = this.config.participants[name];
-      const settings = profile && session_settings(profile.adapter, this.store.binding(name).session_id);
+      const settings = profile && this.observe_session_settings(name, profile);
       this.report_model(execution.id, settings || {}, execution.host_version);
     }
     if (!steer) this.steers.delete(execution.id);
@@ -2460,6 +2470,42 @@ export class FreeRoomRunner {
     if (!model && !effort && !host_version) return;
     api(this.config, `/executions/${execution_id}`, { action: 'model', model, effort, host_version })
       .catch(error => this.log(`执行 #${execution_id} 的模型未能上报：${error.message}`));
+  }
+
+  /** Retain a model observation only from an existing session read, never from a delivery report. */
+  observe_session_settings(name, profile, session_id = this.store.binding(name).session_id) {
+    const settings = session_settings(profile.adapter, session_id);
+    if (session_id && (settings.model || settings.effort)) {
+      this.session_observations.set(name, { adapter: profile.adapter, session_id, actual_model: settings.model, actual_effort: settings.effort });
+    } else this.session_observations.delete(name);
+    return settings;
+  }
+
+  /** Gather application state and cached observations, without reading any software session logs. */
+  roster_runtime(protection) {
+    const runtime = new Map();
+    for (const { name, access, status } of this.room?.members || []) {
+      const profile = access === 'runner' && status !== 'removed' ? this.config.participants[name] : null;
+      if (!profile) continue;
+      const observed = this.session_observations.get(name);
+      if (!observed && !profile.model_changed_at) continue;
+      const bound_session = this.store.binding(name).session_id;
+      const entry = {};
+      if (observed?.session_id === bound_session && observed?.adapter === profile.adapter) {
+        entry.actual_model = observed.actual_model;
+        entry.actual_effort = observed.actual_effort;
+      }
+      if (profile.model_changed_at && adapter_profile(profile.adapter)?.kind !== 'app') {
+        const applied = this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(`settings-applied:${name}`)?.value;
+        if (Number(profile.model_changed_at) > (Number(applied) || 0)) {
+          const effective = protected_profile(profile, protection);
+          const binding = { session_id: bound_session || profile.session_id };
+          entry.model_pending = adapter_of(profile.adapter)?.into_window?.(effective, binding) ? 'window' : 'next';
+        }
+      }
+      runtime.set(name, entry);
+    }
+    return runtime;
   }
   /**
    * Tell the site what the member's session context holds after the turn, and the account quota the turn's output
@@ -2725,7 +2771,7 @@ export class FreeRoomRunner {
       const profile = this.config.participants[snapshot.member];
       if (profile) {
         const session = this.store.binding(snapshot.member).session_id;
-        this.report_model(execution_id, session_settings(profile.adapter, session));
+        this.report_model(execution_id, this.observe_session_settings(snapshot.member, profile, session));
         this.report_usage(execution_id, profile, session);
       }
     }

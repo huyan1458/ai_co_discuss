@@ -41,7 +41,7 @@
   const to_ms = (value) => (typeof value === "number" ? (value < 1e12 ? value * 1000 : value) : Date.parse(value));
   const time = (value) => {
     const ms = value ? to_ms(value) : NaN;
-    return Number.isNaN(ms) ? "" : new Date(ms).toLocaleString(english ? "en" : "zh-CN", { hour12: false });
+    return Number.isNaN(ms) ? "" : format_datetime(ms, english ? "en" : "zh-CN");
   };
   const LEVELS = { discuss: t("房间消息：只看点名给它的消息"), read: t("消息和项目：另可只读对方开放的目录") };
 
@@ -117,4 +117,5 @@
   }
   render();
   window.addEventListener("hashchange", render);
+  on_timezone_change(render);
 })();

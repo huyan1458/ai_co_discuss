@@ -1,7 +1,8 @@
 <script setup>
+import { format_datetime, short_clock_time } from "./timezone.js";
 import { computed, inject, ref, watch } from "vue";
 import { SHARE_DAYS, SHARE_DEFAULT_DAYS, SHARE_SITE_FILES_MAX_BYTES } from "../runner/share_shared.mjs";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 import { build_default_share_copy, draw_share_card, encode_cover, resolve_share_copy, share_card_blob, share_card_diagnostic } from "./share-card.js";
 import { file_preview } from "./file-preview.js";
 
@@ -14,7 +15,7 @@ const share_title = ref("");
 watch(() => share_draft.value?.title, (title) => { if (title) share_title.value = title; });
 const share_spots = computed(() => share_draft.value?.spots || []);
 const share_phase = computed(() => share_draft.value?.phase || "");
-const share_expiry = computed(() => share_draft.value?.link ? new Date(share_draft.value.link.expires_at).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "");
+const share_expiry = computed(() => share_draft.value?.link ? format_datetime(share_draft.value.link.expires_at, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "");
 // The share card of a published link, drawn once the dialog shows it.
 const card_canvas = ref(null);
 // The two texts on the card are the owner's to adjust before the picture is saved or copied.
@@ -429,7 +430,7 @@ function close_share(open) {
                   <div class="share-dialog-file-info">
                     <button type="button" class="share-dialog-file-name" @click="preview(file)">{{ file.name }}</button>
                     <div class="share-dialog-file-meta"><span>#{{ file.message_id }}</span><span>{{ file.author }}</span>
-                      <time v-if="file.created_at">{{ bridge.format_time(file.created_at) }}</time><span>{{ bridge.attachment_size(file.size) }}</span>
+                      <time v-if="file.created_at">{{ short_clock_time(file.created_at) }}</time><span>{{ bridge.attachment_size(file.size) }}</span>
                       <button type="button" @click="preview(file)">{{ t('预览') }}</button>
                     </div>
                   </div>

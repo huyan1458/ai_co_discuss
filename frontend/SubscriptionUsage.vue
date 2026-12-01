@@ -1,4 +1,5 @@
 <script setup>
+import { format_date } from "./timezone.js";
 import { computed, inject, ref } from "vue";
 import { format_plan_label } from "../runner/adapters/profiles.mjs";
 import { t } from "./i18n.js";
@@ -31,7 +32,7 @@ const VERDICTS = {
   insufficient: { label: t("数据不足"), tone: "" },
 };
 const percent = (value) => `${Math.round(value * 100)}%`;
-const day = (seconds) => new Date(seconds * 1000).toLocaleDateString([], { month: "numeric", day: "numeric" });
+const day = (seconds) => format_date(seconds * 1000, { month: "numeric", day: "numeric" });
 const waited = (seconds) => seconds >= 3600 ? t("{value1} 小时", { value1: Math.round(seconds / 360) / 10 }) : t("{value1} 分钟", { value1: Math.round(seconds / 60) });
 const accounts = computed(() => (data.value?.accounts || []).map((item) => {
   const weeks = item.weeks || [];

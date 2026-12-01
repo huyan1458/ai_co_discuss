@@ -1,4 +1,5 @@
 <script setup>
+import { format_datetime, format_date, calendar_day, short_clock_time } from "./timezone.js";
 /**
  * The middle of an invited room: the other room's chat, read only, as far as this member may read it there, laid out
  * like a room's own transcript (day dividers, avatar and byline, Markdown text): it opens on the latest messages and
@@ -8,7 +9,7 @@
  */
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { PENDING_JOIN_ID, invited_items, runner_message, use_invited_rooms, time_ms } from "./external-members.js";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 import { create_latest_guard } from "./latest-guard.js";
 
 const { bridge } = inject("discussion");
@@ -161,14 +162,13 @@ const timeline = computed(() => {
   }
   return entries;
 });
-const day_formatter = new Intl.DateTimeFormat(locale, { month: "long", day: "numeric", weekday: "long" });
 /** Split the chat at local calendar days, as a room's transcript does; an entry without a time stays in the day above it. */
 const days = computed(() => {
   const groups = [];
   for (const entry of timeline.value) {
     if (!entry.at && groups.length) { groups.at(-1).entries.push(entry); continue; }
-    const date = new Date(entry.at), key = date.toLocaleDateString();
-    if (groups.at(-1)?.key !== key) groups.push({ key, label: entry.at ? day_formatter.format(date) : "", entries: [] });
+    const date = new Date(entry.at), key = calendar_day(date);
+    if (groups.at(-1)?.key !== key) groups.push({ key, label: entry.at ? format_date(date, { month: "long", day: "numeric", weekday: "long" }) : "", entries: [] });
     groups.at(-1).entries.push(entry);
   }
   return groups;
@@ -194,8 +194,8 @@ const active = computed(() => !record.value?.status || record.value.status === "
 const offline = computed(() => active.value && Boolean(error.value) && misses.value >= OFFLINE_AFTER_MISSES);
 // Until a read has answered, a text not shown yet is still on its way rather than gone.
 const read_settled = computed(() => reached.value || misses.value >= OFFLINE_AFTER_MISSES || !active.value);
-const full_date = (value) => value ? new Date(time_ms(value)).toLocaleString(locale, { hour12: false }) : "";
-const short_date = (value) => value ? new Date(time_ms(value)).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "";
+const full_date = (value) => value ? format_datetime(time_ms(value), { hour12: false }) : "";
+const short_date = (value) => value ? format_datetime(time_ms(value), { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) : "";
 const outcome_of = (item) => OUTCOMES[item.outcome] || [item.outcome || "", "neutral"];
 const BY = { user: t("对方房主"), host: t("对方主持人") };
 // The other room's owner writes as "用户" there; here that reads as its owner, in the page language.
@@ -274,7 +274,7 @@ function reason_class(item) {
                   <div class="channel-message-author"><strong>{{ speaker(entry.message) }}</strong></div>
                 </div>
                 <!-- Who at the left; state, time and number at the right, as on the room's own cards (user 2026-11-21, #6823). -->
-                <div class="channel-message-provenance channel-message-facts"><UBadge v-if="entry.item" size="xs" :color="outcome_of(entry.item)[1]" variant="soft" class="channel-source">{{ outcome_of(entry.item)[0] }}</UBadge><time v-if="entry.message.created_at" :title="full_date(entry.message.created_at)">{{ bridge.format_time(entry.message.created_at) }}</time><span>#{{ entry.message.id }}</span></div>
+                <div class="channel-message-provenance channel-message-facts"><UBadge v-if="entry.item" size="xs" :color="outcome_of(entry.item)[1]" variant="soft" class="channel-source">{{ outcome_of(entry.item)[0] }}</UBadge><time v-if="entry.message.created_at" :title="full_date(entry.message.created_at)">{{ short_clock_time(entry.message.created_at) }}</time><span>#{{ entry.message.id }}</span></div>
               </div>
               <div class="channel-answer"><div class="channel-message-text markdown-body" v-html="bridge.render_room_markdown(entry.message.text)"></div></div>
               <template v-if="entry.item">

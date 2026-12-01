@@ -1,4 +1,5 @@
-import { locale, t } from './i18n.js';
+import { format_datetime, timezone_offset } from "./timezone.js";
+import { t } from './i18n.js';
 import { API_PROVIDERS, account_plan_options, quota_account } from '../runner/adapters/profiles.mjs';
 /**
  * How full a member's session context is, how much of its account's usage limits is gone and the tokens its runs took,
@@ -12,13 +13,13 @@ const WINDOW_LABELS = { five_hour: '5h', seven_day: '7d' };
 
 export const tokens = (count) => count >= 999_500 ? `${(count / 1e6).toFixed(1).replace(/\.0$/, '')}M` : count >= 1000 ? `${Math.round(count / 1000)}K` : String(count);
 const percent = (fraction) => `${Math.round(fraction * 100)}%`;
-const clock = (seconds) => new Date(seconds * 1000).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const clock = (seconds) => format_datetime(seconds * 1000, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 // A reset within a day reads as a time of day, a later one with its weekday (#15754).
 const DAY_SECONDS = 86400;
 // 24-hour clock in the page's language, never the browser's “04:10 AM” (#15866).
-/** The time zone reset times are shown in: this device's own, as its short offset (`GMT+8`), named once in the panel (#16805). */
-export const time_zone = () => new Intl.DateTimeFormat(locale, { timeZoneName: 'shortOffset' }).formatToParts(new Date()).find((part) => part.type === 'timeZoneName')?.value || '';
-export const reset_time = (seconds) => new Date(seconds * 1000).toLocaleString(locale, seconds - Date.now() / 1000 < DAY_SECONDS
+/** The time zone reset times are shown in: the selected display zone, as its short offset (`GMT+8`), named once in the panel (#16805). */
+export const time_zone = () => timezone_offset();
+export const reset_time = (seconds) => format_datetime(seconds * 1000, seconds - Date.now() / 1000 < DAY_SECONDS
   ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 
 /** One room member's latest usage report `{account, context_used, context_window, updated_at}`, or null. */

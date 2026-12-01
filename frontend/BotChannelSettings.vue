@@ -1,4 +1,5 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 /**
  * One bot notification channel (Telegram, Discord, QQ, Feishu…) in the settings' Notifications section: enter the
  * credentials it declares, send the one-time bind code to the bot from the owner's own account, then test or unbind.
@@ -89,7 +90,7 @@ onBeforeUnmount(() => { clearInterval(timer); status_guard.invalidate_all(); });
       </div>
       <p class="fine-print">{{ channel.bind_hint || t('在私聊里给机器人发送这组绑定码，10 分钟内有效。') }}</p>
     </template>
-    <p v-if="channel.last_failure" class="fine-print weixin-warning">{{ t('{value1} 发送失败：{value2}', { value1: new Date(channel.last_failure.at).toLocaleString(), value2: channel.last_failure.message }) }}</p>
+    <p v-if="channel.last_failure" class="fine-print weixin-warning">{{ t('{value1} 发送失败：{value2}', { value1: format_datetime(channel.last_failure.at), value2: channel.last_failure.message }) }}</p>
     <div v-if="channel.bound" class="weixin-actions">
       <UButton v-if="channel.ready" :label="t('发送测试')" icon="i-lucide-send" size="xs" color="neutral" variant="outline" :loading="busy === 'test'" :disabled="Boolean(busy)" @click="act('test', t('测试通知已发出'))" />
       <UButton :label="t('解除绑定')" size="xs" color="neutral" variant="ghost" :loading="busy === 'unbind'" :disabled="Boolean(busy)" @click="act('unbind', t('已解除绑定'))" />

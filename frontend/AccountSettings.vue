@@ -1,11 +1,12 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 import { computed, inject, reactive, ref, watch } from "vue";
 import { cache_scope, create_latest_guard } from "./latest-guard.js";
 import DeviceSettings from "./DeviceSettings.vue";
 import SecretKeyInput from "./SecretKeyInput.vue";
 import { connection_test_notice, setting_change_warning, object_storage_fields, object_storage_key_saved, object_storage_provider, object_storage_providers, object_storage_values,
   s3_connection_payload } from "./object-storage-fields.js";
-import { locale, t } from './i18n.js';
+import { t } from './i18n.js';
 
 const { view, bridge } = inject("discussion");
 const source = computed(() => cache_scope(view.value));
@@ -217,7 +218,7 @@ async function end_sessions(target, message) {
 const device_label = (agent) => bridge.device.label(agent);
 
 function seen(seconds) {
-  return new Date(seconds * 1000).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return format_datetime(seconds * 1000, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
 const password_form = reactive({ current_password: "", password: "", confirm: "" });

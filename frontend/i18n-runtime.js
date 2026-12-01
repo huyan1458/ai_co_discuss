@@ -5,6 +5,8 @@
  * Dictionaries live in frontend/locales/<language>/*.json, one file per area so several people can translate at once.
  */
 const STORAGE_KEY = "codiscuss.locale";
+export { calendar_day, display_timezone, format_datetime, local_midnight, on_timezone_change, set_timezone, system_timezone, timezone_offset,
+  timezone_preference } from "./timezone-runtime.js";
 const SOURCE_LOCALE = "zh-CN";
 const SUPPORTED_LOCALES = [
   { code: "zh-CN", label: "中文" },

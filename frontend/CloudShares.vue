@@ -1,4 +1,5 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 /**
  * Share links of one cloud space file, opened under its row in the cloud space list: the links made so far with their
  * state and expiry (each can be revoked at once), and a new link for 1 to 30 days. A link's address is shown only when
@@ -63,7 +64,7 @@ async function copy(url) {
 }
 
 const STATES = { active: t("有效"), expired: t("已过期"), revoked: t("已撤销"), unavailable: t("文件不可用") };
-const expiry = (value) => new Date(value).toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+const expiry = (value) => format_datetime(value, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 onMounted(reload);
 </script>
 

@@ -1,4 +1,5 @@
 <script setup>
+import { compact_datetime } from "./timezone.js";
 /** New-discussion form: the user states the topic in their own words; the AI host drafts goal, background and boundaries. */
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { format_duration } from "./LimitPicker.vue";
@@ -133,6 +134,9 @@ onBeforeUnmount(() => window.clearInterval(connection_timer));
 
 // After creation the room may stay free, open a discussion or open a goal: one choice, since they exclude each other.
 const DRIVE_OPTIONS = [{ value: "free", label: t("不开启") }, { value: "discussion", label: t("开启讨论") }, { value: "goal", label: t("开启 Goal") }];
+// Machine-wide room preferences: stored in the local service and never saved into or overwritten by room templates.
+const HOST_ACCESS_OPTIONS = [{ value: "read", label: t("只读") }, { value: "write", label: t("可写") }, { value: "auto", label: t("自动") }, { value: "full", label: t("全放开") }];
+const host_access = computed(() => view.value.launch.create_preferences?.host_project_access || "read");
 const DRIVE_HINTS = {
   free: t("成员被点名时工作，做完就停下等你。讨论和 Goal 都可以建房后再开启。"),
   discussion: t("主持人安排成员轮流发言，到上限或结束时停止。"),
@@ -436,8 +440,7 @@ async function quick_create() {
     return bridge.notify("warning", blocker.value ? t("还差：{reason}", { reason: blocker.value }) : t("暂时无法创建"));
   }
   if (!value("title").trim()) {
-    const now = new Date(), pad = (number) => String(number).padStart(2, "0");
-    write("title", t("快速房间 {time}", { time: `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}` }));
+    write("title", t("快速房间 {time}", { time: compact_datetime(Date.now()) }));
   }
   submit({ auto_archive: QUICK_ARCHIVE_DAYS });
 }
@@ -536,6 +539,26 @@ const summary = computed(() => {
         <AutoDestroyField :title="t('自动销毁')" class="create-advanced-field" :model-value="view.create_auto_destroy" @update:model-value="bridge.write_create_auto_destroy($event)" />
         <p class="create-advanced-note">{{ t("建房后可在房间页修改。这里的临时改动仅对本次建房生效；如需长期沿用，请点顶部“存为模板”或覆盖默认模板（不含“自动销毁”）。") }}</p>
       </details>
+
+      <section class="create-preferences" aria-labelledby="create-preferences-heading">
+        <div class="create-preferences-head">
+          <h3 id="create-preferences-heading">{{ t("本机房间偏好") }}</h3>
+          <p class="create-preferences-note">{{ t("保存在本机，修改即时生效，不随房间模板保存或覆盖。") }}</p>
+        </div>
+        <div class="create-preference-item">
+          <div class="create-preference-row">
+            <span id="create-host-access-label" class="create-preference-title">{{ t("主持人默认权限") }}</span>
+            <div class="expert-card-modes create-host-access" :class="{ 'is-locked': !view.launch.available }" role="radiogroup" aria-labelledby="create-host-access-label">
+              <button v-for="option in HOST_ACCESS_OPTIONS" :key="option.value" type="button" role="radio" :disabled="!view.launch.available" :aria-checked="host_access === option.value" @click="bridge.write_create_preferences({ host_project_access: option.value })">{{ option.label }}</button>
+            </div>
+          </div>
+          <small class="create-preference-help">{{ view.launch.available ? t("新建房间时主持人的项目权限；软件不支持时为只读。") : t("连接本机服务后可设置。") }}</small>
+        </div>
+        <div class="create-preference-item">
+          <ChainRoundsField no-help :title="t('关联房间互传上限')" :name="t('关联房间互传条数')" :unlimited-label="t('关联房间互传条数不限')" :unit="t('条')" :disabled="!view.launch.available" :model-value="view.create_relay_rounds ?? 0" @update:model-value="bridge.write_create_relay_rounds($event)" />
+          <small class="create-preference-help">{{ view.launch.available ? t("本机所有关联房间共用，修改立即生效；你在任一房间发言后重新计数。") : t("连接本机服务后可设置。") }}</small>
+        </div>
+      </section>
     </form>
     <footer class="create-footer">
       <div v-if="needs_connection" class="create-connect" role="status">
@@ -585,6 +608,19 @@ const summary = computed(() => {
 .create-advanced[open] .create-advanced-icon { transform: rotate(90deg); }
 .create-advanced-field { margin-top: 14px; }
 .create-advanced-note { margin: 12px 0 0; color: var(--ui-text-dimmed); font-size: 11px; }
+/* Machine-wide room defaults live in their own card below Advanced settings so users see they sit outside templates. */
+.create-preferences { display: flex; flex-direction: column; gap: 14px; padding: 14px 16px; border: 1px solid var(--ui-border-muted); border-radius: 10px; background: color-mix(in srgb, var(--ui-bg-elevated) 35%, transparent); }
+.create-preferences-head { display: flex; flex-direction: column; gap: 2px; }
+.create-preferences-head h3 { margin: 0; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }
+.create-preferences-note { margin: 0; color: var(--ui-text-dimmed); font-size: 11px; line-height: 1.5; }
+.create-preference-item { display: flex; flex-direction: column; gap: 4px; }
+.create-preference-item + .create-preference-item { padding-top: 12px; border-top: 1px solid var(--ui-border-muted); }
+.create-preference-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; min-height: 28px; }
+.create-preference-title { color: var(--ui-text); font-size: 13px; }
+.create-host-access { width: 280px; max-width: 100%; }
+.create-host-access.is-locked { opacity: 0.5; }
+.create-host-access button { padding: 0 8px; white-space: nowrap; }
+.create-preference-help { color: var(--ui-text-muted); font-size: 12px; line-height: 1.6; }
 .create-modes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
 .create-mode { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--channel-edge-control, var(--ui-border)); border-radius: 8px; text-align: left; background: color-mix(in srgb, var(--ui-bg-elevated) 35%, transparent); color: var(--ui-text-muted); }
 .create-mode:hover { border-color: var(--ui-border-accented); }
@@ -633,6 +669,9 @@ const summary = computed(() => {
   .create-section :deep(.roster-add-chips) { gap: 4px; }
   .create-experts-empty { padding: 8px 10px; }
   .create-advanced { padding-top: 8px; }
+  .create-preferences { padding: 12px; gap: 10px; }
+  .create-preference-item + .create-preference-item { padding-top: 10px; }
+  .create-host-access { width: 100%; }
   .create-modes { grid-template-columns: 1fr; }
   .create-footer { padding: 8px 14px 10px; }
   .create-summary:not(.is-blocked) { display: none; }

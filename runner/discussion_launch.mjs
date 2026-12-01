@@ -2,8 +2,8 @@ import { ensure_global_experts_migrated, replace_global_experts, change_project_
 import { detect_python, local_settings } from './discussion_setup.mjs';
 /** Shared launch configuration for an existing AI conversation and the local website. */
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { closeSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -94,7 +94,74 @@ const LOCAL_OPEN_BLOCKED = new Set([
 const DESKTOP_LAUNCH_TIMEOUT_MS = 8000;
 const XDG_HANDOFF_MS = 400;
 const WINDOWS_OPEN_FILE = "$ErrorActionPreference = 'Stop'; $info = New-Object System.Diagnostics.ProcessStartInfo; "
-  + '$info.FileName = $env:CODISCUSS_OPEN_PATH; $info.UseShellExecute = $true; [void][System.Diagnostics.Process]::Start($info)';
+  + '$info.FileName = $env:CODISCUSS_OPEN_PATH; $info.UseShellExecute = $true; '
+  + '$info.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal; [void][System.Diagnostics.Process]::Start($info)';
+const WINDOWS_REVEAL_FILE = [
+  "$ErrorActionPreference = 'Stop'",
+  '$target = $env:CODISCUSS_OPEN_PATH',
+  "if (-not (Test-Path -LiteralPath $target)) { throw 'missing' }",
+  '$hasWinReveal = $false',
+  'try {',
+  "  Add-Type -TypeDefinition @'",
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class WinReveal {',
+  '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]',
+  '  public static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);',
+  '  [DllImport("shell32.dll")]',
+  '  public static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr apidl, uint dwFlags);',
+  '  [DllImport("ole32.dll")]',
+  '  public static extern void CoTaskMemFree(IntPtr pv);',
+  '  [DllImport("user32.dll")]',
+  '  public static extern bool AllowSetForegroundWindow(int dwProcessId);',
+  '  [DllImport("user32.dll")]',
+  '  public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+  '  [DllImport("user32.dll")]',
+  '  public static extern bool SetForegroundWindow(IntPtr hWnd);',
+  '  public static void Reveal(string path) {',
+  '    AllowSetForegroundWindow(-1);',
+  '    IntPtr pidl; uint attr;',
+  '    int hr = SHParseDisplayName(path, IntPtr.Zero, out pidl, 0, out attr);',
+  '    if (hr != 0) Marshal.ThrowExceptionForHR(hr);',
+  '    try {',
+  '      hr = SHOpenFolderAndSelectItems(pidl, 0, IntPtr.Zero, 0);',
+  '      if (hr != 0) Marshal.ThrowExceptionForHR(hr);',
+  '    } finally { CoTaskMemFree(pidl); }',
+  '  }',
+  '}',
+  "'@",
+  '  $hasWinReveal = $true',
+  '  [WinReveal]::Reveal($target)',
+  '} catch {',
+  '  $info = New-Object System.Diagnostics.ProcessStartInfo',
+  "  $info.FileName = 'explorer.exe'",
+  '  $parent = Split-Path -Parent $target',
+  `  $info.Arguments = if ($target -match '["\\x00-\\x1f,]') { if ($parent) { '"' + $parent + '"' } else { '"' + $target + '"' } } else { '/select,"' + $target + '"' }`,
+  '  $info.UseShellExecute = $true',
+  '  $info.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal',
+  '  [void][System.Diagnostics.Process]::Start($info)',
+  '}',
+  'if ($hasWinReveal) {',
+  '  try {',
+  '    $parent = Split-Path -Parent $target',
+  '    if ($parent) {',
+  "      $want = [System.IO.Path]::GetFullPath($parent).TrimEnd('\\')",
+  '      $shell = New-Object -ComObject Shell.Application',
+  '      foreach ($w in @($shell.Windows())) {',
+  '        try {',
+  '          $p = $w.Document.Folder.Self.Path',
+  "          if ($p -and ([System.IO.Path]::GetFullPath($p).TrimEnd('\\') -ieq $want)) {",
+  '            $h = [IntPtr]$w.HWND',
+  '            [void][WinReveal]::ShowWindow($h, 9)',
+  '            [void][WinReveal]::SetForegroundWindow($h)',
+  '            break',
+  '          }',
+  '        } catch {}',
+  '      }',
+  '    }',
+  '  } catch {}',
+  '}',
+].join('\n');
 // Reading the inbox proves the owner credential without transferring any messages.
 const CONFIG_APPLY_TIMEOUT_MS = 6000;
 const CONFIG_APPLY_POLL_MS = 100;
@@ -158,7 +225,7 @@ room-config 修正已暂停房间的软件路径或切换 Codex App / CLI，不�
 room-models 只读指定 site、room_id 的本机登记模型与思考强度，不启动讨论；quick 为 true 时不查询 agy 的默认模型（较慢），该成员标 defaults_pending。
 room-skills 只读指定成员本机安装的技能，须提供 site、room_id、token、name；软件与项目目录只取本机已保存配置，不启动 AI。
 room-files 读取或整理房间已保存的项目目录，须提供 site、room_id、token，可选相对 path 和目录分页 offset；文件返回最多前 128 KiB 文本；给 query 时改为按名称搜索整个项目（含 / 时按路径），最多返回 50 项。root 为房间目录序号（0 为主目录），或 op roots 列出的项目、草稿 id。带 op 时改文件：roots 列出项目与草稿；mkdir（path、name）；rename（path、name）；delete（path，永久删除）；paste（mode copy|move、source {root, path}、目标 path，可选 conflict replace|keep_both，不带时同名答 conflict）；upload（path、name、upload_id、index、total、size、base64 data，单个大小遵循站点附件设置）；read / save（path，save 带 text 与 read 返回的 version，文件已变答 conflict）；new-project（name，仅托管账号）；delete-root（root，永久删除草稿或托管账号的项目，有房间在用时拒绝）。项目与草稿文件夹本身不能改名、移动，链接不能改动。
-room-page 只读项目目录里的一个 HTML 文件（path，可选 root）。单文件 HTML 返回原文（最多 64 MiB），多文件 HTML 只返回 multi_file 标记。Markdown 返回相对路径引用的项目图片。其他设备经中转时分段返回，按 offset 续读并核对 version。
+room-page 只读项目 HTML 或 Markdown 文件（path，可选 root）。单文件 HTML 返回原文（最多 64 MiB），多文件 HTML 返回 multi_file 标记，并由独立预览动作按冻结清单读取文件。其他设备经中转时按 offset 分片并核对 version。
 room-media 核对项目目录里的一个图片、视频或音频文件（path，可选 root；带 download: true 时任何普通文件都可读，本机地址以下载方式发送）可读：本机网站凭它登记一个 10 分钟有效的播放地址，按 Range 直接读盘，网页拿不到文件路径；其他设备经中转时分段返回 base64 的 data（按 offset 续读并核对 version），最多 64 MB。
 execution-details 只读房间某次执行的过程细节（中间说明、命令与输出、搜索、改动、工具调用），由本机日志还原，须提供 site、room_id、token、execution_id；细节只留在本机，不写入网站。
 models 按 adapter、executable 或 API profile 读取模型目录，不启动讨论或生成回答。
@@ -210,6 +277,7 @@ ${t("host-control 主持人代房主控制房间，须房主已为本房间勾�
         ${t('切换到受本机管理的接入方式时，所得权限不得超过主持人上限；从受管理的接入切到不受管理的接入时，主持人上限须为 full。')}
   ${t("model 和 invite 支持 --service-tier T，支持时可填 default、priority、ultrafast；空值跟随软件。")}
   ${t("成员：invite --name 平台 [--access read|write|auto|full] [--model M] [--effort E] 用本机已配置的软件邀请，项目权限默认只读，离开中的同名成员改为请回，活跃同名自动编号新增；")}
+        ${t("invite --list 只读列出本机可邀请的平台及各自可授予的最高项目权限；需要管理成员名单权限，访客在场时不可用，不邀请成员也不留通知卡。")}
         ${t("away / remove / back --member 暂离、移除、请回（暂离与移除会取消仍在等它的请求，返回 cancelled_pending 条数）；label --member [--label 显示名] [--description 描述]；")}
   ${t("撤回：withdraw --message N 撤回自己的一次派活：接力或循环停下，未开始的请求取消，进行中的停止，不再交回；")}
   ${t("定时检查：处理任务时用 checkin --minutes N 设置每 N 分钟（5–120）唤醒一次；空闲时也继续，每次扣当前任务链一轮，有其他成员工作时不扣轮；空闲检查用完轮数、停止全部或换主持人时自动关闭，也可用 checkin --off 关闭。")}
@@ -669,15 +737,14 @@ function local_open_target(home, config, root, path) {
   }
 }
 
-function desktop_open(target, action, platform, { spawn_process, directory }) {
+function desktop_open(target, action, platform, { spawn_process }) {
   const options = { shell: false, stdio: 'ignore' };
   let executable, args, wait = 'exit';
-  if (platform === 'win32' && (action === 'reveal' || directory)) {
-    if (/["\p{Cc}]/u.test(target)) throw expert_failure('local_file_path', '无法访问指定的项目文件或文件夹');
-    executable = 'explorer.exe';
-    args = action === 'reveal' ? ['/select,"' + target + '"'] : ['"' + target.replace(/[\\/]+$/, '') + '\\"'];
-    options.windowsVerbatimArguments = true;
-    wait = 'spawn';
+  if (platform === 'win32' && action === 'reveal') {
+    executable = 'powershell.exe';
+    args = ['-STA', '-NoProfile', '-NonInteractive', '-Command', WINDOWS_REVEAL_FILE];
+    options.windowsHide = true;
+    options.env = { ...process.env, CODISCUSS_OPEN_PATH: target };
   } else if (platform === 'win32') {
     executable = 'powershell.exe';
     args = ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_OPEN_FILE];
@@ -1136,6 +1203,61 @@ export async function remote_room_media(home, input) {
   assert_shared_home(home);
   guard_remote_request('room-media', input, { projects: granted_projects(home), participants: launch_settings(home).participants, home });
   return room_media(home, input, { trust: true, parts: true });
+}
+
+const site_previews = new Map();
+const SITE_PREVIEW_TTL_MS = 30 * 60 * 1000;
+const SITE_PREVIEW_PART_BYTES = 384 * 1024;
+
+async function site_preview_context(home, raw, trust) {
+  const context = await member_room_context(home, raw, { trust });
+  const { input, config } = context;
+  const owner_key = createHash('sha256').update(JSON.stringify([home, input.site, input.room_id, input.token])).digest('hex');
+  return { input, config, owner_key };
+}
+
+export async function room_site_preview(home, raw, { trust = false, manifest_only = false } = {}) {
+  const { input, config, owner_key } = await site_preview_context(home, raw, trust);
+  if (!manifest_only && input.preview_op !== 'open') return read_site_preview(input, owner_key);
+  const { site_preview_manifest } = await import('./site_deploy.mjs');
+  const manifest = site_preview_manifest(home, input, config, input.stage_id ? null : files_root(home, config, input.root ?? 0));
+  if (manifest_only) return manifest;
+  const now = Date.now();
+  for (const [id, preview] of site_previews) if (preview.expires <= now) site_previews.delete(id);
+  while (site_previews.size >= 24) site_previews.delete(site_previews.keys().next().value);
+  const preview_id = randomBytes(24).toString('base64url');
+  site_previews.set(preview_id, { ...manifest, owner_key, expires: now + SITE_PREVIEW_TTL_MS });
+  return { preview_id, entry: manifest.entry, base: process.env.CODISCUSS_PREVIEW_BASE || 'https://bimcanvas.com', part_bytes: SITE_PREVIEW_PART_BYTES };
+}
+
+async function read_site_preview(input, key) {
+  const preview = site_previews.get(input.preview_id);
+  if (!preview || preview.owner_key !== key || preview.expires <= Date.now()) return { status: 410 };
+  if (typeof input.preview_path !== 'string' || !Object.hasOwn(preview.files, input.preview_path)) return { status: 404 };
+  const file = preview.files[input.preview_path];
+  const { version, offset, length } = input;
+  if (input.preview_op === 'stat') return { status: 200, ...file };
+  if (input.preview_op !== 'read' || version !== file.version) return { status: 409 };
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1
+      || length > SITE_PREVIEW_PART_BYTES || offset + length > file.bytes) return { status: 416 };
+  const { preview_file_version } = await import('./site_deploy.mjs');
+  let fd;
+  try {
+    const path = join(preview.root, input.preview_path);
+    if (realpathSync.native(path) !== path) return { status: 409 };
+    fd = openSync(path, 'r');
+    if (realpathSync.native(path) !== path || preview_file_version(fstatSync(fd, { bigint: true })) !== version) return { status: 409 };
+    const data = Buffer.alloc(length);
+    if (readSync(fd, data, 0, length, offset) !== length || preview_file_version(fstatSync(fd, { bigint: true })) !== version) return { status: 409 };
+    return { status: 200, version, data: data.toString('base64') };
+  } catch { return { status: 409 }; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
+export async function remote_site_preview(home, input) {
+  assert_shared_home(home);
+  guard_remote_request('room-page', input, { projects: granted_projects(home), participants: launch_settings(home).participants, home });
+  return room_site_preview(home, input, { trust: true });
 }
 
 /** `room-page` asked for by another device, answered inside the relay's own process in parts, like `remote_room_files`. */
@@ -3676,8 +3798,24 @@ async function host_label(ctx, { member: wanted, label, description }) {
   return { member: member.name, label: label || null, description: description || null };
 }
 
-/** Invite a member from this computer's configured software, read-only unless the host asks. */
+/** List configured platforms without exposing their local settings or credentials. */
+function host_invite_list({ home, config, host }) {
+  const saved = launch_settings(home).participants;
+  const limit = host_allowed(config, 'project_access') ? host_project_access_limit(config, host) : 'read';
+  const platforms = configured_platforms(home).flatMap(name => {
+    const adapter = (saved[name] || card_api_profile(home, name))?.adapter;
+    const facts = adapter_profile(adapter);
+    if (!facts) return [];
+    const max_grantable_access = PROJECT_ACCESS.findLast(level =>
+      project_access_rank(level) <= project_access_rank(limit) && (facts.access_levels || ['read']).includes(level));
+    return [{ name, adapter, kind: facts.kind, max_grantable_access }];
+  });
+  return { platforms, default_access: 'read' };
+}
+
+/** List candidates or invite a member, read-only unless the host asks. */
 async function host_invite(ctx, options) {
+  if (options.list) return host_invite_list(ctx);
   if (!options.name) throw new Error('须用 --name 指定要邀请的平台（如 Claude、Codex）');
   if (options.access !== undefined) assert_host_project_access(ctx, options.access, true);
   // Inviting a member that is only away brings it back under its own name and settings instead of adding a new one.
@@ -4374,7 +4512,7 @@ function host_action_record(ctx, action, o, result) {
   if (action === 'retry') return { action, detail: execution_number(o.execution) };
   if (action === 'withdraw') return { action, detail: Number(o.message) };
   if (action === 'order') return o.order ? { action, detail: o.order } : null;
-  if (action === 'invite') return { action: result?.rejoined ? 'back' : 'invite', member: label(result?.member || o.name) };
+  if (action === 'invite') return o.list ? null : { action: result?.rejoined ? 'back' : 'invite', member: label(result?.member || o.name) };
   if (action === 'access') return { action: `access:${o.access}`, member: label(o.member) };
   if (action === 'adapter') return { action, member: label(o.member), detail: o.adapter };
   if (action === 'label') return o.label ? { action, member: label(o.member), detail: o.label } : { action: 'description', member: label(o.member) };
@@ -5382,7 +5520,8 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
     result = project_cloud_status(home, input.task_id);
     if (!result) throw Object.assign(expert_failure('cloud_task_missing', '没有这项云空间上传任务'), { http_status: 404, details: {} });
   }
-  else if (positionals[0] === 'room-page' && input) result = await room_page(home, input, { parts: Boolean(values.remote) });
+  else if (positionals[0] === 'room-page' && input) result = input.preview_op === 'manifest'
+    ? await room_site_preview(home, input, { manifest_only: true }) : await room_page(home, input, { parts: Boolean(values.remote) });
   else if (positionals[0] === 'room-media' && input) result = await room_media(home, input, { parts: Boolean(values.remote) });
   else if (positionals[0] === 'execution-details' && input) result = await execution_details_command(home, input);
   else if (positionals[0] === 'models' && adapter_profile(input?.adapter)?.kind === 'api') result = await api_models(home, input);

@@ -1,4 +1,5 @@
 <script setup>
+import { short_clock_time } from "./timezone.js";
 /**
  * One external member's protections and reading record, opened from its rail row: what this computer recorded it
  * reading (file, bytes, allowed or refused), and revoke or downgrade to discussion only. How long it stays is the
@@ -77,7 +78,7 @@ async function change(action, extra, success) {
 }
 const pending_expiry = computed(() => t("{count} 天内未签到自动结束", { count: Math.max(0, Math.ceil(((info.value?.expires_at || 0) - Date.now()) / 86400000)) }));
 const revoke_items = [t("立即生效：之后的请求与读取一律被拒，未完成的执行作废。"), t("已经读出去的内容收不回，会留在对方 AI 的会话里。")];
-const date = (value) => bridge.format_time(time_ms(value));
+const date = (value) => short_clock_time(time_ms(value));
 // Binary units, the same in both languages: whole numbers from 10 up, one decimal below (4 MiB, 1.5 KiB, 306 B).
 const BYTE_UNITS = ["B", "KiB", "MiB", "GiB"];
 function size(bytes) {

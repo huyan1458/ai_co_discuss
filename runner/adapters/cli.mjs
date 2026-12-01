@@ -5,10 +5,38 @@
  * `executable` runs another program in place of the software (a bridge to it); `steer(text)` → the stdin line that passes
  * an interjection into the running turn, and with it stdin stays open after `input` and the delivery can be steered.
  */
+import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { bind_access, cli_max_run_ms, cli_timeout_reason, launch_directory, not_sent, report_edits, track_edits, tree_killable } from './common.mjs';
 import { adapter_capabilities } from './profiles.mjs';
+
+/** Save the byte boundary before an invocation can append to its execution log. */
+export function turn_log_offset(path) {
+  return statSync(path, { throwIfNoEntry: false })?.size ?? 0;
+}
+
+/** Read only complete events in the recorded invocation, excluding preceding attempts. */
+export function turn_log_entries(record, kind) {
+  if (record?.kind !== kind || !record.session_id || !record.log_path
+    || !Number.isSafeInteger(record.offset) || record.offset < 0) return [];
+  const file = openSync(record.log_path, 'r');
+  try {
+    const size = fstatSync(file).size - record.offset;
+    if (size <= 0) return [];
+    const bytes = Buffer.allocUnsafe(size);
+    let read = 0;
+    while (read < size) {
+      const count = readSync(file, bytes, read, size - read, record.offset + read);
+      if (!count) return [];
+      read += count;
+    }
+    const output = bytes.toString('utf8');
+    if (!output.endsWith('\n')) return [];
+    return output.split(/\r?\n/).filter(line => line.trimStart().startsWith('{')).map(line => JSON.parse(line))
+      .filter(event => event.type !== 'codiscuss.stderr');
+  } catch { return []; } finally { closeSync(file); }
+}
 
 const CLI_DIAGNOSTIC_CHARS = 1000;
 // Immediate restarts of a CLI that failed before any turn ran, before the runner's slower retry takes over.
@@ -45,11 +73,13 @@ function cli_exit_error(adapter, state, code, signal) {
   return '';
 }
 
-/** Parse complete UTF-8 JSON lines while keeping raw output in the private task log. */
+/** Parse UTF-8 JSON lines and retain diagnostics in the private task log. */
 function monitor_cli(adapter, child, binding, task, restart) {
   const state = { child, session_id: binding.session_id || '', initialized: false, completed: false, error: '', diagnostic: '', responses: new Map(), pending_edits: new Map(), denials: [] };
   const log_path = resolve(task.directory, `${adapter.id}-${task.id}.log`);
   state.log_path = log_path;
+  const recovery_log = adapter.recovery_log && task.on_recovery;
+  if (recovery_log) state.log_offset = turn_log_offset(log_path);
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const max_run_ms = cli_max_run_ms();
   track_edits(adapter, task);
@@ -59,7 +89,7 @@ function monitor_cli(adapter, child, binding, task, restart) {
     state.error = cli_timeout_reason(max_run_ms);
     child.kill();
   }, max_run_ms);
-  child.stdout.on('data', chunk => task.on_output(log_path, chunk));
+  if (!recovery_log) child.stdout.on('data', chunk => task.on_output(log_path, chunk));
   child.stderr.setEncoding('utf8');
   if (adapter.stderr_line) {
     createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', line => adapter.stderr_line(state, line));
@@ -75,10 +105,12 @@ function monitor_cli(adapter, child, binding, task, restart) {
   child.stderr.on('data', chunk => {
     watch_text(state.diagnostic + chunk);
     state.diagnostic = (state.diagnostic + chunk).slice(-CLI_DIAGNOSTIC_CHARS).trim();
-    task.on_output(log_path, chunk);
+    task.on_output(log_path, recovery_log ? `${JSON.stringify({ type: 'codiscuss.stderr', text: chunk })}\n` : chunk);
   });
   lines.on('line', line => {
     if (!line.trim()) return;
+    // A diagnostic can arrive between stdout chunks, so log complete lines for read-only recovery.
+    if (recovery_log) task.on_output(log_path, `${line}\n`);
     let event;
     try { event = JSON.parse(line); }
     catch { state.diagnostic = 'CLI 输出中存在无效 JSON，详情见本机日志'; adapter.stderr_line?.(state, line); watch_text(line); return; }

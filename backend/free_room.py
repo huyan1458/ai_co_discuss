@@ -5323,8 +5323,9 @@ def save_relay_receipt(connection, room_id, payload):
     begin_write(connection)
     target = payload.get("target_room_id")
     host = linked_room_values(connection, room_id, target, payload.get("host"))
-    text, member = payload.get("text"), payload.get("member", "")
-    if not isinstance(text, str) or not text.strip() or len(text.strip()) > 32000 or not isinstance(member, str):
+    raw_text, member = payload.get("text"), payload.get("member", "")
+    text = raw_text.strip() if isinstance(raw_text, str) else ""
+    if not text or len(text) > 32000 or not isinstance(member, str):
         raise ValueError(Text("发信留痕须包含有效的正文与成员名称"))
     identifier = payload.get("submission_id")
     if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,100}", identifier):
@@ -5337,7 +5338,8 @@ def save_relay_receipt(connection, room_id, payload):
         LEFT JOIN room_relay_sends s ON s.message_id=m.id WHERE m.room_id=? AND m.submission_id=?""",
                                   (room_id, identifier)).fetchone()
     if previous:
-        if previous["target_room_id"] != target or previous["text"] != text:
+        # Receipts written before normalization may still store outer whitespace.
+        if previous["target_room_id"] != target or previous["text"].strip() != text:
             raise FileExistsError(Text("这个提交编号已被另一条内容使用，请为新发言生成新编号"))
         return {"message_id": previous["id"], "duplicate": True}
     message_id = connection.execute("""INSERT INTO messages(room_id,author,text,source,submission_id,created_at)

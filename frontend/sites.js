@@ -1,3 +1,4 @@
+import { format_datetime } from "./timezone.js";
 /**
  * Websites published from rooms (`<site>.bimcanvas.com`): what the computer has recorded for each room, and the deploy
  * dialog shared by every answer card. Reads go to the room website (`/api/rooms/<room>/sites`, `/api/sites`); deploying,
@@ -6,7 +7,7 @@
  */
 import { reactive } from "vue";
 import { create_latest_guard } from "./latest-guard.js";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 
 export const sites_state = reactive({
   /** room id -> { sites, stages, read_for }: `read_for` is the newest message id the read covers. */
@@ -95,7 +96,7 @@ export const expired_label = () => t("已过期，可续期");
 
 /** Renewal choices, the same as a share link's: the site lives this many days from now. */
 export const renew_items = (on_select) => [1, 3, 7].map((days) => ({
-  label: t("从现在起 {count} 天（到 {time}）", { count: days, time: new Date(Date.now() + days * 864e5).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) }),
+  label: t("从现在起 {count} 天（到 {time}）", { count: days, time: format_datetime(Date.now() + days * 864e5, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) }),
   onSelect: () => on_select(days),
 }));
 
@@ -192,7 +193,101 @@ export function deploy_source(file) {
   return { dir: file.path.slice(0, slash), root: file.root, entry_name: file.path.slice(slash + 1) };
 }
 
-export const multi_page_notice = () => t("多文件网页线上仅查看源码，查看完整效果请部署为网站或在电脑本机打开");
+export const multi_page_notice = () => t("多文件预览不可用。请在系统浏览器打开房间，或主动选择带密码部署");
+
+function tree_port(session) {
+  const channel = new MessageChannel();
+  let active = 0, closed = false;
+  const waiting = [];
+  const reply = (id, value, transfer = []) => { if (!closed) channel.port1.postMessage({ id, value }, transfer); };
+  async function pump() {
+    for (; !closed && active < 6 && waiting.length;) {
+      const { id, op, path, version, offset, length } = waiting.shift();
+      active++;
+      if (!closed) channel.port1.postMessage({ id, started: true });
+      Promise.resolve().then(() => session.call(op, { preview_path: path, ...(op === "read" ? { version, offset, length } : {}) }))
+        .then(value => {
+          if (op === "read" && value.status === 200) {
+            const data = session.decode(value.data);
+            return reply(id, { status: 200, data }, [data]);
+          }
+          reply(id, value);
+        }).catch(error => reply(id, { status: [403, 410].includes(error?.status) ? 410 : 503 })).finally(() => { active--; pump(); });
+    }
+  }
+  channel.port1.onmessage = ({ data }) => {
+    const { id, op, path, version, offset, length } = data || {};
+    if (!Number.isSafeInteger(id)) return;
+    if (op === "cancel") {
+      const index = waiting.findIndex(item => item.id === id);
+      if (index !== -1) waiting.splice(index, 1);
+      return;
+    }
+    if (typeof path !== "string" || path.length > 512) return;
+    if (!["stat", "read"].includes(op) || (op === "read" && (typeof version !== "string" || version.length > 160
+      || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1 || length > session.part_bytes))) {
+      reply(id, { status: 400 });
+      return;
+    }
+    if (waiting.length >= 128) return reply(id, { status: 503 });
+    waiting.push({ id, op, path, version, offset, length });
+    pump();
+  };
+  return { port: channel.port2, close(notify = false) {
+    if (closed) return;
+    if (notify) channel.port1.postMessage({ closed: true });
+    closed = true;
+    waiting.length = 0;
+    channel.port1.close();
+  } };
+}
+
+/** Only the exact preview shell window on its one-time origin may receive a read-only port. */
+export function bind_tree_preview(session, target, { ready, failed, watch_popup = false }) {
+  let channel, timeout, expiration, polling, closed = false;
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timeout);
+    clearTimeout(expiration);
+    clearInterval(polling);
+    window.removeEventListener("message", receive);
+    channel?.close(true);
+  }
+  function fail() { close(); failed(multi_page_notice()); }
+  function receive(event) {
+    const frame = target();
+    if (!frame || event.source !== frame || event.origin !== session.origin) return;
+    switch (event.data?.type) {
+      case "codiscuss-preview-port":
+        channel?.close();
+        channel = tree_port(session);
+        frame.postMessage({ type: "codiscuss-preview-bind" }, session.origin, [channel.port]);
+        break;
+      case "codiscuss-preview-ready":
+        clearTimeout(timeout);
+        ready();
+        break;
+      case "codiscuss-preview-failed":
+        fail();
+    }
+  }
+  window.addEventListener("message", receive);
+  timeout = setTimeout(fail, 16000);
+  expiration = setTimeout(fail, Math.max(0, (session.expires_at ?? Date.now() + 30 * 60 * 1000) - Date.now()));
+  if (watch_popup) polling = setInterval(() => { if (target()?.closed) close(); }, 250);
+  return close;
+}
+
+export async function open_tree_preview_tab(bridge, target, room_id, file) {
+  if (!target || target.closed) throw new Error(t('浏览器阻止了新标签页，请允许弹窗后重试'));
+  const session = await bridge.open_project_preview(room_id, file.path, file.root, file.stage?.stage_id);
+  const close = bind_tree_preview(session, () => target, { ready() {}, failed: message => bridge.notify("error", message), watch_popup: true });
+  try {
+    if (target.closed) throw new Error(multi_page_notice());
+    target.location.replace(session.url);
+  } catch (error) { close(); throw error; }
+}
 
 /**
  * Open the deploy dialog for a project file (`{ path, root }`) the answer delivered, or for a directory a member staged

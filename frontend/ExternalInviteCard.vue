@@ -1,4 +1,5 @@
 <script setup>
+import { short_clock_time } from "./timezone.js";
 /**
  * The invite dialog's card for an AI on another computer: what it may do, which of this room's directories it reads,
  * how long it stays being the invited computer's choice. A reserved seat shows its current link and QR code, or why a
@@ -83,7 +84,7 @@ async function refresh_expired() {
   if (seat?.claimed_at === 0 && seat.status !== "removed") generate();
 }
 onUnmounted(() => { clearTimeout(copy_timer); clearTimeout(refresh_timer); });
-const date = (value) => bridge.format_time(time_ms(value));
+const date = (value) => short_clock_time(time_ms(value));
 const leaf = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 // Ties each segmented control to its visible label.
 const uid = useId();

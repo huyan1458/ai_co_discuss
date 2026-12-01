@@ -2022,11 +2022,39 @@ class MultiMemberTests(FreeRoomTests):
         detail = self.request(self.path)[1]
         self.assertEqual(listed["member_count"], len([m for m in detail["members"] if m["status"] in ("active", "away")]))
 
+    def test_child_delegation_receipt_replays_with_original_whitespace(self):
+        status, child = self.request("/api/rooms", {"title": "子房间", "host": "Claude",
+            "members": [{"name": "Claude", "token": uuid.uuid4().hex}]}, self.owner)
+        self.assertEqual(status, 201, child)
+        target = child["id"]
+        child_base = f"/api/rooms/{target}"
+        link = {"relation": "parent", "room_id": self.room["id"], "host": "Codex"}
+        self.assertEqual(self.request(child_base + "/room-link", link, self.owner)[0], 200)
+        text = " \t完成委派\n"
+        submission = uuid.uuid4().hex
+        payload = dict(target_room_id=target, text=text, submission_id=submission, expect="reply")
+        request = Request(self.base + self.path + "/host-room-post", data=json.dumps(payload).encode(),
+                          headers={"Content-Type": "application/json", "X-Discussion-Token": self.owner,
+                                   "X-Acting-Member-Token": self.codex})
+        with urlopen(request, timeout=10) as response:
+            self.assertEqual(response.status, 200)
+            delivered = json.load(response)["message"]["id"]
+        card, = [message for message in self.request(self.path + "/messages")[1]["messages"]
+                 if message.get("relay_sent_message_id") == delivered]
+        self.assertEqual(card["text"], "完成委派")
+        signature = json.dumps([target, submission], separators=(",", ":"))
+        receipt = dict(target_room_id=target, host="Claude", member="Codex", text=text,
+                       target_message_id=delivered, submission_id="sent-" + hashlib.sha256(signature.encode()).hexdigest())
+        status, replay = self.request(self.path + "/room-relay-sent", receipt, self.owner)
+        self.assertEqual(status, 200, replay)
+        self.assertEqual(replay, dict(message_id=card["id"], duplicate=True))
+
     def test_outgoing_relay_receipts_survive_target_deletion_without_routing(self):
         target = self.request("/api/rooms", {"title": "接收房", "members": [
             {"name": "Codex", "token": uuid.uuid4().hex}]}, self.owner)[1]["id"]
         endpoint = self.path + "/room-relay-sent"
-        payload = dict(target_room_id=target, host="主持", member="Codex", text="**完整正文**", submission_id=uuid.uuid4().hex)
+        text = "**完整正文**\n第二行"
+        payload = dict(target_room_id=target, host="主持", member="Codex", text=f" \t{text}\r\n", submission_id=uuid.uuid4().hex)
         self.request(self.path + "/room-link", dict(relation="child", room_id=target, host="Codex"), self.owner)
         self.assertEqual(self.request(endpoint, payload, self.member)[0], 403)
         self.assertEqual(self.request(endpoint, {**payload, "text": " "}, self.owner)[0], 400)
@@ -2038,12 +2066,15 @@ class MultiMemberTests(FreeRoomTests):
             data = dict(payload, target_message_id=message_id, queued_id=queued, interrupted=interrupted, submission_id=uuid.uuid4().hex)
             status, saved = self.request(endpoint, data, self.owner)
             self.assertEqual(status, 200, saved)
-            retry = self.request(endpoint, data, self.owner)[1]
+            self.assertFalse(saved["duplicate"])
+            status, retry = self.request(endpoint, {**data, "text": f"\n{text}\t"}, self.owner)
+            self.assertEqual(status, 200, retry)
             self.assertEqual(retry, dict(message_id=saved["message_id"], duplicate=True))
+            self.assertEqual(self.request(endpoint, {**data, "text": f"{text}!"}, self.owner)[0], 409)
             url = f"{self.path}/messages/{saved['message_id']}"
             row = self.request(url)[1]
             self.assertEqual([row[k] for k in ("author", "source", "kind", "submitted_by", "text")],
-                             ["系统", "room_relay_sent", "notice", "系统", payload["text"]])
+                             ["系统", "room_relay_sent", "notice", "系统", text])
             self.assertEqual([row["relay_sent_" + k] for k in ("room", "title", "relation", "host", "message_id", "queued_id", "interrupted")],
                              [target, "接收房", "child", "主持", message_id, queued, interrupted])
         self.assertEqual(self.request(self.path)[1]["free"]["requests"], [])

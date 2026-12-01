@@ -18,6 +18,7 @@ const child_listed_counts = module_ref(new Map());
 </script>
 
 <script setup>
+import { format_datetime, format_clock_time, display_timezone } from "./timezone.js";
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import ImportDialog from "./ImportDialog.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
@@ -28,7 +29,7 @@ import { use_invited_rooms } from "./external-members.js";
 import { use_analytics_page } from "./analytics-state.js";
 import { failure_dismissed, is_unread, mark_read, mark_unread, wait_ended } from "./room-seen.js";
 import { busy } from "./member-actions.js";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 import { expired_label } from "./sites.js";
 import moss_mark from "./moss-idle.png";
 import { room_attention } from "./moss.js";
@@ -118,7 +119,7 @@ function row_attention(room) {
   if (!is_open && is_unread(room)) return { kind: "new", label: t("有新结果"), running: false };
   // A failure that only waits for a usage limit to reset clears by itself: a hollow ring, not a red dot (#15998).
   if (entry.attention === "quota" && entry.quota_resets_at * 1000 > Date.now() && !failure_dismissed(entry)) {
-    const time = new Date(entry.quota_resets_at * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    const time = format_clock_time(entry.quota_resets_at * 1000, { hour: "2-digit", minute: "2-digit" });
     return { kind: "quota", label: t("额度用完，{time} 恢复", { time }), running: false };
   }
   return null;
@@ -260,7 +261,7 @@ function room_time(room) {
 
 /** Full timestamps for the row tooltip. */
 function room_time_title(room) {
-  const format = (value) => new Date(value).toLocaleString("zh-CN", { hour12: false });
+  const format = (value) => format_datetime(value, { hour12: false });
   return [room.title, room_speech_at(room) && t("最近发言 {time}", { time: format(room_speech_at(room)) }), room.created_at && t("创建于 {time}", { time: format(room.created_at) })]
     .filter(Boolean).join("\n");
 }
@@ -609,7 +610,7 @@ const SHARE_MAX_DAYS = 7;
 /** How much of the longest lifetime a link has left, in percent. */
 const life_left = (link) => Math.max(2, Math.min(100, (Date.parse(link.expires_at) - Date.now()) / (SHARE_MAX_DAYS * 24 * 3600 * 1000) * 100));
 /** Renewal choices: the link lives this many days from now. */
-const renew_items = (room) => [(view.value.share_days || [1, 3, 7]).map((days) => ({ label: t("从现在起 {count} 天（到 {time}）", { count: days, time: new Date(Date.now() + days * 24 * 3600 * 1000).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) }), onSelect: () => act("share_renew", { room_id: room.id, days }) }))];
+const renew_items = (room) => [(view.value.share_days || [1, 3, 7]).map((days) => ({ label: t("从现在起 {count} 天（到 {time}）", { count: days, time: format_datetime(Date.now() + days * 24 * 3600 * 1000, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }) }), onSelect: () => act("share_renew", { room_id: room.id, days }) }))];
 // The room whose published link waits for the owner to confirm revoking it.
 const revoking = ref(null);
 /** A room's published link, if this browser published one: { url, expires_at }. */
@@ -755,7 +756,7 @@ function unread_descendants(room) {
       <template v-for="entry in directory_rows(folder)" :key="entry.key">
       <button v-if="entry.toggle" type="button" class="channel-room-more" :style="{ marginInlineStart: `calc(${entry.depth} * var(--channel-nav-text, 13px))` }" @click="toggle_child_list(entry.parent_id)">{{ entry.label }}<small v-if="entry.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: entry.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: entry.waiting }) }}</span><span aria-hidden="true">{{ entry.waiting }}</span></small><small v-if="entry.lamp" class="channel-room-time channel-room-attention" :data-attention="entry.lamp.kind" :data-running="entry.lamp.running || undefined" :title="entry.lamp.label"><span class="sr-only">{{ entry.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small></button>
       <template v-else>
-      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in [entry]" :key="room.id" :deps="[room_memo_key(room), index, count, depth, expanded, label, highlight, rollup?.kind, rollup?.running, row_attention(room)?.kind, row_attention(room)?.running, is_unread(room), by_moss(room), row_state, room_time(room), archive_hint(room), share_link(room)?.expired, Boolean(unread_descendants(room).length), renaming_id === room.id]">
+      <MemoBlock v-for="{ room, index, count, depth, expanded, label, highlight, rollup } in [entry]" :key="room.id" :deps="[display_timezone(), room_memo_key(room), index, count, depth, expanded, label, highlight, rollup?.kind, rollup?.running, row_attention(room)?.kind, row_attention(room)?.running, is_unread(room), by_moss(room), row_state, room_time(room), archive_hint(room), share_link(room)?.expired, Boolean(unread_descendants(room).length), renaming_id === room.id]">
       <template v-for="row in [room_row(room, index, count)]" :key="room.id">
       <UContextMenu :items="row.items" :content="{ onCloseAutoFocus: keep_rename_focus }" :ui="{ content: 'channel-menu channel-topic-menu' }">
         <div class="channel-room-row" :class="{ active: row.active || highlight, 'is-destroying': row.destroying}" :style="{ marginInlineStart: depth ? `calc(${depth} * var(--channel-nav-text, 13px))` : undefined }" :data-drag-room="room.id" :inert="row.destroying || undefined">

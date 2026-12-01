@@ -1,4 +1,5 @@
 <script setup>
+import { format_datetime, calendar_day } from "./timezone.js";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import ChannelDiscussion from "./ChannelDiscussion.vue";
 import WorkflowSaveControls from "./WorkflowSaveControls.vue";
@@ -36,7 +37,7 @@ import FilePreview from "./FilePreview.vue";
 import { file_preview } from "./file-preview.js";
 import RoomWelcome from "./RoomWelcome.vue";
 import { busy } from "./member-actions.js";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 
 const { view, bridge, field, act, is_running } = inject("discussion");
 const room = computed(() => view.value.room);
@@ -66,8 +67,8 @@ watch(() => [room.value?.id, view.value.launch.room_models], async ([id, models]
 const created_label = computed(() => {
   const date = new Date(room.value?.created_at || "");
   if (Number.isNaN(date.getTime())) return "";
-  const options = date.getFullYear() === new Date().getFullYear() ? { month: "long", day: "numeric" } : { year: "numeric", month: "long", day: "numeric" };
-  return t("创建于 {date}", { date: date.toLocaleString(locale, { ...options, hour: "2-digit", minute: "2-digit", hour12: false }) });
+  const options = calendar_day(date).slice(0, 4) === calendar_day(Date.now()).slice(0, 4) ? { month: "long", day: "numeric" } : { year: "numeric", month: "long", day: "numeric" };
+  return t("创建于 {date}", { date: format_datetime(date, { ...options, hour: "2-digit", minute: "2-digit", hour12: false }) });
 });
 // Minutes the room was busy (union of member executions; idle and waiting excluded), from the room view.
 const busy_label = computed(() => {
@@ -740,7 +741,7 @@ function resize_nav_by_key(event) {
             <span class="channel-title-icon"><img v-if="room?.system_kind?.startsWith('steward')" class="channel-moss-title moss-avatar" :class="`is-${moss_title.state}`" :src="moss_title.src" :title="moss_title.title" :alt="moss_title.title" /><UIcon v-else name="i-lucide-hash" /></span>
             <div class="channel-title"><div class="channel-title-copy"><h1 :title="room?.system_kind?.startsWith('steward') ? moss_page_title : room?.title || creating_title">{{ room?.system_kind?.startsWith('steward') ? moss_page_title : room?.title || creating_title || t('共议') }}</h1></div><UBadge v-if="room?.archived" color="neutral" variant="subtle" size="sm">{{ t("已存档") }}</UBadge></div>
           </template>
-          <span v-if="room && !middle_page && !steward_room" class="channel-header-context">{{ tabs.find((item) => item.value === view.tab)?.label }}<span>·</span>{{ t("{count} 条记录", { count: room.message_count }) }}<template v-if="created_label"><span>·</span><time :datetime="room.created_at" :title="new Date(room.created_at).toLocaleString(locale, { hour12: false })">{{ created_label }}</time></template><template v-if="busy_label"><span>·</span><span :title="t('房间忙碌的累计时间：成员执行时段合并计算，不含空闲与等待')">{{ busy_label }}</span></template></span>
+          <span v-if="room && !middle_page && !steward_room" class="channel-header-context">{{ tabs.find((item) => item.value === view.tab)?.label }}<span>·</span>{{ t("{count} 条记录", { count: room.message_count }) }}<template v-if="created_label"><span>·</span><time :datetime="room.created_at" :title="format_datetime(room.created_at, { hour12: false })">{{ created_label }}</time></template><template v-if="busy_label"><span>·</span><span :title="t('房间忙碌的累计时间：成员执行时段合并计算，不含空闲与等待')">{{ busy_label }}</span></template></span>
           <span v-else-if="creating_preview && !middle_page" class="channel-header-context">{{ t("消息") }}<span>·</span>{{ t("正在创建") }}</span>
           <div class="channel-header-actions">
             <span v-if="show_work_status && !moss_tabs" class="channel-work-status" :class="`is-${work_status.tone}`" :title="work_status.title">
@@ -768,7 +769,7 @@ function resize_nav_by_key(event) {
             </div>
             <div v-show="show_brief && !brief_collapsed" id="channel-brief-content" class="channel-brief-content">
               <div class="channel-brief-text markdown-body" @click="open_message_ref($event, open_detail)" v-html="room.rendered_brief"></div>
-              <div class="channel-brief-footer"><span v-if="!free_room" class="channel-brief-status">{{ bridge.progress_speaker(room) }}</span><small>{{ bridge.brief_meta(room) }}</small></div>
+              <div class="channel-brief-footer"><span v-if="!free_room" class="channel-brief-status">{{ bridge.progress_speaker(room) }}</span><small>{{ bridge.brief_meta(room, format_datetime) }}</small></div>
               <div class="channel-brief-actions"><UButton :label="t('详细共识与讨论记录')" color="neutral" variant="link" size="xs" @click="open_consensus()" /><UButton v-if="!share" :label="t('编辑')" color="neutral" variant="link" size="xs" @click="open_consensus(true)" /></div>
             </div>
           </div>

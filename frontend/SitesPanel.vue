@@ -1,9 +1,10 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 /**
  * The room directory’s “Published” entry with copy, open, renew and revoke.
  */
 import { computed, inject, ref, watch } from "vue";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 import { expired_label, load_all_sites, renew_items, site_command, sites_state } from "./sites.js";
 import ConfirmDialog from "./ConfirmDialog.vue";
 
@@ -21,7 +22,7 @@ const live = computed(() => (sites_state.all || []).filter((site) => site.status
 watch(() => live.value.length, (count) => { if (!count) open.value = false; });
 
 const host = (site) => site.url.replace(/^https?:\/\//, "").replace(/\/$/, "");
-const time_text = (value) => new Date(value).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+const time_text = (value) => format_datetime(value, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 const soon = (site) => Date.parse(site.expires_at) - Date.now() < SOON_MS;
 const life_left = (site) => Math.max(2, Math.min(100, (Date.parse(site.expires_at) - Date.now()) / LIFETIME_MS * 100));
 function expiry_label(site) {

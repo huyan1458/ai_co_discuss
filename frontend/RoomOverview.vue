@@ -1,4 +1,5 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 import { LEVELS, LEVEL_SHORT, awaiting_member, copy_seat_link, external_ai, external_of, remaining_label, revoke_member } from "./external-members.js";
 /**
  * Everything about who is in the room and how it is set up, laid out in full: the rail's member menu is only the quick
@@ -45,7 +46,7 @@ import { MOSS_KINDS, duty_schedule_label, moss_window_key } from "./moss.js";
 import MossClearDialog from "./MossClearDialog.vue";
 import { can_clear_window, memory_editor_room, use_moss_room_settings } from "./moss-room-settings.js";
 import { is_platform_skill, skill_label } from "./moss-skills.js";
-import { locale, t } from "./i18n.js";
+import { t } from "./i18n.js";
 import { member_protection, use_guest_state } from "./external-guests.js";
 
 const { view, bridge, act } = inject("discussion");
@@ -176,7 +177,7 @@ const proactive = computed(() => {
 const DELIVER_LABELS = { channel: t("发到消息渠道"), window: t("只留在主理人窗口") };
 // Seconds or milliseconds since the epoch, or an ISO time.
 const run_date = (value) => new Date(typeof value === "number" && value < 1e12 ? value * 1000 : value);
-const run_time = (value) => run_date(value).toLocaleString(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+const run_time = (value) => format_datetime(run_date(value), { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 const duties = computed(() => proactive.value.duties.map((item) => {
   if (!item.schedule) return { id: item.id, text: item.text, schedule: "" };
   const run = { ...item, ...(moss_state.duty_runs?.[item.id] || {}) };
@@ -198,7 +199,7 @@ function save_count(field, value) {
   moss_rows.save_group(field, { [field]: number });
 }
 const history_label = (item) => [adapter_profile(item.adapter) ? t(adapter_profile(item.adapter).label) : item.adapter,
-  item.archived_at ? new Date(item.archived_at).toLocaleString() : "", item.summary].filter(Boolean).join(" · ");
+  item.archived_at ? format_datetime(item.archived_at) : "", item.summary].filter(Boolean).join(" · ");
 const software_label = (member) => { const facts = adapter_profile(saved.value?.participants?.[member.name]?.adapter); return facts ? t(facts.label) : ""; };
 // While an external user is in under the conservative mode, a member reads as temporarily read-only or paused, here as in the rail.
 const guest_state = use_guest_state(bridge, () => (view.value.access?.can_manage && !view.value.share ? room.value?.id : "")).state;
@@ -656,7 +657,7 @@ const archive_left = computed(() => {
   const hours = Math.max(1, Math.ceil((Date.parse(listed.value.archive_from || listed.value.created_at) + listed.value.archive_after_days * 24 * HOUR_MS - Date.now()) / HOUR_MS));
   return t("约 {count} 小时后存档，有新消息会重新计时；存档后可在“已存档”恢复", { count: hours });
 });
-const created = computed(() => room.value.created_at ? new Date(room.value.created_at).toLocaleString("zh-CN", { hour12: false }) : "");
+const created = computed(() => room.value.created_at ? format_datetime(room.value.created_at, { hour12: false }) : "");
 /** Current room draft usage and service-wide storage status from the local or paired computer. */
 const storage_snapshot = computed(() => normalize_storage_snapshot(view.value.launch.storage));
 const room_storage = computed(() => {
@@ -952,6 +953,9 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 </template>
           <span v-else-if="room.free.max_rounds">{{ t("{count} 轮后停下等你", { count: room.free.max_rounds }) }}</span>
           <span v-else>{{ t("不限轮数") }}</span></dd></div>
+        <div v-if="saved?.registered"><dt>{{ t("关联房间互传上限") }}</dt><dd class="overview-relay-limit">
+          <ChainRoundsField no-help :name="t('关联房间互传条数')" :unlimited-label="t('关联房间互传条数不限')" :unit="t('条')" :disabled="!view.access?.can_manage || room.archived || !view.launch.available" :model-value="view.create_relay_rounds ?? 0" @update:model-value="bridge.write_create_relay_rounds($event)" />
+          <small class="overview-field-help">{{ view.launch.available ? t("本机所有关联房间共用，修改立即生效；你在任一房间发言后重新计数。") : t("连接本机服务后可设置。") }}</small></dd></div>
         <div v-if="saved?.registered"><dt>{{ t("联网搜索") }}</dt><dd>
           <WebSearchSettings compact :disabled="!view.access?.can_manage || room.archived || !(view.launch.available || view.launch.remote)" /></dd></div>
         <div v-if="saved?.registered"><dt>{{ t("API 请求上限") }}</dt><dd>
@@ -1161,6 +1165,8 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .overview-settings > div + div { border-top: 1px solid var(--ui-border-muted); }
 .overview-settings dt { flex: none; width: 112px; color: var(--ui-text-muted); font-size: 12px; }
 .overview-settings dd { flex: 1; min-width: 0; margin: 0; color: var(--ui-text); overflow-wrap: anywhere; }
+.overview-relay-limit { display: flex; flex-direction: column; gap: 4px; }
+.overview-field-help { color: var(--ui-text-muted); font-size: 12px; line-height: 1.6; }
 /* Duties: the note, then one row each (kind icon, text with its schedule under it, delete). */
 .overview-duties { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
 .overview-duties ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; font-size: 13px; }

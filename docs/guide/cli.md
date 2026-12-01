@@ -54,6 +54,9 @@
 | 用内置档位设置房间主持策略（仅房主） | `codiscuss room host-strategy <房间ID> --preset balanced\|fast\|deep\|frugal` |
 | 自定义房间主持策略或清空回均衡（仅房主） | `codiscuss room host-strategy <房间ID> --text "策略正文"` / `--body-file FILE` / `--clear` |
 | 查看、保存或删除本机个人策略 | `codiscuss launch strategies list` / `set <名称> --file FILE` / `delete <名称>` |
+| 查看本机可邀请的平台（仅有「管理成员名单」权限的主持人） | `codiscuss launch host-control invite --list` |
+
+邀请查询只返回平台名称、接入方式、类型和可授予的最高项目权限，默认邀请权限为只读。查询不改成员名单，也不产生通知卡，访客在场时不可用。要实际邀请，再用 `invite --name <平台>`。
 
 ### 诊断与健康检查
 

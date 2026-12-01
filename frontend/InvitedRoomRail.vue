@@ -1,4 +1,5 @@
 <script setup>
+import { format_datetime } from "./timezone.js";
 /**
  * The right rail of an invited room: requests waiting for you, how it answers when named, how long it is lent (this
  * computer's choice, renewable or shortened here), how many times the AI was woken, and pause, adjust and leave.
@@ -48,7 +49,7 @@ const CONTACT = { offline: t("对方电脑不在线"), error: t("通信出错") 
 const BY ={ user: t("对方房主"), host: t("对方主持人") };
 const leave_items = [t("对方房间里的成员身份立即结束，之后点名不再唤醒你的 AI。"), t("你的 AI 已经读到的内容仍留在它的会话里。")];
 const remove_items = [t("这台电脑上这个房间的记录、历史和运行文件会被删除，无法恢复。"), t("对方房间不受影响，你的 AI 自己的会话也会保留。")];
-const date = (value) => new Date(time_ms(value)).toLocaleString([], { hour12: false });
+const date = (value) => format_datetime(time_ms(value), { hour12: false });
 const busy = invited.busy;
 // What the other room says now (`room.me`, read by the middle page) wins over what the record kept from joining.
 const me = computed(() => (record.value && invited.room_me.value[record.value.id]) || null);

@@ -7,9 +7,9 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
@@ -18,7 +18,6 @@ import { adapter_capabilities, adapter_profile, API_PROVIDERS, lockdown_support 
 import { correctable_refusals, external_task_text, MAX_REFUSAL_RETRIES, refusal_retry_prompt, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
 import { atomic_json } from './files.mjs';
 import { t } from './i18n.mjs';
-import { repo_grep, repo_list, repo_read } from './repo_read.mjs';
 
 export const WAKES = ['auto', 'ask'];
 // The single level records had before `wake` and `confined`, still accepted by `invited-trust` as a shorthand.
@@ -1108,22 +1107,6 @@ const REPO_REASONS = {
   binary: '二进制或不支持的编码，不能读取', invalid_query: '搜索词须为 1–256 个字符且不含换行', invalid_path: '路径格式不对', scope_unavailable: '对方电脑暂时无法确定开放范围',
 };
 
-async function local_repo_command(op, { root, path = '', query, ...limits }, roots) {
-  if (!['ls', 'read', 'grep'].includes(op)) throw failure('repo_usage', '用法：codiscuss repo ls [目录] | read 文件 | grep 关键词');
-  if (op === 'ls' && root === undefined && !path) {
-    return { directories: roots.map((directory, index) => ({ root: index, name: basename(directory) || directory })) };
-  }
-  const directory = Number.isSafeInteger(root) && root >= 0 ? roots[root] : undefined;
-  let canonical = '';
-  try { if (typeof directory === 'string' && isAbsolute(directory)) canonical = realpathSync.native(directory); }
-  catch { /* A removed or redirected root can no longer be used. */ }
-  if (!canonical || canonical !== directory) throw failure('bad_root', '这个目录没有对你开放', undefined, { reason: 'bad_root' });
-  const result = await (op === 'ls' ? repo_list(directory, path, limits) : op === 'read'
-    ? repo_read(directory, path, limits) : repo_grep(directory, query, { ...limits, path }));
-  if (!result.ok) throw failure(`repo_${result.reason}`, '读取被拒绝（{reason}）', { reason: result.reason }, { reason: result.reason });
-  return result;
-}
-
 /** `codiscuss repo ls|read|grep`: read the other computer's opened project through its relay (子Task2 CONTRACT §4.3). */
 export async function repo_command(home, op, options, access, deps = {}) {
   external_access(access);
@@ -1212,11 +1195,6 @@ export async function external_main(command, args, { home, deps = {}, write = te
         ...(values['max-results'] ? { max_results: integer(values['max-results']) } : {}) } : target !== undefined ? { path: target } : {}),
       ...(values.limit ? { limit: integer(values.limit) } : {}), ...(values['max-bytes'] ? { max_bytes: integer(values['max-bytes']) } : {}) };
     const access = load_access(values['access-file']);
-    if (access.transport !== 'external' && process.env.DISCUSS_ACCESS_FILE) {
-      const bound = load_access(process.env.DISCUSS_ACCESS_FILE);
-      if (bound.execution_id && bound.file_scope && Array.isArray(bound.repo_roots))
-        return out(await local_repo_command(op, options, bound.repo_roots));
-    }
     return out(await repo_command(service, op, options, access, deps));
   }
   if (values.help || (command === 'invited' && !positionals.length) || (command === 'join' && !positionals.length)) return write(HELP());

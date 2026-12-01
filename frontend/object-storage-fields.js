@@ -1,3 +1,4 @@
+import { format_datetime } from "./timezone.js";
 /**
  * The number settings of an account's cloud space (object storage), shared by the management panel's Storage page and
  * the account settings in the room website. Ranges follow `.dev/plans/附件对象存储/README.md`; the site checks them too.
@@ -180,7 +181,7 @@ const CERTIFICATE_WARN_MS = 2 * 24 * 3600 * 1000;
 export function connection_test_notice(result, now = Date.now()) {
   const expires = Date.parse(result?.certificate_expires_at || "");
   if (!Number.isFinite(expires)) return { level: "info", message: t("连接成功") };
-  const time = new Date(expires).toLocaleString();
+  const time = format_datetime(expires);
   if (expires - now < CERTIFICATE_WARN_MS) {
     const hours = Math.max(0, Math.floor((expires - now) / 3600000));
     return { level: "warning", message: t("连接成功，但证书将于 {time} 到期（约剩 {hours} 小时），请检查服务器的自动续期", { time, hours }) };

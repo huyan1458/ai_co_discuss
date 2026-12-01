@@ -54,6 +54,9 @@ The local site stores rooms and serves the web interface. The discussion service
 | Set a room’s host strategy with a built-in preset (owner only) | `codiscuss room host-strategy <room-ID> --preset balanced\|fast\|deep\|frugal` |
 | Set custom host strategy text or clear back to Balanced (owner only) | `codiscuss room host-strategy <room-ID> --text "strategy text"` / `--body-file FILE` / `--clear` |
 | List, save, or delete personal strategies on this computer | `codiscuss launch strategies list` / `set <name> --file FILE` / `delete <name>` |
+| List locally configured platforms available to invite (host with “Manage the member list” permission) | `codiscuss launch host-control invite --list` |
+
+The query returns only platform names, adapters, types, and the highest project access the host can grant each platform. Invitations default to read-only. The query neither changes the roster nor creates a room notice, and is unavailable while a guest is present. To invite someone, use `invite --name <platform>`.
 
 ### Diagnostics and health checks
 

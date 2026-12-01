@@ -5,6 +5,7 @@ const expanded_tasks = reactive(new Set());
 </script>
 
 <script setup>
+import { format_clock_time, short_clock_time, display_timezone } from "./timezone.js";
 import { awaiting_member } from "./external-members.js";
 import { t } from './i18n.js';
 /** Right-rail board of a free room, laid out like the discussion progress board. */
@@ -66,7 +67,7 @@ const goal_phase = computed(() => {
   const value = goal.value;
   if (!value) return "";
   if (value.status !== "active") return t('已暂停');
-  const until = value.phase_until ? t('，{value1} 兜底唤醒', { value1: new Date(value.phase_until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }) : "";
+  const until = value.phase_until ? t('，{value1} 兜底唤醒', { value1: format_clock_time(value.phase_until * 1000, { hour: "2-digit", minute: "2-digit" }) }) : "";
   if (value.phase === "pending") return t('待你确认{value1}', { value1: until || t('，等你回复') });
   if (value.phase === "waiting") return t('等待后台工作{value1}', { value1: until });
   return value.idle ? t('进行中 · 空闲，稍后唤醒主持人') : t('进行中');
@@ -168,9 +169,9 @@ function member_status(member, state) {
   const execution = member.execution;
   if (execution && LIVE.includes(execution.status)) return execution.stale ? t('执行失联，停止未确认') : t('正在处理');
   // Out of quota: nothing is delivered until the reset, except that the owner's next message to it is tried at once.
-  if (member.quota_until) return t('额度已用尽，预计 {value1} 恢复；给它发新消息会立即再试', { value1: new Date(member.quota_until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) });
+  if (member.quota_until) return t('额度已用尽，预计 {value1} 恢复；给它发新消息会立即再试', { value1: format_clock_time(member.quota_until * 1000, { hour: "2-digit", minute: "2-digit" }) });
   // Voided in a window or App the runner cannot stop: that turn may still run, so new messages wait for it.
-  if (member.held_until) return t('{value1}，等待结束确认或迟到回答；{value2}最晚 {value3} 送达', { value1: execution?.stop_result === "unconfirmed" ? t('上一轮停止未确认') : t('上一轮已作废，可能仍在生成'), value2: member.pending ? t('{value1} 条新消息', { value1: member.pending }) : t('新消息'), value3: bridge.format_time(member.held_until * 1000) });
+  if (member.held_until) return t('{value1}，等待结束确认或迟到回答；{value2}最晚 {value3} 送达', { value1: execution?.stop_result === "unconfirmed" ? t('上一轮停止未确认') : t('上一轮已作废，可能仍在生成'), value2: member.pending ? t('{value1} 条新消息', { value1: member.pending }) : t('新消息'), value3: short_clock_time(member.held_until * 1000) });
   if (member.pending && member.adopt_error) return t('无法投递 {value1} 条', { value1: member.pending });
   if (member.pending) return t('待投递 {value1} 条', { value1: member.pending });
   if (external_declined.value.has(member.id)) return t('对方未同意');
@@ -497,7 +498,7 @@ watch(() => room.value.id, () => { starting.value = false; });
                 <div v-if="rounds_meter.ratio != null" class="pb-bar"><i :style="{ width: `${Math.round(rounds_meter.ratio * 100)}%` }"></i></div>
               </div>
               <div v-if="checkin" class="pb-checkin" :title="t('主持人给自己设的定时检查：房间空闲时也按间隔唤醒，每次用一轮，轮数用完自动关闭')">
-                <span>{{ t('定时检查 · 每 {value1} 分钟 · 下次 {value2}', { value1: checkin.minutes, value2: bridge.format_time(checkin.due_at * 1000) }) }}</span>
+                <span>{{ t('定时检查 · 每 {value1} 分钟 · 下次 {value2}', { value1: checkin.minutes, value2: short_clock_time(checkin.due_at * 1000) }) }}</span>
                 <UButton v-if="view.access?.can_manage" :label="t('关闭')" size="xs" color="neutral" variant="ghost" :loading="is_running('stop_host_checkin')" @click="act('stop_host_checkin')" />
               </div>
             </div>
@@ -544,7 +545,7 @@ watch(() => room.value.id, () => { starting.value = false; });
       <h4>{{ t('发言顺序') }}</h4>
       <SpeakingOrder :away="away_names" :round="current_round" @enter="card_enter" @leave="card_leave" @press="card_close" @select="tap_member">
         <template #default="{ item }">
-          <MemoBlock v-for="member in [member_named(item.name)].filter(Boolean)" :key="member.id" :deps="[member_row_key(member, item.state), menu_open === member.name]">
+          <MemoBlock v-for="member in [member_named(item.name)].filter(Boolean)" :key="member.id" :deps="[display_timezone(), member_row_key(member, item.state), menu_open === member.name]">
             <!-- Right-click opens the same menu as "…" (user 2026-11-25, #10549). -->
             <UContextMenu :items="member_menu(member)" :ui="{ content: 'channel-menu' }"><div class="pb-member-context">
             <UAvatar :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="xs" class="channel-avatar" :class="bridge.identities[member.name]?.style" />
@@ -567,7 +568,7 @@ watch(() => room.value.id, () => { starting.value = false; });
           <UAvatar :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="xs" class="channel-avatar" :class="bridge.identities[member.name]?.style" />
           <div class="pb-member-body">
             <div class="pb-member-name">{{ bridge.display_name(member.name) }}</div>
-            <div class="pb-member-status is-neutral" :title="member.external?.ended_at ? bridge.format_time(member.external.ended_at * 1000) : undefined"><span class="pb-dot"></span><span class="pb-member-status-text">{{ t("已离开：{reason}", { reason: ended_reason(member) }) }}</span></div>
+            <div class="pb-member-status is-neutral" :title="member.external?.ended_at ? short_clock_time(member.external.ended_at * 1000) : undefined"><span class="pb-dot"></span><span class="pb-member-status-text">{{ t("已离开：{reason}", { reason: ended_reason(member) }) }}</span></div>
           </div>
           <UButton v-if="!room.archived" icon="i-lucide-user-round-plus" color="neutral" variant="ghost" size="xs" class="pb-member-more" :aria-label="t('重新邀请 {name}', { name: bridge.display_name(member.name) })" :title="t('重新邀请')"
             @click="external_member = member; external_reinvite = true; external_open = true" />

@@ -1,4 +1,5 @@
 <script setup>
+import { format_date } from "./timezone.js";
 /**
  * Free a room's attachment space, as chat apps' storage managers do: the room's sent files, filtered by kind and age and
  * sorted by size, picked and cleared at once. A cleared file keeps its message card, number and thumbnail; only the
@@ -157,7 +158,7 @@ async function clear_chosen() {
 }
 
 function date_label(value) {
-  return new Date(value).toLocaleDateString(undefined, { month: "2-digit", day: "2-digit" });
+  return format_date(value, { month: "2-digit", day: "2-digit" });
 }
 
 onMounted(reload);

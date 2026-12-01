@@ -206,7 +206,7 @@ export function open_image_viewer(files, index, load_url, load_thumbnail = () =>
     if (!toolbar || !files.some((item) => cloud?.can_open_local?.(item))) return;
     const before = toolbar.querySelector(".viewer-cloud, .viewer-save");
     const actions = [
-      ["open", t('在本地打开'), '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4m-4 0h8"/>'],
+      ["open", t('在本地打开'), '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'],
       ["reveal", t('在文件夹中显示'), '<path d="M3 18V6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v2M3 18a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2l2-7H6l-3 7z"/>'],
     ];
     local_controls = actions.map(([action, label, icon]) => {

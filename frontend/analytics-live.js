@@ -1,3 +1,4 @@
+import { format_clock_time } from "./timezone.js";
 // The statistics page's “实时” view (#14994, #15070): what the AI is doing right now and what waits for the owner.
 // Refreshes every 10 seconds while the view is shown and the page is visible; a hidden tab stops polling.
 import { onBeforeUnmount, ref } from "vue";
@@ -63,7 +64,7 @@ export function live_series(live) {
   const series = live?.timeline;
   if (!series?.points?.length) return null;
   const stamp = (index) => new Date((series.start + index * series.step) * 1000);
-  const clock = (index) => stamp(index).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  const clock = (index) => format_clock_time(stamp(index), { hour: "2-digit", minute: "2-digit" });
   return { ...series, stamp, clock, label_every: Math.max(1, Math.round((LABEL_MINUTES * 60) / series.step)) };
 }
 

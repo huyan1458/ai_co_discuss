@@ -2,6 +2,13 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.63 (2026-11-30 21:40)
+
+- New: "Settings → Appearance" adds "Display time zone" with search by city, zone, or offset, immediately updating message dates, quota resets, and analytics periods.
+- New: Multi-file HTML pages can now be previewed or opened in a new tab from other devices on demand without publishing first (files are not uploaded to the cloud).
+- Changed: "Host's default access" and the linked-room message limit move to "Local room preferences" under "Advanced settings" when creating a room, applying immediately without being overwritten by templates.
+- Changed: The file preview toolbar consistently shows "Keep in cloud drive" and "Download", while "Open locally" and "Show in folder" on the local web page move into the top-right "…" menu.
+
 ## 0.5.62 (2026-11-30 19:50)
 
 - New: MOSS task and child rooms add "Convert to regular room" in the room menu to clear task badges, unbind the task, and continue using them normally.

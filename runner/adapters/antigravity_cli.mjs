@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { atomic_json } from '../files.mjs';
 import { t } from '../i18n.mjs';
 import { allowed_command } from './claude_lockdown_hook.mjs';
-import { cli_delivery } from './cli.mjs';
+import { cli_delivery, turn_log_entries } from './cli.mjs';
 import { BackgroundTasks, carve_protected, DENIAL_FIELD, EDIT_TOOLS, json_line, launch_directory, MAX_DENIALS, model_entry, MODEL_PATTERN, not_sent, page_sessions, project_directory,
   prompt_title, query_catalog, read_json, remove_session_files, same_path, shell_written_paths, TASK_SUBCOMMANDS, trim_preview } from './common.mjs';
 
@@ -523,25 +523,49 @@ function agy_stderr_line(state, line) {
   state.background.task.on_activity?.('waiting');
 }
 
+function record_agy_denial(state, denied) {
+  if (!denied) return;
+  if (!state.denials.some(item => item.detail === denied.detail) && state.denials.length < MAX_DENIALS) state.denials.push(denied);
+  const action = { write_file: '写入了未授权的文件', read_file: '读取了未授权的文件' }[denied.tool] || '运行了未授权的命令';
+  state.denial = `${action}「${denied.detail.slice(0, 120)}」，无人值守模式下无法确认权限而被自动拒绝，随后本轮中断`;
+}
+
+/** Match a silent DONE tool step to the action kind reported in agy 1.5.20's `result.denied_actions`. */
+function silent_step_matches(step, action) {
+  const name = step.tool_name || '';
+  if (action === 'command' || action === 'unsandboxed' || action === 'unsandboxed_command') return name === 'run_command';
+  if (action === 'write_file') return EDIT_TOOLS.test(name);
+  if (action === 'read_file') return /^(?:read_file|view_file)$/.test(name);
+  return false;
+}
+
 /** Consume only documented lifecycle events, and remember refused operations so the page can name and allow them. */
 function lifecycle(state, event, task, bind) {
   track_background(state, event, task);
-  if (event.event === 'init') bind(event.conversation_id);
+  if (event.event === 'init') {
+    bind(event.conversation_id);
+    task.on_recovery?.({ kind: 'agy_process', session_id: state.session_id, log_path: state.log_path, offset: state.log_offset });
+  }
   const step = event.step_update;
   // Headless agy ends its turn when approval is needed; keep the denial for display and bounded correction.
-  const denied = step?.state === 'ERROR' ? agy_denial(step) : null;
-  if (denied) {
-    if (!state.denials.some(item => item.detail === denied.detail) && state.denials.length < MAX_DENIALS) state.denials.push(denied);
-    const action = { write_file: '写入了未授权的文件', read_file: '读取了未授权的文件' }[denied.tool] || '运行了未授权的命令';
-    state.denial = `${action}「${denied.detail.slice(0, 120)}」，无人值守模式下无法确认权限而被自动拒绝，随后本轮中断`;
+  if (step?.state === 'ERROR') record_agy_denial(state, agy_denial(step));
+  else if (step?.step_type === 'tool' && step.state === 'DONE' && !step.tool_info?.output && !step.tool_info?.error) {
+    (state.silent_tools ||= []).push(step);
   }
   if (event.event === 'result') {
     const result = event.result || {};
     if (result.conversation_id) bind(result.conversation_id);
     state.completed = result.status === 'SUCCESS';
-    // A refused operation still ends with SUCCESS and an empty response; name it even when no failed step was seen.
-    if (!state.denial && Array.isArray(result.denied_actions) && result.denied_actions.length) {
-      state.denial = `的${result.denied_actions.map(item => item.display_name || item.action).join('、')}操作未获授权，无人值守模式下被自动拒绝，随后本轮中断`;
+    // agy 1.5.20 marks a refused tool step DONE with no output/error and reports the kind only in `result.denied_actions`.
+    if (Array.isArray(result.denied_actions) && result.denied_actions.length) {
+      for (const item of result.denied_actions) {
+        for (const silent of (state.silent_tools || []).filter(candidate => silent_step_matches(candidate, item?.action))) {
+          record_agy_denial(state, agy_denial({ ...silent, tool_info: { ...silent.tool_info, error: { message: `permission check failed for ${item.action}` } } }));
+        }
+      }
+      if (!state.denial) {
+        state.denial = `的${result.denied_actions.map(item => item.display_name || item.action).join('、')}操作未获授权，无人值守模式下被自动拒绝，随后本轮中断`;
+      }
     }
     // agy reports `error` as a plain string (1.4.x), older builds as { message }.
     const reason = typeof result.error === 'string' ? result.error : result.error?.message;
@@ -552,6 +576,27 @@ function lifecycle(state, event, task, bind) {
     // Failed before opening a conversation (sign-in, eligibility check): no turn ran, so delivering again repeats nothing.
     if (!state.completed && !state.initialized && !result.conversation_id && !result.num_turns) state.not_started = true;
   }
+}
+
+/** Recover only the completed response of the recorded agy invocation. */
+function recover_turn(record) {
+  const unknown = { status: 'unknown', exact: false };
+  const entries = turn_log_entries(record, 'agy_process');
+  const results = entries.filter(entry => entry.event === 'result');
+  const result = results[0]?.result;
+  if (results.length !== 1 || entries.at(-1) !== results[0] || !result || result.conversation_id !== record.session_id
+    || entries.filter(entry => entry.event === 'init').length !== 1
+    || entries.some(entry => (entry.event === 'init' || entry.conversation_id) && entry.conversation_id !== record.session_id)) return unknown;
+  if (result.status === 'ERROR') return { status: 'failed', exact: true };
+  if (result.status !== 'SUCCESS') return unknown;
+  const responses = new Map();
+  let text = '';
+  for (const entry of entries) {
+    const note = events.note(entry, responses);
+    if (note && entry.step_update?.state === 'DONE') text = note;
+  }
+  return { status: 'completed', exact: true, text, denied: Boolean(result.denied_actions?.length
+    || entries.some(({ step_update }) => step_update?.state === 'ERROR' && agy_denial(step_update))) };
 }
 
 /**
@@ -589,9 +634,9 @@ const events = {
     if (info.error) return [];
     const parameters = info.parameters || {};
     if (step.tool_name === 'run_command') {
-      // agy marks a non-zero command step DONE without tool_info.error, reporting the exit code in output.
+      // agy marks a non-zero or silently refused command step DONE without tool_info.error; only exit code 0 in output ran cleanly.
       const exit = String(info.output || '').match(/^Command exited with code (\d+)\./m);
-      if (exit && Number(exit[1]) !== 0) return [];
+      if (!info.output || (exit && Number(exit[1]) !== 0)) return [];
       return shell_written_paths(parameters.CommandLine);
     }
     if (!EDIT_TOOLS.test(step.tool_name || '')) return [];
@@ -1051,7 +1096,7 @@ export const antigravity_cli = {
   // A deleted room's session records and any legacy private agy projects are removed with it.
   cleanup: remove_agy_projects, sweep: sweep_legacy_agy_projects,
   deliver,
-  invocation, lifecycle, events, on_stderr: abandon_sign_in, stderr_line: agy_stderr_line,
+  invocation, lifecycle, events, recover_turn, recovery_log: true, on_stderr: abandon_sign_in, stderr_line: agy_stderr_line,
   failure_class(reason, state) {
     if (state.network_error === reason && state.retryable_error && !state.stopped && !state.denial) {
       return { resume_session: state.session_id };
