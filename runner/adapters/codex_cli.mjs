@@ -298,6 +298,7 @@ const events = {
     if (item.type !== 'file_change') return [];
     return (item.changes || []).map(change => String(change?.path || '')).filter(Boolean);
   },
+  timed_detail: true,
   detail: codex_detail,
 };
 
@@ -306,6 +307,9 @@ const SHELL_WRAPPER = /^"?[^"]*?(?:powershell|pwsh|cmd|bash|sh)(?:\.exe)?"?\s+(?
 
 /** One `codex exec --json` event as execution-detail entries; an item keeps its id so its completion updates the start. */
 function codex_detail(event) {
+  if (event.type === 'item.delta' && event.item_id && typeof event.delta === 'string') {
+    return [{ id: `item-${event.item_id}`, kind: 'message', append: event.delta }];
+  }
   if (event.type === 'turn.failed') return [{ kind: 'error', body: String(event.error?.message || '本轮失败') }];
   const item = event.item;
   if (!item || !['item.started', 'item.updated', 'item.completed'].includes(event.type)) return [];
@@ -321,14 +325,61 @@ function codex_detail(event) {
   if (item.type === 'reasoning' && item.text) return [{ id, kind: 'thinking', body: String(item.text) }];
   if (item.type === 'command_execution') {
     const command = String(item.command || '');
-    return [{ id, kind: 'command', title: command.match(SHELL_WRAPPER)?.[2] ?? command, state, body: done ? String(item.aggregated_output || '') : undefined }];
+    return [{ id, kind: 'command', full_title: command, title: command.match(SHELL_WRAPPER)?.[2] ?? command, state, body: done ? String(item.aggregated_output || '') : undefined }];
   }
   if (item.type === 'web_search') return [{ id, kind: 'search', title: String(item.query || ''), state }];
-  if (item.type === 'file_change') return [{ id, kind: 'edit', title: (item.changes || []).map(change => change?.path).filter(Boolean).join('\n'), state }];
+  if (item.type === 'file_change') return [{ id, kind: 'edit', title: (item.changes || []).map(change => change?.path).filter(Boolean).join('\n'), state,
+    body: (item.changes || []).map(change => change?.diff).filter(Boolean).join('\n') || undefined }];
   if (item.type === 'mcp_tool_call') return [{ id, kind: 'tool', title: [item.server, item.tool].filter(Boolean).join('.'), state,
     body: done ? JSON.stringify(item.result ?? item.error ?? '', null, 1) : JSON.stringify(item.arguments ?? '', null, 1) }];
   if (item.type === 'todo_list') return [{ id, kind: 'plan', body: (item.items || []).map(step => `${step.completed ? '☑' : '☐'} ${step.text}`).join('\n') }];
   return [];
+}
+
+/** Compact a dormant Codex thread in place and wait for the compaction turn to finish. */
+async function compact_codex_context(session_id, { profile, spawn_process = spawn, env = process.env, signal } = {}) {
+  if (!session_id || !profile?.executable || profile.project_access === 'own') return { status: 'unsupported' };
+  const live = await daemon_link(profile.executable, session_id, spawn_process);
+  if (live) { live.close(); return { status: 'busy' }; }
+  if (signal?.aborted) return { status: 'failed' };
+  return new Promise(resolve_result => {
+    const child = tree_killable(spawn_process(profile.executable, ['app-server'],
+      { env, cwd: profile.cwd, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'] }));
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    let settled = false, compacted_turn = null;
+    const finish = status => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer); lines.close(); drain_codex_process(child);
+      signal?.removeEventListener('abort', abort);
+      resolve_result({ status });
+    };
+    const abort = () => finish('failed');
+    const timer = setTimeout(abort, FORK_TIMEOUT_MS);
+    child.once('error', abort); child.once('close', abort); child.stdin.on('error', abort); child.stderr.resume();
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) return abort();
+    const send = message => child.stdin.write(JSON.stringify(message) + '\n');
+    lines.on('line', line => {
+      let message;
+      try { message = JSON.parse(line); } catch { return; }
+      if (message.error && [1, 2, 3].includes(message.id)) return finish('failed');
+      if (message.id === 1) {
+        send({ method: 'initialized', params: {} });
+        send({ id: 2, method: 'thread/resume', params: { threadId: session_id, excludeTurns: true } });
+      } else if (message.id === 2) {
+        const thread = message.result?.thread;
+        if (thread?.id !== session_id) return finish('failed');
+        if (thread.status?.type === 'active') return finish('busy');
+        send({ id: 3, method: 'thread/compact/start', params: { threadId: session_id } });
+      } else if (message.params?.threadId === session_id) {
+        const { turn, turnId, item } = message.params;
+        if (message.method === 'thread/compacted' || (message.method === 'item/completed' && item?.type === 'contextCompaction')) compacted_turn = turnId;
+        if (message.method === 'turn/completed') finish(turn?.status === 'completed' && compacted_turn === turn.id ? 'completed' : 'failed');
+      }
+    });
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'codiscuss', version: '0.1.0' } } });
+  });
 }
 
 const session_paths = new Map();
@@ -625,7 +676,7 @@ export const codex_cli = {
   chat,
   invocation, lifecycle, exit_error, events,
   on_stderr: remember_writer_conflict,
-  session: { usage: codex_usage, observe: codex_observe, path: session_path, exists: session_exists, owns: (id, options) => session_exists(id, options) && !desktop_thread(id, options),
+  session: { compact: compact_codex_context, usage: codex_usage, observe: codex_observe, path: session_path, exists: session_exists, owns: (id, options) => session_exists(id, options) && !desktop_thread(id, options),
     resolve_owns: () => false, // For async adoption, let the desktop adapter check first; CLI is the fallback.
     branch, settings: session_settings, list: list_sessions, preview: preview_session, remove: remove_session, history: codex_history },
   models: { list: models, defaults },

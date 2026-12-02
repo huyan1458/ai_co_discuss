@@ -45,7 +45,7 @@ export const HELP = t(`用法：codiscuss admin <命令> [参数]（与管理面
   update [check|versions|<版本>]           检查更新；versions 列出可安装的版本（最近 10 个）；不带参数安装最新版，带版本号（如 0.5.65）安装该版本，可用于退回旧版（面板未运行时先启动）并等待每一步结果
 
 本机
-  status [--full]                          概览：服务、中转状态、自托管站点版本比对、开机自启、登录入口、托管账号；--full 输出面板的完整状态
+  status [--full]                          概览：服务、LibreOffice 安装状态、中转状态、自托管站点版本比对、开机自启、登录入口、托管账号；--full 输出面板的完整状态
   service start|stop|restart               只启停共议服务（网站与讨论服务）
   autostart on|off                         登录 Windows 时自动启动
   hosting on|off                           开关托管服务并重启本机网站（仅 Windows）
@@ -111,6 +111,7 @@ API 密钥、技能、工作流、系统提示词（目标同上）
   + t('  account migrate-data <名> --project-data-root <目录>   停止实例并迁移项目数据') + '\n'
   + t('  account migration-backups <名>   查看各迁移备份的位置与字节数') + '\n'
   + t('  account release-backup <名> <迁移编号> <目录类别> --confirm   停止实例并释放指定备份') + '\n'
+  + t('  skill install <目标> --group <组名>  安装该组官方随包技能') + '\n'
   + t('  skill official  查看官方随包技能；skill install <目标> <名>... [--source official|library]  安装或更新，同名时需指定来源') + '\n'
   + t('  shell <账号>  在管理面板的 Windows 桌面会话打开隔离托管账号的终端') + '\n';
 
@@ -251,7 +252,10 @@ function folder_files(folder) {
   return files;
 }
 
-async function skill_command(call, [action, who, ...names], source) {
+async function skill_command(call, [action, who, ...names], source, group) {
+  if (group !== undefined && (action !== 'install' || (source && source !== 'official'))) {
+    throw new Error(t('--group 仅用于安装官方技能。'));
+  }
   if (action === 'library') return call('skill-library');
   if (action === 'official') return call(`official-skills?lang=${resolve_locale()}`);
   if (action === 'import') {
@@ -266,6 +270,17 @@ async function skill_command(call, [action, who, ...names], source) {
       : skill.library ? t('技能库') : is_owner(who) ? t('手动安装') : t('账号自行安装'),
   }));
   if (action === 'install' || action === 'remove') {
+    if (group !== undefined) {
+      const query = group.trim().toLowerCase();
+      const catalogs = await Promise.all(['zh-CN', 'en'].map(lang => call(`official-skills?lang=${lang}`)));
+      const entries = catalogs.flat();
+      const matches = entries.filter(skill => [skill.group, skill.group_label].some(label => label.toLowerCase() === query));
+      if (!matches.length) {
+        const available = [...new Set(entries.map(skill => skill.group))].join(', ') || '—';
+        throw new Error(t('没有匹配的官方技能组：{group}。可用组：{available}', { group, available }));
+      }
+      return call(`${base}/skills`, { install: [...new Set([...names, ...matches.map(skill => skill.name)])], source: 'official' });
+    }
     need(names[0], t('名'));
     return call(`${base}/skills`, action === 'install' ? { install: names, source } : { remove: names });
   }
@@ -424,7 +439,7 @@ function site_version_summary(row) {
 function summary(state) {
   const { entry, service } = state;
   const tunnel = entry?.tunnel ? (entry.tunnel.connected ? t('已连接') : entry.tunnel.running ? t('连接中') : t('未运行')) : undefined;
-  return { hosting: state.hosting, version: state.version, autostart: state.autostart,
+  return { libreoffice: state.libreoffice, hosting: state.hosting, version: state.version, autostart: state.autostart,
     service: { running: service.running, url: service.url, version: service.version, error: service.error || undefined },
     online_site: state.online_site || undefined, relay_health: state.relay_health || undefined,
     self_hosted_sites: state.self_hosted_sites.map(site_version_summary),
@@ -530,15 +545,20 @@ function cloud_share_command(call, path, action, days) {
   throw new Error(HELP);
 }
 
-const MEDIA_ADMIN_ACTIONS = new Set(['image-settings', 'image-check', 'image-generate', 'video-settings', 'video-check', 'video-generate', 'media-job']);
+const MEDIA_ADMIN_ACTIONS = new Set(['image-settings', 'image-check', 'image-generate', 'model-settings', 'video-settings', 'video-check', 'video-generate', 'media-job']);
 
 /** Use the authenticated admin panel session before calling the same local media service as the website. */
 async function admin_media(call, data, [action], file) {
   if (!MEDIA_ADMIN_ACTIONS.has(action) || ((action.endsWith('-generate') || action === 'media-job') && !file) || (action.endsWith('-check') && file))
-    throw new Error(t('用法：codiscuss admin media <image-settings|image-check|image-generate|video-settings|video-check|video-generate|media-job> [--file FILE]'));
+    throw new Error(t('用法：codiscuss admin media <image-settings|image-check|image-generate|model-settings|video-settings|video-check|video-generate|media-job> [--file FILE]'));
   await call('state');
   const { media_command } = await import('./discussion_launch.mjs');
-  return media_command(data, action, file ? JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) : null);
+  let input = file ? JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) : null;
+  if (action === 'model-settings' && input && !process.env.DISCUSS_ACCESS_FILE) {
+    const { seal_admin_model_settings } = await import('./model_service.mjs');
+    input = seal_admin_model_settings(data, input);
+  }
+  return media_command(data, action, input);
 }
 
 /** Run one `codiscuss admin` command and print its result as JSON. */
@@ -557,7 +577,7 @@ export async function admin_cli(args, { client = panel_client, print = text => p
   } });
   const [command, ...rest] = positionals;
   if (!command || values.help || command === 'help') return print(HELP +
-    t('  media <image-settings|image-check|image-generate|video-settings|video-check|video-generate|media-job> [--file FILE]  管理本机媒体服务\n'));
+    t('  media <image-settings|image-check|image-generate|model-settings|video-settings|video-check|video-generate|media-job> [--file FILE]  管理本机媒体服务\n'));
   if (command === 'shell') {
     need(rest[0], t('账号'));
     if (rest.length !== 1) throw new Error(HELP);
@@ -662,7 +682,7 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     login: () => login_command(call, rest, values),
     logout: () => call(`logins/${is_owner(need(rest[0], t('目标'))) ? '_' : rest[0]}/${need(rest[1], t('程序'))}/logout`, {}),
     key: () => key_command(call, rest, values),
-    skill: () => skill_command(call, rest, values.source),
+    skill: () => skill_command(call, rest, values.source, values.group),
     workflow: () => workflow_command(call, rest),
     prompt: () => prompt_command(call, rest, values),
   };

@@ -69,6 +69,118 @@ function chat_task(t, prefix = 'chat-run-') {
 const settled = async seen => { for (let waited = 0; !seen.exits && !seen.failures.length && waited < 8000; waited += 20) await delay(20); };
 const own = session_id => ({ adapter: 'claude', executable: process.execPath, project_access: 'own', session_id });
 
+function fake_claude() {
+  return Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(),
+    stderr: new PassThrough(), exitCode: null, kill() { this.emit('close', null); } });
+}
+
+test('Claude private approvals apply only to live requests and never replace the original tool parameters', async t => {
+  const { task } = chat_task(t);
+  const child = fake_claude(), input = [], events = [];
+  child.stdin.on('data', chunk => input.push(JSON.parse(chunk)));
+  task.on_approval = event => events.push(event);
+  const turn = await claude.chat({ ...own(), project_access: 'auto' }, {}, task, () => {
+    setImmediate(() => child.emit('spawn')); return child;
+  });
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const request = id => child.stdout.write(line({ type: 'control_request', request_id: id,
+    request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'echo safe' } } }));
+  request('one');
+  assert.deepEqual(events.at(-1), { kind: 'approval_requested', request_id: 'one', tool: 'Bash', command: 'echo safe',
+    expires_at: Date.now() + 120_000 });
+  assert.equal(turn.approve('different', 'allow'), false);
+  assert.equal(turn.approve('one', { behavior: 'allow', command: 'unrelated' }), false);
+  assert.equal(turn.approve('one', 'allow'), true);
+  assert.deepEqual(input.at(-1).response, { subtype: 'success', request_id: 'one',
+    response: { behavior: 'allow', updatedInput: { command: 'echo safe' } } });
+  request('one');
+  assert.equal(turn.approve('one', 'allow'), false);
+  request('two');
+  assert.equal(turn.approve('two', 'deny'), true);
+  assert.equal(input.at(-1).response.response.behavior, 'deny');
+  request('late');
+  t.mock.timers.tick(120_000);
+  assert.equal(events.at(-1).status, 'expired');
+  assert.equal(input.at(-1).response.response.behavior, 'deny');
+  assert.equal(turn.approve('late', 'allow'), false);
+  t.mock.timers.reset();
+  request('unfinished');
+  child.stdout.end(line({ type: 'result', is_error: false }));
+  child.emit('close', 0);
+  assert.equal(events.at(-1).status, 'closed');
+  assert.equal(turn.approve('unfinished', 'allow'), false);
+});
+
+test('Claude private approvals display file targets, URLs and bounded MCP arguments', async t => {
+  const { task } = chat_task(t);
+  const child = fake_claude(), events = [];
+  task.on_approval = event => events.push(event);
+  const turn = await claude.chat({ ...own(), project_access: 'auto' }, {}, task, () => {
+    setImmediate(() => child.emit('spawn')); return child;
+  });
+  t.after(() => child.emit('close', 0));
+  const path = String.raw`D:\other-project\notes.md`;
+  const url = 'https://example.com/reference';
+  const plugin_args = { target: 'draft', labels: ['review'] };
+  const oversized = { target: '字'.repeat(15_987) + '📁'.repeat(8) };
+  for (const [tool, params, expected] of [
+    ['Write', { file_path: path, content: 'new' }, path],
+    ['Edit', { file_path: path, old_string: 'old', new_string: 'new' }, path],
+    ['WebFetch', { url, prompt: 'summarize' }, url],
+    ['mcp__files__tag', plugin_args, JSON.stringify(plugin_args)],
+    ['mcp__files__long', oversized, '{"target":"' + '字'.repeat(15_987) + '�…'],
+  ]) {
+    child.stdout.write(line({ type: 'control_request', request_id: tool,
+      request: { subtype: 'can_use_tool', tool_name: tool, input: params } }));
+    assert.deepEqual({ tool: events.at(-1).tool, command: events.at(-1).command }, { tool, command: expected });
+    assert.ok(events.at(-1).command.length <= 16_000);
+    assert.ok(events.at(-1).command.isWellFormed());
+    assert.equal(turn.approve(tool, 'deny'), true);
+  }
+});
+
+test('Claude does not expose private approvals in the restricted or bypass tiers', async t => {
+  for (const project_access of ['read', 'write', 'full']) {
+    const { task } = chat_task(t);
+    task.on_approval = () => assert.fail('approval unexpectedly enabled');
+    const child = fake_claude();
+    const turn = await claude.chat({ ...own(), project_access }, {}, task, (exe, args) => {
+      assert.ok(!args.includes('--permission-prompt-tool'));
+      setImmediate(() => child.emit('spawn')); return child;
+    });
+    assert.equal(turn.approve, undefined);
+    child.emit('close', 0);
+  }
+});
+
+test('Claude compaction requires a manual boundary and successful result in the same idle session', async t => {
+  const session_id = randomUUID();
+  const { home, log, sessions } = claude_home(t, session_id, { pid: 0 });
+  writeFileSync(log, line({ cwd: home }));
+  const profile = own(session_id);
+  const boundary = { type: 'system', subtype: 'compact_boundary', session_id, compact_metadata: { trigger: 'manual' } };
+  const success = { type: 'result', subtype: 'success', is_error: false, session_id };
+  const spawn_with = (...events) => (exe, args, options) => {
+    assert.equal(args[args.indexOf('--resume') + 1], session_id);
+    assert.equal(options.cwd, home);
+    const child = fake_claude();
+    child.stdin.once('data', chunk => {
+      assert.equal(JSON.parse(chunk).message.content[0].text, '/compact');
+      setImmediate(() => {
+        child.stdout.end(events.map(line).join(''));
+        child.emit('close', 0);
+      });
+    });
+    return child;
+  };
+  assert.deepEqual(await claude.session.compact(session_id, { profile, spawn_process: spawn_with(boundary, success) }), { status: 'completed' });
+  assert.deepEqual(await claude.session.compact(session_id, { profile, spawn_process: spawn_with(success) }), { status: 'failed' });
+  const foreign = { ...boundary, session_id: randomUUID() };
+  assert.deepEqual(await claude.session.compact(session_id, { profile, spawn_process: spawn_with(foreign, success) }), { status: 'failed' });
+  writeFileSync(join(sessions, `${process.pid}.json`), line({ pid: process.pid, sessionId: session_id }));
+  assert.deepEqual(await claude.session.compact(session_id, { profile, spawn_process: () => assert.fail('window still owns the session') }), { status: 'busy' });
+});
+
 test('a chat line to an open Claude window goes through its inbox and reports the turn read from the session log', async t => {
   const session_id = randomUUID();
   const inbox = await inbox_server(t);
@@ -124,6 +236,66 @@ test('a chat line to a Claude member whose window is closed resumes the session 
   assert.deepEqual(result.capabilities, { stoppable: true, progress: true });
   assert.deepEqual(seen.failures, []);
   assert.equal(seen.notes.at(-1), '后台回答');
+});
+
+test('headless Claude chat streams one text step and confirms only matching same-turn input replays', async t => {
+  const session_id = randomUUID();
+  const { task, seen } = chat_task(t);
+  const confirmed = [], inputs = [];
+  task.on_diagnostic = ({ interjection_confirmed }) => confirmed.push(interjection_confirmed);
+  const child = new EventEmitter();
+  Object.assign(child, { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, kill: () => true });
+  child.stdin.on('data', chunk => inputs.push(JSON.parse(chunk)));
+  const turn = await claude.chat(own(session_id), { session_id }, task, () => {
+    setImmediate(() => child.emit('spawn'));
+    return child;
+  });
+  const emit = (...events) => child.stdout.write(events.map(line).join(''));
+  const stream = event => ({ type: 'stream_event', session_id, event });
+  assert.equal(turn.steer('Use the new code', 17), true);
+  assert.equal(turn.steer('Queued for later', 18), true);
+  const replay = { ...inputs[1], session_id, isReplay: true };
+  emit({ ...replay, session_id: 'different' }, { ...replay, isReplay: false },
+    { ...replay, message: { content: 'different' } });
+  assert.deepEqual(confirmed, []);
+  emit(replay, replay,
+    stream({ type: 'message_start', message: { id: 'msg-1' } }),
+    stream({ type: 'content_block_start', index: 1, content_block: { type: 'text' } }),
+    stream({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '即' } }),
+    stream({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '时' } }));
+  assert.deepEqual(confirmed, [17]);
+  assert.deepEqual(execution_details('claude', seen.output).entries.filter(item => item.kind === 'message').map(item => item.body), ['即时']);
+  assert.deepEqual(seen.notes, [], 'partial text is not a final reply');
+  emit({ type: 'assistant', session_id, message: { id: 'msg-1', content: [{ type: 'text', text: '即时输出' }] } },
+    { type: 'result', is_error: false }, { ...inputs[2], session_id, isReplay: true });
+  child.stdout.end();
+  child.emit('close', 0);
+  assert.deepEqual(confirmed, [17]);
+  assert.deepEqual(execution_details('claude', seen.output).entries.filter(item => item.kind === 'message').map(item => item.body), ['即时输出']);
+  assert.deepEqual(seen.notes, ['即时输出']);
+});
+
+test('Claude window confirms a private interjection only after its full marked payload appears in the turn log', async t => {
+  const session_id = randomUUID();
+  const inbox = await inbox_server(t);
+  const { log } = claude_home(t, session_id, { socket: inbox.socket });
+  const { task, seen } = chat_task(t);
+  const confirmed = [];
+  task.on_diagnostic = ({ interjection_confirmed }) => confirmed.push(interjection_confirmed);
+  const turn = await claude.chat(own(session_id), { session_id }, task, undefined, undefined,
+    { console: () => ({ ok: false }) });
+  assert.equal(await turn.steer('Use the new code', 17), true);
+  for (let waited = 0; inbox.received.length < 2 && waited < 2000; waited += 20) await delay(20);
+  assert.deepEqual(confirmed, [], 'socket write alone is not receipt');
+  const [initial, followup] = inbox.received.map(([, message]) => message.message.content);
+  const accepted = line({ sessionId: session_id, type: 'attachment', attachment: { type: 'queued_command', prompt: followup } });
+  appendFileSync(log, line({ type: 'user', message: { content: initial } })
+    + line({ type: 'user', sessionId: 'different', message: { content: followup } })
+    + line({ type: 'user', sessionId: session_id, message: { content: followup.split('\n\n')[0] } })
+    + accepted + accepted + text('Done') + turn_end);
+  await settled(seen);
+  assert.deepEqual(confirmed, [17]);
+  assert.equal(seen.exits, 1);
 });
 
 test('a chat line to an open Claude window without an inbox fails with the reason, instead of forking beside it', async t => {

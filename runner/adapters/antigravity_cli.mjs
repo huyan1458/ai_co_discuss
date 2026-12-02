@@ -669,6 +669,7 @@ const events = {
     const path = parameters.Path ?? parameters.AbsolutePath ?? parameters.TargetFile;
     return typeof path === 'string' && path ? [path] : [];
   },
+  timed_detail: true,
   detail: agy_detail,
 };
 
@@ -686,10 +687,17 @@ function agy_detail(event) {
   const parameters = step.tool_info?.parameters || {};
   const subject = parameters.CommandLine ?? parameters.Path ?? parameters.AbsolutePath ?? parameters.TargetFile ?? Object.values(parameters).find(value => typeof value === 'string');
   const finished = ['DONE', 'ERROR'].includes(step.state);
+  const chunks = parameters.ReplacementChunks ?? [parameters];
+  const diff = Array.isArray(chunks) && EDIT_TOOLS.test(step.tool_name || '') ? chunks.flatMap(chunk =>
+    [[chunk?.TargetContent, '-'], [chunk?.ReplacementContent ?? chunk?.CodeContent, '+']]
+      .flatMap(([text, prefix]) => typeof text === 'string' && text ? text.split(/\r?\n/).map(line => prefix + line) : [])
+  ).join('\n') : '';
+  const output = step.tool_info?.error?.message ?? step.tool_info?.output;
   return [{ id, kind: step.tool_name === 'run_command' ? 'command' : EDIT_TOOLS.test(step.tool_name || '') ? 'edit' : 'tool',
-    title: step.tool_name === 'run_command' ? String(subject ?? '') : `${step.tool_name} ${subject ?? ''}`.trim(),
+    tool: step.tool_name,
+    title: String(subject ?? ''),
     state: step.state === 'ERROR' ? 'failed' : finished ? 'done' : 'running',
-    body: finished ? String(step.tool_info?.error?.message ?? step.tool_info?.output ?? '') : undefined }];
+    body: [EDIT_TOOLS.test(step.tool_name || '') && diff, finished && output].filter(Boolean).join('\n') || undefined }];
 }
 
 /** Where agy keeps one conversation database, or '' when this machine has none by that ID. */
@@ -1078,6 +1086,9 @@ const AGY_SIGNED_OUT = /\bUNAUTHENTICATED\b|\bauthentication (?:failed|required|
 const AGY_SIGN_IN_PROMPT = /\bAuthentication required\b/;
 const AGY_SIGN_IN_STOPPED = 'Antigravity CLI ERROR：authentication required (sign-in prompt in a headless run, not waited for)';
 const AGY_SIGN_IN_TIMED_OUT = /\bauthentication (?:required \(sign-in prompt|(?:failed or )?timed out\b)/i;
+// Google rejects the request's exit IP ("FAILED_PRECONDITION (code 400): User location is not supported for the API use.",
+// agy 1.5.21, rooms c564654b3fb2 / 329f56a7c3a3 / 5bb673233737): checking the local proxy helps, checking the session cannot.
+const AGY_LOCATION_UNSUPPORTED = /\bUser location is not supported\b/i;
 
 /** Stop agy as soon as it asks to sign in; see AGY_SIGN_IN_PROMPT. */
 function abandon_sign_in(state, text) {
@@ -1100,6 +1111,7 @@ function agy_error_line(state, line) {
 export function agy_failure_class(reason, now = new Date()) {
   if (AGY_SIGN_IN_TIMED_OUT.test(String(reason))) return { failure_class: 'auth', restartable: true };
   if (AGY_SIGNED_OUT.test(String(reason))) return { failure_class: 'auth' };
+  if (AGY_LOCATION_UNSUPPORTED.test(String(reason))) return { failure_class: 'region_blocked' };
   if (!/\bquota reached\b/i.test(String(reason))) return {};
   const match = /\bResets in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?/i.exec(reason);
   const seconds = match ? (Number(match[1] || 0) * 3600) + (Number(match[2] || 0) * 60) + Number(match[3] || 0) : 0;

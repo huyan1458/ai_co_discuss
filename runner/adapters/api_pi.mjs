@@ -10,6 +10,7 @@
  * - `steer` reaches the model after the current tool batch; once the answer is saved the queue is cleared.
  * - `abort` stops a request in flight, but one sent between two requests can be missed: a stop also ends the process.
  */
+import { soffice_env } from '../soffice.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -206,7 +207,10 @@ function pi_detail(event) {
   }
   const id = `tool-${event.toolCallId}`;
   const kind = WRITE_TOOLS.includes(event.toolName) ? 'edit' : 'tool';
-  if (event.type === 'tool_execution_start') return [{ id, kind, title: `${event.toolName} ${JSON.stringify(event.args ?? {})}`, state: 'running' }];
+  if (event.type === 'tool_execution_start') {
+    const path = event.args?.file_path ?? (kind === 'edit' ? event.args?.path : undefined);
+    return [{ id, kind, tool: event.toolName, title: typeof path === 'string' ? path : JSON.stringify(event.args ?? {}), state: 'running' }];
+  }
   if (event.type === 'tool_execution_end') return [{ id, kind, state: event.isError ? 'failed' : 'done', body: result_text(event.result) }];
   if (event.type === 'auto_retry_start') return [{ kind: 'error', body: `模型请求失败，自动重试（第 ${event.attempt}/${event.maxAttempts} 次）：${event.errorMessage || ''}` }];
   return [];
@@ -267,13 +271,16 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
   for (const path of Object.values(dirs)) mkdirSync(path, { recursive: true });
   // A session created by the retired run mode may lack the shell, so it cannot run codiscuss.
   const found = session_file(dirs.sessions, binding.session_id);
-  const existing = found && session_fits(found) ? found : '';
+  // External sessions deliberately omit the shell. Their restricted tools are reset on every resume.
+  const external = Boolean(task.api_context?.external_access);
+  const existing = found && (external || session_fits(found)) ? found : '';
   const session_id = existing ? binding.session_id : randomUUID();
   if (binding.session_id && !existing) task.on_binding?.('');
   // The member loses what that session held, so its card says why rather than leaving it to look forgetful.
   if (found && !existing) task.on_note?.(room_text('旧会话与当前运行方式不兼容，已改用新会话'));
   const resources = [...skill_directories.flatMap(path => ['--skill', path]), ...(system_file ? ['--append-system-prompt', system_file] : [])];
   const args = [cli, '--mode', 'rpc', ...resources, '--no-themes', '--no-approve', '-e', EXTENSION, '--session-dir', dirs.sessions,
+    ...(external ? ['--no-builtin-tools', '--no-extensions', '--no-skills', '--no-context-files', '--no-prompt-templates'] : []),
     ...(existing ? ['--session', existing] : ['--session-id', session_id]),
     '--provider', PI_PROVIDER, '--model', profile.model, ...(pi_thinking(profile) ? ['--thinking', pi_thinking(profile)] : [])];
   // Pi tells the model its working directory, so it is the project root our file tools resolve relative paths against;
@@ -282,7 +289,7 @@ export function pi_delivery({ cli, profile, key, binding, task, context_file, sy
   const offset = task.on_recovery ? turn_log_offset(log_path) : 0;
   let child;
   try { child = tree_killable(spawn_process(process.execPath, args, { cwd: project_root || dirs.agent, windowsHide: true, shell: false,
-    stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PI_CODING_AGENT_DIR: dirs.agent, PI_SKIP_VERSION_CHECK: '1',
+    stdio: ['pipe', 'pipe', 'pipe'], env: { ...soffice_env(process.env), PI_CODING_AGENT_DIR: dirs.agent, PI_SKIP_VERSION_CHECK: '1',
       PI_TELEMETRY: '0', PI_OFFLINE: '1', CODISCUSS_PI_CONTEXT: context_file, CODISCUSS_PI_KEY: key,
       // The room credential, as a CLI member gets it: its codiscuss commands take it from here.
       ...(task.access_path ? { DISCUSS_ACCESS_FILE: task.access_path } : {}) } })); }

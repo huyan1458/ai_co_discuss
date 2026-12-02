@@ -17,6 +17,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from backend import free_room
+from backend.object_storage import StorageUnavailable
 from backend.server import DiscussionServer, archive_expired_rooms, init_database
 
 
@@ -724,8 +725,214 @@ class SingleMemberTests(FreeRoomTests):
         self.assertEqual(shown[1]["interjection"], "failed", "the execution ended before the runner passed it on")
         self.assertEqual(shown[0]["reply"], "你好，我在。")
         self.assertEqual(self.request(chat_url, token=self.member)[0], 403)
+        steered = say("补充背景", "private-steer")[1]
+        report_url = f"{self.path}/chats/{steered['id']}"
+        self.assertFalse(self.request(report_url, {"action": "steered"}, self.owner)[1]["confirmed"])
+        self.assertEqual(self.request(report_url, {"action": "confirmed"}, self.member)[0], 403)
+        room_id = self.path.rsplit("/", 1)[-1]
+        revision = lambda: self.request(f"/api/revisions?rooms={room_id}")[1]["rooms"][room_id]
+        before = revision()
+        self.assertTrue(self.request(report_url, {"action": "confirmed"}, self.owner)[1]["confirmed"])
+        confirmed = revision()
+        self.assertGreater(confirmed, before)
+        self.assertTrue(self.request(report_url, {"action": "confirmed"}, self.owner)[1]["confirmed"])
+        self.assertEqual(revision(), confirmed, "duplicate receipts do not invalidate the room again")
         stopped = say("算了", "c-3")[1]
         self.assertEqual(self.request(f"{self.path}/chats/{stopped['id']}", {"action": "stop"}, self.owner)[1]["status"], "stopped")
+
+    def test_private_compaction_waits_instead_of_interjecting(self):
+        self.say("开始", to=["Claude"])
+        execution = self.reserve()[1]
+        self.request(f"{self.path}/executions/{execution['id']}",
+                     {"action": "delivery", "steer": True}, self.owner)
+        inbox = lambda: self.request(self.path + "/inbox", token=self.owner)[1]
+        member = inbox()["members"][0]
+        status, chat = self.request(f"{self.path}/members/{member['id']}/chat",
+                                    {"text": "compact", "kind": "compact", "submission_id": "compact"}, self.owner)
+        self.assertEqual((status, chat["kind"], chat["status"], chat["execution_id"]), (200, "compact", "pending", None))
+        self.assertEqual(inbox()["members"][0]["chats"][0]["kind"], "compact")
+        self.assertEqual(inbox()["executions"][0]["interjections"], [])
+        self.assertEqual(self.request(f"{self.path}/chats/{chat['id']}", {"action": "stop"}, self.owner)[0], 200)
+        self.assertEqual(inbox()["members"][0]["chats"], [])
+
+    def departure_private_attachments(self, action):
+        member = self.request(f"{self.path}/inbox", token=self.owner)[1]["members"][0]
+        member_url = f"{self.path}/members/{member['id']}"
+        files = f"{self.path}/attachments"
+        chats = []
+        for name in ("running", "queued"):
+            upload = Request(f"{self.base}{files}?file_name={name}.txt&actor={quote('用户')}&submission_id=departure-{name}&private_scope=1",
+                             headers={"X-Discussion-Token": self.owner, "Content-Type": "application/octet-stream"}, data=b"abc")
+            with urlopen(upload, timeout=10) as response:
+                file = json.load(response)["attachment"]
+            status, chat = self.request(member_url + "/chat", {"text": "", "submission_id": name, "attachment_ids": [file["id"]]}, self.owner)
+            self.assertEqual(status, 200, chat)
+            chats.append(chat)
+        running_url = f"{self.path}/chats/{chats[0]['id']}"
+        self.assertEqual(self.request(running_url, {"action": "start"}, self.owner)[0], 200)
+        self.assertEqual(self.request(running_url + "/approval", {"action": "request", "request_id": "decide", "tool": "Read",
+                                 "expires_at": int(time.time() * 1000) + 60000}, self.owner)[0], 200)
+        ids = [chat["attachments"][0]["id"] for chat in chats]
+        self.assertEqual(self.request(files + "/usage", token=self.owner)[1]["bytes"], 0)
+        self.assertEqual(self.request(files + "/clear", {"ids": ids}, self.owner)[0], 404)
+        status, result = self.request(member_url, {"action": action}, self.owner)
+        self.assertEqual(status, 200, result)
+        self.assertEqual(self.request(f"{self.path}/inbox", token=self.owner)[1]["members"], [])
+        self.assertEqual(self.request(running_url, {"action": "reply", "text": "too late"}, self.owner)[0], 409)
+        self.assertEqual(self.request(f"{self.path}/chats/{chats[1]['id']}", {"action": "start"}, self.owner)[0], 409)
+        if action == "away":
+            self.assertEqual(self.request(member_url, {"action": "active", "token": uuid.uuid4().hex}, self.owner)[0], 200)
+            self.assertEqual(self.request(f"{self.path}/inbox", token=self.owner)[1]["members"][0]["chats"], [])
+            history = self.request(member_url + "/chat", token=self.owner)[1]
+            self.assertEqual([item["status"] for item in history["chats"]], ["stopped", "stopped"])
+            self.assertEqual(history["approvals"][0]["status"], "closed")
+        self.assertEqual(self.request(files + "/usage", token=self.member)[0], 403)
+        usage = self.request(files + "/usage", token=self.owner)[1]
+        self.assertEqual({file["id"] for file in usage["attachments"]}, set(ids))
+        self.assertEqual(usage["bytes"], 6)
+        self.assertEqual(self.request(files + "/clear", {"ids": ids}, self.owner)[1]["freed_bytes"], 6)
+        self.assertEqual(self.request(files + "/usage", token=self.owner)[1]["bytes"], 0)
+        self.assertEqual(self.request(self.path)[1]["attachment_bytes"], 0)
+        self.assertEqual(self.request(files + "/clear", {"ids": ids}, self.owner)[1]["cleared"], [])
+        for identifier in ids:
+            self.assertFalse(Path(str(self.database) + ".attachments", identifier).exists())
+
+    def test_away_stops_private_chats_and_return_does_not_deliver_them(self):
+        self.departure_private_attachments("away")
+
+    def test_remove_stops_private_chats_and_their_attachments_can_be_cleared(self):
+        self.departure_private_attachments("remove")
+
+    @mock.patch("backend.server.configured_storage")
+    def test_stopped_private_object_keeps_quota_until_clear_confirms_deletion(self, configured):
+        root = f"{self.path}/attachments"
+        client = configured.return_value
+        size = 91 * 1024 * 1024
+        client.upload.return_value = {"url": "https://cos.example/upload", "fields": {}}
+        client.file_size.return_value = size
+        status, reserved = self.request(root + "/object", {"file_name": "private.pdf", "private_scope": True,
+                                        "size": size, "submission_id": "publicly-invisible", "content_type": "application/pdf"}, self.owner)
+        self.assertEqual(status, 200, reserved)
+        identifier = reserved["attachment"]["id"]
+        self.assertEqual(self.request(f"{root}/{identifier}/complete", {}, self.owner)[0], 200)
+        member = self.request(f"{self.path}/inbox", token=self.owner)[1]["members"][0]
+        status, chat = self.request(f"{self.path}/members/{member['id']}/chat",
+                                    {"text": "", "submission_id": "line", "attachment_ids": [identifier]}, self.owner)
+        self.assertEqual(status, 200, chat)
+        self.assertEqual(self.request(f"{self.path}/chats/{chat['id']}", {"action": "stop"}, self.owner)[0], 200)
+        clear = f"{root}/clear"
+        self.assertEqual(self.request(root + "/usage", token=self.owner)[1]["bytes"], size)
+        client.delete.side_effect = StorageUnavailable()
+        self.assertEqual(self.request(clear, {"ids": [identifier]}, self.owner)[1]["freed_bytes"], 0)
+        self.assertEqual(self.request("/api/attachment-limit")[1]["object_storage_used_bytes"], size)
+        client.delete.side_effect = None
+        self.assertEqual(self.request(clear, {"ids": [identifier]}, self.owner)[1]["freed_bytes"], size)
+        self.assertEqual(self.request("/api/attachment-limit")[1]["object_storage_used_bytes"], 0)
+        events = self.request(self.path + "/events", token=self.owner)[1]["events"]
+        self.assertFalse(any(identifier in json.dumps(event) and event["data"].get("path") == "/attachments/clear" for event in events))
+
+    def test_private_attachment_is_owner_only_and_waits_instead_of_interjecting(self):
+        files = f"{self.path}/attachments"
+        receipt = "private-upload"
+        data = b"Private notes"
+        upload = Request(f"{self.base}{files}?file_name=private.txt&actor=%E7%94%A8%E6%88%B7&submission_id={receipt}&private_scope=1",
+                         headers={"X-Discussion-Token": self.owner, "Content-Type": "application/octet-stream"}, data=data)
+        with urlopen(upload, timeout=10) as response:
+            attachment = json.load(response)["attachment"]
+        identifier = attachment["id"]
+        self.assertEqual(self.request(f"{files}/{identifier}", token=self.member)[0], 403)
+        self.assertEqual(self.request(f"{files}/{identifier}")[0], 403)
+        with self.assertRaises(HTTPError) as failure:
+            urlopen(Request(self.base + attachment["url"], headers={"X-Discussion-Token": self.member}), timeout=10)
+        with failure.exception as response:
+            self.assertEqual(response.code, 403)
+        self.assertEqual(self.request(f"{files}?submission_id={receipt}", token=self.owner)[1]["total"], 0)
+        self.assertEqual(self.request(f"{files}?submission_id={receipt}&private_scope=1", token=self.member)[0], 403)
+        self.assertEqual(self.request(f"{files}?submission_id={receipt}&private_scope=1", token=self.owner)[1]["total"], 1)
+        status, rejected = self.say("should not publish", attachment_ids=[identifier])
+        self.assertEqual(status, 400, rejected)
+        self.assertIn("私聊附件不能用于公开消息", rejected["error"])
+
+        self.say("busy", to=["Claude"])
+        execution = self.reserve()[1]
+        self.request(f"{self.path}/executions/{execution['id']}", {"action": "delivery", "steer": True}, self.owner)
+        member_id = self.request(self.path)[1]["free"]["members"][0]["id"]
+        url = f"{self.path}/members/{member_id}/chat"
+        payload = {"text": "", "submission_id": "private-with-file", "attachment_ids": [identifier]}
+        status, chat = self.request(url, payload, self.owner)
+        self.assertEqual((status, chat["status"], chat["execution_id"]), (200, "pending", None))
+        self.assertEqual(self.request(url, payload, self.owner)[1]["id"], chat["id"])
+        self.assertEqual(self.request(f"{self.path}/inbox", token=self.owner)[1]["executions"][0]["interjections"], [])
+        progress = f"{self.path}/chats/{chat['id']}"
+        self.assertEqual(self.request(progress, {"action": "start"}, self.owner)[0], 409)
+        self.assertEqual(self.request(progress, {"action": "steered"}, self.owner)[0], 409)
+        self.assertEqual(self.answer(execution["id"])[0], 201)
+        files_in_inbox = self.request(f"{self.path}/inbox", token=self.owner)[1]["members"][0]["chats"][0]["attachments"]
+        self.assertEqual([file["id"] for file in files_in_inbox], [identifier])
+        self.assertEqual(self.request(progress, {"action": "start"}, self.owner)[1]["status"], "running")
+        self.assertEqual(self.request(f"{files}/{identifier}/discard", {}, self.owner)[0], 409)
+        self.assertEqual(self.request(files, token=self.owner)[1]["total"], 0)
+        with urlopen(Request(self.base + attachment["url"], headers={"X-Discussion-Token": self.owner}), timeout=10) as response:
+            self.assertEqual(response.read(), data)
+
+    def test_private_chat_approval_binds_owner_decision_to_original_request(self):
+        member_id = self.request(f"{self.path}/inbox", token=self.owner)[1]["members"][0]["id"]
+        chat_url = f"{self.path}/members/{member_id}/chat"
+        chat = self.request(chat_url, {"text": "read a file", "submission_id": "approval-test"}, self.owner)[1]
+        chat_path = f"{self.path}/chats/{chat['id']}"
+        url = f"{chat_path}/approval"
+        self.assertEqual(self.request(chat_path, {"action": "start"}, self.owner)[0], 200)
+        expires_at = int(time.time() * 1000) + 120000
+        pending = {"action": "request", "request_id": "tool-1", "tool": "Read", "command": "read example", "expires_at": expires_at}
+        allow = {"action": "decide", "request_id": "tool-1", "decision": "allow"}
+        self.assertEqual(self.request(url, pending, self.owner)[0], 200)
+        self.assertEqual(self.request(url, allow, self.member)[0], 403)
+        delegated = Request(self.base + url, data=json.dumps(allow).encode(), headers={
+            "Content-Type": "application/json", "X-Discussion-Token": self.owner, "X-Acting-Member-Token": self.member})
+        with self.assertRaises(HTTPError) as rejected:
+            urlopen(delegated, timeout=10)
+        self.assertEqual(rejected.exception.code, 403)
+        rejected.exception.close()
+        self.assertEqual(self.request(chat_url, token=self.member)[0], 403)
+        self.assertEqual(self.request(url, {**allow, "command": "replacement"}, self.owner)[0], 400)
+        self.assertEqual(self.request(url, {**allow, "request_id": "unrelated"}, self.owner)[0], 409)
+        self.assertEqual(self.request(url, allow, self.owner)[0], 200)
+        self.assertEqual(self.request(url, allow, self.owner)[0], 409)
+        events = self.request(f"{self.path}/events", token=self.owner)[1]["events"]
+        self.assertEqual([event["data"] for event in events if event["kind"] == "private_chat.approval_decided"],
+                         [{"chat_id": chat["id"], "request_id": "tool-1", "decision": "allow"}])
+        decisions = self.request(f"{self.path}/inbox", token=self.owner)[1]["chat_approval_decisions"]
+        self.assertEqual(decisions, [{"chat_id": chat["id"], "request_id": "tool-1", "decision": "allow", "expires_at": expires_at}])
+        self.assertEqual(self.request(url, {"action": "resolve", "request_id": "tool-1", "status": "allowed"}, self.owner)[0], 200)
+        card = self.request(chat_url, token=self.owner)[1]["approvals"][0]
+        self.assertEqual((card["command"], card["status"]), ("read example", "allowed"))
+        self.assertEqual(self.request(url, {**pending, "request_id": "expired"}, self.owner)[0], 200)
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE private_chat_approvals SET expires_at=0 WHERE request_id='expired'")
+        self.assertEqual(self.request(url, {**allow, "request_id": "expired"}, self.owner)[0], 409)
+        self.assertEqual(self.request(chat_url, token=self.owner)[1]["approvals"][-1]["status"], "expired")
+
+    def test_private_chat_approval_records_timeout_and_process_exit_after_allow(self):
+        member_id = self.request(f"{self.path}/inbox", token=self.owner)[1]["members"][0]["id"]
+        chat_url = f"{self.path}/members/{member_id}/chat"
+        chat = self.request(chat_url, {"text": "read a file", "submission_id": "approval-end"}, self.owner)[1]
+        chat_path = f"{self.path}/chats/{chat['id']}"
+        self.assertEqual(self.request(chat_path, {"action": "start"}, self.owner)[0], 200)
+        url = f"{chat_path}/approval"
+        for request_id in ("expired", "closed"):
+            pending = {"action": "request", "request_id": request_id, "tool": "Read", "expires_at": int(time.time() * 1000) + 120000}
+            self.assertEqual(self.request(url, pending, self.owner)[0], 200)
+            self.assertEqual(self.request(url, {"action": "decide", "request_id": request_id, "decision": "allow"}, self.owner)[0], 200)
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE private_chat_approvals SET expires_at=0 WHERE request_id='expired'")
+        expired = {"action": "resolve", "request_id": "expired", "status": "expired"}
+        for _ in range(2):
+            self.assertEqual(self.request(url, expired, self.owner)[0], 200)
+        self.assertEqual(self.request(chat_path, {"action": "fail", "reason": "process stopped"}, self.owner)[0], 200)
+        events = self.request(f"{self.path}/events", token=self.owner)[1]["events"]
+        self.assertEqual([event["data"] for event in events if event["kind"] == "private_chat.approval_ended"],
+                         [{"chat_id": chat["id"], "request_id": status, "decision": "allow", "status": status}
+                          for status in ("expired", "closed")])
 
     def test_review_capability_owner_revision_and_invalidation(self):
         """Only owner attestations expose candidates; leaving and returning cannot resurrect old authority."""
@@ -1192,8 +1399,9 @@ class SingleMemberTests(FreeRoomTests):
         # Force reverse ID order if needed so preserving attachment_ids order is actually exercised.
         ordered = [max(first, second), min(first, second)]
         expected_sizes = {first: 4, second: 8}
-        status, queued = self.say("[图片 #1] [图片 #2]", queue=True, attachment_ids=ordered)
+        status, queued = self.say("[图片 #272] [图片 #273]", queue=True, attachment_ids=ordered, attachment_start=272)
         self.assertEqual(status, 201, queued)
+        self.assertEqual(queued["queue"]["items"][0]["attachment_start"], 272)
         attachments = queued["queue"]["items"][0]["attachments"]
         self.assertEqual([item["id"] for item in attachments], ordered)
         for item in attachments:
@@ -1665,6 +1873,64 @@ class MultiMemberTests(FreeRoomTests):
         self.assertEqual([(item["member"], item["status"]) for item in asks], [("Antigravity", "completed")])
         next_execution = self.reserve_for("Antigravity")[1]
         self.assertEqual([request["purpose"] for request in next_execution["requests"]], ["discuss"])
+
+    def test_detach_discussion_counts_as_spoken_and_opens_next_turn(self):
+        self.request(f"{self.path}/members", {"name": "Antigravity", "token": uuid.uuid4().hex}, self.owner)
+        self.start_session()
+        status, plan = self.arrange_session([{"expert": "Claude", "question": "先发言"},
+                                             {"expert": "Antigravity", "question": "再发言"}])
+        self.assertEqual(status, 201, plan)
+        execution = self.reserve_for("Claude")[1]
+        endpoint = f"{self.path}/executions/{execution['id']}"
+        status, detached = self.request(endpoint, {"action": "detach"}, self.owner)
+        self.assertEqual(status, 200, detached)
+        self.assertEqual(detached["status"], execution["status"])
+        self.assertNotIn("Claude", self.session_roster()["waiting"])
+        self.assertEqual(self.request(self.path)[1]["limits"]["answered"], 1)
+        turns = self.request(f"{self.path}/turns")[1]["turns"]
+        self.assertEqual([(item["expert"], item["status"]) for item in turns if item["purpose"] == "discuss"],
+                         [("Claude", "answered"), ("Antigravity", "open")])
+        self.assertEqual(self.reserve_for("Antigravity")[0], 200)
+        discussion = f"{self.path}/discussion"
+        current = self.request(discussion)[1]
+        status, ended = self.request(discussion, {"action": "end", "revision": current["revision"]}, self.owner)
+        self.assertEqual(status, 200, ended)
+        status, result = self.answer(execution["id"], text="收束后补充")
+        self.assertEqual(status, 201, result)
+        self.assertEqual(result["message"]["execution_id"], execution["id"])
+        self.assertTrue(result["message"]["background_supplement"])
+
+    def test_detach_discussion_late_answer_does_not_advance_the_round_again(self):
+        token = uuid.uuid4().hex
+        self.request(f"{self.path}/members", {"name": "Antigravity", "token": token}, self.owner)
+        self.start_session()
+        status, plan = self.arrange_session([{"expert": "Claude", "question": "先发言"},
+                                             {"expert": "Antigravity", "question": "再发言"}])
+        self.assertEqual(status, 201, plan)
+        first = self.reserve_for("Claude")[1]
+        self.assertEqual(self.request(f"{self.path}/executions/{first['id']}", {"action": "detach"}, self.owner)[0], 200)
+        active = self.request(f"{self.path}/turns")[1]["turns"]
+        before = self.request(self.path)[1]["limits"]
+        self.assertEqual(before["answered"], 1)
+        self.assertEqual(self.answer(first["id"])[0], 201)
+        self.assertEqual(self.request(f"{self.path}/turns")[1]["turns"], active)
+        self.assertEqual(self.request(self.path)[1]["limits"]["answered"], before["answered"])
+        second = self.reserve_for("Antigravity")[1]
+        self.assertEqual(self.answer(second["id"], token=token, author="Antigravity")[0], 201)
+        after = self.request(self.path)[1]["limits"]
+        self.assertEqual((after["answered"], after["completed_rounds"]), (2, 1))
+
+    def test_detach_rejects_host_discussion_planning(self):
+        self.start_session()
+        opened = self.reserve_for("Codex")[1]
+        self.assertEqual([item["purpose"] for item in opened["requests"]], ["discuss_host"])
+        endpoint = f"{self.path}/executions/{opened['id']}"
+        status, result = self.request(endpoint, {"action": "detach"}, self.owner)
+        self.assertEqual(status, 409, result)
+        self.assertIn("主持人正在安排讨论", result["error"])
+        current = self.request(endpoint, token=self.owner)[1]
+        self.assertEqual(current["requests"][0]["status"], "delivering")
+        self.assertFalse(current["background_supplement"])
 
     def test_failed_session_request_returns_to_host_without_ending_session(self):
         """A failed speaker request is handed to the host while the session remains active."""
@@ -2342,7 +2608,8 @@ class MultiMemberTests(FreeRoomTests):
 
     def test_compaction_and_policy_failures_are_visible_without_quota_holds(self):
         """The room exposes actionable classes, not a reset timer or an automatic retry."""
-        for kind, advice in (("compaction_failed", "缩短输入或拆分任务"), ("policy_blocked", "不要原样重试")):
+        for kind, advice in (("compaction_failed", "缩短输入或拆分任务"), ("policy_blocked", "不要原样重试"),
+                             ("region_blocked", "当前网络出口地区不被支持，请检查代理")):
             with self.subTest(kind=kind):
                 self.say("请 Claude 处理", to=["Claude"])
                 execution = self.reserve_for("Claude")[1]
@@ -2848,6 +3115,105 @@ class HostTests(HostRoomTests):
         self.assertEqual(status, 201, saved)
         return saved["message"]["id"]
 
+    def test_private_dispatch_reason_survives_retry_review_and_management_backup(self):
+        self.say("安排工作")
+        host = self.reserve_for("Claude")[1]["id"]
+        reason = "曾按相同标准验收过这组文件"
+        body = "请验收文件。\n分工理由：这行是用户要求保留的原文"
+        fields = {"to": ["Codex"], "dispatch_reason": reason, "submission_id": "private-reason-01"}
+        status, result = self.answer(host, body, **fields)
+        self.assertEqual(status, 201, result)
+        message_id = result["message"]["id"]
+        self.assertEqual(self.answer(host, body, **fields)[0], 200)
+        self.assertEqual(self.answer(host, body, **{**fields, "dispatch_reason": "不同依据"})[0], 409)
+        for route in (f"/messages/{message_id}", "/messages?after=0&withdrawn=include&cards=1", "/timeline", "/events"):
+            ordinary = self.request(self.path + route, token=self.owner)[1]
+            self.assertNotIn(reason, json.dumps(ordinary, ensure_ascii=False))
+        shown = self.request(f"{self.path}/messages/{message_id}", token=self.codex)[1]
+        self.assertEqual(shown["text"], body)
+        self.assertNotIn("dispatch_reason", shown)
+        self.assertNotIn("message_dispatch_reasons", self.request(f"{self.path}/backup", token=self.codex)[1]["tables"])
+        self.server.local_site = True
+        self.assertEqual(self.request(f"/api/dispatches?room={self.room['id']}")[1]["records"][0]["reason"], reason)
+        rating = f"{self.path}/dispatch-feedback/{message_id}"
+        self.assertEqual(self.request(rating, {"rating": "bad"}, self.owner)[0], 200)
+        self.assertEqual(self.request(rating, token=self.owner)[1]["reason"], reason)
+        backup = self.request(f"{self.path}/backup", token=self.owner)[1]
+        self.assertEqual(backup["tables"]["message_dispatch_reasons"], [{"message_id": message_id, "reason": reason}])
+        backup["tables"]["rooms"][0]["id"] = "reasoncopy"
+        self.assertEqual(self.request("/api/rooms/import", backup, uuid.uuid4().hex)[0], 201)
+        imported, = self.request("/api/dispatches?room=reasoncopy")[1]["records"]
+        self.assertNotEqual(imported["message_id"], message_id)
+        self.assertEqual(imported["reason"], reason)
+
+    def test_dispatch_reason_on_a_zero_chain_matches_the_work_actually_sent(self):
+        """A legacy request may lack its chain. An unbound batch cannot send, but a detached request can."""
+        self.say("安排复核")
+        host = self.reserve_for("Claude")[1]["id"]
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE member_requests SET chain_id=0 WHERE execution_id=?", (host,))
+        fields = {"dispatch_reason": "熟悉基线", "submission_id": "zero-chain-reason"}
+        for _ in range(2):
+            self.assertEqual(self.answer(host, to=["Codex"], **fields)[0], 400)
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertIsNone(connection.execute("SELECT id FROM messages WHERE submission_id=?", (fields["submission_id"],)).fetchone())
+        status, sent = self.answer(host, detach=["Codex"], **fields)
+        self.assertEqual(status, 201, sent)
+        self.assertTrue(sent["message"]["host_dispatch"])
+        self.assertEqual(self.answer(host, detach=["Codex"], **fields)[0], 200)
+        rows = self.request(f"{self.path}/backup", token=self.owner)[1]["tables"]["message_dispatch_reasons"]
+        self.assertEqual(rows, [{"message_id": sent["message"]["id"], "reason": "熟悉基线"}])
+
+    def test_dispatch_reason_uses_the_summary_character_limit(self):
+        dispatch = {"proactive": True, "to": ["Codex"], "submission_id": "reason-length-check"}
+        limit = "🧪" * 1000
+        for text, extra in (("请复核", {"dispatch_reason": limit + "字"}), ("请复核\n分工理由：" + limit + "字", {})):
+            status, result = self.answer(None, text, **dispatch, **extra)
+            self.assertEqual(status, 400, result)
+        status, result = self.answer(None, "请复核\n分工理由：  " + limit, **dispatch)
+        self.assertEqual(status, 201, result)
+        self.assertEqual(self.answer(None, "请复核", **dispatch, dispatch_reason=limit)[0], 200)
+        rows = self.request(f"{self.path}/backup", token=self.owner)[1]["tables"]["message_dispatch_reasons"]
+        self.assertEqual(rows, [{"message_id": result["message"]["id"], "reason": limit}])
+
+    def test_legacy_dispatch_reason_moves_only_from_a_final_prose_line(self):
+        reason = "分工理由：了解基线"
+        dispatch = {"proactive": True, "to": ["Codex"], "submission_id": "legacy-reason-01"}
+        original = "请复核。\r\n\r\n" + reason + "\r\n\r\n"
+        status, result = self.answer(None, original, **dispatch)
+        self.assertEqual(status, 201, result)
+        message_id = result["message"]["id"]
+        self.assertEqual(result["message"]["text"], "请复核。")
+        self.assertEqual(self.answer(None, original, **dispatch)[0], 200)
+        events = self.request(f"{self.path}/events", token=self.owner)[1]
+        self.assertNotIn(reason, json.dumps(events, ensure_ascii=False))
+        self.server.local_site = True
+        records = f"/api/dispatches?room={self.room['id']}"
+        self.assertEqual(self.request(records)[1]["records"][0]["reason"], "了解基线")
+        for body in ("请复核。\n" + reason + "\n继续说明。", "> 引用\n" + reason, "> " + reason,
+                     "示例\n    " + reason, "示例\n```text\n" + reason, "示例\n~~~\n~~~ 非结束行\n" + reason,
+                     "示例\n<blockquote>原文\n" + reason, "<pre><code>示例\n" + reason):
+            with self.subTest(body=body):
+                status, result = self.answer(None, body, proactive=True, to=["Codex"])
+                self.assertEqual(status, 201, result)
+                self.assertEqual(result["message"]["text"], body)
+                self.assertEqual(self.request(f"{records}&after={result['message']['id'] - 1}")[1]["records"][0]["reason"], "")
+        explanation = "当时的依据如下。\n" + reason
+        self.assertEqual(self.answer(None, explanation, proactive=True)[1]["message"]["text"], explanation)
+        self.assertEqual(self.say(explanation, no_wake=True)[1]["message"]["text"], explanation)
+        # A footer written by the previous version must also acknowledge the identical submission.
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE message_dispatch_reasons SET reason=? WHERE message_id=?", (reason, message_id))
+        self.assertEqual(self.answer(None, original, **dispatch)[0], 200)
+        self.assertEqual(self.answer(None, original.replace("了解基线", "换了理由"), **dispatch)[0], 409)
+        # An existing database has no private row. Reading it must not migrate or rewrite the old message.
+        old = "旧派活\n" + reason + "\n还有说明。"
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("DELETE FROM message_dispatch_reasons WHERE message_id=?", (message_id,))
+            connection.execute("UPDATE messages SET text=? WHERE id=?", (old, message_id))
+        self.assertEqual(self.request(records)[1]["records"][0]["reason"], reason)
+        self.assertEqual(self.request(f"{self.path}/messages/{message_id}")[1]["text"], old)
+
     def test_dispatch_records_keep_host_version_retry_history_and_withdrawal(self):
         """Review the same dispatch before and after the member is retried and stopped."""
         first = self.say("安排工作")[1]["message"]["id"]
@@ -2869,7 +3235,7 @@ class HostTests(HostRoomTests):
         status, page = self.request(f"/api/dispatches?room={self.room['id']}&after={first}")
         self.assertEqual(status, 200, page)
         record, = page["records"]
-        self.assertEqual((record["message_id"], record["chain_id"], record["reason"]), (message_id, first, "分工理由：熟悉项目"))
+        self.assertEqual((record["message_id"], record["chain_id"], record["reason"]), (message_id, first, "熟悉项目"))
         self.assertEqual(record["host_version"], version)
         self.assertTrue(record["withdrawn"])
         self.assertEqual(record["invalidation_reasons"], ["host_withdraw", "failed"])
@@ -3245,9 +3611,9 @@ class HostTests(HostRoomTests):
         self.work("Claude")
         self.assertEqual(queued(), [], "an idle room posts the rest")
 
-    def test_side_questions_go_to_free_members_beside_a_relay_and_plain_messages_wait_for_the_idle_room(self):
+    def test_side_questions_go_to_free_members_beside_a_relay_and_plain_messages_join_its_handoff(self):
         """2026-11-20: @member is a side question that takes no turn: it goes as soon as that member is free, even while
-        others work; a member busy with one takes its relay turn after it; a plain message waits for the whole room."""
+        others work. The plain message waits through the relay and joins the hand-back after its last member."""
         queued = lambda: [(item["text"], item.get("waiting_for")) for item in self.request(self.path)[1]["free"]["queued_messages"]["items"]]
         def answer(name, execution):
             status, saved = self.request(f"{self.path}/messages", {"author": name, "text": f"{name} 答", "source": "cli",
@@ -3268,9 +3634,45 @@ class HostTests(HostRoomTests):
         answer("Codex", side_turn)
         self.work("Codex")
         self.work("Antigravity")
-        self.assertEqual(queued(), [("普通", None)], "the host still has the relay's hand-back")
-        self.work("Claude")
-        self.assertEqual(queued(), [], "an idle room posts the plain message")
+        self.assertEqual(queued(), [])
+        self.assertEqual([r["purpose"] for r in self.work("Claude")["requests"]], ["handoff", "route"])
+
+    def test_queued_owner_messages_join_the_next_handoff_once_while_the_chain_continues(self):
+        """A partial batch keeps the plain messages queued. Its hand-back claims both before dispatching more work."""
+        FreeRoomTests.say(self, "第一批")
+        self.work("Claude", to=["Codex", "Antigravity"])
+        queued_texts = ["补充尺寸", "修正颜色"]
+        submissions = [uuid.uuid4().hex for _ in queued_texts]
+        for text, submission in zip(queued_texts, submissions):
+            self.assertIn("queued", FreeRoomTests.say(self, text, queue=True, submission_id=submission)[1])
+        group = FreeRoomTests.say(self, "全体回答", queue=True, to=["Claude", "Codex", "Antigravity"], order="auto")[1]
+        self.work("Codex")
+        self.assertEqual([item["text"] for item in self.request(self.path)[1]["free"]["queued_messages"]["items"]],
+                         [*queued_texts, "全体回答"])
+        self.work("Antigravity")
+        host = self.work("Claude", to=["Codex"])
+        self.assertEqual([r["purpose"] for r in host["requests"]], ["handoff", "route", "route"])
+        for text, submission, route in zip(queued_texts, submissions, host["requests"][1:]):
+            status, retried = FreeRoomTests.say(self, text, queue=True, submission_id=submission)
+            self.assertEqual((status, retried["duplicate"], retried["message"]["id"]), (200, True, route["message_id"]))
+            self.assertEqual([mid for mid, body, _ in self.messages() if body == text], [route["message_id"]])
+        self.assertEqual([item["id"] for item in self.request(self.path)[1]["free"]["queued_messages"]["items"]], [group["queued"]])
+        self.work("Codex")
+        self.assertEqual([r["purpose"] for r in self.work("Claude")["requests"]], ["handoff"])
+
+    def test_owner_queue_joins_a_handoff_created_while_reserving_the_host(self):
+        """Expiry and reservation in one write must include the queued message in that execution."""
+        FreeRoomTests.say(self, "第一批")
+        self.work("Claude", to=["Codex"])
+        member_run = self.reserve_for("Codex")[1]
+        host_id = self.member_id("Claude")
+        self.assertIn("queued", FreeRoomTests.say(self, "等交回", queue=True)[1])
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE member_executions SET lease_until=unixepoch()-3600 WHERE id=?", (member_run["id"],))
+        status, execution = self.request(f"{self.path}/executions", {"member_id": host_id, "client_id": uuid.uuid4().hex}, self.owner)
+        self.assertEqual(status, 200, execution)
+        self.assertEqual([r["purpose"] for r in execution["requests"]], ["handoff", "route"])
+        self.assertIn("queued", FreeRoomTests.say(self, "主持人已接手", queue=True)[1])
 
     def test_a_side_question_naming_a_free_and_a_busy_member_goes_to_each_when_it_is_free(self):
         """The message is posted once: the free member answers now, the busy one's share waits in the queue for it."""
@@ -3639,7 +4041,7 @@ class HostTests(HostRoomTests):
         self.assertEqual(self.requests().count(("Claude", "notice", "pending")), 0, "the waiting hand-back reads it")
 
     def test_a_host_out_of_quota_tells_the_owner_instead_of_itself(self):
-        """COVERAGE 4: the host's own usage-limit failure is a message for the owner, not a reminder that wakes the host."""
+        """COVERAGE 4: quota stops without waking the host; region_blocked tells the owner and wakes the host at most once."""
         self.say("主持人看看")
         failing = self.reserve_for("Claude")[1]
         self.request(f"{self.path}/executions/{failing['id']}", {"action": "fail", "reason": "Claude 用量已达上限",
@@ -3648,6 +4050,22 @@ class HostTests(HostRoomTests):
         self.assertIn("额度已用尽", notice)
         self.assertIn("设为主持人", notice)
         self.assertNotIn(("Claude", "notice", "pending"), self.requests())
+
+        self.say("主持人再看看")
+        blocked = self.reserve_for("Claude")[1]
+        reason = "FAILED_PRECONDITION (code 400): User location is not supported for the API use."
+        self.request(f"{self.path}/executions/{blocked['id']}", {
+            "action": "fail", "reason": reason, "failure_class": "region_blocked"}, self.owner)
+        region_notice = self.messages()[-1][1]
+        self.assertIn("当前网络出口地区不被支持，请检查代理", region_notice)
+        self.assertNotIn("核对自己的会话", region_notice)
+        self.assertEqual(self.requests().count(("Claude", "notice", "pending")), 1)
+
+        wake_run = self.reserve_for("Claude")[1]
+        self.request(f"{self.path}/executions/{wake_run['id']}", {
+            "action": "fail", "reason": reason, "failure_class": "region_blocked"}, self.owner)
+        self.assertNotIn(("Claude", "notice", "pending"), self.requests())
+        self.assertEqual(self.messages()[-1][1], region_notice)
 
     def test_trace_follows_a_direct_member_failure_notice_to_the_host(self):
         """A failed direct request names the host notice without exposing the host's work to the failed member."""
@@ -3674,6 +4092,20 @@ class HostTests(HostRoomTests):
         self.request(f"{self.path}/executions/{again['id']}", {"action": "fail", "reason": "又断开"}, self.owner)
         self.assertIn("（又断开）", self.messages()[-1][1])
         self.assertIn(("Claude", "notice", "pending"), self.requests())
+
+    def test_queued_owner_message_joins_a_retry_notice_carried_by_an_existing_host_request(self):
+        FreeRoomTests.say(self, "开始")
+        self.work("Claude", to=["Codex"])
+        first = self.reserve_for("Codex")[1]
+        self.request(f"{self.path}/executions/{first['id']}", {"action": "fail", "reason": "断开"}, self.owner)
+        self.work("Claude")
+        self.assertEqual(self.request(f"{self.path}/executions/{first['id']}", {"action": "retry"}, self.owner)[0], 200)
+        named = self.say("单独问主持人", queue=True)[1]["message"]["id"]
+        self.assertIn("queued", FreeRoomTests.say(self, "重试期间的补充", queue=True)[1])
+        self.work("Codex")
+        host = self.work("Claude")
+        plain = next(mid for mid, text, _ in self.messages() if text == "重试期间的补充")
+        self.assertEqual([(r["purpose"], r["message_id"]) for r in host["requests"]], [("ask", named), ("route", plain)])
 
     def test_a_late_answer_completes_an_execution_the_runner_failed_unless_it_was_retried(self):
         """The runner's failure was a judgement; the member's answer arriving later still completes it, once."""
@@ -3967,6 +4399,75 @@ class HostTests(HostRoomTests):
         sequence = self.request(f"{self.path}/sequences/{checkpoint['sequence']['id']}", token=self.member)[1]
         self.assertEqual([(item["member"], item["step"], item["status"]) for item in sequence["answers"]],
                          [("Antigravity", 1, "completed"), ("Codex", 2, "completed"), ("Codex-2", 2, "completed")])
+
+    def test_detach_live_batch_excludes_it_from_handoff_and_keeps_late_answer(self):
+        FreeRoomTests.say(self, "两人分头处理")
+        self.work("Claude", to=["Codex", "Antigravity"])
+        execution = self.reserve_for("Codex")[1]
+        endpoint = f"{self.path}/executions/{execution['id']}"
+        self.assertEqual(self.request(endpoint, {"action": "detach"}, self.owner)[0], 200)
+        self.assertEqual(self.request(endpoint, {"action": "detach"}, self.owner)[0], 200)
+        self.assertNotIn(("Claude", "handoff", "pending"), self.requests())
+        self.work("Antigravity")
+        self.assertIn(("Claude", "handoff", "pending"), self.requests())
+        self.work("Claude")
+        status, result = self.answer(execution["id"], "后台结果", token=self.codex, author="Codex")
+        self.assertEqual(status, 201, result)
+        self.assertEqual(result["message"]["execution_id"], execution["id"])
+        self.assertTrue(result["message"]["background_supplement"])
+        self.assertEqual(self.requests().count(("Claude", "notice", "pending")), 1)
+        events = self.request(f"{self.path}/events", token=self.owner)[1]["events"]
+        operations = [event["data"] for event in events if event["kind"] == "execution.detached"]
+        self.assertEqual(len(operations), 1)
+        self.assertEqual(operations[0]["request_ids"], [execution["requests"][0]["id"]])
+
+    def test_detach_mixed_execution_marks_the_answer_and_records_every_request(self):
+        self.say("分派前台工作")
+        self.work("Claude", to=["Codex"])
+        self.say("另派后台工作")
+        self.work("Claude", detach=["Codex"])
+        execution = self.reserve_for("Codex")[1]
+        self.assertEqual(len(execution["requests"]), 2)
+        self.assertEqual(sum(item["batch_id"] == 0 for item in execution["requests"]), 1)
+        self.assertFalse(execution["background_supplement"])
+        endpoint = f"{self.path}/executions/{execution['id']}"
+        status, detached = self.request(endpoint, {"action": "detach"}, self.owner)
+        self.assertEqual(status, 200, detached)
+        self.assertTrue(detached["background_supplement"])
+        self.assertIn(("Claude", "handoff", "pending"), self.requests())
+        events = self.request(f"{self.path}/events", token=self.owner)[1]["events"]
+        operation = next(item["data"] for item in events if item["kind"] == "execution.detached")
+        self.assertEqual(operation["request_ids"], [item["id"] for item in execution["requests"]])
+        self.assertEqual(operation["batch_ids"], [item["batch_id"] for item in execution["requests"] if item["batch_id"]])
+        status, result = self.answer(execution["id"], "后台结果", token=self.codex, author="Codex")
+        self.assertEqual(status, 201, result)
+        self.assertEqual(result["message"]["execution_id"], execution["id"])
+        self.assertTrue(result["message"]["background_supplement"])
+
+    def test_detach_live_relay_advances_without_an_answer_and_failure_does_not_restart_it(self):
+        FreeRoomTests.say(self, "依次做")
+        self.work("Claude", to=["Codex", "Antigravity"], sequential=True, loop=True)
+        execution = self.reserve_for("Codex")[1]
+        endpoint = f"{self.path}/executions/{execution['id']}"
+        self.assertEqual(self.request(endpoint, {"action": "detach"}, self.owner)[0], 200)
+        next_step = self.reserve_for("Antigravity")[1]
+        self.assertIn("id", next_step)
+        self.assertEqual(next_step["requests"][0]["sequence"]["phase"], "step")
+        self.assertEqual(self.request(endpoint, {"action": "fail", "reason": "超时"}, self.owner)[0], 200)
+        self.assertEqual(self.request(endpoint, {"action": "retry"}, self.owner)[0], 409)
+        self.assertEqual(self.requests().count(("Claude", "notice", "pending")), 1)
+        self.assertIn(("Antigravity", "ask", "delivering"), self.requests())
+
+    def test_detach_live_execution_rejects_member_credentials(self):
+        self.say("直接点名", to=["Codex"])
+        execution = self.reserve_for("Codex")[1]
+        endpoint = f"{self.path}/executions/{execution['id']}"
+        for token in (self.codex, self.member):
+            self.assertEqual(self.request(endpoint, {"action": "detach"}, token)[0], 403)
+        self.assertEqual(self.request(endpoint, {"action": "detach"}, self.owner)[0], 200)
+        status, message = FreeRoomTests.say(self, "不等了，继续", queue=True)
+        self.assertEqual(status, 201, message)
+        self.assertNotIn("queued", message)
 
     def test_detached_member_starts_with_a_dispatch_but_is_not_waited_for(self):
         """A member sent along with `detach` works at once; the batch hands back without it, and its failure tells the host."""
@@ -5269,8 +5770,9 @@ class MigrationTests(unittest.TestCase):
             self.assertTrue({"changes", "cwd", "delivered_files"} <= executions)
 
     def test_failure_classes_widen_and_keep_recorded_quota_failures(self):
-        """Both old constraints retain every row, accept new classes, and still reject unknown ones."""
-        for legacy in ("'quota'", "'quota','auth','output_truncated'"):
+        """Older constraints retain every row, accept new classes, and still reject unknown ones."""
+        for legacy in ("'quota'", "'quota','auth','output_truncated'",
+                       "'quota','auth','output_truncated','compaction_failed','policy_blocked'"):
             with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as directory:
                 database = Path(directory) / "quota_only.db"
                 init_database(database, seed=False)
@@ -5288,10 +5790,10 @@ class MigrationTests(unittest.TestCase):
                     connection.execute("PRAGMA foreign_keys=OFF")
                     self.assertEqual(connection.execute("SELECT * FROM execution_failures").fetchall(), [(7, 'room', 'quota', '3pm', 100, 200)])
                     connection.execute("INSERT INTO execution_failures (execution_id,room_id,failure_class,failed_at) VALUES (8,'room','auth',1)")
-                    for execution_id, kind in enumerate(("compaction_failed", "policy_blocked"), 9):
+                    for execution_id, kind in enumerate(("compaction_failed", "policy_blocked", "region_blocked"), 9):
                         connection.execute("INSERT INTO execution_failures (execution_id,room_id,failure_class,failed_at) VALUES (?,'room',?,1)", (execution_id, kind))
                     with self.assertRaises(sqlite3.IntegrityError):
-                        connection.execute("INSERT INTO execution_failures (execution_id,room_id,failure_class,failed_at) VALUES (11,'room','unknown',1)")
+                        connection.execute("INSERT INTO execution_failures (execution_id,room_id,failure_class,failed_at) VALUES (12,'room','unknown',1)")
 
 
 if __name__ == "__main__":

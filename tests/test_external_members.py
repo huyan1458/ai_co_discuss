@@ -256,8 +256,16 @@ class OwnerGrantTests(ExternalMemberTests):
         self.assertEqual(self.request(f"{self.owner_path}/{member['member_id']}", {"action": "revoke"}, self.owner)[0], 200)
         self.assertIn("下一条", texts(), "the room is free once the member is revoked")
 
+    def add_inflight_private_chat(self, member_id, status):
+        """Simulate a leftover chat on this seat before it was made external."""
+        now = int(time.time())
+        with closing(self.db()) as connection, connection:
+            return connection.execute("""INSERT INTO private_chats(room_id,member_id,submission_id,text,status,created_at,updated_at)
+                VALUES(?,?,?,?,?,?,?)""", (self.path.rsplit("/", 1)[-1], member_id, uuid.uuid4().hex, "private", status, now, now)).lastrowid
+
     def test_update_and_revoke_void_live_work(self):
         member = self.create()
+        chat = self.add_inflight_private_chat(member["member_id"], "running")
         member_url = f"{self.owner_path}/{member['member_id']}"
         later = int(time.time()) + 7200
         status, updated = self.request(member_url, {"action": "update", "expires_at": later}, self.owner)
@@ -271,12 +279,14 @@ class OwnerGrantTests(ExternalMemberTests):
         self.assertEqual((status, revoked["status"], revoked["end_reason"]), (200, "removed", "revoked"), revoked)
         with closing(self.db()) as connection:
             self.assertEqual(connection.execute("SELECT status FROM member_executions WHERE id=?", (execution["id"],)).fetchone()[0], "cancelled")
+            self.assertEqual(connection.execute("SELECT status FROM private_chats WHERE id=?", (chat,)).fetchone()[0], "stopped")
         status, body = self.ext("inbox")
         self.assertEqual((status, body.get("code"), body.get("reason")), (403, "external_ended", "revoked"), body)
         self.assertEqual(self.request(member_url, {"action": "update", "scope": "discuss"}, self.owner)[0], 409)
 
     def test_expired_member_is_refused_and_its_work_voided(self):
         member = self.create()
+        chat = self.add_inflight_private_chat(member["member_id"], "pending")
         self.say("请看一下", to=[EXTERNAL])
         execution = self.ext("claim", {"client_id": uuid.uuid4().hex})[1]
         with closing(self.db()) as connection, connection:
@@ -286,6 +296,7 @@ class OwnerGrantTests(ExternalMemberTests):
         with closing(self.db()) as connection:
             self.assertEqual(connection.execute("SELECT status FROM member_executions WHERE id=?", (execution["id"],)).fetchone()[0], "cancelled")
             self.assertEqual(connection.execute("SELECT status FROM room_members WHERE id=?", (member["member_id"],)).fetchone()[0], "removed")
+            self.assertEqual(connection.execute("SELECT status FROM private_chats WHERE id=?", (chat,)).fetchone()[0], "stopped")
 
 
 class MemberScopeTests(ExternalMemberTests):

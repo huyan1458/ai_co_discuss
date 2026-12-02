@@ -8,7 +8,9 @@ the gateway marked as external; see `guard_route`. Contract: .dev/plans/远程�
 """
 
 import hashlib
+import hmac
 import json
+import os
 import posixpath
 import re
 import time
@@ -34,7 +36,7 @@ MAX_MACHINE = 200
 MAX_MACHINE_LABEL = 80
 MAX_ADAPTER = 40
 MAX_MODEL = 120
-READ_OPS = ("ls", "read", "grep")
+READ_OPS = ("ls", "read", "grep", "pull", "stat")
 READ_OUTCOMES = ("ok", "denied")
 MAX_READ_PATH = 1000
 MAX_READ_BYTES = 64 * 1024 * 1024
@@ -45,8 +47,23 @@ END_REASONS = ("revoked", "expired", "left")
 DECLINE_OUTCOMES = ("declined", "timeout")
 MAX_DECLINES = 100
 EXECUTION_ACTIONS = ("renew", "segments", "delivery", "fail", "release", "quiet")
-MESSAGE_PARAMS = ("after", "limit", "page", "q", "author", "mention", "execution_id", "request_id", "max_output_chars")
-ANSWER_FIELDS = ("text", "text_text", "execution_id", "submission_id", "reply_to")
+MESSAGE_PARAMS = ("after", "limit", "page", "q", "author", "mention", "execution_id", "request_id",
+                  "submission_id", "max_output_chars")
+ANSWER_FIELDS = ("text", "text_text", "execution_id", "submission_id", "reply_to", "summary",
+                 "summary_text", "awaiting_user", "also_request_ids", "proposal")
+PATCH_FILE_LIMIT = 20
+PATCH_BYTES_LIMIT = 64 * 1024
+PATCH_TOTAL_LIMIT = 128 * 1024
+PULL_BYTES_LIMIT = 1024 * 1024
+PULL_WINDOW_MS = 300_000
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+ROOT_HEX = re.compile(r"[0-9a-f]{16}")
+PATCH_HUNK = re.compile(r"@@ -([0-9]{1,16})(?:,([0-9]{1,16}))? \+([0-9]{1,16})(?:,([0-9]{1,16}))? @@(?: .*)?")
+PATCH_FIELDS = ("path", "op", "base_sha256", "after_sha256", "patch")
+HIGH_SENSITIVITY_DIRS = {".agents", ".claude", ".codex", ".github", "scripts"}
+HIGH_SENSITIVITY_ROOT_FILES = {".gitmodules", "package.json"}
+HIGH_SENSITIVITY_INSTRUCTIONS = {"agents.md", "claude.md"}
+BLOCKED_DIRS = {".git", ".codiscuss", ".ssh", ".aws", ".gnupg", ".docker", ".kube", ".azure", ".wrangler"}
 ENDED_TEXTS = {"revoked": Text("外部成员已被撤销"), "expired": Text("外部成员已到期"), "left": Text("外部成员已退出")}
 EXTERNAL_SQL = """SELECT m.id,m.room_id,m.name,m.adapter,m.role,m.status,m.access,m.session_mode,m.read_until,m.token_hash,
     x.machine,x.machine_label,x.platform,x.model,x.scope,x.directories,x.expires_at,x.hourly_bytes,x.total_bytes,x.hourly_reads,
@@ -91,12 +108,21 @@ def directory_names(directories):
             for index, path in enumerate(directories)]
 
 
+def directory_ids(connection, room_id, directories):
+    """Fingerprint directory grants without disclosing their paths or control hash."""
+    key = connection.execute("SELECT control_hash FROM room_modes WHERE room_id=?", (room_id,)).fetchone()[0]
+    return [hmac.new(key.encode("utf-8"), os.path.normcase(os.path.normpath(path)).encode("utf-8"),
+                     hashlib.sha256).hexdigest()[:16] for path in directories]
+
+
 def owner_view(connection, row):
     """Describe one external member for the owner, with full directory paths."""
     labels = free_room.member_display_names(connection, row["room_id"])
+    directories = json.loads(row["directories"])
     return {"member_id": row["id"], "name": row["name"], "label": labels.get(row["name"], row["name"]), "adapter": row["adapter"],
             "status": row["status"], "machine": row["machine"], "machine_label": row["machine_label"], "platform": row["platform"],
-            "model": row["model"], "scope": row["scope"], "directories": json.loads(row["directories"]), "expires_at": row["expires_at"],
+            "model": row["model"], "scope": row["scope"], "directories": directories, "expires_at": row["expires_at"],
+            "directory_ids": directory_ids(connection, row["room_id"], directories),
             "created_at": row["created_at"], "updated_at": row["updated_at"],
             "ended_at": row["ended_at"], "end_reason": row["end_reason"],
             "claimed_at": row["claimed_at"], "invite_version": row["invite_version"], "duration": row["invite_duration"]}
@@ -409,9 +435,9 @@ def list_reads(connection, room_id, member_id, token, params):
     external_row(connection, room_id, member_id)
     after = int(params.get("after", 0) or 0)
     limit = min(MAX_READ_PAGE, max(1, int(params.get("limit", READ_PAGE) or READ_PAGE)))
-    rows = connection.execute("""SELECT id,at,op,root,directory,path,bytes,allowed,code,reason FROM external_reads
+    rows = connection.execute("""SELECT id,at,op,root,directory,path,bytes,allowed,code,reason,paths FROM external_reads
         WHERE member_id=? AND id>? ORDER BY id LIMIT ?""", (member_id, after, limit + 1)).fetchall()
-    reads = [{**dict(row), "allowed": bool(row["allowed"])} for row in rows[:limit]]
+    reads = [{**dict(row), "allowed": bool(row["allowed"]), "paths": json.loads(row["paths"])} for row in rows[:limit]]
     return {"reads": reads, "next_after": reads[-1]["id"] if reads else after, "has_more": len(rows) > limit}
 
 
@@ -420,7 +446,7 @@ def checked_read(payload):
     op, root, path, size = payload.get("op"), payload.get("root"), payload.get("path", ""), payload.get("bytes")
     outcome, reason = payload.get("outcome"), payload.get("reason", "")
     if op not in READ_OPS or outcome not in READ_OUTCOMES:
-        raise ValueError(Text("op 须为 ls、read 或 grep，outcome 须为 ok 或 denied"))
+        raise ValueError(Text("op 须为 ls、read、grep、pull 或 stat，outcome 须为 ok 或 denied"))
     if type(root) is not int or root < 0 or not isinstance(path, str) or len(path) > MAX_READ_PATH:
         raise ValueError(Text("root 须为非负整数，path 不超过 {limit} 字", limit=MAX_READ_PATH))
     if type(size) is not int or not 0 <= size <= MAX_READ_BYTES:
@@ -457,18 +483,56 @@ def record_read(connection, room_id, member_id, token, payload):
     directories = json.loads(row["directories"])
     directory = directories[root] if root < len(directories) else ""
     at = int(time.time() * 1000)
-    cursor = connection.execute("""INSERT INTO external_reads (member_id,room_id,at,op,root,directory,path,bytes,allowed,code,reason)
-        VALUES (?,?,?,?,?,?,?,?,0,'pending','')""", (member_id, room_id, at, op, root, directory, path, size))
-    read_id = cursor.lastrowid
-    event = connection.execute("INSERT INTO room_events (room_id,at,kind,data) VALUES (?,?,'external.read',?)",
-                               (room_id, at, json.dumps({"member_id": member_id, "read_id": read_id}))).lastrowid
     allowed, code, why = read_decision(row, root, outcome, reason)
-    connection.execute("UPDATE external_reads SET allowed=?,code=?,reason=? WHERE id=?", (int(allowed), code, str(why), read_id))
+    paths, offset = read_metadata(payload, op, size)
+    if op == "pull" and offset:
+        read_id = payload.get("read_id")
+        if (type(read_id) is int and 0 < read_id < 2**63 and allowed
+                and pull_head(connection, member_id, read_id, (root, directory, path), at)):
+            return {"allowed": True, "code": "ok", "read_id": read_id, "recorded": False}
+        if allowed or code == "engine_denied":
+            allowed, code, why = False, "missing_pull_head", Text("分块读取须先从首块开始")
+    cursor = connection.execute("""INSERT INTO external_reads
+        (member_id,room_id,at,op,root,directory,path,bytes,allowed,code,reason,paths)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (member_id, room_id, at, op, root, directory, path, size, int(allowed), code, str(why), json.dumps(paths)))
+    read_id = cursor.lastrowid
     data = {"member_id": member_id, "member": row["name"], "read_id": read_id, "op": op, "root": root, "directory": directory,
             "path": path, "bytes": size, "allowed": allowed, "code": code, "reason": str(why)}
-    connection.execute("UPDATE room_events SET data=? WHERE id=?", (json.dumps(data, ensure_ascii=False), event))
+    if op == "stat":
+        data["paths"] = paths
+    connection.execute("INSERT INTO room_events (room_id,at,kind,data) VALUES (?,?,'external.read',?)",
+                       (room_id, at, json.dumps(data, ensure_ascii=False)))
     connection.commit()
     return {"allowed": allowed, "code": code, "reason": why, "reason_text": text_payload(why), "read_id": read_id, "recorded": True}
+
+
+def hex_value(value, pattern=SHA256_HEX):
+    """Check a canonical lowercase digest."""
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def read_metadata(payload, op, size):
+    """Validate pull continuation metadata and the complete stat audit list."""
+    paths, offset = [], 0
+    if op == "stat":
+        paths = payload.get("paths")
+        if not isinstance(paths, list) or not 1 <= len(paths) <= 50 or any(
+                not isinstance(path, str) or len(path) > MAX_READ_PATH for path in paths):
+            raise ValueError(Text("stat 须提供 1–50 条有效的审计路径"))
+    if op == "pull":
+        offset = payload.get("offset", 0)
+        if (type(offset) is not int or not 0 <= offset <= PULL_BYTES_LIMIT
+                or (size > PULL_BYTES_LIMIT and payload["outcome"] == "ok")):
+            raise ValueError(Text("pull 的偏移或大小无效"))
+    return paths, offset
+
+
+def pull_head(connection, member_id, read_id, target, at):
+    """Bind a continuation to an allowed, recent head from the same member and grant."""
+    return connection.execute("""SELECT 1 FROM external_reads WHERE id=? AND member_id=?
+        AND op='pull' AND allowed=1 AND root=? AND directory=? AND path=? AND at>=?""",
+        (read_id, member_id, *target, at - PULL_WINDOW_MS)).fetchone()
 
 
 def require_external(connection, room_id, token):
@@ -556,6 +620,131 @@ def answer_payload(member, payload):
     return {**{key: payload[key] for key in ANSWER_FIELDS if key in payload}, "author": member["name"], "source": "cli"}
 
 
+def proposal_path(path):
+    """Validate a portable project-relative path using the runner's fixed exclusions."""
+    if not isinstance(path, str) or not path or len(path) > 512 or re.search(r'[\x00-\x1f\x7f\\:<>|?*"]', path):
+        return False
+    parts = path.lower().split("/")
+    if any(not part or part.endswith((".", " ")) or part in BLOCKED_DIRS
+           or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$)",
+                           part.split(".")[0].rstrip(" ")) for part in parts):
+        return False
+    name = parts[-1]
+    return not (parts[0] == "data" or name in {
+        ".env", ".envrc", ".dev.vars", ".npmrc", ".pypirc", ".netrc", "_netrc",
+        ".git-credentials", ".htpasswd", "credentials", "credentials.json", "wrangler.local.jsonc"
+    } or name.startswith((".env.", "secrets.", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"))
+        or name.endswith((".env", ".secret", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".ppk", ".kdbx")))
+
+
+def patch_hunk_counts(lines, op):
+    """Parse hunk structure and derive line counts without altering CRLF, BOM or EOF markers."""
+    added = removed = old = new = 0
+    in_hunk = previous_data = False
+    for line in lines:
+        match = PATCH_HUNK.fullmatch(line)
+        if match and not old and not new:
+            left, old, right, new = (int(value) if value is not None else 1 for value in match.groups())
+            if (max(left, old, right, new) > 2**53 - 1 or (not left and old) or (not right and new)
+                    or (op == "create" and (left or old)) or (op == "delete" and (right or new))):
+                return None
+            in_hunk, previous_data = True, False
+        elif line == r"\ No newline at end of file" and previous_data:
+            previous_data = False
+        elif in_hunk and line and line[0] in " +-":
+            old -= line[0] != "+"
+            new -= line[0] != "-"
+            added += line[0] == "+"
+            removed += line[0] == "-"
+            if old < 0 or new < 0:
+                return None
+            previous_data = True
+        else:
+            return None
+    return (added, removed) if (in_hunk or op != "modify") and not old and not new else None
+
+
+def patch_counts(path, op, patch):
+    """Accept one text diff with only its declared path and ordinary file mode."""
+    before, after = ("/dev/null" if op == "create" else f"a/{path}",
+                     "/dev/null" if op == "delete" else f"b/{path}")
+    headers = [f"--- {before}", f"+++ {after}"]
+    lines = patch.split("\n")[:-1]
+    if lines[:1] == [f"diff --git a/{path} b/{path}"]:
+        lines = lines[1:]
+    mode = {"create": "new file mode 100644", "delete": "deleted file mode 100644"}.get(op)
+    if mode and lines[:1] == [mode]:
+        lines = lines[1:]
+    if lines and re.fullmatch(r"index [0-9a-f]{4,64}\.\.[0-9a-f]{4,64}(?: 100644)?", lines[0]):
+        lines = lines[1:]
+    if lines[:2] == headers:
+        return patch_hunk_counts(lines[2:], op)
+    return None
+
+
+def checked_patch_file(item, seen):
+    """Validate one entry and recompute untrusted display metadata."""
+    error = ValueError(Text("提案含不支持的路径、哈希或文本补丁"))
+    if not isinstance(item, dict):
+        raise error
+    path, op, base, after, patch = (item.get(key) for key in PATCH_FIELDS)
+    if (not proposal_path(path) or path.lower() in seen or op not in ("create", "modify", "delete")
+            or not (base is None if op == "create" else hex_value(base))
+            or not (after is None if op == "delete" else hex_value(after))
+            or base == after or not isinstance(patch, str) or not patch.endswith("\n")
+            or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", patch)):
+        raise error
+    try:
+        size = len(patch.encode("utf-8"))
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        raise error from None
+    counts = patch_counts(path, op, patch) if size <= PATCH_BYTES_LIMIT else None
+    supplied = item.get("added"), item.get("removed")
+    if counts is None or any(type(value) is not int for value in supplied) or supplied != counts:
+        raise error
+    seen.add(path.lower())
+    lowered = path.lower()
+    parts = lowered.split("/")
+    sensitive = (lowered in HIGH_SENSITIVITY_ROOT_FILES or parts[-1] in HIGH_SENSITIVITY_INSTRUCTIONS
+                 or (len(parts) > 1 and parts[0] in HIGH_SENSITIVITY_DIRS))
+    return {**dict(zip(PATCH_FIELDS, (path, op, base, after, patch))),
+            "added": counts[0], "removed": counts[1], "high_sensitivity": sensitive}, size
+
+
+def checked_proposal(proposal):
+    """Verify the frozen cross-runtime JSON hash and bounded text patch contract."""
+    if (not isinstance(proposal, dict) or type(proposal.get("version")) is not int or proposal["version"] != 1
+            or type(proposal.get("root")) is not int or not 0 <= proposal["root"] < MAX_DIRECTORIES
+            or not hex_value(proposal.get("root_id"), ROOT_HEX) or not hex_value(proposal.get("patch_sha256"))
+            or not isinstance(proposal.get("files"), list) or not 1 <= len(proposal["files"]) <= PATCH_FILE_LIMIT):
+        raise ValueError(Text("补丁提案格式无效"))
+    files, seen, total = [], set(), 0
+    for item in proposal["files"]:
+        file, size = checked_patch_file(item, seen)
+        files.append(file)
+        total += size
+        if total > PATCH_TOTAL_LIMIT:
+            raise ValueError(Text("提案补丁总大小超过 128 KiB"))
+    if any(any(path.startswith(parent + "/") for parent in seen) for path in seen):
+        raise ValueError(Text("提案路径不能同时是文件和目录"))
+    canonical = json.dumps([[file[key] for key in PATCH_FIELDS] for file in files], ensure_ascii=False, separators=(",", ":"))
+    if hashlib.sha256(canonical.encode("utf-8")).hexdigest() != proposal["patch_sha256"]:
+        raise ValueError(Text("提案补丁哈希不一致"))
+    return {key: proposal[key] for key in ("root", "root_id", "patch_sha256")} | {"files": files}
+
+
+def proposal_directory(connection, member, proposal):
+    """Resolve the unchanged read grant inside the answer transaction."""
+    if member["scope"] != "read":
+        raise classified(PermissionError, Text("未开放读取项目，不能提交补丁提案"), "not_readable")
+    directories = json.loads(member["directories"])
+    root = proposal["root"]
+    if root >= len(directories) or directory_ids(connection, member["room_id"], directories)[root] != proposal["root_id"]:
+        raise classified(FileExistsError, Text("开放目录已变化，请重新读取后提交"), "root_changed")
+    return directories[root]
+
+
 def report_ai(connection, member, payload):
     """The member's computer switched its AI: only what the room displays changes, never what the member may do."""
     checked_text(payload.get("adapter"), MAX_ADAPTER, "adapter", required=True)
@@ -631,6 +820,10 @@ def external_api(connection, parts, params, method, token, read_payload, hooks):
         return hooks["message"](connection, room_id, int(route[1]), reading, token), 200
     if method == "GET" and route == ["inbox"]:
         return member_inbox(connection, room_id, member), 200
+    if method == "GET" and len(route) in (3, 4) and route[0] == "executions" and route[1].isdigit():
+        if route[2:] in (["proposal"], ["proposal", "diff"]):
+            return hooks["proposal"](connection, room_id, int(route[1]), member, reading_token=token,
+                                     diff=len(route) == 4, path=params.get("path")), 200
     if method != "POST":
         raise LookupError(Text("地址不存在"))
     payload = read_payload()
@@ -667,7 +860,8 @@ def owner_api(connection, room_id, route, params, method, token, read_payload):
         if route[1:] == ["reads"] and method == "GET":
             return list_reads(connection, room_id, member_id, token, params), 200
         if route[1:] == ["reads"] and method == "POST":
-            return record_read(connection, room_id, member_id, token, read_payload()), 200
+            result = record_read(connection, room_id, member_id, token, read_payload())
+            return result, 403 if result["code"] == "missing_pull_head" else 200
     raise LookupError(Text("地址不存在"))
 
 # Browser guest visits share the external entry point, with a separate credential and route allowlist.

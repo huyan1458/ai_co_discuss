@@ -12,7 +12,7 @@ export const DEFAULT_HOST_ROOM_LIMIT = UNLIMITED_HOST_ROOM_LIMIT;
 
 /** The item each `host-control` action needs; actions not listed only read and are always allowed. */
 export const HOST_ACTION_ITEMS = {
-  stop: 'execution', 'stop-all': 'execution', steer: 'execution', retry: 'execution', withdraw: 'execution',
+  stop: 'execution', 'stop-all': 'execution', detach: 'execution', steer: 'execution', retry: 'execution', withdraw: 'execution',
   model: 'member_config', adapter: 'member_config', label: 'member_config',
   access: 'project_access',
   invite: 'roster', away: 'roster', remove: 'roster', back: 'roster',

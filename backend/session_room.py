@@ -811,6 +811,17 @@ def complete_session_requests(connection, room_id, payload, actor, message_id):
             connection.execute("UPDATE session_state SET revision=revision+1 WHERE session_id=?", (row["session_id"],))
 
 
+def detach_session_requests(connection, execution_id):
+    """Count detached discussion turns as spoken and promote the next speaker."""
+    rows = connection.execute("""SELECT sr.*,m.name FROM session_requests sr
+        JOIN member_requests r ON r.id=sr.member_request_id JOIN room_members m ON m.id=sr.member_id
+        WHERE r.execution_id=? AND sr.purpose='discuss' AND sr.status='open'""", (execution_id,)).fetchall()
+    for row in rows:
+        connection.execute("UPDATE session_requests SET status='answered' WHERE id=?", (row["id"],))
+        _advance_after_answer(connection, row, None)
+    return [row["id"] for row in rows]
+
+
 def _advance_after_answer(connection, request, answer_id):
     """Promote the next queued speaker or ask the host to choose what comes next."""
     session_id = request["session_id"]
@@ -827,6 +838,8 @@ def _advance_after_answer(connection, request, answer_id):
     cause_kind = "round_complete" if not roster["waiting"] else "speaker_answered"
     question = (Text("专家 {name} 已回答 #{answer_id}，请继续安排本轮尚未发言的专家。", name=request["name"], answer_id=answer_id)
                 if roster["waiting"] else Text("第 {round} 轮已完成，请判断是否开始下一轮或收束讨论。", round=roster["round"]))
+    if answer_id is None and roster["waiting"]:
+        question = Text("专家 {name} 已转到后台，请继续安排本轮尚未发言的专家。", name=request["name"])
     create_host_request(connection, session_id, question,
                         {"kind": cause_kind, "message_id": answer_id, "request_id": request["member_request_id"],
                          "key": f"answer-{request['member_request_id']}"})
@@ -1139,6 +1152,9 @@ def validate_session_request_answer(connection, room_id, requests):
     if len(requests) != 1 or len(discussions) != 1:
         raise ValueError(Text("讨论安排须单独回答，不能与普通请求合并"))
     request_id = discussions[0]["id"]
+    if connection.execute("""SELECT 1 FROM member_requests r JOIN detached_executions d ON d.execution_id=r.execution_id
+        WHERE r.id=? AND r.room_id=?""", (request_id, room_id)).fetchone():
+        return
     plan = connection.execute("""SELECT sr.status,s.status AS session_status FROM session_requests sr
         JOIN discussion_sessions s ON s.id=sr.session_id JOIN member_requests r ON r.id=sr.member_request_id
         WHERE s.room_id=? AND r.id=? AND sr.purpose='discuss'""", (room_id, request_id)).fetchone()

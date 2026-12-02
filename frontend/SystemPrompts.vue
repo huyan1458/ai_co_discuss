@@ -8,7 +8,7 @@
  */
 import { computed, inject, ref, watch } from "vue";
 import MemberTextDialog from "./MemberTextDialog.vue";
-import { ADAPTER_PROFILES, API_PROVIDERS, HOST_MODEL_RULES } from "../runner/adapters/profiles.mjs";
+import { ADAPTER_PROFILES, API_PROVIDERS, effective_host_model_rules } from "../runner/adapters/profiles.mjs";
 import { MAX_EXPERT_PROMPT } from "../runner/expert_prompts.mjs";
 import { t } from "./i18n.js";
 
@@ -17,6 +17,14 @@ const PROGRAM = "program", HOST = "host";
 const prompts = ref({});
 const loaded = ref(false), unavailable = ref(""), saving = ref(false);
 const open = ref(false), editing = ref(""), draft = ref("");
+const rule_overrides = ref({}), pending_rules = ref({});
+const rule_id = ref(""), rule_draft = ref("");
+const model_rules = computed(() => effective_host_model_rules(rule_overrides.value));
+const active_rule = computed(() => model_rules.value.find((rule) => rule.id === rule_id.value));
+const dialog_draft = computed({
+  get: () => active_rule.value ? rule_draft.value : draft.value,
+  set: (value) => { if (active_rule.value) rule_draft.value = value; else draft.value = value; },
+});
 
 const platform_label = (name) => name === "Custom" ? t("自定义 API") : bridge.platform_identity(name)?.label || name;
 const rows = computed(() => [{ key: PROGRAM, label: t("所有成员"), text: prompts.value.program || "" },
@@ -36,15 +44,10 @@ const RULE_WHEN = { always: () => t("每次任务"), read_only: () => t("仅只�
 // The rules the runner always adds for this platform's software; shown so the owner does not write them again.
 const HOST_RULE_NOTES = {
   "neon-ui-delivery": () => t("同一席能实现和核验时一次交回。派前核对工具和成员，修复后验最终产物。同环境重试前先确认条件变了。"),
+  "carbon-single-stage": () => t("每完成一阶段就汇报进展。用户提问或叫停时先回应，汇报先写结论和需要用户决定的事。"),
 };
 const fixed = computed(() => {
-  if (editing.value === HOST) return HOST_MODEL_RULES.length ? {
-    summary: t("按主持模型生效的内置建议（只读）"),
-    sections: HOST_MODEL_RULES.map((rule) => ({
-      label: t("{model} 担任主持人时。{note}", { model: rule.label, note: HOST_RULE_NOTES[rule.id]?.() || "" }),
-      text: rule.text,
-    })),
-  } : null;
+  if (editing.value === HOST) return null;
   const sections = Object.values(ADAPTER_PROFILES).filter((profile) => profile.platform === editing.value && profile.rules)
     .flatMap((profile) => profile.rules.map((rule) => ({
       label: t("{software}：{note}（{when}）", { software: profile.label, note: RULE_NOTES[rule.id]?.() || rule.id, when: RULE_WHEN[rule.when]?.() || rule.when }),
@@ -53,18 +56,62 @@ const fixed = computed(() => {
 });
 
 async function load() {
-  try { prompts.value = await bridge.read_system_prompts(); loaded.value = true; unavailable.value = ""; }
+  try {
+    prompts.value = await bridge.read_system_prompts();
+    rule_overrides.value = prompts.value.host_model_rules || {};
+    loaded.value = true;
+    unavailable.value = "";
+  }
   catch (error) { unavailable.value = error.message; }
 }
 watch(open, (value) => { if (value && !loaded.value) load(); });
 
 function edit(key) {
+  rule_id.value = '';
   editing.value = key;
   draft.value = rows.value.find((row) => row.key === key)?.text || "";
 }
 
+function set_override(id, value) {
+  const next = { ...rule_overrides.value };
+  if (value) next[id] = value;
+  else delete next[id];
+  rule_overrides.value = next;
+}
+
+async function save_rule(id, change) {
+  if (pending_rules.value[id]) return;
+  const before = rule_overrides.value[id];
+  set_override(id, change === null ? null : { ...before, ...change });
+  pending_rules.value[id] = true;
+  try {
+    const saved = await bridge.save_system_prompts({ host_model_rules: { [id]: change } });
+    set_override(id, saved.host_model_rules?.[id]);
+    bridge.notify("info", t("主持模型规则已保存。"));
+  } catch (error) {
+    set_override(id, before);
+    bridge.notify("error", error.message);
+  } finally { delete pending_rules.value[id]; }
+}
+
+function edit_rule(rule) {
+  rule_draft.value = rule.text;
+  rule_id.value = rule.id;
+}
+
+function close_editor(value) {
+  if (value) return;
+  if (rule_id.value) rule_id.value = "";
+  else editing.value = "";
+}
+
 /** Shown at once; a refusal puts the saved text back and says why. */
 async function save() {
+  if (active_rule.value) {
+    const id = rule_id.value;
+    rule_id.value = "";
+    return save_rule(id, { text: rule_draft.value.trim() });
+  }
   const key = editing.value, text = draft.value.trim(), before = prompts.value;
   editing.value = "";
   const layer = [PROGRAM, HOST].includes(key);
@@ -96,11 +143,28 @@ async function save() {
         </div>
       </template>
     </UCollapsible>
-    <MemberTextDialog :open="Boolean(editing)" v-model:draft="draft" :title="t('{value1} 的系统提示词', { value1: current.label })"
-      :description="editing === PROGRAM ? t('发给本机唤醒的所有成员，补充做法与偏好；不改变权限和技能规则。') : editing === HOST ? t('只发给当下的房间主持人，换了主持人跟着换；写你派活、选人的偏好，比如哪家额度多、谁擅长什么。主持人照你的明确要求也会更新这里。') : t('发给 {value1} 平台的所有成员，含本地软件、模型 API、预设与工作流里的专家。', { value1: current.label })"
-      :label="t('{value1} 的系统提示词', { value1: current.label })" :max="MAX_EXPERT_PROMPT" :rows="8" :fixed="fixed"
-      :note="draft.trim() ? t('Ctrl + Enter 保存') : t('留空表示不使用')" :changed="draft.trim() !== current.text" :saving="saving"
-      @update:open="(value) => { if (!value) editing = ''; }" @save="save" />
+    <MemberTextDialog :open="Boolean(editing)" v-model:draft="dialog_draft" :title="active_rule ? t('编辑 {model} 的主持规则', { model: active_rule.label }) : t('{value1} 的系统提示词', { value1: current.label })"
+      :description="active_rule ? t('这段正文只在该模型担任普通房间主持人且规则启用时发送。') : editing === PROGRAM ? t('发给本机唤醒的所有成员，补充做法与偏好；不改变权限和技能规则。') : editing === HOST ? t('只发给当下的房间主持人，换了主持人跟着换；写你派活、选人的偏好，比如哪家额度多、谁擅长什么。主持人照你的明确要求也会更新这里。') : t('发给 {value1} 平台的所有成员，含本地软件、模型 API、预设与工作流里的专家。', { value1: current.label })"
+      :label="active_rule ? t('主持规则正文') : t('{value1} 的系统提示词', { value1: current.label })" :max="MAX_EXPERT_PROMPT" :rows="8" :fixed="fixed"
+      :note="active_rule && !rule_draft.trim() ? t('正文不能为空') : dialog_draft.trim() ? t('Ctrl + Enter 保存') : t('留空表示不使用')"
+      :changed="active_rule ? Boolean(rule_draft.trim()) && rule_draft.trim() !== active_rule.text : draft.trim() !== current.text" :saving="saving"
+      @update:open="close_editor" @save="save">
+      <template #lead>
+        <details v-if="editing === HOST" v-show="!active_rule" class="host-rules">
+          <summary>{{ t('按主持模型生效的规则') }}</summary>
+          <section v-for="rule in model_rules" :key="rule.id" class="host-rule" :data-rule="rule.id">
+            <header><strong>{{ rule.label }}</strong><span>{{ !rule.enabled ? t('已关闭') : rule.modified ? t('已修改') : t('默认') }}</span></header>
+            <p class="host-rule-note">{{ HOST_RULE_NOTES[rule.id]?.() }}</p>
+            <p class="host-rule-text" tabindex="0">{{ rule.text }}</p>
+            <div class="host-rule-actions">
+              <USwitch :model-value="rule.enabled" :aria-label="t('启用 {model} 的主持规则', { model: rule.label })" :disabled="Boolean(pending_rules[rule.id])" @update:model-value="(enabled) => save_rule(rule.id, { enabled })" />
+              <UButton type="button" color="neutral" variant="ghost" size="xs" :label="t('编辑正文')" :disabled="Boolean(pending_rules[rule.id])" @click="edit_rule(rule)" />
+              <UButton type="button" color="neutral" variant="ghost" size="xs" :label="t('恢复默认')" :disabled="Boolean(pending_rules[rule.id]) || (rule.enabled && !rule.modified)" @click="save_rule(rule.id, null)" />
+            </div>
+          </section>
+        </details>
+      </template>
+    </MemberTextDialog>
   </section>
 </template>
 
@@ -118,4 +182,12 @@ async function save() {
 .prompts-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prompts-row p { margin: 0; overflow: hidden; color: var(--ui-text); text-overflow: ellipsis; white-space: nowrap; }
 .prompts-row p.is-empty { color: var(--ui-text-dimmed); }
+.host-rules { border: 1px solid var(--ui-border); border-radius: 6px; font-size: 12px; }
+.host-rules > summary { padding: 7px 10px; cursor: pointer; }
+.host-rule { display: grid; gap: 4px; padding: 7px 10px; border-top: 1px solid var(--ui-border); }
+.host-rule header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.host-rule header span, .host-rule-note { color: var(--ui-text-dimmed); }
+.host-rule-note, .host-rule-text { margin: 0; line-height: 1.4; }
+.host-rule-text { height: 2.8em; overflow-y: auto; scrollbar-gutter: stable; white-space: pre-wrap; overflow-wrap: anywhere; }
+.host-rule-actions { display: grid; grid-template-columns: 38px max-content max-content; align-items: center; justify-items: start; gap: 8px; }
 </style>

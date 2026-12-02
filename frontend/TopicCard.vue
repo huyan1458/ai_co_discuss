@@ -16,7 +16,10 @@ const room = computed(() => props.preview || view.value.room);
 const topic = computed(() => {
   const value = room.value || {};
   const request = value.user_request?.trim() ? { label: t('用户原文'), text: value.user_request } : value.background?.trim() ? { label: t('背景'), text: value.background } : null;
-  const experts = view.value.share ? spoken(value) : Object.entries(value.experts || {}).map(([name]) => ({ name, mode: bridge.participant_access(name, value) }));
+  const away_names = new Set((value.free?.members || []).filter((member) => member.status === "away").map((member) => member.name));
+  const experts = view.value.share ? spoken(value) : Object.keys(value.experts || {})
+    .filter((name) => !away_names.has(name))
+    .map((name) => ({ name, mode: bridge.participant_access(name, value) }));
   const limits = value.limits || {};
   const discussing = ["active", "paused"].includes(value.session?.status);
   const bounds = discussing ? [t('本场讨论'), limits.max_rounds ? t('{value1} 轮', { value1: limits.max_rounds }) : t('轮次不限'),
@@ -48,6 +51,7 @@ function settings_summary(value) {
   if (saved?.image_generation) items.push(saved.image_mode === "codex" ? t('Codex 订阅生图')
     : saved.image_mode === "both" ? t('API 与 Codex 订阅生图') : t('API 生图'));
   if (saved?.video_generation) items.push(t('视频生成'));
+  if (saved?.model_generation) items.push(t('生成模型'));
   if (saved?.host_workflows) items.push(normalize_host_permissions(saved.host_permissions, true).items.length === HOST_ITEMS.length ? t('主持人完整权限') : t('主持人部分权限'));
   if (value.free?.max_rounds != null) items.push(value.free.max_rounds ? t('连续派活 {count} 轮', { count: value.free.max_rounds }) : t('连续派活不限'));
   const has_api = Object.values(saved?.participants || {}).some((member) => member?.adapter === "api");

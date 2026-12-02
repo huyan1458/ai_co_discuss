@@ -30,9 +30,7 @@ const items = computed(() => {
 </template>
 
 <style>
-.timezone-picker { width: 19rem; min-width: 0; max-width: 100%; }
-@media (min-width: 521px) {
-  .channel-setting-row:has(> .timezone-picker) { grid-template-columns: minmax(0, 1fr) minmax(0, 19rem); }
-}
+/* Fill the row's shared choice column so it lines up with the option groups below. */
+.timezone-picker { width: 100%; min-width: 0; }
 .timezone-picker-menu { max-width: calc(100vw - 1rem); }
 </style>

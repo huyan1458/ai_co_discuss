@@ -215,6 +215,7 @@ export function failure_class_label(kind) {
     output_truncated: t("输出截断"),
     compaction_failed: t("压缩失败"),
     policy_blocked: t("策略拦截"),
+    region_blocked: t("地区受限"),
   };
   return labels[kind] || kind;
 }

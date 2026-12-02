@@ -1,4 +1,6 @@
 {
+  "复制安装命令": "Copy install command",
+  "Debian / Ubuntu 安装命令：{command}": "Debian / Ubuntu install command: {command}",
   "让 MOSS 分析占用": "Ask MOSS to analyze storage",
   "已发送占用分析请求，请到 MOSS 对话查看。": "Storage analysis requested. Check MOSS conversation for the result.",
   "已保存": "Saved",
@@ -199,6 +201,7 @@
   "取消": "Cancel",
   "共议内置": "Built into CoDiscuss",
   "官方随包": "Officially bundled",
+  "安装所选技能（{count}）": "Install selected skills ({count})",
   "官方随包技能": "Officially bundled skills",
   "搜索技能名称或描述": "Search skill names or descriptions",
   "没有匹配的官方随包技能": "No matching officially bundled skills",

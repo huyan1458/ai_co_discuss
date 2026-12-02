@@ -6,7 +6,7 @@
  */
 import { computed, inject, nextTick, onBeforeUnmount, ref } from "vue";
 import { ENTER_SENDS } from "./enter-sends.js";
-import { cancel_token_tap, open_attachment_picker, guard_token_edit, snap_caret, step_over_token, token_mirror, track_token_tap } from "./attachment-tokens.js";
+import { cancel_token_tap, open_attachment_picker, guard_token_edit, select_cut_tokens, snap_caret, step_over_token, token_mirror, track_token_tap } from "./attachment-tokens.js";
 import { format_voice_time, use_voice_input, use_voice_press } from "./voice-input.js";
 import UTooltip from "@nuxt/ui/components/Tooltip.vue";
 import { t } from "./i18n.js";
@@ -24,14 +24,9 @@ const mirror = ref(null);
 function sync_mirror() {
   if (mirror.value && prompt.value?.textareaRef) mirror.value.scrollTop = prompt.value.textareaRef.scrollTop;
 }
-/** A deleted tag removes its file; renumbering the rest rewrites the text, so the caret is put back where it was. */
-function drop_unreferenced(event) {
-  const area = event.target instanceof HTMLTextAreaElement ? event.target : null, caret = area?.selectionStart;
-  if (bridge.drop_unreferenced_attachments(draft.value) && area) nextTick(() => area.setSelectionRange(Math.min(caret, area.value.length), Math.min(caret, area.value.length)));
-  nextTick(sync_mirror);
-}
 const creating = computed(() => is_running("quick_create"));
-const has_draft = computed(() => Boolean(draft.value.trim() || view.value.attachment_drafts.length));
+const visible_attachments = computed(() => bridge.visible_attachment_drafts(draft.value, view.value.attachment_drafts));
+const has_draft = computed(() => Boolean(draft.value.trim() || visible_attachments.value.length));
 const text_length = computed(() => [...draft.value].length);
 const near_length_limit = computed(() => text_length.value >= bridge.max_message_length * LENGTH_WARNING_RATIO);
 
@@ -70,11 +65,11 @@ async function start() {
     <div class="room-welcome-hero"><UIcon name="i-lucide-messages-square" /><h2>{{ t("想和 AI 一起做什么？") }}</h2>
       <p v-if="view.launch.projects_restricted">{{ t("说说要做的事，AI 会接手，在这里回复你。") }}</p>
       <p v-else>{{ t("发出第一条消息即新建房间，沿用新建面板的默认设置，由第一位可唤醒的 AI 主持。") }}</p></div>
-    <div class="channel-composer-dock"><div class="channel-composer-column" @dragover="bridge.drop_attachments" @dragleave="bridge.drop_attachments" @drop="bridge.drop_attachments" @paste="bridge.paste_attachments" @pointerdown="track_token_tap($event, view.attachment_drafts)" @focusin="snap_caret($event, view.attachment_drafts)" @focusout="cancel_token_tap" @keydown.capture="step_over_token($event, view.attachment_drafts)" @beforeinput="guard_token_edit($event, view.attachment_drafts)" @input="drop_unreferenced" @click="snap_caret($event, view.attachment_drafts)" @keyup="snap_caret($event, view.attachment_drafts)" @compositionstart="cancel_token_tap" @scroll.capture="sync_mirror">
+    <div class="channel-composer-dock"><div class="channel-composer-column" @dragover="bridge.drop_attachments" @dragleave="bridge.drop_attachments" @drop="bridge.drop_attachments" @paste="bridge.paste_attachments" @pointerdown="track_token_tap($event, view.attachment_drafts)" @focusin="snap_caret($event, view.attachment_drafts)" @focusout="cancel_token_tap" @keydown.capture="step_over_token($event, view.attachment_drafts)" @cut="select_cut_tokens($event, view.attachment_drafts)" @beforeinput="guard_token_edit($event, view.attachment_drafts)" @input="nextTick(sync_mirror)" @click="snap_caret($event, view.attachment_drafts)" @keyup="snap_caret($event, view.attachment_drafts)" @compositionstart="cancel_token_tap" @scroll.capture="sync_mirror">
       <UChatPrompt ref="prompt" v-model="draft" :submit-on-enter="ENTER_SENDS" :enterkeyhint="ENTER_SENDS ? 'send' : 'enter'" :autofocus="ENTER_SENDS" :rows="1" :maxrows="EDITOR_MAX_ROWS" :placeholder="t('描述要一起做的事…')" :aria-label="t('第一条消息')" variant="outline" color="neutral" class="channel-composer" :class="{ 'has-mentions': mirror_html }" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }" @submit="start">
         <template #header>
-          <div v-if="view.attachment_drafts.length" class="attachment-drafts">
-            <div v-for="file in view.attachment_drafts" :key="file.id" :class="file.preview_url ? 'attachment-draft-image' : 'attachment-draft-file'">
+          <div v-if="visible_attachments.length" class="attachment-drafts">
+            <div v-for="file in visible_attachments" :key="file.id" :class="file.preview_url ? 'attachment-draft-image' : 'attachment-draft-file'">
               <img v-if="file.preview_url" :src="file.preview_url" :alt="file.file_name" :title="file.file_name">
               <template v-else>
                 <span v-html="bridge.attachment_file_icon(file.file_name)"></span>

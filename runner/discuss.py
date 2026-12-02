@@ -160,6 +160,7 @@ class RequestPlan:
     attachment_directory: str | None = None
     task_attachment_directory: Path | None = None
     attachment_read_scope: dict | None = None
+    recovered_answer: dict | None = None
 
 
 class JoinPreviousStep(argparse.Action):
@@ -447,8 +448,13 @@ def message_commands(subcommands, registry):
     group.add_argument("id", type=positive_int, help="全体请求的原消息编号")
     post = add_leaf(subcommands, registry, "message post",
                     "提交观点、主持说明或协作回答；成功只返回回执（编号、作者、关联、摘要、正文字数），不回显正文。"
-                    "--body-file 开头可用 `---` / `summary: 摘要` / `---` 三行携带摘要", True)
+                    "--body-file 可在两行 --- 之间写 summary: 摘要、dispatch_reason: 分工理由。"
+                    " Draft headers accept summary and a private host dispatch_reason.", True)
     add_text(post, "body")
+    proposal = post.add_mutually_exclusive_group()
+    proposal.add_argument("--changes", action="store_true", help="提交镜像变更 / Propose the mirror changes")
+    proposal.add_argument("--patch-file", help="提交草稿目录中的 Git 补丁 / Propose a Git patch from the drafts directory")
+    post.add_argument("--root", type=int, help="提案目录序号 / Proposal root number")
     post.add_argument("--attachment", action="append", type=attachment_id, default=[],
                       help="已上传附件 ID；可重复指定，最多 10 个")
     add_text(post, "summary")
@@ -632,12 +638,16 @@ def execution_commands(subcommands, registry):
     descriptions = {"view": "读取执行或报告本次执行失败",
                     "status": "我现在什么状态：本次执行是否有效、要回应的请求与原题、读取范围、已读游标、本人交付是否已落库；"
                               "是 execution view 的精简投影，不另设事实源",
-                    "fail": "读取执行或报告本次执行失败"}
-    for action in ("view", "status", "fail"):
+                    "fail": "读取执行或报告本次执行失败",
+                    "proposal": "读取执行的变更提案 / Read the execution's change proposal"}
+    for action in ("view", "status", "fail", "proposal"):
         parser = add_leaf(subcommands, registry, f"execution {action}", descriptions[action], True)
         parser.add_argument("id", type=positive_int, nargs="?", help="执行编号；省略时用凭据绑定的执行")
         if action == "fail":
             parser.add_argument("--reason", required=True)
+        elif action == "proposal":
+            parser.add_argument("--diff", action="store_true")
+            parser.add_argument("--path")
 
 
 def member_commands(subcommands, registry):
@@ -821,31 +831,39 @@ def text_field(args, field):
     return read_input(path) if path is not None else values.get(field)
 
 
-def split_summary_header(text):
-    """Take a leading `---` / `summary: …` / `---` block off a body file, so one draft carries both fields.
-
-    Returns `(summary, body)`; `summary` is None when the text does not open with exactly that block.
-    """
+def split_message_header(text):
+    """Read single-line draft fields in either order, leaving ordinary Markdown intact."""
     lines = text.splitlines(keepends=True)
-    if len(lines) < 3 or lines[0].strip() != "---" or not lines[1].startswith("summary:") or lines[2].strip() != "---":
-        return None, text
-    return lines[1][len("summary:"):].strip(), "".join(lines[3:]).lstrip("\r\n")
+    if len(lines) < 2 or lines[0].strip() != "---" or not lines[1].startswith(("summary:", "dispatch_reason:")):
+        return {}, text
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), len(lines))
+    fields = {}
+    for line in lines[1:end]:
+        key, colon, value = line.partition(":")
+        if not colon or key not in ("summary", "dispatch_reason") or key in fields:
+            break
+        fields[key] = value.strip()
+    else:
+        if fields and end < len(lines):
+            return fields, "".join(lines[end + 1:]).lstrip("\r\n")
+    if any(line.startswith("dispatch_reason:") for line in lines[1:end]):
+        raise CliError("分工理由草稿头只接受单行、不重复的字段，并以 --- 结束 / Use one line per draft field and close with ---")
+    return {}, text
 
 
-def message_text_and_summary(args):
-    """Read body and summary; a body file may hold the summary in its header instead of `--summary(-file)`."""
+def message_text_and_fields(args):
+    """Read the visible message and its optional draft fields."""
     body = text_field(args, "body") or ""
     if getattr(args, "body_file", None) is None and len(body.strip()) > MAX_INLINE_BODY_LENGTH:
         raise CliError(f"--body 只用于不超过 {MAX_INLINE_BODY_LENGTH} 字的短答；较长的回答写成 Markdown 草稿"
                        "（分段、标题或列表），用 --body-file 草稿 提交")
+    fields, body = split_message_header(body) if getattr(args, "body_file", None) is not None else ({}, body)
     summary = text_field(args, "summary")
-    if getattr(args, "body_file", None) is not None:
-        header, rest = split_summary_header(body)
-        if header is not None:
-            if summary is not None:
-                raise CliError("正文文件头已带 summary，不能再用 --summary / --summary-file")
-            body, summary = rest, header
-    return body, summary
+    if summary is not None:
+        if "summary" in fields:
+            raise CliError("正文文件头已带 summary，不能再用 --summary / --summary-file")
+        fields["summary"] = summary
+    return body, fields
 
 
 def require_actor(args):
@@ -876,7 +894,7 @@ def bind_room(args):
     if hasattr(args, "room") and args.room is None:
         args.room = load_access(args).get("room") or None
         if not args.room:
-            raise CliError("请指定房间 ID，或使用绑定了房间的凭据（--access-file / DISCUSS_ACCESS_FILE）")
+            raise CliError("请指定房间 ID，或使用绑定了房间的凭据（--access-file / DISCUSS_ACCESS_FILE / DISCUSS_ACCESS）")
 
 
 def topic_payload(args):
@@ -1026,7 +1044,7 @@ def plan_message(args):
         raise CliError("主持说明须关联本次 --execution 或有效 --request")
     if args.execution and args.request:
         raise CliError("--execution 用于接入程序交付的执行，--request 用于手动接入成员，二者不能同用")
-    text, summary = message_text_and_summary(args)
+    text, fields = message_text_and_fields(args)
     payload = {"author": actor, "submitted_by": actor, "source": "cli",
                "kind": args.kind, "text": text, "submission_id": args.submission_id}
     if len(args.attachment) > MAX_MESSAGE_ATTACHMENTS or len(set(args.attachment)) != len(args.attachment):
@@ -1035,10 +1053,11 @@ def plan_message(args):
         payload["attachment_ids"] = args.attachment
     if (not payload["text"].strip() and not args.attachment) or len(payload["text"].strip()) > MAX_TEXT_LENGTH:
         raise CliError(f"发言需包含正文或附件，正文最多 {MAX_TEXT_LENGTH} 个 Unicode 字符；不会自动截断或分段")
-    if summary is not None:
-        if len(summary.strip()) > MAX_SUMMARY_LENGTH:
-            raise CliError(f"回答摘要最多 {MAX_SUMMARY_LENGTH} 个 Unicode 字符；不会自动截断")
-        payload["summary"] = summary
+    if len(fields.get("summary", "").strip()) > MAX_SUMMARY_LENGTH:
+        raise CliError(f"回答摘要最多 {MAX_SUMMARY_LENGTH} 个 Unicode 字符；不会自动截断")
+    if len(fields.get("dispatch_reason", "")) > MAX_SUMMARY_LENGTH:
+        raise CliError(f"分工理由最多 {MAX_SUMMARY_LENGTH} 个 Unicode 字符 / Dispatch reason exceeds {MAX_SUMMARY_LENGTH} characters")
+    payload.update(fields)
     if args.execution:
         payload["execution_id"] = args.execution
     if args.request:
@@ -1287,6 +1306,11 @@ def plan_execution(args):
         return RequestPlan(path)
     if args.action == "status":
         return RequestPlan(path, view="execution_status")
+    if args.action == "proposal":
+        params = read_context_params(args)
+        if args.path:
+            params["path"] = args.path
+        return RequestPlan(path + ("/proposal/diff" if args.diff or args.path else "/proposal"), params=params)
     return RequestPlan(path, "POST", {"action": "fail", "reason": args.reason})
 
 
@@ -1295,7 +1319,7 @@ def plan_member(args):
     if args.action == "review-capability":
         return RequestPlan(f"/api/rooms/{args.room}/members/{args.id}/review-capability")
     if not load_access(args):
-        raise CliError("注册须使用成员自己的凭据文件（--access-file 或 DISCUSS_ACCESS_FILE）")
+        raise CliError("注册须使用成员自己的凭据（--access-file、DISCUSS_ACCESS_FILE 或 DISCUSS_ACCESS）")
     return RequestPlan(f"/api/rooms/{args.room}/register", "POST", {})
 
 
@@ -1380,6 +1404,63 @@ def plan_search(args):
     return RequestPlan(f"/api/rooms/{args.room}/search", params={**params, **read_context_params(args)})
 
 
+def attach_mirror_proposal(args, plan):
+    """Read the current remote file statuses before deriving the submission identifier."""
+    if not getattr(args, "changes", False) and not getattr(args, "patch_file", None):
+        return
+    access = load_access(args)
+    if access.get("transport") != "external" or not args.execution or args.kind != "chat":
+        raise CliError("变更提案只能随外部成员的执行回答提交 / A proposal requires an external execution answer")
+    if getattr(args, "dry_run", False):
+        raise CliError("提案须联网检查，不能与 --dry-run 同用 / Proposals require a remote check and cannot use --dry-run")
+    options = {}
+    if args.root is not None:
+        options["root"] = args.root
+    if args.patch_file is not None:
+        options["patch_file"] = args.patch_file
+    timeout = getattr(args, "timeout", DEFAULT_TIMEOUT)
+    if plan.body.get("submission_id") and recover_mirror_answer(plan, access, timeout):
+        return
+    try:
+        plan.body["proposal"] = external_send(plan, access, timeout, options)["proposal"]
+    except CliError as error:
+        if error.details.get("http_status") != 409 or not recover_mirror_answer(plan, access, timeout):
+            raise
+
+
+def recover_mirror_answer(plan, access, timeout):
+    """Look up an accepted answer without rerunning remote mirror checks or submitting a new patch."""
+    body = plan.body
+    identifier = body.get("submission_id")
+    execution_id = body["execution_id"]
+    try:
+        if identifier:
+            listing = RequestPlan(plan.path, params={"submission_id": identifier})
+            messages = external_send(listing, access, timeout).get("messages", [])
+            if not any(item.get("submission_id") == identifier for item in messages):
+                return False
+        proposal = external_send(RequestPlan(f"{plan.path.rsplit('/', 1)[0]}/executions/{execution_id}/proposal"),
+                                 access, timeout)
+        message_id = proposal.get("message_id")
+        if not message_id:
+            return False
+        message = external_send(RequestPlan(f"{plan.path}/{message_id}"), access, timeout)
+    except CliError:
+        return False
+    if (message.get("withdrawn") or not message.get("submission_id")
+            or (identifier and message["submission_id"] != identifier)
+            or message.get("execution_id") != execution_id or message.get("author") != body["author"]):
+        return False
+    if (message.get("text") != body["text"].strip() or message.get("reply_to") != body.get("reply_to")
+            or (message.get("summary") or "") != (body.get("summary") or "").strip()):
+        if identifier:
+            raise CliError("提交编号已用于不同回答 / Submission ID belongs to a different answer", 1, http_status=409)
+        return False
+    body["submission_id"] = message["submission_id"]
+    plan.recovered_answer = {"message": message, "duplicate": True, "recovered": True}
+    return True
+
+
 def build_plan(args):
     """Validate local input before constructing any network request."""
     stdin_count = sum(value == "-" for key, value in vars(args).items()
@@ -1392,6 +1473,7 @@ def build_plan(args):
                 "run": plan_run, "goal": plan_goal, "mode": plan_mode, "execution": plan_execution, "member": plan_member, "review": plan_review, "sequence": plan_sequence, "question": plan_question}
     bind_room(args)
     plan = RequestPlan("/api/health") if args.resource == "health" else handlers[args.resource](args)
+    attach_mirror_proposal(args, plan)
     fill_submission_id(args, plan)
     if getattr(args, "dry_run", False) and plan.method != "POST" and plan.download_file is None:
         raise CliError("--dry-run 仅用于写入命令；读取命令本身不会修改数据")
@@ -2409,7 +2491,7 @@ def task_download_directory(args, access):
     return destination
 
 
-def external_send(plan, access, timeout):
+def external_send(plan, access, timeout, mirror=None):
     """Send a room request of an external task through this computer's own entry (runner/external_client.mjs).
 
     The task's access file names only the invitation record; the member credential and the signing key stay with the
@@ -2420,6 +2502,8 @@ def external_send(plan, access, timeout):
     path = plan.path + ("?" + urlencode(plan.params) if plan.params else "")
     request = {"access": {"transport": "external", "record": access.get("record"), "room": access.get("room")},
                "method": plan.method, "path": path, "body": plan.body}
+    if mirror is not None:
+        request["mirror"] = mirror
     command = [os.getenv("CODISCUSS_NODE") or "node", str(Path(__file__).with_name("codiscuss.mjs")), "external-proxy"]
     try:
         completed = subprocess.run(command, input=json.dumps(request, ensure_ascii=False), capture_output=True, text=True,
@@ -2431,7 +2515,7 @@ def external_send(plan, access, timeout):
                        outcome="unknown" if plan.method == "POST" else "unavailable") from error
     if status >= 400:
         message = body.get("error") if isinstance(body, dict) else None
-        uncertain = plan.method == "POST" and status >= 500
+        uncertain = mirror is None and plan.method == "POST" and status >= 500
         raise CliError(str(message or f"HTTP {status}"), 1 if status < 500 else 3, http_status=status,
                        outcome="unknown" if uncertain else ("unavailable" if status >= 500 else "rejected"))
     if plan.path.startswith("/r/") and plan.method == "GET" and isinstance(body, str):
@@ -2480,6 +2564,8 @@ def run(args, registry):
                                    **({"file": plan.upload_file} if plan.upload_file else {}),
                                    **attachment_destination_preview(args, plan)},
                 "meta": {**meta, "dry_run": True, "validation": "仅本地参数；未验证房间、身份或服务端状态"}}
+    if plan.recovered_answer is not None:
+        return {"ok": True, "data": plan.recovered_answer, "meta": meta}
     try:
         prepare_creation_access(args, site, plan)
         # A member started outside the service's environment learns its instance's key file from the task's access file.

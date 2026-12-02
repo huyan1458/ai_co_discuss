@@ -18,6 +18,7 @@ import { adapter_capabilities, adapter_profile, API_PROVIDERS, lockdown_support 
 import { correctable_refusals, external_task_text, MAX_REFUSAL_RETRIES, refusal_retry_prompt, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
 import { atomic_json } from './files.mjs';
 import { t } from './i18n.mjs';
+import { mirror_pin, mirror_proposal, mirror_pull, mirror_rm, mirror_status } from './patch_mirror.mjs';
 
 export const WAKES = ['auto', 'ask'];
 // The single level records had before `wake` and `confined`, still accepted by `invited-trust` as a shorthand.
@@ -888,7 +889,8 @@ async function start_run(home, record, execution, { confined, software, end, res
     // For the model API: its room and repo tools go through `proxy_request` / `repo_command` with `external_access`;
     // no member credential or key is passed (CONTRACT §5.1).
     api_context: { home, site: record.site, room: record.room, mode: 'free', role: 'member', execution_id: execution.id, requests,
-      read_after: execution.read_until ?? null, cwd: workdir, project_access: profile.project_access, extra_directories: [], external_access: access },
+      read_after: execution.read_until ?? null, cwd: workdir, project_access: profile.project_access, extra_directories: [], external_access: access,
+      draft_directory: drafts, external_open_level: record.open_level },
     on_binding: session => bind_session(home, record.id, session),
     on_process: handle => run_processes.set(execution.id, { handle, end }), on_activity: () => {}, on_note: () => {}, on_edits: () => {}, on_denials: take_denials,
     on_output: (path, chunk) => appendFileSync(log_path, chunk, { mode: 0o600 }),
@@ -1080,9 +1082,13 @@ export function external_route(room, method, path, body) {
   if (method === 'GET' && /^\/messages(\/\d+)?$/.test(route.slice(own.length)) && route.startsWith(`${own}/`)) {
     return { method, path: `${EXTERNAL_PREFIX(room)}${route.slice(own.length)}${suffix}` };
   }
+  if (method === 'GET' && route.startsWith(`${own}/`) && /^\/executions\/\d+\/proposal(?:\/diff)?$/.test(route.slice(own.length))) {
+    return { method, path: `${EXTERNAL_PREFIX(room)}${route.slice(own.length)}${suffix}` };
+  }
   if (method === 'POST' && route === `${own}/messages`) {
-    const { text, execution_id, submission_id, summary } = body || {};
-    return { method, path: MEMBER_API.answer(room), body: { text, execution_id, submission_id, ...(summary ? { summary } : {}) } };
+    const fields = ['text', 'execution_id', 'submission_id', 'summary', 'reply_to', 'awaiting_user', 'also_request_ids', 'proposal'];
+    return { method, path: MEMBER_API.answer(room), body: Object.fromEntries(fields.filter(key => body?.[key] !== undefined)
+      .map(key => [key, body[key]])) };
   }
   return null;
 }
@@ -1096,9 +1102,21 @@ export async function proxy_request(home, request, deps = {}) {
   const record = find_record(read_store(home), access.record);
   if (record.status !== 'active') return { status: 403, body: { error: t('已退出这个外部房间') } };
   const path = String(request.path || '');
-  const target = access.room === record.room && !path.includes('..') && ['GET', 'POST'].includes(request.method)
+  const target = access.room === record.room && !path.split('?')[0].includes('..') && ['GET', 'POST'].includes(request.method)
     ? external_route(record.room, request.method, path, request.body) : null;
   if (!target) return { status: 403, body: { error: t('外部成员只能读本房间消息与概况、提交自己的回答') } };
+  if (request.mirror) {
+    if (target.method !== 'POST' || target.path !== MEMBER_API.answer(record.room))
+      return { status: 400, body: { error: t('变更提案只能随本次执行的回答提交') } };
+    if (record.open_level !== 'read') return { status: 403, body: { error: t('这个外部房间没有开放项目镜像') } };
+    try {
+      const proposal = await mirror_proposal(invitation_draft(home, access), request.mirror,
+        (op, options) => remote_repo(home, op, options, access, deps));
+      return { status: 200, body: { proposal } };
+    } catch (error) {
+      return { status: error.offline ? 503 : 409, body: { error: error.message } };
+    }
+  }
   return record_send(home, record.id, 'external-api', { method: target.method, path: target.path, ...(target.body == null ? {} : { body: target.body }) }, deps);
 }
 
@@ -1108,10 +1126,11 @@ const REPO_REASONS = {
   binary: '二进制或不支持的编码，不能读取', invalid_query: '搜索词须为 1–256 个字符且不含换行', invalid_path: '路径格式不对', scope_unavailable: '对方电脑暂时无法确定开放范围',
 };
 
-/** `codiscuss repo ls|read|grep`: read the other computer's opened project through its relay (子Task2 CONTRACT §4.3). */
-export async function repo_command(home, op, options, access, deps = {}) {
-  external_access(access);
-  if (!['ls', 'read', 'grep'].includes(op)) throw failure('repo_usage', '用法：codiscuss repo ls [目录] | read 文件 | grep 关键词');
+function invitation_draft(home, access) {
+  return join(external_home(home), 'drafts', external_access(access).record);
+}
+
+async function remote_repo(home, op, options, access, deps) {
   const answer = await record_send(home, access.record, 'external-repo', { op, ...options }, deps);
   const body = answer.body || {};
   if (answer.status >= 400 || body.ok === false) {
@@ -1119,6 +1138,23 @@ export async function repo_command(home, op, options, access, deps = {}) {
     throw REPO_REASONS[reason] ? failure(`repo_${reason}`, REPO_REASONS[reason], undefined, { reason }) : remote_failure(body, 'repo_refused', '读取被拒绝', undefined, { reason });
   }
   return body;
+}
+
+/** Read remote project metadata or manage an invitation's local mirror. */
+export async function repo_command(home, op, options, access, deps = {}) {
+  external_access(access);
+  if (['ls', 'read', 'grep'].includes(op)) {
+    const result = await remote_repo(home, op, options, access, deps);
+    if (op === 'ls') for (const item of result.directories ?? [result]) mirror_pin(invitation_draft(home, access), item.root, item.root_id);
+    return result;
+  }
+  const draft = invitation_draft(home, access), record = find_record(read_store(home), access.record);
+  if (record.status !== 'active' || access.room !== record.room || record.open_level !== 'read')
+    throw failure('not_readable', '这个外部房间没有开放项目镜像');
+  if (op === 'pull') return mirror_pull(draft, options, (kind, payload) => remote_repo(home, kind, payload, access, deps));
+  if (op === 'rm') return mirror_rm(draft, options);
+  if (op === 'status') return mirror_status(draft, options);
+  throw failure('repo_usage', '用法：codiscuss repo ls | read | grep | pull | rm | status');
 }
 
 // ---- Command line ----
@@ -1172,6 +1208,9 @@ const REPO_HELP = () => t(`只读查看任务授权的项目（本机受限只�
   codiscuss repo ls [目录] --root N [--offset N] [--limit N]
   codiscuss repo read 文件 --root N [--offset N] [--max-bytes N]
   codiscuss repo grep 关键词 --root N [--path 路径] [--case-sensitive] [--max-results N]
+  codiscuss repo pull 文件… --root N [--refresh]
+  codiscuss repo rm 文件 --root N
+  codiscuss repo status [--root N]
 凭据取自 --access-file 或 DISCUSS_ACCESS_FILE。
 `);
 
@@ -1184,18 +1223,21 @@ export async function external_main(command, args, { home, deps = {}, write = te
     label: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     unconfined: { type: 'boolean' }, confined: { type: 'boolean' },
     'access-file': { type: 'string' }, root: { type: 'string' }, offset: { type: 'string' }, limit: { type: 'string' }, 'max-bytes': { type: 'string' },
-    path: { type: 'string' }, 'case-sensitive': { type: 'boolean' }, 'max-results': { type: 'string' },
+    path: { type: 'string' }, 'case-sensitive': { type: 'boolean' }, 'max-results': { type: 'string' }, refresh: { type: 'boolean' },
   } });
   const out = value => write(`${JSON.stringify(value)}\n`);
   if (command === 'external-proxy') return out(await proxy_request(service, JSON.parse(read_stdin()), deps).catch(error => ({ status: error.offline ? 503 : 502, body: { error: error.message } })));
   if (command === 'repo') {
     if (values.help || !positionals.length) return write(REPO_HELP());
     const [op, target] = positionals;
+    const access = load_access(values['access-file']);
+    if (op === 'pull') return out(await repo_command(service, op, { root: integer(values.root), paths: positionals.slice(1), refresh: values.refresh }, access, deps));
+    if (['rm', 'status'].includes(op) && positionals.length !== (op === 'rm' ? 2 : 1))
+      throw failure('repo_usage', '用法：codiscuss repo rm 文件 --root N 或 codiscuss repo status [--root N]');
     const options = { ...(values.root !== undefined ? { root: integer(values.root) } : {}), ...(values.offset !== undefined ? { offset: integer(values.offset) } : {}),
       ...(op === 'grep' ? { query: target, ...(values.path ? { path: values.path } : {}), case_sensitive: Boolean(values['case-sensitive']),
         ...(values['max-results'] ? { max_results: integer(values['max-results']) } : {}) } : target !== undefined ? { path: target } : {}),
       ...(values.limit ? { limit: integer(values.limit) } : {}), ...(values['max-bytes'] ? { max_bytes: integer(values['max-bytes']) } : {}) };
-    const access = load_access(values['access-file']);
     return out(await repo_command(service, op, options, access, deps));
   }
   if (values.help || (command === 'invited' && !positionals.length) || (command === 'join' && !positionals.length)) return write(HELP());

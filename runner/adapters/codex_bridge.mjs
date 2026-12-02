@@ -246,6 +246,8 @@ function notification({ method, params = {} }) {
     if (method === 'item/completed' && params.threadId === thread_id && params.turnId === turn_id) confirm_steer(params.item);
     const item = exec_item(params.item || {});
     if (item) emit({ type: method === 'item/started' ? 'item.started' : 'item.completed', item });
+  } else if (method === 'item/agentMessage/delta' && !idle && params.threadId === thread_id && params.turnId === turn_id) {
+    emit({ type: 'item.delta', item_id: params.itemId, delta: params.delta });
   } else if (method === 'error') emit({ type: 'error', message: params.error?.message || params.message || 'Codex 返回错误', ...error_details(params.error) });
   else if (method === 'turn/completed') complete_turn(params).catch(error => fail(error.message));
 }
@@ -254,9 +256,11 @@ function confirm_steer(item) {
   if (item?.type !== 'userMessage' || !item.id || completed_user_items.has(item.id)
     || item.content?.length !== 1 || item.content[0].type !== 'text') return;
   completed_user_items.add(item.id);
-  const matches = [...pending_steers].filter(([, text]) => text === item.content[0].text);
-  for (const [id] of matches) pending_steers.delete(id);
-  if (matches.length === 1) emit({ type: 'codiscuss.interjection_confirmed', interjection_id: matches[0][0] });
+  const match = [...pending_steers].find(([, text]) => text === item.content[0].text);
+  if (match) {
+    pending_steers.delete(match[0]);
+    emit({ type: 'codiscuss.interjection_confirmed', interjection_id: match[0] });
+  }
 }
 
 createInterface({ input: server.stdout, crlfDelay: Infinity }).on('line', line => {

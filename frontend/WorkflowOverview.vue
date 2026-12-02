@@ -160,14 +160,18 @@ function lineup(item) {
 .workflow-overview-card { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid var(--ui-border-muted); border-radius: 14px; background: color-mix(in srgb, var(--ui-text) 3%, transparent); transition: border-color .12s, background .12s; }
 @media (hover: hover) { .workflow-overview-card:hover { border-color: var(--ui-border-accented); background: color-mix(in srgb, var(--ui-text) 5%, transparent); } }
 .workflow-overview-card.is-disabled { opacity: .55; }
-.workflow-overview-thumb { display: block; width: 100%; aspect-ratio: 16 / 8; padding: 14px 18px; border-bottom: 1px solid var(--ui-border-muted); background: color-mix(in srgb, var(--ui-text) 4%, transparent); }
+/* min-height: 0 stops a tall picture (a flow of one or two stacked nodes) stretching the frame past 16:8 and its row. */
+.workflow-overview-thumb { display: block; width: 100%; aspect-ratio: 16 / 8; min-height: 0; overflow: hidden; padding: 14px 18px; border-bottom: 1px solid var(--ui-border-muted); background: color-mix(in srgb, var(--ui-text) 4%, transparent); }
 .workflow-overview-body { position: relative; display: grid; gap: 6px; min-width: 0; padding: 12px 16px 14px; }
 .workflow-overview-open { display: flex; align-items: center; gap: 8px; min-width: 0; margin-right: 28px; text-align: left; }
 .workflow-overview-open > strong { min-width: 0; overflow: hidden; color: var(--ui-text-highlighted); font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
 .workflow-overview-open > :deep(svg) { flex-shrink: 0; width: 15px; height: 15px; color: var(--ui-text-dimmed); }
 @media (hover: hover) { .workflow-overview-open:hover > strong { text-decoration: underline; text-underline-offset: 3px; } }
 .workflow-overview-desc { display: -webkit-box; min-height: 2.9em; margin: 0; overflow: hidden; color: var(--ui-text-toned); font-size: 13px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-.workflow-overview-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 22px; margin: 2px 0 0; color: var(--ui-text-dimmed); font-size: 12px; }
+/* One line in every card, so cards in a row keep one height: the place (a project name can be long) shrinks to an ellipsis. */
+.workflow-overview-meta { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px 10px; min-height: 22px; margin: 2px 0 0; color: var(--ui-text-dimmed); font-size: 12px; white-space: nowrap; }
+.workflow-overview-meta > * { flex-shrink: 0; }
+.workflow-overview-meta > .workflow-overview-home { flex-shrink: 1; min-width: 0; }
 .workflow-overview-home { max-width: 100%; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workflow-overview-lineup { display: inline-flex; align-items: center; }
 .workflow-overview-lineup > :deep(.channel-avatar) { width: 20px; height: 20px; box-shadow: 0 0 0 2px var(--ui-bg); }

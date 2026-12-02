@@ -7,13 +7,15 @@ import { computed, effectScope, inject, nextTick, ref, watch } from "vue";
 import { download_file, workflow_files_from_folder, workflow_files_from_zip, zip_store } from "./workflow-files.js";
 import { flow_in_use } from "../runner/workflow_flow.mjs";
 import { t } from "./i18n.js";
-import { create_latest_guard } from "./latest-guard.js";
+import { cache_scope, create_latest_guard } from "./latest-guard.js";
 
 const COMMANDS_FILE = "commands.json";
 const STACKED_QUERY = "(max-width: 760px), (pointer: coarse) and (orientation: portrait)";
 const NEW_SKILL = "写下主持人怎么组织这个工作流：每一步找哪位成员、交回什么、怎么验收。";
 const NEW_SUB_SKILL = "写下主线之外什么时候用这个子工作流，以及主持人怎么组织它：每一步找哪位成员、交回什么、怎么验收。";
 const MAX_SUB_WORKFLOWS = 10;
+// Workflows as last read, kept in this browser so a reload still opens them (and draws their thumbnails) at once.
+const WORKFLOW_CACHE_STORAGE = "codiscuss.workflow-cache";
 let library = null;
 
 /** Composite key identifying a workflow across global and project scopes. */
@@ -174,11 +176,28 @@ function create_library({ view, bridge }) {
   const saved_reading = new Map();
   // Workflows as last read, keyed by composite key: switching shows the copy at once and checks it afterwards.
   // `cache_tick` counts its changes, so a card's thumbnail (`flow_of`) is drawn as soon as its workflow has been read.
+  // Each key is prefixed with the page's computer and account (`cache_scope`) and the whole map is kept in this browser
+  // (#22213: after a reload the first click showed a placeholder canvas and then swapped in the real one).
   const cache_tick = ref(0);
+  let persist_timer = 0;
   const read_cache = new (class extends Map {
-    set(key, value) { cache_tick.value++; return super.set(key, value); }
-    delete(key) { cache_tick.value++; return super.delete(key); }
+    scoped(key) { return `${cache_scope(view.value)}#${key}`; }
+    get(key) { return super.get(this.scoped(key)); }
+    has(key) { return super.has(this.scoped(key)); }
+    set(key, value) { cache_tick.value++; super.set(this.scoped(key), value); this.persist(); return this; }
+    delete(key) { cache_tick.value++; const removed = super.delete(this.scoped(key)); this.persist(); return removed; }
+    persist() {
+      clearTimeout(persist_timer);
+      persist_timer = setTimeout(() => {
+        try { localStorage.setItem(WORKFLOW_CACHE_STORAGE, JSON.stringify(Object.fromEntries(this))); }
+        catch { try { localStorage.removeItem(WORKFLOW_CACHE_STORAGE); } catch { /* storage blocked: this page only */ } }
+      }, 0);
+    }
   })();
+  try {
+    const stored = JSON.parse(localStorage.getItem(WORKFLOW_CACHE_STORAGE) || "{}") || {};
+    for (const [key, value] of Object.entries(stored)) if (typeof value === "string") Map.prototype.set.call(read_cache, key, value);
+  } catch { /* nothing stored, or storage blocked */ }
   const flows = new Map();
   /** The canvas of a workflow already read (`{ nodes, edges }`), or null until it is; for the list's thumbnails. */
   function flow_of(item) {

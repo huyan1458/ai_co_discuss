@@ -833,6 +833,18 @@ class CliTests(unittest.TestCase):
         self.rejected(["message", "post", self.room, "--body-file", draft, "--summary", "另一句", "--as", "用户",
                        "--submission-id", "header-summary-02"])
 
+    def test_draft_dispatch_reason_is_independent_of_summary(self):
+        args = ["message", "post", self.room, "--body-file", "-", "--as", "用户", "--dry-run"]
+        for header in ("dispatch_reason: 依据", "summary: 摘要\ndispatch_reason: 依据", "dispatch_reason: 依据\nsummary: 摘要"):
+            with self.subTest(header=header):
+                payload = self.cli(*args, stdin=f"---\n{header}\n---\n正文")["body"]
+                self.assertEqual((payload["text"], payload["dispatch_reason"]), ("正文", "依据"))
+                self.assertEqual(payload.get("summary"), "摘要" if "summary:" in header else None)
+        draft = Path(self.directory.name) / "reason-length.md"
+        draft.write_text("---\ndispatch_reason: " + "🧪" * 1001 + "\n---\n正文", encoding="utf-8")
+        error = self.rejected(["message", "post", self.room, "--body-file", draft, "--as", "用户", "--dry-run"])
+        self.assertIn("1000", error["message"])
+
     def test_explicit_site_overrides_environment_and_room_is_required(self):
         """No global current room or environment identity can redirect a write."""
         env = {"DISCUSS_URL": "http://127.0.0.1:1"}

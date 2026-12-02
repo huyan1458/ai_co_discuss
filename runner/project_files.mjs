@@ -432,6 +432,7 @@ export function bundle_project_markdown(cwd, path) {
 // Binary files the preview reads whole, by extension: images and media for its viewer and players (the browser decides
 // what it can decode), Office documents and compressed edit projects for its document previews.
 export const MEDIA_TYPES = {
+  glb: "model/gltf-binary", gltf: "model/gltf+json",
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', svg: 'image/svg+xml',
   bmp: 'image/bmp', ico: 'image/x-icon',
   mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mkv: 'video/x-matroska', ogv: 'video/ogg',

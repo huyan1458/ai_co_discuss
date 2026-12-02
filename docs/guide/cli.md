@@ -15,6 +15,7 @@
 | 非交互安装（指定软件） | `codiscuss setup --yes --clients codex,claude` |
 | 安装或补装全部随包工作流（覆盖同名前先备份） | `codiscuss setup --workflows` |
 | 安装全部可选随包技能（如 `forum-browsing`，本地有改动的保留原件并报告冲突） | `codiscuss setup --optional-skills` |
+| 为管理员或托管账号安装一组官方技能 | `codiscuss admin skill install <目标> --group research` |
 | 开启或关闭托管管理 | `codiscuss setup --hosting` / `codiscuss setup --no-hosting` |
 | Windows 生成或重新生成“共议”桌面快捷方式 | `codiscuss launcher` |
 | 升级到最新版（推荐：经管理面板或 `admin`） | `codiscuss admin update`（只检查更新加 `check`） |
@@ -46,6 +47,8 @@
 | 借出本机 AI 加入别人电脑的房间 | `codiscuss join <邀请链接> --adapter <软件> --duration 1h`（时长也可填 `today` 或 `3d`） |
 | 查看或管理已加入的外部房间 | `codiscuss invited list` / `room <ID>` / `lend <ID> 1h\|today\|3d` / `pause <ID>` / `resume <ID>` / `leave <ID>` / `remove <ID>` |
 
+外部成员可先用 `codiscuss repo ls` 确认目录，再用 `codiscuss repo pull PATH --root N` 拉入镜像。编辑返回的镜像路径，用 `repo rm PATH --root N` 标记删除，运行 `repo status --root N` 检查，然后用 `message post --body-file FILE --changes --root N` 随回答交提案。房主用 `codiscuss patch check ROOM --execution ID` 检查，再给 `patch apply` 或 `patch revert` 传相同执行编号和 `--revision WORKTREE_REVISION`。
+
 ### 主持策略与个人策略
 
 | 你想做什么 | 命令 |
@@ -53,11 +56,15 @@
 | 查看房间当前概况（含 `host_strategy`） | `codiscuss room view <房间ID>` |
 | 用内置档位设置房间主持策略（仅房主） | `codiscuss room host-strategy <房间ID> --preset balanced\|fast\|deep\|frugal` |
 | 自定义房间主持策略或清空回均衡（仅房主） | `codiscuss room host-strategy <房间ID> --text "策略正文"` / `--body-file FILE` / `--clear` |
-| 查看按主持模型生效的内置建议（只读） | `codiscuss launch prompts list --builtin` |
+| 查看主持模型规则的随包默认值 / 本机生效值 | `codiscuss launch prompts list --builtin` / `codiscuss launch prompts rule-list` |
+| 启用、关闭、编辑或重置一条主持模型规则 | `codiscuss launch prompts rule-enable ID` / `rule-disable ID` / `rule-set ID --file FILE` / `rule-reset ID` |
 | 查看、保存或删除本机个人策略 | `codiscuss launch strategies list` / `set <名称> --file FILE` / `delete <名称>` |
-| 查看本机可邀请的平台（仅有「管理成员名单」权限的主持人） | `codiscuss launch host-control invite --list` |
+| 查看本机可邀请的平台及最近订阅额度（须有「管理成员名单」权限）。每个窗口列出适用模型组和重置时间。已到重置时间的窗口显示 `reset_passed`，新读数到达前不显示余量；其余窗口显示观测时的剩余比例。查不到订阅额度时显示 `unknown`。 | `codiscuss launch host-control invite --list` |
+| 不等某次执行，让它转到后台（须有执行控制权限）。 | `codiscuss launch host-control detach --execution RUN_ID` 或 `codiscuss launch host-control detach --member NAME` |
 
 邀请查询只返回平台名称、接入方式、类型和可授予的最高项目权限，默认邀请权限为只读。查询不改成员名单，也不产生通知卡，访客在场时不可用。要实际邀请，再用 `invite --name <平台>`。
+
+主持人也可用 `codiscuss launch host-control invite --like <显示名或成员ID>` 复制本机成员，以新会话加入。可用 `--label`、`--description`、`--model`、`--effort`、`--service-tier`、`--access` 覆盖配置。需有成员进出权限。项目权限按新成员最终获得的档位检查，带 `--access` 时用指定档位，否则沿用来源档位。高于只读还需项目权限授权，且不能超过主持人自己的上限。外部用户在场时不可用。
 
 ### 诊断与健康检查
 

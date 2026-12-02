@@ -7,15 +7,16 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathS
 import { runInNewContext } from 'node:vm';
 import { createServer as http_server, request as http_request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 
+import { find_soffice, soffice_env } from '../runner/soffice.mjs';
 import { admin_cli } from '../runner/admin_cli.mjs';
 import { create_panel } from '../runner/admin_panel.mjs';
-import { account_roots, open_local_file, project_preview_reader, adopt_member_profile, adopt_workflow, host_control, borrowed_session, cached_software_defaults, cached_software_models, expert_presets, save_expert_presets, check_or_save_workflow, join_workflow, launch_discussion, leave_sub_workflow, launch_settings, room_configuration, room_files, room_media, room_models, room_page, room_member, room_member_model, room_settings, room_skills, room_workflow, save_launch_projects, save_launch_settings, validate_preset } from '../runner/discussion_launch.mjs';
+import { account_roots, open_local_file, project_preview_reader, adopt_member_profile, adopt_workflow, host_control, borrowed_session, cached_software_defaults, cached_software_models, expert_presets, save_expert_presets, check_or_save_workflow, join_workflow, launch_discussion, leave_sub_workflow, launch_settings, room_configuration, room_files, room_media, room_models, room_page, room_member, room_member_access, room_member_model, room_settings, room_skills, room_workflow, save_launch_projects, save_launch_settings, validate_preset } from '../runner/discussion_launch.mjs';
 import { get_workflow, list_workflows, save_workflow } from '../runner/workflows.mjs';
 import { builtin_room_templates, default_room_template, read_room_templates, room_templates_command } from '../runner/room_templates.mjs';
 // Saves that replace a saved workflow on purpose; a save naming the version it edited is tested on its own.
@@ -1038,55 +1039,56 @@ function adaptive_attachment_fixture() {
   const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
   const policy = source.slice(source.indexOf('const CLOUD_LOAD_HINT_MS'), source.indexOf('/** Read hosted downloads'));
   const { clock, advance } = attachment_test_clock();
-  const state = { remote_rooms: true }, switches = [], notices = [];
+  const state = { remote_rooms: true }, switches = [], notices = [], traces = [];
   const queue = source.slice(source.indexOf('function queue_relay_file('), source.indexOf('// An image a project Markdown'));
   const { attachment_switch, attachment_first_hint, cloud_saves_enough, attachment_network_window, keep_attachment_direct_rate: record, queue_relay_file } = runInNewContext(
     policy + queue + '({ attachment_switch, attachment_first_hint, cloud_saves_enough, attachment_network_window, keep_attachment_direct_rate, queue_relay_file })', {
       ...clock, state, room_site: () => 'https://test', relay_file_running: { original: 0, thumbnail: 0 }, relay_file_queue: [],
       RELAY_FILE_CONCURRENCY: 2, RELAY_THUMBNAIL_CONCURRENCY: 1, RELAY_URGENT_PARTS: 3, RELAY_EXPECTED_PART_BYTES: 700 * 1024,
       can_cloud_load_attachment: () => true, cloud_copied: new Set(), notify: (...notice) => notices.push(notice), t: String,
+      console: { debug: (_label, detail) => traces.push(detail) },
     });
   const begin = (name, size = 8 * 1024 * 1024, options, direction = 'read') => {
     const transfer = attachment_switch({ size }, direction, () => switches.push(name), options);
     transfer.preflight();
     return transfer;
   };
-  return { advance, begin, switches, cloud_saves_enough, state, attachment_network_window, record, queue_relay_file, attachment_first_hint, notices };
+  return { advance, begin, switches, cloud_saves_enough, state, attachment_network_window, record, queue_relay_file, attachment_first_hint, notices, traces };
 }
 
-test('adaptive attachment uses both three-second and half-time thresholds in the first second', () => {
+test('adaptive attachment uses both 1.5-second and 40-percent thresholds without cutting small files', () => {
   const f = adaptive_attachment_fixture(), mib = 1024 * 1024;
-  assert.equal(f.cloud_saves_enough(5, 2), true);
-  assert.equal(f.cloud_saves_enough(5, 2.01), false, 'less than three seconds');
-  assert.equal(f.cloud_saves_enough(10, 5), true);
-  assert.equal(f.cloud_saves_enough(10, 5.01), false, 'more than three seconds, but less than half');
+  assert.equal(f.cloud_saves_enough(3, 1.5), true);
+  assert.equal(f.cloud_saves_enough(3, 1.51), false, 'less than 1.5 seconds');
+  assert.equal(f.cloud_saves_enough(10, 6), true);
+  assert.equal(f.cloud_saves_enough(10, 6.01), false, 'more than 1.5 seconds, but less than 40 percent');
   const fast = f.begin('fast', 5 * mib), small = f.begin('small', 128 * 1024);
   const slow = f.begin('no first part', 5 * mib);
   fast.progress(0.8);
   slow.progress(0, 4 * 700 * 1024, 0);
-  f.advance(999);
+  f.advance(799);
   assert.deepEqual(f.switches, []);
   f.advance(1);
   assert.deepEqual(f.switches, ['no first part']);
   fast.stop();
-  small.stop();
   slow.finish('cancelled');
   const observed = f.begin('one slow fragment', 2 * mib);
   observed.progress(0, 0, 64 * 1024);
   f.advance(1000);
   assert.deepEqual(f.switches, ['no first part', 'one slow fragment']);
   observed.finish('cancelled');
+  f.advance(7000);
+  assert.deepEqual(f.switches, ['no first part', 'one slow fragment'], 'sub-256 KiB files never switch automatically');
+  small.stop();
 });
 
 test('adaptive attachment rechecks an optimistic direct prediction before waiting for a stall', () => {
   const f = adaptive_attachment_fixture();
-  f.record('read', 40 * 1024, 55);
+  f.record('read', 50 * 1024, 50);
   const slow = f.begin('slower than sampled', 3 * 1024 * 1024);
   assert.deepEqual(f.switches, [], 'the prior speed predicts insufficient savings at zero seconds');
   f.advance(1000);
-  assert.deepEqual(f.switches, []);
-  f.advance(500);
-  assert.deepEqual(f.switches, ['slower than sampled'], 'no first part by 1.5 seconds overrides the prior speed');
+  assert.deepEqual(f.switches, ['slower than sampled'], 'no first part by one second overrides the prior speed');
   slow.finish('cancelled');
 });
 
@@ -1142,7 +1144,12 @@ test('adaptive attachment native download releases exploration without crediting
   assert.deepEqual(f.switches, ['signed', 'eligible']);
   second.finish('native', 20);
   assert.equal(bucket.pause_until, 91_500);
-  assert.equal(cold.pace, 20 / 8, 'only a measured copy lower bound raises the cost');
+  assert.equal(cold.pace, 1 / 3, 'signing does not change the measured cloud pace');
+  assert.equal(cold.copy_pace, (20 - 1.2) / 8, 'the measured copy supplies a separate lower bound');
+  f.advance(90_000);
+  f.record('read', 512 * 1024, 1000);
+  f.begin('recovered cloud').finish('cancelled');
+  assert.deepEqual(f.switches, ['signed', 'eligible', 'recovered cloud'], 'an old slow copy no longer suppresses prediction');
 });
 
 test('adaptive attachment models isolate routes, hot copies and direction, and clear on two comparable rate breaks', () => {
@@ -1192,7 +1199,7 @@ test('adaptive attachment does not mistake steady relay pieces for a network cha
 
   const g = adaptive_attachment_fixture(), stalled = g.begin('stalled', 3 * 1024 * 1024);
   g.advance(500);
-  stalled.progress(1 / 3);
+  stalled.progress(2 / 3);
   g.advance(3_000);
   assert.deepEqual(g.switches, []);
   g.advance(11_000);
@@ -1225,7 +1232,7 @@ test('adaptive attachment intervenes on continued mid-transfer slowdown but not 
   assert.deepEqual(g.switches, []);
 });
 
-test('adaptive attachment predicts before I/O and permits every fourth or stale direct probe', () => {
+test('adaptive attachment predicts before I/O and permits only every fourth direct probe', () => {
   const f = adaptive_attachment_fixture(), kib = 1024;
   f.record('read', 31 * kib, 1000);
   f.record('read', 32 * kib, 49);
@@ -1237,25 +1244,116 @@ test('adaptive attachment predicts before I/O and permits every fourth or stale 
   for (const name of ['a', 'b', 'c']) f.begin(name).finish('cancelled');
   assert.deepEqual(f.switches, ['a', 'b', 'c'], 'eligible originals switch at zero time');
   f.begin('fourth').stop();
-  f.advance(30_000);
-  f.begin('stale').stop();
+  f.advance(31_000);
+  f.begin('older sample').finish('cancelled');
   f.begin('next').finish('cancelled');
-  assert.deepEqual(f.switches, ['a', 'b', 'c', 'next'], 'only one stale-rate probe is let through');
+  assert.deepEqual(f.switches, ['a', 'b', 'c', 'older sample', 'next'], 'sample age alone does not force a probe');
   assert.equal(f.attachment_network_window('upload').item.direct_rate, 0);
 });
 
-test('adaptive attachment with in-flight parts still takes the six-second quiet fallback', () => {
-  const f = adaptive_attachment_fixture(), bucket = f.attachment_network_window('read').item;
-  bucket.exploring = true;
-  const transfer = f.begin('three MiB', 3 * 1024 * 1024);
-  transfer.progress(0, 2 * 700 * 1024, 0);
-  f.advance(3_000);
-  bucket.exploring = false;
-  f.advance(2_999);
+test('adaptive attachment keeps predicting for 1–2 MiB reads after two seconds without a first part', () => {
+  for (const mib of [1, 2]) {
+    const f = adaptive_attachment_fixture(), bucket = f.attachment_network_window('read').item;
+    bucket.exploring = true;
+    const transfer = f.begin('waiting for first part', mib * 1024 * 1024);
+    transfer.progress(0, 700 * 1024, 0);
+    f.advance(2_000);
+    bucket.exploring = false;
+    f.advance(499);
+    assert.deepEqual(f.switches, []);
+    f.advance(1);
+    assert.deepEqual(f.switches, ['waiting for first part'], 'one prediction is enough at 2.5 seconds');
+    transfer.finish('cancelled');
+  }
+});
+
+test('adaptive attachment gives a fourth probe one second before using an old slow sample', () => {
+  for (const mib of [1, 2]) {
+    const f = adaptive_attachment_fixture();
+    f.record('read', 100 * 1024, 1000);
+    for (const name of ['a', 'b', 'c']) f.begin(name).finish('cancelled');
+    const probe = f.begin('probe', mib * 1024 * 1024);
+    assert.deepEqual(f.switches, ['a', 'b', 'c']);
+    f.advance(999);
+    assert.equal(f.switches.length, 3);
+    f.advance(1);
+    assert.deepEqual(f.switches, ['a', 'b', 'c', 'probe']);
+    assert.equal(f.traces.at(-1).basis, 'recent-rate');
+    probe.finish('cancelled');
+  }
+});
+
+test('adaptive attachment keeps a fourth probe on the original route when a fast first part arrives after 500 ms', () => {
+  const f = adaptive_attachment_fixture(), size = 1024 * 1024;
+  f.record('read', 100 * 1024, 1000);
+  for (const name of ['a', 'b', 'c']) f.begin(name).finish('cancelled');
+  const probe = f.begin('fast probe', size);
+  f.advance(500);
+  probe.progress(0, 0, 700 * 1024);
+  f.advance(300);
+  probe.progress(1);
+  f.advance(300);
+  assert.deepEqual(f.switches, ['a', 'b', 'c']);
+});
+
+test('adaptive attachment includes the stall when recording direct throughput at the switch', () => {
+  const f = adaptive_attachment_fixture(), bytes = 512 * 1024, size = 1024 * 1024;
+  const stalled = f.begin('stalled original', size);
+  f.advance(60);
+  stalled.progress(0, 0, bytes);
+  f.advance(14940);
+  assert.deepEqual(f.switches, ['stalled original']);
+  const switched_at = f.traces.at(-1).elapsed_ms;
+  assert.ok(switched_at >= 3000, `the original switched at ${switched_at} ms after its initial burst`);
+  assert.equal(f.attachment_network_window('read').item.direct_rate, bytes * 1000 / switched_at);
+  stalled.finish('cancelled');
+});
+
+test('adaptive attachment evaluates the first bytes immediately and logs relative cloud readiness', () => {
+  const f = adaptive_attachment_fixture(), transfer = f.begin('first bytes', 2 * 1024 * 1024);
+  f.advance(120);
+  transfer.progress(0, 0, 8 * 1024);
+  assert.deepEqual(f.switches, ['first bytes']);
+  const decision = f.traces.at(-1);
+  assert.equal(decision.trigger, 'first-progress');
+  assert.equal(decision.elapsed_ms, 120);
+  assert.equal(f.traces[0].elapsed_ms, 0);
+  f.advance(210);
+  transfer.finish('complete');
+  const ready = f.traces.at(-1);
+  assert.equal(ready.id, decision.id);
+  assert.equal(ready.event, 'cloud-ready');
+  assert.equal(ready.switch_ms, 120);
+  assert.equal(ready.cloud_ready_ms, 330);
+});
+
+test('adaptive attachment checks at 300 and 800 ms without guessing that a small cold read is slow', () => {
+  const f = adaptive_attachment_fixture(), transfer = f.begin('cold', 256 * 1024);
+  f.advance(800);
+  const timers = f.traces.filter(event => event.trigger === 'timer');
+  assert.deepEqual(timers.map(event => event.elapsed_ms), [300, 800]);
+  assert.ok(timers.every(event => event.route === 'direct'));
+  f.advance(2_199);
   assert.deepEqual(f.switches, []);
   f.advance(1);
-  assert.deepEqual(f.switches, ['three MiB']);
-  transfer.finish('cancelled');
+  assert.deepEqual(f.switches, ['cold']);
+  transfer.finish('native', 0.1);
+  assert.equal(f.traces.at(-1).cloud_ready_ms, null, 'a native download handoff cannot observe browser readiness');
+});
+
+test('adaptive attachment takes the 3–6 second quiet fallback even with in-flight parts', () => {
+  for (const [gap, deadline] of [[0, 3_000], [10, 6_000]]) {
+    const f = adaptive_attachment_fixture(), bucket = f.attachment_network_window('read').item;
+    bucket.gap = gap;
+    bucket.samples.set('cold', { base: 1.2, pace: 12 });
+    const transfer = f.begin('three MiB', 3 * 1024 * 1024);
+    transfer.progress(0, 2 * 700 * 1024, 0);
+    f.advance(deadline - 1);
+    assert.deepEqual(f.switches, []);
+    f.advance(1);
+    assert.deepEqual(f.switches, ['three MiB']);
+    transfer.finish('cancelled');
+  }
 });
 
 test('adaptive attachment native previews only hint at six seconds or immediately with slow measured speed', () => {
@@ -1448,7 +1546,7 @@ test('slow downloads switch once after silence, with a bounded hosted path', asy
     URL: { createObjectURL: () => 'blob:original' },
     document: { createElement: () => ({ click() { saved.push(this.href); } }) },
   });
-  const file = { file_name: 'notes.txt', size: 1024 };
+  const file = { file_name: 'notes.txt', size: 256 * 1024 };
   let pending = download(file, '/original');
   read(new Blob());
   await pending;
@@ -1545,7 +1643,7 @@ test('a slow upload aborts the original after silence and preserves draft recove
       return { attachment: { id: 'object', storage: 'object' }, upload: {} };
     },
   });
-  const draft = () => ({ id: 'before', file: { name: 'tiny.txt', size: 7 } });
+  const draft = () => ({ id: 'before', file: { name: 'notes.txt', size: 256 * 1024 } });
   const quick = draft();
   let pending = upload('room', '用户', quick);
   await new Promise(resolve => setImmediate(resolve));
@@ -1630,7 +1728,7 @@ test('a slow upload aborts the original after silence and preserves draft recove
   reset();
   completed = { id: 'local', storage: null, stored: true, content_type: 'image/png' };
   const picture = draft();
-  picture.file = { name: 'image.png', size: 1024 };
+  picture.file = { name: 'image.png', size: 256 * 1024 };
   pending = upload('room', '用户', picture);
   await new Promise(resolve => setImmediate(resolve));
   advance(12_000);
@@ -1703,7 +1801,7 @@ test('paired attachment opens abort part reads and cache only a completed live r
 function paired_image_card_fixture({ use_observer = true } = {}) {
   const source = readFileSync(join(ROOT, 'web', 'app.js'), 'utf8');
   const section = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
-  const file = { room_id: 'room', id: 'animation', file_name: 'card.gif', content_type: 'image/gif', size: 3200 };
+  const file = { room_id: 'room', id: 'animation', file_name: 'card.gif', content_type: 'image/gif', size: 256 * 1024 };
   const path = '/api/rooms/room/attachments/animation/content';
   const signed = 'https://storage.example/card.gif?signature=short-lived';
   const { clock, timers, advance } = attachment_test_clock();
@@ -1727,6 +1825,7 @@ function paired_image_card_fixture({ use_observer = true } = {}) {
     return media;
   };
   const app = runInNewContext(
+    section('function is_preview_attachment(', 'function is_text_attachment(') +
     section('async function attachment_url(', 'async function relay_room_range(') +
     section('function queue_relay_file(', '/** Show images of the computer') +
     section('function attachment_link_file(', '/** Read hosted downloads') +
@@ -1765,9 +1864,9 @@ function paired_image_card_fixture({ use_observer = true } = {}) {
   const settle = () => new Promise(resolve => setImmediate(resolve));
   const start = async media => { if (use_observer) app.watch_relay_media(media); app.load_relay_media(media); await settle(); };
   const fire_switch = () => {
-    assert.ok([...timers.values()].some(timer => timer.delay === 1000), 'eligible originals are evaluated every second');
+    assert.ok([...timers.values()].some(timer => timer.delay === 300), 'eligible originals get an early evaluation');
     const pending = relay_files.get(path);
-    advance(12_000);
+    advance(3_000);
     return pending;
   };
   const visibility = (media, isIntersecting) => intersect([{ target: media.closest('.attachment-image, .attachment-media'), isIntersecting }]);
@@ -1849,7 +1948,7 @@ test('paired image prefetch cancels its own wait but leaves the card relay and i
   const f = paired_image_card_fixture(), card = f.card();
   await f.start(card);
   const card_read = f.relay_files.get(f.path);
-  const [switch_timer] = [...f.timers].find(([, timer]) => timer.delay === 1000);
+  const [switch_timer] = [...f.timers].find(([, timer]) => timer.delay === 300);
   const controller = new AbortController();
   const preview = f.app.open_attachment_url(f.file, { signal: controller.signal, takeover: false });
   assert.equal(f.relay_files.get(f.path), card_read);
@@ -1974,11 +2073,11 @@ test('paired inline video can switch to cloud without treating metadata as a who
 test('paired cards cancel offscreen work and resume the original once after cloud failure', async () => {
   const f = paired_image_card_fixture(), card = f.card(), thumbnail = f.card(f.path.replace('/content', '/thumbnail'));
   await f.start(thumbnail);
-  assert.ok([...f.timers.values()].every(timer => timer.delay !== 1000), 'thumbnail loads never switch');
+  assert.ok([...f.timers.values()].every(timer => timer.delay !== 300), 'thumbnail loads never switch');
   await f.start(card);
   f.app.release_relay_media(card);
   await f.settle();
-  assert.ok([...f.timers.values()].every(timer => timer.delay !== 1000), 'offscreen originals clear their evaluation timer');
+  assert.ok([...f.timers.values()].every(timer => timer.delay !== 300), 'offscreen originals clear their evaluation timer');
   await f.start(card);
   const queued_path = f.path.replace('/animation/', '/queued/');
   const queued = f.app.relay_file_url(queued_path);
@@ -2992,6 +3091,28 @@ test('preset_order persists through local and remote settings and rejects duplic
   }
 });
 
+test('LibreOffice already on PATH keeps the original search order and environment', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'codiscuss-office-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const executable = join(directory, process.platform === 'win32' ? 'soffice.exe' : 'soffice');
+  writeFileSync(executable, '', { mode: 0o755 });
+  const env = { PATH: [join(directory, 'first'), directory].join(delimiter) };
+  assert.equal(find_soffice(env), executable);
+  assert.equal(soffice_env(env, () => assert.fail('unexpected system lookup')), env);
+});
+
+test('LibreOffice missing has no effect and a system installation is appended', () => {
+  const env = { PATH: join(tmpdir(), 'other-tools'), CODISCUSS_SOFFICE: process.execPath };
+  assert.equal(soffice_env(env, () => ''), env);
+  const executable = join(tmpdir(), 'office', 'soffice');
+  assert.deepEqual(soffice_env(env, () => executable), { ...env, PATH: env.PATH + delimiter + dirname(executable) });
+});
+
+test('LibreOffice merges both Windows PATH keys in child process precedence order', { skip: process.platform !== 'win32' }, () => {
+  const env = { Path: 'C:/secondary', PATH: 'C:/primary', TEMP: 'temp' };
+  assert.deepEqual(soffice_env(env, () => ''), { PATH: 'C:/primary;C:/secondary', TEMP: 'temp' });
+});
+
 test('project write access is per launch, defaults to read and can differ per participant', async t => {
   const f = await fixture(t);
   assert.throws(() => save_launch_settings(f.home, { participants: { Codex: { ...f.input.participants.Codex, project_access: 'write' } } }), /不能保存房间或会话/);
@@ -3749,6 +3870,92 @@ test('host invite presets identity with roster alone and batch presence is idemp
   assert.equal((await control('remove', { member: 'Reviewer' })).already, true);
 });
 
+test('member copy uses an independent seat, keeps saved settings and honors overrides', async t => {
+  const { home, site, config, config_path, access_file, grant, control } = await host_management_fixture(t);
+  await grant(['roster', 'project_access']);
+  const { member: source } = await control('invite', { name: 'Codex', label: 'Reviewer', description: 'Check changes',
+    model: 'gpt-5', effort: 'high', service_tier: 'priority', access: 'write' });
+  const current = load_config(config_path);
+  Object.assign(current.participants[source], { session_id: 'source-session-fixture', source_thread_id: 'source-thread-fixture', system_prompt: 'Private prompt' });
+  writeFileSync(config_path, JSON.stringify(current));
+  const command = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'host-control', 'invite',
+    '--access-file', access_file, '--like', 'Reviewer'], { encoding: 'utf8', windowsHide: true, env: { ...process.env, DISCUSS_SERVICE_HOME: home } });
+  assert.equal(command.status, 0, command.stderr);
+  const copy = JSON.parse(command.stdout);
+  const saved = load_config(config_path), profile = saved.participants[copy.member];
+  for (const key of ['adapter', 'model', 'effort', 'service_tier', 'project_access']) assert.equal(profile[key], current.participants[source][key]);
+  for (const key of ['session_id', 'source_thread_id']) assert.equal(profile[key], undefined);
+  assert.equal(profile.system_prompt, current.participants[source].system_prompt);
+  assert.equal(copy.system_prompt, undefined);
+  assert.notEqual(saved.members[copy.member].token, saved.members[source].token);
+  assert.equal(saved.participants[source].session_id, 'source-session-fixture');
+  assert.deepEqual([copy.label, copy.description, copy.access], ['Reviewer 2', 'Check changes', 'runner']);
+  const room = await api(config, '');
+  assert.equal(room.free.members.find(item => item.name === copy.member).session_mode, 'new');
+  assert.deepEqual([room.labels[copy.member], room.descriptions[copy.member]], ['Reviewer 2', 'Check changes']);
+  const override = await control('invite', { like: source, label: 'Extra', model: 'gpt-6', effort: 'low', service_tier: 'fast', access: 'read', description: 'New job' });
+  assert.deepEqual([override.label, override.model, override.effort, override.service_tier, override.project_access, override.description],
+    ['Extra', 'gpt-6', 'low', 'priority', 'read', 'New job']);
+  const owner = await request(site, '/api/local/room-member', { action: 'copy', room_id: config.room, token: config.token,
+    source_id: room.free.members.find(item => item.name === source).id }, { 'X-CoDiscuss-Local': '1' });
+  assert.equal(owner.status, 200, JSON.stringify(owner.body));
+  assert.deepEqual([owner.body.label, owner.body.project_access], ['Reviewer 3', 'write']);
+  const { computer_command } = await import('../runner/relay_channel.mjs');
+  writeFileSync(join(home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(site).port) }));
+  const command_from_device = computer_command(home, site, 'room-member', { action: 'copy', room_id: config.room,
+    source_id: room.free.members.find(item => item.name === source).id });
+  const paired = spawnSync(process.execPath, [join(ROOT, 'runner', 'discussion_launch.mjs'), command_from_device.command, '--remote', '--stdin'],
+    { input: JSON.stringify(command_from_device.input), encoding: 'utf8', windowsHide: true, env: { ...process.env, DISCUSS_SERVICE_HOME: home } });
+  assert.equal(paired.status, 0, paired.stderr);
+  const paired_copy = JSON.parse(paired.stdout);
+  assert.deepEqual([paired_copy.label, paired_copy.project_access], ['Reviewer 4', 'write']);
+  assert.equal(load_config(config_path).participants[paired_copy.member].system_prompt, 'Private prompt');
+});
+
+test('member copy rejects missing roster and project grants, host cap, and active guest', async t => {
+  const { home, config, config_path, grant, control } = await host_management_fixture(t);
+  await grant(['roster', 'project_access']);
+  const { member: source } = await control('invite', { name: 'Codex', access: 'write' });
+  const room = await api(config, '');
+  const source_id = room.free.members.find(item => item.name === source).id;
+  await grant(['project_access']);
+  await assert.rejects(control('invite', { like: source }), /名单|roster|member list/i);
+  await grant(['roster']);
+  await assert.rejects(control('invite', { like: source }), /项目权限|project access/i);
+  await grant(['roster', 'project_access']);
+  await assert.rejects(control('invite', { like: source, access: 'full' }), /上限为|access up to/i);
+  assert.deepEqual((await api(config, '')).free.members, room.free.members);
+  const { revision } = (await api(config, '/guest')).data;
+  const guest_id = 'guest-copy';
+  await api(config, '/guest/invite', { revision, invite_id: 'copy-guest' });
+  await api(config, '/guest/redeem', { invite_id: 'copy-guest', guest_id, key_id: 'key-copy',
+    token_hash: createHash('sha256').update('guest-copy-fixture-token').digest('hex') });
+  await api(config, '/guest/activate', { guest_id });
+  await assert.rejects(control('invite', { like: source }), /外部用户在场|external user|guest/i);
+  const before = load_config(config_path);
+  await assert.rejects(room_member(home, { site: config.site, room_id: config.room, token: config.token, action: 'copy', source_id }),
+    /外部用户在场|guest/i);
+  assert.deepEqual((await api(config, '')).free.members.map(member => member.id), room.free.members.map(member => member.id));
+  assert.deepEqual(Object.keys(load_config(config_path).participants), Object.keys(before.participants));
+});
+
+test('member copy checks the new access, allowing a write host to copy a full member as read-only', async t => {
+  const { home, config, config_path, grant, control } = await host_management_fixture(t);
+  await grant(['roster']);
+  const { member: source } = await control('invite', { name: 'Codex' });
+  await room_member_access(home, { site: config.site, room_id: config.room, token: config.token, name: source, project_access: 'full' });
+  const before = load_config(config_path);
+  assert.equal(before.participants.Codex.project_access, 'write');
+  assert.equal(before.participants[source].project_access, 'full');
+  const copied = await control('invite', { like: source, access: 'read' });
+  const after = load_config(config_path);
+  assert.equal(copied.project_access, 'read');
+  assert.equal(after.participants[copied.member].project_access, 'read');
+  assert.equal(after.participants[source].project_access, 'full');
+  await grant(['roster', 'project_access']);
+  await assert.rejects(control('invite', { like: source }), /上限为|access up to/i);
+});
+
 test('host configure validates all requested fields before writing and preserves guest boundaries', async t => {
   const { home, config, config_path, grant, control, notices } = await host_management_fixture(t);
   await grant(['roster', 'member_config']);
@@ -3850,6 +4057,37 @@ test('launch prompts list --builtin returns only the shared read-only rules', ()
   assert.deepEqual(JSON.parse(result.stdout), HOST_MODEL_RULES);
 });
 
+test('launch prompts model rules preserve local overrides across CLI and settings writes', t => {
+  const home = mkdtempSync(join(tmpdir(), 'model-rule-settings-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const id = 'carbon-single-stage';
+  const file = join(home, 'rule.txt');
+  writeFileSync(file, 'Local Carbon advice.');
+  save_launch_settings(home, { system_prompts: { host: 'Global host preference.', host_model_rules: { [id]: { enabled: false } } } });
+  const run = (...args) => {
+    const child = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'prompts', ...args],
+      { encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: home } });
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+  const carbon = rules => rules.find(rule => rule.id === id);
+  assert.equal(carbon(run('rule-list')).enabled, false);
+  const edited = carbon(run('rule-set', id, '--file', file));
+  assert.deepEqual([edited.enabled, edited.modified, edited.text], [false, true, 'Local Carbon advice.']);
+  assert.equal(carbon(run('rule-enable', id)).text, edited.text);
+  assert.equal(carbon(run('rule-disable', id)).enabled, false);
+  assert.equal(carbon(run('rule-reset', id)).text, carbon(HOST_MODEL_RULES).text);
+  assert.equal(carbon(run('rule-list')).enabled, true);
+  assert.equal(run('list').host, 'Global host preference.');
+  const remote = spawnSync(process.execPath, [join(ROOT, 'runner/discussion_launch.mjs'), 'settings', '--remote', '--stdin'], {
+    input: JSON.stringify({ system_prompts: { host_model_rules: { [id]: { text: 'Paired settings edit.' } } } }), encoding: 'utf8',
+    env: { ...process.env, DISCUSS_SERVICE_HOME: home }, windowsHide: true,
+  });
+  assert.equal(remote.status, 0, remote.stderr);
+  assert.equal(carbon(run('rule-list')).text, 'Paired settings edit.');
+  assert.deepEqual(run('list', '--builtin'), HOST_MODEL_RULES);
+});
+
 test('host batch configure, model and access atomically apply the same settings', async t => {
   const { home, config_path, access_file, grant, control, notices } = await host_management_fixture(t);
   await grant(['roster', 'member_config', 'project_access']);
@@ -3898,6 +4136,7 @@ test('host invite list is read-only and leaves real invite and rejoin notices in
   const f = await fixture(t);
   const launched = await launch_discussion(f.home, { ...f.input, cwd: f.directory, project_access: 'auto',
     room: { title: '邀请候选查询', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } }, f.options);
+  writeFileSync(join(f.home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(f.site).port) }));
   const config = load_config(launched.config_path);
   const access_file = join(f.directory, 'host-invite-list.access.json');
   writeFileSync(access_file, JSON.stringify({ site: f.site, room: config.room, member: 'Codex', token: config.members.Codex.token }));
@@ -3918,12 +4157,13 @@ test('host invite list is read-only and leaves real invite and rejoin notices in
   assert.deepEqual(await list(), { platforms: [], default_access: 'read' });
   assert.deepEqual(await snapshot(), initial);
   save_launch_settings(f.home, { participants: f.input.participants });
-  save_api_key(f.home, { base_url: API_PROVIDERS.DeepSeek.base_url, api_key: 'invite-list-fixture-key' });
+  const { api_key_ref } = save_api_key(f.home, { base_url: API_PROVIDERS.DeepSeek.base_url, api_key: 'invite-list-fixture-key' });
+  const quota = { status: 'unknown' };
   const candidates = [
-    { name: 'Codex', adapter: 'codex_cli', kind: 'cli', max_grantable_access: 'read', service_tiers: ['default', 'priority', 'ultrafast'],
+    { name: 'Codex', adapter: 'codex_cli', kind: 'cli', max_grantable_access: 'read', quota, service_tiers: ['default', 'priority', 'ultrafast'],
       efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
-    { name: 'Claude', adapter: 'claude', kind: 'cli', max_grantable_access: 'read', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
-    { name: 'DeepSeek', adapter: 'api', kind: 'api', max_grantable_access: 'read', efforts: ['low', 'medium', 'high'] },
+    { name: 'Claude', adapter: 'claude', kind: 'cli', max_grantable_access: 'read', quota, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+    { name: 'DeepSeek', adapter: 'api', kind: 'api', max_grantable_access: 'read', quota, efforts: ['low', 'medium', 'high'] },
   ];
   assert.deepEqual(await list(), { platforms: candidates, default_access: 'read' });
   await grant(['roster', 'project_access']);
@@ -3931,6 +4171,42 @@ test('host invite list is read-only and leaves real invite and rejoin notices in
     ...item, max_grantable_access: item.kind === 'api' ? 'write' : 'auto',
   })), default_access: 'read' });
   assert.deepEqual(await snapshot(), initial);
+
+  await t.test('reports the latest subscription windows of an uninvited candidate and marks missing readings unknown', async () => {
+    const start = Math.floor(Date.now() / 1000);
+    const short = { kind: 'five_hour', minutes: 300, group: '', models: [], used: 0.25, resets_at: start + 18000 };
+    const week = { kind: 'seven_day', minutes: 10080, group: 'Fable', models: ['claude-fable'], used: 1, resets_at: start + 604800 };
+    await api(config, '/quotas', { account: 'Claude', quota: { windows: [{ ...short, used: 0 }] } });
+    await api(config, '/quotas', { account: 'Claude', quota: { windows: [short, week] } });
+    await api(config, '/quotas', { account: 'api:' + api_key_ref, quota: { windows: [], balance: { amount: '20', currency: 'CNY' } } });
+    const timestamp = (await request(f.site, '/api/rooms')).body.quotas.Claude.updated_at;
+    assert.ok(timestamp >= start);
+    assert.deepEqual((await request(f.site, '/api/rooms', undefined, { 'X-Discussion-Token': config.members.Codex.token })).body.quotas, {});
+    assert.equal((await api(config, '')).free.quotas.Claude, undefined);
+
+    const { platforms } = await list();
+    assert.deepEqual(platforms.find(item => item.name === 'Claude').quota, { status: 'observed', updated_at: timestamp, windows: [
+      { kind: 'five_hour', minutes: 300, group: '', models: [], remaining: 0.75, resets_at: short.resets_at },
+      { kind: 'seven_day', minutes: 10080, group: 'Fable', models: ['claude-fable'], remaining: 0, resets_at: week.resets_at },
+    ] });
+    assert.deepEqual(platforms.find(item => item.name === 'Codex').quota, { status: 'unknown' });
+    assert.deepEqual(platforms.find(item => item.name === 'DeepSeek').quota, { status: 'unknown' });
+    const output = JSON.stringify(platforms);
+    assert.ok(!output.includes(api_key_ref) && !output.includes('invite-list-fixture-key'));
+  });
+
+  await t.test('omits the remaining fraction only for subscription windows whose reset has passed', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const expired = { kind: 'five_hour', minutes: 300, group: '', models: [], used: 1, resets_at: now - 60 };
+    const active = { kind: 'seven_day', minutes: 10080, group: '', models: [], used: 0.25, resets_at: now + 86400 };
+    const undated = { kind: 'other', minutes: 0, group: 'Special', models: ['special'], used: 0.5, resets_at: 0 };
+    await api(config, '/quotas', { account: 'Codex', quota: { windows: [expired, active, undated] } });
+    const { platforms } = await list();
+    const { windows } = platforms.find(item => item.name === 'Codex').quota;
+    assert.deepEqual(windows[0], { kind: 'five_hour', minutes: 300, group: '', models: [], resets_at: expired.resets_at, status: 'reset_passed' });
+    assert.equal(windows[1].remaining, 0.75);
+    assert.equal(windows[2].remaining, 0.5);
+  });
 
   const invited = await control('invite', { name: 'Claude' });
   assert.equal(invited.project_access, 'read');

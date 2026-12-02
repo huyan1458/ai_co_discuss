@@ -24,7 +24,8 @@ After starting, the host breaks down the topic and schedules speaking turns. Mem
 
 - **Ask a member at any time.** Mention any member during a discussion. This does not count toward a discussion round. If that member is still working on its discussion turn, the question waits until the member is free. An unmentioned message goes to the host.
 - **Pause and resume.** Use “Pause” or “Continue” in the discussion controls in the right sidebar. You can also send `/discuss pause` or `/discuss resume` in the composer. Pausing stops current discussion runs. Paused time does not count toward the time limit. When resumed, the host schedules the next work.
-- **Skip a turn.** To move to the next member, select “Stop” on the current in-progress card or “Skip” in the sidebar’s discussion controls.
+- **Continue without waiting.** Select “Continue without waiting” on the execution card. The turn counts as spoken and the discussion moves to the next member. The execution keeps running, and its “Background follow-up” can arrive even after the discussion ends. The control is unavailable while the host is planning the discussion because no next speaker can take over.
+- **Skip a turn.** Select “Stop” on the current in-progress card or “Skip” in the sidebar to cancel the turn and move to the next member.
 - **End the discussion.** A discussion ends when it reaches a round or time limit, the host declares the goal met, or you choose “End” in the sidebar or send `/discuss stop`. You can keep assigning work and reading the message history in the same room. Existing consensus and the host brief are kept, and you can start another discussion at any time.
 
 ## Notes

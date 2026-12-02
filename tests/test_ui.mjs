@@ -758,8 +758,8 @@ test("closing a preview popup or all file tabs disposes their bindings", async (
 function send_scroll_fixture() {
   const view = { value: { sending_preview: { id: "send" }, messages: [] } };
   const context = vm.createContext({
-    view, sent_position: { id: "send" }, CSS: { escape: String }, rising_id: 7,
-    send_y: { get: () => 24 }, reading_top: () => 80, READING_OFFSET: 20,
+    view, sent_position: { id: "send" }, CSS: { escape: String },
+    reading_top: () => 80, READING_OFFSET: 20,
     close_preview() {}, toggle_hold: null, reader: { state: {} }, follow_tail: {},
     jump_target: {}, pending_jump: null, awaiting_jump: null, send_clipped: {}, is_share: { value: false }, peek_origin: {}, gesture_window: {}, prepend_anchor: null, jump_align_token: 0,
     follow_messages() { element.scrollTop = context.follow_destination(element); },
@@ -772,7 +772,10 @@ function send_scroll_fixture() {
     clientHeight: 800, scrollHeight: 1800, scrollTop: 1000,
     querySelector(selector) {
       const expected = view.value.sending_preview ? '[data-sending-id="send"]' : '[data-message-id="7"]';
-      if (selector === expected) return { getBoundingClientRect: () => ({ top: 1724 - this.scrollTop }) };
+      if (selector === expected) {
+        const card = { dataset: { entryOffset: "24" }, getBoundingClientRect: () => ({ top: 1724 - this.scrollTop }) };
+        return view.value.sending_preview ? { ...card, querySelector: () => card } : card;
+      }
     },
   };
   return { context, element, save() { view.value = { messages: [{ id: 7, submission_id: "send" }] }; } };
@@ -2151,6 +2154,29 @@ test("bringing a message back into the composer leaves object storage files out 
   assert.deepEqual([...read], ["/api/rooms/one/attachments/small/content"], "the object storage file is not read back");
   assert.deepEqual(JSON.parse(JSON.stringify(drafts.map(draft => [draft.file.name, draft.placeholder]))), [["图.txt", "[文件 #2]"]]);
   assert.deepEqual([...notified], [["warning", "大附件未带回，需要重新添加"]]);
+});
+
+test("editing a legacy queued image preserves its bytes, note and upload for resending", async () => {
+  const image = { id: "photo", file_name: "marked.png", content_type: "image/png" };
+  const state = { room: { id: "one", next_attachment_number: 275 }, attachment_drafts: [] };
+  const context = vm.createContext({ state, File, URL, RELAY_CACHE_LIMIT: 1024, can_open_local: () => true,
+    publish_view() {}, element: () => ({ value: "" }), measure_draft_image: draft => draft,
+    new_submission_id: () => "draft", fill_composer(text, drafts) { Object.assign(state, { text, drafts }); },
+    request_json(path) { assert.equal(path, "/api/rooms/one/attachments/photo"); return { ...image, size: 3 }; },
+    read_room_file: async () => new Uint8Array([1, 2, 3]), send_queue: [] });
+  for (const [start, end] of [["async function read_queued_files", "/**\n * The site refused"],
+    ["function local_attachments", "/**\n * A sent message"], ["function draft_placeholder", "/** Put placeholders"],
+    ["async function upload_message_attachments", "\n}"]]) {
+    const from = source.indexOf(start);
+    vm.runInContext(source.slice(from, source.indexOf(end, from) + (end === "\n}" ? 2 : 0)), context);
+  }
+  const item = { text: "[图片 #272] 图中标记处", attachment_start: 272, attachments: [image] };
+  context.take_into_composer(item, await context.read_queued_files(item, "one"));
+  assert.equal(state.text, item.text);
+  assert.equal(state.drafts[0].placeholder, "[图片 #272]");
+  assert.deepEqual([...new Uint8Array(await state.drafts[0].file.arrayBuffer())], [1, 2, 3]);
+  assert.deepEqual([...await context.upload_message_attachments("one", "用户", state.drafts)], ["photo"]);
+  URL.revokeObjectURL(state.drafts[0].preview_url);
 });
 
 test("changing the uploader never reuses an earlier actor's receipt after upload failure", async () => {
@@ -3686,7 +3712,7 @@ function free_card_fixture({ messages = [], members = [], executions = [], reque
     id: "room", mode: "free", archived: false, members: [], free: { members, executions, requests, failure_wakes }, session: null,
   } } });
   const context = vm.createContext({ computed, stable_computed: computed, ref, watch, view,  room: computed(() => view.value.room), Date: TestDate,
-    routing_messages: ref(routing_messages), scheduler_decisions: ref(scheduler_decisions),
+    routing_messages: ref(routing_messages), scheduler_decisions: ref(scheduler_decisions), sending_previews: ref([]),
     setInterval: callback => { timers.set(++timer_id, callback); return timer_id; }, clearInterval: id => timers.delete(id),
     bridge: { request: async () => ({ notes: [] }) }, line_marks: () => ({ badges: [], edge: "" }),
     is_moss: ref(false), proactive_requests: ref(new Set()), member_protection, guest_state: ref(null) });
@@ -3866,6 +3892,15 @@ test("send_queued avoids duplicate sending previews both for visible messages an
   };
   await f2.context.send_queued(6);
   assert.deepEqual([...previews_after_refresh], []);
+
+  // A newer refresh can supersede this refresh before the history is available.
+  f2.context.test_state.room.free.queued_messages.items = [{ id: 7, submission_id: "local-7", text: "插话", attachments: [] }];
+  f2.context.request_json = async () => ({ items: [], message_id: 203 });
+  f2.context.refresh_room = async () => {};
+  await f2.context.send_queued(7);
+  assert.equal(f2.context.room_sending_previews()[0].saved_id, 203);
+  f2.context.test_state.messages.push({ id: 203, submission_id: "local-7" });
+  assert.deepEqual([...f2.context.room_sending_previews()], []);
 });
 
 test("a reloaded browser explicitly resumes the original submitted launch and retains ownership", async () => {
@@ -5966,6 +6001,41 @@ test("removing an upload with a lost reservation response finds and discards the
     ["/api/rooms/room/attachments/reserved/discard", false],
   ]);
   assert.equal(item.removed, true);
+});
+
+test("discarding a private chat draft recovers a lost reservation in private scope", async () => {
+  const { context } = theme_fixture();
+  const calls = [];
+  context.request_json = async (path, payload) => {
+    calls.push(path);
+    if (payload === undefined) return {
+      attachments: path.endsWith("&private_scope=1") ? [{ id: "private-reservation" }] : [],
+    };
+    return {};
+  };
+  context.discard_draft_upload({ room_id: "room", private_scope: true, use_object_upload: true, cloud_upload_submission: "lost" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [
+    "/api/rooms/room/attachments?submission_id=lost&private_scope=1",
+    "/api/rooms/room/attachments/private-reservation/discard",
+  ]);
+});
+
+test("removing a failed private chat send discards its drafts without removing a retry in progress", () => {
+  const source = readFileSync(new URL("../frontend/PrivateChat.vue", import.meta.url), "utf8");
+  const start = source.indexOf("function remove_failed_chat("), end = source.indexOf("async function compact_context", start);
+  const files = [{ uploaded: "kept-before-failure" }, { use_object_upload: true }, { file: { name: "not-uploaded" } }];
+  const active_files = [{ uploaded: "retrying" }];
+  const composer = { value: { failed: new Map([["old", { files }], ["active", { files: active_files }]]), pending: { id: "sending-active" } } };
+  const removed = [];
+  const remove = vm.runInNewContext(source.slice(start, end) + "remove_failed_chat", {
+    composer, bridge: { discard_draft_upload: file => removed.push(file) },
+  });
+  remove("old");
+  remove("active");
+  remove("old");
+  assert.deepEqual(removed, files);
+  assert.deepEqual([...composer.value.failed.keys()], ["active"]);
 });
 
 test("legacy HTML cards do not claim to be single-file without metadata", () => {

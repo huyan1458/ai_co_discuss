@@ -5,6 +5,7 @@ import json
 import time
 
 from .free_room import insert_request, record_cancel_reasons, require_member
+from .message_queue import BACKGROUND_SQL
 from .questions import waiting_on_user
 from .texts import Text, save_text
 from .runtime import begin_write, require_owner
@@ -103,9 +104,10 @@ def room_idle(connection, room_id, goal):
     """Whether an active goal should wake the host: nothing runs, waits or is held, and the owner did not speak last."""
     if not goal or goal["status"] != "active":
         return False
-    busy = connection.execute("""SELECT
-        EXISTS(SELECT 1 FROM member_requests WHERE room_id=?1 AND status IN ('pending','delivering'))
-        OR EXISTS(SELECT 1 FROM member_executions WHERE room_id=?1 AND status IN ('dispatched','started'))
+    busy = connection.execute(f"""SELECT
+        EXISTS(SELECT 1 FROM member_requests r WHERE r.room_id=?1 AND r.status IN ('pending','delivering') AND NOT {BACKGROUND_SQL})
+        OR EXISTS(SELECT 1 FROM member_executions e WHERE e.room_id=?1 AND e.status IN ('dispatched','started')
+          AND NOT EXISTS(SELECT 1 FROM member_requests r WHERE r.execution_id=e.id AND {BACKGROUND_SQL}))
         OR EXISTS(SELECT 1 FROM free_chain_holds WHERE room_id=?1 AND message_id>0)
         OR EXISTS(SELECT 1 FROM free_queue_waiting WHERE room_id=?1)
         OR EXISTS(SELECT 1 FROM queued_messages WHERE room_id=?1)""", (room_id,)).fetchone()[0]
@@ -435,8 +437,9 @@ def finish_goal(connection, room_id, token, payload, status):
     if len(note) > MAX_NOTE_LENGTH or status == "blocked" and not note:
         raise ValueError(Text("说明须为 {value1}–{max_note_length} 字；宣告卡住须写明阻碍", value1='1' if status == 'blocked' else '0', max_note_length=MAX_NOTE_LENGTH))
     if status == "complete":
-        others = [row[0] for row in connection.execute("""SELECT DISTINCT m.name FROM member_requests r JOIN room_members m ON m.id=r.member_id
-            WHERE r.room_id=? AND r.status IN ('pending','delivering') AND r.member_id<>? ORDER BY m.name""", (room_id, member["id"]))]
+        others = [row[0] for row in connection.execute(f"""SELECT DISTINCT m.name FROM member_requests r JOIN room_members m ON m.id=r.member_id
+            WHERE r.room_id=? AND r.status IN ('pending','delivering') AND r.member_id<>? AND NOT {BACKGROUND_SQL}
+            ORDER BY m.name""", (room_id, member["id"]))]
         if others:
             raise ValueError(Text("仍有成员的请求未结束：{value1}；等它们完成或取消后再宣告完成", value1='、'.join(others)))
     end_goal(connection, goal, status, note)

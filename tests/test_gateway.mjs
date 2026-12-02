@@ -534,6 +534,25 @@ test('a paired device reads, writes and uploads to a protected instance through 
   const listed = await room_api(home, paired, { method: 'GET', path: '/api/rooms' });
   assert.equal(listed.status, 200, JSON.stringify(listed.body));
   assert.ok(listed.body.rooms.some(item => item.id === room.id));
+  const path = `/api/rooms/${room.id}`;
+  const member_token = 'e'.repeat(32);
+  const add_member = await room_api(home, paired, { method: 'POST', path: `${path}/members`,
+    body: { name: 'Claude', adapter: 'claude', token: member_token } });
+  assert.equal(add_member.status, 200, JSON.stringify(add_member.body));
+  const member = add_member.body.members.find(item => item.name === 'Claude');
+  const private_line = await room_api(home, paired, { method: 'POST', path: `${path}/members/${member.id}/chat`,
+    body: { text: 'read file', submission_id: 'relay-private-approval' } });
+  assert.equal(private_line.status, 200);
+  const chat_path = `${path}/chats/${private_line.body.id}`;
+  const start = await room_api(home, paired, { method: 'POST', path: chat_path, body: { action: 'start' } });
+  assert.equal(start.status, 200);
+  const approval_path = `${chat_path}/approval`;
+  const pending = await room_api(home, paired, { method: 'POST', path: approval_path,
+    body: { action: 'request', request_id: 'approval-1', tool: 'Read', expires_at: Date.now() + 60_000 } });
+  assert.equal(pending.status, 200);
+  const decision = { method: 'POST', path: approval_path, body: { action: 'decide', request_id: 'approval-1', decision: 'deny' } };
+  assert.equal((await room_api(home, paired, { ...decision, token: member_token })).status, 403);
+  assert.equal((await room_api(home, paired, decision)).status, 200);
   const stats = await room_api(home, paired, { method: 'GET', path: '/api/analytics?scope=current' });
   assert.equal(stats.status, 200);
   assert.equal(stats.body.scope.mode, 'current');
@@ -567,6 +586,18 @@ test('a paired device reads, writes and uploads to a protected instance through 
   const uploaded = await room_upload(home, paired, { id: 'upload-relay-protected-1', path: `/api/rooms/${room.id}/attachments?file_name=note.txt&actor=%E7%94%A8%E6%88%B7&submission_id=relay-protected-upload`,
     index: 0, total: 1, size: content.length, content_type: 'text/plain', data: content.toString('base64') });
   assert.ok([200, 201].includes(uploaded.status), JSON.stringify(uploaded.body));
+  const private_upload = await room_upload(home, paired, { id: 'upload-relay-private-1',
+    path: `${path}/attachments?file_name=private.txt&actor=%E7%94%A8%E6%88%B7&submission_id=relay-private-upload&private_scope=1`,
+    index: 0, total: 1, size: content.length, content_type: 'text/plain', data: content.toString('base64') });
+  assert.equal(private_upload.status, 201, JSON.stringify(private_upload.body));
+  const private_file = private_upload.body.attachment;
+  const queued = await room_api(home, paired, { method: 'POST', path: `${path}/members/${member.id}/chat`,
+    body: { text: '', attachment_ids: [private_file.id], submission_id: 'relay-private-with-file' } });
+  assert.equal(queued.status, 200, JSON.stringify(queued.body));
+  assert.equal(queued.body.attachments[0].id, private_file.id);
+  const private_metadata = `${path}/attachments/${private_file.id}`;
+  assert.equal((await room_api(home, paired, { path: private_metadata })).status, 200);
+  assert.equal((await room_api(home, paired, { path: private_metadata, token: member_token })).status, 403);
   // A group's paths set on this computer stay usable and removable from afar; a new path outside the saved projects is refused.
   const folder = await (await site_fetch(`http://127.0.0.1:${port}/api/folders`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: '分组', directories: [root] }) })).json();

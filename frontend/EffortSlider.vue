@@ -7,6 +7,9 @@ const props = defineProps({
   modelValue: { type: String, default: "" },
   label: { type: String, required: true },
   caption: { type: String, default: "" },
+  showStops: Boolean,
+  disabled: Boolean,
+  reason: { type: String, default: "" },
 });
 const emit = defineEmits(["update:modelValue"]);
 // Feel.words("precise"): unit mass, 4.5 Hz, critical damping, no oscillation at a stop.
@@ -15,8 +18,10 @@ const SNAP_FREQUENCY = 4.5;
 const HAND_FREQUENCY = 6, WALL_FREQUENCY = 8;
 const STEP = 1 / 240, REST_DISTANCE = 0.001, REST_SPEED = 0.01;
 const FRAME_LIMIT = 0.05, THUMB_RADIUS = 10, TAP_DISTANCE = 4;
+const LABELED_INSET = 25;
 const track = ref(null);
-const maximum = computed(() => props.items.length - 1);
+const maximum = computed(() => Math.max(1, props.items.length - 1));
+const disabled = computed(() => props.disabled || props.items.length < 2);
 const selected = computed(() => Math.max(0, props.items.findIndex((item) => item.value === props.modelValue)));
 const body = reactive({ x: selected.value, v: 0, target: selected.value, hand: null, pointer: null });
 const ratio = computed(() => Math.min(maximum.value, Math.max(0, body.x)) / maximum.value);
@@ -63,6 +68,7 @@ function wake() {
 
 /** Commit a supported stop and retain the body's current velocity. */
 function choose(index) {
+  if (disabled.value) return;
   body.target = clamp(Math.round(index));
   emit("update:modelValue", props.items[body.target].value);
   wake();
@@ -71,12 +77,13 @@ function choose(index) {
 /** Convert a pointer coordinate to a stop position inside the thumb's travel. */
 function coordinate(event) {
   const bounds = track.value.getBoundingClientRect();
-  return clamp((event.clientX - bounds.left - THUMB_RADIUS) / Math.max(1, bounds.width - THUMB_RADIUS * 2) * maximum.value);
+  const inset = props.showStops ? LABELED_INSET : THUMB_RADIUS;
+  return clamp((event.clientX - bounds.left - inset) / Math.max(1, bounds.width - inset * 2) * maximum.value);
 }
 
 /** Grabbing the thumb mid-flight keeps its position and velocity continuous. */
 function grab(event) {
-  if (!event.isPrimary || event.button !== 0 || body.pointer !== null) return;
+  if (disabled.value || !event.isPrimary || event.button !== 0 || body.pointer !== null) return;
   event.preventDefault();
   track.value.focus();
   track.value.setPointerCapture(event.pointerId);
@@ -116,6 +123,7 @@ function cancel(event) {
 
 /** Every stop, including the explicit CLI default, is reachable without a pointer. */
 function keydown(event) {
+  if (disabled.value) return;
   const destinations = { ArrowRight: selected.value + 1, ArrowUp: selected.value + 1,
     ArrowLeft: selected.value - 1, ArrowDown: selected.value - 1, Home: 0, End: maximum.value };
   if (!(event.key in destinations)) return;
@@ -128,21 +136,26 @@ onBeforeUnmount(() => cancelAnimationFrame(frame));
 </script>
 
 <template>
-  <div class="effort-field">
+  <div class="effort-field" :class="{ 'has-stop-labels': showStops, 'is-disabled': disabled }" :style="showStops ? { '--label-inset': LABELED_INSET + 'px' } : undefined">
     <div v-if="caption" class="effort-caption" aria-hidden="true">
       <span>{{ caption }}</span>
-      <Transition name="effort-value" mode="out-in"><strong :key="live">{{ items[live].label }}</strong></Transition>
+      <Transition v-if="!showStops" name="effort-value" mode="out-in"><strong :key="live">{{ items[live]?.label }}</strong></Transition>
     </div>
     <div ref="track" class="effort-slider" :class="{ 'is-dragging': body.pointer !== null }" :style="{ '--progress': ratio }"
-      role="slider" tabindex="0" :aria-label="label"
-      aria-valuemin="0" :aria-valuemax="maximum" :aria-valuenow="selected" :aria-valuetext="items[selected].label"
+      role="slider" :tabindex="disabled ? -1 : 0" :aria-label="label" :aria-disabled="disabled || undefined"
+      aria-valuemin="0" :aria-valuemax="maximum" :aria-valuenow="selected" :aria-valuetext="items[selected]?.label || reason"
       @keydown="keydown" @pointerdown="grab" @pointermove="move" @pointerup="release"
       @pointercancel="cancel" @lostpointercapture="cancel">
-      <span class="effort-slider-track" aria-hidden="true"><span class="effort-slider-fill" /></span>
+      <span class="effort-slider-track" aria-hidden="true"><span v-if="!disabled" class="effort-slider-fill" /></span>
       <span v-for="(item, index) in items" :key="item.value" class="effort-slider-stop" aria-hidden="true"
         :class="{ 'is-active': index < live, 'is-current': index === live }"
         :style="{ '--at': index / maximum }" :title="item.label" />
-      <span class="effort-slider-thumb" aria-hidden="true" />
+      <span v-if="!disabled" class="effort-slider-thumb" aria-hidden="true" />
+    </div>
+    <div v-if="showStops" class="effort-stop-labels">
+      <span v-if="reason" class="effort-stop-reason" :title="reason">{{ reason }}</span>
+      <span v-for="(item, index) in reason ? [] : items" :key="item.value" class="effort-stop-label" aria-hidden="true"
+        :class="{ 'is-current': index === live }" :style="{ '--at': index / maximum, '--points': items.length }">{{ item.short || item.label }}</span>
     </div>
   </div>
 </template>
@@ -166,4 +179,13 @@ onBeforeUnmount(() => cancelAnimationFrame(frame));
 .effort-slider:hover .effort-slider-thumb { box-shadow: 0 1px 3px #0000004d, 0 0 0 4px color-mix(in srgb, var(--channel-accent) 20%, transparent); }
 .effort-slider.is-dragging { cursor: grabbing; }
 .effort-slider.is-dragging .effort-slider-thumb { transform: translate(-50%, -50%) scale(1.15); box-shadow: 0 2px 6px #0000004d, 0 0 0 6px color-mix(in srgb, var(--channel-accent) 22%, transparent); }
+.effort-field.has-stop-labels { gap: 0; }
+.has-stop-labels .effort-slider { --inset: var(--label-inset); }
+.has-stop-labels .effort-caption { color: var(--ui-text-muted); font-size: 13px; font-weight: 600; line-height: 18px; }
+.has-stop-labels .effort-slider:focus-visible { outline: 2px solid var(--channel-accent); outline-offset: 1px; border-radius: 6px; }
+.effort-stop-labels { position: relative; height: 27px; font-size: 11px; line-height: 13px; color: var(--ui-text-muted); }
+.effort-stop-label { position: absolute; left: calc(var(--label-inset) + (100% - 2 * var(--label-inset)) * var(--at)); max-width: min(68px, calc(100% / var(--points))); translate: -50% 0; text-align: center; }
+.effort-stop-label.is-current { color: var(--channel-accent); font-weight: 650; }
+.effort-stop-reason { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.effort-field.is-disabled .effort-slider { opacity: .45; cursor: default; }
 </style>

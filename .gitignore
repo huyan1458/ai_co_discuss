@@ -14,6 +14,14 @@ MEMORY.md
 MEMORY.local.md
 
 # Repository skills: only whitelisted skills are shared
+/skills/*
+!/skills/forum-browsing/
+!/skills/docx/
+!/skills/xlsx/
+!/skills/pptx/
+!/skills/pdf/
+!/skills/ANTHROPIC.md
+!/skills/THIRD_PARTY_NOTICES.md
 .agents/skills/*
 !.agents/skills/discuss-host/
 !.agents/skills/discuss-participant/

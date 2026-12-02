@@ -6,14 +6,14 @@ import { t } from './i18n.js';
  * said (in the room or here), `●` for the member's remarks and each tool step, `⎿` under a step for its first output
  * lines (a long one folds to `… +N 行`, opened by a click), all in one flowing stream with no per-answer folding. The
  * owner's lines and replies are kept by the website (owner only); the room tasks the same session ran come from the
- * room; each turn's steps are read from this computer's own log. Keys follow a local CLI: Enter sends, Shift+Enter breaks
+ * room; each turn's steps are read from this computer's own log and refreshed on writes. Keys follow a local CLI: Enter sends, Shift+Enter breaks
  * the line, ↑/↓ recall earlier lines, Esc pauses a room task (its turn goes on with the next line) or stops a chat
  * line. On phones and tablets, as in the message composer, the return key breaks the line and the send and stop
  * buttons do the rest. A line sent while the member works goes into that turn as an
  * interjection; otherwise it runs as the next turn of the member's session.
  */
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { adapter_capabilities } from "../runner/adapters/profiles.mjs";
+import { adapter_capabilities, terminal_style } from "../runner/adapters/profiles.mjs";
 import { ENTER_SENDS } from "./enter-sends.js";
 import { cache_scope } from "./latest-guard.js";
 import { private_chat, private_room_key, private_session } from "./private-chat.js";
@@ -24,20 +24,26 @@ import AccountQuotas from "./AccountQuotas.vue";
 import { background_events } from "./background-tasks.js";
 
 const { view, bridge, act } = inject("discussion");
-const POLL_MS = 2000;
+const LIVE_RECONNECT_MS = 1000;
 // Turns whose steps are read at once, and how long (s) a failed read waits before it is tried again.
 const READ_CONCURRENCY = 4;
 const ERROR_RETRY_S = 30;
 const SHOWN_EXECUTIONS = 30;
 // Output lines a step shows before folding to `… +N 行`, as the CLIs do.
 const OUTPUT_LINES = 3;
+const PROMPT_LINES = 6;
+// Match room references in plain prompts using the same boundaries as Markdown.
+const MESSAGE_REF_PATTERN = /https?:\/\/[^\s<>"']+|(?<![\w&#])(?<!\[(?:图片|文件) )#(\d{1,9})(?![\w-])/gu;
+const TOOL_TITLE_PREFIX = /^(?:Edit|MultiEdit|Write|NotebookEdit|WebSearch|web_search|write_file|edit_file)\s+/i;
 // A step that took this long (s) shows its duration without hovering.
 const SLOW_STEP_S = 10;
 // Room (px) a step's time needs right of the column to sit beside it; matches --term-aside below.
 const ASIDE_PX = 150;
 const ACTIVE = ["dispatched", "started"];
 // How each kind of step is named on its `●` line.
-const STEP_NAMES = { command: "Bash", search: "Search", edit: "Update" };
+const terminal = computed(() => terminal_style(member.value?.adapter));
+const scroll_positions = new Map();
+const markdown = (text) => window.discuss_markdown.render_markdown(text, [], { message_refs: true });
 // The spinner the CLI cycles while it works.
 const SPINNER = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
 const SPIN_MS = 120;
@@ -65,6 +71,8 @@ const member_key = computed(() => member.value ? JSON.stringify([room_key.value,
 const composer = computed(() => private_session(member_key.value).composer);
 const draft = computed({ get: () => composer.value.draft, set: (value) => { composer.value.draft = value; } });
 const sending = computed(() => Boolean(composer.value.pending));
+const file_picker = ref(null);
+const MAX_CHAT_FILES = 10;
 let history_index = -1;
 const name = computed(() => member.value?.name || "");
 /** Why this member cannot take a private line here, or "" when it can. */
@@ -78,6 +86,31 @@ const unsupported = computed(() => !member.value ? t('房间里还没有 AI 成�
     : !adapter_capabilities(member.value.adapter).chat ? t('这位成员的接入方式看不到它的输出，暂不支持私聊窗') : "");
 
 const chats = ref([]);
+const approvals = ref([]);
+const deciding = ref(new Set());
+const approvals_by_chat = computed(() => {
+  const by_chat = new Map();
+  for (const card of approvals.value) {
+    if (!by_chat.has(card.chat_id)) by_chat.set(card.chat_id, []);
+    by_chat.get(card.chat_id).push(card);
+  }
+  return by_chat;
+});
+const approval_labels = computed(() => ({
+  queued: t('正在提交审批决定'),
+  expired: t('已自动拒绝'),
+  allowed: t('已放行'),
+  denied: t('已拒绝'),
+  closed: t('审批已关闭'),
+}));
+const busy_members = ref([]);
+const compact_requests = ref(new Set());
+const compact_block = computed(() => {
+  if (unsupported.value || !adapter_capabilities(member.value?.adapter).compact_context) return t('当前接入方式不支持压缩上下文');
+  if (compact_requests.value.has(member_key.value) || chats.value.some(chat => chat.kind === "compact" && ["pending", "running"].includes(chat.status))) return t('已请求压缩上下文');
+  if (running_item.value) return t('会话执行中，请等它完成');
+  return "";
+});
 const details = ref(new Map());
 // Why a turn's steps could not be read and when ({message, at}), by turn, shown in its place until a retry succeeds.
 const errors = ref(new Map());
@@ -85,9 +118,10 @@ const open_output = ref(new Set());
 const error = ref("");
 // A touch screen has no key hint, so with no error and no context reading the hint row would be an empty band (#17364).
 const hint_empty = computed(() => !error.value && !unsupported.value && !ENTER_SENDS && !member.value?.usage?.context_used);
-const loading = ref(false), has_chat_snapshot = ref(false);
 const now = ref(Date.now() / 1000);
 let timer = null;
+let live_read = null;
+let live_key = "";
 // Whether the screen follows new output (false once the owner scrolls up to read).
 let stick = true;
 let serial = 0;
@@ -95,6 +129,7 @@ let serial = 0;
 // The scrolling screen and its content (see "Scrolling" below).
 const screen = ref(null);
 const content = ref(null);
+const entering = ref(true);
 // Set when output arrives while the owner reads further up, so a button can bring the screen back to it.
 const unread = ref(false);
 let touching = false;
@@ -106,6 +141,7 @@ let last_layout = "";
 // The screen's scrollTop at the last scroll event, to tell the reader moving up from output arriving below.
 let last_top = 0;
 let anchor_frame = 0;
+let anchor_pending = false;
 let observer = null;
 // The screen's lines in order, read again only after the content changes size, not on every scroll.
 let anchor_lines = null;
@@ -177,43 +213,67 @@ function elapsed(seconds) {
  * Read the chat from the website and the steps of every turn not read yet. The room's tasks are already known from the
  * room, so their steps are read alongside the chat rather than after it (through the relay each read is a round trip);
  * the chat's own turns follow once the chat is in. The turn a message card opened goes first, then newest first so the
- * latest show soonest, a few at a time. A running turn is read again each round, a failed one again after a while. A
- * hidden page reads nothing and catches up when shown.
+ * latest show soonest, a few at a time. The selected running turn watches its log. A hidden page catches up when shown.
  */
 async function refresh() {
   clearTimeout(timer);
+  live_read?.abort();
   const target = member.value, room_id = room.value?.id, current = ++serial;
   if (!target || !room_id || document.hidden) return;
-  loading.value = true;
+  const previous = live_key;
+  live_key = "";
   const read = new Set();
   const chat_read = (async () => {
     try {
       // Replaced only when something changed, so an unchanged poll renders nothing (see the v-memo on each turn).
       if (!unsupported.value || chats.value.length) {
-        const next = (await bridge.read_member_chat(room_id, target.id)).chats;
+        const { chats: next, running_members = [], approvals: next_approvals = [] } = await bridge.read_member_chat(room_id, target.id);
         if (current !== serial) return;
+        busy_members.value = running_members;
+        if (JSON.stringify(next_approvals) !== JSON.stringify(approvals.value)) approvals.value = next_approvals;
         if (JSON.stringify(next) !== JSON.stringify(chats.value)) chats.value = next;
-        has_chat_snapshot.value = private_session(session_key).read = true;
+        private_session(session_key).read = true;
       }
       error.value = "";
     } catch (failure) {
       if (current === serial && !private_session(session_key).read) error.value = failure.message || t('未能读取私聊');
-    } finally {
-      if (current === serial) loading.value = false;
     }
   })();
-  await Promise.all([chat_read, read_due(room_id, current, read, (item) => item.execution)]);
+  await Promise.all([chat_read, read_due(room_id, current, read, (item) => item.execution, previous)]);
   if (current !== serial) return;
-  await read_due(room_id, current, read, () => true);
+  await read_due(room_id, current, read, () => true, previous);
   if (current !== serial) return;
   settled = true;
-  timer = setTimeout(refresh, POLL_MS);
+  const active = [...items.value].reverse().find(item => running(item) && item.chat?.kind !== "compact");
+  if (active) watch_output(active, room_id, current);
+}
+
+/** Keep one log watch open for the selected running turn. */
+async function watch_output(item, room_id, current) {
+  const controller = new AbortController();
+  live_read = controller;
+  live_key = item.key;
+  let revision = details.value.get(item.key)?.revision ?? "";
+  while (serial === current && !controller.signal.aborted) {
+    try {
+      const next = await bridge.read_execution_details(room_id, item.execution?.id, {
+        chat_id: item.chat?.id, revision, wait: true, signal: controller.signal,
+      });
+      if (controller.signal.aborted || serial !== current) return;
+      if (typeof next.revision !== "string") throw new Error("Missing log revision");
+      revision = next.revision;
+      if (!next.unchanged) when_still(() => { details.value = new Map(details.value).set(item.key, next); });
+    } catch {
+      if (!controller.signal.aborted && current === serial) timer = setTimeout(refresh, LIVE_RECONNECT_MS);
+      return;
+    }
+  }
 }
 /** Read the steps of the turns `pick` chooses that are due and not yet `read` this round, a few at a time. */
-async function read_due(room_id, current, read, pick) {
+async function read_due(room_id, current, read, pick, previous) {
   const retry_after = Date.now() / 1000 - ERROR_RETRY_S;
-  const due = (item) => pick(item) && !read.has(item.key)
-    && (running(item) || (!details.value.has(item.key) && !waiting.has(item.key) && !(errors.value.get(item.key)?.at > retry_after)));
+  const due = (item) => pick(item) && item.chat?.kind !== "compact" && !read.has(item.key)
+    && (item.key === previous || running(item) || (!details.value.has(item.key) && !waiting.has(item.key) && !(errors.value.get(item.key)?.at > retry_after)));
   const queue = [...items.value].reverse().filter(due);
   const first = (item) => Number(item.execution?.id === kept_execution.value);
   queue.sort((a, b) => first(b) - first(a));
@@ -255,36 +315,64 @@ function when_still(change) {
 }
 function apply_when_still() {
   clearTimeout(still_timer);
-  const wait = touching ? SCROLL_IDLE_MS : scrolled_at + SCROLL_IDLE_MS - performance.now();
+  still_timer = 0;
+  const wait = scroll_idle_remaining();
   if (wait > 0) {
     still_timer = setTimeout(apply_when_still, wait);
     return;
   }
+  if (anchor_pending) remember_anchor();
   const changes = deferred;
   deferred = [];
   changes.forEach((change) => change());
 }
+
+function scroll_idle_remaining() {
+  return touching ? SCROLL_IDLE_MS : scrolled_at + SCROLL_IDLE_MS - performance.now();
+}
 function on_visibility() {
-  if (!document.hidden) refresh();
+  if (document.hidden) live_read?.abort();
+  else refresh();
 }
 document.addEventListener("visibilitychange", on_visibility);
 // A string key: the room object is replaced on every refresh, and only another room or member starts the page over.
 watch(member_key, (key) => {
+  if (session_key && screen.value) scroll_positions.set(session_key, { top: screen.value.scrollTop, stick, unread: unread.value });
   save_session();
   session_key = key;
   const saved = private_session(key);
-  chats.value = saved.chats; details.value = saved.details; errors.value = new Map();
-  error.value = ""; loading.value = false; has_chat_snapshot.value = saved.read; deferred = []; history_index = -1;
+  chats.value = saved.chats; approvals.value = saved.approvals; details.value = saved.details; errors.value = new Map();
+  error.value = ""; deferred = []; history_index = -1;
   kept_execution.value = jump_id.value;
   open_output.value = saved.open_output; anchor = null; anchor_lines = null; unread.value = false; settled = saved.read; waiting.clear(); shown_items.value = snapshot();
-  to_bottom();
+  const position = scroll_positions.get(key);
+  last_height = last_top = 0;
+  last_layout = "";
+  if (!position || position.stick) to_bottom();
+  else {
+    stick = false;
+    nextTick(() => {
+      const element = screen.value;
+      if (session_key !== key || !element) return;
+      last_height = element.scrollHeight;
+      last_layout = screen_layout(element);
+      element.scrollTop = position.top;
+      last_top = element.scrollTop;
+      unread.value = position.unread;
+      update_away();
+      remember_anchor();
+    });
+  }
   refresh();
 }, { immediate: true });
+watch(room, (next, previous) => {
+  if (next?.id === previous?.id && member_key.value === session_key) refresh();
+});
 const clock = setInterval(() => { now.value = Date.now() / 1000; }, 1000);
 const frame = ref(0);
 const spinner = setInterval(() => { if (running_item.value) frame.value = (frame.value + 1) % SPINNER.length; }, SPIN_MS);
 // Leaving the page keeps what it showed, so coming back starts from there instead of empty while the reads catch up.
-onBeforeUnmount(() => { save_session(); session_key = ""; serial++; clearTimeout(timer); clearInterval(clock); clearInterval(spinner); document.removeEventListener("visibilitychange", on_visibility); });
+onBeforeUnmount(() => { save_session(); session_key = ""; serial++; live_read?.abort(); clearTimeout(timer); clearInterval(clock); clearInterval(spinner); document.removeEventListener("visibilitychange", on_visibility); });
 
 /** A room message's text as the page already holds it (the message stream keeps the room's recent messages). */
 function room_text(id) {
@@ -292,8 +380,24 @@ function room_text(id) {
 }
 /** What the owner said to start a turn: a chat line, or the room message the task answered. */
 function prompt_of(item) {
+  if (item.chat?.kind === "compact") return t('压缩上下文');
   return item.chat ? item.chat.text : room_text(item.execution.request_message_id) || (item.execution.request_message_id ? t('（房间消息 #{value1}）', { value1: item.execution.request_message_id }) : "");
 }
+/** Fold long owner input while keeping room references usable. */
+function displayed_prompt(item) {
+  const lines = item.prompt.split(/\r?\n/);
+  const expanded = open_output.value.has(item.key);
+  const text = expanded ? item.prompt : lines.slice(0, PROMPT_LINES).join("\n");
+  const parts = [];
+  let offset = 0;
+  for (const match of text.matchAll(MESSAGE_REF_PATTERN)) {
+    parts.push({ text: text.slice(offset, match.index) }, { text: match[0], id: match[1] });
+    offset = match.index + match[0].length;
+  }
+  parts.push({ text: text.slice(offset) });
+  return { parts, folded: lines.length > PROMPT_LINES, expanded };
+}
+
 /** The member's final words for a turn: the chat reply, or its answer in the room. */
 function reply_of(item) {
   return item.chat ? item.chat.reply : room_text(item.execution.answer_id);
@@ -333,9 +437,15 @@ function steps_of(item) {
 }
 /** The `●` line of a tool step as the CLIs print it, a bold name then its subject in brackets: Bash(…), Update(…). */
 function step_line(entry) {
-  if (STEP_NAMES[entry.kind]) return { tool: STEP_NAMES[entry.kind], subject: entry.title || "" };
-  const [tool, ...rest] = String(entry.title || "tool").split(" ");
-  return { tool, subject: rest.join(" ") };
+  const title = String(entry.title || "");
+  const [first, ...rest] = title.split(" ");
+  const tool = entry.tool || terminal.value[entry.kind] || first;
+  const subject = entry.tool ? title : entry.kind === "command" ? title
+    : terminal.value[entry.kind] ? title.replace(TOOL_TITLE_PREFIX, "") : rest.join(" ");
+  const unwrapped = subject.replace(/^["']?(?:[^"'\r\n]*[\\/])?(?:powershell|pwsh|cmd|bash|sh)(?:\.exe)?["']?\s+(?:-[\w-]+\s+)*(?:-command|-c|-lc|\/c)\s+/i, "");
+  const lines = unwrapped.trim().split(/\r?\n/);
+  const compact = lines[0].replace(/^(["']?)(?:[A-Za-z]:[\\/]|\/)(?:[^\s"']+[\\/])+/, "$1");
+  return { tool, subject, compact: compact + (lines.length > 1 ? "…" : "") };
 }
 /**
  * A step's time, when its software logs one: the clock time it started, shown only on hover, and how long it took,
@@ -360,21 +470,26 @@ function output_of(item, entry) {
   const lines = String(entry.body || "").replace(/\s+$/, "").split(/\r?\n/);
   const all = open_output.value.has(`${item.key}/${entry.id ?? entry.title}`);
   const shown = all ? lines : lines.slice(0, OUTPUT_LINES);
-  return { lines: shown.map((text) => ({ text, tone: diff_tone(entry, text) })), hidden: all ? 0 : Math.max(0, lines.length - OUTPUT_LINES) };
+  return { all, lines: shown.map((text) => ({ text, tone: diff_tone(entry, text) })), hidden: all ? 0 : Math.max(0, lines.length - OUTPUT_LINES) };
 }
 /** Unfold a step's output in place: the screen stays where it is, even at the bottom. */
-function open_step(item, entry) {
+function toggle(key) {
   stick = false;
-  open_output.value = new Set(open_output.value).add(`${item.key}/${entry.id ?? entry.title}`);
+  const next = new Set(open_output.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  open_output.value = next;
 }
 /** What happened to a chat line, when it is not simply answered. */
 function chat_note(chat) {
+  if (chat.kind === "compact" && chat.status === "answered") return t('上下文已压缩');
   if (chat.status === "interjected") {
-    const state = { pending: t('待送达'), delivered: t('已送达'), failed: t('未送达') }[chat.interjection] || t('已发出');
+    if (chat.execution_id == null) return chat.confirmed ? t('软件已收到') : t('已向当前私聊发送插话，软件接收情况未确认');
+    const state = { pending: t('待送达'), delivered: chat.confirmed ? t('软件已收到') : t('已发出，软件接收情况未确认'), failed: t('未送达') }[chat.interjection] || t('已发出');
     return t('作为插话进入房间任务 #{value1}：{value2}{value3}', { value1: chat.execution_id, value2: state, value3: chat.reason ? `，${chat.reason}` : "" });
   }
   if (chat.status === "sending") return t('发送中…');
-  if (chat.status === "pending") return t('排队中，等它空闲后处理');
+  if (chat.status === "pending") return chat.attachments?.length ? t('等成员空闲后发送') : t('排队中，等它空闲后处理');
   if (chat.status === "stopped") return t('已撤回');
   if (chat.status === "failed") return chat.reason || t('未完成');
   return "";
@@ -405,7 +520,7 @@ function screen_layout(element) {
  * Do not record while a size change waits for on_resize, or the displaced line becomes the new baseline.
  */
 function remember_anchor(remainder = 0) {
-  anchor_frame = 0;
+  anchor_pending = false;
   const element = screen.value;
   if (!element || !content.value || element.scrollHeight !== last_height || screen_layout(element) !== last_layout) return;
   const top = element.getBoundingClientRect().top;
@@ -424,17 +539,28 @@ function remember_anchor(remainder = 0) {
   };
 }
 function on_scroll() {
-  const element = screen.value;
   scrolled_at = performance.now();
+  anchor_frame ||= requestAnimationFrame(update_scroll_position);
+}
+/** Read the scroll geometry once per frame, outside the native scroll event. */
+function update_scroll_position() {
+  anchor_frame = 0;
+  const element = screen.value;
+  if (!element) return;
+  const top = element.scrollTop, height = element.clientHeight;
+  const distance = element.scrollHeight - top - height;
   // Only a move up is the reader's: output that lands between following to the bottom and this event leaves the
   // screen short of the bottom without the reader doing anything.
-  if (distance_to_bottom(element) < STICK_PX) stick = true;
-  else if (element.scrollTop < last_top - 1) stick = false;
-  last_top = element.scrollTop;
+  if (distance < STICK_PX) stick = true;
+  else if (top < last_top - 1) stick = false;
+  last_top = top;
   if (stick) unread.value = false;
-  update_away();
-  // A scroll event from our own restore must not replace the offset just recorded by on_resize.
-  if (anchor?.scroll_top !== element.scrollTop) anchor_frame ||= requestAnimationFrame(() => remember_anchor());
+  away.value = distance > height;
+  // Output is deferred during scrolling. Measure its anchor once, before applying the next change.
+  if (anchor?.scroll_top !== top) {
+    anchor_pending = true;
+    if (!still_timer) apply_when_still();
+  }
 }
 /** A finger on the screen holds the following still until it lifts. */
 function set_touching(value) {
@@ -479,8 +605,18 @@ function on_resize() {
   last_height = element.scrollHeight;
   last_layout = screen_layout(element);
   let remainder = 0;
-  if (stick) {
-    if (!touching) element.scrollTop = element.scrollHeight;
+  if (scroll_idle_remaining() > 0) {
+    // Intrinsic sizes can change during a gesture even with Vue updates deferred.
+    // Let the scheduled frame read the position and refresh the anchor only once idle.
+    anchor_pending = true;
+    anchor_frame ||= requestAnimationFrame(update_scroll_position);
+    if (stick && distance_to_bottom(element) > 0) when_still(() => {
+      if (stick && distance_to_bottom(element) > 0) element.scrollTop = element.scrollHeight;
+    });
+    else if (!still_timer) apply_when_still();
+    return;
+  } else if (stick) {
+    if (distance_to_bottom(element) > 0) element.scrollTop = element.scrollHeight;
   } else {
     const max_top = Math.max(0, element.scrollHeight - element.clientHeight);
     const shift = anchor_shift(element, max_top);
@@ -495,6 +631,7 @@ function on_resize() {
   }
   update_away();
   cancelAnimationFrame(anchor_frame);
+  anchor_frame = 0;
   remember_anchor(remainder);
 }
 /** Jump to the newest output and follow it again. */
@@ -507,7 +644,7 @@ function to_bottom() {
 /** Keep this member's lines and steps, so coming back to it (or to this page) shows them at once. */
 function save_session() {
   if (!session_key) return;
-  Object.assign(private_session(session_key), { chats: chats.value, details: details.value, open_output: open_output.value });
+  Object.assign(private_session(session_key), { chats: chats.value, approvals: approvals.value, details: details.value, open_output: open_output.value });
 }
 /** Open the turn a message card asked for ("查看这次执行的过程") at the top of the screen, marked for a moment. */
 function jump_to_execution() {
@@ -531,6 +668,8 @@ onMounted(() => {
   observer = new ResizeObserver(on_resize);
   observer.observe(screen.value);
   observer.observe(content.value);
+  // Lay out the cached tail before the first bottom placement, then let offscreen turns skip layout again.
+  requestAnimationFrame(() => requestAnimationFrame(() => { entering.value = false; }));
 });
 onBeforeUnmount(() => { observer?.disconnect(); cancelAnimationFrame(anchor_frame); clearTimeout(target_timer); clearTimeout(still_timer); });
 
@@ -555,41 +694,111 @@ function toggle_background() {
 
 
 
-/** Send the line; a failed send keeps the text and its submission id for the retry. */
-async function send() {
-  const text = draft.value.trim();
-  if (!text || sending.value || unsupported.value) return;
+function add_chat_files(files) {
+  if (unsupported.value || !files.length) return;
+  if (composer.value.files.length + files.length > MAX_CHAT_FILES) {
+    bridge.notify("warning", t('每条消息最多 10 个附件'));
+    return;
+  }
+  composer.value.files.push(...Array.from(files, file => ({ id: crypto.randomUUID(), file, private_scope: true })));
+}
+
+function paste_chat_files(event) {
+  const files = Array.from(event.clipboardData?.files || []).filter(file => file.type.startsWith("image/"));
+  if (!files.length) return;
+  event.preventDefault();
+  add_chat_files(files);
+}
+
+function drop_chat_files(event) {
+  if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+  event.preventDefault();
+  if (event.type === "drop") add_chat_files(event.dataTransfer.files);
+}
+
+/** Send the line; a retry keeps both its uploads and its submission id. */
+async function send(retry_id) {
+  const entry = retry_id ? composer.value.failed.get(retry_id) : { text: draft.value.trim(), files: composer.value.files.slice() };
+  if (!entry || (!entry.text && !entry.files.length) || sending.value || unsupported.value) return;
+  const { text, files } = entry;
   const room_id = room.value.id, member_id = member.value.id, state = composer.value;
   const send_scope = cache_scope(view.value);
   const session = private_session(session_key);
   const active = () => Boolean(session_key) && state === composer.value;
-  const submission_id = state.retry?.text === text ? state.retry.submission_id : crypto.randomUUID();
-  state.retry = { text, submission_id };
+  const submission_id = retry_id || crypto.randomUUID();
   const now = Date.now() / 1000;
-  state.pending = { id: `sending-${submission_id}`, text, status: "sending", created_at: now, updated_at: now };
-  state.draft = "";
-  state.history.push(text);
+  state.pending = { id: `sending-${submission_id}`, text, status: "sending", created_at: now, updated_at: now,
+    attachments: files.map(item => ({ id: item.id, file_name: item.file.name })) };
+  if (!retry_id) {
+    state.draft = "";
+    state.files = [];
+    if (text) state.history.push(text);
+  }
   history_index = -1;
   to_bottom();
   try {
-    const chat = await bridge.send_member_chat(room_id, member_id, text, submission_id);
+    const chat = await bridge.send_member_chat(room_id, member_id, text, submission_id, undefined, files);
     const known = active() ? chats.value : session.chats;
     if (chat?.id && !known.some((item) => item.id === chat.id)) {
       session.chats = [...known, chat];
       if (active()) chats.value = session.chats;
     }
-    state.retry = null;
+    state.failed.delete(submission_id);
     state.pending = null;
     if (active()) await refresh();
   } catch (failure) {
     state.pending = null;
-    if (!state.draft) state.draft = text;
+    state.failed.set(submission_id, entry);
     if (cache_scope(view.value) === send_scope) bridge.notify("error", failure.message || t('未能发出'));
+  }
+}
+
+/** Drop a failed send and take back any drafts that went up before it failed. */
+function remove_failed_chat(id) {
+  const state = composer.value;
+  const entry = state.failed.get(id);
+  if (!entry || state.pending?.id === `sending-${id}`) return;
+  state.failed.delete(id);
+  for (const item of entry.files) bridge.discard_draft_upload(item);
+}
+
+async function compact_context() {
+  if (compact_block.value || !member.value) return;
+  const key = member_key.value;
+  compact_requests.value.add(key);
+  try {
+    await bridge.send_member_chat(room.value.id, member.value.id, "compact", crypto.randomUUID(), "compact");
+    if (key === member_key.value) await refresh();
+  } catch (failure) {
+    if (key === member_key.value) bridge.notify("error", failure.message || t('未能压缩上下文'));
+  } finally { compact_requests.value.delete(key); }
+}
+
+/** Display the local countdown while the server and adapter enforce the actual deadline. */
+function approval_state(card) {
+  if (["pending", "queued"].includes(card.status) && card.expires_at <= now.value * 1000) return "expired";
+  return card.status;
+}
+
+async function decide_approval(card, decision) {
+  const key = JSON.stringify([session_key, card.chat_id, card.request_id]);
+  if (deciding.value.has(key) || approval_state(card) !== "pending") return;
+  const selected = session_key;
+  deciding.value.add(key);
+  try {
+    await bridge.decide_chat_approval(room.value.id, card.chat_id, card.request_id, decision);
+    if (selected === session_key) approvals.value = approvals.value.map(item => item.chat_id === card.chat_id
+      && item.request_id === card.request_id && item.status === "pending" ? { ...item, status: "queued" } : item);
+  } catch (failure) {
+    if (selected === session_key) bridge.notify("error", failure.message || t('未能提交审批决定'));
+  } finally {
+    deciding.value.delete(key);
+    if (selected === session_key) await refresh();
   }
 }
 /** Enter sends with a keyboard, except while an input method is still composing (choosing Chinese characters). */
 function on_enter(event) {
-  if (!ENTER_SENDS || event.isComposing || event.keyCode === 229) return;
+  if (!ENTER_SENDS || sending.value || event.isComposing || event.keyCode === 229) return;
   event.preventDefault();
   send();
 }
@@ -629,55 +838,76 @@ function recall(event, step) {
 </script>
 
 <template>
-  <div class="term" role="tabpanel" :aria-label="t('私聊')">
+  <div class="term" :style="{ '--term-accent': terminal.accent }" role="tabpanel" :aria-label="t('私聊')">
     <div class="term-tabs-bar">
     <nav class="term-tabs" :aria-label="t('成员')">
       <button v-for="item in members" :key="item.id" type="button" class="term-tab" :class="{ 'is-current': item.name === name }"
         :aria-current="item.name === name" @click="private_chat.room_key = room_key; private_chat.member = item.name; private_chat.execution_id = null">
-        <span class="term-dot" :class="{ 'is-busy': ACTIVE.includes(item.execution?.status) }" />{{ bridge.display_name(item.name) }}
+        <span class="term-dot" :class="{ 'is-busy': ACTIVE.includes(item.execution?.status) || busy_members.includes(item.id) }" />{{ bridge.display_name(item.name) }}
       </button>
     </nav>
     </div>
     <div class="term-stage">
     <div ref="screen" class="term-screen" :class="{ 'has-aside': aside }" @scroll.passive="on_scroll" @wheel.passive="on_wheel"
       @touchstart.passive="set_touching(true)" @touchend="set_touching(false)" @touchcancel="set_touching(false)">
-      <div ref="content" class="term-content">
+      <div ref="content" class="term-content" :class="{ 'is-entering': entering }">
       <div v-if="member" class="term-welcome">
         <div><span class="term-accent">✻</span> {{ t('和') }} <b>{{ bridge.display_name(name) }}</b> {{ t('私聊') }}</div>
         <div class="term-dim">{{ external ? t('它在对方电脑上运行，这里只显示它在房间里收到的任务和回答') : group_window ? t('私聊只在这里，不会发到群；MOSS 正在群里回复时，私聊会等它回复完再处理') : t('用它在房间里的同一个会话回答，记录只有你看得到') }}</div>
       </div>
       <p v-else class="term-dim">{{ t('房间里还没有 AI 成员') }}</p>
-      <div v-if="loading && !has_chat_snapshot && !shown_items.length" class="grid gap-4 py-4" role="status" :aria-label="t('正在读取私聊')"><USkeleton v-for="row in 4" :key="row" class="h-4" :class="row % 2 ? 'w-2/3' : 'w-full'" /></div>
       <section v-for="item in shown_items" :key="item.key" class="term-turn" :class="{ 'is-target': target === item.key }" :data-key="item.key"
-        v-memo="[display_timezone(), item.at, item.prompt, item.reply, JSON.stringify(item.tail), running(item), item.chat && chat_note(item.chat), details.get(item.key), errors.get(item.key), open_output, target === item.key]">
+        v-memo="[display_timezone(), item.at, item.prompt, item.reply, JSON.stringify(item.tail), running(item), item.chat && chat_note(item.chat), JSON.stringify(item.chat?.attachments), details.get(item.key), errors.get(item.key), open_output, terminal, target === item.key, approvals_by_chat.get(item.chat?.id), approvals_by_chat.get(item.chat?.id)?.some(card => ['pending', 'queued'].includes(card.status)) ? now : null, deciding.size]">
         <div v-for="meta in [turn_meta(item)]" :key="'meta'" class="term-meta">
           <time :title="meta.sent_title">{{ meta.sent }}</time><span>{{ meta.source }}</span>
           <span v-if="meta.replied" class="term-meta-end">{{ t('回复于') }} <time :title="meta.replied_title">{{ meta.replied }}</time></span>
         </div>
-        <div v-if="item.prompt" class="term-prompt"><span class="term-body">{{ item.prompt }}</span></div>
+        <div v-if="item.prompt" class="term-prompt">
+          <span v-for="prompt in [displayed_prompt(item)]" :key="item.key" class="term-body">
+            <template v-for="(part, index) in prompt.parts" :key="index"><button v-if="part.id" type="button" class="message-ref" :data-message-ref="part.id">{{ part.text }}</button><template v-else>{{ part.text }}</template></template>
+            <button v-if="prompt.folded" type="button" class="term-more" :aria-expanded="prompt.expanded" @click="toggle(item.key)">{{ prompt.expanded ? t('收起') : t('展开') }}</button>
+          </span>
+        </div>
+        <ul v-if="item.chat?.attachments?.length" class="term-files">
+          <li v-for="file in item.chat.attachments" :key="file.id">
+            <button v-if="file.download_url && !file.cleared_at" type="button" :title="file.file_name" @click="bridge.download_private_attachment(file)">{{ file.file_name }} ↓</button>
+            <span v-else :title="file.file_name">{{ file.file_name }}</span>
+          </li>
+        </ul>
         <div v-if="errors.get(item.key) && !details.has(item.key)" class="term-sub term-warn"><span class="term-corner">⎿</span><span class="term-body">{{ t('未能读取过程：{value1}', { value1: errors.get(item.key).message }) }}</span></div>
-        <div v-else-if="!details.has(item.key)" class="term-sub" role="status"><span class="term-corner">⎿</span><USkeleton class="h-4 w-2/3" /><span class="sr-only">{{ t('正在读取过程…') }}</span></div>
         <template v-for="(entry, index) in steps_of(item)" :key="entry.id ?? index">
-          <div v-if="entry.kind === 'message'" class="term-line term-msg"><span class="term-bullet">●</span><span class="term-body">{{ entry.body }}</span></div>
+          <div v-if="entry.kind === 'message'" class="term-line term-msg"><span class="term-bullet">{{ terminal.bullet }}</span><div class="term-body markdown-body term-markdown" v-html="markdown(entry.body)" /></div>
           <div v-else-if="entry.kind === 'interjection'" class="term-prompt term-msg"><span class="term-body">{{ entry.body }}</span></div>
           <div v-else-if="entry.kind === 'thinking'" class="term-line term-thinking"><span class="term-bullet">✻</span><span class="term-body">{{ entry.body }}</span></div>
           <div v-else-if="entry.kind === 'plan'" class="term-block">
-            <div class="term-line"><span class="term-bullet">●</span><span class="term-body"><b class="term-tool">Update Todos</b></span></div>
+            <div class="term-line"><span class="term-bullet">{{ terminal.bullet }}</span><span class="term-body"><b class="term-tool">{{ terminal.plan }}</b></span></div>
             <div class="term-sub"><span class="term-corner">⎿</span><span class="term-body">{{ entry.body }}</span></div>
           </div>
-          <div v-else-if="entry.kind === 'error'" class="term-line term-error"><span class="term-bullet">●</span><span class="term-body">{{ entry.body || entry.title }}</span></div>
+          <div v-else-if="entry.kind === 'error'" class="term-line term-error"><span class="term-bullet">{{ terminal.bullet }}</span><span class="term-body">{{ entry.body || entry.title }}</span></div>
           <div v-else class="term-block">
-            <div class="term-line term-step"><span class="term-bullet" :class="`is-${entry.state || 'done'}`">●</span><span v-for="step in [step_line(entry)]" :key="'step'" class="term-body"><b class="term-tool">{{ step.tool }}</b><span v-if="step.subject" class="term-subject">({{ step.subject }})</span></span><span v-for="time in [step_time(entry)]" :key="'time'" class="term-when"><template v-if="time"><span v-if="time.took" class="term-took" :class="{ 'is-slow': time.slow }">{{ time.took }}</span><time class="term-clock" :title="time.title">{{ time.clock }}</time></template></span></div>
+            <div class="term-line term-step"><span class="term-bullet" :class="`is-${entry.state || 'done'}`">{{ terminal.bullet }}</span><span v-for="step in [step_line(entry)]" :key="'step'" class="term-body"><b class="term-tool">{{ step.tool }}</b><button v-if="step.subject" type="button" class="term-subject" :class="{ expanded: open_output.has(item.key + '/title/' + (entry.id ?? index)) }" :aria-expanded="open_output.has(item.key + '/title/' + (entry.id ?? index))" @click="toggle(item.key + '/title/' + (entry.id ?? index))">({{ open_output.has(item.key + '/title/' + (entry.id ?? index)) ? entry.full_title || step.subject : step.compact }})</button></span><span v-for="time in [step_time(entry)]" :key="'time'" class="term-when"><template v-if="time"><span v-if="time.took" class="term-took" :class="{ 'is-slow': time.slow }">{{ time.took }}</span><time class="term-clock" :title="time.title">{{ time.clock }}</time></template></span></div>
             <div v-if="entry.body" v-for="output in [output_of(item, entry)]" :key="'out'" class="term-sub" :class="{ 'term-error': entry.state === 'failed' }">
-              <span class="term-corner">⎿</span><span class="term-body"><span v-for="(line, at) in output.lines" :key="at" class="term-out" :class="line.tone">{{ line.text || " " }}</span><button v-if="output.hidden" type="button" class="term-more" @click="open_step(item, entry)">{{ t('… +{value1} 行（点击展开）', { value1: output.hidden }) }}</button></span>
+              <span class="term-corner">⎿</span><span class="term-body"><span v-for="(line, at) in output.lines" :key="at" class="term-out" :class="line.tone">{{ line.text || " " }}</span><button v-if="output.hidden || output.all" type="button" class="term-more" @click="toggle(item.key + '/' + (entry.id ?? entry.title))">{{ output.all ? t('收起') : t('… +{value1} 行（点击展开）', { value1: output.hidden }) }}</button><small v-if="entry.truncated" class="term-out">{{ t('输出已截断') }}</small></span>
             </div>
           </div>
         </template>
+        <div v-for="card in approvals_by_chat.get(item.chat?.id)" :key="card.request_id" class="term-approval">
+          <strong>{{ t('工具审批') }} · {{ card.tool }}</strong>
+          <pre v-if="card.command">{{ card.command }}</pre>
+          <div class="term-approval-actions">
+            <template v-if="approval_state(card) === 'pending'">
+              <span>{{ t('剩余 {seconds} 秒', { seconds: Math.ceil(card.expires_at / 1000 - now) }) }}</span>
+              <UButton size="xs" color="primary" :disabled="deciding.has(JSON.stringify([session_key, card.chat_id, card.request_id]))" @click="decide_approval(card, 'allow')">{{ t('放行') }}</UButton>
+              <UButton size="xs" color="neutral" variant="outline" :disabled="deciding.has(JSON.stringify([session_key, card.chat_id, card.request_id]))" @click="decide_approval(card, 'deny')">{{ t('拒绝') }}</UButton>
+            </template>
+            <span v-else>{{ approval_labels[approval_state(card)] }}</span>
+          </div>
+        </div>
         <template v-for="line in item.tail" :key="line.key">
-          <div v-if="line.reply" class="term-line term-msg"><span class="term-bullet">●</span><span class="term-body">{{ item.reply }}</span></div>
+          <div v-if="line.reply" class="term-line term-msg"><span class="term-bullet">{{ terminal.bullet }}</span><div class="term-body markdown-body term-markdown" v-html="markdown(item.reply)" /></div>
           <!-- Background work started or ended, as Claude Code notes it: a green, red or grey `●`, the work it started listed under it. -->
           <div v-else class="term-block term-event">
-            <div class="term-line"><span class="term-bullet" :class="`is-${line.tone}`">●</span><span class="term-body">{{ line.text }}<span v-if="line.after" class="term-event-after"> · {{ line.after }}</span></span></div>
+            <div class="term-line"><span class="term-bullet" :class="`is-${line.tone}`">{{ terminal.bullet }}</span><span class="term-body">{{ line.text }}<span v-if="line.after" class="term-event-after"> · {{ line.after }}</span></span></div>
             <div v-for="(child, at) in line.children" :key="at" class="term-sub term-tree"><span class="term-corner">{{ at === line.children.length - 1 ? "└" : "├" }}</span><span class="term-body">{{ child }}</span></div>
           </div>
         </template>
@@ -693,16 +923,33 @@ function recall(event, step) {
       <button v-if="unread || away" type="button" class="term-unread" :class="{ 'is-unread': unread }" @click="to_bottom">{{ unread ? t('↓ 新输出') : t('↓ 回到底部') }}</button>
     </div>
     <!-- The background panel floats above the composer without changing its position. -->
-    <div class="term-composer">
+    <div class="term-composer" @dragover="drop_chat_files" @drop="drop_chat_files">
     <div v-if="background_open && background.length" class="term-background-panel"><BackgroundTaskList :tasks="background" @close="toggle_background" /></div>
+    <ul v-if="composer.files.length" class="term-files term-draft-files">
+      <li v-for="(item, index) in composer.files" :key="item.id">
+        <span :title="item.file.name">{{ item.file.name }}</span>
+        <button type="button" :aria-label="t('移除附件 {name}', { name: item.file.name })" @click="composer.files.splice(index, 1)">×</button>
+      </li>
+    </ul>
     <div class="term-input">
       <span class="term-caret" aria-hidden="true">&gt;</span>
-      <textarea ref="field" v-model="draft" rows="1" :enterkeyhint="ENTER_SENDS ? 'send' : 'enter'" :disabled="Boolean(unsupported) || sending" :placeholder="unsupported ? t('暂不可用') : paused ? t('补充后它接着做…') : running_item ? t('插话引导它…') : t('输入消息…')"
+      <textarea ref="field" v-model="draft" rows="1" :enterkeyhint="ENTER_SENDS ? 'send' : 'enter'" :disabled="Boolean(unsupported)" :placeholder="unsupported ? t('暂不可用') : composer.files.length ? t('输入消息…') : paused ? t('补充后它接着做…') : running_item ? t('插话引导它…') : t('输入消息…')"
         :aria-label="t('私聊输入')" maxlength="4000" @keydown.enter.exact="on_enter" @keydown.esc.prevent="interrupt"
-        @keydown.up="recall($event, -1)" @keydown.down="recall($event, 1)" />
+        @keydown.up="recall($event, -1)" @keydown.down="recall($event, 1)" @paste="paste_chat_files" />
+      <input ref="file_picker" type="file" multiple hidden @change="add_chat_files($event.target.files); $event.target.value = ''" />
+      <button type="button" class="term-button is-attach" :aria-label="t('添加附件')" :title="t('添加附件')" :disabled="Boolean(unsupported)" @click="file_picker?.click()">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M8 13.5l7-7a3 3 0 014.2 4.2l-8.7 8.7a5 5 0 01-7.1-7.1l8.7-8.7m-3.8 10 6.4-6.4a1.5 1.5 0 112.1 2.1l-7 7" />
+        </svg>
+      </button>
       <!-- Touch keyboards have no Esc and often no Enter that sends, so both keys also have buttons. -->
       <button type="button" class="term-button is-stop" :aria-label="stop_label" :title="can_interrupt ? `${stop_label}（Esc）` : status_line" :disabled="!can_interrupt" @click="interrupt"><span class="term-stop-square" /></button>
-      <button type="button" class="term-button" :aria-label="t('发送')" :title="ENTER_SENDS ? t('发送（Enter）') : t('发送')" :disabled="!draft.trim() || sending || Boolean(unsupported)" @click="send">↑</button>
+      <button type="button" class="term-button" :aria-label="t('发送')" :title="ENTER_SENDS ? t('发送（Enter）') : t('发送')" :disabled="(!draft.trim() && !composer.files.length) || sending || Boolean(unsupported)" @click="send()">↑</button>
+    </div>
+    <div v-for="[id, entry] in composer.failed" :key="id" class="term-hint">
+      <span class="term-status-text">{{ [entry.text, ...entry.files.map(item => item.file.name)].filter(Boolean).join(" · ") }}</span>
+      <button type="button" class="term-more" :disabled="sending || Boolean(unsupported)" @click="send(id)">{{ t('重试') }}</button>
+      <button v-if="entry.files.length" type="button" class="term-more" :disabled="composer.pending?.id === `sending-${id}`" @click="remove_failed_chat(id)">{{ t('移除') }}</button>
     </div>
     </div>
     <!-- Background work is only counted on the message page (#13168); here one line under the input opens it. -->
@@ -715,7 +962,12 @@ function recall(event, step) {
       <span v-else-if="ENTER_SENDS">{{ t('enter 发送 · shift+enter 换行 · ↑↓ 历史{value1}', { value1: can_interrupt ? ` · esc ${stop_label}` : "" }) }}</span>
       <!-- This member's context under the input, as dsh lays out its session stats; an account window joins it only when running low. -->
       <span v-if="member?.usage" class="term-stats">
-        <ContextMeter :usage="member.usage" mode="full" labelled />
+        <ContextMeter :usage="member.usage" mode="full" labelled>
+          <template #actions>
+            <UButton color="neutral" variant="outline" size="xs" :disabled="Boolean(compact_block)" @click="compact_context">{{ t('压缩上下文') }}</UButton>
+            <span v-if="compact_block">{{ compact_block }}</span>
+          </template>
+        </ContextMeter>
         <AccountQuotas v-if="member.usage.account" pill :account="member.usage.account" />
       </span>
     </div>
@@ -730,7 +982,7 @@ function recall(event, step) {
    terminal accents (orange, green, red, diff tints) are the CLI's. The line height is whole pixels: a fractional one
    (13.5px × 1.7) makes each new block round the bottom differently, and the text following the bottom shakes by 1px. */
 .term { position: relative; --term-font: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "Microsoft YaHei UI", "PingFang SC", monospace;
-  --term-size: 13.5px; --term-line: 23px; --term-width: var(--channel-reading-width, 960px); --term-gutter: 24px;
+  --term-size: 13.5px; --term-line: 23px; --term-width: 100%; --term-gutter: 24px;
   --term-bg: var(--ui-bg); --term-text: var(--ui-text); --term-strong: var(--ui-text-highlighted); --term-dim: var(--ui-text-muted);
   --term-faint: var(--ui-text-dimmed); --term-band: color-mix(in srgb, var(--ui-text) 6%, var(--ui-bg)); --term-border: var(--ui-border);
   --term-field: color-mix(in srgb, var(--ui-text) 4%, var(--ui-bg));
@@ -738,7 +990,7 @@ function recall(event, step) {
   display: flex; flex-direction: column; flex: 1 0 0; width: 100%; min-height: 360px; color: var(--term-text);
   font-family: var(--term-font); font-size: var(--term-size); line-height: var(--term-line); background: var(--term-bg); overflow: hidden; }
 .dark .term { --term-green: #4eba65; --term-red: #ff6b80; --term-blue: #b1b9f9; --term-added: #1f3d25; --term-removed: #45222a; }
-/* Tabs, stream, status and input share one centred column as wide as the message page's; the stream scrolls across
+/* Tabs, stream, status and input share the available width; the stream scrolls across
    the whole page so its scrollbar sits at the page edge, not beside the column. */
 .term-tabs, .term-content, .term-status, .term-input, .term-hint { width: 100%; max-width: var(--term-width); margin-inline: auto; }
 .term-tabs-bar { border-bottom: 1px solid var(--term-border); }
@@ -780,6 +1032,7 @@ function recall(event, step) {
    reader swipes up makes on_resize write scrollTop, and iOS Safari then drops the swipe and its momentum. */
 @supports not (font: -apple-system-body) {
   .term-turn { content-visibility: auto; contain-intrinsic-block-size: auto 240px; }
+  .is-entering .term-turn:nth-last-child(-n+2) { content-visibility: visible; }
 }
 .term-prompt { display: grid; grid-template-columns: 1ch minmax(0, 1fr); column-gap: 1ch; padding: 3px 10px; border-radius: 4px;
   background: var(--term-band); color: var(--term-text); }
@@ -831,10 +1084,10 @@ function recall(event, step) {
 .term-spin { display: inline-block; flex: none; width: 1ch; text-align: center; }
 /* The input box looks like the message composer: a filled, rounded field on the page colour. */
 .term-input { display: flex; align-items: flex-start; gap: 1ch; width: calc(100% - 2 * var(--term-gutter)); max-width: calc(var(--term-width) - 2 * var(--term-gutter));
-  padding: 9px 10px 9px 14px; border: 1px solid var(--term-border); border-radius: 12px; background: var(--term-field); transition: border-color .15s; }
+  padding: 9px 10px 9px 14px; border: 1px solid var(--term-border); border-radius: 5px; background: var(--term-field); transition: border-color .15s; }
 .term-input:focus-within { border-color: var(--ui-border-accented, var(--term-dim)); }
 .term-caret { line-height: 23px; color: var(--term-dim); }
-.term-input textarea { flex: 1; min-width: 0; height: 23px; min-height: 23px; max-height: 220px; padding: 0; field-sizing: content; resize: none;
+.term-input textarea { flex: 1; min-width: 0; height: auto; min-height: 23px; max-height: 6lh; padding: 0; field-sizing: content; resize: none;
   border: 0; outline: 0; background: none; color: var(--term-text); font: inherit; line-height: 23px; }
 .term-input textarea::placeholder { color: var(--term-faint); font-size: var(--term-size); opacity: 1; }
 .term-input textarea:disabled { color: var(--term-dim); }
@@ -842,6 +1095,13 @@ function recall(event, step) {
 .term-button { display: none; flex: none; place-items: center; width: 23px; height: 23px; border: 0; border-radius: 50%;
   background: var(--term-strong); color: var(--term-bg); font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
 .term-button:disabled { opacity: .2; cursor: default; }
+.term-button.is-attach { display: grid; color: var(--term-dim); background: transparent; }
+.term-button.is-attach:is(:hover, :focus-visible) { background: var(--term-band); color: var(--term-strong); }
+.term-files { display: flex; flex-wrap: wrap; gap: 5px; padding: 0; margin: 4px 0; list-style: none; min-width: 0; }
+.term-files li { display: flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 8px; border: 1px solid var(--term-border); border-radius: 5px; font-size: 12px; color: var(--term-dim); }
+.term-files li > :is(span, button) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-files button:hover { text-decoration: underline; }
+.term-draft-files { width: calc(100% - 2 * var(--term-gutter)); max-width: calc(var(--term-width) - 2 * var(--term-gutter)); margin: 0 auto 5px; }
 .term-button.is-stop { background: var(--term-band); color: var(--term-red); }
 .term-button.is-stop:disabled { color: var(--term-dim); }
 .term-stop-square { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
@@ -880,4 +1140,14 @@ function recall(event, step) {
   .term { --term-size: 13px; --term-line: 22px; --term-gutter: 12px; }
   .term-screen { padding: 12px 0 8px; }
 }
+.term-step .term-body { display: flex; align-items: baseline; overflow: hidden; }
+.term-approval { margin-block: 6px; padding: 8px 12px; border: 1px solid var(--term-border); border-radius: 5px; }
+.term-approval pre { margin-block: 4px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 12lh; overflow: auto; }
+.term-approval-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.term-step .term-tool { flex: none; white-space: nowrap; }
+.term-subject { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: start; color: inherit; }
+.term-subject.expanded { white-space: pre-wrap; overflow-wrap: anywhere; }
+.term-markdown { white-space: normal; font: inherit; max-width: 100%; overflow: auto; }
+.term-markdown :deep(:is(h1,h2,h3,h4,h5,h6,p,li,table,pre,code)) { font-family: inherit; line-height: inherit; }
+.term-markdown :deep(:is(p,ul,ol,pre,table,h1,h2,h3,h4,h5,h6)) { margin-block: .25em; }
 </style>

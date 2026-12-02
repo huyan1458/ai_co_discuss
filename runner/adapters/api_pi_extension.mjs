@@ -9,7 +9,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execute_tool, extension_context } from './api.mjs';
+import { execute_tool, extension_context, participant_tools } from './api.mjs';
 import { PI_PROVIDER, pi_provider } from './api_pi.mjs';
 import { web_tools } from './api_web.mjs';
 import { allowed_command } from './claude_lockdown_hook.mjs';
@@ -115,9 +115,15 @@ export default function codiscuss_room(pi) {
   const redact = text => (key ? String(text).replaceAll(key, '[已隐藏]') : String(text));
   const context = extension_context(setup, key);
   pi.registerProvider(PI_PROVIDER, pi_provider(setup.profile, setup.base_url, key));
-  // A native run reaches the room through codiscuss and works with Pi's own tools; only web reading is added.
-  const definitions = web_tools(context);
-  if (setup.confine) pi.on('tool_call', (event, ctx) => confined_call({ ...setup.confine, extra_commands: setup.extra_commands || [], tools: definitions.map(item => item.name) }, event, ctx.cwd));
+  const definitions = setup.external_access ? participant_tools(context) : [
+    ...web_tools(context), ...participant_tools(context).filter(tool => tool.name === 'read_proposal'),
+  ];
+  if (setup.external_access) {
+    const allowed = definitions.map(item => item.name);
+    pi.on('session_start', () => pi.setActiveTools(allowed));
+    pi.on('tool_call', event => allowed.includes(event.toolName) ? undefined :
+      { block: true, reason: '外部成员不能使用此工具 / Tool is not available for an external member' });
+  } else if (setup.confine) pi.on('tool_call', (event, ctx) => confined_call({ ...setup.confine, extra_commands: setup.extra_commands || [], tools: definitions.map(item => item.name) }, event, ctx.cwd));
   for (const definition of definitions) {
     pi.registerTool({
       name: definition.name, label: definition.name, description: definition.description,

@@ -55,6 +55,14 @@ function widen(text, ranges, start, end, deleting) {
   return [start, end];
 }
 
+/** Let the native cut copy the whole token, even if the selection only touches part of it. */
+export function select_cut_tokens(event, drafts) {
+  const area = event.target;
+  if (!(area instanceof HTMLTextAreaElement) || area.selectionStart === area.selectionEnd) return;
+  const [from, to] = widen(area.value, token_ranges(area.value, drafts), area.selectionStart, area.selectionEnd, false);
+  area.setSelectionRange(from, to);
+}
+
 // How long a tap past a trailing token keeps correcting iOS Safari if it resets the caret to 0 while the keyboard opens.
 const TAP_END_SETTLE_MS = 400;
 const TAP_END_FOCUSED_MS = 120;

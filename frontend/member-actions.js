@@ -1,5 +1,6 @@
 import { t } from './i18n.js';
 import { external_of } from './external-members.js';
+import { adapter_profile } from '../runner/adapters/profiles.mjs';
 /**
  * What an owner can do with one free-room member. The rail's member menu is the quick entry and the room overview
  * lays the same actions out in full, so both read them from here instead of keeping two lists.
@@ -35,6 +36,58 @@ export function project_files(member, saved, view, held = null) {
   if (profile.own_project) return { text: t("agy 内设置"), hint: t("续接它自己的 agy 对话，权限沿用该对话所在项目") };
   if (profile.defaults_pending) return { value: profile.project_access || "read", hint: t("正在读取 agy 的配置") };
   return { value: profile.project_access || "read", editable: view.access?.can_manage && view.launch.available };
+}
+
+/** Resolve the member's saved model settings and the shared editor's availability. */
+export function member_model_settings(member, view, bridge) {
+  const saved = view.launch.room_models;
+  const profile = saved?.room_id === view.room.id ? saved.participants?.[member.name] : null;
+  const adapter = adapter_profile(profile?.adapter);
+  const configured = view.launch.saved_profiles?.[bridge.platform_of(member.name)];
+  const draft = profile && { ...profile, model: profile.model || "", effort: profile.effort || "",
+    executable: profile.executable || (configured?.adapter === profile.adapter ? configured.executable : undefined) };
+  let reason = "";
+  if (!view.access?.can_manage || view.share) reason = t("只有房主可以更改模型与强度。");
+  else if (external_of(member)) reason = t("外部成员在自己的电脑上设置模型与强度。");
+  else if (member.access !== "runner") reason = t("在它自己的会话里设置");
+  else if (!view.launch.available) reason = t("连接本机服务后读取模型列表");
+  else if (profile?.defaults_pending || !adapter) reason = t("尚未读取成员的模型设置。");
+  else if (adapter.kind === "app") reason = t("模型与思考强度在 App 原聊天中选择，本页不覆盖 App 设置。");
+  return { draft, typed: !adapter?.models, reason };
+}
+
+const EFFORT_LABELS = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", ultra: "Ultra" };
+
+/** List the available effort levels for the currently selected model. */
+export function member_efforts(draft, state) {
+  const adapter = adapter_profile(draft?.adapter);
+  const levels = state?.efforts || (!adapter?.models ? adapter?.efforts : null);
+  return levels?.length ? [{ label: t("默认强度"), value: "" }, ...levels.map(level => ({
+    label: EFFORT_LABELS[level] || level, value: level,
+  }))] : [];
+}
+
+/** Preserve the effort and speed tier only if the newly selected model offers them. */
+export function pick_member_model(name, draft, value, launch, bridge) {
+  const next = { ...draft, model: value === "__default__" ? "" : value };
+  if (adapter_profile(next.adapter)?.models) bridge.load_launch_models(name, false, next);
+  const state = bridge.launch_model_state(name, launch, next);
+  if (!member_efforts(next, state).some(option => option.value === next.effort)) next.effort = "";
+  if (next.service_tier && state.speed_known && !state.service_tiers.includes(next.service_tier)) next.service_tier = "";
+  return next;
+}
+
+/** Apply the model settings through the same optimistic write for either entry point. */
+export async function save_member_model(bridge, name, { model, effort, service_tier }, view) {
+  const room_id = view.value.room.id;
+  try {
+    if (!await bridge.set_member_model({ name, model, effort, service_tier })) return;
+    const saved = view.value.launch.room_models;
+    const in_window = saved?.room_id === room_id && saved.participants?.[name]?.model_pending === "window";
+    bridge.notify(in_window ? "warning" : "info", in_window
+      ? t("{name} 的模型与强度已保存，但它正在自己打开的窗口里工作，任务会用那个窗口的模型；关闭该窗口后按此设置运行，或在窗口里自行切换。", { name: bridge.display_name(name) })
+      : t("{name} 的模型与强度已更新，下次处理请求起生效，保留原会话。", { name: bridge.display_name(name) }));
+  } catch (error) { bridge.notify("error", error.message); }
 }
 
 /**

@@ -3,6 +3,9 @@ export const HOST_MODEL_RULES = Object.freeze([Object.freeze({
   id: 'neon-ui-delivery', role: 'host', model: 'gemini-4-neon',
   label: 'Gemini 4 Neon',
   text: '界面活能由同一席实现并核验就一次交回。派前查工具、权限及可邀或请回席位，缺条件不单人硬扛。写清谁验、验哪些状态和签收证据；修复后查最终产物，不能漏验。同环境失败先确认条件有变再派。',
+}), Object.freeze({
+  id: 'carbon-single-stage', role: 'host', model: 'gemini-4-carbon', label: 'Gemini 4 Carbon',
+  text: '手上的活告一段落就先交回并向用户汇报，要接着做用 `--continue`，不要把几批工作攒在一次执行里做完才开口：用户看不到进展就没法介入。用户提问、表示没看懂或叫停时，先停手用两三句回答。汇报先写结论和要用户决定的事；校验值、脚本输出和命令参数只写给用得上的成员。',
 })]);
 
 const HOST_MODEL_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -13,10 +16,18 @@ export function uses_configured_model(profile, { inbox = false } = {}) {
   return Boolean(facts && facts.kind !== 'app' && profile.project_access !== 'own' && !inbox);
 }
 
+/** Project the rule editor and CLI view from bundled defaults and local overrides. */
+export function effective_host_model_rules(overrides = {}) {
+  return HOST_MODEL_RULES.map(rule => {
+    const custom = overrides?.[rule.id];
+    return { ...rule, text: custom?.text ?? rule.text, enabled: custom?.enabled !== false, modified: typeof custom?.text === 'string' };
+  });
+}
+
 /** Resolve declared variants without matching unrelated IDs or guessing aliases. */
-export function host_model_rules(model_identity, role) {
+export function host_model_rules(model_identity, role, overrides) {
   const id = model_identity?.id;
-  return HOST_MODEL_RULES.filter(rule => rule.role === role && (id === rule.model
+  return effective_host_model_rules(overrides).filter(rule => rule.enabled && rule.role === role && (id === rule.model
     || HOST_MODEL_EFFORTS.some(effort => id === `${rule.model}-${effort}`)));
 }
 
@@ -37,6 +48,7 @@ export function host_model_rules(model_identity, role) {
  *   says what each level does in it (checked on Claude Code 2.1.332, Codex CLI 0.169.1, agy 1.5.20, Pi 1.5.2,
  *   2026-11-30) and
  *   `unsupported_hints` why a level it lacks is disabled.
+ *   改这里时同步主持技能 references/control.md“按需配置权限”里的表。
  * - `client`: the software a manual member says it runs in when it registers (`codex`, `claude`, `antigravity`).
  * - `adopt`: an existing conversation can be taken over: `session`, or `own_cwd` when it must resume in the directory it
  *   was made in; '' when it cannot. `host_existing`: it may also host from, or be bound to, an existing conversation.
@@ -100,8 +112,8 @@ function rules_text(rules, cli, { runs_commands }) {
  * sandbox process exits with 0xC0000142 there, while the same settings start on a desktop (tested 2026-11-18).
  */
 export const NO_DESKTOP_VARIABLE = 'CODISCUSS_NO_DESKTOP';
-// The web page bundles this file and has no process.
-const no_desktop = () => globalThis.process?.env?.[NO_DESKTOP_VARIABLE] === '1';
+/** Whether the runner is marked as running without a desktop. The web bundle has no process. */
+export const no_desktop = () => globalThis.process?.env?.[NO_DESKTOP_VARIABLE] === '1';
 /** API slot defaults; identity and wire protocol stay independent, and a custom slot starts without a provider. */
 export const API_PROVIDERS = {
   Codex: { label: 'OpenAI', base_url: 'https://api.openai.com/v1', api_protocol: 'responses', models: ['gpt-6.1-sol', 'gpt-6-astra', 'gpt-6-luna'] },
@@ -140,8 +152,16 @@ const GOOGLE_PLANS = [
   ['ultra_5x', 'Ultra 5x', 'Google AI Ultra 5x'], ['ultra_20x', 'Ultra 20x', 'Google AI Ultra 20x'],
 ].map(([value, short, label]) => ({ value, short, label }));
 
+const DEFAULT_TERMINAL = { command: 'Command', edit: 'Edit', search: 'Search', plan: 'Plan', bullet: '●', accent: 'var(--ui-primary)' };
+
+/** Presentation of this adapter's steps in the private transcript. */
+export function terminal_style(id) {
+  return ADAPTER_PROFILES[id]?.terminal ?? DEFAULT_TERMINAL;
+}
+
 export const ADAPTER_PROFILES = {
   codex_cli: {
+    terminal: { command: 'Shell', edit: 'Patch', search: 'Search', plan: 'Plan', bullet: '›', accent: '#539bc5' },
     plan_labels: CODEX_PLANS,
     platform: 'Codex', label: 'Codex CLI', kind: 'cli', location: 'executable', fields: ['project_id', 'project_name'],
     service_tiers: ['default', 'priority', 'ultrafast'],
@@ -154,12 +174,13 @@ export const ADAPTER_PROFILES = {
     },
     client: 'codex', adopt: 'session', host_existing: true, session_family: 'codex', browse_sessions: true, copy_bound: true,
     sandbox_needs_desktop: true,
-    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, enforces_read_only: true, limits_directories: true, sandbox_commands: true, ripgrep: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
+    capabilities: { steer_receipt: true, live_details: true, compact_context: true, delivery: PROCESS, rewind: 'cut', project: true, access_env: true, enforces_read_only: true, limits_directories: true, sandbox_commands: true, ripgrep: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
       windows_sandbox_separate_user: true, system_prompt: 'session', native_image_gen: true,
       // Codex CLI 0.163 records a command's output in its session about 0.1 s after reporting it done (2026-11-15).
       close_grace_ms: 1500 },
   },
   codex: {
+    terminal: { command: 'Shell', edit: 'Patch', search: 'Search', plan: 'Plan', bullet: '›', accent: '#539bc5' },
     plan_labels: CODEX_PLANS,
     platform: 'Codex', label: 'Codex App', kind: 'app', location: 'executable', fields: ['source_thread_id', 'project_id', 'project_name'],
     efforts: null, models: false, access_levels: null,
@@ -167,6 +188,7 @@ export const ADAPTER_PROFILES = {
     capabilities: { delivery: IN_APP, rewind: 'cut', project: true, chat: true, capture: false },
   },
   claude: {
+    terminal: { command: 'Bash', edit: 'Update', search: 'Search', plan: 'Plan', bullet: '●', accent: '#d77757' },
     plan_labels: CLAUDE_PLANS,
     platform: 'Claude', label: 'Claude Code', kind: 'cli', location: 'executable', fields: [],
     // `models_open`: the listed models are its picker's aliases and the CLI also takes full model IDs, so a model missing
@@ -182,7 +204,8 @@ export const ADAPTER_PROFILES = {
     resume_command: session_id => `claude --resume ${session_id}`,
     // Claude Code runs commands through bash on Windows too, where the npm shim works without .cmd.
     windows_command: 'codiscuss',
-    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
+    capabilities: { steer_receipt: true, live_details: true, compact_context: true, interactive_approval: true,
+      delivery: PROCESS, rewind: 'cut', project: true, access_env: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
       limits_directories: true, confines_reads: true, system_prompt: 'session',
       // Only the window's session log marks a fire; a `-p` process loses its schedules when it exits (2.1.326).
       schedule_reports: 'window' },
@@ -192,6 +215,7 @@ export const ADAPTER_PROFILES = {
     task_rules(cli, options) { return rules_text(this.rules, cli, options); },
   },
   antigravity_cli: {
+    terminal: { command: 'run_command', edit: 'Edit', search: 'Search', plan: 'Plan', bullet: '◆', accent: '#9272bc' },
     plan_options: GOOGLE_PLANS,
     platform: 'Antigravity', label: 'Antigravity CLI', kind: 'cli', location: 'executable', fields: ['project_id', 'project_name'],
     // agy names the thinking level inside the model ID (gemini-4-neon-xhigh) and, since 1.5, refuses a separate --effort
@@ -207,7 +231,7 @@ export const ADAPTER_PROFILES = {
     unsupported_hints: { auto: t('agy 只在交互窗口提供自动模式，后台运行（-p）不支持') },
     // Only a conversation this tool created gets its session rules; an existing one keeps its own project and permissions.
     client: 'antigravity', adopt: 'session', host_existing: false, own_project_when_bound: true, browse_sessions: true, copy_bound: true,
-    capabilities: { delivery: PROCESS, rewind: 'cut', project: true, access_env: true, limits_directories: true, confines_reads: true, chat: true, resume: true, capture: FINAL_REMARK },
+    capabilities: { steer_receipt: false, live_details: true, compact_context: false, delivery: PROCESS, rewind: 'cut', project: true, access_env: true, limits_directories: true, confines_reads: true, chat: true, resume: true, capture: FINAL_REMARK },
     // In read and write, agy allows only codiscuss commands and headless agy ends the turn on a denied one; agy streams no
     // thinking text, so without a word at each turning point the page cannot show how far it got.
     // A denied command ends headless agy's turn at once (1.5.16, 2026-11-25), so it must not list or read through the shell.
@@ -216,6 +240,7 @@ export const ADAPTER_PROFILES = {
     task_rules(cli, options) { return rules_text(this.rules, cli, options); },
   },
   antigravity: {
+    terminal: { command: 'run_command', edit: 'Edit', search: 'Search', plan: 'Plan', bullet: '◆', accent: '#9272bc' },
     plan_options: GOOGLE_PLANS,
     platform: 'Antigravity', label: 'Antigravity App', kind: 'app', location: 'ipc_directory', fields: ['project_id', 'project_name'],
     efforts: null, models: false, access_levels: null,

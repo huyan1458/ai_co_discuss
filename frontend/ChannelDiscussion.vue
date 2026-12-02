@@ -52,6 +52,7 @@ function remove_media_job(key) {
 import { format_datetime, format_date, format_clock_time, calendar_day, short_clock_time, display_timezone } from "./timezone.js";
 import AccountQuotas from "./AccountQuotas.vue";
 import ComposerModeSwitch from "./ComposerModeSwitch.vue";
+import ModelSettings from "./ModelSettings.vue";
 import ComposerMediaBar from "./ComposerMediaBar.vue";
 import MediaRequestCard from "./MediaRequestCard.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
@@ -88,12 +89,12 @@ import ExecutionChanges from "./ExecutionChanges.vue";
 import MessageVisualBody from "./MessageVisualBody.vue";
 import { add_excerpt, diff_excerpt_recipient, excerpt_mark_place, excerpt_range, inner_scroll_follower, excerpt_source, excerpts_markdown, file_preview, hold_selection, room_quotes, take_excerpts, text_offset } from "./file-preview.js";
 import { keep_reading_position } from "./scroll-anchor.js";
-import { cancel_token_tap, open_attachment_picker, guard_token_edit, reference_name, snap_caret, step_over_token, token_mirror, track_token_tap } from "./attachment-tokens.js";
+import { cancel_token_tap, open_attachment_picker, guard_token_edit, reference_name, select_cut_tokens, snap_caret, step_over_token, token_mirror, track_token_tap } from "./attachment-tokens.js";
 import { FILE_MENTION_PATTERN } from "./file-mention.mjs";
 import { slash_insertion } from "../runner/slash_names.mjs";
 import MemoBlock from "./memo-block.js";
 import UTooltip from "@nuxt/ui/components/Tooltip.vue";
-import { motion, useSpring, useTransform } from "motion-v";
+import { animate, motion, useSpring, useTransform } from "motion-v";
 import FlipDigit from "./FlipDigit.vue";
 import { t } from './i18n.js';
 import ExternalMemberDialog from "./ExternalMemberDialog.vue";
@@ -681,7 +682,8 @@ function follow_destination(element) {
   const bottom = element.scrollHeight - element.clientHeight;
   if (!sent_position) return bottom;
   const latest = view.value.messages.at(-1);
-  if (view.value.sending_preview?.id !== sent_position.id && latest?.submission_id !== sent_position.id) {
+  const sending = view.value.sending_previews?.some(card => card.id === sent_position.id) ?? view.value.sending_preview?.id === sent_position.id;
+  if (!sending && latest?.submission_id !== sent_position.id) {
     if (typeof debug_log === "function") debug_log("follow", { send: sent_position.id, reason: "send-no-longer-latest", target: bottom });
     sent_position = null;
     return bottom;
@@ -692,7 +694,7 @@ function follow_destination(element) {
     if (typeof debug_log === "function") debug_log("follow", { send: sent_position.id, reason: "card-not-mounted", target: bottom });
     return bottom;
   }
-  const rise = preview || latest.id === rising_id ? send_y.get() : 0;
+  const rise = Number((preview ? card.querySelector?.(".channel-message") : card)?.dataset?.entryOffset || 0);
   const heading = element.scrollTop + card.getBoundingClientRect().top - rise - reading_top(element) - READING_OFFSET;
   const target = Math.max(0, Math.min(bottom, heading));
   if (typeof debug_log === "function") debug_log("follow", { send: sent_position.id, message: preview ? null : latest.id,
@@ -882,6 +884,8 @@ function host_at(at) {
   }
   return name ?? free_host.value?.name;
 }
+const detaching_executions = ref(new Set());
+
 /** All room work uses member executions; queued requests stay in the side panel. */
 const free_busy = computed(() => {
   if (room.value.archived) return [];
@@ -892,9 +896,11 @@ const free_busy = computed(() => {
     if (execution && ["dispatched", "started"].includes(execution.status)) {
       // The delivery did not take (a manual session refused it, or the software failed before starting) and the runner
       // waits to deliver again; once it does, `attempt` keeps which retry is running.
-      const retry = execution.retry?.retry_at && !execution.retry.stopped ? execution.retry : null;
-      const attempt = !retry && !execution.retry?.stopped ? execution.retry?.attempt || 0 : 0;
       const report = reports.get(execution.id);
+      const detached = Boolean(report?.background_supplement || detaching_executions.value.has(execution.id));
+      const detach_blocked = report?.requests?.some((request) => request.purpose === "discuss_host") ?? false;
+      const retry = !detached && execution.retry?.retry_at && !execution.retry.stopped ? execution.retry : null;
+      const attempt = !retry && !execution.retry?.stopped ? execution.retry?.attempt || 0 : 0;
       const replaced_id = report?.replaces_execution_id || wake_replaces.get(report?.request_message_id) || 0;
       const replaced = replaced_id ? (reports.get(replaced_id) || { id: replaced_id }) : null;
       const work_message_id = report?.requests?.length
@@ -907,7 +913,7 @@ const free_busy = computed(() => {
         activity: execution.activity, activity_at: execution.activity_at, model: execution.model || "", effort: execution.effort || "", notes: execution.notes || 0, last_note: execution.last_note || "", steps: execution.steps || 0, tools: execution.tools || [],
         background_tasks: execution.background_tasks || [],
         execution_id: execution.id, request_message_id: report?.request_message_id, work_message_id, layout_after: report?.layout_after,
-        layout_at: report?.layout_at ?? execution.created_at, background: Boolean(report?.background),
+        layout_at: report?.layout_at ?? execution.created_at, background: detached || Boolean(report?.background), detached, detach_blocked,
         discussion_request: report?.requests?.find((request) => request.discussion_session_id),
         marks: line_marks(member.name, report) }];
     }
@@ -1321,7 +1327,8 @@ const excerpts = computed(() => file_preview.excerpts);
 // Visual panels may hand their result to this composer only where the reader can send.
 watch(() => !view.value.share && !view.value.destroying.includes(view.value.room?.id), (writable) => { file_preview.visual_results = writable; }, { immediate: true });
 onBeforeUnmount(() => { file_preview.visual_results = false; });
-const has_draft = computed(() => Boolean(text.value.trim() || view.value.attachment_drafts.length || file_refs.value.length || excerpts.value.length));
+const visible_attachments = computed(() => bridge.visible_attachment_drafts(text.value, view.value.attachment_drafts));
+const has_draft = computed(() => Boolean(text.value.trim() || visible_attachments.value.length || file_refs.value.length || excerpts.value.length));
 const EMPTY_MEDIA_PARAMS = Object.freeze({});
 const DEFAULT_IMAGE_MAX_PIXELS = 8294400;
 const MEDIA_POLL_MS = 3000;
@@ -1401,6 +1408,14 @@ function media_mode_status(mode) {
 const media_controls = computed(() => !is_moss.value && !is_group_window.value);
 const media_connected = computed(() => Boolean(view.value.launch.available || view.value.launch.remote));
 const image_settings = computed(() => cached_media_settings(view.value.file_cache_scope, "image"));
+const model_settings_open = ref(false);
+const tripo_ready = computed(() => room_models.value?.model_generation && (cached_media_settings(view.value.file_cache_scope, "model")?.configured ?? room_models.value?.model_configured));
+const tripo_hint = computed(() => !room_models.value?.model_generation ? t("请在房间的协作设置中添加 Tripo") : t("需先在配置里填写 Tripo API Key"));
+const model_methods = computed(() => [
+  { value: "", label: t("由主持人判断") }, { value: "blender", label: t("Blender CLI 建模") },
+  { value: "parametric", label: t("参数化模型") }, { value: "tripo", label: "Tripo", disabled: !tripo_ready.value },
+]);
+const selected_model_method = computed(() => media_params.value.method === "tripo" && !tripo_ready.value ? "" : media_params.value.method || "");
 const video_settings = computed(() => cached_media_settings(view.value.file_cache_scope, "video"));
 const media_can_manage = computed(() => Boolean(view.value.access?.can_manage));
 const media_token = computed(() => media_can_manage.value && room.value?.id
@@ -1421,17 +1436,18 @@ const image_hint = computed(() => media_blocked_hint.value || (subscription_only
     : !image_configured.value ? t("未填接口密钥，请到顶部“房间”页完成生图设置") : ""));
 const video_hint = computed(() => media_blocked_hint.value || (!room_models.value?.video_generation ? t("未开启，请到顶部“房间”页开启视频生成")
   : !video_configured.value ? t("未填接口密钥，请到顶部“房间”页完成视频设置") : ""));
-const media_attachments = computed(() => view.value.attachment_drafts.map(file => ({
+const media_attachments = computed(() => visible_attachments.value.map(file => ({
   ...file, content_type: file.content_type || (file.preview_url ? "image/*" : ""),
 })));
-const composer_send_ready = computed(() => composer_mode.value === "text" ? has_draft.value
+const composer_send_ready = computed(() => composer_mode.value === "model" ? Boolean(text.value.trim() || media_params.value.image || media_params.value.mesh || visible_attachments.value.length) : composer_mode.value === "text" ? has_draft.value
   : media_can_manage.value && !media_job.value
     && Boolean(media_prompt() && (composer_mode.value === "image" ? image_ready.value : video_ready.value)));
-const media_send_label = computed(() => media_job.value?.partial ? t("发布已生成附件")
+const media_send_label = computed(() => composer_mode.value === "model" ? (composer_send_ready.value ? t("发送给主持人") : t("请输入模型描述或添加参考附件")) : media_job.value?.partial ? t("发布已生成附件")
   : media_job.value?.message_submission_id ? t("重试发布媒体")
     : media_job.value?.request ? t("继续查询媒体任务") : t("生成媒体"));
 const composer_has_picture_draft = computed(() => media_attachments.value.some(item => item.content_type.startsWith("image/")));
 const composer_placeholder = computed(() => {
+  if (composer_mode.value === "model") return t("描述你想生成的模型，或添加参考附件…");
   if (composer_mode.value === "image")
     return composer_has_picture_draft.value ? t("描述你想如何修改或融合图片…") : t("描述你想生成的画面…");
   if (composer_mode.value === "video")
@@ -1450,7 +1466,7 @@ function select_composer_mode(mode) {
 }
 
 watch([composer_media_scope, composer_mode, media_connected], () => {
-  if (!media_connected.value || composer_mode.value === "text") return;
+  if (!media_connected.value || ![...MEDIA_MODES, "model"].includes(composer_mode.value)) return;
   void read_media_settings(bridge, view.value.file_cache_scope, composer_mode.value).catch(() => {});
 }, { immediate: true });
 watch(() => file_preview.focus_composer, () => nextTick(() => prompt.value?.textareaRef?.focus()));
@@ -1491,6 +1507,16 @@ const excerpt_recipient = computed(() => {
 function mention_excerpt_recipient() {
   if (!excerpt_recipient.value) return;
   text.value = "@" + mention_handle(excerpt_recipient.value) + " " + text.value;
+  nextTick(() => prompt.value?.textareaRef?.focus());
+}
+
+/** Draft a review request without sending it or replacing an existing draft. */
+function reissue_proposal(report, paths) {
+  if (composer_blocked.value || !view.value.access?.can_manage) return;
+  select_composer_mode("text");
+  const request = t('请基于工作区最新版本重出提案。冲突文件如下。');
+  const files = paths.map(path => `> ${JSON.stringify(path)}`).join('\n');
+  text.value = `@${mention_handle(report.member)} ${request}\n\n${files}${text.value ? `\n\n${text.value}` : ''}`;
   nextTick(() => prompt.value?.textareaRef?.focus());
 }
 /** What the runner can do with how an execution reached its member's software: stop it, see its progress. */
@@ -1572,16 +1598,17 @@ const execution_reports = stable_computed(() => {
   for (const execution of all_executions.value) {
     if (!["completed", "failed", "cancelled"].includes(execution.status)) continue;
     const changes = (execution.changes || []).filter((path) => execution.edited?.includes(path));
-    const change_count = execution.change_summary?.count ?? changes.length;
+    const proposal = is_share.value ? null : execution.proposal;
+    const change_count = execution.proposal ? proposal?.count || 0 : execution.change_summary?.count ?? changes.length;
     // The runner counts the changed files once the member's software has exited, seconds after the answer: a member
     // that edited files holds the card's place meanwhile, so the list does not appear from nothing (user 2026-11-19, #5665).
-    const tallying = execution.status === "completed" && execution.edits > 0 && execution.changes_recorded === false
+    const tallying = !execution.proposal && execution.status === "completed" && execution.edits > 0 && execution.changes_recorded === false
       && Math.max(tally_now.value, Math.floor(Date.now() / 1000)) - execution.finished_at < TALLY_WAIT_SECONDS;
     if (execution.status === "completed" && !change_count && !execution.denials?.length && !tallying) continue;
     // A failed free-room execution keeps its own card in the slot it worked in, and so does a delivered one that was voided.
     if (execution.status === "failed" || (execution.status === "cancelled" && execution.capabilities)) continue;
     const message_id = execution.answer_id || execution.request_message_id;
-    const report = { ...execution, changes, change_count, tallying, label: execution.status === "cancelled" ? bridge.stop_label(execution) : { completed: t('已完成'), failed: t('失败') }[execution.status] };
+    const report = { ...execution, proposal, changes, change_count, tallying, label: execution.status === "cancelled" ? bridge.stop_label(execution) : { completed: t('已完成'), failed: t('失败') }[execution.status] };
     reports.set(message_id, [...(reports.get(message_id) || []), report]);
   }
   return reports;
@@ -2754,6 +2781,35 @@ function toggle_rewound(id) {
  */
 /** Slot card id → id of the message it shows under; filled with the layout, read when locating a filtered card. */
 const layout_anchors = new Map();
+/** Predict the same original message for every recipient before a queued interjection is saved. */
+function interjection_parent(preview, messages) {
+  const targets = preview.interjection_to;
+  if (!targets?.length) return null;
+  const free_state = room.value.free;
+  const parents = targets.map(name => {
+    const execution = free_state?.members?.find(member => member.name === name)?.execution;
+    if (!execution || !["dispatched", "started"].includes(execution.status)) return null;
+    const report = executions_by_id.value.get(execution.id);
+    const requests = report?.requests || [];
+    return messages.find(message => (message.author === "用户" || message.host_dispatch) && (message.id === report?.request_message_id
+      || requests.some(request => request.message_id === message.id)))?.id;
+  });
+  return parents[0] && parents.every(parent => parent === parents[0]) ? parents[0] : null;
+}
+/** Match the saved badge for a local preview sent to only some of the original recipients. */
+function preview_interjection_targets(preview, parent) {
+  if (!parent) return [];
+  const original = new Set((room.value.free?.requests || []).filter(request => request.message_id === parent.id
+    && (parent.author === "用户" ? request.created_by === "user" : request.created_by === "host" && request.purpose === "ask"))
+    .map(request => request.member));
+  const targets = preview.interjection_to;
+  return targets.length < original.size && targets.every(name => original.has(name)) ? targets : [];
+}
+
+function interjection_label(message) {
+  const targets = message.interjection_targets || [];
+  return targets.length ? t("插话 → {members}", { members: targets.map(name => bridge.display_name(name)).join("、") }) : t("插话");
+}
 /** Find the last loaded root at or before the card's persisted anchor. */
 function root_at_or_before(roots, after) {
   let low = 0, high = roots.length;
@@ -2823,25 +2879,33 @@ const free_layout = computed(() => {
   const ordered = [];
   layout_anchors.clear();
   // Each card remembers the message it shows under, so a filtered card can lead back to its place in the full transcript.
-  const visit = (cards, anchor) => cards.sort(by_start).forEach((item) => { ordered.push(item); layout_anchors.set(item.id, anchor); });
-  visit(slots.get(0) || [], 0);
-  const root_set = new Set(root_ids);
+  const by_id = new Map(messages.map(message => [message.id, message]));
   const supplements = new Map();
-  for (const item of roots) {
-    if (!root_set.has(item.interjection_parent_id)) continue;
+  const pending = (sending_previews.value || []).map((preview, index) => {
+    const parent_id = interjection_parent(preview, messages);
+    return { id: `sending-${preview.id}`, author: preview.author, created_at: preview.created_at, preview, index,
+      interjection_parent_id: parent_id, interjection_targets: preview_interjection_targets(preview, by_id.get(parent_id)) };
+  });
+  for (const item of [...roots, ...pending]) {
+    if (!by_id.has(item.interjection_parent_id)) continue;
     const siblings = supplements.get(item.interjection_parent_id) || [];
     siblings.push(item);
     supplements.set(item.interjection_parent_id, siblings);
   }
+  const visit_slots = (anchor) => (slots.get(anchor) || []).sort(by_start).forEach((item) => {
+    layout_anchors.set(item.id, anchor);
+    visit_message(item);
+  });
   const visit_message = (item) => {
     ordered.push(item);
     const children = supplements.get(item.id) || [];
     children.filter((child) => !child.interjection_restarted).forEach(visit_message);
-    visit(slots.get(item.id) || [], item.id);
+    visit_slots(item.id);
     children.filter((child) => child.interjection_restarted).forEach(visit_message);
   };
-  roots.filter((item) => !root_set.has(item.interjection_parent_id)).forEach(visit_message);
-  return [...ordered, ...tail];
+  visit_slots(0);
+  roots.filter((item) => !by_id.has(item.interjection_parent_id)).forEach(visit_message);
+  return [...ordered, ...tail, ...pending.filter(item => !by_id.has(item.interjection_parent_id))];
 });
 const window_focus = ref(null); // null follows the newest rows
 const window_height = ref(0);
@@ -3296,6 +3360,8 @@ function transcript_key(message) {
   const rewind = drawn_rewinds.value.runs.get(message.id), notice = drawn_notices.value.runs.get(message.id);
   if (rewind) return 'rewind-' + rewind.at(-1).id;
   if (notice) return 'notice-' + notice.at(-1).id;
+  const send_key = message_send_key(message);
+  if (send_key) return `sending-${send_key}`;
   const source = message.work_message_id || message.request_message_id;
   return (message.queued || message.working) && source ? ['work', source, message.member_id].join('-') : message.id;
 }
@@ -3307,7 +3373,6 @@ function next_day_label(created_at, last_day) {
   const date = new Date(created_at);
   return last_day === calendar_day(date) ? "" : format_date(date, { month: "long", day: "numeric", weekday: "long" });
 }
-const sending_day_label = computed(() => next_day_label(view.value.sending_preview?.created_at, transcript_rows.value.at(-1)?.day));
 function pending_media_day(index) {
   const previous = index && visible_media_jobs.value[index - 1].job.created_at;
   return next_day_label(visible_media_jobs.value[index].job.created_at,
@@ -3587,7 +3652,7 @@ async function follow_messages(smooth = false) {
     set_visual_tail_space(0);
     const bottom = follow_destination(element);
     // Only the initial send starts a glide. Follow updates may retarget it while it is in motion.
-    if ((smooth === true || glide.isAnimating()) && document.documentElement.dataset.motion !== "off") {
+    if ((smooth === true || glide.isAnimating()) && !reduce_send_motion.matches && document.documentElement.dataset.motion !== "off") {
       if (!glide.isAnimating()) glide.jump(element.scrollTop);
       glide.set(bottom);
     } else queue_follow_scroll();
@@ -3595,11 +3660,11 @@ async function follow_messages(smooth = false) {
   track_scroll();
 }
 watch([() => view.value.messages, free_working, free_failures], () => follow_messages(), { immediate: true });
-// The sending card's entrance, 0 → 1. The saved card that replaces it mid-entrance takes over the same value, so a fast
-// answer never cuts the rise short; `rising_id` is that saved card while it finishes.
-const send_entry = useSpring(1, SEND_SPRING);
-const send_y = useTransform(send_entry, [0, 1], [SEND_RISE, 0]);
-let rising_id = null;
+const send_entries = new Map();
+const saved_send_keys = new Map();
+const reduce_send_motion = matchMedia("(prefers-reduced-motion: reduce)");
+const message_send_key = (message) => message.preview?.id || saved_send_keys.get(message.id)
+  || (message.author === "用户" ? message.submission_id : null);
 // Rendered like a saved message, so the card keeps its height when the saved copy replaces it.
 // Each file's `[图片 #n]` / `[文件 #n]` is tinted whole, as the saved card will link it once the files are uploaded.
 /** While the sending card's files upload: how many are in of how many; null once they all are (or there are none). */
@@ -3632,41 +3697,89 @@ function sending_html(preview) {
 // The images each sending card shows in its text grid, so the list below leaves them out.
 const sending_inlined = new WeakMap();
 const sending_listed = (card) => card.files.filter((file) => file.preview_url && !sending_inlined.get(card)?.has(file.id));
-/** Write the entrance onto the saved card that took over from the sending card. */
-function paint_rising(value) {
-  const card = rising_id && transcript.value?.querySelector(`[data-message-id="${rising_id}"]`);
-  if (card) Object.assign(card.style, { opacity: value, transform: `translateY(${SEND_RISE * (1 - value)}px)` });
+/** Paint only the new card. Its full layout height is already reserved, even during the reveal. */
+function paint_send_entry(entry) {
+  const card = entry.card;
+  if (!card) return;
+  const remaining = 1 - Math.max(0, Math.min(1, entry.progress));
+  const inset = card.classList.contains("channel-interjection");
+  const offset = SEND_RISE * remaining * (inset ? -1 : 1);
+  if (remaining) card.dataset.entryOffset = offset;
+  else delete card.dataset.entryOffset;
+  Object.assign(card.style, {
+    opacity: remaining ? 1 - remaining : "",
+    transform: remaining ? `translateY(${offset}px)` : "",
+    clipPath: remaining && inset ? `inset(${-offset}px -16px ${remaining * 100}% -16px)` : "",
+  });
 }
-send_entry.on("change", paint_rising);
-send_entry.on("animationComplete", () => {
-  const card = rising_id && transcript.value?.querySelector(`[data-message-id="${rising_id}"]`);
-  if (card) Object.assign(card.style, { opacity: "", transform: "" });
-  rising_id = null;
+
+/** Bind the current preview or saved card to the existing spring, before the browser paints it. */
+function bind_send_entry(row, { value: key }) {
+  const entry = send_entries.get(key);
+  if (!entry) return;
+  const card = row.querySelector(".channel-message");
+  if (entry.card === card) return;
+  entry.card = card;
+  paint_send_entry(entry);
+}
+const vSendEntry = { mounted: bind_send_entry, updated: bind_send_entry };
+
+function start_send_entry(id) {
+  if (reduce_send_motion.matches || document.documentElement.dataset.motion === "off") return;
+  const entry = { progress: 0, card: null, animation: null };
+  send_entries.set(id, entry);
+  entry.animation = animate(0, 1, { ...SEND_SPRING,
+    onUpdate: (progress) => { entry.progress = progress; paint_send_entry(entry); },
+    onComplete: () => { entry.progress = 1; paint_send_entry(entry); send_entries.delete(id); },
+  });
+}
+
+function stop_send_entries() {
+  for (const entry of send_entries.values()) {
+    entry.animation?.stop();
+    entry.progress = 1;
+    paint_send_entry(entry);
+  }
+  send_entries.clear();
+}
+reduce_send_motion.addEventListener("change", stop_send_entries);
+onBeforeUnmount(() => {
+  reduce_send_motion.removeEventListener("change", stop_send_entries);
+  stop_send_entries();
 });
-// The sending card shows before the site answers; it rises in while the transcript glides to it.
-watch(() => (view.value.sending_previews || []).map(card => card.id), (ids, previous) => {
-  const [id] = ids;
-  if (!id || previous?.includes(id)) return;
+
+// Watch the published views synchronously: a fast receipt may replace the preview before it ever paints.
+watch(view, (current, previous) => {
+  if (current.room?.id !== previous?.room?.id) {
+    stop_send_entries();
+    saved_send_keys.clear();
+    return;
+  }
+  const before = previous.sending_previews || [];
+  const pending = current.sending_previews || [];
+  if (before.length || pending.length) {
+    const keys = new Map([...before, ...pending].map(card => [card.id, card.id]));
+    const receipts = new Map([...before, ...pending].filter(card => card.saved_id).map(card => [card.saved_id, card.id]));
+    for (const message of current.messages) {
+      const id = receipts.get(message.id) || keys.get(message.submission_id);
+      if (id) saved_send_keys.set(message.id, id);
+    }
+  }
+  const added = pending.filter(card => !before.some(old => old.id === card.id));
+  for (const card of added) start_send_entry(card.id);
+  const id = added.at(-1)?.id;
+  if (!id) return;
   follow_tail.value = true;
   moved_by_hand = false;
   sent_position = { id };
   gesture_window.value = null;
   prepend_anchor = null;
-  if (document.documentElement.dataset.motion === "off") send_entry.jump(1);
-  else { send_entry.jump(0); send_entry.set(1); }
   // The glide is queued before release_reader's track_scroll: run first, that check found the new card already pushing
   // the end more than FOLLOW_TAIL_THRESHOLD away and turned following off, so the send never reached the end (#17032).
   follow_messages(true);
   // Sending is the reader's own move to the end; a scroll of theirs still settling no longer holds the transcript.
   release_reader();
-});
-// Applied after the DOM update and before paint, so the saved card never shows a frame at full opacity.
-watch(() => view.value.messages, (messages) => {
-  const sent = send_entry.isAnimating() && messages.findLast((message) => message.just_sent);
-  if (!sent) return;
-  rising_id = sent.id;
-  paint_rising(send_entry.get());
-}, { flush: "post" });
+}, { flush: "sync" });
 // Filters compare by content: sending resets them to fresh empty lists, which is no change, and treating it as one put the
 // transcript back to its newest cards and refilled it, so the page collapsed and jumped after every send.
 watch([() => view.value.room?.id, () => view.value.query, () => view.value.source_filter, () => (view.value.authors || []).join(","), () => (view.value.card_kinds || []).join(",")], () => {
@@ -4234,12 +4347,6 @@ function release_transcript() {
   held_scroll = null;
 }
 
-/** A deleted tag removes its file; renumbering the rest rewrites the text, so the caret is put back where it was. */
-function drop_unreferenced(event) {
-  const area = event.target instanceof HTMLTextAreaElement ? event.target : null, caret = area?.selectionStart;
-  if (bridge.drop_unreferenced_attachments(text.value) && area) nextTick(() => area.setSelectionRange(Math.min(caret, area.value.length), Math.min(caret, area.value.length)));
-}
-
 
 /** Re-fits the editor rows when its width changes; Nuxt UI only measures on mount and on input, so a draft measured while the column was narrow stays too tall. */
 function fit_editor() {
@@ -4465,6 +4572,7 @@ function failure_advice(report) {
     output_truncated: t('输出达到上限，请缩短要求的输出或拆分任务。'),
     compaction_failed: t('上下文压缩失败，请缩短输入或拆分任务后再试。'),
     policy_blocked: t('安全策略拒绝，请核对请求内容与服务许可要求，不要原样重试。'),
+    region_blocked: t('当前网络出口地区不被支持，请检查代理。'),
   })[report.failure_class] || '';
 }
 /** Put the original text back in the input for the user to send again; a named request keeps its @member. */
@@ -4517,6 +4625,13 @@ const editing = ref(NO_EDIT);
 
 // The member whose stop key was pressed, so only that working card shows the stop in progress.
 const stopping_member = ref(null);
+async function detach_execution(message) {
+  const execution_id = message.execution_id;
+  if (detaching_executions.value.has(execution_id)) return;
+  detaching_executions.value.add(execution_id);
+  if (!await act("detach_execution", { room_id: room.value.id, execution_id })) detaching_executions.value.delete(execution_id);
+}
+
 async function stop_member(message) {
   stopping_member.value = message.member_id;
   try { await act("change_member", { member_id: message.member_id, name: message.author, action: "interrupt" }); }
@@ -4587,6 +4702,7 @@ function message_card(message) {
   // Set after the dependencies are read: a fresh object each time would re-render every card; its text and edge stand in for it.
   // A follow-up's answer says so even once its execution has left the recent list.
   const line = line_marks(message.author, execution || (message.followup_of || message.scheduled ? { followup_of: message.followup_of, scheduled: message.scheduled } : null), message.kind, message.id);
+  if (message.background_supplement) line.badges.push({ key: "background-supplement", label: t('后台补充') });
   line.badges.push(...dispatch_badges(message.id));
   card.deps = [display_timezone(), ...Object.values(card), ...line.badges.map((badge) => badge.label), line.edge];
   card.line = line;
@@ -4989,16 +5105,38 @@ function confirm_discard_media() {
 async function send() {
   if (composer_blocked.value || !composer_send_ready.value) return;
   mention_context.value = null;
-  if (composer_mode.value !== "text") return send_media();
+  const model = composer_mode.value === "model";
+  if (!model && composer_mode.value !== "text") return send_media();
+  const recipient = model ? free_host.value?.name : undefined;
+  if (model && !recipient) return bridge.notify("warning", t("请先为房间指定主持人"));
+  if (model) {
+    const { image, mesh } = media_params.value;
+    const files = [image, mesh].filter(Boolean);
+    if (files.length) {
+      const before = view.value.attachment_drafts.length;
+      bridge.add_attachments(files);
+      const updated = bridge.snapshot();
+      if (updated.attachment_drafts.length !== before + files.length) return;
+      text.value = updated.fields["message-input"];
+      set_media_draft({ model: { ...media_params.value, image: null, mesh: null } });
+    }
+  }
   const draft = text.value;
   const extra = [file_refs_line(), excerpts_markdown(excerpts.value)].filter(Boolean).join("\n\n");
   if (extra) text.value = draft.trim() ? `${draft.trimEnd()}\n\n${extra}` : extra;
+  if (model) {
+    const method = model_methods.value.find(item => item.value === selected_model_method.value);
+    text.value = t("请生成三维模型。生成方式：{method}；拆分部件：{split}。{description}", {
+      method: method?.label || t("由主持人判断"),
+      split: media_params.value.split ? t("是") : t("否"), description: text.value.trim(),
+    });
+  }
   const sent_text = text.value;
   // The cards leave the composer with the text at once, as the message goes out; a failed send brings them back.
   const sent_refs = file_refs.value, sent_excerpts = file_preview.excerpts;
   if (extra) { file_refs.value = []; file_preview.excerpts = []; }
   const queued_before = view.value.queueing_previews.length;
-  const sending = act("send");
+  const sending = act("send", recipient);
   const accepted = text.value !== sent_text;
   if (accepted) {
     // A queued send adds no card to the transcript, but sending is still the reader's move to the end (user #16071).
@@ -5008,7 +5146,7 @@ async function send() {
   const sent = await sending;
   // Nothing was sent (another action was still running): the cards return and the text loses what they added. A send
   // that failed keeps everything in its failed card instead.
-  if (extra && !accepted && !sent && text.value === sent_text) {
+  if ((model || extra) && !accepted && !sent && text.value === sent_text) {
     text.value = draft;
     file_refs.value = [...sent_refs, ...file_refs.value];
     file_preview.excerpts = [...sent_excerpts, ...file_preview.excerpts];
@@ -5039,7 +5177,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", retract_shortcut));
 function attachment_shortcut(event) {
   // An Enter already used to pick a suggestion (which may have just added a file card) must not also send.
   if (event.defaultPrevented || !ENTER_SENDS || event.key !== "Enter" || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.isComposing || text.value.trim()) return;
-  if (!view.value.attachment_drafts.length && !file_refs.value.length && !excerpts.value.length) return;
+  if (!visible_attachments.value.length && !file_refs.value.length && !excerpts.value.length) return;
   event.preventDefault();
   event.stopPropagation();
   send();
@@ -5114,12 +5252,34 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
     <div ref="transcript" v-memo="transcript_memo([display_timezone(), fold_area, expanded_rewinds.size, opened_folded, open_notice_groups, quiet_checkins, notice_runs, mounted_rows, render_window, top_topic_visible, view.has_earlier, view.messages_loading, view.messages_failure, sending_previews, failed_sends, visible_media_jobs, message_round_labels, free, session, can_manage, expanded_answers.size, reader.state.message_id, room.title, view.query, view.source_filter, view.authors, view.card_kinds, topic_anchor, end_anchor, request_badges, execution_reports, recommendations, adopting, mute_open, mute_sending, muted_answers.size, proactive_requests.size, scheduler_decisions, host_arrangements, is_running('rewind_and_send'), is_running('skip_turn'), is_running('pause_discussion'), is_running('retry_delivery'), open_working_notes, editing, rewound_runs, retracting_id, armed_cards.size, menu_open_id, stopping_member, late_answers, has_draft, view.sending_message, routing_messages, speaking_turn, free_shape, excerpt_marks])" class="channel-transcript" :aria-label="t('聊天记录')" @click.capture="keep_toggle_place" @click="open_message_ref" @scroll="schedule_track_scroll" @wheel.passive="resume_tracking($event); stop_following($event)" @touchstart.passive="resume_tracking" @touchmove.passive="stop_following" @touchend.passive="end_touch" @touchcancel.passive="end_touch" @pointerdown="stop_following" @keydown="resume_tracking($event); stop_following($event)" @codiscuss-visual-input="on_visual_input">
       <div ref="before_window" aria-hidden="true" :style="{ height: render_window.before + 'px', overflowAnchor: 'none' }" />
       <div v-if="top_topic_visible && !is_moss && !is_group_window" class="channel-message-group channel-topic-group"><TopicCard :ref="(card) => topic_card = card" @edit="emit('edit')" /></div>
-      <div v-for="{ message, divider } in mounted_rows" :key="transcript_key(message)" v-measure-row :data-transcript-row="message.id" class="channel-message-group transcript-row" :class="{ 'transcript-row-windowed': !is_share }">
+      <div v-for="{ message, divider } in mounted_rows" :key="transcript_key(message)" v-measure-row v-send-entry="message_send_key(message)" :data-sending-id="message.preview?.id" :data-transcript-row="message.id" class="channel-message-group transcript-row" :class="{ 'transcript-row-windowed': !is_share }">
         <USeparator v-if="divider" :label="divider" class="channel-date-divider" />
         <DiscussionEndCard v-if="message.id === end_anchor && !view_query && !view_source_filter" />
         <TopicCard v-if="message.id === topic_anchor && !view_query && !view_source_filter" :ref="(card) => topic_card = card" @edit="emit('edit')" />
         <!-- A free-room working card holds the slot its answer will take. -->
-        <ScheduleCard v-if="message.arrangement" icon="i-lucide-list-ordered" plain :title="t('主持人创建的发言安排')" :label="t('主持人安排')" :toggle-label="t('展开或收起各专家的任务')">
+        <template v-if="message.preview">
+          <template v-for="card in [message.preview]" :key="card.id">
+            <UChatMessage :id="message.index === 0 ? 'channel-sending-message' : undefined" :data-author="bridge.identities[card.author]?.style" role="user" :parts="[]" side="left" variant="naked" color="neutral" class="channel-message channel-sending-message" :class="{ 'channel-interjection': message.interjection_parent_id }" :ui="{ header: 'channel-message-header', container: 'channel-message-container', body: 'channel-message-body' }">
+              <template #body>
+                <div class="channel-message-byline">
+                  <UAvatar :src="bridge.identities[card.author]?.icon" :text="bridge.identities[card.author]?.initials || '?'" :alt="bridge.display_name(card.author)" size="md" class="channel-avatar" :class="bridge.identities[card.author]?.style" />
+                  <div class="channel-message-meta">
+                    <div class="channel-message-author"><strong>{{ bridge.display_name(card.author) }}</strong><UBadge v-if="message.interjection_parent_id" size="xs" color="neutral" variant="soft" class="channel-source">{{ interjection_label(message) }}</UBadge></div>
+                  </div>
+                  <div class="channel-message-provenance channel-message-facts"><time>{{ short_clock_time(card.created_at) }}</time><span class="channel-sending-status" role="status"><UploadPercent v-if="message.index === 0 && !card.waiting && !card.saved_id && !card.retrying && sending_uploads" :id="sending_uploads.id" v-slot="{ percent, phase }">{{ sending_upload_text(percent, phase) }}</UploadPercent><template v-else>{{ card.saved_id ? `#${card.saved_id}` : card.retrying ? t('网络不稳，第 {value1} 次重试…', { value1: card.retrying }) : t('发送中…') }}</template></span></div>
+                </div>
+                <div class="channel-answer"><div class="channel-message-text markdown-body" v-html="sending_html(card)"></div></div>
+                <!-- The files show at once from this browser's own copy while they upload. -->
+                <div v-if="sending_listed(card).length" class="message-attachments">
+                  <span v-for="file in sending_listed(card)" :key="file.preview_url" class="attachment-image is-uploading"><img :src="file.preview_url" :alt="file.name"><AttachmentUploadRing :id="file.id" pending :done="file.uploaded || Boolean(card.saved_id)" /></span>
+                </div>
+                <div v-if="card.files.some((file) => !file.preview_url)" class="channel-message-provenance">{{ t('附件：{value1}', { value1: card.files.filter((file) => !file.preview_url).map((file) => file.name).join('、') }) }}</div>
+              </template>
+            </UChatMessage>
+            <SchedulerDecision v-if="card.routing && !card.waiting && !card.retrying && card.files.every(file => !file.id || file.uploaded)" :free="free" />
+          </template>
+        </template>
+        <ScheduleCard v-else-if="message.arrangement" icon="i-lucide-list-ordered" plain :title="t('主持人创建的发言安排')" :label="t('主持人安排')" :toggle-label="t('展开或收起各专家的任务')">
           <template #text>{{ t('主持人安排：{value1}', { value1: host_arrangements.get(message.arrangement.after_message_id)?.find((plan) => plan.id === message.arrangement.id)?.label }) }}<small v-if="message.arrangement.after_message_id">{{ t('耗时 {value1}', { value1: format_elapsed(arrangement_seconds(message.arrangement, view.messages.find((item) => item.id === message.arrangement.after_message_id))) }) }}</small></template>
           <p v-for="turn in message.arrangement.turns" :key="`${message.id}-${turn.expert}-${turn.question}`"><span>{{ bridge.display_name(turn.expert) }}：{{ turn.question }}</span></p>
         </ScheduleCard>
@@ -5259,8 +5419,11 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <!-- Phone only: the time used moves here from the head, so both sides of the strip are two lines (user 2026-11-22, #6945). -->
             <span class="channel-message-provenance channel-working-elapsed" :title="message.replaced && !message.attempt ? replaced_title(message.replaced) : undefined">{{ working_elapsed(message, now, { show_replaced: true }) }}</span></LiveClock>
             <span v-if="can_manage" class="channel-working-actions">
+                <UTooltip v-if="message.execution_id && !message.detached" :text="message.detach_blocked ? t('主持人正在安排讨论，转到后台会让讨论停住') : t('不等它，转到后台继续执行')">
+                  <span class="inline-flex" :tabindex="message.detach_blocked ? 0 : undefined" :title="message.detach_blocked ? t('主持人正在安排讨论，转到后台会让讨论停住') : undefined"><UButton icon="i-lucide-split" size="xs" variant="ghost" color="neutral" :disabled="message.detach_blocked" :aria-label="t('不等它')" @click="detach_execution(message)" /></span>
+                </UTooltip>
                 <!-- In a discussion, stopping the current speaker skips the turn so the next one speaks. -->
-                <template v-if="speaking_turn?.expert === message.author && message.discussion_request">
+                <template v-if="!message.detached && speaking_turn?.expert === message.author && message.discussion_request">
                   <UTooltip :text="t('暂停讨论')"><UButton icon="i-lucide-pause" size="xs" variant="ghost" color="neutral" :aria-label="t('暂停讨论，停止 {value1} 本次发言', { value1: bridge.display_name(message.author) })" :loading="is_running('pause_discussion')" @click="act('pause_discussion')" /></UTooltip>
                   <UTooltip :text="t('停止本次发言，轮到下一位')"><UButton variant="solid" color="neutral" class="channel-stop-button" :aria-label="t('停止 {value1} 本次发言，轮到下一位', { value1: bridge.display_name(message.author) })" :loading="is_running('skip_turn')"
                     @click="act('skip_turn')"><span v-if="!is_running('skip_turn')" class="channel-stop-square" /></UButton></UTooltip>
@@ -5374,7 +5537,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <div class="channel-message-byline">
               <UAvatar :src="message_identity(message)?.icon" :icon="message.relay_room && !message_identity(message)?.icon ? 'i-lucide-link' : undefined" :text="message_identity(message)?.initials || '?'" :alt="message_name(message)" size="md" class="channel-avatar" :class="message_identity(message)?.style" />
               <div class="channel-message-meta">
-                <div class="channel-message-author"><strong>{{ message_name(message) }}</strong><UBadge v-if="message.external?.owner" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('你绑定的账号在群里的发言')">{{ t('房主') }}</UBadge><UBadge v-else-if="is_group_window && !message.external && !message.relay_room && message.author === '用户'" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('房主直接在网页下达的指令，不是群聊发言')">{{ t('房主指令') }}</UBadge><UBadge v-if="message.silent && !card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('这条回答没有经两步发送，只留在这里，没有发到群里')">{{ t('未发往群') }}</UBadge><UBadge v-if="card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="card.channel_out_title">{{ card.channel_out }}</UBadge><UBadge v-if="card.scheduled_duty" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('职责：{text}', { text: card.scheduled_duty })">{{ t('定时汇报') }}</UBadge><UBadge v-if="message.interjection_parent_id && !message.interjection_restarted" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('插话') }}</UBadge><span class="channel-message-round">{{ card.round_label }}</span><UBadge v-for="badge in card.line.badges.filter((item) => !item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="!QUIET_SOURCES.has(message.source)" size="xs" color="neutral" variant="soft" class="channel-source">{{ bridge.sources[message.source] }}</UBadge><UBadge v-if="message.kind === 'receipt'" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('运行回执') }}</UBadge><UBadge v-if="message.proactive" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员在自己的窗口里应用户要求主动发言，不是在回答房间的请求')">{{ t('主动发言') }}</UBadge><UBadge v-if="message.relay_room" :disabled="message.relay_title == null" as="button" type="button" size="xs" color="neutral" variant="soft" class="channel-source channel-relay-source" :title="t('另一房间的主持人经房主凭据在本房间发言；点击打开该房间')" @click="message.relay_title !== null && act('room', message.relay_room)">{{ relay_label(message) }}</UBadge><UBadge v-if="message.relay_room && is_group_window" size="xs" color="neutral" variant="soft" class="channel-source" :title="message.relay?.speak ? t('上级窗口要求 MOSS 把回答发到群里') : t('只办事并回报上级窗口，回答不发到群里')">{{ relay_mode(message.relay?.speak) }}</UBadge><UBadge v-if="message.submitted_by && message.submitted_by !== message.author && !(message.source === 'proxy' && message.submitted_by === '用户') && !message.author?.startsWith('guest:')" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('{value1} 代发', { value1: bridge.display_name(message.submitted_by) }) }}</UBadge><UBadge v-if="message.source === 'auto'" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员结束时没有提交回答，本机服务把它最后一段回复收录为本次回答')">{{ t('自动收录') }}</UBadge><UBadge v-for="badge in card.line.badges.filter((item) => item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="card.waits" size="xs" color="neutral" variant="soft" class="channel-source" :title="card.speaking_expert ? t('{value1} 说完后交给主持人处理', { value1: bridge.display_name(card.speaking_expert) }) : t('等待主持人处理')">{{ t('待主持人处理') }}</UBadge></div>
+                <div class="channel-message-author"><strong>{{ message_name(message) }}</strong><UBadge v-if="message.external?.owner" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('你绑定的账号在群里的发言')">{{ t('房主') }}</UBadge><UBadge v-else-if="is_group_window && !message.external && !message.relay_room && message.author === '用户'" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('房主直接在网页下达的指令，不是群聊发言')">{{ t('房主指令') }}</UBadge><UBadge v-if="message.silent && !card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('这条回答没有经两步发送，只留在这里，没有发到群里')">{{ t('未发往群') }}</UBadge><UBadge v-if="card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="card.channel_out_title">{{ card.channel_out }}</UBadge><UBadge v-if="card.scheduled_duty" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('职责：{text}', { text: card.scheduled_duty })">{{ t('定时汇报') }}</UBadge><UBadge v-if="message.interjection_parent_id && !message.interjection_restarted" size="xs" color="neutral" variant="soft" class="channel-source">{{ interjection_label(message) }}</UBadge><span class="channel-message-round">{{ card.round_label }}</span><UBadge v-for="badge in card.line.badges.filter((item) => !item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="!QUIET_SOURCES.has(message.source)" size="xs" color="neutral" variant="soft" class="channel-source">{{ bridge.sources[message.source] }}</UBadge><UBadge v-if="message.kind === 'receipt'" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('运行回执') }}</UBadge><UBadge v-if="message.proactive" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员在自己的窗口里应用户要求主动发言，不是在回答房间的请求')">{{ t('主动发言') }}</UBadge><UBadge v-if="message.relay_room" :disabled="message.relay_title == null" as="button" type="button" size="xs" color="neutral" variant="soft" class="channel-source channel-relay-source" :title="t('另一房间的主持人经房主凭据在本房间发言；点击打开该房间')" @click="message.relay_title !== null && act('room', message.relay_room)">{{ relay_label(message) }}</UBadge><UBadge v-if="message.relay_room && is_group_window" size="xs" color="neutral" variant="soft" class="channel-source" :title="message.relay?.speak ? t('上级窗口要求 MOSS 把回答发到群里') : t('只办事并回报上级窗口，回答不发到群里')">{{ relay_mode(message.relay?.speak) }}</UBadge><UBadge v-if="message.submitted_by && message.submitted_by !== message.author && !(message.source === 'proxy' && message.submitted_by === '用户') && !message.author?.startsWith('guest:')" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('{value1} 代发', { value1: bridge.display_name(message.submitted_by) }) }}</UBadge><UBadge v-if="message.source === 'auto'" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员结束时没有提交回答，本机服务把它最后一段回复收录为本次回答')">{{ t('自动收录') }}</UBadge><UBadge v-for="badge in card.line.badges.filter((item) => item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="card.waits" size="xs" color="neutral" variant="soft" class="channel-source" :title="card.speaking_expert ? t('{value1} 说完后交给主持人处理', { value1: bridge.display_name(card.speaking_expert) }) : t('等待主持人处理')">{{ t('待主持人处理') }}</UBadge></div>
                 <span v-if="card.model || card.effort" class="channel-message-provenance channel-message-model" :title="[card.model, card.effort].filter(Boolean).join(' · ')"><bdi v-if="card.model" class="channel-model-id">{{ card.model }}</bdi><span v-if="card.effort" class="channel-model-effort">{{ card.model ? ` · ${card.effort}` : card.effort }}</span></span>
               </div>
               <div class="channel-message-provenance channel-message-facts"><RequestStatus v-if="card.badges?.length" :badges="card.badges" @locate="(id) => locate({ id })" /><time :title="format_datetime(message.created_at)">{{ short_clock_time(message.created_at) }}</time><UButton :label="`#${message.id}`" color="neutral" variant="link" size="xs" :aria-label="t('查看原文 #{value1}', { value1: message.id })" class="channel-message-id" @click="emit('detail', message.id)" /></div>
@@ -5434,7 +5597,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               <div v-if="report.change_count || report.tallying" class="channel-answer-summary channel-execution-files">
                 <small>{{ t('文件改动') }}</small>
                 <div class="channel-message-text">
-                  <ExecutionChanges v-if="report.change_count" :report="report" :room-id="current_room_id" />
+                  <ExecutionChanges v-if="report.change_count" :report="report" :room-id="current_room_id" @reissue="reissue_proposal(report, $event)" />
                   <p v-else class="channel-execution-tallying" role="status"><UIcon name="i-lucide-loader" class="animate-spin" />{{ t('正在统计文件改动…') }}</p>
                 </div>
               </div>
@@ -5526,29 +5689,6 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
           </template>
         </UChatMessage>
       </div>
-      <!-- The message being sent shows at once; the saved copy replaces it when the site answers, and a failed send becomes a failed card above. -->
-      <!-- It mirrors a saved card line for line, so the swap changes only "发送中…" into the message number. -->
-      <motion.div v-for="(card, index) in view.sending_previews" :key="card.id || card.created_at" :data-sending-id="card.id" class="channel-message-group" :style="index === 0 ? { opacity: send_entry, y: send_y } : undefined">
-        <USeparator v-if="index === 0 && sending_day_label" :label="sending_day_label" class="channel-date-divider" />
-        <UChatMessage :id="index === 0 ? 'channel-sending-message' : undefined" :data-author="bridge.identities[card.author]?.style" role="user" :parts="[]" side="left" variant="naked" color="neutral" class="channel-message channel-sending-message" :ui="{ header: 'channel-message-header', container: 'channel-message-container', body: 'channel-message-body' }">
-          <template #body>
-            <div class="channel-message-byline">
-              <UAvatar :src="bridge.identities[card.author]?.icon" :text="bridge.identities[card.author]?.initials || '?'" :alt="bridge.display_name(card.author)" size="md" class="channel-avatar" :class="bridge.identities[card.author]?.style" />
-              <div class="channel-message-meta">
-                <div class="channel-message-author"><strong>{{ bridge.display_name(card.author) }}</strong></div>
-              </div>
-              <div class="channel-message-provenance channel-message-facts"><time>{{ short_clock_time(card.created_at) }}</time><span class="channel-sending-status" role="status"><UploadPercent v-if="index === 0 && !card.waiting && !card.saved_id && !card.retrying && sending_uploads" :id="sending_uploads.id" v-slot="{ percent, phase }">{{ sending_upload_text(percent, phase) }}</UploadPercent><template v-else>{{ card.saved_id ? `#${card.saved_id}` : card.retrying ? t('网络不稳，第 {value1} 次重试…', { value1: card.retrying }) : t('发送中…') }}</template></span></div>
-            </div>
-            <div class="channel-answer"><div class="channel-message-text markdown-body" v-html="sending_html(card)"></div></div>
-            <!-- The files show at once from this browser's own copy while they upload. -->
-            <div v-if="sending_listed(card).length" class="message-attachments">
-              <span v-for="file in sending_listed(card)" :key="file.preview_url" class="attachment-image is-uploading"><img :src="file.preview_url" :alt="file.name"><AttachmentUploadRing :id="file.id" pending :done="file.uploaded || Boolean(card.saved_id)" /></span>
-            </div>
-            <div v-if="card.files.some((file) => !file.preview_url)" class="channel-message-provenance">{{ t('附件：{value1}', { value1: card.files.filter((file) => !file.preview_url).map((file) => file.name).join('、') }) }}</div>
-          </template>
-        </UChatMessage>
-        <SchedulerDecision v-if="card.routing && !card.waiting && !card.retrying && card.files.every(file => !file.id || file.uploaded)" :free="free" />
-      </motion.div>
       <div v-for="({ key, job }, index) in visible_media_jobs" :key="key" class="channel-message-group transcript-row">
         <USeparator v-if="pending_media_day(index)" :label="pending_media_day(index)" class="channel-date-divider" />
         <UChatMessage role="user" :parts="[]" side="left" variant="naked" color="neutral" class="channel-message"
@@ -5608,7 +5748,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       </UChatPrompt>
       <!-- The same (empty) note line as the other MOSS windows' box, so the box sits at the same height in every window (§12.2). -->
       <div v-if="is_group_window" class="channel-composer-note" aria-hidden="true"></div>
-    </div><div v-else class="channel-composer-column" :class="{ 'has-composer-rail': media_controls }" @dragover="bridge.drop_attachments" @dragleave="bridge.drop_attachments" @drop="bridge.drop_attachments" @paste="bridge.paste_attachments" @pointerdown="track_token_tap($event, view.attachment_drafts)" @focusin="snap_caret($event, view.attachment_drafts)" @focusout="cancel_token_tap" @keydown.capture="mention_keydown($event); attachment_shortcut($event); step_over_token($event, view.attachment_drafts)" @beforeinput="guard_token_edit($event, view.attachment_drafts)" @input.capture="hold_transcript" @input="release_transcript(); update_mention($event); drop_unreferenced($event)" @click="snap_caret($event, view.attachment_drafts); update_mention($event)" @keyup="snap_caret($event, view.attachment_drafts); update_mention($event)" @select="update_mention" @compositionstart="cancel_token_tap(); mention_composition($event)" @compositionupdate="mention_composition" @compositionend="mention_composition" @scroll.capture="sync_mirror">
+    </div><div v-else class="channel-composer-column" :class="{ 'has-composer-rail': media_controls }" @dragover="bridge.drop_attachments" @dragleave="bridge.drop_attachments" @drop="bridge.drop_attachments" @paste="bridge.paste_attachments" @pointerdown="track_token_tap($event, view.attachment_drafts)" @focusin="snap_caret($event, view.attachment_drafts)" @focusout="cancel_token_tap" @keydown.capture="mention_keydown($event); attachment_shortcut($event); step_over_token($event, view.attachment_drafts)" @cut="select_cut_tokens($event, view.attachment_drafts)" @beforeinput="guard_token_edit($event, view.attachment_drafts)" @input.capture="hold_transcript" @input="release_transcript(); update_mention($event)" @click="snap_caret($event, view.attachment_drafts); update_mention($event)" @keyup="snap_caret($event, view.attachment_drafts); update_mention($event)" @select="update_mention" @compositionstart="cancel_token_tap(); mention_composition($event)" @compositionupdate="mention_composition" @compositionend="mention_composition" @scroll.capture="sync_mirror">
       <UPopover :open="mention_open" :reference="mention_anchor" :content="{ side: 'top', align: 'start', sideOffset: 8, onOpenAutoFocus: keep_mention_focus, onCloseAutoFocus: keep_mention_focus }" :ui="{ content: 'channel-select-menu channel-mention-menu' }" @update:open="!$event && (mention_context = null)">
         <template #content>
           <div class="channel-mention-heading"><span>{{ mention_heading }}</span><small>{{ t('↑↓ 选择 · Enter 确认') }}</small></div>
@@ -5662,7 +5802,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
         <ComposerModeSwitch v-if="media_controls" variant="rail" class="composer-media-rail" :model-value="composer_mode" :image-ready="image_ready" :image-hint="image_hint" :image-status="media_mode_status('image')" :video-ready="video_ready" :video-hint="video_hint" :video-status="media_mode_status('video')" @update:model-value="select_composer_mode" @blocked-touch="bridge.notify('info', $event)" />
         <UChatPrompt ref="prompt" v-model="text" :submit-on-enter="ENTER_SENDS" :enterkeyhint="ENTER_SENDS ? 'send' : 'enter'" :autofocus="false" :rows="1" :maxrows="EDITOR_MAX_ROWS" :placeholder="composer_placeholder" :aria-label="t('留言正文')" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" :aria-expanded="!!mention_context" :aria-controls="mention_context ? 'channel-mention-list' : undefined" :aria-activedescendant="mention_context && mention_active ? `channel-mention-${mention_options.indexOf(mention_active)}` : undefined" variant="outline" color="neutral" class="channel-composer" :class="{ 'has-mentions': mention_mirror, 'is-media-mode': composer_mode !== 'text' }" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }" @submit="send">
         <template #header>
-          <div v-if="view.attachment_drafts.length || file_refs.length || excerpts.length" class="attachment-drafts">
+          <div v-if="visible_attachments.length || file_refs.length || excerpts.length" class="attachment-drafts">
             <UButton v-if="excerpt_recipient" type="button" size="xs" variant="soft" color="neutral"
               :label="t('点名 {member}', { member: bridge.display_name(excerpt_recipient) })" @click="mention_excerpt_recipient" />
             <UPopover v-if="excerpts.length" v-model:open="excerpt_list_open" :content="{ side: 'top', align: 'start' }" @update:open="editing_excerpt = 0">
@@ -5697,7 +5837,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             </div>
             <!-- A file over the threshold goes through the cloud space (user 2026-11-28, #16855): its card says so in the same
                  line and its tooltip why, so nothing moves. -->
-            <div v-for="file in view.attachment_drafts" :key="file.id" :class="file.preview_url ? 'attachment-draft-image' : 'attachment-draft-file'"
+            <div v-for="file in visible_attachments" :key="file.id" :class="file.preview_url ? 'attachment-draft-image' : 'attachment-draft-file'"
               :title="file.cloud ? t('大文件经你的云空间中转，不占用房间附件额度') : undefined">
               <img v-if="file.preview_url" :src="file.preview_url" :alt="file.file_name" :title="file.file_name">
               <template v-else>
@@ -5730,7 +5870,28 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
           <template v-else>
             <label class="channel-attach-button"><UIcon name="i-lucide-paperclip" class="size-4" aria-hidden="true" /><input type="file" multiple class="channel-attach-input" :aria-label="t('添加附件')" :title="t('图片、PDF 或其他文件 · 每个最多 {limit} MiB', { limit: view.attachment_limit_mib })" @click="open_attachment_picker" @change="pick_attachments"></label>
             <span v-if="media_controls && composer_mode !== 'text'" class="composer-footer-divider" aria-hidden="true" />
-            <ComposerMediaBar v-if="media_controls && composer_mode !== 'text'" :key="media_key" :mode="composer_mode" :params="media_params"
+            <UPopover v-if="media_controls && composer_mode === 'model'" :content="{ side: 'top', align: 'start' }">
+              <UButton type="button" icon="i-lucide-box" size="sm" variant="ghost" :aria-label="t('生成方式')" />
+              <template #content><div class="grid gap-3 p-3">
+                <fieldset class="grid gap-1">
+                  <legend class="mb-1 font-semibold">{{ t('生成方式') }}</legend>
+                  <label v-for="item in model_methods" :key="item.value" class="flex items-center gap-2" :class="{ 'opacity-50': item.disabled }" :title="item.disabled ? tripo_hint : undefined">
+                    <input type="radio" name="model-method" :value="item.value" :disabled="item.disabled"
+                      :checked="item.value === selected_model_method" @change="set_media_draft({ model: { ...media_params, method: item.value } })" />
+                    {{ item.label }}
+                  </label>
+                  <small v-if="!tripo_ready">{{ tripo_hint }}</small>
+                </fieldset>
+                <label class="model-reference"><span>{{ t('参考图') }}</span> <span>{{ media_params.image?.name || t('选择文件') }}</span><input type="file" accept="image/*" @change="set_media_draft({ model: { ...media_params, image: $event.target.files[0] } })" /></label>
+                <label class="model-reference"><span>{{ t('参考模型') }}</span> <span>{{ media_params.mesh?.name || t('选择文件') }}</span><input type="file" accept=".glb,.gltf,.obj,.fbx,.stl" @change="set_media_draft({ model: { ...media_params, mesh: $event.target.files[0] } })" /></label>
+                <label><input type="checkbox" :checked="media_params.split" @change="set_media_draft({ model: { ...media_params, split: $event.target.checked } })" /> {{ t('拆分部件') }}</label>
+              </div></template>
+            </UPopover>
+            <template v-if="media_controls && composer_mode === 'model'">
+              <UButton type="button" icon="i-lucide-settings-2" size="sm" variant="ghost" :aria-label="t('设置 Tripo')" :title="t('设置 Tripo')" :disabled="!media_allowed" @click="model_settings_open = true" />
+              <ModelSettings v-model:open="model_settings_open" />
+            </template>
+            <ComposerMediaBar v-else-if="media_controls && composer_mode !== 'text'" :key="media_key" :mode="composer_mode" :params="media_params"
               :image-settings="image_settings" :video-settings="video_settings" :attachments="media_attachments"
               :disabled="composer_mode === 'image' ? !image_ready : !video_ready" :generating="Boolean(media_job?.running)"
               @update:params="set_media_draft({ [composer_mode]: $event })" @open-settings="act('tab', 'overview')" />
@@ -5771,19 +5932,36 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
   border-color: color-mix(in srgb, var(--channel-accent) 34%, var(--channel-edge-panel, var(--ui-border))) !important;
 }
 @media (min-width: 701px) {
-  .channel-composer-dock:has(.composer-media-rail.is-touch-sized) { overflow: visible; }
+  .channel-composer-dock:has(.composer-media-rail) { overflow: visible; }
   .channel-composer-dock > .channel-composer-column.has-composer-rail {
     --composer-rail-width: 40px;
     --composer-rail-gap: 8px;
     padding-inline-start: max(16px, calc(16px + var(--composer-rail-width) + var(--composer-rail-gap) - max(0px, (100% - var(--channel-reading-width)) / 2)));
   }
+  /* The sensing slot is taller than a one-line box; it hangs below the box's bottom edge by half the difference so the
+     island sits on the box's vertical center in its resting state (user #22633), and stays put as a draft grows. */
   .composer-media-rail {
+    --composer-single-line-height: 92px;
+    --composer-rail-slot-height: 121px;
     position: absolute;
     inset-inline-end: calc(100% + var(--composer-rail-gap, 8px));
-    bottom: 0;
+    bottom: calc((var(--composer-single-line-height) - var(--composer-rail-slot-height)) / 2);
   }
 }
+@media (min-width: 701px) and (pointer: coarse) {
+  .composer-media-rail { --composer-single-line-height: 98px; --composer-rail-slot-height: 129px; }
+}
+/* The rail hangs into the 84px message-map column instead of pushing the box inward, so on a tablet in portrait the
+   box lines up with the cards above and the bottom-left corner is not left empty (user #22618). Short windows keep the
+   inset: the vertically centered map would reach down beside the rail. */
+@media (min-width: 701px) and (min-height: 720px) {
+  .channel-composer-dock > .channel-composer-column.has-composer-rail { padding-inline-start: 16px; }
+}
 .composer-card-anchor :deep(.media-gear-btn) { display: none; }
+.model-reference { position: relative; display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.model-reference > span + span { color: var(--channel-accent); overflow-wrap: anywhere; }
+.model-reference input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+.model-reference:focus-within { outline: 2px solid var(--channel-accent); }
 .composer-footer-divider {
   width: 1px;
   height: 14px;

@@ -448,14 +448,15 @@ test('optional shipped skills stay out by default, install across clients on --o
 
   const installed = execute(['--optional-skills']);
   assert([0, 2].includes(installed.status), installed.stderr);
+  const forum_result = group => group.results.find(item => item.name === 'forum-browsing');
   const first_receipt = JSON.parse(installed.stdout);
-  assert.deepEqual(first_receipt.optional_skills.map(group => [group.client, group.results[0].name, group.results[0].status]),
+  assert.deepEqual(first_receipt.optional_skills.map(group => [group.client, forum_result(group).name, forum_result(group).status]),
     [['Codex', 'forum-browsing', 'installed'], ['Claude', 'forum-browsing', 'installed']]);
   assert(existsSync(join(directory, '.agents/skills/forum-browsing/scripts/check.py')));
   assert(existsSync(join(directory, '.claude/skills/forum-browsing/references/setup.md')));
 
   const unchanged = execute(['--optional-skills']);
-  assert.deepEqual(JSON.parse(unchanged.stdout).optional_skills.map(group => group.results[0].status), ['unchanged', 'unchanged']);
+  assert.deepEqual(JSON.parse(unchanged.stdout).optional_skills.map(group => forum_result(group).status), ['unchanged', 'unchanged']);
 
   // Regression 1: running Python on an installed optional skill generates __pycache__/*.pyc and must NOT cause a false conflict.
   const python = detect_python();
@@ -466,7 +467,7 @@ test('optional shipped skills stay out by default, install across clients on --o
   assert.equal(check_help.status, 0, check_help.stderr);
   assert(existsSync(join(directory, '.agents/skills/forum-browsing/scripts/__pycache__')));
   const after_pycache = execute(['--optional-skills']);
-  assert.deepEqual(JSON.parse(after_pycache.stdout).optional_skills.map(group => group.results[0].status), ['unchanged', 'unchanged']);
+  assert.deepEqual(JSON.parse(after_pycache.stdout).optional_skills.map(group => forum_result(group).status), ['unchanged', 'unchanged']);
 
   // Regression 2: an existing unmanaged folder with identical bytes must report conflict and NOT be adopted into skills-manifest.json.
   mkdirSync(join(directory, 'unmanaged-skills'), { recursive: true });
@@ -486,7 +487,7 @@ test('optional shipped skills stay out by default, install across clients on --o
   assert.doesNotMatch(en_forum.label + en_forum.description, /[\u4e00-\u9fff]/);
   const en_cli = spawnSync(process.execPath, [CLI, ...base, '--optional-skills'],
     { env: { ...env, CODISCUSS_LANG: 'en' }, encoding: 'utf8', timeout: 40000 });
-  assert.match(en_cli.stderr, /Optional skills: Codex forum-browsing \(Up to date\)/);
+  assert.match(en_cli.stderr, /Optional skills: Codex [^\n]*forum-browsing \(Up to date\)/);
 
   // Editing one client's installed optional skill reports a conflict without overwriting it or remembering the flag.
   const edited = join(directory, '.claude/skills/forum-browsing/SKILL.md');
@@ -499,7 +500,7 @@ test('optional shipped skills stay out by default, install across clients on --o
   assert.equal(conflict.status, 2, conflict.stderr);
   const conflict_receipt = JSON.parse(conflict.stdout);
   assert.equal(conflict_receipt.status, 'needs_attention');
-  assert.deepEqual(conflict_receipt.optional_skills.map(group => group.results[0].status), ['unchanged', 'conflict']);
+  assert.deepEqual(conflict_receipt.optional_skills.map(group => forum_result(group).status), ['unchanged', 'conflict']);
   assert(conflict_receipt.issues.some(issue => issue.includes(join(directory, '.claude/skills/forum-browsing')) && issue.includes('技能冲突')));
   assert.equal(readFileSync(edited, 'utf8').includes('my custom copy'), true);
 });

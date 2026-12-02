@@ -855,6 +855,7 @@ const preloaded_room_models = new Map();
 const recent_room_models = new Map();
 const room_config_versions = new Map();
 const room_config_version = room_id => room_config_versions.get(room_id) || 0;
+const member_copies = new Map();
 const ROOM_MODELS_FRESH_MS = 30000;
 // How long a new room's placeholder waits for the room's content before opening it anyway.
 const ROOM_PRELOAD_LIMIT_MS = 4000;
@@ -974,6 +975,7 @@ state.create_api_max_requests = DEFAULT_API_MAX_REQUESTS;
 state.create_image_generation = false;
 state.create_image_mode = "api";
 state.create_video_generation = false;
+state.create_model_generation = false;
 let create_preferences_pending = {}, create_preferences_saving = null, create_preferences_version = 0;
 let active_room_template_id = "", create_template_folder = null, room_templates_version = 0;
 const template_writes = new Map();
@@ -1463,7 +1465,8 @@ function default_name(name) { return IDENTITIES[name]?.label || name; }
 
 /** Resolve a UI label without changing stored identity values; the open room's member labels come first. */
 function display_name(name) {
-  const label = state.room?.labels?.[name] || IDENTITIES[name]?.label || name;
+  const copy = [...member_copies.values()].find(copy => copy.room_id === state.room?.id && copy.member.name === name);
+  const label = state.room?.labels?.[name] || copy?.label || IDENTITIES[name]?.label || name;
   return label === name && name === "用户" ? t("用户") : label === name && name === "系统" ? t("系统") : label;
 }
 
@@ -1752,7 +1755,8 @@ async function dissolve_room(id) {
 async function dissolve_room_now(id) {
   // Wait one frame so the confirmation has begun to close; the effect draws the page itself, not what covers it.
   await new Promise(resolve => requestAnimationFrame(resolve));
-  const row = document.querySelector(`[data-drag-room="${CSS.escape(id)}"]`);
+  const row = document.querySelector(`[data-archive-room="${CSS.escape(id)}"]`)
+    || document.querySelector(`[data-drag-room="${CSS.escape(id)}"]`);
   // A preview of the room's files (docked, floating, or folded into its capsule) dissolves too, then closes with the room.
   const previews = [...document.querySelectorAll(`[data-preview-room="${CSS.escape(id)}"]`)];
   // An open room goes as one: its conversation and its right-hand progress panel dissolve together.
@@ -2389,6 +2393,7 @@ function render_messages(result) {
   });
   // An unchanged transcript keeps its array, so views that depend on it are not recomputed.
   if (messages.length !== state.messages.length || messages.some((message, index) => message !== state.messages[index])) state.messages = messages;
+  if (queued_send_visible(state.sending_preview, messages)) state.sending_preview = null;
   state.message_total = result.total;
   // A message shown straight from its send response brings no cards; the ones already read stay.
   if ("cards" in result) {
@@ -2717,6 +2722,16 @@ function apply_room_read(room, versions, confirmed_members, receipts) {
     if (!still_present) member_changes.delete(item);
   }
   state.room = merge_room_folder(room, versions.folder, versions.archive, versions.directory);
+  for (const [key, copy] of member_copies) {
+    if (copy.room_id === room.id && copy.done && room.members?.some(member => member.id === copy.member.id)) {
+      const models = state.launch.room_models;
+      if (copy.profile && models?.room_id === room.id && !models.participants?.[copy.member.name]) {
+        (models.participants ||= {})[copy.member.name] = { ...copy.profile };
+      }
+      member_copies.delete(key);
+      mark_launch_changed();
+    }
+  }
   for (const item of receipts) recipient_previews.delete(item.message.id);
   render_room();
 }
@@ -2995,7 +3010,7 @@ function cancel_reply() {
 }
 
 /** Read and validate the current composer before any upload starts. */
-function message_payload() {
+function message_payload(recipient) {
   const text = element("message-input").value.trim();
   if ([...text].length > MAX_MESSAGE_LENGTH) throw new Error(t('留言最多 {value1} 字，原文已保留，请调整后提交', { value1: MAX_MESSAGE_LENGTH }));
   // The owner always speaks as the user; naming members is the server's job.
@@ -3008,6 +3023,11 @@ function message_payload() {
   const mentioned_member = name => named_here.has(name);
   const session = state.room.session;
   const session_live = session && ["active", "paused"].includes(session.status);
+  if (recipient) {
+    payload.to = [recipient];
+    if (!session_live) payload.queue = true;
+    return payload;
+  }
   if (session_live) {
     const direct = active.filter(mentioned_member);
     if (direct.length) payload.to = direct;
@@ -3154,6 +3174,7 @@ function apply_create_preferences(preferences = {}) {
   state.create_image_generation = preferences.image_generation ?? false;
   state.create_image_mode = preferences.image_mode || "api";
   state.create_video_generation = Boolean(preferences.video_generation);
+  state.create_model_generation = Boolean(preferences.model_generation);
   for (const field of ["max_rounds", "max_minutes"]) {
     const control = element(`new-room-limit-${field}`);
     if (control) control.value = String(preferences[field] ?? 0);
@@ -3294,7 +3315,7 @@ function capture_create_template_draft({ include_directories = false } = {}) {
   return { members: Object.entries(experts).map(([name, mode]) => template_member(name, mode, mode === "cli" ? state.launch.profiles[name] : null, preset_key(preset_origins[name]))),
     host: experts[host] === "cli" ? host : "", ...template_directories(state.launch.workspace, include_directories),
     scheduler: template_scheduler(state.launch.scheduler), image_generation: Boolean(state.create_image_generation),
-    image_mode: state.create_image_mode, video_generation: state.create_video_generation,
+    image_mode: state.create_image_mode, video_generation: state.create_video_generation, model_generation: state.create_model_generation,
     drive: goal ? "goal" : state.create_discussion ? "discussion" : "free", ...read_limits("new-room"), named_followup: Boolean(state.named_followup),
     goal_max_continues: goal?.max_continues ?? 0, goal_max_minutes: goal?.max_minutes ?? 0, goal_idle_seconds: goal?.idle_seconds ?? GOAL_IDLE_SECONDS,
     host_workflows: Boolean(state.create_host_workflows), ...template_permissions(state.create_host_permissions),
@@ -3324,7 +3345,7 @@ async function capture_room_template_draft({ include_directories = false, room_i
   return { members, host: members.some(item => item.name === current.host && item.mode === "cli") ? current.host : "",
     ...template_directories({ cwd: snapshot.project_directory, extra_directories: snapshot.extra_directory_entries || snapshot.extra_directories }, include_directories),
     scheduler: template_scheduler(snapshot.scheduler), image_generation: Boolean(snapshot.image_generation),
-    image_mode: snapshot.image_mode || "api", video_generation: Boolean(snapshot.video_generation), drive,
+    image_mode: snapshot.image_mode || "api", video_generation: Boolean(snapshot.video_generation), model_generation: Boolean(snapshot.model_generation), drive,
     max_rounds: current.limits?.max_rounds ?? 0, max_minutes: current.limits?.max_minutes ?? 0, named_followup: Boolean(current.named_followup),
     goal_max_continues: goal?.max_continues ?? 0, goal_max_minutes: goal?.max_minutes ?? 0, goal_idle_seconds: goal?.idle_seconds ?? GOAL_IDLE_SECONDS,
     host_workflows: Boolean(snapshot.host_workflows), ...template_permissions(snapshot.host_permissions),
@@ -3902,6 +3923,11 @@ function shown_launch() {
       Object.assign(models.participants[entry.name], structuredClone(entry.choice));
     }
   }
+  for (const copy of member_copies.values()) {
+    if (models?.room_id === copy.room_id && copy.profile && !models.participants?.[copy.member.name]) {
+      (models.participants ||= {})[copy.member.name] = { ...copy.profile };
+    }
+  }
   freeze_launch_view(launch);
   launch_snapshot = { version: launch_version, source: { ...source }, view: launch };
   return launch;
@@ -3983,6 +4009,13 @@ const member_orders = new Map();
 
 function shown_room() {
   let room = state.room;
+  for (const copy of member_copies.values()) {
+    if (copy.room_id !== room?.id || room.members?.some(member => member.id === copy.member.id)) continue;
+    const { name } = copy.member;
+    room = { ...room, members: [...room.members, copy.member],
+      ...(copy.done && { free: { ...room.free, members: [...room.free.members, copy.member] } }),
+      labels: { ...room.labels, [name]: copy.label }, descriptions: { ...room.descriptions, [name]: copy.description } };
+  }
   for (const change of member_changes) {
     if (room?.id !== change.room_id) continue;
     const { member_id, action, role, name } = change;
@@ -3996,19 +4029,20 @@ function shown_room() {
       return [{ ...member, status: action === "rejoin" ? "active" : action }];
     });
     room = { ...room, ...(action === "role" && role === "host" ? { host: name } : {}), members: members(room.members), free: room.free && { ...room.free, members: members(room.free.members) } };
-    if (["remove", "revoke"].includes(action)) {
+    if (["remove", "revoke"].includes(action) || (change.batch && action === "away")) {
       const keep = item => item !== name;
       const order = room.speaking_order;
-      room = { ...room, experts: room.experts && Object.fromEntries(Object.entries(room.experts).filter(([key]) => keep(key))),
+      room = { ...room, ...(action !== "away" && { experts: room.experts && Object.fromEntries(Object.entries(room.experts).filter(([key]) => keep(key))) }),
         speaking_order: order && { ...order, items: order.items?.filter(item => keep(item.name)), movable: order.movable?.filter(keep), default: order.default?.filter(keep) } };
     }
   }
   const sorted = member_orders.get(room?.id);
   if (sorted && room.speaking_order?.kind === "default") {
     const order = room.speaking_order;
-    const next = [...sorted.order];
-    room = { ...room, speaking_order: { ...order, movable: sorted.order,
-      default: order.default.map(name => sorted.order.includes(name) ? next.shift() : name) } };
+    const movable = sorted.order.filter(name => order.movable.includes(name));
+    const next = [...movable];
+    room = { ...room, speaking_order: { ...order, movable,
+      default: order.default.map(name => movable.includes(name) ? next.shift() : name) } };
   }
   return room;
 }
@@ -4049,6 +4083,32 @@ async function change_member(input) {
   try { await change.write; }
   catch (error) { member_changes.delete(change); change.debug?.("rollback", { status: error.status }); throw error; }
   finally { publish_view(); }
+}
+
+/** Send one presence batch, while keeping each selected member's optimistic change independent of other writes. */
+async function change_members_presence({ action, members }) {
+  const room_id = state.room.id;
+  const active = [...member_changes].filter(item => item.room_id === room_id && !item.done);
+  const ids = members.map(member => member.id);
+  const previous = active.filter(item => ids.includes(item.member_id));
+  for (const item of active) item.overlapped = true;
+  const changes = members.map(({ id, name }) => ({ room_id, member_id: id, name, action, batch: true, overlapped: true }));
+  for (const change of changes) member_changes.add(change);
+  const write = (async () => {
+    if (previous.length) await Promise.allSettled(previous.map(item => item.write));
+    await request_json(`/api/rooms/${room_id}/members/presence`, { action, member_ids: ids });
+    for (const change of changes) change.done = true;
+  })();
+  for (const change of changes) change.write = write;
+  publish_view();
+  try { await write; }
+  catch (error) {
+    for (const change of changes) member_changes.delete(change);
+    throw error;
+  }
+  if (state.room?.id === room_id && ![...member_changes].some(item => item.room_id === room_id && !item.done)) {
+    void refresh_room().catch(error => notify("error", error.message));
+  }
 }
 
 /** Owner changes use the website; only automatic members need the local service to reconnect. */
@@ -4179,6 +4239,50 @@ async function invite_member({ name, access, project_access = "read", session_id
   }
 }
 
+/** Use only the settings of a fresh session in a pending or just-confirmed card. */
+function copied_member_profile(profile) {
+  if (!profile?.adapter) return null;
+  return Object.fromEntries(["adapter", "model", "effort", "service_tier", "project_access", "default_model", "default_effort", "default_service_tier"]
+    .filter(field => profile[field] !== undefined).map(field => [field, profile[field]]));
+}
+
+/** Show the predicted card immediately, then admit it with fresh settings from the paired computer. */
+async function copy_room_member({ id, name }) {
+  const room = shown_room(), room_id = room.id, key = room_id + ":" + id;
+  const source = room.members.find(member => member.id === id);
+  if (!source || member_copies.has(key)) return;
+  const token = localStorage.getItem(`discuss-access:${room_id}`) || "";
+  const member_token = crypto.randomUUID() + crypto.randomUUID();
+  const temporary = unique_instance(platform_of(name), new Set([...room.members.map(member => member.name), ...Object.keys(room.labels || {})]));
+  const labels = new Set(room.members.flatMap(member => [member.name, display_name(member.name)]));
+  const description = room.descriptions?.[name] || "";
+  let number = 2, label;
+  do {
+    const suffix = " " + number++;
+    label = [...display_name(name)].slice(0, 32 - suffix.length).join("") + suffix;
+  } while (labels.has(label) || label === temporary);
+  const models = shown_launch().room_models;
+  const copy = { room_id, label, description, profile: models?.room_id === room_id ? copied_member_profile(models.participants?.[name]) : null,
+    member: { id: key, name: temporary, access: source.access, adapter: source.adapter, role: "member", status: "active", session_mode: "new", copy_pending: true } };
+  member_copies.set(key, copy);
+  mark_launch_changed();
+  publish_view();
+  try {
+    const result = await local_launch_request("room-member", { room_id, token, action: "copy", source_id: id, member_token });
+    const member = result.free.members.find(item => item.name === result.member);
+    save_room_credentials({ id: room_id, members: [member] }, token, [{ ...member, token: member_token }]);
+    Object.assign(copy, { member, label: result.label, description: result.description, done: true, profile: copied_member_profile(result) });
+    room_config_versions.set(room_id, room_config_version(room_id) + 1);
+    if (state.room?.id === room_id) void refresh_room().catch(() => {});
+  } catch (error) {
+    member_copies.delete(key);
+    throw error;
+  } finally {
+    mark_launch_changed();
+    publish_view();
+  }
+}
+
 /** Clear only the composer that produced the saved message. */
 async function finish_message(result, job) {
   const { room_id } = job;
@@ -4289,10 +4393,14 @@ async function read_queued_files(item, room_id) {
   state.queue_reading = item.id;
   publish_view();
   try {
-    return await Promise.all(local_attachments(item.attachments).map(async (file) => {
+    const base = `/api/rooms/${encodeURIComponent(room_id)}/attachments/`;
+    // Older queue responses only carry the ID, name and MIME type.
+    const attachments = await Promise.all(item.attachments.map(file => file.size == null
+      ? request_json(base + encodeURIComponent(file.id)) : file));
+    return await Promise.all(local_attachments(attachments).map(async (file) => {
       const bytes = await read_room_file(`/api/rooms/${encodeURIComponent(room_id)}/attachments/${encodeURIComponent(file.id)}/content`);
       // Its place among all the message's files, so its placeholder keeps its number when a large file is left out.
-      return { id: file.id, position: item.attachments.indexOf(file) + 1, file: new File([bytes], file.file_name, { type: file.content_type || "" }) };
+      return { id: file.id, position: attachments.indexOf(file) + 1, file: new File([bytes], file.file_name, { type: file.content_type || "" }) };
     }));
   } finally { state.queue_reading = 0; }
 }
@@ -4308,8 +4416,8 @@ function take_into_composer(item, files) {
     notify("info", t('输入框原有草稿已暂存，这条发出后恢复'));
   }
   const drafts = files.map(({ id, file, position }, index) => {
-    const draft = measure_draft_image({ id: new_submission_id(), file, preview_url: /^image\/(png|jpeg|gif|webp)$/.test(file.type) ? URL.createObjectURL(file) : "", uploaded: id, actor: "用户" });
-    const placeholder = draft_placeholder(draft, position ?? index + 1);
+    const draft = measure_draft_image({ id: new_submission_id(), file, preview_url: /^image\/(png|jpeg|gif|webp)$/.test(file.type) ? URL.createObjectURL(file) : "", uploaded: id, actor: "用户", room_id: state.room.id });
+    const placeholder = draft_placeholder(draft, position ?? index + 1, item.attachment_start);
     if (item.text.includes(placeholder)) draft.placeholder = placeholder;
     return draft;
   });
@@ -4373,9 +4481,9 @@ async function edit_queued(item) {
 }
 
 /** Send what the composer holds; once it has left the composer, the draft stashed by editing a queued message comes back. */
-function send_from_composer(event) {
+function send_from_composer(event, recipient) {
   if (state.destroying.has(state.room?.id)) throw new Error(t('房间正在销毁，不能再发消息'));
-  const sending = send_message(event);
+  const sending = send_message(event, recipient);
   if (state.stashed_drafts.length && !element("message-input").value && !state.attachment_drafts.length) {
     const stashed = state.stashed_drafts.pop();
     fill_composer(stashed.text, stashed.drafts, stashed.reply);
@@ -4397,7 +4505,8 @@ async function send_queued(id) {
   const item = state.room?.free?.queued_messages?.items?.find(entry => entry.id === id);
   const visible = item?.message_id && state.messages.some(message => message.id === item.message_id);
   const preview = item && !visible && !state.sending_preview
-    ? { id: `queued-${id}`, author: "用户", text: item.text, created_at: new Date().toISOString(), saved_id: item.message_id || null,
+    ? { id: item.submission_id || `queued-${id}`, author: "用户", text: item.text, created_at: new Date().toISOString(), saved_id: item.message_id || null,
+      interjection_to: item.send_mode === "steer" ? item.to || [state.room.free.members.find(member => member.role === "host" && member.status === "active")?.name] : null,
       routing: predicted_routing(item, state.room, state.launch?.room_models), files: item.attachments.map(file => ({ name: file.file_name })) } : null;
   if (preview) { state.sending_preview = preview; publish_view(); }
   try { await queue_request({ action: "send", id }, (queue) => {
@@ -4405,7 +4514,19 @@ async function send_queued(id) {
     preview.saved_id = queue.message_id;
     if (preview.routing) remember_routing(room_id, preview.saved_id);
   }); }
-  finally { if (preview && state.sending_preview === preview) { state.sending_preview = null; publish_view(); } }
+  finally {
+    // A push can supersede the refresh made by queue_request before either read publishes history.
+    // Keep an acknowledged preview until the corresponding message is actually in the transcript.
+    if (preview && state.sending_preview === preview && (!preview.saved_id || queued_send_visible(preview, state.messages))) {
+      state.sending_preview = null;
+      publish_view();
+    }
+  }
+}
+
+/** A manual queue release can be observed in history before its write receipt arrives. */
+function queued_send_visible(preview, messages) {
+  return Boolean(preview && messages.some(message => message.id === preview.saved_id || message.submission_id === preview.id));
 }
 
 // The unsaved submissions of this page, in click order, including the one on its way to the site.
@@ -4486,10 +4607,12 @@ function receipt_messages() {
 
 /** Cards belonging to the open room, until its saved messages replace them. */
 function room_sending_previews() {
+  const visible = new Set(state.messages.map(message => message.submission_id));
   const cards = send_queue.filter(job => job.room_id === state.room?.id && !job.saved_message && !job.queueing && !job.queued && !job.preview.failed
+    && !visible.has(job.id)
     && !(job.preview.saved_id && state.messages.some(message => message.id === job.preview.saved_id)))
     .map(job => job.preview);
-  if (state.sending_preview && !(state.sending_preview.saved_id && state.messages.some(message => message.id === state.sending_preview.saved_id))) {
+  if (state.sending_preview && !queued_send_visible(state.sending_preview, state.messages)) {
     cards.push(state.sending_preview);
   }
   return cards;
@@ -4517,17 +4640,24 @@ function room_queueing_previews() {
 }
 
 /** Capture the room, contents and receipt before releasing the composer for the next message. */
-async function send_message(event) {
+async function send_message(event, recipient) {
   event.preventDefault();
   if (!state.room) return;
-  const drafts = state.attachment_drafts, payload = message_payload();
+  const payload = message_payload(recipient);
+  const drafts = visible_attachment_drafts(payload.text);
   if (!payload.text && !drafts.length) return;
+  const attachment_start = attachment_base();
+  payload.text = rebase_attachment_text(payload.text, drafts, attachment_start);
+  if (drafts.length) payload.attachment_start = attachment_start;
   const id = new_submission_id();
   payload.submission_id = id;
-  const preview = { id, author: payload.author, text: payload.text, created_at: new Date().toISOString(), attachment_start: draft_start(drafts) || 1,
+  const preview = { id, author: payload.author, text: payload.text, created_at: new Date().toISOString(), attachment_start,
     files: drafts.map(file => ({ id: file.id, name: file.file.name, preview_url: file.preview_url, uploaded: Boolean(file.uploaded),
       content_type: file.file.type, size: file.file.size, width: file.width, height: file.height })) };
   const job = { id, room_id: state.room.id, room_title: state.room.title || state.room.id, drafts, payload, preview };
+  const hidden = state.attachment_drafts.filter(item => !drafts.includes(item));
+  hidden.forEach(item => discard_draft_upload(item));
+  release_files(hidden);
   element("message-input").value = "";
   state.attachment_drafts = [];
   cancel_reply();
@@ -4563,7 +4693,6 @@ async function deliver_send(job) {
   let saved = false;
   const deliver = async () => {
     payload.attachment_ids = await upload_message_attachments(room_id, payload.submitted_by, drafts);
-    if (draft_start(drafts)) payload.attachment_start = draft_start(drafts);
     // The saved card shows these files from this browser's own copy rather than reading them back through the relay.
     for (const item of drafts) {
       const path = `/api/rooms/${encodeURIComponent(room_id)}/attachments/${encodeURIComponent(item.uploaded)}/content`;
@@ -4647,6 +4776,10 @@ function attachment_size(size) {
 // timeline, Office documents in their previews, a Premiere project unpacked to its XML, the rest as source.
 
 /** Whether an attachment opens in the file preview window. */
+function is_preview_attachment(file) {
+  return is_text_attachment(file) || /\.(glb|gltf)$/i.test(file.file_name);
+}
+
 function is_text_attachment(file) {
   return TEXT_ATTACHMENT.test(file.file_name);
 }
@@ -4695,10 +4828,9 @@ function add_attachments(files, target = null) {
   } else {
     const added = selected.map(file => measure_draft_image({ id: new_submission_id(), file,
       preview_url: /^image\/(png|jpeg|gif|webp)$/.test(file.type) ? URL.createObjectURL(file) : "", uploaded: null, actor: null }));
+    const start = Math.max(attachment_base(), ...state.attachment_drafts.map(item => placeholder_number(item) + 1));
+    added.forEach((item, index) => { item.placeholder = draft_placeholder(item, index + 1, start); });
     state.attachment_drafts.push(...added);
-    // Files already in the draft move to the room's current numbers first, so the whole draft counts from one start.
-    renumber_placeholders(null);
-    added.forEach(item => { item.placeholder = draft_placeholder(item, state.attachment_drafts.indexOf(item) + 1); });
     insert_placeholders(added.map(item => item.placeholder).join(" "), target);
     // Kept until deleted, a file in the cloud space needs no warning; one the account set to expire does.
     if (state.object_retention_days > 0 && added.some(item => goes_to_object_storage(item.file))) {
@@ -4724,8 +4856,8 @@ function choose_attachments(target = null) {
  * Claude Code numbers pasted images across a conversation: the `position`-th file of this draft takes the room's next
  * number plus its place. The site moves the numbers on if another message took them first (`attachment_start`).
  */
-function draft_placeholder(item, position) {
-  return `[${item.preview_url ? "图片" : "文件"} #${attachment_base() + position - 1}]`;
+function draft_placeholder(item, position, start = attachment_base()) {
+  return `[${item.preview_url ? "图片" : "文件"} #${start + position - 1}]`;
 }
 
 /** The room-wide number the first file of the draft takes; 1 before a room exists. */
@@ -4733,10 +4865,21 @@ function attachment_base() {
   return state.room?.next_attachment_number || 1;
 }
 
-/** The number the draft's first placeholder carries, which the site counts from when it saves the message. */
-function draft_start(drafts) {
-  const number = Number(/#(\d+)\]$/.exec(drafts[0]?.placeholder || "")?.[1]);
-  return Number.isInteger(number) && number > 0 ? number : undefined;
+/** Read the stable number assigned to an attachment in the current draft. */
+function placeholder_number(item) {
+  return Number(/#(\d+)\]$/.exec(item.placeholder || "")?.[1] || 0);
+}
+
+/** Use the first reference to each attachment. Legacy files without a placeholder still go at the end. */
+function visible_attachment_drafts(text, drafts = state.attachment_drafts) {
+  return drafts.map(item => ({ item, at: item.placeholder ? text.indexOf(item.placeholder) : text.length }))
+    .filter(({ at }) => at >= 0).sort((first, second) => first.at - second.at).map(({ item }) => item);
+}
+
+/** Translate stable draft numbers to the consecutive positions expected by the send protocol. */
+function rebase_attachment_text(text, drafts, start) {
+  const labels = new Map(drafts.map((item, index) => [item.placeholder, draft_placeholder(item, index + 1, start)]));
+  return text.replace(/\[(?:图片|文件) #\d+\]/g, label => labels.get(label) ?? label);
 }
 
 /** Put placeholders at the caret of the textarea the files came through, else at the end of the message text. */
@@ -4757,36 +4900,6 @@ function insert_placeholders(text, target) {
   input.value = `${base}${base && !base.endsWith("\n") ? " " : ""}${text} `;
 }
 
-/** Deleting a file's placeholder while typing removes that file, as in Claude Code's own prompt; true when one went. */
-function drop_unreferenced_attachments(text) {
-  const gone = state.attachment_drafts.filter(item => item.placeholder && !String(text).includes(item.placeholder));
-  if (!gone.length) return false;
-  // The composer removes a token whole; an edit it could not intercept (an input method) may leave half of one behind.
-  let cleaned = String(text);
-  for (const { placeholder } of gone) {
-    const escaped = placeholder.replace(/[[\]]/g, "\\$&");
-    // `[图片 #1` not followed by a digit (that would be `#10`), or `图片 #1]` not preceded by `[`.
-    cleaned = cleaned.replace(new RegExp(`${escaped.slice(0, -2)}(?![\\d\\]])|(?<!\\[)${escaped.slice(2)}`), "");
-  }
-  if (cleaned !== text) write_view_field("message-input", cleaned, { publish: false });
-  remove_attachment(gone.map(item => item.id));
-  // Both composers restore the caret with Vue's nextTick as soon as this synchronous call returns.
-  flush_view_publish();
-  return true;
-}
-
-/** Drop one file's placeholder from the text and renumber the rest, so `#n` always names the n-th file. */
-function renumber_placeholders(removed) {
-  const input = element("message-input");
-  let text = removed ? input.value.replace(new RegExp(`${removed.placeholder.replace(/[[\]]/g, "\\$&")} ?`), "") : input.value;
-  const changed = state.attachment_drafts.map((item, index) => ({ item, next: draft_placeholder(item, index + 1) }))
-    .filter(({ item, next }) => item.placeholder && item.placeholder !== next);
-  // Two passes, so `#2 → #1` cannot be taken for a `#1` that is itself about to move.
-  changed.forEach(({ item }, index) => { text = text.split(item.placeholder).join(`\u0000${index}\u0000`); });
-  changed.forEach(({ item, next }, index) => { text = text.split(`\u0000${index}\u0000`).join(next); item.placeholder = next; });
-  if (text !== input.value) write_view_field("message-input", text, { publish: false });
-}
-
 /** Release local previews when a draft is sent or its room is left. */
 function clear_attachment_drafts() {
   for (const file of state.attachment_drafts) if (file.preview_url) URL.revokeObjectURL(file.preview_url);
@@ -4794,7 +4907,7 @@ function clear_attachment_drafts() {
   render_attachment_drafts();
 }
 
-/** Remove unsent files (one ID, or several when their placeholders were deleted from the text) and their placeholders. */
+/** Permanently remove selected draft files and every reference to them, without renaming other files. */
 function remove_attachment(ids) {
   for (const id of [ids].flat()) {
     const file = state.attachment_drafts.find(item => item.id === id);
@@ -4802,7 +4915,11 @@ function remove_attachment(ids) {
     if (file.preview_url) URL.revokeObjectURL(file.preview_url);
     state.attachment_drafts = state.attachment_drafts.filter(item => item !== file);
     discard_draft_upload(file);
-    renumber_placeholders(file);
+    if (file.placeholder) {
+      const input = element("message-input");
+      const label = file.placeholder.replace(/[[\]]/g, "\\$&");
+      write_view_field("message-input", input.value.replace(new RegExp(`${label} ?`, "g"), ""), { publish: false });
+    }
   }
   render_attachment_drafts();
   publish_view();
@@ -4812,7 +4929,7 @@ function remove_attachment(ids) {
 function render_attachment_drafts() {
   const container = element("attachment-drafts");
   if (!container) return;
-  container.innerHTML = state.attachment_drafts.map(item => `<div class="attachment-draft">${item.preview_url ? `<img src="${item.preview_url}" alt="">` : ""}
+  container.innerHTML = visible_attachment_drafts(element("message-input").value).map(item => `<div class="attachment-draft">${item.preview_url ? `<img src="${item.preview_url}" alt="">` : ""}
     <span>${escape_html(item.file.name)}<small>${attachment_size(item.file.size)}</small></span>
     <button type="button" data-remove-attachment="${item.id}" aria-label="${escape_html(t("移除 {name}", { name: item.file.name }))}">×</button></div>`).join("");
   element("attachment-status").textContent = state.upload_status;
@@ -4905,6 +5022,7 @@ async function upload_draft(room_id, actor, item) {
   }
   if (!item.auto_cloud_attempted && goes_to_object_storage(item.file)) return upload_object_draft(room_id, actor, item);
   const params = new URLSearchParams({ file_name: item.file.name, actor, submission_id: item.upload_submission });
+  if (item.private_scope) params.set("private_scope", "1");
   // 100% is kept for the site having the file: every part can be in while the computer is still handing it over.
   const direct = actor === "用户" && can_open_local();
   const request = new AbortController();
@@ -5026,6 +5144,7 @@ async function upload_object_draft(room_id, actor, item, { via_cloud = false } =
   try {
     const { attachment, upload } = await request_json(`${base}/object`, { file_name: item.file.name, size: item.file.size,
       content_type: item.file.type || "application/octet-stream", submission_id: item.cloud_upload_submission, actor,
+      ...(item.private_scope ? { private_scope: true } : {}),
       ...(via_cloud ? { via_cloud: true } : {}) }, token);
     reserved = true;
     item.pending_object = attachment.id;
@@ -5064,7 +5183,7 @@ function finish_draft_cloud_upload(item, attachment) {
 async function recover_draft_cloud_upload(room_id, item) {
   if (item.cloud_completion_pending) {
     const base = `/api/rooms/${encodeURIComponent(room_id)}/attachments`;
-    const result = await request_json(`${base}?submission_id=${encodeURIComponent(item.cloud_upload_submission)}`, undefined, false);
+    const result = await request_json(`${base}?submission_id=${encodeURIComponent(item.cloud_upload_submission)}${item.private_scope ? "&private_scope=1" : ""}`, undefined, false);
     if (draft_upload_cancelled(item)) return null;
     const receipt = result.attachments.find(file => file.stored && !file.cleared_at && !file.message_id);
     if (receipt) return finish_draft_cloud_upload(item, receipt);
@@ -5157,7 +5276,7 @@ function discard_draft_upload(item, { abandoned_cloud = false } = {}) {
   item.pending_object = null;
   item.use_object_upload = false;
   const scope = state.remote_rooms && attachment_cache_scope();
-  const recover = submission ? request_json(`${base}?submission_id=${encodeURIComponent(submission)}`, undefined, token)
+  const recover = submission ? request_json(`${base}?submission_id=${encodeURIComponent(submission)}${item.private_scope ? "&private_scope=1" : ""}`, undefined, token)
     .then(result => result.attachments.find(file => !file.message_id)?.id) : Promise.resolve(uploaded);
   recover.then(id => {
     if (!id) return;
@@ -5326,7 +5445,7 @@ function link_attachment_placeholders(html, files = [], inlined = null) {
       inlined.add(file.id);
       pending.push({ file, number });
     }
-    const previewable = file.content_type.startsWith("image/") || file.content_type === "application/pdf" || is_text_attachment(file);
+    const previewable = file.content_type.startsWith("image/") || file.content_type === "application/pdf" || is_preview_attachment(file);
     // The stored `[图片 #n]` / `[文件 #n]` is protocol text; only the shown label follows the page language.
     const label = escape_html(kind === "图片" ? t("[图片 #{number}]", { number }) : t("[文件 #{number}]", { number }));
     if (file.cleared_at) return `<span class="attachment-placeholder is-cleared" title="${escape_html(file.storage === "object" ? (Date.parse(file.expires_at || "") <= Date.parse(file.cleared_at || "") ? t("这个临时文件已过期，已自动删除") : t("这个临时文件已删除")) : t("原文件已由房主清理以释放空间"))}">${label}</span>`;
@@ -5922,7 +6041,7 @@ function attachment_markup(files = []) {
         <div class="attachment-media-bar">${load}<a class="attachment-media-name" ${download} download title="${escape_html(t("下载 {name}", { name: file.file_name }))}">${name}<small>${attachment_size(file.size)}</small></a>${attachment_actions(file)}</div></div>`;
     }
     const content = `${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${attachment_kind(file.file_name)[0]} · ${attachment_size(file.size)}</small></span>`;
-    const previewable = file.content_type === "application/pdf" || is_text_attachment(file);
+    const previewable = file.content_type === "application/pdf" || is_preview_attachment(file);
     return `<div class="attachment-file"${attachment_local_title(file)}>${previewable
       ? `<button type="button" class="attachment-file-main" ${preview_attributes}>${content}</button>`
       : `<a class="attachment-file-main" ${download} download aria-label="${escape_html(t("下载 {name}", { name: file.file_name }))}">${content}</a>`}
@@ -6048,7 +6167,7 @@ function can_cloud_load_attachment(file) {
 
 function can_cloud_open_attachment(file) {
   return can_cloud_load_attachment(file) && file.html_kind !== "multi" && !/\.zip$/i.test(file.file_name)
-    && (is_text_attachment(file) || /^(image\/|video\/|audio\/|application\/pdf$)/i.test(file.content_type || ""));
+    && (is_preview_attachment(file) || /^(image\/|video\/|audio\/|application\/pdf$)/i.test(file.content_type || ""));
 }
 
 /** A preview waiter can leave without cancelling the card's shared relay read. */
@@ -6272,7 +6391,7 @@ async function preview_attachment(input) {
   if (state.attachment_preview !== preview) return;
   // The Vue workspace opens the preview window at once and reads the file there, with its loading animation; PDF
   // opens there too. The classic page reads first and keeps its dialog.
-  if ((is_text_attachment(file) || file.content_type === "application/pdf" || (input.from_share && !file.content_type.startsWith("image/"))) && state.text_preview) {
+  if ((is_preview_attachment(file) || file.content_type === "application/pdf" || (input.from_share && !file.content_type.startsWith("image/"))) && state.text_preview) {
     state.attachment_preview = null;
     if (typeof input.source === "boolean") state.text_preview(file, input.source);
     else state.text_preview(file);
@@ -6287,7 +6406,7 @@ async function preview_attachment(input) {
   }
   file.url = file.download_url = files_by_blob() || large_relay_attachment(file) ? await attachment_url(file) : file.url || await attachment_url(file);
   if (state.attachment_preview !== preview) return;
-  if (is_text_attachment(file)) {
+  if (is_preview_attachment(file)) {
     state.attachment_preview = null;
     location.assign(file.download_url);
     return;
@@ -6355,6 +6474,7 @@ function bind_attachment_controls() {
   element("attachment-input").addEventListener("change", event => { add_attachments(event.target.files, attachment_target); attachment_target = null; event.target.value = ""; });
   for (const event of ["dragover", "dragleave", "drop"]) element("message-form").addEventListener(event, drop_attachments);
   element("message-input").addEventListener("paste", paste_attachments);
+  element("message-input").addEventListener("input", render_attachment_drafts);
   document.addEventListener("click", event => {
     preview_clicked_attachment(event);
     const remove = event.target.closest("[data-remove-attachment]");
@@ -6520,12 +6640,12 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
   const launchable = state.launch.available || (!computer_rooms_only() && Boolean(state.launch.relay));
   const options = creation_launch_options();
   const launching = Object.values(payload.experts).includes("cli")
-    || (launchable && Boolean(options.scheduler || options.image_generation || options.video_generation || state.launch.workspace.cwd || state.launch.workspace.local_project));
+    || (launchable && Boolean(options.scheduler || options.image_generation || options.video_generation || options.model_generation || state.launch.workspace.cwd || state.launch.workspace.local_project));
   if (launching && !launchable) throw new Error(t('本机唤醒的成员需要连接本机服务；也可改为手动接入'));
   const launch_draft = launching ? options : null;
   const max_rounds = state.create_chain_rounds;
   const launch_summary = launch_draft && { scheduler: Boolean(launch_draft.scheduler), image_generation: launch_draft.image_generation,
-    image_mode: launch_draft.image_mode, video_generation: launch_draft.video_generation,
+    image_mode: launch_draft.image_mode, video_generation: launch_draft.video_generation, model_generation: launch_draft.model_generation,
     host_workflows: launch_draft.host_workflows, host_permissions: launch_draft.host_permissions,
     api_max_requests: launch_draft.api_max_requests ?? DEFAULT_API_MAX_REQUESTS,
     participants: Object.fromEntries(Object.entries(payload.experts).filter(([, mode]) => mode === "cli")
@@ -6638,7 +6758,7 @@ async function quick_create_room(text) {
   text = String(text || "").trim();
   // The files picked on the welcome page go with the first message; opening the new room would otherwise drop them.
   const drafts = state.attachment_drafts;
-  if (!text && !drafts.length) return;
+  if (!text && !visible_attachment_drafts(text, drafts).length) return;
   state.attachment_drafts = [];
   try {
     const folder = state.welcome_folder;
@@ -6772,7 +6892,18 @@ async function local_launch_request(action, payload, signal) {
   catch { throw new Error(t('本机服务返回了无法识别的内容（HTTP {status}）：{excerpt}', { status: response.status, excerpt: raw.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 80) })); }
   // `code` names a refusal the page acts on (e.g. a workflow changed since it was loaded); the text alone is for people.
   // `files` and `spots` list what a website deploy refused (runner/site_deploy.mjs).
-  if (!response.ok) throw Object.assign(new Error(server_text(result.error_text, result.error) || t('本机启动请求失败')), { status: response.status, launch: result.launch, code: result.code, files: result.files, spots: result.spots });
+  if (!response.ok) throw Object.assign(new Error(server_text(result.error_text, result.error) || t('本机启动请求失败')), { status: response.status, launch: result.launch, code: result.code, files: result.files, spots: result.spots,
+    ...(action === "room-patch" ? { conflicts: result.conflicts ?? result.details?.conflicts } : {}) });
+  return result;
+}
+
+/** Use the same owner action through the local bridge or the paired computer. */
+async function room_patch(room_id, execution_id, op, revision) {
+  if (!has_room_control(room_id)) throw new Error(t('只有房主可应用或撤销提案'));
+  const result = await local_launch_request("room-patch", { room_id, execution_id, op,
+    token: localStorage.getItem(`discuss-access:${room_id}`) || undefined,
+    ...(op === "check" ? {} : { revision, submission_id: new_submission_id() }) });
+  if (op !== "check" && state.room?.id === room_id) void refresh_room({ quiet_history: true }).catch(() => {});
   return result;
 }
 
@@ -7348,7 +7479,8 @@ async function relay_command_once(action, payload, signal) {
   try { answer = await relay_exchange(action, payload, limit, undefined, signal); }
   catch (error) { if (signal?.aborted || computer_rooms_only() || (error.status !== 404 && !error.offline)) throw error; }
   const { status, body } = answer ?? await queued_relay_command(action, payload, limit, signal);
-  if (status >= 400) throw Object.assign(new Error(server_text(body.error_text, body.error) || t('本机操作失败')), { status, launch: body.launch, need: body.need, room_id: body.room_id, code: body.code });
+  if (status >= 400) throw Object.assign(new Error(server_text(body.error_text, body.error) || t('本机操作失败')), { status, launch: body.launch, need: body.need, room_id: body.room_id, code: body.code,
+    ...(action === "room-patch" ? { conflicts: body.conflicts ?? body.details?.conflicts } : {}) });
   return body;
 }
 
@@ -7905,6 +8037,11 @@ function project_media_route(room_id, root, path, reading = 0) {
   return `/api/rooms/${encodeURIComponent(room_id)}/project-media/${encodeURIComponent(String(root))}/${reading}/${encodeURIComponent(path)}`;
 }
 
+/** The address the image viewer shows a project Markdown image from, read now even if its box is still loading. */
+function project_media_url(path) {
+  return files_by_blob() ? relay_file_url(path, { urgent: true }) : Promise.resolve(path);
+}
+
 /** The bytes of one project Markdown image: the computer's smaller copy on another device, the file itself here. */
 async function read_project_media(path) {
   const [, room, root, file] = PROJECT_MEDIA_PATH.exec(path).map(decodeURIComponent);
@@ -8406,10 +8543,14 @@ function attachment_link_file(control) {
 const CLOUD_LOAD_HINT_MS = 6_000, HOSTED_DOWNLOAD_MEMORY_LIMIT = 64 * 1024 * 1024;
 const CLOUD_SWITCH = Symbol("slow attachment cloud switch");
 const ADAPTIVE_MIB = 1024 * 1024, ADAPTIVE_MIN = 256 * 1024;
-const ADAPTIVE_IDLE_MS = 15 * 60_000, ADAPTIVE_BREAK_MS = 90_000, ADAPTIVE_REPROBE_MS = 30_000;
+const ADAPTIVE_IDLE_MS = 15 * 60_000, ADAPTIVE_BREAK_MS = 90_000;
+const CLOUD_MIN_SAVED_SECONDS = 1.5, CLOUD_MIN_SAVED_SHARE = 0.4;
+const CLOUD_QUIET_MIN_SECONDS = 3, CLOUD_QUIET_MAX_SECONDS = 6, CLOUD_COPY_PACE_HALF_LIFE_MS = 30_000;
 const DIRECT_SAMPLE_BYTES = 32 * 1024, DIRECT_SAMPLE_MS = 50, DIRECT_STREAM_PROBE = 128 * 1024;
 const DIRECT_REPROBE_EVERY = 4;
+const ATTACHMENT_EARLY_CHECKS_MS = [300, 800, 1000, 1500, 2000, 2500, 3000];
 const attachment_network_windows = new Map();
+let attachment_trace_serial = 0;
 let direct_sample_epoch = 0, direct_resource_after = 0;
 globalThis.navigator?.connection?.addEventListener?.("change", reset_attachment_network);
 globalThis.addEventListener?.("offline", reset_attachment_network);
@@ -8428,7 +8569,7 @@ function attachment_network_window(direction) {
   let item = attachment_network_windows.get(key);
   if (!item) {
     item = { samples: new Map(), rates: new Map(), first: new Map(), active: 0, exploring: false, known: false, pause_until: 0,
-      direct_rate: 0, direct_at: 0, probe_at: 0, predictions: 0 };
+      direct_rate: 0, predictions: 0 };
     attachment_network_windows.set(key, item);
   }
   item.last = now;
@@ -8441,12 +8582,11 @@ function reset_attachment_network() {
   direct_resource_after = globalThis.performance?.now() ?? 0;
 }
 
-function keep_attachment_direct_rate(direction, bytes, elapsed, at = Date.now()) {
+function keep_attachment_direct_rate(direction, bytes, elapsed) {
   if (bytes < DIRECT_SAMPLE_BYTES || elapsed < DIRECT_SAMPLE_MS || !Number.isFinite(bytes / elapsed)) return;
   const { item } = attachment_network_window(direction);
   const rate = bytes * 1000 / elapsed;
   item.direct_rate = item.direct_rate ? 0.7 * item.direct_rate + 0.3 * rate : rate;
-  item.direct_at = at;
 }
 
 function sample_attachment_direct(direction) {
@@ -8475,7 +8615,7 @@ function observe_direct_attachment_images() {
 observe_direct_attachment_images();
 
 function cloud_savings_required(direct) {
-  return Math.max(3, 0.5 * direct);
+  return Math.max(CLOUD_MIN_SAVED_SECONDS, CLOUD_MIN_SAVED_SHARE * direct);
 }
 
 function cloud_saves_enough(direct, cloud) {
@@ -8489,6 +8629,12 @@ function attachment_cloud_model(item, direction, hot) {
     item.samples.set(key, { base, pace: 1 / rate });
   }
   return item.samples.get(key);
+}
+
+/** Signed links only measure the copy, not the full download. Age out that lower bound separately. */
+function attachment_cloud_seconds(model, mib) {
+  const floor = model.copy_pace ? model.copy_pace * 2 ** (-(Date.now() - model.copy_at) / CLOUD_COPY_PACE_HALF_LIFE_MS) : 0;
+  return model.base + mib * Math.max(model.pace, floor);
 }
 
 function note_attachment_rate(item, concurrent, observed, start, end) {
@@ -8530,10 +8676,11 @@ function attachment_switch(file, direction, on_switch, { hot = false } = {}) {
   const { item, live } = attachment_network_window(direction);
   const model = attachment_cloud_model(item, direction, hot), now = Date.now(), mib = size / ADAPTIVE_MIB;
   const read = { start: now, at: now, bytes: 0, rate: 0, window: { at: now, bytes: 0, count: ++item.active } };
-  const session = { item, live, model, size, mib, hot };
+  const trace = attachment_switch_trace(direction, size, now);
+  const session = { item, live, model, size, mib, hot, trace, started_at: now };
   const probe = Math.min(size, direction === "read" && state.remote_rooms ? RELAY_EXPECTED_PART_BYTES : DIRECT_STREAM_PROBE);
-  let bytes = 0, last_byte = now, hits = 0, timer, running = true;
-  const estimate = () => model.base + mib * model.pace;
+  let bytes = 0, last_byte = now, hits = 0, timer, running = true, reprobe = false;
+  const estimate = () => attachment_cloud_seconds(model, mib);
   const stop = () => {
     if (!running) return;
     running = false;
@@ -8541,31 +8688,48 @@ function attachment_switch(file, direction, on_switch, { hot = false } = {}) {
     clearTimeout(timer);
   };
   const available = () => live() && Date.now() >= item.pause_until && (item.known || !item.exploring);
-  const start_cloud = direct => {
+  const start_cloud = (direct, basis) => {
     if (!available()) return false;
     Object.assign(session, { direct, cloud_at: Date.now(), owns_probe: !item.known });
     if (session.owns_probe) item.exploring = true;
-    if (bytes) keep_attachment_direct_rate(direction, bytes, last_byte - now, last_byte);
+    if (bytes) keep_attachment_direct_rate(direction, bytes, session.cloud_at - now);
+    trace("decision", { route: "cloud", ...basis, direct_ms: Math.round(direct * 1000) });
     stop();
     on_switch();
     return true;
   };
-  const tick = () => {
+  const evaluate = trigger => {
     if (!running || !live()) { stop(); return; }
     const elapsed = (Date.now() - now) / 1000;
+    if (!elapsed) return;
     const smoothed = bytes ? attachment_read_rate(read, item, bytes, item.active) : 0;
     const rate = bytes && elapsed <= 2 ? bytes / elapsed : smoothed;
-    const left = rate > 0 ? (size - bytes) / rate : (!bytes && elapsed <= 2 ? size * elapsed / probe : null);
-    hits = elapsed > 2 && size >= ADAPTIVE_MIN && left != null && cloud_saves_enough(left, estimate()) ? hits + 1 : 0;
-    const early = elapsed <= 2 && size >= ADAPTIVE_MIN && left != null && cloud_saves_enough(left, estimate());
-    const stale = (Date.now() - last_byte) / 1000 >= Math.min(12, Math.max(6, 2.5 * (item.gap || 0)));
-    const quiet = stale && (left == null || left >= 3);
-    const fallback = Math.max(6, estimate() + 3, estimate() * 2);
-    if ((early || hits >= 2 || quiet) && start_cloud(quiet ? Math.max(left ?? 0, fallback) : left)) return;
-    timer = setTimeout(tick, elapsed < 3 ? 500 : 1000);
+    const ceiling = probe / elapsed, recent_rate = reprobe && elapsed < 1 ? 0 : item.direct_rate;
+    const predicted_rate = Math.min(recent_rate || Infinity, ceiling);
+    const left = !bytes ? size / predicted_rate : rate > 0 ? (size - bytes) / rate : null;
+    const cloud = estimate(), worthwhile = size >= ADAPTIVE_MIN && left != null && cloud_saves_enough(left, cloud);
+    const basis = { trigger, basis: bytes ? "progress" : predicted_rate < ceiling ? "recent-rate" : "first-part-ceiling",
+      bytes, direct_ms: left == null ? null : Math.round(left * 1000), cloud_ms: Math.round(cloud * 1000) };
+    hits = worthwhile ? hits + 1 : 0;
+    if (worthwhile && (!bytes || elapsed <= 2 || hits >= 2) && start_cloud(left, basis)) return;
+    const quiet_after = Math.min(CLOUD_QUIET_MAX_SECONDS, Math.max(CLOUD_QUIET_MIN_SECONDS, 2.5 * (item.gap || 0)));
+    const quiet = size >= ADAPTIVE_MIN && (Date.now() - last_byte) / 1000 >= quiet_after
+      && (!bytes || left == null || left >= CLOUD_MIN_SAVED_SECONDS);
+    const fallback = Math.max(CLOUD_QUIET_MIN_SECONDS, cloud + CLOUD_MIN_SAVED_SECONDS, cloud / (1 - CLOUD_MIN_SAVED_SHARE));
+    if (quiet && start_cloud(Math.max(left ?? 0, fallback), { ...basis, basis: "quiet" })) return;
+    trace("decision", { route: "direct", ...basis, blocked: !available() });
+  };
+  const tick = () => {
+    evaluate("timer");
+    if (running) {
+      const elapsed = Date.now() - now;
+      const next = ATTACHMENT_EARLY_CHECKS_MS.find(at => at > elapsed);
+      timer = setTimeout(tick, next == null ? 1000 : next - elapsed);
+    }
   };
   const progress = (share, _in_flight = 0, completed = share * size) => {
     if (!running || !live()) return;
+    const first = !bytes && completed > 0;
     if (completed > bytes) {
       const gap = (Date.now() - last_byte) / 1000;
       if (gap > 0) item.gap = item.gap ? 0.7 * item.gap + 0.3 * gap : gap;
@@ -8573,26 +8737,46 @@ function attachment_switch(file, direction, on_switch, { hot = false } = {}) {
     }
     bytes = Math.max(bytes, Math.min(size, completed));
     if (bytes >= size) stop();
+    else if (first) evaluate("first-progress");
   };
   const preflight = () => {
-    if (!running || size < ADAPTIVE_MIN || !item.direct_rate || !available()) return;
-    const predicted = size / item.direct_rate;
-    if (!cloud_saves_enough(predicted, estimate())) return;
-    const reprobe = ++item.predictions % DIRECT_REPROBE_EVERY === 0 || now - Math.max(item.direct_at, item.probe_at) >= ADAPTIVE_REPROBE_MS;
-    if (reprobe) { item.probe_at = now; return; }
-    start_cloud(predicted);
+    if (!running || size < ADAPTIVE_MIN) return;
+    const cloud = estimate(), predicted = item.direct_rate ? size / item.direct_rate : null;
+    const basis = { trigger: "preflight", basis: predicted == null ? "no-sample" : "recent-rate",
+      direct_ms: predicted == null ? null : Math.round(predicted * 1000), cloud_ms: Math.round(cloud * 1000) };
+    if (predicted != null && available() && cloud_saves_enough(predicted, cloud)) {
+      if (++item.predictions % DIRECT_REPROBE_EVERY !== 0 && start_cloud(predicted, basis)) return;
+      reprobe = true;
+      basis.basis = "reprobe";
+    }
+    trace("decision", { route: "direct", ...basis, blocked: !available() });
   };
-  timer = setTimeout(tick, 1000);
-  return { preflight, progress, stop, finish: (result, elapsed) => finish_attachment_switch(session, result, elapsed) };
+  timer = setTimeout(tick, ATTACHMENT_EARLY_CHECKS_MS[0]);
+  return { preflight, progress, stop, finish: (result, elapsed, ready) => finish_attachment_switch(session, result, elapsed, ready) };
 }
 
-function finish_attachment_switch(read, result, elapsed) {
+function attachment_switch_trace(direction, bytes, started) {
+  if (bytes < ADAPTIVE_MIN) return () => {};
+  const id = ++attachment_trace_serial;
+  const trace = (event, fields) => console.debug("[attachment-switch]", {
+    id, direction, size: bytes, event, elapsed_ms: Date.now() - started, ...fields,
+  });
+  trace("start");
+  return trace;
+}
+
+function finish_attachment_switch(read, result, elapsed, ready = result === "complete") {
   const { item, live, model, size, mib, hot, direct, cloud_at, owns_probe } = read;
-  if (cloud_at == null || !live() || read.finished) return;
+  if (cloud_at == null || read.finished) return;
   read.finished = true;
+  const now = Date.now();
+  read.trace(ready ? "cloud-ready" : "cloud-result", {
+    result, switch_ms: cloud_at - read.started_at, cloud_ready_ms: ready ? now - read.started_at : null,
+  });
+  if (!live()) return;
   if (owns_probe) item.exploring = false;
   if (result === "cancelled") return;
-  const now = Date.now(), seconds = elapsed ?? (now - cloud_at) / 1000;
+  const seconds = elapsed ?? (now - cloud_at) / 1000;
   item.last = now;
   const native = result === "native";
   const native_budget = direct - cloud_savings_required(direct);
@@ -8600,10 +8784,12 @@ function finish_attachment_switch(read, result, elapsed) {
   const native_spent = native && !(seconds + 0.8 < native_budget) && seconds >= native_budget;
   const useful = result === "complete" && cloud_saves_enough(direct, seconds);
   if (native && !hot && size >= ADAPTIVE_MIN) {
-    model.pace = Math.max(model.pace, seconds / mib);
+    model.copy_pace = Math.max(0, seconds - model.base) / mib;
+    model.copy_at = now;
   } else if (result === "complete" && size >= ADAPTIVE_MIN) {
     const pace = Math.max(0.1, seconds - model.base) / mib;
     model.pace = 0.7 * model.pace + 0.3 * pace;
+    model.copy_pace = 0;
     item.known = true;
   }
   if (result === "failed" || (!native && !useful) || native_spent) {
@@ -8637,8 +8823,8 @@ async function adaptive_attachment_read(file, signal, read, { paint, native = fa
       let copy_seconds;
       const url = await wait_for_attachment_read(temporary_attachment_url(file, false, () => { copy_seconds = (Date.now() - started) / 1000; }), signal);
       if (paint) await paint(url, signal);
-      if (on_cloud_transfer) on_cloud_transfer(result => transfer.finish(result, result === "native" ? copy_seconds : undefined));
-      else transfer.finish(native ? "native" : "complete", native ? copy_seconds : undefined);
+      if (on_cloud_transfer) on_cloud_transfer(result => transfer.finish(result, result === "native" ? copy_seconds : undefined, result === "complete" || result === "native"));
+      else transfer.finish(native ? "native" : "complete", native ? copy_seconds : undefined, true);
       return url;
     } catch (failure) {
       transfer.finish(signal.aborted ? "cancelled" : "failed");
@@ -8680,7 +8866,7 @@ function attachment_first_hint(file, ready, { kind = "preview", cloud = false, s
   const { item, live } = attachment_network_window("read");
   const direct = item.first.get(kind), remote = item.first.get(kind + ":cloud");
   const size = Number(file.size), model = attachment_cloud_model(item, "read", cloud_copied.has(file.id));
-  const estimate = model.base + size / ADAPTIVE_MIB * model.pace;
+  const estimate = attachment_cloud_seconds(model, size / ADAPTIVE_MIB);
   const worth_hinting = size >= ADAPTIVE_MIN && item.direct_rate && cloud_saves_enough(size / item.direct_rate, estimate);
   const deadline = worth_hinting ? 0 : direct == null || remote == null ? CLOUD_LOAD_HINT_MS : Math.max(4500, 1.5 * direct, remote + 2500);
   let finished = false;
@@ -9196,7 +9382,7 @@ function room_models_fields(result) {
     host_workflows: Boolean(result.host_workflows), host_permissions: result.host_permissions || null, api_max_requests: result.api_max_requests,
     draft_key: result.draft_key || "",
     image_generation: Boolean(result.image_generation), image_mode: result.image_mode || "api", image_configured: Boolean(result.image_configured),
-    video_generation: Boolean(result.video_generation), video_configured: Boolean(result.video_configured) };
+    video_generation: Boolean(result.video_generation), model_generation: Boolean(result.model_generation), model_configured: Boolean(result.model_configured), video_configured: Boolean(result.video_configured) };
 }
 
 async function load_room_models(force = false) {
@@ -9906,8 +10092,8 @@ async function read_room_page(room_id, path, root = 0) {
  * Read what a member did in one execution, or in one private chat turn (`{chat_id}`), from the computer's own log; the
  * details never pass through the website.
  */
-function read_execution_details(room_id, execution_id, { chat_id } = {}) {
-  return local_launch_request("execution-details", { room_id, ...(chat_id ? { chat_id } : { execution_id }), token: localStorage.getItem(`discuss-access:${room_id}`) });
+function read_execution_details(room_id, execution_id, { chat_id, revision, wait, signal } = {}) {
+  return local_launch_request("execution-details", { room_id, ...(chat_id ? { chat_id } : { execution_id }), revision, wait, token: localStorage.getItem(`discuss-access:${room_id}`) }, signal);
 }
 
 /** The owner's private chat with one member, as the website keeps it (owner only). */
@@ -9916,13 +10102,48 @@ function read_member_chat(room_id, member_id) {
 }
 
 /** Say one line to a member in private; a retry with the same submission_id is the same line. */
-function send_member_chat(room_id, member_id, text, submission_id) {
-  return request_json(`/api/rooms/${room_id}/members/${member_id}/chat`, { text, submission_id });
+async function send_member_chat(room_id, member_id, text, submission_id, kind, files = []) {
+  for (const item of files) {
+    if (!item.uploaded) await upload_draft(room_id, "用户", item);
+    if (!item.uploaded) throw new Error(t('附件上传失败'));
+  }
+  return request_json(`/api/rooms/${room_id}/members/${member_id}/chat`,
+    { text, submission_id, kind, ...(files.length ? { attachment_ids: files.map(item => item.uploaded) } : {}) });
+}
+
+/** Read private bytes only on user action, without adding them to the public attachment browser cache. */
+async function download_private_attachment(file) {
+  let object_url;
+  try {
+    const path = file.download_url;
+    const token = localStorage.getItem(`discuss-access:${file.room_id}`);
+    let url = path;
+    if (file.storage === "object") url = await cloud_link(file, true);
+    else if (state.remote_rooms || (token && !can_open_local())) {
+      if (file.size > (state.remote_rooms ? relay_whole_file_limit() : HOSTED_DOWNLOAD_MEMORY_LIMIT)) {
+        throw new Error(t('附件过大，无法通过中转整包读取，请在电脑的本地网页下载'));
+      }
+      let blob;
+      if (state.remote_rooms) blob = await relay_room_bytes(path, { size: file.size });
+      else {
+        const response = await fetch(path, { headers: { "X-Discussion-Token": token }, cache: "no-store" });
+        if (!response.ok) throw new Error(t('文件下载失败'));
+        blob = await response.blob();
+      }
+      url = typeof blob === "string" ? blob : (object_url = URL.createObjectURL(blob));
+    }
+    await download_attachment_link(file, null, url);
+  } catch (error) { notify("error", error.message); }
+  finally { if (object_url) setTimeout(() => URL.revokeObjectURL(object_url), 1000); }
 }
 
 /** Stop a private chat line that is waiting or running. */
 function stop_member_chat(room_id, chat_id) {
   return request_json(`/api/rooms/${room_id}/chats/${chat_id}`, { action: "stop" });
+}
+
+function decide_chat_approval(room_id, chat_id, request_id, decision) {
+  return request_json(`/api/rooms/${room_id}/chats/${chat_id}/approval`, { action: "decide", request_id, decision });
 }
 
 /**
@@ -10311,7 +10532,7 @@ function creation_launch_options() {
     ...(state.create_host_workflows ? { host_workflows: true, ...(state.create_host_permissions ? { host_permissions: state.create_host_permissions } : {}) } : {}),
     ...(state.create_api_max_requests !== DEFAULT_API_MAX_REQUESTS ? { api_max_requests: state.create_api_max_requests } : {}),
     ...(state.create_image_generation ? { image_generation: true, image_mode: state.create_image_mode } : {}),
-    ...(state.create_video_generation ? { video_generation: true } : {}) };
+    ...(state.create_video_generation ? { video_generation: true } : {}), ...(state.create_model_generation ? { model_generation: true } : {}) };
 }
 
 /** Whether the new room lets its members draw with this computer's image service. */
@@ -10321,9 +10542,10 @@ function write_create_image_generation(value) {
 }
 
 /** Change this form's media choices only. A room template captures them when explicitly saved. */
-function write_create_media({ image_mode, video_generation }) {
+function write_create_media({ image_mode, video_generation, model_generation }) {
   if (image_mode !== undefined) state.create_image_mode = image_mode;
   if (video_generation !== undefined) state.create_video_generation = Boolean(video_generation);
+  if (model_generation !== undefined) state.create_model_generation = Boolean(model_generation);
   write_form_preferences();
 }
 
@@ -11079,8 +11301,6 @@ async function copy_member_join(name, with_credential = false) {
   const member = access.members.find(item => item.name === name);
   if (!access.can_manage || !member) throw new Error(t("请使用房主浏览器选择本房间成员"));
   if (with_credential && (member.access !== "manual" || !member.available)) throw new Error(t("当前浏览器没有此成员可复制的凭证"));
-  const params = new URLSearchParams({ participant: name, mode: "cli" });
-  const address = `${room_site()}/r/${room.id}?${params}`;
   const skills = `请调用 discuss-participant${room.host === name ? " 和 discuss-host" : ""}。`;
   let instruction;
   if (member.access === "runner") instruction = `${skills}等待本机程序交付有效任务，按 task 中的 access_file 和 execution 凭据操作；房间请求的回答必须绑定本次有效 execution_id。不要另建定时任务；只处理本次有效执行，失效或撤销后停止提交。下载的持久成员私有文件不能替代自动执行凭据。`;
@@ -11090,9 +11310,7 @@ async function copy_member_join(name, with_credential = false) {
   const credential = with_credential ? `
 凭证文本（含 token，仅限你使用）：${JSON.stringify({ site: room_site(), room: room.id, member: name, token: member_credentials(room.id)[name].token })}` : "";
   await copy_text(`请以 ${name} 身份参与房间。
-${instruction}
-房间入口：${address}
-先核对最新阶段、任务和原文编号，再按房间协议参与。${credential}`);
+${instruction}${credential}`);
   if (state.room?.id === room.id) notify("info", with_credential ? t("已复制 {name} 的启动指令（含 token）", { name }) : t("已复制 {name} 的参与说明", { name }));
 }
 
@@ -11175,6 +11393,12 @@ async function interject_execution(execution_id, text, submission_id) {
   return result.interjection;
 }
 
+/** Let the room proceed without stopping this execution. */
+async function detach_execution({ room_id, execution_id }) {
+  await request_json(`/api/rooms/${room_id}/executions/${execution_id}`, { action: "detach" });
+  if (state.room?.id === room_id) await refresh_room().catch(() => {});
+}
+
 /** Answer a manual member's waiting retry: deliver now, or stop so the runner fails the execution. */
 async function retry_delivery({ execution_id, action }) {
   const room_id = state.room.id;
@@ -11212,16 +11436,17 @@ function local_attachments(files) {
 
 /**
  * A sent message's files and reply as composer drafts, for sending it again. The site keeps the files with the old
- * message, so they are read from it and become new drafts that upload again; each keeps the placeholder `text` has for it.
+ * message, so they are read from it and become new drafts that upload again. Identify their labels in the original text,
+ * so a label deleted in an edit still marks a draft to omit, not a legacy file that never had a label.
  */
-async function message_draft_parts(room_id, message, text) {
+async function message_draft_parts(room_id, message) {
   const files = await Promise.all(local_attachments(message?.attachments || []).map(async (file) => {
     const bytes = await read_room_file(`/api/rooms/${encodeURIComponent(room_id)}/attachments/${encodeURIComponent(file.id)}/content`);
     return { number: file.number, file: new File([bytes], file.file_name, { type: file.content_type || "" }) };
   }));
   const drafts = files.map(({ number, file }) => {
     const draft = measure_draft_image({ id: new_submission_id(), file, preview_url: /^image\/(png|jpeg|gif|webp)$/.test(file.type) ? URL.createObjectURL(file) : "", uploaded: null, actor: null });
-    draft.placeholder = [`[图片 #${number}]`, `[文件 #${number}]`].find(placeholder => text.includes(placeholder));
+    draft.placeholder = [`[图片 #${number}]`, `[文件 #${number}]`].find(placeholder => message.text.includes(placeholder));
     return draft;
   });
   let reply = null;
@@ -11235,16 +11460,18 @@ async function message_draft_parts(room_id, message, text) {
 
 /** Fill the composer with drafts from `message_draft_parts`; the files then take the room's current numbers. */
 function fill_composer_parts(text, { drafts, reply }) {
-  fill_composer(text, drafts, reply);
-  renumber_placeholders(null);
-  preupload_drafts(drafts);
+  const start = attachment_base();
+  const rebased = rebase_attachment_text(text, drafts, start);
+  drafts.forEach((item, index) => { if (item.placeholder) item.placeholder = draft_placeholder(item, index + 1, start); });
+  fill_composer(rebased, drafts, reply);
+  preupload_drafts(visible_attachment_drafts(rebased, drafts));
   publish_view();
 }
 
 /** Put a taken-back message in the empty composer as it was sent: its text, its files and the message it replied to. */
 async function restore_taken_back(room_id, message, text) {
   let parts = { drafts: [], reply: null };
-  try { parts = await message_draft_parts(room_id, message, text); }
+  try { parts = await message_draft_parts(room_id, message); }
   catch (error) { notify("warning", t('撤回的消息里有附件或引用未能放回输入框：{value1}', { value1: error.message })); }
   if (state.room?.id !== room_id || element("message-input").value.trim() || state.attachment_drafts.length) { release_files(parts.drafts); return; }
   // A reply the owner already picked meanwhile stays.
@@ -11332,7 +11559,7 @@ async function rewind_and_send({ message_id, revision, text, restore_files }) {
   if (element("message-input").value.trim() || state.attachment_drafts.length) throw new Error(t('输入框里还有草稿，请先发送或清空后再编辑这条消息'));
   const room_id = state.room.id;
   // The edit keeps the message's files and reply; they are read first, so a failed read leaves the room as it was.
-  const parts = await message_draft_parts(room_id, state.messages.find(item => item.id === message_id), text);
+  const parts = await message_draft_parts(room_id, state.messages.find(item => item.id === message_id));
   try {
     const rewind = await request_json(`/api/rooms/${room_id}/rewind`, {
       message_id, revision, ...(typeof restore_files === "boolean" ? { restore_files } : {}),
@@ -11505,7 +11732,7 @@ async function fork_room(message_id) {
   await select_room(result.id);
   const registered = new Set((local?.members || []).filter(member => member.status !== "failed").map(member => member.name));
   for (const member of (state.room.free?.members || []).filter(item => item.status === "away")) {
-    if (member.access === "runner" && !registered.has(member.name)) continue;
+    if (member.access === "external" || (member.access === "runner" && !registered.has(member.name))) continue;
     // The fork's own notice below sums up who continues and who starts anew, so automatic members rejoin silently;
     // a manual member still says it must register again with its new start command.
     try { await change_member({ member_id: member.id, name: member.name, action: "rejoin", quiet: member.access === "runner" }); }
@@ -12313,7 +12540,7 @@ function view_snapshot() {
     has_earlier: Boolean(transcript?.has_earlier), loading_earlier: Boolean(transcript && earlier_read?.key === transcript.key),
     access: access_snapshot(), admin: admin_snapshot(), entry_account: state.entry_account || "",
     file_cache_scope: file_cache_scope(),
-    create_image_mode: state.create_image_mode, create_video_generation: state.create_video_generation,
+    create_image_mode: state.create_image_mode, create_video_generation: state.create_video_generation, create_model_generation: state.create_model_generation,
     device: { pairing_machine: state.device.pairing_machine, id: state.device.id, needs: state.device.needs, pairing_code: state.device.pairing_code,
       list: state.device.list,
       prompt: state.device.prompt ? { title: state.device.prompt.title, description: state.device.prompt.description, confirm_label: state.device.prompt.confirm_label } : null },
@@ -13438,15 +13665,15 @@ async function execute_view_action(name, value) {
   const event = { preventDefault() {} };
   const actions = { open_share_card, edit_share_card, refresh: refresh_room, room: select_room, tab: select_tab,
     archives: toggle_archives, backup: backup_room, backup_rooms, share_job_refresh, share_job_action, share_select_days, share_open, share_prepare, share_room, share_cancel, share_publish, share_include_files, share_toggle_kind, share_toggle_file, share_revoke, share_renew, share_copy, import_rooms, manage_channel, retry_destruction, destroy_all_rooms, move_channel, create_folder, move_folder, rename_folder, delete_folder, sort_directory,
-    send: () => send_from_composer(event), discard_sending, retry_sending, choose_attachments, remove_attachment, preview_attachment,
+    send: recipient => send_from_composer(event, recipient), discard_sending, retry_sending, choose_attachments, remove_attachment, preview_attachment,
     create: ({ folder_id, accepted, rejected, auto_archive }) => submit_room(event, folder_id, { accepted, rejected, auto_archive }), quick_create: quick_create_room, welcome: open_welcome,
     save_context: () => save_context(event), save_topic: () => save_topic(event),
     filter: filter_view, reply: set_view_reply, cancel_reply, skip_turn,
     copy_cli: () => copy_context(), copy_background,
     download_member_access, copy_member_access_text, copy_member_join, copy_member_launch: name => copy_member_join(name, true), pause_discussion, restart_discussion, start_room_discussion, end_room_discussion, start_room_goal, update_room_goal, goal_control,
     save_launch_defaults, resume_launch, discard_launch, retry_launch_connection, check_launch_connection: load_launch_settings,
-    load_room_configuration, save_room_configuration, interrupt_member, retry_delivery, retract_message, retract_latest, stop_room, stop_host_checkin, rewind_and_send, fork_room, change_member, reorder_speakers, invite_member,
-    enable_room_workflow, move_workflow_members, sync_room_workflow, set_room_host_workflows,
+    load_room_configuration, save_room_configuration, interrupt_member, detach_execution, retry_delivery, retract_message, retract_latest, stop_room, stop_host_checkin, rewind_and_send, fork_room, change_member, reorder_speakers, invite_member, copy_room_member,
+    change_members_presence, enable_room_workflow, move_workflow_members, sync_room_workflow, set_room_host_workflows,
     adopt_recommendation, rate_decision,
     queue_send: send_queued, queue_delete: delete_queued, question_answer: question_request,
     queue_reorder: ids => queue_request({ action: "reorder", ids }), queue_resume: () => queue_request({ action: "resume" }),
@@ -13472,7 +13699,7 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, reorder_expert_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
   save_quota_pins, save_quota_plan, launch_model_state, sort_model_items, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,
-  attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, drop_unreferenced_attachments, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
+  attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, visible_attachment_drafts, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
   upload_composer_media_inputs, release_composer_media_inputs, snapshot_media_references, preview_media_reference, write_create_media,
   save_attachment_to_cloud: (file) => copy_attachment_to_cloud(file.room_id, file.id, file.file_name), attachment_url, attachment_relay_fallback, can_cloud_load_attachment, attachment_thumbnail_url, attachment_range_reader, read_zip_directory,
   attachment_first_hint,
@@ -13486,9 +13713,10 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
     sessions: admin_sessions, revoke: revoke_admin_sessions, change_password: change_admin_password },
   device: { recent_timings: () => recent_relay_times.slice(), request: device_request, pair: pair_this_device, take_scanned: take_scanned_pairing, invite: invite_device, renew: renew_this_device, forget: forget_pairing,
     label: device_label, prompt_confirm: () => state.device.prompt?.run(), prompt_cancel: () => state.device.prompt?.cancel() },
-  request: request_json, rewind_plan, load_earlier_messages, load_messages_until, can_retract_message, identities: IDENTITIES, platform_identity: name => PLATFORM_IDENTITIES[name], display_name, mention_handles, mentioned_members, render_room_markdown, sources: SOURCE_LABELS,
-  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, service_tier_label, participant_speed_tier, speed_tier_badge, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_info, local_page_url, open_project_preview, uses_direct_project_preview, read_room_media, read_room_thumbnail, project_media_route, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
+  request: request_json, room_patch, rewind_plan, load_earlier_messages, load_messages_until, can_retract_message, identities: IDENTITIES, platform_identity: name => PLATFORM_IDENTITIES[name], display_name, mention_handles, mentioned_members, render_room_markdown, sources: SOURCE_LABELS,
+  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, service_tier_label, participant_speed_tier, speed_tier_badge, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_info, local_page_url, open_project_preview, uses_direct_project_preview, read_room_media, read_room_thumbnail, project_media_route, project_media_url, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, decide_chat_approval, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
   turn_label, turn_guidance, round_groups, limit_rounds, progress_speaker, brief_meta, max_message_length: MAX_MESSAGE_LENGTH, provenance: message_provenance, format_time,
+  download_private_attachment, discard_draft_upload,
   rooms_read_seq: () => state.rooms_read_seq || 0 };
 
 window.codiscuss_i18n?.on_timezone_change?.(() => {

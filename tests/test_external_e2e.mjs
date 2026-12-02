@@ -33,8 +33,8 @@ function needs(t, files) {
 
 /** Computer B: service directory, Python site, a room, its pairing with the stand-in site, and the relay delivering to B's runner. */
 async function computer_b(t) {
-  const home = temp_home(t, 'b');
-  const site = await start_python_site(t, home);
+  const home = temp_home(t, 'b', { cleanup: false });
+  const site = await start_python_site(t, home, {}, { cleanup_home: true });
   const relay = await start_fake_relay(t);
   const link = await machine_identity(home, relay.url);
   relay.deliver = await b_runner_delivery(home, relay.url);
@@ -150,7 +150,8 @@ test('protocol: join, B names the member, it claims, reads B\'s file and answers
 
   const folders = await external(b, a, 'external-repo', { op: 'ls' });
   assert.equal(folders.status, 200, JSON.stringify(folders.body));
-  assert.deepEqual(folders.body.directories, [{ root: 0, name: 'project' }], 'only the folder name leaves B, never its path');
+  assert.match(folders.body.directories[0].root_id, /^[a-f0-9]{16}$/);
+  assert.deepEqual(folders.body.directories, [{ root: 0, name: 'project', root_id: folders.body.directories[0].root_id }]);
   const read = await external(b, a, 'external-repo', { op: 'read', root: 0, path: 'src/main.js' });
   assert.equal(read.status, 200, JSON.stringify(read.body));
   assert.match(read.body.text, /ANSWER = 42/);
@@ -433,3 +434,123 @@ test('A chain: borrowed, A\'s fake AI reads B\'s file with codiscuss repo and an
   assert.notEqual(after.status, 0, 'reading after revocation is refused');
   assert.doesNotMatch(after.stdout, /ANSWER = 42/);
 });
+
+test('A chain: mirror changes are reviewed, applied, undone and restored by a room rewind', async t => {
+  const b = await computer_b_with_project(t), a = computer_a(t);
+  const { invited_command, poll_record } = await import('../runner/external_client.mjs');
+  const { DiscussionStore, load_config } = await import('../runner/discussion_runner.mjs');
+  const { FreeRoomRunner } = await import('../runner/free_runner.mjs');
+  const record = await cli_join(a, b);
+  await invited_command(a.home, 'invited-trust', { id: record.id, wake: 'auto' });
+  const fake = write_fake_ai(join(a.home, 'fake-ai'), []);
+  writeFileSync(join(a.home, 'launch-settings.json'), JSON.stringify({
+    participants: { Claude: { adapter: 'claude', executable: fake.command } },
+  }));
+  const original = name => join(b.files.project, name);
+  const before = readFileSync(original('src/main.js'));
+  const removed = readFileSync(original('README.md'));
+  const request = await b.room.say('提出源文件修改、新文件与删除', { to: [record.member] });
+  let submitted;
+  const polled = await poll_record(a.home, record.id, { deliver: async (_profile, _binding, task) => {
+    submitted = submit_mirror(a, task);
+    submitted.then(() => task.on_exit(), error => task.on_failure(error));
+    return { session_id: '' };
+  } });
+  assert.ok(Number.isInteger(polled.execution_id), JSON.stringify(polled));
+  await submitted;
+  await until(async () => !(await invited_command(a.home, 'invited-list', {})).records[0].running, { label: 'mirror delivery finished' });
+  const execution = String(polled.execution_id);
+  const local = async (args, options) => {
+    const result = await run_codiscuss(b.home, args, options);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    return result.json;
+  };
+  const diff = await local(['execution', 'proposal', execution, '--diff'],
+    { env: { DISCUSS_ACCESS: JSON.stringify({ site: b.site.url, room: b.room.room.id, token: b.room.host_token, as: 'Claude' }) } });
+  assert.deepEqual(diff.data.diffs.map(file => file.op).sort(), ['create', 'delete', 'modify']);
+  assert.equal(diff.data.target_directory, undefined);
+  const patch = (op, extra = []) => local(['patch', op, b.room.room.id, '--execution', execution, ...extra]);
+  const mutate = async op => patch(op, ['--revision', (await patch('check')).worktree_revision]);
+  assert.equal((await mutate('apply')).status, 'applied');
+  assert.match(readFileSync(original('src/main.js'), 'utf8'), /ANSWER = 43/);
+  assert.equal(readFileSync(original('new.txt'), 'utf8'), 'new\n');
+  assert.throws(() => readFileSync(original('README.md')), { code: 'ENOENT' });
+  assert.equal((await mutate('revert')).status, 'reverted');
+  assert_original();
+  const rewind = b.room.path + '/rewind', message_id = request.body.message.id;
+  const owner = { token: b.room.owner };
+  const read_plan = async () => (await site_json(b.site.url, rewind + '?message_id=' + message_id, owner)).body;
+  const endpoint = b.room.path + '/executions/' + execution + '/proposal';
+  await recover_interrupted_patch(b, { original, patch, endpoint, rewind, message_id, read_plan });
+  writeFileSync(original('src/main.js'), before);
+  assert_original();
+  assert.equal((await mutate('apply')).status, 'applied');
+  const ordinary = await ordinary_external_reply(b);
+  const plan = await read_plan();
+  assert.ok(plan.members.some(member => member.executions.includes(ordinary)));
+  assert.deepEqual(plan.execution_ids, [Number(execution)]);
+  const started = await site_json(b.site.url, rewind, { ...owner, body: { message_id, revision: plan.revision, restore_files: true } });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const job = (await site_json(b.site.url, b.room.path + '/inbox', owner)).body.file_rewinds[0];
+  assert.deepEqual(job.execution_ids, [Number(execution)]);
+  assert.ok(job.proposals[0].applied_seq > 0);
+  const config = load_config(join(b.home, 'room-' + b.room.room.id + '.json'));
+  const store = new DiscussionStore(config.directory);
+  try { await new FreeRoomRunner(config, store).finish_file_rewind(job, false); }
+  finally { store.db.close(); }
+  assert_original();
+  const receipt = await site_json(b.site.url, rewind + '/' + job.rewind_id + '/files', owner);
+  assert.deepEqual(receipt.body.restore_result.counts, { restored: 3, skipped_untracked: 0, skipped_modified: 0 });
+  function assert_original() {
+    assert.deepEqual(readFileSync(original('src/main.js')), before);
+    assert.deepEqual(readFileSync(original('README.md')), removed);
+    assert.throws(() => readFileSync(original('new.txt')), { code: 'ENOENT' });
+  }
+});
+
+async function ordinary_external_reply(b) {
+  const a = await joined(b);
+  assert.equal((await b.room.say('Give a plain answer', { to: [a.member.name] })).status, 201);
+  const claimed = await member_api(b, a, 'POST', '/claim', { client_id: randomUUID() });
+  assert.equal(claimed.status, 200);
+  const execution_id = claimed.body.id;
+  const answer = await member_api(b, a, 'POST', '/answer', { text: 'No file changes', execution_id, submission_id: randomUUID() });
+  assert.equal(answer.status, 201);
+  return execution_id;
+}
+
+async function recover_interrupted_patch(b, { original, patch, endpoint, rewind, message_id, read_plan }) {
+  const owner = { token: b.room.owner };
+  const before = await patch('check');
+  const begun = await site_json(b.site.url, endpoint, { ...owner, body: { action: 'begin_apply', proposal_revision: before.proposal_revision } });
+  assert.equal(begun.status, 200);
+  writeFileSync(original('new.txt'), 'new\n');
+  writeFileSync(original('src/main.js'), 'manual change\n');
+  const blocked = await site_json(b.site.url, rewind, { ...owner, body: { message_id, revision: (await read_plan()).revision, restore_files: false } });
+  assert.equal(blocked.status, 409);
+  const partial = await patch('check');
+  assert.equal(partial.can_apply, false);
+  assert.equal(partial.can_revert, true);
+  const reverted = await patch('revert', ['--revision', partial.worktree_revision]);
+  assert.equal(reverted.status, 'reverted');
+  assert.deepEqual(reverted.restored, ['new.txt']);
+  assert.deepEqual(reverted.skipped_modified, [{ path: 'src/main.js', reason: 'modified' }]);
+  assert.equal(readFileSync(original('src/main.js'), 'utf8'), 'manual change\n');
+  assert.throws(() => readFileSync(original('new.txt')), { code: 'ENOENT' });
+}
+
+async function submit_mirror(a, task) {
+  const run = async (...args) => {
+    const result = await run_codiscuss(a.home, args, { env: { DISCUSS_ACCESS_FILE: task.access_path } });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    return result.json;
+  };
+  const pulled = await run('repo', 'pull', 'src/main.js', 'README.md', '--root', '0');
+  const file = join(pulled.directory, 'src/main.js');
+  writeFileSync(file, readFileSync(file, 'utf8').replace('ANSWER = 42', 'ANSWER = 43'));
+  writeFileSync(join(pulled.directory, 'new.txt'), 'new\n');
+  await run('repo', 'rm', 'README.md', '--root', '0');
+  const body = join(task.draft_directory, 'proposal.md');
+  writeFileSync(body, '拟修改、新建和删除三个文件');
+  await run('message', 'post', '--body-file', body, '--changes', '--root', '0');
+}

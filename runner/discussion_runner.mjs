@@ -109,7 +109,7 @@ export function validate_config(input, base_directory) {
 /** Validate only the supplied room media fields, retaining the legacy enable flag. */
 export function room_media_fields(input) {
   const patch = {};
-  for (const field of ['image_generation', 'video_generation']) {
+  for (const field of ['image_generation', 'video_generation', 'model_generation']) {
     if (input[field] === undefined) continue;
     if (typeof input[field] !== 'boolean') throw new Error(t('{field} 须为 true 或 false', { field }));
     patch[field] = input[field];

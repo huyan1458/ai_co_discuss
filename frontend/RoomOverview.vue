@@ -33,7 +33,7 @@ import MemberTextDialog from "./MemberTextDialog.vue";
 import MemberNameEdit from "./MemberNameEdit.vue";
 import ExternalMemberDialog from "./ExternalMemberDialog.vue";
 import MemoBlock from "./memo-block.js";
-import { member_actions, project_files } from "./member-actions.js";
+import { member_actions, member_efforts, member_model_settings, pick_member_model, project_files, save_member_model } from "./member-actions.js";
 import { member_quota, member_usage, quota_state } from "./quota.js";
 import ContextMeter from "./ContextMeter.vue";
 import { access_label, access_options, MAX_EXPERT_PROMPT } from "../runner/expert_prompts.mjs";
@@ -467,66 +467,52 @@ async function switch_access(member, project_access) {
   } catch (error) { bridge.notify("error", error.message); }
 }
 
-const EFFORT_LABELS = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", ultra: "Ultra" };
-
-/** Whether this member's model and effort can be changed here: a CLI or API member starts each run with them, an App chooses its own. */
-function model_editable(member) {
-  const profile = saved.value?.participants?.[member.name];
-  const kind = adapter_profile(profile?.adapter)?.kind;
-  return member.access === "runner" && Boolean(kind) && kind !== "app"
-    && !waiting(member.name) && view.value.access?.can_manage && view.value.launch.available;
-}
-
-/** Model metadata for a room member, sharing the catalog already loaded for its software. */
-function member_catalog_profile(name) {
-  const profile = saved.value?.participants?.[name];
-  if (!profile) return null;
-  const configured = view.value.launch.saved_profiles?.[bridge.platform_of(name)];
-  return { ...profile, executable: profile.executable || (configured?.adapter === profile.adapter ? configured.executable : undefined) };
-}
+const model_editable = member => !member_model_settings(member, view.value, bridge).reason;
 
 // The member whose model is being changed, with the draft the dialog edits.
 const model_edit = ref(null);
 const model_state = computed(() => model_edit.value && bridge.launch_model_state(model_edit.value.name, view.value.launch, model_edit.value.draft));
 // A software that lists no models (a model API) takes a typed model ID and offers its declared effort levels.
 const model_typed = computed(() => model_edit.value && !adapter_profile(model_edit.value.draft.adapter)?.models);
-const model_efforts = computed(() => {
-  const levels = model_state.value?.efforts || (model_typed.value ? adapter_profile(model_edit.value.draft.adapter)?.efforts : null);
-  return levels?.length ? [{ label: t("默认强度"), value: "" }, ...levels.map((level) => ({ label: EFFORT_LABELS[level] || level, value: level }))] : null;
+const model_efforts = computed(() => member_efforts(model_edit.value?.draft, model_state.value)
+  .map(item => item.value ? item : { ...item, short: t("默认") }));
+const model_readonly = computed(() => {
+  if (!model_edit.value) return "";
+  const member = room.value?.members?.find(item => item.name === model_edit.value.name);
+  return member ? member_model_settings(member, view.value, bridge).reason : t("尚未读取成员的模型设置。");
+});
+const model_feedback = computed(() => {
+  if (model_typed.value) return t("输入软件使用的模型 ID。");
+  if (model_state.value?.refreshing) return t("正在读取软件模型列表…");
+  return model_state.value?.error || model_state.value?.source || t("刷新可重新读取软件的模型列表。");
+});
+const model_effort_reason = computed(() => {
+  if (model_readonly.value || model_efforts.value.length) return model_readonly.value;
+  if (model_state.value?.loading || model_state.value?.error) return model_feedback.value;
+  return model_state.value?.effort_note || t("所选模型不提供单独思考强度。");
 });
 
 /** Open the dialog on the member's saved choices and read its software's model list. */
 function edit_model(member) {
-  const { adapter, executable, model, effort, service_tier } = member_catalog_profile(member.name);
-  model_edit.value = { name: member.name, draft: { adapter, executable, model: model || "", effort: effort || "", service_tier } };
-  if (!model_typed.value) bridge.load_launch_models(member.name, false, model_edit.value.draft);
+  const { draft, typed } = member_model_settings(member, view.value, bridge);
+  model_edit.value = { name: member.name, draft };
+  if (!typed) bridge.load_launch_models(member.name, false, draft);
 }
 
 /** Pick a model; an effort the new model does not offer goes back to the default. */
 function pick_model(value) {
-  const draft = model_edit.value.draft;
-  draft.model = value === "__default__" ? "" : value;
-  // agy reads its effort levels per model.
-  if (draft.adapter === "antigravity_cli") bridge.load_launch_models(model_edit.value.name, false, draft);
-  if (!model_state.value?.efforts?.includes(draft.effort)) draft.effort = "";
-  if (draft.service_tier && model_state.value?.speed_known && !model_state.value.service_tiers.includes(draft.service_tier)) draft.service_tier = "";
+  const { name, draft } = model_edit.value;
+  model_edit.value.draft = pick_member_model(name, draft, value, view.value.launch, bridge);
 }
 
 /**
  * Save the model and effort; they apply from the member's next request and keep its session. The dialog closes and the
  * card shows the choice at once; a refused save puts the old one back and says why.
  */
-async function save_model() {
+function save_model() {
   const { name, draft } = model_edit.value;
   model_edit.value = null;
-  try {
-    if (!await bridge.set_member_model({ name, model: draft.model, effort: draft.effort, service_tier: draft.service_tier })) return;
-    // A member working in its own open window runs with that window's model until the window is closed.
-    const in_window = saved.value?.participants?.[name]?.model_pending === "window";
-    bridge.notify(in_window ? "warning" : "info", in_window
-      ? t("{name} 的模型与强度已保存，但它正在自己打开的窗口里工作，任务会用那个窗口的模型；关闭该窗口后按此设置运行，或在窗口里自行切换。", { name: bridge.display_name(name) })
-      : t("{name} 的模型与强度已更新，下次处理请求起生效，保留原会话。", { name: bridge.display_name(name) }));
-  } catch (error) { bridge.notify("error", error.message); }
+  return save_member_model(bridge, name, draft, view);
 }
 
 /** The smart scheduler lives in the local registration, so a page without the local service cannot tell. */
@@ -546,6 +532,12 @@ function actions(member) {
     external: open_external,
     revoke: (target) => revoke_member(bridge, act, target),
     copy_link: async (target) => { if (await copy_seat_link(bridge, view.value.room.id, target.id)) bridge.notify("info", t("已复制邀请链接")); } });
+  if (!view.value.share && !room.value.archived && !moss.value && !external_of(live(member)) && bridge.platform_of(member.name)) {
+    const title = guest_state.value?.phase === "active" ? t("外部用户在场期间不能复制成员。")
+      : !view.value.launch.available ? t("连接本机服务后可复制成员。") : undefined;
+    taking_part.unshift({ label: t("复制"), icon: "i-lucide-copy-plus", title,
+      disabled: !view.value.access?.can_manage || Boolean(title), onSelect: () => act("copy_room_member", { id: member.id, name: member.name }) });
+  }
   if (!free.value) return { taking_part, host: null, place: [] };
   return { taking_part, host: place.find((item) => item.label === HOST_LABEL) || null, place: [...place.filter((item) => item.label !== HOST_LABEL), ...removal] };
 }
@@ -560,7 +552,7 @@ function card_key(member) {
   const identity = bridge.identities[member.name];
   return JSON.stringify([member, live(member), saved.value?.participants?.[member.name], view.value.access, view.value.launch.available, free.value,
     has_order_grip.value, movable_names.value.indexOf(member.name), drag_class(member.name), in_workflow(member.name) && workflow.value.label, room.value.descriptions?.[member.name],
-    identity?.icon, identity?.initials, identity?.style, bridge.display_name(member.name), bridge.participant_model(member.name, room.value, saved.value),
+    identity?.icon, identity?.initials, identity?.style, guest_state.value?.phase, bridge.display_name(member.name), bridge.participant_model(member.name, room.value, saved.value),
     bridge.participant_access(member.name, room.value), room.value.session?.status, quota_state(member_quota(view.value, member.name)), speed_tier(member)]);
 }
 
@@ -774,7 +766,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
       </button>
       <ul v-show="!group.away || !folded_away_rooms.has(room.id)" class="member-cards" :aria-label="group.away ? t('已离开 {value1}', { value1: group.members.length }) : t('成员')">
         <MemoBlock v-for="member in group.members" :key="member.name" :deps="[card_key(member)]">
-        <li class="member-card" :class="[drag_class(member.name), { 'is-away': group.away }]" :data-movable="!group.away && movable_names.includes(member.name) ? '' : undefined">
+        <li class="member-card" :class="[drag_class(member.name), { 'is-away': group.away }]" :data-movable="!group.away && movable_names.includes(member.name) ? '' : undefined" :inert="member.copy_pending || undefined">
           <header class="member-card-head">
             <button v-if="!group.away && has_order_grip" type="button" class="member-card-grip" :disabled="!movable_names.includes(member.name)"
               :aria-label="movable_names.includes(member.name) ? t('{value1}，第 {value2} 位；拖动或用上下方向键调整发言顺序', { value1: bridge.display_name(member.name), value2: movable_names.indexOf(member.name) + 1 }) : t('{value1}；讨论或依次回答进行中，请在右栏调整发言顺序', { value1: bridge.display_name(member.name) })"
@@ -983,6 +975,9 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
         <div v-if="saved?.registered"><dt>{{ t("视频生成") }}</dt><dd>
           <VideoService compact :enabled="Boolean(room_media.video_generation)" :disabled="!view.access?.can_manage || room.archived"
             @update:enabled="set_room_media({ video_generation: $event })" /></dd></div>
+        <div v-if="saved?.registered"><dt class="sr-only">{{ t("生成模型") }}</dt><dd class="col-span-full">
+          <ImageService model-service :enabled="Boolean(room_media.model_generation)" :disabled="!view.access?.can_manage || room.archived"
+            @update:enabled="set_room_media({ model_generation: $event })" /></dd></div>
         <div><dt>{{ t("工作流") }}</dt><dd class="overview-workflow">
           <WorkflowControl v-if="workflow" :workflow="workflow" />
           <UBadge v-if="workflow?.scope === 'project'" color="neutral" variant="subtle" size="sm">{{ workflow.project_name ? t('项目 · {name}', { name: workflow.project_name }) : t('项目') }}</UBadge>
@@ -1062,16 +1057,21 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
     <InviteDialog v-model:open="inviting" :workflow-id="invite_workflow_id" @update:open="(value) => { if (!value) invite_workflow_id = ''; }" :description="free ? t('新成员加入后不打断其他成员；点卡片翻面可设置软件、模型、项目权限和要续接的已有会话。') : t('新专家由程序按本机软件配置启动，或由你手动启动，加入本轮发言队列。')" />
     <UModal :content="{ onInteractOutside: (event) => event.preventDefault() }" :open="Boolean(model_edit)" :title="model_edit ? t('{name} 的模型与强度', { name: bridge.display_name(model_edit.name) }) : ''" :description="t('下次处理请求起生效，保留原会话。')" :ui="{ content: 'glass-panel studio-modal', body: 'dialog-body' }" @update:open="(open) => { if (!open) model_edit = null; }">
       <template #body>
-        <form v-if="model_edit" class="overview-model-form" @submit.prevent="save_model">
-          <label v-if="model_typed"><span>{{ t("模型 ID") }}</span><UInput v-model.trim="model_edit.draft.model" :aria-label="t('{name} 使用的模型 ID', { name: model_edit.name })" class="w-full" /></label>
-          <label v-else><span>{{ t("模型") }}</span><div class="model-picker"><USelectMenu value-key="value" :model-value="model_edit.draft.model || '__default__'" :items="model_state.items" :title="model_state.source" size="sm" :ui="{ base: 'model-select', content: 'model-select-menu' }" :aria-label="t('{name} 使用的模型', { name: model_edit.name })" class="w-full" @update:model-value="pick_model" /><ModelRefresh :loading="model_state.refreshing" :disabled="!view.launch.available" @refresh="bridge.load_launch_models(model_edit.name, true, model_edit.draft)" /></div></label>
-          <p v-if="!model_typed && (model_state.loading || model_state.error)" class="overview-muted" role="status">{{ model_state.loading ? t('正在读取软件模型列表…') : model_state.error }}</p>
-          <EffortSlider v-if="model_efforts" :caption="t('强度')" :items="model_efforts" :model-value="model_edit.draft.effort" :label="t('{name} 的思考强度', { name: model_edit.name })" @update:model-value="model_edit.draft.effort = $event" />
-          <p v-else class="overview-muted">{{ model_state.effort_note }}</p>
-          <div v-if="model_state.service_tier_items?.length" class="overview-model-speed"><span>{{ t('速度') }}</span><SpeedTierSwitch class="overview-switch" :value="model_edit.draft.service_tier" :items="model_state.service_tier_items" :label="t('速度')" @change="model_edit.draft.service_tier = $event" /></div>
+        <form v-if="model_edit" class="overview-model-form" @submit.prevent="!model_readonly && save_model()">
+          <div class="overview-model-section">
+            <span class="overview-model-caption">{{ model_typed ? t("模型 ID") : t("模型") }}</span>
+            <UInput v-if="model_typed" v-model.trim="model_edit.draft.model" :disabled="Boolean(model_readonly)" :aria-label="t('{name} 使用的模型 ID', { name: model_edit.name })" class="w-full" />
+            <div v-else class="model-picker">
+              <USelectMenu value-key="value" :model-value="model_edit.draft.model || '__default__'" :items="model_state.items" :disabled="Boolean(model_readonly)" size="sm" :ui="{ base: 'model-select', content: 'model-select-menu' }" :aria-label="t('{name} 使用的模型', { name: model_edit.name })" class="w-full" @update:model-value="pick_model" />
+              <ModelRefresh :label="t('刷新列表')" :loading="model_state.refreshing" :disabled="Boolean(model_readonly)" @refresh="bridge.load_launch_models(model_edit.name, true, model_edit.draft)" />
+            </div>
+            <p class="overview-model-feedback" role="status" :title="model_feedback">{{ model_feedback }}</p>
+          </div>
+          <EffortSlider show-stops :caption="t('思考强度')" :items="model_efforts" :model-value="model_edit.draft.effort" :disabled="Boolean(model_effort_reason)" :reason="model_effort_reason" :label="t('{name} 的思考强度', { name: model_edit.name })" @update:model-value="model_edit.draft.effort = $event" />
+          <div v-if="model_state.service_tier_items?.length" class="overview-model-section"><span class="overview-model-caption">{{ t('速度') }}</span><SpeedTierSwitch class="overview-switch" :locked="Boolean(model_readonly)" :value="model_edit.draft.service_tier" :items="model_state.service_tier_items" :label="t('速度')" @change="model_edit.draft.service_tier = $event" /></div>
           <div class="overview-model-actions">
             <UButton :label="t('取消')" color="neutral" variant="ghost" @click="model_edit = null" />
-            <UButton type="submit" :label="t('保存')" class="channel-primary-button" />
+            <UButton type="submit" :label="t('保存')" :disabled="Boolean(model_readonly)" class="channel-primary-button" />
           </div>
         </form>
       </template>
@@ -1164,12 +1164,13 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .overview-model > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .overview-model > button { flex: none; padding: 2px; color: var(--ui-text-muted); }
 .overview-model > button :deep(svg), .overview-model > button :deep(.iconify) { width: 12px; height: 12px; }
-.overview-model-form { display: flex; flex-direction: column; gap: 12px; }
-/* minmax(0, 1fr): a long saved model name is cut inside the select instead of widening the dialog past the screen. */
-.overview-model-form label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; color: var(--ui-text-muted); font-size: 12px; }
-.overview-model-form p { margin: 0; font-size: 12px; }
-.overview-model-speed { display: grid; gap: 6px; color: var(--ui-text-muted); font-size: 12px; }
-.overview-model-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.overview-model-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.overview-model-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; }
+.overview-model-caption { color: var(--ui-text-muted); font-size: 13px; font-weight: 600; line-height: 18px; }
+.overview-model-section .model-picker { gap: 8px; }
+.overview-model-section :deep(.model-refresh) { height: 28px; }
+.overview-model-feedback { margin: 0; overflow: hidden; color: var(--ui-text-muted); font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.overview-model-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 10px; border-top: 1px solid var(--ui-border); }
 .overview-muted { color: var(--ui-text-muted); }
 .overview-switch { width: max-content; max-width: 100%; }
 .overview-switch button { padding: 0 10px; white-space: nowrap; }

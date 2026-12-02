@@ -6,11 +6,13 @@ Save a reliable division of work as a workflow and reuse it in any room. You can
 
 ### 1. Install bundled workflows
 
-The CoDiscuss package includes three workflows. They are not installed by default:
+The CoDiscuss package includes five workflows. They are not installed by default:
 
 - **“小说连载”** (serial fiction, `story-serial`): a screenwriter, writer, two critics, and a recorder work through each episode in sequence. A reader can review the draft when needed. Includes templates and check scripts that require Python and PyYAML.
 - **“决策会审”** (decision council, `decision-council`): a devil’s advocate, outsider, alternative thinker, and implementer respond independently, then debate disagreements. The host synthesizes a recommendation.
 - **“经典跑团（龙与地下城式）”** (classic tabletop role-playing, `trpg-classic`): a dungeon master and three AI players, with rules reference, an original adventure, and dice scripts that require Python.
+- **“指挥部任务派发”** (task dispatch, `task-dispatch`): the host assigns parallel work, tracks progress in a task ledger, and verifies each deliverable.
+- **“多模型分岗开发”** (multi-model development, `tri-model-dev`): roles cover design options, copy, frontend and backend implementation, and code review.
 
 To install workflows for the first time or add them later:
 

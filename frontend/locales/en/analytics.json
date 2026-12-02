@@ -23,6 +23,7 @@
   "输出截断": "Output truncated",
   "压缩失败": "Compaction failed",
   "策略拦截": "Policy blocked",
+  "地区受限": "Region unsupported",
   "读取统计失败": "Failed to load analytics",
   "其中：返工": "Of which: rework",
   "统计": "Analytics",

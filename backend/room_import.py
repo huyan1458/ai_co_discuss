@@ -83,15 +83,17 @@ def room_statements(tables, room, maps, control_hash):
 
 
 def member_statements(tables, room_id, maps):
-    """Members arrive away with unusable credential hashes; removed members, and web members of older backups, arrive removed."""
+    """Restore historical seats but retire web and external members whose grants are not imported."""
     statements = []
     for member in tables.get("room_members", []):
+        access = member.get("access") or "manual"
+        status = "removed" if member.get("status") == "removed" or access in ("online", "external") else "away"
         statements.append(("""INSERT INTO room_members (id,room_id,name,adapter,role,status,token_hash,read_until,created_at,access,session_mode)
             VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (maps["room_members"][member["id"]], room_id, member["name"], member.get("adapter", ""),
                                                 member.get("role", "member"),
-                                                "removed" if member.get("status") == "removed" or member.get("access") == "online" else "away",
+                                                status,
                                                 uuid.uuid4().hex * 2, remap_until(member.get("read_until"), maps["messages"]),
-                                                member["created_at"], "manual" if member.get("access") == "online" else member.get("access") or "manual",
+                                                member["created_at"], "manual" if access == "online" else access,
                                                 member.get("session_mode") or "new")))
     # The owner's display labels and descriptions, by member name; older backups have neither.
     statements += [("INSERT INTO member_labels (room_id,name,label,updated_at) VALUES (?,?,?,?)",
@@ -150,6 +152,9 @@ def record_statements(tables, room_id, maps):
     messages, members, requests = maps["messages"], maps["room_members"], maps["member_requests"]
     statements = [("INSERT INTO message_summaries (message_id,text,author) VALUES (?,?,?)",
                    (messages[row["message_id"]], remap_text(row["text"], messages), row["author"])) for row in tables.get("message_summaries", [])]
+    statements += [("INSERT INTO message_dispatch_reasons (message_id,reason) VALUES (?,?)",
+                    (messages[row["message_id"]], remap_text(row["reason"], messages)))
+                   for row in tables.get("message_dispatch_reasons", []) if row["message_id"] in messages]
     statements += [("INSERT INTO message_timings (message_id,elapsed_seconds) VALUES (?,?)", (messages[row["message_id"]], row["elapsed_seconds"]))
                    for row in tables.get("message_timings", [])]
     statements += [("""INSERT INTO attachments (id,room_id,message_id,position,file_name,content_type,size,sha256,actor,submission_id,created_at,cleared_at,storage)

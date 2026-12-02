@@ -5,7 +5,7 @@ side question: it takes no place in the speaking order and goes to each named me
 request and nothing queued for it earlier. A named member still busy keeps its share here, so a message naming a free and a
 busy member goes to the free one at once and to the busy one once it is free (the share of the posted message: its
 `message_id`, `to` the members still waited for). A `/goal` or `/discuss` start counts as a message to the host. Any other
-message (unnamed, everyone, everyone in turn) waits for the whole room: no open request, turn waiting or running discussion. Each release of a new message goes through the normal
+message waits for the whole room, except that unnamed messages can join a batch being handed back to the host. Each release of a new message goes through the normal
 message path with its own submission_id, so a repeated drain finds the posted message and only moves on. A failed post
 keeps the row with its reason and holds the queue; the owner's stop pauses it. The owner may send one at once, edit,
 delete, reorder or resume the queue.
@@ -27,22 +27,54 @@ QUEUED_FIELDS = ("author", "text", "reply_to", "kind", "submitted_by", "to", "se
 QUEUE_ACTIONS = ("send", "edit", "delete", "reorder", "resume")
 QUEUE_ERRORS = (ValueError, TypeError, LookupError, PermissionError, FileExistsError)
 
+# The request is aliased r. A background execution still occupies its own member.
+DETACHED_SQL = "EXISTS(SELECT 1 FROM detached_executions d WHERE d.execution_id=r.execution_id)"
+DISPATCHED_BACKGROUND_SQL = "(r.purpose='ask' AND r.created_by='host' AND r.batch_id=0)"
+SUPPLEMENT_EXECUTION_SQL = f"""(EXISTS(SELECT 1 FROM detached_executions d WHERE d.execution_id=e.id) OR (
+    EXISTS(SELECT 1 FROM member_requests r WHERE r.execution_id=e.id AND {DISPATCHED_BACKGROUND_SQL})
+    AND NOT EXISTS(SELECT 1 FROM member_requests r WHERE r.execution_id=e.id AND NOT {DISPATCHED_BACKGROUND_SQL})))"""
+BACKGROUND_SQL = f"""({DETACHED_SQL} OR (r.purpose='ask' AND r.created_by='host'
+    AND (r.batch_id=0 OR EXISTS(SELECT 1 FROM member_requests k WHERE k.message_id=r.message_id AND k.purpose='keep_working'))))"""
 
-def room_busy(connection, room_id):
+
+def background_requests(connection, room_id, execution_id):
+    """All requests in a supplement-only execution, excluding mixed foreground work."""
+    return connection.execute(f"""SELECT r.* FROM member_executions e JOIN member_requests r ON r.execution_id=e.id
+        WHERE e.room_id=? AND e.id=? AND {SUPPLEMENT_EXECUTION_SQL} ORDER BY r.id""",
+        (room_id, execution_id)).fetchall()
+
+
+def room_busy(connection, room_id, *, unnamed=False):
     """Work is still pending, or MOSS is waiting on an open blocking question.
 
     Work the host left running in the background (sent without a handoff, or kept working beside it, as in
-    free_room.BACKGROUND_SQL) does not hold the owner's messages: the room goes on without waiting for it."""
-    return connection.execute("""SELECT 1 FROM member_requests r WHERE r.room_id=? AND r.status IN ('pending','delivering')
-          AND NOT (r.purpose='ask' AND r.created_by='host' AND (r.batch_id=0 OR EXISTS(
-            SELECT 1 FROM member_requests k WHERE k.message_id=r.message_id AND k.purpose='keep_working')))
-        UNION ALL SELECT 1 FROM free_queue_waiting WHERE room_id=?
-        UNION ALL SELECT 1 FROM discussion_sessions WHERE room_id=? AND status='active'
+    free_room.BACKGROUND_SQL) does not hold the owner's messages. An unnamed message may join a pending host
+    hand-back, including a notice that returns a retried batch, before the host claims its next execution."""
+    hold = connection.execute("""SELECT 1 FROM discussion_sessions WHERE room_id=? AND status='active'
         UNION ALL SELECT 1 FROM room_questions q JOIN room_directory d ON d.room_id=q.room_id
           WHERE q.room_id=? AND d.system_kind='steward' AND q.blocking=1
           AND q.status IN ('waiting_user','waiting_recommendation','delegated')
           AND (q.expires_at=0 OR q.expires_at>?) LIMIT 1""",
-                              (room_id, room_id, room_id, room_id, int(time.time()))).fetchone() is not None
+                              (room_id, room_id, int(time.time()))).fetchone()
+    if hold:
+        return True
+    if unnamed and pending_host_handoff(connection, room_id):
+        return False
+    return connection.execute(f"""SELECT 1 FROM member_requests r WHERE r.room_id=? AND r.status IN ('pending','delivering')
+          AND NOT {BACKGROUND_SQL}
+        UNION ALL SELECT 1 FROM free_queue_waiting WHERE room_id=? LIMIT 1""", (room_id, room_id)).fetchone() is not None
+
+
+def pending_host_handoff(connection, room_id):
+    """The current host has an unclaimed hand-back or a batch return notice riding on a pending request."""
+    return connection.execute("""SELECT 1 FROM room_members m JOIN member_requests r ON r.member_id=m.id
+        WHERE m.room_id=? AND m.role='host' AND m.status='active' AND r.status='pending'
+        AND (r.purpose='handoff' OR EXISTS (
+            SELECT 1 FROM free_host_wakes w WHERE w.room_id=m.room_id AND w.message_id>=r.message_id
+            AND (w.key GLOB 'handoff:*' OR w.key GLOB 'retried:*' OR w.key GLOB 'sequence:*' OR w.key GLOB 'group:*')
+            AND (w.message_id=r.message_id OR (w.message_id>m.read_until AND NOT EXISTS (
+                SELECT 1 FROM member_requests own WHERE own.room_id=w.room_id AND own.message_id=w.message_id)))))
+        LIMIT 1""", (room_id,)).fetchone() is not None
 
 
 def queue_view(connection, room_id):
@@ -58,8 +90,10 @@ def queue_view(connection, room_id):
             "SELECT id,file_name,content_type,size,storage,cleared_at FROM attachments WHERE room_id=? AND id IN (SELECT value FROM json_each(?))",
             (room_id, json.dumps(attachment_ids)))} if attachment_ids else {}
         files = [by_id[identifier] for identifier in attachment_ids if identifier in by_id]
-        item = {"id": row["id"], "text": payload.get("text", ""), "attachments": files, "failure": row["failure"],
+        item = {"id": row["id"], "submission_id": payload.get("submission_id"), "text": payload.get("text", ""), "attachments": files, "failure": row["failure"],
                 "texts": load_texts(connection, "queued_message", row["id"]), "created_at": row["created_at"]}
+        if payload.get("attachment_start"):
+            item["attachment_start"] = payload["attachment_start"]
         if relay := payload.get("relay"):
             source = relay["room_id"]
             details = connection.execute("""SELECT (SELECT title FROM rooms WHERE id=?) AS relay_title,
@@ -102,7 +136,7 @@ def send_mode(connection, room_id, payload):
 
 
 def named_members(connection, room_id, payload):
-    """The present members a side question names, as {name: id}; None for a message the whole room waits for.
+    """The present members a side question names, as {name: id}, or None when it has no individual recipients.
 
     A relay without its own names names the current active host, so it waits for that host alone; so does an owner's
     `/goal` or `/discuss` start, which wakes only the host (user 2026-11-28, #16666)."""
@@ -170,7 +204,7 @@ def queue_split(connection, room_id, payload):
         return None
     named = named_members(connection, room_id, payload)
     if named is None:
-        waits = room_busy(connection, room_id) or connection.execute(
+        waits = room_busy(connection, room_id, unnamed=payload.get("to") is None) or connection.execute(
             "SELECT 1 FROM queued_messages WHERE room_id=? LIMIT 1", (room_id,)).fetchone() is not None
         return "all" if waits else None
     waiting = waiting_names(connection, room_id, named)
@@ -280,12 +314,12 @@ def next_queued(connection, room_id):
     """The first queued row, in queue order, that may go now, and to whom.
 
     A side question goes to its named members that are free (no open request, nothing queued for them earlier); any
-    other message goes only in an idle room.
+    unnamed messages may join a host hand-back and group messages wait for an idle room.
 
     Returns:
         (row, names): the members to release it to, None for the whole message; (None, None) when nothing may go.
     """
-    idle = not room_busy(connection, room_id)
+    busy_by_recipient = {}
     for row in connection.execute("SELECT * FROM queued_messages WHERE room_id=? ORDER BY position,id", (room_id,)).fetchall():
         payload = json.loads(row["payload"])
         named = named_members(connection, room_id, payload)
@@ -293,8 +327,12 @@ def next_queued(connection, room_id):
             if payload.get("message_id"):
                 # Its members have all left: drop the share.
                 return row, []
-            if idle and not addressed(payload):
-                return row, None
+            if not addressed(payload):
+                unnamed = payload.get("to") is None
+                if unnamed not in busy_by_recipient:
+                    busy_by_recipient[unnamed] = room_busy(connection, room_id, unnamed=unnamed)
+                if not busy_by_recipient[unnamed]:
+                    return row, None
             if addressed(payload) and not row["failure"]:
                 # Its members have all left: it stays, marked, for the owner to edit or delete, without holding the rest.
                 failure = Text("点名的成员已不在房间")

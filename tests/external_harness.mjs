@@ -23,9 +23,9 @@ const REQUEST_TIMEOUT_MS = 15000;
 const RELAY_ROUTE = /^\/api\/machines\/([A-Za-z0-9_-]+)\/([a-z-]+)$/;
 
 /** A fresh temporary service directory removed after the test; `local-settings.json` is written when a port is known. */
-export function temp_home(t, label) {
+export function temp_home(t, label, { cleanup = true } = {}) {
   const home = mkdtempSync(join(tmpdir(), `codiscuss-ext-${label}-`));
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10 }));
+  if (cleanup) t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10 }));
   return home;
 }
 
@@ -39,7 +39,7 @@ export function python_command() {
  * that service directory at it so runner code (relay, gateway) reaches this site; `local_launch` lets its own pages run
  * local commands, as `codiscuss local` does. Resolves to `{ port, url, logs }`.
  */
-export async function start_python_site(t, home, extra_env = {}, { port: requested_port = 0, local_launch = false } = {}) {
+export async function start_python_site(t, home, extra_env = {}, { port: requested_port = 0, local_launch = false, cleanup_home = false } = {}) {
   const database = join(home, 'site.sqlite3');
   const script = "import sys; from backend.server import DiscussionServer,init_database; init_database(sys.argv[1],seed=False); "
     + "server=DiscussionServer(('127.0.0.1',int(sys.argv[2])),sys.argv[1],local_launch=sys.argv[3]=='1'); print(server.server_port,flush=True); server.serve_forever()";
@@ -48,7 +48,11 @@ export async function start_python_site(t, home, extra_env = {}, { port: request
   const logs = [];
   child.stderr.on('data', chunk => logs.push(String(chunk)));
   const closed = new Promise(done => child.once('close', done));
-  t.after(async () => { child.kill(); await closed; });
+  t.after(async () => {
+    child.kill();
+    await closed;
+    if (cleanup_home) rmSync(home, { recursive: true, force: true, maxRetries: 10 });
+  });
   const port = await new Promise((done, fail) => {
     const timer = setTimeout(() => fail(new Error(`Python site did not start:\n${logs.join('')}`)), PYTHON_START_MS);
     child.stdout.once('data', chunk => { clearTimeout(timer); done(Number(String(chunk).trim())); });

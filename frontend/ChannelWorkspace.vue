@@ -837,7 +837,7 @@ function resize_nav_by_key(event) {
           <p v-else class="channel-files-unset" role="status">{{ t("当前未设置项目目录") }}</p>
         </div>
         <div v-if="view.tab === 'private' && !share" v-keep-reading class="content-page private-page">
-          <PrivateChat :key="room.id" />
+          <PrivateChat :key="room.id" @click="open_message_ref($event, open_detail)" />
         </div>
         </div>
       </div>

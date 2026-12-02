@@ -26,7 +26,7 @@ export function read_media_settings(bridge, scope, mode) {
   return pending;
 }
 
-function write_media_settings(bridge, scope, mode, input) {
+export function write_media_settings(bridge, scope, mode, input) {
   const key = media_key(scope, mode);
   media_settings_versions.set(key, (media_settings_versions.get(key) || 0) + 1);
   const pending = (media_settings_writes.get(key) || Promise.resolve()).catch(() => {}).then(async () => {
@@ -50,35 +50,37 @@ import { use_model_search } from "./ModelEffortPicker.vue";
 import { computed, inject, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { create_latest_guard } from "./latest-guard.js";
 import RosterAdd from "./RosterAdd.vue";
+import ModelSettings from "./ModelSettings.vue";
 import SettingToggleRow from "./SettingToggleRow.vue";
 import { t } from "./i18n.js";
 
-const props = defineProps({ enabled: Boolean, mode: { type: String, default: "api" }, disabled: Boolean, compact: Boolean, video: Boolean });
+const props = defineProps({ enabled: Boolean, mode: { type: String, default: "api" }, disabled: Boolean, compact: Boolean, video: Boolean, modelService: Boolean });
 const emit = defineEmits(["update:enabled", "update:mode"]);
 const { bridge, view } = inject("discussion");
-const LABEL = props.video ? "OpenAI Videos" : "OpenAI Images";
-const service_mode = props.video ? "video" : "image";
+const model_open = ref(false);
+const LABEL = props.modelService ? "Tripo" : props.video ? "OpenAI Videos" : "OpenAI Images";
+const service_mode = props.modelService ? "model" : props.video ? "video" : "image";
 const VIDEO_SIZES = ["720x1280", "1280x720", "1024x1792", "1792x1024"];
 const VIDEO_LIMITS = { max_seconds: 12, allowed_sizes: VIDEO_SIZES };
 const IMAGE_LIMITS = { max_n: 10, max_quality: "max", max_pixels: 8294400 };
 const QUALITIES = ["low", "medium", "high", "xhigh", "max"];
 const mode_labels = computed(() => ({ api: t("API 生图"), codex: t("Codex 订阅生图"), both: t("两者都开") }));
 const subscription_only = computed(() => !props.video && props.mode === "codex");
-const service_label = computed(() => props.video ? t("视频生成") : t("生图"));
-const action_label = computed(() => props.video ? t("设置视频服务") : t("设置生图服务"));
+const service_label = computed(() => props.modelService ? t("生成模型") : props.video ? t("视频生成") : t("生图"));
+const action_label = computed(() => props.modelService ? t("设置 Tripo") : props.video ? t("设置视频服务") : t("设置生图服务"));
 const scope = computed(() => view?.value?.file_cache_scope || "");
 const empty_settings = () => ({ base_url: "", model: "", api_key_ref: "", configured: false, catalog: [], limits: props.video ? VIDEO_LIMITS : IMAGE_LIMITS });
 const settings = reactive({ ...empty_settings(), ...cached_media_settings(scope.value, service_mode) });
 let confirmed = cached_media_settings(scope.value, service_mode) ? snapshot() : null;
 const unavailable = ref("");
 const add_row = ref(null);
-const add_items = computed(() => [{ value: "openai", name: LABEL, initials: "OI", icon: "/icons/openai.svg", style: "codex",
+const add_items = computed(() => [{ value: service_mode, name: LABEL, initials: props.modelService ? "T" : "OI", icon: props.modelService ? undefined : "/icons/openai.svg", style: "codex",
   disabled: props.disabled || (props.video && Boolean(unavailable.value)), selected: props.enabled,
   title: unavailable.value ? t("需连接本机服务：{value1}", { value1: unavailable.value }) : props.enabled ? t("已添加") : LABEL,
-  aria_label: props.video ? t("添加视频服务") : t("添加生图服务 {value1}", { value1: LABEL }) }]);
+  aria_label: props.modelService ? t("添加 Tripo") : props.video ? t("添加视频服务") : t("添加生图服务 {value1}", { value1: LABEL }) }]);
 const models = computed(() => bridge.sort_model_items(settings.catalog.map(value => ({ value, label: value }))));
 const { items: model_items, on_input: search_models, on_open: reset_model_search } = use_model_search(() => models.value);
-const status = computed(() => subscription_only.value ? { tone: "ready", text: mode_labels.value.codex }
+const status = computed(() => props.modelService ? (cached_media_settings(scope.value, "model")?.configured ? { tone: "ready", text: t("已配置") } : { tone: "warn", text: t("未配置") }) : subscription_only.value ? { tone: "ready", text: mode_labels.value.codex }
   : !settings.model ? { tone: "warn", text: t("未选模型") } : !settings.api_key_ref ? { tone: "warn", text: t("缺少密钥") } : { tone: "ready", text: t("已配置") });
 const resolution_options = computed(() => [...new Set([...VIDEO_SIZES, ...(settings.limits.allowed_sizes || [])])]);
 const SAVED_MARK = "••••••••••••";
@@ -137,6 +139,7 @@ async function save() {
   }
 }
 function open_settings() {
+  if (props.modelService) { model_open.value = true; return; }
   opened_with = snapshot();
   opened_mode = props.mode;
   address.value = settings.base_url;
@@ -232,7 +235,7 @@ function toggle(enabled) {
   if (enabled && status.value.tone !== "ready") open_settings();
   if (!enabled) close_settings();
 }
-const active_label = computed(() => props.video ? LABEL : mode_labels.value[props.mode] || mode_labels.value.api);
+const active_label = computed(() => props.modelService || props.video ? LABEL : mode_labels.value[props.mode] || mode_labels.value.api);
 const card_detail = computed(() => {
   if (subscription_only.value) return t("由房间内的 Codex 成员使用订阅代画");
   const model_text = settings.model || t("未选择");
@@ -241,7 +244,7 @@ const card_detail = computed(() => {
     : t("最多 {count} 张 · 最高画质 {quality}", { count: settings.limits.max_n ?? 10, quality: settings.limits.max_quality ?? "max" });
   return `${model_text} · ${cap_text}`;
 });
-const summary = computed(() => !props.enabled
+const summary = computed(() => props.modelService ? (props.enabled ? `Tripo · ${status.value.text}` : t("未添加 Tripo")) : !props.enabled
   ? (props.video && unavailable.value ? t("未开启 · 需连接本机服务") : t("未开启 · 可用 {value1}", { value1: props.video ? LABEL : t("API 与 Codex 订阅生图") }))
   : subscription_only.value ? active_label.value : `${active_label.value} · ${status.value.tone === "ready" ? settings.model : status.value.text}`);
 function remove() {
@@ -253,34 +256,35 @@ function remove() {
 
 <template>
   <div class="image-service" :class="{ 'is-compact': compact }">
+    <ModelSettings v-if="modelService" v-model:open="model_open" />
     <!-- Room overview row: shared switch + one-line summary; editor opens cleanly underneath. -->
     <SettingToggleRow v-if="compact" :enabled="enabled" :editing="editing" :summary="summary" :tone="status.tone" :disabled="disabled || (video && Boolean(unavailable) && !enabled)"
-      :label="video ? t('本房间开启视频生成') : t('本房间开启生图')" :title="unavailable ? t('需连接本机服务：{value1}', { value1: unavailable }) : undefined" :settings-label="action_label"
+      :label="modelService ? t('生成模型') : video ? t('本房间开启视频生成') : t('本房间开启生图')" :title="unavailable ? t('需连接本机服务：{value1}', { value1: unavailable }) : undefined" :settings-label="action_label"
       @update:enabled="toggle" @update:editing="$event ? open_settings() : close_settings()" />
     <div v-else>
-      <p class="image-title">{{ service_label }}<UBadge size="xs" variant="soft" class="image-badge">{{ video ? t('视频模型') : t('图片模型') }}</UBadge><small>{{ t('可选') }}</small></p>
-      <p class="image-description">{{ video ? t('通过兼容 OpenAI /v1/videos 的接口生成视频。') : t('允许房间使用 API 或 Codex 订阅生图。') }}</p>
+      <p class="image-title">{{ service_label }}<UBadge size="xs" variant="soft" class="image-badge">{{ modelService ? 'Tripo' : video ? t('视频模型') : t('图片模型') }}</UBadge><small>{{ t('可选') }}</small></p>
+      <p class="image-description">{{ modelService ? t('使用 Tripo 根据描述或参考图生成三维模型。') : video ? t('通过兼容 OpenAI /v1/videos 的接口生成视频。') : t('允许房间使用 API 或 Codex 订阅生图。') }}</p>
     </div>
 
-    <RosterAdd v-if="!compact" ref="add_row" :label="video ? t('添加视频服务') : t('添加生图服务')" :items="add_items" @add="add" />
+    <RosterAdd v-if="!compact" ref="add_row" :label="modelService ? t('添加 Tripo') : video ? t('添加视频服务') : t('添加生图服务')" :items="add_items" @add="add" />
 
-    <p v-if="!enabled && !compact" class="image-empty">{{ video ? t('未开启视频生成。') : t('未添加。房间里的成员不能画图。') }}</p>
+    <p v-if="!enabled && !compact" class="image-empty">{{ modelService ? t('未添加 Tripo') : video ? t('未开启视频生成。') : t('未添加。房间里的成员不能画图。') }}</p>
 
     <!-- Create Room summary card when enabled & folded -->
     <div v-else-if="enabled && !compact && !editing" class="service-summary-slot">
       <div class="service-summary-card">
         <button type="button" class="service-summary-main" :aria-label="action_label" :title="t('点击设置')" :disabled="disabled" @click="open_settings">
-          <UAvatar src="/icons/openai.svg" text="OI" :alt="LABEL" size="sm" class="channel-avatar service-avatar codex" />
+          <UAvatar :src="modelService ? undefined : '/icons/openai.svg'" :text="modelService ? 'T' : 'OI'" :alt="LABEL" size="sm" class="channel-avatar service-avatar codex" />
           <span class="service-summary-copy">
             <span class="service-summary-top">
               <strong>{{ active_label }}</strong>
               <span class="service-status-pill" :class="`is-${status.tone}`"><i aria-hidden="true" />{{ status.text }}</span>
             </span>
-            <small :title="card_detail">{{ card_detail }}</small>
+            <small v-if="!modelService" :title="card_detail">{{ card_detail }}</small>
           </span>
-          <span class="service-edit-chip"><UIcon name="i-lucide-settings-2" aria-hidden="true" />{{ t('设置') }}</span>
+          <span class="service-edit-chip" :class="{ 'model-edit-chip': modelService }"><UIcon name="i-lucide-settings-2" aria-hidden="true" /><span>{{ t('设置') }}</span></span>
         </button>
-        <button v-if="!disabled" type="button" class="service-remove-btn" :aria-label="video ? t('移出视频服务') : t('移出生图服务 {value1}', { value1: LABEL })" :title="t('移出')" @click="remove">
+        <button v-if="!disabled" type="button" class="service-remove-btn" :aria-label="modelService ? t('移出 Tripo') : video ? t('移出视频服务') : t('移出生图服务 {value1}', { value1: LABEL })" :title="t('移出')" @click="remove">
           <UIcon name="i-lucide-x" aria-hidden="true" />
         </button>
       </div>
@@ -907,8 +911,12 @@ function remove() {
   .service-summary-main {
     padding-right: 36px;
   }
-  .service-edit-chip {
+  .service-edit-chip,
+  .model-edit-chip > span:last-child {
     display: none;
+  }
+  .service-edit-chip.model-edit-chip {
+    display: inline-flex;
   }
 }
 </style>

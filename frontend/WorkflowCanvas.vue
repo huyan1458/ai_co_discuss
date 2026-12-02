@@ -609,11 +609,21 @@ function place_again(card) {
   add_node(to_node({ id: next_id("card_"), type: "card", card }));
 }
 
-/** Open the workflow in view: when the pane is ready and again once Vue Flow has measured its nodes (either may come first). */
-let fitted = false;
+/**
+ * Open the workflow in view once the pane is ready and Vue Flow has measured its nodes (either may come first). Until
+ * then the cards stay hidden (#22213): drawn at the default view and then moved, they visibly jumped on every open.
+ */
+let fitted = false, measured = false;
+const view_placed = ref(false);
+const PLACE_FALLBACK_MS = 400;
+const place_fallback = setTimeout(() => { view_placed.value = true; }, PLACE_FALLBACK_MS);
+function nodes_measured() {
+  measured = true;
+  fit_once();
+}
 function fit_once() {
   // Vue Flow reports every node added later too; only the first measurement places the view.
-  if (fitted || !instance.value || !nodes.value.length) return;
+  if (fitted || !measured || !instance.value || !nodes.value.length) return;
   fitted = true;
   open_view();
 }
@@ -622,11 +632,12 @@ function fit_once() {
 function open_view() {
   const pane = canvas_element.value?.getBoundingClientRect();
   if (!pane?.width || !pane.height) return;
+  const placed = () => { view_placed.value = true; view_settled(); };
   const left = Math.min(...nodes.value.map((node) => node.position.x)), right = Math.max(...nodes.value.map((node) => node.position.x + node_size(node).width));
   const top = Math.min(...nodes.value.map((node) => node.position.y)), bottom = Math.max(...nodes.value.map((node) => node.position.y + node_size(node).height));
   const whole = Math.min(pane.width / ((right - left) * (1 + 2 * FIT.padding)), pane.height / ((bottom - top) * (1 + 2 * FIT.padding)));
-  if (whole >= READABLE_ZOOM) { instance.value.fitView(FIT).then(view_settled); return; }
-  instance.value.setViewport({ x: OPEN_PADDING - left * READABLE_ZOOM, y: pane.height / 2 - (top + bottom) / 2 * READABLE_ZOOM, zoom: READABLE_ZOOM }).then(view_settled);
+  if (whole >= READABLE_ZOOM) { instance.value.fitView(FIT).then(placed); return; }
+  instance.value.setViewport({ x: OPEN_PADDING - left * READABLE_ZOOM, y: pane.height / 2 - (top + bottom) / 2 * READABLE_ZOOM, zoom: READABLE_ZOOM }).then(placed);
 }
 
 /** How far fitting may zoom out. */
@@ -965,6 +976,7 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(pinch_frame);
   cancelAnimationFrame(card_pan_frame);
   cancel_view_settle();
+  clearTimeout(place_fallback);
 });
 
 // ── Undo and redo: snapshots of the canvas and its cards; a drag counts once it ends. ──
@@ -1035,10 +1047,10 @@ function drag_stop() { dragging = false; view_settled(); stored.value = live.val
 </script>
 
 <template>
-  <div ref="canvas_element" class="workflow-canvas" :class="{ 'is-layered': layered, 'is-compact': props.compact, 'is-phone': foldable }" @dblclick="pane_double_click" @pointerdown.capture="middle_press" @pointerdown="edge_press">
+  <div ref="canvas_element" class="workflow-canvas" :class="{ 'is-layered': layered, 'is-compact': props.compact, 'is-phone': foldable, 'is-placing': !view_placed }" @dblclick="pane_double_click" @pointerdown.capture="middle_press" @pointerdown="edge_press">
     <VueFlow v-model:nodes="nodes" v-model:edges="edges" :min-zoom="ZOOM.min" :max-zoom="ZOOM.max" :delete-key-code="readonly ? null : ['Delete', 'Backspace']" :nodes-draggable="!readonly" :nodes-connectable="!readonly" :zoom-on-double-click="false"
       :is-valid-connection="valid_connection" elevate-nodes-on-select @connect="connect" @connect-start="connect_start" @connect-end="connect_end"
-      @node-drag-start="drag_start" @node-drag-stop="drag_stop" @pane-ready="ready" @nodes-initialized="fit_once" @move-start="view_moved" @move="view_moving" @move-end="view_settled" @node-double-click="node_double_click">
+      @node-drag-start="drag_start" @node-drag-stop="drag_stop" @pane-ready="ready" @nodes-initialized="nodes_measured" @move-start="view_moved" @move="view_moving" @move-end="view_settled" @node-double-click="node_double_click">
       <template #node-start>
         <UTooltip :text="t('从右侧圆点拖线连到成员，示意谁先接手；拖到空白处可直接添加')">
           <div class="workflow-pill is-start">
@@ -1267,6 +1279,8 @@ function drag_stop() { dragging = false; view_settled(); stored.value = live.val
 
 <style scoped>
 .workflow-canvas { position: relative; width: 100%; height: 100%; min-height: 0; overflow: hidden; background: color-mix(in srgb, var(--ui-bg-elevated) 30%, var(--ui-bg)); }
+/* Cards appear once the opening view is placed, not at the default view first (#22213). */
+.workflow-canvas.is-placing :deep(.vue-flow__viewport) { visibility: hidden; }
 .workflow-icon { flex-shrink: 0; width: 14px; height: 14px; }
 /* The groups stand apart in a row, and wrap when the canvas is too narrow for them. */
 .workflow-canvas-tools { display: flex; flex-wrap: wrap; gap: 8px; max-width: calc(100% - 30px); }

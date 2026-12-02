@@ -147,9 +147,28 @@ export function sweep_adapters(service_home, user_home) {
 export async function deliver_task(config, binding, task, spawn_process = spawn, user_home = homedir()) {
   const adapter = adapter_of(config.adapter);
   if (!adapter) throw new Error('不支持的软件适配器');
+  const spawn_child = task.child_environment ? with_child_environment(spawn_process, task.child_environment) : spawn_process;
   // A private chat turn (`task.chat`) goes through the adapter's own `chat` when it has one, else as a usual delivery.
-  if (task.chat && adapter.chat) return adapter.chat(config, binding, task, spawn_process, user_home);
-  return adapter.deliver(config, binding, task, spawn_process, user_home);
+  if (task.chat && adapter.chat) return adapter.chat(config, binding, task, spawn_child, user_home);
+  return adapter.deliver(config, binding, task, spawn_child, user_home);
+}
+
+/**
+ * Apply task-scoped environment values at spawn time. Null removes an inherited name.
+ * Never attach the resolved values to the task or to adapter diagnostics.
+ */
+export function with_child_environment(spawn_process, resolve_environment) {
+  return (command, args, options = {}) => {
+    const env = { ...(options.env || process.env) };
+    for (const [name, value] of Object.entries(resolve_environment())) {
+      if (process.platform === 'win32') {
+        for (const key of Object.keys(env)) if (key.toUpperCase() === name.toUpperCase()) delete env[key];
+      }
+      if (value == null) delete env[name];
+      else env[name] = value;
+    }
+    return spawn_process(command, args, { ...options, env });
+  };
 }
 
 /** A delivery's later receipt (`status: 'sidecar_pending'`), or null while none has arrived. */
@@ -190,6 +209,8 @@ export function execution_details(adapter_id, text) {
     for (const { append, ...fields } of parts || []) {
       const id = fields.id ?? `entry-${entries.size}`;
       const entry = { ...entries.get(id), ...Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)), id };
+      if (event.observed_at && fields.state === 'running') entry.at ||= event.observed_at;
+      if (event.observed_at && ['done', 'failed'].includes(fields.state)) entry.ended_at ||= event.observed_at;
       if (append) entry.body = (entry.body || '') + append;
       entries.set(id, entry);
     }

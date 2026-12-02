@@ -46,17 +46,19 @@ from .admin import (AdminError, admin_status, change_password, list_sessions, lo
 from .remote_launch import (COMMAND_WAIT_MAX, claim_machine_commands, finish_machine_command, list_machines, machine_command_status,
                             machine_launch_action, machine_sync, pair_machine, remote_launch_status, submit_machine_command,
                             submit_remote_launch)
-from .free_room import (active_members, add_member, after_free_message, after_proactive, authorize_free_write, check_answer, execution_action, free_view,
+from .free_room import (active_members, add_member, after_free_message, after_proactive, authorize_free_write, batch_member_presence, check_answer, execution_action, free_view,
                         inbox, interrupt_for_message, interrupt_member, member_action, member_capability, member_values, migrate_free_tables, reserve_execution,
                         room_failure_wakes, room_quiet_checkins, save_room_access, view_execution, recent_executions, LAST_NOTE_SQL, MAX_MESSAGE_ID)
 from . import moss_channel_sends
-from .free_room import relay_provenance
+from .free_room import answered_chain, relay_provenance
 from .free_room import ROOM_FAILURE_RESET_SQL, ROOM_WAITING_SINCE_SQL, STEWARD_SESSION_TEMPLATE, convert_suggestion, message_suggestions, replace_steward_member, save_suggestions, sync_participants
 from .free_room import account_quotas, quota_plans, quota_usage, report_quota, save_quota_plan
-from .free_room import HOST_WITHDRAW_RESULT, OWNER_INTERRUPT_RESULT, OWNER_REWIND_RESULT, OWNER_STOP_RESULT, QUEUE_RESTART_RESULT, observed_host_versions
+from .free_room import HOST_WITHDRAW_RESULT, INTERJECTION_PARENT_SQL, OWNER_INTERRUPT_RESULT, OWNER_REWIND_RESULT, OWNER_STOP_RESULT, QUEUE_RESTART_RESULT, observed_host_versions
 from .free_room import adopt_recommendation, recommend_member, register_member, require_member
+from .chat_approvals import approval_action
 from .private_chat import chat_action, member_chat
 from .external_members import external_api, guard_route as guard_external_route, is_external_path, owner_api as external_owner_api, require_external
+from .external_members import checked_proposal, proposal_directory
 from .external_members import (GUEST_SERVICE_ACTIONS, add_guest_question_origin, guest_dispatch_held,
                                guest_display_names, guest_error, guest_guard,
                                guest_mode_active, guest_origin, guest_owner_api, guest_path, guest_projection)
@@ -66,14 +68,15 @@ from .free_room import (ADAPTER_VALUE, LAYOUT_AFTER_SQL, LAYOUT_AT_SQL, continue
 from .room_trace import message_trace
 from .free_room import review_capability, review_roster, checked_review_plan, save_review_plan, check_review_retry
 from .free_room import review_ready, advance_review, late_answer, execution_changes, execution_changes_batch, execution_diffs
+from .free_room import proposal_action, proposal_projection, proposal_row, save_execution_proposal
 from .free_room import checked_sequence, continue_sequence, sequence_view
 from .windows_thumbnail import encode_preview
 from . import cloud_drive, cloud_shares, moss_delegation, moss_results, moss_window_messages, questions
 from .room_search import run_search
 from .runner_room_revision import fingerprint as runner_room_fingerprint, install as install_runner_room_revision
-from .visual_fences import fold_message_visuals
+from .visual_fences import FENCE, QUOTE, fold_message_visuals
 from .identity import MAX_ROOM_AGENTS, PARTICIPANTS, default_label, default_label_text, is_ai, is_participant
-from .message_queue import drain as drain_queue, enqueue, enqueue_share, queue_action, queue_split, queue_view
+from .message_queue import SUPPLEMENT_EXECUTION_SQL, drain as drain_queue, enqueue, enqueue_share, queue_action, queue_split, queue_view
 from .room_import import import_room, imported_attachment
 from .object_storage import (DOWNLOAD_SECONDS, OBJECT_MAX_BYTES, ObjectMissing, StorageUnavailable, configured_storage,
                              object_storage_quota_mib, object_storage_retention_days, object_storage_threshold_mib,
@@ -154,7 +157,7 @@ LOCAL_LAUNCH_TIMEOUT = 60
 MEDIA_GENERATION_TIMEOUT = 960
 MEDIA_GENERATION_COMMANDS = ("image-generate", "video-generate")
 MEDIA_ROOM_COMMANDS = MEDIA_GENERATION_COMMANDS + ("media-job",)
-MEDIA_COMMANDS = MEDIA_ROOM_COMMANDS + ("video-settings", "video-check")
+MEDIA_COMMANDS = MEDIA_ROOM_COMMANDS + ("model-settings", "video-settings", "video-check")
 MEDIA_META_CHOICES = {
     "mode": {"image", "video"}, "action": {"generate", "edit"},
     "quality": {"auto", "low", "medium", "high", "xhigh", "max"},
@@ -314,7 +317,7 @@ ROOM_BACKUP_QUERIES = {
     "session_requests": "SELECT * FROM session_requests WHERE session_id IN (SELECT id FROM discussion_sessions WHERE room_id=?) ORDER BY id",
     "task_message_sources": "SELECT * FROM task_message_sources WHERE session_id IN (SELECT id FROM discussion_sessions WHERE room_id=?) ORDER BY message_id",
     **{table: f"SELECT * FROM {table} WHERE message_id IN (SELECT id FROM messages WHERE room_id=?) ORDER BY message_id"
-       for table in ("message_details", "message_summaries", "message_timings")},
+       for table in ("message_details", "message_summaries", "message_timings", "message_dispatch_reasons")},
 }
 ROOM_BACKUP_QUERIES["room_creations"] = "SELECT submission_id,room_id FROM room_creations WHERE room_id=?"
 # Shared membership plus free-room requests; credential hashes are never exported.
@@ -326,21 +329,22 @@ FREE_BACKUP_QUERIES = {
     "member_recommendations": "SELECT * FROM member_recommendations WHERE room_id=? ORDER BY message_id",
     "review_plans": "SELECT room_id,batch_id,chain_id,host_id,reviewer_id,reviewer_name,scope,implementers,status,review_batch_id FROM review_plans WHERE room_id=? ORDER BY batch_id",
     # Destroying a room removes its private chats, so the copy taken beforehand must carry them.
-    "private_chats": "SELECT id,room_id,member_id,text,reply,status,reason,created_at,updated_at FROM private_chats WHERE room_id=? ORDER BY id",
+    "private_chats": "SELECT id,room_id,member_id,kind,text,reply,status,reason,created_at,updated_at FROM private_chats WHERE room_id=? ORDER BY id",
 }
-MESSAGE_QUERY = """SELECT messages.*, COALESCE(details.kind,'opinion') AS kind,
+MESSAGE_QUERY = f"""SELECT messages.*, COALESCE(details.kind,'opinion') AS kind,
 COALESCE(details.submitted_by, CASE WHEN messages.source IN ('cli','api','url','user')
 THEN messages.author ELSE '用户' END) AS submitted_by,
 COALESCE(summaries.text,'') AS summary, COALESCE(summaries.author,'') AS summary_by, timing.elapsed_seconds,
 media.message_id AS no_wake_id, media.media_meta,
 answered.execution_id, answered.request_message_id, answered.layout_after, answered.layout_at, COALESCE(withdrawn.kind,'') AS withdrawn,
+EXISTS(SELECT 1 FROM member_executions e WHERE e.id=answered.execution_id AND {SUPPLEMENT_EXECUTION_SQL}) AS background_supplement,
 CASE WHEN messages.author='用户' THEN (
   SELECT CASE WHEN COUNT(parent_id)=COUNT(*) AND MIN(parent_id)=MAX(parent_id) THEN MIN(parent_id) END
   FROM (SELECT COALESCE(restart.parent_message_id, (SELECT MIN(original.message_id) FROM member_requests original
-      JOIN messages parent ON parent.id=original.message_id AND parent.author='用户'
+      JOIN messages parent ON parent.id=original.message_id AND {INTERJECTION_PARENT_SQL}
       WHERE original.room_id=messages.room_id AND (original.execution_id=i.execution_id OR original.id IN
         (SELECT request_id FROM retried_requests WHERE execution_id=i.execution_id))
-        AND original.message_id<messages.id AND c.steer=1 AND i.status!='failed')) AS parent_id
+        AND original.message_id<messages.id AND (c.steer=1 OR c.resume=1) AND i.status!='failed')) AS parent_id
     FROM member_requests target LEFT JOIN execution_interjections i ON i.room_id=messages.room_id
       AND i.submission_id='queue-' || messages.id || '-' || target.member_id
     LEFT JOIN execution_capabilities c ON c.execution_id=i.execution_id
@@ -395,18 +399,21 @@ LEFT JOIN (SELECT r.answer_id, MIN(r.execution_id) AS execution_id, MIN(r.messag
 INCLUDE_WITHDRAWN = "include"
 
 
-def room_backup(connection, room_id):
+def room_backup(connection, room_id, *, include_dispatch_reasons=False):
     """Read all records belonging to one room in a single database snapshot.
 
     Args:
         connection: A fresh SQLite connection, with no active transaction.
         room_id: The exact room to export, including archived rooms.
+        include_dispatch_reasons: Include the private table for management backups.
 
     Returns:
         A versioned backup containing original rows and their relationships.
     """
     connection.execute("BEGIN")
     queries = {**ROOM_BACKUP_QUERIES, **FREE_BACKUP_QUERIES}
+    if not include_dispatch_reasons:
+        del queries["message_dispatch_reasons"]
     tables = {table: [dict(row) for row in connection.execute(query, (room_id,))]
               for table, query in queries.items()}
     tables["stored_texts"] = [dict(row) for row in connection.execute(
@@ -557,6 +564,7 @@ def _hide_execution_after_boundary(execution, boundary):
     if hidden_answer:
         execution["answer_id"] = None
         execution["delivered_files"] = None
+        execution.pop("proposal", None)
         if result.startswith("message:"):
             execution["result"] = ""
     if hidden_request:
@@ -748,9 +756,9 @@ def migrate_dispatch_withdrawals(connection):
 def migrate_restarted_message_parents(connection):
     """Recover historical links only when a successful queue send logged a new message and its interruption."""
     if not connection.execute("""INSERT OR IGNORE INTO site_preferences(key,value)
-        VALUES('restarted_message_parents_v1','1')""").rowcount:
+        VALUES('restarted_message_parents_v2','1')""").rowcount:
         return
-    connection.execute("""WITH sends AS (
+    connection.execute(f"""WITH sends AS (
         SELECT room_id,id,at,
           at+COALESCE(CASE WHEN json_valid(data) THEN json_extract(data,'$.elapsed_ms') END,0)+1 AS ended
         FROM room_events WHERE kind='api.write' AND json_valid(data)
@@ -779,11 +787,13 @@ def migrate_restarted_message_parents(connection):
     JOIN member_requests target ON target.room_id=e.room_id AND target.message_id=m.id AND target.member_id=e.member_id
     JOIN retried_requests old ON old.execution_id=e.execution_id
     JOIN member_requests original ON original.id=old.request_id AND original.room_id=e.room_id
-    JOIN messages parent ON parent.id=original.message_id AND parent.author='用户' AND parent.id<m.id
+    JOIN messages parent ON parent.id=original.message_id AND {INTERJECTION_PARENT_SQL} AND parent.id<m.id
     WHERE EXISTS(SELECT 1 FROM room_events r WHERE r.room_id=e.room_id AND r.kind='request.created'
         AND r.id>p.id AND r.id<e.id AND json_valid(r.data)
         AND CASE WHEN json_valid(r.data) THEN json_extract(r.data,'$.request_id') END=target.id)
-    GROUP BY target.id HAVING COUNT(DISTINCT e.execution_id)=1""", (QUEUE_RESTART_RESULT,))
+    GROUP BY target.id HAVING COUNT(DISTINCT e.execution_id)=1
+    ON CONFLICT(request_id) DO UPDATE SET parent_message_id=excluded.parent_message_id
+    WHERE excluded.parent_message_id<restarted_message_parents.parent_message_id""", (QUEUE_RESTART_RESULT,))
 
 
 def migrate_guest_cancel_reasons(connection):
@@ -798,6 +808,26 @@ def migrate_guest_cancel_reasons(connection):
     connection.execute("INSERT INTO request_cancel_reasons SELECT * FROM previous_request_cancel_reasons")
     connection.execute("DROP TABLE previous_request_cancel_reasons")
     connection.execute(trigger)
+
+
+def migrate_external_reads(connection):
+    """Expand the legacy audit op constraint while retaining audit IDs and rows."""
+    begin_write(connection)
+    columns = tuple(row[1] for row in connection.execute("PRAGMA table_info(external_reads)"))
+    if "paths" in columns:
+        return
+    definition = re.search(r"CREATE TABLE IF NOT EXISTS external_reads \([\s\S]*?\n\);", SCHEMA)[0]
+    sequence = connection.execute("SELECT seq FROM sqlite_sequence WHERE name='external_reads'").fetchone()
+    connection.execute("ALTER TABLE external_reads RENAME TO external_reads_legacy")
+    connection.execute(definition)
+    fields = ",".join(columns)
+    connection.execute(f"INSERT INTO external_reads ({fields}) SELECT {fields} FROM external_reads_legacy")
+    if sequence:
+        connection.execute("""INSERT INTO sqlite_sequence(name,seq) SELECT 'external_reads',?
+            WHERE NOT EXISTS(SELECT 1 FROM sqlite_sequence WHERE name='external_reads')""", (sequence[0],))
+        connection.execute("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='external_reads'", (sequence[0],))
+    connection.execute("DROP TABLE external_reads_legacy")
+    connection.execute("CREATE INDEX external_reads_member ON external_reads(member_id,at)")
 
 
 def migrate_room_waits(connection, tables):
@@ -874,8 +904,12 @@ def init_database(database, seed=True):
                     if name not in columns:
                         connection.execute(f"ALTER TABLE cloud_files ADD COLUMN {name} {declaration}")
             migrate_room_waits(connection, tables)
+            if "private_chats" in tables and "kind" not in {row[1] for row in connection.execute("PRAGMA table_info(private_chats)")}:
+                connection.execute("ALTER TABLE private_chats ADD COLUMN kind TEXT NOT NULL DEFAULT 'message' CHECK(kind IN ('message','compact'))")
             moss_results.migrate_delegations(connection)
+            # Replaying the schema also installs proposal snapshot revision triggers on existing databases.
             connection.executescript(SCHEMA + cloud_shares.SCHEMA)
+            migrate_external_reads(connection)
             connection.execute("""CREATE TABLE IF NOT EXISTS message_no_wake (
                 message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                 media_meta TEXT
@@ -950,6 +984,11 @@ def init_database(database, seed=True):
                     connection.execute(f"ALTER TABLE attachments ADD COLUMN {name} INTEGER")
             if "thumbnail_type" not in attachment_columns:
                 connection.execute("ALTER TABLE attachments ADD COLUMN thumbnail_type TEXT")
+            if "private_scope" not in attachment_columns:
+                connection.execute("ALTER TABLE attachments ADD COLUMN private_scope INTEGER NOT NULL DEFAULT 0")
+            if "private_chat_id" not in attachment_columns:
+                connection.execute("ALTER TABLE attachments ADD COLUMN private_chat_id INTEGER REFERENCES private_chats(id) ON DELETE CASCADE")
+            connection.execute("CREATE INDEX IF NOT EXISTS attachments_by_private_chat ON attachments(private_chat_id) WHERE private_chat_id IS NOT NULL")
             if connection.execute("INSERT OR IGNORE INTO site_preferences (key,value) VALUES ('child_folders_migrated','1')").rowcount:
                 connection.execute("""UPDATE room_folder_assignments AS child SET folder_id=parent.folder_id
                     FROM room_links l JOIN room_folder_assignments parent ON parent.room_id=l.other_room_id
@@ -2906,6 +2945,8 @@ def redact_payload(value, texts=None, path="payload"):
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
+            if key in ("dispatch_reason", "message_dispatch_reasons"):
+                continue
             field = f"{path}.{key}"
             if API_LOG_SECRET.search(str(key)) or field in ("payload.edits.cover", "payload.link.card"):
                 hidden = Text("[已隐去]")
@@ -2942,6 +2983,20 @@ def record_api_event(database, record):
     """
     try:
         with closing(connect_db(database)) as connection, connection:
+            route = record["path"].split("/")
+            if route[1:2] == ["attachments"]:
+                payload = record["payload"]
+                if isinstance(payload, dict) and payload.get("private_scope") in (True, "1"):
+                    return
+                if len(route) > 2 and connection.execute(
+                        "SELECT 1 FROM attachments WHERE room_id=? AND id=? AND private_scope=1",
+                        (record["room_id"], route[2])).fetchone():
+                    return
+                if route[2:] == ["clear"] and isinstance(payload, dict) and isinstance(payload.get("ids"), list):
+                    if connection.execute("""SELECT 1 FROM attachments WHERE room_id=? AND private_scope=1
+                        AND id IN (SELECT value FROM json_each(?))""",
+                                          (record["room_id"], json.dumps(payload["ids"]))).fetchone():
+                        return
             data = {key: record[key] for key in ("method", "path", "status", "client", "bridged")}
             if re.fullmatch(r"/(?:stop|rewind|messages/[0-9]+/retract|members/[0-9]+/interrupt)", record["path"]):
                 data["dispatch_interventions_recorded"] = True
@@ -2960,6 +3015,8 @@ def record_api_event(database, record):
             if isinstance(payload_to_log, dict) and "media_request" in payload_to_log:
                 # Audit records include rejected writes. Never record the raw display metadata there.
                 payload_to_log = {key: value for key, value in payload_to_log.items() if key != "media_request"}
+            if isinstance(payload_to_log, dict) and "proposal" in payload_to_log:
+                payload_to_log = {**payload_to_log, "proposal": True}
             if record["path"].startswith("/executions/") and isinstance(payload_to_log, dict):
                 payload_to_log = {key: value for key, value in payload_to_log.items() if key != "diagnostics"}
             if isinstance(payload_to_log, dict) and "host_strategy" in payload_to_log:
@@ -3247,7 +3304,8 @@ def attachment_metadata(params):
         raise ValueError(Text('文件名需为 1–{value1} 字，不能包含路径或控制字符', value1=MAX_FILENAME_LENGTH))
     if not is_participant(actor):
         raise ValueError(Text('上传附件须声明有效的 actor'))
-    return {"file_name": name, "actor": actor, "submission_id": submission_value(params.get("submission_id"))}
+    return {"file_name": name, "actor": actor, "submission_id": submission_value(params.get("submission_id")),
+            "private_scope": int(params.get("private_scope") in (True, "1"))}
 
 
 # An SVG document: optional BOM, XML declaration, comments and doctype, then the <svg> root element.
@@ -3475,6 +3533,9 @@ def attachment_view(connection, row):
     result = dict(row)
     result.pop("object_name", None)
     result.pop("object_scope", None)
+    if not result.get("private_scope"):
+        result.pop("private_scope", None)
+        result.pop("private_chat_id", None)
     stored_at = result.pop("stored_at", None)
     is_object = result.get("storage") == "object"
     result["stored"] = not is_object or stored_at is not None
@@ -3521,9 +3582,15 @@ def renumber_placeholders(text, payload, count, start):
 
 def link_message_attachments(connection, room_id, message_id, identifiers, text, payload):
     """Link the files to their new message and renumber its placeholders room-wide."""
+    linked = 0
     for position, identifier in enumerate(identifiers):
-        connection.execute("UPDATE attachments SET message_id=?,position=? WHERE id=?", (message_id, position, identifier))
-    numbered = renumber_placeholders(text, payload, len(identifiers), attachment_number_before(connection, room_id, message_id))
+        linked += connection.execute("""UPDATE attachments SET message_id=?,position=?
+            WHERE room_id=? AND id=? AND private_scope=0 AND message_id IS NULL
+              AND private_chat_id IS NULL AND cleared_at IS NULL""",
+            (message_id, position, room_id, identifier)).rowcount
+    if linked != len(identifiers):
+        raise ValueError(Text("有附件未能关联到本次消息"))
+    numbered = renumber_placeholders(text, payload, linked, attachment_number_before(connection, room_id, message_id))
     if numbered != text:
         connection.execute("UPDATE messages SET text=? WHERE id=?", (numbered, message_id))
 
@@ -3532,6 +3599,20 @@ def renumbered_expected(expected, payload, previous):
     """A retried submission's fields as they were saved: its placeholders renumbered from the files' first number."""
     files = previous["attachments"]
     return {**expected, "text": renumber_placeholders(expected["text"], payload, len(files), files[0]["number"])} if files else expected
+
+
+def interjection_subset(connection, message):
+    """Return recipient names only when the interjection addresses a proper subset of the original recipients."""
+    targets = connection.execute("""SELECT r.message_id, m.name FROM member_requests r
+        JOIN room_members m ON m.id=r.member_id
+        JOIN messages source ON source.id=r.message_id
+        WHERE r.room_id=? AND r.message_id IN (?,?)
+          AND (source.author='用户' AND r.created_by='user'
+            OR source.author<>'用户' AND r.created_by='host' AND r.purpose='ask')
+        ORDER BY r.id""", (message["room_id"], message["interjection_parent_id"], message["id"])).fetchall()
+    original = {row["name"] for row in targets if row["message_id"] == message["interjection_parent_id"]}
+    selected = list(dict.fromkeys(row["name"] for row in targets if row["message_id"] == message["id"]))
+    return selected if selected and set(selected) < original else []
 
 
 def message_with_attachments(connection, row):
@@ -3561,6 +3642,9 @@ def message_with_attachments(connection, row):
     if is_host_dispatch(connection, message["id"]):
         message["host_dispatch"] = True
         message["dispatch_feedback"] = dispatch_feedback(connection, message["id"])
+    if message.get("interjection_parent_id") and not message.get("interjection_restarted"):
+        if selected := interjection_subset(connection, message):
+            message["interjection_targets"] = selected
     if message["withdrawn"] == "retracted":
         # The owner retracted it before anyone handled it: only the page that retracted it keeps the text.
         return {**message, "text": "", "summary": "", "suggestions": [], "attachments": []}
@@ -3595,7 +3679,10 @@ def query_attachments(connection, room_id, params, token=""):
     """List published files, or recover one upload by its exact submission ID; files of messages past the
     caller's reading boundary are left out."""
     require_room(connection, room_id)
-    where, values = "room_id=?", [room_id]
+    private_scope = params.get("private_scope") == "1"
+    if private_scope:
+        require_owner(connection, room_id, token)
+    where, values = "room_id=? AND private_scope=?", [room_id, int(private_scope)]
     cutoff = attachment_cutoff(connection, room_id, params, token)
     if cutoff is not None:
         where += " AND (message_id IS NULL OR message_id<=?)"
@@ -3622,6 +3709,8 @@ def get_attachment(connection, room_id, identifier, params=None, token="", conte
     row = connection.execute("SELECT * FROM attachments WHERE room_id=? AND id=?", (room_id, identifier)).fetchone()
     if not row or (row["message_id"] is None and row["cleared_at"]):
         raise LookupError(Text('附件不存在'))
+    if row["private_scope"]:
+        require_owner(connection, room_id, token)
     cutoff = attachment_cutoff(connection, room_id, params or {}, token, content)
     if cutoff is not None and row["message_id"] is not None and row["message_id"] > cutoff:
         raise BoundaryError(Text('该附件所在的消息超出本请求读取上界 #{until}', until=cutoff),
@@ -3690,7 +3779,7 @@ def store_attachment_thumbnail(connection, database, room_id, identifier, token,
         require_owner(connection, room_id, token)
     except PermissionError:
         require_member(connection, room_id, token)
-    attachment = get_attachment(connection, room_id, identifier)
+    attachment = get_attachment(connection, room_id, identifier, token=token)
     if attachment.get("thumbnail_type"):
         return {"attachment": attachment, "duplicate": True}
     content_type = attachment_content_type(data)
@@ -3705,7 +3794,7 @@ def store_attachment_thumbnail(connection, database, room_id, identifier, token,
     path.write_bytes(data)
     connection.execute("UPDATE attachments SET thumbnail_type=? WHERE id=?", (content_type, identifier))
     connection.commit()
-    return {"attachment": get_attachment(connection, room_id, identifier), "duplicate": False}
+    return {"attachment": get_attachment(connection, room_id, identifier, token=token), "duplicate": False}
 
 
 def generate_attachment_thumbnail(connection, database, attachment):
@@ -4014,6 +4103,8 @@ def write_project_upload(source, length, location, name, conflict):
 
 def authorize_attachment_upload(connection, room_id, token, metadata):
     """Require the matching room owner or member before staging and again before saving."""
+    if metadata.get("private_scope"):
+        require_owner(connection, room_id, token)
     actor = authorize_free_write(connection, room_id, token, "attachments", {"author": metadata["actor"]})
     if (actor == "用户") != (metadata["actor"] == "用户"):
         raise PermissionError(Text('附件上传者须与凭据身份一致'))
@@ -4068,14 +4159,15 @@ def save_staged_attachment(connection, database, room_id, metadata, staged):
     try:
         temporary.replace(path)
         connection.execute("""INSERT INTO attachments
-            (id,room_id,file_name,actor,submission_id,size,sha256,content_type,width,height,created_at)
-            VALUES (:id,:room_id,:file_name,:actor,:submission_id,:size,:sha256,:content_type,:width,:height,:created_at)""", record)
+            (id,room_id,file_name,actor,submission_id,size,sha256,content_type,width,height,created_at,private_scope)
+            VALUES (:id,:room_id,:file_name,:actor,:submission_id,:size,:sha256,:content_type,:width,:height,:created_at,:private_scope)""", record)
         connection.commit()
     except Exception:
         path.unlink(missing_ok=True)
         raise
     generate_attachment_thumbnail(connection, database, record)
-    return {"attachment": get_attachment(connection, room_id, record["id"]), "duplicate": False}
+    saved = connection.execute("SELECT * FROM attachments WHERE id=?", (record["id"],)).fetchone()
+    return {"attachment": attachment_view(connection, saved), "duplicate": False}
 
 
 def object_upload_metadata(payload, actor):
@@ -4091,7 +4183,9 @@ def object_upload_metadata(payload, actor):
 
 
 # Imported records have no object in this account. Pending uploads already reserve their full declared size.
-LIVE_CLOUD_ATTACHMENTS = "storage='object' AND object_name IS NOT NULL AND cleared_at IS NULL"
+LIVE_OBJECT_ATTACHMENTS = "storage='object' AND object_name IS NOT NULL AND cleared_at IS NULL"
+# The account's ordinary cloud-file inventory must not show private chat uploads.
+LIVE_CLOUD_ATTACHMENTS = f"{LIVE_OBJECT_ATTACHMENTS} AND private_scope=0"
 PENDING_VIA_CLOUD_ATTACHMENT = "storage IS NULL AND object_scope='via_cloud' AND object_name IS NOT NULL"
 
 
@@ -4103,7 +4197,7 @@ def pending_via_cloud_attachment(row):
 def object_storage_used_bytes(connection):
     """Count all live objects and upload reservations in this account's database."""
     return connection.execute(f"""SELECT
-        (SELECT COALESCE(SUM(size),0) FROM attachments WHERE {LIVE_CLOUD_ATTACHMENTS} OR {PENDING_VIA_CLOUD_ATTACHMENT}) +
+        (SELECT COALESCE(SUM(size),0) FROM attachments WHERE {LIVE_OBJECT_ATTACHMENTS} OR {PENDING_VIA_CLOUD_ATTACHMENT}) +
         (SELECT COALESCE(SUM(size),0) FROM cloud_files WHERE cleared_at IS NULL) +
         (SELECT COALESCE(SUM(json_extract(object.value,'$.size')),0) FROM room_destructions AS d,
          json_each(d.items) AS item, json_each(item.value,'$.objects') AS object WHERE d.status='cleaning')""").fetchone()[0]
@@ -4137,7 +4231,7 @@ def reserve_object_attachment(connection, database, room_id, metadata, *, requir
         if previous["object_scope"] == "via_cloud":
             require_via_cloud()
             if previous["storage"] is None:
-                if previous["cleared_at"] or any(previous[key] != metadata[key] for key in ("file_name", "actor", "size")):
+                if previous["cleared_at"] or any(previous[key] != metadata[key] for key in ("file_name", "actor", "size", "private_scope")):
                     raise FileExistsError(Text("这个附件提交编号已被其他文件使用"))
                 return dict(previous)
         if (previous["storage"] != "object" or not previous["object_name"] or previous["cleared_at"]
@@ -4156,8 +4250,8 @@ def reserve_object_attachment(connection, database, room_id, metadata, *, requir
               "object_name": cloud_drive.object_key(f"codiscuss/{room_id}/{identifier}/", metadata["file_name"]),
               "stored_at": None, "object_scope": "via_cloud" if is_small else None, "created_at": utc_now()}
     connection.execute("""INSERT INTO attachments
-        (id,room_id,file_name,actor,submission_id,size,sha256,content_type,created_at,storage,object_name,object_scope)
-        VALUES (:id,:room_id,:file_name,:actor,:submission_id,:size,'',:content_type,:created_at,:storage,:object_name,:object_scope)""", record)
+        (id,room_id,file_name,actor,submission_id,size,sha256,content_type,created_at,storage,object_name,object_scope,private_scope)
+        VALUES (:id,:room_id,:file_name,:actor,:submission_id,:size,'',:content_type,:created_at,:storage,:object_name,:object_scope,:private_scope)""", record)
     return dict(connection.execute("SELECT * FROM attachments WHERE id=?", (identifier,)).fetchone())
 
 
@@ -4486,12 +4580,14 @@ def queued_attachment_ids(connection, room_id):
 def unsent_attachment_rows(connection, room_id):
     """Files uploaded in this room that no message took and no queued message is waiting to send."""
     queued = queued_attachment_ids(connection, room_id)
-    return [row for row in connection.execute("SELECT * FROM attachments WHERE room_id=? AND message_id IS NULL AND cleared_at IS NULL", (room_id,))
+    return [row for row in connection.execute("SELECT * FROM attachments WHERE room_id=? AND message_id IS NULL AND private_chat_id IS NULL AND cleared_at IS NULL", (room_id,))
             if row["id"] not in queued]
 
 
 def record_object_attachment_delete_failure(connection, row):
     """Record a failed deletion if the room still exists."""
+    if connection.execute("SELECT 1 FROM attachments WHERE id=? AND private_scope=1", (row["id"],)).fetchone():
+        return
     connection.execute("""INSERT INTO room_events (room_id,at,kind,data)
         SELECT ?,?,'attachment.object_delete_failed',? WHERE EXISTS (SELECT 1 FROM rooms WHERE id=?)""",
         (row["room_id"], int(time.time() * 1000), json.dumps({"attachment_id": row["id"]}), row["room_id"]))
@@ -4537,7 +4633,8 @@ def settle_via_cloud_attachment(connection, database, row, client):
             WHERE id=? AND room_id=? AND object_name=? AND {PENDING_VIA_CLOUD_ATTACHMENT}""",
             (row["id"], row["room_id"], row["object_name"]))
         connection.execute("""DELETE FROM attachments WHERE id=? AND room_id=? AND storage IS NULL
-            AND object_scope='via_cloud' AND object_name IS NULL AND message_id IS NULL AND cleared_at IS NOT NULL""",
+            AND object_scope='via_cloud' AND object_name IS NULL AND message_id IS NULL
+            AND private_chat_id IS NULL AND cleared_at IS NOT NULL""",
             (row["id"], row["room_id"]))
 
 
@@ -4585,7 +4682,7 @@ def sweep_unsent_object_attachments(connection, database, identifiers):
         with connection:
             begin_write(connection)
             row = connection.execute(f"""SELECT id,room_id,object_name FROM attachments
-                WHERE id=? AND message_id IS NULL AND {LIVE_CLOUD_ATTACHMENTS}""", (identifier,)).fetchone()
+                WHERE id=? AND message_id IS NULL AND private_chat_id IS NULL AND {LIVE_OBJECT_ATTACHMENTS}""", (identifier,)).fetchone()
             if not row or identifier in queued_attachment_ids(connection, row["room_id"]):
                 continue
             if delete_remote_attachment(database, row, client, connection=connection):
@@ -4597,7 +4694,7 @@ def sweep_object_attachments(connection, database, expired_drafts):
     retention = object_storage_retention_days(database)
     cutoff = datetime.now(timezone.utc) - timedelta(days=retention)
     rows = connection.execute(f"""SELECT id,room_id,object_name FROM attachments
-        WHERE {LIVE_CLOUD_ATTACHMENTS} AND julianday(stored_at) <= julianday(?)""", (cutoff.isoformat(),)).fetchall()
+        WHERE {LIVE_OBJECT_ATTACHMENTS} AND julianday(stored_at) <= julianday(?)""", (cutoff.isoformat(),)).fetchall()
     if not rows:
         return set()
     client = configured_storage(database)
@@ -4716,7 +4813,8 @@ def sweep_attachments(database, *, expire_objects=True):
 
 def discard_attachment(connection, database, room_id, identifier, token):
     """The uploader takes back a file it uploaded ahead of sending; a sent or queued file stays."""
-    attachment = get_attachment(connection, room_id, identifier)
+    begin_write(connection)
+    attachment = get_attachment(connection, room_id, identifier, token=token)
     actor = authorize_free_write(connection, room_id, token, "attachments", {"author": attachment["actor"]})
     if (actor if isinstance(actor, str) else actor["name"]) != attachment["actor"]:
         raise PermissionError(Text('只能撤下自己上传的附件'))
@@ -4732,14 +4830,30 @@ def discard_attachment(connection, database, room_id, identifier, token):
     return {"discarded": identifier}
 
 
+MANAGEABLE_ROOM_ATTACHMENTS = """(message_id IS NOT NULL OR (private_scope=1 AND EXISTS(
+    SELECT 1 FROM private_chats c WHERE c.id=attachments.private_chat_id AND c.status='stopped')))"""
+
+
 def attachment_usage(connection, room_id, token):
-    """List every sent file of the room with its size and state, for the owner choosing what to clear."""
+    """List published files and attachments from stopped private turns, for the owner to clear."""
     require_room(connection, room_id)
     require_owner(connection, room_id, token)
-    rows = connection.execute("""SELECT * FROM attachments WHERE room_id=? AND message_id IS NOT NULL
-        ORDER BY message_id,position,id""", (room_id,)).fetchall()
+    rows = connection.execute(f"""SELECT * FROM attachments WHERE room_id=? AND {MANAGEABLE_ROOM_ATTACHMENTS}
+        ORDER BY message_id IS NULL,message_id,private_chat_id,position,id""", (room_id,)).fetchall()
     files = [{**attachment_view(connection, row), "number": index + 1} for index, row in enumerate(rows)]
     return {"attachments": files, "bytes": sum(item["size"] for item in files if not item["cleared_at"])}
+
+
+def remove_private_attachment_content(connection, database, row):
+    """Release quota only after the stopped turn's original bytes are gone."""
+    if row["storage"] == "object" and row["object_name"]:
+        return delete_remote_attachment(database, row, configured_storage(database), connection=connection)
+    try:
+        attachment_path(database, row).unlink(missing_ok=True)
+        return True
+    except OSError:
+        logging.warning("Could not remove cleared attachment %s", row["id"], exc_info=True)
+        return False
 
 
 def clear_attachments(connection, database, room_id, payload, token):
@@ -4758,13 +4872,21 @@ def clear_attachments(connection, database, room_id, payload, token):
     if not isinstance(identifiers, list) or not identifiers or not all(isinstance(item, str) for item in identifiers):
         raise ValueError(Text('ids 须为非空的附件 ID 列表'))
     marks = ",".join("?" * len(set(identifiers)))
-    rows = connection.execute(f"""SELECT * FROM attachments WHERE room_id=? AND message_id IS NOT NULL
-        AND cleared_at IS NULL AND id IN ({marks})""", (room_id, *set(identifiers))).fetchall()
-    known = {row[0] for row in connection.execute(f"SELECT id FROM attachments WHERE room_id=? AND message_id IS NOT NULL AND id IN ({marks})",
-                                                  (room_id, *set(identifiers)))}
-    missing = sorted(set(identifiers) - known)
+    query = f"""SELECT * FROM attachments WHERE room_id=? AND {MANAGEABLE_ROOM_ATTACHMENTS} AND id IN ({marks})"""
+    query_params = (room_id, *set(identifiers))
+    rows = connection.execute(query, query_params).fetchall()
+    missing = sorted(set(identifiers) - {row["id"] for row in rows})
     if missing:
         raise LookupError(Text('附件不存在：{ids}', ids="、".join(missing)))
+    private = [row for row in rows if row["private_scope"] and not row["cleared_at"]]
+    removed = set()
+    if private:
+        # Stopped turns cannot start again. Provider I/O need not block writes to the room.
+        connection.commit()
+        removed = {row["id"] for row in private if remove_private_attachment_content(connection, database, row)}
+        begin_write(connection)
+        rows = connection.execute(query, query_params).fetchall()
+    rows = [row for row in rows if not row["cleared_at"] and (not row["private_scope"] or row["id"] in removed)]
     now = utc_iso_now()
     for row in rows:
         connection.execute("UPDATE attachments SET cleared_at=? WHERE id=?", (now, row["id"]))
@@ -4772,18 +4894,25 @@ def clear_attachments(connection, database, room_id, payload, token):
         # Messages show the change, so the room's readers refresh as after an edited message.
         connection.execute("UPDATE room_revisions SET revision=(SELECT MAX(revision)+1 FROM room_revisions) WHERE room_id=?", (room_id,))
     connection.commit()
-    for row in rows:
+    public = [row for row in rows if not row["private_scope"]]
+    for row in public:
         try:
             attachment_path(database, row).unlink(missing_ok=True)
         except OSError:
             logging.warning("Could not remove cleared attachment %s", row["id"], exc_info=True)
-    delete_remote_attachments(database, [row for row in rows if row["storage"] == "object" and row["object_name"]])
+    delete_remote_attachments(database, [row for row in public if row["storage"] == "object" and row["object_name"]])
+    for row in rows:
+        if row["private_scope"] and pending_via_cloud_attachment(row):
+            settle_via_cloud_attachment(connection, database, row, configured_storage(database))
     return {"cleared": [row["id"] for row in rows], "freed_bytes": sum(row["size"] for row in rows)}
 
 
 def check_message_attachments(connection, room_id, actor, identifiers):
     """Reject references to another room, uploader, or already published message."""
     for identifier in identifiers:
+        if connection.execute("SELECT 1 FROM attachments WHERE room_id=? AND id=? AND private_scope=1",
+                              (room_id, identifier)).fetchone():
+            raise ValueError(Text("私聊附件不能用于公开消息"))
         attachment = get_attachment(connection, room_id, identifier)
         if attachment["actor"] != actor or attachment["message_id"] is not None:
             raise FileExistsError(Text('附件已用于其他消息，或不属于本次实际提交者'))
@@ -4943,6 +5072,44 @@ def clean_media_request(raw):
     return json.dumps(cleaned, separators=(",", ":"), sort_keys=True) if cleaned else None
 
 
+def has_host_dispatch_targets(actor, payload):
+    """Whether this host chat names members to receive work through the room dispatcher."""
+    return (actor != "用户" and actor["role"] == "host" and payload.get("kind") in (None, "chat")
+            and bool(payload.get("to") or payload.get("detach")))
+
+
+def dispatch_text_and_reason(text, payload):
+    """Keep explicit metadata separate and move only an unquoted, final legacy reason line."""
+    if "dispatch_reason" in payload:
+        return text, payload["dispatch_reason"].strip()
+    # message_values strips outer whitespace. For Markdown, the first line's original indentation matters.
+    lines = str(payload["text"]).rstrip().splitlines(keepends=True)
+    if not lines or not re.fullmatch(r"分工理由：\s*\S.*", lines[-1]):
+        return text, ""
+    fence, quoted, html_blocks = "", False, []
+    for raw in lines[:-1]:
+        line = raw.rstrip("\r\n")
+        marker = FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif QUOTE.match(line):
+            quoted = True
+        elif not line.strip():
+            quoted = False
+        elif marker and (marker[1][0] != "`" or "`" not in marker[2]):
+            fence, quoted = marker[1], False
+        else:
+            for closing, tag in re.findall(r"<(/?)(blockquote|pre|code)\b[^>]*>", line.lower()):
+                if not closing:
+                    html_blocks.append(tag)
+                elif tag in html_blocks:
+                    html_blocks.remove(tag)
+    if fence or quoted or html_blocks:
+        return text, ""
+    return "".join(lines[:-1]).strip(), lines[-1].removeprefix("分工理由：").strip()
+
+
 def append_free_message(connection, room, payload, actor):
     """Append a free-room message: the owner's creates requests, a member's completes its execution."""
     no_wake = payload.get("no_wake") is True
@@ -4978,8 +5145,19 @@ def append_free_message(connection, room, payload, actor):
     previous = connection.execute(f"{MESSAGE_QUERY} WHERE room_id=? AND submission_id=?", (room_id, room_id, submission_id)).fetchone()
     if previous:
         same_media = no_wake == bool(previous["no_wake_id"]) and media_meta == previous["media_meta"]
+        stored_reason = connection.execute("SELECT reason FROM message_dispatch_reasons WHERE message_id=?",
+                                           (previous["id"],)).fetchone()
+        retry_reason = payload.get("dispatch_reason", "")
+        previous_reason = stored_reason["reason"] if stored_reason else ""
+        if stored_reason:
+            expected["text"], retry_reason = dispatch_text_and_reason(text, payload)
+            # Earlier versions stored the full legacy footer. Accept an exact replay without rewriting the row.
+            if "dispatch_reason" not in payload and retry_reason and previous_reason == text.splitlines()[-1]:
+                previous_reason = retry_reason
+            payload["text"] = expected["text"]
         previous = message_with_attachments(connection, previous)
         if ((previous.get("relay_room") or None) != (payload.get("relay") or {}).get("room_id")
+                or retry_reason != previous_reason
                 or any(previous[key] != renumbered_expected(expected, payload, previous)[key] for key in ("author", "text", "reply_to", "kind", "submitted_by", "summary", "summary_by"))
                 or [item["id"] for item in previous["attachments"]] != identifiers
                 or silent != previous.get("silent", False)
@@ -5013,6 +5191,18 @@ def append_free_message(connection, room, payload, actor):
         check_answer(connection, room_id, actor, payload)
     review_plan = checked_review_plan(connection, room_id, actor, payload)
     checked_sequence(actor, payload)
+    dispatch_reason = None
+    # Proactive work starts its own chain. Only a batch needs an existing chain to send its requests.
+    if (has_host_dispatch_targets(actor, payload)
+            and (payload.get("proactive") or not payload.get("to") or answered_chain(connection, payload, actor))):
+        text, dispatch_reason = dispatch_text_and_reason(text, payload)
+        payload["text"] = text
+        if len(dispatch_reason) > MAX_SUMMARY_LENGTH:
+            raise ValueError(Text("分工理由最多 {value1} 字", value1=MAX_SUMMARY_LENGTH))
+        if not text and not identifiers:
+            raise ValueError(Text('发言需包含正文或附件，正文最多 {value1} 字', value1=MAX_TEXT_LENGTH))
+    elif "dispatch_reason" in payload:
+        raise ValueError(Text("派活没有可关联的任务链，无法保存分工理由"))
     cursor = connection.execute("INSERT INTO messages (room_id,author,text,reply_to,source,submission_id,created_at) VALUES (?,?,?,?,?,?,?)",
                                 (room_id, author, text, reply_to, expected["source"], submission_id, utc_now()))
     connection.execute("INSERT INTO message_details (message_id,kind,submitted_by) VALUES (?,?,?)",
@@ -5023,6 +5213,10 @@ def append_free_message(connection, room, payload, actor):
         connection.execute("INSERT INTO moss_silent_answers(message_id) VALUES(?)", (cursor.lastrowid,))
     connection.execute("INSERT INTO message_summaries (message_id,text,author) VALUES (?,?,?)",
                        (cursor.lastrowid, expected["summary"], expected["summary_by"]))
+    if dispatch_reason is not None:
+        # An empty row distinguishes a new dispatch with no recorded reason from an old-format message.
+        connection.execute("INSERT INTO message_dispatch_reasons (message_id,reason) VALUES (?,?)",
+                           (cursor.lastrowid, dispatch_reason))
     link_message_attachments(connection, room_id, cursor.lastrowid, identifiers, text, payload)
     if payload.get("relay") is not None:
         save_message_relay(connection, room_id, cursor.lastrowid, payload["relay"])
@@ -5125,6 +5319,7 @@ def answers_direct_question(payload):
 
 # The header `launch host-control` adds: the acting host's own member credential, beside the owner's it writes with.
 ACTING_MEMBER_HEADER = "X-Acting-Member-Token"
+PROPOSAL_ACTING_MEMBER_HEADER = "X-CoDiscuss-Acting-Member"
 READ_ONLY_HEADER = "X-Discussion-Read-Only"
 # Reads that change the room: the runner's inbox fires timers and expiries, the external list ends expired members.
 READ_ONLY_CLOSED = (["inbox"], ["external-members"], ["room-links"])
@@ -5159,9 +5354,53 @@ def message_receipt(connection, room_id, result):
     return {key: value for key, value in receipt.items() if value not in (None, "")}
 
 
+def append_external_answer(connection, room_id, payload, member):
+    """Bind a patch to the same transaction and execution as the external answer."""
+    proposal = checked_proposal(payload["proposal"]) if "proposal" in payload else None
+    previous = connection.execute("""SELECT p.* FROM messages m JOIN execution_proposals p ON p.message_id=m.id
+        WHERE m.room_id=? AND m.submission_id=?""", (room_id, payload.get("submission_id"))).fetchone()
+    if previous and (not proposal or any(previous[key] != proposal[key] for key in ("root", "root_id", "patch_sha256"))
+                     or previous["execution_id"] != payload["execution_id"]):
+        raise FileExistsError(Text("这个提交编号已被另一条内容使用，请为新发言生成新编号"))
+    if proposal and member["scope"] != "read":
+        proposal_directory(connection, member, proposal)
+    directory = proposal_directory(connection, member, proposal) if proposal and not previous else None
+    result = append_message(connection, room_id, payload, member)
+    receipt = message_receipt(connection, room_id, result)
+    if proposal and result["duplicate"] and not previous:
+        raise FileExistsError(Text("这个提交编号已被另一条内容使用，请为新发言生成新编号"))
+    if proposal and not result["duplicate"]:
+        save_execution_proposal(connection, member, {"execution_id": payload["execution_id"],
+                                                     "message_id": receipt["id"]}, proposal, directory)
+    return {**result, "receipt": receipt} if receipt else result
+
+
+def read_execution_proposal(connection, room_id, execution_id, member=None, *, reading_token="", diff=False,
+                            path=None, disclose_target=False):
+    """Read as the owner, a present locally managed member or the external author."""
+    owner = False
+    if member is None:
+        try:
+            require_owner(connection, room_id, reading_token)
+            owner = True
+        except PermissionError:
+            reader = require_member(connection, room_id, reading_token)
+            if reader["access"] != "runner":
+                raise PermissionError(Text("当前身份不能读取补丁提案"))
+    row = proposal_row(connection, room_id, execution_id)
+    if member is not None and row["member_id"] != member["id"]:
+        raise PermissionError(Text("当前身份不能读取补丁提案"))
+    boundary = None if owner else session_read_boundary(connection, room_id, reading_token)
+    if boundary is not None and row["message_id"] > boundary:
+        raise PermissionError(Text("补丁提案超出本轮可读范围"))
+    return proposal_projection(row, owner=owner and disclose_target, diff=diff, path=path)
+
+
 def append_message(connection, room_id, payload, actor):
     """Atomically append an attributed message for the owner or one member, as authorized by `actor`."""
     message_values(payload)
+    if "dispatch_reason" in payload and (not has_host_dispatch_targets(actor, payload) or not isinstance(payload["dispatch_reason"], str)):
+        raise ValueError(Text("dispatch_reason 须为主持人派活时提交的文本"))
     begin_write(connection)
     room = require_room(connection, room_id)
     if "no_wake" in payload:
@@ -5616,8 +5855,9 @@ def dispatch_record(connection, message):
     sources = connection.execute("SELECT DISTINCT execution_id FROM member_requests WHERE answer_id=? AND execution_id IS NOT NULL",
                                  (message_id,))
     versions = observed_host_versions(connection, [row[0] for row in sources])
-    reason = next((line.strip() for line in message["text"].splitlines()
-                   if line.lstrip().startswith("分工理由：")), "")
+    stored_reason = connection.execute("SELECT reason FROM message_dispatch_reasons WHERE message_id=?", (message_id,)).fetchone()
+    reason = stored_reason[0] if stored_reason else next((line.strip() for line in message["text"].splitlines()
+                                                         if line.lstrip().startswith("分工理由：")), "")
     reasons = {reason for member in members for reason in member["invalidation_reasons"]}
     if host_withdrawal:
         reasons.add("host_withdraw")
@@ -7504,7 +7744,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if route == ["open-file"] and method == "POST" and not self.can_open_local_files():
             raise PermissionError(Text('仅限在本机管理员本地网页中打开本地文件'))
         site = self.local_request_site(method)
-        if len(route) == 1 and route[0] in MEDIA_COMMANDS:
+        if len(route) == 1 and route[0] in MEDIA_COMMANDS + ("room-patch",):
             if method == "OPTIONS":
                 return self.respond({"ok": True})
             if method != "POST":
@@ -7632,13 +7872,15 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         return self.run_local_command(command, payload, remote=bool(self.bridge_origin) and command != "machine-link")
 
     def handle_local_media_command(self, command, site):
-        """Pin media commands to the authenticated origin and keep provider calls in the runner."""
-        if self.read_only_request() or self.headers.get(ACTING_MEMBER_HEADER):
+        """Pin owner-scoped media and patch commands to the authenticated origin."""
+        if (self.read_only_request() or self.headers.get(ACTING_MEMBER_HEADER)
+                or (command == "room-patch" and any(self.headers.get(header) is not None for header in
+                                                   (ACTING_MEMBER_HEADER, PROPOSAL_ACTING_MEMBER_HEADER)))):
             raise PermissionError(Text('需要管理员登录'))
         if self.headers.get_content_type() != "application/json":
             raise ValueError(Text('本机操作须使用 application/json'))
         payload = self.read_payload()
-        if command in MEDIA_ROOM_COMMANDS:
+        if command in MEDIA_ROOM_COMMANDS + ("room-patch",):
             if "access_file" in payload or "_moss_owner" in payload:
                 raise self.media_owner_required()
             payload.update(site=site, entry="web")
@@ -8447,6 +8689,9 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if parts == ["api", "search"] and method == "GET":
             return self.respond(self.search_rooms(connection, params))
         if parts[1:3] == ["rooms", "cloud-attachments"]:
+            if len(parts) >= 5 and connection.execute(
+                    "SELECT 1 FROM attachments WHERE id=? AND private_scope=1", (parts[3],)).fetchone():
+                raise LookupError(Text("附件不存在"))
             if parts[4:5] == ["shares"]:
                 return cloud_shares.manage(self, connection, parts[3:], method, require_owner)
             return cloud_drive.handle(self, connection, parts[3:], method)
@@ -8799,6 +9044,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return self.respond(result)
         if parts[3:] == ["executions", "changes"] and method == "GET":
             return self.respond(execution_changes_batch(connection, room_id, params.get("ids", ""), token))
+        if len(parts) >= 6 and parts[3] == "executions" and parts[4].isdigit() and parts[5] == "proposal":
+            return self.handle_proposal_api(connection, parts, params, method)
         if parts[3:4] in (["inbox"], ["executions"], ["members"], ["chats"], ["suggestions"], ["recommendations"], ["stop"], ["dispatches"], ["host-checkin"], ["quotas"], ["room-link"], ["room-relay-sent"], ["host-actions"]):
             return self.handle_free_api(connection, parts, method)
         if parts[3:4] == ["attachments"]:
@@ -8862,7 +9109,9 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if parts[3:] == ["backup"] and method == "GET":
             if session_read_boundary(connection, room_id, token) is not None:
                 raise PermissionError(Text('独立观点阶段需房主凭据导出'))
-            return self.respond(room_backup(connection, room_id))
+            management = not self.read_only_request() and (
+                api_actor(connection, room_id, token) == "owner" if token else self.bridged or self.admin_session(connection))
+            return self.respond(room_backup(connection, room_id, include_dispatch_reasons=management))
         if len(parts) == 4 and parts[3] in (*DIRECTORY_OPERATIONS, *ADMIN_OPERATIONS, "pin") and method == "POST":
             result = manage_room(connection, room_id, parts[3], self.read_payload())
             if parts[3] in ("archive", "delete"):
@@ -9124,9 +9373,21 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return
         raise PermissionError(Text('需要管理员登录'))
 
+    def guard_private_attachment_request(self, connection, room_id, *, identifier=None, private=False):
+        """Private attachments and owner-only management cannot use delegated or read-only credentials."""
+        if not (self.read_only_request() or any(header in self.headers for header in (
+                ACTING_MEMBER_HEADER, PROPOSAL_ACTING_MEMBER_HEADER, "X-Proposal-Acting-Member-Token"))):
+            return
+        if private or (identifier and connection.execute("SELECT 1 FROM attachments WHERE room_id=? AND id=? AND private_scope=1",
+                                                         (room_id, identifier)).fetchone()):
+            raise PermissionError(Text("需要本房间的控制凭据"))
+
     def handle_attachments(self, connection, parts, params, method, *, local_attachment=False):
         """Handle bounded upload, discovery, metadata, and binary download."""
         room_id = parts[2]
+        target = parts[4] if len(parts) > 4 else None
+        self.guard_private_attachment_request(connection, room_id, identifier=target,
+                                              private=params.get("private_scope") == "1" or target in ("usage", "clear"))
         if parts[4:] == ["usage"] and method == "GET":
             return self.respond(attachment_usage(connection, room_id, self.headers.get("X-Discussion-Token", "")))
         if parts[4:] == ["clear"] and method == "POST":
@@ -9180,7 +9441,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
     def read_room_attachment(self, connection, parts, params):
         """Return attachment metadata, local bytes or an authorized object-storage link."""
         room_id = parts[2]
-        attachment = get_attachment(connection, room_id, parts[4], params, self.headers.get("X-Discussion-Token", ""),
+        token = self.headers.get("X-Discussion-Token", "")
+        attachment = get_attachment(connection, room_id, parts[4], params, token,
                                     content=len(parts) == 6)
         if len(parts) == 5:
             return self.respond(attachment)
@@ -9307,11 +9569,13 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 or "path" in payload or "root" in payload):
             raise ValueError(Text('无效的本地文件操作'))
         with closing(connect_db(self.server.database)) as connection:
-            if payload.get("token"):
-                require_owner(connection, room, payload["token"])
+            self.guard_private_attachment_request(connection, room, identifier=identifier)
+            token = payload.get("token", "")
+            if token:
+                require_owner(connection, room, token)
             elif not self.local_visitor():
                 raise PermissionError(Text('需要管理员登录'))
-            attachment = get_attachment(connection, room, identifier)
+            attachment = get_attachment(connection, room, identifier, token=token)
             self.materialize_room_attachment(connection, attachment)
         return self.run_local_command("open-file", {"attachment_id": identifier,
                                       "attachment_file_name": attachment["file_name"], "action": payload["action"]})
@@ -9369,6 +9633,9 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             except PermissionError:
                 actor = require_member(connection, room_id, token)["name"]
         metadata = object_upload_metadata(payload, actor)
+        if metadata["private_scope"]:
+            self.guard_private_attachment_request(connection, room_id, private=True)
+            require_owner(connection, room_id, token)
         authorized = authorize_free_write(connection, room_id, token, "attachments", {"author": actor})
         if (authorized if isinstance(authorized, str) else authorized["name"]) != actor:
             raise PermissionError(Text("附件上传者须与凭据身份一致"))
@@ -9405,6 +9672,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         if record is None or (record["storage"] != "object" and record["object_scope"] != "via_cloud"):
             raise LookupError(Text("附件不存在"))
         token = self.headers.get("X-Discussion-Token", "")
+        if record["private_scope"]:
+            require_owner(connection, room_id, token)
         actor = authorize_free_write(connection, room_id, token, "attachments", {"author": record["actor"]})
         if (actor if isinstance(actor, str) else actor["name"]) != record["actor"]:
             raise PermissionError(Text("只能确认自己上传的附件"))
@@ -9453,7 +9722,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 generate_attachment_thumbnail(connection, database, updated)
             finally:
                 settle_via_cloud_attachment(connection, database, record, client)
-        return self.respond({"attachment": get_attachment(connection, record["room_id"], record["id"])})
+        return self.respond({"attachment": get_attachment(connection, record["room_id"], record["id"],
+                                                          token=self.headers.get("X-Discussion-Token", ""))})
 
     def install_via_cloud_attachment(self, connection, record, client, write_chunk):
         """Stream outside the SQLite write lock, then publish only while the draft still matches."""
@@ -9513,7 +9783,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         """A target is writable only to its owner and must be a live local room attachment."""
         require_owner(connection, room_id, token)
         row = get_attachment(connection, room_id, attachment_id)
-        if row["cleared_at"] or row["storage"] == "object":
+        if row.get("private_scope") or row["cleared_at"] or row["storage"] == "object":
             raise LookupError(Text('附件不存在'))
         return row
 
@@ -9566,7 +9836,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             raise PermissionError(Text('需要本房间的控制凭据'))
         source = get_attachment(connection, source_room, source_id, token=source_token, content=True)
         require_temporary_file_fresh(source.get("expires_at"), source["cleared_at"])
-        if source["cleared_at"] or source["storage"] == "object":
+        if source.get("private_scope") or source["cleared_at"] or source["storage"] == "object":
             raise LookupError(Text('附件不存在'))
         if (source["size"], source["sha256"]) != (target["size"], target["sha256"]):
             raise AdminError(Text('附件内容与备份记录不一致'), 409)
@@ -9814,16 +10084,37 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             require_external(connection, room_id, token)
             raise PermissionError(Text("外部成员不能上传对象存储附件"))
 
-        def answer(connection, room_id, payload, member):
-            result = append_message(connection, room_id, payload, member)
-            receipt = message_receipt(connection, room_id, result)
-            return {**result, "receipt": receipt} if receipt else result
-        hooks = {"messages": query_messages, "message": get_message, "answer": answer}
+        hooks = {"messages": query_messages, "message": get_message, "answer": append_external_answer,
+                 "proposal": read_execution_proposal}
         result, status = external_api(connection, parts, params, method, self.headers.get("X-Discussion-Token", ""),
                                       self.read_payload, hooks)
         drain_room_queue(connection, parts[3])
         connection.commit()
         return self.respond(result, status)
+
+    def handle_proposal_api(self, connection, parts, params, method):
+        """Serve owner transitions and member-scoped proposal reads."""
+        room_id, execution_id, tail = parts[2], int(parts[4]), parts[6:]
+        token = self.headers.get("X-Discussion-Token", "")
+        acting = self.headers.get(ACTING_MEMBER_HEADER) or self.headers.get(PROPOSAL_ACTING_MEMBER_HEADER)
+        has_acting = any(self.headers.get(header) is not None for header in
+                         (ACTING_MEMBER_HEADER, PROPOSAL_ACTING_MEMBER_HEADER))
+        if self.read_only_request():
+            raise PermissionError(Text("当前身份不能读取补丁提案"))
+        if method == "GET" and tail in ([], ["diff"]):
+            if has_acting:
+                require_member(connection, room_id, acting or "")
+            return self.respond(read_execution_proposal(connection, room_id, execution_id,
+                                reading_token=acting or token, diff=bool(tail), path=params.get("path"),
+                                disclose_target=self.has_explicit_room_token and not has_acting))
+        if method == "POST" and not tail:
+            if has_acting:
+                raise PermissionError(Text("需要本房间的控制凭据"))
+            self.require_group_ingress_owner(connection, room_id)
+            result = proposal_action(connection, room_id, execution_id, self.read_payload())
+            connection.commit()
+            return self.respond(result)
+        raise LookupError(Text("地址不存在"))
 
     def read_steward_work(self, connection, room_id):
         """Show the steward's cross-room work only to its owner or a trusted local entry."""
@@ -9866,19 +10157,32 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             execution_id = int(parts[4])
             if method == "GET":
                 result = view_execution(connection, room_id, execution_id, token)
+                if result.get("proposal"):
+                    boundary = session_read_boundary(connection, room_id, token)
+                    if boundary is not None and proposal_row(connection, room_id, execution_id)["message_id"] > boundary:
+                        result.pop("proposal")
             else:
                 payload = self.read_payload()
                 heartbeat = payload.get("action") in ("renew", "segments")
                 result = execution_action(connection, room_id, execution_id, token,
                                           {**payload, "by_host": self.acting_host(connection, room_id)})
         elif parts[3:] == ["members"] and method == "POST":
-            result = add_member(connection, room_id, token, self.read_payload(), utc_now())
+            result = add_member(connection, room_id, token, self.read_payload(), utc_now(),
+                                acting_token=self.headers.get(ACTING_MEMBER_HEADER, ""))
+        elif parts[3:] == ["members", "presence"] and method == "POST":
+            result = batch_member_presence(connection, room_id, token, self.read_payload())
         elif len(parts) == 5 and parts[3] == "members" and method == "POST":
             result = member_action(connection, room_id, int(parts[4]), token, {**self.read_payload(), "by_host": self.acting_host(connection, room_id)})
         elif len(parts) == 6 and parts[3] == "members" and parts[5] == "interrupt" and method == "POST":
             result = interrupt_member(connection, room_id, int(parts[4]), token, self.acting_host(connection, room_id))
         elif len(parts) == 6 and parts[3] == "members" and parts[5] == "chat" and method in ("GET", "POST"):
+            if self.headers.get(ACTING_MEMBER_HEADER) or self.headers.get(PROPOSAL_ACTING_MEMBER_HEADER):
+                raise PermissionError(Text("需要本房间的控制凭据"))
             result = member_chat(connection, room_id, int(parts[4]), token, self.read_payload() if method == "POST" else None)
+        elif len(parts) == 6 and parts[3] == "chats" and parts[5] == "approval" and method == "POST":
+            if self.headers.get(ACTING_MEMBER_HEADER) or self.headers.get(PROPOSAL_ACTING_MEMBER_HEADER):
+                raise PermissionError(Text("需要本房间的控制凭据"))
+            result = approval_action(connection, room_id, int(parts[4]), token, self.read_payload())
         elif len(parts) == 5 and parts[3] == "chats" and method == "POST":
             payload = self.read_payload()
             begin_write(connection)

@@ -158,7 +158,33 @@ export function remove_legacy_skills(directory, record) {
 const OPTIONAL_SKILL_SOURCE = fileURLToPath(new URL('../skills/', import.meta.url));
 const WORKFLOW_SOURCE = fileURLToPath(new URL('../workflows/', import.meta.url));
 const OPTIONAL_SKILL_CATALOG = {
+  docx: locale => ({
+    group: 'office',
+    group_label: t('办公', undefined, locale),
+    label: t('Word 文档', undefined, locale),
+    description: t('创建和编辑 Word 文档，处理表格、修订和批注。', undefined, locale),
+  }),
+  xlsx: locale => ({
+    group: 'office',
+    group_label: t('办公', undefined, locale),
+    label: t('Excel 电子表格', undefined, locale),
+    description: t('创建和编辑 Excel 工作簿，处理公式、图表和表格数据。', undefined, locale),
+  }),
+  pptx: locale => ({
+    group: 'office',
+    group_label: t('办公', undefined, locale),
+    label: t('PowerPoint 演示文稿', undefined, locale),
+    description: t('创建和编辑 PowerPoint 幻灯片，复用模板并调整版式。', undefined, locale),
+  }),
+  pdf: locale => ({
+    group: 'office',
+    group_label: t('办公', undefined, locale),
+    label: t('PDF 文档', undefined, locale),
+    description: t('提取 PDF 文字和表格，合并、拆分文件或填写表单。', undefined, locale),
+  }),
   'forum-browsing': locale => ({
+    group: 'research',
+    group_label: t('调研', undefined, locale),
     label: t('社区与视频站查逛', undefined, locale),
     description: t('检索 Linux.do、V2EX、HN、Reddit、X、小红书、B 站、YouTube、知乎等 12 个站点的讨论、字幕与评论（按需配置登录态）', undefined, locale),
   }),
@@ -226,6 +252,8 @@ export function shipped_optional_skills(locale) {
       const localized = OPTIONAL_SKILL_CATALOG[name]?.(locale);
       return {
         name,
+        group: localized?.group || 'other',
+        group_label: localized?.group_label || t('其他', undefined, locale),
         label: localized?.label || raw_label,
         description: localized?.description || (typeof fields.description === 'string' ? fields.description : ''),
       };

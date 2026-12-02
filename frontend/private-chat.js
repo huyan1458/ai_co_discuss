@@ -15,8 +15,8 @@ export function private_room_key(view) {
 /** Keep member history and its in-flight compose state in memory across tab switches. */
 export function private_session(key) {
   if (!sessions.has(key)) sessions.set(key, {
-    chats: [], details: new Map(), open_output: new Set(), read: false,
-    composer: reactive({ draft: "", pending: null, retry: null, history: [] }),
+    chats: [], approvals: [], details: new Map(), open_output: new Set(), read: false,
+    composer: reactive({ draft: "", files: [], pending: null, failed: new Map(), history: [] }),
   });
   return sessions.get(key);
 }

@@ -1,7 +1,8 @@
 <script setup>
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { defineAsyncComponent, computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { speech_switches, take_speech_switches, use_read_aloud } from "./read-aloud.js";
 import ExcerptEditCard from "./ExcerptEditCard.vue";
+const ModelViewer = defineAsyncComponent(() => import("./ModelViewer.vue"));
 import MediaViewer from "./MediaViewer.vue";
 import { open_image_viewer } from "./image-viewer.js";
 import { moves_sideways } from "./side-swipe.js";
@@ -501,7 +502,7 @@ const local_open = computed(() => Boolean(view.value.launch?.local_open) && brid
 const preview_full_path = computed(() => {
   const item = tab.value;
   if (!local_open.value || !item || item.archive || item.visual) return "";
-  if (item.attachment) return item.attachment.local_path || "";
+  if (item.attachment) return media_kind.value === "model" ? "" : item.attachment.local_path || "";
   const directory = item.directory || "";
   if (!/^(?:[a-z]:[\\/]|[\\/])/i.test(directory)) return "";
   return local_file_path(directory, item.path);
@@ -848,16 +849,17 @@ function show_markdown_images() {
   }
 }
 
-/** Open a shown Markdown image in the image viewer, stepping through the file's other shown images. */
+/** Open a Markdown image in the image viewer, loaded or not, stepping through the file's other images. */
 function open_markdown_image(event) {
   const box = event.target.closest?.("[data-markdown-image]");
   if (!box) return;
   event.stopPropagation();
-  const images = [...markdown_body.value.querySelectorAll("[data-markdown-image] img[src]")];
-  const index = images.indexOf(box.querySelector("img[src]"));
+  // An image still loading in its box opens too: the viewer reads it through the same shared read (#22434).
+  const images = [...markdown_body.value.querySelectorAll("[data-markdown-image] img")].filter((image) => image.getAttribute("src") || image.dataset.relaySrc);
+  const index = images.indexOf(box.querySelector("img"));
   if (index < 0) return;
-  const files = images.map((image) => ({ file_name: image.alt, url: image.src }));
-  open_image_viewer(files, index, (file) => Promise.resolve(file.url));
+  const files = images.map((image) => ({ file_name: image.alt, url: image.getAttribute("src") ? image.src : "", route: image.dataset.relaySrc }));
+  open_image_viewer(files, index, (file) => file.url ? Promise.resolve(file.url) : bridge.project_media_url(file.route));
 }
 
 const image_entries = entries => entries.filter(entry => entry.kind === "file" && media_of(entry.path) === "image");
@@ -2023,6 +2025,7 @@ onBeforeUnmount(() => {
         </div>
         <template v-else-if="media_kind && !source">
           <div v-if="tab.media_error" class="project-editor-state"><UIcon name="i-lucide-circle-alert" /><p>{{ tab.media_error }}</p><UButton :label="t('重试')" color="neutral" variant="outline" class="pb-action" size="sm" @click="load(tab)" /></div>
+          <ModelViewer v-else-if="media_kind === 'model' && tab.media" :key="tab.media.url" :url="tab.media.url" />
           <MediaViewer v-else-if="tab.media" :key="tab.id + ':' + tab.request" :kind="media_kind" :url="tab.media.url" :name="preview_name" :save-original="tab.media.preview ? download_current_file : null"
             :cloud-load="can_cloud_load_tab ? load_tab_via_cloud : null" :cloud-loading="Boolean(tab.loaded_via_cloud)" @status="attachment_preview_status" />
           <PreviewLoading v-else :label="tab.media_progress ? t('正在经电脑读取… {value1}%', { value1: Math.round(tab.media_progress * 100) }) : t('正在打开…')" :progress="tab.media_progress || 0" />

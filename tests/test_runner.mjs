@@ -14,6 +14,8 @@ import fs from 'node:fs';
 import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readdirSync, rmdirSync, rmSync, unlinkSync, existsSync, readFileSync, symlinkSync, utimesSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { execFile, spawn, spawnSync } from 'node:child_process';
+import { save_workflow } from '../runner/workflows.mjs';
+import { model_settings, seal_admin_model_settings } from '../runner/model_service.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -28,8 +30,8 @@ import { promisify } from 'node:util';
 import { listen_local } from './local_port.mjs';
 import { DiscussionStore, load_config, service_drafts, validate_config } from '../runner/discussion_runner.mjs';
 import { slash_insertion } from '../runner/slash_names.mjs';
-import { chat_task_files, cwd_key, edited_changes, expert_prompt_delivery, free_task_files, FreeRoomRunner, process_started, named_workflows, request_attachments, member_drafts, member_extra_directories, member_folders, review_capability_version, room_goal, user_request_texts, WAIT_COOLDOWN_MS, WAIT_NOTICE_MS } from '../runner/free_runner.mjs';
-import { HOST_MODEL_RULES, host_model_rules } from '../runner/adapters/profiles.mjs';
+import { recent_excerpt, chat_task_files, cwd_key, edited_changes, expert_prompt_delivery, free_task_files, FreeRoomRunner, process_started, named_workflows, request_attachments, member_drafts, member_extra_directories, member_folders, review_capability_version, room_goal, user_request_texts, WAIT_COOLDOWN_MS, WAIT_NOTICE_MS } from '../runner/free_runner.mjs';
+import { HOST_MODEL_RULES, host_model_rules, terminal_style } from '../runner/adapters/profiles.mjs';
 import { model_catalog_key, unknown_model } from '../runner/model_catalog.mjs';
 import { host_skill_digest } from '../runner/discussion_skills.mjs';
 import { SessionDriver } from '../runner/session_driver.mjs';
@@ -40,9 +42,34 @@ import { participant_tools, system_prompt } from '../runner/adapters/api.mjs';
 import { pi_delivery, pi_provider } from '../runner/adapters/api_pi.mjs';
 import { glob_regex, open_project, run_file_tool } from '../runner/adapters/api_files.mjs';
 import { DiscussionService, migrate_platform_ids, migrate_service_home, persisted_env, read_registry, register_room, remove_room_files, service_pid, service_ready, start_service, sweep_service_home, unregister_room } from '../runner/discussion_service.mjs';
-import { host_control, restore_room, room_profiles, save_launch_settings } from '../runner/discussion_launch.mjs';
+import { host_control, restore_room, room_profiles, save_launch_settings, validate_preset } from '../runner/discussion_launch.mjs';
 import { adapter_of, capabilities_of, delivery_model_identity, deliver_task, execution_details, recover_turn } from '../runner/adapters/index.mjs';
 import { inherited_access, managed_project_access, NO_DESKTOP_VARIABLE, project_access_rank } from '../runner/adapters/profiles.mjs';
+
+test('a user wake-up carries the unread messages before it, shortened', async t => {
+  const messages = [
+    { id: 10, author: 'Codex', text: '已读', source: 'cli' },
+    { id: 11, author: 'Claude', author_label: 'Claude', text: '长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长', summary: '建议先做第一项', source: 'cli' },
+    { id: 12, author: '神', text: '长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长长', source: 'cli' },
+    { id: 13, author: '用户', text: '撤回的话', source: 'user', withdrawn: '用户' },
+    { id: 14, author: '用户', text: '你们怎么看', source: 'user' },
+  ];
+  let path = '';
+  const server = createServer((request, response) => { path = request.url; response.end(JSON.stringify({ messages })); });
+  await listen_local(server);
+  t.after(() => server.close());
+  const config = { site: `http://127.0.0.1:${server.address().port}`, room: 'r', token: 'test' };
+  const ask = { purpose: 'ask', created_by: 'user', message_id: 15 };
+  const text = await recent_excerpt(config, { requests: [ask], read_until: 10 });
+  assert.match(path, /before=15&limit=5/);
+  assert.doesNotMatch(text, /#10|撤回的话/);
+  assert.match(text, /#11 Claude：建议先做第一项/);
+  assert.match(text, new RegExp(`#12 神：长{150}…`));
+  assert.match(text, /#14 用户：你们怎么看/);
+  assert.equal(await recent_excerpt(config, { requests: [ask], read_until: 10 }, { discussion: true }), '');
+  assert.equal(await recent_excerpt(config, { requests: [{ ...ask, created_by: 'host' }], read_until: 10 }), '');
+  assert.equal(await recent_excerpt(config, { requests: [ask], read_until: 14 }), '');
+});
 
 test('an ordinary host notice carries the child room and its delegated result', async t => {
   const server = createServer((_request, response) => response.end(JSON.stringify({
@@ -139,6 +166,11 @@ test('Claude, Codex and Pi report the latest input context and observed limits',
       email: 'person@example.test', orgId: 'private-id', orgName: 'private-name', configDir: '/private/path',
     }) }) });
   assert.deepEqual(claude.context, { used: 123, window: 1000000 });
+  // A plain model ID takes its window from the turn's result (Claude Code 2.1.332 `modelUsage[model].contextWindow`).
+  const plain_log = join(home, 'claude-plain.log');
+  writeFileSync(plain_log, [{ type: 'assistant', message: { id: 'p', model: 'claude-opus-5-5', usage: { input_tokens: 50, output_tokens: 1 } } },
+    { type: 'result', modelUsage: { 'claude-opus-5-5': { contextWindow: 200000 } } }].map(x => JSON.stringify(x)).join('\n'));
+  assert.deepEqual(session_usage('claude', id, { home, log_path: plain_log, profile: {} }).context, { used: 50, window: 200000 });
   assert.deepEqual(claude.turn, { input: 882, cache_read: 60, cache_write: 9, output: 17 });
   assert.deepEqual(claude.account, { plan: 'max_20x', windows: [{ kind: 'seven_day', minutes: 10080, used: 0.99, resets_at: 1234, group: '', models: [] }] });
   const sessions = join(home, 'sessions');
@@ -533,7 +565,7 @@ test('host room_roster marks only closed local models missing from a usable cata
 test('host model rule uses the effective CLI or Pi model and replaces or revokes its own scope', t => {
   const { config } = task_fixture(t);
   const rule = HOST_MODEL_RULES[0];
-  assert.equal(HOST_MODEL_RULES.length, 1);
+  assert.ok(HOST_MODEL_RULES.some(rule => rule.model === 'gemini-4-carbon'));
   assert.ok(Buffer.byteLength(rule.text, 'utf8') <= 320);
   const member = { name: 'Codex', role: 'host', access: 'runner' };
   const execution = { id: 1, requests: [{ message_id: 7, purpose: 'ask' }] };
@@ -546,7 +578,7 @@ test('host model rule uses the effective CLI or Pi model and replaces or revokes
   assert.ok(first.prompt.includes(rule.text));
   const record = { session_id: 's1', hash: first.expert_prompt_hash, host_rule: true };
   assert.ok(!turn(profile, { prompt_record: record }).prompt.includes(rule.text));
-  for (const model of ['gemini-4-neonish', 'gemini-4-carbon', 'claude-opus-5-5', 'my-neon-alias']) {
+  for (const model of ['gemini-4-neonish', 'gemini-4-hydrogen', 'claude-opus-5-5', 'my-neon-alias']) {
     const other = turn({ ...profile, model });
     assert.equal(other.expert_prompt_hash, '');
     assert.ok(!other.prompt.includes(rule.text));
@@ -560,7 +592,7 @@ test('host model rule uses the effective CLI or Pi model and replaces or revokes
   const replaced = turn(profile, { prompt_record: record, prompt_layers: layers }, { ...member, role: 'member' });
   assert.match(replaced.prompt, /替换此前内置的主持建议/);
   assert.ok(replaced.prompt.includes(layers.program) && !replaced.prompt.includes(rule.text));
-  assert.match(turn({ ...profile, model: 'gemini-4-carbon' }, { prompt_record: record }).prompt, /主持建议及用户提示均已撤销/);
+  assert.match(turn({ ...profile, model: 'gemini-4-hydrogen' }, { prompt_record: record }).prompt, /主持建议及用户提示均已撤销/);
   const fork = turn(profile, { prompt_record: { session_id: 'branch', hash: '', host_rule: true } }, member, { session_id: 'branch', fork: {} });
   assert.match(fork.prompt, /替换此前内置的主持建议/);
   assert.ok(fork.prompt.includes(rule.text));
@@ -598,24 +630,74 @@ test('host room_roster joins by member ID and projects only safe current setting
     return JSON.parse(readFileSync(task.task_path, 'utf8'));
   };
   const roster = write('host').room_roster;
-  assert.deepEqual(roster[0], { ...members[0], model: 'model_b', effort: 'high', service_tier: '', project_access: 'write',
+  assert.deepEqual(roster[0], { ...members[0], model: 'model_b', effort: 'high', service_tier: '', project_access: 'write', commands: 'sandbox',
     held_until: 11, quota_until: 10, outside_directory: true, outside_enforced: true });
-  assert.deepEqual(roster[1], { ...members[1], model: '', effort: '', project_access: 'own', own_project: true,
+  assert.deepEqual(roster[1], { ...members[1], model: '', effort: '', project_access: 'own', commands: 'unknown', own_project: true,
     held_until: 0, quota_until: 0, outside_directory: true, outside_enforced: false });
-  assert.deepEqual(roster[2], { ...members[2], model: '', effort: '', project_access: 'write',
+  assert.deepEqual(roster[2], { ...members[2], model: '', effort: '', project_access: 'write', commands: 'unknown',
     held_until: 0, quota_until: 0, outside_directory: true, outside_enforced: false });
   assert.deepEqual(roster.slice(3), [
-    { ...members[3], model: '', effort: '', project_access: null, held_until: 0, quota_until: 42 },
-    { ...members[4], model: '', effort: '', project_access: null, held_until: 0, quota_until: 0 },
+    { ...members[3], model: '', effort: '', project_access: null, commands: 'unknown', held_until: 0, quota_until: 42 },
+    { ...members[4], model: '', effort: '', project_access: null, commands: 'unknown', held_until: 0, quota_until: 0 },
   ]);
   const protected_window = write('host', {}, { protection: 'conservative' }).room_roster[1];
   assert.equal(protected_window.project_access, 'read');
+  assert.equal(protected_window.commands, 'unknown');
   assert.equal(protected_window.outside_enforced, true);
   assert.equal(Object.hasOwn(protected_window, 'own_project'), false);
   assert.equal(Object.hasOwn(write('member'), 'room_roster'), false);
   for (const special of [{ steward: true }, { steward_private: true }, { moss_window: { channel: 'weixin', chat_id: 'fixture' } }]) {
     assert.equal(Object.hasOwn(write('host', special), 'room_roster'), false);
   }
+});
+
+test('only a room host task reports whether its runner has a desktop', t => {
+  const { config } = task_fixture(t);
+  config.api_home = config.directory;
+  const task = (role, settings = config) => JSON.parse(readFileSync(session_task(settings, { role }).task_path, 'utf8'));
+  const previous = process.env[NO_DESKTOP_VARIABLE];
+  t.after(() => {
+    if (previous === undefined) delete process.env[NO_DESKTOP_VARIABLE];
+    else process.env[NO_DESKTOP_VARIABLE] = previous;
+  });
+  delete process.env[NO_DESKTOP_VARIABLE];
+  assert.equal(task('host').desktop, true);
+  process.env[NO_DESKTOP_VARIABLE] = '1';
+  assert.equal(task('host').desktop, false);
+  assert.equal(Object.hasOwn(task('member'), 'desktop'), false);
+  for (const special of [{ steward: true }, { steward_private: true }, { moss_window: { channel: 'weixin', chat_id: 'fixture' } }]) {
+    assert.equal(Object.hasOwn(task('host', { ...config, ...special }), 'desktop'), false);
+  }
+});
+
+test('host room_roster reports command scope for the current sandbox and writable directories', t => {
+  const { config } = task_fixture(t);
+  const member = { id: 1, name: 'Codex', role: 'host', adapter: 'codex_cli', access: 'runner', status: 'active' };
+  const room = { members: [member] };
+  const commands = (project_access, cwd = config.directory, extra_directories = [], protection = '') => {
+    config.participants.Codex = { adapter: member.adapter, project_access, cwd };
+    const task = free_task_files({ ...config, extra_directories }, member, { id: 1, requests: [] }, {}, { room, protection });
+    return JSON.parse(readFileSync(task.task_path, 'utf8')).room_roster[0].commands;
+  };
+  const previous = process.env[NO_DESKTOP_VARIABLE];
+  t.after(() => {
+    if (previous === undefined) delete process.env[NO_DESKTOP_VARIABLE];
+    else process.env[NO_DESKTOP_VARIABLE] = previous;
+  });
+  delete process.env[NO_DESKTOP_VARIABLE];
+  assert.equal(commands('read'), 'sandbox');
+  assert.equal(commands('write'), 'sandbox');
+  assert.equal(commands('auto'), 'any');
+  assert.equal(commands('full'), 'any');
+  assert.equal(commands('full', config.directory, [], 'conservative'), 'sandbox');
+  assert.equal(commands('write', ''), 'room');
+  assert.equal(commands('write', '', [{ path: config.directory, access: 'read' }]), 'room');
+  assert.equal(commands('write', '', [{ path: config.directory, access: 'write' }]), 'sandbox');
+  process.env[NO_DESKTOP_VARIABLE] = '1';
+  assert.equal(commands('read'), 'room');
+  assert.equal(commands('write'), 'room');
+  assert.equal(commands('write', '', [{ path: config.directory, access: 'write' }]), 'room');
+  assert.equal(commands('full'), 'any');
 });
 
 test('host room_roster separates pending card settings from cached observations of the bound session', async t => {
@@ -637,12 +719,12 @@ test('host room_roster separates pending card settings from cached observations 
   };
   const observe = t.mock.method(runner, 'read_session_observation', async () => ({ settings: { model: 'model_a', effort: 'medium', service_tier: 'priority' } }));
   await runner.observe_session_settings('Codex', config.participants.Codex, 1);
-  assert.deepEqual(seat(), { ...member, project_access: 'read', held_until: 0, quota_until: 0,
+  assert.deepEqual(seat(), { ...member, project_access: 'read', commands: 'sandbox', held_until: 0, quota_until: 0,
     model: 'model_b', effort: 'high', service_tier: 'ultrafast', model_pending: 'next',
     actual_model: 'model_a', actual_effort: 'medium', actual_service_tier: 'priority' });
   store.bind('Codex', '22222222-2222-4222-8222-222222222222');
   applied('20');
-  assert.deepEqual(seat(), { ...member, project_access: 'read', held_until: 0, quota_until: 0, model: 'model_b', effort: 'high', service_tier: 'ultrafast' });
+  assert.deepEqual(seat(), { ...member, project_access: 'read', commands: 'sandbox', held_until: 0, quota_until: 0, model: 'model_b', effort: 'high', service_tier: 'ultrafast' });
   const session_id = store.binding('Codex').session_id;
   Object.assign(config.participants.Codex, { adapter: 'claude', session_id, project_access: 'own', model_changed_at: 30 });
   t.mock.method(adapter_of('claude'), 'into_window', (profile, binding) => profile.project_access === 'own' && binding.session_id === session_id);
@@ -717,7 +799,7 @@ test("the host's occasional pages are listed only when the task carries what the
     assert.equal(task.skill_hash, host_skill_digest(root));
     return files.map(path => path.split(sep).join('/'));
   };
-  const pages = ['relay.md', 'control.md', 'workflow.md', 'dev-flow.md'];
+  const pages = ['relay.md', 'control.md', 'rooms.md', 'workflow.md', 'dev-flow.md'];
   const host = (id, request, options = {}) => read(free_task_files(config, { name: 'Host', role: 'host' },
     { id, read_until: 0, requests: [{ id, message_id: id, ...request }] }, {}, options)).filter(path => path.includes('discuss-host/references/'));
   const listed = (paths, page) => paths.some(path => path.endsWith(`discuss-host/references/${page}`));
@@ -726,7 +808,10 @@ test("the host's occasional pages are listed only when the task carries what the
   assert.ok(listed(host(2, { purpose: 'handoff', sequence: { id: 3, phase: 'checkpoint' } }), 'relay.md'));
   assert.ok(listed(host(3, { purpose: 'route', question: { id: 5, task: 'decide' } }), 'relay.md'));
   const linked_rooms = { parent: { room_id: 'parent' }, children: [] };
-  assert.ok(listed(host(11, { purpose: 'ask' }, { linked_rooms }), 'control.md'));
+  // Linked rooms and cross-room requests bring the rooms page, not the whole control page.
+  assert.ok(listed(host(11, { purpose: 'ask' }, { linked_rooms }), 'rooms.md'));
+  assert.ok(!listed(host(11, { purpose: 'ask' }, { linked_rooms }), 'control.md'));
+  assert.ok(listed(host(12, { purpose: 'ask', relay: { room_id: 'other' } }), 'rooms.md'));
   assert.deepEqual(JSON.parse(readFileSync(free_task_files(config, { name: 'Host', role: 'host' },
     { id: 11, read_until: 0, requests: [] }, {}, { linked_rooms }).task_path, 'utf8')).linked_rooms, linked_rooms);
   assert.ok(listed(host(4, { purpose: 'notice' }), 'control.md'));
@@ -1311,6 +1396,7 @@ async function fixture(t) {
   const diagnostics_reports = [];
   const failures = {};
   const file_rewinds = new Map();
+  const private_files = new Map();
   const executions = new Map();
   let next_execution_id = 1;
   const active_executions = () => [...executions.values()].filter(item => ['dispatched', 'started'].includes(item.status));
@@ -1338,8 +1424,10 @@ async function fixture(t) {
         for (const execution of active_executions()) finish_execution(execution.id, 'cancelled', 'limit_reached');
         member.pending = [];
       }
-      result = { archived: false, members: [member], observers, executions: active_executions(), execution_minutes: 60,
-        file_rewinds: [...file_rewinds.values()].filter(job => !job.restore_result) };
+      result = { archived: false, members: ['away', 'removed'].includes(member.status) ? [] : [member],
+        observers, executions: active_executions(), execution_minutes: 60,
+        file_rewinds: [...file_rewinds.values()].filter(job => !job.restore_result),
+        chat_approval_decisions: member.chat_approval_decisions };
     } else if (/^\/rewind\/\d+\/files$/.test(route)) {
       const job = file_rewinds.get(Number(route.split('/')[2]));
       if (body) {
@@ -1377,7 +1465,7 @@ async function fixture(t) {
         if (body.action === 'model' && body.host_version) execution.host_version = body.host_version;
         if (body.diagnostics) diagnostics_reports.push({ action: body.action, diagnostics: body.diagnostics });
         if (body.action === 'renew') { execution.status = 'started'; execution.lease_until = Math.floor(Date.now() / 1000) + 120; }
-        if (body.action === 'fail') finish_execution(id, 'failed', body.reason);
+        if (body.action === 'fail') { finish_execution(id, 'failed', body.reason); execution.failure_class = body.failure_class || ''; }
         if (body.action === 'release') {
           finish_execution(id, 'cancelled', body.reason);
           member.pending.push(...execution.requests.map(item => ({ ...item, status: 'pending' })));
@@ -1387,6 +1475,17 @@ async function fixture(t) {
         if (body.action === 'retry_start') { execution.retry = { ...execution.retry, retry_at: 0 }; execution.status = 'dispatched'; }
         result = execution;
       }
+    } else if (route === `/members/${member.id}/chat`) {
+      result = { chats: member.chats || [] };
+    } else if (route.endsWith('/content') && private_files.has(route.split('/')[2])) {
+      if (request.headers['x-discussion-token'] !== 'private-token') { response.writeHead(403); response.end(); return; }
+      const bytes = private_files.get(route.split('/')[2]);
+      response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': bytes.length });
+      response.end(bytes);
+      return;
+    } else if (/^\/chats\/\d+\/approval$/.test(route)) {
+      calls.push(`approval:${body.action}:${body.request_id}`);
+      result = {};
     } else if (route.startsWith('/chats/')) {
       const chat = (member.chats || []).find(item => item.id === Number(route.split('/')[2]));
       calls.push(`chat:${body.action}`);
@@ -1404,7 +1503,7 @@ async function fixture(t) {
     rmSync(directory, { recursive: true, force: true }); rmSync(`${directory}-drafts`, { recursive: true, force: true }); });
   const config = { site: `http://127.0.0.1:${server.address().port}`, room: 'room', token: 'private-token', directory, project: directory,
     members: { Codex: { token: 'member-token' } }, participants: { Codex: { adapter: 'codex' } } };
-  return { store, request, member, observers, room, calls, config, limits, failures, executions, add_request, finish_execution, diagnostics_reports, file_rewinds,
+  return { store, request, member, observers, room, calls, config, limits, failures, executions, add_request, finish_execution, diagnostics_reports, file_rewinds, private_files,
     current_execution: () => [...executions.values()].at(-1) };
 }
 
@@ -1551,7 +1650,7 @@ test('host model rule recovery freezes the first matched rule, user layers, and 
 
 test('host strategy recovery retains a confirmed legacy prompt and defers changed preferences to the next execution', async t => {
   const f = await fixture(t);
-  Object.assign(f.config.participants[f.member.name], { adapter: 'antigravity_cli', model: 'gemini-4-carbon' });
+  Object.assign(f.config.participants[f.member.name], { adapter: 'antigravity_cli', model: 'gemini-4-hydrogen' });
   f.config.api_home = f.config.directory;
   const layers_file = join(f.config.api_home, 'launch-settings.json');
   const save_layers = host => writeFileSync(layers_file, JSON.stringify({ system_prompts: { host } }));
@@ -1596,6 +1695,22 @@ test('host strategy recovery retains a confirmed legacy prompt and defers change
   await runner.tick();
   assert.match(deliveries[2].prompt, /以下用户提示替换[\s\S]*Updated host preference\./);
   assert.notEqual(deliveries[2].expert_prompt_hash, base_hash);
+});
+
+test('host model rule applies local disable and text override to the task, without changing defaults', t => {
+  const { config } = task_fixture(t);
+  config.participants.Codex = { adapter: 'antigravity_cli', model: 'gemini-4-carbon-high' };
+  const rule = HOST_MODEL_RULES.find(item => item.model === 'gemini-4-carbon');
+  const run = change => free_task_files(config, { name: 'Codex', role: 'host' }, { id: 1, requests: [{ message_id: 7, purpose: 'ask' }] }, {},
+    { prompt_layers: { host_model_rules: { [rule.id]: change } } });
+  assert.ok(run(undefined).prompt.includes(rule.text));
+  const custom = run({ text: 'Local Carbon advice.' });
+  assert.ok(custom.prompt.includes('Local Carbon advice.'));
+  assert.ok(!custom.prompt.includes(rule.text));
+  const disabled = run({ enabled: false, text: 'Local Carbon advice.' });
+  assert.equal(disabled.host_rule_text, '');
+  assert.ok(!disabled.prompt.includes('Local Carbon advice.'));
+  assert.ok(run(undefined).prompt.includes(rule.text));
 });
 
 test('host model rule excludes MOSS main, private, and group windows even with a frozen rule', t => {
@@ -1660,7 +1775,18 @@ test('execution diagnostics distinguish adapter progress, a synthetic pulse, and
   execution.interjections = [{ id: 42, text: 'private debug prompt' }];
   await runner.deliver_interjections([execution]);
   assert.equal(fixture_run.diagnostics_reports.at(-1).diagnostics.confirmed_at, null);
+  const report_interjection = runner.report_interjection.bind(runner);
+  let failed_once = false;
+  runner.report_interjection = (execution_id, id, report) => {
+    if (report.confirmed_at && !failed_once) {
+      failed_once = true;
+      return Promise.reject(new Error('lost confirmation report'));
+    }
+    return report_interjection(execution_id, id, report);
+  };
   await callbacks.on_diagnostic({ interjection_confirmed: 42 });
+  assert.equal(fixture_run.diagnostics_reports.at(-1).diagnostics.confirmed_at, null);
+  await runner.deliver_interjections([{ ...execution, interjections: [] }]);
   assert.ok(fixture_run.diagnostics_reports.at(-1).diagnostics.confirmed_at > 0);
   await runner.report_segments(execution.id, true);
   const report = fixture_run.diagnostics_reports.at(-1).diagnostics;
@@ -1693,6 +1819,7 @@ test('Codex bridge confirms an interjection only on the matching completed user 
   writeFileSync(join(directory, 'app-server'), `
     const send = message => process.stdout.write(JSON.stringify(message) + '\\n');
     const notify = (method, params) => send({ method, params: { threadId: 'thread', turnId: 'turn', ...params } });
+    const steers = [];
     require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
       const { id, method, params } = JSON.parse(line);
       if (!id) return;
@@ -1701,12 +1828,15 @@ test('Codex bridge confirms an interjection only on the matching completed user 
       send({ id, result });
       if (method === 'turn/start' && params.serviceTierForTurn !== 'priority') process.exit(2);
       if (method === 'turn/steer') {
-        const item = { id: 'user-item', type: 'userMessage', content: params.input };
+        steers.push(params.input);
+        if (steers.length < 2) return;
+        const item = { id: 'user-item', type: 'userMessage', content: steers[0] };
         notify('item/started', { item });
         notify('item/completed', { item, turnId: 'wrong-turn' });
         notify('item/completed', { item: { id: 'marker', type: 'agentMessage', text: 'before valid receipt' } });
         notify('item/completed', { item });
         notify('item/completed', { item });
+        notify('item/completed', { item: { ...item, id: 'user-item-2', content: steers[1] } });
         notify('turn/completed', { turn: { status: 'completed' } });
       }
     });`);
@@ -1721,13 +1851,14 @@ test('Codex bridge confirms an interjection only on the matching completed user 
     if (requested || !output.includes('"type":"codiscuss.turn"')) return;
     requested = true;
     bridge.stdin.write(`${JSON.stringify({ steer: 'private text', interjection_id: 42 })}\n`);
+    bridge.stdin.write(`${JSON.stringify({ steer: 'private text', interjection_id: 43 })}\n`);
   });
   const [code] = await once(bridge, 'close');
   assert.equal(code, 0);
   const events = output.trim().split('\n').map(line => JSON.parse(line));
   assert.ok(events.findIndex(event => event.type === 'codiscuss.interjection_confirmed') > events.findIndex(event => event.item?.id === 'marker'));
   assert.deepEqual(events.filter(event => event.type === 'codiscuss.interjection_confirmed'),
-    [{ type: 'codiscuss.interjection_confirmed', interjection_id: 42 }]);
+    [42, 43].map(interjection_id => ({ type: 'codiscuss.interjection_confirmed', interjection_id })));
   assert.doesNotMatch(output, /private text/);
 });
 
@@ -1890,19 +2021,25 @@ test('a backup carries local member sessions, and restoring it resumes them whil
   assert.deepEqual(missing.members[2], { name: 'DeepSeek', status: 'resumed', session_id: '' });
 });
 
-test('host withdrawal sends the integer execution ID from its task credential', async t => {
+test('host execution controls bind withdrawal and both detach selectors to their execution', async t => {
   const home = mkdtempSync(join(tmpdir(), 'host-withdraw-'));
   const host = { name: 'Claude', role: 'host', status: 'active' };
   const execution = { id: 72, read_until: 0, requests: [{ id: 4, message_id: 20, purpose: 'route' }] };
+  const target = { id: 2, name: 'Codex', role: 'member', status: 'active', execution: { id: 93, status: 'started' } };
   let withdrawal;
+  const detaches = [];
   const server = createServer(async (request, response) => {
     let result = {};
     if (request.method === 'GET' && request.url === '/api/rooms/withdrawal') {
-      result = { free: { members: [host] } };
+      result = { free: { members: [host, target] } };
     } else if (request.method === 'POST' && request.url === '/api/rooms/withdrawal/dispatches/10/withdraw') {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       withdrawal = JSON.parse(Buffer.concat(chunks));
+    } else if (request.method === 'POST' && request.url === '/api/rooms/withdrawal/executions/93') {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      detaches.push(JSON.parse(Buffer.concat(chunks)));
     }
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify(result));
@@ -1923,6 +2060,13 @@ test('host withdrawal sends the integer execution ID from its task credential', 
   await host_control(home, 'withdraw', { access_file: task.access_path, message: '10' });
   assert.ok(Number.isInteger(withdrawal?.execution_id));
   assert.equal(withdrawal.execution_id, execution.id);
+  await host_control(home, 'detach', { access_file: task.access_path, member: 'Codex' });
+  await host_control(home, 'detach', { access_file: task.access_path, execution: '93' });
+  await assert.rejects(() => host_control(home, 'detach', { access_file: task.access_path, member: 'Codex', execution: '93' }), /--member.*--execution/);
+  assert.deepEqual(detaches, [{ action: 'detach' }, { action: 'detach' }]);
+  writeFileSync(path, JSON.stringify({ ...config, host_permissions: { items: ['roster'] } }));
+  await assert.rejects(() => host_control(home, 'detach', { access_file: task.access_path, execution: '93' }), /权限/);
+  assert.equal(detaches.length, 2);
 });
 
 test('a restarted free-room runner does not redeliver an active member request', async t => {
@@ -2286,6 +2430,87 @@ test('agy whose account quota is exhausted fails as quota with its reset time, w
   assert.match(details.resets, /^\d{4}-\d\d-\d\d \d\d:\d\d \(UTC[+-]\d\d:\d\d\)$/);
 });
 
+test('agy whose exit IP is in an unsupported region fails once as region_blocked and tells the user to check the proxy', async t => {
+  const f = await fixture(t);
+  f.config.participants.Codex = { adapter: 'antigravity_cli', executable: process.execPath };
+  const unsupported = 'FAILED_PRECONDITION (code 400): User location is not supported for the API use.';
+  const process_fixture = fake_cli([agy_not_started(unsupported)], {
+    stderr: `AGY_ERROR: ${JSON.stringify({ retryable: false })}\n`, exit_code: 1 });
+  const reported = [];
+  const deliver = (config, binding, task) => {
+    const on_failure = task.on_failure;
+    task.on_failure = (reason, details) => { reported.push(details); return on_failure(reason, details); };
+    return deliver_task(config, binding, task, process_fixture.spawn_process, join(f.config.directory, 'user'));
+  };
+  await agy_not_started_attempt(f, new FreeRoomRunner(f.config, f.store, deliver), process_fixture, 1);
+  const execution = f.current_execution();
+  assert.equal(execution.status, 'failed');
+  assert.equal(execution.retry, null);
+  assert.equal(execution.failure_class, 'region_blocked');
+  assert.deepEqual(reported, [{ not_started: false, retryable: false, failure_class: 'region_blocked' }]);
+
+  const repo_root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const check = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-X', 'utf8', '-c', `
+import json, sys, tempfile, threading
+from pathlib import Path
+from urllib.request import Request, urlopen
+from backend.server import DiscussionServer, init_database
+
+payload = json.loads(sys.argv[1])
+with tempfile.TemporaryDirectory() as tmp:
+    db = Path(tmp) / "room.db"
+    init_database(db, seed=False)
+    server = DiscussionServer(("127.0.0.1", 0), db)
+    server.daemon_threads = False
+    server.local_site = False
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        def call(path, body=None, token=""):
+            req = Request(base + path, None if body is None else json.dumps(body).encode("utf-8"),
+                {"Content-Type": "application/json", **({"X-Discussion-Token": token} if token else {})})
+            with urlopen(req) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        owner, host_token, member_token = "a" * 32, "b" * 32, "c" * 32
+        room = call("/api/rooms", {"title": "region", "goal": "test", "mode": "free",
+            "members": [{"name": "Claude", "adapter": "antigravity_cli", "token": host_token},
+                        {"name": "Codex", "adapter": "antigravity_cli", "token": member_token}],
+            "submission_id": "region-room"}, owner)["id"]
+        path = f"/api/rooms/{room}"
+        members = {item["name"]: item["id"] for item in call(path, token=owner)["free"]["members"]}
+        call(f"{path}/members/{members['Claude']}", {"action": "role", "role": "host"}, owner)
+        call(f"{path}/messages", {"text": "主持人处理", "author": "用户", "submission_id": "submission-host-1"}, owner)
+        host_run = call(f"{path}/executions", {"member_id": members["Claude"], "client_id": "client-host-0001"}, owner)
+        call(f"{path}/executions/{host_run['id']}", payload, owner)
+        view1 = call(path, token=owner)
+        host_notice = call(f"{path}/messages", token=owner)["messages"][-1]["text"]
+        first_wake = [(r["member"], r["purpose"]) for r in view1["free"]["requests"] if r["status"] == "pending"]
+        wake_run = call(f"{path}/executions", {"member_id": members["Claude"], "client_id": "client-host-0002"}, owner)
+        call(f"{path}/executions/{wake_run['id']}", payload, owner)
+        after_second_fail = [r for r in call(path, token=owner)["free"]["requests"] if r["status"] == "pending"]
+
+        call(f"{path}/messages", {"text": "请 @Codex 看看", "author": "用户", "to": ["Codex"], "submission_id": "submission-member-2"}, owner)
+        member_run = call(f"{path}/executions", {"member_id": members["Codex"], "client_id": "client-member-0002"}, owner)
+        call(f"{path}/executions/{member_run['id']}", payload, owner)
+        member_notice = call(f"{path}/messages", token=owner)["messages"][-1]["text"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+print(json.dumps({"host_notice": host_notice, "first_wake": first_wake, "after_second_fail": after_second_fail, "member_notice": member_notice}, ensure_ascii=False))
+`, JSON.stringify({ action: 'fail', reason: execution.result, failure_class: execution.failure_class })],
+    { cwd: repo_root, encoding: 'utf8' });
+  assert.equal(check.status, 0, check.stderr || check.stdout);
+  const { host_notice, first_wake, after_second_fail, member_notice } = JSON.parse(check.stdout);
+  for (const notice of [host_notice, member_notice]) {
+    assert.match(notice, /当前网络出口地区不被支持，请检查代理/);
+    assert.doesNotMatch(notice, /核对自己的会话/);
+  }
+  assert.deepEqual(first_wake, [['Claude', 'notice']]);
+  assert.deepEqual(after_second_fail, []);
+});
+
 // agy's headless eligibility check fails the whole run on one dropped connection while its interactive window carries on.
 test('agy whose eligibility check drops a connection is restarted at once and runs the turn without a runner retry', async t => {
   const f = await fixture(t);
@@ -2329,6 +2554,7 @@ function fake_cli(events, options = {}) {
         if (/^\\{"(prompt|type)"/.test(input) && input.includes('\\n')) break;
       }
       fs.writeFileSync('stdin.txt', input);
+      ${options.tripo_probe ? `fs.writeFileSync(${JSON.stringify(options.tripo_probe)}, require('node:crypto').createHash('sha256').update(process.env.TRIPO_API_KEY || '').digest('hex'));` : ''}
       process.stderr.write(${JSON.stringify(stderr || 'diagnostic 中文')});
       const output = Buffer.from(${JSON.stringify(events.map(event => JSON.stringify(event)).join('\r\n') + '\r\n')});
       const split = Math.max(1, output.indexOf(Buffer.from('中文')) + 1);
@@ -2404,6 +2630,46 @@ async function cli_delivery_fixture(t, adapter, options = {}) {
   await process_fixture.calls[0].closed;
   return { directory, user_home, config, access_path, task, result, bindings, errors, failure_options, denials, exits, activities, background_lists, ...process_fixture };
 }
+
+test('agy publishes partial text and running tool steps before its result', async t => {
+  const { PassThrough } = await import('node:stream');
+  const directory = mkdtempSync(join(tmpdir(), 'discussion-agy-live-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const access_path = join(directory, 'access.json');
+  writeFileSync(access_path, '{}');
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => true });
+  const received = [];
+  const task = { id: 'agy-live', directory, draft_directory: directory, skill_directories: [], access_path, prompt: 'test',
+    on_process() {}, on_binding() {}, on_failure: assert.fail, on_output: (_path, line) => received.push(String(line)) };
+  const run = await deliver_task({ adapter: 'antigravity_cli', session_id: 'existing' }, {}, task, () => {
+    queueMicrotask(() => child.emit('spawn'));
+    return child;
+  }, directory);
+  const emit = event => child.stdout.write(JSON.stringify(event) + '\n');
+  const step = (step_index, step_type, state, fields) => emit({
+    event: 'step_update', step_update: { step_index, step_type, state, ...fields },
+  });
+  const tool = { tool_name: 'run_command', tool_info: { parameters: { CommandLine: 'echo ok' } } };
+  assert.equal(capabilities_of('antigravity_cli').live_details, true);
+  assert.equal(capabilities_of('antigravity_cli').compact_context, false);
+  assert.equal(run.steer, undefined);
+  emit({ event: 'init', conversation_id: 'agy-live' });
+  step(1, 'agent_response', 'ACTIVE', { text_delta: '中文' });
+  step(1, 'agent_response', 'DONE', { text_delta: '增加' });
+  step(2, 'tool', 'ACTIVE', tool);
+  const live = execution_details('antigravity_cli', received.join('')).entries;
+  assert.deepEqual(live.map(({ kind, body, state }) => [kind, body, state]), [
+    ['message', '中文增加', undefined], ['command', undefined, 'running'],
+  ]);
+  assert.ok(live[1].at);
+  step(2, 'tool', 'DONE', { ...tool, tool_info: { ...tool.tool_info, output: 'ok' } });
+  emit({ event: 'result', result: { conversation_id: 'agy-live', status: 'SUCCESS' } });
+  child.stdout.end();
+  child.emit('close', 0);
+  const settled = execution_details('antigravity_cli', received.join('')).entries[1];
+  assert.equal(settled.state, 'done');
+  assert.equal(settled.body, 'ok');
+});
 
 test('agy records its initialized conversation for restart and preserves a denied step', async t => {
   const records = [];
@@ -6741,6 +7007,30 @@ test('codiscuss token writes only its hash through wrangler and no password is k
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('private transcript keeps tool names separate from arguments in Claude and Pi steps', () => {
+  const lines = (...events) => events.map(event => JSON.stringify(event)).join('\n');
+  const path = String.raw`D:\project\src\main.mjs`;
+  const { entries: claude_entries } = execution_details('claude', lines(
+    { type: 'assistant', message: { content: [
+      { type: 'tool_use', id: 'edit', name: 'Edit', input: { file_path: path } },
+      { type: 'tool_use', id: 'search', name: 'WebSearch', input: { query: 'CLI docs' } },
+    ] } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'edit', content: 'updated' }] } }));
+  assert.deepEqual(claude_entries.map(({ kind, tool, title, state }) => [kind, tool, title, state]),
+    [['edit', 'Edit', path, 'done'], ['search', 'WebSearch', 'CLI docs', 'running']]);
+  const { entries: pi_entries } = execution_details('api', lines(
+    { type: 'tool_execution_start', toolCallId: 'edit', toolName: 'edit', args: { file_path: path, new_string: 'new' } },
+    { type: 'tool_execution_end', toolCallId: 'edit', toolName: 'edit', result: { content: [{ type: 'text', text: 'updated' }] } },
+    { type: 'tool_execution_start', toolCallId: 'find', toolName: 'glob', args: { pattern: '*.mjs' } }));
+  assert.deepEqual(pi_entries.map(({ kind, tool, title, state }) => [kind, tool, title, state]),
+    [['edit', 'edit', path, 'done'], ['tool', 'glob', '{"pattern":"*.mjs"}', 'running']]);
+});
+
+test('private transcript uses the matching CLI terminal style for both desktop apps', () => {
+  assert.deepEqual(terminal_style('codex'), terminal_style('codex_cli'));
+  assert.deepEqual(terminal_style('antigravity'), terminal_style('antigravity_cli'));
+});
+
 test('execution details rebuild each CLI log in order, a result filling in its call, and none for an adapter without a log', () => {
   const lines = (...events) => events.map(event => JSON.stringify(event)).join('\n');
   const codex = execution_details('codex_cli', lines(
@@ -6763,8 +7053,49 @@ test('execution details rebuild each CLI log in order, a result filling in its c
     { event: 'step_update', step_update: { step_index: 2, step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command', tool_info: { parameters: { CommandLine: 'dir' } } } },
     { event: 'step_update', step_update: { step_index: 2, step_type: 'tool', state: 'DONE', tool_name: 'run_command', tool_info: { parameters: { CommandLine: 'dir' }, output: 'ok' } } }));
   assert.deepEqual(agy.entries.map(entry => [entry.kind, entry.title, entry.body, entry.state]), [['message', undefined, '正在读取', undefined], ['command', 'dir', 'ok', 'done']]);
+  const start = '2026-12-02T00:00:01Z', end = '2026-12-02T00:00:03Z';
+  const change = { type: 'file_change', id: 'edit', changes: [{ path: 'a', diff: '-old\n+new' }] };
+  const [patch] = execution_details('codex_cli', lines({ type: 'item.started', item: change, observed_at: start },
+    { type: 'item.completed', item: change, observed_at: end })).entries;
+  assert.deepEqual([patch.at, patch.ended_at, patch.body], [start, end, '-old\n+new']);
+  const edit = { step_index: 3, step_type: 'tool', tool_name: 'replace_file_content',
+    tool_info: { parameters: { TargetFile: 'a', TargetContent: 'old', ReplacementContent: 'new' } } };
+  const [agy_edit] = execution_details('antigravity_cli', lines(
+    { observed_at: start, step_update: { ...edit, state: 'ACTIVE' } },
+    { observed_at: end, step_update: { ...edit, state: 'DONE' } })).entries;
+  assert.deepEqual([agy_edit.title, agy_edit.tool, agy_edit.body, agy_edit.at, agy_edit.ended_at],
+    ['a', 'replace_file_content', '-old\n+new', start, end]);
   assert.equal(execution_details('no_such_adapter', '{}'), null);
 });
+
+for (const route of ['modeler', 'other', 'private']) {
+  test(`Tripo credential reaches only the workflow modeler in a real child process: ${route}`, async t => {
+    const f = await fixture(t);
+    const home = f.config.directory;
+    const secret = randomUUID();
+    const probe = join(home, 'child-key-digest');
+    save_workflow(home, { id: 'model-generation', skill: 'Model the object.', agents: [
+      { card: 'modeler', name: 'Codex-modeler', label: 'Modeler', system_prompt: 'Model the object.' },
+    ] }, validate_preset);
+    model_settings(home, seal_admin_model_settings(home, { api_key: secret }));
+    Object.assign(f.config, { api_home: home, model_generation: true,
+      workflow: { id: 'model-generation', enabled: true, members: { modeler: route === 'other' ? 'SomeoneElse' : 'Codex' } } });
+    f.config.participants.Codex = { adapter: 'codex_cli', executable: process.execPath };
+    if (route === 'private') {
+      f.member.pending = [];
+      f.member.chats = [{ id: 5, text: 'Private message', status: 'pending' }];
+    }
+    const previous = process.env.TRIPO_API_KEY;
+    process.env.TRIPO_API_KEY = 'ambient-fixture';
+    t.after(() => { if (previous === undefined) delete process.env.TRIPO_API_KEY; else process.env.TRIPO_API_KEY = previous; });
+    const cli = fake_cli([{ type: 'thread.started', thread_id: 'session-tripo' }, { type: 'turn.completed' }], { tripo_probe: probe });
+    const deliver = (profile, binding, task) => deliver_task(profile, binding, task, cli.spawn_process, join(home, 'user'));
+    await new FreeRoomRunner(f.config, f.store, deliver).tick();
+    assert.equal(cli.calls.length, 1);
+    await cli.calls[0].closed;
+    assert.equal(readFileSync(probe, 'utf8'), createHash('sha256').update(route === 'modeler' ? secret : '').digest('hex'));
+  });
+}
 
 test('a private chat line runs as a turn of the idle member session and reports its last remark as the reply', async t => {
   const f = await fixture(t);
@@ -6785,6 +7116,135 @@ test('a private chat line runs as a turn of the idle member session and reports 
   assert.equal(task.thread_id, 'room-session', 'the line runs in the member session of the room');
   assert.match(task.prompt, /私聊[\s\S]*先说结论$/);
   assert.equal(f.executions.size, 0, 'a private chat is not a room execution');
+});
+
+test('private chat attachments wait through both busy modes and go to the idle session from the cache', async t => {
+  const f = await fixture(t);
+  const id = 'a'.repeat(32), bytes = Buffer.from('private bytes');
+  f.private_files.set(id, bytes);
+  f.config.api_home = f.config.directory;
+  f.config.participants.Codex = { adapter: 'codex_cli', executable: process.execPath };
+  f.store.bind('Codex', 'private-room-session');
+  f.member.pending = [];
+  const chat = { id: 6, text: 'read my notes', status: 'pending', attachments: [
+    { id, room_id: 'room', file_name: 'notes.txt', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') },
+  ] };
+  f.member.chats = [chat];
+  const delivered = [];
+  const runner = new FreeRoomRunner(f.config, f.store, async (_, binding, task) => {
+    delivered.push({ binding, prompt: task.prompt, directories: task.attachment_directories });
+    task.on_note('done');
+    task.on_exit();
+    return {};
+  });
+  f.member.chats.unshift({ id: 5, text: 'earlier line', status: 'running' });
+  let steered = 0;
+  runner.chat_turns.set('Codex', { id: 5, steered: new Set(), steer: () => { steered += 1; } });
+  await runner.run_chats([f.member]);
+  assert.equal(steered, 0);
+  f.member.chats.shift();
+  runner.chat_turns.delete('Codex');
+  runner.members.set('Codex', new Set(['busy room run']));
+  await runner.run_chats([f.member]);
+  assert.equal(chat.status, 'pending');
+  assert.deepEqual(delivered, []);
+  runner.members.delete('Codex');
+  await runner.run_chats([f.member]);
+  for (let wait = 0; chat.status !== 'answered' && chat.status !== 'failed' && wait < 100; wait++) await delay(20);
+  assert.equal(chat.status, 'answered', chat.reason);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].binding.session_id, 'private-room-session');
+  assert.match(delivered[0].prompt, /read my notes[\s\S]*notes\.txt/);
+  assert.deepEqual(readFileSync(join(delivered[0].directories[0], 'notes.txt')), bytes);
+});
+
+test('removing an idle room member stops its private process and releases its attachment lease', async t => {
+  const f = await fixture(t);
+  f.config.api_home = f.config.directory;
+  f.config.participants.Codex = { adapter: 'codex_cli', executable: process.execPath };
+  f.member.pending = [];
+  const chat = { id: 6, text: '', status: 'pending', attachments: [{ id: '1' }] };
+  f.member.chats = [chat];
+  const leases = join(f.config.api_home, 'attachment-cache', '.leases');
+  let kills = 0, task;
+  const child = new EventEmitter();
+  child.kill = () => { kills++; task.on_failure('stopped'); child.emit('close'); };
+  const runner = new FreeRoomRunner(f.config, f.store, async (_, __, delivery) => {
+    task = delivery;
+    delivery.on_process(child);
+    return {};
+  });
+  runner.load_chat_files = async () => [{ path: join(f.config.api_home, 'sample.txt') }];
+  await runner.tick();
+  for (let wait = 0; !task && wait < 100; wait++) await delay(20);
+  assert.ok(task);
+  assert.equal(readdirSync(leases).length, 1);
+  assert.equal(f.executions.size, 0);
+  f.member.status = 'removed';
+  chat.status = 'stopped';
+  await runner.tick();
+  assert.equal(kills, 1);
+  assert.deepEqual(readdirSync(leases), []);
+  assert.equal(runner.chat_turns.size, 0);
+  assert.deepEqual(f.calls.filter(call => call.startsWith('chat:')), ['chat:start']);
+});
+
+test('a stopped private download releases its lease and is never delivered even after the member returns', async t => {
+  const f = await fixture(t);
+  f.config.api_home = f.config.directory;
+  f.config.participants.Codex = { adapter: 'codex_cli', executable: process.execPath };
+  f.member.pending = [];
+  const chat = { id: 6, text: '', status: 'pending', attachments: [{ id: '1' }] };
+  f.member.chats = [chat];
+  const leases = join(f.config.api_home, 'attachment-cache', '.leases');
+  let finish, delivered = 0;
+  const runner = new FreeRoomRunner(f.config, f.store, async () => { delivered++; return {}; });
+  runner.load_chat_files = () => new Promise(resolve => { finish = resolve; });
+  await runner.tick();
+  assert.equal(readdirSync(leases).length, 1);
+  // The runner did not see the "away" state: it sees an active member but no longer sees that chat.
+  f.member.chats = [];
+  await runner.tick();
+  assert.deepEqual(readdirSync(leases), []);
+  finish([{ path: join(f.config.api_home, 'sample.txt') }]);
+  await runner.tick();
+  assert.equal(delivered, 0);
+  assert.equal(runner.chat_turns.size, 0);
+  assert.deepEqual(f.calls.filter(call => call.startsWith('chat:')), ['chat:start']);
+});
+
+test('private chat approval goes once to the original adapter and ignores unrelated or expired decisions', async t => {
+  const f = await fixture(t);
+  f.member.pending = [];
+  f.member.chats = [{ id: 5, text: 'read a file', status: 'pending' }];
+  f.config.participants.Codex = { adapter: 'claude', executable: process.execPath };
+  const expires_at = Date.now() + 120000;
+  const approvals = [];
+  let notify_approval;
+  const runner = new FreeRoomRunner(f.config, f.store, async (_, __, task) => {
+    notify_approval = task.on_approval;
+    return { status: 'accepted', session_id: 'private-session', approve(id, decision) {
+      approvals.push([id, decision]);
+      task.on_approval({ kind: 'approval_resolved', request_id: id, status: 'denied' });
+      return true;
+    } };
+  });
+  await runner.tick();
+  await notify_approval({ kind: 'approval_requested', request_id: 'pending', tool: 'Read', expires_at });
+  assert.ok(f.calls.includes('approval:request:pending'));
+  await notify_approval({ kind: 'approval_requested', request_id: 'expired', tool: 'Read', expires_at });
+  await notify_approval({ kind: 'approval_resolved', request_id: 'expired', status: 'expired' });
+  assert.deepEqual(f.calls.filter(call => call.endsWith(':expired')), ['approval:request:expired', 'approval:resolve:expired']);
+  f.member.chat_approval_decisions = [
+    { chat_id: 9, request_id: 'pending', decision: 'allow', expires_at },
+    { chat_id: 5, request_id: 'pending', decision: 'allow', expires_at: 0 },
+    { chat_id: 5, request_id: 'missing', decision: 'allow', expires_at },
+    { chat_id: 5, request_id: 'pending', decision: 'deny', expires_at },
+  ];
+  await runner.tick();
+  await runner.tick();
+  assert.deepEqual(approvals, [['pending', 'deny']]);
+  assert.equal(f.calls.filter(call => call === 'approval:resolve:pending').length, 1);
 });
 
 test('an Antigravity Sidecar quits once a newer one takes its directory or the App server that started it exits', async t => {

@@ -8,7 +8,7 @@ import { reference_name } from './attachment-tokens.js';
 import { computed, inject, nextTick, ref, watch } from "vue";
 
 // `round` numbers this round so later rounds of a plan can be labelled; the discussion board knows it.
-const props = defineProps({ away: { type: Array, default: () => [] }, round: { type: Number, default: 0 } });
+const props = defineProps({ away: { type: Array, default: () => [] }, round: { type: Number, default: 0 }, selecting: Boolean });
 // The pointer entering, leaving, pressing or selecting a member's row, with the member ID.
 const emit = defineEmits(["enter", "leave", "press", "select"]);
 const { view, bridge, act } = inject("discussion");
@@ -17,7 +17,7 @@ const saving = ref(false);
 const room = computed(() => view.value.room);
 const order = computed(() => room.value.speaking_order || { kind: "default", items: [], movable: [] });
 const movable_state = computed(() => order.value.kind === "default" ? "idle" : "queued");
-const can_reorder = computed(() => Boolean(view.value.access?.can_manage) && !room.value.archived && order.value.movable.length > 1);
+const can_reorder = computed(() => !props.selecting && Boolean(view.value.access?.can_manage) && !room.value.archived && order.value.movable.length > 1);
 // Outside the default order, idle rows are members this queue or round does not include: they get no place.
 const OUTSIDE_LABELS = { queue: t('不在本次依次回答中'), turns: t('本轮未安排') };
 const grip_title = computed(() => order.value.kind === "default"
@@ -56,7 +56,7 @@ const rows = computed(() => {
   const shown_order = drag.value?.order || order.value;
   const items = shown_order.items;
   const first = items.findIndex((item) => item.state === movable_state.value);
-  const names = sent.value || shown_order.movable;
+  const names = sent.value?.filter(name => shown_order.movable.includes(name)) || shown_order.movable;
   const shown = first < 0 ? items : [...items.slice(0, first), ...names.map((name) => ({ name, state: movable_state.value })), ...items.slice(first + names.length)];
   const in_order = (item) => shown_order.kind === "default" || item.state !== "idle";
   const ranked = shown.filter(in_order).length;
@@ -179,9 +179,10 @@ function select_row(name, event) {
       <template v-for="(item, index) in rows" :key="item.key">
         <li v-if="item.outside" class="speaking-order-divider" aria-hidden="true"><span>{{ OUTSIDE_LABELS[order.kind] }}</span></li>
         <li class="pb-member speaking-order-row" :class="[`is-${item.state}`, drop_class(index), { 'is-movable': item.state === movable_state && can_reorder }]"
-          :data-key="item.key" :data-movable="item.state === movable_state ? '' : undefined" draggable="true" @dragstart="row_drag($event, item.name)" @dragend="row_drag_end"
+          :data-key="item.key" :data-movable="item.state === movable_state ? '' : undefined" :draggable="!selecting" @dragstart="row_drag($event, item.name)" @dragend="row_drag_end"
           @mouseenter="emit('enter', item.name, $event)" @mouseleave="emit('leave')" @pointerdown="row_press" @click="select_row(item.name, $event)">
-          <button v-if="item.state === movable_state && can_reorder" type="button" class="speaking-order-grip" :aria-disabled="saving"
+          <slot v-if="selecting" name="selection" :memberName="item.name" />
+          <button v-else-if="item.state === movable_state && can_reorder" type="button" class="speaking-order-grip" :aria-disabled="saving"
             :aria-label="t('{value1}，第 {value2} 位；拖动或用上下方向键调整发言顺序', { value1: item.name, value2: item.place })" :title="grip_title"
             @pointerdown="start($event, movable_index(index))" @pointermove="move" @pointerup="finish" @pointercancel="finish($event, true)" @lostpointercapture="finish($event, true)"
             @keydown.up="step($event, movable_index(index), -1)" @keydown.down="step($event, movable_index(index), 1)">
@@ -209,9 +210,10 @@ function select_row(name, event) {
           <UIcon :name="away_open ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" />{{ t('已离开 {value1}', { value1: props.away.length }) }}
         </button>
       </li>
-      <li v-for="name in away_open ? props.away : []" :key="`away-${name}`" class="pb-member speaking-order-row is-away" draggable="true" @dragstart="row_drag($event, name)" @dragend="row_drag_end"
+      <li v-for="name in away_open ? props.away : []" :key="`away-${name}`" class="pb-member speaking-order-row is-away" :draggable="!selecting" @dragstart="row_drag($event, name)" @dragend="row_drag_end"
         @mouseenter="emit('enter', name, $event)" @mouseleave="emit('leave')" @pointerdown="row_press" @click="select_row(name, $event)">
-        <span class="speaking-order-place"></span>
+        <slot v-if="selecting" name="selection" :memberName="name" />
+        <span v-else class="speaking-order-place"></span>
         <slot :item="{ name, state: 'away' }" :place="0" />
       </li>
     </ul>

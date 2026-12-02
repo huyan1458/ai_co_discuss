@@ -2,6 +2,14 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.0 (2026-12-02 06:56)
+
+- New: External members can edit files in their own mirror and submit proposed changes; the owner reviews the diff before applying, and can undo later.
+- New: Pick "Generate model" in the composer to create 3D models, and rotate or zoom model files right in the room.
+- New: Private chats let you "Allow" or "Deny" a member's tool requests, "Compact context", and send attachments.
+- New: "Copy" a member to add one with the same setup; the member menu quickly switches project access, model and effort.
+- Changed: Queued untargeted messages reach the host when members hand work back; "Continue without waiting" stops slow runs from blocking the room.
+
 ## 0.5.67 (2026-12-01 20:11)
 
 - New: "Media options" for composer image generation adds "Image count" to generate multiple images at once up to the service limit, with smoother mode-switcher transitions and image-loading visuals.

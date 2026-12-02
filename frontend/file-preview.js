@@ -112,17 +112,40 @@ export function excerpt_source(excerpt) {
 /** Parse a stored patch without treating headers or newline markers as source lines. */
 export function patch_lines(patch) {
   let old_line = 0, new_line = 0, in_hunk = false;
-  return String(patch || "").replace(/\n$/, "").split(/\r?\n/).map((line) => {
+  const rows = String(patch || "").replace(/\n$/, "").split("\n");
+  const lines = rows.map((raw) => {
+    const cr = raw.endsWith("\r");
+    const line = cr ? raw.slice(0, -1) : raw;
+    const ending = cr ? { cr: true } : {};
     const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
     if (hunk) {
       old_line = Number(hunk[1]); new_line = Number(hunk[2]); in_hunk = true;
-      return { text: line, kind: "hunk" };
+      return { text: line, kind: "hunk", ...ending };
     }
-    if (in_hunk && line.startsWith("+")) return { text: line, kind: "add", new_line: new_line++ };
-    if (in_hunk && line.startsWith("-")) return { text: line, kind: "del", old_line: old_line++ };
-    if (in_hunk && line.startsWith(" ")) return { text: line, kind: "ctx", old_line: old_line++, new_line: new_line++ };
-    return { text: line, kind: "hunk" };
+    const bom = line[1] === "\uFEFF";
+    if (in_hunk && line.startsWith("+")) return { text: line, kind: "add", ...ending, ...(bom && new_line === 1 ? { bom } : {}), new_line: new_line++ };
+    if (in_hunk && line.startsWith("-")) return { text: line, kind: "del", ...ending, ...(bom && old_line === 1 ? { bom } : {}), old_line: old_line++ };
+    if (in_hunk && line.startsWith(" ")) return { text: line, kind: "ctx", ...ending, ...(bom && (old_line === 1 || new_line === 1) ? { bom } : {}), old_line: old_line++, new_line: new_line++ };
+    return { text: line, kind: "hunk", ...ending };
   });
+  mark_mixed_patch_endings(lines);
+  return lines;
+}
+
+/** Reveal CR only in hunks that also contain a genuinely LF-terminated source line. */
+function mark_mixed_patch_endings(lines) {
+  let carriage_returns = [], has_lf = false;
+  for (let index = 0; index <= lines.length; index++) {
+    const line = lines[index];
+    if (!line || line.text.startsWith("@@ ")) {
+      if (has_lf) for (const row of carriage_returns) row.show_cr = true;
+      carriage_returns = [];
+      has_lf = false;
+    } else if (line.kind !== "hunk" && lines[index + 1]?.text !== "\\ No newline at end of file") {
+      if (line.cr) carriage_returns.push(line);
+      else has_lf = true;
+    }
+  }
 }
 
 /** Build a diff excerpt from inclusive patch indexes and the execution it came from. */
@@ -135,7 +158,8 @@ export function diff_excerpt(lines, first, last, { path, execution_id, diff_memb
   const current = selection.every((line) => line.new_line);
   const diff_side = old ? "old" : current ? "new" : "patch";
   const [start, end] = old ? [head.old_line, tail.old_line] : current ? [head.new_line, tail.new_line] : [low + 1, high + 1];
-  return { path, name: path.split("/").pop(), execution_id, diff_member, diff_side, start, end, text: selection.map((line) => line.text).join("\n") };
+  const text = selection.map((line) => line.bom ? line.text[0] + line.text.slice(2) : line.text).join("\n");
+  return { path, name: path.split("/").pop(), execution_id, diff_member, diff_side, start, end, text };
 }
 
 /** The one original member eligible for a review shortcut, if the draft has no explicit recipient. */
@@ -287,6 +311,7 @@ export const shown_folders = new Map();
 
 // Extension → [language label shown in the status bar, icon, icon tint]; unknown files fall back to plain text.
 const FILE_TYPES = {
+  glb: [t('GLB 模型'), "i-lucide-box", "is-purple"], gltf: [t('glTF 模型'), "i-lucide-box", "is-purple"],
   md: ["Markdown", "i-lucide-file-text", "is-blue"], markdown: ["Markdown", "i-lucide-file-text", "is-blue"],
   html: ["HTML", "i-lucide-file-code", "is-orange"], htm: ["HTML", "i-lucide-file-code", "is-orange"],
   css: ["CSS", "i-lucide-file-code", "is-blue"], vue: ["Vue", "i-lucide-file-code", "is-green"],
@@ -320,7 +345,7 @@ const FILE_TYPES = {
 };
 
 // What the preview shows in its viewer or players, by extension; mirrors MEDIA_TYPES in runner/project_files.mjs.
-const MEDIA_KINDS = { image: ["png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "bmp", "ico"],
+const MEDIA_KINDS = { model: ["glb", "gltf"], image: ["png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "bmp", "ico"],
   video: ["mp4", "m4v", "webm", "mov", "mkv", "ogv"], audio: ["mp3", "wav", "ogg", "oga", "opus", "m4a", "aac", "flac"] };
 
 /** `image`, `video` or `audio` for a file the preview plays, or "" for one it shows as text. */

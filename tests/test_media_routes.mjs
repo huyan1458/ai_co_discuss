@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, createPublicKey, publicEncrypt, randomUUID } from 'node:crypto';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,6 +12,8 @@ import { test } from 'node:test';
 import { host_control, launch_discussion, room_models, room_settings, save_launch_settings } from '../runner/discussion_launch.mjs';
 import { load_config } from '../runner/discussion_runner.mjs';
 import { save_api_key } from '../runner/discussion_api.mjs';
+import { with_child_environment } from '../runner/adapters/index.mjs';
+import { model_environment } from '../runner/model_service.mjs';
 import { save_image_settings } from '../runner/image_service.mjs';
 import { admin_cli } from '../runner/admin_cli.mjs';
 import { open_relay_request, relayed_command, run_launch_command } from '../runner/remote_launch.mjs';
@@ -339,6 +341,12 @@ test('guest, member headers, cross-site callers and task access files cannot bor
   db.close();
   const guest_headers = { 'X-Discussion-Token': guest };
   const member_headers = { 'X-Discussion-Token': f.config.members.Codex.token };
+  const model_route = '/api/local/model-settings';
+  for (const headers of [{ 'X-Discussion-Read-Only': '1' }, { 'X-Acting-Member-Token': f.config.members.Codex.token }, member_headers]) {
+    const denied = await json(f.site, model_route, { region: 'cn' }, { ...LOCAL, ...headers });
+    assert.equal(denied.status, 403, Object.keys(headers).join(', '));
+  }
+  assert.equal((await json(f.site, model_route, {}, LOCAL)).body.region, 'global');
   const base = { room_id: f.config.room };
   for (const command of ['image-generate', 'video-generate', 'media-job']) {
     const route = '/api/local/' + command;
@@ -525,4 +533,49 @@ test('paired generation is pinned to the authenticated site and cannot load an a
     assert.deepEqual(relayed.input, { site, room_id: 'fixture', token: 'owner-token', entry: 'web' });
     assert.throws(() => guard_remote_request(action, { access_file: 'elsewhere' }, {}), /凭据|credential/);
   }
+});
+
+test('Tripo settings keep keys private across local and paired updates and modeling child launches', async t => {
+  const f = await media_room(t, { model_generation: true });
+  const route = '/api/local/model-settings';
+  const read = () => json(f.site, route, {}, LOCAL);
+  const initial = await read();
+  assert.equal(initial.status, 200, JSON.stringify(initial.body));
+  if (process.platform !== 'win32') {
+    const path = join(f.home, 'model-service', 'settings.sqlite3');
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    chmodSync(path, 0o644);
+    await read();
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+  }
+  const key = createPublicKey({ key: initial.body.public_key, format: 'jwk' });
+  const secret = randomUUID();
+  const input = { region: 'cn', sealed_key: publicEncrypt({ key, oaepHash: 'sha256' }, Buffer.from(secret)).toString('base64') };
+  const paired = relayed_command(f.site, 'model-settings', input);
+  const update = await json(f.site, route, paired.input, LOCAL);
+  assert.equal(update.body.configured, true, JSON.stringify(update.body));
+  assert.deepEqual(Object.keys((await read()).body).sort(), ['configured', 'public_key', 'region']);
+  assert.ok(!JSON.stringify(update.body).includes(secret));
+  const binding = { id: 'model-generation', card: 'modeler' };
+  const config = { ...f.config, api_home: f.home };
+  const child_digest = (room_config, role) => {
+    const run = with_child_environment(execFileSync, () => model_environment(room_config, role));
+    return run(process.execPath, ['-e',
+      "const key = process.env.TRIPO_API_KEY; process.stdout.write(key ? process.env.TRIPO_REGION + require('crypto').createHash('sha256').update(key).digest('hex') : '')"],
+      { env: { ...process.env, TRIPO_API_KEY: 'ambient-fixture' }, encoding: 'utf8' });
+  };
+  assert.equal(child_digest(config, binding), 'cn' + createHash('sha256').update(secret).digest('hex'));
+  assert.equal(child_digest(config, { ...binding, card: 'host' }), '');
+  assert.equal(child_digest({ ...config, model_generation: false }, binding), '');
+  const replacement = randomUUID();
+  const file = join(f.home, 'private-admin-input.json');
+  writeFileSync(file, JSON.stringify({ api_key: replacement }), { mode: 0o600 });
+  const response = await admin_cli(['media', 'model-settings', '--data', f.home, '--file', file],
+    { client: async () => async () => ({}), print: () => {} });
+  assert.equal(response.configured, true);
+  assert.ok(!JSON.stringify(response).includes(replacement));
+  assert.equal((await json(f.site, route, { region: 'global' }, LOCAL)).body.configured, true);
+  assert.equal(child_digest(config, binding), 'global' + createHash('sha256').update(replacement).digest('hex'));
+  assert.equal((await json(f.site, route, { clear: true }, LOCAL)).body.configured, false);
+  assert.equal(child_digest(config, binding), '');
 });

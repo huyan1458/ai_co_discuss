@@ -152,7 +152,8 @@ async function fetch_attachment(file, read_file = read_site_file) {
   try { bytes = await read_file(`/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content?download=1`); }
   catch { throw new Error(`附件下载失败：${file.file_name}，未生成备份`); }
   if (bytes.length !== file.size) throw new Error(`附件不完整：${file.file_name}，未生成备份`);
-  if (globalThis.crypto?.subtle) {
+  // Large files kept in object storage record only their size, so there is no digest to compare.
+  if (file.sha256 && globalThis.crypto?.subtle) {
     const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(value => value.toString(16).padStart(2, "0")).join("");
     if (digest !== file.sha256) throw new Error(`附件校验失败：${file.file_name}，未生成备份`);
   }

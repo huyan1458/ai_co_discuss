@@ -13,6 +13,11 @@ import { t } from '../i18n.js';
 
 const { state, reload, notify, refreshed, updating } = inject("panel");
 const service = computed(() => state.value.service || {});
+const libreoffice = computed(() => state.value.libreoffice || {});
+async function copy_install_command() {
+  try { await navigator.clipboard.writeText(libreoffice.value.install_command); notify("info", t('已复制')); }
+  catch { notify("error", t('复制失败，请手动选中复制')); }
+}
 const busy = ref("");
 const update = ref(null), checking = ref(false), confirming = ref(false);
 
@@ -156,6 +161,14 @@ watch(refreshed, () => check(true));
             <UIcon :name="busy === 'start' ? 'i-lucide-loader' : 'i-lucide-play'" :class="{ 'animate-spin': busy === 'start' }" />{{ t('启动') }}</button>
         </div>
       </div>
+      <div class="panel-row office-row">
+        <div class="panel-tile"><UIcon name="i-lucide-file-text" /></div>
+        <div class="panel-main">
+          <div class="panel-title">LibreOffice <span class="panel-tag" :class="libreoffice.installed ? 'is-green' : 'is-gray'">{{ libreoffice.installed ? t('已安装') : t('未安装') }}</span></div>
+          <span class="panel-sub">{{ libreoffice.path || (state.platform === 'linux' ? t('Debian / Ubuntu 安装命令：{command}', { command: libreoffice.install_command }) : libreoffice.install_command) }}</span>
+        </div>
+        <div class="panel-side"><button type="button" class="panel-button is-outline is-small" :disabled="!libreoffice.install_command" @click="copy_install_command"><UIcon name="i-lucide-copy" />{{ t('复制安装命令') }}</button></div>
+      </div>
       <OnlineSiteRow />
       <div v-if="state.hosting" class="panel-row runtime-row">
         <div class="panel-tile"><UIcon name="i-lucide-hard-drive-download" /></div>
@@ -282,6 +295,10 @@ watch(refreshed, () => check(true));
 /* The note changes with the switch's state; a fixed height keeps the rows below in place. */
 .hosting-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; block-size: 2lh; }
 @media (max-width: 560px) {
+  .office-row { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 6px 14px; }
+  .office-row .panel-side { grid-column: 2; justify-self: start; }
+  .office-row .panel-sub { overflow-wrap: anywhere; line-height: 18px; min-height: 3lh; }
+
   .hosting-note { -webkit-line-clamp: 3; block-size: 3lh; }
   .runtime-row .panel-button, .version-row .panel-button { min-inline-size: 0; inline-size: 7.6rem; padding-inline: 5px; }
 }

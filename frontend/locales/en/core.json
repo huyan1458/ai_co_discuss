@@ -526,7 +526,6 @@
   "全部 {count} 个已存档房间": "All {count} archived rooms",
   "删除：消息、私聊、附件、这些房间新建的 AI 会话与草稿。": "Deleted: messages, private chats, attachments, and new AI sessions and drafts from these rooms.",
   "销毁 {name}": "Destroy {name}",
-  "销毁「{name}」的记录、附件、AI 会话与草稿（项目文件保留），无法恢复。": "Destroy “{name}”'s records, attachments, AI sessions and drafts (project files kept). This cannot be undone.",
   "也可以连同其中的 {count} 个房间一起销毁（项目文件保留），无法恢复。": "You can also destroy its {count} rooms (project files kept). This cannot be undone.",
   "正在销毁 {count} 个房间，可在“销毁记录”查看进度。": "Destroying {count} rooms; check progress under “Destruction records”.",
   "连同 {count} 个房间销毁": "Destroy with its {count} rooms",

@@ -9,7 +9,7 @@ description: "只读审查 AI CoDiscuss 主持人的派活反馈、改派、作�
 ## 范围与数据
 
 - 按请求的房间、时间范围和时区分析。统计页有附带范围时沿用。接口不按日期或文件夹过滤，按时间和可确认的房间范围筛选。范围无从确认时不要用全站样本代替。
-- 现有读取命令为 `codiscuss room dispatches [--room ROOM] [--after ID] [--view messages|chains]`，沿 `next_after` 分页。消息视图有分工理由、执行与作废原因、改派、反馈、版本与历史快照。链视图有结束状态、作废消息编号、用户介入、未处理失败、按执行去重的 token 和主持人版本。
+- 现有读取命令为 `codiscuss room dispatches [--room ROOM] [--after ID] [--view messages|chains]`，沿 `next_after` 分页。分工理由读消息视图的 `reason` 字段，缺失记“未记录”。同一视图还有执行与作废原因、改派、反馈、版本与历史快照。链视图有结束状态、作废消息编号、用户介入、未处理失败、按执行去重的 token 和主持人版本。
 - 用 `codiscuss message view ROOM ID` 核对可访问的原文。房间已销毁时只引用留存快照，标明原文不可查。
 - 若当前执行无权读取，可以分析用户提供的合法导出。说明数据缺口，不读取管理员凭据或换身份绕过权限。不用汇总数字猜测某条派活的得失。
 

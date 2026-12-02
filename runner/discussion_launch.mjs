@@ -1,9 +1,10 @@
+import { model_configured, model_settings } from './model_service.mjs';
 import { ensure_global_experts_migrated, replace_global_experts, change_project_expert, project_experts } from './experts.mjs';
 import { detect_python, local_settings } from './discussion_setup.mjs';
 /** Shared launch configuration for an existing AI conversation and the local website. */
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -23,11 +24,12 @@ import { read_store } from './external_client.mjs';
 import { bundle_project_markdown, inside_room, outside_directory, project_html_kind, project_media, project_path, project_properties, project_root, project_zip, read_only_enforced, read_project_page, read_project_files, read_project_folders, room_directories, room_directory_entries, search_project_roots } from './project_files.mjs';
 import { cloud_project_source, cloud_landing_target, project_cloud_status, read_cloud_inbound, reserve_cloud_inbound, start_project_cloud } from './project_cloud.mjs';
 import { delete_entry, make_folder, paste_entry, read_text, rename_entry, save_text, upload_part } from './project_manage.mjs';
-import { guard_remote_request, list_remote_directories, remote_allows, remote_roots } from './remote_policy.mjs';
+import { guard_remote_directories, guard_remote_request, list_remote_directories, remote_allows, remote_roots } from './remote_policy.mjs';
+import { inspect_room_patch, patch_error, patch_root, run_room_patch } from './patch_apply.mjs';
 import { pairing_origins, list_devices, machine_fingerprint, revoke_device, start_pairing } from './device_auth.mjs';
 import { setup_sidecar } from './adapters/antigravity_app.mjs';
 import { adapter_of, adoption_adapter, BRANCHABLE_ADAPTERS, branch_session, execution_details, observe_session, resolve_adoption_adapter, session_preview, software_defaults, software_defaults_stamp, software_effort, software_models, software_sessions, software_skills, wipe_software_histories } from './adapters/index.mjs';
-import { ADAPTER_IDS, ADAPTER_PROFILES, HOST_MODEL_RULES, adapter_capabilities, adapter_profile, DEFAULT_API_MAX_REQUESTS, inherited_access, lockdown_support, managed_project_access, MAX_API_MAX_REQUESTS, platform_adapters, project_access_rank, same_session_family } from './adapters/profiles.mjs';
+import { ADAPTER_IDS, ADAPTER_PROFILES, HOST_MODEL_RULES, adapter_capabilities, adapter_profile, effective_host_model_rules, DEFAULT_API_MAX_REQUESTS, inherited_access, lockdown_support, managed_project_access, MAX_API_MAX_REQUESTS, platform_adapters, project_access_rank, quota_account, same_session_family } from './adapters/profiles.mjs';
 import { API_PROVIDERS, api_check, api_models, managed_api_keys, save_api_key, saved_api_keys, validate_api_profile } from './discussion_api.mjs';
 import { account_object_storage } from './attachment_policy.mjs';
 import { SCHEDULER_PROVIDERS, scheduler_check } from './scheduler.mjs';
@@ -40,7 +42,7 @@ import { image_check, image_settings, MODEL_ID, room_image, save_image_settings,
 import { open_project } from './adapters/api_files.mjs';
 import { redact_media_text, run_image_tool } from './adapters/api_images.mjs';
 import { access_levels, BUILTIN_EXPERT_PRESETS, BUILTIN_HOST_STRATEGIES, CODEX_IMAGE_PRESET, MAX_EXPERT_PROMPT, PROJECT_ACCESS } from './expert_prompts.mjs';
-import { acquire_lock, api, check_extra_directories, DiscussionStore, room_media_fields, service_drafts, validate_config } from './discussion_runner.mjs';
+import { acquire_lock, api, check_extra_directories, DiscussionStore, overlapping_directories, room_media_fields, service_drafts, validate_config } from './discussion_runner.mjs';
 import { room_video, save_video_settings, validate_video_limits, video_check, video_settings } from './video_service.mjs';
 import { run_video_tool } from './adapters/api_videos.mjs';
 import { FreeRoomRunner, free_task_files, member_drafts, member_extra_directories, model_label, STEWARD_CONTINUATION } from './free_runner.mjs';
@@ -270,7 +272,8 @@ room-invite-revoke 撤销一条未兑换的邀请；须提供 room_id、token、
 ${t("guest-invite 邀请一位外部用户用浏览器限时进入房间，返回链接（15 分钟内未打开即作废）；须提供 room_id、token、revision（先读 /api/rooms/房间/guest 的 revision），可选 label、scope（chat/project）、private_chat、mode（conservative/trust）、duration_seconds（默认 900，最长 86400）、site_url。")}
 projects 读取本机已配置的项目（名称与绝对路径）；提供 JSON（projects 列表）时整体替换保存。
 prompts 查看或修改本机为所有成员（program）、房间主持人（host，谁当主持人谁收到）与各平台（Claude、Codex、Antigravity、DeepSeek、Qwen、Grok、OpenAI、Custom）设置的系统提示词；set 读 UTF-8 文件，空文件即清除；下次投递起生效，手动启动与外部成员不带。
-  ${t('prompts list --builtin 只读列出按主持模型生效的内置建议。')}
+  ${t('prompts list --builtin 列出随包默认值；rule-list 列出本机生效规则。')}
+  ${t('prompts rule-enable ID 启用；rule-disable ID 关闭；rule-set ID --file FILE 改正文；rule-reset ID 恢复随包默认值。')}
 presets 读取本机的专家预设（含未删除的内置预设）与各平台默认描述；提供 JSON（presets 列表、description_templates 和/或 hidden_builtins 已删除的内置预设名）时替换对应部分。
 templates ${t('读取房间模板；用 --file FILE 提供 JSON，action 为 list、save、rename、delete 或 set-default。')}
 machine-link 返回本机连接指定 site 的电脑编号、名称与凭据，供已登录管理员的网页完成配对；不存在时创建。
@@ -289,14 +292,16 @@ ${t("host-control 主持人代房主控制房间，须房主已为本房间勾�
   ${t('授权不得超过主持人自身的项目权限；主持人权限不由本机管理时，最多授予 write。普通房间的 invite 和 create-room 显式指定高于 read 的档位时，还须勾选“改项目权限”；请回离开成员时不要传 --access。')}
   ${t("诊断：details --execution N 读取该执行的本机过程日志（服务端详情与事件记录用 execution / room events 读取）；")}
   ${t("恢复：stop --member 打断；stop-all 停止全部执行、请求与接力；steer --member --text 话 [--submission-id ID] 向它进行中的执行插话；")}
+  ${t("detach --member 成员 | --execution 编号：不等它，转到后台继续执行。")}
         ${t("retry --execution N 重试失败的执行（含你自己的）；model --member [--model M] [--effort E] 改 CLI 或 API 成员的模型与强度（续接原会话；空值恢复默认；API 成员不填模型则保留原模型；换后房间留一条系统记录，成员下次任务带 model_change）；model --member M --list 列出该成员软件的可用模型；")}
         ${t("adapter --member --adapter ID 在同一软件的 App 与 CLI 间切换；access --member --access read|write|auto|full 调整项目权限（按任务需要给，软件不支持的档位会被拒绝）；")}
         ${t('切换到受本机管理的接入方式时，所得权限不得超过主持人上限；从受管理的接入切到不受管理的接入时，主持人上限须为 full。')}
   ${t("model --member M --service-tier T 可单独调速，不改模型或强度；invite --name 平台 --service-tier T 可指定新成员速度。支持时可填 default（standard）、priority（fast）、ultrafast；空值跟随软件。用 --list 查询支持范围。")}
         ${t("configure --member M [--model M] [--effort E] [--service-tier T] [--access read|write|auto|full] [--adapter ID] [--label 名称] [--description 描述]。只改传入的字段；编辑项目权限须另有对应授权。")}
   ${t("成员：invite --name 平台 [--new] [--model M] [--effort E] [--service-tier T] [--access read|write|auto|full] [--label 名称] [--description 描述]。默认只读，同名暂离成员默认请回；加 --new 则保留旧会话，另开新成员。")}
+  ${t("复制成员：invite --like 成员（显示名或 ID），新开独立会话，可用 --label、--description、--model、--effort、--service-tier、--access 覆盖。")}
   ${t("invite --preset NAME 按本机预设邀请新成员，不能与 --name 或 --member 同用，项目权限仍受主持人上限约束。")}
-        ${t("invite --list 只读列出可邀请的平台、可授予的最高项目权限，以及软件支持的强度和速度档。需要管理成员名单权限，访客在场时不可用，不邀请或留痕。")}
+        ${t("invite --list 列出可邀请的平台、可授予的最高项目权限、支持的强度和速度档，以及本机最近观测的订阅额度。没有对应读数时标为 unknown。需要管理成员名单权限，访客在场时不可用，不邀请或留痕。")}
         ${t("away / remove / back --member A,B 可批量暂离、移除或请回。暂离与移除报告取消的待处理请求数。重复执行不重复留痕。label --member M [--label 名称] [--description 描述] 可单独改名称和描述。")}
         ${t("configure、model、access 支持 --member A,B 应用相同配置，全部通过校验才保存。批量 configure 不能改名称或描述，model --list 只接受单个成员。")}
   ${t("撤回：withdraw --message N 撤回自己的一次派活：接力或循环停下，未开始的请求取消，进行中的停止，不再交回；")}
@@ -603,6 +608,7 @@ export async function room_models(home, raw, { read_defaults = profile => cached
     api_max_requests: config.api_max_requests ?? DEFAULT_API_MAX_REQUESTS,
     // Whether members may draw here, and whether this computer has an image service to draw with.
     image_generation: Boolean(config.image_generation), image_mode: config.image_mode ?? 'api', image_configured: image_settings(home).configured,
+    model_generation: Boolean(config.model_generation), model_configured: model_configured(home),
     video_generation: Boolean(config.video_generation), video_configured: video_settings(home).configured };
 }
 
@@ -1298,9 +1304,33 @@ export async function execution_details_command(home, raw, { trust = false } = {
   const execution_id = Number(chat ? input.chat_id : input.execution_id);
   if (!Number.isSafeInteger(execution_id) || execution_id <= 0) throw new Error(chat ? '私聊编号无效' : '执行编号无效');
   const suffix = `-${chat ? 'chat' : 'free'}-${execution_id}.log`;
-  const name = existsSync(config.directory) ? readdirSync(config.directory).find(file => file.endsWith(suffix)) : undefined;
+  const directory = config.directory;
+  const log = () => {
+    const name = existsSync(directory) ? readdirSync(directory).find(file => file.endsWith(suffix)) : undefined;
+    const info = name && statSync(join(directory, name), { throwIfNoEntry: false });
+    return { name: info ? name : undefined, revision: info ? `${name}:${info.size}:${info.mtimeMs}` : '' };
+  };
+  if (input.wait === true && typeof input.revision === 'string') {
+    await wait_for_detail_change(directory, suffix, () => log().revision !== input.revision);
+  }
+  const { name, revision } = log();
+  if (input.wait === true && revision === input.revision) return { revision, unchanged: true };
   const parsed = name ? execution_details(name.slice(0, -suffix.length), read_log_tail(join(config.directory, name))) : null;
-  return { room_id: input.room_id, [chat ? 'chat_id' : 'execution_id']: execution_id, available: Boolean(parsed), ...parsed };
+  return { room_id: input.room_id, [chat ? 'chat_id' : 'execution_id']: execution_id, available: Boolean(parsed), revision, ...parsed };
+}
+
+/** Wait for one matching log write, with a bound for disconnected clients and paired relays. */
+function wait_for_detail_change(directory, suffix, changed) {
+  return new Promise((resolve_wait) => {
+    let watcher;
+    const finish = () => { clearTimeout(timer); watcher?.close(); resolve_wait(); };
+    const timer = setTimeout(finish, 8000);
+    try {
+      watcher = watch(directory, (_, file) => { if (!file || file.endsWith(suffix)) finish(); });
+      watcher.once('error', finish);
+      if (changed()) finish();
+    } catch { if (changed()) finish(); }
+  });
 }
 
 /**
@@ -1325,7 +1355,7 @@ function read_log_tail(path) {
 
 const CREATE_PREFERENCE_RANGES = { max_rounds: [0, 100], max_minutes: [0, 1440], goal_max_continues: [0, 100], goal_max_minutes: [0, 1440], chain_rounds: [0, 100], relay_rounds: [0, 100],
   api_max_requests: [0, MAX_API_MAX_REQUESTS] };
-const CREATE_PREFERENCE_FLAGS = ['named_followup', 'host_workflows', 'advanced_open', 'image_generation', 'video_generation'];
+const CREATE_PREFERENCE_FLAGS = ['named_followup', 'host_workflows', 'advanced_open', 'image_generation', 'video_generation', 'model_generation'];
 const MAX_PREFERENCE_MODEL_LENGTH = 200;
 const SETTINGS_LOCK_WAIT_MS = 5000;
 // The official row's saved order (user 2026-11-29, #16674) and preset rows' saved order; unknown keys are ignored by the page.
@@ -1480,7 +1510,37 @@ function validate_system_prompts(value) {
       patch.platforms[platform] = text(platform, item);
     }
   }
+  if (Object.hasOwn(value, 'host_model_rules')) patch.host_model_rules = validate_host_rule_patch(value.host_model_rules);
   return patch;
+}
+
+/** Validate changes to a rule, leaving omitted fields and other rules untouched. */
+function validate_host_rule_patch(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(t('主持模型规则须为对象。'));
+  return Object.fromEntries(Object.entries(value).map(([id, change]) => {
+    if (!HOST_MODEL_RULES.some(rule => rule.id === id)) throw new Error(t('没有内置主持规则 {id}。', { id }));
+    if (change === null) return [id, null];
+    if (!change || typeof change !== 'object' || Array.isArray(change)
+        || Object.keys(change).some(key => !['enabled', 'text'].includes(key))
+        || (Object.hasOwn(change, 'enabled') && typeof change.enabled !== 'boolean'))
+      throw new Error(t('主持模型规则只接受启用状态和正文。'));
+    if (Object.hasOwn(change, 'text') && (typeof change.text !== 'string' || !change.text.trim() || change.text.length > MAX_EXPERT_PROMPT))
+      throw new Error(t('主持规则正文须为 1 至 {max} 字。', { max: MAX_EXPERT_PROMPT }));
+    return [id, { ...change, ...(Object.hasOwn(change, 'text') ? { text: change.text.trim() } : {}) }];
+  }));
+}
+
+/** Merge only named fields. Null removes the override so future defaults apply. */
+function merge_host_rule_overrides(previous, patch) {
+  const result = { ...previous };
+  for (const [id, change] of Object.entries(patch || {})) {
+    if (change === null) { delete result[id]; continue; }
+    const next = { ...result[id], ...change };
+    if (next.enabled === true) delete next.enabled;
+    if (Object.keys(next).length) result[id] = next;
+    else delete result[id];
+  }
+  return result;
 }
 
 function merge_system_prompts(previous = {}, patch) {
@@ -1491,6 +1551,8 @@ function merge_system_prompts(previous = {}, patch) {
   if (Object.hasOwn(patch, 'host')) { if (patch.host) merged.host = patch.host; else delete merged.host; }
   for (const [platform, item] of Object.entries(patch.platforms || {})) { if (item) merged.platforms[platform] = item; else delete merged.platforms[platform]; }
   if (!Object.keys(merged.platforms).length) delete merged.platforms;
+  const rules = merge_host_rule_overrides(previous.host_model_rules, patch.host_model_rules);
+  if (Object.keys(rules).length) merged.host_model_rules = rules;
   return merged;
 }
 
@@ -1772,6 +1834,7 @@ export function participant_profile(name, defaults, input, current_host) {
   // so saved values that adapter rejects must not be validated against it.
   if (input.adopt) for (const field of ['model', 'effort', 'service_tier', 'allowed_tools', 'system_prompt']) delete saved[field];
   const profile = { ...saved, ...inherited, ...input.participants?.[name] };
+  if (input.copy_from) for (const field of ['session_id', 'source_thread_id', 'project_id', 'project_name', 'own_project']) delete profile[field];
   for (const field of ['cwd', 'model', 'effort', 'service_tier', 'project_name', 'project_id', 'project_access']) if (profile[field] === '') delete profile[field];
   validate_profile(name, profile, true);
   if (!clients_of(name)?.includes(profile.adapter)) throw new Error(`请配置 ${name} 的 CLI / App 客户端，或在专家配置里把这位专家换成本机已配置的软件`);
@@ -1899,7 +1962,7 @@ export async function room_member(home, raw, locked = false, headers = {}, requi
   const { action, name } = input;
   const access = input.access || 'runner';
   const room = await site_request(input.site, `/api/rooms/${input.room_id}`, input.token);
-  if (!['add', 'rejoin'].includes(action) || !platform_of(name) || (access !== 'manual' && !clients_of(name)) || !['runner', 'manual'].includes(access)) {
+  if (action !== 'copy' && (!['add', 'rejoin'].includes(action) || !platform_of(name) || (access !== 'manual' && !clients_of(name)) || !['runner', 'manual'].includes(access))) {
     throw new Error('action 须为 add/rejoin，成员须为支持的 AI，接入方式须为 runner/manual');
   }
   const release = locked ? () => {} : acquire_lock(join(dirname(path), 'configuration-edit'));
@@ -1907,6 +1970,10 @@ export async function room_member(home, raw, locked = false, headers = {}, requi
     const config = configuration_snapshot(path).config;
     config.api_home = home;
     const roster = room.free.members;
+    if (action === 'copy') {
+      const copied = plan_member_copy(config, room, input, headers);
+      return await room_member(home, { ...input, ...copied, action: 'add' }, true, headers, required_capability);
+    }
     if (action === 'add' && input.new_instance) {
       // A name once bound keeps its session locally, so a new instance never reuses a removed member's name.
       const taken = new Set([...roster.map(member => member.name), ...Object.keys(config.participants), ...Object.keys(config.members || {})]);
@@ -1949,14 +2016,60 @@ export async function room_member(home, raw, locked = false, headers = {}, requi
       validate_config(next, dirname(path));
       atomic_json(path, next);
     }
-    const access_file = manual ? manual_access(path, input, name, token) : null;
+    let access_file = manual && !input.copy_from ? manual_access(path, input, name, token) : null;
     const body = action === 'add'
-      ? { name, adapter: manual ? '' : profile.adapter, token, access, session_mode: profile?.session_id ? 'borrowed' : 'new' }
+      ? { name, adapter: manual ? '' : profile.adapter, token, access, session_mode: profile?.session_id ? 'borrowed' : 'new',
+        ...(input.copy_from ? { copy_from: input.copy_from, ...member_identity_patch(input) } : {}) }
       : { action: 'active', token };
-    const view = await site_request(input.site, action === 'add' ? `/api/rooms/${input.room_id}/members` : `/api/rooms/${input.room_id}/members/${current.id}`,
-      input.token, body, headers);
-    return { room_id: input.room_id, member: name, access: manual ? 'manual' : 'runner', free: view, access_file };
+    let view;
+    try {
+      view = await site_request(input.site, action === 'add' ? `/api/rooms/${input.room_id}/members` : `/api/rooms/${input.room_id}/members/${current.id}`,
+        input.token, body, headers);
+    } catch (error) {
+      // A definitive rejection made no seat; do not leave its profile or credential behind.
+      if (input.copy_from && !manual && [400, 403, 404, 409].includes(error.status)) atomic_json(path, config);
+      throw error;
+    }
+    if (manual && input.copy_from) access_file = manual_access(path, input, name, token);
+    return { room_id: input.room_id, member: name, access: manual ? 'manual' : 'runner', free: view, access_file,
+      ...(input.copy_from ? { label: view.labels?.[name], description: view.descriptions?.[name],
+        ...(profile ? { adapter: profile.adapter, project_access: profile.project_access, model: profile.model || '',
+          effort: profile.effort || '', service_tier: profile.service_tier || '' } : {}) } : {}) };
   } finally { release(); }
+}
+
+/** Plan a fresh copy under the same configuration lock as a normal invitation. */
+function plan_member_copy(config, room, input, headers) {
+  const roster = room.free.members;
+  const source = roster.find(member => member.id === input.source_id && member.status !== 'removed');
+  if (!source || !platform_of(source.name) || !['runner', 'manual'].includes(source.access))
+    throw new Error(t('只能复制本房间的本机成员。'));
+  const { name: original, access } = source;
+  const taken = new Set([...roster.map(member => member.name), ...Object.keys(config.participants), ...Object.keys(config.members || {})]);
+  const name = free_instance(original, taken);
+  const saved = config.participants[original];
+  const host = headers['X-Acting-Member-Token'] && roster.find(member => member.role === 'host' && member.status === 'active'
+    && config.members?.[member.name]?.token === headers['X-Acting-Member-Token'])?.name;
+  if (headers['X-Acting-Member-Token'] && (!host || !host_allowed(config, 'roster'))) throw new Error(host_refusal('roster'));
+  if (access === 'manual') {
+    if ([input.project_access, ...HOST_MODEL_FIELDS.map(key => input[key])].some(value => value !== undefined))
+      throw new Error(t('手动成员的模型和项目权限在其自己的新会话里设置。'));
+    return { name, access, copy_from: source.id };
+  }
+  if (!saved) throw new Error(t('找不到来源成员的本机配置。'));
+  const fallback = config.project_access || 'read';
+  const inherited = PROJECT_ACCESS.includes(saved.project_access) ? saved.project_access : fallback;
+  const profile = Object.fromEntries(['adapter', 'executable', 'ipc_directory', 'base_url', 'api_protocol', 'api_key_ref', 'image_input', 'system_prompt']
+    .filter(key => saved[key] !== undefined).map(key => [key, saved[key]]));
+  for (const key of HOST_MODEL_FIELDS) profile[key] = input[key] ?? saved[key] ?? '';
+  profile.project_access = input.project_access ?? inherited;
+  if (host) {
+    // An adapter that cannot narrow project access must not be granted by labelling the new member read-only.
+    const effective = adapter_profile(profile.adapter)?.capabilities.project && !managed_project_access(profile)
+      ? 'full' : profile.project_access;
+    assert_host_project_access({ config, host }, effective, true);
+  }
+  return { name, access, copy_from: source.id, participants: { [name]: profile } };
 }
 
 
@@ -3608,6 +3721,77 @@ async function media_room_owner(home, raw) {
   }
 }
 
+function patch_room_writers(config, inbox, root) {
+  const active = new Set((inbox.executions || []).map(item => item.member));
+  for (const member of inbox.members || []) {
+    if (member.chats?.some(chat => chat.status === 'running')) active.add(member.name);
+  }
+  return [...active].filter(name => {
+    const profile = config.participants?.[name];
+    if (!profile || !adapter_capabilities(profile.adapter)?.project) return false;
+    const cwd = profile.cwd ?? config.cwd;
+    const roots = member_extra_directories(config, profile).filter(item => item.access === 'write').map(item => item.path);
+    if (!read_only_enforced(profile) || profile.project_access !== 'read') roots.push(cwd);
+    return roots.some(path => path && overlapping_directories(path, root));
+  }).sort();
+}
+
+/** Run an owner-approved patch against a currently registered writable room directory. */
+export async function room_patch(home, raw, { remote = false, local_cli = false } = {}) {
+  if (process.env.DISCUSS_ACCESS_FILE !== undefined || raw?.access_file !== undefined || raw?._moss_owner)
+    throw patch_error('owner_required', 403);
+  if (!['check', 'apply', 'revert'].includes(raw?.op)) throw patch_error('invalid_operation', 400);
+  if (raw.op !== 'check' && !raw.revision) throw patch_error('revision_required', 400);
+  const execution_id = Number(raw?.execution_id), room_id = raw?.room_id;
+  if (!Number.isSafeInteger(execution_id) || execution_id < 1) throw patch_error('invalid_execution', 400);
+  const paths = local_cli ? read_registry(home).filter(path => !room_id || registered_identity(path)?.room === room_id) : [];
+  if (local_cli && paths.length !== 1) throw patch_error('room_required', 400);
+  const local = local_cli && configuration_snapshot(paths[0]).config;
+  const input = local ? { room_id: local.room, site: local.site, token: local.token }
+    : { room_id, site: raw.site, token: raw.token };
+  try {
+    const { path, input: owner } = await media_room_owner(home, input);
+    const context = { path, owner, execution_id, remote };
+    if (raw.op === 'check') return await registered_patch(home, raw, context);
+    const release = room_edit_lock(home, path, null, owner.room_id);
+    try { return await registered_patch(home, raw, context); }
+    finally { release(); }
+  } catch (error) {
+    if (error.http_status) throw error;
+    if (error.status) throw patch_error(error.code || 'proposal_request_failed', error.status);
+    throw patch_error('patch_unavailable');
+  }
+}
+
+async function registered_patch(home, raw, context) {
+  const { execution_id, owner, path, remote } = context;
+  const endpoint = '/executions/' + execution_id + '/proposal';
+  const call = (tail, body) => api({ site: owner.site, room: owner.room_id, token: owner.token }, tail, body);
+  const snapshot = async () => {
+    const config = configuration_snapshot(path).config;
+    const [inbox, guest, result] = await Promise.all([call('/inbox'), guest_state(config), call(endpoint)]);
+    if (inbox.archived || guest_protection(guest)) throw patch_error('room_protected', 403);
+    const record = result.data ?? result;
+    const proposal = { ...record, ...record.proposal, execution_id };
+    if (!Number.isSafeInteger(proposal.message_id)) throw patch_error('proposal_changed');
+    const message = await call('/messages/' + proposal.message_id).catch(error => {
+      if (error.status === 404) throw patch_error('proposal_changed');
+      throw error;
+    });
+    if (message.withdrawn || message.data?.withdrawn) throw patch_error('proposal_changed');
+    const root = patch_root(config, proposal.target_directory);
+    if (remote || account_space(home).projects_root) {
+      try { guard_remote_directories([root], { projects: granted_projects(home), home }); }
+      catch { throw patch_error('directory_not_granted', 403); }
+    }
+    return inspect_room_patch(config, proposal, {
+      active_writers: patch_room_writers(config, inbox, root),
+      rewind_pending: !!inbox.file_rewinds?.length,
+    });
+  };
+  return run_room_patch(raw, { snapshot, action: body => call(endpoint, body) });
+}
+
 function media_arguments(input) {
   const { site, room_id, token, entry, async, submission_id, ...args } = input;
   return args;
@@ -3799,6 +3983,7 @@ export async function media_command(home, command, input) {
     throw media_job_failure('media_owner_required', '媒体生成须使用房间控制凭据', 403);
   if (command === 'image-settings') return input && Object.keys(input).length ? save_image_settings(home, input) : image_settings(home);
   if (command === 'image-check') return image_check(home);
+  if (command === 'model-settings') return model_settings(home, input || {});
   if (command === 'video-settings') return input && Object.keys(input).length ? save_video_settings(home, input) : video_settings(home);
   if (command === 'video-check') return video_check(home);
   if (command === 'media-job') return media_job_status(home, input);
@@ -4287,6 +4472,15 @@ function host_steer(ctx, { member: wanted, text, submission_id }) {
   return ctx.call(`/executions/${member.execution.id}`, { action: 'interject', text, submission_id: submission_id || randomUUID() });
 }
 
+/** Move exactly one currently live execution to the background. */
+function host_detach(ctx, { member, execution }) {
+  if (Boolean(member) === Boolean(execution)) throw new Error(t('须用 --member 或 --execution 指定一次执行，两者只能选一项'));
+  const target = member ? host_target(ctx, member) : ctx.roster.find(item => item.execution?.id === execution_number(execution));
+  if (!target || !LIVE_EXECUTION.includes(target.execution?.status)) throw new Error(t('未找到进行中的执行'));
+  host_target(ctx, target.name);
+  return ctx.call(`/executions/${target.execution.id}`, { action: 'detach' });
+}
+
 /** Set a member's display name and, optionally, its description. */
 async function host_label(ctx, { member: wanted, label, description }) {
   const member = host_target(ctx, wanted, { self: true });
@@ -4296,11 +4490,24 @@ async function host_label(ctx, { member: wanted, label, description }) {
   return { member: member.name, label: label || null, description: description || null };
 }
 
-/** List configured platforms without exposing their local settings or credentials. */
-function host_invite_list({ home, config, host }) {
+/** A platform can be invited with different models, so keep each subscription window's model scope. */
+function invite_subscription_quota(candidate, quotas) {
+  const reading = candidate.kind === 'api' ? null : quotas?.[quota_account(candidate)];
+  if (!reading?.windows?.length || !reading.updated_at) return { status: 'unknown' };
+  const now = Math.floor(Date.now() / 1000);
+  const windows = reading.windows.map(({ kind, minutes, group, models, used, resets_at }) => {
+    const window = { kind, minutes, group: group || '', models: models || [], resets_at };
+    if (resets_at > 0 && resets_at <= now) return { ...window, status: 'reset_passed' };
+    return { ...window, remaining: 1 - used };
+  });
+  return { status: 'observed', updated_at: reading.updated_at, windows };
+}
+
+/** List configured platforms and recent subscription readings without exposing local settings or credentials. */
+async function host_invite_list({ home, config, host }) {
   const saved = launch_settings(home).participants;
   const limit = host_allowed(config, 'project_access') ? host_project_access_limit(config, host) : 'read';
-  const platforms = configured_platforms(home).flatMap(name => {
+  const candidates = configured_platforms(home).flatMap(name => {
     const adapter = (saved[name] || card_api_profile(home, name))?.adapter;
     const facts = adapter_profile(adapter);
     if (!facts) return [];
@@ -4310,11 +4517,16 @@ function host_invite_list({ home, config, host }) {
       ...(facts.service_tiers?.length ? { service_tiers: facts.service_tiers } : {}),
       ...(facts.efforts?.length ? { efforts: facts.efforts } : {}) }];
   });
+  // The local service reads its own management view; a missing reading must not hide an invitable platform.
+  const quotas = candidates.some(candidate => candidate.kind !== 'api')
+    ? await site_request(steward_site(home), '/api/rooms').then(view => view.quotas).catch(() => null) : null;
+  const platforms = candidates.map(candidate => ({ ...candidate, quota: invite_subscription_quota(candidate, quotas) }));
   return { platforms, default_access: 'read' };
 }
 
 /** List candidates or invite a member, read-only unless the host asks. */
 async function host_invite(ctx, options) {
+  if (options.like !== undefined) return host_copy_member(ctx, options);
   if (options.list) return host_invite_list(ctx);
   if (options.preset !== undefined) options = host_invite_preset(ctx.home, options);
   const wanted = options.name || options.member;
@@ -4345,6 +4557,17 @@ async function host_invite(ctx, options) {
     ...(profile.model ? { model: profile.model } : {}), ...(profile.effort ? { effort: profile.effort } : {}),
     ...(service_tier !== undefined ? { service_tier } : {}),
     ...(joined.member !== wanted ? { renamed_from: wanted } : {}) };
+}
+
+/** Copy by room ID or display name using the same local/relayed invitation operation as the owner. */
+async function host_copy_member(ctx, options) {
+  if (!options.like.trim() || options.list || [options.name, options.member, options.preset].some(value => value !== undefined))
+    throw new Error(t('--like 须指定成员，不能与 --list、--name、--member 或 --preset 一起使用。'));
+  const source = host_target(ctx, options.like.trim(), { self: true });
+  const { access_file, free, ...result } = await room_member(ctx.home, { ...ctx.owner, action: 'copy',
+    source_id: source.id, ...member_identity_patch(options), project_access: options.access, model: options.model,
+    effort: options.effort, service_tier: host_service_tier(options.service_tier) }, false, ctx.headers);
+  return result;
 }
 
 /** Resolve a local preset before invitation, keeping its access subject to the host's normal cap. */
@@ -4741,6 +4964,7 @@ async function resolve_spawn_plan(ctx, o, submission_id, steward) {
   const input = { site: config.site, entry: 'web', cwd, participants,
     ...(scheduler ? { scheduler } : {}),
     ...(image_generation ? { image_generation: true, image_mode: preferences?.image_mode ?? config.image_mode ?? 'api' } : {}),
+    ...(!task && (preferences ? preferences.model_generation : config.model_generation) ? { model_generation: true } : {}),
     ...(!task && (preferences ? preferences.video_generation : config.video_generation) ? { video_generation: true } : {}),
     ...(task ? { steward_task: true, spawned_from: config.room, without_saved_tools: true } : template ? { without_saved_tools: true } : {}),
     ...(api_max_requests !== undefined ? { api_max_requests } : {}),
@@ -4992,6 +5216,7 @@ const HOST_CONTROLS = {
     return member_change('stop', target, ctx.call(`/members/${target.id}/interrupt`, {}), ctx.labels);
   },
   'stop-all': ctx => ctx.call('/stop', {}),
+  detach: host_detach,
   steer: host_steer,
   retry: (ctx, o) => ctx.call(`/executions/${execution_number(o.execution)}`, { action: 'retry' }),
   details: (ctx, o) => execution_details_command(ctx.home, { ...ctx.owner, execution_id: execution_number(o.execution) }),
@@ -5890,6 +6115,20 @@ export function command_help(action) {
   return [...usage.map(line => t("用法：{command}", { command: line })), ...lines.slice(start, end), ''].join('\n');
 }
 
+/** Read or change one model rule through the same validated settings merge as the web editor. */
+function host_rule_command(op, id, values) {
+  if (process.env.DISCUSS_ACCESS_FILE || values['access-file'])
+    throw new Error(t('房间成员凭据不能管理本机主持规则。'));
+  const home = service_home();
+  const output = overrides => process.stdout.write(JSON.stringify(effective_host_model_rules(overrides)) + '\n');
+  if (op === 'rule-list' && !id && !values.file) return output(launch_settings(home).system_prompts?.host_model_rules);
+  if (!id || !['rule-enable', 'rule-disable', 'rule-set', 'rule-reset'].includes(op) || Boolean(values.file) !== (op === 'rule-set'))
+    throw new Error(t('请用 codiscuss launch prompts --help 查看主持规则命令。'));
+  const change = op === 'rule-reset' ? null : op === 'rule-set'
+    ? { text: readFileSync(values.file, 'utf8').replace(/^\uFEFF/, '') } : { enabled: op === 'rule-enable' };
+  return output(save_launch_settings(home, { system_prompts: { host_model_rules: { [id]: change } } }).system_prompts.host_model_rules);
+}
+
 /** CLI and local HTTP bridge use the same commands and configuration validation. */
 export async function launch_main(args = process.argv.slice(2), input_text) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
@@ -5901,7 +6140,7 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
     model: { type: 'string' }, effort: { type: 'string' }, 'service-tier': { type: 'string' }, do: { type: 'string' }, execution: { type: 'string' }, text: { type: 'string' },
     expect: { type: 'string' }, 'reply-to': { type: 'string' }, 'host-model': { type: 'string' }, 'host-effort': { type: 'string' }, 'host-service-tier': { type: 'string' }, speak: { type: 'boolean' }, interrupt: { type: 'boolean' }, 'body-file': { type: 'string' },
     goal: { type: 'string' }, label: { type: 'string' }, description: { type: 'string' }, adapter: { type: 'string' }, 'submission-id': { type: 'string' },
-    message: { type: 'string' }, minutes: { type: 'string' }, off: { type: 'boolean' }, list: { type: 'boolean' }, builtin: { type: 'boolean' }, new: { type: 'boolean' },
+    message: { type: 'string' }, minutes: { type: 'string' }, off: { type: 'boolean' }, list: { type: 'boolean' }, builtin: { type: 'boolean' }, new: { type: 'boolean' }, like: { type: 'string' },
     title: { type: 'string' }, members: { type: 'string' }, host: { type: 'string' }, cwd: { type: 'string' }, room: { type: 'string' }, folder: { type: 'string' },
     guest: { type: 'string' },
   } });
@@ -5939,7 +6178,7 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
     const result = await host_control(service_home(), positionals[1], { member, order, revision, name, access, model, effort, service_tier: values['service-tier'], execution, text, goal,
       label, description, adapter, message: values.message, minutes: values.minutes, off: values.off, list: values.list, new: values.new, do: values.do, submission_id: values['submission-id'],
       title: values.title, members: values.members, host: values.host, cwd: values.cwd, room: values.room, guest: values.guest, expect: values.expect, reply_to: values['reply-to'], interrupt: values.interrupt, speak: values.speak, body_file: values['body-file'], host_model: values['host-model'], host_effort: values['host-effort'], host_service_tier: values['host-service-tier'], access_file: values['access-file'] || process.env.DISCUSS_ACCESS_FILE,
-      folder: values.folder, preset: values.preset, ...(positionals[1] === 'duty' ? { do: positionals[2], id: values.id, ...duty_schedule_options(values) } : {}) });
+      folder: values.folder, preset: values.preset, like: values.like, ...(positionals[1] === 'duty' ? { do: positionals[2], id: values.id, ...duty_schedule_options(values) } : {}) });
     return process.stdout.write(`${JSON.stringify(result)}
 `);
   }
@@ -5956,6 +6195,7 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   }
   if (positionals[0] === 'prompts') {
     const [, op = 'list', key = ''] = positionals;
+    if (op.startsWith('rule-') && !values.builtin) return host_rule_command(op, key, values);
     if (values.builtin) {
       if (op !== 'list' || key || values.file) throw new Error(t('仅可用 prompts list --builtin 查看内置建议。'));
       return process.stdout.write(`${JSON.stringify(HOST_MODEL_RULES)}\n`);
@@ -6075,7 +6315,7 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   else if (positionals[0] === 'storage') result = await (await import('./admin_storage.mjs')).storage_details(home);
   else if (positionals[0] === 'storage-clean') result = await (await import('./admin_storage.mjs')).clean_storage(home, input || {});
   else if (positionals[0] === 'image-settings') result = input && Object.keys(input).length ? save_image_settings(home, input) : image_settings(home);
-  else if (['image-generate', 'video-settings', 'video-check', 'video-generate', 'media-job'].includes(positionals[0])) {
+  else if (['image-generate', 'model-settings', 'video-settings', 'video-check', 'video-generate', 'media-job'].includes(positionals[0])) {
     if (values['access-file'] !== undefined)
       throw media_job_failure('media_owner_required', '媒体生成须使用房间控制凭据', 403);
     result = await media_command(home, positionals[0], input);
@@ -6125,6 +6365,10 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   else if (positionals[0] === 'room-profiles' && input) result = await room_profiles(home, input);
   else if (positionals[0] === 'wipe-histories') result = wipe_histories(home);
   else if (positionals[0] === 'room-restore' && input) result = await restore_room(home, input);
+  else if (positionals[0] === 'room-patch' && input) {
+    if (values['access-file'] !== undefined) throw patch_error('owner_required', 403);
+    result = await room_patch(home, input, { remote: Boolean(values.remote) });
+  }
   else if (positionals[0] === 'room-fork' && input) result = await fork_room(home, input);
   else if (positionals[0] === 'pick-directory') result = await pick_directory();
   else if (positionals[0] === 'browse-directory') result = list_remote_directories(input || {}, { projects: granted_projects(home), home });

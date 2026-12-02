@@ -5,6 +5,7 @@
  * `executable` runs another program in place of the software (a bridge to it); `steer(text)` → the stdin line that passes
  * an interjection into the running turn, and with it stdin stays open after `input` and the delivery can be steered.
  */
+import { soffice_env } from '../soffice.mjs';
 import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -89,7 +90,8 @@ function monitor_cli(adapter, child, binding, task, restart) {
     state.error = cli_timeout_reason(max_run_ms);
     child.kill();
   }, max_run_ms);
-  if (!recovery_log) child.stdout.on('data', chunk => task.on_output(log_path, chunk));
+  const timed_detail = adapter.events.timed_detail;
+  if (!recovery_log && !timed_detail) child.stdout.on('data', chunk => task.on_output(log_path, chunk));
   child.stderr.setEncoding('utf8');
   if (adapter.stderr_line) {
     createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', line => adapter.stderr_line(state, line));
@@ -110,10 +112,11 @@ function monitor_cli(adapter, child, binding, task, restart) {
   lines.on('line', line => {
     if (!line.trim()) return;
     // A diagnostic can arrive between stdout chunks, so log complete lines for read-only recovery.
-    if (recovery_log) task.on_output(log_path, `${line}\n`);
+    if (recovery_log && !timed_detail) task.on_output(log_path, `${line}\n`);
     let event;
     try { event = JSON.parse(line); }
-    catch { state.diagnostic = 'CLI 输出中存在无效 JSON，详情见本机日志'; adapter.stderr_line?.(state, line); watch_text(line); return; }
+    catch { if (timed_detail) task.on_output(log_path, line + '\n'); state.diagnostic = 'CLI 输出中存在无效 JSON，详情见本机日志'; adapter.stderr_line?.(state, line); watch_text(line); return; }
+    if (timed_detail) task.on_output(log_path, JSON.stringify({ ...event, observed_at: new Date().toISOString() }) + '\n');
     trace_cli_event(event, task);
     const phase = adapter.events.phase(event);
     if (phase) task.on_activity?.(phase, adapter.events.tool(event), adapter.events.call?.(event));
@@ -186,7 +189,7 @@ export async function cli_delivery(adapter, config, binding, task, spawn_process
     let child;
     try { child = spawn_process(invocation.executable || config.executable, invocation.args, {
       cwd: launch_directory(config, task), windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...(invocation.env ?? process.env), DISCUSS_ACCESS_FILE: task.access_path },
+      env: { ...soffice_env(invocation.env ?? process.env), DISCUSS_ACCESS_FILE: task.access_path },
     }); } catch (error) { throw not_sent(error); }
     tree_killable(child);
     let state;

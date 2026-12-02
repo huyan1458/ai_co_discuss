@@ -7,6 +7,7 @@
  * session that only the owner can start: the icon (or `codiscuss panel open`) opens the page with a key kept in the
  * owner's private service directory.
  */
+import { soffice_status } from './soffice.mjs';
 import { CLOUD_STORAGE_RESERVED_NAME, attachment_limit, checked_quota, clear_object_storage, object_quota_path, object_storage_status, policy_path, save_attachment_limit, save_object_quota, save_object_storage, test_object_storage } from './attachment_policy.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -1038,7 +1039,7 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     if (method === 'GET' && section === 'state') {
       const service = op.service_overview(data), bound = bound_site(data);
       const restarts = hosting ? recovery.status() : {};
-      return { hosting, hosting_available: windows, version: VERSION, service, online_site: bound?.site || '', relay_region: bound?.region ?? 'apac', platform: process.platform,
+      return { libreoffice: soffice_status(), hosting, hosting_available: windows, version: VERSION, service, online_site: bound?.site || '', relay_region: bound?.region ?? 'apac', platform: process.platform,
         relay_health: read_relay_health(data, bound, service.running && service.pid),
         launcher: windows && existsSync(launcher_path(data)), autostart: windows && op.autostart_enabled(), login_methods: LOGIN_METHODS, providers: API_PROVIDERS,
         ...(hosting ? { accounts: (await op.list_accounts(data)).map(item => ({ ...item, last_restart: restarts[item.name] })), clis: op.shared_cli_state(), entry: await op.entry_overview(data, { reach: false }) }

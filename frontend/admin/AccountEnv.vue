@@ -13,6 +13,7 @@ let catalog_cache;
  */
 import { computed, inject, onMounted, ref, watch } from "vue";
 import { call } from "./api.js";
+import { official_skill_selection } from './skill_selection.mjs';
 import SkillLibrary from "./SkillLibrary.vue";
 import { locale, t } from '../i18n.js';
 
@@ -38,6 +39,7 @@ async function load() {
   } finally { if (version === load_version && target === base.value) loading.value = false; }
 }
 function open_account() {
+  selected.value = new Set();
   const cached = environment_cache.get(base.value);
   env.value = cached?.status || null;
   if (catalog_cache) {
@@ -80,10 +82,16 @@ const available = computed(() => library.value.filter(skill => {
   const current = installed_skill(skill.name);
   return !current?.library && !current?.discussion;
 }));
-const filtered = computed(() => {
-  const query = search.value.trim().toLowerCase();
-  return official.value.filter(skill => [skill.name, skill.label, skill.description].some(value => value.toLowerCase().includes(query)));
-});
+const selected = ref(new Set());
+const eligible = skill => Boolean(env.value && !env.value.error) && !pending.value.has(operation_key(skill.name))
+  && (!installed_skill(skill.name)?.official || installed_skill(skill.name)?.outdated);
+const selection = computed(() => official_skill_selection(official.value, search.value, selected.value, eligible));
+function select_skills(skills, checked) {
+  for (const skill of skills) {
+    if (checked) selected.value.add(skill.name);
+    else selected.value.delete(skill.name);
+  }
+}
 // The installed list is long (the owner's often holds dozens), so it starts folded with a count per source.
 const installed_open = ref(false);
 const summary = computed(() => {
@@ -101,24 +109,34 @@ async function init() {
 }
 
 /** Keep independent skill changes interactive, and roll back only the item that failed. */
-async function change(skill, origin) {
-  const { name } = skill, target = base.value, key = operation_key(name);
-  if (pending.value.has(key)) return;
-  const update = origin === 'official' && installed_skill(name)?.outdated;
-  const replacement = origin ? { ...skill, official: origin === 'official', library: origin === 'library', outdated: false } : null;
-  pending.value.set(key, { target, name, replacement });
+async function change(skills, origin) {
+  const target = base.value;
+  const changes = skills.filter(skill => !pending.value.has(operation_key(skill.name))).map(skill => ({
+    target, key: operation_key(skill.name), name: skill.name,
+    replacement: origin ? { ...skill, official: origin === 'official', library: origin === 'library', outdated: false } : null,
+  }));
+  if (!changes.length) return;
+  const names = changes.map(item => item.name);
+  const update = origin === 'official' && installed_skill(names[0])?.outdated;
+  for (const item of changes) pending.value.set(item.key, item);
   try {
-    await call(`${target}/skills`, origin ? { install: [name], source: origin } : { remove: [name] });
+    await call(`${target}/skills`, origin ? { install: names, source: origin } : { remove: names });
     const cached = environment_cache.get(target);
     if (cached) {
-      cached.status = { ...cached.status, skills: with_skill(cached.status.skills, name, replacement) };
+      let current = cached.status.skills;
+      for (const { name, replacement } of changes) current = with_skill(current, name, replacement);
+      cached.status = { ...cached.status, skills: current };
       if (target === base.value) env.value = cached.status;
     }
-    notify("info", update ? t('已更新技能 {value1}', { value1: name })
+    if (target === base.value && origin === 'official') select_skills(skills, false);
+    const name = names.join(', ');
+    notify("info", update && names.length === 1 ? t('已更新技能 {value1}', { value1: name })
       : origin ? t('已安装技能 {value1}', { value1: name }) : t('已移除技能 {value1}', { value1: name }));
-    if (target === base.value) load();
   } catch (failure) { notify("error", failure.message); }
-  finally { pending.value.delete(key); }
+  finally {
+    for (const item of changes) pending.value.delete(item.key);
+    if (target === base.value) load();
+  }
 }
 async function save_prompt() {
   busy.value = "prompt";
@@ -141,24 +159,12 @@ function close_library() { library_open.value = false; load(); }
     </div>
 
     <p v-if="env?.error" class="panel-note is-amber"><UIcon name="i-lucide-circle-alert" />{{ env.error }}</p>
-    <div v-else-if="!env" role="status" :aria-label="t('读取中…')">
-      <div v-if="!owner" class="env-line min-h-[62px]">
-        <USkeleton class="env-skeleton size-5 shrink-0 bg-accented" />
-        <div class="env-text"><USkeleton class="env-skeleton h-4 w-24 bg-accented" /><USkeleton class="env-skeleton h-3 w-40 max-w-full bg-accented" /></div>
-      </div>
-      <div class="env-block">
-        <USkeleton class="env-skeleton my-1 h-4 w-20 bg-accented" />
-        <div v-for="row in 2" :key="row" class="env-skill">
-          <USkeleton class="env-skeleton h-4 w-28 bg-accented" /><USkeleton class="env-skeleton h-3 w-20 bg-accented" />
-        </div>
-      </div>
-    </div>
     <template v-else>
       <div v-if="!owner" class="env-line">
         <UIcon :name="layout_ok ? 'i-lucide-circle-check' : 'i-lucide-circle-dashed'" :class="layout_ok ? 'is-ok' : 'is-warn'" />
         <div class="env-text"><strong>{{ layout_ok ? t('AI 环境已初始化') : t('AI 环境未初始化') }}</strong>
           <small>{{ layout_ok ? t('已安装共议内置技能、系统提示词与随包工作流') : t('初始化将安装共议内置技能、系统提示词与随包工作流') }}</small></div>
-        <button type="button" class="panel-button is-small" :class="layout_ok ? 'is-outline' : 'is-primary'" :disabled="Boolean(busy)" @click="init">
+        <button type="button" class="panel-button is-small" :class="layout_ok ? 'is-outline' : 'is-primary'" :disabled="!env || Boolean(busy)" @click="init">
           <UIcon :name="busy === 'init' ? 'i-lucide-loader' : 'i-lucide-wand-sparkles'" :class="{ 'animate-spin': busy === 'init' }" />{{ layout_ok ? t('重新初始化') : t('初始化') }}</button>
       </div>
 
@@ -168,8 +174,8 @@ function close_library() { library_open.value = false; load(); }
           <UIcon v-if="installed.length" :name="installed_open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" /></button>
         <div v-for="skill in installed_open ? installed : []" :key="skill.name" class="env-skill">
           <span><b>{{ skill.name }}</b><em :class="source(skill).tag">{{ source(skill).label }}</em><small :title="description(skill)">{{ description(skill) || t('（SKILL.md 没写描述）') }}</small></span>
-          <button v-if="skill.outdated" type="button" class="panel-button is-outline is-small" :disabled="pending.has(operation_key(skill.name))" @click="change(official_skill(skill.name) || skill, 'official')">{{ t('更新') }}</button>
-          <button v-if="source(skill).removable" type="button" class="panel-button is-plain is-small" :disabled="pending.has(operation_key(skill.name))" @click="change(skill)">{{ t('移除') }}</button>
+          <button v-if="skill.outdated" type="button" class="panel-button is-outline is-small" :disabled="pending.has(operation_key(skill.name))" @click="change([official_skill(skill.name) || skill], 'official')">{{ t('更新') }}</button>
+          <button v-if="source(skill).removable" type="button" class="panel-button is-plain is-small" :disabled="pending.has(operation_key(skill.name))" @click="change([skill])">{{ t('移除') }}</button>
         </div>
       </div>
 
@@ -179,32 +185,39 @@ function close_library() { library_open.value = false; load(); }
         <p v-else-if="!available.length" class="env-empty">{{ t('技能库中的技能均已安装。') }}</p>
         <div v-for="skill in available" :key="skill.name" class="env-skill">
           <span><b>{{ skill.name }}</b><small :title="skill.description">{{ skill.description || t('（SKILL.md 没写描述）') }}</small></span>
-          <button type="button" class="panel-button is-outline is-small" :disabled="pending.has(operation_key(skill.name))" @click="change(skill, 'library')">
+          <button type="button" class="panel-button is-outline is-small" :disabled="pending.has(operation_key(skill.name))" @click="change([skill], 'library')">
             <UIcon name="i-lucide-plus" />{{ t('安装') }}</button>
         </div>
       </div>
       <div class="env-block">
         <strong>{{ t('官方随包技能') }}</strong>
-        <input v-model="search" class="panel-input" type="search" :placeholder="t('搜索技能名称或描述')" :aria-label="t('搜索技能名称或描述')" />
-        <p v-if="!filtered.length" class="env-empty">{{ t('没有匹配的官方随包技能') }}</p>
-        <div v-for="skill in filtered" :key="skill.name" class="env-skill env-official">
-          <span><b>{{ skill.label }}</b><small :title="skill.description">{{ skill.name }} · {{ skill.description }}</small>
-            <small v-if="replacing(skill.name)" class="env-backup-note">{{ t('内容不同时，替换前会自动备份已安装的副本') }}</small></span>
-          <button type="button" class="panel-button is-outline is-small"
-            :disabled="pending.has(operation_key(skill.name)) || (installed_skill(skill.name)?.official && !installed_skill(skill.name)?.outdated)"
-            :title="replacing(skill.name) ? t('内容不同时，替换前会自动备份已安装的副本') : undefined"
-            @click="change(skill, 'official')">
-            {{ installed_skill(skill.name)?.outdated ? t('更新') : installed_skill(skill.name)?.official ? t('已安装') : replacing(skill.name) ? t('替换安装') : t('安装') }}</button>
+        <input v-model="search" :disabled="!env && !catalog_cache" class="panel-input" type="search" :placeholder="t('搜索技能名称或描述')" :aria-label="t('搜索技能名称或描述')" />
+        <div v-if="!env && !catalog_cache" role="status" :aria-label="t('读取中…')">
+          <USkeleton class="env-skeleton h-5 w-20 bg-accented" /><div class="env-skill"><USkeleton class="env-skeleton h-7 w-40 bg-accented" /></div>
         </div>
+        <p v-else-if="!selection.groups.length" class="env-empty">{{ t('没有匹配的官方随包技能') }}</p>
+        <div v-for="group in selection.groups" :key="group.key">
+          <label class="env-group"><input type="checkbox" :checked="group.all" :indeterminate="group.partial" :disabled="!group.choices.length"
+            @change="select_skills(group.choices, $event.target.checked)" /> <strong>{{ group.label }}</strong></label>
+          <label v-for="skill in group.skills" :key="skill.name" class="env-skill env-official">
+            <input type="checkbox" :disabled="!eligible(skill)" :checked="selected.has(skill.name) && eligible(skill)"
+              @change="select_skills([skill], $event.target.checked)" />
+            <span><b>{{ skill.label }}</b><small :title="skill.description">{{ skill.name }} · {{ skill.description }}</small>
+              <small v-if="replacing(skill.name)" class="env-backup-note">{{ t('内容不同时，替换前会自动备份已安装的副本') }}</small></span>
+            <small>{{ installed_skill(skill.name)?.outdated ? t('更新') : installed_skill(skill.name)?.official ? t('已安装') : replacing(skill.name) ? t('替换安装') : '' }}</small>
+          </label>
+        </div>
+        <div class="env-actions"><button type="button" class="panel-button is-primary is-small" :disabled="!selection.picked.length"
+          @click="change(selection.picked, 'official')">{{ t('安装所选技能（{count}）', { count: selection.picked.length }) }}</button></div>
       </div>
       <div v-if="!owner" class="env-block">
-        <button type="button" class="env-toggle" @click="prompt_open = !prompt_open">
+        <button type="button" class="env-toggle" :disabled="!env" @click="prompt_open = !prompt_open">
           <strong>{{ t('系统提示词') }}</strong><small>{{ t('发给该账号由共议唤醒的所有成员，不写入 CLAUDE.md、AGENTS.md') }}</small>
           <UIcon :name="prompt_open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" /></button>
         <template v-if="prompt_open">
           <textarea v-model="prompt" class="panel-input env-prompt" spellcheck="false" />
           <div class="env-actions">
-            <button type="button" class="panel-button is-primary is-small" :disabled="prompt === env.prompt || Boolean(busy)" @click="save_prompt">
+            <button type="button" class="panel-button is-primary is-small" :disabled="prompt === env?.prompt || Boolean(busy)" @click="save_prompt">
               <UIcon v-if="busy === 'prompt'" name="i-lucide-loader" class="animate-spin" />{{ t('保存') }}</button>
           </div>
         </template>
@@ -218,6 +231,7 @@ function close_library() { library_open.value = false; load(); }
 </template>
 
 <style scoped>
+.env-group { display: flex; align-items: center; gap: 8px; }
 :global(html[data-motion="off"]) .env-skeleton { animation: none; }
 .env { display: flex; flex-direction: column; gap: 4px; }
 .env-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--panel-muted); font-size: 13px; font-weight: 500; }
@@ -238,6 +252,8 @@ function close_library() { library_open.value = false; load(); }
 .env-skill { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 6px 10px; border-radius: 10px; }
 .env-skill:hover { background: var(--panel-tint); }
 .env-skill > span { display: flex; flex: 1; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; font-size: 13px; }
+.env-skill.env-official { flex-wrap: nowrap; padding-inline-start: 22px; }
+.env-skill.env-official > span { flex-basis: auto; }
 .env-official > span { flex-direction: column; align-items: stretch; gap: 2px; }
 .env-official .env-backup-note { white-space: normal; }
 .env-skill b { flex-shrink: 0; font-weight: 600; }

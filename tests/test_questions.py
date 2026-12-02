@@ -257,7 +257,8 @@ class QuestionTests(base.HostRoomTests):
                 self.assertEqual(code, 200)
                 messages = self.request(f"{self.path}/messages")[1]["messages"]
                 supplement = next(item for item in reversed(messages) if item["text"] == "Follow-up")
-                expected = original if steer or not resume else None
+                self.assertEqual(supplement["submission_id"], queue[0]["submission_id"])
+                expected = original
                 self.assertEqual(supplement["interjection_parent_id"], expected)
                 self.assertEqual(supplement["interjection_restarted"], not steer and not resume)
                 status, trace = self.request(f"{self.path}/trace?message_id={supplement['id']}", token=self.owner)
@@ -295,6 +296,63 @@ class QuestionTests(base.HostRoomTests):
                 self.assertEqual(messages[-1]["interjection_parent_id"], original if shared else None)
                 self.request(f"{self.path}/stop", {}, self.owner)
 
+    def dispatch_for_interjection(self, recipients, **extra):
+        self.assertEqual(self.say("Please delegate")[0], 201)
+        host_run = self.reserve_for("Claude")[1]["id"]
+        status, saved = self.answer(host_run, "Host dispatch", to=recipients, **extra)
+        self.assertEqual(status, 201, saved)
+        return saved["message"]["id"]
+
+    def send_interjection(self, recipients, *, steer=True):
+        for name in recipients:
+            code, run = self.reserve_for(name)
+            self.assertEqual(code, 200, run)
+            self.assertEqual(self.request(f"{self.path}/executions/{run['id']}", {
+                "action": "delivery", "stoppable": True, "progress": True, "steer": steer}, self.owner)[0], 200)
+        self.assertEqual(self.say("Follow-up to dispatch", to=recipients, queue=True)[0], 201)
+        queue = self.request(self.path)[1]["free"]["queued_messages"]["items"]
+        code, result = self.request(f"{self.path}/queue", {"action": "send", "id": queue[0]["id"]}, self.owner)
+        self.assertEqual(code, 200, result)
+        return self.request(f"{self.path}/messages/{result['message_id']}")[1]
+
+    def test_interjection_groups_under_single_recipient_host_dispatch(self):
+        original = self.dispatch_for_interjection(["Codex"])
+        supplement = self.send_interjection(["Codex"])
+        self.assertEqual(supplement["interjection_parent_id"], original)
+        self.assertNotIn("interjection_targets", supplement)
+        trace = self.request(f"{self.path}/trace?message_id={supplement['id']}", token=self.owner)[1]
+        insertion = next(record["data"] for record in trace["records"] if record["kind"] == "interjection")
+        self.assertEqual(self.request(f"{self.path}/executions/{insertion['execution_id']}", {
+            "action": "interjection", "interjection_id": insertion["interjection_id"],
+            "status": "failed", "reason": "Not delivered"}, self.owner)[0], 200)
+        latest = self.request(f"{self.path}/messages/{supplement['id']}")[1]
+        self.assertIsNone(latest["interjection_parent_id"])
+
+    def test_interjection_to_one_of_multiple_dispatch_recipients(self):
+        original = self.dispatch_for_interjection(["Codex", "Antigravity"])
+        supplement = self.send_interjection(["Codex"])
+        self.assertEqual(supplement["interjection_parent_id"], original)
+        self.assertEqual(supplement["interjection_targets"], ["Codex"])
+
+    def test_interjection_does_not_group_under_ordinary_members_relay_answer(self):
+        self.dispatch_for_interjection(["Antigravity", "Codex"], sequential=True)
+        self.work("Antigravity")
+        supplement = self.send_interjection(["Codex"])
+        self.assertIsNone(supplement["interjection_parent_id"])
+        self.assertNotIn("interjection_targets", supplement)
+
+    def test_restart_groups_under_host_dispatch_and_backfills_existing_database(self):
+        original = self.dispatch_for_interjection(["Codex"])
+        supplement = self.send_interjection(["Codex"], steer=False)
+        self.assertEqual((supplement["interjection_parent_id"], supplement["interjection_restarted"]), (original, True))
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("DELETE FROM restarted_message_parents")
+            connection.execute("DELETE FROM site_preferences WHERE key='restarted_message_parents_v2'")
+            connection.execute("INSERT OR IGNORE INTO site_preferences VALUES('restarted_message_parents_v1','1')")
+            migrate_restarted_message_parents(connection)
+        restored = self.request(f"{self.path}/messages/{supplement['id']}")[1]
+        self.assertEqual((restored["interjection_parent_id"], restored["interjection_restarted"]), (original, True))
+
     def test_historical_queue_restart_recovers_the_parent_from_the_audit_trail(self):
         original = self.say("Original", to=["Codex"])[1]["message"]["id"]
         execution = self.reserve_for("Codex")[1]["id"]
@@ -306,7 +364,7 @@ class QuestionTests(base.HostRoomTests):
         ordinary = self.say("Ordinary follow-up", to=["Claude"])[1]["message"]["id"]
         with closing(connect_db(self.database)) as connection, connection:
             connection.execute("DELETE FROM restarted_message_parents")
-            connection.execute("DELETE FROM site_preferences WHERE key='restarted_message_parents_v1'")
+            connection.execute("DELETE FROM site_preferences WHERE key='restarted_message_parents_v2'")
             migrate_restarted_message_parents(connection)
             migrate_restarted_message_parents(connection)
         messages = self.request(f"{self.path}/messages")[1]["messages"]
@@ -344,7 +402,7 @@ class QuestionTests(base.HostRoomTests):
             ]
             connection.executemany("INSERT INTO room_events(room_id,at,kind,data) VALUES(?,?,?,?)", rows)
             connection.execute("DELETE FROM restarted_message_parents")
-            connection.execute("DELETE FROM site_preferences WHERE key='restarted_message_parents_v1'")
+            connection.execute("DELETE FROM site_preferences WHERE key='restarted_message_parents_v2'")
         init_database(self.database, seed=False)
         messages = self.request(f"{self.path}/messages")[1]["messages"]
         restarted = next(m for m in messages if m["id"] == supplement)

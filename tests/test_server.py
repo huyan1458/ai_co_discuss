@@ -34,7 +34,7 @@ from backend.entry_guard import browser_cookie_name, proof
 from backend.object_storage import (DEFAULT_RETENTION_DAYS, QUOTA_NAME, SETTINGS_NAME, ManagedStorageOffline,
                                     StorageUnavailable, configured_storage)
 from backend.server import (ATTACHMENT_POLICY, DiscussionServer, HttpReadConnections, attachment_path, page_host,
-                            connect_db, create_room, expired_rooms, image_size, init_database, require_room,
+                            connect_db, create_room, expired_rooms, image_size, init_database, link_message_attachments, require_room,
                             sweep_attachments, thumbnail_path)
 from backend.texts import Text, incoming_text, load_texts, save_text
 
@@ -456,6 +456,25 @@ class DiscussionTests(unittest.TestCase):
         message = self.request(path + "/messages", {"author": "用户", "text": "全体处理原问题", "to": names,
             "order": "auto", "submission_id": uuid.uuid4().hex})[1]["message"]["id"]
         return path, message
+
+    def test_bulk_member_presence_checks_every_seat_before_leaving_or_removing(self):
+        path, _ = self.create_group_room()
+        url = path + "/members/presence"
+        roster = lambda: {member["name"]: member for member in self.request(path)[1]["free"]["members"]}
+        before = roster()
+        ids = [before[name]["id"] for name in ("Codex", "Antigravity")]
+        for action in ("away", "remove"):
+            self.assertEqual(self.request(url, {"action": action, "member_ids": ids}, token=self.member_tokens["Claude"])[0], 403)
+            self.assertEqual(self.request(url, {"action": action, "member_ids": ids + [before["Claude"]["id"]]})[0], 400)
+            self.assertEqual(self.request(url, {"action": action, "member_ids": ids + [999999999]})[0], 404)
+            self.assertEqual(roster(), before)
+        status, result = self.request(url, {"action": "away", "member_ids": ids + ids[:1]})
+        self.assertEqual(status, 200, result)
+        self.assertEqual({name: member["status"] for name, member in roster().items()},
+                         {"Claude": "active", "Codex": "away", "Antigravity": "away"})
+        status, result = self.request(url, {"action": "remove", "member_ids": ids})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(list(roster()), ["Claude"])
 
     def test_group_host_fallback_is_durable_idempotent_and_keeps_original_request(self):
         """A single pending group becomes a deliverable route, with the original source and a durable routing marker."""
@@ -1564,6 +1583,63 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(self.request(file["url"] + "?link=1")[0], 503)
         self.assertEqual(self.request(base + "/object", payload)[0], 409)
 
+    @patch("backend.server.configured_storage")
+    def test_private_object_attachment_only_signs_a_link_to_its_room_owner(self, configured):
+        if self.external:
+            self.skipTest("Requires an isolated test server and a fake storage provider")
+        base = f"/api/rooms/{self.room['id']}/attachments"
+        payload = {"file_name": "private.pdf", "size": 91 * 1024 * 1024, "content_type": "application/pdf",
+                   "submission_id": "private-object", "private_scope": True}
+        client = configured.return_value
+        client.upload.return_value = {"url": "https://cos.example/upload", "fields": {}}
+        client.download.return_value = {"url": "https://cos.example/read"}
+        client.file_size.return_value = payload["size"]
+        member_token = self.member_tokens["Claude"]
+        for header in ("X-Acting-Member-Token", "X-CoDiscuss-Acting-Member", "X-Proposal-Acting-Member-Token"):
+            with self.subTest(header=header):
+                self.assertEqual(self.attachment_request(base + "/object", json.dumps(payload).encode(),
+                    {"Content-Type": "application/json", header: member_token})[0], 403)
+        self.assertEqual(self.request(base + "/object", {**payload, "actor": "Claude"}, token=member_token)[0], 403)
+        status, reserved = self.request(base + "/object", payload)
+        self.assertEqual(status, 200, reserved)
+        file = reserved["attachment"]
+        complete = f"{base}/{file['id']}/complete"
+        self.assertEqual(self.attachment_request(complete, b"{}", {"Content-Type": "application/json",
+            "X-CoDiscuss-Acting-Member": member_token})[0], 403)
+        self.assertEqual(self.request(complete, {}, token=member_token)[0], 403)
+        self.assertTrue(self.request(complete, {})[1]["attachment"]["stored"])
+        self.assertEqual(self.request(base + "/object", {**payload, "private_scope": False})[0], 409)
+        read = file["url"] + "?link=1"
+        self.assertEqual(self.request(read, token=member_token)[0], 403)
+        self.assertEqual(self.request(read, token="")[0], 403)
+        drive = f"/api/rooms/cloud-attachments/{file['id']}/content?link=1"
+        self.assertEqual(self.request(drive)[0], 404)
+        self.assertEqual(self.request(read)[1]["url"], "https://cos.example/read")
+        self.assertEqual(client.download.call_count, 1)
+
+    @patch("backend.server.configured_storage")
+    def test_private_via_cloud_upload_keeps_its_scope_after_landing_locally(self, configured):
+        browser = self.trusted_cloud_attachment_browser()
+        base = f"/api/rooms/{self.room['id']}/attachments"
+        data = b"private file"
+        client = configured.return_value
+        client.upload.return_value = {"url": "https://cos.example/upload", "fields": {}}
+        client.download.return_value = {"url": "https://cos.example/read"}
+        client.file_size.return_value = len(data)
+        payload = {"file_name": "private.bin", "size": len(data), "content_type": "application/octet-stream",
+                   "submission_id": "private-via-cloud", "private_scope": True, "via_cloud": True}
+        status, reserved = browser(base + "/object", payload)
+        self.assertEqual(status, 200, reserved)
+        file = reserved["attachment"]
+        with patch("backend.server.HTTPSConnection") as https:
+            https.return_value.getresponse.return_value = self.cloud_attachment_response(data)
+            status, receipt = browser(f"{base}/{file['id']}/complete", {})
+        self.assertEqual(status, 200, receipt)
+        self.assertEqual(receipt["attachment"]["private_scope"], 1)
+        self.assertIsNone(receipt["attachment"]["storage"])
+        self.assertEqual(browser(file["url"], token=self.member_tokens["Claude"])[0], 403)
+        self.assertEqual(browser(file["url"]), (200, data))
+
     def test_object_attachment_retention_settings_are_exposed_by_both_routes(self):
         """The room directory and attachment policy use the same account settings and fallback."""
         if self.external:
@@ -2458,6 +2534,57 @@ class DiscussionTests(unittest.TestCase):
             opened.assert_called_once()
         cached.write_bytes(b"edited")
         self.assertEqual(original.read_bytes(), data)
+
+    def test_private_attachment_uses_direct_owner_for_download_discard_and_local_open(self):
+        if self.external:
+            self.skipTest("Requires a direct local administrator")
+        self.server.local_launch = self.server.local_site = True
+        self.server.service_home = self.database.parent
+        base = f"/api/rooms/{self.room['id']}/attachments"
+        query = urlencode({"actor": "用户", "file_name": "private.txt", "submission_id": "private-owner-only", "private_scope": 1})
+        upload = base + "?" + query
+        member_token = self.member_tokens["Claude"]
+        status, _, body = self.attachment_request(upload, b"private")
+        self.assertEqual(status, 201, body)
+        attachment = json.loads(body)["attachment"]
+        metadata = f"{base}/{attachment['id']}"
+        receipt = base + "?private_scope=1&submission_id=private-owner-only"
+        for header in ("X-Acting-Member-Token", "X-CoDiscuss-Acting-Member", "X-Proposal-Acting-Member-Token"):
+            with self.subTest(header=header):
+                headers = {header: member_token}
+                self.assertEqual(self.attachment_request(upload, b"private", headers)[0], 403)
+                for path in (receipt, metadata, metadata + "/content", base + "/usage"):
+                    self.assertEqual(self.attachment_request(path, headers=headers)[0], 403)
+                self.assertEqual(self.attachment_request(metadata + "/discard", b"", headers)[0], 403)
+        payload = {"room_id": self.room["id"], "attachment_id": attachment["id"], "action": "open"}
+        request = Request(self.base + "/api/local/open-file", data=json.dumps(payload).encode(),
+                          headers={"Content-Type": "application/json", "X-CoDiscuss-Local": "1"})
+        with (
+            patch("backend.server.Path.exists", return_value=False),
+            patch("backend.server.DiscussionHandler.local_command_result", return_value=(200, {"ok": True})) as opened,
+        ):
+            with urlopen(request, timeout=10) as response:
+                self.assertEqual(response.status, 200)
+            command, forwarded, *_ = opened.call_args.args
+            self.assertEqual((command, forwarded["attachment_id"]), ("open-file", attachment["id"]))
+        self.assertEqual(self.attachment_request(metadata + "/content")[2], b"private")
+        self.assertEqual(self.attachment_request(metadata + "/discard", b"")[0], 200)
+
+    def test_attachment_link_count_mismatch_rolls_back_partial_link(self):
+        if self.external:
+            self.skipTest("Requires the isolated attachment database")
+        room_id = self.room["id"]
+        base = f"/api/rooms/{room_id}"
+        query = urlencode({"actor": "用户", "file_name": "draft.txt", "submission_id": "link-count-draft"})
+        status, _, body = self.attachment_request(base + "/attachments?" + query, b"draft")
+        self.assertEqual(status, 201, body)
+        attachment = json.loads(body)["attachment"]
+        status, posted = self.request(base + "/messages", {"author": "用户", "text": "link test", "submission_id": "link-count-message"})
+        self.assertEqual(status, 201, posted)
+        with closing(connect_db(self.database)) as connection:
+            with self.assertRaises(ValueError), connection:
+                link_message_attachments(connection, room_id, posted["message"]["id"], [attachment["id"], "missing"], "link test", {})
+        self.assertIsNone(self.request(base + f"/attachments/{attachment['id']}")[1]["message_id"])
 
     def test_open_file_is_local_only(self):
         """Only a direct local administrator can forward the desktop action."""
@@ -4212,7 +4339,7 @@ class DiscussionTests(unittest.TestCase):
         tables = snapshot["tables"]
         self.assertEqual(set(tables), {"rooms", "room_directory", "room_folder_assignments", "topic_folders", "room_creations",
                                       "room_briefs", "room_user_requests", "topic_settings", "discussion_limits", "member_labels", "member_descriptions", "messages", "message_withdrawals", "message_details", "message_summaries", "message_timings", "attachments", "room_modes", "room_members", "member_requests", "member_suggestions", "member_recommendations",
-                                      "scheduler_decisions", "dispatch_feedback", "review_plans", "private_chats",
+                                      "scheduler_decisions", "dispatch_feedback", "message_dispatch_reasons", "review_plans", "private_chats",
                                       "discussion_sessions", "discussion_conclusions", "session_requests",
                                       "task_message_sources", "session_state", "session_limits", "stored_texts",
                                       "session_round_budgets", "session_options", "session_pauses"})

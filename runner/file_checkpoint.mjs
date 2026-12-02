@@ -7,6 +7,8 @@ import {
 import { delimiter, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 
+import { patch_state, replace_patch_file, rewind_patch_entries, transform_patch } from './patch_apply.mjs';
+
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_ROOM_BYTES = 200 * 1024 * 1024;
 const MAX_ROOM_CHECKPOINTS = 50;
@@ -481,6 +483,7 @@ function replace_file(location, file, current, bytes, mode) {
 }
 
 function restore_chain(chain) {
+  if (chain.some(item => item.proposal_file)) return restore_mixed_chain(chain);
   const newest = chain[0], oldest = chain.at(-1);
   for (const { entry, location } of chain) {
     if (entry.skipped_reason) throw failed(entry.skipped_reason);
@@ -494,6 +497,70 @@ function restore_chain(chain) {
   if (current.sha !== newest.entry.after_sha256) throw failed('modified');
   const bytes = prior_blob(oldest.directory, oldest.entry);
   replace_file(newest.location, file, current, bytes, oldest.entry.before_mode);
+}
+
+function rewind_returns_to(history, original) {
+  let sha = original;
+  for (const { entry } of history) {
+    if (entry.after_sha256 !== sha || entry.skipped_reason) return false;
+    sha = entry.before_sha256;
+    if (sha === original) return true;
+  }
+  return false;
+}
+
+function restore_mixed_chain(chain) {
+  const local = chain.filter(item => !item.proposal_file);
+  const external = chain.filter(item => item.proposal_file);
+  const { location, entry } = external[0];
+  for (const item of local) {
+    if (item.entry.skipped_reason) throw failed(item.entry.skipped_reason);
+    verify_root(item.location);
+    project_path(item.location.root, item.entry.path);
+  }
+  const current = patch_state(location.root, entry.path);
+  let bytes = current.bytes, sha = current.sha, mode;
+  // The two histories have independent clocks. The byte digests fix their
+  // interleaving, while applied_seq fixes the order of delayed external writes.
+  while (local.length || external.length) {
+    const lc = local[0]?.entry, ec = external[0]?.entry;
+    const matches_local = !!lc && lc.after_sha256 === sha;
+    const matches_external = !!ec && ec.after_sha256 === sha;
+    if (!matches_local && !matches_external) throw failed('chain_mismatch');
+    // When both can start, consume the history that can return to this hash
+    // before taking the other one (including create-then-delete cycles).
+    const local_first = matches_local && (!matches_external || rewind_returns_to(local, sha));
+    if (matches_local && matches_external && !local_first && !rewind_returns_to(external, sha))
+      throw failed('chain_mismatch');
+    if (!local_first) {
+      const item = external.shift();
+      bytes = transform_patch(item.proposal_file, bytes, true);
+      sha = ec.before_sha256;
+    } else {
+      const item = local.shift();
+      bytes = prior_blob(item.directory, lc);
+      sha = lc.before_sha256;
+      mode = lc.before_mode;
+    }
+  }
+  replace_patch_file(location.root, entry.path, current, bytes, mode);
+}
+
+function append_proposals(chains, proposals, config) {
+  const sorted = [...proposals].sort((left, right) => right.applied_seq - left.applied_seq);
+  let previous = Infinity;
+  for (const proposal of sorted) {
+    const { execution_id, applied_seq } = proposal;
+    if (!Number.isSafeInteger(applied_seq) || applied_seq < 1 || applied_seq >= previous) throw failed('chain_mismatch');
+    previous = applied_seq;
+    const { root, files } = rewind_patch_entries(config, proposal);
+    for (const file of files) {
+      const entry = { path: file.path, before_sha256: file.base_sha256, after_sha256: file.after_sha256 };
+      const path = path_key(join(root, relative_file(file.path)));
+      if (!chains.has(path)) chains.set(path, []);
+      chains.get(path).push({ execution_id, location: { root }, entry, proposal_file: file });
+    }
+  }
 }
 
 function append_chain(chains, directory, execution_id, location, entry) {
@@ -544,7 +611,7 @@ function relocated_scope_reason(scopes, chain) {
 
 function earlier_gap(file, chain, gaps) {
   for (const { execution_id, unknown, scopes = [] } of gaps) {
-    if (execution_id >= chain[0].execution_id) continue;
+    if (execution_id >= chain[0].execution_id && !chain.some(item => item.proposal_file)) continue;
     const reason = scope_reason(scopes, file) || relocated_scope_reason(scopes, chain);
     if (reason) return reason;
     if (unknown && !chain.some(item => item.execution_id === execution_id && !item.entry.skipped_reason)) return unknown;
@@ -553,10 +620,12 @@ function earlier_gap(file, chain, gaps) {
 }
 
 /** Restore requested executions in reverse numeric order. Missing checkpoints are reported separately. */
-export function restore_rewound_checkpoints(checkpoints, room, execution_ids) {
+export function restore_rewound_checkpoints(checkpoints, room, execution_ids, { proposals = [], config } = {}) {
   const directory = room_directory(checkpoints, room), chains = new Map(), gaps = [];
   const result = { restored: [], skipped_modified: [], skipped_untracked: [] };
+  const proposed = new Set(proposals.map(item => item.execution_id));
   for (const id of [...new Set(execution_ids.map(execution_number))].sort((left, right) => right - left)) {
+    if (proposed.has(id)) continue; // An external execution has no local checkpoint.
     let gap;
     try {
       gap = load_chain(join(directory, String(id)), id, chains);
@@ -568,6 +637,7 @@ export function restore_rewound_checkpoints(checkpoints, room, execution_ids) {
     gaps.push(gap);
     if (gap.reported) result.skipped_untracked.push({ execution_id: id, reason: gap.reported });
   }
+  append_proposals(chains, proposals, config);
   for (const [file, chain] of chains) {
     const { location, entry } = chain[0], item = { root: location.root, path: entry.path };
     try {
@@ -576,7 +646,7 @@ export function restore_rewound_checkpoints(checkpoints, room, execution_ids) {
       restore_chain(chain);
       result.restored.push(item);
     }
-    catch (error) { result.skipped_modified.push({ ...item, reason: reason_of(error) }); }
+    catch (error) { result.skipped_modified.push({ ...item, reason: error.http_status ? error.code : reason_of(error) }); }
   }
   return result;
 }

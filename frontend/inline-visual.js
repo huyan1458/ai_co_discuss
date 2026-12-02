@@ -114,10 +114,11 @@ export function send_visual_theme(frame_window, theme) {
 // shares the site's restrained controls in both themes instead of each one drawing its own. Selectors sit in :where()
 // so a page's own rules still win.
 const VISUAL_DEFAULTS = `<style>
-  html, body { background: transparent !important; margin: 0 !important; }
-  :where(body) { display: flow-root; line-height: 1.6; }
-  :root, body { color-scheme: var(--codiscuss-color-scheme, normal) !important; }
-  body { color: var(--codiscuss-text, CanvasText) !important; font-family: var(--codiscuss-font-family, system-ui) !important; font-size: var(--codiscuss-font-size, 14px) !important; -webkit-font-smoothing: antialiased; }
+  /* A full page that sets its own background, colors or fonts keeps them (user 2026-12-02, #22142): only pages that leave
+     them unset take the room's look. */
+  html, body { margin: 0 !important; }
+  :where(html, body) { background: transparent; color-scheme: var(--codiscuss-color-scheme, normal); }
+  :where(body) { display: flow-root; line-height: 1.6; color: var(--codiscuss-text, CanvasText); font-family: var(--codiscuss-font-family, system-ui); font-size: var(--codiscuss-font-size, 14px); -webkit-font-smoothing: antialiased; }
   :root { --cd-tint: color-mix(in srgb, var(--codiscuss-text, CanvasText) 6%, transparent); --cd-tint-strong: color-mix(in srgb, var(--codiscuss-text, CanvasText) 11%, transparent);
     --cd-rule: color-mix(in srgb, var(--codiscuss-border, GrayText) 70%, transparent); }
   :where(*, *::before, *::after) { box-sizing: border-box; }

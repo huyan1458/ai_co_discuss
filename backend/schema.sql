@@ -73,6 +73,8 @@ CREATE INDEX IF NOT EXISTS messages_room_created ON messages(room_id, created_at
 CREATE TABLE IF NOT EXISTS attachments (
     id TEXT PRIMARY KEY, room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
     message_id INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+    private_scope INTEGER NOT NULL DEFAULT 0,
+    private_chat_id INTEGER REFERENCES private_chats(id) ON DELETE CASCADE,
     position INTEGER NOT NULL DEFAULT 0,
     file_name TEXT NOT NULL, content_type TEXT NOT NULL,
     size INTEGER NOT NULL, sha256 TEXT NOT NULL,
@@ -141,6 +143,10 @@ END;
 CREATE TABLE IF NOT EXISTS message_summaries (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id),
     text TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS message_dispatch_reasons (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS topic_settings (
@@ -553,7 +559,7 @@ CREATE TABLE IF NOT EXISTS execution_diagnostics (
 CREATE TABLE IF NOT EXISTS execution_failures (
     execution_id INTEGER PRIMARY KEY REFERENCES member_executions(id) ON DELETE CASCADE,
     room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
-    failure_class TEXT NOT NULL CHECK(failure_class IN ('quota','auth','output_truncated','compaction_failed','policy_blocked')),
+    failure_class TEXT NOT NULL CHECK(failure_class IN ('quota','auth','output_truncated','compaction_failed','policy_blocked','region_blocked')),
     resets TEXT NOT NULL DEFAULT '',
     failed_at INTEGER NOT NULL,
     reset_at INTEGER NOT NULL DEFAULT 0
@@ -624,6 +630,11 @@ CREATE INDEX IF NOT EXISTS member_requests_room_chain ON member_requests(room_id
 CREATE INDEX IF NOT EXISTS member_requests_room_status ON member_requests(room_id,status);
 CREATE INDEX IF NOT EXISTS member_requests_by_message ON member_requests(room_id,message_id,status);
 CREATE INDEX IF NOT EXISTS member_requests_batch ON member_requests(batch_id,status);
+
+-- A live execution may release the room without losing its original requests.
+CREATE TABLE IF NOT EXISTS detached_executions (
+    execution_id INTEGER PRIMARY KEY REFERENCES member_executions(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS restarted_message_parents (
     request_id INTEGER PRIMARY KEY REFERENCES member_requests(id) ON DELETE CASCADE,
     parent_message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE
@@ -751,6 +762,7 @@ CREATE TABLE IF NOT EXISTS private_chats (
     room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
     member_id INTEGER NOT NULL REFERENCES room_members(id) ON DELETE CASCADE,
     submission_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'message' CHECK(kind IN ('message','compact')),
     text TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','running','answered','failed','stopped','interjected')),
     reply TEXT NOT NULL DEFAULT '',
@@ -759,6 +771,20 @@ CREATE TABLE IF NOT EXISTS private_chats (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     UNIQUE(room_id,submission_id)
+);
+CREATE TABLE IF NOT EXISTS private_chat_receipts (
+    chat_id INTEGER PRIMARY KEY REFERENCES private_chats(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS private_chat_approvals (
+    chat_id INTEGER NOT NULL REFERENCES private_chats(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    command TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending','queued','allowed','denied','expired','closed')),
+    decision TEXT CHECK(decision IN ('allow','deny')),
+    PRIMARY KEY(chat_id,request_id)
 );
 CREATE INDEX IF NOT EXISTS private_chats_member ON private_chats(member_id,id);
 -- What a rewind does to each runner member's session, as its adapter reported: cut by the runner, rebuilt each time
@@ -867,16 +893,50 @@ CREATE TABLE IF NOT EXISTS external_reads (
     member_id INTEGER NOT NULL REFERENCES room_members(id) ON DELETE CASCADE,
     room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
     at INTEGER NOT NULL,
-    op TEXT NOT NULL CHECK(op IN ('ls','read','grep')),
+    op TEXT NOT NULL CHECK(op IN ('ls','read','grep','pull','stat')),
     root INTEGER NOT NULL,
     directory TEXT NOT NULL,
     path TEXT NOT NULL,
     bytes INTEGER NOT NULL,
     allowed INTEGER NOT NULL,
     code TEXT NOT NULL,
-    reason TEXT NOT NULL DEFAULT ''
+    reason TEXT NOT NULL DEFAULT '',
+    paths TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS external_reads_member ON external_reads(member_id,at);
+-- The answer may leave the transcript while its patch is still needed for file rewind.
+CREATE TABLE IF NOT EXISTS execution_proposals (
+    execution_id INTEGER PRIMARY KEY REFERENCES member_executions(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL UNIQUE,
+    chain_id INTEGER NOT NULL,
+    target_directory TEXT NOT NULL,
+    root INTEGER NOT NULL,
+    root_id TEXT NOT NULL,
+    patch_sha256 TEXT NOT NULL,
+    files TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    added INTEGER NOT NULL,
+    removed INTEGER NOT NULL,
+    high_sensitivity INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed','applying','applied','reverting','reverted','superseded')),
+    superseded_by INTEGER,
+    applied_at INTEGER,
+    applied_seq INTEGER,
+    reverted_at INTEGER,
+    proposal_revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS execution_proposals_apply ON execution_proposals(applied_seq);
+CREATE TABLE IF NOT EXISTS proposal_host_watermarks (
+    execution_id INTEGER PRIMARY KEY REFERENCES member_executions(id) ON DELETE CASCADE,
+    applied_seq INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS proposal_host_watermark AFTER INSERT ON member_executions
+WHEN EXISTS (SELECT 1 FROM room_members WHERE id=NEW.member_id AND role='host')
+BEGIN
+    INSERT INTO proposal_host_watermarks (execution_id,applied_seq)
+    SELECT NEW.id,COALESCE(MAX(p.applied_seq),0) FROM execution_proposals p
+    JOIN member_executions e ON e.id=p.execution_id WHERE e.room_id=NEW.room_id;
+END;
 -- A request the external member's computer declined or let time out; it is cancelled with reason 'no_reply' and the
 -- page shows it as not agreed to.
 CREATE TABLE IF NOT EXISTS external_declines (
@@ -1620,6 +1680,24 @@ BEGIN
     INSERT INTO room_revisions (room_id,revision) SELECT NEW.room_id,(SELECT COALESCE(MAX(revision),0)+1 FROM room_revisions)
         WHERE NOT EXISTS (SELECT 1 FROM room_revisions WHERE room_id=NEW.room_id);
 END;
+CREATE TRIGGER IF NOT EXISTS revision_proposal_insert AFTER INSERT ON execution_proposals
+BEGIN
+    INSERT INTO room_revisions (room_id,revision)
+        SELECT room_id,(SELECT COALESCE(MAX(revision),0)+1 FROM room_revisions) FROM member_executions WHERE id=NEW.execution_id
+        ON CONFLICT(room_id) DO UPDATE SET revision=excluded.revision;
+END;
+CREATE TRIGGER IF NOT EXISTS revision_proposal_update AFTER UPDATE ON execution_proposals
+BEGIN
+    INSERT INTO room_revisions (room_id,revision)
+        SELECT room_id,(SELECT COALESCE(MAX(revision),0)+1 FROM room_revisions) FROM member_executions WHERE id=NEW.execution_id
+        ON CONFLICT(room_id) DO UPDATE SET revision=excluded.revision;
+END;
+CREATE TRIGGER IF NOT EXISTS revision_proposal_delete AFTER DELETE ON execution_proposals
+BEGIN
+    INSERT INTO room_revisions (room_id,revision)
+        SELECT room_id,(SELECT COALESCE(MAX(revision),0)+1 FROM room_revisions) FROM member_executions WHERE id=OLD.execution_id
+        ON CONFLICT(room_id) DO UPDATE SET revision=excluded.revision;
+END;
 CREATE TRIGGER IF NOT EXISTS revision_chat_insert AFTER INSERT ON private_chats
 BEGIN
     UPDATE room_revisions SET revision=(SELECT MAX(revision)+1 FROM room_revisions) WHERE room_id=NEW.room_id;
@@ -1632,6 +1710,11 @@ BEGIN
     UPDATE room_revisions SET revision=(SELECT MAX(revision)+1 FROM room_revisions) WHERE room_id=NEW.room_id;
     INSERT INTO room_revisions (room_id,revision) SELECT NEW.room_id,(SELECT COALESCE(MAX(revision),0)+1 FROM room_revisions)
         WHERE NOT EXISTS (SELECT 1 FROM room_revisions WHERE room_id=NEW.room_id);
+END;
+CREATE TRIGGER IF NOT EXISTS revision_private_chat_receipt AFTER INSERT ON private_chat_receipts
+BEGIN
+    UPDATE room_revisions SET revision=(SELECT MAX(revision)+1 FROM room_revisions)
+      WHERE room_id=(SELECT room_id FROM private_chats WHERE id=NEW.chat_id);
 END;
 CREATE TRIGGER IF NOT EXISTS revision_interjection_insert AFTER INSERT ON execution_interjections
 BEGIN

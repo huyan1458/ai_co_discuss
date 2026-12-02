@@ -15,6 +15,7 @@ Use `codiscuss room list --query "story"` to find rooms by part of their title. 
 | Noninteractive setup for selected tools | `codiscuss setup --yes --clients codex,claude` |
 | Install or add all bundled workflows (same-name copies are backed up first) | `codiscuss setup --workflows` |
 | Install all optional bundled skills (such as `forum-browsing`; edited local copies are kept and reported) | `codiscuss setup --optional-skills` |
+| Install an official skill group for the administrator or a hosted account | `codiscuss admin skill install <target> --group research` |
 | Enable or disable hosted-account management | `codiscuss setup --hosting` / `codiscuss setup --no-hosting` |
 | Create or recreate the Windows CoDiscuss desktop shortcut | `codiscuss launcher` |
 | Update to the latest version (recommended through the panel or admin) | `codiscuss admin update` (append `check` to check only) |
@@ -46,6 +47,8 @@ The local site stores rooms and serves the web interface. The discussion service
 | Lend this computer’s AI to another room | `codiscuss join <invitation-link> --adapter <software> --duration 1h` (also accepts `today` or `3d`) |
 | Review or manage external rooms | `codiscuss invited list`. Other `codiscuss invited` subcommands: `room <ID>`, `lend <ID> 1h\|today\|3d`, `pause <ID>`, `resume <ID>`, `leave <ID>`, `remove <ID>` |
 
+External members can use `codiscuss repo ls` to find a shared folder, then run `codiscuss repo pull PATH --root N` to mirror a file. Edit the returned mirror path, mark deletions with `repo rm PATH --root N`, review with `repo status --root N`, and submit with `message post --body-file FILE --changes --root N`. The owner runs `codiscuss patch check ROOM --execution ID` before `patch apply` or `patch revert`, passing the same execution and `--revision WORKTREE_REVISION`.
+
 ### Host strategy and personal strategies
 
 | Task | Command |
@@ -53,11 +56,15 @@ The local site stores rooms and serves the web interface. The discussion service
 | View a room’s overview (including `host_strategy`) | `codiscuss room view <room-ID>` |
 | Set a room’s host strategy with a built-in preset (owner only) | `codiscuss room host-strategy <room-ID> --preset balanced\|fast\|deep\|frugal` |
 | Set custom host strategy text or clear back to Balanced (owner only) | `codiscuss room host-strategy <room-ID> --text "strategy text"` / `--body-file FILE` / `--clear` |
-| View built-in advice by host model (read-only) | `codiscuss launch prompts list --builtin` |
+| View bundled defaults / effective local host model rules | `codiscuss launch prompts list --builtin` / `codiscuss launch prompts rule-list` |
+| Enable, disable, edit or reset one host model rule | `codiscuss launch prompts rule-enable ID` / `rule-disable ID` / `rule-set ID --file FILE` / `rule-reset ID` |
 | List, save, or delete personal strategies on this computer | `codiscuss launch strategies list` / `set <name> --file FILE` / `delete <name>` |
-| List locally configured platforms available to invite (host with “Manage the member list” permission) | `codiscuss launch host-control invite --list` |
+| List platforms available to invite and their latest local subscription quota readings (requires “Manage the member list”). Each window shows the applicable model group and reset time. Once a known reset time is reached, the window shows `reset_passed` and omits the remaining fraction until a new reading is available. Other windows show the fraction remaining when observed. Missing subscription data appears as `unknown`. | `codiscuss launch host-control invite --list` |
+| Move an execution to the background and continue without waiting (requires execution controls). | `codiscuss launch host-control detach --execution RUN_ID` or `codiscuss launch host-control detach --member NAME` |
 
 The query returns only platform names, adapters, types, and the highest project access the host can grant each platform. Invitations default to read-only. The query neither changes the roster nor creates a room notice, and is unavailable while a guest is present. To invite someone, use `invite --name <platform>`.
+
+The host can use `codiscuss launch host-control invite --like <display-name-or-member-ID>` to copy a local member into a new session. Use `--label`, `--description`, `--model`, `--effort`, `--service-tier`, and `--access` to override settings. This requires permission to manage the roster. The permission check uses the new member's project access, taking `--access` when supplied and otherwise inheriting the source member's level. Access above read-only also requires project access permission and cannot exceed the host's own level. Copying is unavailable while a guest is present.
 
 ### Diagnostics and health checks
 

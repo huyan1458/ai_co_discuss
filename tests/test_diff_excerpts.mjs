@@ -49,3 +49,21 @@ test("the review shortcut suggests only a single common origin and never overrid
   assert.equal(diff_excerpt_recipient([excerpt], true), "");
   assert.equal(diff_excerpt_recipient([], false), "");
 });
+
+test("trailing CRLF and a first-line BOM stay out of excerpts", () => {
+  const rows = patch_lines("@@ -1 +1 @@\n-\uFEFFold\r\n+\uFEFFnew\r\n");
+  assert.deepEqual(rows.slice(1).map(({ cr, bom, show_cr }) => [cr, bom, show_cr]), [
+    [true, true, undefined], [true, true, undefined],
+  ]);
+  assert.deepEqual(rows.map(({ text }) => text), ["@@ -1 +1 @@", "-\uFEFFold", "+\uFEFFnew"]);
+  assert.equal(diff_excerpt(rows, 1, 2, source).text, "-old\n+new");
+});
+
+test("only CRLF rows in a mixed hunk show CR, ignoring no-newline markers", () => {
+  const rows = patch_lines("@@ -1 +1 @@\n-old\r\n+new\n@@ -3 +3 @@\n-last\r\n+\uFEFFtail\n\\ No newline at end of file\n");
+  assert.deepEqual(rows.flatMap(({ show_cr }, index) => show_cr ? [index] : []), [1]);
+  assert.equal(rows[4].cr, true);
+  assert.equal(rows[6].text, "\\ No newline at end of file");
+  assert.equal(rows[6].new_line, undefined);
+  assert.equal(diff_excerpt(rows, 5, 5, source).text, "+\uFEFFtail");
+});

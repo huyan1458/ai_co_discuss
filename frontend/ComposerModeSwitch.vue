@@ -84,6 +84,10 @@ const options = computed(() => {
       hint: vid_fallback,
       status: props.videoStatus,
     },
+    {
+      value: "model", icon: "i-lucide-box", menuTitle: t("生成模型"),
+      desc: t("选择建模方式与参考素材"), ready: !props.disabled,
+    },
   ];
 });
 
@@ -418,48 +422,44 @@ const button_height = computed(() => touch_button_height.value || DESKTOP_BUTTON
 const slot_step = computed(() => button_height.value + SLOT_GAP);
 
 // Touch changes the spring's reachable height, not the physics or the input dock.
+const touch_growth = computed(() => options.value.length * (button_height.value - DESKTOP_BUTTON_HEIGHT));
+
 const shell_style = computed(() => {
   const p = morph_pos.value;
   const clamped = Math.max(0, Math.min(1, p));
   const width = 22 + 18 * p;
-  const touch_growth = 3 * (button_height.value - DESKTOP_BUTTON_HEIGHT);
-  const height = 46 + (46 + touch_growth) * p;
+  const height = 46 + (75 + touch_growth.value) * p;
   const radius = 11 + clamped;
   return {
-    "--island-p": p.toFixed(4),
     "--rail-button-height": `${button_height.value}px`,
     width: `${width.toFixed(2)}px`,
     height: `${height.toFixed(2)}px`,
     borderRadius: `${radius.toFixed(2)}px`,
-    transform: `translate3d(0, calc(-50% + ${(pull_y.value - touch_growth * p / 2).toFixed(2)}px), 0)`,
+    transform: `translate3d(0, calc(-50% + ${(pull_y.value - touch_growth.value * p / 2).toFixed(2)}px), 0)`,
   };
 });
+
+// Both faces have fixed sizes and cancel the shell's centre drift, so nothing inside reflows or slides while the
+// shell morphs. They crossfade instead: the dots leave early, the keys arrive only once the shell has nearly
+// reached full size (collapse runs the same curve backwards), so keys are never seen sliced by the moving edge.
+const RAIL_KEYS_IN = [0.5, 0.92];
 
 const compact_style = computed(() => {
   const p = morph_pos.value;
   const opacity = Math.max(0, Math.min(1, 1 - p * 2.7));
-  const scale = 1 - 0.14 * Math.min(1, Math.max(0, p));
   return {
     opacity: opacity.toFixed(3),
-    transform: `scale(${scale.toFixed(3)})`,
+    transform: `translate3d(0, calc(-50% + ${(touch_growth.value * p / 2).toFixed(2)}px), 0)`,
   };
 });
 
 const expanded_style = computed(() => {
   const p = morph_pos.value;
-  const opacity = Math.max(0, Math.min(1, (p - 0.14) / 0.52));
   return {
-    opacity: opacity.toFixed(3),
+    opacity: smooth_step(RAIL_KEYS_IN[0], RAIL_KEYS_IN[1], p).toFixed(3),
+    transform: `translate3d(0, calc(-50% - ${(touch_growth.value * (1 - p) / 2).toFixed(2)}px), 0)`,
   };
 });
-
-function slot_item_style() {
-  // Keys stay in their final slots; the growing shell reveals them, so they never bunch up mid-morph.
-  const scale = 0.92 + 0.08 * Math.min(1, Math.max(0, morph_pos.value));
-  return {
-    transform: `scale(${scale.toFixed(3)})`,
-  };
-}
 
 const active_puck_style = computed(() => ({
   transform: `translate3d(0, ${(puck_pos.value * slot_step.value).toFixed(2)}px, 0)`,
@@ -634,7 +634,6 @@ function phone_item_style(index) {
               type="button"
               class="mode-rail-btn"
               :class="{ 'is-media': option.value !== 'text' }"
-              :style="slot_item_style()"
               :aria-label="option.menuTitle"
               :aria-disabled="!option.ready || undefined"
               :aria-pressed="modelValue === option.value"
@@ -780,7 +779,7 @@ function phone_item_style(index) {
   position: relative;
   display: block;
   width: 40px;
-  height: 92px;
+  height: 121px;
 }
 
 /* Single morphing Dynamic Island shell: right-aligned to keep an exact 8px gap from the composer edge while blooming. */
@@ -845,6 +844,15 @@ function phone_item_style(index) {
   justify-content: center;
   pointer-events: none;
   transform-origin: center center;
+}
+
+/* Desktop dots keep the resting 20×44 inner size, pinned right and vertically centred (transform from compact_style). */
+.island-compact-face {
+  inset: auto;
+  top: 50%;
+  right: 0;
+  width: 20px;
+  height: 44px;
 }
 
 /* Phone sheet spine: the wing's dots stay absolutely placed on the left edge (positions come from phone_dot_styles). */
@@ -951,11 +959,15 @@ function phone_item_style(index) {
   50% { opacity: .48; transform: scale(.82); }
 }
 
-/* Expanded 3-slot face (3px inset, 3×26px buttons + 2×3px gaps = 84px inner + 6px pad + 2px border = 92px) */
+/* Four buttons with three gaps and block padding */
+/* Fixed at the expanded inner size and pinned right + vertically centred, so keys never reflow mid-morph. */
 .island-expanded-face {
   box-sizing: border-box;
   position: absolute;
-  inset: 0;
+  top: 50%;
+  right: 0;
+  width: 38px;
+  height: calc(4 * var(--rail-button-height, 26px) + 15px);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1292,7 +1304,7 @@ function phone_item_style(index) {
 
 @media (pointer: coarse) {
   .composer-mode-rail-slot {
-    height: 98px;
+    height: 129px;
   }
 }
 

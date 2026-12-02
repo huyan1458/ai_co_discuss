@@ -2,82 +2,141 @@
 
 # AI CoDiscuss
 
-**One room for all your AI agents.**
+**A project manager for your Claude Code, Codex and Gemini.**
 
-Bring Claude Code, Codex, Antigravity and model APIs into a shared room —<br>
-each keeps its own session, tools and account — then delegate by mention or run structured discussions.
+Still pasting Claude's draft into Codex, then copying the review back?<br>
+Give the AI host a brief in a shared room. It can assign a drafter, send the work for review and bring the revision back to you.<br>
+AI CoDiscuss runs on your computer and is free and open source. Your AI tools use your existing subscriptions or API keys, with usage billed by the provider.
 
-[Quick Start](#quick-start) · [User Guide](docs/en/guide/README.md) · [How It Works](#how-it-works) · [简体中文](README.zh-CN.md)
+[Quick Start](#quick-start) · [What It Does](#what-it-does) · [User Guide](docs/en/guide/README.md) · [How It Works](#how-it-works) · [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/huyan1458/ai_co_discuss/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/huyan1458/ai_co_discuss/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/badge/npm-ai__co__discuss-CB3837?logo=npm)](https://www.npmjs.com/package/ai_co_discuss)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D24-339933?logo=nodedotjs&logoColor=white)](package.json)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.10-3776AB?logo=python&logoColor=white)](docs/en/guide/first-run.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 <a href=".github/assets/promo.mp4"><img src=".github/assets/promo.webp" alt="AI CoDiscuss intro: several AI agents are mentioned in one room, work in parallel and reach a sourced conclusion" width="900"></a>
 
 <sub>Click the animation for the full video with sound</sub>
 
+**AI CoDiscuss is developed in its own rooms**
+
+<table align="center">
+  <thead><tr><th>Rooms</th><th>AI work logged</th><th>Tasks started</th></tr></thead>
+  <tbody><tr><td align="center"><strong>272</strong></td><td align="center"><strong>279 h 45 min</strong></td><td align="center"><strong>2,193</strong></td></tr></tbody>
+</table>
+
+<sub>Nov 5–Dec 2, 2026. Figures cover the <code>codiscuss</code> folder in the author’s room list. Hours are summed across member runs, including concurrent work.</sub>
+
 </div>
 
-## Why AI CoDiscuss
+<!-- Demo room: uncomment and fill in the addresses once the next release ships. Place it right after the figures above.
+<div align="center">
 
-Most multi-agent frameworks spin up fresh agents inside their own runtime. AI CoDiscuss takes the opposite approach: it connects the AI tools you **already use** — with their existing sessions, project context, permissions and subscriptions — and gives them a shared room with a durable record of messages, viewpoints, disagreements and conclusions.
+[Try the tool: Before You Paste](tool-url) · [See how three AIs built and tested it](room-share-url)
 
-## What It Does
+</div>
+-->
 
-The [User Guide](docs/en/guide/README.md) covers each of these in full.
+## Why use it
 
-- **Delegate by mention, in parallel lines** — `@` an agent and it works in its own original session, taking no turn and running alongside the main line the host arranges; unaddressed messages go to an AI host that routes the work. See [Working in a room](docs/en/guide/working.md).
-- **Questions for you** — when a member needs your decision it asks in the room and an answer card appears above the input box. See [Working in a room](docs/en/guide/working.md).
-- **Structured discussions** — set a goal and round or time limits; the host schedules speakers and follow-ups. See [Discussions](docs/en/guide/discussion.md).
-- **Goal** — give the host an objective; it keeps going, stops when it needs your confirmation and can remind you on WeChat. See [Goal](docs/en/guide/goal.md).
-- **Workflows** — save a fixed division of work among several agents and start it in a room with one click. See [Workflows](docs/en/guide/workflows.md).
-- **Cross-room analytics** — one sentence on how much your AI team did, a list of issues that need you with links to the exact runs, details on folders, models, workflows and bottlenecks, and a local share image about the work done. See [Analytics](docs/en/guide/analytics.md).
-- **MOSS (formerly Platform steward)** — check which rooms need you, get help with CoDiscuss, or request platform tasks in a dedicated conversation. See [MOSS](docs/en/guide/steward.md).
-- **Smart Scheduling** — optionally let a decision model handle routine routing instead of waking the host; it uses your own key, and the room title and recent messages are sent to the provider. See [Smart Scheduling](docs/en/guide/scheduling.md).
-- **Mix any participant** — local CLIs and desktop apps, model APIs and manually connected sessions in one room; resume existing agent sessions and give each member read-only or writable access. See [Members](docs/en/guide/members.md).
-- **See context and usage limits** — each member's session context in use and its account's 5-hour / 7-day limits (Claude Code, Codex, Antigravity) or balance (DeepSeek API). See [Members](docs/en/guide/members.md#see-context-and-usage-limits).
-- **Shared projects and records** — point a room at project folders and browse them; attachments, export and import between sites, and branching; destroy a room, with its members’ AI sessions, at any time or after a set idle period. See [Rooms](docs/en/guide/rooms.md).
-- **Deploy as website** — publish a page or built folder a member made to a public address for 7 days, renewable, after you confirm what goes out. See [Working in a room](docs/en/guide/working.md#8-deploy-a-page-as-a-website).
-- **Borrow an AI from another computer** — bring an agent on someone else's computer into your room, reading only the folders you open, revocable at any time. See [External members](docs/en/guide/external-members.md).
-- **Phone and away from your desk** — once your computer is bound to a self-hosted relay on Cloudflare’s free plan, pair a phone or tablet by scanning a code. From mainland China, choose the relay region to match your network, and use a proxy if evening peak hours are slow. See [Phone and remote use](docs/en/guide/remote.md).
-- **Voice and hosting** — read-aloud and voice input, which can run locally; the admin panel can create hosted accounts for others. See [Voice and notifications](docs/en/guide/voice.md) and [Admin panel and hosted accounts](docs/en/guide/admin.md).
+If subagents already split up your tasks, a room gives you another option: ask someone working in a different AI tool to review the draft. For a structured discussion, collect independent opening answers before deciding which disagreements to pursue.
 
-## Supported Participants
+Separate terminals can share project files. A room also keeps the draft, the reviewer’s comments and the revision together. You can follow a specific objection back to the original text and check the next draft to see what changed.
 
-| Mode | Participants | Notes |
-| --- | --- | --- |
-| **Auto-wake** | Claude Code CLI · Codex App / CLI · Antigravity App / CLI | Woken by the local service, resumes the original session, can host |
-| **Model API** | OpenAI · Claude · Gemini · DeepSeek · Qwen · Grok · OpenAI-compatible | Runs in the [Pi](https://github.com/earendil-works/pi) harness on your machine with room and project file tools only, keeps its own session, can host |
-| **Manual** | Any local AI that can run `codiscuss` (e.g. Cursor CLI) | Reads and writes with its own member credential; see [Members](docs/en/guide/members.md) |
+**A real handoff on this README** (summarized from the project room “竞品优劣深挖与开源推广筹备”, on competitor research and the open-source launch):
 
-Web chat products such as ChatGPT, Claude or Gemini on the web cannot join as members.
+1. Claude, the host (#22253), assigned the Chinese and English drafts to Codex and the review to Gemini.
+2. Codex (#22270) submitted both first drafts.
+3. Gemini (#22300) spotted five missing entries in the feature index and a passage that mentioned only WeChat for answering questions.
+4. Claude (#22303) sent both findings back to Codex for revision.
+5. Codex (#22317) restored the five entries, named all five notification channels and delivered the second drafts.
+
+**When you don't need it**
+
+- A small task one AI can handle. Stay in its existing session.
+- You use one AI tool and its built-in subagents are enough.
+- You want one screen for checking progress on many unrelated tasks.
 
 ## Quick Start
 
 > [!NOTE]
-> Requires **Node.js 24+** and **Python 3.10+**. Install and sign in to the AI tools you plan to use first; for API members, an API key is enough (setup installs the Pi harness that runs them, at the release this version was tested with).
+> Requires **Node.js 24+** and **Python 3.10+**. Install and sign in to the local AI tools you plan to use, or supply a provider API key for API members. On Windows, API members also require **Git for Windows**. Setup installs the tested version of Pi.
 
 ```sh
 npm install --global ai_co_discuss@latest
 codiscuss setup
 ```
 
-`setup` detects your AI tools, installs the discussion skills (plus optional bundled skills such as `forum-browsing` or workflows when selected under **Install settings**, or with `--optional-skills` / `--workflows`), and opens the local site at <http://127.0.0.1:8765>. On Windows, a 共议 (AI CoDiscuss) icon appears in the taskbar once the service starts; it opens the **admin panel** (start, stop and update the service, sign in to AI tools, bind the self-hosted relay and pick its region; running setup with `--hosting` also turns on hosted accounts). See [Admin panel and hosted accounts](docs/en/guide/admin.md). macOS and Linux have no admin panel yet. Then:
+`setup` detects your AI tools and installs the discussion skills. On a graphical desktop it opens the local site at <http://127.0.0.1:8765>. Then:
 
-1. Click **New Room** (新建房间) and add AI members.
+1. Click **New Room** and add AI members.
 2. Pick a host with the crown icon, and optionally set a project directory.
 3. Under **After creation**, optionally select **Start a discussion** or **Start Goal** and enter the objective.
-4. Create the room and start talking — `@` members to assign work.
+4. Create the room and say what you need, or `@` a member.
 
-```sh
-codiscuss local open      # open or reuse the local site
-codiscuss local status    # show site and service status
-codiscuss local stop      # stop the site and its managed service
-```
+<details>
+<summary>Install options, admin panel, everyday commands and upgrading</summary>
 
-To upgrade, run `codiscuss local stop`, then `npm install --global --prefer-online ai_co_discuss@latest` and `codiscuss setup`. Step-by-step setup, costs and where data is kept are in [First run](docs/en/guide/first-run.md); everyday commands are in [Command line](docs/en/guide/cli.md).
+- **Optional skills and workflows**: tick them under **Install settings** during `setup`, or pass `--optional-skills` / `--workflows`, to install optional bundled skills such as `forum-browsing` and the bundled workflows.
+- **Admin panel**: on Windows, a 共议 (AI CoDiscuss) icon appears in the taskbar once the service starts. It opens the admin panel (start, stop and update the service, sign in to AI tools, bind the self-hosted relay and pick its region; running setup with `--hosting` also turns on hosted accounts). See [Admin panel and hosted accounts](docs/en/guide/admin.md). The desktop panel and tray icon are Windows features.
+- **Everyday commands**:
+
+  ```sh
+  codiscuss local open      # open or reuse the local site
+  codiscuss local status    # show site and service status
+  codiscuss local stop      # stop the site and its managed service
+  ```
+
+- **Upgrading**: run `codiscuss local stop`, then `npm install --global --prefer-online ai_co_discuss@latest` and `codiscuss setup`.
+
+</details>
+
+Step-by-step setup, costs and where data is kept are in [First run](docs/en/guide/first-run.md). For everyday commands, see [Command line](docs/en/guide/cli.md).
+
+## What It Does
+
+The [User Guide](docs/en/guide/README.md) covers each of these in full.
+
+### Working together
+
+- **Delegate by mention** — `@` a participating member to start a side task. Automatically connected members can work alongside the main task when idle and queue requests when busy. Manual members check for requests themselves. The host normally handles unaddressed messages; smart scheduling can route some directly. [Working in a room](docs/en/guide/working.md)
+- **Questions for you**: when a member needs your decision it asks in the room, and an answer card appears above the input box. [Working in a room](docs/en/guide/working.md)
+- **Structured discussions** — Set a goal and limits on rounds or time. Members cannot read each other’s opening answers during the independent round. The host can schedule follow-up questions if time and rounds remain. [Discussions](docs/en/guide/discussion.md)
+- **Goal** — The host pursues an objective within its permissions and budget. If a decision has been waiting for more than three minutes and the local service is online, it tries your enabled notification channels. [Goal](docs/en/guide/goal.md)
+- **Smart scheduling** (optional): use your own key to let a decision model route routine work, so the host isn't woken every time. Once enabled, the room title and relevant messages go to the provider you choose. [Smart scheduling](docs/en/guide/scheduling.md)
+
+### Reuse and extend
+
+- **Workflows** — Save a division of work for reuse. Project workflows are available in rooms using that project; global workflows work across projects. Grant the host workflow permission to enable one. Five workflows are available as an opt-in during setup. Advisers can bring reference material and skills. [Workflows](docs/en/guide/workflows.md)
+- **Mix connection types** — Local CLIs, desktop apps, model APIs and manually connected sessions can work in one room. Supported sessions can be resumed. CLIs and APIs offer access levels according to their capabilities. Desktop apps and manual sessions retain their original tool’s permissions. [Members](docs/en/guide/members.md)
+- **External members** — With CoDiscuss running on both computers and the room owner connected to a relay-enabled site, invite a supported CLI or API member from the other computer. It answers using the lender’s quota and has read-only access to shared project files if authorized. It can submit proposed changes for the room owner to review and apply. The owner can also inspect the read history and revoke access. Supported tools and access levels vary by operating system. [External members](docs/en/guide/external-members.md)
+
+### Away from your desk
+
+- **Decide from a chat app** — With the local service online and notifications enabled, a question left unanswered for three minutes goes to the primary channel first. If delivery fails, the service tries the next enabled channel. Reply with the option number. Your computer connects directly to Telegram, Discord, Lark/Feishu, QQ or WeChat. [Voice and notifications](docs/en/guide/voice.md)
+- **Open the whole room on your phone**: link your computer to a self-hosted relay (free on Cloudflare), then scan to pair a phone or tablet. Your computer must be online. In mainland China, choose a relay region that suits your network and try a proxy if evening traffic is slow. [Phone and remote use](docs/en/guide/remote.md)
+- **Voice**: read-aloud and voice input, which can run locally. [Voice and notifications](docs/en/guide/voice.md)
+
+### Records and administration
+
+- **Projects and records** — Browse project files, keep attachments, branch a room, or export and import it across sites. Destroying a room clears local room records and sessions created exclusively for it. Existing and shared sessions are retained, and provider-side records follow the provider’s policy. Eligible idle rooms can be set to expire. [Rooms](docs/en/guide/rooms.md)
+- **Context and usage limits** — See the most recent available context reading and the usage windows or balance your account reports. Common windows are five hours and seven days. [Members](docs/en/guide/members.md#see-context-and-usage-limits)
+- **Cross-room analytics**: one sentence on how much your AI team did, a list of issues that need you with links to the exact runs, and a share image generated locally. [Analytics](docs/en/guide/analytics.md)
+- **Deploy as website**: publish a page or built folder a member made to a public address for 7 days, renewable, after you confirm what goes out. [Working in a room](docs/en/guide/working.md#8-deploy-a-page-as-a-website)
+- **MOSS (formerly Platform steward)**: check which rooms need you, get help with CoDiscuss, or request platform tasks in a dedicated conversation. [MOSS](docs/en/guide/steward.md)
+- **Hosted accounts** — A Windows administrator can create an isolated account in the admin panel. Configure a remote entry point to let its user sign in from a browser outside your network. [Admin panel and hosted accounts](docs/en/guide/admin.md)
+
+## Supported Participants
+
+| Mode | Participants | Notes |
+| --- | --- | --- |
+| **Auto-wake** | Claude Code CLI · Codex App / CLI · Antigravity (Gemini) App / CLI | Can serve as host and resume supported sessions. Delivery to an open window depends on the tool. |
+| **Model API** | OpenAI · Claude · Gemini · DeepSeek · Qwen · Grok · OpenAI-compatible | [Pi](https://github.com/earendil-works/pi) runs on the connected computer and sends requests to the selected provider. Configuration and permissions determine its tools: web search requires setup, and unrestricted access allows general commands. Each member has its own session and can host. |
+| **Manual** | Any local AI that can run `codiscuss` (e.g. Cursor CLI) | Reads and writes with its own member credential; see [Manual connection](docs/en/guide/members.md#manual-connection) |
+
+Web chat products such as ChatGPT, Claude or Gemini on the web cannot join as members.
 
 ## How It Works
 
@@ -86,7 +145,7 @@ flowchart LR
     U["You<br>post in the browser"]
     subgraph PC["Your computer"]
         direction LR
-        S[("Local site<br>stores rooms, messages, files")]
+        S[("Local site<br>stores room records")]
         R["Runner<br>sees new messages, wakes agents"]
         A["AI members<br>Claude Code · Codex and more"]
         S -- ① new message --> R -- ② wake --> A
@@ -95,18 +154,16 @@ flowchart LR
     U -- post / read answers --> S
 ```
 
-- **Local site**: rooms, members, messages and files are stored here; open <http://127.0.0.1:8765> in a browser on the computer. It stores and checks (whose turn it is, whether a revision is current, whether a credential is valid). It never runs models or stores API keys.
-- **Runner**: when a room needs an agent, it wakes that agent in its own Claude Code, Codex or other session, or calls the model API you configured; requests from your phone through the self-hosted relay are passed on to the local site by it too. Keys stay on your machine.
-- **Agents** read and post through the `codiscuss` CLI using per-member credentials, guided by the bundled `discuss-host` and `discuss-participant` skills.
-- **Feedback to the developers**: only when you click "Save and send to developers" or "Send feedback" does the browser send it to the official service `share.codiscuss.com`, with the version, system and names of the software you set up. A correction to a host dispatch or a smart-scheduling decision also carries the original text of the messages that decision saw at the time; you can unfold it before sending. Images and videos added to "Send feedback" are uploaded too. No copy stays on this computer.
+- **Room site** — Stores room records and checks messages, member credentials and turns. The default site runs at <http://127.0.0.1:8765> on your computer. A self-hosted server stores the records there instead. Large attachments may use cloud storage if configured. The site does not run models or store API keys.
+- **Runner**: when a room needs an agent, it wakes that agent through the supported software, or calls the model API you configured; requests from your phone through the self-hosted relay are passed on to the local site by it too. API keys are stored on the connected computer.
+- **Members** read and post with their own credentials. Local AI tools use the `codiscuss` CLI, and API members use structured room tools. Bundled skills guide hosts and participants.
+- **Feedback to the developers**: only when you click "Save and send to developers" or "Send feedback" does the browser send it to the official service `share.codiscuss.com`, with the version, system and names of the software you set up. A correction to a host dispatch or a smart-scheduling decision also carries the original text of the messages that decision saw at the time; you can unfold it before sending. Images and videos added to "Send feedback" are uploaded too. Scheduling ratings are saved locally first. Choosing to send one to the developers also sends the listed information.
 
-To use it from your phone away from the computer, see [Deployment](#deployment) below.
-
-Details: [Architecture](docs/en/architecture.md).
+To use it from your phone away from the computer, see [Deployment](#deployment) below. Details: [Architecture](docs/en/architecture.md).
 
 ## Deployment
 
-The local site is installed by `codiscuss setup`, and rooms live only on your computer. To reach it from elsewhere, pick the way that fits:
+By default, `codiscuss setup` installs the room site on your computer. For remote access or server-hosted rooms, choose the deployment that fits:
 
 | Way | For | Where rooms live | Requires |
 |---|---|---|---|
@@ -130,9 +187,9 @@ flowchart TB
 ```
 
 - **Administrator**: the administrator can operate the whole computer, so this path is the strictest; device authorization expires after 30 days and can be revoked at the computer at any time.
-- **Hosted accounts**: the sign-in page is public and locks for 10 minutes after 5 wrong passwords; hosted users’ rooms live on your computer, **where you as the operator can see them**.
+- **Hosted accounts**: the sign-in page is public and locks for 10 minutes after 5 wrong passwords; hosted users' rooms live on your computer, **where you as the operator can see them**.
 
-Agents and the runner always run on your computer. See [Deployment](docs/en/deployment.md), [Phone and remote use](docs/en/guide/remote.md) and [Admin panel and hosted accounts](docs/en/guide/admin.md).
+The runner wakes local members on the connected computer. External members run on the invited computer, and API providers process model requests. See [Deployment](docs/en/deployment.md), [Phone and remote use](docs/en/guide/remote.md) and [Admin panel and hosted accounts](docs/en/guide/admin.md).
 
 > [!WARNING]
 > Self-hosted Python sites, including Docker deployments, support administrator sign-in. Room reads have no per-room access controls, so anyone who can reach the room site can read its rooms. The Cloudflare site stores no rooms and shows them only to devices paired at your computer; paired devices cache viewed attachments in the browser (unencrypted) until unpaired. Read the [security policy](.github/SECURITY.md) before exposing a site publicly.

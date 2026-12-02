@@ -11,6 +11,7 @@
  * and hosted computers are managed over SSH. Passwords saved earlier with the owner's scope still work where that scope
  * does. Everything here is Windows only.
  */
+import { find_system_soffice } from './soffice.mjs';
 import { object_quota_path, policy_path } from './attachment_policy.mjs';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -894,12 +895,13 @@ export function start_instance_as_user(data, account, service_home, local_script
   if (!record) throw new Error(`账号 ${account} 还没有 Windows 用户，请先隔离这个账号`);
   const storage_file = panel_port ? place_account_file(data, account, STORAGE_TOKEN_FILE,
     JSON.stringify({ account, port: panel_port, token: randomBytes(32).toString('hex') }), { run }) : '';
+  const soffice = find_system_soffice();
   place_account_file(data, account, START_SCRIPT, `﻿$flag = ${quote(join(SHARED_ROOT, 'keys', account, RUN_FLAG))}
 if (-not (Test-Path -LiteralPath $flag)) { exit 0 }
 $env:DISCUSS_SERVICE_HOME = ${quote(service_home)}
 $env:DISCUSS_ATTACHMENT_POLICY_FILE = ${quote(policy_path(data))}
 $env:DISCUSS_OBJECT_STORAGE_QUOTA_FILE = ${quote(object_quota_path(data, account))}
-${storage_file ? `$env:DISCUSS_OBJECT_STORAGE_ADMIN_FILE = ${quote(storage_file)}\n` : ''}$env:Path = ${quote(`${COMMAND_ROOT};`)} + $env:Path
+${storage_file ? `$env:DISCUSS_OBJECT_STORAGE_ADMIN_FILE = ${quote(storage_file)}\n` : ''}$env:Path = ${quote(`${COMMAND_ROOT};`)} + $env:Path${soffice ? ' + ' + quote(';' + dirname(soffice)) : ''}
 $env:${NO_DESKTOP_VARIABLE} = '1'
 $env:${ISOLATED_ACCOUNT_VARIABLE} = '1'
 ${key_file ? `$env:DISCUSS_ENTRY_KEY_FILE = ${quote(key_file)}\n` : ''}Set-Location -LiteralPath ${quote(service_home)}

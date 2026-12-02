@@ -14,6 +14,7 @@ import { account_skill_runtime, create_panel, instance_conforms, instance_state,
 import { blocking_paths, execute_account_job, instance_key_file, open_account_shell, os_user_name, place_instance_key, read_output, run_account_shell_launcher, run_powershell, secure_folder, secure_shared_root, sync_shared_skills } from '../runner/os_users.mjs';
 import { tray_script } from '../runner/tray.mjs';
 import { admin_cli } from '../runner/admin_cli.mjs';
+import { official_skill_selection } from '../frontend/admin/skill_selection.mjs';
 import { read_relay_health, reconnect_reader, relay_health_writer, request_relay_reconnect } from '../runner/relay_health.mjs';
 import { http_result, device_feedback, relay_outcome, network_report, track_relay_connection } from '../runner/network_log.mjs';
 import { start_relay_channels } from '../runner/relay_channel.mjs';
@@ -220,6 +221,47 @@ test('admin shell requires a named isolated account and posts to the same panel 
   assert.deepEqual(calls, [[data, 'demo', 'en'], [data, 'demo', 'zh-CN']]);
 });
 
+test('official skill selection and submission follow the current search', () => {
+  const catalog = ['daily', 'weekly', 'installed'].map(name => ({
+    name, label: name, description: 'Report', group: 'research', group_label: 'Research',
+  }));
+  const eligible = skill => skill.name !== 'installed';
+  const selected = new Set(['daily']);
+  const view = query => official_skill_selection(catalog, query, selected, eligible);
+  assert.equal(view('').groups[0].partial, true);
+  const filtered = view('weekly');
+  assert.equal(filtered.groups[0].partial, false);
+  assert.equal(filtered.groups[0].all, false);
+  assert.deepEqual(filtered.picked, []);
+  for (const skill of filtered.groups[0].choices) selected.add(skill.name);
+  assert.equal(view('weekly').groups[0].all, true);
+  assert.deepEqual(view('weekly').picked.map(skill => skill.name), ['weekly']);
+  assert.deepEqual(view('daily').picked.map(skill => skill.name), ['daily']);
+  assert.deepEqual(view('missing').picked, []);
+  assert.deepEqual(view('installed').groups[0].choices, []);
+});
+
+test('official group install accepts either language and a stable ID in either CLI locale', async t => {
+  const writes = [];
+  const client = async () => (path, body) => {
+    if (body) { writes.push({ path, body }); return {}; }
+    return [{ name: 'sample', group: 'research', group_label: path.endsWith('=en') ? 'Market Research' : '调研' }];
+  };
+  const run = (action, group) => admin_cli(['skill', action, 'demo', '--group', group], { print() {}, client });
+  const original = process.env.CODISCUSS_LANG;
+  t.after(() => { process.env.CODISCUSS_LANG = original; });
+  for (const lang of ['en', 'zh-CN']) {
+    process.env.CODISCUSS_LANG = lang;
+    for (const alias of [' 调研 ', ' mArKeT ReSearch ', ' RESEARCH ']) {
+      await run('install', alias);
+      assert.deepEqual(writes.pop(), { path: 'accounts/demo/env/skills', body: { install: ['sample'], source: 'official' } });
+    }
+    await assert.rejects(run('install', 'unknown'), /unknown.*research/);
+    await assert.rejects(run('remove', 'research'), /--group/);
+    assert.deepEqual(writes, []);
+  }
+});
+
 test('panel and admin CLI keep official and library skill installs separate across accounts', async () => {
   const { data, ops } = fixture();
   const owner = mkdtempSync(join(tmpdir(), 'panel-skill-owner-'));
@@ -245,7 +287,15 @@ test('panel and admin CLI keep official and library skill installs separate acro
   assert.deepEqual([official.source, Boolean(official.label), Boolean(official.description)], ['official', true, true]);
   assert.notEqual((await api('GET', '/api/official-skills', undefined, 'en')).find(skill => skill.name === name).label, official.label);
   assert.deepEqual(await api('GET', '/api/skill-library'), []);
-  await run('install', 'owner', name);
+  assert.equal(official.group, 'research');
+  await assert.rejects(run('install', 'owner', '--group', 'unknown'), /没有匹配/);
+  await run('install', 'owner', '--group', official.group_label);
+  const office = ['docx', 'pdf', 'pptx', 'xlsx'];
+  assert.deepEqual((await run('official')).filter(skill => skill.group === 'office').map(skill => skill.name).sort(), office);
+  await run('install', 'demo', '--group', 'office');
+  for (const skill of office) {
+    assert.ok(existsSync(join(tenant, '.agents', 'skills', skill, 'LICENSE.txt')));
+  }
   const library = join(data, 'skill-library', name);
   mkdirSync(library, { recursive: true });
   writeFileSync(join(library, 'SKILL.md'), '---\nname: forum-browsing\ndescription: Custom copy\n---\n');

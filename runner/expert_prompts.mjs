@@ -190,12 +190,13 @@ export function external_task_text({ name, messages, requests = [], cli, access_
   const quoted = access_file && /[\s\\]/.test(access_file) ? `"${access_file}"` : access_file;
   const access = quoted ? ` --access-file ${quoted}` : '';
   const opened = directories.map(item => `${item.root} ${item.name}`).join('、');
+  const refresh = "前版提案被应用后，先运行 repo pull --refresh 再续改。 / After an earlier proposal is applied, run repo pull --refresh before editing again. ";
   const reading = directories.length
-    ? `项目在对方电脑上，本机没有它的文件；对方开放的目录（序号 名称）：${opened}。用 ${cli} repo ls 目录 --root 序号${access}、${cli} repo read 文件 --root 序号${access}、${cli} repo grep 关键词 --root 序号${access} 只读查看；读不到的（范围外、敏感文件、配额用尽）如实说明，不猜测内容。`
+    ? `项目在对方电脑上，开放目录（序号 名称）：${opened}。用 ${cli} repo ls 目录 --root 序号${access} 或 repo grep 定位。只读查看用 repo read；计划编辑的文件直接用 ${cli} repo pull 文件 --root 序号${access} 拉到草稿 mirror/序号，再读本地镜像，不先远端 read。用 repo rm 标记删除、repo status 检查变更，回答时用 message post --changes 或 --patch-file 提交提案。${refresh}读不到的文件如实说明。`
     : '对方这次只请你参与讨论，没有开放项目文件，不要用 repo 读取；需要看代码时在回答里说明。';
   const limits = confined ? `本次以普通只读档运行，草稿写入 ${draft_directory}。其他本机权限与联网能力以所用软件的只读档为准。` : '';
-  const commands = `命令只用 subcommands 列出的 ${cli} 子命令${directories.length ? '和下列仓库读取命令' : ''}。`;
-  const instructions = `你作为外部成员参加另一台电脑上的房间，只读对方开放的项目，不修改任何文件。${commands}${limits}${reading}`;
+  const commands = `命令只用 subcommands 列出的 ${cli} 子命令${directories.length ? '和下列仓库命令' : ''}。`;
+  const instructions = `你作为外部成员参加另一台电脑上的房间，对方项目只读，拟改内容只写本地镜像。${commands}${limits}${reading}`;
   const prompt = `${wake_opening(requests, name)}（来自另一台电脑上的房间），对应消息 ${messages}。${instructions}`
     + `用 ${cli} message view 消息编号${access} 看原文，${cli} room view${access} 看房间概况。`
     + `做完用 ${cli} message post --body-file 草稿${access} 提交一次回答（简短回答可用 --body "回答"；${INLINE_BODY_RULE}）。房间按 Markdown 显示回答，内容较多时用分段、标题或列表排版。先读任务文件 ${task_path} 与其中列出的技能。`;
@@ -214,7 +215,7 @@ export function runs_commands(config, extra_directories = []) {
 }
 
 /** Native read-only sandboxes can run commands without changing the CLI's file scopes. */
-function runs_read_commands(config) {
+export function runs_read_commands(config) {
   if (config.project_access !== 'read') return false;
   const { enforces_read_only, sandbox_commands } = adapter_capabilities(config.adapter);
   return enforces_read_only && sandbox_commands;

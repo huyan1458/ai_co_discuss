@@ -227,7 +227,9 @@ async function stop_daemon_turn(link, thread_id, turn_id, turn_ended, terminals)
  */
 export async function daemon_chat(link, thread_id, task) {
   const log_path = resolve(task.directory, `codex_cli-${task.id}.log`);
-  const log = event => task.on_output?.(log_path, `${JSON.stringify(event)}\n`);
+  const pending_steers = new Map();
+  const observed_user_items = new Set();
+  const log = event => task.on_output?.(log_path, `${JSON.stringify({ ...event, observed_at: new Date().toISOString() })}\n`);
   const handle = new EventEmitter();
   let turn_id = '', finished = false, starting = false, stop_reason = '', stopping = false;
   const terminals = new Set();
@@ -258,12 +260,23 @@ export async function daemon_chat(link, thread_id, task) {
     if (finished || (params.turnId || params.turn?.id) !== turn_id) return;
     if (method === 'turn/started') log({ type: 'turn.started' });
     else if (method === 'item/started' || method === 'item/completed') {
+      const source = params.item;
+      if (method === 'item/completed' && params.threadId === thread_id && source?.type === 'userMessage' && source.id && !observed_user_items.has(source.id) && source.content?.length === 1 && source.content[0].type === 'text') {
+        observed_user_items.add(source.id);
+        const match = [...pending_steers].find(([, text]) => text === source.content[0].text);
+        if (match) {
+          pending_steers.delete(match[0]);
+          task.on_diagnostic?.({ interjection_confirmed: match[0] });
+        }
+      }
       track_terminal(terminals, method, params.item);
       const item = exec_item(params.item || {});
       if (!item) return;
       const done = method === 'item/completed';
       log({ type: done ? 'item.completed' : 'item.started', item });
       if (done && item.type === 'agent_message' && item.text.trim()) task.on_note?.(item.text.trim());
+    } else if (method === 'item/agentMessage/delta' && params.threadId === thread_id) {
+      log({ type: 'item.delta', item_id: params.itemId, delta: params.delta });
     } else if (method === 'turn/completed') {
       turn_ended.resolve();
       if (stop_reason) { log({ type: 'turn.failed', error: { message: stop_reason } }); return; }
@@ -302,10 +315,11 @@ export async function daemon_chat(link, thread_id, task) {
     }
     throw error;
   }
-  const steer = async text => {
+  const steer = async (text, id) => {
     if (finished || stop_reason) return false;
+    if (id) pending_steers.set(id, text);
     try { await link.request('turn/steer', { threadId: thread_id, expectedTurnId: turn_id, input: [{ type: 'text', text }] }); }
-    catch { return false; }
+    catch { pending_steers.delete(id); return false; }
     log({ type: 'codiscuss.interjection', text });
     return true;
   };

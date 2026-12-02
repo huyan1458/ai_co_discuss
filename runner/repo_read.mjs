@@ -1,11 +1,15 @@
 /** Read-only listing, reading and literal search inside one open project directory, for external members. */
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 // Leave room for JSON escaping and base64 within the relay's 512 KiB encrypted envelope.
 export const REPO_READ_MAX_BYTES = 128 * 1024;
 export const REPO_RESULT_MAX_BYTES = 128 * 1024;
+export const REPO_PULL_CHUNK = 256 * 1024;
+export const REPO_PULL_LIMIT = 1024 * 1024;
 export const REPO_REJECTIONS = Object.freeze([
   'invalid_root', 'scope_unavailable', 'invalid_path', 'absolute_path', 'path_traversal', 'excluded',
   'not_in_scope', 'outside_root', 'not_a_file', 'not_a_directory', 'binary', 'invalid_query', 'invalid_argument',
@@ -41,6 +45,122 @@ const CREDENTIAL_NAMES = new Set(['.npmrc', '.pypirc', '.netrc', '_netrc', '.git
 
 const reject = (reason, detail) => (detail ? { ok: false, reason, detail } : { ok: false, reason });
 const json_bytes = (value) => Buffer.byteLength(JSON.stringify(value));
+const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]|conin\$|conout\$) *(?:\.|$)/i;
+
+/** Canonical cross-platform relative names admitted by the proposal protocol. */
+export function patch_path(path) {
+  if (typeof path !== 'string' || !path || [...path].length > 512 || /[\\:<>|"*?\u0000-\u001f\u007f\p{Cs}]/u.test(path)) return false;
+  return path.split('/').every(part => part && part !== '.' && !/[. ]$/.test(part) && !WINDOWS_DEVICE.test(part));
+}
+
+/** Fixed proposal exclusions, checked before filesystem access. */
+export function patch_excluded(path) {
+  return repo_excluded(path) || path.toLowerCase().split('/').includes('.codiscuss');
+}
+
+/** SHA-256 of the unmodified byte sequence. */
+export const byte_hash = bytes => createHash('sha256').update(bytes).digest('hex');
+
+/** Text validation for byte-exact pulls and proposal files, retaining BOM. */
+export function raw_text(bytes) {
+  if (detect_encoding(bytes) !== 'utf-8') return reject('not_utf8');
+  if (bytes.includes(0)) return reject('binary_file');
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    return CONTROL_CHARS.test(text) ? reject('binary_file') : { ok: true, text };
+  } catch { return reject('not_utf8'); }
+}
+
+async function raw_target(scope, path) {
+  let target = scope.root_real;
+  const parts = path.split('/');
+  for (const [index, part] of parts.entries()) {
+    target = join(target, part);
+    let info;
+    try { info = await lstat(target); } catch (error) {
+      return reject(error.code === 'ENOENT' ? 'missing' : 'denied');
+    }
+    if (info.isSymbolicLink() || (index < parts.length - 1 && !info.isDirectory())) return reject('denied');
+    if (index === parts.length - 1 && (!info.isFile() || info.nlink !== 1)) return reject('denied');
+  }
+  const resolved = await resolve_inside(scope, path);
+  return resolved.ok && resolved.target === target ? { ok: true, target } : reject('denied');
+}
+
+async function raw_file(target) {
+  let handle;
+  try {
+    handle = await open(target, constants.O_RDONLY | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW));
+    const info = await handle.stat();
+    if (!info.isFile() || info.nlink !== 1) return reject('denied');
+    if (info.size > REPO_PULL_LIMIT) return reject('too_large');
+    const bytes = Buffer.alloc(info.size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, length, bytes.length - length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    if (length !== info.size || (await handle.stat()).mtimeMs !== info.mtimeMs) return reject('file_changed');
+    return { ok: true, bytes: bytes.subarray(0, length) };
+  } catch { return reject('denied'); }
+  finally { await handle?.close(); }
+}
+
+/** Fetch a byte-exact chunk of an in-scope UTF-8 text file, pinned by checksum across reads. */
+export async function repo_pull(root, path, { offset = 0, sha256 } = {}) {
+  if (!patch_path(path)) return reject('invalid_path');
+  if (patch_excluded(path)) return reject('excluded');
+  if (!Number.isSafeInteger(offset) || offset < 0 || (offset && (!/^[a-f0-9]{64}$/.test(sha256) || offset % REPO_PULL_CHUNK))) return reject('invalid_argument');
+  const scope = await load_scope(root);
+  if (!scope.ok) return scope;
+  if (!scope.set.has(path)) return reject('not_in_scope');
+  const target = await raw_target(scope, path);
+  if (!target.ok) return target;
+  const file = await raw_file(target.target);
+  if (!file.ok) return file;
+  const decoded = raw_text(file.bytes);
+  if (!decoded.ok) return decoded;
+  const hash = byte_hash(file.bytes);
+  if (offset && (sha256 !== hash || offset >= file.bytes.length)) return reject('file_changed');
+  const chunk = file.bytes.subarray(offset, offset + REPO_PULL_CHUNK);
+  const next = offset + chunk.length;
+  return { ok: true, path, total_bytes: file.bytes.length, offset, next_offset: next < file.bytes.length ? next : null,
+    sha256: hash, data_base64: chunk.toString('base64') };
+}
+
+async function stat_entry(scope, { path, base_sha256 }) {
+  const target = await raw_target(scope, path);
+  if (!target.ok) return target.reason;
+  if (!scope.set.has(path)) return 'denied';
+  const snapshot = await raw_file(target.target);
+  if (!snapshot.ok) return snapshot.reason === 'too_large' ? 'too_large' : 'denied';
+  if (base_sha256 === null) return 'exists';
+  return byte_hash(snapshot.bytes) === base_sha256 ? 'unchanged' : 'modified';
+}
+
+/** Compare client base hashes without exposing hashes or consulting disk for excluded paths. */
+export async function repo_stat(root, files) {
+  if (!Array.isArray(files) || !files.length || files.length > 50 ||
+      files.some(file => !file || typeof file.path !== 'string' || file.path.length > PATH_MAX_LENGTH ||
+        !(file.base_sha256 === null || (typeof file.base_sha256 === 'string' && /^[a-f0-9]{64}$/.test(file.base_sha256))))) {
+    return reject('invalid_argument');
+  }
+  let scope;
+  const results = [];
+  for (const file of files) {
+    let status = 'denied';
+    if (patch_path(file.path)) {
+      if (patch_excluded(file.path)) status = 'excluded';
+      else {
+        scope ??= await load_scope(root);
+        if (scope.ok) status = await stat_entry(scope, file);
+      }
+    }
+    results.push({ path: file.path, status });
+  }
+  return { ok: true, results };
+}
 
 /** The fixed exclusion rule a relative path hits (case-insensitive; `data` only at the open directory's root), or null. */
 export function repo_excluded(path) {

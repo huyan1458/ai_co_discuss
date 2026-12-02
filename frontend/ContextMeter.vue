@@ -5,8 +5,8 @@
  * Drawn as a thin bar (Fable #16956): rings mean account limits, a bar means context; it fills from the left as the
  * context is used, like a disk-usage bar. Grey while all is well (green is the status dot's colour in the same rows),
  * amber from 80%, red from 95%, since software compacts before 100%; bar and figure turn together. The figure sits to the
- * bar's right; where the window is unknown the bar is a dashed line with no figure; never read yet, an empty slot of the
- * same width keeps the rows aligned. Pressing it opens the details. Three places: `alert` (a name or a working card) only
+ * bar's right. Where the window is unknown nothing is drawn (#22305): `row` and `alert` show nothing, `full` only the
+ * figures in words; never read yet or unknown, an empty slot of the same width keeps the right column's rows aligned. Pressing it opens the details. Three places: `alert` (a name or a working card) only
  * once it needs attention, `row` (the right column) and `full` (a member card's end, the private chat) always.
  */
 import { computed } from "vue";
@@ -28,7 +28,8 @@ const BAR = computed(() => ({ width: props.mode === "full" ? 48 : 28, height: 3 
 const fraction = computed(() => context_fraction(props.usage));
 const percent = computed(() => fraction.value === null ? "" : `${Math.round(fraction.value * 100)}%`);
 const level = computed(() => (fraction.value || 0) >= CONTEXT_ERROR ? "error" : (fraction.value || 0) >= CONTEXT_WARN ? "warn" : "");
-const shown = computed(() => Boolean(props.usage?.context_used) && (props.mode !== "alert" || Boolean(level.value)));
+const shown = computed(() => Boolean(props.usage?.context_used) && (props.mode === "full" || fraction.value !== null)
+  && (props.mode !== "alert" || Boolean(level.value)));
 // The summary spells out the figures; an unknown window says so.
 const summary = computed(() => props.usage?.context_window ? `${tokens(props.usage.context_used)} / ${tokens(props.usage.context_window)}`
   : t('已用 {used}，窗口大小未知', { used: tokens(props.usage?.context_used || 0) }));
@@ -39,12 +40,9 @@ const label = computed(() => fraction.value === null ? t('上下文已用 {used}
   <UPopover v-if="shown" v-model:open="open" :content="popover_content">
     <button type="button" class="context-meter" :class="level && `is-${level}`" :data-mode="mode" :aria-label="label" @pointerdown="remember_trigger" @focus="remember_trigger" @click.stop="remember_trigger">
       <span v-if="mode === 'full' && labelled" class="context-meter-label">{{ t('上下文') }}</span>
-      <svg :viewBox="`0 0 ${BAR.width} ${BAR.height}`" :width="BAR.width" :height="BAR.height" aria-hidden="true">
-        <template v-if="fraction !== null">
-          <rect class="context-meter-track" x="0" y="0" :width="BAR.width" :height="BAR.height" :rx="BAR.height / 2" />
-          <rect class="context-meter-fill" x="0" y="0" :width="Math.max(BAR.width * fraction, BAR.height)" :height="BAR.height" :rx="BAR.height / 2" />
-        </template>
-        <line v-else class="context-meter-unknown" x1="0" :y1="BAR.height / 2" :x2="BAR.width" :y2="BAR.height / 2" />
+      <svg v-if="fraction !== null" :viewBox="`0 0 ${BAR.width} ${BAR.height}`" :width="BAR.width" :height="BAR.height" aria-hidden="true">
+        <rect class="context-meter-track" x="0" y="0" :width="BAR.width" :height="BAR.height" :rx="BAR.height / 2" />
+        <rect class="context-meter-fill" x="0" y="0" :width="Math.max(BAR.width * fraction, BAR.height)" :height="BAR.height" :rx="BAR.height / 2" />
       </svg>
       <span v-if="percent" class="context-meter-figure">{{ percent }}</span>
       <span v-if="mode === 'full'" class="context-meter-muted">{{ summary }}</span>
@@ -58,10 +56,11 @@ const label = computed(() => fraction.value === null ? t('上下文已用 {used}
         </div>
         <div v-if="fraction !== null" class="context-meter-bar" :class="level && `is-${level}`"><div :style="{ width: `${fraction * 100}%` }" /></div>
         <p v-else class="context-meter-muted">{{ t('这款软件不报告上下文窗口大小') }}</p>
+        <slot name="actions" />
       </div>
     </template>
   </UPopover>
-  <!-- Never read yet: the slot keeps its width, so the other rows stay where they are. -->
+  <!-- Never read yet or the window unknown: the slot keeps its width, so the other rows stay where they are. -->
   <span v-else-if="mode === 'row'" class="context-meter" data-mode="row" aria-hidden="true" />
 </template>
 
@@ -81,7 +80,6 @@ const label = computed(() => fraction.value === null ? t('上下文已用 {used}
 .context-meter svg { flex: none; }
 .context-meter-track { fill: var(--ui-border); }
 .context-meter-fill { fill: var(--ui-text-dimmed); }
-.context-meter-unknown { stroke: var(--ui-text-dimmed); stroke-width: 1px; stroke-dasharray: 2 2; }
 .context-meter.is-warn { color: var(--ui-warning); }
 .context-meter.is-warn .context-meter-fill { fill: var(--ui-warning); }
 .context-meter.is-error { color: var(--ui-error); }

@@ -19,10 +19,11 @@ import StartGoalDialog from "./StartGoalDialog.vue";
 import { format_duration } from "./LimitPicker.vue";
 import ProgressBoard from "./ProgressBoard.vue";
 import SpeakingOrder from "./SpeakingOrder.vue";
+import ConfirmDialog from "./ConfirmDialog.vue";
 import MemberDescriptionDialog from "./MemberDescriptionDialog.vue";
 import MemberNameEdit from "./MemberNameEdit.vue";
 import SpeedBadge from "./SpeedBadge.vue";
-import { busy, member_actions, project_files } from "./member-actions.js";
+import { busy, member_actions, member_efforts, member_model_settings, pick_member_model, project_files, save_member_model } from "./member-actions.js";
 import { member_quota, member_usage, quota_state } from "./quota.js";
 import ContextMeter from "./ContextMeter.vue";
 import { access_label, access_options } from "../runner/expert_prompts.mjs";
@@ -120,6 +121,78 @@ function hide_workflow() {
 // Rows follow the room's speaking order; members who left are listed after it.
 const member_named = (name) => (free.value.members || []).find((member) => member.name === name);
 const away_names = computed(() => (free.value.members || []).filter((member) => member.status === "away").map((member) => member.name));
+const selection = ref(null);
+const confirming_removal = ref(false);
+const presence_pending = ref(null);
+const selected_members = computed(() => (free.value.members || []).filter(member =>
+  selection.value?.has(member.name) && !selection_blocked(member)));
+const can_select = computed(() => view.value.access?.can_manage && !room.value.archived);
+
+function selection_blocked(member) {
+  if (member?.role === "host") return t("主持人不能批量离开或移除");
+  if (external_of(member)) return t("外部成员请通过成员菜单撤销授权");
+  return "";
+}
+function start_selection() {
+  if (!can_select.value || selection.value) return;
+  menu_open.value = "";
+  card_close();
+  selection.value = new Set();
+}
+function toggle_selected_member(name) {
+  if (!selection.value || presence_pending.value === selection.value) return;
+  const member = member_named(name);
+  if (!member || selection_blocked(member)) return;
+  if (selection.value.has(name)) selection.value.delete(name);
+  else selection.value.add(name);
+}
+/** A modified row click starts selection without changing the ordinary row or menu actions. */
+function select_order_member(name, event) {
+  if ((event.ctrlKey || event.metaKey) && can_select.value) {
+    event.preventDefault();
+    const reason = selection_blocked(member_named(name));
+    if (reason) return bridge.notify("warning", reason);
+    start_selection();
+    return toggle_selected_member(name);
+  }
+  if (selection.value) toggle_selected_member(name);
+  else tap_member(name);
+}
+function enter_order_member(name, event) {
+  if (!selection.value) card_enter(name, event);
+}
+function stop_selection() {
+  selection.value = null;
+  confirming_removal.value = false;
+}
+function selection_escape(event) {
+  if (event.key !== "Escape" || event.defaultPrevented || !selection.value || confirming_removal.value || menu_open.value) return;
+  if (event.target?.closest?.('input:not([type="checkbox"]):not([type="radio"]), textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+  // Menus and dialogs may be teleported outside the board, but still get the first Escape.
+  if (document.querySelector(':is([role="menu"], [role="dialog"], [role="alertdialog"]):not([data-state="closed"])')) return;
+  event.preventDefault();
+  event.stopPropagation();
+  stop_selection();
+}
+watch(selection, selecting => {
+  if (selecting) window.addEventListener("keydown", selection_escape, true);
+  else window.removeEventListener("keydown", selection_escape, true);
+});
+onBeforeUnmount(() => window.removeEventListener("keydown", selection_escape, true));
+watch(() => room.value.id, stop_selection);
+watch(can_select, allowed => { if (!allowed) stop_selection(); });
+
+async function change_selected_presence(action) {
+  const current = selection.value;
+  if (!current || presence_pending.value === current || !selected_members.value.length) return;
+  presence_pending.value = current;
+  try {
+    const saved = await act("change_members_presence", { action, members: selected_members.value });
+    if (saved && selection.value === current) stop_selection();
+  } finally {
+    if (presence_pending.value === current) presence_pending.value = null;
+  }
+}
 
 // The room resends its conflicts on every refresh. Only pairs that appear while the page is open are announced:
 // conflicts already there on the first read were handed to the host as a room notice when they happened.
@@ -282,7 +355,8 @@ function member_row_key(member, state) {
   return JSON.stringify([member, state, discussion.value, member_tag(member), member_quota(view.value, member.name), member_setup(member), member_model(member),
     bridge.participant_session_hint(member.name, room.value, view.value.launch.room_models), bridge.display_name(member.name),
     room.value.descriptions?.[member.name], can_describe.value, external_declined.value.has(member.id), external_of(member) && Math.floor(clock.value / CLOCK_TICK_MS), in_workflow(member.name) && workflow.value.label, identity?.icon, identity?.initials, identity?.style,
-    view.value.access, room.value.session?.status, view.value.launch.available, protection_of(member), member_speed_tier(member)]);
+    view.value.access, room.value.session?.status, view.value.launch.available, protection_of(member), member_speed_tier(member),
+    view.value.launch.room_models?.participants?.[member.name]?.service_tier, model_menu(member)]);
 }
 
 /**
@@ -294,10 +368,10 @@ function access_menu(member) {
   const held = protection_of(member);
   const files = project_files(member, saved, view.value, held);
   // Overridden by the conservative mode: the entry stays, greyed, saying why, so nothing here seems to change it.
-  if (held) return [{ label: t("项目文件：{state}", { state: files.text }), icon: "i-lucide-folder-lock", disabled: true }];
+  if (held) return [{ label: t("项目权限：{state}", { state: files.text }), icon: "i-lucide-folder-lock", disabled: true }];
   if (!files.value) return [];
   const adapter = saved.participants[member.name].adapter;
-  return [{ label: t("项目文件"), icon: "i-lucide-folder-lock", disabled: !files.editable,
+  return [{ label: t("项目权限"), icon: "i-lucide-folder-lock", disabled: !files.editable,
     children: access_options(adapter, bridge.full_only_hint?.(adapter)).map((option) => ({
       type: "checkbox", label: t(option.label), checked: files.value === option.value, disabled: option.disabled,
       onSelect: () => switch_access(member, files.value, option.value) })) }];
@@ -312,7 +386,40 @@ async function switch_access(member, current, project_access) {
   } catch (error) { bridge.notify("error", error.message); }
 }
 
-/** The rail's quick entry to a member's actions; the room overview lays the same list out in full. */
+/** Load the shared catalog only when the row menu opens. */
+function load_member_model_menu(member, open) {
+  if (!open) return;
+  const { draft, typed, reason } = member_model_settings(member, view.value, bridge);
+  if (!reason && !typed) bridge.load_launch_models(member.name, false, draft);
+}
+
+/** Keep both shortcuts in place when the current settings cannot be changed. */
+function model_menu(member) {
+  const { draft, typed, reason } = member_model_settings(member, view.value, bridge);
+  const state = !reason && bridge.launch_model_state(member.name, view.value.launch, draft);
+  const items = state?.items || [];
+  const has_models = items.some(item => item.value !== "__default__" && !item.disabled);
+  const unavailable = state?.loading ? t("正在读取软件模型列表…") : state?.error;
+  const model_reason = reason || (!has_models && (unavailable || (typed
+    ? t("在房间页输入模型 ID。") : t("尚未读取此软件的模型列表"))));
+  const efforts = state ? member_efforts(draft, state) : [];
+  const effort_reason = reason || (!efforts.length && (unavailable || state?.effort_note || t("所选模型不提供单独思考强度。")));
+  const save = next => save_member_model(bridge, member.name, next, view);
+  return [
+    choice_submenu(t("模型"), "i-lucide-cpu", model_reason, items, draft?.model || "__default__",
+      value => save(pick_member_model(member.name, draft, value, view.value.launch, bridge))),
+    choice_submenu(t("思考强度"), "i-lucide-brain", effort_reason, efforts, draft?.effort || "",
+      effort => save({ ...draft, effort })),
+  ];
+}
+
+/** Build a project-access-style submenu with a single checked choice. */
+function choice_submenu(label, icon, reason, items, current, select) {
+  return { label, icon, disabled: Boolean(reason), description: reason || undefined,
+    children: items.map(item => ({ type: "checkbox", label: item.label, checked: item.value === current,
+      disabled: item.disabled, onSelect: () => { if (item.value !== current) select(item.value); } })) };
+}
+
 /**
  * The row's menu ("…", right-click, and a tap on the row on a touch screen), led by locating the latest speech: a click
  * on the row no longer does it (user 2026-11-25, #10558). A touch screen has no hover card, so the menu also carries
@@ -321,8 +428,9 @@ async function switch_access(member, current, project_access) {
  */
 function member_menu(member) {
   const locate = { label: t("定位最新发言"), icon: "i-lucide-locate-fixed", onSelect: () => locate_member(member.name) };
+  const select = { label: t("多选"), icon: "i-lucide-list-checks", onSelect: start_selection };
   const description = !can_hover && room.value.descriptions?.[member.name];
-  return [...(description ? [[{ type: "label", label: description, class: "pb-menu-description" }]] : []), [locate, ...access_menu(member)],
+  return [...(description ? [[{ type: "label", label: description, class: "pb-menu-description" }]] : []), [locate, ...(can_select.value ? [select] : []), ...access_menu(member), ...model_menu(member)],
     ...member_actions(member, { view: view.value, act, describe,
     external: (target) => { external_member.value = target; external_reinvite.value = false; external_open.value = true; },
     revoke: (target) => revoke_member(bridge, act, target),
@@ -436,6 +544,10 @@ function card_edit() {
 }
 // The member whose row menu a tap opened on a touch screen.
 const menu_open = ref("");
+function toggle_member_menu(member, open) {
+  menu_open.value = open ? member.name : "";
+  load_member_model_menu(member, open);
+}
 /**
  * A tap on a member row opens the row's "…" menu on a touch screen, where there is no hover card; the separate tap card
  * was as wide as the phone and repeated the menu's actions (user 2026-11-25, #11349). With a mouse a click does
@@ -443,7 +555,8 @@ const menu_open = ref("");
  */
 function tap_member(name) {
   if (can_hover || describing.value) return;
-  menu_open.value = name;
+  const member = member_named(name);
+  if (member) toggle_member_menu(member, true);
 }
 /** Jump the transcript to this member's latest speech or ongoing execution. */
 function locate_member(name) {
@@ -529,18 +642,24 @@ watch(() => room.value.id, () => { starting.value = false; });
     </section>
     <section class="pb-section" :aria-label="t('发言顺序')">
       <h4>{{ t('发言顺序') }}</h4>
-      <SpeakingOrder :away="away_names" :round="current_round" @enter="card_enter" @leave="card_leave" @press="card_close" @select="tap_member">
+      <SpeakingOrder :away="away_names" :round="current_round" :selecting="Boolean(selection)" @enter="enter_order_member" @leave="card_leave" @press="card_close" @select="select_order_member">
+        <template #selection="{ memberName }">
+          <span class="pb-member-check" :title="selection_blocked(member_named(memberName)) || undefined">
+            <input type="checkbox" :checked="selection.has(memberName)" :disabled="presence_pending === selection || Boolean(selection_blocked(member_named(memberName)))"
+              :aria-label="selection_blocked(member_named(memberName)) || bridge.display_name(memberName)" @click.stop @change="toggle_selected_member(memberName)" />
+          </span>
+        </template>
         <template #default="{ item }">
           <MemoBlock v-for="member in [member_named(item.name)].filter(Boolean)" :key="member.id" :deps="[display_timezone(), member_row_key(member, item.state), menu_open === member.name]">
             <!-- Right-click opens the same menu as "…" (user 2026-11-25, #10549). -->
-            <UContextMenu :items="member_menu(member)" :ui="{ content: 'channel-menu' }"><div class="pb-member-context">
+            <UContextMenu :items="member_menu(member)" :ui="{ content: 'channel-menu' }" @update:open="load_member_model_menu(member, $event)"><div class="pb-member-context">
             <UAvatar :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="xs" class="channel-avatar" :class="bridge.identities[member.name]?.style" />
             <div class="pb-member-body" :data-member="member.name">
               <div class="pb-member-name"><MemberNameEdit :name="member.name" :editable="can_describe" /><UIcon v-if="member.role === 'host'" name="i-lucide-crown" :title="t('主持人')" /><small translate="no" class="notranslate" :title="member_tag(member, false) || undefined">{{ member_tag(member) }}</small></div>
               <div v-if="member_setup(member) || in_workflow(member.name)" class="pb-member-model" :title="external_of(member) ? external_tag(member, clock, { full: true }) : bridge.participant_session_hint(member.name, room, view.launch.room_models)"><small v-if="in_workflow(member.name)" class="pb-workflow-member" :title="t('来自工作流「{value1}」', { value1: workflow.label })">{{ t('工作流') }}</small>{{ member_setup(member) }}</div>
               <div class="pb-member-status" :class="`is-${member_tone(member)}`"><span class="pb-dot"></span><span class="pb-member-status-text" :title="member.execution?.status === 'failed' ? member.execution.result : member.execution?.stale || member.held_until || protection_of(member)?.paused ? member_status(member, item.state) : undefined">{{ member_status(member, item.state) }}</span><span v-if="quota_state(member_quota(view, member.name))" class="pb-member-quota">{{ quota_state(member_quota(view, member.name)) }}</span><SpeedBadge v-if="member_speed_tier(member)" class="pb-speed-badge" :tier="member_speed_tier(member)" size="xs" /><ContextMeter :usage="member_usage(view, member.name)" mode="row" class="pb-member-usage" /></div>
             </div>
-            <UDropdownMenu :open="menu_open === member.name" @update:open="(open) => menu_open = open ? member.name : ''" :items="member_menu(member)" :content="{ align: 'end' }" :ui="{ content: 'channel-menu' }"><UButton icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="xs" class="pb-member-more" :aria-label="t('{value1} 的更多操作', { value1: member.name })" /></UDropdownMenu>
+            <UDropdownMenu :open="menu_open === member.name" @update:open="toggle_member_menu(member, $event)" :items="member_menu(member)" :content="{ align: 'end' }" :ui="{ content: 'channel-menu' }"><UButton icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="xs" class="pb-member-more" :aria-label="t('{value1} 的更多操作', { value1: member.name })" /></UDropdownMenu>
             </div></UContextMenu>
           </MemoBlock>
         </template>
@@ -560,7 +679,15 @@ watch(() => room.value.id, () => { starting.value = false; });
             @click="external_member = member; external_reinvite = true; external_open = true" />
         </li>
       </ul>
-      <UButton v-if="!room.archived" icon="i-lucide-plus" :label="t('邀请 AI 加入')" size="sm" color="neutral" variant="outline" class="pb-action pb-action-block pb-action-add" @click="invite_workflow_id = ''; inviting = true" />
+      <div v-if="selection" class="pb-presence-bar">
+        <span aria-live="polite">{{ t('已选 {count} 位', { count: selected_members.length }) }}</span>
+        <UButton :label="t('离开')" size="xs" color="neutral" variant="soft" :disabled="!selected_members.length || presence_pending === selection" @click="change_selected_presence('away')" />
+        <UButton :label="t('移除')" size="xs" color="error" variant="soft" :disabled="!selected_members.length || presence_pending === selection" @click="confirming_removal = true" />
+        <UButton :label="t('取消')" size="xs" color="neutral" variant="ghost" @click="stop_selection" />
+      </div>
+      <UButton v-else-if="!room.archived" icon="i-lucide-plus" :label="t('邀请 AI 加入')" size="sm" color="neutral" variant="outline" class="pb-action pb-action-block pb-action-add" @click="invite_workflow_id = ''; inviting = true" />
+      <ConfirmDialog v-model:open="confirming_removal" :title="t('移除所选成员？')" :description="t('所选成员将移出房间名单。')" :items="selected_members.map(member => bridge.display_name(member.name))"
+        :confirm-label="t('移除')" danger @confirm="change_selected_presence('remove')" />
     </section>
     <section v-if="!room.archived && !discussion && !goal" class="pb-actions pb-start-actions" :aria-label="t('操作')">
       <div class="pb-start-pair">
@@ -606,6 +733,10 @@ watch(() => room.value.id, () => { starting.value = false; });
 .pb-member-status .pb-speed-badge { height: 15px; margin-left: auto; }
 .pb-member-status:has(.pb-speed-badge) :deep(.pb-member-usage) { margin-left: 0; }
 .pb-member-context { display: contents; }
+.pb-member-check { display: grid; place-items: center; align-self: center; width: 18px; height: 24px; }
+.pb-member-check input { width: 14px; height: 14px; accent-color: var(--channel-accent, var(--ui-primary)); }
+.pb-member-check input:disabled { opacity: .45; pointer-events: none; }
+.pb-presence-bar { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 32px; margin-top: 8px; font-size: 12px; }
 .pb-member.is-away { opacity: .6; }
 .pb-member.is-locatable { cursor: pointer; }
 /* The speaking order bleeds 8px past the section on each side (SpeakingOrder.vue); this list does the same so rows line up. */

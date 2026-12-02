@@ -14,6 +14,36 @@ import { execution_details } from '../runner/adapters/index.mjs';
 const THREAD = '01a1b0eb-142a-7632-8a11-f4c0a9691c87';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+test('Codex compaction resumes one thread and requires its compaction completion event', async () => {
+  const methods = [];
+  const result = await codex_cli.session.compact(THREAD, {
+    profile: { executable: 'codex' },
+    spawn_process: (_exe, args) => {
+      const child = fake_child();
+      if (args.includes('daemon')) { setImmediate(() => child.kill()); return child; }
+      const output = message => child.stdout.write(JSON.stringify(message) + '\n');
+      child.stdin.on('data', chunk => {
+        const message = JSON.parse(chunk);
+        methods.push(message.method);
+        if (message.method === 'initialize') setImmediate(() => output({ id: message.id, result: {} }));
+        if (message.method === 'thread/resume') {
+          assert.equal(message.params.threadId, THREAD);
+          setImmediate(() => output({ id: message.id, result: { thread: { id: THREAD } } }));
+        }
+        if (message.method === 'thread/compact/start') setImmediate(() => {
+          assert.equal(message.params.threadId, THREAD);
+          output({ id: message.id, result: {} });
+          output({ method: 'item/completed', params: { threadId: THREAD, turnId: 'compact', item: { type: 'contextCompaction' } } });
+          output({ method: 'turn/completed', params: { threadId: THREAD, turn: { id: 'compact', status: 'completed' } } });
+        });
+      });
+      return child;
+    },
+  });
+  assert.deepEqual(result, { status: 'completed' });
+  assert.deepEqual(methods, ['initialize', 'initialized', 'thread/resume', 'thread/compact/start']);
+});
+
 /** One unmasked server text frame. */
 function server_frame(text) {
   const payload = Buffer.from(text, 'utf8');
@@ -175,14 +205,25 @@ test('codex_cli chat runs in the daemon thread, keeps its settings, and reports 
 test('codex_cli chat passes an interjection into the daemon turn with turn/steer', async t => {
   const daemon = fake_daemon({ on_turn: (d, turn) => d.notify('turn/started', { turn: { id: turn } }) });
   const { task, seen } = chat_task(t);
+  const receipts = [];
+  task.on_diagnostic = event => receipts.push(event.interjection_confirmed);
   const result = await codex_cli.chat(config, { session_id: THREAD }, task, daemon.spawn_process, task.directory);
-  assert.equal(await result.steer('只再跑一次'), true);
+  assert.equal(await result.steer('只再跑一次', 71), true);
   const steer = daemon.requests.find(request => request.method === 'turn/steer').params;
   assert.deepEqual(steer, { threadId: THREAD, expectedTurnId: 'turn-1', input: [{ type: 'text', text: '只再跑一次' }] });
   assert.match(seen.logs, /"type":"codiscuss.interjection","text":"只再跑一次"/);
+  assert.deepEqual(receipts, [], 'transport acceptance alone is not a software receipt');
+  const message = { id: 'user-1', type: 'userMessage', content: steer.input };
+  daemon.notify('item/completed', { turnId: 'other-turn', item: message });
+  daemon.notify('item/completed', { turnId: 'turn-1', item: message });
+  daemon.notify('item/completed', { turnId: 'turn-1', item: message });
+  daemon.notify('item/agentMessage/delta', { turnId: 'turn-1', itemId: 'm1', delta: '好的' });
   daemon.notify('item/completed', { turnId: 'turn-1', item: { id: 'm1', type: 'agentMessage', text: '好的，已收尾' } });
   daemon.notify('turn/completed', { turn: { id: 'turn-1', status: 'completed' } });
   assert.deepEqual(await seen.ended, {});
+  assert.deepEqual(receipts, [71]);
+  assert.match(seen.logs, /"type":"item.delta"/);
+  assert.equal(execution_details('codex_cli', seen.logs).entries.find(item => item.id === 'item-m1').body, '好的，已收尾');
   assert.deepEqual(seen.notes, ['好的，已收尾']);
   assert.equal(await result.steer('太晚了'), false, 'after the turn an interjection is refused');
 });

@@ -47,17 +47,16 @@ const archive_destroy_final = ref(false);
 const archive_export_started = ref(false);
 const archives_deleting = ref(false);
 const archive_filtered = computed(() => Boolean(archive_query.value.trim()) || archive_content.value !== "all");
-const archive_destroy_targets = computed(() => archive_results.value.filter((room) => !archive_busy(room)));
+const archive_destroy_candidates = computed(() => archive_results.value.filter((room) => !archive_busy(room)));
+const archive_destroy_targets = computed(() => archive_delete_id.value === null
+  ? archive_destroy_candidates.value
+  : archive_destroy_candidates.value.filter(room => room.id === archive_delete_id.value));
 const archive_destroy_messages = computed(() => archive_destroy_targets.value.reduce((total, room) => total + (room.message_count || 0), 0));
 const archive_destroy_shared = computed(() => archive_destroy_targets.value.some((room) => Boolean(view.value.share_links?.[room.id])));
-const archive_delete_room = computed(() => archived_rooms.value.find((room) => room.id === archive_delete_id.value));
 watch(mode, value => {
   archive_delete_id.value = null;
   archive_destroy_open.value = false;
   if (value === "archives") { archive_query.value = ""; archive_content.value = "all"; }
-});
-watch(archive_destroy_open, (is_open) => {
-  if (!is_open) { archive_destroy_final.value = false; archive_export_started.value = false; }
 });
 watch(() => archive_destroy_targets.value.length, (count) => {
   if (!count && archive_destroy_open.value) archive_destroy_open.value = false;
@@ -85,25 +84,17 @@ function archive_busy(room) {
 /** Open an archived transcript only when its title is explicitly selected. */
 function read_archive(room) { mode.value = ""; return act("room", room.id); }
 
-/** Delete one archived channel after a single confirmation click. */
-async function delete_archive() {
-  const room = archive_delete_room.value;
-  if (!room || archive_busy(room)) return;
-  archive_delete_id.value = null;
-  announce_destroying(1);
-  await act("manage_channel", { id: room.id, action: "delete" });
-}
-
 /** Say at once that the rooms are being destroyed and how it will end; each then dissolves with its own receipt. */
 function announce_destroying(count) {
   bridge.notify("info", t('正在销毁 {count} 个房间，可在“销毁记录”查看进度。', { count }));
 }
 
 
-/** Open the standalone destroy dialog for the current archived list, matching single-room destruction. */
-function open_archive_destroy() {
-  if (archives_deleting.value || !archive_destroy_targets.value.length) return;
-  archive_delete_id.value = null;
+/** Open the same two-step dialog for one archived room or the current filtered list. */
+function open_archive_destroy(id = null) {
+  if ((id === null && archives_deleting.value)
+    || !archive_destroy_candidates.value.some(room => id === null || room.id === id)) return;
+  archive_delete_id.value = id;
   archive_destroy_final.value = false;
   archive_export_started.value = false;
   archive_destroy_open.value = true;
@@ -116,19 +107,18 @@ async function export_archives_before_destroy() {
   if (await act("backup_rooms", { ids, name: t("已存档房间") })) archive_export_started.value = true;
 }
 
-/** Delete every archived channel in the current list, one request at a time. */
-async function delete_all_archives() {
-  if (archives_deleting.value) return;
+/** Delete only the confirmed archived rooms, one request at a time. */
+async function destroy_archives() {
+  const bulk = archive_delete_id.value === null;
+  if (bulk && archives_deleting.value) return;
   const rooms = archive_destroy_targets.value;
   archive_destroy_open.value = false;
-  archive_destroy_final.value = false;
-  archive_export_started.value = false;
   if (!rooms.length) return;
-  archives_deleting.value = true;
+  if (bulk) archives_deleting.value = true;
   announce_destroying(rooms.length);
   try {
     for (const room of rooms) await act("manage_channel", { id: room.id, action: "delete" });
-  } finally { archives_deleting.value = false; }
+  } finally { if (bulk) archives_deleting.value = false; }
 }
 
 const folder_name = ref("");
@@ -306,19 +296,18 @@ const keep_open = (event) => event.preventDefault();
         <div class="channel-archive-toolbar">
           <UInput v-model="archive_query" icon="i-lucide-search" :placeholder="t('搜索已存档房间')" :aria-label="t('搜索已存档房间')" class="channel-archive-search" />
           <USelect v-model="archive_content" :items="archive_content_options" icon="i-lucide-list-filter" :aria-label="t('筛选房间内容')" />
-          <UButton :label="t('全部销毁（{count}）', { count: archive_results.length })" icon="i-lucide-trash-2" color="error" variant="soft" size="sm" class="channel-archive-delete-all" :loading="archives_deleting" :disabled="archives_deleting || !archive_destroy_targets.length" @click="open_archive_destroy" />
+          <UButton :label="t('全部销毁（{count}）', { count: archive_results.length })" icon="i-lucide-trash-2" color="error" variant="soft" size="sm" class="channel-archive-delete-all" :loading="archives_deleting" :disabled="archives_deleting || !archive_destroy_candidates.length" @click="open_archive_destroy()" />
         </div>
         <div v-keep-reading class="channel-archive-results">
           <ul v-if="archive_results.length" class="channel-archive-list" :aria-label="t('已存档房间列表')">
-          <li v-for="room in archive_results" :key="room.id" class="channel-archive-item">
+          <li v-for="room in archive_results" :key="room.id" :data-archive-room="room.id" class="channel-archive-item">
             <div class="channel-archive-row">
               <div class="channel-archive-info"><button class="channel-archive-title" :title="room.title" @click="read_archive(room)">{{ room.title }}</button><small><span v-if="room.created_at">{{ t("创建于") }} <time :datetime="room.created_at">{{ archive_created(room.created_at) }}</time> · </span>{{ t("{count} 条消息", { count: room.message_count }) }}</small></div>
               <div class="channel-archive-actions">
-                <UButton :aria-label="t('销毁 {name}', { name: room.title })" :title="t('销毁房间')" icon="i-lucide-trash-2" color="neutral" variant="ghost" size="xs" class="channel-archive-delete" :disabled="archive_busy(room)" @click="archive_delete_id = room.id" />
+                <UButton :aria-label="t('销毁 {name}', { name: room.title })" :title="t('销毁房间')" icon="i-lucide-trash-2" color="neutral" variant="ghost" size="xs" class="channel-archive-delete" :disabled="archive_busy(room)" @click="open_archive_destroy(room.id)" />
                 <UButton :label="t('恢复')" :aria-label="t('恢复 {name}', { name: room.title })" color="neutral" variant="soft" size="xs" class="channel-archive-restore" :disabled="archive_busy(room)" @click="act('manage_channel', { id: room.id, action: 'restore' })" />
               </div>
             </div>
-            <div v-if="archive_delete_id === room.id" class="channel-archive-confirm channel-archive-bulk" role="alert"><span>{{ t("销毁「{name}」的记录、附件、AI 会话与草稿（项目文件保留），无法恢复。", { name: room.title }) }}</span><UButton :label="t('取消')" color="neutral" variant="ghost" size="xs" @click="archive_delete_id = null" /><UButton :label="t('销毁')" color="error" size="xs" :disabled="archive_busy(room)" @click="ask_final(1, delete_archive)" /></div>
           </li>
           </ul>
         <p v-else class="channel-archive-empty">{{ archived_rooms.length ? t('没有匹配的存档房间') : t('暂无已存档房间') }}</p>
@@ -442,14 +431,14 @@ const keep_open = (event) => event.preventDefault();
       </form>
     </template>
   </UModal>
-  <UModal v-model:open="archive_destroy_open" :title="archive_destroy_final ? t('再次确认销毁') : t('销毁已存档房间')" :description="archive_destroy_final ? undefined : t('销毁后无法恢复。')" :ui="{ content: 'glass-panel studio-modal channel-folder-modal channel-manage-modal', body: 'dialog-body' }" :content="{ onInteractOutside: keep_open }">
+  <UModal v-model:open="archive_destroy_open" :title="archive_destroy_final ? t('再次确认销毁') : archive_delete_id === null ? t('销毁已存档房间') : t('销毁房间')" :description="archive_destroy_final ? undefined : t('销毁后无法恢复。')" :ui="{ content: 'glass-panel studio-modal channel-folder-modal channel-manage-modal', body: 'dialog-body' }" :content="{ onInteractOutside: keep_open }">
     <template #body>
       <section v-if="archive_destroy_final" class="dialog-form">
         <p class="channel-destroy-final">{{ archive_destroy_targets.length === 1 ? t("确定销毁此房间？记录、附件、AI 会话与草稿将永久删除，无法恢复。") : t("确定销毁这 {count} 个房间？记录、附件、AI 会话与草稿将永久删除，无法恢复。", { count: archive_destroy_targets.length }) }}</p>
-        <div class="dialog-actions"><UButton :label="t('返回')" color="neutral" variant="ghost" @click="archive_destroy_final = false" /><UButton :label="t('确认销毁')" color="error" :loading="archives_deleting" :disabled="archives_deleting || !archive_destroy_targets.length" @click="delete_all_archives" /></div>
+        <div class="dialog-actions"><UButton :label="t('返回')" color="neutral" variant="ghost" @click="archive_destroy_final = false" /><UButton :label="t('确认销毁')" color="error" :disabled="!archive_destroy_targets.length" @click="destroy_archives" /></div>
       </section>
       <form v-else class="dialog-form" @submit.prevent="archive_destroy_final = true">
-        <p class="channel-management-target">{{ archive_filtered ? t("当前筛选的 {count} 个已存档房间", { count: archive_destroy_targets.length }) : t("全部 {count} 个已存档房间", { count: archive_destroy_targets.length }) }} <span>· {{ t("{count} 条消息", { count: archive_destroy_messages }) }}</span></p>
+        <p class="channel-management-target">{{ archive_delete_id !== null ? archive_destroy_targets[0]?.title : archive_filtered ? t("当前筛选的 {count} 个已存档房间", { count: archive_destroy_targets.length }) : t("全部 {count} 个已存档房间", { count: archive_destroy_targets.length }) }} <span>· {{ t("{count} 条消息", { count: archive_destroy_messages }) }}</span></p>
         <ul class="channel-destroy-scope">
           <li>{{ t("删除：消息、私聊、附件、这些房间新建的 AI 会话与草稿。") }}</li>
           <li>{{ t("保留：项目目录、沿用或共用的会话、AI 软件共用索引。") }}</li>
@@ -457,7 +446,7 @@ const keep_open = (event) => event.preventDefault();
           <li v-if="archive_destroy_shared">{{ t("已发布的分享网页会先撤销。") }}</li>
         </ul>
         <div class="channel-destroy-export"><span>{{ archive_export_started ? t("已开始下载，请确认浏览器已保存。") : t("销毁前导出消息、私聊与附件？（不含草稿文件）") }}</span><UButton :label="t('导出资料包')" icon="i-lucide-download" color="neutral" variant="soft" size="xs" :disabled="view.backup_pending || !archive_destroy_targets.length" @click="export_archives_before_destroy" /></div>
-        <div class="dialog-actions"><UButton :label="t('取消')" color="neutral" variant="ghost" @click="archive_destroy_open = false" /><UButton type="submit" :label="t('立即销毁')" color="error" :loading="archives_deleting" :disabled="archives_deleting || !archive_destroy_targets.length" /></div>
+        <div class="dialog-actions"><UButton :label="t('取消')" color="neutral" variant="ghost" @click="archive_destroy_open = false" /><UButton type="submit" :label="t('立即销毁')" color="error" :disabled="!archive_destroy_targets.length" /></div>
       </form>
     </template>
   </UModal>

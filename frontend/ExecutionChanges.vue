@@ -24,6 +24,7 @@ function read_recent(cache, key) {
  */
 import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import ExcerptEditCard from "./ExcerptEditCard.vue";
+import ProposalBar from "./ProposalBar.vue";
 import { add_excerpt, diff_excerpt, excerpt_source, patch_lines } from "./file-preview.js";
 import { t } from "./i18n.js";
 
@@ -49,26 +50,31 @@ const props = defineProps({
   roomId: { type: String, required: true },
 });
 const { bridge, view } = inject("discussion");
+const emit = defineEmits(["reissue"]);
+const proposal = computed(() => props.report.proposal);
+const execution_path = computed(() => `/api/rooms/${encodeURIComponent(props.roomId)}/executions/${props.report.id}`);
 // A share page carries no patches: its rows only list the files.
 const previews = computed(() => !view.value.share);
 
-const section_key = computed(() => JSON.stringify([props.roomId, props.report.id]));
-const details_key = computed(() => JSON.stringify([section_key.value, Boolean(props.report.change_summary?.provisional)]));
-const provisional = computed(() => Boolean(props.report.change_summary?.provisional));
+const section_key = computed(() => JSON.stringify([props.roomId, props.report.id, Boolean(proposal.value)]));
+const details_section = computed(() => proposal.value ? JSON.stringify([section_key.value, view.value.file_cache_scope, view.value.access?.can_manage]) : section_key.value);
+const provisional = computed(() => !proposal.value && Boolean(props.report.change_summary?.provisional));
+const details_key = computed(() => JSON.stringify([details_section.value, provisional.value]));
 const summary_version = computed(() => {
   const { count, added, removed } = props.report.change_summary || {};
   return provisional.value ? JSON.stringify([count, added, removed]) : "";
 });
 const loaded = shallowRef(null), list_loading = ref(false), list_error = ref("");
-const boundary = computed(() => Boolean(props.report.change_summary?.unavailable));
-const inline = computed(() => Array.isArray(props.report.change_summary?.changes) ? props.report.change_summary : null);
+const boundary = computed(() => !proposal.value && Boolean(props.report.change_summary?.unavailable));
+const inline = computed(() => !proposal.value && Array.isArray(props.report.change_summary?.changes) ? props.report.change_summary : null);
 const details = computed(() => {
-  if (!props.report.change_summary) return props.report;
+  if (!proposal.value && !props.report.change_summary) return props.report;
   if (boundary.value) return null;
   return inline.value || (loaded.value?.key === details_key.value ? loaded.value.value : null);
 });
 const stats = computed(() => new Map((details.value?.diff_stats || []).map((item) => [item.path, item])));
 const files = computed(() => {
+  if (proposal.value) return (details.value?.files || []).map((stat) => ({ path: stat.path, stat }));
   const paths = details.value?.changes || [];
   const edited = props.report.change_summary && !inline.value ? new Set(details.value?.edited || []) : null;
   return paths.filter(path => !edited || edited.has(path)).map(path => ({ path, stat: stats.value.get(path) }));
@@ -78,7 +84,7 @@ const totals = computed(() => files.value.reduce((sum, file) => ({
   removed: sum.removed + (file.stat?.removed || 0),
 }), { added: 0, removed: 0 }));
 const counted = computed(() => files.value.some((file) => Number.isInteger(file.stat?.added)));
-const summary = computed(() => props.report.change_summary ||
+const summary = computed(() => proposal.value ? { ...proposal.value, counted: true } : props.report.change_summary ||
   { count: files.value.length, counted: counted.value, ...totals.value });
 const open = ref(new Set());
 const expanded = ref(false);
@@ -93,10 +99,10 @@ function toggle_section() {
   remember_recent(opened_sections, section_key.value, expanded.value);
 }
 async function load_changes(refresh = false) {
-  if (boundary.value || inline.value) return;
+  if (boundary.value || inline.value || (proposal.value && view.value.share)) return;
   list_error.value = "";
   const key = details_key.value;
-  const section = section_key.value;
+  const section = details_section.value;
   const version = summary_version.value;
   const request_key = JSON.stringify([key, version]);
   const wanted = () => key === details_key.value && version === summary_version.value;
@@ -105,17 +111,24 @@ async function load_changes(refresh = false) {
   if (cached && !refresh) return;
   let request = loading_changes.get(request_key);
   if (!request) {
-    request = bridge.request(`/api/rooms/${encodeURIComponent(props.roomId)}/executions/${props.report.id}/changes`);
+    request = bridge.request(`${execution_path.value}/${proposal.value ? "proposal/diff" : "changes"}`);
     loading_changes.set(request_key, request);
   }
   list_loading.value = !details.value;
   try {
-    const value = await request;
+    const result = await request;
     if (!wanted()) return;
+    const value = proposal.value ? { files: result.diffs || [] } : result;
     const result_key = JSON.stringify([section, Boolean(value.provisional)]);
     remember_recent(loaded_changes, result_key, value);
     loaded.value = { key, value };
   } catch (error) {
+    if (wanted() && proposal.value && (error.status === 403 || error.code === "reading_boundary")) {
+      loaded_changes.delete(key);
+      loaded.value = null;
+      list_error.value = "reading_boundary";
+      return;
+    }
     if (!wanted() || details.value) return;
     if (view.value.share && error.status === 404) {
       loaded.value = { key, value: { changes: [] } };
@@ -130,18 +143,20 @@ async function load_changes(refresh = false) {
 watch([details_key, expanded, boundary, () => Boolean(inline.value), summary_version], ([key, shown], previous = []) => {
   if (key !== previous[0]) list_loading.value = false;
   list_error.value = "";
-  if (shown && props.report.change_summary?.count && (provisional.value || !details.value)) load_changes(provisional.value);
+  if (shown && summary.value.count && (proposal.value || provisional.value || !details.value)) load_changes(Boolean(proposal.value) || provisional.value);
 }, { immediate: true });
-const patches = ref(null), loading = ref(false), failure = ref("");
+const execution_patches = ref(null), loading = ref(false), failure = ref("");
+const patches = computed(() => proposal.value
+  ? new Map((details.value?.files || []).map((file) => [file.path, file])) : execution_patches.value);
 /** The patches of the whole execution, read once on first use. */
 async function load_patches() {
-  if (patches.value || loading.value) return;
+  if (proposal.value || patches.value || loading.value) return;
   const key = details_key.value;
   loading.value = true;
   failure.value = "";
   try {
-    const result = await bridge.request(`/api/rooms/${encodeURIComponent(props.roomId)}/executions/${props.report.id}/diff`);
-    if (key === details_key.value) patches.value = new Map((result.diffs || []).map((item) => [item.path, item]));
+    const result = await bridge.request(`${execution_path.value}/diff`);
+    if (key === details_key.value) execution_patches.value = new Map((result.diffs || []).map((item) => [item.path, item]));
   } catch (error) { if (key === details_key.value) failure.value = error.message; }
   finally { if (key === details_key.value) loading.value = false; }
 }
@@ -239,7 +254,7 @@ const keep_panel = (element) => { if (element) panel = element; };
 watch(details_key, () => {
   close_preview();
   open.value = new Set();
-  patches.value = null;
+  execution_patches.value = null;
   failure.value = "";
   loading.value = false;
 });
@@ -304,10 +319,10 @@ function save_annotation(comment) {
 </script>
 
 <template>
-  <div v-if="summary.count" class="execution-changes">
+  <div v-if="summary.count && (!proposal || !view.share)" class="execution-changes">
     <div class="execution-changes-box">
     <button type="button" class="execution-changes-head" :aria-expanded="expanded" @click="toggle_section">
-      <span class="execution-changes-title">{{ t('已修改 {count} 个文件', { count: summary.count }) }}</span>
+      <span class="execution-changes-title">{{ proposal ? t('拟改 {count} 个文件', { count: summary.count }) : t('已修改 {count} 个文件', { count: summary.count }) }}</span>
       <span v-if="summary.counted" class="execution-changes-count"><b class="is-add">+{{ summary.added }}</b> <b class="is-del">-{{ summary.removed }}</b></span>
       <UIcon name="i-lucide-chevron-down" class="execution-changes-chevron" />
     </button>
@@ -323,7 +338,8 @@ function save_annotation(comment) {
       <li v-for="file in files" :key="file.path">
         <button type="button" class="execution-changes-row" :aria-expanded="open.has(file.path) || (pinned && floating === file.path)" :title="file.path"
           @click="previews && file.stat && !file.stat.skipped && press(file.path, $event)" @pointerenter="previews && file.stat && !file.stat.skipped && enter_row(file.path, $event)" @pointerleave="leave">
-          <span class="execution-changes-path"><span class="execution-changes-folder">{{ folder(file.path) }}</span>{{ name(file.path) }}</span>
+          <span class="execution-changes-path" :class="proposal && `is-${file.stat?.op}`"><span class="execution-changes-folder">{{ folder(file.path) }}</span>{{ name(file.path) }}</span>
+          <span v-if="proposal && file.stat?.high_sensitivity" class="execution-changes-sensitive">{{ t('高敏路径') }}</span>
           <span v-if="file.stat?.skipped" class="execution-changes-note" :title="file.stat.skipped === 'binary' ? '' : t('文件超过 1 MB，只记录了改动，没有保存逐行差异')">{{ file.stat.skipped === 'binary' ? t('二进制文件') : t('未记录差异') }}</span>
           <span v-else-if="Number.isInteger(file.stat?.added)" class="execution-changes-count"><b class="is-add">+{{ file.stat.added }}</b> <b class="is-del">-{{ file.stat.removed }}</b></span>
           <UIcon v-if="previews && file.stat && !file.stat.skipped" name="i-lucide-chevron-down" class="execution-changes-chevron" />
@@ -349,7 +365,7 @@ function save_annotation(comment) {
             <pre v-else><code @pointermove="move_drag" @pointerup="finish_drag" @pointercancel="finish_drag" @lostpointercapture="finish_drag"><span v-for="(line, index) in parsed_patches.get(file.path)" :key="index"
               :class="[`is-${line.kind}`, { 'is-selected': selected(file.path, index) }]" :data-diff-line="line.old_line || line.new_line ? index : undefined"><span class="execution-changes-numbers"><span v-for="side in ['old_line', 'new_line']" :key="side" class="execution-changes-number"><button
                 v-if="can_annotate && line[side]" type="button" :disabled="Boolean(editing)" :aria-label="t('批注差异行 {value1}', { value1: line[side] })"
-                @pointerdown="start_drag(file.path, index, $event)" @click="select_line(file.path, index, $event)">{{ line[side] }}</button><template v-else>{{ line[side] }}</template></span></span><span class="execution-changes-text">{{ line.text }}</span>
+                @pointerdown="start_drag(file.path, index, $event)" @click="select_line(file.path, index, $event)">{{ line[side] }}</button><template v-else>{{ line[side] }}</template></span></span><span class="execution-changes-text">{{ line.text }}<span v-if="proposal && line.show_cr" class="execution-changes-cr" aria-hidden="true">␍</span></span>
 </span></code></pre>
             <Teleport v-if="editing?.excerpt.path === file.path" to="body" :disabled="!editing.touch">
               <ExcerptEditCard :inline="!editing.touch" :class="{ 'is-docked': editing.touch }" class="execution-changes-editor"
@@ -362,6 +378,7 @@ function save_annotation(comment) {
         </Teleport>
       </li>
     </ul>
+    <ProposalBar v-if="proposal" :room-id="roomId" :execution-id="report.id" :proposal="proposal" @reissue="emit('reissue', $event)" />
     </div>
   </div>
 </template>
@@ -385,6 +402,10 @@ function save_annotation(comment) {
 .execution-changes-row:hover, .execution-changes-row[aria-expanded="true"] { background: var(--ui-bg-elevated); }
 .execution-changes-path { flex: 1; min-width: 0; overflow: hidden; color: var(--ui-text-highlighted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .execution-changes-folder { color: var(--ui-text-dimmed); }
+.execution-changes-path.is-create { color: var(--ui-success); }
+.execution-changes-path.is-delete { color: var(--ui-error); }
+.execution-changes-sensitive { flex-shrink: 0; color: var(--ui-warning); font-size: 11px; }
+.execution-changes-cr { color: var(--ui-text-dimmed); }
 .execution-changes-count { flex-shrink: 0; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11.5px; line-height: 16px; font-variant-numeric: tabular-nums; }
 .execution-changes-count .is-add { color: var(--ui-success, #3fb27f); font-weight: 500; }
 .execution-changes-count .is-del { color: var(--ui-error, #e5534b); font-weight: 500; }

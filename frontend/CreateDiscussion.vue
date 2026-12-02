@@ -509,6 +509,8 @@ const summary = computed(() => {
           @update:mode="bridge.write_create_media({ image_mode: $event })" />
         <VideoService v-if="view.launch.available || view.launch.remote" :enabled="view.create_video_generation"
           @update:enabled="bridge.write_create_media({ video_generation: $event })" />
+        <ImageService v-if="view.launch.available || view.launch.remote" model-service :enabled="view.create_model_generation"
+          @update:enabled="bridge.write_create_media({ model_generation: $event })" />
         <WebSearchSettings v-if="view.launch.available || view.launch.remote" />
       </section>
 

@@ -35,6 +35,17 @@ test("single and batch archives read back every room with its original files for
   await assert.rejects(read_room_archives(as_file(new TextEncoder().encode("not zip"), "坏.zip")), /不是有效的 ZIP/);
 });
 
+test("backups accept object-storage files that record only their size and still reject mismatched digests", async () => {
+  const snapshot = backup_fixture(), bytes = new Uint8Array([7, 8, 9]), original_fetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(bytes);
+  try {
+    snapshot.tables.attachments = [{ id: "c".repeat(32), room_id: "one", message_id: 1, file_name: "大.pdf", size: 3, sha256: "" }];
+    assert.deepEqual(unzipSync(await create_room_archive(snapshot))[`附件/${"c".repeat(32)}_大.pdf`], bytes);
+    snapshot.tables.attachments[0].sha256 = "0".repeat(64);
+    await assert.rejects(create_room_archive(snapshot), /附件校验失败/);
+  } finally { globalThis.fetch = original_fetch; }
+});
+
 /** Build a multi-page Unicode record that crosses the async compressor threshold. */
 function backup_fixture() {
   const timestamp = "2026-10-16T10:00:00Z";
@@ -90,14 +101,17 @@ test("version 2 Markdown exports session arrangements but excludes system task m
 
 test("standard ZIP reader recovers complete Unicode JSON, transcript and references", async () => {
   const snapshot = backup_fixture();
+  snapshot.tables.message_dispatch_reasons = [{ message_id: 46, reason: "只供复盘的选人依据" }];
   const archive = await create_room_archive(snapshot);
   const decoded = JSON.parse(execFileSync("python", ["-c", [
     "import io,json,sys,zipfile", "archive=zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read()))",
     "assert archive.testzip() is None", "print(json.dumps({name:archive.read(name).decode('utf-8') for name in archive.namelist()}))",
   ].join("\n")], { input: archive, maxBuffer: 8 * 1024 * 1024, encoding: "utf8" }));
-  assert.deepEqual(Object.keys(decoded).sort(), ["完整数据.json", "讨论记录.md", "备份说明.txt"].sort());
+  assert.deepEqual(Object.keys(decoded).sort(), ["完整数据.json", "讨论记录.md", "讨论记录.html", "备份说明.txt"].sort());
   assert.deepEqual(JSON.parse(decoded["完整数据.json"]), snapshot);
   const markdown = decoded["讨论记录.md"];
+  assert.ok(!markdown.includes("只供复盘的选人依据"));
+  assert.ok(!decoded["讨论记录.html"].includes("只供复盘的选人依据"));
   for (const message of snapshot.tables.messages) assert.ok(markdown.includes(message.text));
   for (const reference of ["代发/提交者：Codex", "简述（作者：Antigravity）", "#message-1", "id=\"message-46\""])
     assert.ok(markdown.includes(reference), reference);

@@ -610,6 +610,7 @@ export function event_text(event, name) {
     case "request.cancel_reason": return t('请求 R{value1}（{value2}）取消原因：{value3}', { value1: data.request_id, value2: who, value3: status(CANCEL_REASONS, data.reason) });
     case "execution.created": return t('执行 E{value1}（{value2}）{value3}', { value1: data.execution_id, value2: who, value3: status(EXECUTION_STATUS, data.status) });
     case "execution.changed": return t('执行 E{value1}（{value2}）{value3} → {value4}{value5}', { value1: data.execution_id, value2: who, value3: status(EXECUTION_STATUS, data.from_status), value4: status(EXECUTION_STATUS, data.status), value5: data.result ? `：${data.result}` : "" });
+    case "execution.detached": return t('执行 E{value1} 转到后台', { value1: data.execution_id });
     case "execution.retry": return data.stopped ? t('执行 E{value1} 停止自动重试', { value1: data.execution_id }) : t('执行 E{value1} 第 {value2} 次重试{value3}', { value1: data.execution_id, value2: data.attempt, value3: data.reason ? `：${data.reason}` : "" });
     case "execution.scheduled": return t('执行 E{value1} 是主持人自设定时（{value2}）到点后的定时回报', { value1: data.execution_id, value2: data.schedule || data.task_id });
     case "execution.followup": return t('执行 E{value1} 是执行 E{value2} 的续报（它留下的后台任务回报了）', { value1: data.execution_id, value2: data.source_id });

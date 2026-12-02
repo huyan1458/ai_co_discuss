@@ -13,14 +13,16 @@ import { createInterface } from 'node:readline';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { t } from '../i18n.mjs';
+import { soffice_env } from '../soffice.mjs';
 import { bind_access, carve_protected, cli_max_run_ms, cli_timeout_reason, DENIAL_FIELD, EDIT_TOOLS, edge_entries, launch_directory, log_entries, marked, MAX_DENIALS, model_entry, json_line,
   clock_reset_at, newest_record, not_sent, page_sessions, preview_messages, project_directory, prompt_text, prompt_title, query_catalog,
   remove_session_files, report_edits, same_path, TASK_SUBCOMMANDS, task_extra_commands, BackgroundTasks, background_state, track_edits, tree_killable, typed_prompt, shell_written_paths } from './common.mjs';
 
 // A message posted to an open Claude window that has not started by then is reported, not failed.
 const INBOX_CHECK_MS = 90_000;
-// Claude Code 2.1.332 omits the context window. Only its explicit [1m] model variant tells it (one million tokens); a plain
-// ID is left unknown, as `claude-opus-5-5` was seen holding 257K tokens (2026-11-27, runner log claude-free-9343).
+// Claude Code 2.1.332 reports the context window only in a turn's `result.modelUsage[model].contextWindow`. Without that
+// line, only its explicit [1m] model variant tells it (one million tokens); a plain ID is left unknown, as
+// `claude-opus-5-5` was seen holding 257K tokens (2026-11-27, runner log claude-free-9343).
 const CLAUDE_EXTENDED_WINDOW = 1_000_000;
 const CLAUDE_STANDARD_WINDOW = 200_000;
 // How often an open window's session log is read for the end of the turn that took a task.
@@ -31,6 +33,9 @@ const SCHEDULE_MARKER_CHARS = 200;
 // a prompt (an approval, a dialog) that long, or when its turn runs past the limit.
 const CHAT_START_MS = 90_000;
 const CHAT_WAITING_MS = 120_000;
+const APPROVAL_TIMEOUT_MS = 120_000;
+const APPROVAL_SUBJECT_LIMIT = 16_000; // Matches backend/chat_approvals.py.
+const COMPACT_TIMEOUT_MS = 120_000;
 const CHAT_TURN_MS = 30 * 60_000;
 // Error kinds Claude Code records that a retry a minute later meets again: a used-up plan limit, a lost login.
 const LASTING_ERRORS = ['rate_limit', 'authentication_failed'];
@@ -331,12 +336,15 @@ function claude_detail(event) {
   const blocks = Array.isArray(event.message?.content) ? event.message.content : [];
   const at = event.timestamp || undefined;
   if (event.type === 'assistant') return blocks.flatMap(block => {
-    if (block.type === 'text' && block.text?.trim()) return [{ kind: 'message', body: block.text, at }];
+    if (block.type === 'text' && (block.text?.trim() || block.codiscuss_detail_id)) {
+      return [{ id: block.codiscuss_detail_id, kind: 'message', body: block.text, at }];
+    }
     if (block.type === 'thinking' && block.thinking?.trim()) return [{ kind: 'thinking', body: block.thinking, at }];
     if (block.type !== 'tool_use') return [];
     const kind = /^(Bash|PowerShell)$/.test(block.name) ? 'command' : EDIT_TOOL_NAMES.test(block.name) ? 'edit'
       : /^Web(Search|Fetch)$/.test(block.name) ? 'search' : 'tool';
-    return [{ id: `tool-${block.id}`, kind, title: kind === 'command' ? tool_subject(block) : `${block.name} ${tool_subject(block)}`, state: 'running', at }];
+    return [{ id: `tool-${block.id}`, kind, ...(kind === 'command' ? {} : { tool: block.name }),
+      title: tool_subject(block), state: 'running', at }];
   });
   // A background agent's launch result leaves its call running; the report the window logs later ends it.
   if (event.type === 'user') return blocks.filter(block => block.type === 'tool_result')
@@ -351,7 +359,7 @@ function claude_detail(event) {
  * Read from the registry each running session writes; `inbox` is null on a version without one. Not a public interface:
  * the peer token and message line are what Claude's own sessions use (tested on 2.1.312).
  */
-export function claude_window(session_id, env = process.env) {
+export function claude_window(session_id, env = process.env, { read_inbox = true } = {}) {
   const directory = join(env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'sessions');
   if (!session_id || !existsSync(directory)) return null;
   for (const name of readdirSync(directory).filter(item => /^\d+\.json$/.test(item))) {
@@ -359,6 +367,7 @@ export function claude_window(session_id, env = process.env) {
     try { record = JSON.parse(readFileSync(join(directory, name), 'utf8')); } catch { continue; }
     if (record.sessionId !== session_id) continue;
     try { process.kill(Number(record.pid), 0); } catch { continue; }
+    if (!read_inbox) return { pid: Number(record.pid), inbox: null };
     const key = readdirSync(directory).find(item => item.startsWith(`${record.pid}.`) && item.endsWith('.key'));
     let token = '';
     try { token = key ? JSON.parse(readFileSync(join(directory, key), 'utf8')).peerToken || '' : ''; } catch { /* no inbox credential */ }
@@ -525,10 +534,11 @@ async function chat(config, binding, task, spawn_process = spawn, user_home, opt
   }
   let count = 0;
   // Each interjection carries its own marker; the watch then also waits for the turn that takes it.
-  const steer = async text => {
+  const steer = async (text, id) => {
     const tag = `[codiscuss:${task.id}+${++count}]`;
-    if (!watcher.expect(tag)) return false;
-    try { await post_inbox(window.inbox, `${tag} ${CHAT_STEER_LEAD}\n\n${text}`); }
+    const content = `${tag} ${CHAT_STEER_LEAD}\n\n${text}`;
+    if (!watcher.expect(tag, { id, content })) return false;
+    try { await post_inbox(window.inbox, content); }
     catch (error) { watcher.forget(tag); throw error; }
     task.on_output?.(log_path, `${JSON.stringify({ type: 'codiscuss.interjection', text })}\n`);
     return true;
@@ -540,9 +550,13 @@ async function chat(config, binding, task, spawn_process = spawn, user_home, opt
  * Whether a session-log entry is the window taking a message carrying `marker`: the prompt of a turn it started, or a
  * message it took between the tool calls of a turn already running (`queued_command`).
  */
+function window_prompt(entry) {
+  if (entry.type === 'user') return prompt_text(entry.message?.content);
+  return entry.type === 'attachment' && entry.attachment?.type === 'queued_command' ? prompt_text(entry.attachment.prompt) : '';
+}
+
 function takes(entry, marker) {
-  if (entry.type === 'user') return prompt_text(entry.message?.content).includes(marker);
-  return entry.type === 'attachment' && entry.attachment?.type === 'queued_command' && prompt_text(entry.attachment.prompt).includes(marker);
+  return window_prompt(entry).includes(marker);
 }
 
 /** The state an open window last recorded in the session registry (`busy`, `idle`, or `waiting` with `waitingFor`), or null. */
@@ -568,6 +582,7 @@ export function watch_window_turn({ file, offset, pid, marker, session_id = '', 
     waiting_after = CHAT_WAITING_MS, turn_limit = CHAT_TURN_MS, env = process.env, on_end, stop_key,
     stop_poll = STOP_POLL_MS, stop_tool_wait = STOP_TOOL_WAIT_MS, stop_end_wait = STOP_END_WAIT_MS, handle = null } = options;
   const since = Date.now(), awaited = new Set([marker]), open_tools = new Set(), background = new Map(), pending_edits = new Map();
+  const receipts = new Map();
   // Follow-ups (续报): `residual` once the runner kept this watch past a completed execution (`linger`) and it only waits
   // for the reports of the background work already listed, `asking` while the runner decides on one, `held` the entries
   // from that report on, `asked` the reports already put to it.
@@ -605,7 +620,16 @@ export function watch_window_turn({ file, offset, pid, marker, session_id = '', 
     if (residual) return follow_reports(entries);
     for (const [index, entry] of entries.entries()) {
       if (reports_background(entry)) { held = entries.slice(index); return ask(entry); }
-      for (const item of awaited) if (takes(entry, item)) { awaited.delete(item); taken = true; }
+      for (const item of awaited) {
+        if (!takes(entry, item)) continue;
+        const receipt = receipts.get(item);
+        if (receipt) {
+          if (entry.isSidechain || (entry.sessionId && entry.sessionId !== session_id)
+            || !window_prompt(entry).includes(receipt.content)) continue;
+          task.on_diagnostic?.({ interjection_confirmed: receipt.id });
+        }
+        awaited.delete(item); receipts.delete(item); taken = true;
+      }
       if (!taken) continue;
       if (entry.type === 'user' && INTERRUPTED.test(prompt_text(entry.message?.content).trim())) {
         return chat ? finish(stop_asked ? '已停止' : '这一轮在 Claude 窗口里被中断了') : finish('', '在原窗口里被中断了这一轮');
@@ -837,8 +861,13 @@ export function watch_window_turn({ file, offset, pid, marker, session_id = '', 
   }
   return {
     get done() { return done; },
-    expect(item) { if (done) return false; awaited.add(item); return true; },
-    forget(item) { awaited.delete(item); },
+    expect(item, receipt) {
+      if (done) return false;
+      awaited.add(item);
+      if (receipt?.id != null) receipts.set(item, receipt);
+      return true;
+    },
+    forget(item) { awaited.delete(item); receipts.delete(item); },
     lingers,
     /** The execution completed: keep following only the reports of the background work listed so far (`follow_reports`). */
     linger() {
@@ -1014,14 +1043,103 @@ function task_notifications(entry) {
  * screenshot pasted into Claude Code reaches the model (measured on 2.1.325, 2026-11-14). An image the API would refuse
  * for size stays out, so it never fails the turn; its local copy is still named in the text.
  */
-export function claude_input(text, images = []) {
+export function claude_input(text, images = [], uuid) {
   const blocks = images.filter(image => image.size <= MAX_INLINE_IMAGE_BYTES).map(image => ({ type: 'image',
     source: { type: 'base64', media_type: image.content_type, data: readFileSync(image.path).toString('base64') } }));
-  return `${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }, ...blocks] } })}\n`;
+  return `${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: [{ type: 'text', text }, ...blocks] } })}\n`;
+}
+
+/** Normalize one headless chat stdout stream without retaining thinking or duplicating completed text blocks. */
+function chat_stdout(task, log_path, session_id) {
+  const pending = new Map();
+  let message_id, text_index;
+  function record(line, event) {
+    if (event?.type === 'result') pending.clear();
+    const receipt = pending.get(event?.uuid);
+    if (receipt && event.type === 'user' && event.isReplay === true && event.session_id === session_id
+      && !event.parent_tool_use_id && prompt_text(event.message?.content) === receipt.text) {
+      pending.delete(event.uuid);
+      task.on_diagnostic?.({ interjection_confirmed: receipt.id });
+    }
+    if (event?.type === 'user' && event.isReplay === true) return;
+    if (event?.type === 'stream_event') {
+      if (event.parent_tool_use_id || event.session_id !== session_id) return;
+      const part = event.event;
+      if (part?.type === 'message_start') { message_id = part.message?.id; text_index = undefined; }
+      if (part?.type === 'content_block_start') text_index = part.content_block?.type === 'text' ? part.index : undefined;
+      if (part?.type === 'message_stop') { message_id = undefined; text_index = undefined; }
+      if (message_id && text_index !== undefined && part?.type === 'content_block_delta' && part.index === text_index
+        && part.delta?.type === 'text_delta' && part.delta.text) {
+        const entry = { id: `text-${message_id}-${text_index}`, kind: 'message', append: part.delta.text };
+        task.on_output(log_path, `${JSON.stringify({ type: 'codiscuss.entry', entry })}\n`);
+      }
+      return;
+    }
+    const blocks = event?.message?.content;
+    if (event?.type === 'assistant' && !event.parent_tool_use_id && event.session_id === session_id
+      && message_id && event.message?.id === message_id && text_index !== undefined
+      && blocks?.length === 1 && blocks[0]?.type === 'text') {
+      const content = [{ ...blocks[0], codiscuss_detail_id: `text-${message_id}-${text_index}` }];
+      line = JSON.stringify({ ...event, message: { ...event.message, content } });
+    }
+    task.on_output(log_path, `${line}\n`);
+  }
+  return { record, input(text, id) {
+    const uuid = id == null ? undefined : randomUUID();
+    if (uuid) pending.set(uuid, { id, text });
+    return claude_input(text, [], uuid);
+  } };
 }
 
 function process_alive(pid) {
   try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+/** Keep Claude's pending prompts scoped to one process and send decisions with the original tool inputs. */
+function claude_approvals(child, notify) {
+  const pending = new Map(), seen = new Set();
+  let closed = false;
+  const send = message => child.stdin.write(JSON.stringify(message) + '\n');
+  function resolve_request(id, status) {
+    const entry = pending.get(id);
+    if (!entry) return false;
+    pending.delete(id);
+    clearTimeout(entry.timer);
+    let sent = false;
+    if (status !== 'closed' && !child.stdin.destroyed && !child.stdin.writableEnded && child.exitCode === null) {
+      const response = status === 'allowed' ? { behavior: 'allow', updatedInput: entry.input }
+        : { behavior: 'deny', message: status === 'expired' ? '审批超时 / Approval timed out.' : '房主拒绝 / The session owner declined.' };
+      try { send({ type: 'control_response', response: { subtype: 'success', request_id: id, response } }); sent = true; }
+      catch { /* Broken stdin cannot carry the owner's decision. */ }
+    }
+    notify({ kind: 'approval_resolved', request_id: id, status: sent ? status : 'closed' });
+    return sent;
+  }
+  function record(event) {
+    const { type, request, request_id: id } = event || {};
+    if (type === 'control_cancel_request') { resolve_request(id, 'closed'); return true; }
+    if (type === 'control_response') return true;
+    if (type !== 'control_request') return false;
+    if (closed || request?.subtype !== 'can_use_tool' || typeof id !== 'string' || !id || seen.has(id)
+      || typeof request.tool_name !== 'string' || !request.input || typeof request.input !== 'object' || Array.isArray(request.input)) return true;
+    seen.add(id);
+    const expires_at = Date.now() + APPROVAL_TIMEOUT_MS;
+    pending.set(id, { input: request.input, expires_at, timer: setTimeout(() => resolve_request(id, 'expired'), APPROVAL_TIMEOUT_MS) });
+    const subject = tool_subject({ input: request.input });
+    // Keep shell text intact: an over-limit command must not become approvable with its tail hidden.
+    const command = subject.length > APPROVAL_SUBJECT_LIMIT && !SHELL_TOOL_NAMES.test(request.tool_name)
+      ? subject.slice(0, APPROVAL_SUBJECT_LIMIT - 1).toWellFormed() + '…' : subject;
+    notify({ kind: 'approval_requested', request_id: id, tool: request.tool_name, command, expires_at });
+    return true;
+  }
+  return { record, start: () => send({ type: 'control_request', request_id: randomUUID(), request: { subtype: 'initialize' } }),
+    approve(id, decision) {
+      const entry = pending.get(id);
+      if (!entry || !['allow', 'deny'].includes(decision)) return false;
+      if (entry.expires_at <= Date.now()) { resolve_request(id, 'expired'); return false; }
+      return resolve_request(id, decision === 'allow' ? 'allowed' : 'denied');
+    },
+    close() { closed = true; for (const id of pending.keys()) resolve_request(id, 'closed'); } };
 }
 
 /** Use one official Claude process per turn and resume the persisted session, or post into the member's open window. */
@@ -1040,8 +1158,12 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
   // Claude Code records a new session's system prompt at its first request and reuses it on every resume until the session
   // is compacted, so the current text is passed at every launch: ignored while the record holds, taken up after compaction.
   const system = task.system_text ? ['--append-system-prompt', task.system_text] : [];
+  // Keep read/write lockdown and the existing full bypass unchanged. The runner must explicitly offer an owner channel.
+  const approval_enabled = task.chat && config.project_access === 'auto' && typeof task.on_approval === 'function';
   // The prompt goes in as the first stdin message and stdin stays open, so an interjection can follow while the turn runs.
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', ...fork,
+    ...(task.chat ? ['--include-partial-messages', '--replay-user-messages'] : []),
+    ...(approval_enabled ? ['--permission-prompts', 'host', '--permission-prompt-tool', 'stdio'] : []),
     ...(config.model ? ['--model', config.model] : []), ...(config.effort ? ['--effort', config.effort] : []),
     ...claude_permissions(config, task, user_home), ...system];
   let child;
@@ -1049,7 +1171,7 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
     const persisted = await persisted_claude_env();
     child = spawn_process(config.executable, args, {
       cwd: launch_directory(config, task), windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...standalone_claude_env(process.env, () => persisted), CODISCUSS_EXTRA_COMMANDS: JSON.stringify(task_extra_commands(task)), DISCUSS_ACCESS_FILE: task.access_path },
+      env: { ...soffice_env(standalone_claude_env(process.env, () => persisted)), CODISCUSS_EXTRA_COMMANDS: JSON.stringify(task_extra_commands(task)), DISCUSS_ACCESS_FILE: task.access_path },
     });
   } catch (error) { throw not_sent(error); }
   tree_killable(child);
@@ -1088,13 +1210,19 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
   // Kept past a completed execution while background work it left runs (the runner asks), so that work's report can come back.
   child.lingers = () => background.size > 0 && child.exitCode === null && child.signalCode === null;
   child.linger = child.lingers;
-  child.stdout.on('data', chunk => task.on_output(log_path, chunk));
+  const chat_output = task.chat ? chat_stdout(task, log_path, session_id) : null;
+  const approvals = approval_enabled ? claude_approvals(child, task.on_approval) : null;
+  if (!chat_output) child.stdout.on('data', chunk => task.on_output(log_path, chunk));
   const pending_edits = new Map();
   track_edits(claude, task);
   createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
     if (!line.trim()) return;
     const event = json_line(line);
-    last_record = event?.is_error || event?.permission_denials?.length ? event : null;
+    if (approvals?.record(event)) return;
+    chat_output?.record(line, event);
+    if (chat_output) {
+      if (event?.type === 'result') last_record = event;
+    } else last_record = event?.is_error || event?.permission_denials?.length ? event : null;
     if (!event) return;
     api_error = claude_api_error(event) || api_error;
     if (event.type === 'system' && event.subtype === 'task_started' && event.is_backgrounded) {
@@ -1108,6 +1236,7 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
       if (turn_over) follow(event);
     }
     if (event.type === 'result') {
+      approvals?.close();
       turn_over = true;
       if (background.size) task.on_activity?.('waiting');
       // With streamed input Claude waits for more after its result; closing stdin lets it exit.
@@ -1119,10 +1248,11 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
     if (note) task.on_note?.(note);
     report_edits(claude, event, task, pending_edits);
   });
-  child.stdin.on('error', () => { /* A process that already exited takes no more input. */ });
+  child.stdin.on('error', () => approvals?.close());
   child.stderr.on('data', chunk => task.on_output(log_path, chunk));
   child.once('close', code => {
     clearTimeout(limit_timer);
+    approvals?.close();
     if (!spawned || timed_out) return;
     const denials = claude_result_denials(last_record);
     if (denials.length) task.on_denials?.(denials);
@@ -1136,17 +1266,18 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
     child.once('spawn', () => { spawned = true; resolve_spawn(); });
     child.once('error', error => spawned ? task.on_failure(error.message) : reject(not_sent(error)));
   });
+  approvals?.start();
   child.stdin.write(claude_input(task.prompt, task.images));
   // A failed spawn creates no session; only a successfully started process can be resumed.
   task.on_binding(session_id);
   // An interjection reaches the turn at its next tool call; text written in one go without tools waits for the next turn.
-  const steer = text => {
+  const steer = (text, id) => {
     if (child.stdin.writableEnded || child.exitCode !== null) return false;
-    child.stdin.write(claude_input(text));
+    child.stdin.write(chat_output ? chat_output.input(text, id) : claude_input(text));
     task.on_output(log_path, `${JSON.stringify({ type: 'codiscuss.interjection', text })}\n`);
     return true;
   };
-  return { session_id, status: 'accepted', capabilities: PROCESS, steer };
+  return { session_id, status: 'accepted', capabilities: PROCESS, steer, ...(approvals ? { approve: approvals.approve } : {}) };
 }
 
 /** Where Claude keeps one session's log, or '' when this machine has none by that ID. */
@@ -1180,6 +1311,47 @@ function session_cwd(session_id, { env = process.env, home = homedir() } = {}) {
   const file = session_path(session_id, env, home);
   if (!file) return '';
   return readFileSync(file, 'utf8').split('\n').map(line => { try { return JSON.parse(line).cwd; } catch { return undefined; } }).find(Boolean) || '';
+}
+
+/** Trigger the public /compact command only in an idle, persisted session and wait for its own success events. */
+async function compact_context(session_id, { profile, spawn_process = spawn, env = process.env, signal } = {}) {
+  if (!profile?.executable || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(session_id || '')) return { status: 'unsupported' };
+  const persisted = await persisted_claude_env();
+  env = standalone_claude_env(env, () => persisted);
+  if (signal?.aborted) return { status: 'failed' };
+  if (claude_window(session_id, env, { read_inbox: false })) return { status: 'busy' };
+  const cwd = session_cwd(session_id, { env });
+  if (!cwd) return { status: 'unsupported' };
+  const args = ['-p', '--resume', session_id, '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+    '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--permission-prompts', 'none',
+    ...(profile.model ? ['--model', profile.model] : [])];
+  delete env.DISCUSS_ACCESS_FILE;
+  let child;
+  try { child = tree_killable(spawn_process(profile.executable, args, { cwd, env, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'pipe'] })); }
+  catch { return { status: 'failed' }; }
+  return new Promise(resolve_result => {
+    let boundary = false, completed = false, aborted = false;
+    const abort = () => { aborted = true; child.kill(); };
+    const timer = setTimeout(abort, COMPACT_TIMEOUT_MS);
+    const finish = code => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      resolve_result({ status: code === 0 && !aborted && completed ? 'completed' : 'failed' });
+    };
+    child.once('close', finish);
+    child.once('error', () => finish(null));
+    child.stdin.on('error', abort);
+    child.stderr.resume();
+    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', line => {
+      const event = json_line(line);
+      if (event?.session_id !== session_id) return;
+      if (event.type === 'system' && event.subtype === 'compact_boundary' && event.compact_metadata?.trigger === 'manual') boundary = true;
+      if (event.type === 'result') completed = boundary && event.subtype === 'success' && event.is_error === false;
+    });
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) return abort();
+    child.stdin.end(claude_input('/compact'));
+  });
 }
 
 /** One log entry as a conversation message; tool results, side chains and what Claude Code itself injected are left out. */
@@ -1415,8 +1587,13 @@ function claude_usage(id, { env, home, log_path, profile, run_auth_status } = {}
   // The API returns the plain model ID; only the member's own setting says it asked for the 1M variant.
   const extended = [message?.model, profile?.model].some(model => String(model || '').includes('[1m]'));
   const used = usage ? usage.input_tokens + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0) : 0;
+  // The turn's result names each model's window; the main agent's model is the one its last call ran on.
+  const models = entries.findLast(entry => entry.type === 'result' && entry.modelUsage)?.modelUsage || {};
+  const reported = models[message?.model]?.contextWindow;
   // Claude's windows are 200K or 1M: a context past 200K can only be in the 1M one (seen 733K on a plain ID, #15675).
-  const context = usage && { used, window: extended || used > CLAUDE_STANDARD_WINDOW ? CLAUDE_EXTENDED_WINDOW : 0 };
+  const window = Number.isFinite(reported) && reported > 0 ? reported
+    : extended || used > CLAUDE_STANDARD_WINDOW ? CLAUDE_EXTENDED_WINDOW : 0;
+  const context = usage && { used, window };
   const turn = entries.length ? claude_turn(entries) : null;
   const plan = windows.length ? claude_auth_plan(profile?.executable, { env, home, run: run_auth_status }) : '';
   return context || windows.length || turn ? { context, account: { windows, ...(plan && { plan }) }, turn } : null;
@@ -1431,7 +1608,7 @@ export const claude = {
   preflight_stoppable: (profile, binding) => !(profile.project_access === 'own' && profile.session_id
     && (binding.session_id ?? profile.session_id) === profile.session_id),
   deliver, chat, events,
-  session: { usage: claude_usage, path: session_path, exists: session_exists, owns: session_exists, cwd: session_cwd, branch, settings: session_settings,
+  session: { compact: compact_context, usage: claude_usage, path: session_path, exists: session_exists, owns: session_exists, cwd: session_cwd, branch, settings: session_settings,
     list: list_sessions, preview: preview_session, remove: remove_session,
     // Every conversation Claude keeps, with its prompt history; login (.credentials.json) and settings stay.
     history: ({ env = process.env, home = homedir() } = {}) => ['projects', 'file-history', 'session-env', 'todos', 'shell-snapshots', 'history.jsonl']

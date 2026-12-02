@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 
 import { admin_main } from './admin_account.mjs';
 import { main as service_main, read_registry, run_service, service_home, service_pid } from './discussion_service.mjs';
-import { launch_main, steward_task_memory } from './discussion_launch.mjs';
+import { launch_main, room_patch, steward_task_memory } from './discussion_launch.mjs';
 import { setup_main, website_python } from './discussion_setup.mjs';
 import { local_main } from './discussion_local.mjs';
 import { t } from './i18n.mjs';
@@ -198,6 +198,7 @@ async function moss_window_guard(args) {
     (command === '--json' && ['status', 'list'].includes(sub));
   const private_skill = window === 'private' && (['analytics', 'schema'].includes(command) ||
     (['execution', 'state'].includes(command) && sub === 'view') ||
+    (command === 'execution' && sub === 'proposal') ||
     (command === 'share-card' && ['materials', 'render', 'help', '--help', '-h'].includes(sub)));
   if ((command === 'channel' && sub === 'send') || service_read || private_skill || ['help', '--help', '-h', 'status', 'list'].includes(command) ||
       (command === 'steward' && (['help', '--help', '-h', 'status'].includes(sub) || (sub === 'settings' && args.length === 2))) ||
@@ -206,14 +207,30 @@ async function moss_window_guard(args) {
   throw new Error(t('此窗口不能通过命令行更改本机平台。'));
 }
 
+async function patch_cli(args) {
+  const { positionals, values } = parseArgs({ args, allowPositionals: true,
+    options: { execution: { type: 'string' }, revision: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
+  const usage = t('用法：codiscuss patch check|apply|revert [ROOM] --execution N [--revision REV]。应用或撤销前先运行 check，再传 worktree_revision。');
+  if (values.help || !positionals.length) return process.stdout.write(usage + '\n');
+  const [op, room_id] = positionals;
+  if (positionals.length > 2 || !['check', 'apply', 'revert'].includes(op) || !/^[1-9]\d*$/.test(values.execution || ''))
+    throw new Error(usage);
+  const result = await room_patch(service_home(), { op, room_id, execution_id: Number(values.execution),
+    revision: values.revision }, { local_cli: true });
+  return process.stdout.write(JSON.stringify(result) + '\n');
+}
+
 /** Keep startup convenient while separating local service management from website operations. */
 async function main(args = process.argv.slice(2)) {
   const [command] = args;
-  if (['--help', '-h', 'help'].includes(command)) return process.stdout.write(HELP + '\n  ' + t('analytics  查看全房间协作统计') + '\n  ' + t('steward  查看、配置或请求MOSS') + '\n  ' + t('search  搜索单个或全部房间') + '\n');
+  if (command === 'patch' && (process.env.DISCUSS_ACCESS_FILE !== undefined || args.some(arg => /^--access-file(?:=|$)/.test(arg))))
+    throw new Error(t('房间成员不能应用或撤销补丁，请使用 codiscuss execution proposal 查看提案。'));
+  if (['--help', '-h', 'help'].includes(command)) return process.stdout.write(HELP + '\n  ' + t('analytics  查看全房间协作统计') + '\n  ' + t('steward  查看、配置或请求MOSS') + '\n  ' + t('search  搜索单个或全部房间') + '\n  ' + t('patch  检查、应用或撤销补丁提案') + '\n');
   const access = bound_access_guard(args);
   if (access && command === 'admin' && args[1] === 'media')
     throw new Error(t('房间成员凭据不能管理本机媒体服务'));
   await moss_window_guard(args);
+  if (command === 'patch') return patch_cli(args.slice(1));
   if (command === 'service') return service_cli(args.slice(1));
   if (command === 'launch' && access?.transport === 'external' && access.file_scope) {
     throw new Error(t('外部成员的只读任务不能使用本机 launch 命令。'));

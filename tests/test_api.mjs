@@ -811,13 +811,13 @@ test('a session is resumed only if Pi restores its native shell tools', async t 
   assert.equal(session_fits(file('old-confined'), true), false);
   assert.equal(session_fits(file('old-native'), true), true);
   assert.equal(session_fits(file('shell-removed'), true), false);
-  const launch = session_id => {
+  const launch = (session_id, external = false) => {
     let args;
     const notes = [];
     const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
     child.kill = () => child.emit('close', null);
     const result = pi_delivery({ cli: 'pi.js', profile: { model: 'm', api_protocol: 'chat' }, key: 'k', binding: { session_id }, service_home: home,
-      context_file: '', system_file: '', prompt: 'go', task: { id: 'free-1', directory: home, on_note: note => notes.push(note) },
+      context_file: '', system_file: '', prompt: 'go', task: { id: 'free-1', directory: home, on_note: note => notes.push(note), api_context: { external_access: external } },
       spawn_process: (_node, given) => { args = given; return child; } });
     child.emit('close', 0);
     return { args, notes, session_id: result.session_id };
@@ -830,6 +830,9 @@ test('a session is resumed only if Pi restores its native shell tools', async t 
   assert.equal(resumed.session_id, 'old-native', 'a native session is resumed');
   assert.ok(!resumed.notes.some(note => /旧会话/.test(note)));
   assert.notEqual(launch('shell-removed').session_id, 'shell-removed');
+  const external = launch('old-confined', true);
+  assert.equal(external.session_id, 'old-confined');
+  assert.ok(external.args.includes('--session') && external.args.includes('--no-builtin-tools'));
 });
 
 for (const persisted of [false, true]) test(`Pi cold startup requires both persistence and turn progress (session header on disk: ${persisted})`, async t => {
@@ -954,6 +957,20 @@ test('every member gets the event log, only the host the proactive post', () => 
   assert.ok(['read_execution', 'read_attachment', 'read_goal'].every(name => member.some(item => item.name === name)));
 });
 
+test('an API host submits private dispatch reasoning beside the visible assignment', async t => {
+  const { context, seen } = await room_stub(t, () => [201, { receipt: { id: 2 } }]);
+  const schema = role => participant_tools({ role }).find(tool => tool.name === 'submit_chat').parameters.properties;
+  assert.equal(schema('member').dispatch_reason, undefined);
+  assert.equal(schema('host').dispatch_reason.type, 'string');
+  assert.equal(schema('host').dispatch_reason.maxLength, schema('host').summary.maxLength);
+  context.role = 'host';
+  await execute_tool(context, { name: 'submit_chat', arguments: { text: 'Check the baseline', to: ['Codex'],
+    dispatch_reason: 'Owns the previous baseline' } }, participant_tools(context));
+  const sent = seen.find(call => call.path === '/messages').body;
+  assert.equal(sent.text, 'Check the baseline');
+  assert.equal(sent.dispatch_reason, 'Owns the previous baseline');
+});
+
 test('the runner captures a last remark only where the adapter declares capture and the service has no answer or refused submit (6)', async t => {
   const { seen, context } = await room_stub(t, () => [200, { message: { id: 1 } }]);
   const runner = { replies: new Map(), denied: new Set(), log() {},
@@ -993,7 +1010,7 @@ test('a full-access API member works with Pi\'s own bash, and the file its comma
     return changes.changes.length && !changes.provisional;
   }, () => runner.tick());
   const names = mock.calls[0].body.tools.map(item => item.function?.name);
-  assert.ok(names.includes('bash') && !names.includes('glob') && !names.includes('submit_chat'), 'Pi\'s own tools, not ours');
+  assert.ok(names.includes('bash') && names.includes('read_proposal') && !names.includes('glob') && !names.includes('submit_chat'), 'Pi\'s own tools, not ours');
   assert.equal(readFileSync(join(project, 'out', 'note.txt'), 'utf8').trim(), 'hi');
   // The model's shell never sees the API key, though Pi got it from the runner.
   assert.ok(!readFileSync(join(project, 'out', 'env.txt'), 'utf8').includes(SECRET), 'the key is not in the shell environment');
@@ -1126,3 +1143,51 @@ test('Pi reports saved image edits from extension details and drops failed bash 
   assert.deepEqual(edits, [join(project, 'images', 'cover.png'), join(project, 'out', 'ok.js')]);
 });
 
+
+test('external proposal retries reuse the frozen payload after a relay timeout', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'codiscuss-proposal-retry-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const room = 'external-test', submissions = [];
+  const proposal = { root: 0, version: 1, patch_sha256: 'a'.repeat(64), files: [] };
+  let mirror_reads = 0;
+  const context = { room, execution_id: 21, external_access: { room }, external_open_level: 'read',
+    participant: 'DeepSeek', task_id: 21, directory, signal: new AbortController().signal,
+    pending_submissions: new Map(), async proxy_request(_home, request) {
+      if (request.mirror) {
+        mirror_reads++;
+        return mirror_reads === 1 ? { status: 200, body: { proposal } } : { status: 409, body: { error: 'remote drift' } };
+      }
+      if (request.method === 'GET') return { status: 504 };
+      submissions.push(request.body);
+      return submissions.length === 1 ? { status: 504 }
+        : { status: 200, body: { receipt: { id: 13, submission_id: request.body.submission_id } } };
+    } };
+  const tools = participant_tools(context);
+  const submit = () => execute_tool({ ...context }, { name: 'submit_chat', arguments: { text: 'same', changes: true, root: 0 } }, tools);
+  assert.equal((await submit()).result.outcome, 'unknown');
+  assert.equal((await submit()).result.id, 13);
+  assert.equal(mirror_reads, 1);
+  assert.deepEqual(submissions, [submissions[0], submissions[0]]);
+  assert.deepEqual(submissions[0].proposal, proposal);
+});
+
+test('external Pi exposes the mirror tools rather than native file and shell tools', async t => {
+  const f = await site_fixture(t);
+  const draft = join(f.root, 'draft');
+  mkdirSync(draft);
+  const mock = await model_fixture(t, (call, calls) => calls.length === 1
+    ? tool_reply(call, 'write', { file_path: '0/new.txt', content: 'mirror\n' })
+    : text_reply(call, '仅验证工具'));
+  let finish;
+  const done = new Promise(resolve => { finish = resolve; });
+  const task = { id: 'external-tools', directory: f.root, participant: 'DeepSeek', prompt: '写入外部镜像。',
+    api_context: { home: f.home, room: 'external-test', role: 'member', external_access: {}, external_open_level: 'read',
+      draft_directory: draft, requests: [] },
+    on_output() {}, on_exit: finish, on_failure: finish };
+  await deliver_task(profiles(f.home, mock.base_url).DeepSeek, {}, task);
+  await done;
+  const names = mock.calls[0].body.tools.map(item => item.function.name).sort();
+  assert.deepEqual(names, ['edit', 'read', 'read_message', 'read_messages', 'read_room', 'repo_grep',
+    'repo_list', 'repo_pull', 'repo_read', 'repo_rm', 'repo_status', 'submit_chat', 'write']);
+  assert.equal(readFileSync(join(draft, 'mirror', '0', 'new.txt'), 'utf8'), 'mirror\n');
+});

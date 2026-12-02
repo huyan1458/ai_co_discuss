@@ -153,7 +153,7 @@ export default defineConfig(({ mode }) => mode === "markdown" ? {
     emptyOutDir: true,
     modulePreload: false,
     rolldownOptions: {
-      input: { docx: "frontend/office/docx.js", xlsx: "frontend/office/xlsx.js", pptx: "frontend/office/pptx.js" },
+      input: { model: "frontend/model-renderer.js", docx: "frontend/office/docx.js", xlsx: "frontend/office/xlsx.js", pptx: "frontend/office/pptx.js" },
       preserveEntrySignatures: "exports-only",
       output: { format: "es", entryFileNames: "[name].js", chunkFileNames: "chunks/[name]-[hash].js", assetFileNames: "assets/[name]-[hash][extname]" },
     },

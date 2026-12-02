@@ -29,11 +29,15 @@
   - 左侧默认有“管理员（本机账号）”，开启托管服务后下方列出所有“托管账号”和“新建账号”按钮。
   - 选中“管理员”或某个托管账号，可统一管理它的**命令行登录**（Claude Code / Codex / Gemini 登录状态、切换登录方式或退出，Claude Code 推荐 Setup Token）、**API 密钥**、**技能**（从“技能库”勾选安装或拖入 `.zip`/文件夹导入）、**随包工作流**与**系统提示词**（托管账号可编辑：发给该账号由共议唤醒的所有成员，排在该账号用户自己在“设置 → 系统提示词”里写的内容之前，用户在网页和命令里改不到（它保存在该账号自己的服务目录，不是防篡改保证）；不写入 CLAUDE.md、AGENTS.md；管理员本人的在网页“设置”里改）。程序更新不会改动已装的工作流；工作流区的用法同概览页的检查更新：标题旁标出“已是最新”或可同步的数量；右上角按钮在一致时是“检查随包工作流”，有差异时变为蓝色的“同步到最新版”，确认后补装缺少的、用最新版替换不同的（被替换的旧版先备份到该账号服务目录的 `backups/workflows`，在这里做过的修改也会被替换）。
 
-在“账号 → 技能”选中“管理员”或隔离托管账号，在“官方随包技能”中按名称或描述查找，例如 `forum-browsing`。可安装、更新或从“已安装”移除它。共议内置的 5 个协作技能和管理员手动安装的技能不能在此移除。官方随包与管理员导入的“技能库”是两个来源。更新或替换内容有差异的副本，以及移除已修改的受管技能时，原文件先备份到该账号服务目录的 `backups/skills/`。
+在“账号 → 技能”选中“管理员”或隔离托管账号，在“官方随包技能”中按名称或描述查找，例如 `forum-browsing`。勾选组名选择该组当前显示的可安装或可更新技能，再逐项调整；组内仅选一部分时显示半选。例如只选一项时，点击“安装所选技能（1）”仅提交当前显示且已勾选的技能。可从“已安装”移除它。共议内置的 5 个协作技能和管理员手动安装的技能不能在此移除。官方随包与管理员导入的“技能库”是两个来源。更新或替换内容有差异的副本，以及移除已修改的受管技能时，原文件先备份到该账号服务目录的 `backups/skills/`。
 
-命令行用 `codiscuss admin skill official` 查随包清单，`codiscuss admin skill list owner` 查管理员已装技能的来源和 `outdated` 状态。用 `codiscuss admin skill install owner forum-browsing --source official` 安装或更新，用 `codiscuss admin skill remove owner forum-browsing` 移除。把 `owner` 换成隔离托管账号名即可管理该账号。省略 `--source` 时只有一个来源匹配才会安装。
+“办公”组包含 Word、Excel、PowerPoint 和 PDF 四个技能，可用 `codiscuss admin skill install owner --group office` 一起安装。
+
+按组安装可用 `codiscuss admin skill install owner --group 调研`（组名 `调研`、`Research` 和标识 `research` 在中英文环境均可用）。命令行用 `codiscuss admin skill official` 查随包清单，`codiscuss admin skill list owner` 查管理员已装技能的来源和 `outdated` 状态。用 `codiscuss admin skill install owner forum-browsing --source official` 安装或更新，用 `codiscuss admin skill remove owner forum-browsing` 移除。把 `owner` 换成隔离托管账号名即可管理该账号。省略 `--source` 时只有一个来源匹配才会安装。
 
 在隔离托管账号的详情顶部点“打开终端”，或运行 `codiscuss admin shell <账号>`，可以该账号的 Windows 身份打开 PowerShell，用于登录站点或配置该账号的环境。终端从该用户的个人目录开始。管理面板必须运行在本机或远程桌面登录后的交互式 Windows 桌面会话中。通过 SSH 调用时，窗口仍出现在面板所在的桌面，不会出现在 SSH 客户端。未隔离的账号不能使用此功能。
+
+在“概览 → 本机”查看 LibreOffice 的安装状态和程序路径。缺少时可点“复制安装命令”，在电脑上运行。Windows 托管机使用机器级安装，让隔离账号也能读取程序。命令行运行 `codiscuss admin status` 可查看同一结果。
 
 ## 托管账号：给别人开账号用这台电脑上的 AI
 
@@ -146,7 +150,7 @@ Windows 可以从托盘打开面板。macOS 和 Linux 的命令行入口见下�
 | 绑定/解绑自建中转、生成接入码 | `codiscuss admin site status`、`site connect <接入码\|站点>`、`site disconnect`、`entry code` |
 | 托管入口与隧道 | `codiscuss admin entry start\|stop`、`entry join <接入码>`、`entry open\|close relay\|tunnel`、`entry tunnel <域名>`、`entry tunnel reconnect` |
 | 托管账号生命周期 | `codiscuss admin account list`、`account add <名>`、`account start\|stop\|disable\|enable\|remove\|password <名>`、`account isolate\|protect <名>`、`shell <名>` |
-| 登录、密钥、技能与提示词 | `codiscuss admin login status <对象>`、`key add <对象> --base-url … --key …`、`skill official`、`skill install <对象> <技能> [--source official\|library]`、`workflow install <对象>`、`workflow update <对象>`、`prompt set <对象> --file …` |
+| 登录、密钥、技能与提示词 | `codiscuss admin login status <对象>`、`key add <对象> --base-url … --key …`、`skill official`、`skill install <对象> <技能> [--source official\|library]`、`skill install <对象> --group <组名>`、`workflow install <对象>`、`workflow update <对象>`、`prompt set <对象> --file …` |
 
 注：`<对象>` 填 `owner` 代表管理员自己，填托管账号名代表对应托管账号。`account add` 中途失败时，解决问题后重跑同一命令会自动从缺少的步骤续做。
 

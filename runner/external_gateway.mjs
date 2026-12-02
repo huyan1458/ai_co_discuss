@@ -13,7 +13,7 @@ import { site_fetch } from './entry_client.mjs';
 import { atomic_json } from './files.mjs';
 import { t } from './i18n.mjs';
 import { claim_relayed_command } from './remote_policy.mjs';
-import { repo_grep, repo_list, repo_read } from './repo_read.mjs';
+import { repo_grep, repo_list, repo_pull, repo_read, repo_stat } from './repo_read.mjs';
 import { b64url, from_b64url } from './webauthn.mjs';
 
 const REGISTRY_FILE = 'external.json';
@@ -130,11 +130,11 @@ export function local_room(home, room_id) {
       const config = JSON.parse(readFileSync(config_path, 'utf8'));
       const url = new URL(config.site);
       if (config.room !== room_id || !['127.0.0.1', 'localhost'].includes(url.hostname) || typeof config.token !== 'string') continue;
-      const configured = [config.cwd, ...(Array.isArray(config.extra_directories) ? config.extra_directories : [])];
+      const configured = [config.cwd, ...(Array.isArray(config.extra_directories) ? config.extra_directories : [])]
+        .map(item => typeof item === 'string' ? item : item?.path);
       return { id: room_id, site: url.origin, token: config.token,
         directories: configured.filter(item => typeof item === 'string' && item),
-        guest_directories: configured.map(item => typeof item === 'string' ? item : item?.path)
-          .filter(directory => typeof directory === 'string' && isAbsolute(directory)) };
+        guest_directories: configured.filter(directory => typeof directory === 'string' && isAbsolute(directory)) };
     } catch { /* A broken configuration grants nothing. */ }
   }
   return null;
@@ -461,7 +461,7 @@ async function external_api(home, ctx, external_id, entry, room, payload) {
   const prefix = `/api/external/rooms/${encodeURIComponent(entry.room_id)}/`;
   const rest = typeof path === 'string' && path.startsWith(prefix) ? path.slice(prefix.length) : null;
   const [sub, query = ''] = rest === null ? [] : rest.split(/(?=\?)/);
-  if (!['GET', 'POST'].includes(method) || rest === null || path.includes('..') || !SUB_PATH.test(sub || '') || !QUERY.test(query)) {
+  if (!['GET', 'POST'].includes(method) || rest === null || sub?.includes('..') || !SUB_PATH.test(sub || '') || !QUERY.test(query)) {
     throw new GatewayError(400, '外部成员请求地址无效', {}, 'bad_path');
   }
   check_token(entry, token);
@@ -481,10 +481,29 @@ function in_room(room, directory) {
 }
 
 /** Run one read-only engine operation in an open directory. */
-function engine_call(directory, { op, path, query, offset, limit, max_bytes, max_results, case_sensitive }) {
+function engine_call(directory, { op, path, query, offset, limit, max_bytes, max_results, case_sensitive, sha256, files }) {
   if (op === 'ls') return repo_list(directory, path ?? '', { offset, limit });
   if (op === 'read') return repo_read(directory, path, { offset, max_bytes });
+  if (op === 'pull') return repo_pull(directory, path, { offset, sha256 });
+  if (op === 'stat') return repo_stat(directory, files);
   return repo_grep(directory, query, { path: path ?? '', case_sensitive: case_sensitive === true, max_results });
+}
+
+function read_audit(room, ctx, member_path, payload, result) {
+  const { op, root, offset, read_id, files } = payload;
+  return local_call(room, 'POST', `${member_path}/reads`, { token: room.token, fetcher: ctx.fetcher, body: { op, root,
+    path: String(result.path ?? payload.path ?? ''), bytes: result.ok ? result.total_bytes ?? result.bytes ?? 0 : 0,
+    outcome: result.ok ? 'ok' : 'denied', reason: result.ok ? '' : result.reason,
+    ...(op === 'pull' ? { offset: offset ?? 0, read_id } : {}),
+    ...(op === 'stat' && Array.isArray(files) && files.length <= 50 ? { paths: files.map(file => file?.path) } : {}) } })
+    .catch(() => ({ status: 503, body: null }));
+}
+
+async function stable_read_grant(room, ctx, member_path, root, root_id) {
+  const grant = await local_call(room, 'GET', member_path, { token: room.token, fetcher: ctx.fetcher }).catch(() => null);
+  const member = grant?.body?.member ?? grant?.body;
+  return grant?.status === 200 && member?.status === 'active' && member.scope === 'read' &&
+    member.directory_ids?.[root] === root_id && typeof member.directories?.[root] === 'string' && in_room(room, member.directories[root]);
 }
 
 /**
@@ -493,7 +512,7 @@ function engine_call(directory, { op, path, query, offset, limit, max_bytes, max
  */
 async function external_repo(home, ctx, external_id, entry, room, payload) {
   const { op, token, root } = payload || {};
-  if (!['ls', 'read', 'grep'].includes(op)) throw new GatewayError(400, '读取操作须为 ls、read 或 grep');
+  if (!['ls', 'read', 'grep', 'pull', 'stat'].includes(op)) throw new GatewayError(400, '读取操作不受支持');
   check_token(entry, token);
   const member_path = `/api/rooms/${encodeURIComponent(room.id)}/external-members/${encodeURIComponent(entry.member_id)}`;
   const grant = await local_call(room, 'GET', member_path, { token: room.token, fetcher: ctx.fetcher });
@@ -504,22 +523,30 @@ async function external_repo(home, ctx, external_id, entry, room, payload) {
     return { status: 403, body: { ...text_of('外部成员资格已结束'), code: 'external_ended', reason: 'external_ended' } };
   }
   if (member.scope !== 'read' || !Array.isArray(member.directories)) return { status: 403, body: { ...text_of('这位外部成员只能讨论，不能读取项目'), code: 'not_readable', reason: 'not_readable' } };
-  if (op === 'ls' && root === undefined) return { status: 200, body: { directories: member.directories.map((directory, index) => ({ root: index, name: basename(directory) })) } };
+  const root_ids = member.directory_ids ?? [];
+  if (op === 'ls' && root === undefined) return { status: 200, body: { directories: member.directories.flatMap((directory, index) =>
+    in_room(room, directory) ? [{ root: index, name: basename(directory), root_id: root_ids[index] }] : []) } };
   const directory = Number.isSafeInteger(root) ? member.directories[root] : undefined;
   if (!directory || !in_room(room, directory)) return { status: 403, body: { ...text_of('这个目录没有对你开放'), code: 'bad_root', reason: 'bad_root' } };
-  const result = await engine_call(directory, payload);
-  const record = await local_call(room, 'POST', `${member_path}/reads`, { token: room.token, fetcher: ctx.fetcher, body: { op, root,
-    path: String(result.path ?? payload.path ?? ''), bytes: result.ok ? result.bytes || 0 : 0, outcome: result.ok ? 'ok' : 'denied', reason: result.ok ? '' : result.reason } })
-    .catch(() => ({ status: 503, body: null }));
-  if (!result.ok) return { status: 403, body: { ...text_of('读取被拒绝（{reason}）', { reason: result.reason }), code: 'engine_denied', reason: result.reason } };
-  if (record.status !== 200 || record.body?.allowed !== true || record.body?.recorded !== true) {
-    return { status: record.status === 200 ? 403 : record.status >= 500 ? 503 : record.status,
-      body: { ...(record.body?.allowed === false ? text_of('读取不被允许（{reason}）', { reason: record.body.code || '' }) : text_of('读取记录写入失败，未返回内容')),
-        code: record.body?.code || 'audit_failed',
-        reason: record.body?.code || 'audit_failed' } };
+  if (['pull', 'stat'].includes(op) && !/^[a-f0-9]{16}$/.test(root_ids[root])) return { status: 409, body: { ok: false, code: 'root_changed' } };
+  const continuation = op === 'pull' && Number.isSafeInteger(payload.offset) && payload.offset > 0;
+  const record = continuation ? await read_audit(room, ctx, member_path, payload, { ok: true }) : null;
+  const result = continuation && record.body?.allowed !== true ? { ok: false, reason: 'missing_pull_head' } : await engine_call(directory, payload);
+  const audit = record ?? await read_audit(room, ctx, member_path, payload, result);
+  if (!result.ok && !continuation) return { status: 403, body: { ...text_of('读取被拒绝（{reason}）', { reason: result.reason }), code: 'engine_denied', reason: result.reason } };
+  if (audit.status !== 200 || audit.body?.allowed !== true || (!continuation && audit.body?.recorded !== true)) {
+    return { status: audit.status === 200 ? 403 : audit.status >= 500 ? 503 : audit.status,
+      body: { ...(audit.body?.allowed === false ? text_of('读取不被允许（{reason}）', { reason: audit.body.code || '' }) : text_of('读取记录写入失败，未返回内容')),
+        code: audit.body?.code || 'audit_failed',
+        reason: audit.body?.code || 'audit_failed' } };
   }
+  if (!result.ok) return { status: 403, body: { ok: false, reason: result.reason } };
+  if (['pull', 'stat'].includes(op) && !await stable_read_grant(room, ctx, member_path, root, root_ids[root]))
+    return { status: 409, body: { ok: false, code: 'root_changed', reason: 'root_changed' } };
+  const read_id = audit.body?.read_id ?? payload.read_id;
+  if (op === 'pull' && !Number.isSafeInteger(read_id)) return { status: 503, body: { ok: false, reason: 'audit_failed' } };
   await keep_key(home, ctx, external_id);
-  return { status: 200, body: { ...result, root } };
+  return { status: 200, body: { ...result, root, root_id: root_ids[root], ...(op === 'pull' ? { read_id } : {}) } };
 }
 
 /** `external-leave`: leave with the member's own credential, then forget the key. */
