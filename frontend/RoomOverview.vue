@@ -1036,7 +1036,11 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
         {{ t('本房间草稿已达 80% 以上，接近上限时将停止派活。') }}
       </p>
       <p v-else-if="room_storage.home_warning" class="pb-storage-note">
-        {{ room_storage.local_bytes > 0
+        {{ view.launch.projects_restricted === true
+          ? room_storage.local_bytes > 0
+            ? t('账号存储已占 {used} / {limit}（含房间记录与附件 {local}），建议清理临时文件或销毁旧房间。', { used: format_storage_bytes(room_storage.total_bytes), limit: format_storage_bytes(room_storage.home_limit), local: format_storage_bytes(room_storage.local_bytes) })
+            : t('账号存储已占 {used} / {limit}，建议清理临时文件。', { used: format_storage_bytes(room_storage.total_bytes), limit: format_storage_bytes(room_storage.home_limit) })
+          : room_storage.local_bytes > 0
           ? t('本机数据已占 {used} / {limit}（含房间记录与附件 {local}），建议清理临时文件或销毁旧房间。', { used: format_storage_bytes(room_storage.total_bytes), limit: format_storage_bytes(room_storage.home_limit), local: format_storage_bytes(room_storage.local_bytes) })
           : t('本机数据已占 {used} / {limit}，建议清理临时文件。', { used: format_storage_bytes(room_storage.total_bytes), limit: format_storage_bytes(room_storage.home_limit) }) }}
       </p>

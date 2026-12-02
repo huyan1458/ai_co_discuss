@@ -15,12 +15,13 @@ export function use_analytics_page() {
 }
 
 // The last report per preset period, scope and time zone, kept in this browser so the page opens on it at once while a
-// fresh one is computed (user #17166). Only the few latest are kept: a report can run to a few hundred KB. Custom date
+// fresh one is computed (user #17166). Only the latest few are kept: a report can run to a few hundred KB. Custom date
 // ranges are never stored, so a one-off range cannot push out the presets that are opened every day (#18335).
 const REPORT_CACHE_STORAGE = "codiscuss.analytics-cache.scoped";
-const REPORT_CACHE_LIMIT = 6;
 /** The preset periods of the range report, in display order. */
 export const RANGE_PRESETS = ["24h", "7d", "30d", "all"];
+// One slot per preset and room scope (all rooms / current room), so switching around never evicts a preset (#21243).
+const REPORT_CACHE_LIMIT = RANGE_PRESETS.length * 2;
 let report_cache = null;
 
 function report_cache_entries() {
@@ -41,12 +42,17 @@ export function read_report_cache(key) {
 /** Whether a period is one of the cached presets (custom `{ from, to }` ranges are not). */
 export const is_cached_period = (period) => RANGE_PRESETS.includes(period);
 
-/** Keep a fresh report, dropping the oldest beyond the limit; a full storage keeps it for this page only. */
+/** Keep a fresh report, dropping the oldest beyond the limit. When the storage is full, the stored copy keeps only this
+ * report so the next visit still opens on it; if even that fails, it lives for this page only. */
 export function write_report_cache(key, data, at) {
   const entries = report_cache_entries();
   entries[key] = { data, at };
   for (const old of Object.keys(entries).sort((a, b) => entries[a].at - entries[b].at).slice(0, -REPORT_CACHE_LIMIT)) delete entries[old];
-  try { localStorage.setItem(REPORT_CACHE_STORAGE, JSON.stringify(entries)); } catch { /* storage full: memory only */ }
+  try { localStorage.setItem(REPORT_CACHE_STORAGE, JSON.stringify(entries)); return; } catch { /* storage full */ }
+  try {
+    localStorage.removeItem(REPORT_CACHE_STORAGE);
+    localStorage.setItem(REPORT_CACHE_STORAGE, JSON.stringify({ [key]: entries[key] }));
+  } catch { /* still full: memory only */ }
 }
 
 

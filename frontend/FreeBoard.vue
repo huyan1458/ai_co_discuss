@@ -132,7 +132,9 @@ function member_tone(member) {
   if (external && (external.ended || (external.expires_at && external.expires_at <= clock.value))) return "neutral";
   if (external_declined.value.has(member.id) && !busy(member)) return "warning";
   if (unregistered(member) || protection_of(member)?.paused) return "warning";
-  if (member.execution?.stale || (member.pending && member.adopt_error)) return "error";
+  if (member.pending && member.adopt_error) return "error";
+  // Answers are still accepted in the grace period: amber like the card, red only once it fails.
+  if (member.execution?.stale) return "warning";
   if (member.held_until) return "warning";
   if (busy(member)) return member.pending && !LIVE.includes(member.execution?.status) ? "warning" : "primary";
   return member.execution?.status === "failed" ? "error" : "neutral";
@@ -147,7 +149,7 @@ function member_status(member, state) {
   if (held?.paused) return t('暂停接单：外部用户在场，{reason}', { reason: held.reason });
   if (unregistered(member)) return member.access === 'external' ? t('待签到') : t('待注册');
   const execution = member.execution;
-  if (execution && LIVE.includes(execution.status)) return execution.stale ? t('执行失联，停止未确认') : t('正在处理');
+  if (execution && LIVE.includes(execution.status)) return execution.stale ? t('等待接入程序续租') : t('正在处理');
   // Out of quota: nothing is delivered until the reset, except that the owner's next message to it is tried at once.
   if (member.quota_until) return t('额度已用尽，预计 {value1} 恢复；给它发新消息会立即再试', { value1: format_clock_time(member.quota_until * 1000, { hour: "2-digit", minute: "2-digit" }) });
   // Voided in a window or App the runner cannot stop: that turn may still run, so new messages wait for it.
@@ -208,11 +210,11 @@ const status = computed(() => {
   if (room.value.archived) return { tone: "neutral", title: t('已存档'), detail: "" };
   if (!read.value) return { tone: "neutral", title: "", detail: "" };
   const working = (free.value.members || []).filter(busy);
-  if (working.some((member) => member.execution?.stale)) return { tone: "error", title: t('执行失联'), detail: t('停止未确认，可在成员菜单中停止后重发') };
+  if (working.some((member) => member.execution?.stale)) return { tone: "warning", title: t('等待接入程序续租'), can_stop: true };
   const undeliverable = working.find((member) => member.pending && member.adopt_error && !LIVE.includes(member.execution?.status));
   if (undeliverable) return { tone: "error", title: t('无法投递'), detail: t('{value1} 的消息未送达，原因见对话区', { value1: bridge.display_name(undeliverable.name) }) };
   const latest_chain = latest_chain_id.value;
-  if (working.length) return { tone: "primary", title: t('处理中'), detail:
+  if (working.length) return { tone: "primary", title: t('处理中'), can_stop: true, detail:
     working.map((member) => `${bridge.display_name(member.name)} ${LIVE.includes(member.execution?.status) ? t('正在处理') : member.held_until ? t('等上一轮结束') : t('待投递 {value1} 条', { value1: member.pending })}`).join(" · ") };
   const halted = (free.value.halted_chains || []).find((chain) => chain.chain_id === latest_chain);
   if (halted?.reason === "budget" && halted.asked_rounds) return { tone: "warning", title: t('主持人申请轮数'), continue_chain: latest_chain,
@@ -493,8 +495,8 @@ watch(() => room.value.id, () => { starting.value = false; });
         <UDropdownMenu v-else-if="view.access?.can_manage && !room.archived && status.continue_chain" :items="continue_actions" :content="{ align: 'end' }" :ui="{ content: 'channel-menu' }">
           <UButton :label="t('继续')" icon="i-lucide-play" size="xs" color="success" variant="soft" class="pb-primary-slot pb-continue-chain" :title="status.detail" :loading="Boolean(continuing)" :disabled="Boolean(continuing)" />
         </UDropdownMenu>
-        <UButton v-else-if="view.access?.can_manage && !room.archived" :label="t('全部停止')" size="xs" color="error" variant="soft" class="pb-primary-slot pb-stop-all" :title="status.title === t('处理中') ? t('停止所有成员正在做的工作，并取消还没投递的请求；发新消息即重新开始') : status.title"
-          :disabled="status.title !== t('处理中')" :loading="is_running('stop_room')" @click="act('stop_room')">
+        <UButton v-else-if="view.access?.can_manage && !room.archived" :label="t('全部停止')" size="xs" color="error" variant="soft" class="pb-primary-slot pb-stop-all" :title="status.can_stop ? t('停止所有成员正在做的工作，并取消还没投递的请求；发新消息即重新开始') : status.title"
+          :disabled="!status.can_stop" :loading="is_running('stop_room')" @click="act('stop_room')">
           <template #leading><span v-if="!is_running('stop_room')" class="pb-stop-glyph" aria-hidden="true"></span></template>
         </UButton>
       </div>
@@ -536,7 +538,7 @@ watch(() => room.value.id, () => { starting.value = false; });
             <div class="pb-member-body" :data-member="member.name">
               <div class="pb-member-name"><MemberNameEdit :name="member.name" :editable="can_describe" /><UIcon v-if="member.role === 'host'" name="i-lucide-crown" :title="t('主持人')" /><small translate="no" class="notranslate" :title="member_tag(member, false) || undefined">{{ member_tag(member) }}</small></div>
               <div v-if="member_setup(member) || in_workflow(member.name)" class="pb-member-model" :title="external_of(member) ? external_tag(member, clock, { full: true }) : bridge.participant_session_hint(member.name, room, view.launch.room_models)"><small v-if="in_workflow(member.name)" class="pb-workflow-member" :title="t('来自工作流「{value1}」', { value1: workflow.label })">{{ t('工作流') }}</small>{{ member_setup(member) }}</div>
-              <div class="pb-member-status" :class="`is-${member_tone(member)}`"><span class="pb-dot"></span><span class="pb-member-status-text" :title="member.execution?.status === 'failed' ? member.execution.result : member.held_until || protection_of(member)?.paused ? member_status(member, item.state) : undefined">{{ member_status(member, item.state) }}</span><span v-if="quota_state(member_quota(view, member.name))" class="pb-member-quota">{{ quota_state(member_quota(view, member.name)) }}</span><SpeedBadge v-if="member_speed_tier(member)" class="pb-speed-badge" :tier="member_speed_tier(member)" size="xs" /><ContextMeter :usage="member_usage(view, member.name)" mode="row" class="pb-member-usage" /></div>
+              <div class="pb-member-status" :class="`is-${member_tone(member)}`"><span class="pb-dot"></span><span class="pb-member-status-text" :title="member.execution?.status === 'failed' ? member.execution.result : member.execution?.stale || member.held_until || protection_of(member)?.paused ? member_status(member, item.state) : undefined">{{ member_status(member, item.state) }}</span><span v-if="quota_state(member_quota(view, member.name))" class="pb-member-quota">{{ quota_state(member_quota(view, member.name)) }}</span><SpeedBadge v-if="member_speed_tier(member)" class="pb-speed-badge" :tier="member_speed_tier(member)" size="xs" /><ContextMeter :usage="member_usage(view, member.name)" mode="row" class="pb-member-usage" /></div>
             </div>
             <UDropdownMenu :open="menu_open === member.name" @update:open="(open) => menu_open = open ? member.name : ''" :items="member_menu(member)" :content="{ align: 'end' }" :ui="{ content: 'channel-menu' }"><UButton icon="i-lucide-ellipsis" color="neutral" variant="ghost" size="xs" class="pb-member-more" :aria-label="t('{value1} 的更多操作', { value1: member.name })" /></UDropdownMenu>
             </div></UContextMenu>

@@ -901,9 +901,9 @@ const free_busy = computed(() => {
         ? Math.max(...report.requests.map((request) => request.message_id || 0)) || report.request_message_id
         : report?.request_message_id;
       return [{ id: `free-${execution.id}`, author: member.name, member_id: member.id, retry, attempt, replaced,
-        text: execution.stale ? t('执行失联：网站已不再接受本次回答，软件停止未确认') : retry ? t('等待自动重试')
+        text: execution.stale ? t('等待接入程序续租') : retry ? t('等待自动重试')
           : execution.paused_at ? t('已在私聊中暂停，等你补充后接着做') : ACTIVITY_LABELS[execution.activity] || t('正在处理'),
-        paused: Boolean(execution.paused_at), working: !execution.stale && !retry, created_at: execution.created_at, adapter: member.adapter, capabilities: execution.capabilities,
+        paused: Boolean(execution.paused_at), stale: execution.stale, working: !retry, created_at: execution.created_at, adapter: member.adapter, capabilities: execution.capabilities,
         activity: execution.activity, activity_at: execution.activity_at, model: execution.model || "", effort: execution.effort || "", notes: execution.notes || 0, last_note: execution.last_note || "", steps: execution.steps || 0, tools: execution.tools || [],
         background_tasks: execution.background_tasks || [],
         execution_id: execution.id, request_message_id: report?.request_message_id, work_message_id, layout_after: report?.layout_after,
@@ -1215,6 +1215,7 @@ function replaced_title(replaced) {
  * Silence while a command runs is expected, so it is named as such instead of a possible hang.
  */
 function working_status(message, now) {
+  if (message.stale) return { text: message.text, live: false, warning: true };
   // Data shown after the page was hidden or offline may be old; silence counts only up to when it was last current.
   const observed = view.value.observed_until ? Math.min(now, Math.floor(view.value.observed_until / 1000)) : now;
   const silent = Math.max(0, observed - (message.activity_at || message.created_at));
@@ -2832,11 +2833,14 @@ const free_layout = computed(() => {
     siblings.push(item);
     supplements.set(item.interjection_parent_id, siblings);
   }
-  for (const item of roots) {
-    if (!root_set.has(item.interjection_parent_id)) ordered.push(item);
-    ordered.push(...(supplements.get(item.id) || []));
+  const visit_message = (item) => {
+    ordered.push(item);
+    const children = supplements.get(item.id) || [];
+    children.filter((child) => !child.interjection_restarted).forEach(visit_message);
     visit(slots.get(item.id) || [], item.id);
-  }
+    children.filter((child) => child.interjection_restarted).forEach(visit_message);
+  };
+  roots.filter((item) => !root_set.has(item.interjection_parent_id)).forEach(visit_message);
   return [...ordered, ...tail];
 });
 const window_focus = ref(null); // null follows the newest rows
@@ -4882,7 +4886,10 @@ function composer_media_connection() {
 /** Snapshot a request and reserve its attachment uploads before detaching the draft. */
 async function send_media() {
   if (!composer_send_ready.value || media_job.value) return;
-  const key = media_key.value, mode = composer_mode.value, params = media_params.value;
+  const key = media_key.value, mode = composer_mode.value;
+  const draft_params = media_params.value;
+  const max_n = draft_params.output_format === "svg" ? 1 : image_settings.value?.limits?.max_n ?? 10;
+  const params = mode === "image" ? { ...draft_params, n: Math.min(draft_params.n ?? 1, max_n) } : draft_params;
   const connection = composer_media_connection(), computer = view.value.file_cache_scope;
   const files = media_attachments.value, images = files.filter(file => file.content_type.startsWith("image/"));
   const prompt_text = media_prompt(), reply_to = view.value.reply_to;
@@ -4890,7 +4897,7 @@ async function send_media() {
   const action = selected.length ? "edit" : "generate";
   const defaults = mode === "image" ? image_settings.value : video_settings.value;
   const media_request = media_display_request(mode, {
-    model: defaults?.model, size: defaults?.size, ...(mode === "image" ? { n: 1 } : {}), ...params,
+    model: defaults?.model, size: defaults?.size, ...params,
   }, action);
   const roles = mode === "image" && selected.length > 1 ? params.attachment_roles || {} : {};
   const references = bridge.snapshot_media_references(selected.map(file => file.id), roles);
@@ -5367,7 +5374,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <div class="channel-message-byline">
               <UAvatar :src="message_identity(message)?.icon" :icon="message.relay_room && !message_identity(message)?.icon ? 'i-lucide-link' : undefined" :text="message_identity(message)?.initials || '?'" :alt="message_name(message)" size="md" class="channel-avatar" :class="message_identity(message)?.style" />
               <div class="channel-message-meta">
-                <div class="channel-message-author"><strong>{{ message_name(message) }}</strong><UBadge v-if="message.external?.owner" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('你绑定的账号在群里的发言')">{{ t('房主') }}</UBadge><UBadge v-else-if="is_group_window && !message.external && !message.relay_room && message.author === '用户'" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('房主直接在网页下达的指令，不是群聊发言')">{{ t('房主指令') }}</UBadge><UBadge v-if="message.silent && !card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('这条回答没有经两步发送，只留在这里，没有发到群里')">{{ t('未发往群') }}</UBadge><UBadge v-if="card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="card.channel_out_title">{{ card.channel_out }}</UBadge><UBadge v-if="card.scheduled_duty" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('职责：{text}', { text: card.scheduled_duty })">{{ t('定时汇报') }}</UBadge><UBadge v-if="message.interjection_parent_id" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('插话') }}</UBadge><span class="channel-message-round">{{ card.round_label }}</span><UBadge v-for="badge in card.line.badges.filter((item) => !item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="!QUIET_SOURCES.has(message.source)" size="xs" color="neutral" variant="soft" class="channel-source">{{ bridge.sources[message.source] }}</UBadge><UBadge v-if="message.kind === 'receipt'" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('运行回执') }}</UBadge><UBadge v-if="message.proactive" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员在自己的窗口里应用户要求主动发言，不是在回答房间的请求')">{{ t('主动发言') }}</UBadge><UBadge v-if="message.relay_room" :disabled="message.relay_title == null" as="button" type="button" size="xs" color="neutral" variant="soft" class="channel-source channel-relay-source" :title="t('另一房间的主持人经房主凭据在本房间发言；点击打开该房间')" @click="message.relay_title !== null && act('room', message.relay_room)">{{ relay_label(message) }}</UBadge><UBadge v-if="message.relay_room && is_group_window" size="xs" color="neutral" variant="soft" class="channel-source" :title="message.relay?.speak ? t('上级窗口要求 MOSS 把回答发到群里') : t('只办事并回报上级窗口，回答不发到群里')">{{ relay_mode(message.relay?.speak) }}</UBadge><UBadge v-if="message.submitted_by && message.submitted_by !== message.author && !(message.source === 'proxy' && message.submitted_by === '用户') && !message.author?.startsWith('guest:')" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('{value1} 代发', { value1: bridge.display_name(message.submitted_by) }) }}</UBadge><UBadge v-if="message.source === 'auto'" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员结束时没有提交回答，本机服务把它最后一段回复收录为本次回答')">{{ t('自动收录') }}</UBadge><UBadge v-for="badge in card.line.badges.filter((item) => item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="card.waits" size="xs" color="neutral" variant="soft" class="channel-source" :title="card.speaking_expert ? t('{value1} 说完后交给主持人处理', { value1: bridge.display_name(card.speaking_expert) }) : t('等待主持人处理')">{{ t('待主持人处理') }}</UBadge></div>
+                <div class="channel-message-author"><strong>{{ message_name(message) }}</strong><UBadge v-if="message.external?.owner" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('你绑定的账号在群里的发言')">{{ t('房主') }}</UBadge><UBadge v-else-if="is_group_window && !message.external && !message.relay_room && message.author === '用户'" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('房主直接在网页下达的指令，不是群聊发言')">{{ t('房主指令') }}</UBadge><UBadge v-if="message.silent && !card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('这条回答没有经两步发送，只留在这里，没有发到群里')">{{ t('未发往群') }}</UBadge><UBadge v-if="card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="card.channel_out_title">{{ card.channel_out }}</UBadge><UBadge v-if="card.scheduled_duty" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('职责：{text}', { text: card.scheduled_duty })">{{ t('定时汇报') }}</UBadge><UBadge v-if="message.interjection_parent_id && !message.interjection_restarted" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('插话') }}</UBadge><span class="channel-message-round">{{ card.round_label }}</span><UBadge v-for="badge in card.line.badges.filter((item) => !item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="!QUIET_SOURCES.has(message.source)" size="xs" color="neutral" variant="soft" class="channel-source">{{ bridge.sources[message.source] }}</UBadge><UBadge v-if="message.kind === 'receipt'" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('运行回执') }}</UBadge><UBadge v-if="message.proactive" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员在自己的窗口里应用户要求主动发言，不是在回答房间的请求')">{{ t('主动发言') }}</UBadge><UBadge v-if="message.relay_room" :disabled="message.relay_title == null" as="button" type="button" size="xs" color="neutral" variant="soft" class="channel-source channel-relay-source" :title="t('另一房间的主持人经房主凭据在本房间发言；点击打开该房间')" @click="message.relay_title !== null && act('room', message.relay_room)">{{ relay_label(message) }}</UBadge><UBadge v-if="message.relay_room && is_group_window" size="xs" color="neutral" variant="soft" class="channel-source" :title="message.relay?.speak ? t('上级窗口要求 MOSS 把回答发到群里') : t('只办事并回报上级窗口，回答不发到群里')">{{ relay_mode(message.relay?.speak) }}</UBadge><UBadge v-if="message.submitted_by && message.submitted_by !== message.author && !(message.source === 'proxy' && message.submitted_by === '用户') && !message.author?.startsWith('guest:')" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('{value1} 代发', { value1: bridge.display_name(message.submitted_by) }) }}</UBadge><UBadge v-if="message.source === 'auto'" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员结束时没有提交回答，本机服务把它最后一段回复收录为本次回答')">{{ t('自动收录') }}</UBadge><UBadge v-for="badge in card.line.badges.filter((item) => item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="card.waits" size="xs" color="neutral" variant="soft" class="channel-source" :title="card.speaking_expert ? t('{value1} 说完后交给主持人处理', { value1: bridge.display_name(card.speaking_expert) }) : t('等待主持人处理')">{{ t('待主持人处理') }}</UBadge></div>
                 <span v-if="card.model || card.effort" class="channel-message-provenance channel-message-model" :title="[card.model, card.effort].filter(Boolean).join(' · ')"><bdi v-if="card.model" class="channel-model-id">{{ card.model }}</bdi><span v-if="card.effort" class="channel-model-effort">{{ card.model ? ` · ${card.effort}` : card.effort }}</span></span>
               </div>
               <div class="channel-message-provenance channel-message-facts"><RequestStatus v-if="card.badges?.length" :badges="card.badges" @locate="(id) => locate({ id })" /><time :title="format_datetime(message.created_at)">{{ short_clock_time(message.created_at) }}</time><UButton :label="`#${message.id}`" color="neutral" variant="link" size="xs" :aria-label="t('查看原文 #{value1}', { value1: message.id })" class="channel-message-id" @click="emit('detail', message.id)" /></div>
@@ -5385,7 +5392,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                 {{ t('同时还原被回退执行修改的文件') }}
               </label>
               <div class="channel-edit-actions">
-                <UButton :label="t('取消')" size="xs" variant="ghost" color="neutral" @click="cancel_edit" />
+                <UButton :label="t('取消')" size="xs" variant="ghost" color="neutral" aria-expanded="true" @click="cancel_edit" />
                 <UButton type="submit" :label="t('回退并发送')" size="xs" color="primary" :disabled="!card.editing_plan" :loading="card.editing_pending" />
               </div>
             </form>
@@ -5478,7 +5485,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <component v-if="card.private_chat" :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" :text="t('私聊：查看这次执行的过程')"><UButton icon="i-lucide-message-square" class="channel-private-chat-key" size="xs" color="neutral" variant="ghost" :aria-label="t('查看 #{value1} 的执行过程', { value1: message.id })" @click="open_private_chat(act, message.author, card.execution_id)" /></component>
             <component :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" v-if="!card.private_chat && !card.can_take_back && !is_share" :text="t('回复')"><UButton icon="i-lucide-corner-up-left" size="xs" color="neutral" variant="ghost" :aria-label="t('回复 #{value1}', { value1: message.id })" @click="reply_to(message)" /></component>
             <component :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" v-if="card.can_retract && !card.editing" :text="t('撤回')"><UButton icon="i-lucide-undo-2" size="xs" color="neutral" variant="ghost" :aria-label="t('撤回 #{value1}', { value1: message.id })" @click="retract(message.id)" :loading="card.retracting" /></component>
-            <component :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" v-if="card.can_take_back && !card.editing" :text="t('编辑')"><UButton icon="i-lucide-pencil" size="xs" color="neutral" variant="ghost" :aria-label="t('编辑 #{value1}，回退到它之前重新发送', { value1: message.id })" @click="start_edit(message)" /></component>
+            <component :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" v-if="card.can_take_back && !card.editing" :text="t('编辑')"><UButton icon="i-lucide-pencil" size="xs" color="neutral" variant="ghost" :aria-label="t('编辑 #{value1}，回退到它之前重新发送', { value1: message.id })" aria-expanded="false" @click="start_edit(message)" /></component>
             <component :is="card.armed ? UTooltip : BareSlot" disable-hoverable-content :ui="KEY_TIP_UI" v-if="!card.narrow && speech_ready && !is_share && message.kind !== 'receipt' && !card.editing" :text="card.reading ? t('停止朗读') : t('朗读')"><UButton :icon="card.reading ? 'i-lucide-square' : 'i-lucide-volume-2'" size="xs" color="neutral" variant="ghost" :aria-label="card.reading ? t('停止朗读') : t('从 #{value1} 开始朗读', { value1: message.id })" @click="card.reading ? reader.stop() : reader.start(message.id)" /></component>
             <UDropdownMenu v-if="card.armed" :open="card.menu_open" :items="card.actions" :content="{ align: 'start', sideOffset: 5 }" :ui="{ content: 'channel-menu' }" @update:open="(open) => menu_open_id = open ? message.id : 0"><UButton icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :aria-label="t('消息 #{value1} 的更多操作', { value1: message.id })" /></UDropdownMenu>
             <UButton v-else icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :aria-label="t('消息 #{value1} 的更多操作', { value1: message.id })" aria-haspopup="menu" @click="open_card_menu(message.id)" />

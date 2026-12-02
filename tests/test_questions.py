@@ -3,10 +3,12 @@
 import json
 import unittest
 import uuid
+from contextlib import closing
 from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from backend.server import QUEUE_RESTART_RESULT, connect_db, init_database, migrate_restarted_message_parents
 from tests import test_free_room as base
 
 
@@ -242,7 +244,7 @@ class QuestionTests(base.HostRoomTests):
         self.assertIn(answered["message_id"], [item["message_id"] for item in detail["requests"]])
         self.assertEqual(len(self.request(f"{self.path}/inbox", token=self.owner)[1]["executions"][0]["interjections"]), 1)
 
-    def test_only_live_steering_groups_the_message_under_the_original(self):
+    def test_steering_and_queue_restart_group_under_the_original(self):
         for steer, resume in ((True, True), (False, True), (False, False)):
             with self.subTest(steer=steer, resume=resume):
                 original = self.say("Original task", to=["Codex"])[1]["message"]["id"]
@@ -251,13 +253,16 @@ class QuestionTests(base.HostRoomTests):
                     "action": "delivery", "stoppable": True, "progress": True, "steer": steer, "resume": resume}, self.owner)
                 self.say("Follow-up", to=["Codex"], queue=True)
                 queue = self.request(self.path)[1]["free"]["queued_messages"]["items"]
-                self.request(f"{self.path}/queue", {"action": "send", "id": queue[0]["id"]}, self.owner)
+                code, _ = self.request(f"{self.path}/queue", {"action": "send", "id": queue[0]["id"]}, self.owner)
+                self.assertEqual(code, 200)
                 messages = self.request(f"{self.path}/messages")[1]["messages"]
                 supplement = next(item for item in reversed(messages) if item["text"] == "Follow-up")
-                self.assertEqual(supplement["interjection_parent_id"], original if steer else None)
+                expected = original if steer or not resume else None
+                self.assertEqual(supplement["interjection_parent_id"], expected)
+                self.assertEqual(supplement["interjection_restarted"], not steer and not resume)
                 status, trace = self.request(f"{self.path}/trace?message_id={supplement['id']}", token=self.owner)
                 self.assertEqual(status, 200, trace)
-                self.assertEqual(trace["message"]["interjection_parent_id"], original if steer else None)
+                self.assertEqual(trace["message"]["interjection_parent_id"], expected)
                 if steer:
                     insertion = next(record["data"] for record in trace["records"] if record["kind"] == "interjection")
                     self.assertEqual((insertion["execution_id"], insertion["status"]), (execution, "pending"))
@@ -270,6 +275,81 @@ class QuestionTests(base.HostRoomTests):
                     self.assertTrue(any(record["source"] == "history" and record["data"].get("action") == "interjection"
                                         for record in delivered))
                 self.request(f"{self.path}/stop", {}, self.owner)
+
+    def test_queue_restart_groups_only_when_all_recipients_share_an_original(self):
+        names = ["Codex", "Antigravity"]
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                original = self.say("Original", to=names if shared else names[:1])[1]["message"]["id"]
+                if not shared:
+                    self.say("Other original", to=names[1:])
+                for name in names:
+                    execution = self.reserve_for(name)[1]["id"]
+                    self.request(f"{self.path}/executions/{execution}", {
+                        "action": "delivery", "stoppable": True, "steer": False}, self.owner)
+                self.say("Follow-up to both", to=names, queue=True)
+                queue = self.request(self.path)[1]["free"]["queued_messages"]["items"]
+                self.assertEqual(self.request(f"{self.path}/queue", {"action": "send", "id": queue[0]["id"]}, self.owner)[0], 200)
+                messages = self.request(f"{self.path}/messages")[1]["messages"]
+                self.assertIsNone(next(m for m in messages if m["id"] == original)["interjection_parent_id"])
+                self.assertEqual(messages[-1]["interjection_parent_id"], original if shared else None)
+                self.request(f"{self.path}/stop", {}, self.owner)
+
+    def test_historical_queue_restart_recovers_the_parent_from_the_audit_trail(self):
+        original = self.say("Original", to=["Codex"])[1]["message"]["id"]
+        execution = self.reserve_for("Codex")[1]["id"]
+        self.request(f"{self.path}/executions/{execution}", {"action": "delivery", "stoppable": True}, self.owner)
+        self.say("Restart follow-up", to=["Codex"], queue=True)
+        queue = self.request(self.path)[1]["free"]["queued_messages"]["items"]
+        self.assertEqual(self.request(f"{self.path}/queue", {"action": "send", "id": queue[0]["id"]}, self.owner)[0], 200)
+        self.reserve_for("Codex")
+        ordinary = self.say("Ordinary follow-up", to=["Claude"])[1]["message"]["id"]
+        with closing(connect_db(self.database)) as connection, connection:
+            connection.execute("DELETE FROM restarted_message_parents")
+            connection.execute("DELETE FROM site_preferences WHERE key='restarted_message_parents_v1'")
+            migrate_restarted_message_parents(connection)
+            migrate_restarted_message_parents(connection)
+        messages = self.request(f"{self.path}/messages")[1]["messages"]
+        self.assertEqual(next(m for m in messages if m["text"] == "Restart follow-up")["interjection_parent_id"], original)
+        self.assertIsNone(next(m for m in messages if m["id"] == ordinary)["interjection_parent_id"])
+
+    def test_historical_queue_restart_migration_ignores_malformed_event_json(self):
+        original = self.say("Original", to=["Codex"])[1]["message"]["id"]
+        execution = self.reserve_for("Codex")[1]["id"]
+        self.request(f"{self.path}/executions/{execution}", {"action": "delivery", "stoppable": True}, self.owner)
+        self.say("Restart follow-up", to=["Codex"], queue=True)
+        queue = self.request(self.path)[1]["free"]["queued_messages"]["items"]
+        self.assertEqual(self.request(f"{self.path}/queue", {"action": "send", "id": queue[0]["id"]}, self.owner)[0], 200)
+        self.reserve_for("Codex")
+        ordinary = self.say("Ordinary follow-up", to=["Claude"])[1]["message"]["id"]
+        supplement = next(m["id"] for m in self.request(f"{self.path}/messages")[1]["messages"] if m["text"] == "Restart follow-up")
+        member_id = self.member_id("Codex")
+        valid_exec = json.dumps({"execution_id": execution, "member_id": member_id,
+                                 "status": "cancelled", "result": QUEUE_RESTART_RESULT})
+        valid_send = json.dumps({"path": "/queue", "status": 200, "elapsed_ms": 5,
+                                 "payload": json.dumps({"action": "send"})})
+        with closing(connect_db(self.database)) as connection, connection:
+            room_id, latest_at = connection.execute("SELECT room_id, MAX(at) FROM room_events").fetchone()
+            rows = [
+                (room_id, latest_at + 100, "api.write", "{"),
+                (room_id, latest_at + 200, "api.write", json.dumps({"path": "/queue", "status": 200, "elapsed_ms": 0, "payload": "{"})),
+                (room_id, latest_at + 300, "message.posted", "{"),
+                (room_id, latest_at + 300, "execution.changed", valid_exec),
+                (room_id, latest_at + 300, "api.write", valid_send),
+                (room_id, latest_at + 400, "message.posted", json.dumps({"message_id": supplement})),
+                (room_id, latest_at + 400, "request.created", "{"),
+                (room_id, latest_at + 400, "execution.changed", "{"),
+                (room_id, latest_at + 400, "execution.changed", valid_exec),
+                (room_id, latest_at + 400, "api.write", valid_send),
+            ]
+            connection.executemany("INSERT INTO room_events(room_id,at,kind,data) VALUES(?,?,?,?)", rows)
+            connection.execute("DELETE FROM restarted_message_parents")
+            connection.execute("DELETE FROM site_preferences WHERE key='restarted_message_parents_v1'")
+        init_database(self.database, seed=False)
+        messages = self.request(f"{self.path}/messages")[1]["messages"]
+        restarted = next(m for m in messages if m["id"] == supplement)
+        self.assertEqual((restarted["interjection_parent_id"], restarted["interjection_restarted"]), (original, True))
+        self.assertIsNone(next(m for m in messages if m["id"] == ordinary)["interjection_parent_id"])
 
     def test_a_goal_waiting_only_on_a_question_does_not_idle_wake_the_host(self):
         receipt = self.ask_owner_question()

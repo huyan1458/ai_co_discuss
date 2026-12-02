@@ -53,7 +53,7 @@ from . import moss_channel_sends
 from .free_room import relay_provenance
 from .free_room import ROOM_FAILURE_RESET_SQL, ROOM_WAITING_SINCE_SQL, STEWARD_SESSION_TEMPLATE, convert_suggestion, message_suggestions, replace_steward_member, save_suggestions, sync_participants
 from .free_room import account_quotas, quota_plans, quota_usage, report_quota, save_quota_plan
-from .free_room import HOST_WITHDRAW_RESULT, OWNER_INTERRUPT_RESULT, OWNER_REWIND_RESULT, OWNER_STOP_RESULT, observed_host_versions
+from .free_room import HOST_WITHDRAW_RESULT, OWNER_INTERRUPT_RESULT, OWNER_REWIND_RESULT, OWNER_STOP_RESULT, QUEUE_RESTART_RESULT, observed_host_versions
 from .free_room import adopt_recommendation, recommend_member, register_member, require_member
 from .private_chat import chat_action, member_chat
 from .external_members import external_api, guard_route as guard_external_route, is_external_path, owner_api as external_owner_api, require_external
@@ -336,16 +336,19 @@ media.message_id AS no_wake_id, media.media_meta,
 answered.execution_id, answered.request_message_id, answered.layout_after, answered.layout_at, COALESCE(withdrawn.kind,'') AS withdrawn,
 CASE WHEN messages.author='用户' THEN (
   SELECT CASE WHEN COUNT(parent_id)=COUNT(*) AND MIN(parent_id)=MAX(parent_id) THEN MIN(parent_id) END
-  FROM (SELECT (SELECT MIN(original.message_id) FROM member_requests original
+  FROM (SELECT COALESCE(restart.parent_message_id, (SELECT MIN(original.message_id) FROM member_requests original
       JOIN messages parent ON parent.id=original.message_id AND parent.author='用户'
       WHERE original.room_id=messages.room_id AND (original.execution_id=i.execution_id OR original.id IN
         (SELECT request_id FROM retried_requests WHERE execution_id=i.execution_id))
-        AND original.message_id<messages.id AND c.steer=1 AND i.status!='failed') AS parent_id
+        AND original.message_id<messages.id AND c.steer=1 AND i.status!='failed')) AS parent_id
     FROM member_requests target LEFT JOIN execution_interjections i ON i.room_id=messages.room_id
       AND i.submission_id='queue-' || messages.id || '-' || target.member_id
     LEFT JOIN execution_capabilities c ON c.execution_id=i.execution_id
-    WHERE target.message_id=messages.id)
+    LEFT JOIN restarted_message_parents restart ON restart.request_id=target.id
+    WHERE target.room_id=messages.room_id AND target.message_id=messages.id)
 ) END AS interjection_parent_id,
+EXISTS(SELECT 1 FROM member_requests r JOIN restarted_message_parents p ON p.request_id=r.id
+    WHERE r.room_id=messages.room_id AND r.message_id=messages.id) AS interjection_restarted,
 EXISTS(SELECT 1 FROM proactive_messages p WHERE p.message_id=messages.id) AS proactive,
 EXISTS(SELECT 1 FROM moss_silent_answers s WHERE s.message_id=messages.id) AS silent,
 outbound.channel AS out_channel, outbound.state AS out_state,
@@ -742,6 +745,47 @@ def migrate_dispatch_withdrawals(connection):
                     WHERE s.message_id=m.id)))""")
 
 
+def migrate_restarted_message_parents(connection):
+    """Recover historical links only when a successful queue send logged a new message and its interruption."""
+    if not connection.execute("""INSERT OR IGNORE INTO site_preferences(key,value)
+        VALUES('restarted_message_parents_v1','1')""").rowcount:
+        return
+    connection.execute("""WITH sends AS (
+        SELECT room_id,id,at,
+          at+COALESCE(CASE WHEN json_valid(data) THEN json_extract(data,'$.elapsed_ms') END,0)+1 AS ended
+        FROM room_events WHERE kind='api.write' AND json_valid(data)
+          AND CASE WHEN json_valid(data) THEN json_extract(data,'$.path') END='/queue'
+          AND CASE WHEN json_valid(data) THEN json_extract(data,'$.status') END=200
+          AND CASE WHEN json_valid(data) THEN
+            CASE WHEN json_valid(json_extract(data,'$.payload'))
+              THEN json_extract(json_extract(data,'$.payload'),'$.action')='send' END
+          END
+    ), restarts AS (
+        SELECT e.room_id,e.id,
+          CASE WHEN json_valid(e.data) THEN json_extract(e.data,'$.execution_id') END AS execution_id,
+          CASE WHEN json_valid(e.data) THEN json_extract(e.data,'$.member_id') END AS member_id,
+          (SELECT p.id FROM room_events p WHERE p.room_id=e.room_id AND p.kind='message.posted'
+            AND p.id<e.id AND p.at BETWEEN s.at-1 AND e.at AND json_valid(p.data)
+            ORDER BY p.id DESC LIMIT 1) AS posted_id
+        FROM sends s JOIN room_events e ON e.room_id=s.room_id AND e.id<s.id AND e.kind='execution.changed'
+          AND e.at BETWEEN s.at-1 AND s.ended AND json_valid(e.data)
+        WHERE CASE WHEN json_valid(e.data) THEN json_extract(e.data,'$.status') END='cancelled'
+          AND CASE WHEN json_valid(e.data) THEN json_extract(e.data,'$.result') END=?
+    )
+    INSERT OR IGNORE INTO restarted_message_parents(request_id,parent_message_id)
+    SELECT target.id,MIN(parent.id) FROM restarts e JOIN room_events p ON p.id=e.posted_id AND json_valid(p.data)
+    JOIN messages m ON m.id=CASE WHEN json_valid(p.data) THEN json_extract(p.data,'$.message_id') END
+      AND m.room_id=e.room_id AND m.author='用户'
+    JOIN member_requests target ON target.room_id=e.room_id AND target.message_id=m.id AND target.member_id=e.member_id
+    JOIN retried_requests old ON old.execution_id=e.execution_id
+    JOIN member_requests original ON original.id=old.request_id AND original.room_id=e.room_id
+    JOIN messages parent ON parent.id=original.message_id AND parent.author='用户' AND parent.id<m.id
+    WHERE EXISTS(SELECT 1 FROM room_events r WHERE r.room_id=e.room_id AND r.kind='request.created'
+        AND r.id>p.id AND r.id<e.id AND json_valid(r.data)
+        AND CASE WHEN json_valid(r.data) THEN json_extract(r.data,'$.request_id') END=target.id)
+    GROUP BY target.id HAVING COUNT(DISTINCT e.execution_id)=1""", (QUEUE_RESTART_RESULT,))
+
+
 def migrate_guest_cancel_reasons(connection):
     """Extend the cancellation constraint without discarding existing reasons or replaying their events."""
     definition = connection.execute("SELECT sql FROM sqlite_master WHERE name='request_cancel_reasons'").fetchone()[0]
@@ -842,6 +886,7 @@ def init_database(database, seed=True):
             if "redirect_message_id" not in {row[1] for row in connection.execute("PRAGMA table_info(dispatch_withdrawals)")}:
                 connection.execute("ALTER TABLE dispatch_withdrawals ADD COLUMN redirect_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL")
             migrate_dispatch_withdrawals(connection)
+            migrate_restarted_message_parents(connection)
             if 'member' not in {row[1] for row in connection.execute('PRAGMA table_info(message_relays)')}:
                 connection.execute("ALTER TABLE message_relays ADD COLUMN member TEXT NOT NULL DEFAULT ''")
             connection.execute("DELETE FROM room_links WHERE relation='peer'")
@@ -962,9 +1007,8 @@ def steward_archived_at(connection, room_id):
     return row[0] if row else None
 
 
-# Keep a room marked running across the brief handoff/dispatch window after one turn finishes and the next runner-woken
-# turn (handoff, dispatch, sequence step) is already pending, so the sidebar never flashes idle or blue.
-RUNNER_HOST_PENDING_SQL = """r.status='pending' AND r.created_by='host'
+# Keep the room running while a runner-woken request is waiting for its execution to be reserved.
+RUNNER_PENDING_SQL = """r.status='pending' AND r.created_by IN ('host','user')
     AND m.status='active' AND m.access='runner'
     AND NOT EXISTS (SELECT 1 FROM member_sessions s JOIN member_adopt_failures af
         ON af.member_id=s.member_id AND af.session_id=s.session_id WHERE s.member_id=m.id)"""
@@ -972,7 +1016,7 @@ ROOM_RUNNING_SQL = f"""(
     EXISTS (SELECT 1 FROM member_executions e WHERE e.room_id=rooms.id
         AND e.status IN ('dispatched','started') AND e.lease_until>:now)
     OR EXISTS (SELECT 1 FROM member_requests r JOIN room_members m ON m.id=r.member_id
-        WHERE r.room_id=rooms.id AND {RUNNER_HOST_PENDING_SQL})
+        WHERE r.room_id=rooms.id AND {RUNNER_PENDING_SQL})
 )"""
 ROOM_WAITS_SQL = f"""
     SELECT room_id,created_at AS since FROM room_waits WHERE ended_at=0
@@ -1468,7 +1512,7 @@ def list_rooms(connection, params=None, *, include_group_windows=False, exclude_
             WHERE status IN ('dispatched','started') AND lease_until>:now
             UNION
             SELECT r.room_id FROM room_members m CROSS JOIN member_requests r ON r.member_id=m.id
-            WHERE {RUNNER_HOST_PENDING_SQL}
+            WHERE {RUNNER_PENDING_SQL}
         ),
         delivery_failures AS (
             SELECT DISTINCT m.room_id FROM member_adopt_failures f JOIN room_members m ON m.id=f.member_id

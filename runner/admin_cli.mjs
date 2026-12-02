@@ -42,7 +42,7 @@ export const HELP = t(`用法：codiscuss admin <命令> [参数]（与管理面
   start                                    启动共议：服务、管理面板与任务栏图标、登录入口与隧道（在桌面会话里启动）
   stop                                     彻底退出：管理面板与图标、登录入口、隧道、共议服务；托管账号的实例照常运行
   restart                                  stop 后 start
-  update [check]                           检查更新；不带 check 时安装最新版（面板未运行时先启动）并等待每一步结果
+  update [check|versions|<版本>]           检查更新；versions 列出可安装的版本（最近 10 个）；不带参数安装最新版，带版本号（如 0.5.65）安装该版本，可用于退回旧版（面板未运行时先启动）并等待每一步结果
 
 本机
   status [--full]                          概览：服务、中转状态、自托管站点版本比对、开机自启、登录入口、托管账号；--full 输出面板的完整状态
@@ -361,9 +361,9 @@ async function stop_all(data) {
   return { stopped: true, steps: steps.length ? steps : [t('原本就没有在运行')] };
 }
 
-/** Install the latest version and wait for the panel, which restarts on it, to report every step. */
-async function update(call, data) {
-  await call('update', {});
+/** Install the latest version, or `version` when given, and wait for the panel, which restarts on it, to report every step. */
+async function update(call, data, version) {
+  await call('update', version ? { version: version.replace(/^v/, '') } : {});
   for (let waited = 0; waited < UPDATE_WAIT_MS; waited += POLL_MS) {
     await wait(POLL_MS);
     try { const job = await (await panel_client(data))('update/progress'); if (job.status === 'done') return job; } catch { /* restarting */ }
@@ -572,7 +572,7 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     stop: () => stop_all(data),
     restart: async () => ({ stop: await stop_all(data), start: await start_all(data) }),
   };
-  if (command === 'update' && rest[0] !== 'check' && !alive(panel_state(data)?.pid || 0)) await start_all(data);
+  if (command === 'update' && !['check', 'versions'].includes(rest[0]) && !alive(panel_state(data)?.pid || 0)) await start_all(data);
   if (lifecycle[command]) {
     const result = await lifecycle[command]();
     print(`${JSON.stringify(result, null, 2)}\n`);
@@ -652,7 +652,7 @@ export async function admin_cli(args, { client = panel_client, print = text => p
       if (rest.length !== 1 || !['on', 'off'].includes(rest[0])) throw new Error(t('用法：codiscuss admin hosting on|off'));
       return call('hosting', { on: rest[0] === 'on' });
     },
-    update: () => (rest[0] === 'check' ? call('update/check') : update(call, data)),
+    update: () => (rest[0] === 'check' ? call('update/check') : rest[0] === 'versions' ? call('update/versions') : update(call, data, rest[0])),
     site: () => site_command(call, rest, values.subdomains),
     entry: () => entry_command(call, rest, values),
     runtime: () => (rest[0] === 'sync' ? call('clis/install', {}) : Promise.reject(new Error(HELP))),

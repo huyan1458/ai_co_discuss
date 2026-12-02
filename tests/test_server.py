@@ -555,6 +555,48 @@ class DiscussionTests(unittest.TestCase):
         self.assert_diagnostic_visibility(url, path, room["id"])
         self.assert_execution_view_cli(room["id"], execution["id"], self.request(url)[1]["diagnostics"])
 
+    def test_execution_diagnostics_keep_changes_on_workspace_issue_replay(self):
+        """Workspace degradation reports preserve file evidence and expose only validated diagnostic fields."""
+        members = [{"name": name, "access": "runner", "token": self.member_tokens[name]} for name in ("Claude", "Codex")]
+        status, room = self.request("/api/rooms", {"title": "Workspace issues", "mode": "free", "host": "Claude", "members": members})
+        self.assertEqual(status, 201, room)
+        path = f"/api/rooms/{room['id']}"
+        self.assertEqual(self.request(path + "/messages", {"author": "用户", "text": "Check files", "to": ["Codex"],
+                                                             "submission_id": uuid.uuid4().hex})[0], 201)
+        codex = next(item for item in self.request(path + "/inbox")[1]["members"] if item["name"] == "Codex")
+        status, execution = self.request(path + "/executions", {"member_id": codex["id"], "client_id": uuid.uuid4().hex})
+        self.assertEqual(status, 200, execution)
+        url = f"{path}/executions/{execution['id']}"
+        changes = {"action": "report", "changes": ["edited.txt"], "edited": ["edited.txt"],
+                   "diffs": [{"path": "edited.txt", "added": 1, "removed": 0, "patch": "+new\n"}],
+                   "diagnostics": {"file_attribution": {"omitted": 2}, "timeout_limits": {"total_ms": 2700000}}}
+        self.assertEqual(self.request(url, changes)[0], 200)
+        prior = self.request(url)[1]["diagnostics"]
+        self.assertEqual(prior["file_attribution"]["omitted"], 2)
+        files = self.request(url + "/changes")
+        self.assertEqual(files[0], 200)
+        self.assertEqual(files[1]["changes"], ["edited.txt"])
+
+        scan = {"root": "main", "operation": "diff", "reason": "scan_limit"}
+        quota = {"root": "extra:8", "operation": "checkpoint", "reason": "baseline_quota"}
+        overlap = {**scan, "reason": "changed_during_read"}
+        private_path = "C:/workspace-issue-private/project"
+        invalid = [{**scan, field: value} for field, value in (("root", private_path), ("root", "extra:9"),
+                    ("operation", "read"), ("reason", private_path))]
+        report = {"action": "report", "diagnostics": {"workspace_issues": [{**scan, "directory": private_path}, scan, quota, *invalid]}}
+        later = {"action": "report", "diagnostics": {"workspace_issues": [overlap]}}
+        for update in (report, later, report):
+            status, detail = self.request(url, update)
+            self.assertEqual(status, 200, detail)
+
+        expected = [scan, quota, overlap]
+        self.assertEqual(self.request(url)[1]["diagnostics"], {**prior, "workspace_issues": expected})
+        self.assertEqual(self.request(url + "/changes"), files)
+        host = self.request(url, token=self.member_tokens["Claude"])[1]["diagnostics"]
+        self.assertEqual(host["workspace_issues"], expected)
+        self.assertNotIn("paths", host["file_attribution"])
+        self.assertNotIn(private_path, json.dumps(self.request(path + "/events")[1]))
+
     def assert_legacy_execution_diagnostics(self, url):
         """Upgrade storage shaped like a pre-diagnostics database with an existing execution."""
         if not self.external:
@@ -5203,6 +5245,20 @@ class DiscussionTests(unittest.TestCase):
         with closing(connect_db(self.database)) as connection, connection:
             connection.execute("UPDATE member_adopt_failures SET session_id='current' WHERE member_id=?", (member_id,))
         self.assertEqual(attention(), "failed")
+
+    def test_pending_user_mention_lights_the_sidebar_before_reservation(self):
+        """A direct mention of a runner member shows as working even without an execution."""
+        members = [{"name": name, "access": "runner", "token": self.member_tokens[name]} for name in ("Codex", "Claude")]
+        status, room = self.request("/api/rooms", {"title": "Direct mention", "mode": "free", "host": "Codex", "members": members})
+        self.assertEqual(status, 201, room)
+        path = f"/api/rooms/{room['id']}"
+        status, message = self.request(path + "/messages", {"author": "用户", "text": "请处理",
+            "to": ["Claude"], "submission_id": uuid.uuid4().hex})
+        self.assertEqual(status, 201, message)
+        detail = self.request(path)[1]
+        self.assertTrue(any(item["status"] == "pending" for item in detail["free"]["requests"]))
+        listed = next(item for item in self.request("/api/rooms")[1]["rooms"] if item["id"] == room["id"])
+        self.assertEqual((listed["attention"], detail["attention"]), ("running", "running"))
 
     def test_room_list_latest_speech_follows_the_owner_and_members(self):
         """The recent-activity order moves on the owner's messages and on a member's reply."""

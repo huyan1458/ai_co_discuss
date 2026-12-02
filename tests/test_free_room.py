@@ -3520,6 +3520,36 @@ class HostTests(HostRoomTests):
         self.assertIn(("Claude", "notice", "pending"), self.requests())
         self.assertEqual(self.request(self.path)[1]["free"]["members"][1]["execution"]["status"], execution["status"])
 
+    def test_stall_notice_ignores_executions_without_progress_support(self):
+        """Tell the host about quiet work only when its delivery can report progress."""
+        FreeRoomTests.say(self, "请安排")
+        self.work("Claude", to=["Codex", "Antigravity"])
+        executions = {}
+        for name, progress in (("Codex", False), ("Antigravity", True)):
+            status, execution = self.reserve_for(name)
+            self.assertEqual((status, execution.get("status")), (200, "dispatched"), execution)
+            execution_id = execution["id"]
+            executions[name] = execution_id
+            path = f"{self.path}/executions/{execution_id}"
+            self.assertEqual(self.request(path, {"action": "delivery", "stoppable": True, "progress": progress}, self.owner)[0], 200)
+
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.executemany("UPDATE member_executions SET created_at=unixepoch()-? WHERE id=?",
+                                   [(free_room.STALL_SECONDS + 1, execution_id) for execution_id in executions.values()])
+        self.assertEqual(self.request(f"{self.path}/inbox", token=self.owner)[0], 200)
+        messages = self.request(f"{self.path}/messages", token=self.owner)[1]["messages"]
+        notices = [item["text"] for item in messages if item["author"] == "系统" and "没有新输出" in item["text"]]
+        self.assertEqual(len(notices), 1, notices)
+        self.assertIn(f"Antigravity 的执行 #{executions['Antigravity']} ", notices[0])
+        self.assertEqual(self.requests().count(("Claude", "notice", "pending")), 1)
+        # The remaining quiet execution must let subsequent inbox polls stay read-only.
+        with closing(sqlite3.connect(self.database, timeout=0)) as writer, \
+                closing(sqlite3.connect(self.database, timeout=0)) as reader:
+            reader.row_factory = sqlite3.Row
+            writer.execute("BEGIN IMMEDIATE")
+            inbox = free_room.inbox(reader, self.room["id"], self.owner)
+            self.assertEqual(inbox["room_id"], self.room["id"])
+
     def test_host_dispatch_hands_back_once_after_every_member_finished(self):
         """Two dispatched members produce exactly one hand-off, after the last of them finishes."""
         FreeRoomTests.say(self, "请安排")

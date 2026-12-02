@@ -5,12 +5,13 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync, statSync } from 'node:fs';
 import { join, posix, resolve, win32 } from 'node:path';
 
 // Files larger than this are listed without lines; patches are kept short enough to travel with the room.
 // 1 MiB: the project's own largest sources (about 290 KB) still get lines (user 2026-11-17).
 const MAX_DIFF_BYTES = 1024 * 1024;
+const UTF16_BYTES_PER_UNIT = 2;
 const MAX_PATCH_LINES = 400;
 const MAX_TOTAL_PATCH_CHARS = 400 * 1024;
 const MAX_FILES = 200;
@@ -21,29 +22,72 @@ const DIFF_FILE_BATCH_SIZE = 16;
 const CONTEXT_LINES = 3;
 const GIT_TIMEOUT_MS = 15_000;
 const MAX_HASHED_BYTES = 5 * 1024 * 1024;
+const MAX_SNAPSHOT_ENTRIES = 5_000;
+const MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024;
+const MAX_SNAPSHOT_MS = 5_000;
+const scan_limit = () => Object.assign(new Error('Workspace snapshot exceeded its scan limit'), { reason: 'scan_limit' });
+
+/** Read exactly the regular file version whose size was charged to the scan. */
+function read_snapshot_file(file, expected) {
+  const descriptor = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  const changed = () => Object.assign(new Error('Workspace file changed during capture'), { reason: 'changed_during_read' });
+  const matches = stat => stat.isFile() && stat.dev === expected.dev && stat.ino === expected.ino
+    && stat.size === expected.size && stat.mtimeMs === expected.mtimeMs && stat.ctimeMs === expected.ctimeMs;
+  try {
+    if (!matches(fstatSync(descriptor))) throw changed();
+    const bytes = Buffer.allocUnsafe(expected.size);
+    for (let offset = 0; offset < bytes.length;) {
+      const count = readSync(descriptor, bytes, offset, bytes.length - offset);
+      if (!count) throw changed();
+      offset += count;
+    }
+    if (!matches(fstatSync(descriptor))) throw changed();
+    return bytes;
+  } finally { closeSync(descriptor); }
+}
 
 /** A file's text, or a marker why it has no lines: missing, too large, or binary. */
-function read_text(file) {
+function read_text(file, budget) {
   let stat;
   try { stat = statSync(file); } catch { return { missing: true }; }
   // Git lists a changed submodule by its directory; like anything else that is not a readable file it has no line diff
   // (reading it threw EISDIR, which failed every delivery in a project with a modified submodule, 2026-11-19 #5719).
   if (!stat.isFile()) return { skipped: 'binary' };
   if (stat.size > MAX_DIFF_BYTES) return { skipped: 'large' };
-  let bytes;
-  try { bytes = readFileSync(file); } catch { return { skipped: 'binary' }; }
-  return bytes.includes(0) ? { skipped: 'binary' } : { text: bytes.toString('utf8') };
+  // One UTF-8 input byte can produce at most one UTF-16 code unit, including replacement characters.
+  let reserved = stat.size * UTF16_BYTES_PER_UNIT;
+  budget?.reserve(reserved);
+  try {
+    let bytes;
+    try { bytes = read_snapshot_file(file, stat); } catch (error) {
+      if (error.reason === 'changed_during_read') throw error;
+      return { skipped: 'binary' };
+    }
+    if (bytes.includes(0)) return { skipped: 'binary' };
+    const text = bytes.toString('utf8');
+    reserved -= text.length * UTF16_BYTES_PER_UNIT;
+    return { text };
+  } finally { budget?.release(reserved); }
 }
 
 /**
  * Keep the text of every file already changed when an execution begins (the snapshot's paths), so its diff counts only
- * what the execution itself did to it. Files clean then are compared with Git at the end.
+ * what the execution itself did to it. The optional budget holds their UTF-16 payload until the baseline is discarded.
+ * Files clean then are compared with Git at the end.
  * @returns {Map<string, {text?: string, missing?: boolean, skipped?: string}>}
  */
-export function capture_base(directory, before) {
+export function capture_base(directory, before, budget) {
   const base = new Map();
   if (!directory || !before) return base;
-  for (const path of before.keys()) base.set(path, read_text(join(directory, path)));
+  const deadline = performance.now() + MAX_SNAPSHOT_MS;
+  let bytes = 0;
+  for (const path of before.keys()) {
+    if (performance.now() >= deadline) throw scan_limit();
+    const value = read_text(join(directory, path), budget);
+    bytes += value.text?.length ?? 0;
+    if (bytes > MAX_SNAPSHOT_BYTES) throw scan_limit();
+    base.set(path, value);
+  }
   return base;
 }
 
@@ -238,16 +282,23 @@ export function cwd_key(directory) {
  */
 export function workspace_snapshot(directory) {
   if (!directory) return null;
-  const options = { encoding: 'utf8', windowsHide: true, timeout: GIT_TIMEOUT_MS };
+  const deadline = performance.now() + MAX_SNAPSHOT_MS;
+  const options = { encoding: 'utf8', windowsHide: true, timeout: MAX_SNAPSHOT_MS, killSignal: 'SIGKILL' };
   const prefix = spawnSync('git', ['-C', directory, 'rev-parse', '--show-prefix'], options);
+  if (prefix.error?.code === 'ETIMEDOUT' || prefix.error?.code === 'ENOBUFS') throw scan_limit();
   if (prefix.status !== 0) return null;
   const folder = prefix.stdout.replace(/[\r\n]+$/, '');
+  const remaining_ms = Math.ceil(deadline - performance.now());
+  if (remaining_ms <= 0) throw scan_limit();
   const result = spawnSync('git', ['-C', directory, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.'],
-    { encoding: 'utf8', windowsHide: true, timeout: GIT_TIMEOUT_MS });
+    { ...options, timeout: remaining_ms });
+  if (result.error?.code === 'ETIMEDOUT' || result.error?.code === 'ENOBUFS') throw scan_limit();
   if (result.status !== 0) return null;
   const entries = new Map();
   const fields = result.stdout.split('\0').filter(Boolean);
+  let hashed = 0;
   for (let index = 0; index < fields.length; index++) {
+    if (entries.size >= MAX_SNAPSHOT_ENTRIES || performance.now() >= deadline) throw scan_limit();
     const status = fields[index].slice(0, 2), name = fields[index].slice(3);
     if (status[0] === 'R' || status[0] === 'C') index++; // The original path of a rename follows.
     if (!name.startsWith(folder)) continue;
@@ -255,11 +306,19 @@ export function workspace_snapshot(directory) {
     let content = 'missing';
     try {
       const file = join(directory, path);
-      const size = statSync(file).size;
-      content = size > MAX_HASHED_BYTES ? `size:${size}` : createHash('sha256').update(readFileSync(file)).digest('hex');
-    } catch { /* Deleted files keep the marker. */ }
+      const stat = statSync(file);
+      if (stat.isFile() && stat.size <= MAX_HASHED_BYTES) {
+        hashed += stat.size;
+        if (hashed > MAX_SNAPSHOT_BYTES) throw scan_limit();
+        content = createHash('sha256').update(read_snapshot_file(file, stat)).digest('hex');
+      } else content = `size:${stat.size}`;
+    } catch (error) {
+      if (error.reason === 'scan_limit' || error.reason === 'changed_during_read') throw error;
+      // Deleted files keep the marker.
+    }
     entries.set(path, `${status}:${content}`);
   }
+  if (performance.now() >= deadline) throw scan_limit();
   return entries;
 }
 

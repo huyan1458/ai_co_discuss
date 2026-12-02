@@ -1,20 +1,24 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
+  closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, readdirSync, readFileSync,
   readSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_ROOM_BYTES = 200 * 1024 * 1024;
 const MAX_ROOM_CHECKPOINTS = 50;
-const MAX_GIT_OUTPUT_BYTES = 32 * 1024 * 1024;
+const MAX_GIT_OUTPUT_BYTES = 8 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
+const MAX_SCAN_ENTRIES = 5_000;
+const MAX_SCAN_MS = 5_000;
 const WINDOWS = process.platform === 'win32';
 const MANIFEST = 'manifest.json';
 const SHA256 = /^[a-f0-9]{64}$/;
+const GIT_OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const GIT_PATH_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const path_key = path => WINDOWS ? path.toLowerCase() : path;
@@ -61,11 +65,12 @@ function inspect(absolute) {
   return stat;
 }
 
-function read_state(file) {
+function read_state(file, charge) {
   const stat = inspect(file);
   if (!stat) return { sha: null, stat };
   if (!stat.isFile()) throw failed('not_file');
   if (stat.size >= MAX_FILE_BYTES) throw failed('too_large');
+  charge?.(Number(stat.size));
   const descriptor = openSync(file, 'r');
   try {
     if (!same_version(stat, fstatSync(descriptor, { bigint: true }))) throw failed('changed_during_read');
@@ -98,83 +103,201 @@ function project_path(root, path) {
   return file;
 }
 
-function git(root, args) {
-  const result = spawnSync('git', ['-C', root, ...args], {
-    windowsHide: true, timeout: GIT_TIMEOUT_MS, maxBuffer: MAX_GIT_OUTPUT_BYTES,
-  });
-  return result.status === 0 ? result.stdout : null;
+function scan_time(scan) {
+  const remaining = Math.ceil(scan.deadline - performance.now());
+  if (remaining <= 0) throw failed('scan_limit');
+  return remaining;
 }
 
-function committed_blobs(root) {
-  const head = git(root, ['rev-parse', '--verify', 'HEAD'])?.toString('ascii').trim();
+function git(root, args, scan) {
+  const result = spawnSync('git', ['-C', root, '-c', 'core.fsmonitor=false', ...args], {
+    windowsHide: true, timeout: scan ? scan_time(scan) : GIT_TIMEOUT_MS,
+    maxBuffer: scan ? MAX_GIT_OUTPUT_BYTES : MAX_FILE_BYTES, killSignal: 'SIGKILL',
+    env: { ...process.env, LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0' },
+  });
+  if (scan) {
+    scan_time(scan);
+    if (['ETIMEDOUT', 'ENOBUFS'].includes(result.error?.code)) throw failed('scan_limit');
+  }
+  return result;
+}
+
+function has_git_marker(root, scan) {
+  const ceiling = new Set((process.env.GIT_CEILING_DIRECTORIES || '').split(delimiter)
+    .filter(isAbsolute).map(path => path_key(resolve(path))));
+  for (let directory = root; ; directory = dirname(directory)) {
+    scan_time(scan);
+    if (directory !== root && ceiling.has(path_key(directory))) return false;
+    if (lstat(join(directory, '.git'))) return true;
+    if (directory === dirname(directory)) return false;
+  }
+}
+
+function git_worktree(root, scan) {
+  const result = git(root, ['rev-parse', '--is-inside-work-tree', '--show-prefix'], scan);
+  if (result.status === 0 && !result.stderr.length) {
+    const [inside, prefix] = result.stdout.toString('utf8').split(/\r?\n/);
+    if (inside !== 'true') throw failed('io_error');
+    if (!prefix) return true;
+    // Git cannot list ignored subtrees relative to a working root that itself is ignored by an enclosing repository.
+    const ignored = git(root, ['check-ignore', '--quiet', '--', '.'], scan);
+    if (!ignored.error && !ignored.stderr.length && [0, 1].includes(ignored.status)) return ignored.status === 1;
+    throw failed('io_error');
+  }
+  const undiscovered = result.error?.code === 'ENOENT' ||
+    (result.status === 128 && /^fatal: not a git repository \(or any of the parent directories\)/.test(result.stderr.toString('utf8')));
+  if (undiscovered && !process.env.GIT_DIR && !has_git_marker(root, scan)) return false;
+  throw failed('io_error');
+}
+
+function* git_entries(root, args, scan) {
+  const { status, stdout, stderr, error } = git(root, args, scan);
+  if (error || status !== 0 || stderr.length) throw failed('io_error');
+  for (let offset = 0; offset < stdout.length;) {
+    scan_time(scan);
+    const end = stdout.indexOf(0, offset);
+    if (end <= offset) throw failed('io_error');
+    yield GIT_PATH_DECODER.decode(stdout.subarray(offset, end));
+    offset = end + 1;
+  }
+}
+
+function count_git_path(scan, path) {
+  scan.paths.add(path_key(path.replace(/\/$/, '')));
+  if (scan.paths.size > MAX_SCAN_ENTRIES) throw failed('scan_limit');
+}
+
+function unborn_head(root, scan) {
+  const symbolic = git(root, ['symbolic-ref', '--quiet', 'HEAD'], scan);
+  const ref = symbolic.stdout?.toString('utf8').trim();
+  if (symbolic.error || symbolic.status !== 0 || symbolic.stderr.length || !ref?.startsWith('refs/')) return false;
+  // rev-parse also reports a missing HEAD for a broken ref. for-each-ref warns on the broken ref.
+  const lookup = git(root, ['for-each-ref', '--format=%(refname)', '--', ref], scan);
+  return !lookup.error && lookup.status === 0 && !lookup.stderr.length && !lookup.stdout.toString('utf8').split('\n').includes(ref);
+}
+
+function committed_blobs(root, scan) {
+  const result = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], scan);
   const blobs = new Map();
-  if (!head || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)) return { blobs };
-  const tree = git(root, ['ls-tree', '-r', '-z', head, '--', '.']);
-  for (const entry of tree?.toString('utf8').split('\0') ?? []) {
-    const match = /^100(?:644|755) blob ([a-f0-9]+)\t([\s\S]+)$/.exec(entry);
-    if (match) blobs.set(path_key(match[2]), { oid: match[1], ref: `${head}:./${match[2]}` });
+  if (result.status === 1 && !result.stderr.length && !result.stdout.length && unborn_head(root, scan)) return { blobs };
+  const head = result.stdout?.toString('ascii').trim();
+  if (result.error || result.status !== 0 || result.stderr.length || !GIT_OID.test(head)) throw failed('io_error');
+  for (const entry of git_entries(root, ['ls-tree', '-r', '-z', head, '--', '.'], scan)) {
+    const match = /^(\d{6}) (?:blob|commit) ([a-f0-9]+)\t([\s\S]+)$/.exec(entry);
+    if (!match || !GIT_OID.test(match[2])) throw failed('io_error');
+    const [, mode, oid, path] = match;
+    count_git_path(scan, path);
+    if (mode === '100644' || mode === '100755') blobs.set(path_key(path), oid);
   }
   return { blobs, object_hash: head.length === 40 ? 'sha1' : 'sha256' };
 }
 
-function file_baseline(base, path, git_base) {
-  const { bytes, sha, stat } = read_state(join(base.root, path));
-  if (!stat) return null;
-  const before = { sha, mode: Number(stat.mode & 0o777n) };
-  const blob = git_base.blobs.get(path_key(path));
-  if (blob && createHash(git_base.object_hash).update(`blob ${bytes.length}\0`).update(bytes).digest('hex') === blob.oid) {
-    return { ...before, ref: blob.ref };
-  }
-  // A clean Git checkout can differ from its blob due to CRLF, working-tree encoding or filters.
-  if (base.retained_bytes + bytes.length > MAX_ROOM_BYTES) throw failed('baseline_quota');
-  base.retained_bytes += bytes.length;
-  return { ...before, bytes };
-}
-
-function store_baseline(base, path, git_base) {
+function file_baseline(base, path, git_base, scan, reservation) {
+  let reserved = 0, retained = false;
   try {
-    const before = file_baseline(base, path, git_base);
-    if (before) base.entries.set(path_key(path), before);
-  } catch (error) { base.entries.set(path_key(path), { reason: reason_of(error) }); }
+    const { bytes, sha, stat } = read_state(join(base.root, path), size => {
+      scan.read_bytes += size;
+      if (scan.read_bytes > MAX_ROOM_BYTES) throw failed('scan_limit');
+      reservation?.reserve(size);
+      reserved = size;
+    });
+    if (!stat) return null;
+    const before = { sha, mode: Number(stat.mode & 0o777n) };
+    const oid = git_base.blobs.get(path_key(path));
+    if (oid && createHash(git_base.object_hash).update(`blob ${bytes.length}\0`).update(bytes).digest('hex') === oid) {
+      return { ...before, ref: oid };
+    }
+    // A clean Git checkout can differ from its blob due to CRLF, working-tree encoding or filters.
+    base.retained_bytes += bytes.length;
+    retained = true;
+    return { ...before, bytes };
+  } finally {
+    if (!retained && reserved) reservation?.release(reserved);
+  }
 }
 
-function scan_git_baseline(base, git_base) {
-  const visible = git(base.root, ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.']);
-  const ignored = git(base.root, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--', '.']);
-  if (!visible || !ignored) return false;
-  // Keep ignored names/subtrees as unavailable, so an ignore-rule change cannot turn a prior file into an addition.
-  for (const nested of ignored.toString('utf8').split('\0')) {
-    if (nested) base.entries.set(path_key(nested.replace(/\/$/, '')), { reason: 'ignored_before' });
+function store_baseline(base, path, git_base, scan, reservation) {
+  try {
+    const before = file_baseline(base, path, git_base, scan, reservation);
+    if (before) base.entries.set(path_key(path), before);
+  } catch (error) {
+    if (error.reason === 'scan_limit' || error.reason === 'baseline_quota') throw error;
+    base.entries.set(path_key(path), { reason: reason_of(error) });
   }
-  for (const path of new Set(visible.toString('utf8').split('\0'))) {
-    if (!path) continue;
+}
+
+function inventory_size(scan, stat) {
+  if (stat?.isFile()) scan.bytes += Number(stat.size);
+  if (scan.bytes > MAX_ROOM_BYTES) throw failed('scan_limit');
+}
+
+function inventory_git_file(base, path, scan) {
+  scan_time(scan);
+  let stat;
+  try { stat = inspect(join(base.root, path)); }
+  catch (error) {
+    base.entries.set(path_key(path), { reason: reason_of(error) });
+    return false;
+  }
+  inventory_size(scan, stat);
+  return true;
+}
+
+function inventory_git_baseline(base, scan) {
+  const visible = ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', '.'];
+  const seen = new Set(), files = [];
+  for (const path of git_entries(base.root, visible, scan)) {
+    count_git_path(scan, path);
+    if (seen.has(path)) continue;
+    seen.add(path);
     if (path.endsWith('/')) {
       base.entries.set(path_key(path.slice(0, -1)), { reason: 'nested_repository' });
       continue;
     }
     try { relative_file(path); } catch { continue; }
-    store_baseline(base, path, git_base);
+    files.push(path);
   }
-  return true;
+  // An ignore-rule change must not turn a previously ignored file into an addition.
+  const ignored = ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--', '.'];
+  for (const path of git_entries(base.root, ignored, scan)) {
+    count_git_path(scan, path);
+    base.entries.set(path_key(path.replace(/\/$/, '')), { reason: 'ignored_before' });
+  }
+  return files.filter(path => inventory_git_file(base, path, scan));
 }
 
-function scan_baseline(base, directory, git_base) {
+function inventory_baseline(base, directory, scan) {
   let paths;
   try {
     if (!inspect(join(base.root, directory))?.isDirectory()) throw failed('not_directory');
-    paths = readdirSync(join(base.root, directory), { withFileTypes: true });
+    paths = opendirSync(join(base.root, directory));
   } catch (error) {
     base.entries.set(path_key(directory), { reason: reason_of(error) });
     return;
   }
-  for (const entry of paths) {
-    const path = directory ? `${directory}/${entry.name}` : entry.name;
-    try { relative_file(path); } catch { continue; }
-    if (entry.isDirectory()) {
-      base.entries.set(path_key(path), { reason: 'not_file', directory: true });
-      scan_baseline(base, path, git_base);
-    } else store_baseline(base, path, git_base);
+  try {
+    for (let entry; (entry = paths.readSync());) {
+      scan_time(scan);
+      if (++scan.entries > MAX_SCAN_ENTRIES) throw failed('scan_limit');
+      const path = directory ? `${directory}/${entry.name}` : entry.name;
+      try { relative_file(path); } catch { continue; }
+      if (entry.isDirectory()) {
+        base.entries.set(path_key(path), { reason: 'not_file', directory: true });
+        scan.directories.push(path);
+      } else {
+        if (entry.isFile()) inventory_size(scan, lstat(join(base.root, path)));
+        scan.files.push(path);
+      }
+    }
+  } finally { paths.closeSync(); }
+}
+
+function inventory_filesystem(base, scan) {
+  while (scan.directories.length) {
+    scan_time(scan);
+    inventory_baseline(base, scan.directories.pop(), scan);
   }
+  return scan.files;
 }
 
 /** Inspect a writable root without collecting a baseline, for immediate write observations. */
@@ -186,13 +309,21 @@ export function inspect_checkpoint_root(directory) {
   } catch { return null; }
 }
 
-/** Capture one execution's writable root before delivery. The opaque baseline stays in memory until commit. */
-export function prepare_checkpoint_base(directory) {
+/** Capture one writable root before delivery. The caller owns reservations still held after return or failure. */
+export function prepare_checkpoint_base(directory, reservation) {
+  const scan = { entries: 0, bytes: 0, read_bytes: 0, deadline: performance.now() + MAX_SCAN_MS,
+    directories: [''], files: [], paths: new Set() };
   const root = resolve(directory), stat = inspect(root);
   if (!stat?.isDirectory()) throw failed('not_directory');
   const base = { root, stat, entries: new Map(), retained_bytes: 0 };
-  const git_base = committed_blobs(root);
-  if (!scan_git_baseline(base, git_base)) scan_baseline(base, '', git_base);
+  const in_git = git_worktree(root, scan);
+  const files = in_git ? inventory_git_baseline(base, scan) : inventory_filesystem(base, scan);
+  const git_base = in_git ? committed_blobs(root, scan) : { blobs: new Map() };
+  for (const path of files) {
+    scan_time(scan);
+    store_baseline(base, path, git_base, scan, reservation);
+  }
+  scan_time(scan);
   return base;
 }
 
@@ -207,7 +338,8 @@ function before_at(base, path) {
   const before = base.entries.get(path_key(path));
   if (before?.reason) throw failed(before.reason);
   if (!before) return null;
-  const bytes = before.bytes ?? git(base.root, ['show', before.ref]);
+  const result = before.bytes ? null : git(base.root, ['cat-file', 'blob', before.ref]);
+  const bytes = before.bytes ?? (result?.status === 0 && !result.error ? result.stdout : null);
   if (!bytes || sha256(bytes) !== before.sha) throw failed('baseline_unavailable');
   return { ...before, bytes };
 }
@@ -255,7 +387,19 @@ function checkpoint_files(stage, { base, edited, observed, tainted }) {
   return [...unique.values()].map(path => put_file(stage, base, path, observed, excluded)).filter(Boolean);
 }
 
-/** Persist only attributed edits. Pass [{ base, edited: string[] }] for the execution's writable roots. */
+function checkpoint_location({ root, stat }) {
+  return { root, dev: String(stat.dev), ino: String(stat.ino) };
+}
+
+function unavailable_root({ location, directory, edited = [], reason }) {
+  const identity = location ? checkpoint_location(location) : directory && { root: resolve(directory) };
+  if (!identity) return reason;
+  const unique = new Map([...edited].map(path => [path_key(path), path]));
+  const files = [...unique.values()].map(path => ({ path, skipped_reason: reason }));
+  return { ...identity, reason, files };
+}
+
+/** Persist attributed edits for roots with a base, and record the scope of roots without one. */
 export function commit_execution_checkpoint(checkpoints, room, execution_id, roots) {
   const directory = room_directory(checkpoints, room);
   const destination = join(directory, String(execution_number(execution_id)));
@@ -265,12 +409,17 @@ export function commit_execution_checkpoint(checkpoints, room, execution_id, roo
   const stage = join(directory, `.${randomUUID()}`);
   mkdirSync(stage, { mode: 0o700 });
   try {
-    const manifest = { execution_id, roots: roots.map(item => ({
-      root: item.base.root, dev: String(item.base.stat.dev), ino: String(item.base.stat.ino),
-      files: checkpoint_files(stage, item),
+    const manifest = { execution_id, roots: roots.filter(item => item.base).map(item => ({
+      ...checkpoint_location(item.base), files: checkpoint_files(stage, item),
     })) };
+    const unavailable = roots.filter(item => !item.base && item.reason).map(unavailable_root);
+    if (unavailable.length) manifest.unavailable = unavailable;
     writeFileSync(join(stage, MANIFEST), JSON.stringify(manifest), { flag: 'wx', mode: 0o600 });
-    renameSync(stage, destination);
+    try { renameSync(stage, destination); }
+    catch (error) {
+      if (inspect(destination)?.isDirectory()) return read_manifest(destination);
+      throw error;
+    }
     prune_room_checkpoints(checkpoints, room);
     return manifest;
   } finally {
@@ -347,31 +496,86 @@ function restore_chain(chain) {
   replace_file(newest.location, file, current, bytes, oldest.entry.before_mode);
 }
 
-function load_chain(directory, chains) {
+function append_chain(chains, directory, execution_id, location, entry) {
+  // Invalid paths are reported but cannot participate in a chain for a valid file.
+  let key;
+  try { key = path_key(join(location.root, relative_file(entry.path))); }
+  catch { key = JSON.stringify([location.root, entry.path]); }
+  if (!chains.has(key)) chains.set(key, []);
+  chains.get(key).push({ directory, execution_id, entry, location });
+}
+
+function load_chain(directory, execution_id, chains) {
   const manifest = read_manifest(directory);
-  for (const location of manifest.roots) {
+  const unavailable = manifest.unavailable ?? [];
+  const locations = [...manifest.roots, ...unavailable.filter(item => typeof item !== 'string')];
+  if (locations.some(location => !isAbsolute(location.root) || !Array.isArray(location.files))) throw failed('io_error');
+  for (const location of locations) {
     for (const entry of location.files) {
-      // Invalid paths are reported but cannot participate in a chain for a valid file.
-      let key;
-      try { key = path_key(join(location.root, relative_file(entry.path))); }
-      catch { key = JSON.stringify([location.root, entry.path]); }
-      if (!chains.has(key)) chains.set(key, []);
-      chains.get(key).push({ directory, entry, location });
+      append_chain(chains, directory, execution_id, location, entry);
     }
   }
+  if (!unavailable.length) return null;
+  const unknown = unavailable.find(item => typeof item === 'string');
+  const reported = unknown ?? unavailable.find(item => item.files.length)?.reason;
+  // Match a path against the most specific root configured for this execution.
+  const scopes = locations.map(({ root, dev, ino, reason }) => ({ path: path_key(resolve(root)), dev, ino, reason }))
+    .sort((left, right) => right.path.length - left.path.length);
+  return { execution_id, unknown, reported, scopes };
+}
+
+function scope_reason(scopes, file) {
+  return scopes.find(({ path }) => file === path || file.startsWith(path.endsWith(sep) ? path : path + sep))?.reason;
+}
+
+function relocated_scope_reason(scopes, chain) {
+  for (const { location, entry } of chain) {
+    const { dev, ino } = location;
+    if (dev === undefined || ino === undefined) continue;
+    const anchor = scopes.find(scope => scope.dev === dev && scope.ino === ino);
+    if (!anchor || anchor.path === path_key(resolve(location.root))) continue;
+    // Use the original path to select its most specific scope after a directory move.
+    const file = path_key(join(anchor.path, relative_file(entry.path)));
+    const reason = scope_reason(scopes, file);
+    if (reason) return reason;
+  }
+  return null;
+}
+
+function earlier_gap(file, chain, gaps) {
+  for (const { execution_id, unknown, scopes = [] } of gaps) {
+    if (execution_id >= chain[0].execution_id) continue;
+    const reason = scope_reason(scopes, file) || relocated_scope_reason(scopes, chain);
+    if (reason) return reason;
+    if (unknown && !chain.some(item => item.execution_id === execution_id && !item.entry.skipped_reason)) return unknown;
+  }
+  return null;
 }
 
 /** Restore requested executions in reverse numeric order. Missing checkpoints are reported separately. */
 export function restore_rewound_checkpoints(checkpoints, room, execution_ids) {
-  const directory = room_directory(checkpoints, room), chains = new Map();
+  const directory = room_directory(checkpoints, room), chains = new Map(), gaps = [];
   const result = { restored: [], skipped_modified: [], skipped_untracked: [] };
   for (const id of [...new Set(execution_ids.map(execution_number))].sort((left, right) => right - left)) {
-    try { load_chain(join(directory, String(id)), chains); }
-    catch (error) { result.skipped_untracked.push({ execution_id: id, reason: reason_of(error) }); }
+    let gap;
+    try {
+      gap = load_chain(join(directory, String(id)), id, chains);
+    } catch (error) {
+      const reason = reason_of(error);
+      gap = { execution_id: id, unknown: reason, reported: reason };
+    }
+    if (!gap) continue;
+    gaps.push(gap);
+    if (gap.reported) result.skipped_untracked.push({ execution_id: id, reason: gap.reported });
   }
-  for (const chain of chains.values()) {
+  for (const [file, chain] of chains) {
     const { location, entry } = chain[0], item = { root: location.root, path: entry.path };
-    try { restore_chain(chain); result.restored.push(item); }
+    try {
+      const reason = earlier_gap(file, chain, gaps);
+      if (reason) throw failed(reason);
+      restore_chain(chain);
+      result.restored.push(item);
+    }
     catch (error) { result.skipped_modified.push({ ...item, reason: reason_of(error) }); }
   }
   return result;

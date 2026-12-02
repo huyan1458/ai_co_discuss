@@ -276,7 +276,7 @@ test('smart scheduling bounds retries and keeps provider errors private', async 
       if (count === 1) throw reset();
       return { ok: true, json: async () => { throw reset(); } };
     }, /连接失败（ECONNRESET）$/, 3],
-    ['request timeout', () => { throw new DOMException('private timeout detail', 'TimeoutError'); }, /请求超时（30 秒）$/, 1],
+    ['request timeout', () => { throw new DOMException('private timeout detail', 'TimeoutError'); }, /请求超时（6 秒）$/, 1],
     ['invalid JSON', () => new Response('private response detail'), /未返回可用答案/, 1],
     ['invalid answer structure', () => Response.json({ answers: { urgent: null } }), /未返回可用答案/, 1],
     ['unauthorized', () => ({ ok: false, status: 401, json: () => assert.fail('must not read the error payload') }), /HTTP 401/, 1],
@@ -312,7 +312,7 @@ test('smart scheduling bounds retries and keeps provider errors private', async 
             deadline.signal.addEventListener('abort', () => controller.error(deadline.signal.reason), { once: true });
           },
         }));
-      }), /请求超时（30 秒）$/);
+      }), /请求超时（6 秒）$/);
       assert.equal(count, 1);
     });
   }
@@ -1501,6 +1501,7 @@ test('host strategy recovery retains the first delivery strategy after a switch'
   f.room.host_strategy = 'Updated strategy';
   const restarted = new FreeRoomRunner(f.config, f.store, deliver);
   restarted.room = f.room;
+  restarted.save(f.member.name, { status: 'delivering' });
   await restarted.invoke(f.member, execution, { resume: 'Continue the interrupted task.' });
   assert.match(deliveries[0], /Original strategy/);
   assert.match(deliveries[1], /^Continue the interrupted task[\s\S]*Original strategy/);
@@ -1532,6 +1533,7 @@ test('host model rule recovery freezes the first matched rule, user layers, and 
   save_layers('Updated host preference.');
   const restarted = new FreeRoomRunner(f.config, f.store, deliver);
   restarted.room = f.room;
+  restarted.save(f.member.name, { status: 'delivering' });
   await restarted.invoke(f.member, execution, { resume: 'Continue the interrupted task.' });
   assert.ok(deliveries[1].prompt.includes(HOST_MODEL_RULES[0].text));
   assert.match(deliveries[1].prompt, /Original host preference\./);
@@ -1576,6 +1578,7 @@ test('host strategy recovery retains a confirmed legacy prompt and defers change
   assert.deepEqual(runner.prompt_record(f.member.name), confirmed);
   for (let attempt = 0; !execution.host_version && attempt < 30; ++attempt) await delay(10);
   delete execution.host_version;
+  runner.save(f.member.name, { status: 'delivering' });
   await runner.invoke(f.member, execution, { resume: 'Continue the interrupted task.' });
   const restored = deliveries[1];
   assert.match(restored.prompt, /^Continue the interrupted task\.[\s\S]*Original room strategy\./);
@@ -3012,6 +3015,25 @@ test('agy separates native project permissions from the selected project and pre
   assert.ok(full.deny.includes(rule(task.directory)), 'run data stays protected at every level');
   assert.equal(readFileSync(original_path, 'utf8'), original_text);
   assert.throws(() => prepare_agy_project(config, { session_id: 'other-session' }, task, user_home), /会话绑定不符/);
+  // A rewind's branch of the bound conversation (same first step) or a fresh conversation is taken and rebound; another is not.
+  const conversations = join(user_home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(conversations, { recursive: true });
+  const conversation = (id, first) => {
+    const db = new DatabaseSync(join(conversations, `${id}.db`));
+    db.exec('CREATE TABLE steps(idx INTEGER, step_payload BLOB)');
+    db.prepare('INSERT INTO steps VALUES (0, ?)').run(Buffer.from(first));
+    db.close();
+  };
+  conversation('real-session', 'first prompt');
+  conversation('branched-session', 'first prompt');
+  conversation('foreign-session', 'another prompt');
+  const record_path = join(task.directory, readdirSync(task.directory).find(name => name.startsWith('agy-project-')));
+  assert.throws(() => prepare_agy_project(config, { session_id: 'foreign-session' }, task, user_home), /会话绑定不符/);
+  prepare_agy_project(config, { session_id: 'branched-session' }, task, user_home);
+  assert.equal(JSON.parse(readFileSync(record_path, 'utf8')).session_id, 'branched-session');
+  prepare_agy_project(config, { session_id: '' }, task, user_home);
+  assert.equal(JSON.parse(readFileSync(record_path, 'utf8')).session_id, 'branched-session');
+  prepare_agy_project(config, { session_id: 'real-session' }, task, user_home);
   // Legacy per-room UUID records self-migrate (whether or not their old project file still exists), and room cleanup clears both files.
   const legacy_id = '11111111-2222-3333-4444-555555555555';
   const record_file = readdirSync(task.directory).find(name => name.startsWith('agy-project-'));
@@ -6548,6 +6570,23 @@ test('a changed path that is a directory (a modified submodule) has no line diff
   writeFileSync(join(project, 'note.md'), 'text');
   const base = capture_base(project, new Map([['engine', ' M:x'], ['note.md', ' M:y'], ['gone.md', ' D:missing']]));
   assert.deepEqual([base.get('engine'), base.get('note.md'), base.get('gone.md')], [{ skipped: 'binary' }, { text: 'text' }, { missing: true }]);
+});
+
+test('a file growing after its diff baseline reservation releases the original budget', t => {
+  const project = mkdtempSync(join(tmpdir(), 'growing-diff-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const file = join(project, 'output.txt');
+  writeFileSync(file, 'a');
+  let held = 0;
+  const budget = {
+    reserve(bytes) {
+      held += bytes;
+      writeFileSync(file, 'growing output');
+    },
+    release(bytes) { held -= bytes; },
+  };
+  assert.throws(() => capture_base(project, new Map([['output.txt', 'M']]), budget), { reason: 'changed_during_read' });
+  assert.equal(held, 0);
 });
 
 test('changed files in a Git working tree are reported after the member exits', async t => {

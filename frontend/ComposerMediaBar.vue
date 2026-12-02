@@ -124,7 +124,8 @@ const models = computed(() => [...new Set(settings.value?.catalog || [])]
   .map(value => ({ value, label: value })));
 const { items: model_items, on_input: search_models, on_open: reset_model_search } = use_model_search(() => models.value);
 
-const has_custom_params = computed(() => Object.keys(props.params).length > 0);
+const has_custom_params = computed(() => Object.keys(props.params).some(key => key !== "n"));
+const image_count = computed(() => Math.min(props.params.n ?? 1, max_n.value));
 const active_size_caption = computed(() => {
   if (!props.params.size || props.params.size === "auto") return "";
   return props.params.size.replace("x", " × ");
@@ -139,7 +140,6 @@ const trigger_summary = computed(() => {
       parts.push(IMAGE_RATIO_META[props.params.size]?.short || props.params.size.replace("x", "×"));
     if (props.params.quality) parts.push(props.params.quality);
     if (props.params.output_format) parts.push(props.params.output_format.toUpperCase());
-    if (props.params.n > 1) parts.push(`${props.params.n}×`);
     if (parts.length) return parts.slice(0, 3).join(" · ");
     if (props.params.model) return props.params.model;
     return t("媒体参数");
@@ -153,13 +153,22 @@ const trigger_summary = computed(() => {
 });
 
 const quota_summary = computed(() => is_image.value
-  ? t("最多 {count} 张 · 最高 {quality} · {mp} MP", { count: limits.value.max_n ?? 10, quality: max_quality.value, mp: max_megapixels.value })
+  ? t("最高 {quality} · {mp} MP", { quality: max_quality.value, mp: max_megapixels.value })
   : t("最长 {seconds} 秒", { seconds: max_seconds.value }));
 
 function update(patch) {
   const params = { ...props.params, ...patch };
   for (const key of Object.keys(params)) if (params[key] === undefined || params[key] === "") delete params[key];
   emit("update:params", params);
+}
+
+function set_image_count(event) {
+  const count = Number(event.target.value);
+  update({ n: count > 1 ? count : undefined });
+}
+
+function reset_options() {
+  emit("update:params", is_image.value && props.params.n > 1 ? { n: props.params.n } : {});
 }
 
 function set_option(key, value) {
@@ -186,12 +195,6 @@ function set_number(key, event, min, max, step = 1) {
     : undefined;
   input.value = value ?? "";
   update({ [key]: value });
-}
-
-function step_number(key, current, delta, min, max) {
-  const base = Number.isFinite(current) ? current : (delta > 0 ? min : min);
-  const next = Math.min(max, Math.max(min, base + delta));
-  update({ [key]: next });
 }
 
 function set_dimension(index, event) {
@@ -246,7 +249,7 @@ function role_disabled(item, role) {
               <span class="media-quota-pill" :title="quota_summary">{{ quota_summary }}</span>
             </div>
             <div class="media-panel-actions">
-              <button v-if="has_custom_params" type="button" class="media-head-btn" @click="emit('update:params', {})">
+              <button v-if="has_custom_params" type="button" class="media-head-btn" @click="reset_options">
                 {{ t('恢复默认') }}
               </button>
               <button type="button" class="media-head-btn" :disabled="disabled" @click="panel_open = false; emit('open-settings', mode)">
@@ -343,15 +346,6 @@ function role_disabled(item, role) {
                     <UIcon name="i-lucide-chevron-down" class="media-select-caret" aria-hidden="true" />
                   </span>
                 </label>
-
-                <div class="media-field">
-                  <span class="media-label">{{ t('张数') }}</span>
-                  <div class="media-stepper" :class="{ 'is-locked': max_n <= 1 }">
-                    <button type="button" :aria-label="t('减少 {step}', { step: 1 })" :disabled="max_n <= 1 || (params.n ?? 1) <= 1" @click="step_number('n', params.n ?? 1, -1, 1, max_n)">−</button>
-                    <input type="number" :value="params.n ?? ''" :placeholder="t('默认')" :min="1" :max="max_n" step="1" :disabled="max_n <= 1" :aria-label="t('张数')" @change="set_number('n', $event, 1, max_n, 1)">
-                    <button type="button" :aria-label="t('增加 {step}', { step: 1 })" :disabled="max_n <= 1 || (params.n ?? 1) >= max_n" @click="step_number('n', params.n ?? 1, 1, 1, max_n)">+</button>
-                  </div>
-                </div>
 
                 <label class="media-field">
                   <span class="media-label">{{ t('背景') }}</span>
@@ -492,6 +486,17 @@ function role_disabled(item, role) {
                 <span>{{ t('视频使用第一张图片附件作为参考图。') }}</span>
               </div>
             </template>
+
+            <label v-if="is_image" class="media-count-section">
+              <span class="media-label">{{ t('生成数量') }}</span>
+              <span class="media-count">
+                <select :value="image_count" :aria-label="t('生成数量')"
+                  :disabled="disabled || generating || max_n <= 1" @change="set_image_count">
+                  <option v-for="count in max_n" :key="count" :value="count">×{{ count }}</option>
+                </select>
+                <UIcon name="i-lucide-chevron-down" class="media-count-caret" aria-hidden="true" />
+              </span>
+            </label>
           </div>
         </div>
       </template>
@@ -518,6 +523,52 @@ function role_disabled(item, role) {
   gap: 4px;
   min-width: 0;
   flex: 0 1 auto;
+}
+
+.media-count-section {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--ui-border);
+}
+
+.media-count {
+  position: relative;
+  flex: none;
+}
+
+.media-count select {
+  appearance: none;
+  display: block;
+  width: 58px;
+  height: 30px;
+  padding-inline: 9px 21px;
+  border: 1px solid var(--channel-edge-control, var(--ui-border));
+  border-radius: 8px;
+  background: var(--ui-bg-elevated);
+  color: var(--ui-text-toned);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.media-count select:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.media-count-caret {
+  position: absolute;
+  top: 50%;
+  inset-inline-end: 8px;
+  transform: translateY(-50%);
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+  color: var(--ui-text-muted);
 }
 
 .media-trigger {
@@ -1099,6 +1150,9 @@ function role_disabled(item, role) {
 }
 
 @media (pointer: coarse) {
+  .media-count select {
+    height: 38px;
+  }
   .media-trigger {
     height: 38px;
     padding: 0 10px;

@@ -724,6 +724,18 @@ test('an update npm cannot deliver yet is refused before anything is stopped', a
   assert.equal(begun, false);
 });
 
+test('installing a chosen older version accepts only a listed version and hands that one over', async () => {
+  const { data, ops } = fixture();
+  const begun = [];
+  const { request } = await serve(data, { ...ops, published_versions: async () => ['0.5.66', '0.5.65'], latest_version: async () => '0.5.66',
+    check_package: async () => {}, begin_update: async (_data, version) => { begun.push(version); return { version }; } });
+  const cookie = (await request('/enter?key=owner-key')).headers.get('set-cookie').split(';')[0];
+  assert.deepEqual((await (await request('/api/update/versions', { cookie })).json()).versions, ['0.5.66', '0.5.65']);
+  assert.equal((await request('/api/update', { cookie, body: { version: '0.3.0' } })).status, 400);
+  assert.equal((await request('/api/update', { cookie, body: { version: '0.5.65' } })).status, 200);
+  assert.deepEqual(begun, ['0.5.65']);
+});
+
 /** Serve the panel on a free port and return a request helper bound to its address. */
 async function serve(data, ops) {
   let port;

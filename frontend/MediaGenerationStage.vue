@@ -9,6 +9,8 @@ const props = defineProps({
   mode: { type: String, default: "image" },
   aspectRatio: { type: String, default: "1 / 1" },
   loading: Boolean,
+  // Bytes of an already generated file are downloading: show a quiet loading state, not the generation effect.
+  fetching: Boolean,
   reveal: Boolean,
   failed: Boolean,
   statusText: { type: String, default: "" },
@@ -16,9 +18,11 @@ const props = defineProps({
 });
 const emit = defineEmits(["revealed", "open", "error"]);
 
-const IMAGE_REVEAL_MS = 1240;
+// Grok-style reveal: one continuous defocus -> focus pull on the real image (no pixel mosaic, no light sweep).
+const IMAGE_REVEAL_MS = 2200;
 const VIDEO_REVEAL_MS = 860;
-const PIXEL_STEPS = [16, 24, 38, 60, 96, 156, 256, 420];
+const REVEAL_MAX_BLUR_PX = 36;
+const REVEAL_FADE_IN = 0.16;
 
 // Shared 64×64 monochrome grain tile generated once per session for zero-allocation diffusion denoising texture.
 let shared_grain_url = "";
@@ -48,9 +52,8 @@ function get_grain_url() {
 }
 
 const stage_el = ref(null);
-const canvas_el = ref(null);
 const video_el = ref(null);
-// Phases: "latent" (generating or fetching bytes) -> "revealing" (progressive pixel/blur focus) -> "ready" | "failed"
+// Phases: "latent" (generating or fetching bytes) -> "revealing" (blur-to-sharp focus pull) -> "ready" | "failed"
 const phase = ref(props.failed ? "failed" : "latent");
 const reveal_progress = ref(0);
 const decode_failed = ref(false);
@@ -59,8 +62,6 @@ const grain_bg = ref("");
 let load_seq = 0;
 let reveal_raf = 0;
 let reveal_start = 0;
-let decoded_image = null;
-let sample_canvas = null;
 
 function motion_off() {
   return typeof document !== "undefined" && document.documentElement.dataset.motion === "off";
@@ -96,6 +97,7 @@ const is_failed = computed(() => Boolean(props.failed || decode_failed.value));
 const effective_status = computed(() => {
   if (props.statusText) return props.statusText;
   if (is_failed.value) return t("媒体未能加载");
+  if (props.fetching) return props.mode === "video" ? t("正在载入视频…") : t("正在载入图片…");
   if (props.mode === "video") {
     return props.src && !props.loading ? t("正在载入视频…") : t("正在渲染视频…");
   }
@@ -116,56 +118,7 @@ function finish_reveal() {
   stop_reveal_loop();
   reveal_progress.value = 1;
   phase.value = "ready";
-  decoded_image = null;
   emit("revealed");
-}
-
-function draw_progressive_frame(p) {
-  const canvas = canvas_el.value;
-  const img = decoded_image;
-  if (!canvas || !img) return;
-  const host = stage_el.value;
-  const rect = host ? host.getBoundingClientRect() : { width: 320, height: 320 };
-  const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-  const cw = Math.max(32, Math.round((rect.width || 320) * dpr));
-  const ch = Math.max(32, Math.round((rect.height || 320) * dpr));
-  if (canvas.width !== cw || canvas.height !== ch) {
-    canvas.width = cw;
-    canvas.height = ch;
-  }
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-
-  // Map progress onto discrete-to-smooth resolution pyramid (16px -> 420px -> native).
-  const idx = Math.min(PIXEL_STEPS.length - 1, Math.floor(Math.pow(p, 0.88) * PIXEL_STEPS.length));
-  const long_edge = p > 0.84 ? Math.max(cw, ch) : PIXEL_STEPS[idx];
-  const aspect = (img.naturalWidth || cw) / Math.max(1, img.naturalHeight || ch);
-  const sw = aspect >= 1 ? long_edge : Math.max(8, Math.round(long_edge * aspect));
-  const sh = aspect >= 1 ? Math.max(8, Math.round(long_edge / aspect)) : long_edge;
-
-  if (!sample_canvas && typeof document !== "undefined") {
-    sample_canvas = document.createElement("canvas");
-  }
-  if (!sample_canvas) return;
-  if (sample_canvas.width !== sw || sample_canvas.height !== sh) {
-    sample_canvas.width = sw;
-    sample_canvas.height = sh;
-  }
-  const sctx = sample_canvas.getContext("2d");
-  if (!sctx) return;
-
-  try {
-    sctx.imageSmoothingEnabled = true;
-    sctx.clearRect(0, 0, sw, sh);
-    sctx.drawImage(img, 0, 0, sw, sh);
-
-    ctx.clearRect(0, 0, cw, ch);
-    ctx.imageSmoothingEnabled = p >= 0.74;
-    if (ctx.imageSmoothingEnabled) ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(sample_canvas, 0, 0, sw, sh, 0, 0, cw, ch);
-  } catch {
-    // Fallback gracefully to CSS blur/scale reveal on the native <img> if canvas drawing fails.
-  }
 }
 
 function tick_image_reveal(now) {
@@ -177,7 +130,6 @@ function tick_image_reveal(now) {
   if (!reveal_start) reveal_start = now;
   const p = Math.min(1, Math.max(0, (now - reveal_start) / IMAGE_REVEAL_MS));
   reveal_progress.value = p;
-  if (p < 0.96) draw_progressive_frame(p);
   if (p >= 1) {
     finish_reveal();
     return;
@@ -238,13 +190,11 @@ async function start_image_pipeline(url, seq) {
     return;
   }
 
-  decoded_image = img;
   grain_bg.value = get_grain_url();
   reveal_progress.value = 0;
   phase.value = "revealing";
   await nextTick();
   if (seq !== load_seq) return;
-  draw_progressive_frame(0);
   reveal_start = 0;
   reveal_raf = requestAnimationFrame(tick_image_reveal);
 }
@@ -276,7 +226,6 @@ watch(
   ([url, mode, is_loading, failed]) => {
     const seq = ++load_seq;
     stop_reveal_loop();
-    decoded_image = null;
     if (failed) {
       phase.value = "failed";
       return;
@@ -306,34 +255,27 @@ onMounted(() => {
 onBeforeUnmount(() => {
   load_seq++;
   stop_reveal_loop();
-  decoded_image = null;
-  sample_canvas = null;
 });
 
-// Optical styles driven purely from reveal_progress state:
-const canvas_reveal_style = computed(() => {
-  const p = reveal_progress.value;
-  const blur = 22 * Math.pow(1 - p, 2.15);
-  const scale = 1.045 - 0.045 * (1 - Math.pow(1 - p, 2.4));
-  const sat = 1.18 - 0.18 * p;
-  const opacity = p < 0.72 ? 1 : Math.max(0, 1 - (p - 0.72) / 0.28);
-  return {
-    opacity: opacity.toFixed(3),
-    transform: `scale(${scale.toFixed(4)})`,
-    filter: `blur(${blur.toFixed(2)}px) saturate(${sat.toFixed(3)})`,
-  };
-});
+// Optical styles driven purely from reveal_progress state.
+// Focus curve: ease-out cubic, so most of the defocus clears early and the last detail settles softly.
+const focus_progress = computed(() => 1 - Math.pow(1 - reveal_progress.value, 3));
 
 const native_img_style = computed(() => {
   if (phase.value === "ready") return undefined;
   const p = reveal_progress.value;
-  const opacity = p < 0.58 ? 0 : Math.min(1, (p - 0.58) / 0.42);
-  const blur = Math.max(0, 5.5 * Math.pow(1 - p, 1.8));
-  const scale = 1.018 - 0.018 * (1 - Math.pow(1 - p, 2));
+  const e = focus_progress.value;
+  const opacity = Math.min(1, p / REVEAL_FADE_IN);
+  const blur = REVEAL_MAX_BLUR_PX * (1 - e);
+  const scale = 1.06 - 0.06 * e;
+  const saturate = 1.3 - 0.3 * e;
+  const brightness = 1.1 - 0.1 * e;
   return {
     opacity: opacity.toFixed(3),
     transform: `scale(${scale.toFixed(4)})`,
-    filter: blur > 0.08 ? `blur(${blur.toFixed(2)}px)` : "none",
+    filter: blur > 0.08
+      ? `blur(${blur.toFixed(2)}px) saturate(${saturate.toFixed(3)}) brightness(${brightness.toFixed(3)})`
+      : "none",
   };
 });
 
@@ -351,27 +293,17 @@ const video_reveal_style = computed(() => {
 });
 
 const grain_overlay_style = computed(() => {
-  const p = phase.value === "revealing" ? reveal_progress.value : 0;
-  const alpha = phase.value === "latent" ? 0.085 : 0.22 * Math.pow(1 - p, 1.9);
+  const e = phase.value === "revealing" ? focus_progress.value : 0;
+  const alpha = 0.14 * (1 - e);
   return {
     opacity: alpha.toFixed(3),
     backgroundImage: grain_bg.value ? `url(${grain_bg.value})` : undefined,
   };
 });
 
-const sweep_style = computed(() => {
-  const p = reveal_progress.value;
-  const y = -35 + p * 155;
-  const alpha = Math.sin(Math.min(1, p) * Math.PI) * 0.85;
-  return {
-    opacity: alpha.toFixed(3),
-    transform: `translate3d(0, ${y.toFixed(1)}%, 0)`,
-  };
-});
-
 const latent_backdrop_style = computed(() => {
   if (phase.value === "latent") return undefined;
-  const opacity = Math.max(0, 1 - reveal_progress.value * 2.4);
+  const opacity = Math.max(0, 1 - reveal_progress.value / REVEAL_FADE_IN);
   return { opacity: opacity.toFixed(3) };
 });
 
@@ -426,41 +358,21 @@ function handle_stage_click() {
       @error="on_video_error"
     />
 
-    <!-- Progressive pixel-block + optical defocus canvas (unmounted immediately once phase === 'ready'). -->
-    <canvas
-      v-if="mode === 'image' && phase === 'revealing'"
-      ref="canvas_el"
-      class="stage-reveal-canvas"
-      :style="canvas_reveal_style"
-      aria-hidden="true"
-    />
-
-    <!-- Latent space nebula field: replaces the dead grey spinner box during both generation and byte download. -->
+    <!-- Latent field: a dim defocused glow under moving grain, the "noise before the picture" state. -->
     <div
-      v-if="(phase === 'latent' || phase === 'revealing') && !is_failed"
+      v-if="(phase === 'latent' || phase === 'revealing') && !is_failed && !fetching"
       class="stage-latent-field"
       :style="latent_backdrop_style"
       aria-hidden="true"
     >
-      <span class="latent-orb is-orb-primary" />
-      <span class="latent-orb is-orb-secondary" />
-      <span class="latent-orb is-orb-warm" />
-      <span class="latent-shimmer" />
+      <span class="latent-glow" />
     </div>
 
-    <!-- Diffusion grain layer: subtle film grain in latent state, dissipating during pixel convergence. -->
+    <!-- Diffusion grain layer: animated noise while generating, dissolving as the image comes into focus. -->
     <div
-      v-if="(phase === 'latent' || phase === 'revealing') && !is_failed && grain_bg"
+      v-if="(phase === 'latent' || phase === 'revealing') && !is_failed && !fetching && grain_bg"
       class="stage-grain-layer"
       :style="grain_overlay_style"
-      aria-hidden="true"
-    />
-
-    <!-- Soft horizon light sweep across the resolving pixels. -->
-    <div
-      v-if="phase === 'revealing' && !is_failed"
-      class="stage-reveal-sweep"
-      :style="sweep_style"
       aria-hidden="true"
     />
 
@@ -487,28 +399,10 @@ function handle_stage_click() {
 .media-gen-stage {
   --stage-bg: #1f2229;
   --stage-border: #ffffff16;
-  --stage-orb-1: rgb(135 145 255 / .24);
-  --stage-orb-2: rgb(56 189 248 / .16);
-  --stage-orb-3: rgb(232 121 249 / .12);
-  --stage-shimmer: linear-gradient(
-    112deg,
-    transparent 24%,
-    rgb(255 255 255 / .055) 46%,
-    rgb(199 210 254 / .09) 50%,
-    rgb(255 255 255 / .055) 54%,
-    transparent 76%
-  );
+  --stage-glow: rgb(170 180 205 / .16);
   --stage-pill-bg: rgb(20 22 28 / .68);
   --stage-pill-border: #ffffff1c;
   --stage-pill-fg: #dce2ee;
-  --stage-sweep: linear-gradient(
-    180deg,
-    transparent 0%,
-    rgb(199 210 254 / .08) 42%,
-    rgb(255 255 255 / .22) 50%,
-    rgb(135 145 255 / .08) 58%,
-    transparent 100%
-  );
 
   position: relative;
   width: 100%;
@@ -526,8 +420,7 @@ function handle_stage_click() {
 }
 
 .stage-native-img,
-.stage-native-video,
-.stage-reveal-canvas {
+.stage-native-video {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -535,8 +428,7 @@ function handle_stage_click() {
   display: block;
 }
 
-.stage-native-img,
-.stage-reveal-canvas {
+.stage-native-img {
   object-fit: cover;
   transform-origin: center center;
 }
@@ -547,9 +439,7 @@ function handle_stage_click() {
   transform-origin: center center;
 }
 
-.stage-reveal-canvas {
-  z-index: 2;
-  pointer-events: none;
+.media-gen-stage.is-revealing .stage-native-img {
   will-change: transform, filter, opacity;
 }
 
@@ -562,45 +452,14 @@ function handle_stage_click() {
   background: var(--stage-bg);
 }
 
-.latent-orb {
+.latent-glow {
   position: absolute;
+  inset: 12%;
   border-radius: 50%;
-  filter: blur(28px);
-  will-change: transform, opacity;
-}
-
-.latent-orb.is-orb-primary {
-  top: -12%;
-  left: -8%;
-  width: 68%;
-  height: 68%;
-  background: radial-gradient(circle, var(--stage-orb-1) 0%, transparent 72%);
-  animation: stage-orb-drift-a 6.8s ease-in-out infinite alternate;
-}
-
-.latent-orb.is-orb-secondary {
-  right: -10%;
-  bottom: -14%;
-  width: 66%;
-  height: 66%;
-  background: radial-gradient(circle, var(--stage-orb-2) 0%, transparent 72%);
-  animation: stage-orb-drift-b 7.6s ease-in-out infinite alternate;
-}
-
-.latent-orb.is-orb-warm {
-  top: 26%;
-  left: 28%;
-  width: 52%;
-  height: 52%;
-  background: radial-gradient(circle, var(--stage-orb-3) 0%, transparent 72%);
-  animation: stage-orb-pulse 5.2s ease-in-out infinite;
-}
-
-.latent-shimmer {
-  position: absolute;
-  inset: -20% -60%;
-  background: var(--stage-shimmer);
-  animation: stage-shimmer-pass 3.2s cubic-bezier(.4, 0, .2, 1) infinite;
+  background: radial-gradient(circle, var(--stage-glow) 0%, transparent 70%);
+  filter: blur(24px);
+  animation: stage-glow-breathe 3.6s ease-in-out infinite;
+  will-change: opacity, transform;
 }
 
 .stage-grain-layer {
@@ -611,17 +470,7 @@ function handle_stage_click() {
   background-size: 64px 64px;
   background-repeat: repeat;
   mix-blend-mode: overlay;
-}
-
-.stage-reveal-sweep {
-  position: absolute;
-  inset-inline: 0;
-  top: 0;
-  height: 36%;
-  z-index: 4;
-  pointer-events: none;
-  background: var(--stage-sweep);
-  will-change: transform, opacity;
+  animation: stage-grain-shift .5s steps(1) infinite;
 }
 
 .stage-status-pill {
@@ -712,24 +561,17 @@ function handle_stage_click() {
   }
 }
 
-@keyframes stage-orb-drift-a {
-  0% { transform: translate3d(0, 0, 0) scale(1); }
-  100% { transform: translate3d(22%, 18%, 0) scale(1.16); }
+@keyframes stage-glow-breathe {
+  0%, 100% { opacity: .6; transform: scale(.94); }
+  50% { opacity: 1; transform: scale(1.04); }
 }
 
-@keyframes stage-orb-drift-b {
-  0% { transform: translate3d(0, 0, 0) scale(1.06); }
-  100% { transform: translate3d(-20%, -16%, 0) scale(.94); }
-}
-
-@keyframes stage-orb-pulse {
-  0%, 100% { opacity: .55; transform: scale(.92); }
-  50% { opacity: 1; transform: scale(1.14); }
-}
-
-@keyframes stage-shimmer-pass {
-  0% { transform: translate3d(-34%, 0, 0); }
-  100% { transform: translate3d(34%, 0, 0); }
+/* Jump the noise tile between offsets so the grain boils like diffusion noise instead of sliding. */
+@keyframes stage-grain-shift {
+  0% { background-position: 0 0; }
+  25% { background-position: -23px 17px; }
+  50% { background-position: 31px -9px; }
+  75% { background-position: -11px -29px; }
 }
 
 @keyframes stage-dot-breathe {
@@ -743,32 +585,14 @@ function handle_stage_click() {
 :root[data-theme="channel-light"] .media-gen-stage {
   --stage-bg: #eef2f8;
   --stage-border: #d5deeb;
-  --stage-orb-1: rgb(9 105 218 / .14);
-  --stage-orb-2: rgb(99 102 241 / .12);
-  --stage-orb-3: rgb(14 165 233 / .10);
-  --stage-shimmer: linear-gradient(
-    112deg,
-    transparent 24%,
-    rgb(255 255 255 / .55) 47%,
-    rgb(255 255 255 / .82) 50%,
-    rgb(255 255 255 / .55) 53%,
-    transparent 76%
-  );
+  --stage-glow: rgb(100 116 139 / .16);
   --stage-pill-bg: rgb(255 255 255 / .84);
   --stage-pill-border: #cbd5e1;
   --stage-pill-fg: #334155;
-  --stage-sweep: linear-gradient(
-    180deg,
-    transparent 0%,
-    rgb(255 255 255 / .35) 42%,
-    rgb(255 255 255 / .78) 50%,
-    rgb(9 105 218 / .10) 58%,
-    transparent 100%
-  );
 }
 
-:root[data-motion="off"] .media-gen-stage .latent-orb,
-:root[data-motion="off"] .media-gen-stage .latent-shimmer,
+:root[data-motion="off"] .media-gen-stage .latent-glow,
+:root[data-motion="off"] .media-gen-stage .stage-grain-layer,
 :root[data-motion="off"] .media-gen-stage .stage-status-dot {
   animation: none !important;
 }

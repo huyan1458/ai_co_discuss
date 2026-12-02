@@ -90,9 +90,12 @@ const children = computed(() => {
 const mounted = computed(() => new Set([...children.value.values()].flat().map(room => room.id)));
 const LIVE_EXECUTION = ["dispatched", "started"];
 const open_room_working = computed(() => (view.value.room?.free?.members || []).filter(busy));
-const open_room_error = computed(() => open_room_working.value.some((member) => member.execution?.stale
-  || (member.pending && member.adopt_error && !LIVE_EXECUTION.includes(member.execution?.status))));
-const open_room_running = computed(() => open_room_working.value.length > 0 && !open_room_error.value);
+const open_room_error = computed(() => open_room_working.value.some((member) =>
+  member.pending && member.adopt_error && !LIVE_EXECUTION.includes(member.execution?.status)));
+// A lapsed lease in its grace period lights nothing, as the directory entry of a closed room does, so switching rooms
+// cannot flip the lamp; the header and right rail carry the renewal warning.
+const open_room_running = computed(() => open_room_working.value.some((member) => !member.execution?.stale)
+  && !open_room_error.value);
 /** Live room state when this row is the open room and its full view carries attention fields; else the directory entry. */
 function live_entry(room) {
   return room.id === view.value.room?.id && view.value.room?.free && Object.hasOwn(view.value.room, "attention")

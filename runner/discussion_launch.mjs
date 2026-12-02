@@ -2170,21 +2170,28 @@ export async function room_member_model(home, raw, headers = {}, { keep_omitted 
   const { name } = input;
   if (Object.hasOwn(input, 'system_prompt')) return room_member_prompt(input, path);
   const release = room_edit_lock(home, path, window, input.room_id);
-  let saved, before, after;
+  let saved, profile, next;
   try {
     const config = configuration_snapshot(path).config;
-    const profile = config.participants?.[name];
-    const { next, model, effort, facts } = member_model_profile(home, profile, input, { keep_omitted, defaults: config.moss_window });
+    profile = config.participants?.[name];
+    const planned = member_model_profile(home, profile, input, { keep_omitted, defaults: config.moss_window });
+    next = planned.next;
     const updated = { ...config, participants: { ...config.participants, [name]: next } };
     validate_config(updated, dirname(path));
-    if (window) save_moss_room_preferences(home, window, { model, effort });
+    if (window) save_moss_room_preferences(home, window, { model: planned.model, effort: planned.effort });
     atomic_json(path, updated);
-    before = model_label(profile);
-    after = model_label(next);
-    saved = member_model_receipt(config, path, name, next, facts);
+    saved = member_model_receipt(config, path, name, next, planned.facts);
   } finally { release(); }
+  const [before, after] = await Promise.all([notice_model_label(home, profile), notice_model_label(home, next)]);
   const recorded = before === after ? null : await record_model_change(input, name, before, after, headers);
   return recorded ? { ...saved, notice_id: recorded } : saved;
+}
+
+/** A change notice names the speed a member actually runs at: "default" reads as the software's own tier (Codex `service_tier`). */
+async function notice_model_label(home, profile) {
+  if (profile.service_tier || !adapter_profile(profile.adapter)?.service_tiers?.length) return model_label(profile);
+  const defaults = await cached_software_defaults(home, profile).catch(() => null);
+  return model_label({ ...profile, service_tier: defaults?.service_tier || '' });
 }
 
 function member_model_receipt(config, path, name, next, facts) {

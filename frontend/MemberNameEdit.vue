@@ -17,7 +17,9 @@ const { view, bridge } = inject("discussion");
 const editing = ref(false), draft = ref(""), field = ref(null);
 // The name just sent, shown until the room reports it, so the old name never flashes back.
 const sent = ref(null);
-const shown = computed(() => sent.value ?? bridge.display_name(props.name));
+// bridge.display_name reads the controller's plain state, which Vue cannot track; touching the view (replaced on every
+// sync) makes a label saved after this row first rendered (a preset named as it joins) show up (#21369).
+const shown = computed(() => sent.value ?? (view.value && bridge.display_name(props.name)));
 
 async function start() {
   if (!props.editable || sent.value !== null) return;

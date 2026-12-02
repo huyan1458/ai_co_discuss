@@ -343,6 +343,18 @@ function agy_project_grants(config, task, folders, user_home) {
     deny: [...new Set([...denied.map(write_rule), ...(full ? [] : ['mcp(*)']), ...saved_denials])] };
 }
 
+/** Whether two agy conversations start with the same step, as a `branch` copy of a conversation does. */
+function same_branch(session_id, other_id, home) {
+  const first_step = id => {
+    const file = session_path(id, process.env, home);
+    if (!file) return null;
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { return db.prepare('SELECT step_payload FROM steps ORDER BY idx LIMIT 1').get()?.step_payload; } finally { db.close(); }
+  };
+  const left = first_step(session_id), right = left?.length ? first_step(other_id) : null;
+  return Boolean(right?.length && Buffer.from(left).equals(Buffer.from(right)));
+}
+
 /** Initialize Antigravity's hidden placeholder project once on CLI-only setups; never overwrite an existing file. */
 function ensure_outside_project(root) {
   const path = join(root, 'projects', `${AGY_OUTSIDE_PROJECT}.json`);
@@ -364,7 +376,9 @@ export function prepare_agy_project(config, binding, task, user_home = homedir()
   if (binding.session_id && !record.project_id) {
     throw new Error('agy 只在本工具新建的讨论会话中自动执行；该会话不是本工具创建的，无法套用讨论项目权限，未交付讨论任务');
   }
-  if (record.session_id && record.session_id !== binding.session_id) throw new Error('agy 项目记录与会话绑定不符，未交付讨论任务');
+  // A rewind binds the member to a branch of its own conversation (`branch` keeps its first step), or to a fresh one.
+  if (record.session_id && binding.session_id && record.session_id !== binding.session_id
+    && !same_branch(record.session_id, binding.session_id, user_home)) throw new Error('agy 项目记录与会话绑定不符，未交付讨论任务');
   check_agy_shell(user_home, {
     confined: config.project_access !== 'full',
     extra_commands: task.extra_commands || [],
@@ -381,7 +395,7 @@ export function prepare_agy_project(config, binding, task, user_home = homedir()
   }
   ensure_outside_project(root);
   atomic_json(settings_path, { permissions: grants });
-  const saved = { project_id: AGY_OUTSIDE_PROJECT, session_id: record.session_id || '' };
+  const saved = { project_id: AGY_OUTSIDE_PROJECT, session_id: binding.session_id || record.session_id || '' };
   atomic_json(record_path, saved);
   return { project_id: AGY_OUTSIDE_PROJECT, settings_path, directories, bind: session_id => atomic_json(record_path, { ...saved, session_id }) };
 }

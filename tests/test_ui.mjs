@@ -2982,7 +2982,7 @@ test("member downloads contain only their credential and copied instructions con
   await assert.rejects(() => f.context.copy_member_join('DeepSeek', true), /没有此成员|没有此成员可复制/);
   await f.context.copy_member_join('Codex');
   assert.match(copied, /discuss-host/);
-  assert.match(copied, /--as Codex --access-file/);
+  assert.match(copied, /--access-file "实际完整路径"/);
   assert.doesNotMatch(copied, /owner-secret|Codex-secret|Codex-2-secret|DeepSeek-secret/);
   room.members[0].id = 99;
   assert.equal(f.context.access_snapshot().members[0].available, false, 'replaced identities cannot download an old private file');

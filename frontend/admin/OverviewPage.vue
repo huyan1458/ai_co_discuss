@@ -59,15 +59,16 @@ async function check(force = false) {
 
 const UPDATE_POLL_MS = 1500, UPDATE_WAIT_MS = 10 * 60 * 1000;
 const report = ref(null);
-async function install() {
+async function install(version = "") {
   confirming.value = false;
+  picking.value = false;
   busy.value = "update";
   // This page shows the report itself and reloads when it is closed, so the panel's own reload onto a new version waits.
   updating.value = true;
   try {
     // The panel goes away while npm installs and comes back on the new version; every step is listed once it is done,
     // and closing the report reloads onto the new page.
-    await call("update", {});
+    await call("update", version ? { version } : {});
     report.value = await update_done();
   } catch (failure) { updating.value = false; notify("error", failure.message); }
   finally { busy.value = ""; }
@@ -82,6 +83,25 @@ async function update_done() {
   throw new Error(t('更新超过 10 分钟没有完成：可运行 codiscuss panel open 重新打开面板查看'));
 }
 function reload_page() { window.location.reload(); }
+
+// Any published version, an older one included, to go back when the installed one fails (user 2026-12-01).
+const picking = ref(false), versions = ref(null), chosen = ref("");
+const version_items = computed(() => (versions.value?.versions || []).filter((item) => item !== versions.value.current).map((item) => ({ value: item, label: `v${item}` })));
+async function pick_version() {
+  picking.value = true;
+  try {
+    versions.value = await call("update/versions");
+    // Preselect the release just before the installed one: the usual way back.
+    const older = version_items.value.find((item) => !versions.value.current || newer(versions.value.current, item.value));
+    if (!version_items.value.some((item) => item.value === chosen.value)) chosen.value = (older || version_items.value[0])?.value || "";
+  } catch (failure) { picking.value = false; notify("error", failure.message); }
+}
+/** Whether x.y.z a is newer than b. */
+function newer(a, b) {
+  const left = a.split(".").map(Number), right = b.split(".").map(Number);
+  for (let index = 0; index < 3; index += 1) if (left[index] !== right[index]) return left[index] > right[index];
+  return false;
+}
 
 async function toggle_autostart() {
   busy.value = "autostart";
@@ -170,6 +190,8 @@ watch(refreshed, () => check(true));
             <UIcon name="i-lucide-refresh-cw" :class="{ 'animate-spin': checking }" />{{ t('检查更新') }}</button>
           <button v-else type="button" class="panel-button is-primary is-small" :disabled="Boolean(busy)" @click="confirming = true">
             <UIcon :name="busy === 'update' ? 'i-lucide-loader' : 'i-lucide-download'" :class="{ 'animate-spin': busy === 'update' }" />{{ busy === "update" ? t('正在更新…') : t('更新') }}</button>
+          <button type="button" class="panel-button is-plain is-small" :disabled="Boolean(busy)" @click="pick_version">
+            <UIcon name="i-lucide-history" />{{ t('其他版本') }}</button>
         </div>
       </div>
 
@@ -217,7 +239,18 @@ watch(refreshed, () => check(true));
       <p class="panel-note"><UIcon name="i-lucide-info" />{{ t('本机服务{value1}会重启，进行中的执行会中断，重启后自动续跑。', { value1: state.hosting ? t('和运行中的托管实例') : "" }) }}</p>
       <div class="panel-form-foot">
         <button type="button" class="panel-button is-plain" @click="confirming = false">{{ t('取消') }}</button>
-        <button type="button" class="panel-button is-primary" @click="install">{{ t('更新并重启') }}</button>
+        <button type="button" class="panel-button is-primary" @click="install()">{{ t('更新并重启') }}</button>
+      </div>
+    </template>
+  </UModal>
+
+  <UModal :open="picking" :title="t('安装其他版本')" :description="t('当前 v{value1}，可以退回最近 10 个版本中的一个', { value1: versions?.current || update?.current || state.version })" @update:open="(open) => !open && (picking = false)">
+    <template #body>
+      <USelect v-model="chosen" :items="version_items" :loading="!versions" :disabled="!versions" class="version-select" :aria-label="t('版本')" />
+      <p class="panel-note"><UIcon name="i-lucide-info" />{{ t('本机服务{value1}会重启，进行中的执行会中断，重启后自动续跑。旧版本不一定认得新版本写入的数据，退回后如有异常，再更新到最新版。', { value1: state.hosting ? t('和运行中的托管实例') : "" }) }}</p>
+      <div class="panel-form-foot">
+        <button type="button" class="panel-button is-plain" @click="picking = false">{{ t('取消') }}</button>
+        <button type="button" class="panel-button is-primary" :disabled="!chosen" @click="install(chosen)">{{ t('安装并重启') }}</button>
       </div>
     </template>
   </UModal>
@@ -252,6 +285,7 @@ watch(refreshed, () => check(true));
   .hosting-note { -webkit-line-clamp: 3; block-size: 3lh; }
   .runtime-row .panel-button, .version-row .panel-button { min-inline-size: 0; inline-size: 7.6rem; padding-inline: 5px; }
 }
+.version-select { width: 100%; margin-bottom: 12px; }
 .update-steps { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; font-size: 14px; }
 .update-steps li { display: flex; align-items: flex-start; gap: 8px; overflow-wrap: anywhere; }
 .update-steps li > [class*="icon"] { width: 16px; height: 16px; flex-shrink: 0; margin-top: 2px; color: var(--panel-green); }

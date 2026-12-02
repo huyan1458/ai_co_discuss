@@ -2,6 +2,13 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.5.67 (2026-12-01 20:11)
+
+- New: "Media options" for composer image generation adds "Image count" to generate multiple images at once up to the service limit, with smoother mode-switcher transitions and image-loading visuals.
+- Changed: Tightened the per-call timeout for smart scheduling to prevent slow responses from stalling dispatch; expanded local analytics cache capacity and preserved current results when storage fills up, showing prior cache first across day rollovers.
+- Fixed: Long queue waits during member setup could falsely report lost connections or inaccurate status indicators; also fixed file rollback potentially using the wrong version after uncheckpointed runs and Antigravity (Gemini) failing to continue after editing and rewinding.
+- Fixed: Missing right indentation on inserted replies, overly tall line spacing in file diffs, missing member names in the rename panel, layout flicker when clicking "Edit" on a message, and the speed-switch notice omitting "Ultrafast".
+
 ## 0.5.66 (2026-12-01 11:06)
 
 - Fixed: Very large Codex logs or scanning large project workspaces could stall the local service, dropping remote connections or losing usage readings and previews.

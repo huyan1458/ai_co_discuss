@@ -3616,7 +3616,8 @@ def notice_stalled_executions(connection, room_id):
     rows = connection.execute("""SELECT e.id,e.activity_at,e.created_at,m.name,
         (SELECT MAX(chain_id) FROM member_requests WHERE execution_id=e.id) AS chain_id
         FROM member_executions e JOIN room_members m ON m.id=e.member_id
-        WHERE e.room_id=? AND e.status IN ('dispatched','started') AND m.role<>'host' AND MAX(e.activity_at,e.created_at)<=?""",
+        WHERE e.room_id=? AND e.status IN ('dispatched','started') AND m.role<>'host' AND MAX(e.activity_at,e.created_at)<=?
+        AND NOT EXISTS(SELECT 1 FROM execution_capabilities c WHERE c.execution_id=e.id AND c.progress=0)""",
                               (room_id, now - STALL_SECONDS)).fetchall()
     for row in rows:
         quiet = max(row["activity_at"], row["created_at"])
@@ -3868,6 +3869,7 @@ def inbox_needs_maintenance(connection, room_id):
         UNION ALL SELECT 1 FROM member_executions e JOIN room_members m ON m.id=e.member_id
         WHERE e.room_id=:room AND e.status IN ('dispatched','started') AND m.role<>'host'
         AND MAX(e.activity_at,e.created_at)<=:stall_at
+        AND NOT EXISTS(SELECT 1 FROM execution_capabilities c WHERE c.execution_id=e.id AND c.progress=0)
         AND EXISTS(SELECT 1 FROM room_members h WHERE h.room_id=e.room_id AND h.role='host' AND h.status='active')
         AND EXISTS(SELECT 1 FROM member_requests r WHERE r.execution_id=e.id AND r.chain_id>0)
         AND NOT EXISTS(SELECT 1 FROM free_host_wakes w WHERE w.room_id=e.room_id
@@ -4952,7 +4954,9 @@ def execution_action(connection, room_id, execution_id, token, payload, member=N
                 connection.execute("UPDATE member_executions SET delivered_files=? WHERE id=?", (files, execution_id))
             elif json.loads(row["delivered_files"]) != payload["delivered_files"]:
                 raise FileExistsError("delivered_files already finalized")
-        if "changes" in payload or "delivered_files" not in payload:
+        diagnostics = payload.get("diagnostics")
+        workspace_only = isinstance(diagnostics, dict) and isinstance(diagnostics.get("workspace_issues"), list)
+        if "changes" in payload or ("delivered_files" not in payload and not workspace_only):
             if row["changes"] and (provisional or not row["changes_provisional"]):
                 raise FileExistsError(Text("本次执行的改动已记录"))
             changes = changed_files(payload)
@@ -5255,6 +5259,9 @@ def interrupt_member(connection, room_id, member_id, token, by_host=""):
     return free_view(connection, room_id)
 
 
+QUEUE_RESTART_RESULT = "已打断：你立即发送了新消息，它会连同这条一起处理"
+
+
 def interrupt_for_message(connection, room_id, message_id):
     """The owner's "send now" of a queued message to members still at work (user 2026-11-23, #7819): a member whose
     software takes an interjection hears of it in its running turn, which then also answers it; any other is
@@ -5289,7 +5296,13 @@ def interrupt_for_message(connection, room_id, message_id):
                                                           "submission_id": f"queue-{message_id}-{row['member_id']}"}, now)
         connection.execute("UPDATE member_requests SET status='delivering',execution_id=? WHERE id=?", (row["execution_id"], row["request_id"]))
     for row in stopped:
-        stop_member_work(connection, row["member_id"], notice if source else Text("已打断：你立即发送了新消息，它会连同这条一起处理"), "user_stop", keep_pending=True, requeue=True)
+        stop_member_work(connection, row["member_id"], notice if source else Text(QUEUE_RESTART_RESULT), "user_stop", keep_pending=True, requeue=True)
+        if not source:
+            connection.execute("""INSERT OR IGNORE INTO restarted_message_parents(request_id,parent_message_id)
+                SELECT ?,MIN(r.message_id) FROM retried_requests old JOIN member_requests r ON r.id=old.request_id
+                JOIN messages parent ON parent.id=r.message_id AND parent.author='用户'
+                WHERE old.execution_id=? AND r.room_id=? AND r.message_id<? HAVING COUNT(*)>0""",
+                (row["request_id"], row["execution_id"], room_id, message_id))
     if stopped:
         settle_batches(connection, room_id)
     return bool(busy)

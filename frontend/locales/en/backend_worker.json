@@ -35,6 +35,8 @@
   "服务器内部错误": "Internal server error",
   "电脑编号无效": "Invalid computer ID",
   "查询新版本失败（HTTP {value1}）": "Failed to check for updates (HTTP {value1})",
+  "查询版本列表失败（HTTP {value1}）": "Failed to list versions (HTTP {value1})",
+  "v{value1} 不在可安装的版本里": "v{value1} is not among the installable versions",
   "{value1} {value2} 失败（退出码 {value3}）：{value4}": "{value1} {value2} failed (exit code {value3}): {value4}",
   "正在更新，请稍候": "Updating; please wait",
   "入口没有重新启动，在“概览 → 登录入口 → 托管账号入口”点“启动”看原因": "The entry did not restart. Click Start under Overview → Sign-in entry → Hosted account entry to see why.",

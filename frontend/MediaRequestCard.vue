@@ -265,6 +265,8 @@ const slot_items = computed(() => {
         alt: item.alt || prompt_text.value || mode_badge.value.label,
         aspectRatio: item.aspectRatio || default_aspect_ratio.value,
         loading: Boolean(item.loading ?? (item.file ? !source : props.status === "running" && !item.src)),
+        // Already-generated file still downloading (e.g. over the relay on another device): not a generation.
+        fetching: Boolean(item.file && !source && !item.src && !(item.reveal ?? props.reveal)),
         reveal: Boolean(item.reveal ?? props.reveal),
         failed: Boolean(item.failed ?? (source?.failed || (props.status === "failed" && !item.src))),
         statusText: item.statusText || props.statusText || "",
@@ -424,6 +426,7 @@ const has_footer = computed(() =>
         :mode="resolved_mode"
         :aspect-ratio="slot.aspectRatio"
         :loading="slot.loading"
+        :fetching="Boolean(slot.fetching)"
         :reveal="slot.reveal"
         :failed="slot.failed"
         :status-text="slot.statusText"

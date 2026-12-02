@@ -347,11 +347,9 @@ function save_annotation(comment) {
             <!-- A patch too long to keep is stored empty (a minified file is one huge line), so there are no lines to draw. -->
             <p v-if="!patches.get(file.path).patch" class="execution-changes-note">{{ patches.get(file.path).truncated ? t('改动太长，无法显示差异') : t('没有逐行内容变化') }}</p>
             <pre v-else><code @pointermove="move_drag" @pointerup="finish_drag" @pointercancel="finish_drag" @lostpointercapture="finish_drag"><span v-for="(line, index) in parsed_patches.get(file.path)" :key="index"
-              :class="[`is-${line.kind}`, { 'is-selected': selected(file.path, index) }]" :data-diff-line="line.old_line || line.new_line ? index : undefined"><span class="execution-changes-numbers"><span v-for="side in ['old_line', 'new_line']" :key="side" class="execution-changes-number">
-                <button v-if="can_annotate && line[side]" type="button" :disabled="Boolean(editing)" :aria-label="t('批注差异行 {value1}', { value1: line[side] })"
-                  @pointerdown="start_drag(file.path, index, $event)" @click="select_line(file.path, index, $event)">{{ line[side] }}</button>
-                <template v-else>{{ line[side] }}</template>
-              </span></span><span class="execution-changes-text">{{ line.text }}</span>
+              :class="[`is-${line.kind}`, { 'is-selected': selected(file.path, index) }]" :data-diff-line="line.old_line || line.new_line ? index : undefined"><span class="execution-changes-numbers"><span v-for="side in ['old_line', 'new_line']" :key="side" class="execution-changes-number"><button
+                v-if="can_annotate && line[side]" type="button" :disabled="Boolean(editing)" :aria-label="t('批注差异行 {value1}', { value1: line[side] })"
+                @pointerdown="start_drag(file.path, index, $event)" @click="select_line(file.path, index, $event)">{{ line[side] }}</button><template v-else>{{ line[side] }}</template></span></span><span class="execution-changes-text">{{ line.text }}</span>
 </span></code></pre>
             <Teleport v-if="editing?.excerpt.path === file.path" to="body" :disabled="!editing.touch">
               <ExcerptEditCard :inline="!editing.touch" :class="{ 'is-docked': editing.touch }" class="execution-changes-editor"

@@ -62,6 +62,10 @@ const VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).ver
 const NPM_PACKAGE = 'ai_co_discuss';
 const LATEST_URL = `https://registry.npmjs.org/${NPM_PACKAGE}/latest`;
 const LATEST_TTL_MS = 60 * 60 * 1000;
+const PACKAGE_URL = `https://registry.npmjs.org/${NPM_PACKAGE}`;
+// Only the latest few releases can be installed by choice: going further back is more likely to meet data a newer
+// version wrote (user 2026-12-01).
+const INSTALLABLE_VERSIONS = 10;
 const OUTSIDE_TIMEOUT_MS = 8000, OUTSIDE_ATTEMPTS = 2;
 const SITE_VERSION_TIMEOUT_MS = 3000;
 const PRODUCT_VERSION = /^\d+\.\d+\.\d+$/;
@@ -154,6 +158,20 @@ async function latest_version(force = false) {
   if (!response.ok) throw panel_error('查询新版本失败（HTTP {value1}）', { value1: response.status });
   latest = { at: Date.now(), version: String((await response.json()).version || '') };
   return latest.version;
+}
+
+/**
+ * The published versions this panel can install, newest first: the latest `INSTALLABLE_VERSIONS` releases. Asked of the
+ * npm registry each time (nothing about this computer is sent).
+ * @returns {Promise<string[]>} Versions as x.y.z.
+ */
+async function published_versions() {
+  const response = await fetch_outside(PACKAGE_URL, OUTSIDE_TIMEOUT_MS, { headers: { accept: 'application/vnd.npm.install-v1+json' } });
+  if (!response.ok) throw panel_error('查询版本列表失败（HTTP {value1}）', { value1: response.status });
+  return Object.keys((await response.json()).versions || {})
+    .filter(version => /^\d+\.\d+\.\d+$/.test(version))
+    .sort((left, right) => (newer_version(left, right) ? -1 : newer_version(right, left) ? 1 : 0))
+    .slice(0, INSTALLABLE_VERSIONS);
 }
 
 /** Refuse an update npm cannot deliver yet, before anything is stopped: a new version is listed minutes before its package downloads. */
@@ -927,7 +945,7 @@ function wanted_port(data, name, flag_set) {
 export function create_panel({ data, key, port, ops = {}, sessions = new Set() }) {
   const op = { list_accounts, add_account, reset_password, set_account_disabled, remove_account, run_instance, create_os_user, remove_os_user, restrict_other_drives, open_account_shell,
     login_status, apply_login, logout, start_login, login_progress, submit_login, cancel_login, install_runtime, prepare_account, account_env, account_skills, account_workflows, owner_env, owner_skills, shared_cli_state,
-    save_api_key, list_keys, remove_key, use_shared_programs, service_overview, run_owner_service, latest_version, check_package, begin_update,
+    save_api_key, list_keys, remove_key, use_shared_programs, service_overview, run_owner_service, latest_version, published_versions, check_package, begin_update,
     set_account_external, reconcile_external, autostart_enabled, set_autostart, entry_overview, start_entry, stop_entry, stop_tunnel, keep_tunnel, start_tunnel_setup, set_entry_way, set_relay_url, connect_site, make_access_code, join_relay, protect_account, start_verified, hand_over: () => {}, ...ops };
   const windows = process.platform === 'win32';
   const run_service = async command => {
@@ -1033,12 +1051,16 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     if (method === 'POST' && section === 'service' && name === 'open') { open_browser(signed_site_url(site_url(data), data)); return { ok: true }; }
     if (method === 'POST' && section === 'service' && ['start', 'stop', 'restart'].includes(name)) return run_service(name);
     if (method === 'GET' && section === 'update' && name === 'progress') return update_job(data) || { status: 'none' };
+    if (method === 'GET' && section === 'update' && name === 'versions') return { current: op.service_overview(data).version || VERSION, versions: await op.published_versions() };
     if (method === 'GET' && section === 'update') {
       const current = op.service_overview(data).version || VERSION, version = await op.latest_version(name === 'check');
       return { current, latest: version, available: newer_version(version, current) };
     }
     if (method === 'POST' && section === 'update') {
-      const version = await op.latest_version(true);
+      // A chosen version (an older one, to go back) must be one listed as installable; otherwise the latest.
+      const chosen = body.version === undefined ? '' : String(body.version);
+      if (chosen && !(await op.published_versions()).includes(chosen)) throw panel_error('v{value1} 不在可安装的版本里', { value1: chosen });
+      const version = chosen || await op.latest_version(true);
       await op.check_package(version);
       return op.begin_update(data, version, op.hand_over);
     }

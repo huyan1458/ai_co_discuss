@@ -624,6 +624,10 @@ CREATE INDEX IF NOT EXISTS member_requests_room_chain ON member_requests(room_id
 CREATE INDEX IF NOT EXISTS member_requests_room_status ON member_requests(room_id,status);
 CREATE INDEX IF NOT EXISTS member_requests_by_message ON member_requests(room_id,message_id,status);
 CREATE INDEX IF NOT EXISTS member_requests_batch ON member_requests(batch_id,status);
+CREATE TABLE IF NOT EXISTS restarted_message_parents (
+    request_id INTEGER PRIMARY KEY REFERENCES member_requests(id) ON DELETE CASCADE,
+    parent_message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE
+);
 -- Where a request's cards sit on the page: the room's latest message when the request was made. The page shows every
 -- card (working, failed, stopped, answer) under the top-level message at or before it, ordered by when its work started,
 -- whatever kind of request it is. Kept at creation so later messages never move it. Rows made before this table get the

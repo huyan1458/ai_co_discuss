@@ -9270,7 +9270,7 @@ const STORAGE_GIB = 1024 ** 3;
 const STORAGE_MIB = 1024 ** 2;
 const STORAGE_KIB = 1024;
 let storage_request_seq = 0;
-let storage_warn_announced = false;
+const storage_notice_memory = new Map();
 const storage_cleaning_keys = new Set();
 
 function format_storage_size(bytes) {
@@ -9284,20 +9284,58 @@ function format_storage_size(bytes) {
   return `${Math.round(safe)} B`;
 }
 
+/** Track the warning episode and last display day for this account and computer. */
+function announce_storage_warning(level, restricted) {
+  const account = state.entry_account || state.admin.profile?.username || "";
+  const computer = relay_machine?.id || local_connection?.endpoint || "local";
+  const key = `codiscuss:storage-notice:${JSON.stringify([computer, restricted, account])}`;
+  let previous = storage_notice_memory.get(key);
+  try { previous ??= JSON.parse(localStorage.getItem(key)); } catch { /* Use memory when storage is unavailable. */ }
+  previous ||= {};
+  if (!level) {
+    try { localStorage.removeItem(key); storage_notice_memory.delete(key); }
+    catch { storage_notice_memory.set(key, {}); }
+    return false;
+  }
+  const now = new Date();
+  const day = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+  const upgrade = level === "over" && previous.level === "warning";
+  const downgrade = level === "warning" && previous.over === day;
+  const show = upgrade || (!downgrade && previous[level] !== day);
+  const next = { ...previous, level, ...(show ? { [level]: day } : {}) };
+  try { localStorage.setItem(key, JSON.stringify(next)); storage_notice_memory.delete(key); }
+  catch { storage_notice_memory.set(key, next); }
+  return show;
+}
+
 function apply_storage_snapshot(result) {
-  state.launch.storage = result;
+  const restricted = state.launch.projects_restricted === true;
+  if (restricted && result && Object.hasOwn(result, "warning_reason")) {
+    const { warning_reason, ...snapshot } = result;
+    state.launch.storage = snapshot;
+  } else {
+    state.launch.storage = result;
+  }
   state.launch.storage_read_at = Date.now();
   state.launch.storage_error = "";
   const limits = result?.limits || result?.thresholds || {};
   const warn_bytes = Number(limits.warn_bytes ?? limits.home_warn_bytes ?? limits.home_warn ?? result?.home_warn) || 8 * STORAGE_GIB;
   const limit_bytes = Number(limits.home_bytes ?? limits.home_limit_bytes ?? limits.home_limit ?? result?.home_limit) || 10 * STORAGE_GIB;
   const total_bytes = Number(result?.total_bytes || 0);
-  const warning = Boolean(result?.warning || total_bytes >= warn_bytes);
-  if (!warning) { storage_warn_announced = false; return; }
-  if (storage_warn_announced) return;
-  storage_warn_announced = true;
-  notify("warning", result?.warning_reason || t("本机 .codiscuss 数据已占 {used}，接近 {limit} 上限。请在管理面板的“存储”页清理临时文件。",
-    { used: format_storage_size(total_bytes), limit: format_storage_size(limit_bytes) }));
+  if (!result) return;
+  const over = result.over_limit || total_bytes >= limit_bytes;
+  const level = over ? "over" : result.warning || total_bytes >= warn_bytes ? "warning" : "";
+  if (!announce_storage_warning(level, restricted)) return;
+  const params = { used: format_storage_size(total_bytes), limit: format_storage_size(limit_bytes) };
+  if (restricted) {
+    notify("warning", over
+      ? t("当前账号的存储占用已达到上限。请到各房间的「房间 → 存储空间」清理临时文件或附件，也可销毁旧房间或联系管理员。")
+      : t("当前账号的存储占用已接近上限。请到各房间的「房间 → 存储空间」清理临时文件或附件，也可销毁旧房间或联系管理员。"));
+    return;
+  }
+  notify("warning", result.warning_reason || (over
+    ? t("本机 .codiscuss 存储已达到上限。请在管理面板的“存储”页清理临时文件。")
+    : t("本机 .codiscuss 数据已占 {used}，接近 {limit} 上限。请在管理面板的“存储”页清理临时文件。", params)));
 }
 
 /** Read local or paired-computer storage usage without blocking room actions; late answers are ignored. */
@@ -9311,7 +9349,7 @@ async function load_storage(force = false) {
     const result = await local_launch_request("storage");
     if (seq !== storage_request_seq) return null;
     apply_storage_snapshot(result);
-    return result;
+    return state.launch.storage;
   } catch (error) {
     if (seq === storage_request_seq) state.launch.storage_error = error.message || "";
     return null;
@@ -10087,7 +10125,9 @@ function launch_model_state(name, launch = state.launch, profile = launch.profil
   const service_tiers = portable && !speed_known ? tiers
     : faster.length || (profile.service_tier && tiers.includes(profile.service_tier)) ? ["default", ...faster] : [];
   // Keep the software's layout before and after the model catalog arrives. Only availability changes.
-  const service_tier_items = tiers.length ? [{ label: t("默认"), value: "__default__" }, ...tiers.map(value => {
+  // "Default" follows the software's own setting, so name the tier it resolves to (Codex config.toml `service_tier`).
+  const default_tier = service_tier_label(defaults.service_tier);
+  const service_tier_items = tiers.length ? [{ label: default_tier ? t("默认 · {value1}", { value1: default_tier }) : t("默认"), value: "__default__" }, ...tiers.map(value => {
     const disabled = speed_known && value !== "default" && !faster.includes(value);
     return { label: service_tier_label(value), value, disabled, ...(disabled ? { hint: t("所选模型不支持该速度档位") } : {}) };
   })] : [];
@@ -11044,8 +11084,9 @@ async function copy_member_join(name, with_credential = false) {
   const skills = `请调用 discuss-participant${room.host === name ? " 和 discuss-host" : ""}。`;
   let instruction;
   if (member.access === "runner") instruction = `${skills}等待本机程序交付有效任务，按 task 中的 access_file 和 execution 凭据操作；房间请求的回答必须绑定本次有效 execution_id。不要另建定时任务；只处理本次有效执行，失效或撤销后停止提交。下载的持久成员私有文件不能替代自动执行凭据。`;
-  else if (with_credential) instruction = `${skills}凭证文本在下方：每条 codiscuss 命令都在同一命令内把它原样设为环境变量 DISCUSS_ACCESS（不回显；首条 room view 也要带，否则无法识别你），命令省略 --access-file；先执行 codiscuss room view ${room.id} --site ${room_site()} --as ${name}，随后立即执行 codiscuss member register ${room.id} --site ${room_site()} --as ${name} 完成注册（只需一次，会话 ID 由程序自动附带，不要自己填写），之后命令保持本站点、房间和身份。模型与思考强度在原软件中设置。${MANUAL_TRIGGER_INSTRUCTION}`;
-  else instruction = `${skills}使用属于你的私有文件 member-${room.id}-${name}.json，由用户提供它在本机的实际完整路径；先执行 codiscuss room view ${room.id} --site ${room_site()} --as ${name} --access-file "实际完整路径"；随后立即执行 codiscuss member register ${room.id} --site ${room_site()} --as ${name} --access-file "实际完整路径" 完成注册（只需一次，会话 ID 由程序自动附带，不要自己填写），之后命令保持本站点、房间和身份。不要读取或公开文件中的 token；若用户给的是凭证文本而非文件，把它设为环境变量 DISCUSS_ACCESS（不要回显）并省略 --access-file。模型与思考强度在原软件中设置。${MANUAL_TRIGGER_INSTRUCTION}`;
+  // The credential names the site and member, so the CLI fills them in; the room stays so a credential for another room is refused.
+  else if (with_credential) instruction = `${skills}凭证文本在下方：每条 codiscuss 命令（包括第一条）都在同一命令内把它原样设为环境变量 DISCUSS_ACCESS（不回显），不用 --access-file；站点和身份由凭证补齐，命令里不必写。先执行 codiscuss room view ${room.id}，随后立即执行一次 codiscuss member register ${room.id} 完成注册（会话 ID 由程序自动附带，不要自己填写）。模型与思考强度在原软件中设置。${MANUAL_TRIGGER_INSTRUCTION}`;
+  else instruction = `${skills}使用属于你的私有文件 member-${room.id}-${name}.json，由用户提供它在本机的实际完整路径；每条 codiscuss 命令都带 --access-file "实际完整路径"，站点和身份由该文件补齐，命令里不必写。先执行 codiscuss room view ${room.id}，随后立即执行一次 codiscuss member register ${room.id} 完成注册（会话 ID 由程序自动附带，不要自己填写）。不要读取或公开文件中的 token；若用户给的是凭证文本而非文件，把它设为环境变量 DISCUSS_ACCESS（不要回显）并省略 --access-file。模型与思考强度在原软件中设置。${MANUAL_TRIGGER_INSTRUCTION}`;
   const credential = with_credential ? `
 凭证文本（含 token，仅限你使用）：${JSON.stringify({ site: room_site(), room: room.id, member: name, token: member_credentials(room.id)[name].token })}` : "";
   await copy_text(`请以 ${name} 身份参与房间。

@@ -36,12 +36,15 @@ const phone_metrics = ref({
 let phone_resize_observer = null;
 
 // Feel physics models (m·x″ = −k·(x − target) − c·v, no hand-picked durations):
-// - Expand: Feel.words("snappy playful") -> m 1, f 2.97 Hz, ζ 0.635 (k 349.1, c 23.73), ~7.5% liquid bloom overshoot.
+// - Expand: Feel.words("smooth") -> m 1, f 3.2 Hz, ζ 1.0 (k 404.3, c 40.21), critically damped: no overshoot or bounce.
 // - Collapse: Feel.words("crisp") -> m 1, f 3.8 Hz, ζ 0.92 (k 570.1, c 43.93), clean settle with floor wall at 0.
 // - Slot puck & hover glider: Feel.words("snappy") -> m 1, f 3.4 Hz, ζ 0.82 (k 456.4, c 35.04), tactile detent snap.
-// - Magnetic pointer pull: Feel.words("quick") -> m 1, f 3.6 Hz, ζ 0.95 (k 511.6, c 42.98).
-const EXPAND_SPRING = { mass: 1, stiffness: 349.1, damping: 23.73 };
+// - Pointer pull body (target stays 0 on desktop hover; only eases back after touch): m 1, f 3.6 Hz, ζ 0.95 (k 511.6, c 42.98).
+const EXPAND_SPRING = { mass: 1, stiffness: 404.3, damping: 40.21 };
 const COLLAPSE_SPRING = { mass: 1, stiffness: 570.1, damping: 43.93 };
+// Phone sheet grows ~28x in width, so a critically damped tail would crawl the last 70px for ~300ms.
+// f 3.6 Hz, ζ 0.9 (k 511.6, c 40.71): settles in ~0.2s, overshoot 0.15% (< 1px), visually no bounce.
+const PHONE_EXPAND_SPRING = { mass: 1, stiffness: 511.6, damping: 40.71 };
 const PUCK_SPRING = { mass: 1, stiffness: 456.4, damping: 35.04 };
 const PULL_SPRING = { mass: 1, stiffness: 511.6, damping: 42.98 };
 const MAX_DT = 1 / 30;
@@ -162,7 +165,7 @@ function tick(now) {
   last_time = now;
   let remaining = elapsed;
   const morph_spring = bodies.morph.target > 0.5 ? EXPAND_SPRING : COLLAPSE_SPRING;
-  const phone_spring = bodies.phone.target > 0.5 ? EXPAND_SPRING : COLLAPSE_SPRING;
+  const phone_spring = bodies.phone.target > 0.5 ? PHONE_EXPAND_SPRING : COLLAPSE_SPRING;
   while (remaining > 1e-6) {
     const dt = Math.min(SUBSTEP, remaining);
     step_body(bodies.morph, morph_spring, dt, 0);
@@ -241,7 +244,12 @@ function measure_phone_anchor() {
   const max_bottom = Math.max(8, vh - h1 - 12);
   const bottom1 = Math.min(max_bottom, Math.max(16, bottom0 - 8));
 
-  phone_metrics.value = { x0, bottom0, w0, h0, x1, bottom1, w1, h1 };
+  // Row centres measured from the sheet's bottom edge, so the wing's dots can travel to their own menu rows.
+  const content = phone_content_el.value;
+  const rows = content
+    ? [...content.querySelectorAll(".mode-menu-item")].map(item => content.offsetHeight - item.offsetTop - item.offsetHeight / 2)
+    : [];
+  phone_metrics.value = { x0, bottom0, w0, h0, x1, bottom1, w1, h1, rows };
 }
 
 function on_phone_viewport_change() {
@@ -323,12 +331,9 @@ function on_slot_enter(event) {
 }
 
 function on_slot_move(event) {
-  if (event.pointerType === "touch" || !slot_el.value) return;
+  // No magnetic pull: the shell must not follow the pointer, otherwise it twitches while hovering.
+  if (event.pointerType === "touch") return;
   pointer_inside.value = true;
-  const rect = slot_el.value.getBoundingClientRect();
-  const rel = (event.clientY - (rect.top + rect.height / 2)) / Math.max(1, rect.height / 2);
-  bodies.pull.target = Math.max(-1, Math.min(1, rel)) * 2.2;
-  ensure_loop();
 }
 
 function on_slot_leave(event) {
@@ -448,13 +453,11 @@ const expanded_style = computed(() => {
   };
 });
 
-function slot_item_style(index) {
-  const p = morph_pos.value;
-  const spread = 1 - Math.min(1.06, Math.max(0, p));
-  const dy = (1 - index) * 16 * spread;
-  const scale = 0.8 + 0.2 * Math.min(1, Math.max(0, p));
+function slot_item_style() {
+  // Keys stay in their final slots; the growing shell reveals them, so they never bunch up mid-morph.
+  const scale = 0.92 + 0.08 * Math.min(1, Math.max(0, morph_pos.value));
   return {
-    transform: `translate3d(0, ${dy.toFixed(2)}px, 0) scale(${scale.toFixed(3)})`,
+    transform: `scale(${scale.toFixed(3)})`,
   };
 }
 
@@ -503,24 +506,53 @@ const phone_shell_style = computed(() => {
   };
 });
 
-const phone_compact_style = computed(() => {
-  const p = phone_pos.value;
-  const clamped = Math.max(0, Math.min(1, p));
-  const opacity = Math.max(0, Math.min(1, 1 - p * 3.1));
-  const scale = 1 - 0.12 * clamped;
-  return {
-    opacity: opacity.toFixed(3),
-    transform: `scale(${scale.toFixed(3)})`,
-  };
+// Content timeline on the shared spring progress: the shell leads, the menu follows. Expanding, the menu fades in
+// once the shell has room (p 0.45 -> 0.95); collapsing runs the same curve backwards, so the menu is gone before the
+// shell narrows and the text is never squeezed into a sliver.
+const PHONE_CONTENT_IN = [0.45, 0.95];
+
+function smooth_step(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+const phone_content_p = computed(() => smooth_step(PHONE_CONTENT_IN[0], PHONE_CONTENT_IN[1], phone_pos.value));
+
+// The wing never disappears: its three dots stay on the sheet's left edge as a spine and glide from their compact
+// stack to the centre of their own menu row, the current mode keeping its tall pill. Collapsing reverses the path.
+// spine_x 4: dots sit in the sheet's 6px edge padding, just outside the rows' highlight (no text reflow).
+const PHONE_DOT = { idle: 3, current: 9, gap: 3.5, spine_x: 4 };
+
+function phone_dot_height(option) {
+  return option.value === props.modelValue ? PHONE_DOT.current : PHONE_DOT.idle;
+}
+
+const phone_dot_styles = computed(() => {
+  const m = phone_metrics.value;
+  const p = Math.max(0, Math.min(1.02, phone_pos.value));
+  const heights = options.value.map(phone_dot_height);
+  const stack = heights.reduce((sum, h) => sum + h, 0) + PHONE_DOT.gap * (heights.length - 1);
+  // Compact stack is centred in the wing; walk it from the top dot down, expressed as distance from the bottom edge.
+  let top = (m.h0 - 2 - stack) / 2;
+  return heights.map((h, index) => {
+    const compact = m.h0 - 2 - (top + h / 2);
+    top += h + PHONE_DOT.gap;
+    const target = m.rows?.[index] ?? compact;
+    const centre = compact + (target - compact) * p;
+    return {
+      left: `${(PHONE_DOT.spine_x - 1.5).toFixed(2)}px`,
+      bottom: `${(centre - h / 2).toFixed(2)}px`,
+      height: `${h}px`,
+    };
+  });
 });
 
 const phone_expanded_style = computed(() => {
-  const p = phone_pos.value;
   const m = phone_metrics.value;
-  const opacity = Math.max(0, Math.min(1, (p - 0.14) / 0.48));
-  const scale = p > 1
-    ? (m.w0 + (m.w1 - m.w0) * p) / Math.max(1, m.w1)
-    : 0.86 + 0.14 * Math.max(0, p);
+  const c = phone_content_p.value;
+  // Anchored bottom-left beside the wing at near-final size; only a light 0.95 -> 1 settle, no text squashing.
+  const opacity = c;
+  const scale = 0.95 + 0.05 * c;
   return {
     width: `${m.w1}px`,
     opacity: opacity.toFixed(3),
@@ -529,11 +561,11 @@ const phone_expanded_style = computed(() => {
 });
 
 function phone_item_style(index) {
-  const clamped = Math.max(0, Math.min(1, phone_pos.value));
-  const dx = (1 - clamped) * -10;
-  const dy = index * -4 * (1 - clamped);
+  // Rows rise into place with a slight top-to-bottom stagger, settling together at the end.
+  const rest = 1 - phone_content_p.value;
+  const dy = (6 + index * 3) * rest;
   return {
-    transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0)`,
+    transform: `translate3d(0, ${dy.toFixed(2)}px, 0)`,
   };
 }
 </script>
@@ -602,7 +634,7 @@ function phone_item_style(index) {
               type="button"
               class="mode-rail-btn"
               :class="{ 'is-media': option.value !== 'text' }"
-              :style="slot_item_style(index)"
+              :style="slot_item_style()"
               :aria-label="option.menuTitle"
               :aria-disabled="!option.ready || undefined"
               :aria-pressed="modelValue === option.value"
@@ -685,11 +717,12 @@ function phone_item_style(index) {
             role="group"
             :aria-label="t('输入模式')"
           >
-            <!-- Compact 3-dot constellation visible at p -> 0 so wing -> sheet -> wing reads as one continuous body. -->
-            <div class="phone-compact-face" :style="phone_compact_style" aria-hidden="true">
+            <!-- Wing dots persist as the sheet's left spine, each gliding to its own row: wing -> sheet -> wing is one body. -->
+            <div class="phone-compact-face is-spine" aria-hidden="true">
               <span class="island-dots is-phone">
                 <i
-                  v-for="option in options"
+                  v-for="(option, index) in options"
+                  :style="phone_dot_styles[index]"
                   :key="option.value"
                   class="island-dot"
                   :class="{
@@ -812,6 +845,22 @@ function phone_item_style(index) {
   justify-content: center;
   pointer-events: none;
   transform-origin: center center;
+}
+
+/* Phone sheet spine: the wing's dots stay absolutely placed on the left edge (positions come from phone_dot_styles). */
+.phone-compact-face.is-spine {
+  z-index: 1;
+  display: block;
+}
+
+.phone-compact-face.is-spine .island-dots {
+  position: absolute;
+  inset: 0;
+  display: block;
+}
+
+.phone-compact-face.is-spine .island-dot {
+  position: absolute;
 }
 
 .island-dots {
@@ -1056,7 +1105,7 @@ function phone_item_style(index) {
 .mode-phone-wing,
 .mode-phone-morph-shell {
   --rail-bg: linear-gradient(180deg, #2f3138 0%, #26282e 100%);
-  --rail-bg-expanded: linear-gradient(180deg, rgb(50 53 62 / .96) 0%, rgb(39 41 48 / .97) 100%);
+  --rail-bg-expanded: linear-gradient(180deg, #32353e 0%, #272930 100%);
   --rail-border: #ffffff1f;
   --rail-border-media: color-mix(in srgb, var(--channel-accent) 48%, #ffffff1f);
   --rail-shadow: inset 0 1px 0 #ffffff17, 0 2px 8px rgb(0 0 0 / .28);
@@ -1121,8 +1170,6 @@ function phone_item_style(index) {
   border: 1px solid var(--rail-border);
   background: var(--rail-bg-expanded);
   box-shadow: var(--rail-shadow-morph);
-  -webkit-backdrop-filter: blur(20px) saturate(165%);
-  backdrop-filter: blur(20px) saturate(165%);
   user-select: none;
   -webkit-user-select: none;
   will-change: left, bottom, width, height, border-radius;
@@ -1131,13 +1178,13 @@ function phone_item_style(index) {
 .phone-expanded-face {
   box-sizing: border-box;
   position: absolute;
-  top: 0;
+  bottom: 0;
   left: 0;
   display: flex;
   flex-direction: column;
   gap: 3px;
   padding: 6px;
-  transform-origin: left top;
+  transform-origin: left bottom;
   will-change: transform, opacity;
 }
 

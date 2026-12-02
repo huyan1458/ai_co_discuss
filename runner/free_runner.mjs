@@ -47,6 +47,9 @@ const api = (config, path, payload, ...options) => {
 
 const PACKAGE_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const RENEW_MS = 30_000;
+const RENEW_MARGIN_MS = 1_000;
+const DELIVERY_PREPARE_MS = 5 * 60_000;
+const SLOW_DELIVERY_STEP_MS = 3_000;
 const EMPTY_GUEST_MAX_MS = 15_000;
 /** A changed phase is reported early, but no more often than this, since each report refreshes open pages. */
 const ACTIVITY_REPORT_MS = 10_000;
@@ -94,6 +97,7 @@ const MAX_RETRY_REASON = 500;
 export { changed_between, cwd_key, edited_changes, workspace_snapshot } from './file_diff.mjs';
 
 export const LIVE = ['reserving', 'delivering', 'sidecar_pending', 'running', 'retry_wait', 'storage_stopping'];
+const LEASED = ['delivering', 'sidecar_pending', 'running', 'retry_wait'];
 // The longest private chat reply the site keeps.
 const CHAT_REPLY_LIMIT = 20000;
 export const STEWARD_CONTINUATION = 'steward-continuation';
@@ -251,8 +255,8 @@ export function stat_delivered_files(answer, execution, directory, roots) {
   return [...delivered.values()];
 }
 
-/** Retry transient final-report transport failures a bounded number of times. */
-function retryable_finished_report(error) {
+/** Whether a bounded retry may recover a transient website transport failure. */
+function retryable_transport_error(error) {
   return error.status >= 500 || error.name === 'TimeoutError' || error.name === 'AbortError'
     || (error instanceof TypeError && error.message === 'fetch failed');
 }
@@ -298,26 +302,27 @@ const FILE_REWIND_STOP_GRACE_MS = 10_000;
 const FILE_REWIND_DETAIL_LIMIT = 100;
 
 function workspace_root(key, directory, writable, checkpoint) {
+  const location = writable && checkpoint ? inspect_checkpoint_root(directory) : null;
   return { key, directory, writable, checkpoint, checkpoint_observed: new Map(), tainted: new Set(),
-    checkpoint_base: writable && checkpoint ? inspect_checkpoint_root(directory) : null };
+    checkpoint_base: location, checkpoint_location: location };
 }
 
 /** Use only explicitly attributed paths, including in a non-Git project. Assign nested roots once. */
 function checkpoint_roots(snapshot, claimed = snapshot.edited) {
-  const roots = [snapshot, ...(snapshot.extras || [])].filter(tree => tree.checkpoint_base);
+  const roots = [snapshot, ...(snapshot.extras || [])].filter(tree => tree.writable && tree.checkpoint && tree.directory);
   const workdir = snapshot.directory || roots[0]?.directory;
-  if (!claimed || !workdir) return [];
-  const paths = [...claimed].map(path => resolve(workdir, path));
-  return roots.sort((a, b) => b.checkpoint_base.root.length - a.checkpoint_base.root.length).map(tree => {
-    const base = tree.checkpoint_base, edited = [];
+  const paths = workdir ? [...(claimed || [])].map(path => resolve(workdir, path)) : [];
+  const locations = roots.map(tree => ({ tree, root: resolve(tree.directory) }));
+  return locations.sort((a, b) => b.root.length - a.root.length).map(({ tree, root }) => {
+    const edited = [];
     for (const [index, path] of paths.entries()) {
       if (!path) continue;
-      const name = relative(base.root, path);
+      const name = relative(root, path);
       if (!name || name === '..' || name.startsWith('..' + sep) || isAbsolute(name)) continue;
       edited.push(name.split(sep).join('/'));
       paths[index] = null;
     }
-    return { key: tree.key, base, edited, observed: tree.checkpoint_observed, tainted: tree.tainted };
+    return { tree, edited };
   });
 }
 
@@ -1124,6 +1129,11 @@ export class FreeRoomRunner {
     this.session_observations = new Map();
     this.observing = new Map();
     this.delivering = new Set();
+    this.preparations = new Map();
+    this.paused_preparations = new Map();
+    this.execution_leases = new Map();
+    this.renewals = new Map();
+    this.stopping = false;
     this.workspace_activity = new Set();
     this.workspace = { capture_workspace, commit_workspace_checkpoint, diff_workspace, discard_workspace };
     this.read_session_observation = observe_session;
@@ -1148,6 +1158,9 @@ export class FreeRoomRunner {
     this.store.db.exec(`CREATE TABLE IF NOT EXISTS free_deliveries(member TEXT PRIMARY KEY, client_id TEXT NOT NULL,
       execution_id INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
       started INTEGER NOT NULL DEFAULT 0, last_renew INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '')`);
+    for (const row of this.store.db.prepare('SELECT * FROM free_deliveries').all()) {
+      if (row.execution_id && LEASED.includes(row.status)) this.start_execution_lease(row.member, row.execution_id);
+    }
   }
   /** Read this member's current local delivery record. */
   row(name) { return this.store.db.prepare('SELECT * FROM free_deliveries WHERE member=?').get(name); }
@@ -1159,6 +1172,9 @@ export class FreeRoomRunner {
       client_id=excluded.client_id,execution_id=excluded.execution_id,status=excluded.status,attempts=excluded.attempts,
       started=excluded.started,last_renew=excluded.last_renew,error=excluded.error`)
       .run(name, next.client_id, next.execution_id, next.status, next.attempts, next.started, next.last_renew, next.error);
+    const kept_lease = current.execution_id === next.execution_id && LEASED.includes(current.status);
+    if (current.execution_id && (!kept_lease || !LEASED.includes(next.status))) this.clear_execution_lease(current.execution_id);
+    if (next.execution_id && !kept_lease && LEASED.includes(next.status)) this.start_execution_lease(name, next.execution_id);
     return next;
   }
   /**
@@ -1166,9 +1182,11 @@ export class FreeRoomRunner {
    * member that took over the name of a removed one: the old conversation must neither be resumed nor block it.
    */
   forget_member(name) {
+    const execution = this.row(name)?.execution_id;
     this.store.db.prepare('DELETE FROM metadata WHERE key=?').run(`member-context:${name}`);
     this.store.db.prepare('DELETE FROM bindings WHERE participant=?').run(name);
     this.store.db.prepare('DELETE FROM free_deliveries WHERE member=?').run(name);
+    if (execution) this.clear_execution_lease(execution);
     this.context_errors.delete(name);
     this.session_observations.delete(name);
     this.observing.delete(name);
@@ -1833,15 +1851,143 @@ export class FreeRoomRunner {
   }
   /** Hand the execution to the member's software; only proven non-delivery is released for retry. */
   async invoke(member, execution, options) {
-    if (this.delivering.has(execution.id)) return;
+    if (this.stopping || this.delivering.has(execution.id)) return;
     this.delivering.add(execution.id);
-    try { return await this.invoke_execution(member, execution, options); }
-    finally { this.delivering.delete(execution.id); }
+    const deadline = performance.now() + DELIVERY_PREPARE_MS;
+    const preparation = new AbortController();
+    const attempt = { signal: preparation.signal, options, abort: reason => preparation.abort(reason),
+      wait: (step, start) => this.timed_delivery_step(execution.id, step, start, deadline, preparation.signal) };
+    this.preparations.set(execution.id, attempt);
+    try { return await this.invoke_execution(member, execution, options, attempt); }
+    catch (error) {
+      if (!error.prepare_timeout && !error.prepare_cancelled) throw error;
+      preparation.abort(error);
+      return await this.finish_preparation(member.name, execution.id, attempt, error);
+    } finally {
+      this.preparations.delete(execution.id);
+      this.delivering.delete(execution.id);
+    }
   }
 
-  async invoke_execution(member, execution, { resume = '', network_binding = '' } = {}) {
+  /** Release a cancelled preparation without waiting for its detached capture to finish. */
+  async finish_preparation(name, id, { capture, options }, error) {
+    if (capture && this.snapshots.get(id) === capture) {
+      if (error.prepare_timeout && error.step === 'workspace_capture') capture.capture_abort?.abort(error);
+      this.track_workspace(this.drop_workspace(id))
+        .catch(error => this.log(`room=${this.config.room} execution=${id} worker.discard: ${error.message}`));
+    }
+    const current_row = () => {
+      const row = this.stopping || this.store.db.isOpen === false ? null : this.row(name);
+      return row?.execution_id === id && row.status === 'delivering';
+    };
+    if (!current_row()) return;
+    if (!error.prepare_cancelled) return this.fail(name, id, room_text('投递准备超时：{value1}', { value1: error.step }));
+    const latest = error.latest;
+    if (!['dispatched', 'started'].includes(latest?.status)) return this.save(name, { status: 'idle', error: '' });
+    if (latest.retry?.stopped) return this.fail(name, id, room_text("{value1}（已停止自动重试）", { value1: latest.retry.reason }));
+    // Retain proof of non-delivery in this process. On restart an existing delivering row remains indeterminate.
+    if (latest.paused_at) this.paused_preparations.set(id, options || {});
+  }
+
+  /** Each execution keeps its lease while the room tick waits for any member's preparation. */
+  start_execution_lease(name, id) {
+    if (this.stopping) return;
+    const timer = setInterval(() => {
+      if (this.store.db.isOpen === false) return this.clear_execution_lease(id);
+      const row = this.row(name);
+      if (row?.execution_id !== id || !LEASED.includes(row.status)) return this.clear_execution_lease(id);
+      if (Date.now() - row.last_renew < RENEW_MS - RENEW_MARGIN_MS) return;
+      this.renew_execution(id).catch(error => this.log(`room=${this.config.room} execution=${id} delivery.renew: ${error.message}`));
+    }, RENEW_MS).unref();
+    this.execution_leases.set(id, { name, timer });
+  }
+
+  clear_execution_lease(id) {
+    clearInterval(this.execution_leases.get(id)?.timer);
+    this.execution_leases.delete(id);
+    this.paused_preparations.delete(id);
+    this.preparations.get(id)?.abort(Object.assign(new Error('Execution lease closed'), { prepare_cancelled: true }));
+  }
+
+  /** Heartbeats, progress reports and expiry checks share one outstanding request per execution. */
+  renew_execution(id) {
+    const pending = this.renewals.get(id);
+    if (pending) return pending;
+    const lease = this.execution_leases.get(id);
+    if (!lease) return Promise.resolve(null);
+    const request = this.send_renewal(id, lease).finally(() => this.renewals.delete(id));
+    this.renewals.set(id, request);
+    return request;
+  }
+
+  async send_renewal(id, lease) {
+    const requested = Date.now();
+    const activity = this.activity.get(id);
+    const { phase, at } = activity || {};
+    const renew = phase => this.timed_delivery_step(id, 'renew', () => api(this.config, `/executions/${id}`, {
+      action: 'renew', diagnostics: this.diagnostics.get(id),
+      ...(activity ? { activity: phase, activity_at: Math.floor(at / 1000) } : {}),
+    }));
+    let latest;
+    try {
+      try { latest = await renew(phase); }
+      catch (error) {
+        // Older websites do not recognize waiting; retry without that phase so the lease survives.
+        if (phase !== 'waiting' || error.status !== 400) throw error;
+        if (this.execution_leases.get(id) !== lease) return null;
+        latest = await renew('');
+      }
+    } catch (error) {
+      if (![404, 409].includes(error.status)) throw error;
+      latest = null;
+    }
+    if (this.execution_leases.get(id) !== lease || this.store.db.isOpen === false) return null;
+    if (!latest || (latest.status && !this.can_deliver(latest))) {
+      const error = Object.assign(new Error('Delivery preparation cancelled'), { prepare_cancelled: true, latest });
+      this.preparations.get(id)?.abort(error);
+    }
+    if (!latest || latest.status && !['dispatched', 'started'].includes(latest.status)) {
+      this.clear_execution_lease(id);
+      return latest;
+    }
+    if (activity) Object.assign(activity, { sent_phase: phase, sent_at: at });
+    const row = this.row(lease.name);
+    if (row?.execution_id === id && LEASED.includes(row.status)) this.save(lease.name, { last_renew: requested });
+    return latest;
+  }
+
+  /** Log waits while they are still pending, then record their total elapsed time when they settle. */
+  async timed_delivery_step(id, step, start, deadline, signal) {
+    const began = performance.now(), elapsed = () => Math.round(performance.now() - began);
+    const log = state => this.log(`room=${this.config.room} execution=${id} step=${step} ${state} elapsed_ms=${elapsed()}`);
+    const slow = setTimeout(() => log('pending'), SLOW_DELIVERY_STEP_MS).unref();
+    const timeout = () => Object.assign(new Error('Delivery preparation timed out'), { prepare_timeout: true, step });
+    let timer, cancel;
+    try {
+      if (deadline === undefined) return await start();
+      signal?.throwIfAborted();
+      if (deadline <= began) throw timeout();
+      const expiry = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(timeout()), deadline - began);
+        cancel = () => reject(signal.reason);
+        signal?.addEventListener('abort', cancel, { once: true });
+      });
+      const result = await Promise.race([expiry, Promise.resolve().then(() => { signal?.throwIfAborted(); return start(); })]);
+      signal?.throwIfAborted();
+      if (performance.now() >= deadline) throw timeout();
+      return result;
+    } finally {
+      clearTimeout(timer);
+      clearTimeout(slow);
+      if (cancel) signal?.removeEventListener('abort', cancel);
+      if (elapsed() >= SLOW_DELIVERY_STEP_MS) log('ended');
+    }
+  }
+
+  async invoke_execution(member, execution, { resume = '', network_binding = '', interjections = [] } = {}, attempt) {
+    const { wait, signal } = attempt;
     // A local recovery or retry can reach delivery even when the inbox looked like an ordinary running execution.
-    if (this.room_snapshot?.reused) this.use_room_snapshot(await this.room_for_tick({}, false));
+    if (this.room_snapshot?.reused) this.use_room_snapshot(await wait('room_snapshot', () => this.room_for_tick({}, false)));
     const saved = this.config.participants[member.name];
     const group = this.config.moss_window;
     if (group && !moss_group_enabled(this.config.api_home, this.config)) {
@@ -1856,28 +2002,35 @@ export class FreeRoomRunner {
       effort: group_settings.effort || group.default_effort || saved.effort } : saved;
     const review_request = execution.requests?.find(request => request.review?.phase === 'review');
     if (review_request) {
-      try { await this.check_review_delivery(member, review_request); }
-      catch (error) { return this.reject_review(member, execution, error.message); }
+      try { await wait('review_preflight', () => this.check_review_delivery(member, review_request)); }
+      catch (error) {
+        if (error.prepare_timeout || error.prepare_cancelled) throw error;
+        return this.reject_review(member, execution, error.message);
+      }
     }
     if (!adapter) return this.fail(member.name, execution.id, room_text("未配置 {value1} 的本机接入", { value1: member.name }));
     // Read at every delivery, retry and resume: the room's protection now, not when the request was made.
-    const latest_guest = await this.read_guest_state();
+    const latest_guest = await wait('guest_state', () => this.read_guest_state());
     const protection = guest_protection(latest_guest);
     const paused = latest_guest?.hold_dispatch ? room_text('外部用户正在入场，暂缓投递') : protection_pause(adapter, protection);
     if (paused) {
       // Reserved just before the external user came in: hand it back untouched, the start loop waits while it is paused.
-      await api(this.config, `/executions/${execution.id}`, { action: 'release', reason: paused });
+      await this.timed_delivery_step(execution.id, 'release', () => api(this.config, `/executions/${execution.id}`, { action: 'release', reason: paused }));
       return this.save(member.name, { status: 'idle', error: '' });
     }
     let reason;
     try {
       const stoppable = preflight_stoppable(adapter, this.store.binding(member.name));
-      reason = await this.storage_reason?.(stoppable);
+      reason = await wait('storage_preflight', () => this.storage_reason?.(stoppable));
     }
-    catch (error) { reason = error.message; }
+    catch (error) {
+      if (error.prepare_timeout || error.prepare_cancelled) throw error;
+      reason = error.message;
+    }
     if (reason) return this.fail(member.name, execution.id, reason);
     if (this.context_errors.has(member.name)) return this.fail(member.name, execution.id, this.context_errors.get(member.name));
-    const directory = capabilities_of(adapter.adapter).project ? adapter.cwd ?? this.config.cwd : undefined;
+    const profile = protected_profile(adapter, protection);
+    const directory = capabilities_of(profile.adapter).project ? profile.cwd ?? this.config.cwd : undefined;
     let captured;
     const needs_capture = !this.snapshots.has(execution.id);
     const generation = (this.generations.get(execution.id) || 0) + 1;
@@ -1887,34 +2040,37 @@ export class FreeRoomRunner {
     const listener_key = `schedule-listener:${execution.id}:${randomUUID()}`;
     const current = () => this.generations.get(live()) === generation;
     const current_row = () => {
-      const row = this.row(member.name);
+      const row = this.store.db.isOpen === false ? null : this.row(member.name);
       return current() && row?.execution_id === execution.id && row.status === 'delivering';
     };
     const owns_capture = () => captured && this.snapshots.get(execution.id) === captured;
-    const still_delivering = () => current_row() && (!captured || owns_capture());
+    const still_delivering = () => !signal.aborted && current_row() && (!captured || owns_capture());
+    const continue_preparing = () => { signal.throwIfAborted(); return still_delivering(); };
     const drop_capture = () => owns_capture() ? this.drop_workspace(execution.id) : undefined;
-    const settle_unstarted = latest => this.settle_unstarted_delivery(member.name, execution.id, latest, { current_row, drop_capture });
+    const settle_unstarted = latest => this.finish_preparation(member.name, execution.id, attempt, { prepare_cancelled: true, latest });
     const binding = this.store.binding(member.name);
     let invoked = false;
     // Remarks before the software shows any work (an adapter's own "not started yet") are never its reply.
     let worked = false;
     try {
       if (needs_capture) {
-        const extras = member_extra_directories(this.config, adapter, protection)
+        const extras = member_extra_directories(this.config, profile, protection)
           .filter(item => item.access === 'write').map(item => item.path);
-        captured = this.start_workspace(execution.id, { member: member.name, directory, project_access: adapter.project_access },
-          extras, !resume);
-        await captured.capture;
-        if (!still_delivering()) return drop_capture();
-        const latest = await this.workspace_delivery_status(execution.id);
-        if (!still_delivering()) return drop_capture();
-        if (!['dispatched', 'started'].includes(latest?.status) || latest.paused_at || latest.retry?.stopped)
-          return settle_unstarted(latest);
+        const checkpoint_read_only = profile.project_access === 'read' && read_only_enforced(profile);
+        captured = attempt.capture = this.start_workspace(execution.id,
+          { member: member.name, directory, project_access: profile.project_access, checkpoint_read_only }, extras, !resume);
+        if (captured.capture) {
+          await wait('workspace_capture', () => captured.capture);
+          if (!continue_preparing()) return drop_capture();
+          const latest = await wait('status_after_capture', () => this.workspace_delivery_status(execution.id, signal));
+          if (!continue_preparing()) return drop_capture();
+          if (!this.can_deliver(latest)) return settle_unstarted(latest);
+        }
       }
       // A member whose session a rewind restarted is bound to '' and must not fall back to the session it was invited with.
-      await this.bind_invited(member.name, adapter, binding);
+      await wait('bind_session', () => this.bind_invited(member.name, adapter, binding, still_delivering));
       // A resumed execution's session was already cut at its first delivery.
-      const warning = resume ? '' : await this.cut_rewound(member.name, adapter, binding, execution);
+      const warning = resume ? '' : await wait('rewind_session', () => this.cut_rewound(member.name, adapter, binding, execution, still_delivering));
       const session_request = execution.requests?.find(item => item.session_request_id && ['discuss', 'discuss_host'].includes(item.purpose));
       // The room view keeps the discussion's phase beside its session; the task carries both together, and an ended
       // discussion not at all, so a member is not steered by a session that no longer runs (F5).
@@ -1922,7 +2078,7 @@ export class FreeRoomRunner {
       const scheduler_suggestions = !this.config.scheduler || member.role !== 'host' ? []
         : session_request?.purpose === 'discuss_host' ? this.session_driver.take_suggestions(session_request.id)
           : execution.requests.map(request => this.saved_suggestion(request.id)).filter(Boolean);
-      const review_handoffs = await this.review_handoffs(execution);
+      const review_handoffs = await wait('review_handoffs', () => this.review_handoffs(execution));
       // Executions the user stopped that this session may still hold; a rewind already cut its own out, and a new session holds none.
       const rewound = new Set(execution.rewound_executions || []);
       const stopped = binding.session_id ? this.stopped_executions(member.name).filter(id => !rewound.has(id)) : [];
@@ -1930,19 +2086,23 @@ export class FreeRoomRunner {
       // An unreadable workflow leaves members on their room settings; it is logged once per error, not every execution.
       if (workflow?.error && this.workflow_error !== workflow.error) this.log(`工作流 ${workflow.id} 不可用：${workflow.error}`);
       this.workflow_error = workflow?.error || '';
-      const { attachments, attachment_cache_lease } = group ? { attachments: [] } : await this.delivery_attachments(member, execution);
+      const { attachments, attachment_cache_lease } = group ? { attachments: [] }
+        : await wait('attachments', () => this.delivery_attachments(member, execution, signal));
       if (attachments.some(item => item.storage === 'object')) {
-        const latest = await this.workspace_delivery_status(execution.id);
-        if (!still_delivering()) return drop_capture();
-        if (!['dispatched', 'started'].includes(latest?.status) || latest.paused_at || latest.retry?.stopped)
-          return settle_unstarted(latest);
+        const latest = await wait('status_after_attachments', () => this.workspace_delivery_status(execution.id, signal));
+        if (!continue_preparing()) return drop_capture();
+        if (!this.can_deliver(latest)) return settle_unstarted(latest);
       }
-      const request_texts = member.role === 'host' ? await user_request_texts(this.config, execution) : [];
-      const model_change = this.model_change(member.name);
+      const request_texts = member.role === 'host' ? await wait('request_texts', () => user_request_texts(this.config, execution)) : [];
       const linked_rooms = member.role === 'host' && !this.config.steward && !group
-        ? await linked_room_summaries(this.config) : null;
-      if ((this.config.steward || this.config.steward_private) && this.room) await refresh_moss_private_routes(this.config.api_home, this.config, this.room, api)
-        .catch(error => this.log(`MOSS channel context: ${error.message}`));
+        ? await wait('linked_rooms', () => linked_room_summaries(this.config)) : null;
+      if ((this.config.steward || this.config.steward_private) && this.room)
+        await wait('moss_routes', () => refresh_moss_private_routes(this.config.api_home, this.config, this.room, api)
+          .catch(error => this.log(`MOSS channel context: ${error.message}`)));
+      const latest = await wait('status_before_adapter', () => this.workspace_delivery_status(execution.id, signal));
+      if (!continue_preparing()) return drop_capture();
+      if (!this.can_deliver(latest)) return settle_unstarted(latest);
+      const model_change = this.model_change(member.name);
       const delivery_config = group ? { ...this.config, participants: { [member.name]: adapter }, workflow: null, image_generation: false } : this.config;
       const steward_continuation = !resume && Boolean(this.config.steward || this.config.steward_private || group) &&
         this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(STEWARD_CONTINUATION)?.value === member.name;
@@ -1972,26 +2132,28 @@ export class FreeRoomRunner {
         this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(strategy_key, JSON.stringify(snapshot));
       }
       const strategy_note = resume && !prior_strategy ? '' : task.strategy_note;
-      const delivery_prompt = resume ? [resume, task.steward_prompt_note, task.host_rule_note, strategy_note].filter(Boolean).join('\n\n') : task.prompt;
+      const additions = interjections.map(interjection_text);
+      const prompt = resume ? [resume.trimEnd(), ...additions, task.steward_prompt_note, task.host_rule_note, strategy_note] : [task.prompt, ...additions];
+      const delivery_prompt = prompt.filter(Boolean).join('\n\n');
       // A resumed turn gets any pending scoped rules without replaying its original task.
       const prompt_sent = retained_prompt_hash === undefined
         && (!resume || !task.expert_prompt_in_task || Boolean(task.steward_prompt_note || task.host_rule_note));
-      this.store.db.prepare('DELETE FROM metadata WHERE key IN (?,?)').run(`recovery:${execution.id}`, `recovery-denied:${execution.id}`);
       if (task.scratch_created) this.store.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)')
         .run(`scratch:${execution.id}`, JSON.stringify({ member: member.name, id: execution.id }));
-      if (captured && !still_delivering()) return drop_capture();
+      this.store.db.prepare('DELETE FROM metadata WHERE key IN (?,?)').run(`recovery:${execution.id}`, `recovery-denied:${execution.id}`);
+      this.preparations.delete(execution.id);
       invoked = true;
       const current_snapshot = this.snapshots.get(execution.id);
       if (current_snapshot) current_snapshot.writer_ended = false;
       this.segments.start(execution.id);
       this.record_diagnostics(execution.id, { workflow: workflow_execution_binding(workflow, member, Boolean(task.workflow)) });
       if (warning) this.note(execution.id, warning);
-      const result = await this.deliver(review_request ? structuredClone(task.profile) : task.profile, binding, { ...task, prompt: delivery_prompt, ...(resume ? { images: [] } : {}), room_title: this.room_title,
+      const result = await this.timed_delivery_step(execution.id, 'adapter_delivery', () => this.deliver(review_request ? structuredClone(task.profile) : task.profile, binding, { ...task, prompt: delivery_prompt, ...(resume ? { images: [] } : {}), room_title: this.room_title,
         ...(review_request || network_binding ? { before_model_start: async () => {
-          if (review_request) await this.check_review_delivery(member, review_request);
+          if (review_request) await this.timed_delivery_step(execution.id, 'review_before_model', () => this.check_review_delivery(member, review_request));
           if (network_binding) {
-            const latest = await api(this.config, `/executions/${execution.id}`);
-            if (!['dispatched', 'started'].includes(latest.status) || latest.retry?.stopped) throw new Error(room_text("送达前本次执行已结束"));
+            const latest = await this.timed_delivery_step(execution.id, 'status_before_model', () => this.workspace_delivery_status(execution.id));
+            if (!this.can_deliver(latest)) throw new Error(room_text("送达前本次执行已结束"));
           }
         } } : {}),
         api_context: { site: this.config.site, room: this.config.room, token: this.config.members[member.name].token,
@@ -2104,7 +2266,7 @@ export class FreeRoomRunner {
           }
           api(this.config, `/executions/${live()}`, { action: 'denials', denials }).catch(() => {});
         },
-      });
+      }));
       if (steward_continuation && result.status !== 'sidecar_pending') this.consume_steward_continuation(member.name);
       if (result.session_id) this.store.bind(member.name, result.session_id);
       if (prompt_sent) {
@@ -2120,7 +2282,7 @@ export class FreeRoomRunner {
       const delivery = result.capabilities || capabilities_of(adapter.adapter).delivery;
       const reported = { ...delivery, steer: Boolean(result.steer), resume: Boolean(capabilities_of(adapter.adapter).resume && delivery.stoppable) };
       this.delivery_caps.set(execution.id, reported);
-      await this.report_delivery(execution.id, reported, member.name);
+      await this.timed_delivery_step(execution.id, 'report_delivery', () => this.report_delivery(execution.id, reported, member.name));
       // A task posted into the member's own open window runs with that window's model, so the card's choice is not applied;
       // a started process is, and the card's "applies next time" mark ends here.
       const host_version = member.role === 'host'
@@ -2130,7 +2292,9 @@ export class FreeRoomRunner {
         this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`settings-applied:${member.name}`, String(Date.now()));
       }
     } catch (error) {
-      if (!invoked || error.delivery_status === 'not_sent') await drop_capture();
+      if (error.prepare_timeout || error.prepare_cancelled) throw error;
+      if (!invoked || error.delivery_status === 'not_sent')
+        await this.timed_delivery_step(execution.id, 'drop_capture', drop_capture);
       if (review_request && error.delivery_status === 'not_sent') return this.reject_review(member, execution, error.message);
       if (network_binding) return this.fail(member.name, execution.id, room_text("投递失败：{value1}", { value1: error.message }));
       // This includes hosted windows: an uncertain write must never enter their delayed retry path.
@@ -2140,7 +2304,8 @@ export class FreeRoomRunner {
       if (attempts >= MAX_DELIVERY_ATTEMPTS) {
         return this.fail(member.name, execution.id, room_text("投递失败：{value1}", { value1: error.message }));
       }
-      await api(this.config, `/executions/${execution.id}`, { action: 'release', reason: room_text("确认未送达：{value1}", { value1: error.message }) });
+      await this.timed_delivery_step(execution.id, 'release', () =>
+        api(this.config, `/executions/${execution.id}`, { action: 'release', reason: room_text("确认未送达：{value1}", { value1: error.message }) }));
       this.save(member.name, { status: 'idle', attempts, error: error.message });
     }
   }
@@ -2205,12 +2370,12 @@ export class FreeRoomRunner {
    * A Claude fork happens on its next turn, so it stays pending until that session exists. Returns a warning when the
    * session could not be cut and the member continues in the old one.
    */
-  async cut_rewound(name, adapter, binding, execution) {
+  async cut_rewound(name, adapter, binding, execution, current = () => true) {
     if (this.pending_fork(name, adapter, binding)) return '';
     if (!binding.session_id || !execution.rewound_executions?.length || !BRANCHABLE_ADAPTERS.includes(adapter.adapter)) return '';
     try {
       const cut = await branch_session(adapter, binding.session_id, execution.rewound_executions);
-      if (!cut) return '';
+      if (!cut || !current()) return '';
       this.rebind(name, binding, cut);
       return '';
     } catch (error) { return `会话未能回退（${error.message}），本次沿用原会话，它可能仍记得已回退的内容`; }
@@ -2237,10 +2402,13 @@ export class FreeRoomRunner {
    * first turn works in a copy of that conversation instead, so the original, possibly still open in a window, is never
    * written; a taken-over manual member (`own`) keeps its original.
    */
-  async bind_invited(name, adapter, binding) {
+  async bind_invited(name, adapter, binding, current = () => true) {
     if (binding.session_id !== undefined || !adapter.session_id) return;
     if (adapter.project_access === 'own' || !adapter_of(adapter.adapter)?.copy_bound) { binding.session_id = adapter.session_id; return; }
-    try { this.rebind(name, binding, await branch_session(adapter, adapter.session_id, [], { always: true })); }
+    try {
+      const branch = await branch_session(adapter, adapter.session_id, [], { always: true });
+      if (current()) this.rebind(name, binding, branch);
+    }
     catch (error) { throw Object.assign(new Error(`未能复制历史会话：${error.message}`), { delivery_status: 'not_sent' }); }
   }
   /**
@@ -2304,6 +2472,10 @@ export class FreeRoomRunner {
         return this.invoke(member, latest, { network_binding, resume: network_binding ? restart_resume_prompt(execution.id, 'network') : '' });
       }
     }
+    if (this.paused_preparations.has(execution.id)) {
+      return this.resume_preparation(member, execution, this.paused_preparations.get(execution.id));
+    }
+    if (this.delivering.has(execution.id)) return;
     // A restart between persisting and invoking cannot prove non-delivery, so it never resends.
     if (row.status === 'delivering') return this.fail(member.name, execution.id, room_text("上次投递结果不明，未自动重发；请核对原会话后重新发送"));
     if (execution.paused_at) {
@@ -2357,19 +2529,7 @@ export class FreeRoomRunner {
     const activity = this.activity.get(execution.id);
     const changed = activity && (activity.phase !== activity.sent_phase || activity.at !== activity.sent_at);
     const elapsed = Date.now() - row.last_renew;
-    if (elapsed >= RENEW_MS || (changed && elapsed >= ACTIVITY_REPORT_MS)) {
-      const renew = phase => api(this.config, `/executions/${execution.id}`, { action: 'renew',
-        diagnostics: this.diagnostics.get(execution.id),
-        ...(activity ? { activity: phase, activity_at: Math.floor(activity.at / 1000) } : {}) });
-      try { await renew(activity?.phase); }
-      catch (error) {
-        // A website older than this runner refuses a phase it does not know yet: renew without the phase rather than lose the lease.
-        if (activity?.phase !== 'waiting' || !/^HTTP 400\b/.test(error.message)) throw error;
-        await renew('');
-      }
-      if (activity) Object.assign(activity, { sent_phase: activity.phase, sent_at: activity.at });
-      this.save(member.name, { last_renew: Date.now() });
-    }
+    if (elapsed >= RENEW_MS || (changed && elapsed >= ACTIVITY_REPORT_MS)) await this.renew_execution(execution.id);
   }
   /** The execution a turn delivered as `id` now belongs to, following keep_working moves. */
   live_id(id) {
@@ -2394,7 +2554,8 @@ export class FreeRoomRunner {
     if (this.failure_classes.has(old)) { this.failure_classes.set(id, this.failure_classes.get(old)); this.failure_classes.delete(old); }
     const snapshot = this.snapshots.get(old);
     const next = snapshot ? this.start_workspace(id, { member: snapshot.member, directory: snapshot.directory,
-      project_access: snapshot.project_access, detached: snapshot.detached, ...(snapshot.edited ? { edited: new Set() } : {}) },
+      project_access: snapshot.project_access, checkpoint_read_only: snapshot.checkpoint_read_only,
+      detached: snapshot.detached, ...(snapshot.edited ? { edited: new Set() } : {}) },
     (snapshot.extras || []).map(item => item.directory), true) : this.watch_workspace(name, id);
     for (const prefix of ['owner', 'delivery']) {
       const value = this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(`${prefix}:${old}`)?.value;
@@ -2575,11 +2736,13 @@ export class FreeRoomRunner {
   }
   /** Watch the member's project for a follow-up as a delivery does, unless the execution it follows was still watched. */
   watch_workspace(name, execution_id) {
-    const adapter = this.config.participants[name];
-    if (!adapter || this.snapshots.has(execution_id)) return;
-    const directory = capabilities_of(adapter.adapter).project ? adapter.cwd ?? this.config.cwd : undefined;
-    const extras = member_extra_directories(this.config, adapter).filter(item => item.access === 'write').map(item => item.path);
-    return this.start_workspace(execution_id, { member: name, directory, project_access: adapter.project_access }, extras, true);
+    const protection = guest_protection(this.guest_state);
+    const profile = protected_profile(this.config.participants[name], protection);
+    if (!profile || this.snapshots.has(execution_id)) return;
+    const directory = capabilities_of(profile.adapter).project ? profile.cwd ?? this.config.cwd : undefined;
+    const extras = member_extra_directories(this.config, profile, protection)
+      .filter(item => item.access === 'write').map(item => item.path);
+    return this.start_workspace(execution_id, { member: name, directory, project_access: profile.project_access }, extras, true);
   }
 
   /** Install the new execution before awaiting a baseline so a live writer can still report its edits. */
@@ -2588,22 +2751,48 @@ export class FreeRoomRunner {
     const snapshot = { ...owner, ...main,
       extras: extras.map((directory, index) => workspace_root('extra:' + index, directory, true, checkpoint)) };
     this.snapshots.set(id, snapshot);
-    const roots = [snapshot, ...snapshot.extras];
-    snapshot.capture = this.track_workspace(this.workspace.capture_workspace({ roots: roots.map(({ key, directory, writable, checkpoint }) =>
-      ({ key, directory, writable, checkpoint })) }).then(async result => {
-      if (this.snapshots.get(id) !== snapshot) return this.workspace.discard_workspace(result.handle);
+    const roots = [snapshot, ...snapshot.extras].filter(root => root.directory && root.writable);
+    if (!roots.length) return snapshot;
+    const capture_abort = snapshot.capture_abort = new AbortController();
+    snapshot.capture = this.track_workspace(this.timed_delivery_step(id, 'worker.capture', () =>
+      this.workspace.capture_workspace({ room: JSON.stringify([this.config.site, this.config.room]),
+        roots: roots.map(({ key, directory, writable, checkpoint }) => ({ key, directory, writable, checkpoint })),
+        signal: capture_abort.signal })).then(async result => {
+      if (this.snapshots.get(id) !== snapshot)
+        return this.timed_delivery_step(id, 'worker.discard', () => this.workspace.discard_workspace(result.handle));
       snapshot.handle = result.handle;
+      const issues = [];
       for (const root of roots) {
-        const base = result.roots[root.key]?.checkpoint_root;
+        const info = result.roots[root.key], base = info?.checkpoint_root;
         const prior = root.checkpoint_base;
         if (prior && base && (prior.stat.dev !== base.stat.dev || prior.stat.ino !== base.stat.ino)) {
           root.checkpoint_observed.clear();
         }
         root.checkpoint_base = base;
+        root.checkpoint_location ||= base || info?.checkpoint_location;
+        root.checkpoint_reason = info?.checkpoint_reason;
+        if (info?.checkpoint_reason) issues.push({ root: root.key, operation: 'checkpoint', reason: info.checkpoint_reason });
+        if (info?.diff_reason) issues.push({ root: root.key, operation: 'diff', reason: info.diff_reason });
       }
-    }).catch(error => this.log('Workspace capture unavailable: ' + error.message))
-      .finally(() => { snapshot.capture = null; }));
+      this.workspace_issues(id, snapshot, issues);
+    }).catch(error => {
+      if (this.snapshots.get(id) !== snapshot) return;
+      this.log(`room=${this.config.room} execution=${id} worker.capture: ${error.message}`);
+      this.workspace_issues(id, snapshot, roots.flatMap(root => root.directory && root.writable
+        ? [{ root: root.key, operation: 'diff', reason: 'unavailable' },
+          ...(root.checkpoint ? [{ root: root.key, operation: 'checkpoint', reason: 'unavailable' }] : [])] : []));
+    })
+      .finally(() => { snapshot.capture = null; snapshot.capture_abort = null; }));
     return snapshot;
+  }
+
+  /** Preserve workspace degradation even when no change list can be generated. */
+  workspace_issues(id, snapshot, issues) {
+    if (!issues.length) return;
+    snapshot.workspace_issues = issues;
+    this.record_diagnostics(id, { workspace_issues: issues });
+    for (const { root, operation, reason } of issues)
+      this.log(`room=${this.config.room} execution=${id} step=worker.capture root=${root} ${operation}=${reason}`);
   }
 
   /** Keep the rewind barrier even if cancellation removed the snapshot while the worker was busy. */
@@ -2616,9 +2805,12 @@ export class FreeRoomRunner {
   record_workspace_edits(snapshot, paths) {
     const edited = snapshot.edited ||= new Set();
     paths.forEach(path => edited.add(path));
-    for (const root of checkpoint_roots(snapshot, paths)) for (const path of root.edited) {
-      if (snapshot.capture) root.tainted.add(path);
-      root.observed.set(path, observe_checkpoint_write(root.base, path));
+    for (const { tree, edited } of checkpoint_roots(snapshot, paths)) {
+      if (!tree.checkpoint_base) continue;
+      for (const path of edited) {
+        if (snapshot.capture) tree.tainted.add(path);
+        tree.checkpoint_observed.set(path, observe_checkpoint_write(tree.checkpoint_base, path));
+      }
     }
   }
 
@@ -2629,25 +2821,45 @@ export class FreeRoomRunner {
     this.snapshots.delete(id);
     await snapshot.capture;
     await snapshot.finalizing?.catch(() => {});
-    if (snapshot.handle) await this.workspace.discard_workspace(snapshot.handle);
+    if (snapshot.handle) await this.timed_delivery_step(id, 'worker.discard', () => this.workspace.discard_workspace(snapshot.handle));
   }
 
-  /** Drop only the unstarted attempt's fresh baseline, then reconcile the still-current local delivery. */
-  async settle_unstarted_delivery(name, execution_id, latest, { current_row, drop_capture }) {
-    await drop_capture();
-    if (!current_row()) return;
-    if (!['dispatched', 'started'].includes(latest?.status)) return this.save(name, { status: 'idle', error: '' });
-    if (latest.retry?.stopped)
-      return this.fail(name, execution_id, room_text("{value1}（已停止自动重试）", { value1: latest.retry.reason }));
-    if (latest.paused_at) return this.save(name, { status: 'running', error: '' });
+  /** Whether the execution may accept this software invocation. */
+  can_deliver(latest) {
+    return ['dispatched', 'started'].includes(latest?.status) && !latest.paused_at && !latest.retry?.stopped;
   }
 
-  /** Check execution eligibility after asynchronous work and immediately before starting the writer. */
-  workspace_delivery_status(id) {
-    return api(this.config, `/executions/${id}`).catch(error => {
-      if (error.status !== 404 && error.status !== 409) throw error;
-      return null;
-    });
+  /** Check eligibility, asking the server to resolve a nominally expired lease against its renewal grace rules. */
+  async workspace_delivery_status(id, signal) {
+    const path = `/executions/${id}`;
+    for (let retry = false; ; retry = true) {
+      signal?.throwIfAborted();
+      try {
+        const latest = await api(this.config, path);
+        signal?.throwIfAborted();
+        if (this.can_deliver(latest) && latest.lease_until <= Math.floor(Date.now() / 1000)) {
+          return await this.renew_execution(id);
+        }
+        return latest;
+      } catch (error) {
+        if (error.status === 404 || error.status === 409) return null;
+        if (retry || !retryable_transport_error(error)) throw error;
+      }
+    }
+  }
+
+  /** A paused preparation never reached its adapter; carry the same intent and any new words to its first delivery. */
+  async resume_preparation(member, execution, options) {
+    const { id, interjections = [] } = execution;
+    if (execution.retry?.stopped) return this.fail(member.name, id, room_text("{value1}（已停止自动重试）", { value1: execution.retry.reason }));
+    if (execution.paused_at && !interjections.length) return;
+    // Inbox rows omit the original requests and read cursor. Rebuild the task from execution detail.
+    const latest = execution.paused_at ? await api(this.config, `/executions/${id}`, { action: 'resume' })
+      : await this.workspace_delivery_status(id);
+    if (this.paused_preparations.get(id) !== options || !this.can_deliver(latest)) return;
+    this.paused_preparations.delete(id);
+    await this.invoke(member, latest, { ...options, interjections });
+    await this.report_resumed_interjections(member, id, interjections);
   }
 
   /**
@@ -2667,16 +2879,22 @@ export class FreeRoomRunner {
     if (row.error) this.save(member.name, { error: '' });
     if (processes?.size || !execution.interjections?.length) return false;
     this.save(member.name, { status: 'delivering', error: '' });
-    await api(this.config, `/executions/${execution.id}`, { action: 'resume' });
-    await this.invoke(member, execution, { resume: resume_prompt(execution.id, execution.interjections.map(interjection_text)) });
-    if (this.row(member.name)?.status !== 'running') return true;
-    for (const interjection of execution.interjections) {
+    const latest = await api(this.config, `/executions/${execution.id}`, { action: 'resume' });
+    await this.invoke(member, latest, { resume: resume_prompt(execution.id, []), interjections: execution.interjections });
+    await this.report_resumed_interjections(member, execution.id, execution.interjections);
+    return true;
+  }
+
+  /** A resumed adapter accepted these words in its prompt, so no subsequent tick should steer them again. */
+  async report_resumed_interjections(member, id, interjections) {
+    const row = this.row(member.name);
+    if (row?.execution_id !== id || row.status !== 'running') return;
+    for (const interjection of interjections) {
       this.interjecting.set(interjection.id, { status: 'delivered' });
-      await api(this.config, `/executions/${execution.id}`, { action: 'interjection', interjection_id: interjection.id, status: 'delivered',
+      await api(this.config, `/executions/${id}`, { action: 'interjection', interjection_id: interjection.id, status: 'delivered',
         diagnostics: { transport: 'resumed_turn', confirmed_at: null } })
         .catch(error => this.log(`插话 #${interjection.id} 的结果未能上报：${error.message}`));
     }
-    return true;
   }
   /**
    * Tell the site what this delivery can do, as the adapter reported it: whether the runner can stop it and see its
@@ -3004,21 +3222,24 @@ export class FreeRoomRunner {
         this.log(`执行 #${execution_id} 上报未完成：${error.message}`);
         if (running) continue;
         snapshot.report_attempts = (snapshot.report_attempts || 0) + 1;
-        if (!retryable_finished_report(error) || snapshot.report_attempts >= MAX_FINISHED_REPORT_ATTEMPTS) await this.drop_workspace(execution_id);
+        if (!retryable_transport_error(error) || snapshot.report_attempts >= MAX_FINISHED_REPORT_ATTEMPTS) await this.drop_workspace(execution_id);
       }
     }
   }
 
   /** Only checkpoint an attributed result after the writer ends, never on an early answer/report. */
   async finalize_checkpoint(execution_id, snapshot) {
-    if (!snapshot.handle) return;
     if (!snapshot.writer_ended && (snapshot.detached || this.execution_processes.get(execution_id)?.size !== 0)) return;
     if (this.has_lingering_writer(execution_id)) return;
-    const roots = checkpoint_roots(snapshot).map(({ key, edited, observed, tainted }) =>
-      ({ key, edited, observed: [...observed], tainted: [...tainted] }));
-    if (!roots.length) return;
-    const result = await this.workspace.commit_workspace_checkpoint({ handle: snapshot.handle,
-      checkpoints_dir: this.checkpoints, room: this.config.room, execution_id, roots });
+    const roots = checkpoint_roots(snapshot).map(({ tree, edited }) => ({
+      key: tree.key, directory: tree.directory, location: tree.checkpoint_location, edited,
+      reason: tree.checkpoint_reason, observed: [...tree.checkpoint_observed], tainted: [...tree.tainted],
+    }));
+    if (!roots.length && (!snapshot.checkpoint_read_only || snapshot.extras.length)) return;
+    const result = await this.timed_delivery_step(execution_id, 'worker.commit', () =>
+      this.workspace.commit_workspace_checkpoint({ handle: snapshot.handle,
+        workspace_room: JSON.stringify([this.config.site, this.config.room]), checkpoints_dir: this.checkpoints,
+        room: this.config.room, execution_id, roots }));
     if (!result.committed) this.log('File checkpoint unavailable: ' + result.reason);
   }
 
@@ -3086,7 +3307,7 @@ export class FreeRoomRunner {
       try { snapshot.delivered_files = await this.final_delivered_files(execution_id, snapshot); }
       catch (error) {
         this.log(`执行 #${execution_id} 未能读取交付文件：${error.message}`);
-        if (retryable_finished_report(error)) lookup_error = error;
+        if (retryable_transport_error(error)) lookup_error = error;
         else snapshot.delivered_files = undefined;
       }
     }
@@ -3135,16 +3356,19 @@ export class FreeRoomRunner {
   /** Ask the worker for a payload without consuming the retained baseline. */
   async workspace_changes(execution_id, snapshot, provisional) {
     await snapshot.capture;
-    if (!snapshot.handle) return null;
+    const diagnostics = { ...(this.diagnostics.get(execution_id) || snapshot.diagnostics),
+      ...(snapshot.workspace_issues ? { workspace_issues: snapshot.workspace_issues } : {}) };
+    if (!snapshot.handle) return diagnostics.workspace_issues ? { diagnostics } : null;
     const extra_keys = (snapshot.extras || []).map(({ key }) => ({ key }));
     const tainted = Object.fromEntries([snapshot, ...snapshot.extras].map(root => [root.key, [...root.tainted]]));
     try {
-      return await this.workspace.diff_workspace({ handle: snapshot.handle, extra_keys, tainted,
-        edited: snapshot.edited ? [...snapshot.edited] : null, provisional,
-        diagnostics: this.diagnostics.get(execution_id) || snapshot.diagnostics });
+      return await this.timed_delivery_step(execution_id, 'worker.diff', () => this.workspace.diff_workspace({
+        handle: snapshot.handle, extra_keys, tainted, edited: snapshot.edited ? [...snapshot.edited] : null, provisional, diagnostics }));
     } catch (error) {
-      this.log('Workspace diff unavailable: ' + error.message);
-      return null;
+      this.log(`room=${this.config.room} execution=${execution_id} worker.diff: ${error.message}`);
+      const issues = [snapshot, ...snapshot.extras].filter(root => root.directory && root.writable)
+        .map(root => ({ root: root.key, operation: 'diff', reason: 'unavailable' }));
+      return issues.length ? { diagnostics: { ...diagnostics, workspace_issues: [...(diagnostics.workspace_issues || []), ...issues] } } : null;
     }
   }
   /**
@@ -3387,8 +3611,8 @@ export class FreeRoomRunner {
       } catch { /* A missing cache must not stop the room runner. */ }
     }
   }
-  /** Fetch wake-up attachments without allowing the server execution reservation to expire mid-transfer. */
-  async delivery_attachments(member, execution) {
+  /** Fetch wake-up attachments and keep the local cache entries leased while downloading. */
+  async delivery_attachments(member, execution, signal) {
     const key = `attachment-lease:${execution.id}`;
     let attachment_cache_lease = false;
     if (this.config.api_home) {
@@ -3403,7 +3627,6 @@ export class FreeRoomRunner {
     const timer = setInterval(() => {
       if (this.store.db.isOpen === false || this.row(member.name)?.execution_id !== execution.id) return;
       this.sweep_attachment_leases(this.attachment_executions());
-      api(this.config, `/executions/${execution.id}`, { action: 'renew' }).catch(() => {});
     }, Math.min(RENEW_MS, CACHE_HEARTBEAT_MS)).unref();
     const abort = new AbortController();
     const cancellation = setInterval(() => {
@@ -3411,7 +3634,8 @@ export class FreeRoomRunner {
       if (current?.execution_id !== execution.id || !LIVE.includes(current.status)) abort.abort();
     }, 1000).unref();
     try {
-      const attachments = await request_attachments(this.config, execution, member_runtime(this.config, member.name), attachment_cache_lease, { signal: abort.signal });
+      const attachments = await request_attachments(this.config, execution, member_runtime(this.config, member.name), attachment_cache_lease,
+        { signal: signal ? AbortSignal.any([signal, abort.signal]) : abort.signal });
       return { attachments, attachment_cache_lease: attachment_cache_lease || undefined };
     } finally { clearInterval(timer); clearInterval(cancellation); }
   }
@@ -3439,7 +3663,7 @@ export class FreeRoomRunner {
     for (const id of this.steers.keys()) if (!live.has(id)) this.steers.delete(id);
     for (const execution of executions) {
       // A paused execution hears its interjections when it resumes (hold_paused).
-      if (execution.paused_at) continue;
+      if (execution.paused_at || this.paused_preparations.has(execution.id)) continue;
       for (const interjection of execution.interjections || []) {
         // An interjection is handed over once; a lost report is sent again with the same outcome.
         let report = this.interjecting.get(interjection.id);
@@ -3600,6 +3824,11 @@ export class FreeRoomRunner {
    * false`, e.g. a stop that changes the user's App): that turn runs on in the software and is not reported.
    */
   stop_children() {
+    this.stopping = true;
+    for (const id of this.execution_leases.keys()) this.clear_execution_lease(id);
+    for (const attempt of this.preparations.values()) {
+      attempt.abort(Object.assign(new Error('Runner stopping'), { prepare_cancelled: true }));
+    }
     for (const child of this.children) if (child.stop_on_shutdown !== false) this.request_stop(child);
     return Promise.all([...this.snapshots.keys()].map(id => this.drop_workspace(id)));
   }

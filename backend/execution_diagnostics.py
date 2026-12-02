@@ -6,6 +6,10 @@ import re
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 REVISION = re.compile(r"[0-9a-f]{7,64}\Z")
+# Members without a primary directory can see the room's main directory and all eight extras as extra roots.
+WORKSPACE_ROOT = re.compile(r"(?:main|extra:[0-8])\Z")
+WORKSPACE_OPERATIONS = ("diff", "checkpoint")
+WORKSPACE_REASONS = ("scan_limit", "baseline_quota", "unavailable", "changed_during_read")
 TIME_LIMITS = ("total_ms", "idle_ms")
 MAX_LIMIT_MS = 7 * 24 * 60 * 60 * 1000
 MAX_ITEMS = 50
@@ -99,6 +103,24 @@ def stored_diagnostics(connection, execution_id):
     return json.loads(row[0]) if row else {}
 
 
+def merge_workspace_issues(data, items):
+    """Keep distinct failure evidence from known roots and discard arbitrary paths or messages."""
+    if not isinstance(items, list):
+        return
+    for item in items[:MAX_ITEMS]:
+        if not isinstance(item, dict):
+            continue
+        root = matching(item.get("root"), WORKSPACE_ROOT)
+        operation = selected(item.get("operation"), WORKSPACE_OPERATIONS)
+        reason = selected(item.get("reason"), WORKSPACE_REASONS)
+        if not (root and operation and reason):
+            continue
+        issues = data.setdefault("workspace_issues", [])
+        issue = {"root": root, "operation": operation, "reason": reason}
+        if issue not in issues:
+            issues.append(issue)
+
+
 def record_diagnostics(connection, execution_id, payload, now):
     """Persist authorized evidence inside the transaction of the original execution action."""
     action = payload.get("action")
@@ -120,6 +142,8 @@ def record_diagnostics(connection, execution_id, payload, now):
     if action == "interjection":
         merge_interjection(data, report, payload, now)
     if action == "report":
+        merge_workspace_issues(data, report.get("workspace_issues"))
+    if action == "report" and "changes" in payload:
         attribution = report.get("file_attribution")
         omitted = attribution.get("omitted") if isinstance(attribution, dict) else None
         if type(omitted) is int and 0 <= omitted <= 2**53 - 1:

@@ -9,10 +9,14 @@ export const SCHEDULER_PROVIDERS = {
   jev: { label: 'TypeSafe Jev', base_url: 'https://api.typesafe.ai/v1', path: '/systemone', models: ['jev-latest'] },
   decisions: { label: 'OpenAI Decisions', base_url: 'https://api.openai.com/v1', path: '/decisions', models: ['gpt-6-luna'] },
 };
-const REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * The host waits for this answer before starting, so the deadline is the most scheduling may add to a reply; normal
+ * answers take 1.3–4.4 s (2026-12-02), and on timeout the message stays with the host exactly as without scheduling.
+ */
+const REQUEST_TIMEOUT_MS = 6_000;
 /** Transient failures can retry within a single deadline, including response reads and retry delays. */
 const CONNECT_ATTEMPTS = 3;
-const CONNECT_RETRY_DELAY_MS = 1_000;
+const CONNECT_RETRY_DELAY_MS = 300;
 const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504]);
 const BODY_CONNECTION_CODES = new Set(['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET']);
 const INVALID_ANSWERS = '决策模型未返回可用答案，请核对供应商与模型';

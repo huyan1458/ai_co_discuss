@@ -1945,6 +1945,10 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 :root[data-theme^="channel"] .channel-composer { box-shadow: var(--channel-shadow-panel) !important; }
 :root[data-theme^="channel"] :is(.channel-menu, .channel-select-menu, .channel-topic-menu, .channel-nav-preview, .channel-message-toolbar, .channel-latest-button, .channel-listen-pill, .channel-history-loading, .channel-navigation-drawer, .progress-drawer, .glass-panel) { border-color: var(--channel-edge-float); box-shadow: var(--channel-shadow-float); }
 :root[data-theme="channel"] :is(.channel-menu, .channel-select-menu, .channel-topic-menu, .channel-nav-preview, .channel-message-toolbar, .channel-latest-button, .channel-listen-pill, .channel-history-loading, .channel-navigation-drawer, .progress-drawer, .glass-panel) { background: var(--channel-glass-bg) !important; -webkit-backdrop-filter: var(--channel-glass-filter); backdrop-filter: var(--channel-glass-filter); }
+/* The full media form covers transcript text on phones; give this popover a solid surface. */
+@media (max-width: 700px) {
+  :root[data-theme="channel"] .channel-menu.media-popover { --channel-glass-bg: var(--ui-bg-elevated); --channel-glass-filter: none; }
+}
 /* 消息操作按钮使用频率低：去掉浮层底色、边框与阴影，仅保留淡色图标。 */
 :root[data-theme^="channel"] .channel-message-toolbar { background: transparent !important; border-color: transparent; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
 :root[data-theme^="channel"] .channel-message-actions button { color: var(--ui-text-dimmed); }

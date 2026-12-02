@@ -523,6 +523,7 @@ export class DiscussionService {
     this.home = home;
     this.guard = guard;
     this.drafts_root = drafts_root(home);
+    this.storage_audience = { restricted: Boolean(account_space(home).projects_root) };
     this.create_runner = create_runner || ((config, store, write_log) => {
       const runner = new FreeRoomRunner(config, store, undefined, write_log);
       runner.on_drafts_finished = name => this.refresh_drafts(config, name);
@@ -530,13 +531,13 @@ export class DiscussionService {
         try {
           const key = basename(config.draft_directory);
           const disk = this.disk_space();
-          const low = this.guard.block_reason(null, key, disk);
+          const low = this.guard.block_reason(null, key, disk, this.storage_audience);
           if (low) return low;
           let snapshot = await this.scan_storage(Boolean(this.guard.block_reason(this.storage, '', null)), disk);
           if (!this.guard.block_reason(snapshot, '', null) && this.guard.block_reason(snapshot, key, null, { stoppable })) {
             snapshot = await this.refresh_drafts(config);
           }
-          return this.guard.block_reason(snapshot, key, this.disk_space(), { stoppable });
+          return this.guard.block_reason(snapshot, key, this.disk_space(), { ...this.storage_audience, stoppable });
         } catch (error) {
           return this.guard.storage_error_reason ? this.guard.storage_error_reason(error) : storage_guard.storage_error_reason(error);
         }
@@ -843,7 +844,7 @@ export class DiscussionService {
   enforce_storage() {
     for (const { runner, config } of this.workers.values()) {
       if (!runner?.inbox?.executions?.length && !runner?.children?.size) continue;
-      const reason = this.guard.block_reason(this.storage, basename(config.draft_directory), this.storage_disk, { running: true });
+      const reason = this.guard.block_reason(this.storage, basename(config.draft_directory), this.storage_disk, { ...this.storage_audience, running: true });
       if (!reason || this.storage_stops.has(runner)) continue;
       const stopping = Promise.resolve().then(() => runner.stop_for_storage(reason))
         .catch(error => this.log(error.message)).finally(() => this.storage_stops.delete(runner));
@@ -870,7 +871,7 @@ export class DiscussionService {
 
   /** Publish changes immediately, and batch timestamp-only updates into the heartbeat. */
   write_status({ stopped = false } = {}) {
-    const warning_reason = storage_guard.warn_reason(this.storage);
+    const warning_reason = storage_guard.warn_reason(this.storage, this.storage_audience);
     const storage = this.storage && { total_bytes: this.storage.total_bytes, local_bytes: this.storage.local_bytes || 0,
       unreadable: this.storage.unreadable || 0, warning: Boolean(warning_reason), warning_reason };
     const rooms = [...this.workers.values()].map(worker => worker.state);

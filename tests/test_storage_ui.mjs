@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 
 import {
   find_room_storage,
@@ -16,7 +17,7 @@ import { sweep_service_home } from '../runner/discussion_service.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { panel_clean, panel_repair, panel_storage } from '../runner/admin_maintenance.mjs';
 import { storage_details } from '../runner/admin_storage.mjs';
-import { GIB, MIB } from '../runner/storage_guard.mjs';
+import { block_reason, GIB, MIB, warn_reason } from '../runner/storage_guard.mjs';
 
 test('normalize_storage_snapshot aligns directly with runner/admin_storage.mjs storage_details()', async t => {
   const home = mkdtempSync(join(tmpdir(), 'codiscuss-storage-ui-'));
@@ -134,4 +135,109 @@ test('storage_tone and 8 GiB / 80% / 100% thresholds trigger warning and error s
   const found = find_room_storage(warned, 'r1');
   assert.equal(found.bytes, 900 * MIB);
   assert.equal(storage_tone(found.bytes, warned.limits.room_draft_bytes, warned.limits.warn_ratio), 'warning');
+});
+
+const app_source = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const storage_controller = app_source.slice(app_source.indexOf('const STORAGE_FRESH_MS'), app_source.indexOf('/** Read local or paired-computer storage usage'));
+
+function storage_browser({ data = new Map(), account = 'alice', restricted = true, computer = null, now = new Date(2026, 11, 1, 23, 59), translate = text => text } = {}) {
+  const notices = [];
+  const state = { entry_account: account, admin: {}, launch: { projects_restricted: restricted } };
+  const localStorage = { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key) };
+  const BrowserDate = class extends Date { constructor() { super(now); } };
+  const apply = runInNewContext(storage_controller + '\napply_storage_snapshot', {
+    state, localStorage, relay_machine: computer, local_connection: null, Date: BrowserDate,
+    t: translate, notify: (level, text) => notices.push(text),
+  });
+  return { apply, notices, state, data };
+}
+
+test('storage toast never exposes an administrator reason to a hosted account', () => {
+  const snapshot = { total_bytes: 8 * GIB, warning_reason: '请在管理面板清理本机 .codiscuss 数据' };
+  const managed = storage_browser();
+  managed.apply(snapshot);
+  assert.match(managed.notices[0], /当前账号.*接近上限.*房间 → 存储空间.*联系管理员/);
+  assert.doesNotMatch(managed.notices[0], /管理面板|\.codiscuss/);
+  assert.equal(managed.state.launch.storage.warning_reason, undefined);
+  const admin = storage_browser({ account: '', restricted: false });
+  admin.apply(snapshot);
+  assert.deepEqual(admin.notices, [snapshot.warning_reason]);
+  admin.apply({ total_bytes: 10 * GIB });
+  assert.match(admin.notices[1], /达到上限.*管理面板/);
+});
+
+test('English hosted storage toasts keep every cleanup option within 120 characters', () => {
+  const en = JSON.parse(readFileSync(new URL('../frontend/locales/en/app.json', import.meta.url), 'utf8'));
+  const browser = storage_browser({ translate: text => en[text] ?? text });
+  for (const [index, total_bytes, level] of [[0, 8 * GIB, /near storage limit/], [1, 10 * GIB, /at storage limit/]]) {
+    browser.apply({ total_bytes });
+    const message = browser.notices[index];
+    assert.ok(message.length <= 120, `Toast is ${message.length} characters: ${message}`);
+    assert.match(message, level);
+    assert.match(message, /clear temp files or attachments in Room → Storage, destroy old rooms, or contact an admin/i);
+    assert.equal(warn_reason({ total_bytes }, { locale: 'en', restricted: true }), message);
+  }
+});
+
+test('storage toast survives reload at the same level and rolls over on the local calendar day', () => {
+  const first = storage_browser();
+  first.apply({ total_bytes: 8 * GIB - 1 });
+  assert.deepEqual(first.notices, []);
+  first.apply({ total_bytes: 8 * GIB });
+  assert.equal(first.notices.length, 1);
+  const reloaded = storage_browser({ data: first.data });
+  reloaded.apply({ total_bytes: 9 * GIB });
+  assert.deepEqual(reloaded.notices, []);
+  assert.equal(reloaded.state.launch.storage.total_bytes, 9 * GIB);
+  const tomorrow = storage_browser({ data: first.data, now: new Date(2026, 11, 2, 0, 1) });
+  tomorrow.apply({ total_bytes: 9 * GIB });
+  assert.equal(tomorrow.notices.length, 1);
+  for (const scope of [{ account: 'bob' }, { computer: { id: 'other' } }, { restricted: false }]) {
+    const isolated = storage_browser({ data: first.data, ...scope });
+    isolated.apply({ total_bytes: 9 * GIB });
+    assert.equal(isolated.notices.length, 1);
+  }
+});
+
+test('storage toast reannounces escalation and reentry after a below-threshold snapshot', () => {
+  const first = storage_browser();
+  first.apply({ total_bytes: 8 * GIB });
+  first.apply({ total_bytes: 8 * GIB, over_limit: true });
+  assert.match(first.notices[1], /达到上限/);
+  const reloaded = storage_browser({ data: first.data });
+  reloaded.apply({ total_bytes: 10 * GIB });
+  reloaded.apply({ total_bytes: 9 * GIB });
+  assert.deepEqual(reloaded.notices, []);
+  reloaded.apply({ total_bytes: 10 * GIB });
+  assert.match(reloaded.notices[0], /达到上限/);
+  reloaded.apply({ total_bytes: 7 * GIB });
+  const recovered = storage_browser({ data: first.data });
+  recovered.apply({ total_bytes: 8 * GIB });
+  assert.equal(recovered.notices.length, 1);
+  assert.match(recovered.notices[0], /接近上限/);
+});
+
+test('the runner points hosted-account warnings and dispatch blocks to the right controls in both languages', () => {
+  const cases = [
+    [null, '', { available_bytes: 1, reserve_bytes: 2 }],
+    [{ truncated: true }, '', null],
+    [{ rooms: { room: 2 * GIB } }, 'room', null],
+    [{ draft_bytes: 4 * GIB }, '', null],
+    [{ total_bytes: 11 * GIB }, '', null],
+    [{ total_bytes: 11 * GIB, local_bytes: 8 * GIB }, '', null],
+  ];
+  for (const [locale, admin, account] of [['zh-CN', /管理面板/, /房间 → 存储空间|联系管理员/], ['en', /management panel/, /Room → Storage|contact your administrator/i]]) {
+    for (const [snap, room, disk] of cases) {
+      assert.match(block_reason(snap, room, disk, { locale }), admin);
+      const hosted = block_reason(snap, room, disk, { locale, restricted: true });
+      assert.match(hosted, account);
+      assert.doesNotMatch(hosted, admin);
+    }
+    for (const total_bytes of [8 * GIB, 10 * GIB]) {
+      assert.match(warn_reason({ total_bytes }, { locale }), admin);
+      const hosted = warn_reason({ total_bytes }, { locale, restricted: true });
+      assert.match(hosted, account);
+      assert.doesNotMatch(hosted, admin);
+    }
+  }
 });

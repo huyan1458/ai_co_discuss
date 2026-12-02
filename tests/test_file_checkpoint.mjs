@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync,
-  unlinkSync, writeFileSync,
+  truncateSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -89,6 +89,135 @@ test('chains out-of-order execution IDs but leaves paths with intervening edits 
   assert.equal(readFileSync(work.file('intervening'), 'utf8'), 'second');
 });
 
+test('rewind leaves a later checkpoint untouched when an earlier execution lacked a baseline for its directory', t => {
+  const work = fixture(t), extra = join(work.directory, 'extra');
+  mkdirSync(extra);
+  writeFileSync(work.file('main'), 'original');
+  writeFileSync(join(extra, 'existing'), 'original');
+  const main = work.prepare(), location = inspect_checkpoint_root(extra);
+  writeFileSync(work.file('main'), 'first');
+  writeFileSync(join(extra, 'existing'), 'first');
+  writeFileSync(join(extra, 'added'), 'first');
+  writeFileSync(join(extra, 'unobserved'), 'first');
+  const manifest = commit_execution_checkpoint(work.storage, ROOM, 100, [
+    { base: main, edited: ['main'] }, { location, edited: ['existing', 'added'], reason: 'baseline_quota' },
+  ]);
+  const paths = ['existing', 'added', 'unobserved'];
+  const later_root = process.platform === 'win32' ? join(work.directory, 'EXTRA') : extra;
+  const later = prepare_checkpoint_base(later_root);
+  for (const path of paths) writeFileSync(join(extra, path), 'second');
+  commit_execution_checkpoint(work.storage, ROOM, 101, [{ base: later, edited: paths }]);
+
+  const result = work.restore([100, 101]);
+  assert.deepEqual(result.restored.map(({ path }) => path), ['main']);
+  assert.deepEqual(result.skipped_modified.map(({ path, reason }) => [path, reason]),
+    paths.map(path => [path, 'baseline_quota']));
+  assert.deepEqual(result.skipped_untracked, [{ execution_id: 100, reason: 'baseline_quota' }]);
+  assert.equal(readFileSync(work.file('main'), 'utf8'), 'original');
+  for (const path of paths) assert.equal(readFileSync(join(extra, path), 'utf8'), 'second');
+  assert.deepEqual(manifest.unavailable, [{ root: extra, dev: String(location.stat.dev), ino: String(location.stat.ino),
+    reason: 'baseline_quota', files: ['existing', 'added'].map(path => ({ path, skipped_reason: 'baseline_quota' })) }]);
+});
+
+test('an untouched degraded extra directory does not produce a skipped result', t => {
+  const work = fixture(t), extra = join(work.directory, 'extra');
+  mkdirSync(extra);
+  writeFileSync(work.file('main'), 'original');
+  const main = work.prepare();
+  writeFileSync(work.file('main'), 'edited');
+  const manifest = commit_execution_checkpoint(work.storage, ROOM, 1, [
+    { base: main, edited: ['main'] }, { location: inspect_checkpoint_root(extra), edited: [], reason: 'scan_limit' },
+  ]);
+  assert.deepEqual(work.restore([1]), {
+    restored: [{ root: work.root, path: 'main' }], skipped_modified: [], skipped_untracked: [],
+  });
+  assert.deepEqual(manifest.unavailable[0].files, []);
+});
+
+test('overlapping checkpoint roots use the most specific directory of the earlier execution', t => {
+  const work = fixture(t), nested = work.file('nested'), safe = work.file('safe');
+  mkdirSync(nested);
+  mkdirSync(safe);
+  const paths = ['outside', 'nested/child', 'safe/child'];
+  for (const path of paths) writeFileSync(work.file(path), 'original');
+  const nested_location = inspect_checkpoint_root(nested), safe_base = prepare_checkpoint_base(safe);
+  for (const path of paths) writeFileSync(work.file(path), 'first');
+  commit_execution_checkpoint(work.storage, ROOM, 1, [
+    { location: inspect_checkpoint_root(work.root), edited: ['outside'], reason: 'scan_limit' },
+    { location: nested_location, edited: [], reason: 'baseline_quota' }, { base: safe_base, edited: ['child'] },
+  ]);
+  const later = work.prepare();
+  for (const path of paths) writeFileSync(work.file(path), 'second');
+  work.commit(2, later, paths);
+  const result = work.restore([1, 2]);
+  assert.deepEqual(result.restored.map(({ path }) => path), ['safe/child']);
+  assert.deepEqual(result.skipped_modified.map(({ path, reason }) => [path, reason]), [
+    ['outside', 'scan_limit'], ['nested/child', 'baseline_quota'],
+  ]);
+  assert.equal(readFileSync(work.file('safe/child'), 'utf8'), 'original');
+  assert.equal(readFileSync(work.file('nested/child'), 'utf8'), 'second');
+});
+
+test('an earlier unavailable child root blocks a later parent checkpoint for that child only', t => {
+  const work = fixture(t), nested = work.file('nested');
+  mkdirSync(nested);
+  mkdirSync(work.file('nested-sibling'));
+  const paths = ['nested/child', 'nested-sibling/other'];
+  writeFileSync(work.file(paths[0]), 'after missed edit');
+  writeFileSync(work.file(paths[1]), 'original');
+  commit_execution_checkpoint(work.storage, ROOM, 1, [
+    { base: work.prepare(), edited: [] }, { location: inspect_checkpoint_root(nested), reason: 'scan_limit' },
+  ]);
+  const later = work.prepare();
+  for (const path of paths) writeFileSync(work.file(path), 'latest');
+  work.commit(2, later, paths);
+
+  const result = work.restore([1, 2]);
+  assert.deepEqual(result.restored, [{ root: work.root, path: paths[1] }]);
+  assert.deepEqual(result.skipped_modified, [{ root: work.root, path: paths[0], reason: 'scan_limit' }]);
+  assert.equal(readFileSync(work.file(paths[0]), 'utf8'), 'latest');
+  assert.equal(readFileSync(work.file(paths[1]), 'utf8'), 'original');
+});
+
+test('a relocated directory keeps the earlier missing baseline even at the path of a healthy root', t => {
+  const work = fixture(t), extra = join(work.directory, 'x');
+  mkdirSync(extra);
+  writeFileSync(join(extra, 'file'), 'first');
+  commit_execution_checkpoint(work.storage, ROOM, 1, [
+    { base: work.prepare(), edited: [] }, { location: inspect_checkpoint_root(extra), reason: 'scan_limit' },
+  ]);
+  renameSync(work.root, join(work.directory, 'previous'));
+  renameSync(extra, work.root);
+  const later = work.prepare();
+  writeFileSync(work.file('file'), 'latest');
+  work.commit(2, later, ['file']);
+
+  const result = work.restore([1, 2]);
+  assert.deepEqual(result.restored, []);
+  assert.deepEqual(result.skipped_modified, [{ root: work.root, path: 'file', reason: 'scan_limit' }]);
+  assert.equal(readFileSync(work.file('file'), 'utf8'), 'latest');
+});
+
+for (const reason of ['scan_limit', 'checkpoint_unavailable']) {
+  test(`rewind handles an earlier checkpoint with no directory information (${reason})`, t => {
+    const work = fixture(t);
+    if (reason === 'scan_limit') {
+      // Older versions wrote the reason alone, without the location of the unavailable root.
+      const manifest = commit_execution_checkpoint(work.storage, ROOM, 1, [{ reason }]);
+      assert.deepEqual(manifest.unavailable, [reason]);
+    }
+    writeFileSync(work.file('file'), 'first');
+    const later = work.prepare();
+    writeFileSync(work.file('file'), 'second');
+    work.commit(2, later, ['file']);
+    const result = work.restore([1, 2]);
+    assert.deepEqual(result.restored, []);
+    assert.deepEqual(result.skipped_modified, [{ root: work.root, path: 'file', reason }]);
+    assert.deepEqual(result.skipped_untracked, [{ execution_id: 1, reason }]);
+    assert.equal(readFileSync(work.file('file'), 'utf8'), 'second');
+  });
+}
+
 test('rejects traversal and junctions during capture and links introduced after commit', t => {
   const work = fixture(t);
   const outside = join(work.directory, 'outside');
@@ -130,7 +259,12 @@ test('pins the original Git revision and preserves a clean CRLF checkout as raw 
   git(work.root, ['symbolic-ref', 'HEAD', 'refs/heads/checkpoint-fixture']);
   git(work.root, ['read-tree', '-m', '-u', 'HEAD']);
   assert.equal(readFileSync(work.file('windows.txt'), 'utf8'), 'base\r\n');
-  const base = work.prepare();
+  let retained = 0;
+  const base = prepare_checkpoint_base(work.root, {
+    reserve: bytes => { retained += bytes; }, release: bytes => { retained -= bytes; },
+  });
+  assert.equal(retained, Buffer.byteLength('base\r\n'));
+  assert.equal(base.retained_bytes, retained);
   writeFileSync(work.file('plain'), 'new');
   writeFileSync(work.file('windows.txt'), 'new\r\n');
   git(work.root, ['symbolic-ref', 'HEAD', 'refs/heads/unborn-fixture']);
@@ -152,6 +286,44 @@ test('a file ignored at baseline cannot be mistaken for an addition after ignore
   work.commit(1, base, ['ignored/file']);
   assert.deepEqual(work.restore([1]).skipped_modified.map(item => item.reason), ['ignored_before']);
   assert.equal(readFileSync(work.file('ignored/file'), 'utf8'), 'edited');
+});
+
+test('Git checkpoint inventory rejects oversized commit trees and indexes before reserving file content', t => {
+  const work = fixture(t);
+  git(work.root, ['init']);
+  git(work.root, ['fast-import', '--quiet'], [
+    'blob', 'mark :1', 'data 1', 'a',
+    'commit refs/heads/checkpoint-fixture', 'committer Test <test@example.invalid> 1000000000 +0000',
+    'data 4', 'seed',
+    ...Array.from({ length: 5_001 }, (_, index) => `M 100644 :1 file-${index}`), '', 'done', '',
+  ].join('\n'));
+  writeFileSync(work.file('untracked'), 'before');
+  let reserved = 0;
+  const prepare = () => prepare_checkpoint_base(work.root, { reserve: bytes => { reserved += bytes; } });
+  git(work.root, ['symbolic-ref', 'HEAD', 'refs/heads/checkpoint-fixture']);
+  assert.throws(prepare, { reason: 'scan_limit' });
+  git(work.root, ['symbolic-ref', 'HEAD', 'refs/heads/unborn-fixture']);
+  git(work.root, ['read-tree', 'refs/heads/checkpoint-fixture']);
+  assert.throws(prepare, { reason: 'scan_limit' });
+  assert.equal(reserved, 0);
+});
+
+test('Git checkpoints reject excess bytes and fail closed with a corrupt index or branch', t => {
+  const work = fixture(t);
+  git(work.root, ['init']);
+  const large = work.file('large');
+  writeFileSync(large, '');
+  truncateSync(large, 200 * 1024 * 1024 + 1);
+  assert.throws(work.prepare, { reason: 'scan_limit' });
+  unlinkSync(large);
+  writeFileSync(work.file('small'), 'original');
+  writeFileSync(work.file('.git/index'), 'corrupt');
+  assert.throws(work.prepare, { reason: 'io_error' });
+  unlinkSync(work.file('.git/index'));
+  git(work.root, ['symbolic-ref', 'HEAD', 'refs/heads/checkpoint-fixture']);
+  writeFileSync(work.file('.git/refs/heads/checkpoint-fixture'), 'corrupt');
+  assert.throws(work.prepare, { reason: 'io_error' });
+  assert.equal(readFileSync(work.file('small'), 'utf8'), 'original');
 });
 
 test('the 10 MiB boundary excludes both oversized baselines and oversized final files', t => {

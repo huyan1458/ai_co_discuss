@@ -786,6 +786,7 @@
   "判断已产生，自动动作结果尚未核验": "Judgment ready; automatic action remains unverified",
   "未配置 {value1} 的本机接入": "No local connection configured for {value1}",
   "投递失败：{value1}": "Delivery failed: {value1}",
+  "投递准备超时：{value1}": "Delivery preparation timed out: {value1}",
   "确认未送达：{value1}": "Confirmed not delivered: {value1}",
   "外部用户在场，保守档下不能收窄到只读项目、只运行房间命令，暂停接单：{reason}": "An external user is in the room and this member cannot be confined to reading the project and running room commands under the conservative level, so it takes no work for now: {reason}",
   "外部用户正在入场，暂缓投递": "An external user is entering the room; delivery is held for now.",
