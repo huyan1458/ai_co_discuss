@@ -2,6 +2,12 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.6 (2026-12-03 09:06)
+
+- Changed: The "Experience" page is redesigned, with a MOSS daily review card on top to "Chat with MOSS", toggle "Daily review" and pick the time on a wheel.
+- Fixed: If the computer sleeps, shuts down or the service stops at review time, the most recent daily review now runs on recovery instead of being skipped.
+- New: On phones and tablets, long-press a room or tap "⋯" to "Copy room reference" and paste it into the composer.
+
 ## 0.6.5 (2026-12-03 07:51)
 
 - Fixed: On touch screens, the mode switcher beside the composer no longer shifts out of place when expanded, and its buttons are more compact.

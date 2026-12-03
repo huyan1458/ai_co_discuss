@@ -1464,5 +1464,8 @@
   "该张未能保存": "Could not save this image",
   "生成参数": "Generation options",
   "输入参考": "Reference",
-  "重试生成": "Retry generation"
+  "重试生成": "Retry generation",
+  "打开经验页": "Open the Experience page",
+  "时": "h",
+  "分": "min"
 }

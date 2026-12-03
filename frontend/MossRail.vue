@@ -17,6 +17,14 @@ import { t } from "./i18n.js";
  * Emits `open-room` with a room id when a row is chosen.
  */
 const { view, bridge, act } = inject("discussion");
+// What waits for the owner on the 经验 page (suggestions and rules MOSS has finished checking), shown as a count here.
+const experience_waiting = computed(() => {
+  const data = view.value.launch.host_experience;
+  if (!data) return 0;
+  const open = (data.admissions || []).filter(job => ["awaiting_confirmation", "conflict", "failed"].includes(job.status)).length;
+  return open + (data.suggestions || []).filter(item => !item.admission_id && item.stage !== "intent").length;
+});
+function open_experience_page() { document.dispatchEvent(new CustomEvent("discuss:experience", { detail: {} })); }
 const emit = defineEmits(["open-room"]);
 const scope = use_moss_scope(view);
 const settings = computed(() => moss_steward.settings);
@@ -273,6 +281,12 @@ const loaded_work = computed(() => {
       </div>
       </UContextMenu>
     </section>
+    <section class="pb-section moss-experience">
+      <button type="button" class="moss-experience-link" :title="t('打开经验页')" @click="open_experience_page">
+        <UIcon name="i-lucide-book-open" /><span>{{ t("经验") }}</span><span v-if="experience_waiting" class="moss-experience-count">{{ experience_waiting }}</span>
+        <UIcon name="i-lucide-chevron-right" class="moss-experience-arrow" />
+      </button>
+    </section>
     <section class="pb-section moss-work" :aria-label="t('派出的工作')">
       <h4 class="moss-heading">{{ t("派出的工作") }}<span v-if="work.length">{{ work.length }}</span></h4>
       <ul v-if="work.length">
@@ -297,6 +311,10 @@ const loaded_work = computed(() => {
 <style scoped>
 /* Section spacing, heading type, the member row, lights and the title bar all come from the room rail (`pb-*`). */
 .moss-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.moss-experience-link { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 4px 6px; border-radius: 6px; color: var(--ui-text-toned); font-size: 13px; text-align: left; }
+@media (hover: hover) { .moss-experience-link:hover { background: color-mix(in srgb, var(--ui-text) 6%, transparent); color: var(--ui-text-highlighted); } }
+.moss-experience-count { padding: 0 7px; border-radius: 999px; background: color-mix(in srgb, var(--channel-accent) 16%, transparent); color: var(--channel-accent); font-size: 12px; line-height: 18px; }
+.moss-experience-arrow { margin-left: auto; color: var(--ui-text-muted); }
 .moss-heading > span { font-weight: 400; font-variant-numeric: tabular-nums; }
 /* The one row is not something to press, so it has no hover fill and starts flush with the heading. */
 .moss-member { align-items: start; padding: 4px 0; }

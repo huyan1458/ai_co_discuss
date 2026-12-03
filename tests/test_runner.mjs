@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { applicable_text, change_experience, change_managed_experience, experiences } from '../runner/host_experience.mjs';
 import { room_text, room_payload } from '../runner/room_text.mjs';
+import { EXPERIENCE_REVIEW_DUTY, occurrence, proactive_settings, scheduled_review_status, steward_proactive_tick } from '../runner/steward_proactive.mjs';
 
 test('room-owned reasons carry source templates while replies and truncated text retain original content', () => {
   const reason = room_text('投递失败：{detail}', { detail: 'external error 原文' });
@@ -7972,4 +7973,92 @@ test('experience admission rejects incomplete drafts and limits replacement to t
   assert.throws(() => change_managed_experience(state, { action: 'confirm', ...admission_token(revised), attempt: 'old' }), { http_status: 409 });
   change_managed_experience(state, { action: 'confirm', ...admission_token(revised) });
   assert.deepEqual(state.entries.map(row => row.id), [other.id, revised.entry_id]);
+});
+
+function daily_review_fixture(t) {
+  const home = mkdtempSync(join(tmpdir(), 'codiscuss-daily-review-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const duty = { id: EXPERIENCE_REVIEW_DUTY, schedule: { at: '04:00', timezone: 'Asia/Shanghai' },
+    created_at: '2026-09-01T00:00:00Z' };
+  const sent = [], skipped = [];
+  const config = { room: 'moss-test' };
+  const tick = (clock, options = {}) => steward_proactive_tick(home, config, proactive_settings({ duties: [duty, ...(options.duties || [])] }),
+    { now: new Date(clock), send: async (_, batch) => { sent.push(batch); return { message: { id: sent.length } }; },
+      skip: async (_, slot) => skipped.push(slot), log: () => {}, ...options });
+  return { home, duty, tick, sent, skipped };
+}
+
+test('MOSS daily review catches up only the newest missed slot and leaves ordinary grace unchanged', async t => {
+  const { duty, sent, skipped, tick } = daily_review_fixture(t);
+  const ordinary = { ...duty, id: 'ordinary-duty' };
+  await tick('2026-12-03T12:00:00Z', { duties: [ordinary] });
+  assert.deepEqual(sent.map(row => [row.id, row.slot]), [
+    ['host-experience-review-2026-12-03', '2026-12-02T20:00:00.000Z'],
+  ]);
+  assert.deepEqual(skipped, [{ duty_id: ordinary.id, slot: sent[0].slot }]);
+  await tick('2026-12-03T13:00:00Z');
+  await tick('2026-12-03T22:00:00Z');
+  assert.deepEqual(sent.map(row => row.id), ['host-experience-review-2026-12-03', 'host-experience-review-2026-12-04']);
+});
+
+test('MOSS daily review uses a calendar date across schedule edits and enable cycles', async t => {
+  const { home, duty, tick, sent } = daily_review_fixture(t);
+  await tick('2026-12-03T00:00:00Z');
+  Object.assign(duty.schedule, { at: '09:00' });
+  duty.schedule_changed_at = '2026-12-03T00:15:00Z';
+  assert.equal(scheduled_review_status(home, duty, [], new Date('2026-12-03T00:20:00Z')).next_run, '2026-12-04T01:00:00.000Z');
+  await tick('2026-12-03T01:10:00Z');
+  await steward_proactive_tick(home, { room: 'moss-test' }, proactive_settings());
+  duty.created_at = duty.schedule_changed_at = '2026-12-03T02:00:00Z';
+  await tick('2026-12-03T02:15:00Z');
+  assert.equal(sent.length, 1);
+  duty.schedule_changed_at = '2026-12-04T00:00:00Z';
+  await tick('2026-12-04T00:10:00Z');
+  assert.equal(sent.length, 1);
+  duty.schedule.at = '07:00';
+  await tick('2026-12-04T00:15:00Z');
+  assert.equal(sent[1].id, 'host-experience-review-2026-12-04');
+});
+
+test('MOSS daily review resolves missing and repeated wall-clock times', () => {
+  const zone = 'America/Los_Angeles';
+  const spring = { at: '02:30', timezone: zone };
+  const previous = new Date('2026-03-08T09:45:00Z');
+  assert.equal(occurrence(spring, previous, 1).toISOString(), '2026-03-08T10:30:00.000Z');
+  assert.equal(occurrence(spring, previous, -1).toISOString(), '2026-03-07T10:30:00.000Z');
+  assert.equal(occurrence({ at: '01:30', timezone: zone }, new Date('2026-11-01T09:15:00Z'), -1).toISOString(), '2026-11-01T08:30:00.000Z');
+  assert.equal(occurrence({ at: '02:15', timezone: 'Australia/Lord_Howe' }, new Date('2026-10-03T15:00:00Z'), 1).toISOString(),
+    '2026-10-03T15:45:00.000Z');
+});
+
+test('MOSS daily review distinguishes failed delivery, sent requests and matching written reports', async t => {
+  const { home, duty, tick, sent } = daily_review_fixture(t);
+  const first = '2026-12-03T00:00:00Z';
+  const ids = [];
+  await tick(first, { send: async (_, batch) => {
+    ids.push(batch.id);
+    throw Object.assign(new Error('no receipt'), { status: 503 });
+  } });
+  assert.deepEqual(scheduled_review_status(home, duty).last_result, { status: 'failed', reason: 'delivery_error',
+    scheduled_for: '2026-12-02T20:00:00.000Z', room_id: 'moss-test', at: new Date(first).toISOString(), http_status: 503 });
+  duty.schedule.at = '06:00';
+  await tick('2026-12-03T01:00:00Z');
+  assert.equal(sent[0].id, ids[0]);
+  const report = { source: { room_id: 'moss-test', message_id: 1 }, created_at: '2026-12-03T01:01:00.000Z' };
+  assert.equal(scheduled_review_status(home, duty, [{ ...report, source: { ...report.source, room_id: 'other' } }]).last_result.status, 'sent');
+  assert.deepEqual(scheduled_review_status(home, duty, [report]).last_result, {
+    status: 'recorded', scheduled_for: '2026-12-02T20:00:00.000Z', at: report.created_at,
+    room_id: 'moss-test', reason: null, message_id: 1 });
+});
+
+test('MOSS daily review keeps polling when the experience admission throws', async t => {
+  const { home } = daily_review_fixture(t);
+  const { poll_steward_proactive } = await import('../runner/discussion_launch.mjs');
+  const events = [];
+  await poll_steward_proactive(home, {
+    admit: async () => { throw new Error('review queue unavailable'); },
+    tick: async () => { events.push('scheduled tick'); throw new Error('daily schedule unavailable'); },
+    log: event => events.push(event),
+  });
+  assert.deepEqual(events, ['MOSS experience admission: review queue unavailable', 'scheduled tick', 'MOSS scheduled duties: daily schedule unavailable']);
 });

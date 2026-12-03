@@ -304,7 +304,7 @@ function apply_admission(state, job, proposal, reviewed) {
     .map(row => ({ ...row, admission_id: job.id, superseded_at: now() }))].slice(-HISTORY);
   state.entries = entries;
   if (reviewed) state.organized = { text, sections: proposal.sections, entries_revision: experience_entries_revision(state),
-    version: (state.organized?.version || 0) + 1 };
+    version: (state.organized?.version || 0) + 1, updated_at: now() };
   const suggestion = state.suggestions.find(item => item.id === job.suggestion_id);
   if (suggestion) settle(state, suggestion, 'accepted', proposal.merge_into || job.entry_id);
   Object.assign(job, { status: reviewed ? 'effective' : 'unreviewed', applied_at: now() });

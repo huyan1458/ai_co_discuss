@@ -584,5 +584,6 @@
   "暂时无法创建": "Cannot create yet",
   "> [{id}] {text}": "> [{id}] {text}",
   "请继续深化这几条经验建议，改完更新原来的建议：\n{items}\n\n我的想法：": "Please keep refining these rule suggestions and update the original ones:\n{items}\n\nWhat I have in mind:",
-  "交回 MOSS 深化的消息不能带附件，请先移除附件再发送。": "A message sending suggestions back to MOSS cannot carry files. Remove them and send again."
+  "交回 MOSS 深化的消息不能带附件，请先移除附件再发送。": "A message sending suggestions back to MOSS cannot carry files. Remove them and send again.",
+  "关于这条经验：{text}": "About this rule: {text}"
 }

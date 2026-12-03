@@ -15,10 +15,12 @@ import { computed, onBeforeUnmount, reactive, watch } from "vue";
 
 // append: only the round count, to add rounds to a running discussion (never unlimited).
 // count: what the first wheel counts; discussions count rounds, a goal counts its automatic wake-ups.
+// clock: a time of day "HH:MM" instead of limits, with hour and minute wheels (daily schedules).
 const props = defineProps({ rounds: { type: Number, default: 3 }, minutes: { type: Number, default: 0 }, append: Boolean,
-  count: { type: Object, default: () => ROUND_COUNT } });
+  count: { type: Object, default: () => ROUND_COUNT }, clock: { type: String, default: null }, clockLabel: { type: String, default: "" }, disabled: Boolean });
 const count_text = props.count || ROUND_COUNT;
-const emit = defineEmits(["update:rounds", "update:minutes"]);
+const emit = defineEmits(["update:rounds", "update:minutes", "update:clock"]);
+const clock_mode = props.clock != null;
 const ROW_HEIGHT = 32;
 const ROW_ANGLE = Math.PI / 7;
 const WHEEL_RADIUS = ROW_HEIGHT / ROW_ANGLE;
@@ -38,21 +40,28 @@ const TAP_DISTANCE = 4;
 const fields = reactive([
   { key: "rounds", label: count_text.label, selected: 3, unlimited: false, open: false },
   { key: "minutes", label: t("时长上限"), selected: 60, unlimited: false, open: false },
+  { key: "clock", label: props.clockLabel || t("时间"), selected: 0, unlimited: false, open: false },
 ]);
 const wheels = reactive([
   { key: "rounds", field: "rounds", label: count_text.label, unit: count_text.unit, min: 1, max: 100, initial: 3 },
   { key: "hours", field: "minutes", label: t("小时"), unit: t("小时"), min: 0, max: 24, initial: 1 },
   { key: "minutes", field: "minutes", label: t("分钟"), unit: t("分钟"), min: 0, max: 59, initial: 0 },
+  ...(clock_mode ? [
+    { key: "clock-hour", field: "clock", label: t("小时"), unit: t("时"), min: 0, max: 23, initial: 0, pad: true },
+    { key: "clock-minute", field: "clock", label: t("分钟"), unit: t("分"), min: 0, max: 59, initial: 0, pad: true },
+  ] : []),
 ].map((wheel) => ({ ...wheel, x: wheel.initial, v: 0, selected: wheel.initial,
   editing: false, draft: String(wheel.initial), target: null, hand: null, pointer: null })));
 let frame_id = 0, previous_time = 0;
 const clamp = (next, max, min = 0) => Math.min(max, Math.max(min, next));
 const nearest = (wheel) => clamp(Math.round(wheel.x), wheel.max, wheel.min);
-const shown = computed(() => props.append ? fields.slice(0, 1) : fields);
+const shown = computed(() => clock_mode ? fields.slice(2) : props.append ? fields.slice(0, 1) : fields.slice(0, 2));
+const two_digits = value => String(value).padStart(2, "0");
+const clock_text = () => `${two_digits(wheels[3].selected)}:${two_digits(wheels[4].selected)}`;
 const field_label = (field) => props.append ? t("追加轮数") : field.label;
 const field_wheels = (field) => wheels.filter((wheel) => wheel.field === field.key);
 const wheel_field = (wheel) => fields.find((field) => field.key === wheel.field);
-const field_text = (field) => field.key === "rounds" ? `${field.selected} ${count_text.unit}` : format_duration(field.selected);
+const field_text = (field) => field.key === "clock" ? clock_text() : field.key === "rounds" ? `${field.selected} ${count_text.unit}` : format_duration(field.selected);
 const spring = (distance, velocity, frequency) => -((2 * Math.PI * frequency) ** 2) * distance - 4 * Math.PI * frequency * velocity;
 
 /** Load a finite value into one column without leaving residual motion. */
@@ -149,6 +158,11 @@ function publish(wheel) {
   wheel.selected = next;
   wheel.draft = String(next);
   if (field.key === "minutes") sync_minutes();
+  if (field.key === "clock") {
+    field.selected = wheels[3].selected * 60 + wheels[4].selected;
+    emit("update:clock", clock_text());
+    return;
+  }
   field.selected = field.key === "rounds" ? next : wheels[1].selected * 60 + wheels[2].selected;
   emit(`update:${field.key}`, field.selected);
 }
@@ -301,25 +315,33 @@ watch(() => [props.rounds, props.minutes], (values) => {
     }
   });
 }, { immediate: true });
+watch(() => props.clock, (value) => {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value || "");
+  if (!match || `${two_digits(match[1])}:${match[2]}` === clock_text()) return;
+  load_value(wheels[3], Number(match[1]));
+  load_value(wheels[4], Number(match[2]));
+  fields[2].selected = wheels[3].selected * 60 + wheels[4].selected;
+}, { immediate: true });
 onBeforeUnmount(() => cancelAnimationFrame(frame_id));
 defineExpose({ settle });
 </script>
 
 <template>
-  <div class="limit-picker" :class="{ 'is-append': append }" role="group" :aria-label="append ? t('追加轮数') : count.group">
+  <div class="limit-picker" :class="{ 'is-append': append || clock_mode }" role="group" :aria-label="clock_mode ? fields[2].label : append ? t('追加轮数') : count.group">
     <div v-for="field in shown" :key="field.key" class="limit-field">
       <div class="limit-field-heading">
         <label :for="`limit-trigger-${field.key}`">{{ field_label(field) }}</label>
-        <button v-if="!append" type="button" class="limit-unlimited" :aria-pressed="field.unlimited"
+        <button v-if="!append && field.key !== 'clock'" type="button" class="limit-unlimited" :aria-pressed="field.unlimited"
           :aria-label="t('不限{unit}', { unit: field.key === 'rounds' ? count.noun : t('时长') })" @click="set_unlimited(field, !field.unlimited)">
           <UIcon name="i-lucide-infinity" aria-hidden="true" /><span>{{ t("不限") }}</span>
         </button>
       </div>
       <UPopover :open="field.open" :content="{ align: field.key === 'rounds' ? 'start' : 'end', sideOffset: 6, collisionPadding: 12 }"
-        :ui="{ content: `limit-popover-content ${field.key === 'minutes' ? 'limit-duration-content' : ''}` }" @update:open="set_open(field, $event)">
-        <button :id="`limit-trigger-${field.key}`" type="button" class="limit-trigger" :disabled="field.unlimited"
+        :ui="{ content: `limit-popover-content ${field.key !== 'rounds' ? 'limit-duration-content' : ''}` }" @update:open="set_open(field, $event)">
+        <button :id="`limit-trigger-${field.key}`" type="button" class="limit-trigger" :disabled="field.unlimited || disabled"
           :aria-label="`${field.label}：${field.unlimited ? t('不限') : field_text(field)}`">
           <span v-if="field.unlimited">{{ t('不限{unit}', { unit: field.key === 'rounds' ? count.noun : t('时长') }) }}</span>
+          <span v-else-if="field.key === 'clock'" class="limit-trigger-value">{{ field_text(field) }}</span>
           <span v-else class="limit-trigger-value"><span v-for="part in field_text(field).match(/\d+ \S+/g)" :key="part">{{ part }}</span></span>
           <UIcon name="i-lucide-chevrons-up-down" />
         </button>
@@ -335,7 +357,7 @@ defineExpose({ settle });
                 :aria-valuemin="wheel.min" :aria-valuemax="wheel.max" :aria-valuenow="wheel.selected" :aria-valuetext="`${wheel.selected} ${wheel.unit}`">
                 <div class="limit-selection" aria-hidden="true"></div>
                 <div class="limit-wheel-rows" aria-hidden="true">
-                  <span v-for="row in rows(wheel)" :key="row.index" class="limit-wheel-row" :class="{ 'is-current': row.index === nearest(wheel), 'is-moving': row.moving }" :style="row.style">{{ row.index }}</span>
+                  <span v-for="row in rows(wheel)" :key="row.index" class="limit-wheel-row" :class="{ 'is-current': row.index === nearest(wheel), 'is-moving': row.moving }" :style="row.style">{{ wheel.pad ? two_digits(row.index) : row.index }}</span>
                 </div>
               </div>
               <div class="limit-exact-value">

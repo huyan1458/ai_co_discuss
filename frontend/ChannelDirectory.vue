@@ -21,6 +21,7 @@ const child_listed_counts = module_ref(new Map());
 import { format_datetime, format_clock_time, display_timezone } from "./timezone.js";
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import ImportDialog from "./ImportDialog.vue";
+import { reference_name } from "./attachment-tokens.js";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import SitesPanel from "./SitesPanel.vue";
 import LoadingOrb from "./loading/LoadingOrb.vue";
@@ -699,6 +700,7 @@ function actions(room) {
     ...(unread || ["new", "failed", "quota"].includes(state) || waiting ? [{ label: t("标为已读"), icon: "i-lucide-check-check", onSelect: () => mark_read(bridge, current_room(room), true, waiting) }] : []),
     ...(!unread && state !== "new" && !waiting && room.latest_id ? [{ label: t("标为未读"), icon: "i-lucide-mail", onSelect: () => mark_unread(bridge, current_room(room)) }] : []),
     { label: t("重命名"), icon: "i-lucide-pencil", disabled: !can_rename(room), onSelect: () => start_rename(room) },
+    { label: t("复制房间信息"), icon: "i-lucide-copy", onSelect: () => copy_reference(room) },
     { label: t("分享"), icon: "i-lucide-share-2", children: [
       { label: t("分享房间"), icon: "i-lucide-share-2", onSelect: () => emit("manage", { room, action: "share_prepare" }) },
       { label: t("AI 制作分享卡"), icon: "i-lucide-sparkles", onSelect: () => bridge.request_steward("share-card", t("房间：{title}（ID {id}）", { title: room.title, id: room.id })) },
@@ -721,6 +723,12 @@ function actions(room) {
     { label: room.archived ? t("恢复房间") : t("存档房间"), icon: room.archived ? "i-lucide-archive-restore" : "i-lucide-archive", disabled: view.value.archive_pending.includes(room.id) || (!room.archived && room.pinned), onSelect: () => emit("manage", { room: current_room(room), action: room.archived ? "restore" : "archive" }) },
     { label: t("销毁房间"), icon: "i-lucide-flame", color: "error", disabled: view.value.directory_pending.includes(`rename:${room.id}`) || room.pinned, onSelect: () => emit("manage", { room: current_room(room), action: "delete" }) },
   ]];
+}
+
+/** Copy the same `[房间 标题 #编号]` token a sidebar drag drops, for touch screens where the list is folded away. */
+function copy_reference(room) {
+  bridge.copy_text(t("[房间 {title} #{id}]", { title: reference_name(room.title), id: room.id }))
+    .catch(() => bridge.notify("error", t("复制失败，请手动选中复制")));
 }
 
 function unread_descendants(room) {

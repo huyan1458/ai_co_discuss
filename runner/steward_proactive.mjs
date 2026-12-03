@@ -130,16 +130,20 @@ function zoned_fields(date, zone) {
   return { year: field('year'), month: field('month'), day: field('day'), hour: field('hour'), minute: field('minute') };
 }
 
-/** Instant of a wall-clock time in a zone, correcting once for the zone offset on that day. */
-function zoned_instant(year, month, day, hour, minute, zone) {
-  let guess = Date.UTC(year, month - 1, day, hour, minute);
-  for (let pass = 0; pass < 2; pass++) {
-    const seen = zoned_fields(new Date(guess), zone);
-    guess -= Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour, seen.minute) - Date.UTC(year, month - 1, day, hour, minute);
-  }
-  return new Date(guess);
-}
+const DAY_MS = 24 * 60 * 60_000;
+const wall_ms = ({ year, month, day, hour, minute }) => Date.UTC(year, month - 1, day, hour, minute);
 
+/** Resolve a wall time, using the earlier instant in a fold and moving forward by the gap when absent. */
+function zoned_instant(year, month, day, hour, minute, zone) {
+  const target = wall_ms({ year, month, day, hour, minute });
+  const wall_at = instant => wall_ms(zoned_fields(new Date(instant), zone));
+  const offsets = new Set([-DAY_MS, 0, DAY_MS].map(delta => wall_at(target + delta) - (target + delta)));
+  const candidates = [...offsets].map(offset => target - offset)
+    .map(instant => ({ instant, wall: wall_at(instant) }))
+    .filter(candidate => candidate.wall >= target)
+    .sort((left, right) => left.wall - right.wall || left.instant - right.instant);
+  return new Date(candidates[0].instant);
+}
 /** Locate one occurrence in the schedule's calendar time (its zone, else this computer's), including across a week boundary. */
 export function occurrence(schedule, now, direction) {
   const [hour, minute] = schedule.at.split(':').map(Number);
@@ -151,17 +155,88 @@ export function occurrence(schedule, now, direction) {
   }
 }
 
+const day_key = (date, zone) => {
+  const { year, month, day } = zoned_fields(date, zone);
+  return new Date(Date.UTC(year, month - 1, day)).toISOString().slice(0, 10);
+};
+
+function review_day(slot, duty) { return day_key(new Date(slot), duty.schedule.timezone); }
+
+function review_already_sent(previous, date, duty) {
+  return (previous.last_run_date || (previous.last_run && review_day(previous.last_run, duty))) === date;
+}
+
+function next_review(duty, now, previous) {
+  const next = occurrence(duty.schedule, now, 1);
+  return review_already_sent(previous, review_day(next, duty), duty) ? occurrence(duty.schedule, next, 1) : next;
+}
+
+function scheduled_runs(home) {
+  const path = join(home, 'steward-proactive.json');
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).scheduled || {} : {};
+}
+
+/** The delivery receipt is not a completed review; only the matching recorded report confirms completion. */
+export function scheduled_review_status(home, duty, reports = [], now = new Date()) {
+  const run = scheduled_runs(home)[EXPERIENCE_REVIEW_DUTY] || {};
+  const legacy = [run.last_run, run.skipped_at].filter(Boolean).sort().at(-1);
+  const latest = run.last_result || (legacy ? { scheduled_for: legacy, at: null,
+    status: legacy === run.last_run ? 'sent' : 'skipped', reason: legacy === run.last_run ? null : 'missed_window' } : null);
+  const report = latest?.status === 'sent' && latest.message_id && reports.find(row =>
+    row.source?.room_id === latest.room_id && row.source?.message_id === latest.message_id);
+  return { ...(duty ? { next_run: next_review(duty, now, run).toISOString() } : {}),
+    last_result: report ? { ...latest, status: 'recorded', at: report.created_at } : latest };
+}
+
 /** Show run status alongside stored duties without persisting derived fields in settings. */
 export function scheduled_duties(home, settings, now = new Date()) {
   if (!settings.duties.some(duty => duty.schedule)) return settings;
-  const path = join(home, 'steward-proactive.json');
-  const runs = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).scheduled || {} : {};
+  const runs = scheduled_runs(home);
   return { ...settings, duties: settings.duties.map(duty => duty.schedule ? { ...duty,
-    last_run: runs[duty.id]?.last_run, skipped_at: runs[duty.id]?.skipped_at, next_run: occurrence(duty.schedule, now, 1).toISOString() } : duty) };
+    last_run: runs[duty.id]?.last_run, skipped_at: runs[duty.id]?.skipped_at, next_run: (duty.id === EXPERIENCE_REVIEW_DUTY ? next_review(duty, now, runs[duty.id] || {}) : occurrence(duty.schedule, now, 1)).toISOString() } : duty) };
 }
 
-async function run_scheduled(path, state, config, duties, now, send, skip) {
+/** Only the daily review can catch up outside the ordinary grace window. Persist its stable date before sending. */
+async function run_review(path, state, duty, { config, now, send, log }) {
+  const due = occurrence(duty.schedule, now, -1);
+  const date = review_day(due, duty), changed_at = duty.schedule_changed_at || duty.created_at;
+  if (changed_at && date < review_day(changed_at, duty)) return;
+  state.scheduled ??= {};
+  const previous = state.scheduled[duty.id] || {};
+  if (review_already_sent(previous, date, duty)) return;
+  const pending = previous.pending && (previous.pending_date || review_day(previous.pending, duty)) === date;
+  const scheduled_for = pending ? previous.pending : due.toISOString();
+  // Keep the old ISO-based submission for an in-flight slot written before date-based deduplication.
+  const key = pending && !previous.pending_date ? scheduled_for : date;
+  const result = { scheduled_for, at: now.toISOString(), room_id: config.room };
+  const row = { ...previous, pending: scheduled_for, pending_date: pending ? previous.pending_date : date };
+  state.scheduled[duty.id] = row;
+  atomic_json(path, state);
+  try {
+    const receipt = await send(config, { duty, slot: scheduled_for, id: duty.id + '-' + key });
+    if (receipt.message?.id) {
+      Object.assign(row, { last_run: scheduled_for, last_run_date: date,
+        last_result: { ...result, status: 'sent', reason: null, message_id: receipt.message.id } });
+      delete row.pending;
+      delete row.pending_date;
+    } else {
+      row.last_result = { ...result, status: 'failed', reason: 'missing_receipt' };
+    }
+  } catch (error) {
+    row.last_result = { ...result, status: 'failed', reason: 'delivery_error',
+      ...(Number.isInteger(error?.status) ? { http_status: error.status } : {}) };
+    if (previous.last_result?.reason !== row.last_result.reason || previous.last_result?.scheduled_for !== scheduled_for)
+      log(`MOSS daily review delivery: ${error?.message ?? error}`);
+  }
+  atomic_json(path, state);
+}
+
+async function run_scheduled(path, state, duties, { config, now, send, skip, log }) {
   for (const duty of duties.filter(item => item.schedule)) {
+    if (duty.id === EXPERIENCE_REVIEW_DUTY) {
+      await run_review(path, state, duty, { config, now, send, log });
+      continue;
+    }
     const due = occurrence(duty.schedule, now, -1);
     if (due < new Date(duty.created_at)) continue;
     const slot = due.toISOString();
@@ -198,12 +273,12 @@ async function send_trigger(config, batch) {
 }
 
 /** Sample the local site once for all rooms. Persist before sending so a lost receipt never wakes MOSS twice. */
-export async function steward_proactive_tick(home, config, settings, { now = new Date(), rooms = read_rooms, send = send_trigger, skip = (room, occurrence) => api(room, '/steward-schedule-skip', occurrence), current = () => settings } = {}) {
+export async function steward_proactive_tick(home, config, settings, { now = new Date(), rooms = read_rooms, send = send_trigger, skip = (room, occurrence) => api(room, '/steward-schedule-skip', occurrence), log = console.error, current = () => settings } = {}) {
   const path = join(home, 'steward-proactive.json');
   const saved = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
   const state = saved?.room === config?.room && saved ? saved : { room: config?.room, events: {}, scheduled: saved?.scheduled || {} };
   const snapshot = JSON.stringify(saved);
-  if (config) await run_scheduled(path, state, config, current().duties, now, send, skip);
+  if (config) await run_scheduled(path, state, current().duties, { config, now, send, skip, log });
   const eligible = value => value.enabled && value.duties.some(item => !item.schedule);
   if (!config || !eligible(settings)) {
     if (!saved) return;

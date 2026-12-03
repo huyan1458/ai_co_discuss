@@ -4715,7 +4715,7 @@ test('daily experience review shares the MOSS duty and validates cross-room sour
   assert.equal((await steward_command(f.home, 'steward', {}, f.options)).configured, false);
   assert.deepEqual((await steward_command(f.home, 'steward-duty', { action: 'list' })).duties, []);
   assert.deepEqual((await moss_experience(f.home, access, { action: 'data' })).review,
-    { configured: false, enabled: false, at: '08:00' });
+    { configured: false, enabled: false, at: '08:00', last_result: null });
   const { config_path } = await launch_discussion(f.home, { ...f.input,
     room: { title: 'Review source', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } }, f.options);
   const config = load_config(config_path);

@@ -57,7 +57,7 @@ import { site_fetch } from './entry_client.mjs';
 import { channel_locale, t, with_channel_locale } from './i18n.mjs';
 import { EXPERIENCE_REVIEW_DUTY, edit_steward_memory, move_steward_memory, post_steward_request, require_steward_skill, require_steward_software, steward_access, steward_defaults, steward_private_defaults, steward_private_patch, steward_profile, steward_room_permissions, steward_settings_patch, steward_site, steward_software, steward_status, sync_steward_platform_skills } from './steward.mjs';
 import { duty_schedule_options } from './steward.mjs';
-import { occurrence, proactive_settings, revise_proactive_list, steward_proactive_tick } from './steward_proactive.mjs';
+import { proactive_settings, revise_proactive_list, scheduled_review_status, steward_proactive_tick } from './steward_proactive.mjs';
 import { HOST_MODEL_FIELDS, host_configure_items, host_room_limit, without_host_item } from './host_permissions.mjs';
 import { guest_protection, guest_state_of, guest_withheld, HOST_ACTION_ITEMS, HOST_ITEMS, HOST_LEGACY_ITEMS, host_allowed, host_permission_fields, host_permissions, host_refusal, normalize_host_permissions } from './host_permissions.mjs';
 
@@ -1576,10 +1576,12 @@ const internal_admission = Symbol();
 
 /** Read schedule state from the same duty list MOSS manages. */
 function experience_review_status(home) {
-  const steward = launch_settings(home).steward;
+  const settings = launch_settings(home);
+  const steward = settings.steward;
   const duty = steward?.proactive?.duties?.find(item => item.id === EXPERIENCE_REVIEW_DUTY);
   return { configured: Boolean(steward?.adapter), enabled: Boolean(steward?.adapter && duty), at: duty?.schedule.at || '08:00',
-    ...(duty ? { timezone: duty.schedule.timezone || null, next_run: occurrence(duty.schedule, new Date(), 1).toISOString() } : {}) };
+    ...(duty ? { timezone: duty.schedule.timezone || null } : {}),
+    ...scheduled_review_status(home, duty, settings.host_experience?.reviews) };
 }
 
 /** Change the account's daily inspection duty. No separate switch is stored. */
@@ -1600,7 +1602,9 @@ export async function experience_review(home, input) {
       const text = t('执行主持人经验每日排查。先读 dispatch-analysis 技能的“每日排查”一节。');
       const [entry] = revise_proactive_list({ duties: [] }, 'duties', 'add', { text,
         schedule: { at: input.at ?? old?.schedule.at ?? '08:00', timezone: input.timezone || (input.at ? undefined : old?.schedule.timezone) } });
-      duties = [...duties, { ...entry, id: EXPERIENCE_REVIEW_DUTY, created_at: old?.created_at ?? entry.created_at }];
+      const same_time = old?.schedule.at === entry.schedule.at && old?.schedule.timezone === entry.schedule.timezone;
+      duties = [...duties, { ...entry, id: EXPERIENCE_REVIEW_DUTY, created_at: old?.created_at ?? entry.created_at,
+        schedule_changed_at: same_time ? old.schedule_changed_at ?? old.created_at : entry.created_at }];
     }
     save_launch_settings(home, {}, { proactive: { ...previous, duties } });
     return account_experiences(home, { action: 'list' });
@@ -6236,13 +6240,21 @@ async function steward_mute_text(home, settings, message_id) {
 }
 
 /** Poll only the registered MOSS room, without opening a room or mixing in another site's data. */
-export async function poll_steward_proactive(home) {
-  const current = () => proactive_settings(launch_settings(home).steward?.proactive);
-  const settings = launch_settings(home).steward;
-  const proactive = current();
-  const registration = proactive.duties.some(item => item.schedule || proactive.enabled) ? await registered_steward(home, settings?.room_id) : null;
-  await deliver_experience_admission(home);
-  await steward_proactive_tick(home, registration?.config, proactive, { current });
+export async function poll_steward_proactive(home, { admit = deliver_experience_admission, tick = steward_proactive_tick, log = console.error } = {}) {
+  try {
+    await admit(home);
+  } catch (error) {
+    log(`MOSS experience admission: ${error.message}`);
+  }
+  try {
+    const current = () => proactive_settings(launch_settings(home).steward?.proactive);
+    const settings = launch_settings(home).steward;
+    const proactive = current();
+    const registration = proactive.duties.some(item => item.schedule || proactive.enabled) ? await registered_steward(home, settings?.room_id) : null;
+    await tick(home, registration?.config, proactive, { current, log });
+  } catch (error) {
+    log(`MOSS scheduled duties: ${error.message}`);
+  }
 }
 
 /** Check both platform identity and the selected adapter using generic profile metadata. */

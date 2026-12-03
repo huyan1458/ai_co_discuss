@@ -122,7 +122,7 @@ You can open any media mode without setting up a service first. Only “API imag
 
 ### 6. Contact another room’s host
 
-Give your host the target room’s title, ID or link and describe the work. On a computer, drag a room from the left sidebar onto the messages or the message box to insert `[room Title #ID]` at the cursor, so the host can find it by its ID. Like an attachment placeholder, it is highlighted in the message box and one Backspace removes all of it; a member dragged from the right sidebar onto the messages or the message box inserts `[member Name]`, which behaves the same way.
+Give your host the target room’s title, ID or link and describe the work. On a computer, drag a room from the left sidebar onto the messages or the message box to insert `[room Title #ID]` at the cursor, so the host can find it by its ID; on a phone or tablet, long-press the room in the room list or tap its “⋯” and choose “Copy room reference” to copy the same text, then paste it. Like an attachment placeholder, it is highlighted in the message box and one Backspace removes all of it; a member dragged from the right sidebar onto the messages or the message box inserts `[member Name]`, which behaves the same way.
 
 When a parent room delegates work to a child room, the child host’s final answer automatically updates the sending card and notifies the parent host. Failures and cancellations are recorded too. If the work ends without a result, the system asks once and marks the task as unreported if no result arrives. For other cross-room assignments, the receiving host uses the reply command in its task. A notification needs no reply.
 

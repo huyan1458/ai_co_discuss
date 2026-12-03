@@ -641,7 +641,7 @@ export class DiscussionService {
   check_steward_proactive() {
     if (this.closed || this.steward_poll || Date.now() < (this.steward_poll_at || 0)) return this.steward_poll;
     this.steward_poll_at = Date.now() + STEWARD_PROACTIVE_POLL_MS;
-    this.steward_poll = import('./discussion_launch.mjs').then(({ poll_steward_proactive }) => poll_steward_proactive(this.home))
+    this.steward_poll = import('./discussion_launch.mjs').then(({ poll_steward_proactive }) => poll_steward_proactive(this.home, { log: message => this.log(message) }))
       .catch(error => this.log(`MOSS: ${error.message}`)).finally(() => { this.steward_poll = null; });
     return this.steward_poll;
   }
