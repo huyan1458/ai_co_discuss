@@ -109,3 +109,5 @@ Manage the Steward, Direct messages, and group windows separately. Open the wind
 - On the online site or a paired phone or tablet, requests still run on the paired computer. Its local service must be running.
 - The “MOSS” section in “Analytics” shows task and project rooms created, work sent to existing rooms, rework, missing reports, work brought back to the main conversation, and run counts and durations. It also shows how often notification channels sent a queued-message acknowledgment.
 - For terminal use, see [Command Line](cli.md#platform-steward).
+
+Daily review in Experience appears in the MOSS duty list and can be removed there. The brief goes through the duty’s delivery channel. For an unread review, select “View report” or “Open in MOSS” in “Experience”. The “Results of this review” section under the scheduled report updates as you handle suggestions. From the CLI, run `codiscuss launch experience review on|off [--at HH:MM]`.

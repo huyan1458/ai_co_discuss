@@ -53,14 +53,15 @@ const actions = computed(() => [
     <div v-if="collapsed" class="channel-visual-collapsed">
       <UIcon name="i-lucide-chart-spline" class="channel-visual-collapsed-icon" />
       <span class="channel-visual-name">{{ t('交互式可视化') }}</span>
-      <UButton color="neutral" variant="ghost" size="xs" icon="i-lucide-code-xml" :aria-label="t('源码')" :title="t('源码')" @click="toggle_source" />
-      <UButton color="neutral" variant="soft" size="xs" icon="i-lucide-chevrons-up-down" :label="t('展开')" class="channel-inline-html-toggle"
+      <UButton class="channel-visual-collapsed-action" color="neutral" variant="ghost" size="xs" icon="i-lucide-code-xml" :aria-label="t('源码')" :title="t('源码')" @click="toggle_source" />
+      <UButton color="neutral" variant="soft" size="xs" icon="i-lucide-chevrons-up-down" :label="t('展开')" class="channel-inline-html-toggle channel-visual-collapsed-action"
         :aria-expanded="false" @click="set_collapsed(false)" />
     </div>
     <div v-else :id="`channel-visual-${visual.id}`" class="channel-visual-content">
       <pre v-if="showing_source"><code v-text="visual.source"></code></pre>
       <InlineHtmlFrame v-else :visual="visual" />
-      <div class="channel-visual-tools" role="toolbar" :aria-label="t('交互式可视化')">
+    </div>
+    <div class="channel-visual-tools" role="toolbar" :aria-label="t('交互式可视化')">
         <span class="channel-visual-tools-label" aria-hidden="true"><UIcon name="i-lucide-chart-spline" />{{ t('交互式可视化') }}</span>
         <UButton v-for="action in actions" :key="action.icon" class="channel-visual-tool" color="neutral" variant="ghost" size="xs" :icon="action.icon"
           :aria-label="action.label" :title="action.label" @click="action.onSelect" />
@@ -68,9 +69,9 @@ const actions = computed(() => [
           <UButton class="channel-visual-more" color="neutral" variant="ghost" size="xs" icon="i-lucide-ellipsis" :aria-label="t('更多操作')" />
         </UDropdownMenu>
         <span class="channel-visual-tools-divider" aria-hidden="true"></span>
-        <UButton class="channel-inline-html-toggle" color="neutral" variant="ghost" size="xs" icon="i-lucide-chevrons-down-up"
-          :aria-label="t('收起')" :title="t('收起')" :aria-expanded="true" :aria-controls="`channel-visual-${visual.id}`" @click="set_collapsed(true)" />
-      </div>
+        <UButton class="channel-inline-html-toggle" color="neutral" variant="ghost" size="xs" :icon="collapsed ? 'i-lucide-chevrons-up-down' : 'i-lucide-chevrons-down-up'"
+          :aria-label="collapsed ? t('展开') : t('收起')" :title="collapsed ? t('展开') : t('收起')" :aria-expanded="!collapsed"
+          :aria-controls="collapsed ? undefined : `channel-visual-${visual.id}`" @click="set_collapsed(!collapsed)" />
     </div>
   </div>
 </template>

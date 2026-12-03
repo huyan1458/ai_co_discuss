@@ -6,7 +6,7 @@ import { LEVELS, LEVEL_SHORT, awaiting_member, copy_seat_link, external_ai, exte
  * entry to the same actions, so nothing here hides behind a menu.
  */
 import { computed, inject, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
-import { cache_scope, create_latest_guard } from "./latest-guard.js";
+import { cache_scope } from "./latest-guard.js";
 import { find_room_storage, format_storage_bytes, normalize_storage_snapshot, storage_ratio, storage_tone } from "./storage-format.js";
 import ApiRequestsField from "./ApiRequestsField.vue";
 import AttachmentCleaner from "./AttachmentCleaner.vue";
@@ -523,6 +523,26 @@ const scheduler = computed(() => {
   return [provider, saved.value.scheduler.model].filter(Boolean).join(" · ");
 });
 const HOST_LABEL = t("设为主持人");
+// The member whose 移除 waits for confirmation.
+const removing_member = ref(null);
+/** Titles of the 移除 confirmation: an external member's seat is removed, or its access revoked. */
+function removal_title(member) {
+  if (!member) return "";
+  const name = bridge.display_name(member.name);
+  if (!external_of(member)) return t("移除 {name}？", { name });
+  return external_of(member).pending ? t("移除 {name} 的席位？", { name }) : t("撤销 {name} 的授权？", { name });
+}
+function removal_description(member) {
+  if (!member || !external_of(member)) return t("该成员将移出房间名单。");
+  return external_of(member).pending ? t("邀请链接将失效，席位移出房间名单。") : t("对方之后的请求都会被拒绝。");
+}
+function confirm_member_removal() {
+  const member = removing_member.value;
+  removing_member.value = null;
+  if (!member) return;
+  if (external_of(member)) revoke_member(bridge, act, member);
+  else act("change_member", { member_id: member.id, name: member.name, action: "remove" });
+}
 /**
  * Every action of a member as a button; 设为主持人 sits apart at the card's top right. A discussion arranges its members
  * from the progress board, so there only the taking-part actions (instructions, credentials, description) apply.
@@ -530,7 +550,8 @@ const HOST_LABEL = t("设为主持人");
 function actions(member) {
   const [taking_part, place = [], removal = []] = member_actions(live(member), { view: view.value, act, describe: (name) => { describing.value = name; },
     external: open_external,
-    revoke: (target) => revoke_member(bridge, act, target),
+    revoke: (target) => { removing_member.value = target; },
+    confirm_remove: (target) => { removing_member.value = target; },
     copy_link: async (target) => { if (await copy_seat_link(bridge, view.value.room.id, target.id)) bridge.notify("info", t("已复制邀请链接")); } });
   if (!view.value.share && !room.value.archived && !moss.value && !external_of(live(member)) && bridge.platform_of(member.name)) {
     const title = guest_state.value?.phase === "active" ? t("外部用户在场期间不能复制成员。")
@@ -604,45 +625,8 @@ function prompt_tools(member) {
     ...(member.role === "host" && (view.value.launch.available || view.value.launch.remote)
       ? [{ label: t("主持人提示词"), icon: "i-lucide-crown", title: t("所有房间的主持人都会收到"), onSelect: edit_host_prompt }] : [])];
 }
-// The owner's prompt for whoever hosts a room, the same text as in the settings; read when its editor opens.
-const host_prompt_open = ref(false), host_prompt_draft = ref(""), host_prompt_saved = ref(""), host_prompt_saving = ref(false);
-const host_prompt_guard = create_latest_guard();
-const host_prompt_known = ref(false), host_prompt_touched = ref(false);
-watch(scope, () => {
-  host_prompt_guard.invalidate();
-  host_prompt_open.value = host_prompt_saving.value = host_prompt_known.value = false;
-  host_prompt_saved.value = "";
-}, { flush: "sync" });
-async function edit_host_prompt() {
-  if (host_prompt_saving.value) return;
-  const token = host_prompt_guard.next();
-  host_prompt_touched.value = false;
-  host_prompt_draft.value = host_prompt_saved.value;
-  host_prompt_open.value = true;
-  try {
-    const { host } = await bridge.read_system_prompts();
-    if (!host_prompt_guard.is_current(token)) return;
-    host_prompt_saved.value = host || "";
-    host_prompt_known.value = true;
-    if (host_prompt_open.value && !host_prompt_touched.value) host_prompt_draft.value = host_prompt_saved.value;
-  } catch (error) {
-    if (host_prompt_guard.is_current(token) && host_prompt_open.value && !host_prompt_known.value) bridge.notify("error", error.message);
-  }
-}
-async function save_host_prompt() {
-  const token = host_prompt_guard.next(), host = host_prompt_draft.value.trim();
-  host_prompt_open.value = false;
-  host_prompt_saving.value = true;
-  try {
-    const result = await bridge.save_system_prompts({ host });
-    if (host_prompt_guard.is_current(token)) {
-      host_prompt_saved.value = result.host || "";
-      host_prompt_known.value = true;
-    }
-  } catch (error) { if (host_prompt_guard.is_current(token)) bridge.notify("error", error.message); }
-  finally { if (host_prompt_guard.is_current(token)) host_prompt_saving.value = false; }
-}
-onBeforeUnmount(() => { directory_epoch++; host_prompt_guard.invalidate(); });
+function edit_host_prompt() { document.dispatchEvent(new CustomEvent("discuss:experience")); }
+onBeforeUnmount(() => { directory_epoch++; });
 /** Closes at once; the bridge shows the new text until the local service confirms, and a refusal is told and undone. */
 async function save_prompt() {
   const name = prompting.value, system_prompt = prompt_draft.value.trim();
@@ -977,6 +961,9 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
             @update:enabled="set_room_media({ video_generation: $event })" /></dd></div>
         <div v-if="saved?.registered"><dt class="sr-only">{{ t("生成模型") }}</dt><dd class="col-span-full">
           <ImageService model-service :enabled="Boolean(room_media.model_generation)" :disabled="!view.access?.can_manage || room.archived"
+            :specialist="room_media.model_specialist"
+            :specialist-options="(room.members || []).filter(item => item.status === 'active').map(item => ({ value: item.name, label: item.label || bridge.display_name(item.name) }))"
+            @update:specialist="set_room_media({ model_specialist: $event })"
             @update:enabled="set_room_media({ model_generation: $event })" /></dd></div>
         <div><dt>{{ t("工作流") }}</dt><dd class="overview-workflow">
           <WorkflowControl v-if="workflow" :workflow="workflow" />
@@ -1077,15 +1064,15 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
       </template>
     </UModal>
     <MossClearDialog v-if="moss" v-model:open="clear_confirm" />
+    <ConfirmDialog :open="Boolean(removing_member)" :title="removal_title(removing_member)" :description="removal_description(removing_member)"
+      :confirm-label="t('移除')" danger @update:open="(open) => { if (!open) removing_member = null; }"
+      @confirm="confirm_member_removal" />
     <ConfirmDialog :open="Boolean(history_target)" :title="t('删除 MOSS 旧对话')" :description="t('这会永久删除该对话的历史记录，不能撤销。')" :confirm-label="t('删除')" danger
       @update:open="!$event && (history_target = null)" @confirm="moss_rows.delete_history(history_target.room_id); history_target = null" />
     <MossSoftwareDialog v-if="moss" v-model:open="software_dialog" />
     <RoomTemplateDialog v-if="can_save_template" v-model:open="template_saving" source="room" :directory="saved?.project_directory || ''" />
     <ExternalMemberDialog v-model:open="external_open" :member="external_member" :reinvite="external_reinvite" />
-    <MemberTextDialog v-model:open="host_prompt_open" :draft="host_prompt_draft" @update:draft="host_prompt_draft = $event; host_prompt_touched = true" :title="t('主持人提示词')"
-      :description="t('所有房间的主持人都会收到，和“设置 → 系统提示词 → 主持人”是同一份；写你派活、选人的偏好，比如哪家额度多、谁擅长什么。')"
-      :label="t('主持人提示词')" :max="MAX_EXPERT_PROMPT" :rows="8" :note="host_prompt_draft.trim() ? t('Ctrl + Enter 保存') : t('留空表示不使用')"
-      :changed="host_prompt_draft.trim() !== host_prompt_saved" :saving="host_prompt_saving" @save="save_host_prompt" />
+
     <MemberTextDialog :open="Boolean(prompting)" v-model:draft="prompt_draft" :title="t('{value1} 的专属提示词', { value1: bridge.display_name(prompting || ' ') })"
       :description="in_workflow(prompting) ? t('来自工作流「{value1}」，每次执行时按工作流里的这张卡片发送；请在“工作流”一行点“编辑”修改，修改会作用于所有启用它的房间。', { value1: workflow?.label || '' }) : t('只发给这位专家，补充它的做法与偏好；不改变权限和技能规则。')"
       :label="t('{value1} 的专属提示词', { value1: bridge.display_name(prompting || ' ') })" :placeholder="t('例如：回答先给结论，控制在三段以内。')" :max="MAX_EXPERT_PROMPT" :rows="8"

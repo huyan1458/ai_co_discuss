@@ -142,7 +142,7 @@ export function access_label(level) { return level === 'own' ? '自行决定' : 
  * Subcommands an automatic task may run; service, run, api, setup and the rest of launch stay unapproved.
  * `launch workflow-adopt`, `launch workflow-join`, `launch workflow-leave` and `launch host-control` check themselves that the caller is the room's host (adopt and host-control also need the owner's grant).
  */
-export const TASK_SUBCOMMANDS = ['room', 'message', 'turn', 'state', 'goal', 'mode', 'review', 'sequence', 'question', 'execution', 'health', 'schema', 'launch workflow-adopt', 'launch workflow-promote', 'launch workflow-join', 'launch workflow-leave', 'launch host-control', 'attachment', 'launch image', 'site', 'share-card'];
+export const TASK_SUBCOMMANDS = ['room', 'message', 'turn', 'state', 'goal', 'mode', 'review', 'sequence', 'question', 'execution', 'health', 'schema', 'launch workflow-adopt', 'launch workflow-promote', 'launch workflow-join', 'launch workflow-leave', 'launch host-control', 'launch experience-propose', 'attachment', 'launch image', 'site', 'share-card'];
 
 /**
  * The limit on a quick answer given inline with --body: a run allowed only codiscuss commands refuses a command line
@@ -263,7 +263,7 @@ export function free_task_text({ name, discussion, discussion_request, profile, 
   extra_directories = [], attachments = [], requests = [], workflow = false, knowledge = false, localize = t }) {
   const files = attachments_text(attachments, cli);
   const scope = discussion ? `讨论进行中，用户直接向你提问（${messages}）：只回答这个提问，不改变讨论安排和进度。` : '';
-  const commands = runs_read_commands(profile) ? localize(t('可以在软件沙箱内运行只读命令。')) : runs_commands(profile, extra_directories) ? '' : `命令只用 subcommands 列出的 ${cli} 子命令。`;
+  const commands = runs_read_commands(profile) ? localize(t('可以在软件沙箱内运行只读命令。')) : runs_commands(profile, extra_directories) ? 'subcommands 只是房间命令的参考，不限制你运行其他命令。' : `命令只用 subcommands 列出的 ${cli} 子命令。`;
   const extras = extra_directories.length ? 'extra_directories 是本房间的其他项目目录，access 为 read 的只读、不修改。' : '';
   // The expert's own knowledge: read its index, write what it verified; it may write there whatever its project access.
   const knowing = knowledge ? 'knowledge_directory 里每个文件夹是一条你自己的技能：先读各条 SKILL.md 开头的描述，用到哪条再读哪条的 references；查证过的新知识写进对应技能的 references；可以新建一条技能，新建时写好 SKILL.md（头信息有 name、description）；写之前先读当前内容（别的房间可能刚写过）。' : '';

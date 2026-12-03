@@ -23,6 +23,7 @@ import ConfirmDialog from "./ConfirmDialog.vue";
 import MemberDescriptionDialog from "./MemberDescriptionDialog.vue";
 import MemberNameEdit from "./MemberNameEdit.vue";
 import SpeedBadge from "./SpeedBadge.vue";
+import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import { busy, member_actions, member_efforts, member_model_settings, pick_member_model, project_files, save_member_model } from "./member-actions.js";
 import { member_quota, member_usage, quota_state } from "./quota.js";
 import ContextMeter from "./ContextMeter.vue";
@@ -123,6 +124,26 @@ const member_named = (name) => (free.value.members || []).find((member) => membe
 const away_names = computed(() => (free.value.members || []).filter((member) => member.status === "away").map((member) => member.name));
 const selection = ref(null);
 const confirming_removal = ref(false);
+// The member whose 移除 from its menu waits for confirmation.
+const removing_member = ref(null);
+/** Titles of the 移除 confirmation: an external member's seat is removed, or its access revoked. */
+function removal_title(member) {
+  if (!member) return "";
+  const name = bridge.display_name(member.name);
+  if (!external_of(member)) return t("移除 {name}？", { name });
+  return external_of(member).pending ? t("移除 {name} 的席位？", { name }) : t("撤销 {name} 的授权？", { name });
+}
+function removal_description(member) {
+  if (!member || !external_of(member)) return t("该成员将移出房间名单。");
+  return external_of(member).pending ? t("邀请链接将失效，席位移出房间名单。") : t("对方之后的请求都会被拒绝。");
+}
+function confirm_member_removal() {
+  const member = removing_member.value;
+  removing_member.value = null;
+  if (!member) return;
+  if (external_of(member)) revoke_member(bridge, act, member);
+  else act("change_member", { member_id: member.id, name: member.name, action: "remove" });
+}
 const presence_pending = ref(null);
 const selected_members = computed(() => (free.value.members || []).filter(member =>
   selection.value?.has(member.name) && !selection_blocked(member)));
@@ -410,31 +431,53 @@ function model_menu(member) {
       value => save(pick_member_model(member.name, draft, value, view.value.launch, bridge))),
     choice_submenu(t("思考强度"), "i-lucide-brain", effort_reason, efforts, draft?.effort || "",
       effort => save({ ...draft, effort })),
+    ...speed_menu(draft, state, reason || unavailable, save),
   ];
+}
+
+/**
+ * 速度 below 思考强度 (#23634), only for software whose profile declares speed tiers, so other members get no greyed row;
+ * its tiers are the ones the room page's switch offers.
+ */
+function speed_menu(draft, state, reason, save) {
+  if (!adapter_profile(draft?.adapter)?.service_tiers?.length) return [];
+  const items = state?.service_tier_items || [];
+  return [choice_submenu(t("速度"), "i-lucide-gauge", reason || (!items.length && t("尚未读取此软件的模型列表")), items,
+    draft.service_tier || "__default__", value => save({ ...draft, service_tier: value === "__default__" ? "" : value }))];
 }
 
 /** Build a project-access-style submenu with a single checked choice. */
 function choice_submenu(label, icon, reason, items, current, select) {
   return { label, icon, disabled: Boolean(reason), description: reason || undefined,
     children: items.map(item => ({ type: "checkbox", label: item.label, checked: item.value === current,
-      disabled: item.disabled, onSelect: () => { if (item.value !== current) select(item.value); } })) };
+      disabled: item.disabled, description: item.hint, onSelect: () => { if (item.value !== current) select(item.value); } })) };
 }
 
 /**
  * The row's menu ("…", right-click, and a tap on the row on a touch screen), led by locating the latest speech: a click
  * on the row no longer does it (user 2026-11-25, #10558). A touch screen has no hover card, so the menu also carries
  * what only the card showed: the description, read-only on top (user 2026-11-25, #11353). The member's own prompt is
- * set in 成员与设置 with its model and access (user 2026-11-26, #13067).
+ * set in 成员与设置 with its model and access (user 2026-11-26, #13067). Groups (#23063): looking, this member's
+ * settings, its place in the room (停止 first, so the rest stay put when it is idle), joining from another window
+ * (folded into 手动接入 › for a local member; an external member keeps its entries flat), and removal alone at the bottom.
  */
 function member_menu(member) {
   const locate = { label: t("定位最新发言"), icon: "i-lucide-locate-fixed", onSelect: () => locate_member(member.name) };
   const select = { label: t("多选"), icon: "i-lucide-list-checks", onSelect: start_selection };
   const description = !can_hover && room.value.descriptions?.[member.name];
-  return [...(description ? [[{ type: "label", label: description, class: "pb-menu-description" }]] : []), [locate, ...(can_select.value ? [select] : []), ...access_menu(member), ...model_menu(member)],
-    ...member_actions(member, { view: view.value, act, describe,
+  const actions = member_actions(member, { view: view.value, act, describe,
     external: (target) => { external_member.value = target; external_reinvite.value = false; external_open.value = true; },
-    revoke: (target) => revoke_member(bridge, act, target),
-    copy_link: async (target) => { if (await copy_seat_link(bridge, room.value.id, target.id)) bridge.notify("info", t("已复制邀请链接")); } })];
+    revoke: (target) => { removing_member.value = target; },
+    confirm_remove: (target) => { removing_member.value = target; },
+    copy_link: async (target) => { if (await copy_seat_link(bridge, room.value.id, target.id)) bridge.notify("info", t("已复制邀请链接")); } }).flat();
+  const rail = (group) => actions.filter((item) => item.rail === group);
+  const join = rail("join");
+  return [...(description ? [[{ type: "label", label: description, class: "pb-menu-description" }]] : []),
+    [locate, ...(can_select.value ? [select] : [])],
+    [...model_menu(member), ...access_menu(member), ...rail("settings")],
+    rail("place"),
+    external_of(member) || !join.length ? join : [{ label: t("手动接入"), icon: "i-lucide-plug", children: join }],
+    rail("removal")].filter((group) => group.length);
 }
 
 const inviting = ref(false);
@@ -688,6 +731,9 @@ watch(() => room.value.id, () => { starting.value = false; });
       <UButton v-else-if="!room.archived" icon="i-lucide-plus" :label="t('邀请 AI 加入')" size="sm" color="neutral" variant="outline" class="pb-action pb-action-block pb-action-add" @click="invite_workflow_id = ''; inviting = true" />
       <ConfirmDialog v-model:open="confirming_removal" :title="t('移除所选成员？')" :description="t('所选成员将移出房间名单。')" :items="selected_members.map(member => bridge.display_name(member.name))"
         :confirm-label="t('移除')" danger @confirm="change_selected_presence('remove')" />
+      <ConfirmDialog :open="Boolean(removing_member)" :title="removal_title(removing_member)" :description="removal_description(removing_member)"
+        :confirm-label="t('移除')" danger @update:open="(open) => { if (!open) removing_member = null; }"
+        @confirm="confirm_member_removal" />
     </section>
     <section v-if="!room.archived && !discussion && !goal" class="pb-actions pb-start-actions" :aria-label="t('操作')">
       <div class="pb-start-pair">
@@ -736,7 +782,7 @@ watch(() => room.value.id, () => { starting.value = false; });
 .pb-member-check { display: grid; place-items: center; align-self: center; width: 18px; height: 24px; }
 .pb-member-check input { width: 14px; height: 14px; accent-color: var(--channel-accent, var(--ui-primary)); }
 .pb-member-check input:disabled { opacity: .45; pointer-events: none; }
-.pb-presence-bar { display: flex; align-items: center; justify-content: space-between; gap: 4px; min-height: 32px; margin-top: 8px; font-size: 12px; }
+.pb-presence-bar { display: flex; align-items: center; justify-content: flex-start; gap: 6px; min-height: 32px; margin-top: 8px; font-size: 12px; }
 .pb-member.is-away { opacity: .6; }
 .pb-member.is-locatable { cursor: pointer; }
 /* The speaking order bleeds 8px past the section on each side (SpeakingOrder.vue); this list does the same so rows line up. */

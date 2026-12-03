@@ -28,6 +28,10 @@ MEMORY.local.md
 !.agents/skills/discuss-goal/
 !.agents/skills/discuss-session/
 !.agents/skills/workflow-creator/
+!.agents/skills/prompt-design/
+!.agents/skills/model-generation/
+!.agents/skills/video-generation/
+!.agents/skills/screen-acceptance/
 .agents/steward-skills/*
 !.agents/steward-skills/codiscuss-draft-cleanup/
 !.agents/steward-skills/share-card/

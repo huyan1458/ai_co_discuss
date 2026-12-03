@@ -29,7 +29,7 @@ npm install --global ai_co_discuss@latest
 codiscuss setup
 ```
 
-Confirm the detected tools and install the discussion skills. Under **Install settings**, interactive setup also lets you select optional bundled skills (such as `forum-browsing`), bundled workflows, and on Windows **Create CoDiscuss shortcut** (for non-interactive runs, pass `--optional-skills` or `--workflows`). By default, setup opens `http://127.0.0.1:8765`. If only the terminal output appears, open the local address it prints. If setup reports **Configuration needs attention**, follow the instructions for the affected item and rerun `codiscuss setup`.
+Confirm the detected tools and install the built-in skills, including `model-generation` for 3D models and `video-generation` for videos. Under **Install settings**, interactive setup also lets you select optional bundled skills (such as `forum-browsing`), bundled workflows, and on Windows **Create CoDiscuss shortcut** (for non-interactive runs, pass `--optional-skills` or `--workflows`). By default, setup opens `http://127.0.0.1:8765`. If only the terminal output appears, open the local address it prints. If setup reports **Configuration needs attention**, follow the instructions for the affected item and rerun `codiscuss setup`.
 
 Later, use `codiscuss local open` to open the site, `codiscuss local status` to check it, and `codiscuss local stop` to stop the site and its managed services.
 

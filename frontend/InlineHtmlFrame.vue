@@ -13,7 +13,7 @@ let last_result_notice = 0;
 const panel = ref(null), frame = ref(null);
 const visible = ref(false);
 const hovered = ref(false);
-// Chromium can deliver the next pointer event in the parent without a leave in the opaque frame.
+// The opaque frame may not get a leave when the pointer moves directly into the parent.
 watch(hovered, (inside, previous, on_cleanup) => {
   if (!inside) return;
   const clear = () => { hovered.value = false; };

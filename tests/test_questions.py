@@ -296,6 +296,103 @@ class QuestionTests(base.HostRoomTests):
                 self.assertEqual(messages[-1]["interjection_parent_id"], original if shared else None)
                 self.request(f"{self.path}/stop", {}, self.owner)
 
+    def test_experience_intent_is_started_by_the_owner_only_and_wakes_the_host_without_the_rule(self):
+        """Agreeing to a host's intent wakes the host once in the background; members cannot, and no rule text is shared."""
+        self.say("以后截图验收都找 Antigravity")
+        run = self.reserve_for("Claude")[1]["id"]
+        self.assertEqual(self.answer(run)[0], 201)
+        route = f"{self.path}/experience-intents"
+        intent = {"intent_id": uuid.uuid4().hex, "execution_id": run}
+        denied = self.request(route, intent, self.tokens["Codex"])
+        self.assertEqual(denied[0], 403, denied)
+        self.assertEqual(self.request(route, {**intent, "execution_id": 999999}, self.owner)[0], 400)
+        self.assertEqual(self.request(route, intent, self.owner)[0], 200)
+        self.assertTrue(self.request(route, intent, self.owner)[1].get("duplicate"))
+        messages = self.request(self.path + "/messages?limit=10", token=self.owner)[1]["messages"]
+        notice = messages[-1]
+        self.assertIn(intent["intent_id"], notice["text"])
+        self.assertNotIn("截图验收", notice["text"])
+        host = next(member for member in self.request(self.path, token=self.owner)[1]["free"]["members"] if member["name"] == "Claude")
+        self.assertEqual(host["pending"], 1)
+
+    def test_experience_dispatch_rejects_wrong_project_and_preserves_the_cited_text(self):
+        """Check the dispatch endpoint against this account's registered project and rules."""
+        from pathlib import Path
+        import json
+
+        home = Path(self.directory.name)
+        self.server.service_home = home
+        project = str(home / "project")
+        config = home / "room.json"
+        config.write_text(json.dumps({"room": self.room["id"], "token": self.owner, "cwd": project}))
+        extra = home / "second.json"
+        extra.write_bytes(config.read_bytes())
+        (home / "rooms.json").write_text(json.dumps({"configs": [str(config), str(extra)]}))
+        rules = [{"id": "rule", "enabled": True, "scope": str(home / "other"), "text": "Review"}]
+        settings = home / "launch-settings.json"
+        settings.write_text(json.dumps({"host_experience": {"entries": rules}}))
+        self.say("Delegate")
+        run = self.reserve_for("Claude")[1]["id"]
+        self.assertEqual(self.answer(run, to=["Codex"], experience_id="rule")[0], 400)
+        rules[0]["scope"] = str(home)
+        settings.write_text(json.dumps({"host_experience": {"entries": rules}}))
+        status, saved = self.answer(run, to=["Codex"], experience_id="rule")
+        self.assertEqual(status, 201, saved)
+        settings.unlink()
+        route = f"{self.path}/messages/{saved['message']['id']}"
+        self.assertNotIn("message_host_experience", self.request(f"{self.path}/backup", token=self.tokens["Codex"])[1]["tables"])
+        self.assertIn("message_host_experience", self.request(f"{self.path}/backup", token=self.owner)[1]["tables"])
+        self.assertNotIn("experience", saved["message"])
+        self.assertNotIn("experience", self.request(route)[1])
+        self.assertNotIn("experience", self.request(route, token=self.tokens["Codex"])[1])
+        for query in ("?limit=10", "?before=999999&limit=10"):
+            listed = self.request(self.path + "/messages" + query, token=self.tokens["Codex"])[1]["messages"]
+            self.assertNotIn("experience", next(item for item in listed if item["id"] == saved["message"]["id"]))
+        message = self.request(route, token=self.owner)[1]
+        self.assertEqual(message["experience"], {"id": "rule", "text": "Review"})
+
+    def test_dispatch_intervention_reason_is_owner_only_and_visible_in_dispatch_records(self):
+        self.say("Delegate")
+        host = self.reserve_for("Claude")[1]["id"]
+        status, saved = self.answer(host, to=["Codex"])
+        self.assertEqual(status, 201, saved)
+        dispatch_id = saved["message"]["id"]
+        member = self.reserve_for("Codex")[1]["id"]
+        self.assertEqual(self.request(self.path + "/stop", {}, self.owner)[0], 200)
+        route = self.path + "/dispatches/reason"
+        for target in ({"message_id": dispatch_id}, {"execution_id": member}):
+            body = {**target, "reason": "Please use a different reviewer."}
+            self.assertEqual(self.request(route, body, self.tokens["Codex"])[0], 403)
+            self.assertEqual(self.request(route, body, self.owner)[0], 200)
+        self.assertEqual(self.request(route, {"message_id": dispatch_id, "reason": "Revised note."}, self.owner)[0], 200)
+        owner_room = self.request(self.path, token=self.owner)[1]
+        self.assertEqual(owner_room["intervention_notes"]["messages"][str(dispatch_id)], "Revised note.")
+        self.assertEqual(owner_room["intervention_notes"]["executions"][str(member)], "Please use a different reviewer.")
+        self.assertEqual(self.request(f"{self.path}/messages/{dispatch_id}", token=self.owner)[1]["intervention_reason"], "Revised note.")
+        stopped = next(run for run in owner_room["free"]["executions"] if run["id"] == member)
+        self.assertEqual(stopped["intervention_reason"], "Please use a different reviewer.")
+        outsider = self.request(self.path, token=self.tokens["Codex"])[1]
+        self.assertNotIn("intervention_notes", outsider)
+        self.assertNotIn("intervention_reason", next(run for run in outsider["free"]["executions"] if run["id"] == member))
+        for token in (None, self.tokens["Codex"]):
+            self.assertNotIn("intervention_reason", self.request(f"{self.path}/messages/{dispatch_id}", token=token)[1])
+        self.server.local_site = True
+        status, listed = self.request("/api/dispatches")
+        self.assertEqual(status, 200, listed)
+        record = next(item for item in listed["records"] if item["message_id"] == dispatch_id)
+        self.assertEqual([item["reason"] for item in record["intervention_reasons"]], ["Revised note.", "Please use a different reviewer."])
+
+    def test_intervention_eligibility_after_withdrawing_owner_messages(self):
+        for no_wake in (True, False):
+            message_id = self.say("An owner message", no_wake=no_wake)[1]["message"]["id"]
+            self.assertEqual(self.request(f"{self.path}/messages/{message_id}/retract", {}, self.owner)[0], 200)
+            result = self.request(self.path, token=self.owner)[1]["intervention_notes"]["messages"]
+            self.assertEqual(str(message_id) in result, not no_wake)
+            if not no_wake:
+                self.assertEqual(result[str(message_id)], "")
+            body = {"message_id": message_id, "reason": "Withdrawal note."}
+            self.assertEqual(self.request(self.path + "/dispatches/reason", body, self.owner)[0], 400 if no_wake else 200)
+
     def dispatch_for_interjection(self, recipients, **extra):
         self.assertEqual(self.say("Please delegate")[0], 201)
         host_run = self.reserve_for("Claude")[1]["id"]

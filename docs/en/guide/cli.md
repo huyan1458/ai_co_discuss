@@ -58,6 +58,7 @@ External members can use `codiscuss repo ls` to find a shared folder, then run `
 | Set custom host strategy text or clear back to Balanced (owner only) | `codiscuss room host-strategy <room-ID> --text "strategy text"` / `--body-file FILE` / `--clear` |
 | View bundled defaults / effective local host model rules | `codiscuss launch prompts list --builtin` / `codiscuss launch prompts rule-list` |
 | Enable, disable, edit or reset one host model rule | `codiscuss launch prompts rule-enable ID` / `rule-disable ID` / `rule-set ID --file FILE` / `rule-reset ID` |
+| Add a model rule or delete a custom rule | `codiscuss launch prompts rule-add MODEL [--file FILE]` / `rule-delete ID` (use `rule-list` to find the rule ID) |
 | List, save, or delete personal strategies on this computer | `codiscuss launch strategies list` / `set <name> --file FILE` / `delete <name>` |
 | List platforms available to invite and their latest local subscription quota readings (requires “Manage the member list”). Each window shows the applicable model group and reset time. Once a known reset time is reached, the window shows `reset_passed` and omits the remaining fraction until a new reading is available. Other windows show the fraction remaining when observed. Missing subscription data appears as `unknown`. | `codiscuss launch host-control invite --list` |
 | Move an execution to the background and continue without waiting (requires execution controls). | `codiscuss launch host-control detach --execution RUN_ID` or `codiscuss launch host-control detach --member NAME` |

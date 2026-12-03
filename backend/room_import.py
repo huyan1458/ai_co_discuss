@@ -152,6 +152,9 @@ def record_statements(tables, room_id, maps):
     messages, members, requests = maps["messages"], maps["room_members"], maps["member_requests"]
     statements = [("INSERT INTO message_summaries (message_id,text,author) VALUES (?,?,?)",
                    (messages[row["message_id"]], remap_text(row["text"], messages), row["author"])) for row in tables.get("message_summaries", [])]
+    statements += [("INSERT INTO message_host_experience (message_id,experience_id,text) VALUES (?,?,?)",
+                    (messages[row["message_id"]], row["experience_id"], row["text"]))
+                   for row in tables.get("message_host_experience", []) if row["message_id"] in messages]
     statements += [("INSERT INTO message_dispatch_reasons (message_id,reason) VALUES (?,?)",
                     (messages[row["message_id"]], remap_text(row["reason"], messages)))
                    for row in tables.get("message_dispatch_reasons", []) if row["message_id"] in messages]

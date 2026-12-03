@@ -54,8 +54,8 @@ import ModelSettings from "./ModelSettings.vue";
 import SettingToggleRow from "./SettingToggleRow.vue";
 import { t } from "./i18n.js";
 
-const props = defineProps({ enabled: Boolean, mode: { type: String, default: "api" }, disabled: Boolean, compact: Boolean, video: Boolean, modelService: Boolean });
-const emit = defineEmits(["update:enabled", "update:mode"]);
+const props = defineProps({ enabled: Boolean, mode: { type: String, default: "api" }, disabled: Boolean, compact: Boolean, video: Boolean, modelService: Boolean, specialist: String, specialistOptions: { type: Array, default: () => [] } });
+const emit = defineEmits(["update:enabled", "update:mode", "update:specialist"]);
 const { bridge, view } = inject("discussion");
 const model_open = ref(false);
 const LABEL = props.modelService ? "Tripo" : props.video ? "OpenAI Videos" : "OpenAI Images";
@@ -74,7 +74,7 @@ const settings = reactive({ ...empty_settings(), ...cached_media_settings(scope.
 let confirmed = cached_media_settings(scope.value, service_mode) ? snapshot() : null;
 const unavailable = ref("");
 const add_row = ref(null);
-const add_items = computed(() => [{ value: service_mode, name: LABEL, initials: props.modelService ? "T" : "OI", icon: props.modelService ? undefined : "/icons/openai.svg", style: "codex",
+const add_items = computed(() => [{ value: service_mode, name: LABEL, initials: props.modelService ? "T" : "OI", icon: props.modelService ? "/icons/tripo.svg" : "/icons/openai.svg", style: "codex",
   disabled: props.disabled || (props.video && Boolean(unavailable.value)), selected: props.enabled,
   title: unavailable.value ? t("需连接本机服务：{value1}", { value1: unavailable.value }) : props.enabled ? t("已添加") : LABEL,
   aria_label: props.modelService ? t("添加 Tripo") : props.video ? t("添加视频服务") : t("添加生图服务 {value1}", { value1: LABEL }) }]);
@@ -268,13 +268,13 @@ function remove() {
 
     <RosterAdd v-if="!compact" ref="add_row" :label="modelService ? t('添加 Tripo') : video ? t('添加视频服务') : t('添加生图服务')" :items="add_items" @add="add" />
 
-    <p v-if="!enabled && !compact" class="image-empty">{{ modelService ? t('未添加 Tripo') : video ? t('未开启视频生成。') : t('未添加。房间里的成员不能画图。') }}</p>
+    <p v-if="!enabled && !compact" class="image-empty">{{ modelService ? t('未添加。房间里的成员不能生成三维模型。') : video ? t('未添加。房间里的成员不能生成视频。') : t('未添加。房间里的成员不能画图。') }}</p>
 
     <!-- Create Room summary card when enabled & folded -->
     <div v-else-if="enabled && !compact && !editing" class="service-summary-slot">
       <div class="service-summary-card">
         <button type="button" class="service-summary-main" :aria-label="action_label" :title="t('点击设置')" :disabled="disabled" @click="open_settings">
-          <UAvatar :src="modelService ? undefined : '/icons/openai.svg'" :text="modelService ? 'T' : 'OI'" :alt="LABEL" size="sm" class="channel-avatar service-avatar codex" />
+          <UAvatar :src="modelService ? '/icons/tripo.svg' : '/icons/openai.svg'" :text="modelService ? 'T' : 'OI'" :alt="LABEL" size="sm" class="channel-avatar service-avatar codex" />
           <span class="service-summary-copy">
             <span class="service-summary-top">
               <strong>{{ active_label }}</strong>
@@ -288,6 +288,13 @@ function remove() {
           <UIcon name="i-lucide-x" aria-hidden="true" />
         </button>
       </div>
+      <label v-if="modelService" class="model-specialist-row">
+        <span>{{ t('建模专家') }}</span>
+        <select :aria-label="t('建模专家')" :disabled="disabled" :value="specialist || ''" @change="$emit('update:specialist', $event.target.value)">
+          <option value="">{{ t('未指定') }}</option>
+          <option v-for="item in specialistOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+        </select>
+      </label>
     </div>
 
     <!-- Shared configuration panel (used in both Create Room and Room Settings) -->
@@ -496,6 +503,21 @@ function remove() {
 }
 
 /* Folded horizontal summary card in Create Room */
+.model-specialist-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+.model-specialist-row select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px;
+  background: var(--ui-bg);
+  border: 1px solid var(--ui-border);
+  border-radius: 5px;
+}
 .service-summary-slot {
   max-width: 560px;
   padding: 4px;

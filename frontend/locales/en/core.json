@@ -274,7 +274,7 @@
   "已开启 Ultrafast 加速（较高额度消耗）": "Ultrafast mode is on and uses more quota",
   "{name} 的速度": "{name}’s speed",
   "{name} 的速度已更新，下次处理请求起生效。": "{name}’s speed was updated and applies from the next request.",
-  "所选模型不支持该速度档位": "The selected model does not support this speed tier" ,
+  "所选模型不支持该速度档位": "The selected model does not support this speed tier",
   "标准": "Standard",
   "宽": "Wide",
   "展开房间概览": "Expand room overview",
@@ -579,5 +579,8 @@
   "快速创建": "Quick create",
   "快速房间 {time}": "Quick room {time}",
   "自动填房间名、加入第一位官方专家并直接创建；房间 1 天没有新消息就自动存档": "Fill in a room name, add the first official expert and create right away; the room archives itself after a day without new messages",
-  "暂时无法创建": "Cannot create yet"
+  "暂时无法创建": "Cannot create yet",
+  "> [{id}] {text}": "> [{id}] {text}",
+  "请继续深化这几条经验建议，改完更新原来的建议：\n{items}\n\n我的想法：": "Please keep refining these rule suggestions and update the original ones:\n{items}\n\nWhat I have in mind:",
+  "交回 MOSS 深化的消息不能带附件，请先移除附件再发送。": "A message sending suggestions back to MOSS cannot carry files. Remove them and send again."
 }

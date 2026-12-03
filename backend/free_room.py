@@ -779,17 +779,20 @@ def checked_quota(value):
     return result
 
 
-def save_account_quota(connection, account, quota, now):
+def save_account_quota(connection, account, quota, now, *, partial=False):
     """Keep the latest quota one account showed; every room on this site reads the same row."""
     quota = checked_quota(quota)
     reported_windows = quota["windows"]
-    previous = connection.execute("SELECT quota FROM account_quotas WHERE account=?", (account,)).fetchone()
+    for window in reported_windows:
+        if window.get("group"):
+            window["read_at"] = now
+    previous = connection.execute("SELECT quota,updated_at FROM account_quotas WHERE account=?", (account,)).fetchone()
     if previous:
         saved = json.loads(previous["quota"])
         reported = {(window["group"], window["kind"]) for window in reported_windows}
         quota["windows"] = reported_windows + [
-            window for window in saved["windows"]
-            if window.get("group") and window["used"] >= 1 and window["resets_at"] > now
+            {**window, "read_at": window.get("read_at", previous["updated_at"])} for window in saved["windows"]
+            if window.get("group") and (partial or (window["used"] >= 1 and window["resets_at"] > now))
             and (window["group"], window["kind"]) not in reported
         ]
         for key in ("plan", "reset_credits"):
@@ -840,7 +843,7 @@ def record_usage(connection, room_id, row, payload, now):
         connection.execute("""INSERT INTO member_usage (member_id,room_id,execution_id,account,updated_at) VALUES (?,?,0,?,?)
             ON CONFLICT(member_id) DO UPDATE SET account=excluded.account""", (row["member_id"], room_id, account, now))
     if payload.get("quota") is not None:
-        save_account_quota(connection, account, payload["quota"], now)
+        save_account_quota(connection, account, payload["quota"], now, partial=True)
     if payload.get("turn") is not None:
         counts = checked_turn(payload["turn"])
         connection.execute("""INSERT INTO execution_usage (execution_id,room_id,member_id,input,cache_read,cache_write,output)

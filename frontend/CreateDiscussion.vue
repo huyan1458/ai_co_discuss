@@ -76,6 +76,10 @@ const host_options = computed(() => selected_names.value.filter((name) => !drive
 const limit_picker = ref(null);
 // A room needs the local service only for the members it wakes, smart scheduling or a discussion.
 const woken_names = computed(() => selected_names.value.filter((name) => selected.value[name] === "cli"));
+watch(chosen_names, names => {
+  if (view.value.create_model_specialist && !names.includes(view.value.create_model_specialist))
+    bridge.write_create_media({ model_specialist: "" });
+});
 // Smart scheduling alone also registers a room with the local service, even when every member is manual.
 const automatic = computed(() => woken_names.value.length > 0 || scheduler_active.value || cwd_preset.value);
 // Without the local service in this browser, the paired computer wakes members through the website.
@@ -510,6 +514,8 @@ const summary = computed(() => {
         <VideoService v-if="view.launch.available || view.launch.remote" :enabled="view.create_video_generation"
           @update:enabled="bridge.write_create_media({ video_generation: $event })" />
         <ImageService v-if="view.launch.available || view.launch.remote" model-service :enabled="view.create_model_generation"
+          :specialist="view.create_model_specialist" :specialist-options="selected_names.map(name => ({ value: name, label: bridge.display_name(name) }))"
+          @update:specialist="bridge.write_create_media({ model_specialist: $event })"
           @update:enabled="bridge.write_create_media({ model_generation: $event })" />
         <WebSearchSettings v-if="view.launch.available || view.launch.remote" />
       </section>

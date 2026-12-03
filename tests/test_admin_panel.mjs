@@ -306,14 +306,17 @@ test('panel and admin CLI keep official and library skill installs separate acro
   const skill_folder = join(tenant, '.agents', 'skills', name);
   await api('POST', '/api/accounts/demo/env/skills', { install: [name], source: 'official' });
   writeFileSync(join(skill_folder, 'maintenance.md'), 'A tenant edit');
-  assert.equal((await run('list', 'demo')).find(skill => skill.name === name).outdated, true);
-  await run('install', 'demo', name, '--source', 'official');
+  const edited = (await run('list', 'demo')).find(skill => skill.name === name);
+  assert.deepEqual([edited.modified, edited.outdated], [true, false]);
+  const reinstalled = await run('install', 'demo', name, '--source', 'official');
+  assert.deepEqual(reinstalled.backups.map(backup => backup.name), [name]);
   const backups = join(instance_home(data, 'demo'), 'backups', 'skills');
   assert.ok(readdirSync(backups).some(folder => {
     const file = join(backups, folder, 'maintenance.md');
     return existsSync(file) && readFileSync(file, 'utf8') === 'A tenant edit';
   }));
-  assert.equal((await run('list', 'demo')).find(skill => skill.name === name).outdated, false);
+  const restored = (await run('list', 'demo')).find(skill => skill.name === name);
+  assert.deepEqual([restored.modified, restored.outdated], [false, false]);
   await run('remove', 'demo', name);
   assert.ok(!existsSync(skill_folder));
   assert.equal((await run('list', 'owner')).find(skill => skill.name === name).official, true);

@@ -99,6 +99,14 @@ const summary = computed(() => {
   for (const skill of installed.value) counts.set(source(skill).label, (counts.get(source(skill).label) || 0) + 1);
   return [...counts].map(([label, count]) => `${label} ${count}`).join(" · ");
 });
+// Shown on the folded row too, so a newer shipped version is noticed without opening the list.
+const outdated = computed(() => installed.value.filter(skill => skill.outdated));
+function state_label(skill) {
+  const current = installed_skill(skill.name);
+  if (current?.outdated) return t('更新');
+  if (current?.modified) return t('已本地修改');
+  return current?.official ? t('已安装') : replacing(skill.name) ? t('替换安装') : '';
+}
 const layout_ok = computed(() => env.value?.layout && Object.values(env.value.layout).every(Boolean));
 
 async function init() {
@@ -113,14 +121,18 @@ async function change(skills, origin) {
   const target = base.value;
   const changes = skills.filter(skill => !pending.value.has(operation_key(skill.name))).map(skill => ({
     target, key: operation_key(skill.name), name: skill.name,
-    replacement: origin ? { ...skill, official: origin === 'official', library: origin === 'library', outdated: false } : null,
+    replacement: origin ? { ...skill, official: origin === 'official', library: origin === 'library', outdated: false, modified: false } : null,
   }));
   if (!changes.length) return;
   const names = changes.map(item => item.name);
-  const update = origin === 'official' && installed_skill(names[0])?.outdated;
+  // Never replace or remove a local edit silently: the copy is backed up, but the owner confirms first.
+  const edited = names.filter(name => installed_skill(name)?.modified).join(', ');
+  if (edited && !window.confirm(origin ? t('{value1} 有本地修改，更新会替换为随包版本，原副本先备份到该账号服务目录的 backups/skills/。继续吗？', { value1: edited })
+    : t('{value1} 有本地修改，移除前会备份到该账号服务目录的 backups/skills/。继续吗？', { value1: edited }))) return;
+  const update = origin === 'official' && names.every(name => installed_skill(name)?.outdated);
   for (const item of changes) pending.value.set(item.key, item);
   try {
-    await call(`${target}/skills`, origin ? { install: names, source: origin } : { remove: names });
+    const result = await call(`${target}/skills`, origin ? { install: names, source: origin } : { remove: names });
     const cached = environment_cache.get(target);
     if (cached) {
       let current = cached.status.skills;
@@ -130,8 +142,9 @@ async function change(skills, origin) {
     }
     if (target === base.value && origin === 'official') select_skills(skills, false);
     const name = names.join(', ');
-    notify("info", update && names.length === 1 ? t('已更新技能 {value1}', { value1: name })
+    notify("info", update ? t('已更新技能 {value1}', { value1: name })
       : origin ? t('已安装技能 {value1}', { value1: name }) : t('已移除技能 {value1}', { value1: name }));
+    for (const backup of result?.backups || []) notify("info", t('{name} 的原副本已备份到 {path}', backup));
   } catch (failure) { notify("error", failure.message); }
   finally {
     for (const item of changes) pending.value.delete(item.key);
@@ -169,11 +182,16 @@ function close_library() { library_open.value = false; load(); }
       </div>
 
       <div class="env-block">
-        <button type="button" class="env-toggle" :disabled="!installed.length" @click="installed_open = !installed_open">
-          <strong>{{ t('已安装（{value1}）', { value1: installed.length }) }}</strong><small>{{ installed.length ? summary : t('暂无已安装技能') }}</small>
-          <UIcon v-if="installed.length" :name="installed_open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" /></button>
+        <div class="env-row">
+          <button type="button" class="env-toggle" :disabled="!installed.length" @click="installed_open = !installed_open">
+            <strong>{{ t('已安装（{value1}）', { value1: installed.length }) }}</strong><small>{{ installed.length ? summary : t('暂无已安装技能') }}</small>
+            <span v-if="outdated.length" class="panel-tag is-blue">{{ t('{value1} 个可更新', { value1: outdated.length }) }}</span>
+            <UIcon v-if="installed.length" :name="installed_open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" /></button>
+          <button v-if="outdated.length" type="button" class="panel-button is-outline is-small" :disabled="outdated.every(skill => pending.has(operation_key(skill.name)))"
+            @click="change(outdated.map(skill => official_skill(skill.name) || skill), 'official')">{{ t('全部更新') }}</button>
+        </div>
         <div v-for="skill in installed_open ? installed : []" :key="skill.name" class="env-skill">
-          <span><b>{{ skill.name }}</b><em :class="source(skill).tag">{{ source(skill).label }}</em><small :title="description(skill)">{{ description(skill) || t('（SKILL.md 没写描述）') }}</small></span>
+          <span><b>{{ skill.name }}</b><em :class="source(skill).tag">{{ source(skill).label }}</em><em v-if="skill.modified" class="is-amber">{{ t('已本地修改') }}</em><small :title="description(skill)">{{ description(skill) || t('（SKILL.md 没写描述）') }}</small></span>
           <button v-if="skill.outdated" type="button" class="panel-button is-outline is-small" :disabled="pending.has(operation_key(skill.name))" @click="change([official_skill(skill.name) || skill], 'official')">{{ t('更新') }}</button>
           <button v-if="source(skill).removable" type="button" class="panel-button is-plain is-small" :disabled="pending.has(operation_key(skill.name))" @click="change([skill])">{{ t('移除') }}</button>
         </div>
@@ -204,7 +222,7 @@ function close_library() { library_open.value = false; load(); }
               @change="select_skills([skill], $event.target.checked)" />
             <span><b>{{ skill.label }}</b><small :title="skill.description">{{ skill.name }} · {{ skill.description }}</small>
               <small v-if="replacing(skill.name)" class="env-backup-note">{{ t('内容不同时，替换前会自动备份已安装的副本') }}</small></span>
-            <small>{{ installed_skill(skill.name)?.outdated ? t('更新') : installed_skill(skill.name)?.official ? t('已安装') : replacing(skill.name) ? t('替换安装') : '' }}</small>
+            <small>{{ state_label(skill) }}</small>
           </label>
         </div>
         <div class="env-actions"><button type="button" class="panel-button is-primary is-small" :disabled="!selection.picked.length"
@@ -260,10 +278,13 @@ function close_library() { library_open.value = false; load(); }
 .env-skill em { flex-shrink: 0; padding: 1px 6px; border-radius: 6px; font-size: 11px; font-style: normal; }
 .env-skill em.is-blue { background: var(--panel-blue-soft); color: var(--panel-blue); }
 .env-skill em.is-green { background: var(--panel-green-soft); color: var(--panel-green); }
+.env-skill em.is-amber { background: var(--panel-amber-soft); color: var(--panel-amber); }
 .env-skill em.is-gray { background: var(--panel-tint); color: var(--panel-muted); }
 .env-skill small { overflow: hidden; color: var(--panel-faint); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
 .env-actions { display: flex; justify-content: flex-end; }
 .env-toggle { display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left; }
+.env-row { display: flex; align-items: center; gap: 8px; }
+.env-row > .env-toggle { flex: 1; min-width: 0; }
 .env-toggle strong { font-size: 14px; }
 .env-toggle small { flex: 1; color: var(--panel-faint); font-size: 12px; }
 .env-toggle > [class*="icon"] { width: 16px; height: 16px; align-self: center; color: var(--panel-faint); }

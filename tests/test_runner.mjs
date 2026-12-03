@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { applicable_text, change_experience, experiences } from '../runner/host_experience.mjs';
 import { room_text, room_payload } from '../runner/room_text.mjs';
 
 test('room-owned reasons carry source templates while replies and truncated text retain original content', () => {
@@ -14,8 +15,7 @@ import fs from 'node:fs';
 import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, appendFileSync, readdirSync, rmdirSync, rmSync, unlinkSync, existsSync, readFileSync, symlinkSync, utimesSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { execFile, spawn, spawnSync } from 'node:child_process';
-import { save_workflow } from '../runner/workflows.mjs';
-import { model_settings, seal_admin_model_settings } from '../runner/model_service.mjs';
+import { model_settings, model_specialist_patch, seal_admin_model_settings } from '../runner/model_service.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -42,7 +42,7 @@ import { participant_tools, system_prompt } from '../runner/adapters/api.mjs';
 import { pi_delivery, pi_provider } from '../runner/adapters/api_pi.mjs';
 import { glob_regex, open_project, run_file_tool } from '../runner/adapters/api_files.mjs';
 import { DiscussionService, migrate_platform_ids, migrate_service_home, persisted_env, read_registry, register_room, remove_room_files, service_pid, service_ready, start_service, sweep_service_home, unregister_room } from '../runner/discussion_service.mjs';
-import { host_control, restore_room, room_profiles, save_launch_settings, validate_preset } from '../runner/discussion_launch.mjs';
+import { host_control, restore_room, room_profiles, save_launch_settings } from '../runner/discussion_launch.mjs';
 import { adapter_of, capabilities_of, delivery_model_identity, deliver_task, execution_details, recover_turn } from '../runner/adapters/index.mjs';
 import { inherited_access, managed_project_access, NO_DESKTOP_VARIABLE, project_access_rank } from '../runner/adapters/profiles.mjs';
 
@@ -115,7 +115,7 @@ test('project access ranks runner-managed levels and leaves independent sessions
   assert.equal(managed_project_access(undefined, 'full'), null);
 });
 import { read_only_enforced } from '../runner/project_files.mjs';
-import { adopted_fork, claude_api_error, claude_auth_plan, claude_input, claude_permissions, claude_exit_error, claude_inbox_ready, claude_rule_path, post_inbox, standalone_claude_env, watch_window_turn } from '../runner/adapters/claude.mjs';
+import { adopted_fork, claude_api_error, claude_api_retry, claude_auth_plan, claude_input, claude_permissions, claude_exit_error, claude_inbox_ready, claude_rule_path, post_inbox, standalone_claude_env, watch_window_turn } from '../runner/adapters/claude.mjs';
 import { session_settings as codex_session_settings, codex_cli, codex_developer_instructions, codex_permissions, codex_sandbox_missing, codex_sandbox_refusal } from '../runner/adapters/codex_cli.mjs';
 import { agy_rule, prepare_agy_project, remove_agy_projects, sweep_legacy_agy_projects } from '../runner/adapters/antigravity_cli.mjs';
 import { kill_process_tree, run_program, shell_written_paths, TASK_SUBCOMMANDS, task_extra_commands, watch_events } from '../runner/adapters/common.mjs';
@@ -494,6 +494,22 @@ function session_task(config, { role = 'host', ...options } = {}, binding = {}) 
   return free_task_files(config, { name: 'Codex', role }, { id: 1, read_until: 0, requests: [request] }, binding,
     { session: { id: 3, status: 'active', phase: 'initial' }, process_access: false, ...options });
 }
+
+test('a resumed member is told when its project access changed since its last execution', t => {
+  const { config } = task_fixture(t);
+  config.participants.Codex.project_access = 'full';
+  const make = (binding, previous_access) => free_task_files(config, { name: 'Codex', role: 'member' },
+    { id: 1, read_until: 0, requests: [{ message_id: 7, purpose: 'ask', created_by: 'user' }] }, binding, { previous_access });
+  const changed = make({ session_id: 's1' }, 'read');
+  assert.match(changed.prompt, /项目权限已从 read 改为 full/);
+  assert.equal(changed.project_access, 'full');
+  config.participants.Codex.project_access = 'read';
+  assert.match(make({ session_id: 's1' }, 'full').prompt, /项目权限已从 full 降为 read/);
+  config.participants.Codex.project_access = 'full';
+  for (const [binding, previous] of [[{ session_id: 's1' }, 'full'], [{ session_id: 's1' }, ''], [{}, 'read']]) {
+    assert.doesNotMatch(make(binding, previous).prompt, /项目权限已从/, JSON.stringify([binding, previous]));
+  }
+});
 
 test('the host strategy is in the wake prompt and only its own layer is revoked', t => {
   const { config } = task_fixture(t);
@@ -2737,6 +2753,26 @@ test('Claude 2.1.332 quota errors in stream-json report the reset time without r
   assert.equal(time.format(new Date(reset_at * 1000)), '04:10');
 });
 
+test('Claude 2.1.332 dropped API connections stop the turn only when no reply comes for the stall limit', async t => {
+  // Shape recorded 2026-12-03 (runner log claude-free-14675): ECONNRESET retries carry no HTTP status.
+  const retry = attempt => ({ type: 'system', subtype: 'api_retry', attempt, max_retries: 10, retry_delay_ms: 500, error_status: null, error: 'unknown' });
+  const init = { type: 'system', subtype: 'init', session_id: 'claude-session', claude_code_version: '2.1.332' };
+  const previous = process.env.CODISCUSS_CLAUDE_RETRY_STALL_MS;
+  process.env.CODISCUSS_CLAUDE_RETRY_STALL_MS = '300';
+  t.after(() => { if (previous === undefined) delete process.env.CODISCUSS_CLAUDE_RETRY_STALL_MS; else process.env.CODISCUSS_CLAUDE_RETRY_STALL_MS = previous; });
+  const recovered = await cli_delivery_fixture(t, 'claude', { events: [init, retry(1), retry(2), retry(3), retry(4),
+    { type: 'assistant', message: { content: [{ type: 'text', text: '好' }] } }, { type: 'result', subtype: 'success', is_error: false, result: '好' }] });
+  await delay(500);
+  assert.deepEqual(recovered.errors, [], 'fast drops followed by a reply are left to Claude Code');
+  assert.equal(recovered.exits, 1);
+  const stalled = await cli_delivery_fixture(t, 'claude', { linger: true, events: [init, retry(1)] });
+  assert.equal(stalled.errors.length, 1);
+  assert.match(stalled.errors[0], /仍未恢复/);
+  assert.equal(stalled.exits, 0);
+  assert.equal(claude_api_retry({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, error_status: 529 }).connection, false,
+    'a retry with an HTTP status (an overloaded server) is not a dropped connection');
+});
+
 test('Claude model quota errors add a dated weekly window without confusing account limits', async t => {
   const { session_usage } = await import('../runner/adapters/index.mjs');
   const { clock_reset_at } = await import('../runner/adapters/common.mjs');
@@ -2897,7 +2933,149 @@ test('Antigravity CLI and App read session context usage from gen_metadata or st
   const counted = (...args) => { runs += 1; return spawn_usage(...args); };
   const together = await Promise.all([1, 2, 3, 4].map(() => account_quota({ adapter: 'antigravity_cli', executable: process.execPath }, { spawn_process: counted })));
   assert.equal(runs, 1);
-  assert.equal(together.filter(Boolean).length, 1);
+  assert.equal(together.filter(Boolean).length, 4);
+  assert.deepEqual(together[0], together[3]);
+});
+
+const CLAUDE_USAGE_OUTPUT = {
+  num_turns: 0, total_cost_usd: 0, result: [
+    'Current session: 7% used · resets Dec 2, 9:50pm (America/Los_Angeles)',
+    'Current week (all models): 20% used · resets Dec 8, 2pm (America/Los_Angeles)',
+    'Current week (Fable): 15% used · resets Dec 8, 1:59pm (America/Los_Angeles)',
+  ].join('\n'),
+};
+
+test('Claude /usage accepts zero-turn, zero-cost readings with model and zoned reset windows', async () => {
+  const { parse_claude_quota } = await import('../runner/adapters/claude.mjs');
+  const now = Date.parse('2026-12-03T04:00:00Z');
+  const reading = parse_claude_quota(CLAUDE_USAGE_OUTPUT, now);
+  assert.deepEqual(reading.windows, [
+    { kind: 'five_hour', minutes: 300, used: .07, resets_at: Date.parse('2026-12-03T05:50:00Z') / 1000 },
+    { kind: 'seven_day', minutes: 10080, used: .20, resets_at: Date.parse('2026-12-08T22:00:00Z') / 1000 },
+    { kind: 'seven_day', minutes: 10080, used: .15, resets_at: Date.parse('2026-12-08T21:59:00Z') / 1000,
+      group: 'Fable', models: ['claude-fable', 'fable'] },
+  ]);
+  assert.equal(parse_claude_quota({ ...CLAUDE_USAGE_OUTPUT, num_turns: 1 }, now), null);
+  assert.equal(parse_claude_quota({ ...CLAUDE_USAGE_OUTPUT, total_cost_usd: .01 }, now), null);
+  const year_end = { ...CLAUDE_USAGE_OUTPUT, result: 'Current session: 7% used · resets Jan 1, 1am (America/Los_Angeles)' };
+  assert.equal(parse_claude_quota(year_end, Date.parse('2026-12-31T23:00Z')).windows[0].resets_at, Date.parse('2027-01-01T09:00Z') / 1000);
+});
+
+test('Claude /usage accepts magpie reset variants, unstarted limits and overages notices', async () => {
+  const { parse_claude_quota } = await import('../runner/adapters/claude.mjs');
+  const result = [
+    'You are currently using your overages to power your Claude Code usage. We will automatically switch you back to your subscription rate limits when they reset',
+    'Current session: 13% used · resets Oct 1 at 3:30pm (Asia/Shanghai)',
+    'Current week (all models): 4% used · resets Oct 3 at 2pm (Asia/Shanghai)',
+    'Current week (Fable): 0% used',
+  ].join('\n');
+  const quota = parse_claude_quota({ ...CLAUDE_USAGE_OUTPUT, result }, Date.parse('2026-09-30Z'));
+  assert.deepEqual(quota.windows.map(({ resets_at }) => resets_at), [
+    Date.parse('2026-10-01T07:30:00Z') / 1000, Date.parse('2026-10-03T06:00:00Z') / 1000, 0,
+  ]);
+  assert.equal(quota.windows[2].group, 'Fable');
+  assert.equal(quota.windows[2].used, 0);
+});
+
+test('Claude /usage does not publish partial windows alongside an unavailable notice', async () => {
+  const { parse_claude_quota } = await import('../runner/adapters/claude.mjs');
+  for (const notice of [
+    "Claude Code's /usage is temporarily unavailable",
+    "/usage couldn't load the plan's usage",
+    'Failed to load usage data',
+    'Loading usage data…',
+  ]) {
+    assert.equal(parse_claude_quota({ ...CLAUDE_USAGE_OUTPUT, result: notice + '\n' + CLAUDE_USAGE_OUTPUT.result }), null, notice);
+  }
+});
+
+test('quota panel nests model windows in the account row without changing pins or independent weekly plans', async () => {
+  const { cell_text, ordered_lines, pinned_lines, quota_lines, shown_windows } = await import('../frontend/quota.js');
+  const week = { kind: 'seven_day', used: 0, resets_at: 0 };
+  const model = { ...week, group: 'Fable', models: ['claude-fable', 'fable'] };
+  const quotas = {
+    Claude: { windows: [{ kind: 'five_hour', used: .12 }, { ...week, used: .2 }, model,
+      { ...model, group: 'Sonnet', used: .84, read_at: 200, resets_at: 8000 }] },
+    Antigravity: { windows: [{ ...week, group: 'Gemini Models', models: ['gemini-4-neon'] }] },
+    Codex: { windows: [week] },
+  };
+  const view = { quotas, quota_pins: ['Claude|Fable', 'Claude|', 'Antigravity|Gemini Models'] };
+  const rows = quota_lines(view, 10_000);
+  const claude = rows.find(row => row.account === 'Claude');
+  assert.equal(rows.filter(row => row.account === 'Claude').length, 1);
+  assert.deepEqual(claude.child_windows.map(window => window.group), ['Fable', 'Sonnet']);
+  assert.equal(cell_text(claude.five), '88%');
+  assert.equal(cell_text(claude.seven), '80%');
+  const [fable, sonnet] = claude.child_windows;
+  assert.equal(fable.resets_at, 0);
+  assert.equal(fable.reset, undefined);
+  assert.equal(sonnet.reset, true);
+  assert.equal(sonnet.stale, true);
+  assert.deepEqual(pinned_lines(view, rows).map(row => row.key), ['Claude|', 'Antigravity|Gemini Models']);
+  assert.deepEqual(ordered_lines(view, rows).map(row => row.key), ['Claude|', 'Antigravity|Gemini Models', 'Codex|']);
+  assert.equal(shown_windows({ windows: [model] }).length, 1);
+  assert.equal(shown_windows(quotas.Claude).length, 4);
+  for (const account of ['Antigravity', 'Codex']) {
+    assert.equal(cell_text(rows.find(row => row.account === account).five), '∞');
+    assert.equal(shown_windows(quotas[account])[0].open, true);
+  }
+});
+
+test('account quota joins an in-flight read, then suppresses another read for 30 seconds', async t => {
+  const { account_quota } = await import('../runner/adapters/index.mjs');
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-03T04:00:00Z'));
+  let complete, calls = 0;
+  const run = (executable, args, options, callback) => {
+    calls++;
+    assert.equal(executable, process.execPath);
+    assert.deepEqual(args, ['-p', '/usage', '--output-format', 'json']);
+    assert.equal(options.env.CLAUDE_CONFIG_DIR, 'isolated-profile');
+    complete = () => callback(null, JSON.stringify(CLAUDE_USAGE_OUTPUT));
+  };
+  const profile = { adapter: 'claude', executable: process.execPath }, options = { run, env: { CLAUDE_CONFIG_DIR: 'isolated-profile' } };
+  const first = account_quota(profile, options);
+  const joined = account_quota(profile, options);
+  await Promise.resolve();
+  complete();
+  assert.deepEqual(await first, await joined);
+  assert.equal(calls, 1);
+  assert.equal(await account_quota(profile, options), null);
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-03T04:00:30Z'));
+  const next = account_quota(profile, options);
+  await Promise.resolve();
+  complete();
+  assert.equal((await next).windows.length, 3);
+  assert.equal(calls, 2);
+});
+
+test('quota-refresh publishes only the selected configured CLI account', async () => {
+  const { refresh_account_quotas } = await import('../runner/discussion_launch.mjs');
+  const config = { room: 'example' }, profiles = [{ adapter: 'claude' }, { adapter: 'claude' }, { adapter: 'codex_cli' }];
+  const quota = { windows: [{ kind: 'seven_day', used: .15, group: 'Fable' }] };
+  const result = await refresh_account_quotas(config, profiles, 'Claude', {
+    read: async profile => { assert.equal(profile.adapter, 'claude'); return quota; },
+    report: async (...args) => assert.deepEqual(args, [config, '/quotas', { account: 'Claude', quota }]),
+  });
+  assert.deepEqual(result, { refreshed: [{ account: 'Claude', quota }], failed: [] });
+});
+
+test('account quota shares the service lease across independent readers', async t => {
+  const { account_quota } = await import('../runner/adapters/index.mjs');
+  const service_home = mkdtempSync(join(tmpdir(), 'quota-lease-'));
+  t.after(() => rmSync(service_home, { recursive: true, force: true }));
+  let complete, calls = 0;
+  const run = (_executable, _args, _options, callback) => {
+    calls++;
+    complete = () => callback(null, JSON.stringify(CLAUDE_USAGE_OUTPUT));
+  };
+  const profile = { adapter: 'claude', executable: process.execPath };
+  const first = account_quota(profile, { service_home, run });
+  const joined = account_quota(profile, { service_home, run: (...args) => run(...args) });
+  await Promise.resolve();
+  complete();
+  assert.deepEqual(await first, await joined);
+  assert.equal(await account_quota(profile, { service_home, run }), null);
+  assert.equal(calls, 1);
 });
 
 test('Codex classifies software error codes without interpreting prose or retrying the delivery', async t => {
@@ -3685,7 +3863,7 @@ test('claude edits a project at write access and runs general commands only at a
     const project_edit = `Edit(${claude_rule_path(project)}/**)`;
     assert.equal(allowed.includes(project_edit), project_access === 'write');
     assert.equal(disallowed.includes(project_edit), project_access === 'read');
-    assert.ok(disallowed.includes(`Edit(${claude_rule_path(join(project, '.agents', 'skills'))}/**)`));
+    for (const folder of ['.agents', '.claude']) assert.ok(disallowed.includes(`Edit(${claude_rule_path(join(project, folder, 'skills'))}/**)`), project_access + folder);
     assert.ok(!call.args.includes('Bash') && !call.args.includes('PowerShell'));
     assert.ok(call.args.includes('Bash(codiscuss room *)') && call.args.includes('--settings'));
   }
@@ -3699,6 +3877,10 @@ test('claude edits a project at write access and runs general commands only at a
   for (const [project_access, mode] of [['auto', 'auto'], ['full', 'bypassPermissions']]) {
     const level = (await cli_delivery_fixture(t, 'claude', { events: result, config: { cwd: project, project_access } })).calls[0].args;
     assert.equal(level[level.indexOf('--permission-mode') + 1], mode);
+    // The project's own skills stay closed to the edit tools below 全放开 only (user 2026-12-03).
+    for (const folder of ['.agents', '.claude']) {
+      assert.equal(level.includes(`Edit(${claude_rule_path(join(project, folder, 'skills'))}/**)`), project_access !== 'full', project_access + folder);
+    }
   }
 });
 
@@ -6373,6 +6555,14 @@ test('a host that kept working after its dispatch keeps its turn running, moved 
   assert.deepEqual((state.posts || []).map(post => [post.body.execution_id, post.body.text]), [[2, '改完了']]);
 });
 
+test('the API host prompt includes the experience procedure only for a room request', () => {
+  const context = { participant: 'DeepSeek', role: 'host', mode: 'free' };
+  const procedure = /整条派活被拒、没有发出/;
+  assert.match(system_prompt(context), procedure);
+  assert.doesNotMatch(system_prompt({ ...context, discussion_request: {} }), procedure);
+  assert.doesNotMatch(system_prompt({ ...context, role: 'member' }), procedure);
+});
+
 test("an expert prompt is only the member's own text, and the API file rule is fixed in its system prompt", () => {
   assert.deepEqual(EXPERT_PROMPT_PRESETS, {}, 'must-know software rules are fixed by the runner, not replaceable presets');
   assert.equal(expert_prompt({ adapter: 'api' }), '');
@@ -7069,17 +7259,14 @@ test('execution details rebuild each CLI log in order, a result filling in its c
 });
 
 for (const route of ['modeler', 'other', 'private']) {
-  test(`Tripo credential reaches only the workflow modeler in a real child process: ${route}`, async t => {
+  test(`Tripo credential reaches only the owner-selected modeler in a real child process: ${route}`, async t => {
     const f = await fixture(t);
     const home = f.config.directory;
     const secret = randomUUID();
     const probe = join(home, 'child-key-digest');
-    save_workflow(home, { id: 'model-generation', skill: 'Model the object.', agents: [
-      { card: 'modeler', name: 'Codex-modeler', label: 'Modeler', system_prompt: 'Model the object.' },
-    ] }, validate_preset);
     model_settings(home, seal_admin_model_settings(home, { api_key: secret }));
     Object.assign(f.config, { api_home: home, model_generation: true,
-      workflow: { id: 'model-generation', enabled: true, members: { modeler: route === 'other' ? 'SomeoneElse' : 'Codex' } } });
+      ...model_specialist_patch({ model_specialist: route === 'other' ? 'Other' : 'Codex' }, [...f.room.members, { id: 2, name: 'Other', status: 'active' }]) });
     f.config.participants.Codex = { adapter: 'codex_cli', executable: process.execPath };
     if (route === 'private') {
       f.member.pending = [];
@@ -7089,7 +7276,13 @@ for (const route of ['modeler', 'other', 'private']) {
     process.env.TRIPO_API_KEY = 'ambient-fixture';
     t.after(() => { if (previous === undefined) delete process.env.TRIPO_API_KEY; else process.env.TRIPO_API_KEY = previous; });
     const cli = fake_cli([{ type: 'thread.started', thread_id: 'session-tripo' }, { type: 'turn.completed' }], { tripo_probe: probe });
-    const deliver = (profile, binding, task) => deliver_task(profile, binding, task, cli.spawn_process, join(home, 'user'));
+    const deliver = (profile, binding, task) => {
+      if (route !== 'private') {
+        const data = JSON.parse(readFileSync(runtime_file(home, 'free-1.task.json'), 'utf8'));
+        assert.deepEqual(data.model, { specialist_members: route === 'modeler' ? ['Codex'] : [], tripo_configured: true });
+      }
+      return deliver_task(profile, binding, task, cli.spawn_process, join(home, 'user'));
+    };
     await new FreeRoomRunner(f.config, f.store, deliver).tick();
     assert.equal(cli.calls.length, 1);
     await cli.calls[0].closed;
@@ -7513,4 +7706,104 @@ test('restart recovery captures only the exact completed delivery and never rede
     if (['failed-turn', 'unknown-error', 'old-turn', 'child-turn', 'conflict', 'wrong-session', 'legacy-retry'].includes(scenario)) assert.match(execution.result, /重启后无法确认上次执行结果/, scenario);
     if (['empty', 'denied', 'agy-denied'].includes(scenario)) assert.match(execution.result, /会话已结束，但未提交本次回答/, scenario);
   }
+});
+
+test('host experience migrates a multiline preference once and preserves the legacy editor', () => {
+  const home = mkdtempSync(join(tmpdir(), 'experience-'));
+  try {
+    const path = join(home, 'launch-settings.json');
+    writeFileSync(path, JSON.stringify({ system_prompts: { host: 'first\nsecond' } }));
+    for (let run = 0; run < 2; run++) save_launch_settings(home, { experience: { action: 'list' } });
+    const stored = JSON.parse(readFileSync(path, 'utf8'));
+    assert.equal(stored.system_prompts.host, undefined);
+    assert.deepEqual(stored.host_experience.entries.map(item => item.text), ['first\nsecond']);
+    assert.equal(save_launch_settings(home, { system_prompts: { host: 'new' } }).system_prompts.host, 'new');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('room intents and daily-review suggestions move through their states only by the right hands', () => {
+  const state = { entries: [], suggestions: [] };
+  const host = { kind: 'host', room_id: 'r1', message_id: 5, cited: 'user', project: '', execution_id: 7 };
+  const moss = { kind: 'moss', room_id: 'r2', message_id: 9, cited: 'dispatch', project: '', review_id: 100 };
+  assert.throws(() => change_experience(state, { action: 'propose', stage: 'intent', text: 'x' }, moss), /只有房间主持人/);
+  for (let index = 0; index < 11; index++) change_experience(state, { action: 'propose', stage: 'intent', text: `intent ${index}` }, host);
+  const [intent] = state.suggestions;
+  assert.throws(() => change_experience(state, { action: 'accept', id: intent.id }), /还没有做成/);
+  assert.throws(() => change_experience(state, { action: 'propose', intent: intent.id, text: 'Early' }, host), /找不到要完成的意图/);
+  change_experience(state, { action: 'go', id: intent.id });
+  assert.equal(state.suggestions[0].status, 'working');
+  change_experience(state, { action: 'fail', id: intent.id, unconfirmed: true });
+  change_experience(state, { action: 'go', id: intent.id });
+  assert.deepEqual([state.suggestions[0].status, state.suggestions[0].attempts], ['working', 1]);
+  change_experience(state, { action: 'propose', intent: intent.id, text: 'Rule', scope: 'global' }, { ...host, message_id: 6 });
+  assert.deepEqual([state.suggestions[0].id, state.suggestions[0].stage, state.suggestions[0].execution_id], [intent.id, 'product', 7]);
+  change_experience(state, { action: 'accept', id: intent.id });
+  assert.deepEqual(state.history.map(item => [item.status, item.origin, item.execution_id]), [['accepted', 'intent', 7]]);
+  change_experience(state, { action: 'propose', text: 'A' }, moss);
+  const daily = state.suggestions.at(-1);
+  assert.throws(() => change_experience(state, { action: 'propose', update: daily.id, text: 'A2' }, moss), /正在深化/);
+  change_experience(state, { action: 'refine', ids: [daily.id], submission: 'send-back-1' });
+  assert.equal(state.suggestions.at(-1).refine_submission, 'send-back-1');
+  assert.throws(() => change_experience(state, { action: 'accept', id: daily.id }), /正在由 MOSS 深化/);
+  assert.throws(() => change_experience(state, { action: 'propose', update: daily.id, text: 'A2' }, host), /正在深化/);
+  change_experience(state, { action: 'propose', update: daily.id, text: 'A2' }, { ...moss, room_id: 'steward', message_id: 11 });
+  assert.deepEqual([daily.id, 'A2', 'pending'], [state.suggestions.at(-1).id, state.suggestions.at(-1).text, state.suggestions.at(-1).status]);
+  change_experience(state, { action: 'refine', ids: [daily.id], submission: 'send-back-1' });
+  assert.equal(state.suggestions.at(-1).status, 'pending');
+  assert.equal(state.suggestions.at(-1).review_id, 100);
+  assert.equal(state.suggestions.at(-1).sources.length, 2);
+  change_experience(state, { action: 'propose', kind: 'workflow', text: 'Steps', workflow: 'wf' }, moss);
+  assert.throws(() => change_experience(state, { action: 'accept', id: state.suggestions.at(-1).id }), /工作流页/);
+  const draft = state.suggestions.at(-1);
+  change_experience(state, { action: 'refine', id: draft.id });
+  change_experience(state, { action: 'propose', update: draft.id, text: 'Steps 2' }, { ...moss, room_id: 'steward', message_id: 12 });
+  assert.deepEqual([state.suggestions.at(-1).kind, state.suggestions.at(-1).workflow], ['workflow', 'wf']);
+  change_experience(state, { action: 'dismiss', ids: [daily.id] });
+  assert.deepEqual(state.history.at(-1), { ...state.history.at(-1), status: 'dismissed', review_id: 100, scene: 'daily' });
+});
+
+test('host experience bounds and expires suggestions and preserves reviewed provenance', () => {
+  const state = experiences({}), project = resolve('project'), sub = resolve(project, 'module');
+  const source = { kind: 'host', room_id: 'demo', message_id: 3, project: sub };
+  const submit = text => change_experience(state, { action: 'propose', scope: project, text }, source);
+  assert.throws(() => submit('x'.repeat(301)));
+  for (let i = 0; i < 10; i++) submit('x'.repeat(300));
+  assert.throws(() => submit('full'));
+  state.suggestions[0].created_at = '2000-01-01';
+  submit('new');
+  assert.equal(state.suggestions.length, 10);
+  const id = state.suggestions[0].id;
+  change_experience(state, { action: 'seen', ids: [id] });
+  assert.equal(state.suggestions.filter(item => item.seen).length, 1);
+  change_experience(state, { action: 'accept', id });
+  change_experience(state, { action: 'edit', id: state.entries[0].id, text: 'edited' });
+  assert.deepEqual(state.entries[0].source, source);
+  assert.equal(state.entries[0].user_modified, true);
+  assert.match(applicable_text(state, sub), /edited/);
+  assert.equal(applicable_text(state, project + '-foreign'), '');
+});
+
+test('host experience removal suggestions require owner acceptance', () => {
+  const state = experiences({}), source = { kind: 'moss', room_id: 'demo', message_id: 10 };
+  change_experience(state, { action: 'add', text: 'Old rule' });
+  const id = state.entries[0].id;
+  change_experience(state, { action: 'propose', id, text: 'Superseded', remove: true }, source);
+  assert.equal(state.entries.length, 1);
+  change_experience(state, { action: 'accept', id: state.suggestions[0].id });
+  assert.deepEqual(state.entries, []);
+  assert.deepEqual(state.suggestions, []);
+});
+
+test('host experience rejects missing provenance and injects an accepted rule only for its project', () => {
+  const state = experiences({});
+  const scope = resolve('project'), input = { action: 'propose', text: 'Prefer a reviewer', scope };
+  assert.throws(() => change_experience(state, input));
+  change_experience(state, input, { kind: 'host', room_id: 'demo', message_id: 123, project: scope });
+  assert.equal(applicable_text(state, scope), '');
+  change_experience(state, { action: 'accept', id: state.suggestions[0].id });
+  const id = state.entries[0].id;
+  assert.equal(applicable_text(state, scope), `[${id}] Prefer a reviewer`);
+  assert.equal(applicable_text(state, resolve('other')), '');
+  change_experience(state, { action: 'disable', id });
+  assert.equal(applicable_text(state, scope), '');
 });

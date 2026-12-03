@@ -21,6 +21,7 @@ const PARTICIPANT_SKILL = 'discuss-participant';
 const MEMORY_MAX_BYTES = 20 * 1024;
 const MEMORY_NAME = 'MEMORY.md';
 const CONFIRMATION_SKILLS = ['local-stt-setup', 'local-tts-setup', 'notify-setup', 'cloudflare-deploy'];
+export { EXPERIENCE_REVIEW_DUTY } from './steward_proactive.mjs';
 const SKILLS = ['rooms-overview', 'codiscuss-help', 'dispatch-analysis', 'share-card', 'codiscuss-draft-cleanup', ...CONFIRMATION_SKILLS];
 const platform_skill = id => CONFIRMATION_SKILLS.includes(id.toLowerCase());
 const FIELDS = ['adapter', 'model', 'effort', 'cwd', 'skills', 'create_rooms'];
@@ -307,11 +308,11 @@ export function steward_message(skill, context, lang, confirmed = false) {
 }
 
 /** Advertise skill descriptions and paths, never the bodies of skills not named by the request. */
-export function steward_task_catalog(config, window = 'main', key = '') {
+export function steward_task_catalog(config, window = 'main', key = '', daily_review = false) {
   const settings = read_steward_settings(config);
   const allowed = window === 'group' ? settings?.steward?.windows?.[key]?.skills || [] : window === 'private'
     ? settings?.steward?.private?.skills ?? SKILLS : settings ? settings.steward?.skills ?? SKILLS : config.steward_skills || [];
-  const ids = window === 'group' ? allowed.filter(id => id.toLowerCase() !== RETIRED_STEWARD_SKILL) : SKILLS.filter(id => allowed.includes(id));
+  const ids = window === 'group' ? allowed.filter(id => id.toLowerCase() !== RETIRED_STEWARD_SKILL) : SKILLS.filter(id => allowed.includes(id) || (daily_review && id === "dispatch-analysis"));
   return ids.filter(id => window === 'main' || !CONFIRMATION_SKILLS.includes(id.toLowerCase())).flatMap(id => {
     const managed = window === 'main' && config.api_home && CONFIRMATION_SKILLS.includes(id);
     const path = managed ? join(account_space(config.api_home).workspace, 'steward', 'skills', id, 'SKILL.md')

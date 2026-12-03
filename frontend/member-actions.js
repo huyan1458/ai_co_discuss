@@ -92,11 +92,14 @@ export async function save_member_model(bridge, name, { model, effort, service_t
 
 /**
  * Action groups for one member: taking part (instructions, credentials, description), its place in the room, and removal.
+ * The room overview lays these groups out as they are; each item's `rail` names the group the rail menu regroups it
+ * into (`settings`, `join`, `place`, `removal`), see FreeBoard's member_menu.
  * @param {object} member A `room.free.members` entry.
- * @param {object} context `view` (the current snapshot), `act` and `describe` (opens the description editor).
- * @returns {object[][]} Groups of `{ label, icon, disabled?, color?, onSelect }`.
+ * @param {object} context `view` (the current snapshot), `act`, `describe` (opens the description editor) and
+ *   `confirm_remove(member)`, which asks before 移除 (user 2026-12-03, #23072).
+ * @returns {object[][]} Groups of `{ label, icon, rail, disabled?, color?, onSelect }`.
  */
-export function member_actions(member, { view, act, describe, external, revoke, copy_link }) {
+export function member_actions(member, { view, act, describe, external, revoke, copy_link, confirm_remove }) {
   const access = view.access;
   // A member from another computer has no credentials or launch here: its own dialog holds the reading record and
   // the protections (extend, downgrade, revoke); it is never the host.
@@ -105,19 +108,20 @@ export function member_actions(member, { view, act, describe, external, revoke, 
   const locked = !access?.can_manage;
   const session_running = ["active", "paused"].includes(view.room?.session?.status);
   const current_host = session_running && member.role === "host";
-  const change = (label, icon, action, extra = {}) => ({ label, icon,
+  const change = (label, icon, action, extra = {}) => ({ label, icon, rail: "place",
     disabled: locked, onSelect: () => act("change_member", { member_id: member.id, name: member.name, action, ...extra }) });
   return [[
-    ...(member.access === "manual" ? [{ label: t('复制启动指令（含凭证）'), icon: "i-lucide-rocket", disabled: locked || !available, onSelect: () => act("copy_member_launch", member.name) }] : []),
-    { label: t('名称与描述'), icon: "i-lucide-user-pen", disabled: locked, onSelect: () => describe(member.name) },
-    { label: t('复制参与说明'), icon: "i-lucide-copy", disabled: locked, onSelect: () => act("copy_member_join", member.name) },
-    { label: t('下载私有配置'), icon: "i-lucide-download", disabled: locked || !available, onSelect: () => act("download_member_access", member.name) },
-    ...(member.access === "manual" ? [{ label: t('复制凭证文本'), icon: "i-lucide-key-round", disabled: locked || !available, onSelect: () => act("copy_member_access_text", member.name) }] : []),
+    ...(member.access === "manual" ? [{ label: t('复制启动指令（含凭证）'), icon: "i-lucide-rocket", rail: "join", disabled: locked || !available, onSelect: () => act("copy_member_launch", member.name) }] : []),
+    { label: t('名称与描述'), icon: "i-lucide-user-pen", rail: "settings", disabled: locked, onSelect: () => describe(member.name) },
+    { label: t('复制参与说明'), icon: "i-lucide-copy", rail: "join", disabled: locked, onSelect: () => act("copy_member_join", member.name) },
+    { label: t('下载私有配置'), icon: "i-lucide-download", rail: "join", disabled: locked || !available, onSelect: () => act("download_member_access", member.name) },
+    ...(member.access === "manual" ? [{ label: t('复制凭证文本'), icon: "i-lucide-key-round", rail: "join", disabled: locked || !available, onSelect: () => act("copy_member_access_text", member.name) }] : []),
   ], [
     ...(busy(member) ? [{ ...change(t('停止'), "i-lucide-circle-stop", "interrupt"), color: "error" }] : []),
     ...(member.status === "active" && member.role !== "host" ? [change(t('设为主持人'), "i-lucide-crown", "role", { role: "host" })] : []),
     ...(current_host ? [] : [member.status === "active" ? change(t('离开'), "i-lucide-log-out", "away") : { ...change(t('请回'), "i-lucide-log-in", "rejoin"), disabled: locked || (member.access === "runner" && !view.launch.available) }]),
-  ], ...(current_host ? [] : [[{ ...change(t('移除'), "i-lucide-trash-2", "remove"), color: "error" }]])];
+  ], ...(current_host ? [] : [[{ ...change(t('移除'), "i-lucide-trash-2", "remove"), rail: "removal", color: "error",
+    ...(confirm_remove ? { onSelect: () => confirm_remove(member) } : {}) }]])];
 }
 
 /**
@@ -127,11 +131,11 @@ export function member_actions(member, { view, act, describe, external, revoke, 
 function external_actions(member, { view, act, describe, external, revoke, copy_link }) {
   const locked = !view.access?.can_manage;
   return [[
-    ...(external_of(member).pending && copy_link ? [{ label: t('复制邀请链接'), icon: "i-lucide-link", disabled: locked, onSelect: () => copy_link(member) }] : []),
-    { label: external_of(member).pending ? t('邀请详情') : t('读取记录与权限'), icon: "i-lucide-shield-check", disabled: locked, onSelect: () => external?.(member) },
-    { label: t('名称与描述'), icon: "i-lucide-user-pen", disabled: locked, onSelect: () => describe(member.name) },
+    ...(external_of(member).pending && copy_link ? [{ label: t('复制邀请链接'), icon: "i-lucide-link", rail: "join", disabled: locked, onSelect: () => copy_link(member) }] : []),
+    { label: external_of(member).pending ? t('邀请详情') : t('读取记录与权限'), icon: "i-lucide-shield-check", rail: "join", disabled: locked, onSelect: () => external?.(member) },
+    { label: t('名称与描述'), icon: "i-lucide-user-pen", rail: "settings", disabled: locked, onSelect: () => describe(member.name) },
   ], [
-    ...(busy(member) ? [{ label: t('停止'), icon: "i-lucide-circle-stop", color: "error", disabled: locked,
+    ...(busy(member) ? [{ label: t('停止'), icon: "i-lucide-circle-stop", rail: "place", color: "error", disabled: locked,
       onSelect: () => act("change_member", { member_id: member.id, name: member.name, action: "interrupt" }) }] : []),
-  ], [{ label: external_of(member).pending ? t('移除席位') : t('撤销授权'), icon: "i-lucide-ban", color: "error", disabled: locked || external_of(member).ended, onSelect: () => revoke?.(member) }]].filter((group) => group.length);
+  ], [{ label: external_of(member).pending ? t('移除席位') : t('撤销授权'), icon: "i-lucide-ban", rail: "removal", color: "error", disabled: locked || external_of(member).ended, onSelect: () => revoke?.(member) }]].filter((group) => group.length);
 }

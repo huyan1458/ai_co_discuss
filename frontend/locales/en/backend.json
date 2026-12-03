@@ -1,4 +1,8 @@
 {
+  "介入原因须为 1 至 300 字。": "Enter a reason between 1 and 300 characters.",
+  "找不到可补充原因的派活或已停止执行。": "No matching dispatch or stopped execution was found.",
+  "经验编号不存在、已停用或不适用于本房间。": "The experience ID is unknown, disabled, or outside this room’s project.",
+  "只有主持人派活可以引用经验。": "Only a host assigning work can cite experience.",
   "审批请求编号无效": "Invalid approval request ID",
   "审批决定只能提交放行或拒绝": "An approval decision must contain only Allow or Deny and the request ID",
   "审批已过期、已处理或不属于当前执行": "The approval expired, was already processed, or does not belong to this run",
@@ -1125,6 +1129,8 @@
   "主持人操作类型无效": "Invalid host control type",
   "主持人操作留痕的成员或内容无效": "Invalid member or content in the host control record",
   "旧会话与当前运行方式不兼容，已改用新会话": "The earlier session does not fit how this member now runs; a new session was started",
+  "连接 Claude 接口失败，正在第 {attempt}/{max} 次重试": "Could not reach the Claude API; retrying ({attempt}/{max})",
+  "连接 Claude 接口中断后 {minutes} 分钟仍未恢复，已停止本次执行；多为网络或代理不稳定，可稍后重试": "The connection to the Claude API dropped and had not recovered after {minutes} minutes, so this execution was stopped. This is usually an unstable network or proxy; try again later.",
   "对象存储附件大小须在 1 字节至 2 GiB 之间": "An object storage attachment must be between 1 byte and 2 GiB",
   "附件的 Content-Type 无效": "The attachment Content-Type is invalid",
   "仅超过 {limit} MiB 的附件使用对象存储": "Only attachments over {limit} MiB use object storage",
@@ -1176,5 +1182,9 @@
   "已删除": "Deleted",
   "已在回收站，请先还原": "This file is in the recycle bin. Restore it first.",
   "外部用户在场，保守档下无法按只读档运行，暂停接单：{reason}": "An external user is present; this member cannot run in read-only mode under conservative protection and is paused: {reason}",
-  "正文提到了 {mentions} 但未指定 --to（或 --detach），这样不会唤醒对方；要派活请补上 --to，仅作文本提及请去掉 @ 符号": "The message mentions {mentions} without --to (or --detach), which will not wake them. Add --to to dispatch, or drop the @ sign for a plain text reference."
+  "正文提到了 {mentions} 但未指定 --to（或 --detach），这样不会唤醒对方；要派活请补上 --to，仅作文本提及请去掉 @ 符号": "The message mentions {mentions} without --to (or --detach), which will not wake them. Add --to to dispatch, or drop the @ sign for a plain text reference.",
+  "意图编号无效。": "Invalid intent ID.",
+  "找不到提出这条意图的执行。": "Cannot find the execution that raised this intent.",
+  "主持人不在房间，无法交给它去做。": "The host is not in the room, so it cannot take this on.",
+  "用户同意你在执行 #{execution_id} 中提出的意图（编号 {intent_id}）。请在后台完成，不占用主线：起草较长时派一位成员用 --detach 去写，本次执行尽快结束，等它交回再提交。经验用 experience-propose 带 intent 字段提交成品；工作流先用 workflow-creator 写出草稿并保存为未启用，再提交 kind 为 workflow 的成品。做不成就在回答里说明原因。": "The user agreed to the intent you raised in execution #{execution_id} (ID {intent_id}). Finish it in the background without holding the main thread: if drafting will take a while, have a member write it with --detach, end this execution soon and submit when it hands back. For a rule, submit the finished suggestion with experience-propose and the intent field; for a workflow, first write a draft with workflow-creator and save it disabled, then submit a suggestion with kind workflow. If you cannot, say why in your answer."
 }

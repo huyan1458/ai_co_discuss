@@ -365,13 +365,18 @@ test('guest, member headers, cross-site callers and task access files cannot bor
 });
 
 test('a signed-in administrator browser needs no room token when implicit loopback ownership is off', async t => {
-  const f = await media_room(t, {}, '', false);
+  const f = await media_room(t, { model_generation: true }, '', false);
   const token = 'c'.repeat(64), now = Math.floor(Date.now() / 1000);
   const db = new DatabaseSync(join(f.home, 'site.sqlite3'));
   db.prepare('INSERT INTO admin_logins (token_hash, created_at, last_seen) VALUES (?,?,?)')
     .run(createHash('sha256').update(token).digest('hex'), now, now);
   db.close();
   const admin = { ...LOCAL, Cookie: `codiscuss_admin=${token}` };
+  for (const model_specialist of ['Codex', '']) {
+    const update = await json(f.site, '/api/local/room-settings', { room_id: f.config.room, token: '', model_specialist }, admin);
+    assert.equal(update.status, 200, JSON.stringify(update.body));
+    assert.equal(load_config(f.config_path).model_specialist, model_specialist);
+  }
   const lookup = { room_id: f.config.room, job_id: randomUUID() };
   assert_media_denied(await json(f.site, '/api/local/media-job', lookup, LOCAL));
   const absent = await json(f.site, '/api/local/media-job', lookup, admin);
@@ -535,8 +540,43 @@ test('paired generation is pinned to the authenticated site and cannot load an a
   }
 });
 
-test('Tripo settings keep keys private across local and paired updates and modeling child launches', async t => {
+test('paired room settings assign and clear the specialist without a saved room token', async t => {
   const f = await media_room(t, { model_generation: true });
+  const previous = process.env.DISCUSS_SERVICE_HOME;
+  process.env.DISCUSS_SERVICE_HOME = f.home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DISCUSS_SERVICE_HOME;
+    else process.env.DISCUSS_SERVICE_HOME = previous;
+  });
+  writeFileSync(join(f.home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(f.site).port) }));
+  for (const model_specialist of ['Codex', '']) {
+    const command = relayed_command('https://paired.test', 'room-settings', { room_id: f.config.room, token: '', model_specialist });
+    const update = await run_launch_command({ ...command, device: 'authenticated-fixture' });
+    assert.equal(update.status, 200, JSON.stringify(update.body));
+    assert.equal(load_config(f.config_path).model_specialist, model_specialist);
+  }
+});
+
+test('launch rejects member credentials when assigning a model specialist', async t => {
+  const f = await media_room(t);
+  const input = { site: f.site, entry: 'web', model_specialist: 'Codex',
+    room: { members: ['Codex'], title: 'Member launch', submission_id: randomUUID() } };
+  const denied = await json(f.site, '/api/local/launch', input, { ...LOCAL, 'X-Acting-Member-Token': f.config.members.Codex.token });
+  assert.equal(denied.status, 403, JSON.stringify(denied.body));
+  await assert.rejects(launch_discussion(f.home, { ...input, access_file: 'member.access.json' }), /仅房主|owner/i);
+  const previous = process.env.DISCUSS_ACCESS_FILE;
+  try {
+    process.env.DISCUSS_ACCESS_FILE = 'member.access.json';
+    await assert.rejects(launch_discussion(f.home, input), /仅房主|owner/i);
+  } finally {
+    if (previous === undefined) delete process.env.DISCUSS_ACCESS_FILE;
+    else process.env.DISCUSS_ACCESS_FILE = previous;
+  }
+});
+
+test('Tripo settings keep keys private across local and paired updates and modeling child launches', async t => {
+  const f = await media_room(t, { model_generation: true, model_specialist: 'Codex' });
+  assert.equal((await room_models(f.home, f.proof)).model_specialist, 'Codex');
   const route = '/api/local/model-settings';
   const read = () => json(f.site, route, {}, LOCAL);
   const initial = await read();
@@ -556,8 +596,9 @@ test('Tripo settings keep keys private across local and paired updates and model
   assert.equal(update.body.configured, true, JSON.stringify(update.body));
   assert.deepEqual(Object.keys((await read()).body).sort(), ['configured', 'public_key', 'region']);
   assert.ok(!JSON.stringify(update.body).includes(secret));
-  const binding = { id: 'model-generation', card: 'modeler' };
-  const config = { ...f.config, api_home: f.home };
+  const binding = (await json(f.site, f.room, undefined, { 'X-Discussion-Token': f.proof.token })).body.members.find(item => item.name === 'Codex');
+  await room_settings(f.home, { ...f.proof, model_specialist: binding.name });
+  const config = { ...load_config(f.config_path), api_home: f.home };
   const child_digest = (room_config, role) => {
     const run = with_child_environment(execFileSync, () => model_environment(room_config, role));
     return run(process.execPath, ['-e',
@@ -565,8 +606,21 @@ test('Tripo settings keep keys private across local and paired updates and model
       { env: { ...process.env, TRIPO_API_KEY: 'ambient-fixture' }, encoding: 'utf8' });
   };
   assert.equal(child_digest(config, binding), 'cn' + createHash('sha256').update(secret).digest('hex'));
-  assert.equal(child_digest(config, { ...binding, card: 'host' }), '');
+  assert.equal(child_digest(config, { id: binding.id + 1, name: 'Other' }), '');
+  assert.equal(child_digest(config, null), '');
+  assert.equal(child_digest({ ...config, model_specialist: '' }, binding), '');
+  for (const headers of [{ 'X-Acting-Member-Token': f.config.members.Codex.token },
+    { 'X-Discussion-Token': f.config.members.Codex.token }, { 'X-Discussion-Read-Only': '1' }]) {
+    const refused = await json(f.site, '/api/local/room-settings', { ...f.proof, model_specialist: '' }, { ...LOCAL, ...headers });
+    assert.equal(refused.status, 403);
+  }
+  await assert.rejects(room_settings(f.home, { ...f.proof, token: f.config.members.Codex.token, model_specialist: '' }));
+  assert.equal((await room_models(f.home, f.proof)).model_specialist, binding.name);
   assert.equal(child_digest({ ...config, model_generation: false }, binding), '');
+  await assert.rejects(host_control(f.home, 'model-specialist', { model_specialist: 'Codex' }));
+  await room_settings(f.home, { ...f.proof, model_generation: false });
+  await room_settings(f.home, { ...f.proof, model_generation: true });
+  assert.equal(child_digest({ ...load_config(f.config_path), api_home: f.home }, binding), '');
   const replacement = randomUUID();
   const file = join(f.home, 'private-admin-input.json');
   writeFileSync(file, JSON.stringify({ api_key: replacement }), { mode: 0o600 });
@@ -576,6 +630,21 @@ test('Tripo settings keep keys private across local and paired updates and model
   assert.ok(!JSON.stringify(response).includes(replacement));
   assert.equal((await json(f.site, route, { region: 'global' }, LOCAL)).body.configured, true);
   assert.equal(child_digest(config, binding), 'global' + createHash('sha256').update(replacement).digest('hex'));
+  const owner = { 'X-Discussion-Token': f.proof.token };
+  const invite = async () => {
+    const reply = await json(f.site, f.room + '/members', { name: 'Claude', token: randomUUID() }, owner);
+    assert.ok([200, 201].includes(reply.status), JSON.stringify(reply.body));
+    return reply.body.members.find(member => member.name === 'Claude' && member.status === 'active');
+  };
+  const original = await invite();
+  await room_settings(f.home, { ...f.proof, model_specialist: original.name });
+  const saved = () => ({ ...load_config(f.config_path), api_home: f.home });
+  assert.equal(child_digest(saved(), original), 'global' + createHash('sha256').update(replacement).digest('hex'));
+  const removed = await json(f.site, f.room + '/members/' + original.id, { action: 'remove' }, owner);
+  assert.equal(removed.status, 200, JSON.stringify(removed.body));
+  const successor = await invite();
+  assert.notEqual(successor.id, original.id);
+  assert.equal(child_digest(saved(), successor), '');
   assert.equal((await json(f.site, route, { clear: true }, LOCAL)).body.configured, false);
   assert.equal(child_digest(config, binding), '');
 });

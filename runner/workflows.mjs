@@ -1014,14 +1014,16 @@ export function save_workflow(home, input, validate_card, base = {}) {
 }
 
 /**
- * What a saved or previewed workflow gets wrong about its steps without being refused, since steps are soft (the host
- * follows SKILL.md): a sub-workflow attaching to a stage the main canvas lacks, and a sub-workflow node on the main
+ * What a saved or previewed workflow gets wrong without being refused, since the canvas and steps are soft (the host
+ * follows SKILL.md): a missing main canvas, a sub-workflow attaching to a stage the main canvas lacks, and a sub-workflow node on the main
  * canvas inside a stage its sub-workflow does not attach to.
  */
 export function workflow_warnings(workflow) {
   const stages = workflow.flow?.stages || [];
   const known = stages.map(stage => stage.id);
   const warnings = [];
+  // The main canvas is what the user reads to follow the workflow; the program never needs it, so a missing one only warns.
+  if (!workflow.flow) warnings.push(`主线没有示意图 ${FLOW_FILE}：照 SKILL.md 画一张谁接谁、哪里交回主持人、哪里循环的示意图，再保存一次`);
   for (const sub of workflow.sub_workflows || []) {
     const unknown = (sub.attach || []).filter(stage => !known.includes(stage));
     if (unknown.length) warnings.push(`子工作流 ${sub.id} 的 attach 写了主线画布没有的步骤：${unknown.join('、')}`);

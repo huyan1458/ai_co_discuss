@@ -134,7 +134,10 @@ test('complete skills install idempotently, preserve user edits and keep hashes 
     const skills = join(directory, 'skills'), record = join(directory, 'service', 'skills-manifest.json');
     assert(install_skills(skills, record).every(item => item.status === 'installed'));
     assert(existsSync(join(skills, 'discuss-host/references/manual.md')));
-    assert.deepEqual(SKILLS, ['discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session', 'workflow-creator']);
+    assert.deepEqual(SKILLS, ['discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session', 'workflow-creator', 'prompt-design', 'model-generation', 'video-generation', 'screen-acceptance']);
+    for (const name of ['model-generation', 'video-generation', 'screen-acceptance']) {
+      assert(existsSync(join(skills, name, 'SKILL.md')), `Missing installed skill: ${name}`);
+    }
     assert.deepEqual(readdirSync(skills).sort(), [...SKILLS].sort());
     assert.equal(existsSync(join(skills, '.codiscuss-skills.json')), false);
     assert(install_skills(skills, record).every(item => item.status === 'unchanged'));
@@ -438,7 +441,8 @@ test('optional shipped skills stay out by default, install across clients on --o
   const execute = extra => spawnSync(process.execPath, [CLI, ...base, ...extra], { env, encoding: 'utf8', timeout: 40000 });
 
   assert(shipped_optional_skills().some(item => item.name === 'forum-browsing' && item.label && item.description));
-  assert.deepEqual(SKILLS, ['discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session', 'workflow-creator']);
+
+  assert.deepEqual(SKILLS, ['discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session', 'workflow-creator', 'prompt-design', 'model-generation', 'video-generation', 'screen-acceptance']);
 
   const plain = execute([]);
   assert([0, 2].includes(plain.status), plain.stderr);

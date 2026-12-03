@@ -13,7 +13,7 @@ import { atomic_json } from '../files.mjs';
 import { t } from '../i18n.mjs';
 import { allowed_command } from './claude_lockdown_hook.mjs';
 import { cli_delivery, turn_log_entries } from './cli.mjs';
-import { BackgroundTasks, carve_protected, DENIAL_FIELD, EDIT_TOOLS, json_line, launch_directory, MAX_DENIALS, model_entry, MODEL_PATTERN, not_sent, page_sessions, project_directory,
+import { BackgroundTasks, carve_protected, DENIAL_FIELD, EDIT_TOOLS, json_line, launch_directory, MAX_DENIALS, model_entry, MODEL_PATTERN, not_sent, page_sessions, project_directory, project_skill_directories,
   prompt_title, query_catalog, read_json, remove_session_files, same_path, shell_written_paths, TASK_SUBCOMMANDS, task_extra_commands, trim_preview } from './common.mjs';
 
 // agy stores its generation settings as protobuf; field 28 (tag bytes 0xe2 0x01) holds the model actually used.
@@ -320,7 +320,7 @@ function agy_project_grants(config, task, folders, user_home) {
     && ![...read_only, ...writable_extras].some(path => same_path(path, directory)));
   const attachments = task.attachment_directories || [];
   const read_only_project = config.project_access === 'read';
-  const project_skills = unique_paths([...projects, ...writable_extras]).map(directory => join(directory, '.agents', 'skills'));
+  const project_skills = project_skill_directories(unique_paths([...projects, ...writable_extras]), config.project_access);
   const protected_paths = [task.directory, ...task.skill_directories, ...agy_skill_directories(user_home), join(user_home, '.gemini'),
     ...project_skills, ...(read_only_project ? projects : []), ...read_only];
   if ([...protected_paths, ...attachments].some(directory => within_directory(directory, task.draft_directory))) {
@@ -1147,5 +1147,6 @@ export const antigravity_cli = {
     history: ({ home = homedir() } = {}) => conversation_history(join(home, '.gemini', 'antigravity-cli')) },
   models: { list: models, defaults, defaults_stamp },
   quota,
+  quota_failure_cooldown_ms: QUOTA_FAILED_MS,
   skills: agy_skills,
 };

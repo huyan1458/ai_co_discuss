@@ -52,7 +52,7 @@ const SHARE_SITE_AS_TEXT = /\.(?:js|mjs|cjs|ps1|bat|cmd|vbs)$/i;
 // on the room and its members, the decision model's choices, messages still queued, attachments and refused commands.
 const SHARE_DROPPED_FIELDS = new Set(["cwd", "session_id", "reported_session", "reported_client", "client_id", "submission_id",
   "lease_until", "adopt_error", "token", "access_token", "descriptions", "extra_directories", "project_directory", "resets",
-  "dispatch_feedback", "delivered_files", "host_strategy"]);
+  "dispatch_feedback", "delivered_files", "host_strategy", "experience", "message_host_experience"]);
 const SHARE_ZEROED_FIELDS = ["quota_until", "held_until"];
 const SHARE_EMPTIED_FIELDS = new Set(["scheduler_decisions", "scheduler_routing", "recommendations", "denials", "queued_messages",
   "ended_externals", "attachments"]);
@@ -689,7 +689,7 @@ const SEND_RETRY_MS = [2000, 5000, 10000];
 const RECONNECT_DELAYS_MS = [2000, 4000, 8000, 15000, 30000];
 const RELAY_POLL_MS = 1500;
 const MODEL_CATALOG_TIMEOUT_MS = 35000;
-const MODEL_CATALOG_ACTIONS = new Set(["room-models", "models", "api-check", "scheduler-check", "image-check", "video-check"]);
+const MODEL_CATALOG_ACTIONS = new Set(["room-models", "models", "api-check", "scheduler-check", "image-check", "video-check", "quota-refresh"]);
 // Without the local service, local operations go through the paired computer, encrypted so the website only sees ciphertext.
 const RELAY_COMMAND_POLL_MS = 250;
 const RELAY_SETTINGS_WAIT_MS = 20000;
@@ -976,6 +976,7 @@ state.create_image_generation = false;
 state.create_image_mode = "api";
 state.create_video_generation = false;
 state.create_model_generation = false;
+state.create_model_specialist = "";
 let create_preferences_pending = {}, create_preferences_saving = null, create_preferences_version = 0;
 let active_room_template_id = "", create_template_folder = null, room_templates_version = 0;
 const template_writes = new Map();
@@ -1138,6 +1139,19 @@ function save_quota_plan(account, plan) {
   });
   quota_plan_writes.set(account, write);
   publish_view();
+}
+
+async function refresh_account_quotas(account) {
+  const room_id = state.room?.id;
+  if (!room_id) return;
+  try {
+    const result = await local_launch_request("quota-refresh", { room_id,
+      token: localStorage.getItem(`discuss-access:${room_id}`) || "", ...(account && { account }) });
+    if (result.refreshed?.length) await refresh_room({ quiet_history: true });
+    if (result.failed?.length) notify("error", t("未能刷新这些账号的额度：{accounts}", { accounts: result.failed.join(", ") }));
+  } catch (error) {
+    notify("error", t("刷新额度失败：{reason}", { reason: error.message }));
+  }
 }
 
 function set_quota_plans(plans, read_seq) {
@@ -2837,6 +2851,7 @@ const LAST_ROOM_KEY = "ai-codiscuss-last-room";
  * The room to open when none is chosen: the address's room, else the one last opened on any device (kept by the
  * computer's website), else the one last opened in this browser, else the first listed.
  */
+const experience_notification_link = new URLSearchParams(location.search).get("page") === "experience";
 let moss_notification_link = new URLSearchParams(location.search).get("moss");
 
 function opening_room() {
@@ -3135,6 +3150,7 @@ function reset_create_form(folder = null) {
 /** Refill an untouched form from the current library and remembered choices. */
 function restore_create_defaults() {
   active_room_template_id = "";
+  state.create_model_specialist = "";
   element("room-form").reset();
   render_expert_inputs("new-expert-modes", default_experts());
   render_host_options("new-room-host", [], "");
@@ -3910,6 +3926,7 @@ function freeze_launch_view(value) {
 /** Overlay the latest choices on the last profile read from the computer. */
 function shown_launch() {
   const source = state.launch;
+  sync_experience_scope();
   if (launch_snapshot?.version === launch_version
       && Object.keys(launch_snapshot.source).length === Object.keys(source).length
       && Object.keys(source).every(key => Object.is(source[key], launch_snapshot.source[key]))) return launch_snapshot.view;
@@ -3986,7 +4003,48 @@ function set_member_prompt({ name, system_prompt }) {
   return save_member_choice("room-member-model", name, { system_prompt });
 }
 
-/** The owner's prompts for every member and for each platform (launch-settings.json `system_prompts`). */
+let experience_cache_scope;
+let experience_request = 0, experience_review_version = 0;
+let experience_read;
+function sync_experience_scope() {
+  const scope = file_cache_scope();
+  if (experience_cache_scope !== scope) {
+    delete state.launch.host_experience;
+    experience_cache_scope = scope;
+    experience_review_version = 0;
+    experience_read = null;
+  }
+  return scope;
+}
+/** Duty changes don't increment the experience revision. Order that field by its own requests. */
+function receive_experience(snapshot, scope, request, review_write = false) {
+  if (scope !== sync_experience_scope() || !snapshot) return;
+  const current = state.launch.host_experience;
+  const revision = snapshot.revision || 0, previous = current?.revision || 0;
+  const entries = !current || revision > previous || revision === previous && snapshot.review ? snapshot : current;
+  const accept_review = review_write || request > experience_review_version;
+  if (accept_review && snapshot.review) experience_review_version = review_write ? experience_request : request;
+  state.launch.host_experience = { ...entries, review: (accept_review && snapshot.review) || current?.review };
+}
+function manage_experience(input) {
+  const scope = sync_experience_scope();
+  if (input) {
+    experience_read = null;
+    return request_experience(scope, input);
+  }
+  if (experience_read) return experience_read;
+  const read = request_experience(scope).finally(() => {
+    if (experience_read === read) experience_read = null;
+  });
+  return (experience_read = read);
+}
+async function request_experience(scope, input) {
+  const request = ++experience_request;
+  const settings = await local_launch_request("settings", { experience: input || { action: "list" } });
+  receive_experience(settings.host_experience, scope, request, input?.action === "review");
+  publish_view();
+}
+
 async function read_system_prompts() {
   const settings = await local_launch_request("settings");
   return settings?.system_prompts || {};
@@ -4009,6 +4067,9 @@ const member_orders = new Map();
 
 function shown_room() {
   let room = state.room;
+  for (const edit of intervention_writes.values()) {
+    if (room?.id === edit.room_id) room = room_with_intervention(room, edit);
+  }
   for (const copy of member_copies.values()) {
     if (copy.room_id !== room?.id || room.members?.some(member => member.id === copy.member.id)) continue;
     const { name } = copy.member;
@@ -4045,6 +4106,76 @@ function shown_room() {
       default: order.default.map(name => movable.includes(name) ? next.shift() : name) } };
   }
   return room;
+}
+
+const intervention_writes = new Map();
+function room_with_intervention(room, { type, id, reason }) {
+  const notes = room.intervention_notes;
+  return { ...room, intervention_notes: { ...notes, [type]: { ...notes?.[type], [id]: reason } } };
+}
+// Suggestions quoted into MOSS's composer: they turn 深化中 only once the owner sends that message, not on the click.
+let pending_refine = null;
+/** Send daily-review suggestions back to MOSS: its window opens with them quoted; the owner adds how to change them and sends. */
+async function refine_with_moss(items) {
+  await open_steward();
+  if (!state.room || state.room.system_kind !== "steward") return;
+  pending_refine = { room_id: state.room.id, ids: items.map(item => item.id) };
+  const quoted = items.map(item => t("> [{id}] {text}", { id: item.id, text: String(item.text || "").replace(/\n/g, " ") })).join("\n");
+  const request = t("请继续深化这几条经验建议，改完更新原来的建议：\n{items}\n\n我的想法：", { items: quoted });
+  // A draft the owner already had stays; the request goes below it.
+  const current = element("message-input").value.trim();
+  fill_composer(current ? `${current}\n\n${request}` : request, state.attachment_drafts, state.reply_to ? { id: state.reply_to, label: element("reply-label").textContent } : null);
+  element("message-input").focus();
+}
+
+/** The suggestions a message being sent quotes from a pending send-back to MOSS. */
+function refine_targets(room_id, text) {
+  if (!pending_refine || pending_refine.room_id !== room_id) return [];
+  return pending_refine.ids.filter(id => text.includes(id));
+}
+
+/**
+ * Send a send-back to MOSS through this computer in one step: it posts the message and marks the quoted suggestions
+ * against it. A failure puts the text back in the composer to send again with the same submission.
+ */
+async function send_refinement(payload, ids) {
+  const room_id = state.room.id;
+  // The same text sent again after a failure keeps its first submission, so a message that did arrive is not posted twice.
+  if (pending_refine.text !== payload.text) Object.assign(pending_refine, { text: payload.text, submission_id: payload.submission_id });
+  element("message-input").value = "";
+  cancel_reply();
+  try {
+    await manage_experience({ action: "refine_send", ids, text: payload.text, submission_id: pending_refine.submission_id });
+    pending_refine = null;
+    if (state.room?.id === room_id) await refresh_room({ quiet_history: true }).catch(() => {});
+  } catch (error) {
+    if (state.room?.id === room_id && !element("message-input").value.trim()) fill_composer(payload.text, [], null);
+    notify("error", error.message);
+  }
+}
+
+/** The owner agrees to a host's intent: this computer checks it, marks it and wakes that room's host in one step. */
+function start_experience_intent(intent) {
+  return manage_experience({ action: "go", id: intent.id });
+}
+
+async function save_intervention_reason(room_id, target, reason) {
+  const type = target.execution_id ? "executions" : "messages", id = target.execution_id || target.message_id;
+  const key = `${room_id}:${type}:${id}`, edit = { room_id, type, id, reason };
+  intervention_writes.set(key, edit);
+  publish_view();
+  try {
+    const result = await request_json(`/api/rooms/${room_id}/dispatches/reason`, { ...target, reason });
+    if (room_views.has(room_id)) room_views.set(room_id, room_with_intervention(room_views.get(room_id), edit));
+    if (state.room?.id === room_id) {
+      state.room = room_with_intervention(state.room, edit);
+      refresh_room({ quiet_history: true }).catch(() => {});
+    }
+    return result;
+  } finally {
+    intervention_writes.delete(key);
+    publish_view();
+  }
 }
 
 async function change_member(input) {
@@ -4507,7 +4638,8 @@ async function send_queued(id) {
   const preview = item && !visible && !state.sending_preview
     ? { id: item.submission_id || `queued-${id}`, author: "用户", text: item.text, created_at: new Date().toISOString(), saved_id: item.message_id || null,
       interjection_to: item.send_mode === "steer" ? item.to || [state.room.free.members.find(member => member.role === "host" && member.status === "active")?.name] : null,
-      routing: predicted_routing(item, state.room, state.launch?.room_models), files: item.attachments.map(file => ({ name: file.file_name })) } : null;
+      // An interjection goes straight into the busy execution; the scheduler never sees it.
+      routing: item.send_mode !== "steer" && predicted_routing(item, state.room, state.launch?.room_models), files: item.attachments.map(file => ({ name: file.file_name })) } : null;
   if (preview) { state.sending_preview = preview; publish_view(); }
   try { await queue_request({ action: "send", id }, (queue) => {
     if (!preview || !queue?.message_id) return;
@@ -4651,6 +4783,10 @@ async function send_message(event, recipient) {
   if (drafts.length) payload.attachment_start = attachment_start;
   const id = new_submission_id();
   payload.submission_id = id;
+  const refine_ids = refine_targets(state.room.id, payload.text);
+  // A send-back carries only text; with files it would go as an ordinary message and MOSS could not update the cards.
+  if (refine_ids.length && drafts.length) { notify("warning", t("交回 MOSS 深化的消息不能带附件，请先移除附件再发送。")); return; }
+  if (refine_ids.length) return send_refinement(payload, refine_ids);
   const preview = { id, author: payload.author, text: payload.text, created_at: new Date().toISOString(), attachment_start,
     files: drafts.map(file => ({ id: file.id, name: file.file.name, preview_url: file.preview_url, uploaded: Boolean(file.uploaded),
       content_type: file.file.type, size: file.file.size, width: file.width, height: file.height })) };
@@ -4691,6 +4827,7 @@ async function deliver_send(job) {
   job.preview = { ...job.preview, waiting: false };
   publish_view();
   let saved = false;
+  // Quoted suggestions wait for MOSS before it can read the message; a send that fails puts them back.
   const deliver = async () => {
     payload.attachment_ids = await upload_message_attachments(room_id, payload.submitted_by, drafts);
     // The saved card shows these files from this browser's own copy rather than reading them back through the relay.
@@ -6645,7 +6782,7 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
   const launch_draft = launching ? options : null;
   const max_rounds = state.create_chain_rounds;
   const launch_summary = launch_draft && { scheduler: Boolean(launch_draft.scheduler), image_generation: launch_draft.image_generation,
-    image_mode: launch_draft.image_mode, video_generation: launch_draft.video_generation, model_generation: launch_draft.model_generation,
+    image_mode: launch_draft.image_mode, video_generation: launch_draft.video_generation, model_generation: launch_draft.model_generation, model_specialist: launch_draft.model_specialist,
     host_workflows: launch_draft.host_workflows, host_permissions: launch_draft.host_permissions,
     api_max_requests: launch_draft.api_max_requests ?? DEFAULT_API_MAX_REQUESTS,
     participants: Object.fromEntries(Object.entries(payload.experts).filter(([, mode]) => mode === "cli")
@@ -9264,10 +9401,12 @@ async function load_launch_settings({ relay_known = () => {} } = {}) {
     }
     relay_known();
     const template_version = room_templates_version;
+    const experience_scope = sync_experience_scope(), experience_order = ++experience_request;
     const settings = await local_launch_request("settings");
     await window.codiscuss_i18n?.sync_channel_locale?.(settings.channel_locale, patch => local_launch_request("settings", patch))
       .catch(error => notify("error", error.message));
     // Software this computer can run only without its sandbox starts every new card at the one level it offers.
+    receive_experience(settings.host_experience, experience_scope, experience_order);
     state.launch.full_access_only = settings.full_access_only || [];
     state.launch.os_platform = settings.os_platform || "";
     // The user's own 主持策略, offered as chips after the built-in ones; a save on its way keeps the list it showed.
@@ -9382,7 +9521,7 @@ function room_models_fields(result) {
     host_workflows: Boolean(result.host_workflows), host_permissions: result.host_permissions || null, api_max_requests: result.api_max_requests,
     draft_key: result.draft_key || "",
     image_generation: Boolean(result.image_generation), image_mode: result.image_mode || "api", image_configured: Boolean(result.image_configured),
-    video_generation: Boolean(result.video_generation), model_generation: Boolean(result.model_generation), model_configured: Boolean(result.model_configured), video_configured: Boolean(result.video_configured) };
+    video_generation: Boolean(result.video_generation), model_specialist: result.model_specialist || "", model_generation: Boolean(result.model_generation), model_configured: Boolean(result.model_configured), video_configured: Boolean(result.video_configured) };
 }
 
 async function load_room_models(force = false) {
@@ -10532,7 +10671,7 @@ function creation_launch_options() {
     ...(state.create_host_workflows ? { host_workflows: true, ...(state.create_host_permissions ? { host_permissions: state.create_host_permissions } : {}) } : {}),
     ...(state.create_api_max_requests !== DEFAULT_API_MAX_REQUESTS ? { api_max_requests: state.create_api_max_requests } : {}),
     ...(state.create_image_generation ? { image_generation: true, image_mode: state.create_image_mode } : {}),
-    ...(state.create_video_generation ? { video_generation: true } : {}), ...(state.create_model_generation ? { model_generation: true } : {}) };
+    ...(state.create_video_generation ? { video_generation: true } : {}), ...(state.create_model_generation ? { model_generation: true, ...(state.create_model_specialist ? { model_specialist: state.create_model_specialist } : {}) } : {}) };
 }
 
 /** Whether the new room lets its members draw with this computer's image service. */
@@ -10542,7 +10681,8 @@ function write_create_image_generation(value) {
 }
 
 /** Change this form's media choices only. A room template captures them when explicitly saved. */
-function write_create_media({ image_mode, video_generation, model_generation }) {
+function write_create_media({ image_mode, video_generation, model_generation, model_specialist }) {
+  if (model_specialist !== undefined || model_generation === false) state.create_model_specialist = model_specialist || "";
   if (image_mode !== undefined) state.create_image_mode = image_mode;
   if (video_generation !== undefined) state.create_video_generation = Boolean(video_generation);
   if (model_generation !== undefined) state.create_model_generation = Boolean(model_generation);
@@ -12540,7 +12680,7 @@ function view_snapshot() {
     has_earlier: Boolean(transcript?.has_earlier), loading_earlier: Boolean(transcript && earlier_read?.key === transcript.key),
     access: access_snapshot(), admin: admin_snapshot(), entry_account: state.entry_account || "",
     file_cache_scope: file_cache_scope(),
-    create_image_mode: state.create_image_mode, create_video_generation: state.create_video_generation, create_model_generation: state.create_model_generation,
+    create_image_mode: state.create_image_mode, create_video_generation: state.create_video_generation, create_model_generation: state.create_model_generation, create_model_specialist: state.create_model_specialist,
     device: { pairing_machine: state.device.pairing_machine, id: state.device.id, needs: state.device.needs, pairing_code: state.device.pairing_code,
       list: state.device.list,
       prompt: state.device.prompt ? { title: state.device.prompt.title, description: state.device.prompt.description, confirm_label: state.device.prompt.confirm_label } : null },
@@ -13697,7 +13837,7 @@ function change_view_theme(theme) {
 window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, rate_dispatch, load_dispatch_case, feedback_software, send_feedback, upload_feedback_file, upload_progress,
   apply_room_template, capture_create_template_draft, capture_room_template_draft, save_room_template, rename_room_template, delete_room_template, set_default_room_template,
   write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, reorder_expert_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
-  save_quota_pins, save_quota_plan, launch_model_state, sort_model_items, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
+  save_quota_pins, save_quota_plan, refresh_account_quotas, launch_model_state, sort_model_items, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,
   start_drag: start_directory_drag, reconnect: reconnect_live_updates, stop_label, local_request: local_launch_request, open_steward, show_steward_room, request_steward, ensure_steward_configured,
   attachment_markup, link_attachment_placeholders, attachment_download_link, attachment_size, attachment_file_icon, add_attachments, drop_attachments, paste_attachments, visible_attachment_drafts, set_text_preview: (open) => { state.text_preview = open; }, set_image_viewer: (open) => { state.image_viewer = open; }, attachment_cloud_block,
   upload_composer_media_inputs, release_composer_media_inputs, snapshot_media_references, preview_media_reference, write_create_media,
@@ -13714,7 +13854,7 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   device: { recent_timings: () => recent_relay_times.slice(), request: device_request, pair: pair_this_device, take_scanned: take_scanned_pairing, invite: invite_device, renew: renew_this_device, forget: forget_pairing,
     label: device_label, prompt_confirm: () => state.device.prompt?.run(), prompt_cancel: () => state.device.prompt?.cancel() },
   request: request_json, room_patch, rewind_plan, load_earlier_messages, load_messages_until, can_retract_message, identities: IDENTITIES, platform_identity: name => PLATFORM_IDENTITIES[name], display_name, mention_handles, mentioned_members, render_room_markdown, sources: SOURCE_LABELS,
-  set_member_access, set_member_model, set_member_prompt, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, service_tier_label, participant_speed_tier, speed_tier_badge, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_info, local_page_url, open_project_preview, uses_direct_project_preview, read_room_media, read_room_thumbnail, project_media_route, project_media_url, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, decide_chat_approval, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
+  set_member_access, set_member_model, set_member_prompt, manage_experience, start_experience_intent, refine_with_moss, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, experience_notification_link, save_intervention_reason, service_tier_label, participant_speed_tier, speed_tier_badge, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_info, local_page_url, open_project_preview, uses_direct_project_preview, read_room_media, read_room_thumbnail, project_media_route, project_media_url, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, decide_chat_approval, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
   turn_label, turn_guidance, round_groups, limit_rounds, progress_speaker, brief_meta, max_message_length: MAX_MESSAGE_LENGTH, provenance: message_provenance, format_time,
   download_private_attachment, discard_draft_upload,
   rooms_read_seq: () => state.rooms_read_seq || 0 };

@@ -58,6 +58,7 @@
 | 自定义房间主持策略或清空回均衡（仅房主） | `codiscuss room host-strategy <房间ID> --text "策略正文"` / `--body-file FILE` / `--clear` |
 | 查看主持模型规则的随包默认值 / 本机生效值 | `codiscuss launch prompts list --builtin` / `codiscuss launch prompts rule-list` |
 | 启用、关闭、编辑或重置一条主持模型规则 | `codiscuss launch prompts rule-enable ID` / `rule-disable ID` / `rule-set ID --file FILE` / `rule-reset ID` |
+| 添加模型规则或删除自建规则 | `codiscuss launch prompts rule-add MODEL [--file FILE]` / `rule-delete ID`（用 `rule-list` 查看规则 ID） |
 | 查看、保存或删除本机个人策略 | `codiscuss launch strategies list` / `set <名称> --file FILE` / `delete <名称>` |
 | 查看本机可邀请的平台及最近订阅额度（须有「管理成员名单」权限）。每个窗口列出适用模型组和重置时间。已到重置时间的窗口显示 `reset_passed`，新读数到达前不显示余量；其余窗口显示观测时的剩余比例。查不到订阅额度时显示 `unknown`。 | `codiscuss launch host-control invite --list` |
 | 不等某次执行，让它转到后台（须有执行控制权限）。 | `codiscuss launch host-control detach --execution RUN_ID` 或 `codiscuss launch host-control detach --member NAME` |

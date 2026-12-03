@@ -74,7 +74,7 @@ To see what changed in this version, click the version number after "AI CoDiscus
 | Appearance → Language · 语言 | 简体中文, English | Choose the display language. Changes take effect immediately. |
 | Appearance → Visual effects | Full, Compact | Compact turns off background blur and layered shadows for smoother scrolling on slower devices. |
 | Appearance → Archive button in room list | Menu only, Show on hover | Menu only is the default: hovering a room on desktop shows just “…”, and you archive from that menu. Show on hover adds the archive button next to it. Applies to this device only. |
-| Reading → Conversation width | Narrow, Default, Wide | Set the width of the conversation for reading. |
+| Reading → Conversation width | Narrow, Default, Wide | Changes the column width in Messages and Private chat immediately. On narrow screens the column uses the available width. |
 | Reading → Card text size | Small, Medium, Large | Text size inside message cards. Medium is the default; the choice applies to this device only. |
 | Reading → Fold answers longer than | 0.5 screens, 0.7 screens, 1.2 screens | Answers longer than the chosen number of screen heights fold. 1.2 screens is the default; the choice applies to this device only. |
 | Reading → Lines shown when folded | Fewer, Medium, More | A folded answer keeps about 0.35, 0.6 or 0.9 of the screen, converted to lines from the screen height, so phones, tablets and computers each differ. Medium is the default; the choice applies to this device only. |

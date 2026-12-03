@@ -27,7 +27,7 @@ import { api, DiscussionStore, load_config } from '../runner/discussion_runner.m
 import { ATTACHMENT_MAX_BYTES, create_cache_lease, download_cached_attachment } from '../runner/attachment_cache.mjs';
 import { FreeRoomRunner, free_task_files, request_attachments, stat_delivered_files, user_request_texts } from '../runner/free_runner.mjs';
 import { DiscussionService, read_registry } from '../runner/discussion_service.mjs';
-import { HOST_MODEL_RULES } from '../runner/adapters/profiles.mjs';
+import { HOST_MODEL_RULES, host_model_rules } from '../runner/adapters/profiles.mjs';
 import { host_permissions } from '../runner/host_permissions.mjs';
 import { save_site_connection } from '../runner/discussion_local.mjs';
 import { software_models, software_skills } from '../runner/adapters/index.mjs';
@@ -2943,7 +2943,7 @@ test('personal host strategies persist with normalized contents and reject reser
   assert.equal(launch_settings(f.home).host_strategies.length, 1);
   const { create_share_core } = await import('../runner/share_shared.mjs');
   const { share_clean } = create_share_core({});
-  assert.deepEqual(share_clean({ id: 'room', host_strategy: 'Private directions' }), { id: 'room' });
+  assert.deepEqual(share_clean({ id: 'room', host_strategy: 'Private directions', experience: { text: 'Private rule' }, message_host_experience: [{}] }), { id: 'room' });
 });
 
 test('room templates roundtrip through HTTP, enforce an allowlist, and respect remote and hosted grants', async t => {
@@ -3830,6 +3830,54 @@ async function host_management_fixture(t) {
   return { ...f, config, config_path, access_file, grant, control, notices };
 }
 
+test('experience CLI checks source messages and refuses member management', async t => {
+  const { home, config, directory, access_file } = await host_management_fixture(t);
+  const env = { ...process.env, DISCUSS_SERVICE_HOME: home, DISCUSS_ACCESS_FILE: access_file };
+  const file = join(directory, 'proposal.json');
+  writeFileSync(file, JSON.stringify({ text: 'Review changes' }));
+  const settingsFile = join(directory, 'settings-input.json');
+  writeFileSync(settingsFile, JSON.stringify({ experience: { action: 'list' } }));
+  const cli = (args, input) => spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', ...args],
+    { env, input, encoding: 'utf8', windowsHide: true });
+  for (const args of [['experience', 'list'], ['settings', '--file', settingsFile], ['settings'], ['prompts', 'set', 'host', '--file', file]]) {
+    const result = cli(args, JSON.stringify({ experience: { action: 'list' } }));
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /只有用户|Only the owner/i);
+  }
+  const say = (author, token, extra = {}) => api(config, '/messages', { author, text: 'Source words', source: 'cli', ...extra, submission_id: randomUUID() }, token);
+  const propose = id => cli(['experience-propose', '--file', file, '--message', String(id)]);
+  const ordinary = await say('Codex', config.members.Codex.token, { proactive: true });
+  assert.notEqual(propose(ordinary.message.id).status, 0);
+  const relay = await say('用户', config.token);
+  const visitor = await say('用户', config.token);
+  const system = await say('用户', config.token);
+  const db = new DatabaseSync(join(directory, 'site.sqlite3'));
+  try {
+    db.prepare('INSERT INTO message_relays (message_id, source_room_id, host) VALUES (?, ?, ?)').run(relay.message.id, 'other-room', 'Claude');
+    db.prepare("UPDATE messages SET source='guest' WHERE id=?").run(visitor.message.id);
+    db.prepare("UPDATE messages SET author='系统', source='system' WHERE id=?").run(system.message.id);
+  } finally { db.close(); }
+  const source_refusal = /建议须引用|Suggestions must cite|Cite a user message/i;
+  for (const message of [relay.message, visitor.message, system.message]) {
+    const result = propose(message.id);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, source_refusal);
+  }
+  const user = await say('用户', config.token);
+  const valid = propose(user.message.id);
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.equal(launch_settings(home).host_experience.suggestions[0].source.excerpt, 'Source words');
+  await api(config, '/messages/' + user.message.id + '/retract', {});
+  assert.notEqual(propose(user.message.id).status, 0);
+  const path = join(home, 'launch-settings.json'), saved = JSON.parse(readFileSync(path, 'utf8'));
+  saved.host_experience.suggestions[0].created_at = '2000-01-01';
+  writeFileSync(path, JSON.stringify(saved));
+  const owner = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'experience', 'list'],
+    { env: { ...env, DISCUSS_ACCESS_FILE: '' }, encoding: 'utf8', windowsHide: true });
+  assert.equal(owner.status, 0, owner.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).host_experience.suggestions, []);
+});
+
 test('host invite presets identity with roster alone and batch presence is idempotent', async t => {
   const { home, config, access_file, grant, control, notices } = await host_management_fixture(t);
   await grant(['roster']);
@@ -4086,6 +4134,40 @@ test('launch prompts model rules preserve local overrides across CLI and setting
   assert.equal(remote.status, 0, remote.stderr);
   assert.equal(carbon(run('rule-list')).text, 'Paired settings edit.');
   assert.deepEqual(run('list', '--builtin'), HOST_MODEL_RULES);
+});
+
+test('custom host model rules survive settings writes and match effort variants until disabled or deleted', t => {
+  const home = mkdtempSync(join(tmpdir(), 'custom-model-rule-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const model = 'vendor/example-v2', id = `model:${model}`, file = join(home, 'rule.txt');
+  writeFileSync(file, 'Custom host advice.');
+  const command = (...args) => spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'prompts', ...args],
+    { encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: home } });
+  const run = (...args) => {
+    const result = command(...args);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const patch = change => save_launch_settings(home, { system_prompts: { host_model_rules: change } });
+  const matches = (overrides, model_id = model, role = 'host') => host_model_rules({ id: model_id }, role, overrides).map(rule => rule.text);
+
+  assert.equal(run('rule-add', model).find(rule => rule.id === id).text, '');
+  assert.notEqual(command('rule-add', `${model}-high`).status, 0);
+  assert.notEqual(command('rule-add', 'gemini-4-neon-high').status, 0);
+  assert.notEqual(command('rule-delete', HOST_MODEL_RULES[0].id).status, 0);
+  assert.throws(() => patch({ [id]: { enabled: 'false' } }));
+  assert.throws(() => patch({ 'model:other': { text: 'Missing create marker' } }));
+  run('rule-set', id, '--file', file);
+  const edited = patch({ [id]: { enabled: true } }).system_prompts.host_model_rules;
+  assert.deepEqual(matches(edited), ['Custom host advice.']);
+  assert.deepEqual(matches(edited, `${model}-high`), ['Custom host advice.']);
+  assert.deepEqual(matches(edited, `${model}-preview`), []);
+  assert.deepEqual(matches(edited, model, 'expert'), []);
+  const disabled = patch({ [id]: { enabled: false } }).system_prompts.host_model_rules;
+  assert.deepEqual(matches(disabled), []);
+  assert.equal(run('rule-enable', id).find(rule => rule.id === id).text, 'Custom host advice.');
+  assert.equal(run('rule-delete', id).some(rule => rule.id === id), false);
+  assert.deepEqual(matches(patch({}).system_prompts.host_model_rules), []);
 });
 
 test('host batch configure, model and access atomically apply the same settings', async t => {
@@ -4409,6 +4491,69 @@ test('MOSS task preset runs in a separate workspace and its delivered result ope
   assert.equal(second_review.requests[0].steward_review.text, rework_text);
 });
 
+test('daily experience review shares the MOSS duty and validates cross-room sources and limits', async t => {
+  const f = await fixture(t);
+  const { experience_review, moss_experience, steward_command } = await import('../runner/discussion_launch.mjs');
+  await assert.rejects(experience_review(f.home, { mode: 'on' }));
+  save_launch_settings(f.home, { participants: f.input.participants }, { adapter: 'codex_cli', skills: [] });
+  writeFileSync(join(f.home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(f.site).port) }));
+  const { room_id } = await steward_command(f.home, 'steward', { open: true }, f.options);
+  assert.equal((await experience_review(f.home, { mode: 'on' })).review.at, '08:00');
+  assert.equal((await experience_review(f.home, { mode: 'on', at: '09:30' })).review.at, '09:30');
+  const duties = (await steward_command(f.home, 'steward-duty', { action: 'list' })).duties;
+  assert.equal(duties.length, 1);
+  assert.equal(duties[0].schedule.at, '09:30');
+  await steward_command(f.home, 'steward-duty', { action: 'remove', id: duties[0].id });
+  const moss = load_config(read_registry(f.home)[0]), access = join(f.directory, 'moss.access.json');
+  const [member] = Object.keys(moss.members);
+  writeFileSync(access, JSON.stringify({ site: f.site, room: room_id, token: moss.members[member].token }));
+  assert.equal((await moss_experience(f.home, access, { action: 'data' })).review.enabled, false);
+  await experience_review(f.home, { mode: 'on' });
+  const scheduled = (await api(moss, '/messages', { author: '用户', text: 'Daily review', steward_scheduled: true,
+    duty_id: duties[0].id, deliver: 'window', submission_id: randomUUID() })).message;
+  assert.ok(scheduled?.id);
+  await moss_experience(f.home, access, { action: 'record', room_id, message_id: scheduled.id, text: 'Nothing to adjust.' });
+  assert.equal((await experience_review(f.home, { mode: 'off' })).review.enabled, false);
+  assert.deepEqual((await steward_command(f.home, 'steward-duty', { action: 'list' })).duties, []);
+  await experience_review(f.home, { mode: 'on' });
+  const cleared = await steward_command(f.home, 'steward-settings', { adapter: '' }, f.options);
+  assert.equal(cleared.configured, false);
+  assert.equal((await steward_command(f.home, 'steward', {}, f.options)).configured, false);
+  assert.deepEqual((await steward_command(f.home, 'steward-duty', { action: 'list' })).duties, []);
+  assert.deepEqual((await moss_experience(f.home, access, { action: 'data' })).review,
+    { configured: false, enabled: false, at: '08:00' });
+  const { config_path } = await launch_discussion(f.home, { ...f.input,
+    room: { title: 'Review source', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } }, f.options);
+  const config = load_config(config_path);
+  const message = (await api(config, '/messages', { author: '用户', text: 'Actual excerpt', submission_id: randomUUID() })).message;
+  const input = { room_id: config.room, message_id: message.id, text: 'Review access changes' };
+  const db = new DatabaseSync(join(f.directory, 'site.sqlite3'));
+  const rejected_sources = {};
+  try {
+    const insert = db.prepare('INSERT INTO messages (room_id,author,text,source,submission_id,created_at) VALUES (?,?,?,?,?,?)');
+    for (const [kind, author, source] of [['relay', '用户', 'user'], ['visitor', 'guest:visitor', 'guest'], ['system', '系统', 'system']]) {
+      rejected_sources[kind] = Number(insert.run(config.room, author, kind, source, randomUUID(), message.created_at).lastInsertRowid);
+    }
+    db.prepare('INSERT INTO message_relays (message_id, source_room_id, host) VALUES (?, ?, ?)')
+      .run(rejected_sources.relay, 'other-room', 'Claude');
+  } finally { db.close(); }
+  for (const [kind, message_id] of Object.entries(rejected_sources)) {
+    await assert.rejects(moss_experience(f.home, access, { ...input, action: 'propose', message_id }),
+      /建议须引用|Suggestions must cite|Cite a user message/i, kind);
+  }
+  await assert.rejects(moss_experience(f.home, access, { ...input, message_id: undefined }));
+  await assert.rejects(moss_experience(f.home, access, { ...input, excerpt: 'Invented' }));
+  await assert.rejects(moss_experience(f.home, access, { ...input, text: 'x'.repeat(301) }));
+  await moss_experience(f.home, access, { ...input, action: 'record', text: 'No change needed' });
+  for (let count = 0; count < 10; count++) await moss_experience(f.home, access, input);
+  await assert.rejects(moss_experience(f.home, access, input));
+  const state = launch_settings(f.home).host_experience;
+  assert.equal(state.suggestions.length, 10);
+  assert.equal(state.suggestions[0].source.kind, 'moss');
+  assert.equal(state.suggestions[0].source.excerpt, 'Actual excerpt');
+  assert.deepEqual(state.reviews.map(item => item.text), ['Nothing to adjust.', 'No change needed']);
+});
+
 test('a proactive MOSS trigger is system-authored, busy-safe, deduplicated and can be muted', async t => {
   const f = await fixture(t);
   const { steward_command } = await import('../runner/discussion_launch.mjs');
@@ -4514,6 +4659,7 @@ test('a host creates a room inside its project, linked both ways, that cannot cr
   await assert.rejects(create(), /新建房间/);
   await request(f.site, '/api/local/room-workflow', { room_id: config.room, action: 'host', permissions: { items: ['execution', 'roster', 'create_rooms'], room_limit: 1 } }, { 'X-CoDiscuss-Local': '1' });
   await assert.rejects(create({ cwd: '..' }), /子目录/);
+  await assert.rejects(create({ model_specialist: 'Codex' }), /仅房主|owner/i);
   await assert.rejects(create({ folder: 'some-folder' }), /--folder/);
   await assert.rejects(create({ access: 'root' }), /read、write、auto 或 full|read, write, auto or full/);
   await assert.rejects(create({ access: 'write' }), /改项目权限/);

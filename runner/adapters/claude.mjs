@@ -13,13 +13,19 @@ import { createInterface } from 'node:readline';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { t } from '../i18n.mjs';
+import { room_text } from '../room_text.mjs';
 import { soffice_env } from '../soffice.mjs';
 import { bind_access, carve_protected, cli_max_run_ms, cli_timeout_reason, DENIAL_FIELD, EDIT_TOOLS, edge_entries, launch_directory, log_entries, marked, MAX_DENIALS, model_entry, json_line,
-  clock_reset_at, newest_record, not_sent, page_sessions, preview_messages, project_directory, prompt_text, prompt_title, query_catalog,
+  clock_reset_at, newest_record, not_sent, page_sessions, preview_messages, project_directory, project_skill_directories, prompt_text, prompt_title, query_catalog,
   remove_session_files, report_edits, same_path, TASK_SUBCOMMANDS, task_extra_commands, BackgroundTasks, background_state, track_edits, tree_killable, typed_prompt, shell_written_paths } from './common.mjs';
 
 // A message posted to an open Claude window that has not started by then is reported, not failed.
 const INBOX_CHECK_MS = 90_000;
+// Claude Code retries a dropped API connection up to 10 times, and each attempt can hang minutes before the drop
+// (2.1.332, 2026-12-03: ~5 min per ECONNRESET while the link was unstable). Its `api_retry` events carry no HTTP status
+// then. Drops that come fast use up all ten retries in a few minutes and are left to Claude Code; when no reply comes this
+// long after the first drop, the process is stopped and the execution fails. `CODISCUSS_CLAUDE_RETRY_STALL_MS` overrides.
+const CONNECTION_STALL_MS = 10 * 60_000;
 // Claude Code 2.1.332 reports the context window only in a turn's `result.modelUsage[model].contextWindow`. Without that
 // line, only its explicit [1m] model variant tells it (one million tokens); a plain ID is left unknown, as
 // `claude-opus-5-5` was seen holding 257K tokens (2026-11-27, runner log claude-free-9343).
@@ -112,6 +118,15 @@ export function claude_api_error(entry) {
   const text = prompt_text(entry.message?.content).trim();
   const kind = String(entry.error || '');
   return { kind, text: text || String(entry.api_error || kind || '未知错误'), lasting: LASTING_ERRORS.includes(kind) };
+}
+
+/**
+ * A retry Claude Code reports while it waits out a failed API request (`system/api_retry` in stream-json), or null.
+ * `connection` marks one without an HTTP status: the connection dropped before any reply.
+ */
+export function claude_api_retry(event) {
+  if (event?.type !== 'system' || event.subtype !== 'api_retry') return null;
+  return { attempt: Number(event.attempt) || 0, max: Number(event.max_retries) || 0, connection: event.error_status == null };
 }
 
 /**
@@ -237,7 +252,7 @@ export function claude_permissions(config, task, user_home = homedir()) {
   const commands = subcommands.flatMap(command => ['codiscuss', 'codiscuss.cmd'].flatMap(program =>
     [`Bash(${program} ${command} *)`, `PowerShell(${program} ${command} *)`]));
   const writable = [task.draft_directory, task.knowledge_directory, ...writable_extras, project_access === 'write' && project].filter(Boolean);
-  const project_skills = [project, ...writable_extras].filter(Boolean).flatMap(path => ['.agents', '.claude'].map(name => join(path, name, 'skills')));
+  const project_skills = project_skill_directories([project, ...writable_extras], project_access);
   const read_only_project = project_access === 'read' ? project : '';
   return [...mcp, ...mode, '--add-dir', ...added, '--allowedTools', 'WebSearch', 'WebFetch', ...commands,
     ...writable.map(directory => `Edit(${claude_rule_path(directory)}/**)`), ...edit_denial(task, [...protected_dirs, ...project_skills], read_only_project)];
@@ -1185,7 +1200,8 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
   }, max_run_ms);
   child.once('error', () => clearTimeout(limit_timer));
   const log_path = resolve(task.directory, `claude-${task.id}.log`);
-  let last_record = null, api_error = null;
+  let last_record = null, api_error = null, stall_timer = null, gave_up = false;
+  const stall_ms = Number(process.env.CODISCUSS_CLAUDE_RETRY_STALL_MS) || CONNECTION_STALL_MS;
   task.on_recovery?.({ kind: 'claude_process', session_id, log_path,
     offset: existsSync(log_path) ? statSync(log_path).size : 0 });
   // Background tasks the process started and has not reported: it stays up for them after its result, and says so.
@@ -1225,6 +1241,18 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
     } else last_record = event?.is_error || event?.permission_denials?.length ? event : null;
     if (!event) return;
     api_error = claude_api_error(event) || api_error;
+    // A retry shows on the card instead of silence; dropped connections with no reply for CONNECTION_STALL_MS stop the turn.
+    const retry = claude_api_retry(event);
+    if (retry) {
+      task.on_note?.(room_text('连接 Claude 接口失败，正在第 {attempt}/{max} 次重试', { attempt: retry.attempt, max: retry.max }));
+      if (retry.connection && !stall_timer) stall_timer = setTimeout(() => {
+        gave_up = true;
+        child.kill();
+        task.on_failure(room_text('连接 Claude 接口中断后 {minutes} 分钟仍未恢复，已停止本次执行；多为网络或代理不稳定，可稍后重试', { minutes: Math.round(stall_ms / 60_000) }));
+      }, stall_ms);
+      return;
+    }
+    if (event.type === 'assistant') { clearTimeout(stall_timer); stall_timer = null; }
     if (event.type === 'system' && event.subtype === 'task_started' && event.is_backgrounded) {
       background.add(event.task_id);
       listed.set(event.task_id, { kind: event.task_type === 'local_agent' ? 'agent' : event.task_type === 'local_bash' ? 'command' : 'monitor',
@@ -1252,8 +1280,9 @@ async function deliver(config, binding, task, spawn_process = spawn, user_home, 
   child.stderr.on('data', chunk => task.on_output(log_path, chunk));
   child.once('close', code => {
     clearTimeout(limit_timer);
+    clearTimeout(stall_timer);
     approvals?.close();
-    if (!spawned || timed_out) return;
+    if (!spawned || timed_out || gave_up) return;
     const denials = claude_result_denials(last_record);
     if (denials.length) task.on_denials?.(denials);
     const error = claude_result_error(code, last_record);
@@ -1600,7 +1629,77 @@ function claude_usage(id, { env, home, log_path, profile, run_auth_status } = {}
 }
 
 /** Claude Code's behaviour; its static facts are in profiles.mjs. */
+const USAGE_TIMEOUT_MS = 20_000;
+const USAGE_MONTHS = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
+const USAGE_LINE = /^Current (session|week(?: \(([^)]+)\))?):\s*(\d+(?:\.\d+)?)% used(?:\s*·\s*resets\s+(\w{3})\s+(\d+)(?:,\s*|\s+at\s+)(\d+)(?::(\d{2}))?\s*(am|pm)\s*\(([^)]+)\))?\s*$/i;
+const USAGE_UNAVAILABLE = /\b(?:temporarily unavailable|couldn['’]t load|failed to load usage data|loading usage data)\b/i;
+
+/** Resolve a yearless reset in the CLI's time zone, dated at the next occurrence. */
+function usage_reset(match, now) {
+  const [, , , , month, day, hour, minute, meridiem, zone] = match;
+  const month_index = USAGE_MONTHS.findIndex(value => value.toLowerCase() === month.toLowerCase());
+  if (month_index < 0 || +hour < 1 || +hour > 12 || +(minute || 0) > 59) return 0;
+  const format = new Intl.DateTimeFormat('en-US', { timeZone: zone, year: 'numeric',
+    month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' });
+  const parts = at => Object.fromEntries(format.formatToParts(at).map(part => [part.type, +part.value]));
+  const local_stamp = at => {
+    const { year, month, day, hour, minute } = parts(at);
+    return Date.UTC(year, month - 1, day, hour, minute);
+  };
+  const local_year = parts(now).year;
+  for (const year of [local_year, local_year + 1]) {
+    const stamp = Date.UTC(year, month_index, +day, +hour % 12 + (meridiem.toLowerCase() === 'pm' ? 12 : 0), +(minute || 0));
+    if (new Date(stamp).getUTCDate() !== +day) continue;
+    // Sampling both sides also covers a repeated hour at the fall DST transition.
+    const candidates = [-1, 1].map(side => stamp + side * 86_400_000)
+      .map(sample => stamp - (local_stamp(sample) - sample))
+      .filter(at => at > now && local_stamp(at) === stamp).sort((left, right) => left - right);
+    if (candidates.length) return candidates[0] / 1000;
+  }
+  return 0;
+}
+
+/** Normalize Claude Code's zero-turn /usage JSON into account and model windows. */
+export function parse_claude_quota(result, now = Date.now()) {
+  if (result?.is_error || result?.num_turns !== 0 || result?.total_cost_usd !== 0 || typeof result.result !== 'string') return null;
+  if (USAGE_UNAVAILABLE.test(result.result)) return null;
+  const windows = [];
+  for (const line of result.result.split(/\r?\n/)) {
+    const match = USAGE_LINE.exec(line.trim());
+    if (!match || +match[3] > 100) continue;
+    const session = match[1].toLowerCase() === 'session';
+    const group = match[2] && match[2].toLowerCase() !== 'all models' ? match[2] : '';
+    let resets_at = 0;
+    if (match[4]) {
+      try { resets_at = usage_reset(match, now); } catch { continue; }
+      if (!resets_at) continue;
+    }
+    const model = group.toLowerCase().replace(/\s+only$/, '').replace(/\s+/g, '-');
+    windows.push({ kind: session ? 'five_hour' : 'seven_day', minutes: session ? 300 : 10080,
+      used: +match[3] / 100, resets_at, ...(group && { group, models: [`claude-${model}`, model] }) });
+  }
+  return windows.length ? { windows } : null;
+}
+
+/** Ask the member's own CLI without inspecting its sign-in files. */
+async function quota(profile, { env = process.env, run = execFile } = {}) {
+  if (!profile.executable) return null;
+  const command_env = standalone_claude_env(env);
+  delete command_env.DISCUSS_ACCESS_FILE;
+  return new Promise(resolve_quota => {
+    run(profile.executable, ['-p', '/usage', '--output-format', 'json'],
+      { env: command_env, windowsHide: true, encoding: 'utf8', timeout: USAGE_TIMEOUT_MS, maxBuffer: 64 * 1024 },
+      (error, stdout) => {
+        if (error) return resolve_quota(null);
+        try { resolve_quota(parse_claude_quota(JSON.parse(stdout))); }
+        catch { resolve_quota(null); }
+      });
+  });
+}
+
 export const claude = {
+  quota,
+  quota_identity: (_profile, { env = process.env } = {}) => env.CLAUDE_CONFIG_DIR || '',
   recover_turn,
   id: 'claude', catalog_source: 'claude-cli',
   into_window: claude_inbox_ready,

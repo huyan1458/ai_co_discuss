@@ -52,7 +52,10 @@ test('a workflow saves as plain files, reads back the same, and refuses unsafe o
   const saved = save_workflow(home, NOVEL, validate_preset, REPLACE);
   // Cards come back in file-name order.
   const by_card = list => [...list].sort((a, b) => a.card.localeCompare(b.card));
-  assert.deepEqual({ ...saved, directory: undefined, revision: undefined, agents: by_card(saved.agents) }, { ...NOVEL, directory: undefined, revision: undefined, agents: by_card(NOVEL.agents), resources: {}, sub_workflows: [], commands: [] });
+  const { warnings, ...rest } = saved;
+  assert.deepEqual({ ...rest, directory: undefined, revision: undefined, agents: by_card(saved.agents) }, { ...NOVEL, directory: undefined, revision: undefined, agents: by_card(NOVEL.agents), resources: {}, sub_workflows: [], commands: [] });
+  // A main flow without a canvas still saves, but says the canvas is missing.
+  assert.ok(warnings.some(text => text.includes('flow.json')));
   const card = readFileSync(join(home, 'workflows', 'novel-serial', 'experts', 'writer.md'), 'utf8');
   // A card file reads like an agent definition: its name is the card ID, the software is its own field, empty fields are left out.
   assert.equal(card, '---\nname: writer\nplatform: Antigravity\nlabel: 执笔\ndescription: 按骨架写正文\nproject_access: write\n---\n克制、具体。\n');

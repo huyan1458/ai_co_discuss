@@ -56,12 +56,14 @@ import ModelSettings from "./ModelSettings.vue";
 import ComposerMediaBar from "./ComposerMediaBar.vue";
 import MediaRequestCard from "./MediaRequestCard.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
+import MemberTextDialog from "./MemberTextDialog.vue";
 import { room_image_mode } from "./use-discussion.js";
 import { cached_media_settings, read_media_settings } from "./ImageService.vue";
 import TokenUsage from "./TokenUsage.vue";
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from "vue";
 import ScheduleCard from "./ScheduleCard.vue";
 import SchedulerDecision from "./SchedulerDecision.vue";
+function open_experience(id, edit = false) { document.dispatchEvent(new CustomEvent("discuss:experience", { detail: { id, edit } })); }
 import DispatchFeedback from "./DispatchFeedback.vue";
 import TopicCard from "./TopicCard.vue";
 import DiscussionEndCard from "./DiscussionEndCard.vue";
@@ -105,7 +107,7 @@ import RequestStatus from "./RequestStatus.vue";
 import { delegation_state, moss_avatar, moss_local, moss_running, moss_window_name, report_state_label, report_tone } from "./moss.js";
 
 const pending_seat = ref(null), pending_seat_open = ref(false);
-const emit = defineEmits(["detail", "edit", "open-room-message", "return-room"]);
+const emit = defineEmits(["detail", "edit", "open-room-message", "return-room", "dismiss-room-return"]);
 /** After a `#123` led to another room, the room it came from (ChannelWorkspace.vue room_return); its pill leads back. */
 const props = defineProps({ roomReturn: { type: Object, default: null } });
 let topic_card = null;
@@ -616,6 +618,7 @@ const PREVIEW_WIDTH = 320;
 const PREVIEW_PADDING = 34; // Two 16px paddings and two 1px borders.
 const PREVIEW_INSET = 12;
 const PREVIEW_GAP = 16;
+const WHEEL_LINE_PX = 40; // Firefox reports mouse wheel deltas in lines; one line scrolls about this far natively.
 const NAV_ENTRY_HEIGHT = 14;
 const NAV_TICK_WIDTH = 8;
 const NAV_ACTIVE_WIDTH = 28;
@@ -820,6 +823,40 @@ const is_share = computed(() => Boolean(view.value.share));
 const view_query = computed(() => view.value.query);
 const view_source_filter = computed(() => view.value.source_filter);
 const current_room_id = computed(() => room.value?.id);
+// A host's intent (a rule to remember, or a way of working to save as a workflow) under the answer that raised it, for the
+// owner only: the list lives on this computer. Shown from intent to outcome, in the same place; dismissed or lapsed ones go.
+// Only the owner's own management view: a cached list in this browser is not a grant to a guest or a shared page.
+const owner_experience = computed(() => can_manage.value && !is_share.value && !view.value.guest ? view.value.launch.host_experience : null);
+const intent_lines = computed(() => {
+  const data = owner_experience.value, lines = new Map();
+  if (!data) return lines;
+  for (const item of [...(data.history || []), ...(data.suggestions || [])]) {
+    const room_of = item.source?.room_id ?? item.room_id;
+    if ((item.origin || "review") !== "intent" || room_of !== current_room_id.value || item.execution_id == null) continue;
+    if (["dismissed", "expired"].includes(item.status)) { lines.delete(item.execution_id); continue; }
+    lines.set(item.execution_id, item);
+  }
+  return lines;
+});
+// On MOSS's daily-review report: what it pushed that day and what became of each, from this computer's list (owner only).
+function review_outputs(message) {
+  const data = owner_experience.value;
+  if (!data || !message.request_message_id) return [];
+  return [...(data.suggestions || []), ...(data.history || [])]
+    .filter(item => item.review_id === message.request_message_id && (item.stage || "product") !== "intent");
+}
+const REVIEW_STATUS = { pending: "待确认", refining: "深化中", accepted: "已采纳", edited: "改后采纳", dismissed: "已忽略", expired: "已过期" };
+const review_status = item => t(REVIEW_STATUS[item.status || "pending"] || "待确认");
+const intent_busy = reactive({});
+async function answer_intent(item, action) {
+  if (intent_busy[item.id]) return;
+  intent_busy[item.id] = true;
+  try {
+    if (action === "go") await bridge.start_experience_intent(item);
+    else await bridge.manage_experience({ action, id: item.id });
+  } catch (error) { bridge.notify("error", error.message); }
+  finally { delete intent_busy[item.id]; }
+}
 // Every view snapshot rebuilds these lists, empty ones included; the transcript's v-memo keys on them, so keep the old
 // reference while their content is the same.
 const sending_previews = stable_computed(() => view.value.sending_previews);
@@ -1249,7 +1286,7 @@ const recipient_hint = computed(() => {
     if (media_job.value?.running) return t("正在生成图片，完成后作为附件发到房间，不唤醒成员");
     return t("API 生图（{model}）· 生成结果作为附件发到房间，不唤醒成员", { model: media_params.value.model || image_settings.value?.model || t("默认") });
   }
-  if (composer_mode.value === "video") {
+  if (composer_mode.value === "video" && video_method.value === "service") {
     if (media_job.value?.running) return t("正在生成视频，完成后作为附件发到房间，不唤醒成员");
     return t("API 视频生成（{model}）· 生成结果作为附件发到房间，不唤醒成员", { model: media_params.value.model || video_settings.value?.model || t("默认") });
   }
@@ -1410,10 +1447,12 @@ const media_connected = computed(() => Boolean(view.value.launch.available || vi
 const image_settings = computed(() => cached_media_settings(view.value.file_cache_scope, "image"));
 const model_settings_open = ref(false);
 const tripo_ready = computed(() => room_models.value?.model_generation && (cached_media_settings(view.value.file_cache_scope, "model")?.configured ?? room_models.value?.model_configured));
-const tripo_hint = computed(() => !room_models.value?.model_generation ? t("请在房间的协作设置中添加 Tripo") : t("需先在配置里填写 Tripo API Key"));
+const tripo_hint = computed(() => !room_models.value?.model_generation ? t("请在房间的协作设置中添加 Tripo") : t("未填 Tripo API Key，请点面板右上角“设置”填写"));
 const model_methods = computed(() => [
-  { value: "", label: t("由主持人判断") }, { value: "blender", label: t("Blender CLI 建模") },
-  { value: "parametric", label: t("参数化模型") }, { value: "tripo", label: "Tripo", disabled: !tripo_ready.value },
+  { value: "", label: t("由主持人判断"), icon: "i-lucide-crown" },
+  { value: "blender", label: t("Blender CLI 建模"), icon: "i-lucide-square-terminal" },
+  { value: "parametric", label: t("参数化模型"), icon: "i-lucide-ruler" },
+  { value: "tripo", label: "Tripo", icon: "i-lucide-box", disabled: !tripo_ready.value, hint: tripo_hint.value },
 ]);
 const selected_model_method = computed(() => media_params.value.method === "tripo" && !tripo_ready.value ? "" : media_params.value.method || "");
 const video_settings = computed(() => cached_media_settings(view.value.file_cache_scope, "video"));
@@ -1436,13 +1475,27 @@ const image_hint = computed(() => media_blocked_hint.value || (subscription_only
     : !image_configured.value ? t("未填接口密钥，请到顶部“房间”页完成生图设置") : ""));
 const video_hint = computed(() => media_blocked_hint.value || (!room_models.value?.video_generation ? t("未开启，请到顶部“房间”页开启视频生成")
   : !video_configured.value ? t("未填接口密钥，请到顶部“房间”页完成视频设置") : ""));
+// A video is made by the room (the host decides, or a member writes code and renders it) or by the video model service.
+// Unset, the method follows a video task already tracked here, so its result can still be published from the send button.
+const video_methods = computed(() => [
+  { value: "host", label: t("由主持人判断"), icon: "i-lucide-crown" },
+  { value: "code", label: t("AI 代码制作"), icon: "i-lucide-code-xml" },
+  { value: "service", label: t("视频模型"), icon: "i-lucide-clapperboard", disabled: !video_ready.value, hint: video_hint.value },
+]);
+const default_video_method = computed(() => has_media_job("video") ? "service" : "host");
+const video_method = computed(() => {
+  const method = media_params.value.method || default_video_method.value;
+  return method === "service" && !video_ready.value ? "host" : method;
+});
+/** The draft goes to the host as a request instead of calling a media service. */
+const host_request = computed(() => composer_mode.value === "model" || (composer_mode.value === "video" && video_method.value !== "service"));
 const media_attachments = computed(() => visible_attachments.value.map(file => ({
   ...file, content_type: file.content_type || (file.preview_url ? "image/*" : ""),
 })));
-const composer_send_ready = computed(() => composer_mode.value === "model" ? Boolean(text.value.trim() || media_params.value.image || media_params.value.mesh || visible_attachments.value.length) : composer_mode.value === "text" ? has_draft.value
+const composer_send_ready = computed(() => host_request.value ? Boolean(text.value.trim() || media_params.value.image || media_params.value.mesh || visible_attachments.value.length) : composer_mode.value === "text" ? has_draft.value
   : media_can_manage.value && !media_job.value
     && Boolean(media_prompt() && (composer_mode.value === "image" ? image_ready.value : video_ready.value)));
-const media_send_label = computed(() => composer_mode.value === "model" ? (composer_send_ready.value ? t("发送给主持人") : t("请输入模型描述或添加参考附件")) : media_job.value?.partial ? t("发布已生成附件")
+const media_send_label = computed(() => host_request.value ? (composer_send_ready.value ? t("发送给主持人") : composer_mode.value === "model" ? t("请输入模型描述或添加参考附件") : t("请输入视频描述或添加参考附件")) : media_job.value?.partial ? t("发布已生成附件")
   : media_job.value?.message_submission_id ? t("重试发布媒体")
     : media_job.value?.request ? t("继续查询媒体任务") : t("生成媒体"));
 const composer_has_picture_draft = computed(() => media_attachments.value.some(item => item.content_type.startsWith("image/")));
@@ -2444,7 +2497,24 @@ function build_answer_preview(message, area) {
     clip_text(template.content, characters_within(template.content.textContent, area.keep_height / MESSAGE_LINE_PX * area.width));
   }
   keep_table_columns(template.content, message.rendered_text);
-  return { truncated: true, html: template.innerHTML };
+  // Keep shared blocks (especially live visual slots) in the DOM across both states.
+  const complete = document.createElement("template");
+  complete.innerHTML = message.rendered_text;
+  const excerpt = [...template.content.children];
+  for (const [position, block] of [...complete.content.children].entries()) {
+    const folded = excerpt[position];
+    if (!folded) block.classList.add("answer-full-only");
+    else if (folded.classList.contains("is-preview-clipped")) {
+      block.classList.add("is-preview-clipped");
+      block.style.setProperty("--preview-clip-height", folded.style.getPropertyValue("--preview-clip-height"));
+    } else if (!folded.isEqualNode(block)) {
+      const short_block = folded.cloneNode(true);
+      short_block.classList.add("answer-folded-only");
+      block.before(short_block);
+      block.classList.add("answer-full-only");
+    }
+  }
+  return { truncated: true, html: complete.innerHTML };
 }
 
 /** Merge execution cards without adding them to message counts, references or round navigation. */
@@ -2948,7 +3018,8 @@ const settled_window = stable_computed(() => {
   const top = focus == null ? Math.max(0, offsets[count] - height) : offsets[focus];
   const margin = height * WINDOW_OVERSCAN;
   const start = Math.max(0, row_at(offsets, top - margin), (focus ?? count - 1) - Math.floor(WINDOW_MAX_ROWS / 2));
-  const end = Math.min(count, Math.max(start + 1, row_at(offsets, top + height + margin) + 1), start + WINDOW_MAX_ROWS);
+  const bottom = focus == null ? top + height : Math.max(top + height, offsets[focus + 1]);
+  const end = Math.min(count, Math.max(start + 1, row_at(offsets, bottom + margin) + 1), start + WINDOW_MAX_ROWS);
   return { start, end, before: Math.max(0, offsets[start]), after: Math.max(0, offsets[count] - offsets[end]) };
 });
 
@@ -3823,23 +3894,29 @@ watch(() => view.value.room?.id, () => {
   opened_folded.value = new Set();
 });
 
-/** Expand in place; collapsing a long answer restores its visible beginning. */
+/** Hold the card top on expansion and the clicked control on collapse. */
 async function toggle_answer(message, event) {
-  const card = event.currentTarget.closest('[data-message-id]');
+  const control = event.currentTarget;
+  const card = control.closest('[data-message-id]');
   const collapsing = expanded_answers.value.has(message.id);
-  const scroll_position = transcript.value.scrollTop;
+  const anchor = collapsing ? control : card;
+  const top = anchor.getBoundingClientRect().top;
+  const hold = { card };
   follow_tail.value = false;
-  toggle_hold = null;
+  toggle_hold = hold;
   glide.stop();
   release_reader();
+  window_focus.value = fold_target(message.id) ?? message.id;
   if (collapsing) expanded_answers.value.delete(message.id);
   else expanded_answers.value.add(message.id);
   reset_preview();
   await nextTick();
-  if (!collapsing) write_scroll(transcript.value, scroll_position);
-  if (collapsing && card.getBoundingClientRect().top < reading_top(transcript.value)) {
-    write_scroll(transcript.value, transcript.value.scrollTop + card.getBoundingClientRect().top - reading_top(transcript.value) - READING_OFFSET);
-  }
+  if (toggle_hold !== hold) return;
+  const drift = anchor.getBoundingClientRect().top - top;
+  if (anchor.isConnected && drift) write_scroll(transcript.value, transcript.value.scrollTop + drift);
+  await new Promise(requestAnimationFrame);
+  if (toggle_hold !== hold) return;
+  toggle_hold = null;
   track_scroll();
 }
 
@@ -4233,6 +4310,23 @@ function browse_navigation(event) {
   close_preview();
 }
 
+/**
+ * The preview is fixed outside the transcript, so a wheel over it scrolled nothing and kept it open. A room opened under a
+ * resting pointer pops the preview there, and scrolling up looked blocked (user #22882). The wheel closes it and scrolls
+ * the transcript as the reader's own scroll. The native scroll is cancelled: once the closed card lets the pointer through,
+ * Chrome scrolled the transcript too, unmarked as the reader's, so it was pulled back or moved twice.
+ */
+function scroll_past_preview(event) {
+  close_preview();
+  const element = transcript.value;
+  if (!element || !event.deltaY) return;
+  event.preventDefault();
+  resume_tracking(event);
+  stop_following(event);
+  const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? WHEEL_LINE_PX : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? element.clientHeight : 1;
+  element.scrollBy({ top: event.deltaY * unit });
+}
+
 /** Only user wheel events enable paging on the next navigation scroll, not programmatic reveals. */
 function track_navigation_scroll() {
   sync_navigation_scroll();
@@ -4596,6 +4690,7 @@ function resend_failed(report) {
 /** Reuse the existing original-record actions in the message overflow menu; where retract and edit take the toolbar, reply moves here. */
 function message_actions(message) {
   return [[
+    ...(intervention_note(message) !== undefined ? [{ label: t('补充撤回或改派原因'), icon: "i-lucide-pencil", onSelect: () => open_intervention(message) }] : []),
     ...(can_take_back(message) || has_private_chat(message) ? [{ label: t('回复'), icon: "i-lucide-corner-up-left", onSelect: () => reply_to(message) }] : []),
     ...(narrow.value && speech_ready.value && !view.value.share && message.kind !== "receipt" && editing.value.id !== message.id ? [reader.state.message_id === message.id
       ? { label: t('停止朗读'), icon: "i-lucide-square", onSelect: () => reader.stop() }
@@ -4632,9 +4727,40 @@ async function detach_execution(message) {
   if (!await act("detach_execution", { room_id: room.value.id, execution_id })) detaching_executions.value.delete(execution_id);
 }
 
+const intervention = shallowRef(null);
+const intervention_text = ref("");
+const intervention_pending = reactive(new Map());
+function intervention_note(message, execution = false) {
+  if (!can_manage.value || is_share.value) return undefined;
+  const id = execution ? message.execution_id : message.id;
+  const notes = room.value.intervention_notes?.[execution ? "executions" : "messages"];
+  return notes?.[id] ?? (execution ? voided_execution(message)?.intervention_reason : message.intervention_reason);
+}
+function open_intervention(message, execution = false) {
+  const note = intervention_note(message, execution);
+  if (note === undefined) return;
+  const id = execution ? message.execution_id : message.id;
+  const key = `${room.value.id}:${execution ? "execution" : "message"}:${id}`;
+  intervention.value = { room_id: room.value.id, key, target: execution ? { execution_id: id } : { message_id: id }, note };
+  intervention_text.value = note;
+}
+async function save_intervention() {
+  const edit = intervention.value, reason = intervention_text.value.trim();
+  if (!edit || !reason || intervention_pending.has(edit.key)) return;
+  intervention_pending.set(edit.key, true);
+  try {
+    await bridge.save_intervention_reason(edit.room_id, edit.target, reason);
+    if (intervention.value === edit && intervention_text.value.trim() === reason) intervention.value = null;
+  } catch (error) { bridge.notify("error", error.message); }
+  finally { intervention_pending.delete(edit.key); }
+}
+watch(() => room.value.id, () => { intervention.value = null; });
+
 async function stop_member(message) {
   stopping_member.value = message.member_id;
-  try { await act("change_member", { member_id: message.member_id, name: message.author, action: "interrupt" }); }
+  try {
+    await act("change_member", { member_id: message.member_id, name: message.author, action: "interrupt" });
+  }
   finally { stopping_member.value = null; }
 }
 
@@ -4643,7 +4769,9 @@ const NO_ITEMS = Object.freeze([]);
 const retracting_id = ref(0);
 async function retract(id) {
   retracting_id.value = id;
-  try { await act("retract_message", id); } finally { retracting_id.value = 0; }
+  try {
+    await act("retract_message", id);
+  } finally { retracting_id.value = 0; }
 }
 /**
  * Everything a saved message card shows, read here in the transcript's render. The card's slots are run by the chat,
@@ -4674,7 +4802,7 @@ function message_card(message) {
   const waits = waits_for_host(message);
   const expanded = expanded_answers.value.has(message.id);
   const preview = answer_preview(message);
-  const body_html = expanded ? message.rendered_text : preview?.html ?? message.rendered_text;
+  const body_html = preview?.html ?? message.rendered_text;
   // A folded excerpt runs the visuals it keeps too; one cut by the fold shows its top (user 2026-11-27, #14284).
   const visuals = message.visual_blocks;
   // Images drawn in the text belong to it: left out of the list below, even when a folded preview has cut them off.
@@ -4696,6 +4824,7 @@ function message_card(message) {
     armed: armed_cards.has(message.id), menu_open: menu_open_id.value === message.id, locate: view_source_filter.value,
     // Only the owner rates a host dispatch.
     rate_dispatch: Boolean(message.host_dispatch && view.value.access?.can_manage && !is_share.value),
+    intervention_note: intervention_note(message),
     mute: mute_state(message), scheduled_duty: scheduled_duty(message),
     channel_out: channel_out_label(message)[0], channel_out_title: channel_out_label(message)[1],
   };
@@ -4743,7 +4872,9 @@ async function submit_edit() {
   const { id, text: edited, plan, restore_files } = editing.value;
   if (!plan || !edited.trim() || is_running("rewind_and_send")) return;
   follow_tail.value = true;
-  if (await act("rewind_and_send", { message_id: id, revision: plan.revision, text: edited.trim(), restore_files })) cancel_edit();
+  if (await act("rewind_and_send", { message_id: id, revision: plan.revision, text: edited.trim(), restore_files })) {
+    cancel_edit();
+  }
 }
 /** What the rewind does, in one line: how much it takes back and whose session goes back; members left as they were need no mention. */
 function rewind_summary(plan, restore_files) {
@@ -5003,7 +5134,7 @@ function composer_media_connection() {
 async function send_media() {
   if (!composer_send_ready.value || media_job.value) return;
   const key = media_key.value, mode = composer_mode.value;
-  const draft_params = media_params.value;
+  const { method: _method, ...draft_params } = media_params.value;
   const max_n = draft_params.output_format === "svg" ? 1 : image_settings.value?.limits?.max_n ?? 10;
   const params = mode === "image" ? { ...draft_params, n: Math.min(draft_params.n ?? 1, max_n) } : draft_params;
   const connection = composer_media_connection(), computer = view.value.file_cache_scope;
@@ -5105,10 +5236,10 @@ function confirm_discard_media() {
 async function send() {
   if (composer_blocked.value || !composer_send_ready.value) return;
   mention_context.value = null;
-  const model = composer_mode.value === "model";
-  if (!model && composer_mode.value !== "text") return send_media();
-  const recipient = model ? free_host.value?.name : undefined;
-  if (model && !recipient) return bridge.notify("warning", t("请先为房间指定主持人"));
+  const model = composer_mode.value === "model", requested = host_request.value;
+  if (!requested && composer_mode.value !== "text") return send_media();
+  const recipient = requested ? free_host.value?.name : undefined;
+  if (requested && !recipient) return bridge.notify("warning", t("请先为房间指定主持人"));
   if (model) {
     const { image, mesh } = media_params.value;
     const files = [image, mesh].filter(Boolean);
@@ -5118,7 +5249,8 @@ async function send() {
       const updated = bridge.snapshot();
       if (updated.attachment_drafts.length !== before + files.length) return;
       text.value = updated.fields["message-input"];
-      set_media_draft({ model: { ...media_params.value, image: null, mesh: null } });
+      const { image: _image, mesh: _mesh, ...kept } = media_params.value;
+      set_media_draft({ model: kept });
     }
   }
   const draft = text.value;
@@ -5129,6 +5261,13 @@ async function send() {
     text.value = t("请生成三维模型。生成方式：{method}；拆分部件：{split}。{description}", {
       method: method?.label || t("由主持人判断"),
       split: media_params.value.split ? t("是") : t("否"), description: text.value.trim(),
+    });
+  } else if (requested) {
+    const { size, seconds } = media_params.value;
+    text.value = t("请生成视频。生成方式：{method}；分辨率：{size}；时长：{seconds}。{description}", {
+      method: video_methods.value.find(item => item.value === video_method.value).label,
+      size: size ? size.replace("x", "×") : t("默认"),
+      seconds: seconds ? t("{seconds} 秒", { seconds }) : t("默认"), description: text.value.trim(),
     });
   }
   const sent_text = text.value;
@@ -5146,7 +5285,7 @@ async function send() {
   const sent = await sending;
   // Nothing was sent (another action was still running): the cards return and the text loses what they added. A send
   // that failed keeps everything in its failed card instead.
-  if ((model || extra) && !accepted && !sent && text.value === sent_text) {
+  if ((requested || extra) && !accepted && !sent && text.value === sent_text) {
     text.value = draft;
     file_refs.value = [...sent_refs, ...file_refs.value];
     file_preview.excerpts = [...sent_excerpts, ...file_preview.excerpts];
@@ -5219,7 +5358,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       </div>
     </nav>
     <Teleport to="body">
-      <motion.div v-if="preview" id="channel-navigation-preview" class="channel-nav-preview" role="tooltip" :aria-hidden="!preview_open" :inert="!preview_open" :data-open="preview_open" :style="{ left: preview_left, y: preview_y, x: preview_x, opacity: preview_opacity, height: preview_height, '--preview-gap': `${PREVIEW_GAP}px` }" @pointerleave="close_preview" @focusout="close_preview" @keydown.esc.stop="close_preview">
+      <motion.div v-if="preview" id="channel-navigation-preview" class="channel-nav-preview" role="tooltip" :aria-hidden="!preview_open" :inert="!preview_open" :data-open="preview_open" :style="{ left: preview_left, y: preview_y, x: preview_x, opacity: preview_opacity, height: preview_height, '--preview-gap': `${PREVIEW_GAP}px` }" @wheel="scroll_past_preview" @pointerleave="close_preview" @focusout="close_preview" @keydown.esc.stop="close_preview">
         <div ref="preview_content" class="channel-nav-preview-content">
           <h3 v-if="preview_is_round" class="channel-nav-preview-round">{{ preview_round }}</h3>
           <div class="channel-nav-preview-header">
@@ -5249,7 +5388,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       <UIcon name="i-lucide-loader" class="animate-spin" aria-hidden="true" />
       <span>{{ t('正在读取更早的消息…') }}</span>
     </div>
-    <div ref="transcript" v-memo="transcript_memo([display_timezone(), fold_area, expanded_rewinds.size, opened_folded, open_notice_groups, quiet_checkins, notice_runs, mounted_rows, render_window, top_topic_visible, view.has_earlier, view.messages_loading, view.messages_failure, sending_previews, failed_sends, visible_media_jobs, message_round_labels, free, session, can_manage, expanded_answers.size, reader.state.message_id, room.title, view.query, view.source_filter, view.authors, view.card_kinds, topic_anchor, end_anchor, request_badges, execution_reports, recommendations, adopting, mute_open, mute_sending, muted_answers.size, proactive_requests.size, scheduler_decisions, host_arrangements, is_running('rewind_and_send'), is_running('skip_turn'), is_running('pause_discussion'), is_running('retry_delivery'), open_working_notes, editing, rewound_runs, retracting_id, armed_cards.size, menu_open_id, stopping_member, late_answers, has_draft, view.sending_message, routing_messages, speaking_turn, free_shape, excerpt_marks])" class="channel-transcript" :aria-label="t('聊天记录')" @click.capture="keep_toggle_place" @click="open_message_ref" @scroll="schedule_track_scroll" @wheel.passive="resume_tracking($event); stop_following($event)" @touchstart.passive="resume_tracking" @touchmove.passive="stop_following" @touchend.passive="end_touch" @touchcancel.passive="end_touch" @pointerdown="stop_following" @keydown="resume_tracking($event); stop_following($event)" @codiscuss-visual-input="on_visual_input">
+    <div ref="transcript" v-memo="transcript_memo([display_timezone(), fold_area, expanded_rewinds.size, opened_folded, open_notice_groups, quiet_checkins, notice_runs, mounted_rows, render_window, top_topic_visible, view.has_earlier, view.messages_loading, view.messages_failure, sending_previews, failed_sends, visible_media_jobs, message_round_labels, free, session, can_manage, expanded_answers.size, reader.state.message_id, room.title, view.query, view.source_filter, view.authors, view.card_kinds, topic_anchor, end_anchor, request_badges, execution_reports, recommendations, adopting, mute_open, mute_sending, muted_answers.size, proactive_requests.size, scheduler_decisions, host_arrangements, is_running('rewind_and_send'), is_running('skip_turn'), is_running('pause_discussion'), is_running('retry_delivery'), open_working_notes, editing, rewound_runs, retracting_id, armed_cards.size, menu_open_id, stopping_member, late_answers, has_draft, view.sending_message, routing_messages, speaking_turn, free_shape, excerpt_marks, room.intervention_notes])" class="channel-transcript" :aria-label="t('聊天记录')" @click.capture="keep_toggle_place" @click="open_message_ref" @scroll="schedule_track_scroll" @wheel.passive="resume_tracking($event); stop_following($event)" @touchstart.passive="resume_tracking" @touchmove.passive="stop_following" @touchend.passive="end_touch" @touchcancel.passive="end_touch" @pointerdown="stop_following" @keydown="resume_tracking($event); stop_following($event)" @codiscuss-visual-input="on_visual_input">
       <div ref="before_window" aria-hidden="true" :style="{ height: render_window.before + 'px', overflowAnchor: 'none' }" />
       <div v-if="top_topic_visible && !is_moss && !is_group_window" class="channel-message-group channel-topic-group"><TopicCard :ref="(card) => topic_card = card" @edit="emit('edit')" /></div>
       <div v-for="{ message, divider } in mounted_rows" :key="transcript_key(message)" v-measure-row v-send-entry="message_send_key(message)" :data-sending-id="message.preview?.id" :data-transcript-row="message.id" class="channel-message-group transcript-row" :class="{ 'transcript-row-windowed': !is_share }">
@@ -5367,7 +5506,10 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                 <template #content><p class="channel-stop-state-detail">{{ stop_state(run).note }}</p></template>
               </UPopover><UBadge v-else size="xs" color="warning" variant="soft" class="channel-source" :icon="message.cancelled_turn ? 'i-lucide-skip-forward' : 'i-lucide-circle-stop'">{{ message.cancelled_turn ? t('已跳过') : stop_state(message.cancelled_execution).label }}</UBadge><time v-if="run" :title="format_datetime(run.created_at * 1000)">{{ short_clock_time(run.created_at * 1000) }}</time><span v-if="run">{{ t('执行 #{value1}', { value1: run.id }) }}</span><span v-else-if="message.cancelled_turn">{{ t('安排 #{value1}', { value1: message.cancelled_turn.display_id || message.cancelled_turn.id }) }}</span><span v-if="run && execution_seconds(run) !== null" class="channel-message-elapsed">{{ t('耗时 {value1}', { value1: format_elapsed(execution_seconds(run)) }) }}</span></div>
             </div>
-            <div class="channel-message-text channel-stop-reason" role="status"><span>{{ message.cancelled_turn ? t('本次发言已被跳过或取消，未回答。') : stop_reason_text(message.cancelled_execution.result) || t('本次执行已作废，未回答。') }}</span></div>
+            <div class="channel-message-text channel-stop-reason" role="status"><span>{{ message.cancelled_turn ? t('本次发言已被跳过或取消，未回答。') : stop_reason_text(message.cancelled_execution.result) || t('本次执行已作废，未回答。') }}</span>
+              <UButton v-if="intervention_note(message, true) !== undefined" size="xs" variant="link" :label="t('补记原因')" @click="open_intervention(message, true)" />
+            </div>
+            <p v-if="intervention_note(message, true)" class="channel-intervention-note">{{ t('介入原因：{reason}', { reason: intervention_note(message, true) }) }}</p>
             <template v-if="run?.late_answer">
               <details v-if="run.late_answer && can_manage" class="channel-receipt" @toggle="load_late_answer(run.id, $event)">
                 <summary :aria-label="t('查看 {value1} 未采纳的回答', { value1: bridge.display_name(run.member) })">{{ t('未采纳的回答') }}</summary>
@@ -5519,11 +5661,17 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               <span>{{ t('已回退 {value1} 条记录', { value1: run_count(drawn_rewinds.runs.get(message.id), message.id) }) }}</span>
               <UButton :label="expanded_rewinds.has(drawn_rewinds.runs.get(message.id)?.at(-1).id) ? t('收起') : t('展开')" :trailing-icon="expanded_rewinds.has(drawn_rewinds.runs.get(message.id)?.at(-1).id) ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" size="xs" variant="link" color="neutral" class="channel-withdrawn-toggle" :aria-expanded="expanded_rewinds.has(drawn_rewinds.runs.get(message.id)?.at(-1).id)" :aria-label="expanded_rewinds.has(drawn_rewinds.runs.get(message.id)?.at(-1).id) ? t('收起从 #{value1} 起已回退的记录', { value1: message.id }) : t('展开从 #{value1} 起已回退的记录', { value1: message.id })" @click="toggle_rewound(drawn_rewinds.runs.get(message.id).at(-1).id)" />
             </template>
+            <UButton v-if="intervention_note(message) !== undefined" size="xs" variant="link" :label="t('补记原因')" @click="open_intervention(message)" />
           </div>
+          <p v-if="intervention_note(message)" class="channel-intervention-note">{{ t('介入原因：{reason}', { reason: intervention_note(message) }) }}</p>
           <ul v-if="message.withdrawn === 'rewound' && expanded_rewinds.has(drawn_rewinds.runs.get(message.id)?.at(-1).id)" class="channel-withdrawn-list">
             <li v-for="item in drawn_rewinds.runs.get(message.id)" :key="item.id" :data-message-id="item.id">
               <strong>{{ bridge.display_name(item.author) }}</strong><span class="channel-withdrawn-text" :title="item.text">{{ item.text }}</span>
-              <UButton :label="`#${item.id}`" size="xs" variant="link" color="neutral" :aria-label="t('查看已回退的原文 #{value1}', { value1: item.id })" :aria-expanded="opened_folded.has(item.id)" @click="toggle_folded(item.id)" />
+              <div class="flex items-center gap-2">
+                <UButton :label="`#${item.id}`" size="xs" variant="link" color="neutral" :aria-label="t('查看已回退的原文 #{value1}', { value1: item.id })" :aria-expanded="opened_folded.has(item.id)" @click="toggle_folded(item.id)" />
+                <UButton v-if="item.id !== message.id && intervention_note(item) !== undefined" size="xs" variant="link" :label="t('补记原因')" @click="open_intervention(item)" />
+              </div>
+              <p v-if="item.id !== message.id && intervention_note(item)" class="channel-intervention-note channel-withdrawn-full">{{ t('介入原因：{reason}', { reason: intervention_note(item) }) }}</p>
               <div v-if="opened_folded.has(item.id)" class="markdown-body channel-withdrawn-full" v-html="bridge.render_room_markdown(item.text)"></div>
             </li>
           </ul>
@@ -5565,7 +5713,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               @open="open_media_item" @revealed="(index) => release_media_reveal(media_message_items(message)[index])"
               @stage-error="({ index }) => release_media_reveal(media_message_items(message)[index])"
               @open-reference="open_media_reference" />
-            <div v-else class="channel-answer">
+            <div v-else class="channel-answer" :class="card.expanded ? 'answer-expanded' : 'answer-folded'">
               <MessageVisualBody v-if="card.visuals?.length" :markup="card.body_html" :blocks="card.visuals" :message="message" />
               <div v-else :id="`channel-answer-${message.id}`" class="channel-message-text markdown-body" v-html="card.body_html"></div>
               <button v-for="mark in card.marks" :key="mark.id" type="button" class="excerpt-mark" :style="{ left: `${mark.left}px`, top: `${mark.top}px` }" :title="t('注释 {value1}：点击修改批注', { value1: mark.number })" :aria-label="t('修改注释 {value1} 的批注', { value1: mark.number })" @click="open_mark(mark.id)">{{ mark.number }}</button>
@@ -5616,6 +5764,38 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               <div class="channel-message-text"><TokenUsage :usage="JSON.parse(card.usage)" :title="t('本轮用量')" compact /></div>
             </div>
             <DispatchFeedback v-if="card.rate_dispatch && !card.notes_count && !card.steps && card.elapsed === null" :message="message" />
+            <p v-if="card.intervention_note" class="channel-intervention-note">{{ t('介入原因：{reason}', { reason: card.intervention_note }) }}</p>
+            <div v-if="card.rate_dispatch && message.experience" class="channel-answer-summary channel-dispatch-basis">
+              <small>{{ t("派活依据") }}</small>
+              <div class="channel-message-text">
+                <button type="button" class="channel-dispatch-basis-text" :title="message.experience.text" @click="open_experience(message.experience.id)">{{ message.experience.text }}</button>
+                <UButton variant="link" size="xs" color="neutral" :label="t('这条不对')" @click="open_experience(message.experience.id, true)" />
+              </div>
+            </div>
+            <div v-for="intent in intent_lines.has(message.execution_id) ? [intent_lines.get(message.execution_id)] : []" :key="intent.id" class="channel-answer-summary channel-intent-line" role="group" :aria-label="t('主持人的意图')">
+              <small>{{ intent.kind === "workflow" ? t("想存成工作流") : t("想记下") }}</small>
+              <div class="channel-message-text">
+                <template v-if="intent.stage === 'intent' && intent.status === 'working'">
+                  <span class="channel-intent-text"><UIcon name="i-lucide-loader" class="animate-spin" />{{ t("后台处理中…") }}</span>
+                </template>
+                <template v-else-if="intent.stage === 'intent' && intent.status === 'failed'">
+                  <span class="channel-intent-text">{{ t("没做成") }}</span>
+                  <UButton size="xs" variant="soft" :label="t('重试')" :disabled="intent_busy[intent.id]" @click="answer_intent(intent, 'go')" />
+                  <UButton size="xs" color="neutral" variant="ghost" :label="t('不用')" :disabled="intent_busy[intent.id]" @click="answer_intent(intent, 'dismiss')" />
+                </template>
+                <template v-else-if="intent.stage === 'intent'">
+                  <span class="channel-intent-text" :title="intent.text">{{ intent.text }}</span>
+                  <UButton size="xs" variant="soft" :label="intent.complete ? t('采纳') : t('去做')" :disabled="intent_busy[intent.id]" @click="answer_intent(intent, intent.complete ? 'accept' : 'go')" />
+                  <UButton size="xs" color="neutral" variant="ghost" :label="t('不用')" :disabled="intent_busy[intent.id]" @click="answer_intent(intent, 'dismiss')" />
+                </template>
+                <button v-else-if="intent.decided_at" type="button" class="channel-intent-text channel-dispatch-basis-text" :title="intent.text" @click="intent.entry_id && open_experience(intent.entry_id)">
+                  <UIcon name="i-lucide-check" class="channel-intent-done" />{{ t("已采纳：{text}", { text: intent.text }) }}
+                </button>
+                <button v-else type="button" class="channel-intent-text channel-dispatch-basis-text" @click="open_experience(intent.id)">
+                  <UIcon name="i-lucide-check" class="channel-intent-done" />{{ intent.kind === "workflow" ? t("已生成一份工作流草稿 · 去确认") : t("已生成一条经验建议 · 去确认") }}
+                </button>
+              </div>
+            </div>
             <div v-if="card.recommendation" class="channel-recommendation" :class="`is-${card.recommendation.status}`" :aria-label="t('智能调度推荐')" aria-live="polite">
               <template v-for="item in [card.recommendation]" :key="item.message_id">
                 <UIcon name="i-lucide-zap" class="channel-recommendation-icon" />
@@ -5633,6 +5813,19 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               </template>
             </div>
             <div v-if="card.scheduled_duty" class="channel-proactive-mute is-done"><UIcon name="i-lucide-alarm-clock" /><span>{{ t("定时汇报 · {text}", { text: card.scheduled_duty }) }}</span></div>
+            <div v-if="card.scheduled_duty && review_outputs(message).length" class="channel-answer-summary channel-review-outputs">
+              <small>{{ t("本次产出") }}</small>
+              <ul class="channel-message-text">
+                <li v-for="item in review_outputs(message)" :key="item.id">
+                  <button type="button" class="channel-review-row" @click="open_experience(item.decided_at ? item.entry_id || item.id : item.id)">
+                    <UIcon :name="item.kind === 'workflow' ? 'i-lucide-workflow' : 'i-lucide-lightbulb'" class="channel-review-kind" :class="item.kind === 'workflow' ? 'is-workflow' : 'is-rule'" />
+                    <span class="channel-intent-text" :title="item.text">{{ item.text }}</span>
+                    <span class="channel-review-status" :class="`is-${item.status || 'pending'}`">{{ review_status(item) }}</span>
+                    <UIcon name="i-lucide-chevron-right" class="channel-review-arrow" />
+                  </button>
+                </li>
+              </ul>
+            </div>
             <div v-if="card.mute === 'done'" class="channel-proactive-mute is-done"><UIcon name="i-lucide-bell-off" /><span>{{ t("已记下，同类提醒不再告诉你") }}</span></div>
             <form v-else-if="card.mute === 'open' || card.mute === 'sending'" class="channel-proactive-mute is-open" @submit.prevent="send_mute(message)">
               <UInput v-model="mute_reason" size="sm" autofocus :maxlength="200" :placeholder="t('为什么不用告诉你？一句话即可')" :aria-label="t('不用告诉你的原因')" :disabled="card.mute === 'sending'" @keydown.esc.prevent="mute_open = 0" />
@@ -5731,7 +5924,10 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       <button v-else-if="reader.state.message_id" type="button" class="channel-listen-pill" :class="{ 'is-on': reader.state.following }" :aria-pressed="reader.state.following" :title="reader.state.following ? t('手动滚动即取消跟随') : t('页面跟随朗读位置滚动')" @click="reader.state.following ? (reader.state.following = false) : reader.follow()"><UIcon name="i-lucide-locate-fixed" />{{ reader.state.following ? t('跟随中') : t('跟随') }}</button>
       <button v-if="reader.state.reading" type="button" class="channel-listen-pill" :aria-label="t('停止朗读')" @click="reader.stop()"><UIcon name="i-lucide-square" />{{ t('停止') }}</button>
       <button v-if="peek_origin" type="button" class="channel-listen-pill" @click="return_from_peek"><UIcon name="i-lucide-undo-2" />{{ t('返回原位置') }}</button>
-      <button v-if="props.roomReturn" type="button" class="channel-listen-pill" @click="emit('return-room')"><UIcon name="i-lucide-undo-2" />{{ props.roomReturn.title ? t('返回「{title}」', { title: props.roomReturn.title }) : t('返回原房间') }}</button>
+      <span v-if="props.roomReturn" class="channel-listen-pill channel-room-return">
+        <button type="button" @click="emit('return-room')"><UIcon name="i-lucide-undo-2" />{{ props.roomReturn.title ? t('返回「{title}」', { title: props.roomReturn.title }) : t('返回原房间') }}</button>
+        <button type="button" :title="t('关闭返回房间提示')" :aria-label="t('关闭返回房间提示')" @click="emit('dismiss-room-return')"><UIcon name="i-lucide-x" /></button>
+      </span>
     </div>
     <div v-if="!view.resuming && transcript_messages.length && (!follow_tail || send_clipped)" class="channel-latest-anchor">
       <UButton icon="i-lucide-arrow-down" color="neutral" variant="outline" :aria-label="t('回到最新消息')" :title="follow_tail && !send_clipped ? t('已在最新消息') : t('回到最新消息')" :disabled="follow_tail && !send_clipped" class="channel-latest-button" @click="return_to_latest" />
@@ -5799,7 +5995,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
            second box over the messages (user #15911). -->
       <QueuedMessages v-if="room.free?.queued_messages" :queue="room.free.queued_messages" :room-id="room.id" />
       <div class="composer-card-anchor">
-        <ComposerModeSwitch v-if="media_controls" variant="rail" class="composer-media-rail" :model-value="composer_mode" :image-ready="image_ready" :image-hint="image_hint" :image-status="media_mode_status('image')" :video-ready="video_ready" :video-hint="video_hint" :video-status="media_mode_status('video')" @update:model-value="select_composer_mode" @blocked-touch="bridge.notify('info', $event)" />
+        <ComposerModeSwitch v-if="media_controls" variant="rail" class="composer-media-rail" :model-value="composer_mode" :image-ready="image_ready" :image-hint="image_hint" :image-status="media_mode_status('image')" :video-status="media_mode_status('video')" @update:model-value="select_composer_mode" @blocked-touch="bridge.notify('info', $event)" />
         <UChatPrompt ref="prompt" v-model="text" :submit-on-enter="ENTER_SENDS" :enterkeyhint="ENTER_SENDS ? 'send' : 'enter'" :autofocus="false" :rows="1" :maxrows="EDITOR_MAX_ROWS" :placeholder="composer_placeholder" :aria-label="t('留言正文')" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" :aria-expanded="!!mention_context" :aria-controls="mention_context ? 'channel-mention-list' : undefined" :aria-activedescendant="mention_context && mention_active ? `channel-mention-${mention_options.indexOf(mention_active)}` : undefined" variant="outline" color="neutral" class="channel-composer" :class="{ 'has-mentions': mention_mirror, 'is-media-mode': composer_mode !== 'text' }" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }" @submit="send">
         <template #header>
           <div v-if="visible_attachments.length || file_refs.length || excerpts.length" class="attachment-drafts">
@@ -5870,31 +6066,15 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
           <template v-else>
             <label class="channel-attach-button"><UIcon name="i-lucide-paperclip" class="size-4" aria-hidden="true" /><input type="file" multiple class="channel-attach-input" :aria-label="t('添加附件')" :title="t('图片、PDF 或其他文件 · 每个最多 {limit} MiB', { limit: view.attachment_limit_mib })" @click="open_attachment_picker" @change="pick_attachments"></label>
             <span v-if="media_controls && composer_mode !== 'text'" class="composer-footer-divider" aria-hidden="true" />
-            <UPopover v-if="media_controls && composer_mode === 'model'" :content="{ side: 'top', align: 'start' }">
-              <UButton type="button" icon="i-lucide-box" size="sm" variant="ghost" :aria-label="t('生成方式')" />
-              <template #content><div class="grid gap-3 p-3">
-                <fieldset class="grid gap-1">
-                  <legend class="mb-1 font-semibold">{{ t('生成方式') }}</legend>
-                  <label v-for="item in model_methods" :key="item.value" class="flex items-center gap-2" :class="{ 'opacity-50': item.disabled }" :title="item.disabled ? tripo_hint : undefined">
-                    <input type="radio" name="model-method" :value="item.value" :disabled="item.disabled"
-                      :checked="item.value === selected_model_method" @change="set_media_draft({ model: { ...media_params, method: item.value } })" />
-                    {{ item.label }}
-                  </label>
-                  <small v-if="!tripo_ready">{{ tripo_hint }}</small>
-                </fieldset>
-                <label class="model-reference"><span>{{ t('参考图') }}</span> <span>{{ media_params.image?.name || t('选择文件') }}</span><input type="file" accept="image/*" @change="set_media_draft({ model: { ...media_params, image: $event.target.files[0] } })" /></label>
-                <label class="model-reference"><span>{{ t('参考模型') }}</span> <span>{{ media_params.mesh?.name || t('选择文件') }}</span><input type="file" accept=".glb,.gltf,.obj,.fbx,.stl" @change="set_media_draft({ model: { ...media_params, mesh: $event.target.files[0] } })" /></label>
-                <label><input type="checkbox" :checked="media_params.split" @change="set_media_draft({ model: { ...media_params, split: $event.target.checked } })" /> {{ t('拆分部件') }}</label>
-              </div></template>
-            </UPopover>
-            <template v-if="media_controls && composer_mode === 'model'">
-              <UButton type="button" icon="i-lucide-settings-2" size="sm" variant="ghost" :aria-label="t('设置 Tripo')" :title="t('设置 Tripo')" :disabled="!media_allowed" @click="model_settings_open = true" />
-              <ModelSettings v-model:open="model_settings_open" />
-            </template>
-            <ComposerMediaBar v-else-if="media_controls && composer_mode !== 'text'" :key="media_key" :mode="composer_mode" :params="media_params"
+            <ComposerMediaBar v-if="media_controls && composer_mode !== 'text'" :key="media_key" :mode="composer_mode" :params="media_params"
               :image-settings="image_settings" :video-settings="video_settings" :attachments="media_attachments"
-              :disabled="composer_mode === 'image' ? !image_ready : !video_ready" :generating="Boolean(media_job?.running)"
-              @update:params="set_media_draft({ [composer_mode]: $event })" @open-settings="act('tab', 'overview')" />
+              :methods="composer_mode === 'model' ? model_methods : composer_mode === 'video' ? video_methods : undefined"
+              :method="composer_mode === 'model' ? selected_model_method : composer_mode === 'video' ? video_method : undefined"
+              :default-method="composer_mode === 'video' ? default_video_method : undefined"
+              :disabled="composer_mode === 'image' && !image_ready" :settings-disabled="composer_mode === 'model' && !media_allowed"
+              :generating="!host_request && Boolean(media_job?.running)"
+              @update:params="set_media_draft({ [composer_mode]: $event })" @open-settings="$event === 'model' ? (model_settings_open = true) : act('tab', 'overview')" />
+            <ModelSettings v-if="media_controls" v-model:open="model_settings_open" />
             <!-- Phones only (the note line under the box carries it on wider screens): the account rings before the voice controls. -->
             <span class="channel-quota-ring"><AccountQuotas ring /></span>
             <UTooltip v-if="speech_ready" :text="broadcast.on.value ? t('关闭语音播报') : t('语音播报：新回复自动朗读摘要')"><UButton type="button" icon="i-lucide-radio" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-broadcast-button" :class="{ 'is-on': broadcast.on.value }" :aria-pressed="broadcast.on.value" :aria-label="broadcast.on.value ? t('关闭语音播报') : t('开启语音播报')" @click="broadcast.toggle()" /></UTooltip>
@@ -5902,7 +6082,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <UButton type="button" :icon="composer_mode === 'text' ? 'i-lucide-arrow-up' : media_job?.message_submission_id ? 'i-lucide-check' : media_job?.request ? 'i-lucide-rotate-cw' : 'i-lucide-sparkles'" color="neutral" size="sm" class="channel-primary-button channel-round-button channel-send"
               :aria-label="composer_mode === 'text' ? t('发送') : media_send_label"
               :title="composer_mode === 'text' ? (ENTER_SENDS ? t('发送 Enter · 换行 Shift + Enter') : t('发送')) : media_send_label"
-              :loading="Boolean(media_job?.running)" :disabled="!composer_send_ready" @click="send" />
+              :loading="!host_request && Boolean(media_job?.running)" :disabled="!composer_send_ready" @click="send" />
           </template>
         </template>
       </UChatPrompt>
@@ -5911,6 +6091,9 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
            never cut. The keys moved to the send button's tooltip; the length shows only near the limit. -->
       <div class="channel-composer-note"><span :title="recipient_hint || undefined">{{ recipient_hint }}</span><span v-if="near_length_limit" class="channel-draft-length is-near-limit">{{ text_length }} / {{ bridge.max_message_length }}</span><span class="channel-composer-quota"><AccountQuotas pill /></span></div>
     </div></div>
+    <MemberTextDialog :open="Boolean(intervention)" v-model:draft="intervention_text" :title="t('介入原因（选填）')"
+      :label="t('介入原因（选填）')" :max="300" :rows="3" :changed="Boolean(intervention_text.trim() && intervention_text.trim() !== intervention?.note)"
+      :saving="intervention_pending.has(intervention?.key)" @update:open="!$event && (intervention = null)" @save="save_intervention" />
     <ConfirmDialog :open="Boolean(media_discard)" :title="t('放弃媒体任务')" :confirm-label="t('放弃媒体任务')" danger
       :description="t('这次生成的结果还未确认，可能已计费。放弃只会清除本页的任务记录，不会取消生成，也不会退款。重新生成可能再次计费。')"
       @update:open="!$event && (media_discard = null)" @confirm="confirm_discard_media" />
@@ -5918,6 +6101,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
 </template>
 
 <style scoped>
+.channel-intervention-note { color: var(--ui-text-muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .channel-conversation .channel-latest-dock { z-index: 4; flex-wrap: wrap; justify-content: center; margin-inline: 48px; }
 /* Back to latest sits under the cards' action column (the ⋯ and read-aloud keys), at the reading column's edge rather
    than the window's (2026-11-28: at the far right it looked stray); it stays put whatever the pills beside it show. */
@@ -5957,11 +6141,6 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
 @media (min-width: 701px) and (min-height: 720px) {
   .channel-composer-dock > .channel-composer-column.has-composer-rail { padding-inline-start: 16px; }
 }
-.composer-card-anchor :deep(.media-gear-btn) { display: none; }
-.model-reference { position: relative; display: flex; align-items: center; gap: 8px; cursor: pointer; }
-.model-reference > span + span { color: var(--channel-accent); overflow-wrap: anywhere; }
-.model-reference input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
-.model-reference:focus-within { outline: 2px solid var(--channel-accent); }
 .composer-footer-divider {
   width: 1px;
   height: 14px;

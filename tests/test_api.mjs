@@ -1068,10 +1068,11 @@ test('Pi access tiers protect read-only roots and service files while allowing o
   const service = join(home, '.codiscuss'), project = join(home, 'project'), outside = join(home, 'outside');
   const writable = join(home, 'writable'), readonly = join(home, 'readonly'), member = join(service, 'runtime', 'member');
   const global_skill = join(home, '.agents', 'skills'), project_skill = join(project, '.agents', 'skills');
+  const project_claude_skill = join(project, '.claude', 'skills');
   const extra_skill = join(readonly, '.agents', 'skills'), attachments = join(service, 'attachments', '1');
   const workflow = join(service, 'workflows', 'active');
   const draft = join(service, 'drafts', 'room', 'member'), knowledge = join(workflow, 'knowledge', 'member');
-  for (const path of [project_skill, extra_skill, global_skill, writable, outside, member, attachments, draft, knowledge]) {
+  for (const path of [project_skill, project_claude_skill, extra_skill, global_skill, writable, outside, member, attachments, draft, knowledge]) {
     mkdirSync(path, { recursive: true });
     writeFileSync(join(path, 'note.txt'), 'note');
   }
@@ -1094,6 +1095,8 @@ test('Pi access tiers protect read-only roots and service files while allowing o
       assert.equal(file('write', path), true, access + ' ' + path);
       assert.equal(file('edit', path), true, access + ' ' + path);
     }
+    // A project skill folder the room did not load as its own skills is writable at 全放开 only.
+    assert.equal(file('edit', join(project_claude_skill, 'note.txt')), access !== 'full', access);
     for (const root of [global_skill, project_skill, extra_skill, member, attachments]) {
       assert.equal(file('read', join(root, 'note.txt')), false, access);
     }

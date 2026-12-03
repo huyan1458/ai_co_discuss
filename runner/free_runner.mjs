@@ -1,5 +1,7 @@
 /** Free-room delivery: one live execution per member, carrying all of that member's open requests. */
-import { model_environment } from './model_service.mjs';
+import { applicable_text, experiences } from './host_experience.mjs';
+
+import { is_model_specialist, model_configured, model_environment } from './model_service.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -10,8 +12,8 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { adapter_profile, API_PROVIDERS, host_model_rules, managed_project_access, no_desktop, quota_account } from './adapters/profiles.mjs';
-import { account_quota, adapter_of, BRANCHABLE_ADAPTERS, lockdown_support, branch_session, capabilities_of, chosen_settings, cleanup_room, deliver_task, delivery_model_identity, delivery_receipt, preflight_stoppable, readonly_artifact_directories, reads_quota, recover_turn, session_exists, observe_session, software_defaults_stamp, stored_delivery, takes_images } from './adapters/index.mjs';
+import { adapter_profile, API_PROVIDERS, host_model_rules, managed_project_access, no_desktop, project_access_rank, quota_account } from './adapters/profiles.mjs';
+import { account_quota, adapter_of, BRANCHABLE_ADAPTERS, lockdown_support, branch_session, capabilities_of, chosen_settings, cleanup_room, deliver_task, delivery_model_identity, project_skill_directories, delivery_receipt, preflight_stoppable, readonly_artifact_directories, reads_quota, recover_turn, session_exists, observe_session, software_defaults_stamp, stored_delivery, takes_images } from './adapters/index.mjs';
 import { acquire_lock, api as raw_api, overlapping_directories, read_rule, room_draft_key } from './discussion_runner.mjs';
 import { SegmentLog } from './execution_progress.mjs';
 import { cwd_key } from './file_diff.mjs';
@@ -34,7 +36,7 @@ import { GOAL_CONFIDENCE, GOAL_PROMPT_VERSION, decide_goal_wake, decide_sequence
 import { room_text, room_payload } from './room_text.mjs';
 import { question_notice } from './question_weixin.mjs';
 import { guest_protection, guest_state_of, HOST_ACTION_ITEMS, host_allowed, host_permissions } from './host_permissions.mjs';
-import { steward_memory_path, steward_system_prompt, steward_task_catalog, steward_task_permissions, steward_task_proactive, steward_task_skills } from './steward.mjs';
+import { EXPERIENCE_REVIEW_DUTY, steward_memory_path, steward_system_prompt, steward_task_catalog, steward_task_permissions, steward_task_proactive, steward_task_skills } from './steward.mjs';
 import { moss_private_channel_task, refresh_moss_private_routes } from './channels.mjs';
 import { moss_group_enabled, moss_task_settings, moss_window_habits, moss_window_key, moss_window_prompt, moss_windows } from './moss_windows.mjs';
 const room_snapshot_epochs = new WeakMap();
@@ -689,7 +691,7 @@ function task_image(config, member, room_members, protection, cli) {
 export function free_task_files(config, member, execution, binding, { session = null, suggestions = [], reviews = [], stopped = [], process_access = true,
   workflow = null, room_members = [], goal = null, attachments = [], room = null, model_change = null, request_texts = [], linked_rooms = null,
   prompt_record = null, prompt_layers = {}, host_strategy = room?.host_strategy || '', host_strategy_record = null, protection = '', attachment_cache_lease = undefined,
-  steward_continuation = false, roster_runtime = null, host_rule_text, editable_text, retained_prompt_hash, model_observation, recent = '' } = {}) {
+  steward_continuation = false, roster_runtime = null, host_rule_text, editable_text, retained_prompt_hash, model_observation, recent = '', previous_access = '' } = {}) {
   if (config.steward || config.steward_private || config.moss_window) member = { ...member, role: 'member' };
   const id = `free-${execution.id}`;
   const draft_directory = member_drafts(config, member.name);
@@ -728,6 +730,7 @@ export function free_task_files(config, member, execution, binding, { session = 
   const readonly_knowledge = read_only_knowledge(config, knowledge_directory);
   const cli = process.platform === 'win32' ? adapter?.windows_command || 'codiscuss.cmd' : 'codiscuss';
   const image = task_image(config, member, room_members, protection, cli);
+  const model_member = member.role === 'host' && room_members.find(item => is_model_specialist(config, item) && item.status === 'active');
   atomic_json(access_path, { ...entry_access(), site: config.site, room: config.room, member: member.name, token: config.members[member.name].token,
     ...(config.steward ? { steward: true } : {}),
     ...(config.steward_private ? { window: 'private' } : config.moss_window ? { window: 'group' } : {}),
@@ -774,7 +777,15 @@ export function free_task_files(config, member, execution, binding, { session = 
   const memory_note = window_memory && t('本窗口记忆在 {path}。按需用 codiscuss memory view 读取，用 memory append 或 replace 更新。', { path: window_memory });
   const continuation_note = steward_continuation && t('本窗口的对话在继续。请先按需读取本窗口最近的消息，再回答。');
   const instructions = [notes, steward_note, task_room_note, window_note, memory_note, continuation_note].filter(Boolean).join('\n\n');
-  const prompt = [task_text.prompt, recent, from_guest ? GUEST_SOURCE_NOTE : '', task_room_note, window_note,
+  // A resumed session remembers what an earlier access level refused: after the owner raised it, a member gave up
+  // without trying (#22919). Said only when the level changed since this member's last execution, in the same session.
+  const access_lowered = project_access_rank(profile.project_access) < project_access_rank(previous_access);
+  const access_note = !(previous_access && binding.session_id && previous_access !== profile.project_access) ? ''
+    : access_lowered ? t('你在本会话中的项目权限已从 {from} 降为 {to}（见任务文件的 project_access）。本会话里之前能做的操作现在可能会被拒，按新权限重新判断。',
+      { from: previous_access, to: profile.project_access })
+    : t('你在本会话中的项目权限已从 {from} 改为 {to}（见任务文件的 project_access）。本会话里之前被拒或做不了的操作，按新权限重新判断，需要时直接再试。',
+      { from: previous_access, to: profile.project_access });
+  const prompt = [task_text.prompt, access_note, recent, from_guest ? GUEST_SOURCE_NOTE : '', task_room_note, window_note,
     config.steward_private ? steward_note : '', memory_note, continuation_note].filter(Boolean).join('\n\n');
   // Software that declares it takes images gets them with the prompt, like a screenshot pasted into its own window.
   const images = takes_images(profile) && !inbox
@@ -828,8 +839,11 @@ export function free_task_files(config, member, execution, binding, { session = 
     if (workflow_field || named?.workflows) skills.push('discuss-host/references/workflow.md');
     if (reviews.length) skills.push('discuss-host/references/dev-flow.md');
   }
-  const catalog = steward_window ? steward_task_catalog(config, steward_window, group_key) : [];
+  const daily_review = config.steward && requests.some(item => item.steward_scheduled?.duty_id === EXPERIENCE_REVIEW_DUTY);
+  const catalog = steward_window ? steward_task_catalog(config, steward_window, group_key, daily_review) : [];
   const selected_skills = config.moss_window ? [] : steward_window ? steward_task_skills(config, request_texts, catalog) : skills.map(file => join(skills_directory, file));
+  const review_skill = daily_review && catalog.find(item => item.id === 'dispatch-analysis')?.path;
+  if (review_skill && !selected_skills.includes(review_skill)) selected_skills.push(review_skill);
   atomic_json(task_path, { site: config.site, room: config.room, mode: 'free', member: member.name,
     ...(window ? { window } : {}),
     ...(member.role === 'host' ? { desktop: !no_desktop(), room_roster: task_room_roster(config, room, protection, roster_runtime) } : {}),
@@ -870,9 +884,11 @@ export function free_task_files(config, member, execution, binding, { session = 
     // The workflow's SKILL.md is not a skill read on every task: the host opens it when a request fits its description.
     ...(workflow_field ? { workflow: { ...workflow_field, skill_path: host_workflow.skill_path } } : {}),
     ...(member.role === 'host' && config.host_workflows ? { host_workflows: true, host_permissions: host_permissions(config).items } : {}),
+    ...(member.role === 'host' ? { model: { specialist_members: model_member ? [model_member.label || model_member.name] : [],
+      tripo_configured: Boolean(config.model_generation && model_configured(config.api_home)) } } : {}),
     ...(image ? { image } : {}),
     cli, subcommands: config.moss_window ? ['room view', 'message list', 'message view', 'message post', 'question', ...GROUP_EXTRA_COMMANDS]
-      : config.steward || config.steward_private ? [...TASK_SUBCOMMANDS, 'channel send', 'room dispatches', 'launch host-control create-room', 'launch host-control room-post', ...MEMORY_COMMANDS] : TASK_SUBCOMMANDS,
+      : config.steward || config.steward_private ? [...TASK_SUBCOMMANDS, 'channel send', 'room dispatches', ...(config.steward ? ['launch experience-moss'] : []), 'launch host-control create-room', 'launch host-control room-post', ...MEMORY_COMMANDS] : TASK_SUBCOMMANDS,
     ...(bound_access ? { access_env: 'DISCUSS_ACCESS_FILE' } : { access_file: access_path }),
     instructions });
   const strategy = member.role === 'host' ? host_strategy : '';
@@ -890,7 +906,7 @@ export function free_task_files(config, member, execution, binding, { session = 
     : expert_prompt_delivery(prompt, profile, adapter, binding, inbox, prompt_record, {
       host_rule_text: rule_text, editable_text: user_text, builtin: steward_system_prompt(steward_window), platform, role: member.role,
     });
-  return { id, participant: member.name, directory: config.directory, member_directory, task_path, draft_directory, scratch_directory, scratch_created,
+  return { id, participant: member.name, project_access: profile.project_access, directory: config.directory, member_directory, task_path, draft_directory, scratch_directory, scratch_created,
     extra_directories: readable_directories, attachment_directories,
     ...extra_commands, ...(member.role === 'host' ? { skill_hash: host_skill_digest(skills_directory) } : {}),
     ...(knowledge_directory && !readonly_knowledge ? { knowledge_directory } : {}), ...(goal_field ? { goal: goal_field } : {}),
@@ -919,8 +935,11 @@ export function member_platform(name) {
 }
 
 /** The owner's prompts for every member and for each platform, kept in launch-settings.json (never on the website). */
-export function prompt_layers(home) {
-  try { return JSON.parse(readFileSync(join(home, 'launch-settings.json'), 'utf8')).system_prompts || {}; } catch { return {}; }
+export function prompt_layers(home, cwd) {
+  try {
+    const settings = JSON.parse(readFileSync(join(home, 'launch-settings.json'), 'utf8'));
+    return { ...settings.system_prompts, host: applicable_text(experiences(settings), cwd) };
+  } catch { return {}; }
 }
 
 /** A member running in its own window keeps that window's user prompts. */
@@ -977,8 +996,7 @@ function file_scope(config, profile, { member_directory, draft_directory, knowle
   const global_skills = join(homedir(), '.agents', 'skills');
   const writable_extras = extra_directories.filter(item => item.access === 'write').map(item => item.path);
   const artifacts = image_artifacts ? readonly_artifact_directories(profile) : [];
-  const protected_skills = [directory, ...writable_extras].filter(Boolean)
-    .flatMap(path => ['.agents', '.claude'].map(folder => join(path, folder, 'skills')));
+  const protected_skills = project_skill_directories([directory, ...writable_extras], profile.project_access);
   return { file_scope: {
     read: [directory, member_directory, draft_directory, knowledge_directory, readonly_knowledge, workflow_directory, join(config.project, '.agents', 'skills'),
       existsSync(global_skills) && global_skills, ...artifacts, ...extra_directories.map(item => item.path)].filter(Boolean),
@@ -1065,9 +1083,9 @@ export function chat_task_files(config, member, chat, binding, { protection = ''
   const relaunched = !group && Boolean(adapter?.capabilities.system_prompt) && profile.project_access !== 'own';
   const shares_host_history = prompt_record?.host_rule && prompt_record.session_id === binding.session_id;
   const delivery = builtin || shares_host_history ? expert_prompt_delivery(prompt, profile, adapter, binding, false, prompt_record, {
-    layers: prompt_layers(config.api_home), platform, role, builtin,
+    layers: prompt_layers(config.api_home, config.cwd), platform, role, builtin,
   }) : { prompt, ...(relaunched ? {
-    system_text: system_text(profile, prompt_layers(config.api_home), platform, PLATFORM_LABELS[platform], role) || undefined,
+    system_text: system_text(profile, prompt_layers(config.api_home, config.cwd), platform, PLATFORM_LABELS[platform], role) || undefined,
   } : {}) };
   return { id, participant: member.name, directory: config.directory, member_directory, draft_directory, extra_directories, attachment_directories,
     ...(knowledge_directory && !readonly_knowledge ? { knowledge_directory } : {}),
@@ -2175,10 +2193,11 @@ export class FreeRoomRunner {
         session, suggestions: scheduler_suggestions, reviews: review_handoffs, stopped, workflow, room_members: this.room?.members,
         goal: this.room?.goal_state?.goal || null, attachments, room: this.room, model_change, request_texts, linked_rooms,
         host_strategy, host_strategy_record: this.prompt_record(member.name, 'host-strategy'), roster_runtime,
-        prompt_record, prompt_layers: prompt_layers(this.config.api_home), protection, attachment_cache_lease, steward_continuation,
+        prompt_record, prompt_layers: prompt_layers(this.config.api_home, this.config.cwd), protection, attachment_cache_lease, steward_continuation,
         host_rule_text: prior_strategy ? prior_strategy.host_rule_text || '' : resume ? '' : undefined,
         editable_text: prior_strategy?.editable_text, retained_prompt_hash,
         model_observation: this.session_observations.get(member.name), recent,
+        previous_access: group ? '' : this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(`project-access:${member.name}`)?.value || '',
       });
       // The version covers the offered layers, or the confirmed layers retained in the bound session.
       const base_hash = task.expert_prompt_hash;
@@ -2204,7 +2223,7 @@ export class FreeRoomRunner {
       const workflow_binding = workflow_execution_binding(workflow, member, Boolean(task.workflow));
       this.record_diagnostics(execution.id, { workflow: workflow_binding });
       if (warning) this.note(execution.id, warning);
-      const result = await this.timed_delivery_step(execution.id, 'adapter_delivery', () => this.deliver(review_request ? structuredClone(task.profile) : task.profile, binding, { ...task, child_environment: () => model_environment(this.config, workflow_binding), prompt: delivery_prompt, ...(resume ? { images: [] } : {}), room_title: this.room_title,
+      const result = await this.timed_delivery_step(execution.id, 'adapter_delivery', () => this.deliver(review_request ? structuredClone(task.profile) : task.profile, binding, { ...task, child_environment: () => model_environment(this.config, member), prompt: delivery_prompt, ...(resume ? { images: [] } : {}), room_title: this.room_title,
         ...(review_request || network_binding ? { before_model_start: async () => {
           if (review_request) await this.timed_delivery_step(execution.id, 'review_before_model', () => this.check_review_delivery(member, review_request));
           if (network_binding) {
@@ -2214,6 +2233,8 @@ export class FreeRoomRunner {
         } } : {}),
         api_context: { site: this.config.site, room: this.config.room, token: this.config.members[member.name].token,
           home: this.config.api_home, mode: 'free', role: this.config.steward || this.config.steward_private || group ? 'member' : member.role || 'member', execution_id: execution.id,
+          ...(this.config.steward ? { moss_experience_access: task.access_path } : {}),
+          ...(member.role === 'host' && !group && !this.config.steward && !this.config.steward_private ? { experience_access: task.access_path } : {}),
           ...((this.config.steward || this.config.steward_private || group) ? { channel_send_access: task.access_path } : {}),
           ...((this.config.steward || this.config.steward_private) ? { moss_relay_access: task.access_path } : {}),
           ...(group ? { moss_window_access: task.access_path, window_skill_catalog: task.window_skill_catalog,
@@ -2236,6 +2257,8 @@ export class FreeRoomRunner {
         },
         on_binding: session => {
           this.store.bind(member.name, session);
+          // Recorded once delivered, so a failed first delivery after a change still carries the access note on retry.
+          if (!group) this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`project-access:${member.name}`, task.project_access || '');
           if (prompt_sent) this.remember_prompt(member.name, task.expert_prompt_hash, 'expert-prompt', task.expert_prompt_host_rule);
           if (strategy_note) this.remember_prompt(member.name, task.host_strategy_hash, 'host-strategy');
         },
@@ -3031,14 +3054,17 @@ export class FreeRoomRunner {
    */
   report_usage(execution_id, profile, usage) {
     const account = quota_account(profile);
-    if (account && !usage?.account?.windows?.length && reads_quota(profile)) {
-      account_quota(profile, { service_home: this.config.api_home }).then(quota => quota && api(this.config, '/quotas', { account, quota }))
+    const reported = !account || !usage ? Promise.resolve() :
+      api(this.config, `/executions/${execution_id}`, { action: 'usage', account, ...(usage.context && { context: usage.context }),
+        ...(usage.account && { quota: usage.account }), ...(usage.turn && { turn: usage.turn }) })
+        .catch(error => this.log(`执行 #${execution_id} 的用量未能上报：${error.message}`));
+    if (account && reads_quota(profile)) {
+      account_quota(profile, { service_home: this.config.api_home }).then(async quota => {
+        await reported;
+        if (quota) await api(this.config, '/quotas', { account, quota });
+      })
         .catch(error => this.log(`${account} 的额度未能读取：${error.message}`));
     }
-    if (!account || !usage) return;
-    api(this.config, `/executions/${execution_id}`, { action: 'usage', account, ...(usage.context && { context: usage.context }),
-      ...(usage.account && { quota: usage.account }), ...(usage.turn && { turn: usage.turn }) })
-      .catch(error => this.log(`执行 #${execution_id} 的用量未能上报：${error.message}`));
   }
   /** Retry durable stop reports even after the member went idle, left, or started a later execution. */
   async report_stops(active) {

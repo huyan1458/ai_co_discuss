@@ -1,7 +1,6 @@
 <script setup>
 import { computed, ref } from "vue";
 import UPopover from "@nuxt/ui/components/Popover.vue";
-import UTooltip from "@nuxt/ui/components/Tooltip.vue";
 import { use_model_search } from "./ModelEffortPicker.vue";
 import { t } from "./i18n.js";
 
@@ -11,13 +10,19 @@ const props = defineProps({
   imageSettings: { type: Object, default: () => ({}) },
   videoSettings: { type: Object, default: () => ({}) },
   attachments: { type: Array, default: () => [] },
+  // Ways to produce the result ({ value, label, icon, disabled, hint }); `method` is the one in effect.
+  methods: { type: Array, default: () => [] },
+  method: { type: String, default: "" },
+  defaultMethod: { type: String, default: "" },
   disabled: Boolean,
+  settingsDisabled: Boolean,
   generating: Boolean,
 });
 const emit = defineEmits(["update:params", "open-settings"]);
 const panel_open = ref(false);
 
 const IMAGE_PIXELS = 8294400;
+const HOST_VIDEO_MAX_SECONDS = 600;
 const IMAGE_SIZES = ["1024x1024", "1536x1024", "1024x1536"];
 const VIDEO_SIZES = ["720x1280", "1280x720", "1024x1792", "1792x1024"];
 const QUALITIES = ["low", "medium", "high", "xhigh", "max"];
@@ -28,12 +33,16 @@ const IMAGE_RATIO_META = {
 };
 
 const is_image = computed(() => props.mode === "image");
-const settings = computed(() => is_image.value ? props.imageSettings : props.videoSettings);
+const is_model = computed(() => props.mode === "model");
+// A request written for the host instead of a call to the media service.
+const via_host = computed(() => is_model.value || (props.mode === "video" && props.method !== "service"));
+const settings = computed(() => is_image.value ? props.imageSettings : is_model.value ? {} : props.videoSettings);
 const limits = computed(() => settings.value?.limits || {});
 const max_n = computed(() => props.params.output_format === "svg" ? 1 : limits.value.max_n ?? 10);
 const max_pixels = computed(() => limits.value.max_pixels ?? IMAGE_PIXELS);
 const max_megapixels = computed(() => (max_pixels.value / 1_000_000).toFixed(1).replace(/\.0$/, ""));
-const max_seconds = computed(() => limits.value.max_seconds ?? 12);
+const service_seconds = computed(() => limits.value.max_seconds ?? 12);
+const max_seconds = computed(() => via_host.value ? HOST_VIDEO_MAX_SECONDS : service_seconds.value);
 const max_quality = computed(() => limits.value.max_quality ?? "max");
 const pictures = computed(() => props.attachments.filter(item =>
   (item.file?.type || item.content_type || item.type || "").startsWith("image/")));
@@ -87,7 +96,7 @@ const video_size_cards = computed(() => [
   })),
 ]);
 
-const video_duration_presets = computed(() => [4, 8, 12].filter(sec => sec <= max_seconds.value));
+const video_duration_presets = computed(() => [4, 8, 12].filter(sec => sec <= service_seconds.value));
 const quality_options = computed(() => automatic(QUALITIES.slice(0, QUALITIES.indexOf(max_quality.value) + 1)));
 const format_options = computed(() => [
   { value: "", label: t("默认") },
@@ -124,6 +133,12 @@ const models = computed(() => [...new Set(settings.value?.catalog || [])]
   .map(value => ({ value, label: value })));
 const { items: model_items, on_input: search_models, on_open: reset_model_search } = use_model_search(() => models.value);
 
+const unavailable_method = computed(() => props.methods.find(item => item.disabled && item.hint));
+const chosen_method_label = computed(() => props.params.method
+  ? props.methods.find(item => item.value === props.method)?.label : "");
+const panel_title = computed(() => is_image.value ? t("生图参数") : is_model.value ? t("模型参数") : t("视频参数"));
+const panel_icon = computed(() => is_image.value ? "i-lucide-image" : is_model.value ? "i-lucide-box" : "i-lucide-clapperboard");
+
 const has_custom_params = computed(() => Object.keys(props.params).some(key => key !== "n"));
 const image_count = computed(() => Math.min(props.params.n ?? 1, max_n.value));
 const active_size_caption = computed(() => {
@@ -144,22 +159,38 @@ const trigger_summary = computed(() => {
     if (props.params.model) return props.params.model;
     return t("媒体参数");
   }
-  const parts = [];
+  const parts = chosen_method_label.value ? [chosen_method_label.value] : [];
+  if (is_model.value) {
+    if (props.params.split) parts.push(t("拆分部件"));
+    return parts.length ? parts.join(" · ") : t("媒体参数");
+  }
   if (props.params.size) parts.push(props.params.size.replace("x", "×"));
   if (props.params.seconds) parts.push(`${props.params.seconds}s`);
-  if (parts.length) return parts.join(" · ");
-  if (props.params.model) return props.params.model;
+  if (parts.length) return parts.slice(0, 3).join(" · ");
+  if (props.params.model && !via_host.value) return props.params.model;
   return t("媒体参数");
 });
 
-const quota_summary = computed(() => is_image.value
-  ? t("最高 {quality} · {mp} MP", { quality: max_quality.value, mp: max_megapixels.value })
-  : t("最长 {seconds} 秒", { seconds: max_seconds.value }));
+const quota_summary = computed(() => via_host.value ? t("交给主持人")
+  : is_image.value ? t("最高 {quality} · {mp} MP", { quality: max_quality.value, mp: max_megapixels.value })
+    : t("最长 {seconds} 秒", { seconds: max_seconds.value }));
 
 function update(patch) {
   const params = { ...props.params, ...patch };
   for (const key of Object.keys(params)) if (params[key] === undefined || params[key] === "") delete params[key];
   emit("update:params", params);
+}
+
+function set_method(value) {
+  // The service caps a clip's length; a length chosen for another method is brought back under it.
+  const seconds = value === "service" && props.params.seconds > service_seconds.value ? service_seconds.value : props.params.seconds;
+  update({ method: value === props.defaultMethod ? undefined : value, seconds });
+}
+
+function pick_file(key, event) {
+  const [file] = event.target.files;
+  event.target.value = "";
+  if (file) update({ [key]: file });
 }
 
 function set_image_count(event) {
@@ -244,15 +275,15 @@ function role_disabled(item, role) {
         <div class="media-panel">
           <header class="media-panel-head">
             <div class="media-panel-title">
-              <UIcon :name="is_image ? 'i-lucide-image' : 'i-lucide-clapperboard'" class="media-head-icon" aria-hidden="true" />
-              <strong>{{ is_image ? t('生图参数') : t('视频参数') }}</strong>
+              <UIcon :name="panel_icon" class="media-head-icon" aria-hidden="true" />
+              <strong>{{ panel_title }}</strong>
               <span class="media-quota-pill" :title="quota_summary">{{ quota_summary }}</span>
             </div>
             <div class="media-panel-actions">
               <button v-if="has_custom_params" type="button" class="media-head-btn" @click="reset_options">
                 {{ t('恢复默认') }}
               </button>
-              <button type="button" class="media-head-btn" :disabled="disabled" @click="panel_open = false; emit('open-settings', mode)">
+              <button type="button" class="media-head-btn" :disabled="disabled || settingsDisabled" @click="panel_open = false; emit('open-settings', mode)">
                 <UIcon name="i-lucide-settings-2" aria-hidden="true" />
                 <span>{{ t('设置') }}</span>
               </button>
@@ -260,8 +291,30 @@ function role_disabled(item, role) {
           </header>
 
           <div class="media-panel-body">
+            <!-- How the result is produced: the host and its members, or the media service -->
+            <div v-if="methods.length" class="media-block">
+              <span class="media-label">{{ t('生成方式') }}</span>
+              <div class="media-method-grid" :data-count="methods.length" role="radiogroup" :aria-label="t('生成方式')">
+                <button
+                  v-for="item in methods"
+                  :key="item.value || 'default'"
+                  type="button"
+                  role="radio"
+                  class="media-ratio-btn"
+                  :aria-checked="method === item.value"
+                  :disabled="item.disabled"
+                  :title="item.disabled ? item.hint : item.label"
+                  @click="set_method(item.value)"
+                >
+                  <UIcon v-if="item.icon" :name="item.icon" class="media-method-icon" aria-hidden="true" />
+                  <span>{{ item.label }}</span>
+                </button>
+              </div>
+              <small v-if="unavailable_method" class="media-method-hint">{{ t('{method}：{hint}', { method: unavailable_method.label, hint: unavailable_method.hint }) }}</small>
+            </div>
+
             <!-- Model selector -->
-            <div class="media-block">
+            <div v-if="!is_model" class="media-block" :class="{ 'is-off': via_host }">
               <div class="media-label-row">
                 <span class="media-label">{{ t('模型') }}</span>
                 <small v-if="settings?.model && !params.model" class="media-meta">{{ settings.model }}</small>
@@ -274,6 +327,7 @@ function role_disabled(item, role) {
                 value-key="value"
                 :placeholder="settings?.model || t('默认')"
                 :aria-label="t('模型')"
+                :disabled="via_host"
                 :ui="{ content: 'channel-select-menu model-select-menu' }"
                 size="xs"
                 class="w-full min-w-0"
@@ -444,6 +498,25 @@ function role_disabled(item, role) {
               </div>
             </template>
 
+            <!-- 3D model request -->
+            <template v-else-if="is_model">
+              <div class="media-grid-2">
+                <div v-for="picker in [{ key: 'image', label: t('参考图'), icon: 'i-lucide-image', accept: 'image/*' }, { key: 'mesh', label: t('参考模型'), icon: 'i-lucide-box', accept: '.glb,.gltf,.obj,.fbx,.stl' }]" :key="picker.key" class="media-field">
+                  <span class="media-label">{{ picker.label }}</span>
+                  <span class="media-file">
+                    <label class="media-file-pick" :title="params[picker.key]?.name">
+                      <UIcon :name="params[picker.key] ? picker.icon : 'i-lucide-upload'" aria-hidden="true" />
+                      <span class="media-file-name" :class="{ 'is-empty': !params[picker.key] }">{{ params[picker.key]?.name || t('选择文件') }}</span>
+                      <input type="file" :accept="picker.accept" :aria-label="picker.label" @change="pick_file(picker.key, $event)">
+                    </label>
+                    <button v-if="params[picker.key]" type="button" class="media-file-clear" :aria-label="t('移除{label}', { label: picker.label })" @click="update({ [picker.key]: undefined })">
+                      <UIcon name="i-lucide-x" aria-hidden="true" />
+                    </button>
+                  </span>
+                </div>
+              </div>
+            </template>
+
             <!-- Video parameters -->
             <template v-else>
               <div class="media-block">
@@ -467,7 +540,7 @@ function role_disabled(item, role) {
               <div class="media-block">
                 <div class="media-label-row">
                   <span class="media-label">{{ t('时长（秒）') }}</span>
-                  <small class="media-meta">{{ t('最长 {seconds} 秒', { seconds: max_seconds }) }}</small>
+                  <small v-if="!via_host" class="media-meta">{{ t('最长 {seconds} 秒', { seconds: max_seconds }) }}</small>
                 </div>
                 <div class="media-duration-row">
                   <div class="media-seg-strip" role="group" :aria-label="t('时长（秒）')">
@@ -481,7 +554,7 @@ function role_disabled(item, role) {
                 </div>
               </div>
 
-              <div v-if="is_edit" class="media-video-ref-note">
+              <div v-if="is_edit && !via_host" class="media-video-ref-note">
                 <UIcon name="i-lucide-image" aria-hidden="true" />
                 <span>{{ t('视频使用第一张图片附件作为参考图。') }}</span>
               </div>
@@ -497,22 +570,16 @@ function role_disabled(item, role) {
                 <UIcon name="i-lucide-chevron-down" class="media-count-caret" aria-hidden="true" />
               </span>
             </label>
+
+            <div v-if="is_model" class="media-count-section">
+              <span class="media-label">{{ t('拆分部件') }}</span>
+              <button type="button" role="switch" class="media-switch" :aria-checked="Boolean(params.split)" :aria-label="t('拆分部件')" @click="update({ split: params.split ? undefined : true })"><i aria-hidden="true" /></button>
+            </div>
           </div>
         </div>
       </template>
     </UPopover>
 
-    <UTooltip :text="is_image ? t('设置生图服务') : t('设置视频服务')">
-      <button
-        type="button"
-        class="media-gear-btn"
-        :disabled="disabled"
-        :aria-label="is_image ? t('设置生图服务') : t('设置视频服务')"
-        @click="emit('open-settings', mode)"
-      >
-        <UIcon name="i-lucide-settings-2" aria-hidden="true" />
-      </button>
-    </UTooltip>
   </div>
 </template>
 
@@ -639,33 +706,6 @@ function role_disabled(item, role) {
 
 .media-trigger.is-open .media-trigger-caret {
   transform: rotate(180deg);
-}
-
-.media-gear-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 30px;
-  height: 30px;
-  padding: 0;
-  border-radius: 8px;
-  color: var(--ui-text-muted);
-  transition: background-color .12s ease, color .12s ease;
-}
-
-.media-gear-btn > [class*="icon"] {
-  width: 15px;
-  height: 15px;
-}
-
-.media-gear-btn:not(:disabled):hover {
-  background: var(--channel-ghost-hover);
-  color: var(--ui-text-highlighted);
-}
-
-.media-gear-btn:disabled {
-  opacity: .45;
 }
 
 /* Studio parameter panel */
@@ -849,6 +889,147 @@ function role_disabled(item, role) {
 .media-ratio-frame[data-shape="wide"] { width: 14px; height: 9px; }
 .media-ratio-frame[data-shape="tall"] { width: 9px; height: 14px; }
 .media-ratio-frame[data-shape="custom"] { width: 11px; height: 11px; border-style: dashed; }
+
+/* Generation method cards */
+.media-method-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.media-method-grid[data-count="4"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.media-method-grid .media-ratio-btn > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.media-method-icon {
+  flex-shrink: 0;
+  width: 13px;
+  height: 13px;
+  opacity: .85;
+}
+
+.media-method-hint {
+  color: var(--ui-text-dimmed);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.media-block.is-off {
+  opacity: .5;
+}
+
+/* Reference file pickers */
+.media-file {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  min-width: 0;
+  border: 1px dashed var(--channel-edge-control, var(--ui-border));
+  border-radius: 6px;
+  background: var(--ui-bg);
+}
+
+.media-file:hover,
+.media-file:focus-within {
+  border-color: var(--ui-border-accented);
+}
+
+.media-file-pick {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 8px;
+  cursor: pointer;
+}
+
+.media-file-pick > [class*="icon"] {
+  flex-shrink: 0;
+  width: 13px;
+  height: 13px;
+  color: var(--ui-text-dimmed);
+}
+
+.media-file-pick input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.media-file-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ui-text);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.media-file-name.is-empty {
+  color: var(--ui-text-muted);
+}
+
+.media-file-clear {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 26px;
+  height: 100%;
+  color: var(--ui-text-dimmed);
+}
+
+.media-file-clear:hover {
+  color: var(--ui-text-highlighted);
+}
+
+.media-file-clear > [class*="icon"] {
+  width: 12px;
+  height: 12px;
+}
+
+/* Switch */
+.media-switch {
+  position: relative;
+  flex: none;
+  width: 34px;
+  height: 20px;
+  border: 1px solid var(--channel-edge-control, var(--ui-border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ui-bg-muted) 75%, transparent);
+  transition: background-color .12s ease, border-color .12s ease;
+}
+
+.media-switch i {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ui-text-muted);
+  transition: transform .12s ease, background-color .12s ease;
+}
+
+.media-switch[aria-checked="true"] {
+  border-color: color-mix(in srgb, var(--channel-accent) 55%, transparent);
+  background: var(--channel-accent);
+}
+
+.media-switch[aria-checked="true"] i {
+  background: #ffffff;
+  transform: translateX(14px);
+}
 
 /* Custom pixel inputs */
 .media-custom-dims {
@@ -1157,16 +1338,9 @@ function role_disabled(item, role) {
     height: 38px;
     padding: 0 10px;
   }
-  .media-gear-btn {
-    width: 38px;
-    height: 38px;
-  }
 }
 
 @media (max-width: 700px) {
-  .media-gear-btn {
-    display: none;
-  }
   .media-trigger {
     max-width: 118px;
     padding: 0 8px;

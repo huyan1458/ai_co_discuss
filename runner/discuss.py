@@ -371,6 +371,11 @@ def room_commands(subcommands, registry):
     dispatches.add_argument("--room", dest="dispatch_room", type=room_id)
     dispatches.add_argument("--after", type=non_negative_int, default=0)
     dispatches.add_argument("--view", choices=("messages", "chains"), default="messages")
+    reason = add_leaf(subcommands, registry, "room dispatch-reason", "补记派活或停止执行的原因 / Record a reason for a dispatch or stopped execution", True)
+    target = reason.add_mutually_exclusive_group(required=True)
+    target.add_argument("--message", type=positive_int)
+    target.add_argument("--execution", type=positive_int)
+    reason.add_argument("--reason", required=True)
     rating = add_leaf(subcommands, registry, "room dispatch-rate",
                       dispatch_help.get("rate", "房主为一条主持人派活评分或撤回评分"), True)
     rating.add_argument("id", type=positive_int)
@@ -460,6 +465,7 @@ def message_commands(subcommands, registry):
     add_text(post, "summary")
     post.add_argument("--kind", choices=("chat", "moderation"), default="chat")
     post.add_argument("--execution", type=positive_int, help="自由房间：本次执行编号；省略时用凭据绑定的执行。执行失效后不能改作普通发言；只被本机服务判失败、未被重试的执行仍收下回答")
+    post.add_argument("--experience", help="派活依据的经验编号 / Host experience ID for this dispatch")
     post.add_argument("--to", type=member_handle, action="append", default=[],
                       help="自由房间：主持人点名派活，普通成员提出回应建议（须房主确认）；可重复")
     post.add_argument("--handoff", action="store_true",
@@ -974,6 +980,9 @@ def plan_room(args):
         if args.dispatch_room:
             params["room"] = args.dispatch_room
         return RequestPlan("/api/dispatches", params=params)
+    if args.action == "dispatch-reason":
+        field, identifier = ("message_id", args.message) if args.message else ("execution_id", args.execution)
+        return RequestPlan(f"/api/rooms/{args.room}/dispatches/reason", "POST", {field: identifier, "reason": args.reason})
     if args.action == "dispatch-rate":
         payload = {"rating": None if args.rating == "clear" else args.rating,
                    "should_be": args.should_be, "note": args.note}
@@ -1062,6 +1071,8 @@ def plan_message(args):
         payload["execution_id"] = args.execution
     if args.request:
         payload["request_ids"] = list(dict.fromkeys(args.request))
+    if args.experience:
+        payload["experience_id"] = args.experience
     if args.to:
         payload["to"] = list(dict.fromkeys(args.to))
     if args.handoff:

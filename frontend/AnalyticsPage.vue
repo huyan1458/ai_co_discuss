@@ -23,6 +23,7 @@ import {
   write_report_cache,
 } from "./analytics-state.js";
 import { analytics_card_blob, draw_analytics_card } from "./analytics-card.js";
+import { analytics_csv_zip, analytics_export, has_analytics_data } from "./analytics-export.js";
 import { live_series, use_live_analytics, waited_text, waiting_title, WAITING_ICONS } from "./analytics-live.js";
 import { entrance, use_spring, wave } from "./analytics-motion.js";
 import { use_workflow_library } from "./workflow-library.js";
@@ -654,6 +655,69 @@ function pin_timeline(event) {
   pinned_layout.value = { ...panel_layout.value };
   pinned_at.value = timeline.value.at(slot);
 }
+// Mouse hovers to preview and clicks to pin; a finger has no hover, so pressing shows the readout, dragging sideways
+// moves it, and lifting pins that step. Vertical swipes stay page scrolls (touch-action: pan-y cancels the pointer).
+const TOUCH_CLICK_GUARD_MS = 600;
+let touch_pointer_id = null;
+let touch_start_slot = -1;
+let touch_was_pinned = -1;
+let touch_saved_pin = null;
+let touch_moved = false;
+let touch_ended_at = 0;
+function hover_pointer(event) {
+  if (event.pointerType === "touch") {
+    if (event.pointerId === touch_pointer_id) drag_touch(event);
+    return;
+  }
+  hover_timeline(event);
+}
+function leave_pointer(event) {
+  if (event.pointerType !== "touch") leave_timeline();
+}
+function click_timeline(event) {
+  // The browser's own click after a tap would toggle the pin the finger just set.
+  if (Date.now() - touch_ended_at < TOUCH_CLICK_GUARD_MS) return;
+  pin_timeline(event);
+}
+function start_touch(event) {
+  if (event.pointerType !== "touch" || touch_pointer_id !== null) return;
+  touch_pointer_id = event.pointerId;
+  touch_moved = false;
+  touch_was_pinned = pinned_slot.value;
+  touch_saved_pin = { at: pinned_at.value, left: pinned_panel_left.value, layout: pinned_layout.value };
+  clear_pin();
+  hover_anchor_x = null;
+  hover_dir.value = null;
+  hover_timeline(event);
+  touch_start_slot = hovered_slot.value;
+}
+function drag_touch(event) {
+  hover_timeline(event);
+  if (hovered_slot.value !== touch_start_slot) touch_moved = true;
+}
+function end_touch(event) {
+  if (event.pointerId !== touch_pointer_id) return;
+  touch_pointer_id = null;
+  touch_ended_at = Date.now();
+  const slot = hovered_slot.value;
+  leave_timeline();
+  // Tapping the already pinned step again unpins it, like a second mouse click.
+  if (slot < 0 || (!touch_moved && slot === touch_was_pinned)) return;
+  pinned_panel_left.value = compute_panel_on_left(slot);
+  pinned_layout.value = { ...panel_layout.value };
+  pinned_at.value = timeline.value.at(slot);
+}
+function cancel_touch(event) {
+  if (event.pointerId !== touch_pointer_id) return;
+  touch_pointer_id = null;
+  leave_timeline();
+  // The page took the swipe as a scroll: put back whatever was pinned before the finger landed.
+  if (touch_saved_pin) {
+    pinned_at.value = touch_saved_pin.at;
+    pinned_panel_left.value = touch_saved_pin.left;
+    pinned_layout.value = touch_saved_pin.layout;
+  }
+}
 function unpin_outside(event) {
   if (pinned_at.value != null && !event.target.closest?.(".analytics-timeline-plot")) clear_pin();
 }
@@ -1032,6 +1096,34 @@ function download_share_card() {
   return save_share_canvas(share_canvas.value, `codiscuss-analytics-${report.value.range?.from || "report"}.png`);
 }
 
+const export_available = computed(() => has_analytics_data(report.value));
+const export_hint = computed(() => !report.value && loading.value
+  ? t("统计正在加载，暂不能导出")
+  : export_available.value ? t("导出数据") : t("没有可导出的统计数据"));
+const export_formats = computed(() => [
+  { label: t("CSV 表格（ZIP）"), onSelect: () => download_report("csv") },
+  { label: "JSON", onSelect: () => download_report("json") },
+]);
+
+/** Download the same snapshot as the displayed report without another data request. */
+function download_report(format) {
+  if (!export_available.value || is_live.value) return;
+  try {
+    const data = analytics_export(report.value);
+    const is_csv = format === "csv";
+    const blob = is_csv ? new Blob([analytics_csv_zip(data)], { type: "application/zip" })
+      : new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `codiscuss-analytics-${preset.value}-${report.value.range.from}.${is_csv ? "zip" : "json"}`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {
+    bridge.notify("error", t("导出统计数据失败"));
+  }
+}
+
 function share_report() {
   if (preset.value !== "all") {
     share_open.value = true;
@@ -1075,6 +1167,13 @@ async function copy_share_card() {
                     :disabled="!report || (preset === 'all' && !report.share_totals)" @click="share_report">
               <UIcon :name="preset === 'all' ? 'i-lucide-download' : 'i-lucide-image'" /><span>{{ t("生成分享图") }}</span>
             </button>
+            <UDropdownMenu v-if="!is_live" :items="export_formats" :content="{ align: 'end' }"
+                           :ui="{ content: 'channel-menu' }" :disabled="!export_available">
+              <button type="button" class="analytics-share-button" :title="export_hint"
+                      :aria-label="export_hint" :disabled="!export_available">
+                <UIcon name="i-lucide-file-down" /><span>{{ t("导出数据") }}</span>
+              </button>
+            </UDropdownMenu>
             <UTooltip :text="refresh_label">
               <UButton icon="i-lucide-refresh-cw" size="sm" color="neutral" variant="ghost" :aria-label="refresh_label" :loading="is_live ? live_loading && Boolean(live) : loading && Boolean(report)" @click="refresh(true)" />
             </UTooltip>
@@ -1167,7 +1266,8 @@ async function copy_share_card() {
                 </span>
                 <span v-else class="analytics-dim">{{ t("最近 60 分钟，每分钟一格") }}</span>
               </div>
-              <div class="analytics-timeline-plot" @mousemove="hover_timeline" @mouseleave="leave_timeline" @click="pin_timeline">
+              <div class="analytics-timeline-plot" @pointermove="hover_pointer" @pointerleave="leave_pointer" @pointerdown="start_touch"
+                @pointerup="end_touch" @pointercancel="cancel_touch" @click="click_timeline">
                 <svg :viewBox="`0 0 ${CHART_W} ${CHART_H + MARK_H + 6}`" preserveAspectRatio="none" role="img" :aria-label="t('同时在跑的专家')">
                   <path class="analytics-area" :d="timeline.area(1).fill" />
                   <path class="analytics-line" :d="timeline.area(1).stroke" vector-effect="non-scaling-stroke" />
@@ -1184,7 +1284,7 @@ async function copy_share_card() {
                 <i v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length && panel_geometry?.connector" class="analytics-timeline-connector"
                   :class="[`is-${panel_geometry.connector.kind}`, { 'is-pinned': pinned_slot >= 0 }]" :style="panel_geometry.connector.style" aria-hidden="true" />
                 <div v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length" class="analytics-timeline-panel"
-                  :class="{ 'is-pinned': pinned_slot >= 0 }" :style="panel_geometry?.panel_style" @click.stop @mousemove.stop>
+                  :class="{ 'is-pinned': pinned_slot >= 0 }" :style="panel_geometry?.panel_style" @click.stop @pointerdown.stop @pointermove.stop>
                   <strong>{{ t("{when} 在跑的房间", { when: timeline.when(panel_slot) }) }}</strong>
                   <button v-for="room in timeline.rooms[panel_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
                     <span>{{ room_label(room.room_id) }}</span><small>{{ room.members.join(" · ") }}</small>
@@ -1303,7 +1403,8 @@ async function copy_share_card() {
               </span>
               <span v-else class="analytics-dim">{{ t("峰值 {count} 位", { count: timeline.peak_value }) }}</span>
             </div>
-            <div class="analytics-timeline-plot" @mousemove="hover_timeline" @mouseleave="leave_timeline" @click="pin_timeline">
+            <div class="analytics-timeline-plot" @pointermove="hover_pointer" @pointerleave="leave_pointer" @pointerdown="start_touch"
+                @pointerup="end_touch" @pointercancel="cancel_touch" @click="click_timeline">
               <svg :viewBox="`0 0 ${CHART_W} ${CHART_H + MARK_H + 6}`" preserveAspectRatio="none" role="img" :aria-label="t('同时在跑的专家')">
                 <path class="analytics-area" :d="timeline.area(grow.value.value).fill" />
                 <path class="analytics-line" :d="timeline.area(grow.value.value).stroke" vector-effect="non-scaling-stroke" />
@@ -1320,7 +1421,7 @@ async function copy_share_card() {
                 <i v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length && panel_geometry?.connector" class="analytics-timeline-connector"
                   :class="[`is-${panel_geometry.connector.kind}`, { 'is-pinned': pinned_slot >= 0 }]" :style="panel_geometry.connector.style" aria-hidden="true" />
                 <div v-if="panel_slot >= 0 && timeline.rooms[panel_slot]?.rooms.length" class="analytics-timeline-panel"
-                  :class="{ 'is-pinned': pinned_slot >= 0 }" :style="panel_geometry?.panel_style" @click.stop @mousemove.stop>
+                  :class="{ 'is-pinned': pinned_slot >= 0 }" :style="panel_geometry?.panel_style" @click.stop @pointerdown.stop @pointermove.stop>
                   <strong>{{ t("{when} 在跑的房间", { when: timeline.when(panel_slot) }) }}</strong>
                   <button v-for="room in timeline.rooms[panel_slot].rooms" :key="room.room_id" type="button" @click.stop="open_room(room.room_id)">
                     <span>{{ room_label(room.room_id) }}</span><small>{{ room.members.join(" · ") }}</small>
@@ -1979,7 +2080,9 @@ async function copy_share_card() {
 .analytics-key.is-run { background: var(--channel-accent); }
 .analytics-key.is-fail { background: var(--ui-error); }
 .analytics-key.is-room { height: 2px; border-radius: 0; background: var(--viz-4); }
-.analytics-timeline-plot { position: relative; height: 180px; cursor: crosshair; }
+.analytics-timeline-plot { position: relative; height: 180px; cursor: crosshair; touch-action: pan-y; }
+/* Pressing the chart on a phone must not select the legend or readout or open the long-press menu. */
+.analytics-timeline { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .analytics-timeline-connector { position: absolute; z-index: 19; pointer-events: none; box-sizing: border-box; --connector-color: var(--ui-text-dimmed); }
 .analytics-timeline-connector.is-pinned { --connector-color: var(--channel-accent); }
 .analytics-timeline-connector.is-below-right { top: 100%; border-left: 1px dashed var(--connector-color); border-bottom: 1px dashed var(--connector-color); border-bottom-left-radius: 6px; }

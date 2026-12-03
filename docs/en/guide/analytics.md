@@ -44,6 +44,15 @@ In "Reports", click "Share image" at the top right to preview the image, then ch
 
 The image shows total AI work time, wall-clock active time, peak concurrency and its chart, tasks started, rooms worked on at once, and the share that needed no follow-up. It also counts dispatched runs, participating expert seats (each member once per room), and files delivered and sites published (posted AI attachments, files logged as delivered by runs, and sites still live). These three counts cover existing rooms, including archived rooms, but exclude deleted rooms. The image contains no member names, room titles, folder names, or message text.
 
+## Export data
+
+In "Reports", click "Export data" next to the share image button and choose "CSV tables (ZIP)" or "JSON". The download uses the snapshot, time range, and room scope currently shown, including the previous-period comparisons already in the report. "Any time" has no previous period. The button is disabled if there is nothing to export. Both the local page and paired devices generate the files in the browser without uploading the data.
+
+- **CSV tables (ZIP)**: Extract the archive and open each table with Excel or pandas. Each CSV is UTF-8 with a BOM. The archive includes the range, summary, timeline, daily figures, and group tables with data. A blank previous-period value in the summary means no comparison value is available, not zero.
+- **JSON**: Contains the main report, export time, range, and units, including nested details such as issue samples. Timestamps use ISO 8601 UTC, calendar dates use the report time zone, and durations remain numeric with documented units. Separately loaded sections such as host dispatch details, MOSS and subscription usage are not part of the main report.
+
+Exports may contain room, folder and member names, as well as message excerpts. Use the share image for a public summary.
+
 ## Things to note
 
 - **Deleted rooms**: when a room is deleted or auto-destroyed, its statistics are first saved as anonymous totals with no title or text, and they can no longer link back to the room. These totals are included by default; click "Existing rooms only" at the bottom of the page to leave them out. Active time, folder distribution, the member scorecard, peak concurrency and "Worth a look" cover existing rooms only. Rooms deleted before this feature shipped cannot be recovered.

@@ -47,8 +47,8 @@ const markdown = (text) => window.discuss_markdown.render_markdown(text, [], { m
 // The spinner the CLI cycles while it works.
 const SPINNER = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
 const SPIN_MS = 120;
-// How close to the bottom (px) still counts as following new output.
-const STICK_PX = 40;
+// scrollHeight/clientHeight round differently from scrollTop.
+const BOTTOM_ROUNDING_PX = 1;
 // How long (ms) after the last scroll event and the finger lifting the screen counts as still.
 const SCROLL_IDLE_MS = 200;
 // Space left above a turn opened from a message card, and how long it stays marked.
@@ -128,11 +128,13 @@ let serial = 0;
 
 // The scrolling screen and its content (see "Scrolling" below).
 const screen = ref(null);
+const screen_width = ref(null);
 const content = ref(null);
 const entering = ref(true);
 // Set when output arrives while the owner reads further up, so a button can bring the screen back to it.
 const unread = ref(false);
 let touching = false;
+let touch_y = null;
 // The line at the top of the screen and its distance from the screen's top, as of the last scroll.
 let anchor = null;
 // The screen and stream dimensions as on_resize last saw them.
@@ -150,7 +152,9 @@ const away = ref(false);
 // Whether the screen is wide enough for steps' times to sit right of the column instead of over its text.
 const aside = ref(false);
 // When (performance.now()) the screen last scrolled; iOS keeps firing scroll events through momentum.
-let scrolled_at = 0;
+let scrolled_at = -Infinity;
+let placed_top = null;
+let scroll_event_pending = false;
 // Step reads that arrived while the reader scrolled, applied once the screen is still (see when_still).
 let deferred = [];
 let still_timer = 0;
@@ -539,7 +543,8 @@ function remember_anchor(remainder = 0) {
   };
 }
 function on_scroll() {
-  scrolled_at = performance.now();
+  if (placed_top === null) scrolled_at = performance.now();
+  scroll_event_pending = true;
   anchor_frame ||= requestAnimationFrame(update_scroll_position);
 }
 /** Read the scroll geometry once per frame, outside the native scroll event. */
@@ -549,10 +554,14 @@ function update_scroll_position() {
   if (!element) return;
   const top = element.scrollTop, height = element.clientHeight;
   const distance = element.scrollHeight - top - height;
-  // Only a move up is the reader's: output that lands between following to the bottom and this event leaves the
-  // screen short of the bottom without the reader doing anything.
-  if (distance < STICK_PX) stick = true;
-  else if (top < last_top - 1) stick = false;
+  if (scroll_event_pending && top !== placed_top) {
+    if (placed_top !== null) scrolled_at = performance.now();
+    // Resize frames and programmatic placements cannot re-enable following.
+    if (top < last_top && distance > BOTTOM_ROUNDING_PX) stick = false;
+    else if (top > last_top && distance <= BOTTOM_ROUNDING_PX) stick = true;
+  }
+  if (scroll_event_pending) placed_top = null;
+  scroll_event_pending = false;
   last_top = top;
   if (stick) unread.value = false;
   away.value = distance > height;
@@ -563,8 +572,20 @@ function update_scroll_position() {
   }
 }
 /** A finger on the screen holds the following still until it lifts. */
-function set_touching(value) {
-  touching = value;
+function on_touch_start(event) {
+  touching = true;
+  touch_y = event.touches.length === 1 ? event.touches[0].clientY : null;
+}
+function on_touch_move(event) {
+  if (touch_y === null || event.touches.length !== 1) return;
+  const next_y = event.touches[0].clientY;
+  if (next_y > touch_y) stick = false;
+  touch_y = next_y;
+  scrolled_at = performance.now();
+}
+function on_touch_end() {
+  touching = false;
+  touch_y = null;
 }
 /**
  * A wheel turn counts as scrolling even when the screen cannot move (already at the bottom, so no scroll event fires):
@@ -597,6 +618,7 @@ function anchor_shift(element, max_top) {
 function on_resize() {
   const element = screen.value;
   if (!element || !content.value || !element.clientHeight) return;
+  screen_width.value = element.clientWidth;
   const pad = parseFloat(getComputedStyle(content.value).paddingRight) || 0;
   const free = element.getBoundingClientRect().left + element.clientWidth - content.value.getBoundingClientRect().right + pad;
   aside.value = free >= ASIDE_PX;
@@ -611,18 +633,18 @@ function on_resize() {
     anchor_pending = true;
     anchor_frame ||= requestAnimationFrame(update_scroll_position);
     if (stick && distance_to_bottom(element) > 0) when_still(() => {
-      if (stick && distance_to_bottom(element) > 0) element.scrollTop = element.scrollHeight;
+      if (stick && distance_to_bottom(element) > 0) follow_bottom(element);
     });
     else if (!still_timer) apply_when_still();
     return;
   } else if (stick) {
-    if (distance_to_bottom(element) > 0) element.scrollTop = element.scrollHeight;
+    if (distance_to_bottom(element) > 0) follow_bottom(element);
   } else {
     const max_top = Math.max(0, element.scrollHeight - element.clientHeight);
     const shift = anchor_shift(element, max_top);
     if (shift) {
       const target = element.scrollTop + shift;
-      element.scrollTop = target;
+      place_scroll(element, target);
       // Retain an in-range fraction even if the browser rounds it to zero, but not an out-of-range target.
       if (target > 0 && target < max_top) remainder = target - element.scrollTop;
     }
@@ -634,12 +656,22 @@ function on_resize() {
   anchor_frame = 0;
   remember_anchor(remainder);
 }
+/** Exclude our own placements from the scroll events that change following. */
+function place_scroll(element, target) {
+  const previous_top = element.scrollTop;
+  element.scrollTop = target;
+  last_top = element.scrollTop;
+  if (last_top !== previous_top) placed_top = last_top;
+}
+function follow_bottom(element) {
+  if (stick) place_scroll(element, element.scrollHeight);
+}
 /** Jump to the newest output and follow it again. */
 function to_bottom() {
   stick = true;
   unread.value = false;
   away.value = false;
-  nextTick(() => { if (screen.value) screen.value.scrollTop = screen.value.scrollHeight; });
+  nextTick(() => { if (screen.value) follow_bottom(screen.value); });
 }
 /** Keep this member's lines and steps, so coming back to it (or to this page) shows them at once. */
 function save_session() {
@@ -653,7 +685,8 @@ function jump_to_execution() {
   if (!section) return;
   private_chat.execution_id = null;
   stick = false;
-  screen.value.scrollTop += section.getBoundingClientRect().top - screen.value.getBoundingClientRect().top - JUMP_GAP_PX;
+  const element = screen.value;
+  place_scroll(element, element.scrollTop + section.getBoundingClientRect().top - element.getBoundingClientRect().top - JUMP_GAP_PX);
   update_away();
   remember_anchor();
   target.value = section.dataset.key;
@@ -838,7 +871,7 @@ function recall(event, step) {
 </script>
 
 <template>
-  <div class="term" :style="{ '--term-accent': terminal.accent }" role="tabpanel" :aria-label="t('私聊')">
+  <div class="term" :style="{ '--term-accent': terminal.accent, '--term-screen-width': screen_width == null ? undefined : `${screen_width}px` }" role="tabpanel" :aria-label="t('私聊')">
     <div class="term-tabs-bar">
     <nav class="term-tabs" :aria-label="t('成员')">
       <button v-for="item in members" :key="item.id" type="button" class="term-tab" :class="{ 'is-current': item.name === name }"
@@ -849,7 +882,7 @@ function recall(event, step) {
     </div>
     <div class="term-stage">
     <div ref="screen" class="term-screen" :class="{ 'has-aside': aside }" @scroll.passive="on_scroll" @wheel.passive="on_wheel"
-      @touchstart.passive="set_touching(true)" @touchend="set_touching(false)" @touchcancel="set_touching(false)">
+      @touchstart.passive="on_touch_start" @touchmove.passive="on_touch_move" @touchend="on_touch_end" @touchcancel="on_touch_end">
       <div ref="content" class="term-content" :class="{ 'is-entering': entering }">
       <div v-if="member" class="term-welcome">
         <div><span class="term-accent">✻</span> {{ t('和') }} <b>{{ bridge.display_name(name) }}</b> {{ t('私聊') }}</div>
@@ -982,7 +1015,8 @@ function recall(event, step) {
    terminal accents (orange, green, red, diff tints) are the CLI's. The line height is whole pixels: a fractional one
    (13.5px × 1.7) makes each new block round the bottom differently, and the text following the bottom shakes by 1px. */
 .term { position: relative; --term-font: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "Microsoft YaHei UI", "PingFang SC", monospace;
-  --term-size: 13.5px; --term-line: 23px; --term-width: 100%; --term-gutter: 24px;
+  --term-size: 13.5px; --term-line: 23px; --term-gutter: 24px;
+  --term-width: min(var(--channel-reading-width), calc(var(--term-screen-width, 100%) - var(--channel-message-map-width)));
   --term-bg: var(--ui-bg); --term-text: var(--ui-text); --term-strong: var(--ui-text-highlighted); --term-dim: var(--ui-text-muted);
   --term-faint: var(--ui-text-dimmed); --term-band: color-mix(in srgb, var(--ui-text) 6%, var(--ui-bg)); --term-border: var(--ui-border);
   --term-field: color-mix(in srgb, var(--ui-text) 4%, var(--ui-bg));
@@ -1031,7 +1065,8 @@ function recall(event, step) {
    -apple-system-body matches only it), as on the message page: a turn that turns real above the screen while the
    reader swipes up makes on_resize write scrollTop, and iOS Safari then drops the swipe and its momentum. */
 @supports not (font: -apple-system-body) {
-  .term-turn { content-visibility: auto; contain-intrinsic-block-size: auto 240px; }
+  /* An unmeasured turn must not shrink the scroll range when scrolling brings it into layout. */
+  .term-turn { content-visibility: auto; contain-intrinsic-block-size: auto 0px; }
   .is-entering .term-turn:nth-last-child(-n+2) { content-visibility: visible; }
 }
 .term-prompt { display: grid; grid-template-columns: 1ch minmax(0, 1fr); column-gap: 1ch; padding: 3px 10px; border-radius: 4px;

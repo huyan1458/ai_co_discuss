@@ -35,12 +35,12 @@ const MEDIA_ROOM_COMMANDS = [...MEDIA_GENERATION_COMMANDS, 'media-job'];
 const RELAY_CIPHER_INFO = 'codiscuss-relay-v1';
 const LAUNCH_SCRIPT = fileURLToPath(new URL('./discussion_launch.mjs', import.meta.url));
 // What a connected browser may ask the local bridge for, minus the folder dialog nobody would see and pairing itself.
-export const RELAYED_ACTIONS = new Set([...MEDIA_ROOM_COMMANDS, 'room-patch', 'model-settings', 'video-settings', 'video-check', 'settings', 'templates', 'launch', 'wipe-histories', 'room-models', 'room-member', 'room-member-access', 'room-member-adapter',
+export const RELAYED_ACTIONS = new Set([...MEDIA_ROOM_COMMANDS, 'room-patch', 'model-settings', 'video-settings', 'video-check', 'settings', 'templates', 'launch', 'wipe-histories', 'room-models', 'quota-refresh', 'room-member', 'room-member-access', 'room-member-adapter',
   'room-member-model', 'room-profiles', 'room-skills', 'room-files', 'share-job', 'room-page', 'room-media', 'execution-details', 'room-restore', 'room-fork', 'models', 'sessions', 'api-key', 'api-check', 'object-storage-settings', 'scheduler-check', 'image-check', 'image-settings', 'tts-settings', 'tts', 'tts-release', 'local-speech', 'stt', 'weixin', 'notify', 'projects', 'presets', 'workflows', 'room-workflow', 'room-settings', 'browse-directory', 'room-invite', 'room-invites', 'room-invite-revoke', 'guest-invite',
   'project-cloud', 'project-cloud-upload', 'project-cloud-land', 'project-cloud-status', 'storage', 'storage-clean', 'steward', 'steward-settings', 'steward-request', 'steward-history', 'steward-delete', 'steward-duty', 'steward-mute', 'steward-renew', 'steward-window-clear', 'steward-memory', 'site-stage', 'site-publish', 'site-list', 'site-diagnose', 'site-renew', 'site-rollback', 'site-revoke',
   // Rooms on other computers this one was invited to (runner/external_client.mjs): its paired devices manage them as here.
   'invited-list', 'invited-join', 'invited-trust', 'invited-ai', 'invited-pause', 'invited-approve', 'invited-refuse', 'invited-lend', 'invited-leave', 'invited-remove', 'invited-room']);
-export const ROOM_ACTIONS = new Set([...MEDIA_ROOM_COMMANDS, 'room-patch', 'launch', 'room-models', 'room-member', 'room-member-access', 'room-member-adapter',
+export const ROOM_ACTIONS = new Set([...MEDIA_ROOM_COMMANDS, 'room-patch', 'launch', 'room-models', 'quota-refresh', 'room-member', 'room-member-access', 'room-member-adapter',
   'room-member-model', 'room-profiles', 'room-skills', 'room-files', 'share-job', 'room-page', 'room-media', 'execution-details', 'room-restore', 'room-fork', 'room-workflow', 'room-settings', 'workflows',
   'project-cloud', 'project-cloud-upload', 'project-cloud-land', 'site-stage', 'site-publish', 'site-list', 'site-diagnose', 'site-renew', 'site-rollback', 'site-revoke',
   // Invites to members on other computers: paired devices issue them as this computer does (PLAN §4.2 item 1).
@@ -268,6 +268,8 @@ export async function unseal(key, envelope, label) {
 export function relayed_command(site, action, payload) {
   if (!RELAYED_ACTIONS.has(action)) throw new Error('该操作不能经其他设备执行');
   if (payload === undefined ? !['settings', 'templates', 'storage', 'steward', 'steward-history'].includes(action) : !payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('命令内容无效');
+  if (['launch', 'room-settings'].includes(action) && Object.hasOwn(payload, 'model_specialist') && Object.hasOwn(payload, 'access_file'))
+    throw new Error(t('仅房主可指定建模专家'));
   let input = payload;
   if (['presets', 'workflows'].includes(action) && (payload?.cwd || payload?.extra_directories?.length)) throw new Error('其他设备须使用项目编号或房间编号');
   if (ROOM_ACTIONS.has(action) || (action === 'presets' && payload.room_id)) {
@@ -310,9 +312,15 @@ export function run_launch_command({ command, input, browser, device, member_cre
     const patch = command === 'room-patch';
     const refuse_patch = () => ({ status: 403, body: { code: 'owner_required', error: t('应用或撤销补丁须使用房间控制凭据') } });
     if (patch && (member_credential || process.env.DISCUSS_ACCESS_FILE)) return resolve(refuse_patch());
-    if (patch && device && !input?.token) {
+    if (device && command === 'room-settings' && Object.hasOwn(input, 'model_specialist') && !input.token) {
+      try { input = paired_media_payload(service_home(), input); } catch { input = null; }
+      if (!input) return resolve({ status: 403, body: { error: t('仅房主可指定建模专家') } });
+    }
+    if ((patch || command === 'quota-refresh') && device && !input?.token) {
       try { input = paired_media_payload(service_home(), input); }
-      catch { return resolve(refuse_patch()); }
+      catch {
+        return resolve(patch ? refuse_patch() : { status: 403, body: { error: t('刷新账号额度需要本机已登记的房间') } });
+      }
     }
     if (patch && !input?.token) return resolve(refuse_patch());
     if (media && (member_credential || process.env.DISCUSS_ACCESS_FILE)) return resolve(refuse_media_owner());

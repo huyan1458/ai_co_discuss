@@ -503,6 +503,17 @@ export function carve_protected(paths, keep) {
   return result;
 }
 
+/**
+ * The skill folders inside the room's project directories (`.agents/skills`, `.claude/skills`) that a member's own edit
+ * tools may not change: software loads them as instructions in later sessions, so an injected member could make the
+ * injection last. None at 全放开, where the member already runs any command and the owner has accepted that risk
+ * (user 2026-12-03). Commands are not covered at any level; only the edit tools are.
+ */
+export function project_skill_directories(directories, project_access) {
+  if (project_access === 'full') return [];
+  return [...new Set(directories.filter(Boolean))].flatMap(path => ['.agents', '.claude'].map(name => join(path, name, 'skills')));
+}
+
 /** The participant's discussion project directory; workdir is the legacy field name. */
 export function project_directory(config) { return config.cwd || config.workdir || ''; }
 

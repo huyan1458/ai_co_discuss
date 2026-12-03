@@ -9,8 +9,6 @@ const props = defineProps({
   imageReady: Boolean,
   imageHint: String,
   imageStatus: { type: String, default: "" },
-  videoReady: Boolean,
-  videoHint: String,
   videoStatus: { type: String, default: "" },
   disabled: Boolean,
 });
@@ -55,7 +53,6 @@ const SLOT_GAP = 3;
 
 const options = computed(() => {
   const img_fallback = props.imageHint || t("未开启，请到顶部“房间”页开启并设置 API 生图");
-  const vid_fallback = props.videoHint || t("未开启，请到顶部“房间”页开启并设置视频生成");
   return [
     {
       value: "text",
@@ -79,9 +76,9 @@ const options = computed(() => {
       value: "video",
       icon: "i-lucide-clapperboard",
       menuTitle: t("视频生成"),
-      desc: props.videoReady ? t("直接生成视频，不唤醒成员") : vid_fallback,
-      ready: !props.disabled && props.videoReady,
-      hint: vid_fallback,
+      desc: t("交给主持人用代码制作，或调用视频模型"),
+      ready: !props.disabled,
+      hint: "",
       status: props.videoStatus,
     },
     {
@@ -424,40 +421,66 @@ const slot_step = computed(() => button_height.value + SLOT_GAP);
 // Touch changes the spring's reachable height, not the physics or the input dock.
 const touch_growth = computed(() => options.value.length * (button_height.value - DESKTOP_BUTTON_HEIGHT));
 
-const shell_style = computed(() => {
+// Shell geometry relative to the slot's vertical centre; the faces read it only to clip themselves.
+const shell_box = computed(() => {
   const p = morph_pos.value;
-  const clamped = Math.max(0, Math.min(1, p));
   const width = 22 + 18 * p;
   const height = 46 + (75 + touch_growth.value) * p;
-  const radius = 11 + clamped;
+  const radius = 11 + Math.max(0, Math.min(1, p));
+  const top = pull_y.value - touch_growth.value * p / 2 - height / 2;
+  return { width, height, radius, top };
+});
+
+const shell_style = computed(() => {
+  const box = shell_box.value;
   return {
-    "--rail-button-height": `${button_height.value}px`,
-    width: `${width.toFixed(2)}px`,
-    height: `${height.toFixed(2)}px`,
-    borderRadius: `${radius.toFixed(2)}px`,
-    transform: `translate3d(0, calc(-50% + ${(pull_y.value - touch_growth.value * p / 2).toFixed(2)}px), 0)`,
+    width: `${box.width.toFixed(2)}px`,
+    height: `${box.height.toFixed(2)}px`,
+    borderRadius: `${box.radius.toFixed(2)}px`,
+    transform: `translate3d(0, ${box.top.toFixed(2)}px, 0)`,
   };
 });
 
-// Both faces have fixed sizes and cancel the shell's centre drift, so nothing inside reflows or slides while the
-// shell morphs. They crossfade instead: the dots leave early, the keys arrive only once the shell has nearly
-// reached full size (collapse runs the same curve backwards), so keys are never seen sliced by the moving edge.
+// The faces are siblings of the shell, not its children: each sits at a fixed spot in the slot and is cut to the
+// shell's inner box with clip-path. Laid out inside the shell, they were re-snapped to the pixel grid every frame as
+// the shell's fractional size changed, so icons and dots twitched up and down by about a pixel (user #23343).
+// They crossfade: the dots leave early, the keys arrive only once the shell has nearly reached full size.
 const RAIL_KEYS_IN = [0.5, 0.92];
+const RAIL_BORDER = 1;
+const COMPACT_FACE = { width: 20, height: 44 };
+const EXPANDED_FACE_WIDTH = 38;
+
+function face_clip(face_top, face_width, face_height) {
+  const box = shell_box.value;
+  const inner_top = box.top + RAIL_BORDER;
+  const inner_bottom = box.top + box.height - RAIL_BORDER;
+  const inset_top = Math.max(0, inner_top - face_top);
+  const inset_bottom = Math.max(0, face_top + face_height - inner_bottom);
+  const inset_left = Math.max(0, face_width - (box.width - 2 * RAIL_BORDER));
+  const radius = Math.max(0, box.radius - RAIL_BORDER);
+  return `inset(${inset_top.toFixed(2)}px 0 ${inset_bottom.toFixed(2)}px ${inset_left.toFixed(2)}px round ${radius.toFixed(2)}px)`;
+}
 
 const compact_style = computed(() => {
   const p = morph_pos.value;
   const opacity = Math.max(0, Math.min(1, 1 - p * 2.7));
+  const top = touch_growth.value * p / 2 - COMPACT_FACE.height / 2;
   return {
     opacity: opacity.toFixed(3),
-    transform: `translate3d(0, calc(-50% + ${(touch_growth.value * p / 2).toFixed(2)}px), 0)`,
+    transform: `translate3d(0, ${top.toFixed(2)}px, 0)`,
+    clipPath: face_clip(top, COMPACT_FACE.width, COMPACT_FACE.height),
   };
 });
 
 const expanded_style = computed(() => {
   const p = morph_pos.value;
+  const count = options.value.length;
+  const face_height = count * button_height.value + (count - 1) * SLOT_GAP + 6;
+  const top = -touch_growth.value * (1 - p) / 2 - face_height / 2;
   return {
     opacity: smooth_step(RAIL_KEYS_IN[0], RAIL_KEYS_IN[1], p).toFixed(3),
-    transform: `translate3d(0, calc(-50% - ${(touch_growth.value * (1 - p) / 2).toFixed(2)}px), 0)`,
+    transform: `translate3d(0, ${top.toFixed(2)}px, 0)`,
+    clipPath: face_clip(top, EXPANDED_FACE_WIDTH, face_height),
   };
 });
 
@@ -593,10 +616,11 @@ function phone_item_style(index) {
           'is-expanded': is_expanded,
           'is-busy': background_status === 'running',
         }"
-        :style="shell_style"
+        :style="{ '--rail-button-height': `${button_height}px` }"
         role="group"
         :aria-label="t('输入模式')"
       >
+        <div class="mode-rail-shell" :style="shell_style" aria-hidden="true" />
         <!-- Compact resting face (C · 22×46 3-dot spectral wing): vertical 3-mode constellation mapped 1:1 to slots. -->
         <div class="island-compact-face" :style="compact_style" aria-hidden="true">
           <span class="island-dots">
@@ -807,29 +831,34 @@ function phone_item_style(index) {
   --rail-media-icon: color-mix(in srgb, var(--channel-accent) 75%, #ffffff);
   --rail-lamp-ring: #32343b;
 
+  position: absolute;
+  inset: 0;
+}
+
+/* Background-only shell: morphs alone; the faces are fixed siblings clipped to it (see face_clip). */
+.mode-rail-shell {
   box-sizing: border-box;
   position: absolute;
   inset-inline-end: 0;
   top: 50%;
-  overflow: hidden;
   border: 1px solid var(--rail-border);
   background: var(--rail-bg);
   box-shadow: var(--rail-shadow);
   will-change: width, height, transform, border-radius;
 }
 
-.composer-mode-rail.is-expanded {
+.composer-mode-rail.is-expanded .mode-rail-shell {
   background: var(--rail-bg-expanded);
 }
 
-.composer-mode-rail.is-media-active {
+.composer-mode-rail.is-media-active .mode-rail-shell {
   border-color: var(--rail-border-media);
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--channel-accent) 26%, #ffffff14),
     0 4px 16px color-mix(in srgb, var(--channel-accent) 14%, rgb(0 0 0 / .24)),
     0 1px 3px rgb(0 0 0 / .18);
 }
 
-.composer-mode-rail.is-busy {
+.composer-mode-rail.is-busy .mode-rail-shell {
   border-color: color-mix(in srgb, var(--status-running, #22c55e) 42%, var(--rail-border));
 }
 
@@ -846,11 +875,12 @@ function phone_item_style(index) {
   transform-origin: center center;
 }
 
-/* Desktop dots keep the resting 20×44 inner size, pinned right and vertically centred (transform from compact_style). */
+/* Desktop dots keep the resting 20×44 inner size, pinned inside the shell's right border at the slot's centre
+   (offset and clip from compact_style). */
 .island-compact-face {
   inset: auto;
   top: 50%;
-  right: 0;
+  right: 1px;
   width: 20px;
   height: 44px;
 }
@@ -965,7 +995,7 @@ function phone_item_style(index) {
   box-sizing: border-box;
   position: absolute;
   top: 50%;
-  right: 0;
+  right: 1px;
   width: 38px;
   height: calc(4 * var(--rail-button-height, 26px) + 15px);
   display: flex;

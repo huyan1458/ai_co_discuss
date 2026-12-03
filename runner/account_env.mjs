@@ -159,13 +159,17 @@ function installed_skill(name, manifest, { official_hashes = {}, library_hashes 
   const expected = Object.hasOwn(official_hashes, key) && official_hashes[key];
   const recorded_library = manifest.library?.[SKILLS_DIR]?.includes(key);
   const recorded_official = Object.hasOwn(manifest[SKILLS_DIR] || {}, key);
+  const recorded = recorded_official && /^[a-f0-9]{64}$/.test(manifest[SKILLS_DIR][key]) ? manifest[SKILLS_DIR][key] : '';
   let hash;
   if (expected || Object.hasOwn(library_hashes, key)) {
     try { hash = optional_tree_hash(path); } catch { /* an unreadable copy cannot match */ }
   }
   const official = !discussion && !recorded_library && Boolean(expected && (recorded_official || hash === expected));
   const library = !discussion && !official && Boolean(recorded_library || (hash && hash === library_hashes[key]));
-  return { name, discussion, official, library, outdated: official && hash !== expected, description: describe(path) };
+  // Edited since installed, and whether the installed version (not the edit) is behind the shipped one.
+  const modified = official && Boolean(recorded) && hash !== recorded && hash !== expected;
+  const outdated = official && (modified ? recorded : hash) !== expected;
+  return { name, discussion, official, library, outdated, modified, description: describe(path) };
 }
 
 function status(request) {
@@ -182,6 +186,7 @@ function backup_skill(home, name, path) {
   const folder = mkdtempSync(join(root, `${name}-${Date.now()}-`));
   try { cpSync(path, folder, { recursive: true }); }
   catch (error) { clean_stage(folder); throw error; }
+  return folder;
 }
 
 function clean_stage(folder) {
@@ -243,30 +248,30 @@ function swap_skill(path, incoming, previous, commit) {
   clean_stage(stage);
 }
 
-function install_account_skill(name, source, request, manifest) {
+function install_account_skill(name, source, request, manifest, backups) {
   const path = join(SKILLS_DIR, name);
   const hash = optional_tree_hash(source), present = skill_present(path, name);
   const origin = request.sources?.[skill_key(name)] === 'official' ? 'official' : 'library';
   const next = next_skill_record(manifest, name, origin, hash);
   const commit = () => atomic_json(join(request.home, RECORD), next);
   if (present && optional_tree_hash(path) === hash) commit();
-  else swap_skill(path, { path: source, hash }, present ? { backup: () => backup_skill(request.home, name, path) } : null, commit);
+  else swap_skill(path, { path: source, hash }, present ? { backup: () => backups.push({ name, path: backup_skill(request.home, name, path) }) } : null, commit);
   return next;
 }
 
-function remove_account_skill(name, request, manifest) {
+function remove_account_skill(name, request, manifest, backups) {
   const path = join(SKILLS_DIR, name);
   const source = installed_skill(name, manifest, request);
   const expected = request.library_hashes?.[skill_key(name)];
-  const changed = source.outdated || (source.library && (!expected || optional_tree_hash(path) !== expected));
-  const previous = changed ? { backup: () => backup_skill(request.home, name, path) } : {};
+  const changed = source.outdated || source.modified || (source.library && (!expected || optional_tree_hash(path) !== expected));
+  const previous = changed ? { backup: () => backups.push({ name, path: backup_skill(request.home, name, path) }) } : {};
   const next = next_skill_record(manifest, name);
   swap_skill(path, null, previous, () => atomic_json(join(request.home, RECORD), next));
   return next;
 }
 
 function skills(job, request) {
-  const incoming = join(job, 'skills'), installed = [], removed = [];
+  const incoming = join(job, 'skills'), installed = [], removed = [], backups = [];
   const names = existsSync(incoming) ? readdirSync(incoming) : [];
   const removals = Array.isArray(request.remove) ? request.remove : [];
   for (const name of [...names, ...removals]) {
@@ -281,15 +286,15 @@ function skills(job, request) {
   }
   mkdirSync(SKILLS_DIR, { recursive: true });
   for (const name of names) {
-    manifest = install_account_skill(name, join(incoming, name), request, manifest);
+    manifest = install_account_skill(name, join(incoming, name), request, manifest, backups);
     installed.push(name);
   }
   for (const name of removals) {
     if (!skill_present(join(SKILLS_DIR, name), name)) continue;
-    manifest = remove_account_skill(name, request, manifest);
+    manifest = remove_account_skill(name, request, manifest, backups);
     removed.push(name);
   }
-  return { installed, removed };
+  return { installed, removed, backups };
 }
 
 async function prompt(request) {

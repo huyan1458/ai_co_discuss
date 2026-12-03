@@ -17,7 +17,7 @@ import { BASH_MISSING, events as pi_events, find_bash, pi_delivery, pi_home, rec
 import { is_web_tool, run_web_tool, web_search_key, web_tools } from './api_web.mjs';
 import { mark_question_public } from '../question_weixin.mjs';
 import { ensure_pi } from '../pi_runtime.mjs';
-import { log_entries, newest_record, not_sent } from './common.mjs';
+import { log_entries, newest_record, not_sent, project_skill_directories } from './common.mjs';
 import { API_PROVIDERS, DEFAULT_API_MAX_REQUESTS, takes_images } from './profiles.mjs';
 import { room_image } from '../image_service.mjs';
 import { t } from '../i18n.mjs';
@@ -119,6 +119,11 @@ function role_tools(context) {
     tool('read_goal', '读取 Goal 的目标、状态、续跑次数、用时与是否空闲'),
     // With Pi's own tools (a writable member) its read/edit/write/bash replace our file tools and registered commands.
     ...repo_tools(context), ...project_tools(context), ...web_tools(context), ...image_tools(context.image)];
+  if (context.moss_experience_access) tools.push(tool('moss_experience', t('读取每日排查数据或按原消息编号提交经验建议。'),
+    { action: TEXT, room_id: TEXT, message_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, remove: { type: 'boolean' }, after: NUMBER, view: TEXT,
+      kind: TEXT, workflow: TEXT, update: TEXT, extra_sources: { type: 'array', items: { type: 'object', properties: { room_id: TEXT, message_id: NUMBER } } } }, ['action']));
+  if (context.experience_access) tools.push(tool('propose_experience', t('建议须引用本房间的用户消息或派活记录。'),
+    { message_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, action: TEXT, stage: TEXT, intent: TEXT, complete: { type: 'boolean' }, kind: TEXT, workflow: TEXT }, ['message_id', 'text']));
   if (context.channel_send_access) tools.push(tool('channel_send', t('先读渠道发送要求，再带凭据提交回答。'),
     { text: TEXT, ticket: TEXT, ...(context.moss_window_access ? { attachments: { type: 'array', items: TEXT } } : {}) }, ['text']));
   if (context.moss_relay_access) tools.push(
@@ -147,6 +152,7 @@ function role_tools(context) {
     { ...answer, ...(context.role === 'host' ? { to: { type: 'array', items: TEXT }, sequential: { type: 'boolean' }, loop: { type: 'boolean' }, parallel: { type: 'array', items: { type: 'array', items: TEXT } },
       gates: { type: 'array', items: { type: 'object', properties: { after: TEXT, repeat_from: TEXT, user: { type: 'boolean' } }, required: ['after'] } }, detach: { type: 'array', items: TEXT }, no_handoff: { type: 'boolean' }, continue: { ...TEXT, maxLength: 300 },
       need_rounds: { type: 'integer', minimum: 1, maximum: 100 }, rounds_reason: { ...TEXT, maxLength: 300 },
+      experience_id: { type: 'string', description: t('派活依据的经验编号。') },
       dispatch_reason: { ...answer.summary, description: t('主持人选择人选、模型或强度的依据，仅供派活复盘。') },
       next_review: TEXT, review_scope: { ...TEXT, maxLength: 2000 },
       proactive: { type: 'boolean', description: '只在 submit_chat 被拒、原因是本次执行已结束、被停止或已被重试（回答不能再关联它）时使用：加 proactive: true 不关联执行再提交一次结果（可同时派活）；其他情况不要用' } } : {}) }, ['text']);
@@ -402,6 +408,7 @@ function write_action(context, name, args) {
     ...(!proactive && Array.isArray(args.also_request_ids) && args.also_request_ids.length ? { also_request_ids: args.also_request_ids } : {}),
     ...(args.attachment_ids?.length ? { attachment_ids: args.attachment_ids } : {}),
     to: context.role === 'host' ? args.to || [] : [],
+    ...(context.role === 'host' && args.experience_id !== undefined ? { experience_id: args.experience_id } : {}),
     ...(context.role === 'host' && args.dispatch_reason !== undefined ? { dispatch_reason: args.dispatch_reason } : {}),
     ...(context.role === 'host' && typeof args.continue === 'string' && args.continue.trim() ? { continue: args.continue } : {}),
     ...(context.role === 'host' && args.no_handoff === true ? { no_handoff: true } : {}),
@@ -460,6 +467,14 @@ async function run_tool(context, call) {
   try { args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments || {}; }
   catch { return { result: { error: '工具参数必须为 JSON 对象' } }; }
   if (!args || typeof args !== 'object' || Array.isArray(args)) return { result: { error: '工具参数必须为 JSON 对象' } };
+  if (context.moss_experience_access && call.name === 'moss_experience') {
+    const { moss_experience } = await import('../discussion_launch.mjs');
+    return { result: await moss_experience(context.home, context.moss_experience_access, args) };
+  }
+  if (context.experience_access && call.name === 'propose_experience') {
+    const { propose_experience } = await import('../discussion_launch.mjs');
+    return { result: await propose_experience(context.home, context.experience_access, args.message_id, args) };
+  }
   if (context.channel_send_access && call.name === 'channel_send') {
     const { host_control } = await import('../discussion_launch.mjs');
     return { result: await host_control(context.home, 'channel-send', { access_file: context.channel_send_access,
@@ -755,7 +770,7 @@ ${project_text(context.project, context.commands, context.image_input, context.n
     // Nor can an API host open the host's occasional pages: a room host gets them all, a discussion host its own three
     // (opening, roster, closing) and the two its page links to.
     ...(host && discussion ? ['host-opening.md', 'host-roster.md', 'host-closing.md'].map(file => skill_text('discuss-session', `references/${file}`)) : []),
-    ...(host ? (discussion ? ['control.md', 'rooms.md', 'workflow.md'] : ['members.md', 'relay.md', 'control.md', 'rooms.md', 'workflow.md', 'dev-flow.md'])
+    ...(host ? (discussion ? ['control.md', 'rooms.md', 'workflow.md'] : ['members.md', 'relay.md', 'control.md', 'rooms.md', 'workflow.md', 'dev-flow.md', 'experience.md'])
       .map(file => skill_text('discuss-host', `references/${file}`)) : []),
     ...(goal_host(context) ? [skill_text('discuss-goal'), skill_text('discuss-goal', 'references/start.md'), skill_text('discuss-goal', 'references/finish.md')] : []),
     ...(host && context.workflow ? [workflow_text(context.workflow)] : []),
@@ -807,7 +822,9 @@ export function native_pi_permissions(profile, task, project_root, user_home = h
   const global_skills = existing_skill_directories(['.agents', '.claude', '.codex'].map(path => join(user_home, path, 'skills')));
   const read_only_resources = [...local_skills, ...global_skills, ...(task.attachment_directories || [])];
   const resources = [...task_skills, ...read_only_resources];
-  const denied = [task.directory, task.member_directory, ...read_only_resources,
+  // Project skills stay readable at every level but are writable at 全放开 (project_skill_directories).
+  const protected_local = existing_skill_directories(project_skill_directories([project_root, ...extra_paths], access));
+  const denied = [task.directory, task.member_directory, ...protected_local, ...global_skills, ...(task.attachment_directories || []),
     ...extras.filter(item => item.access === 'read').map(item => item.path)].filter(Boolean);
   return { skill_directories, confine: {
     full: access === 'full', service: task.api_context.home, owned, denied, task_skills,

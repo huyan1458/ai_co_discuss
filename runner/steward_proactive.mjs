@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { route_scheduled_report } from './channels.mjs';
+import { route_scheduled_report, scheduled_report_channel } from './channels.mjs';
 import { api } from './discussion_runner.mjs';
 import { site_fetch } from './entry_client.mjs';
 import { atomic_json } from './files.mjs';
@@ -13,6 +13,8 @@ const MAX_BATCH = 100;
 const SCHEDULE_GRACE_MS = 30 * 60_000;
 const MAX_MUTES = 50;
 const MUTE_TEXT_LENGTH = 200;
+
+export const EXPERIENCE_REVIEW_DUTY = "host-experience-review";
 
 export function proactive_settings(saved = {}) {
   return { enabled: false, active_hours: { start: '09:00', end: '22:00' }, digest_at: '21:00', duties: [], mutes: [], ...saved };
@@ -158,9 +160,11 @@ async function run_scheduled(path, state, config, duties, now, send, skip) {
 
 async function send_trigger(config, batch) {
   if (batch.duty) {
+    const deliver = batch.duty.id === EXPERIENCE_REVIEW_DUTY ? (scheduled_report_channel(config.api_home) ? 'channel' : 'window') : batch.duty.deliver;
     const result = await api(config, '/messages', { author: '用户', text: batch.duty.text,
-    steward_scheduled: true, duty_id: batch.duty.id, deliver: batch.duty.deliver, submission_id: 'scheduled-' + batch.id });
-    if (batch.duty.deliver === 'channel' && result.message?.id) route_scheduled_report(config.api_home, config, 'scheduled-' + batch.id, result.message.id);
+    steward_scheduled: true, duty_id: batch.duty.id, deliver, submission_id: 'scheduled-' + batch.id });
+    const actual_delivery = result.message?.texts?.text?.params?.deliver ?? deliver;
+    if (actual_delivery === 'channel' && result.message?.id) route_scheduled_report(config.api_home, config, 'scheduled-' + batch.id, result.message.id);
     return result;
   }
 

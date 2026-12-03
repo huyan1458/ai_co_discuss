@@ -1,4 +1,4 @@
-import { model_configured, model_settings } from './model_service.mjs';
+import { model_configured, model_settings, model_specialist_patch } from './model_service.mjs';
 import { ensure_global_experts_migrated, replace_global_experts, change_project_expert, project_experts } from './experts.mjs';
 import { detect_python, local_settings } from './discussion_setup.mjs';
 /** Shared launch configuration for an existing AI conversation and the local website. */
@@ -28,8 +28,8 @@ import { guard_remote_directories, guard_remote_request, list_remote_directories
 import { inspect_room_patch, patch_error, patch_root, run_room_patch } from './patch_apply.mjs';
 import { pairing_origins, list_devices, machine_fingerprint, revoke_device, start_pairing } from './device_auth.mjs';
 import { setup_sidecar } from './adapters/antigravity_app.mjs';
-import { adapter_of, adoption_adapter, BRANCHABLE_ADAPTERS, branch_session, execution_details, observe_session, resolve_adoption_adapter, session_preview, software_defaults, software_defaults_stamp, software_effort, software_models, software_sessions, software_skills, wipe_software_histories } from './adapters/index.mjs';
-import { ADAPTER_IDS, ADAPTER_PROFILES, HOST_MODEL_RULES, adapter_capabilities, adapter_profile, effective_host_model_rules, DEFAULT_API_MAX_REQUESTS, inherited_access, lockdown_support, managed_project_access, MAX_API_MAX_REQUESTS, platform_adapters, project_access_rank, quota_account, same_session_family } from './adapters/profiles.mjs';
+import { account_quota, adapter_of, adoption_adapter, BRANCHABLE_ADAPTERS, branch_session, execution_details, observe_session, reads_quota, resolve_adoption_adapter, session_preview, software_defaults, software_defaults_stamp, software_effort, software_models, software_sessions, software_skills, wipe_software_histories } from './adapters/index.mjs';
+import { ADAPTER_IDS, ADAPTER_PROFILES, HOST_MODEL_RULES, adapter_capabilities, adapter_profile, custom_host_rule_model, effective_host_model_rules, DEFAULT_API_MAX_REQUESTS, host_model_rule_id, inherited_access, lockdown_support, managed_project_access, MAX_API_MAX_REQUESTS, platform_adapters, project_access_rank, quota_account, same_session_family } from './adapters/profiles.mjs';
 import { API_PROVIDERS, api_check, api_models, managed_api_keys, save_api_key, saved_api_keys, validate_api_profile } from './discussion_api.mjs';
 import { account_object_storage } from './attachment_policy.mjs';
 import { SCHEDULER_PROVIDERS, scheduler_check } from './scheduler.mjs';
@@ -41,6 +41,7 @@ import { stt_part } from './stt.mjs';
 import { image_check, image_settings, MODEL_ID, room_image, save_image_settings, validate_image_limits } from './image_service.mjs';
 import { open_project } from './adapters/api_files.mjs';
 import { redact_media_text, run_image_tool } from './adapters/api_images.mjs';
+import { active_suggestions, change_experience, experiences, legacy_text, replace_legacy } from './host_experience.mjs';
 import { access_levels, BUILTIN_EXPERT_PRESETS, BUILTIN_HOST_STRATEGIES, CODEX_IMAGE_PRESET, MAX_EXPERT_PROMPT, PROJECT_ACCESS } from './expert_prompts.mjs';
 import { acquire_lock, api, check_extra_directories, DiscussionStore, overlapping_directories, room_media_fields, service_drafts, validate_config } from './discussion_runner.mjs';
 import { room_video, save_video_settings, validate_video_limits, video_check, video_settings } from './video_service.mjs';
@@ -50,10 +51,10 @@ import { skill_digest } from './discussion_skills.mjs';
 import { transfer_workflow, bound_workflow, room_workflow_store, assert_workflow_enabled, bind_room_workflow, delete_workflow, get_workflow, list_workflows, load_room_workflow, parse_workflow_draft, preview_workflow, rename_workflow, save_workflow, set_workflow_disabled, workflow_cards, workflow_directory, workflow_member_list, WORKFLOW_ID_PATTERN,
   card_folder, expert_disk_key, CARD_ID_PATTERN, expert_skills, experts_home, load_room_workflow as load_workflow_for_cards, parse_markdown, serialize_markdown, SKILL_FILE,
   SKILL_NAME_PATTERN, SKILLS_DIRECTORY, workflow_part_files, write_workflow_part_file, delete_workflow_part_file } from './workflows.mjs';
-import { assert_shared_home, CONNECTION_FIELDS, configuration_snapshot, read_registry, registered_identity, register_room, service_home, service_pid, start_service } from './discussion_service.mjs';
+import { assert_shared_home, CONNECTION_FIELDS, configuration_snapshot, phone_link, read_registry, registered_identity, register_room, service_home, service_pid, start_service } from './discussion_service.mjs';
 import { site_fetch } from './entry_client.mjs';
 import { channel_locale, t, with_channel_locale } from './i18n.mjs';
-import { edit_steward_memory, move_steward_memory, post_steward_request, require_steward_skill, require_steward_software, steward_access, steward_defaults, steward_private_defaults, steward_private_patch, steward_profile, steward_room_permissions, steward_settings_patch, steward_site, steward_software, steward_status, sync_steward_platform_skills } from './steward.mjs';
+import { EXPERIENCE_REVIEW_DUTY, edit_steward_memory, move_steward_memory, post_steward_request, require_steward_skill, require_steward_software, steward_access, steward_defaults, steward_private_defaults, steward_private_patch, steward_profile, steward_room_permissions, steward_settings_patch, steward_site, steward_software, steward_status, sync_steward_platform_skills } from './steward.mjs';
 import { duty_schedule_options } from './steward.mjs';
 import { proactive_settings, revise_proactive_list, steward_proactive_tick } from './steward_proactive.mjs';
 import { HOST_MODEL_FIELDS, host_configure_items, host_room_limit, without_host_item } from './host_permissions.mjs';
@@ -175,6 +176,7 @@ const help_text = () => `用法：codiscuss launch settings [--file FILE]
       codiscuss launch start --file FILE [--dry-run]
       codiscuss launch room-config --file FILE
       codiscuss launch room-models --file FILE
+      codiscuss launch quota-refresh [--account ACCOUNT]
       codiscuss launch room-skills --file FILE
       codiscuss launch room-files --file FILE
       codiscuss launch share-job --file FILE
@@ -217,6 +219,10 @@ const help_text = () => `用法：codiscuss launch settings [--file FILE]
       codiscuss launch projects [--file FILE]
       codiscuss launch presets [--file FILE]
       codiscuss launch templates [--file FILE]
+      codiscuss launch experience list|add|edit|remove|enable|disable|accept|reject|dismiss|go|refine [--id ID] [--file JSON]
+      codiscuss launch experience-propose --message ID --file JSON
+      codiscuss launch experience review on|off [--at HH:MM]
+      codiscuss launch experience-moss --file JSON
       codiscuss launch prompts [list [--builtin] | get program|host|平台 | set program|host|平台 --file FILE]
       codiscuss launch machine-link --file FILE
       codiscuss launch workflow-adopt (--draft FILE | --id WORKFLOW) [--scope project|global] [--project-id ID] [--access-file FILE]
@@ -274,6 +280,7 @@ projects 读取本机已配置的项目（名称与绝对路径）；提供 JSON
 prompts 查看或修改本机为所有成员（program）、房间主持人（host，谁当主持人谁收到）与各平台（Claude、Codex、Antigravity、DeepSeek、Qwen、Grok、OpenAI、Custom）设置的系统提示词；set 读 UTF-8 文件，空文件即清除；下次投递起生效，手动启动与外部成员不带。
   ${t('prompts list --builtin 列出随包默认值；rule-list 列出本机生效规则。')}
   ${t('prompts rule-enable ID 启用；rule-disable ID 关闭；rule-set ID --file FILE 改正文；rule-reset ID 恢复随包默认值。')}
+  ${t('prompts rule-add MODEL [--file FILE] 添加模型规则；rule-delete ID 删除自建规则。')}
 presets 读取本机的专家预设（含未删除的内置预设）与各平台默认描述；提供 JSON（presets 列表、description_templates 和/或 hidden_builtins 已删除的内置预设名）时替换对应部分。
 templates ${t('读取房间模板；用 --file FILE 提供 JSON，action 为 list、save、rename、delete 或 set-default。')}
 machine-link 返回本机连接指定 site 的电脑编号、名称与凭据，供已登录管理员的网页完成配对；不存在时创建。
@@ -549,7 +556,48 @@ export function launch_settings(home) {
   const path = join(home, 'launch-settings.json');
   const settings = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : { participants: {} };
   for (const profile of Object.values(settings.participants || {})) for (const field of LEGACY_PROFILE_FIELDS) delete profile?.[field];
+  if (settings.host_experience) settings.system_prompts = { ...settings.system_prompts, host: legacy_text(settings.host_experience) };
   return { ...settings, host_strategies: settings.host_strategies ?? [] };
+}
+
+/** Refresh each configured account once and publish only fresh readings to the existing room endpoint. */
+export async function refresh_account_quotas(config, profiles, wanted, { read = account_quota, report = api } = {}) {
+  const accounts = new Map();
+  for (const profile of profiles) {
+    const account = quota_account(profile);
+    if (account && adapter_profile(profile.adapter)?.kind === 'cli' && reads_quota(profile) && (!wanted || account === wanted)) accounts.set(account, profile);
+  }
+  if (wanted && !accounts.size) throw new Error(t('没有可刷新的账号：{account}', { account: wanted }));
+  const refreshed = [], failed = [];
+  for (const [account, profile] of accounts) {
+    let skipped = false;
+    try {
+      const quota = await read(profile, { service_home: config.api_home, on_skip: () => { skipped = true; } });
+      if (quota) {
+        await report(config, '/quotas', { account, quota });
+        refreshed.push({ account, quota });
+      } else if (!skipped) failed.push(account);
+    } catch { failed.push(account); }
+  }
+  return { refreshed, failed };
+}
+
+/** Use a registered room for the existing owner-authorized quota write. */
+async function quota_refresh(home, input, { account, remote, access_file } = {}) {
+  if (access_file || process.env.DISCUSS_ACCESS_FILE) throw new Error(t('房间成员凭据不能刷新账号额度'));
+  let config;
+  if (input) {
+    const { input: owner, config: registered } = await member_room_context(home, {
+      room_id: input.room_id, token: input.token, site: media_room_site(home, input.site, input.room_id),
+    });
+    config = { ...registered, token: owner.token };
+  } else if (!remote) {
+    const path = read_registry(home).find(path => registered_identity(path)?.site === steward_site(home));
+    if (path) config = configuration_snapshot(path).config;
+  }
+  if (!config) throw new Error(t('刷新账号额度需要本机已登记的房间'));
+  const profiles = [...Object.values(config.participants || {}), ...Object.values(launch_settings(home).participants)];
+  return refresh_account_quotas({ ...config, api_home: config.api_home || home }, profiles, account || input?.account);
 }
 
 /**
@@ -608,7 +656,7 @@ export async function room_models(home, raw, { read_defaults = profile => cached
     api_max_requests: config.api_max_requests ?? DEFAULT_API_MAX_REQUESTS,
     // Whether members may draw here, and whether this computer has an image service to draw with.
     image_generation: Boolean(config.image_generation), image_mode: config.image_mode ?? 'api', image_configured: image_settings(home).configured,
-    model_generation: Boolean(config.model_generation), model_configured: model_configured(home),
+    model_specialist: config.model_specialist || '', model_generation: Boolean(config.model_generation), model_configured: model_configured(home),
     video_generation: Boolean(config.video_generation), video_configured: video_settings(home).configured };
 }
 
@@ -1447,6 +1495,210 @@ function validate_host_strategies(value) {
   });
 }
 
+function experience_view(home, state) {
+  const path = join(home, 'local', 'discuss.sqlite3');
+  let usage = [];
+  if (state.entries.length && existsSync(path)) {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      if (db.prepare("SELECT name FROM sqlite_master WHERE name='message_host_experience'").get())
+        usage = db.prepare('SELECT experience_id, count(*) AS uses,max(m.created_at) AS last_used_at,count(w.redirect_message_id) AS redirects FROM message_host_experience e JOIN messages m ON m.id=e.message_id LEFT JOIN dispatch_withdrawals w ON m.id=w.message_id GROUP BY experience_id').all();
+    } finally { db.close(); }
+  }
+  return { revision: state.revision || 0, entries: state.entries.map(item => ({ ...item, ...usage.find(row => row.experience_id === item.id) })), suggestions: active_suggestions(state), reviews: state.reviews || [], history: state.history || [], seen_reviews: state.seen_reviews || [], review: experience_review_status(home) };
+}
+
+function has_expired_experience(state) { return active_suggestions(state).length !== state.suggestions.length; }
+
+function account_experiences(home, input) {
+  const settings = launch_settings(home);
+  if (input.action === 'list' && (settings.host_experience || !settings.system_prompts?.host) &&
+      !has_expired_experience(experiences(settings)))
+    return experience_view(home, experiences(settings));
+  return experience_view(home, save_launch_settings(home, { experience: input }).host_experience);
+}
+
+/**
+ * The owner agreed to a host's room intent: check it here, mark it in hand, and wake that room's host once with the
+ * room's owner credential (one path for the page and the CLI); the mark is undone if the wake fails.
+ */
+export async function start_intent(home, id) {
+  const intent = account_experiences(home, { action: 'list' }).suggestions.find(item => item.id === id);
+  if (!intent || intent.stage !== 'intent' || intent.complete || !(['pending', 'failed'].includes(intent.status) || intent.unconfirmed)) throw new Error(t('找不到要完成的意图。'));
+  const path = read_registry(home).find(item => registered_identity(item)?.room === intent.source.room_id);
+  if (!path) throw new Error(t('本机没有登记这个房间。'));
+  const config = configuration_snapshot(path).config;
+  const view = account_experiences(home, { action: 'go', id });
+  const attempt = view.suggestions.find(item => item.id === id)?.attempts || 1;
+  try {
+    await api(config, '/experience-intents', { intent_id: id, execution_id: intent.execution_id, attempt });
+  } catch (error) {
+    // A refusal marks it not done; a lost answer leaves it in hand, and trying again resends the same attempt.
+    account_experiences(home, { action: 'fail', id, unconfirmed: !error.status });
+    throw error;
+  }
+  return account_experiences(home, { action: 'list' });
+}
+
+/**
+ * Send suggestions back to MOSS in one step. The suggestions are bound to the message's submission number before the
+ * message is posted, so MOSS can never read a send-back that is not yet bound; a refused post undoes it, an unanswered one
+ * keeps it (the message may have arrived), and the same submission sent again changes nothing already settled.
+ */
+export async function refine_send(home, input) {
+  const current = await registered_steward(home, launch_settings(home).steward?.room_id);
+  if (!current) throw new Error(t('请先配置 MOSS。'));
+  const text = String(input.text || '').trim(), submission = String(input.submission_id || '');
+  const ids = Array.isArray(input.ids) ? input.ids.filter(id => text.includes(id)) : [];
+  if (!ids.length || !/^[\w-]{8,80}$/.test(submission)) throw new Error(t('深化须引用你在主理人窗口交回建议的那条消息。'));
+  account_experiences(home, { action: 'refine', ids, submission });
+  try {
+    const result = await api(current.config, '/messages', { author: '用户', submitted_by: '用户', kind: 'chat', text, submission_id: submission });
+    return { ...account_experiences(home, { action: 'list' }), message_id: result.message?.id ?? result.message_id, room_id: current.config.room };
+  } catch (error) {
+    if (error.status) account_experiences(home, { action: 'unrefine', ids, submission });
+    throw error;
+  }
+}
+
+const verified_source = Symbol();
+
+/** Read schedule state from the same duty list MOSS manages. */
+function experience_review_status(home) {
+  const steward = launch_settings(home).steward;
+  const duty = steward?.proactive?.duties?.find(item => item.id === EXPERIENCE_REVIEW_DUTY);
+  return { configured: Boolean(steward?.adapter), enabled: Boolean(steward?.adapter && duty), at: duty?.schedule.at || '08:00' };
+}
+
+/** Change the account's daily inspection duty. No separate switch is stored. */
+export async function experience_review(home, input) {
+  if (!['on', 'off'].includes(input.mode)) throw new Error(t('每日排查须指定 on 或 off。'));
+  if (input.mode === 'on') {
+    if (!experience_review_status(home).configured) throw new Error(t('请先配置 MOSS。'));
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(input.at ?? '08:00')) throw new Error(t('每日排查时间须为 HH:MM。'));
+    await steward_command(home, 'steward', { open: true });
+  }
+  const release = acquire_lock(join(home, 'steward-command'));
+  try {
+    const previous = proactive_settings(launch_settings(home).steward?.proactive);
+    const old = previous.duties.find(item => item.id === EXPERIENCE_REVIEW_DUTY);
+    let duties = previous.duties.filter(item => item.id !== EXPERIENCE_REVIEW_DUTY);
+    if (input.mode === 'on') {
+      if (!experience_review_status(home).configured) throw new Error(t('请先配置 MOSS。'));
+      const text = t('执行主持人经验每日排查。先读 dispatch-analysis 技能的“每日排查”一节。');
+      const [entry] = revise_proactive_list({ duties: [] }, 'duties', 'add', { text,
+        schedule: { at: input.at ?? old?.schedule.at ?? '08:00' } });
+      duties = [...duties, { ...entry, id: EXPERIENCE_REVIEW_DUTY, created_at: old?.created_at ?? entry.created_at }];
+    }
+    save_launch_settings(home, {}, { proactive: { ...previous, duties } });
+    return account_experiences(home, { action: 'list' });
+  } finally { release(); }
+}
+
+async function experience_dispatches(home, site, token, input) {
+  const params = new URLSearchParams({ after: String(Math.max(0, Number(input.after) || 0)),
+    view: input.view === 'chains' ? 'chains' : 'messages' });
+  const result = await site_request(site, '/api/dispatches?' + params, token);
+  const cutoff = Date.now() - 86400000;
+  const url = new URL(await phone_link(home, site, '') || site);
+  url.searchParams.delete('room');
+  url.searchParams.set('page', 'experience');
+  return { records: result.records.filter(item => Date.parse(item.created_at || item.started_at) >= cutoff),
+    next_after: result.next_after, url: url.href };
+}
+
+/** Verify the registered main MOSS identity and read the source on its own local site. */
+export async function moss_experience(home, access_file, input) {
+  if (!access_file) throw new Error(t('只有主理人能跨房间提交经验建议。'));
+  const access = JSON.parse(readFileSync(resolve(access_file), 'utf8').replace(/^\uFEFF/, ''));
+  const current = await registered_steward(home, launch_settings(home).steward?.room_id);
+  if (!current || current.config.room !== access.room || current.config.site !== access.site ||
+      !Object.values(current.config.members).some(member => member.token === access.token))
+    throw new Error(t('只有主理人能跨房间提交经验建议。'));
+  if (input.action === 'data') {
+    const data = account_experiences(home, { action: 'list' });
+    const records = await experience_dispatches(home, current.config.site, access.token, input);
+    return { ...data, ...records };
+  }
+  const room_id = input.room_id, number = Number(input.message_id);
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(room_id || '') || !Number.isSafeInteger(number) || number < 1 ||
+      Object.hasOwn(input, 'excerpt') || Object.hasOwn(input, 'source'))
+    throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
+  const opts = { 'X-Discussion-Read-Only': '1' };
+  // Further evidence (other rooms, other messages) is read and checked the same way as the first source.
+  const extra = [];
+  for (const item of Array.isArray(input.extra_sources) ? input.extra_sources.slice(0, 8) : []) {
+    const other = Number(item?.message_id);
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(item?.room_id || '') || !Number.isSafeInteger(other) || other < 1) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
+    const tail = tail_path => site_request(current.config.site, '/api/rooms/' + item.room_id + tail_path, access.token, undefined, opts);
+    if ((await tail('')).system_kind) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
+    extra.push(verified_message_source(await tail('/messages/' + other), { room: item.room_id }, other, 'moss'));
+  }
+  if (input.action === 'record' && room_id === current.config.room) {
+    const message = await api(current.config, '/messages/' + number, undefined, access.token);
+    if (message.texts?.template !== 'steward_scheduled' || message.texts.text?.params?.duty_id !== EXPERIENCE_REVIEW_DUTY) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
+    return save_experience_review(home, current.config, message, number, input, 'moss');
+  }
+  // A refinement answers the owner's request in MOSS's own window, and only for a suggestion that request quotes.
+  if (input.update != null) {
+    if (room_id !== current.config.room) throw new Error(t('深化须引用你在主理人窗口交回建议的那条消息。'));
+    const message = await api(current.config, '/messages/' + number, undefined, access.token);
+    // The message must be the very one that sent this suggestion back this time (bound by its submission before posting).
+    const waiting = account_experiences(home, { action: 'list' }).suggestions.find(item => item.id === input.update);
+    if (!String(message.text || '').includes(String(input.update)) || waiting?.status !== 'refining' || !waiting.refine_submission || waiting.refine_submission !== message.submission_id)
+      throw new Error(t('深化须引用你在主理人窗口交回建议的那条消息。'));
+    return save_experience_review(home, current.config, message, number, input, 'moss', { extra });
+  }
+  const read = tail => site_request(current.config.site, '/api/rooms/' + room_id + tail, access.token, undefined, opts);
+  const room = await read('');
+  if (room.system_kind) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
+  const message = await read('/messages/' + number);
+  const path = registered_room_path(home, current.config.site, room_id);
+  const project = path ? configuration_snapshot(path).config.cwd : '';
+  return save_experience_review(home, { room: room_id, cwd: project, site: current.config.site }, message, number, input, 'moss',
+    { extra, review_id: await current_review(current.config, access) });
+}
+
+/** The daily-review trigger this MOSS execution is answering, so its suggestions join that report and no other. */
+async function current_review(config, access) {
+  if (!Number.isSafeInteger(access.execution_id)) return null;
+  const room = await api(config, '', undefined, access.token);
+  for (const request of room.free?.requests || []) {
+    if (request.execution_id !== access.execution_id) continue;
+    const message = await api(config, '/messages/' + request.message_id, undefined, access.token);
+    if (message.texts?.template === 'steward_scheduled' && message.texts.text?.params?.duty_id === EXPERIENCE_REVIEW_DUTY) return request.message_id;
+  }
+  return null;
+}
+
+/** Verify the host, current room and cited source before recording a suggestion. */
+export async function propose_experience(home, access_file, number, input) {
+  const { config, host, execution_id } = await host_room(home, access_file);
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error(t('建议须引用本房间的用户消息或派活记录。'));
+  const message = await api(config, '/messages/' + number, undefined, config.members[host].token);
+  return save_experience_review(home, config, message, number, input, 'host', { execution_id });
+}
+
+/** The verified source of a suggestion: the owner's own words or a dispatch, never a guest, relay or notice. */
+function verified_message_source(message, config, number, kind, input = {}) {
+  const owner = message.author === '用户' && !['guest', 'system', 'external', 'notice'].includes(message.source) &&
+    !message.relay_room && !message.guest && !message.external;
+  const scheduled = kind === 'moss' && input.action === 'record' && message.texts?.template === 'steward_scheduled';
+  if (message.withdrawn || !(owner || message.host_dispatch || scheduled))
+    throw new Error(t('建议须引用本房间的用户消息或派活记录。'));
+  return { kind, room_id: config.room, message_id: number, cited: owner ? 'user' : scheduled ? 'scheduled' : 'dispatch', project: config.cwd || '', excerpt: [...String(message.text || '')].slice(0, 200).join('') };
+}
+
+function save_experience_review(home, config, message, number, input, kind, { execution_id = null, extra = [], review_id = null } = {}) {
+  const source = { ...verified_message_source(message, config, number, kind, input), ...(execution_id ? { execution_id } : {}), ...(review_id ? { review_id } : {}) };
+  // Only fields the program verified travel with the suggestion: further sources are replaced by the checked list.
+  const { extra_sources: _unchecked, ...fields } = input;
+  const experience = { ...fields, action: input.action === 'record' ? 'record' : 'propose', ...(extra.length ? { extra_sources: extra } : {}) };
+  save_launch_settings(home, { experience, [verified_source]: source });
+  return { proposed: input.action !== 'record', recorded: input.action === 'record', url: config.site ? config.site + '/?page=experience' : undefined };
+}
+
+
 export function save_launch_settings(home, input, steward_patch = null, update_strategies = null) {
   const patch = {};
   if (Object.hasOwn(input, 'host_strategies')) patch.host_strategies = validate_host_strategies(input.host_strategies);
@@ -1477,9 +1729,22 @@ export function save_launch_settings(home, input, steward_patch = null, update_s
     if (steward_patch) settings.steward = merge_steward_settings(previous.steward, steward_patch);
     if (patch.create_preferences) settings.create_preferences = { ...previous.create_preferences, ...patch.create_preferences };
     if (choices) settings.participants = merge_participant_choices(settings.participants, choices);
+    if (Object.hasOwn(prompts || {}, 'host') || input.experience) {
+      settings.host_experience = experiences(previous);
+      const expired = has_expired_experience(settings.host_experience);
+      if (Object.hasOwn(prompts || {}, 'host')) replace_legacy(settings.host_experience, prompts.host);
+      if (input.experience) change_experience(settings.host_experience, input.experience, input[verified_source]);
+      if (expired || input.experience?.action !== 'list') settings.host_experience.revision = (settings.host_experience.revision || 0) + 1;
+    }
     if (prompts) settings.system_prompts = merge_system_prompts(previous.system_prompts, prompts);
+    if (settings.host_experience || settings.system_prompts?.host) {
+      settings.host_experience = experiences(settings);
+      settings.host_experience.suggestions = active_suggestions(settings.host_experience);
+      delete settings.system_prompts?.host;
+    }
     atomic_json(join(home, 'launch-settings.json'), settings);
     lock.exec('COMMIT');
+    if (settings.host_experience) settings.system_prompts = { ...settings.system_prompts, host: legacy_text(settings.host_experience) };
     return settings;
   } finally { lock.close(); }
 }
@@ -1518,14 +1783,21 @@ function validate_system_prompts(value) {
 function validate_host_rule_patch(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(t('主持模型规则须为对象。'));
   return Object.fromEntries(Object.entries(value).map(([id, change]) => {
-    if (!HOST_MODEL_RULES.some(rule => rule.id === id)) throw new Error(t('没有内置主持规则 {id}。', { id }));
+    const builtin = HOST_MODEL_RULES.some(rule => rule.id === id);
+    const model = custom_host_rule_model(id);
+    if (!builtin && (!model || HOST_MODEL_RULES.some(rule => rule.model === model)))
+      throw new Error(t('主持规则编号无效或与内置模型重复：{id}。', { id }));
     if (change === null) return [id, null];
     if (!change || typeof change !== 'object' || Array.isArray(change)
-        || Object.keys(change).some(key => !['enabled', 'text'].includes(key))
+        || Object.keys(change).some(key => !['enabled', 'text', 'create'].includes(key))
+        || (Object.hasOwn(change, 'create') && (builtin || change.create !== true))
         || (Object.hasOwn(change, 'enabled') && typeof change.enabled !== 'boolean'))
-      throw new Error(t('主持模型规则只接受启用状态和正文。'));
-    if (Object.hasOwn(change, 'text') && (typeof change.text !== 'string' || !change.text.trim() || change.text.length > MAX_EXPERT_PROMPT))
-      throw new Error(t('主持规则正文须为 1 至 {max} 字。', { max: MAX_EXPERT_PROMPT }));
+      throw new Error(t('主持模型规则参数无效。'));
+    if (Object.hasOwn(change, 'text')) {
+      if (typeof change.text !== 'string' || change.text.length > MAX_EXPERT_PROMPT)
+        throw new Error(t('主持规则正文须为文本，最多 {max} 字。', { max: MAX_EXPERT_PROMPT }));
+      if (builtin && !change.text.trim()) throw new Error(t('主持规则正文须为 1 至 {max} 字。', { max: MAX_EXPERT_PROMPT }));
+    }
     return [id, { ...change, ...(Object.hasOwn(change, 'text') ? { text: change.text.trim() } : {}) }];
   }));
 }
@@ -1534,10 +1806,14 @@ function validate_host_rule_patch(value) {
 function merge_host_rule_overrides(previous, patch) {
   const result = { ...previous };
   for (const [id, change] of Object.entries(patch || {})) {
+    const custom = Boolean(custom_host_rule_model(id));
+    if (custom && Boolean(change?.create) === Object.hasOwn(result, id))
+      throw new Error(change?.create ? t('该模型已有主持规则。') : t('找不到主持规则 {id}。', { id }));
     if (change === null) { delete result[id]; continue; }
-    const next = { ...result[id], ...change };
+    const { create, ...fields } = change;
+    const next = { ...result[id], ...fields };
     if (next.enabled === true) delete next.enabled;
-    if (Object.keys(next).length) result[id] = next;
+    if (custom || Object.keys(next).length) result[id] = next;
     else delete result[id];
   }
   return result;
@@ -1570,6 +1846,11 @@ export function save_managed_prompt(home, text) {
     lock.exec(`PRAGMA busy_timeout=${SETTINGS_LOCK_WAIT_MS}; BEGIN IMMEDIATE`);
     const settings = launch_settings(home);
     settings.system_prompts = { ...(settings.system_prompts || {}), managed: value };
+    if (settings.host_experience || settings.system_prompts?.host) {
+      settings.host_experience = experiences(settings);
+      settings.host_experience.suggestions = active_suggestions(settings.host_experience);
+      delete settings.system_prompts?.host;
+    }
     atomic_json(join(home, 'launch-settings.json'), settings);
     lock.exec('COMMIT');
     return value;
@@ -1717,6 +1998,11 @@ async function site_request(site, path, token, body, headers = {}) {
 /** Require an explicit website, launch entry and stable creation identity. */
 function launch_input(input) {
   const value = structuredClone(input);
+  if (Object.hasOwn(value, 'model_specialist') && (process.env.DISCUSS_ACCESS_FILE || Object.hasOwn(value, 'access_file')))
+    throw new Error(t('仅房主可指定建模专家'));
+  if (!value.room_id && value.model_specialist && !value.room?.members?.some(item => (item.name || item) === value.model_specialist)
+      && !Object.hasOwn(value.room?.experts || {}, value.model_specialist))
+    throw new Error(t('请选择本房间在场的成员'));
   room_media_fields(value);
   const url = new URL(value.site);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error('site 必须为 HTTP(S) 根地址');
@@ -2087,15 +2373,17 @@ export async function room_settings(home, raw) {
   const { input, path, window } = await member_room_context(home, raw);
   const { api_max_requests: requests, extra_directories: directories, cwd, scheduler } = input;
   const media = room_media_fields(input);
-  if (requests === undefined && directories === undefined && cwd === undefined && !Object.keys(media).length && scheduler === undefined)
+  if (requests === undefined && directories === undefined && cwd === undefined && input.model_specialist === undefined && !Object.keys(media).length && scheduler === undefined)
     throw new Error(t('须提供房间设置字段'));
   if (scheduler !== undefined && scheduler !== null && (typeof scheduler !== 'object' || Array.isArray(scheduler))) throw new Error('scheduler 须为智能调度配置或 null');
   if (requests !== undefined && !Number.isInteger(requests)) throw new Error('api_max_requests 须为整数');
   const release = room_edit_lock(home, path, window, input.room_id);
   try {
     const config = configuration_snapshot(path).config;
-    if (window && (cwd !== undefined || directories !== undefined)) return await moss_room_settings(home, input, path, config, window);
-    const next = { ...config, ...media, ...(requests !== undefined ? { api_max_requests: requests } : {}) };
+    const roster = input.model_specialist ? (await site_request(input.site, `/api/rooms/${input.room_id}`, input.token)).members : [];
+    const specialist = model_specialist_patch(input, roster);
+    if (window && (cwd !== undefined || directories !== undefined)) return await moss_room_settings(home, input, path, { ...config, ...specialist }, window);
+    const next = { ...config, ...media, ...specialist, ...(requests !== undefined ? { api_max_requests: requests } : {}) };
     // Off is written as null, not dropped, so the running service's merge of the new configuration turns it off too.
     if (scheduler !== undefined) next.scheduler = scheduler && { provider: scheduler.provider, model: scheduler.model, api_key_ref: scheduler.api_key_ref };
     if (cwd !== undefined) {
@@ -2110,7 +2398,7 @@ export async function room_settings(home, raw) {
     }
     validate_config(next, dirname(path));
     atomic_json(path, next);
-    return { room_id: input.room_id, ...media, ...(requests !== undefined ? { api_max_requests: requests } : {}),
+    return { room_id: input.room_id, ...media, model_specialist: next.model_specialist || '', ...(requests !== undefined ? { api_max_requests: requests } : {}),
       ...(scheduler !== undefined ? { scheduler: next.scheduler ? { provider: next.scheduler.provider, model: next.scheduler.model } : null } : {}),
       ...(cwd !== undefined ? { project_directory: cwd } : {}), ...(directories !== undefined ? { extra_directories: directories } : {}) };
   } finally { release(); }
@@ -2997,6 +3285,8 @@ async function perform_launch(home, context, options) {
       apply_group_work_directory(config, input.room.submission_id, { ...options.group_work, cwd: room.delegation_cwd });
     }
     await verify_control(config, room);
+    if (!previous?.finished && input.model_specialist !== undefined)
+      Object.assign(config, model_specialist_patch(input, room.members));
     Object.assign(progress, { stage: 'created', room_id: room.id });
     Object.assign(record, { token: config.token, request_signature, config, minutes, room_id: room.id });
     persist();
@@ -4978,6 +5268,7 @@ async function resolve_spawn_plan(ctx, o, submission_id, steward) {
 
 async function host_create_room(ctx, o) {
   const { home, config } = ctx;
+  if (Object.hasOwn(o, 'model_specialist')) throw new Error(t('仅房主可指定建模专家'));
   if (!o.title) throw new Error('须用 --title 写明新房间的标题');
   if (o.host_service_tier !== undefined) o = { ...o, host_service_tier: host_service_tier(o.host_service_tier) };
   if (config.moss_window) return create_group_task_room(ctx, o);
@@ -5449,7 +5740,7 @@ async function registered_steward(home, room_id, private_window = false) {
 
 /** Preserve a room opened before steward software had to be selected explicitly. */
 function record_steward_software(home, settings, current) {
-  if (!current || settings.steward?.adapter) return settings;
+  if (!current || Object.hasOwn(settings.steward || {}, 'adapter')) return settings;
   const [name, profile] = Object.entries(current.config.participants)[0] || [];
   const adapter = current.room.members?.find(member => member.name === name)?.adapter || profile?.adapter;
   return adapter_profile(adapter) ? save_launch_settings(home, {}, { adapter }) : settings;
@@ -5736,7 +6027,10 @@ async function save_steward_settings(home, input) {
   }
   const current = await registered_steward(home, settings.steward?.room_id);
   settings = record_steward_software(home, settings, current);
-  if (patch.proactive) patch.proactive = { ...proactive_settings(settings.steward?.proactive), ...patch.proactive };
+  if (patch.proactive || patch.adapter === '') {
+    patch.proactive = { ...proactive_settings(settings.steward?.proactive), ...patch.proactive };
+    if (patch.adapter === '') patch.proactive.duties = patch.proactive.duties.filter(item => item.id !== EXPERIENCE_REVIEW_DUTY);
+  }
   let busy = false;
   if (current && Object.hasOwn(patch, 'adapter')) {
     const view = steward_defaults(home, { ...settings, steward: { ...settings.steward, ...patch } });
@@ -6039,7 +6333,7 @@ export async function steward_command(home, action, input = {}, options = {}) {
   }
   const writing = ['steward-settings', 'steward-request', 'steward-duty', 'steward-mute', 'steward-renew'].includes(action) || input.open === true;
   const initial = launch_settings(home).steward;
-  const release = writing || (initial?.room_id && !initial.adapter) ? acquire_lock(join(home, 'steward-command')) : null;
+  const release = writing || (initial?.room_id && !Object.hasOwn(initial, 'adapter')) ? acquire_lock(join(home, 'steward-command')) : null;
   try {
     if (action === 'steward-settings') return await save_steward_settings(home, input);
     if (action === 'steward-duty' || action === 'steward-mute') return await update_steward_list(home, action === 'steward-duty' ? 'duties' : 'mutes', input);
@@ -6101,6 +6395,7 @@ function keep_saved_locations(home, participants) {
  * does not answer with the whole launch usage (K16); an action without an entry, or none, gets the full text.
  */
 export function command_help(action) {
+  if (action === 'quota-refresh') return t('用法：codiscuss launch quota-refresh [--account ACCOUNT]\n通过已登记的房间刷新本机账号额度。\n');
   if (action === 'strategies') return 'codiscuss launch strategies [list | set NAME --file FILE | delete NAME]\n';
   if (action === 'notify') return t('用法：codiscuss launch notify [groups CHANNEL | group-enable CHANNEL CHAT_ID | group-disable CHANNEL CHAT_ID | group-clear-pending CHANNEL CHAT_ID]\n不带操作时列出通知渠道。群窗口操作可通过已配对电脑转交。\n');
   const HELP = help_text();
@@ -6122,10 +6417,17 @@ function host_rule_command(op, id, values) {
   const home = service_home();
   const output = overrides => process.stdout.write(JSON.stringify(effective_host_model_rules(overrides)) + '\n');
   if (op === 'rule-list' && !id && !values.file) return output(launch_settings(home).system_prompts?.host_model_rules);
-  if (!id || !['rule-enable', 'rule-disable', 'rule-set', 'rule-reset'].includes(op) || Boolean(values.file) !== (op === 'rule-set'))
+  if (!id || !['rule-enable', 'rule-disable', 'rule-set', 'rule-reset', 'rule-add', 'rule-delete'].includes(op)
+      || (op !== 'rule-add' && Boolean(values.file) !== (op === 'rule-set')))
     throw new Error(t('请用 codiscuss launch prompts --help 查看主持规则命令。'));
-  const change = op === 'rule-reset' ? null : op === 'rule-set'
-    ? { text: readFileSync(values.file, 'utf8').replace(/^\uFEFF/, '') } : { enabled: op === 'rule-enable' };
+  if (op === 'rule-reset' && !HOST_MODEL_RULES.some(rule => rule.id === id))
+    throw new Error(t('没有内置主持规则 {id}。', { id }));
+  if (op === 'rule-delete' && !custom_host_rule_model(id))
+    throw new Error(t('只能删除自建主持规则。'));
+  const text = values.file ? readFileSync(values.file, 'utf8').replace(/^\uFEFF/, '') : '';
+  const change = op === 'rule-add' ? { create: true, text } : op === 'rule-reset' || op === 'rule-delete' ? null
+    : op === 'rule-set' ? { text } : { enabled: op === 'rule-enable' };
+  if (op === 'rule-add') id = host_model_rule_id(id);
   return output(save_launch_settings(home, { system_prompts: { host_model_rules: { [id]: change } } }).system_prompts.host_model_rules);
 }
 
@@ -6142,7 +6444,7 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
     goal: { type: 'string' }, label: { type: 'string' }, description: { type: 'string' }, adapter: { type: 'string' }, 'submission-id': { type: 'string' },
     message: { type: 'string' }, minutes: { type: 'string' }, off: { type: 'boolean' }, list: { type: 'boolean' }, builtin: { type: 'boolean' }, new: { type: 'boolean' }, like: { type: 'string' },
     title: { type: 'string' }, members: { type: 'string' }, host: { type: 'string' }, cwd: { type: 'string' }, room: { type: 'string' }, folder: { type: 'string' },
-    guest: { type: 'string' },
+    guest: { type: 'string' }, account: { type: 'string' },
   } });
   if (values.help || !positionals.length) return process.stdout.write(command_help(positionals[0]));
   if (positionals[0] === 'strategies') {
@@ -6193,8 +6495,28 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
     return process.stdout.write(`${JSON.stringify(result)}
 `);
   }
+  if (positionals[0] === 'experience-moss') {
+    const input = values.file ? JSON.parse(readFileSync(values.file, 'utf8').replace(/^\uFEFF/, '')) : { action: 'data' };
+    const result = await moss_experience(service_home(), values['access-file'] || process.env.DISCUSS_ACCESS_FILE, input);
+    return process.stdout.write(JSON.stringify(result) + '\n');
+  }
+  if (positionals[0] === 'experience' || positionals[0] === 'experience-propose') {
+    const input = values.file ? JSON.parse(readFileSync(values.file, 'utf8').replace(/^\uFEFF/, '')) : {};
+    const home = service_home();
+    if (positionals[0] === 'experience-propose') {
+      const result = await propose_experience(home, values['access-file'] || process.env.DISCUSS_ACCESS_FILE, Number(values.message), input);
+      return process.stdout.write(JSON.stringify(result) + '\n');
+    }
+    if (process.env.DISCUSS_ACCESS_FILE || values['access-file']) throw new Error(t('只有用户能管理经验。'));
+    if (positionals[1] === 'review') return process.stdout.write(JSON.stringify(await experience_review(home, { mode: positionals[2], at: values.at })) + '\n');
+    input.action = positionals[1] || 'list';
+    if (values.id) input.id = values.id;
+    if (input.action === 'go') return process.stdout.write(JSON.stringify(await start_intent(home, input.id)) + '\n');
+    return process.stdout.write(JSON.stringify(account_experiences(home, input)) + '\n');
+  }
   if (positionals[0] === 'prompts') {
     const [, op = 'list', key = ''] = positionals;
+    if (key === 'host' && op === 'set' && (values['access-file'] || process.env.DISCUSS_ACCESS_FILE)) throw new Error(t('只有用户能管理经验。'));
     if (op.startsWith('rule-') && !values.builtin) return host_rule_command(op, key, values);
     if (values.builtin) {
       if (op !== 'list' || key || values.file) throw new Error(t('仅可用 prompts list --builtin 查看内置建议。'));
@@ -6227,6 +6549,10 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
   const input = input_text === undefined ? (values.file ? JSON.parse(readFileSync(values.file, 'utf8').replace(/^\uFEFF/, '')) : null) : JSON.parse(input_text);
   const home = service_home();
   assert_shared_home(home);
+  if (positionals[0] === 'quota-refresh') {
+    const result = await quota_refresh(home, input, { account: values.account, access_file: values['access-file'], remote: values.remote });
+    return process.stdout.write(JSON.stringify(result) + '\n');
+  }
   if (positionals[0] === 'open-file' && input) {
     process.stdout.write(JSON.stringify(await open_local_file(home, input, { remote: values.remote })) + '\n');
     return;
@@ -6263,6 +6589,12 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
     if (positionals[0] === 'start' && input) input.without_saved_tools = true;
   }
   let result;
+  if (positionals[0] === 'settings' && (values['access-file'] || process.env.DISCUSS_ACCESS_FILE))
+    throw new Error(t('只有用户能管理经验。'));
+  if (positionals[0] === 'settings' && input?.experience)
+    return process.stdout.write(JSON.stringify({ host_experience: input.experience.action === 'review' ? await experience_review(home, input.experience)
+      : input.experience.action === 'go' ? await start_intent(home, input.experience.id)
+      : input.experience.action === 'refine_send' ? await refine_send(home, input.experience) : account_experiences(home, input.experience) }) + '\n');
   if (positionals[0] === 'settings') result = { ...(input ? save_launch_settings(home, input) : launch_settings(home)), api_providers: API_PROVIDERS,
     scheduler_providers: SCHEDULER_PROVIDERS, api_keys: saved_api_keys(home), managed_api_keys: restricted ? managed_api_keys(home) : [], projects: launch_projects(home).projects, projects_restricted: restricted, full_access_only: ADAPTER_IDS.filter(id => adapter_capabilities(id).no_sandbox), os_platform: process.platform, workspace: space.workspace, user_home: restricted ? homedir() : '', ...expert_presets(home), ...workflow_library(home) };
   // The online site an invitation would use, so an external expert's card says before the room exists whether a link can be made.
@@ -6275,6 +6607,9 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
       const { default_id, templates } = builtin_room_templates();
       Object.assign(result, { room_templates: templates, default_room_template_id: default_id });
     }
+    let state = experiences(result);
+    if ((!result.host_experience && result.system_prompts?.host) || has_expired_experience(state)) state = save_launch_settings(home, { experience: { action: 'list' } }).host_experience;
+    result.host_experience = experience_view(home, state);
     result.local_open = can_open_locally(home, values);
     result.version = PACKAGE_VERSION;
     result.invite_site = await (await import('./external_gateway.mjs')).invite_site_state(home);

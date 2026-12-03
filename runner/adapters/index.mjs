@@ -63,20 +63,23 @@
  * (AGENTS.md red line 9).
  */
 import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { antigravity } from './antigravity_app.mjs';
 import { antigravity_cli } from './antigravity_cli.mjs';
 import { api } from './api.mjs';
 import { claude } from './claude.mjs';
 import { codex } from './codex_app.mjs';
 import { codex_cli } from './codex_cli.mjs';
-import { execution_marker, MODEL_PATTERN, not_sent } from './common.mjs';
-import { adapter_capabilities, adapter_profile, ADAPTER_IDS, lockdown_support, takes_images, uses_configured_model } from './profiles.mjs';
+import { execution_marker, MODEL_PATTERN, not_sent, project_skill_directories } from './common.mjs';
+import { adapter_capabilities, adapter_profile, ADAPTER_IDS, lockdown_support, quota_account, takes_images, uses_configured_model } from './profiles.mjs';
 
 export { close_log_worker } from './log_worker.mjs';
-export { execution_marker };
+export { execution_marker, project_skill_directories };
 export { adapter_capabilities as capabilities_of, lockdown_support, takes_images };
 
 export const ADAPTERS = Object.fromEntries([codex_cli, codex, claude, antigravity_cli, antigravity, api]
@@ -372,12 +375,70 @@ export async function observe_session(adapter_id, session_id, options = {}) {
   } catch { return none; }
 }
 
-/** The account quota a configured profile draws on, read without an agent turn (see `quota`); null when unsupported or unreadable. */
+const QUOTA_DEDUP_MS = 30_000;
+const QUOTA_LEASE_MS = 60_000;
+const QUOTA_JOIN_INTERVAL_MS = 150;
+const quota_readers = new WeakMap();
+
+/** Coordinate one read across the per-room runners and short-lived local/relay commands. */
+async function shared_quota_read(key, read, options, adapter) {
+  const db = new DatabaseSync(join(options.service_home, 'quota-reads.sqlite'));
+  try {
+    db.exec(`PRAGMA busy_timeout = 3000;
+      CREATE TABLE IF NOT EXISTS quota_reads (account TEXT PRIMARY KEY, nonce TEXT, until_ms INTEGER, pending INTEGER, reading TEXT)`);
+    const account = createHash('sha256').update(key).digest('hex'), nonce = randomUUID(), now = Date.now();
+    const claimed = db.prepare(`INSERT INTO quota_reads VALUES (?, ?, ?, 1, NULL)
+      ON CONFLICT(account) DO UPDATE SET nonce=excluded.nonce, until_ms=excluded.until_ms, pending=1, reading=NULL
+      WHERE quota_reads.until_ms <= ?`).run(account, nonce, now + QUOTA_LEASE_MS, now).changes;
+    if (claimed) {
+      const value = await read();
+      const cooldown = value ? QUOTA_DEDUP_MS : Math.max(QUOTA_DEDUP_MS, adapter.quota_failure_cooldown_ms || 0);
+      db.prepare('UPDATE quota_reads SET until_ms=?, pending=0, reading=? WHERE account=? AND nonce=?')
+        .run(Date.now() + cooldown, JSON.stringify(value), account, nonce);
+      return value;
+    }
+    const row = db.prepare('SELECT * FROM quota_reads WHERE account=?');
+    const active = row.get(account);
+    if (!active?.pending) {
+      options.on_skip?.();
+      return null;
+    }
+    while (Date.now() < active.until_ms) {
+      await delay(QUOTA_JOIN_INTERVAL_MS);
+      const current = row.get(account);
+      if (current?.nonce !== active.nonce) break;
+      if (!current.pending) return checked_quota(JSON.parse(current.reading));
+    }
+    return null;
+  } finally { db.close(); }
+}
+
+/** Share an active read per account. A cooldown hit never returns a previous reading as fresh. */
 export async function account_quota(profile, options = {}) {
-  const read = adapter_of(profile?.adapter)?.quota;
-  if (!read) return null;
-  try { return checked_quota(await read(profile, options)); }
-  catch { return null; }
+  const adapter = adapter_of(profile?.adapter);
+  if (!adapter?.quota) return null;
+  const reader = options.run || options.spawn_process || options.spawn || options.fetch_impl || account_quota;
+  const read = () => Promise.resolve().then(() => adapter.quota(profile, options)).then(checked_quota).catch(() => null);
+  const key = JSON.stringify([quota_account(profile), options.service_home || '', adapter.quota_identity?.(profile, options) || '']);
+  if (options.service_home && !options.fetch_impl) {
+    try { return await shared_quota_read(key, read, options, adapter); } catch { return null; }
+  }
+  if (!quota_readers.has(reader)) quota_readers.set(reader, new Map());
+  const quota_reads = quota_readers.get(reader);
+  const previous = quota_reads.get(key);
+  if (previous?.pending) return previous.pending;
+  if (previous?.until > Date.now()) {
+    options.on_skip?.();
+    return null;
+  }
+  const pending = read();
+  const entry = { pending };
+  quota_reads.set(key, entry);
+  try { return await pending; }
+  finally {
+    entry.pending = null;
+    entry.until = Date.now() + QUOTA_DEDUP_MS;
+  }
 }
 
 /** Whether a profile's account quota can be read without an agent turn, so the runner refreshes it on its own. */

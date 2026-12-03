@@ -2,6 +2,7 @@ import { createPublicKey, generateKeyPairSync, privateDecrypt, publicEncrypt } f
 import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { t } from './i18n.mjs';
 import { read_saved_api_key, save_api_key } from './discussion_api.mjs';
 
 const NO_TRIPO = Object.freeze({ TRIPO_API_KEY: null, TRIPO_REGION: null });
@@ -77,10 +78,24 @@ export function seal_admin_model_settings(home, { api_key, ...fields }) {
   return { ...fields, sealed_key: publicEncrypt({ key, oaepHash: 'sha256' }, Buffer.from(api_key)).toString('base64') };
 }
 
-/** Resolve credentials only at spawn time for the enabled room's modeling workflow card. */
-export function model_environment(config, workflow) {
-  if (!config.model_generation || workflow?.id !== 'model-generation' || workflow.card !== 'modeler'
-      || config.workflow?.scope === 'project') return NO_TRIPO;
+// Member IDs come from the room backend and survive display-name edits.
+export function model_specialist_patch(input, roster = []) {
+  if (input.model_generation === false || input.model_specialist === '') return { model_specialist: '', model_specialist_id: null };
+  if (input.model_specialist === undefined) return {};
+  const member = roster.find(item => item.name === input.model_specialist && item.status === 'active');
+  if (!member || !Number.isSafeInteger(member.id)) throw new Error(t('请选择本房间在场的成员'));
+  return { model_specialist: member.name, model_specialist_id: member.id };
+}
+
+/** Match the room owner's choice against the live member, including its immutable ID. */
+export function is_model_specialist(config, member) {
+  return Boolean(config.model_generation && member && config.model_specialist_id &&
+    member.id === config.model_specialist_id && member.name === config.model_specialist);
+}
+
+/** Resolve credentials only when spawning the selected member's room task. */
+export function model_environment(config, member) {
+  if (!is_model_specialist(config, member)) return NO_TRIPO;
   return read_settings(config.api_home, ({ ref, region }) => ref
     ? { TRIPO_API_KEY: read_saved_api_key(directory(config.api_home), ENDPOINT, ref), TRIPO_REGION: region }
     : NO_TRIPO);

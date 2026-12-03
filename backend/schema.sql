@@ -144,6 +144,11 @@ CREATE TABLE IF NOT EXISTS message_summaries (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id),
     text TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS message_host_experience (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    experience_id TEXT NOT NULL, text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS host_experience_usage ON message_host_experience(experience_id);
 CREATE TABLE IF NOT EXISTS message_dispatch_reasons (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     reason TEXT NOT NULL

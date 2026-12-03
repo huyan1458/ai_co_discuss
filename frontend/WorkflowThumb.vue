@@ -7,8 +7,11 @@
  * It is a schematic of the canvas, not a copy (#16090): columns keep their order but sit closer, every node gets one
  * small box centred where the canvas centres it, rows spread out when the flow is long and flat, and an arrow back to
  * an earlier column runs as a loop below the nodes it spans, as on the canvas, instead of cutting across the picture.
+ * A flow stored without positions (every node at the origin, as an AI drafts it) is laid out in columns by its arrows
+ * first, as the canvas does when it opens one.
  */
 import { computed } from "vue";
+import { edge_key, flow_shape } from "../runner/workflow_flow.mjs";
 
 const props = defineProps({ flow: { type: Object, default: null } });
 
@@ -21,6 +24,8 @@ const COLUMN_TOLERANCE = 60;
 const COLUMN_PITCH = 200, BOX_WIDTH = 140, BOX_HEIGHT = 64, BOX_RADIUS = 16, START_RADIUS = 22, LOOP_DROP = 36, PADDING = 36;
 // The thumbnail's shape (WorkflowOverview.vue: 16:8 less its padding); a flat flow's rows spread up to this much.
 const FRAME_ASPECT = 2.2, MAX_SPREAD = 1.4;
+// Canvas units between laid-out columns and between rows of one column, for a flow stored without positions.
+const LAYOUT_COLUMN = 1000, LAYOUT_ROW = 130;
 
 function canvas_height(node) {
   if (node.type === "branch") return BRANCH_HEADER_HEIGHT + Math.max(1, node.branches?.length || 2) * BRANCH_ROW_HEIGHT + BRANCH_PAD_BOTTOM;
@@ -40,9 +45,31 @@ function column_index(nodes) {
   return index;
 }
 
+/**
+ * Positions for a flow stored without any: a column per layer of its arrows (nodes the start does not reach go last),
+ * each column's middles centred on one line, and columns a forward arrow skips lifted so that arrow runs below them.
+ */
+function laid_out(flow) {
+  const { layers, loops } = flow_shape(flow);
+  const layer_of = (id) => layers.has(id) ? layers.get(id) : Math.max(0, ...layers.values()) + 1;
+  const skipped = new Set();
+  for (const edge of flow.edges || []) {
+    if (loops.has(edge_key(edge))) continue;
+    for (let column = layer_of(edge.source) + 1; column < layer_of(edge.target); column++) skipped.add(column);
+  }
+  const columns = new Map();
+  for (const node of flow.nodes) columns.set(layer_of(node.id), [...(columns.get(layer_of(node.id)) || []), node]);
+  return flow.nodes.map((node) => {
+    const column = layer_of(node.id), members = columns.get(column);
+    const middle = (members.indexOf(node) - (members.length - 1) / 2) * LAYOUT_ROW - (skipped.has(column) ? LAYOUT_ROW : 0);
+    return { ...node, x: column * LAYOUT_COLUMN, y: middle - canvas_height(node) / 2 };
+  });
+}
+
 const picture = computed(() => {
-  const stored = props.flow?.nodes || [];
-  if (stored.length < 2) return null;
+  const saved = props.flow?.nodes || [];
+  if (saved.length < 2) return null;
+  const stored = saved.every((node) => !node.x && !node.y) ? laid_out(props.flow) : saved;
   const columns = column_index(stored);
   const middles = stored.map((node) => (node.y || 0) + canvas_height(node) / 2);
   const top = Math.min(...middles), bottom = Math.max(...middles);

@@ -7,11 +7,11 @@
  * windows, the labels once at the end: `Claude 65% / 33%　5h / 7d` (#15913, #15954, #18041). Without `pill` the table stands alone (the
  * room page, read-only). `account` narrows everything to one account (the private chat).
  */
-import { computed, inject, nextTick, ref, shallowRef } from "vue";
+import { computed, inject, nextTick, ref, shallowRef, watch } from "vue";
 import { format_plan_label } from "../runner/adapters/profiles.mjs";
 import { use_detail_popover } from "./detail-popover.js";
 import { t } from "./i18n.js";
-import { cell_detail, cell_text, ordered_lines, pinned_lines, quota_lines, remaining_fraction, reset_time, time_zone, used_level } from "./quota.js";
+import { cell_detail, cell_text, ordered_lines, pinned_lines, quota_lines, quota_read_at, remaining_fraction, reset_time, time_zone, used_level } from "./quota.js";
 
 // `ring` (phones, #16430, #16432): a button in the message box's tool row, two coloured rings (outer 7d, inner 5h) for
 // each pinned line in the owner's order, as the desktop line shows them (#17091; a balance has no ring), and a dot when
@@ -25,13 +25,19 @@ const quota_content = computed(() => {
   return { ...content, collisionPadding: { ...content.collisionPadding, left: 0, right: 0 } };
 });
 const { view, bridge } = inject("discussion");
-const lines = computed(() => quota_lines(view.value).filter((line) => !props.account || line.account === props.account));
+const opened_at = ref(0);
+const lines = computed(() => {
+  const now = Math.max(opened_at.value, Date.now() / 1000);
+  return quota_lines(view.value, now).filter((line) => !props.account || line.account === props.account);
+});
 const ordered = computed(() => props.account ? lines.value : ordered_lines(view.value, lines.value));
 const pinned = computed(() => props.account ? lines.value : pinned_lines(view.value, lines.value));
 // The order is the manager's, kept by the site; elsewhere (a share, a guest) the table is read-only.
 const can_order = computed(() => !props.account && Boolean(view.value?.access?.can_manage) && typeof bridge.save_quota_pins === "function");
 const can_set_plan = computed(() => view.value?.can_set_quota_plan && typeof bridge.save_quota_plan === "function");
 const plan_column = computed(() => can_set_plan.value && ordered.value.some(line => line.plan_options.length));
+const child_column = computed(() => lines.value.some(line => line.child_windows.length));
+const detail_column = computed(() => plan_column.value || child_column.value);
 const short_group = (group) => group.split(/\s+/)[0];
 // A model group goes by its family alone (`Gemini`, #15961).
 const line_name = (line) => line.group ? short_group(line.group) : line.name;
@@ -54,10 +60,31 @@ const ringed = computed(() => pinned.value.filter((line) => !line.balance));
 const others_low = computed(() => ordered.value.filter((line) => !ringed.value.includes(line)).reduce((worst, line) => (worst === "error" || line.level === "error") ? "error" : worst || line.level, ""));
 const ring_label = computed(() => ringed.value.length ? t("账号额度：{value1}", { value1: ringed.value.map(line_text).join("，") }) : t("账号额度"));
 const level_of = (window) => used_level(window?.used);
-const reading_title = (window) => window?.resets_at
+const reading_detail = (window) => window?.resets_at && !window.reset
   ? t("{reading}，{time} 重置", { reading: cell_detail(window), time: reset_time(window.resets_at) })
   : cell_detail(window);
-const reset_short = (window) => (window?.resets_at ? reset_time(window.resets_at) : "");
+const reading_title = (window, line) => [reading_detail(window), quota_read_at(window?.read_at || line.updated_at)].filter(Boolean).join("\n");
+const reset_short = (window) => window?.reset ? t("已重置") : window?.resets_at ? reset_time(window.resets_at) : "";
+function child_title(window, line) {
+  return [
+    t("{model} 本周已用 {percent}%", { model: window.group, percent: Math.round(window.used * 100) }),
+    window.reset ? t("已重置") : window.resets_at ? t("{time} 重置", { time: reset_time(window.resets_at) }) : "",
+    quota_read_at(window.read_at || line.updated_at),
+  ].filter(Boolean).join("\n");
+}
+const refreshing = ref(false);
+const can_refresh = computed(() => Boolean(view.value?.access?.can_manage && bridge.refresh_account_quotas && !props.account.startsWith("api:")));
+async function refresh() {
+  if (!can_refresh.value || refreshing.value) return;
+  refreshing.value = true;
+  try { await bridge.refresh_account_quotas(props.account); }
+  finally { refreshing.value = false; }
+}
+watch(quota_open, opened => {
+  if (!opened) return;
+  opened_at.value = Date.now() / 1000;
+  void refresh();
+});
 
 // The divider moves like a row. Only accounts above it are saved.
 const DIVIDER = { key: "display-divider" };
@@ -122,7 +149,7 @@ function move_by_key(line, step, event) {
 </script>
 
 <template>
-  <UPopover v-if="(pill || ring) && lines.length" v-model:open="quota_open" :content="quota_content">
+  <UPopover v-if="(pill || ring) && (lines.length || can_refresh)" v-model:open="quota_open" :content="quota_content">
     <button v-if="ring" type="button" class="account-quota-ring" :aria-label="ring_label" :title="ring_label" @pointerdown="remember_trigger" @focus="remember_trigger" @click="remember_trigger">
       <UIcon v-if="!ringed.length" name="i-lucide-gauge" aria-hidden="true" />
       <svg v-for="line in ringed" :key="line.key" viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
@@ -145,14 +172,18 @@ function move_by_key(line, step, event) {
       <span v-if="pinned.some((line) => !line.balance)" class="account-quota-legend">5h / 7d</span>
     </button>
     <template #content>
-      <div class="account-quota-panel" :class="{ 'has-plan-column': plan_column }">
-        <small v-if="time_zone()" class="account-quota-zone" :title="t('重置时间按显示时区')">{{ time_zone() }}</small>
-        <table class="account-quota-table" :aria-label="t('账号额度')">
-          <thead><tr><th v-if="can_order" /><th>{{ t("账号") }}</th><th>5h</th><th>7d</th><th v-if="plan_column" /></tr></thead>
+      <div class="account-quota-panel">
+        <div class="account-quota-toolbar">
+          <small class="account-quota-zone" :title="t('重置时间按显示时区')">{{ time_zone() }}</small>
+          <button v-if="can_refresh" type="button" :disabled="refreshing" @click="refresh"
+            :title="t('刷新额度')" :aria-label="t('刷新额度')"><UIcon name="i-lucide-refresh-cw" aria-hidden="true" /></button>
+        </div>
+        <table class="account-quota-table" :class="{ 'has-child-column': child_column }" :aria-label="t('账号额度')">
+          <thead><tr><th v-if="can_order" class="account-quota-handle" /><th>{{ t("账号") }}</th><th>5h</th><th>7d</th><th v-if="detail_column" class="account-quota-plan-cell" /></tr></thead>
           <tbody @pointermove="move_drag" @pointerup="finish_drag" @pointercancel="finish_drag" @lostpointercapture="finish_drag">
             <template v-for="(line, index) in shown" :key="line.key">
               <tr v-if="line === DIVIDER" class="account-quota-divider" :data-quota-line="line.key" :class="{ 'is-dragging': dragging === line.key }">
-                <td :colspan="3 + Number(can_order) + Number(plan_column)">
+                <td :colspan="3 + Number(can_order) + Number(detail_column)">
                   <button v-if="can_order" type="button" :aria-label="t('显示线：以上显示在输入框下方；拖动或用上下方向键调整')" :title="t('显示线：以上显示在输入框下方；拖动或用上下方向键调整')"
                     @pointerdown.prevent="start_drag(line, $event)" @keydown.up.prevent="move_by_key(line, -1, $event)" @keydown.down.prevent="move_by_key(line, 1, $event)"><UIcon name="i-lucide-eye" aria-hidden="true" /></button>
                   <span v-else :title="t('以上显示在输入框下方')" :aria-label="t('以上显示在输入框下方')"><UIcon name="i-lucide-eye" aria-hidden="true" /></span>
@@ -168,16 +199,21 @@ function move_by_key(line, step, event) {
                     <span>{{ line_name(line) }}</span>
                     <small v-if="line.plan" class="account-quota-plan" :title="plan_name(line)">{{ plan_name(line) }}</small>
                   </th>
-                  <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
+                  <td v-if="line.balance" colspan="2" class="account-quota-balance" :class="{ 'is-stale': line.stale }" :title="quota_read_at(line.updated_at)">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
                   <template v-else>
-                    <td v-for="window in [line.five, line.seven]" :key="window === line.five ? 'five' : 'seven'" :title="reading_title(window)" :aria-label="reading_title(window)">
+                    <td v-for="(window, slot) in [line.five, line.seven]" :key="slot" :class="{ 'is-stale': window?.stale }" :title="reading_title(window, line)" :aria-label="reading_title(window, line)">
                       <strong :class="level_of(window) && `is-${level_of(window)}`">{{ cell_text(window) }}</strong>
                       <small v-if="reset_short(window)">{{ reset_short(window) }}</small>
                       <span v-if="Number.isFinite(window?.used)" class="account-quota-bar" aria-hidden="true"><i :class="{ 'is-warn': level_of(window) === 'warn' }" :style="{ width: `${remaining_fraction(window.used) * 100}%` }" /></span>
                     </td>
                   </template>
-                  <td v-if="plan_column" class="account-quota-plan-cell">
-                    <UDropdownMenu v-if="line.plan_options.length" :items="plan_menu(line)" :modal="false" :content="{ side: 'top', align: 'end' }">
+                  <td v-if="detail_column" class="account-quota-plan-cell">
+                    <div v-for="(window, slot) in line.child_windows" :key="slot" class="account-quota-child" :class="{ 'is-stale': window.stale }" :title="child_title(window, line)" :aria-label="child_title(window, line)">
+                      <strong :class="level_of(window) && `is-${level_of(window)}`">{{ cell_text(window) }}</strong>
+                      <small>{{ window.group }}</small>
+                      <span class="account-quota-bar" aria-hidden="true"><i :class="{ 'is-warn': level_of(window) === 'warn' }" :style="{ width: `${remaining_fraction(window.used) * 100}%` }" /></span>
+                    </div>
+                    <UDropdownMenu v-if="can_set_plan && line.plan_options.length" :items="plan_menu(line)" :modal="false" :content="{ side: 'top', align: 'end' }">
                       <button type="button" :aria-label="t('设置 {account} 的订阅套餐', { account: line_name(line) })" :title="t('设置 {account} 的订阅套餐', { account: line_name(line) })"><UIcon name="i-lucide-settings-2" aria-hidden="true" /></button>
                     </UDropdownMenu>
                   </td>
@@ -188,23 +224,30 @@ function move_by_key(line, step, event) {
       </div>
     </template>
   </UPopover>
-  <table v-else-if="!pill && lines.length" class="account-quota-table is-standalone" :aria-label="t('账号额度')">
+  <table v-else-if="!pill && lines.length" class="account-quota-table is-standalone" :class="{ 'has-child-column': child_column }" :aria-label="t('账号额度')">
     <caption class="account-quota-caption" :title="t('重置时间按显示时区')">{{ time_zone() }}</caption>
-    <thead><tr><th>{{ t("账号") }}</th><th>5h</th><th>7d</th></tr></thead>
+    <thead><tr><th>{{ t("账号") }}</th><th>5h</th><th>7d</th><th v-if="child_column" class="account-quota-plan-cell" /></tr></thead>
     <tbody>
       <tr v-for="line in lines" :key="line.key">
         <th scope="row">
           <span>{{ line_name(line) }}</span>
           <small v-if="line.plan" class="account-quota-plan" :title="plan_name(line)">{{ plan_name(line) }}</small>
         </th>
-        <td v-if="line.balance" colspan="2" class="account-quota-balance">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
+        <td v-if="line.balance" colspan="2" class="account-quota-balance" :class="{ 'is-stale': line.stale }" :title="quota_read_at(line.updated_at)">{{ t("余额 {amount} {currency}", { amount: line.balance.amount, currency: line.balance.currency }) }}</td>
         <template v-else>
-          <td v-for="window in [line.five, line.seven]" :key="window === line.five ? 'five' : 'seven'" :title="reading_title(window)" :aria-label="reading_title(window)">
+          <td v-for="(window, slot) in [line.five, line.seven]" :key="slot" :class="{ 'is-stale': window?.stale }" :title="reading_title(window, line)" :aria-label="reading_title(window, line)">
             <strong :class="level_of(window) && `is-${level_of(window)}`">{{ cell_text(window) }}</strong>
             <small v-if="reset_short(window)">{{ reset_short(window) }}</small>
             <span v-if="Number.isFinite(window?.used)" class="account-quota-bar" aria-hidden="true"><i :class="{ 'is-warn': level_of(window) === 'warn' }" :style="{ width: `${remaining_fraction(window.used) * 100}%` }" /></span>
           </td>
         </template>
+        <td v-if="child_column" class="account-quota-plan-cell">
+          <div v-for="(window, slot) in line.child_windows" :key="slot" class="account-quota-child" :class="{ 'is-stale': window.stale }" :title="child_title(window, line)" :aria-label="child_title(window, line)">
+            <strong :class="level_of(window) && `is-${level_of(window)}`">{{ cell_text(window) }}</strong>
+            <small>{{ window.group }}</small>
+            <span class="account-quota-bar" aria-hidden="true"><i :class="{ 'is-warn': level_of(window) === 'warn' }" :style="{ width: `${remaining_fraction(window.used) * 100}%` }" /></span>
+          </div>
+        </td>
       </tr>
     </tbody>
   </table>
@@ -238,8 +281,7 @@ function move_by_key(line, step, event) {
 .account-quota-ring-track.is-error { stroke: var(--quota-error); }
 .account-quota-ring > .context-meter-dot { position: absolute; top: 6px; right: 5px; }
 /* The panel: one compact table, one line per account (#16200, #18052, #18366). */
-.account-quota-panel { position: relative; width: min(308px, var(--reka-popover-content-available-width, calc(100vw - 24px))); max-height: calc(var(--reka-popover-content-available-height, 70vh) - 2px); padding: 7px 10px; overflow-y: auto; overscroll-behavior: contain; font-size: 12px; line-height: 16px; color: var(--ui-text-muted); }
-.account-quota-panel.has-plan-column { width: min(356px, var(--reka-popover-content-available-width, calc(100vw - 24px))); }
+.account-quota-panel { position: relative; width: min(max(308px, var(--reka-popover-trigger-width, 308px)), var(--reka-popover-content-available-width, calc(100vw - 24px))); min-width: min-content; max-width: var(--reka-popover-content-available-width, calc(100vw - 24px)); max-height: calc(var(--reka-popover-content-available-height, 70vh) - 2px); padding: 7px 10px; overflow-y: auto; overscroll-behavior: contain; font-size: 12px; line-height: 16px; color: var(--ui-text-muted); }
 .account-quota-zone { position: absolute; top: 7px; right: 10px; color: var(--ui-text-dimmed); font-size: 10.5px; line-height: 16px; }
 .account-quota-caption { caption-side: bottom; padding-top: 4px; color: var(--ui-text-dimmed); font-size: 11px; text-align: left; }
 .account-quota-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -277,15 +319,24 @@ function move_by_key(line, step, event) {
 .account-quota-table td:last-child > .account-quota-bar { right: 0; }
 .account-quota-bar i { display: block; height: 100%; background: var(--ui-text-dimmed); }
 .account-quota-bar i.is-warn { background: var(--quota-warn); }
+.account-quota-table.has-child-column .account-quota-plan-cell { width: 1%; white-space: nowrap; }
+/* A model's own weekly limit (Claude's Fable) reads as one short line, `84% Fable`, as `79% 周三06:00` does; its reset is in the hint (#23016). */
+/* Laid out as the other cells are: the cell's own padding, and the bar along the cell's foot (#23023). */
+.account-quota-table .account-quota-plan-cell:has(.account-quota-child) { padding-block: 3px 5px; }
+.account-quota-child { display: block; }
+.account-quota-child .account-quota-bar { right: 0; }
 .account-quota-table .account-quota-handle { width: 1%; padding-right: 3px; }
 .account-quota-handle button { display: inline-grid; place-items: center; width: 16px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--ui-text-dimmed); cursor: grab; touch-action: none; }
 .account-quota-handle button:hover, .account-quota-handle button:focus-visible { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); }
 .account-quota-handle .iconify { width: 12px; height: 12px; }
 @media (max-width: 700px) {
-  .account-quota-panel, .account-quota-panel.has-plan-column { width: var(--reka-popover-content-available-width, 100vw); }
+  .account-quota-panel { width: var(--reka-popover-content-available-width, 100vw); }
 }
 @media (pointer: coarse) {
   .account-quota-handle button, .account-quota-plan-cell button { width: 32px; height: 32px; }
   .account-quota-divider button { min-height: 32px; }
 }
+.account-quota-toolbar { display: flex; justify-content: space-between; align-items: center; }
+.account-quota-toolbar button { display: inline-grid; place-items: center; width: 32px; height: 32px; }
+.account-quota-toolbar button:disabled, .account-quota-table td.is-stale, .account-quota-child.is-stale { opacity: .65; }
 </style>

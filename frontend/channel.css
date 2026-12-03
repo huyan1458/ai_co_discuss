@@ -1,4 +1,5 @@
 /* Discord-inspired channel hierarchy, scoped independently of the other themes. */
+:root { --channel-message-map-width: 84px; }
 :root[data-theme^="channel"] {
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   --ui-primary: #8c96ff;
@@ -353,6 +354,25 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-execution-denials code { margin-right: 4px; }
 .channel-answer-summary > small { color: #939ba8; font-size: 12px; font-weight: 400; line-height: 20px; }
 .channel-answer-summary > small > span { display: block; color: #939ba8; font-weight: 400; }
+/* 派活依据: the rule on one line, whole on hover; 这条不对 stays at the end (#23389). */
+.channel-dispatch-basis > .channel-message-text { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.channel-dispatch-basis-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+@media (hover: hover) { .channel-dispatch-basis-text:hover { text-decoration: underline; text-underline-offset: 2px; } }
+/* A host's intent under its answer: one line, the same height whatever its state, so a click never moves the card (#23584). */
+.channel-intent-line > .channel-message-text { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 28px; }
+.channel-intent-text { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* MOSS's daily review: one row per suggestion it pushed, the whole row opens it; a status change swaps words in place. */
+.channel-review-outputs > ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.channel-review-row { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 28px; padding: 2px 6px; border-radius: 6px; text-align: left; }
+@media (hover: hover) { .channel-review-row:hover { background: color-mix(in srgb, currentColor 7%, transparent); } }
+.channel-review-kind { flex-shrink: 0; }
+.channel-review-kind.is-rule { color: var(--channel-accent); }
+.channel-review-kind.is-workflow { color: var(--ui-success); }
+.channel-review-status { flex-shrink: 0; margin-left: auto; padding: 0 8px; border-radius: 999px; background: color-mix(in srgb, currentColor 10%, transparent); color: var(--ui-text-muted); font-size: 12px; line-height: 18px; }
+.channel-review-status.is-accepted, .channel-review-status.is-edited { color: var(--ui-success); }
+.channel-review-status.is-refining { color: var(--channel-accent); }
+.channel-review-arrow { flex-shrink: 0; color: var(--ui-text-muted); }
+.channel-intent-done { color: var(--ui-success); }
 .channel-answer-summary > .channel-message-text { margin: 0; color: #c3c9d3; font-size: calc(14px * var(--card-text-scale, 1)); line-height: var(--channel-process-line); }
 .channel-answer-toggle { justify-content: flex-start; gap: 4px; width: fit-content; min-height: 28px; margin-top: 6px; padding: 3px 0 !important; border-radius: 3px; color: #a9b5dd; font-size: 13px !important; font-weight: 400; text-decoration: none !important; }
 .channel-answer-toggle:hover { color: #d9e0fb; }
@@ -380,57 +400,57 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-inline-html > iframe.is-waiting { visibility: hidden; }
 .channel-inline-html > .channel-inline-html-loading { position: absolute; inset: 0; }
 .channel-visual-slot, .channel-message-visual { display: block; min-width: 0; }
-.channel-message-visual { margin: 6px 0 10px; margin-block: round(nearest, .4em, 1px) round(nearest, .65em, 1px); }
-.channel-visual-content { position: relative; }
-/* The tools float in the visual's top corner, apart from the answer text: a pointer sees them on hover, touch gets one
-   menu button. Neither takes space, so showing them never moves the text. */
-.channel-visual-tools { position: absolute; top: 6px; right: 6px; z-index: 2; display: flex; align-items: center; gap: 1px; padding: 2px;
-  border: 1px solid color-mix(in srgb, var(--ui-border) 85%, transparent); border-radius: 8px;
-  background: color-mix(in srgb, var(--ui-bg-elevated) 88%, transparent); backdrop-filter: blur(12px); box-shadow: 0 2px 8px rgb(0 0 0 / .12);
-  opacity: 0; pointer-events: none; transform: translateY(-2px); transition: opacity .12s, transform .12s; }
+.channel-message-visual { position: relative; display: flex; flex-direction: column;
+  margin: 6px 0 10px; margin-block: round(nearest, .4em, 1px) round(nearest, .65em, 1px);
+  border: 1px solid color-mix(in srgb, var(--ui-border) 55%, transparent); border-radius: var(--ui-radius); }
+.channel-visual-content { min-width: 0; }
+.channel-visual-content > .channel-inline-html { margin-top: 0; padding-top: 6px; border: 0; }
+.channel-answer .markdown-body .channel-visual-content > pre, .channel-visual-content > pre { margin: 3px 0 0; border-radius: 0 0 var(--ui-radius) var(--ui-radius); }
+.channel-visual-tools { display: flex; align-items: center; order: -1; gap: 1px; padding: 3px 4px 0 12px; }
 .channel-visual-tools button { width: 26px; height: 26px; padding: 0; justify-content: center; border-radius: 6px; color: var(--ui-text-dimmed); }
 .channel-visual-tools button > [class*="icon"] { width: 14px; height: 14px; }
 .channel-visual-tools button:hover { color: var(--ui-text-highlighted); }
 .channel-visual-tools-divider { width: 1px; height: 14px; margin: 0 3px; background: var(--ui-border); }
-.channel-message-visual:hover .channel-visual-tools,
-.channel-message-visual:has(.channel-inline-html.is-hovered) .channel-visual-tools,
-.channel-visual-content:focus-within .channel-visual-tools,
-.channel-visual-tools:has([data-state="open"]) { opacity: 1; pointer-events: auto; transform: none; }
-.channel-visual-more, .channel-visual-tools-label { display: none !important; }
-.channel-visual-collapsed { display: flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; padding: 3px 4px 3px 10px;
-  border: 1px solid color-mix(in srgb, var(--ui-border) 70%, transparent); border-radius: 8px; color: var(--ui-text-muted); font-size: 12px; }
+.channel-visual-more { display: none !important; }
+.channel-visual-tools-label { display: flex; align-items: center; gap: 6px; min-width: 0; margin-inline-end: auto;
+  color: var(--ui-text-dimmed); font-size: 12px; }
+.channel-visual-tools-label > [class*="icon"] { flex: none; width: 14px; height: 14px; }
+.channel-visual-collapsed { display: flex; align-items: center; gap: 1px; padding: 3px 4px 3px 12px;
+  color: var(--ui-text-dimmed); font-size: 12px; }
 .channel-visual-collapsed-icon { flex: none; width: 14px; height: 14px; }
-.channel-visual-name { min-width: 0; overflow-wrap: anywhere; margin-inline-end: 2px; }
-/* Touch has no hover, so the tools always show, as the frame's own first row: the name on the left, the menu and collapse
-   in the top right corner. The row is in the flow, so it never covers what the visual draws, and the collapsed bar has
-   the same shape, so the toggle stays where the finger is. */
+.channel-visual-name { flex: 1; min-width: 0; overflow-wrap: anywhere; margin-inline: 6px 2px; }
+/* Touch gets bigger targets and one menu button in place of the row of icons. */
 @media (max-width: 700px), (hover: none), (pointer: coarse) {
-  .channel-visual-content { display: flex; flex-direction: column; margin-top: 8px;
-    border: 1px solid color-mix(in srgb, var(--ui-border) 55%, transparent); border-radius: var(--ui-radius); }
-  .channel-visual-content > .channel-inline-html { margin-top: 0; padding-top: 6px; border: 0; }
-  .channel-answer .markdown-body .channel-visual-content > pre, .channel-visual-content > pre { margin: 3px 0 0; border-radius: 0 0 var(--ui-radius) var(--ui-radius); }
-  .channel-visual-tools { position: static; order: -1; gap: 2px; padding: 3px 4px 0 12px; border: 0; border-radius: 0; background: none;
-    backdrop-filter: none; box-shadow: none; opacity: 1; pointer-events: auto; transform: none; transition: none; }
+  .channel-message-visual.is-collapsed > .channel-visual-tools { display: none; }
+  .channel-visual-tools { gap: 2px; }
   .channel-visual-tools button, .channel-visual-collapsed button { min-width: 32px; height: 30px; }
   .channel-visual-tools button { width: 32px; }
   .channel-visual-tools button > [class*="icon"] { width: 15px; height: 15px; }
   .channel-visual-tools-divider { display: none; }
   .channel-visual-tool { display: none !important; }
   .channel-visual-more { display: inline-flex !important; }
-  .channel-visual-tools-label { display: flex !important; align-items: center; gap: 6px; min-width: 0; margin-inline-end: auto;
-    color: var(--ui-text-dimmed); font-size: 12px; }
-  .channel-visual-tools-label > [class*="icon"] { flex: none; width: 14px; height: 14px; }
-  .channel-visual-collapsed { width: auto; margin-top: 8px; padding: 3px 4px 3px 12px; gap: 2px;
-    border-color: color-mix(in srgb, var(--ui-border) 55%, transparent); border-radius: var(--ui-radius); color: var(--ui-text-dimmed); }
-  .channel-visual-collapsed > .channel-visual-name { flex: 1; margin-inline-start: 4px; }
+  .channel-visual-collapsed { gap: 2px; }
 }
 .channel-visual-slot:not(:has(.channel-message-visual)) { color: var(--ui-text-muted); }
 /* A folded answer keeps a visual or table the fold cuts through whole and shows its top, fading out (user 2026-11-27,
    #14282/#14284/#14894). A cut visual is only a preview: no tools, no input. A cut table still scrolls sideways. */
-.channel-answer .is-preview-clipped { max-height: var(--preview-clip-height, 160px); overflow-y: hidden;
+.answer-folded .answer-full-only, .answer-expanded .answer-folded-only { display: none !important; }
+.answer-folded > .markdown-body { position: relative; }
+/* Give omitted visuals their real width at the fold. The frame's viewport observer can
+   start it near the expand button without adding height or exposing interactive controls. */
+.answer-folded > .markdown-body > .channel-visual-slot.answer-full-only {
+  display: block !important;
+  position: absolute;
+  inset: auto 0 -24px;
+  height: 64px;
+  overflow: clip;
+  visibility: hidden;
+  pointer-events: none;
+}
+.answer-folded .is-preview-clipped { max-height: var(--preview-clip-height, 160px); overflow-y: hidden;
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 48px), transparent); mask-image: linear-gradient(to bottom, #000 calc(100% - 48px), transparent); }
-.channel-visual-slot.is-preview-clipped { overflow: hidden; pointer-events: none; }
-.channel-visual-slot.is-preview-clipped .channel-visual-tools { display: none; }
+.answer-folded .channel-visual-slot.is-preview-clipped { overflow: hidden; pointer-events: none; }
+.answer-folded .channel-visual-slot.is-preview-clipped .channel-visual-tools { display: none; }
 .channel-visual-slot:has(.channel-message-visual) > .channel-visual-caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .channel-answer .markdown-body pre { border: 0; border-radius: 6px; padding: 12px 14px; background: #27292e; }
 .channel-answer .markdown-body .markdown-copy { background: #27292e; }
@@ -623,7 +643,7 @@ html[data-theme^="channel"] .pb-end:hover { border-color: color-mix(in srgb, #f0
 /* An open drawer turns off pointer events on the page; the floating file button shown above it keeps working. The class is
    set by ChannelWorkspace: never `body:has(...)` (or `:has` on any other large ancestor) with a descendant subject, which
    makes every DOM change restyle the whole page. */
-body.progress-drawer-open .file-float { pointer-events: auto; }
+body.progress-drawer-open .file-float { z-index: 45; pointer-events: auto; }
 @media (max-width: 700px) {
   /* Phones: leave a clear strip of the page to tap closed while keeping names and models legible (#18570). */
   .progress-drawer { max-width: min(336px, calc(100vw - 56px)); }
@@ -697,7 +717,7 @@ html[data-theme^="channel"] .moss-join-modal { top: min(12dvh, 96px) !important;
 .channel-person-label small { display: block; color: #828c9b; font-size: 10px; line-height: 16px; }
 
 /* Center the transcript and composer in one shared, user-selected reading column. */
-.channel-conversation, .room-welcome { position: relative; min-height: 0; flex: 1; display: grid; grid-template-columns: 84px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
+.channel-conversation, .room-welcome { position: relative; min-height: 0; flex: 1; display: grid; grid-template-columns: var(--channel-message-map-width) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; }
 .channel-filter-summary { grid-column: 1 / -1; grid-row: 1; display: flex; align-items: center; justify-content: space-between; padding: 7px 24px; background: #5865f214; border-bottom: 1px solid #5865f224; font-size: 12px; color: #bfc7f4; }
 /* Inset like the card above it, with the link padding dropped, so the label ends on the card's right edge. */
 .channel-locate { display: flex; justify-content: flex-end; margin: 10px 0 -4px; }
@@ -807,7 +827,7 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 :is(.channel-message, .channel-message-jump, .channel-working-strip)[data-author="deepseek"] { --speaker-accent: #98bcff; }
 :is(.channel-message, .channel-message-jump, .channel-working-strip)[data-author="qwen"] { --speaker-accent: #c9b5eb; }
 .channel-message.channel-interjection { margin-left: clamp(24px, 4vw, 48px) !important; margin-top: -10px !important; }
-.channel-message { position: relative; width: auto !important; margin: 0 16px 20px !important; padding: 20px 22px !important; border: 1px solid #ffffff0d; border-radius: 10px; background: #313338; box-shadow: none; transition: border-color .12s; }
+.channel-message { --message-padding-inline: 22px; position: relative; width: auto !important; margin: 0 16px 20px !important; padding: 20px var(--message-padding-inline) !important; border: 1px solid #ffffff0d; border-radius: 10px; background: #313338; box-shadow: none; transition: border-color .12s; }
 .channel-message:hover { border-color: #ffffff1d; }
 .channel-message-header { display: contents; }
 .channel-message-container { display: flex !important; align-items: flex-start !important; gap: 14px !important; padding: 0 !important; }
@@ -907,6 +927,30 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
   .channel-message-actions button { width: var(--message-action-button); height: var(--message-action-button); }
   /* The column hangs beside the card, outside its text: on a short card it runs past the bottom edge instead of padding the card with blank lines. */
 }
+@media (min-width: 701px) and (hover: hover) and (pointer: fine) {
+  .channel-message-visual { --visual-action-gap: calc(var(--message-padding-inline) + var(--message-action-gap) + 2px); }
+  .channel-visual-tools { position: absolute; z-index: 1; top: 0;
+    left: calc(100% + var(--visual-action-gap)); width: var(--message-action-width);
+    flex-direction: column; gap: 2px; padding: 3px; border-radius: 7px; opacity: 0; pointer-events: none; }
+  /* The hit area bridges the frame and its rail without covering iframe content. */
+  .channel-message-visual::after { content: ""; position: absolute; inset: 0 auto 0 100%; width: var(--visual-action-gap); }
+  .channel-message-visual:is(:hover, :has(.channel-inline-html.is-hovered, .channel-visual-tools button:focus-visible)) > .channel-visual-tools {
+    opacity: 1; pointer-events: auto;
+  }
+  /* One rail owner at a time, even when the message toolbar sticks beside this visual. */
+  .channel-message:has(.channel-message-visual:hover, .channel-inline-html.is-hovered, .channel-visual-tools button:focus-visible):not(:has(.channel-message-toolbar :focus-visible, .channel-message-toolbar [data-state="open"])) .channel-message-toolbar {
+    visibility: hidden; pointer-events: none;
+  }
+  .channel-message:has(.channel-message-toolbar :focus-visible, .channel-message-toolbar [data-state="open"]) .channel-visual-tools {
+    opacity: 0; pointer-events: none;
+  }
+  .channel-message:has(.channel-message-visual:hover, .channel-inline-html.is-hovered)::after { pointer-events: none; }
+  .channel-visual-tools :is(.channel-visual-tools-label, .channel-visual-tools-divider),
+  .channel-visual-collapsed-action,
+  .channel-message-visual.is-collapsed .channel-visual-tool:not(:nth-child(2)) { display: none; }
+  .channel-visual-tools button { width: var(--message-action-button); height: var(--message-action-button); }
+  .channel-visual-tools .channel-inline-html-toggle { order: -1; }
+}
 @media (min-width: 701px) and (max-width: 1199px) {
   .channel-conversation, .room-welcome { --message-action-width: 52px; --message-action-button: 44px; }
 }
@@ -964,6 +1008,10 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 .channel-latest-dock { grid-column: 2; grid-row: 2; align-self: end; justify-self: center; z-index: 3; display: flex; align-items: center; gap: 8px; padding-bottom: 12px; pointer-events: none; }
 /* "Listen from here": a pill matching the back-to-latest button; beside it on touch, under the selection with a pointer. */
 .channel-listen-pill { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 14px 0 11px; border: 1px solid #ffffff24; border-radius: 999px; background: #292b30; color: #e8eaee; font-size: 13px; font-weight: 500; white-space: nowrap; box-shadow: 0 2px 8px #0004; pointer-events: auto; }
+.channel-room-return.channel-listen-pill { gap: 0; padding: 0; }
+.channel-room-return button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 100%; padding: 0 10px; border-radius: inherit; }
+.channel-room-return button:hover { background: var(--channel-edge-float); }
+.channel-room-return button > [class*="icon"] { width: 16px; height: 16px; color: var(--ui-primary); }
 .channel-listen-pill:hover { color: #fff; }
 .channel-listen-pill > [class*="icon"] { width: 16px; height: 16px; color: var(--ui-primary); }
 /* Read-aloud following is on: the pill takes the accent border so the state shows at a glance. */
@@ -1504,6 +1552,7 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-find-input { width: 204px; }
 }
 @media (max-width: 700px) {
+  :root { --channel-message-map-width: 0px; }
   .channel-shell { display: flex; }
   .channel-nav-resizer { display: none; }
   .channel-main { width: 100%; }
@@ -1536,7 +1585,6 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-brief-footer { flex-direction: column; gap: 2px; }
   .channel-brief-footer small { margin-left: 0; }
   .channel-brief-text { font-size: 13px; line-height: 23px; }
-  .channel-conversation, .room-welcome { grid-template-columns: 0 minmax(0, 1fr); }
   .channel-message-map { display: none; }
   .channel-composer-dock { grid-column: 1 / -1; }
   .channel-filter-summary { padding: 6px 16px; font-size: 11px; }
@@ -1833,7 +1881,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
     .channel-message-byline strong { font-size: 16px; }
     .channel-message-provenance, .channel-message-round, .channel-message-id { font-size: 11px; }
     .channel-source { font-size: 11px !important; }
-    .channel-message { padding: 22px 24px 26px !important; }
+    .channel-message { --message-padding-inline: 24px; padding: 22px var(--message-padding-inline) 26px !important; }
     .channel-working-strip { padding: 22px 24px 26px; }
   }
   @media (max-width: 700px) {

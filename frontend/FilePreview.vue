@@ -2238,7 +2238,8 @@ onBeforeUnmount(() => {
 .file-fold-corner > span:first-child { width: 24px; height: 24px; color: light-dark(#262626, #f2f2f2); }
 .file-fold-corner > span:last-child { text-align: center; }
 .file-fold-corner.is-active { color: light-dark(#262626, #f2f2f2); font-weight: 700; }
-.file-float { position: fixed; z-index: 45; display: flex; align-items: center; height: 40px; padding: 0 4px 0 12px; border: 1px solid var(--ui-border-accented);
+/* No z-index: dialogs mount on body after it, so their overlay dims and blurs it like the rest of the page. */
+.file-float { position: fixed; display: flex; align-items: center; height: 40px; padding: 0 4px 0 12px; border: 1px solid var(--ui-border-accented);
   border-left: 0; border-radius: 0 999px 999px 0; background: var(--ui-bg-elevated); box-shadow: 0 6px 20px #0006; animation: file-float-in .2s ease-out;
   touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 @keyframes file-float-in { from { opacity: 0; transform: translateX(-12px); } }

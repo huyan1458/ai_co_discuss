@@ -1,4 +1,9 @@
 {
+  "导出数据": "Export data",
+  "统计正在加载，暂不能导出": "The report is still loading",
+  "没有可导出的统计数据": "No report data to export",
+  "CSV 表格（ZIP）": "CSV tables (ZIP)",
+  "导出统计数据失败": "Could not export report data",
   "调度运行次数": "Dispatched runs",
   "参战专家席位": "Participating expert seats",
   "交付文件与上线站点": "Files delivered and sites published",

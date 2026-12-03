@@ -50,7 +50,7 @@ from .free_room import (active_members, add_member, after_free_message, after_pr
                         inbox, interrupt_for_message, interrupt_member, member_action, member_capability, member_values, migrate_free_tables, reserve_execution,
                         room_failure_wakes, room_quiet_checkins, save_room_access, view_execution, recent_executions, LAST_NOTE_SQL, MAX_MESSAGE_ID)
 from . import moss_channel_sends
-from .free_room import answered_chain, relay_provenance
+from .free_room import answered_chain, relay_provenance, wake_host
 from .free_room import ROOM_FAILURE_RESET_SQL, ROOM_WAITING_SINCE_SQL, STEWARD_SESSION_TEMPLATE, convert_suggestion, message_suggestions, replace_steward_member, save_suggestions, sync_participants
 from .free_room import account_quotas, quota_plans, quota_usage, report_quota, save_quota_plan
 from .free_room import HOST_WITHDRAW_RESULT, INTERJECTION_PARENT_SQL, OWNER_INTERRUPT_RESULT, OWNER_REWIND_RESULT, OWNER_STOP_RESULT, QUEUE_RESTART_RESULT, observed_host_versions
@@ -317,7 +317,7 @@ ROOM_BACKUP_QUERIES = {
     "session_requests": "SELECT * FROM session_requests WHERE session_id IN (SELECT id FROM discussion_sessions WHERE room_id=?) ORDER BY id",
     "task_message_sources": "SELECT * FROM task_message_sources WHERE session_id IN (SELECT id FROM discussion_sessions WHERE room_id=?) ORDER BY message_id",
     **{table: f"SELECT * FROM {table} WHERE message_id IN (SELECT id FROM messages WHERE room_id=?) ORDER BY message_id"
-       for table in ("message_details", "message_summaries", "message_timings", "message_dispatch_reasons")},
+       for table in ("message_details", "message_summaries", "message_timings", "message_dispatch_reasons", "message_host_experience")},
 }
 ROOM_BACKUP_QUERIES["room_creations"] = "SELECT submission_id,room_id FROM room_creations WHERE room_id=?"
 # Shared membership plus free-room requests; credential hashes are never exported.
@@ -414,6 +414,7 @@ def room_backup(connection, room_id, *, include_dispatch_reasons=False):
     queries = {**ROOM_BACKUP_QUERIES, **FREE_BACKUP_QUERIES}
     if not include_dispatch_reasons:
         del queries["message_dispatch_reasons"]
+        del queries["message_host_experience"]
     tables = {table: [dict(row) for row in connection.execute(query, (room_id,))]
               for table, query in queries.items()}
     tables["stored_texts"] = [dict(row) for row in connection.execute(
@@ -1253,14 +1254,17 @@ def scheduler_decisions(connection, room_id, span=None):
     return decisions
 
 
-def history_cards(connection, room_id, span):
+def history_cards(connection, room_id, span, owner=False):
     """The cards placed after messages in `span` (low, high]; high None runs to the end.
 
     The room view carries only the recent executions, plans, missed turns and decisions; the transcript reads the rest
     with each batch of messages, so older cards stay where they were instead of disappearing.
     """
     decisions = scheduler_decisions(connection, room_id, span)
-    return {"executions": recent_executions(connection, room_id, span), "scheduler_decisions": decisions,
+    executions = recent_executions(connection, room_id, span)
+    if owner:
+        attach_stopped_reasons(connection, room_id, executions)
+    return {"executions": executions, "scheduler_decisions": decisions,
             "host_arrangements": host_arrangements(connection, room_id, decisions, span),
             "cancelled_turns": cancelled_turns(connection, room_id, span),
             "failure_wakes": room_failure_wakes(connection, room_id, span),
@@ -2945,7 +2949,7 @@ def redact_payload(value, texts=None, path="payload"):
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
-            if key in ("dispatch_reason", "message_dispatch_reasons"):
+            if key in ("dispatch_reason", "message_dispatch_reasons", "experience", "message_host_experience"):
                 continue
             field = f"{path}.{key}"
             if API_LOG_SECRET.search(str(key)) or field in ("payload.edits.cover", "payload.link.card"):
@@ -3615,7 +3619,12 @@ def interjection_subset(connection, message):
     return selected if selected and set(selected) < original else []
 
 
-def message_with_attachments(connection, row):
+def experience_reader(connection, room_id, token):
+    """Only the authenticated owner may receive the private dispatch basis."""
+    return getattr(connection, "private_experience_read", True) and api_actor(connection, room_id, token) == "owner"
+
+
+def message_with_attachments(connection, row, owner=False):
     """Attach the published file list to an original message."""
     message = dict(row)
     message.pop("no_wake_id", None)
@@ -3641,7 +3650,16 @@ def message_with_attachments(connection, row):
         message["silent"] = True
     if is_host_dispatch(connection, message["id"]):
         message["host_dispatch"] = True
+        if owner:
+            basis = connection.execute("SELECT experience_id AS id,text FROM message_host_experience WHERE message_id=?",
+                                       (message["id"],)).fetchone()
+            if basis:
+                message["experience"] = dict(basis)
         message["dispatch_feedback"] = dispatch_feedback(connection, message["id"])
+    if owner and (message.get("host_dispatch") or message["withdrawn"] and message["author"] == "用户"):
+        target = {"message_id": message["id"]}
+        if dispatch_reason_targets(connection, message["room_id"], target):
+            message["intervention_reason"] = latest_dispatch_reason(connection, message["room_id"], target)
     if message.get("interjection_parent_id") and not message.get("interjection_restarted"):
         if selected := interjection_subset(connection, message):
             message["interjection_targets"] = selected
@@ -5078,6 +5096,38 @@ def has_host_dispatch_targets(actor, payload):
             and bool(payload.get("to") or payload.get("detach")))
 
 
+def dispatch_experience(connection, room_id, identifier):
+    """Resolve an enabled rule from the account which controls this registered room."""
+    home = connection.service_home
+    error = ValueError(Text("经验编号不存在、已停用或不适用于本房间。"))
+    if not home or not isinstance(identifier, str):
+        raise error
+    try:
+        settings = json.loads((home / "launch-settings.json").read_text(encoding="utf-8-sig"))
+        paths = json.loads((home / "rooms.json").read_text(encoding="utf-8-sig"))["configs"]
+        directories = set()
+        for path in paths:
+            try:
+                config = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if config.get("room") == room_id:
+                if api_actor(connection, room_id, config.get("token", "")) == "owner":
+                    directories.add(Path(os.path.abspath(config["cwd"])) if config.get("cwd") else None)
+        if not directories:
+            raise error
+        entries = settings.get("host_experience", {}).get("entries", [])
+        if "host_experience" not in settings and settings.get("system_prompts", {}).get("host"):
+            entries = [{"id": "host", "text": settings["system_prompts"]["host"], "scope": "global", "enabled": True}]
+        for item in entries:
+            if item["id"] == identifier and item["enabled"] and (item["scope"] == "global" or
+                    all(directory and directory.is_relative_to(Path(os.path.abspath(item["scope"]))) for directory in directories)):
+                return item["text"]
+    except (OSError, KeyError, json.JSONDecodeError):
+        pass
+    raise error
+
+
 def dispatch_text_and_reason(text, payload):
     """Keep explicit metadata separate and move only an unquoted, final legacy reason line."""
     if "dispatch_reason" in payload:
@@ -5157,6 +5207,7 @@ def append_free_message(connection, room, payload, actor):
             payload["text"] = expected["text"]
         previous = message_with_attachments(connection, previous)
         if ((previous.get("relay_room") or None) != (payload.get("relay") or {}).get("room_id")
+                or payload.get("experience_id") != (previous.get("experience") or {}).get("id")
                 or retry_reason != previous_reason
                 or any(previous[key] != renumbered_expected(expected, payload, previous)[key] for key in ("author", "text", "reply_to", "kind", "submitted_by", "summary", "summary_by"))
                 or [item["id"] for item in previous["attachments"]] != identifiers
@@ -5191,6 +5242,7 @@ def append_free_message(connection, room, payload, actor):
         check_answer(connection, room_id, actor, payload)
     review_plan = checked_review_plan(connection, room_id, actor, payload)
     checked_sequence(actor, payload)
+    experience_text = dispatch_experience(connection, room_id, payload["experience_id"]) if "experience_id" in payload else None
     dispatch_reason = None
     # Proactive work starts its own chain. Only a batch needs an existing chain to send its requests.
     if (has_host_dispatch_targets(actor, payload)
@@ -5213,6 +5265,9 @@ def append_free_message(connection, room, payload, actor):
         connection.execute("INSERT INTO moss_silent_answers(message_id) VALUES(?)", (cursor.lastrowid,))
     connection.execute("INSERT INTO message_summaries (message_id,text,author) VALUES (?,?,?)",
                        (cursor.lastrowid, expected["summary"], expected["summary_by"]))
+    if experience_text is not None:
+        connection.execute("INSERT INTO message_host_experience VALUES (?,?,?)",
+                           (cursor.lastrowid, payload["experience_id"], experience_text))
     if dispatch_reason is not None:
         # An empty row distinguishes a new dispatch with no recorded reason from an old-format message.
         connection.execute("INSERT INTO message_dispatch_reasons (message_id,reason) VALUES (?,?)",
@@ -5399,6 +5454,8 @@ def read_execution_proposal(connection, room_id, execution_id, member=None, *, r
 def append_message(connection, room_id, payload, actor):
     """Atomically append an attributed message for the owner or one member, as authorized by `actor`."""
     message_values(payload)
+    if "experience_id" in payload and not has_host_dispatch_targets(actor, payload):
+        raise ValueError(Text("只有主持人派活可以引用经验。"))
     if "dispatch_reason" in payload and (not has_host_dispatch_targets(actor, payload) or not isinstance(payload["dispatch_reason"], str)):
         raise ValueError(Text("dispatch_reason 须为主持人派活时提交的文本"))
     begin_write(connection)
@@ -5822,6 +5879,120 @@ def request_invalidations(request, attempts, legacy_withdraw=False):
     return [kind for kind in DISPATCH_INVALIDATIONS if kind in reasons]
 
 
+def dispatch_reason_targets(connection, room_id, target):
+    """Resolve a reason target exactly as the write endpoint does."""
+    execution_id, message_id = target.get("execution_id"), target.get("message_id")
+    if type(execution_id) is int and message_id is None:
+        return connection.execute("""SELECT DISTINCT r.chain_id,r.message_id FROM member_requests r
+            JOIN request_cancel_reasons c ON c.request_id=r.id
+            WHERE r.room_id=? AND r.execution_id=? AND c.reason='user_stop'""", (room_id, execution_id)).fetchall()
+    if type(message_id) is int and execution_id is None:
+        return connection.execute("""SELECT DISTINCT r.chain_id,r.message_id FROM member_requests r
+            WHERE r.room_id=? AND r.message_id=? AND (
+                r.created_by='host' AND r.purpose='ask' OR EXISTS (
+                    SELECT 1 FROM message_withdrawals w JOIN messages m ON m.id=w.message_id
+                    WHERE w.message_id=r.message_id AND m.author='用户'))""", (room_id, message_id)).fetchall()
+    return []
+
+
+def latest_dispatch_reason(connection, room_id, target):
+    """Read only the latest note of this exact target, not notes of its sibling executions."""
+    execution_id, message_id = target.get("execution_id"), target.get("message_id")
+    row = connection.execute("""SELECT json_extract(data,'$.reason') AS reason FROM room_events
+        WHERE room_id=? AND kind='dispatch.user_reason' AND (
+            (? IS NOT NULL AND json_extract(data,'$.execution_id')=?) OR
+            (? IS NOT NULL AND json_extract(data,'$.message_id')=? AND json_extract(data,'$.execution_id') IS NULL)
+        ) ORDER BY id DESC LIMIT 1""", (room_id, execution_id, execution_id, message_id, message_id)).fetchone()
+    return row["reason"] if row else ""
+
+
+def attach_stopped_reasons(connection, room_id, executions):
+    """Expose an empty or saved note on eligible owner-stop cards only."""
+    for execution in executions:
+        if execution["status"] != "cancelled" or execution["result"] not in USER_STOP_RESULTS:
+            continue
+        target = {"execution_id": execution["id"]}
+        if dispatch_reason_targets(connection, room_id, target):
+            execution["intervention_reason"] = latest_dispatch_reason(connection, room_id, target)
+
+
+def room_intervention_notes(connection, room_id):
+    """Read saved notes and eligible taken-back messages for the owner's cached transcript."""
+    messages = {str(row["message_id"]): "" for row in connection.execute("""
+        SELECT DISTINCT r.message_id FROM message_withdrawal_rooms w
+        JOIN member_requests r ON r.message_id=w.message_id AND r.room_id=w.room_id
+        JOIN messages m ON m.id=r.message_id
+        WHERE w.room_id=? AND (m.author='用户' OR r.created_by='host' AND r.purpose='ask')
+        """, (room_id,))}
+    executions = {}
+    for row in connection.execute("""SELECT data FROM room_events
+        WHERE room_id=? AND kind='dispatch.user_reason' ORDER BY id""", (room_id,)):
+        note = json.loads(row["data"])
+        if note["execution_id"] is None:
+            messages[str(note["message_id"])] = note["reason"]
+        else:
+            executions[str(note["execution_id"])] = note["reason"]
+    return {"messages": messages, "executions": executions}
+
+
+def start_experience_intent(connection, room_id, token, payload):
+    """The owner agreed to a host's intent: wake the host once in the background to finish it.
+
+    The notice names only the intent and the execution that raised it, so the owner's preference itself stays off the
+    shared transcript; the host proposed it and reads the rest from its own session. It costs no round of a chain.
+    """
+    require_owner(connection, room_id, token)
+    intent_id, execution_id = payload.get("intent_id"), payload.get("execution_id")
+    if not isinstance(intent_id, str) or not re.fullmatch(r"[0-9a-fA-F-]{8,64}", intent_id):
+        raise ValueError(Text("意图编号无效。"))
+    chain_id = None
+    if isinstance(execution_id, int) and not isinstance(execution_id, bool):
+        row = connection.execute("""SELECT r.chain_id, r.message_id FROM member_requests r JOIN member_executions e ON e.id=r.execution_id
+            JOIN room_members m ON m.id=e.member_id WHERE e.id=? AND e.room_id=? AND m.role='host' ORDER BY r.id LIMIT 1""", (execution_id, room_id)).fetchone()
+        chain_id = row and (row["chain_id"] or row["message_id"])
+    if not chain_id:
+        raise ValueError(Text("找不到提出这条意图的执行。"))
+    text = Text("用户同意你在执行 #{execution_id} 中提出的意图（编号 {intent_id}）。请在后台完成，不占用主线：起草较长时派一位成员用 --detach 去写，本次执行尽快结束，等它交回再提交。经验用 experience-propose 带 intent 字段提交成品；工作流先用 workflow-creator 写出草稿并保存为未启用，再提交 kind 为 workflow 的成品。做不成就在回答里说明原因。",
+                execution_id=execution_id, intent_id=intent_id)
+    attempt = payload.get("attempt", 1)
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or not 1 <= attempt <= 1000:
+        raise ValueError(Text("意图编号无效。"))
+    # One wake per attempt: the same request sent again (a lost response) does not wake the host twice.
+    key = f"experience:{intent_id}:{attempt}"
+    if connection.execute("SELECT 1 FROM free_host_wakes WHERE room_id=? AND key=?", (room_id, key)).fetchone():
+        return {"ok": True, "duplicate": True}
+    if not wake_host(connection, room_id, chain_id, text, key):
+        raise ValueError(Text("主持人不在房间，无法交给它去做。"))
+    return {"ok": True}
+
+
+def save_dispatch_reason(connection, room_id, token, payload):
+    """Attach an owner note to a stopped execution or dispatch in this room."""
+    require_owner(connection, room_id, token)
+    reason = payload.get("reason")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 300:
+        raise ValueError(Text("介入原因须为 1 至 300 字。"))
+    records = dispatch_reason_targets(connection, room_id, payload)
+    if not records:
+        raise ValueError(Text("找不到可补充原因的派活或已停止执行。"))
+    for record in records:
+        connection.execute("INSERT INTO room_events(room_id,at,kind,data) VALUES (?,?,'dispatch.user_reason',?)",
+                           (room_id, int(time.time() * 1000), json.dumps({"chain_id": record["chain_id"] or record["message_id"],
+                            "message_id": record["message_id"], "execution_id": payload.get("execution_id"), "reason": reason.strip()}, ensure_ascii=False)))
+    return {"saved": True}
+
+
+def dispatch_reasons(connection, room_id, field, identifier):
+    """Return the latest reason per stopped execution or dispatch."""
+    rows = connection.execute(f"""SELECT data FROM room_events WHERE room_id=? AND kind='dispatch.user_reason'
+        AND json_extract(data,'$.{field}')=? ORDER BY id DESC""", (room_id, identifier))
+    result = {}
+    for row in rows:
+        item = json.loads(row["data"])
+        result.setdefault((item["message_id"], item["execution_id"]), item)
+    return list(result.values())
+
+
 def dispatch_record(connection, message):
     """Assemble a dispatch's source and the outcomes of the requests it created."""
     message_id = message["id"]
@@ -5869,7 +6040,8 @@ def dispatch_record(connection, message):
             "members": members, "withdrawn": bool(host_withdrawal or withdrawal),
             "redirect_message_id": host_withdrawal["redirect_message_id"] if host_withdrawal else None,
             "invalidation_reasons": [kind for kind in DISPATCH_INVALIDATIONS if kind in reasons],
-            "feedback": dispatch_feedback(connection, message_id)}
+            "feedback": dispatch_feedback(connection, message_id),
+            "intervention_reasons": dispatch_reasons(connection, message["room_id"], "message_id", message_id)}
 
 
 def list_dispatches(connection, after, room_id=None):
@@ -6078,6 +6250,7 @@ def dispatch_chain_record(connection, source, events):
             "dispatch_messages": len(dispatches), "dispatch_requests": sum(len(record["members"]) for record in dispatches),
             "invalidated_dispatches": {kind: {"count": len(ids), "message_ids": ids} for kind, ids in invalidated.items()},
             "user_interventions": chain_user_interventions(connection, requests, events, dispatches),
+            "intervention_reasons": dispatch_reasons(connection, room_id, "chain_id", chain_id),
             "unhandled_failure": ended and any(row["request_status"] == "failed" for row in requests),
             "tokens": tokens, "host_versions": chain_host_versions(connection, execution_ids)}
 
@@ -6231,7 +6404,7 @@ def message_filters(room_id, params, search_anchors=None):
     return " AND ".join(clauses), values
 
 
-def latest_messages(connection, room_id, params, where, values, size, bounded=False):
+def latest_messages(connection, room_id, params, where, values, size, bounded=False, owner=False):
     """Read the room's transcript from the newest end: the `size` messages before `before` (0: the latest), oldest first.
 
     The page shows the latest messages first and reads the earlier ones after (#8131), so a long room opens without
@@ -6250,12 +6423,12 @@ def latest_messages(connection, room_id, params, where, values, size, bounded=Fa
     has_earlier = len(rows) > size
     shown = member_display_names(connection, room_id)
     messages = [{**message, "author_label": message.get("author_label") or shown.get(message["author"], message["author"])}
-                for message in (message_with_attachments(connection, row) for row in reversed(rows[:size]))]
+                for message in (message_with_attachments(connection, row, owner) for row in reversed(rows[:size]))]
     result = {"messages": messages, "has_earlier": has_earlier}
     unfiltered = not any(params.get(name) for name in ("q", "author", "mention", "kind", "host", "submission_id"))
     if params.get("cards") == "1" and not bounded and unfiltered and params.get("withdrawn") == INCLUDE_WITHDRAWN and messages:
         low = rows[size]["id"] if has_earlier else 0
-        result["cards"] = history_cards(connection, room_id, (low, messages[-1]["id"] if before else None))
+        result["cards"] = history_cards(connection, room_id, (low, messages[-1]["id"] if before else None), owner)
     return result
 
 
@@ -6288,16 +6461,17 @@ def query_messages(connection, room_id, params, token="", *, search_database=Non
         where += " AND messages.id<=?"
         values.append(cutoff)
     if "before" in params:
-        return latest_messages(connection, room_id, params, where, values, size, bounded=cutoff is not None)
+        return latest_messages(connection, room_id, params, where, values, size, bounded=cutoff is not None, owner=experience_reader(connection, room_id, token))
     total = connection.execute(f"""SELECT COUNT(*) FROM messages
         LEFT JOIN message_details AS details ON details.message_id=messages.id
         LEFT JOIN message_withdrawals AS withdrawn ON withdrawn.message_id=messages.id
         WHERE {where}""", values).fetchone()[0]
     rows = connection.execute(f"{MESSAGE_QUERY} WHERE {where} ORDER BY messages.id LIMIT ? OFFSET ?",
                               [room_id, *values, size + 1, (page - 1) * size]).fetchall()
+    owner = experience_reader(connection, room_id, token)
     shown = member_display_names(connection, room_id)
     messages = [{**message, "author_label": message.get("author_label") or shown.get(message["author"], message["author"])}
-                for message in (message_with_attachments(connection, row) for row in rows[:size])]
+                for message in (message_with_attachments(connection, row, owner) for row in rows[:size])]
     if params.get("fold_visuals") in ("1", "en"):
         messages = [fold_message_visuals(message, params["fold_visuals"] == "en") for message in messages]
     has_more = len(rows) > size
@@ -6332,7 +6506,7 @@ def query_messages(connection, room_id, params, token="", *, search_database=Non
         # The unfiltered transcript also takes the cards of its batch, for history older than the room view's recent cards.
         unfiltered = not use_search and not any(params.get(name) for name in ("q", "author", "mention", "kind", "host", "submission_id"))
         if params.get("cards") == "1" and cutoff is None and unfiltered and params.get("withdrawn") == INCLUDE_WITHDRAWN:
-            result["cards"] = history_cards(connection, room_id, (int(params["after"]), result["next_after"] if result["has_more"] else None))
+            result["cards"] = history_cards(connection, room_id, (int(params["after"]), result["next_after"] if result["has_more"] else None), owner)
     return result
 
 
@@ -6444,7 +6618,7 @@ def get_message(connection, room_id, message_id, params=None, token=""):
     row = connection.execute(f"{MESSAGE_QUERY} WHERE {where} AND messages.id=?", [room_id, *values, message_id]).fetchone()
     if row is None:
         raise ReadError(Text('消息不存在'), code="not_available", requested_message_id=message_id)
-    return message_with_attachments(connection, row)
+    return message_with_attachments(connection, row, experience_reader(connection, room_id, token))
 
 
 def trace_message(connection, room_id, params, token):
@@ -7191,6 +7365,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 return self.respond("User-agent: *\nAllow: /\n", content_type="text/plain")
             with open_database() as connection:
                 connection.service_home = self.server.service_home
+                connection.private_experience_read = not (self.read_only_request() or self.headers.get(ACTING_MEMBER_HEADER)
+                                                          or guest_path(parts) or is_external_path(parts))
                 with connection:
                     self.guard_private_window_access(connection, parts, method)
                     self.guard_group_window_request(connection, parts, method)
@@ -7750,7 +7926,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if method != "POST":
                 raise LookupError(Text('本机入口不存在'))
             return self.handle_local_media_command(route[0], site)
-        if method == "OPTIONS" and route in (["settings"], ["object-storage-settings"], ["launch"], ["wipe-histories"], ["room-models"], ["room-skills"], ["room-files"], ["share-job"], ["room-page"], ["room-media"], ["execution-details"], ["room-member"], ["room-member-access"], ["room-member-adapter"], ["room-member-model"], ["room-profiles"], ["room-restore"], ["room-fork"], ["models"], ["sessions"], ["api-key"], ["api-check"],
+        if method == "OPTIONS" and route in (["settings"], ["object-storage-settings"], ["launch"], ["wipe-histories"], ["room-models"], ["quota-refresh"], ["room-skills"], ["room-files"], ["share-job"], ["room-page"], ["room-media"], ["execution-details"], ["room-member"], ["room-member-access"], ["room-member-adapter"], ["room-member-model"], ["room-profiles"], ["room-restore"], ["room-fork"], ["models"], ["sessions"], ["api-key"], ["api-check"],
                                              ["scheduler-check"], ["image-check"], ["image-settings"], ["tts-settings"], ["tts"], ["tts-release"], ["local-speech"], ["stt"], ["weixin"], ["notify"], ["pick-directory"], ["browse-directory"], ["projects"], ["presets"], ["templates"], ["workflows"], ["room-workflow"], ["room-settings"], ["machine-link"], ["device-pairing"], ["devices"]) or (method == "OPTIONS" and len(route) == 1 and route[0] in INVITE_COMMANDS + INVITED_COMMANDS + SITE_COMMANDS + STEWARD_COMMANDS):
             return self.respond({"ok": True})
         if route in (["settings"], ["object-storage-settings"]) and method in ("GET", "POST"):
@@ -7764,8 +7940,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             command = "start"
         elif route == ["room-config"] and method == "POST" and not self.bridge_origin:
             command = "room-config"
-        elif route == ["room-models"] and method == "POST":
-            command = "room-models"
+        elif route in (["room-models"], ["quota-refresh"]) and method == "POST":
+            command = route[0]
         elif route == ["models"] and method == "POST":
             command = "models"
         elif route == ["sessions"] and method == "POST":
@@ -7820,6 +7996,13 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json":
                 raise ValueError(Text('本机操作须使用 application/json'))
             payload = self.read_payload(MAX_FILE_PART_BODY_BYTES if command == "room-files" else MAX_BODY_BYTES)
+            if command in ("start", "room-settings") and "model_specialist" in payload:
+                if ("access_file" in payload or self.read_only_request() or self.headers.get(ACTING_MEMBER_HEADER)
+                        or self.headers.get(PROPOSAL_ACTING_MEMBER_HEADER)):
+                    raise PermissionError(Text('需要管理员登录'))
+                if self.has_explicit_room_token:
+                    with closing(connect_db(self.server.database)) as connection:
+                        require_owner(connection, payload.get("room_id", ""), self.headers.get("X-Discussion-Token", ""))
             payload.pop("_local_paths", None)
             payload.pop("attachment_file_name", None)
             if command == "room-files" and self.can_open_local_files():
@@ -7827,10 +8010,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if command == "room-media" and payload.get("page") is True and not self.can_open_local_files():
                 raise PermissionError(Text('仅限在本机管理员本地网页中打开本地文件'))
             payload.pop("_moss_owner", None)
-            if command in ("start", "room-config", "room-models", "room-skills", "room-files", "open-file", "share-job", "room-page", "room-media", "execution-details", "room-member", "room-member-access", "room-member-adapter", "room-member-model", "room-profiles", "room-restore", "room-fork", "room-workflow", "room-settings", "workflows") + SITE_COMMANDS:
+            if command in ("start", "room-config", "room-models", "quota-refresh", "room-skills", "room-files", "open-file", "share-job", "room-page", "room-media", "execution-details", "room-member", "room-member-access", "room-member-adapter", "room-member-model", "room-profiles", "room-restore", "room-fork", "room-workflow", "room-settings", "workflows") + SITE_COMMANDS:
                 payload.pop("access_file", None)
                 payload.update(site=site, entry="web")
-            if command in ("room-skills", "room-files", "open-file", "share-job", "room-page", "room-media", "execution-details", "room-workflow", "room-settings", "room-member", "room-member-access", "room-member-model", "room-member-adapter") + SITE_COMMANDS and payload.get("room_id") and not payload.get("token") and not self.bridge_origin:
+            if command in ("quota-refresh", "room-skills", "room-files", "open-file", "share-job", "room-page", "room-media", "execution-details", "room-workflow", "room-settings", "room-member", "room-member-access", "room-member-model", "room-member-adapter") + SITE_COMMANDS and payload.get("room_id") and not payload.get("token") and not self.bridge_origin:
                 with closing(connect_db(self.server.database)) as connection:
                     if (command in ("room-member-access", "room-member-model", "room-member-adapter", "room-settings")
                             and not self.headers.get("X-Discussion-Token") and not self.headers.get(ACTING_MEMBER_HEADER)
@@ -9046,7 +9229,7 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return self.respond(execution_changes_batch(connection, room_id, params.get("ids", ""), token))
         if len(parts) >= 6 and parts[3] == "executions" and parts[4].isdigit() and parts[5] == "proposal":
             return self.handle_proposal_api(connection, parts, params, method)
-        if parts[3:4] in (["inbox"], ["executions"], ["members"], ["chats"], ["suggestions"], ["recommendations"], ["stop"], ["dispatches"], ["host-checkin"], ["quotas"], ["room-link"], ["room-relay-sent"], ["host-actions"]):
+        if parts[3:4] in (["inbox"], ["executions"], ["members"], ["chats"], ["suggestions"], ["recommendations"], ["stop"], ["dispatches"], ["experience-intents"], ["host-checkin"], ["quotas"], ["room-link"], ["room-relay-sent"], ["host-actions"]):
             return self.handle_free_api(connection, parts, method)
         if parts[3:4] == ["attachments"]:
             return self.handle_attachments(connection, parts, params, method, local_attachment=local_attachment)
@@ -9136,6 +9319,9 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if room["system_kind"] == moss_window_messages.GROUP_KIND:
                 room["group_enabled"] = group_window_enabled(self.server.service_home, room)
             view = room_read_view(connection, room, token)
+            if experience_reader(connection, room_id, token):
+                attach_stopped_reasons(connection, room_id, (view.get("free") or {}).get("executions", []))
+                view["intervention_notes"] = room_intervention_notes(connection, room_id)
             if owner:
                 current = runner_room_fingerprint(connection, room_id)
                 view["room_revision"] = current if current == previous else None
@@ -10195,6 +10381,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             result = report_quota(connection, room_id, token, self.read_payload())
         elif parts[3:] == ["stop"] and method == "POST":
             result = stop_room(connection, room_id, token)
+        elif parts[3:] == ["dispatches", "reason"] and method == "POST":
+            result = save_dispatch_reason(connection, room_id, token, self.read_payload())
+        elif parts[3:] == ["experience-intents"] and method == "POST":
+            result = start_experience_intent(connection, room_id, token, self.read_payload())
         elif len(parts) == 6 and parts[3] == "dispatches" and parts[4].isdigit() and parts[5] == "withdraw" and method == "POST":
             result = withdraw_dispatch(connection, room_id, token, int(parts[4]), self.read_payload().get("execution_id"))
         elif parts[3:] == ["host-checkin"] and method == "POST":

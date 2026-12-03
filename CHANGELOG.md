@@ -2,6 +2,14 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.1 (2026-12-02 23:58)
+
+- New: The host's "Experience" page manages experience rules; turn on "Daily review" and MOSS reviews each day, suggesting rules and workflow drafts you can apply.
+- New: "Video generation" can be "AI-coded", making videos with code without a video service; "Generate model" lets you pick a modeling expert.
+- New: "Export data" from the analytics report as CSV tables or JSON.
+- New: Set "Conversation width" to "Narrow", "Default" or "Wide" for messages and private chats.
+- Changed: Click "Refresh usage limits" anytime; scrolling up in a private chat no longer snaps back to new output.
+
 ## 0.6.0 (2026-12-02 06:56)
 
 - New: External members can edit files in their own mirror and submit proposed changes; the owner reviews the diff before applying, and can undo later.

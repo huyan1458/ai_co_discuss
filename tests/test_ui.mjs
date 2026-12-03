@@ -17,8 +17,8 @@ import { t } from "../frontend/i18n.js";
 import { answer_stages, close_deploy, confirm_deploy, deploy_source, direct_stage_preview, generate_site_password, legacy_stage_entry, valid_site_password, load_room_sites, merge_answer_files, open_deploy, resolve_staged_entry, sites_state } from "../frontend/sites.js";
 import { compare_versions, version_mismatch_notice } from "../frontend/version-notice.js";
 import { member_protection } from "../frontend/external-guests.js";
-import { account_peaks, cell_text, ordered_lines, pinned_lines, profile_quota, quota_line, quota_peak,
-  quota_rows, quota_text, quota_title, remaining_fraction } from "../frontend/quota.js";
+import { account_peaks, cell_text, member_quota, ordered_lines, pinned_lines, profile_quota, quota_line, quota_peak,
+  quota_rows, quota_state, quota_text, quota_title, remaining_fraction } from "../frontend/quota.js";
 import { build_default_share_copy, encode_cover, resolve_share_copy, share_card_diagnostic } from "../frontend/share-card.js";
 import { VISUAL_RESULT_LIMIT, inline_visual_collapsed, inline_visual_document, inline_visual_height, inline_visual_input, remember_visual_height, remembered_visual_height, send_visual_theme, start_visual_tab, visual_result } from "../frontend/inline-visual.js";
 import { excerpts_markdown, file_preview, put_visual_result } from "../frontend/file-preview.js";
@@ -57,6 +57,26 @@ test("account quota readings show the remaining share and preserve exhaustion, u
     { account: "Codex", level: "", text: "Codex 7d 58%" },
     { account: "api:deepseek", level: "", text: "DeepSeek 余额 23.50 CNY" },
   ]);
+});
+
+test("member quota uses its configured model until an execution reports one", () => {
+  const gemini = { group: "Gemini Models", models: ["gemini-4-carbon"], used: 0.87 };
+  const other = { group: "Claude and GPT models", models: ["claude-opus"], used: 1 };
+  const unlisted = { group: "Another model group", used: 1 };
+  const shared = { used: 0.5 };
+  const member = { name: "Member", usage: { account: "Antigravity" } };
+  const saved = { room_id: "room", participants: { Member: { model: "gemini-4-carbon-medium" } } };
+  const view = { room: { id: "room", free: { members: [member] } }, launch: { room_models: saved },
+    quotas: { Antigravity: { windows: [gemini, other, unlisted, shared] } } };
+  const quota = () => member_quota(view, member.name);
+  assert.deepEqual(quota().windows.map(window => window.used), [gemini.used, shared.used]);
+  assert.equal(quota_state(quota()), "");
+  member.execution = { model: "claude-opus" };
+  assert.notEqual(quota_state(quota()), "");
+  member.execution.model = "";
+  saved.room_id = "previous-room";
+  assert.deepEqual(quota().windows.map(window => window.used), [shared.used]);
+  assert.equal(quota_state(quota()), "");
 });
 
 test("account quota display line separates saved pins from all other accounts", () => {
@@ -144,6 +164,37 @@ test("offline notices name the computer when known and read as a whole sentence 
 
 // Line endings as in the repository (LF): a checkout may give the file CRLF, and the slices below look for "\n".
 const source = readFileSync(new URL("../web/app.js", import.meta.url), "utf8").replace(/\r\n/g, "\n").replace(/\nrestore_theme\(\);[\s\S]*$/, "");
+
+test("Daily review keeps the completed write over an older read of the same revision", async () => {
+  let scope = "computer-a";
+  const waiting = [];
+  const state = { launch: {} };
+  const context = vm.createContext({ state, file_cache_scope: () => scope, publish_view() {},
+    local_launch_request: () => new Promise(resolve => waiting.push(resolve)) });
+  vm.runInContext(source.slice(source.indexOf("let experience_cache_scope;"), source.indexOf("async function read_system_prompts")), context);
+  const response = (enabled, revision = 1) => ({ host_experience: { revision, entries: [], review: { enabled } } });
+  const stale = context.manage_experience();
+  assert.equal(context.manage_experience(), stale);
+  const write = context.manage_experience({ action: "review" });
+  const during_write = context.manage_experience();
+  waiting[1](response(true));
+  await write;
+  waiting[0](response(false));
+  waiting[2](response(false, 2));
+  await Promise.all([stale, during_write]);
+  assert.equal(state.launch.host_experience.review.enabled, true);
+  assert.equal(state.launch.host_experience.revision, 2);
+  const refreshed = context.manage_experience();
+  waiting[3](response(false, 2));
+  await refreshed;
+  assert.equal(state.launch.host_experience.review.enabled, false);
+  const previous_computer = context.manage_experience();
+  scope = "computer-b";
+  context.sync_experience_scope();
+  waiting[4](response(true, 2));
+  await previous_computer;
+  assert.equal(state.launch.host_experience, undefined);
+});
 
 function quota_pins_fixture() {
   const requests = [], notices = [];
@@ -1561,7 +1612,7 @@ test("saving host permissions keeps the settings rows, member model and expanded
   const saved = { room_id: room.id, registered: true, participants: { Codex: { model: "m1" } }, host_permissions: { items: [], room_limit: 8 } };
   const state = { room, launch: { available: true, room_models: saved } };
   const context = vm.createContext({ state, preloaded_room_models: new Map(), recent_room_models: new Map(), room_config_versions: new Map(), room_config_version: () => 0, members_seen: null, SHARE: null,
-    localStorage: { getItem: () => "" }, publish_view() {}, shallowReactive: reactive,
+    localStorage: { getItem: () => "" }, mark_launch_changed() {}, publish_view() {}, shallowReactive: reactive,
     local_launch_request: async (action, payload) => action === "room-workflow"
       ? { host_permissions: payload.permissions, host_workflows: true } : read.promise });
   for (const [from, to] of [["async function write_room_configuration(", "/** Give a room"], ["function room_models_fields(", "/** Read a directory or file"], ["function update_room_models(", "/** What the new room"], ["async function set_room_host_workflows(", "// Workflows:"]]) {
@@ -1577,7 +1628,7 @@ test("saving host permissions keeps the settings rows, member model and expanded
   const details = render(checklist);
   const props = { roomId: room.id, current: saved.host_permissions, host_items: [], HOST_ITEMS: [], open_rooms, t };
   details(props, []).props.onToggle(true);
-  const rows = () => settings({ room, saved: state.launch.room_models, free: true, view: { launch: {}, access: {} }, t }, []).children.filter(row => row.type === "div").length;
+  const rows = () => settings({ room, room_media: state.launch.room_models, room_image_mode: () => "api", saved: state.launch.room_models, free: true, view: { launch: {}, access: {} }, t }, []).children.filter(row => row.type === "div").length;
   const count = rows();
   const verify = () => {
     assert.equal(rows(), count);
@@ -6444,6 +6495,50 @@ test("referenced images group under their paragraph or list item without splitti
   assert.match(table_html, /<td><div class="markdown-cell" style="--cell-text-width:9\.0em">说明 <button[^>]*class="attachment-placeholder"[^>]*>\[图片 #12\]<\/button><div class="attachment-inline-grid" data-count="1"><button[^>]*data-inline-image="p12"/);
   // Without a collector the references stay links, as in places that keep their own attachment list.
   assert.doesNotMatch(context.link_attachment_placeholders("<p>[图片 #3]</p>", single_files), /attachment-inline-grid/);
+});
+
+test("private chat bottom placement does not defer layout as a reader gesture", () => {
+  const component = readFileSync(new URL("../frontend/PrivateChat.vue", import.meta.url), "utf8");
+  const position = component.slice(component.indexOf("function on_scroll()"), component.indexOf("/** A finger on the screen"));
+  const follow = component.slice(component.indexOf("function place_scroll("), component.indexOf("/** Jump to the newest output"));
+  let frame;
+  const element = { clientHeight: 600, scrollHeight: 1400, top: 0,
+    get scrollTop() { return this.top; },
+    set scrollTop(value) { this.top = Math.min(value, this.scrollHeight - this.clientHeight); },
+  };
+  const runtime = vm.runInNewContext(`
+    let placed_top = null, scroll_event_pending = false, scrolled_at = -Infinity, last_top = 0, anchor_frame = 0, stick = true;
+    let anchor = null, anchor_pending = false, still_timer = 0;
+    const unread = {}, away = {};
+    ${position}
+    ${follow}
+    ({ follow_bottom, on_scroll, idle: () => scrolled_at === -Infinity, following: () => stick })
+  `, {
+    screen: { value: element }, BOTTOM_ROUNDING_PX: 1, performance: { now: () => 500 },
+    requestAnimationFrame: callback => { frame = callback; return 1; }, apply_when_still() {},
+  });
+  runtime.follow_bottom(element);
+  runtime.on_scroll();
+  assert.equal(runtime.idle(), true);
+  frame();
+  assert.equal(runtime.idle(), true);
+  element.scrollHeight += 100;
+  runtime.follow_bottom(element);
+  element.scrollTop -= 10;
+  runtime.on_scroll();
+  frame();
+  assert.equal(runtime.idle(), false);
+  assert.equal(runtime.following(), false);
+  runtime.follow_bottom(element);
+  assert.equal(element.scrollTop, 890, "new output cannot follow after a short move up");
+  element.scrollTop = 898;
+  runtime.on_scroll();
+  frame();
+  assert.equal(runtime.following(), false, "scrolling closer still does not enable following");
+  element.scrollTop = 900;
+  runtime.on_scroll();
+  frame();
+  assert.equal(runtime.following(), true);
 });
 
 test("working card shows private-chat entry when progress is reported and hides it when degraded to progress=false", () => {

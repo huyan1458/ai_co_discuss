@@ -9,7 +9,7 @@ import { is_moss_room, moss_avatar as moss_picture, moss_running, room_attention
 import { t } from "./i18n.js";
 
 /** The room sidebar, shared by the docked desktop column and the tablet and phone drawer. */
-const emit = defineEmits(["select", "manage", "create", "create-folder", "manage-folder", "delete-folder", "archive-folder", "archives", "destructions", "workflows", "invited", "analytics", "settings"]);
+const emit = defineEmits(["select", "manage", "create", "create-folder", "manage-folder", "delete-folder", "archive-folder", "archives", "destructions", "workflows", "invited", "analytics", "experience", "settings"]);
 const { view, bridge, field } = inject("discussion");
 const author = field("author-select");
 const { page_open: analytics_open } = use_analytics_page();
@@ -23,13 +23,13 @@ watch(() => view.value.admin?.loaded && can_view_analytics.value, (value) => {
   try { localStorage.setItem(ADMIN_TOOLS_KEY, value ? "1" : "0"); } catch { /* storage blocked */ }
 });
 const unavailable_tools = computed(() => view.value.admin?.loaded ? t("登录后可用") : t("正在确认访问权限…"));
-const props = defineProps({ stewardSetup: Boolean });
+const props = defineProps({ stewardSetup: Boolean, experienceOpen: Boolean });
 const moss_room = computed(() => view.value.rooms.find(room => room.system_kind === "steward" && !room.archived));
 const moss_live = computed(() => moss_room.value?.id === view.value.room?.id && moss_running(view.value.room));
 const moss_avatar = computed(() => moss_picture(moss_room.value, moss_live.value));
 // The same lamp and words as a room row's end (#15888).
 const moss_attention = computed(() => moss_room.value ? room_attention(moss_room.value, moss_live.value || Boolean(moss_room.value.running)) : null);
-const moss_current = computed(() => props.stewardSetup || Boolean(moss_room.value && !analytics_open.value && !page_open.value && (view.value.room?.id === moss_room.value.id || is_moss_room(view.value.room))));
+const moss_current = computed(() => props.stewardSetup || Boolean(moss_room.value && !props.experienceOpen && !analytics_open.value && !page_open.value && (view.value.room?.id === moss_room.value.id || is_moss_room(view.value.room))));
 /** An existing MOSS room opens at once like any room; only a first visit waits for this computer to set one up. */
 function open_moss() {
   if (moss_room.value) emit("select", moss_room.value.id);
@@ -80,6 +80,7 @@ const account_status = computed(() => {
     <nav class="channel-fixed-tools" :aria-label="t('常用入口')">
       <button type="button" class="channel-nav-item channel-nav-create" :disabled="view.directory_pending.includes('create-room')" @click="emit('create', null)"><span class="channel-nav-create-icon" aria-hidden="true"><UIcon name="i-lucide-plus" /></span><span>{{ t("新建房间") }}</span></button>
       <button v-if="show_admin_tools" type="button" class="channel-nav-item" :class="{ active: moss_current }" :disabled="!can_view_analytics" :title="can_view_analytics ? moss_avatar.title : unavailable_tools" :aria-label="moss_avatar.title" :aria-current="moss_current ? 'page' : undefined" @click="open_moss"><img class="channel-moss-avatar moss-avatar" :class="`is-${moss_avatar.state}`" :src="moss_avatar.src" alt="" /><span>{{ t("MOSS") }}</span><small v-if="moss_attention" class="channel-room-time channel-room-attention" :data-attention="moss_attention.kind">{{ moss_attention.label }}</small></button>
+      <button v-if="show_admin_tools" type="button" class="channel-nav-item" :class="{ active: experienceOpen }" :disabled="!can_view_analytics" :aria-current="experienceOpen ? 'page' : undefined" @click="emit('experience')"><UIcon name="i-lucide-book-open" /><span>{{ t("经验") }}</span><i v-if="view.launch.host_experience?.suggestions?.some(item => !item.seen)" class="channel-nav-dot experience-dot" /></button>
       <button type="button" class="channel-nav-item" :class="{ active: page_open }" :aria-current="page_open ? 'page' : undefined" @click="open_workflows"><UIcon name="i-lucide-network" /><span>{{ t("工作流") }}</span><i v-if="workflows_need_care" class="channel-nav-dot" :title="t('有工作流需要处理')" /></button>
       <button v-if="show_admin_tools" type="button" class="channel-nav-item" :class="{ active: analytics_open }" :disabled="!can_view_analytics" :title="can_view_analytics ? undefined : unavailable_tools" :aria-current="analytics_open ? 'page' : undefined" @click="emit('analytics')"><UIcon name="i-lucide-bar-chart-3" /><span>{{ t("统计") }}</span></button>
     </nav>
@@ -124,6 +125,7 @@ const account_status = computed(() => {
 .channel-nav-item:disabled { opacity: .55; }
 .channel-nav-item:focus-visible { box-shadow: inset 0 0 0 1px var(--ui-border-accented); }
 /* Something in the workflow page wants a look (stopped, broken): a small dot at the row's end. */
+.channel-nav-dot.experience-dot { background: #4295f5; }
 .channel-nav-dot { flex-shrink: 0; width: var(--status-dot); height: var(--status-dot); border-radius: 50%; background: var(--status-waiting); }
 /* MOSS's own picture stands in the glyph's place, a little larger so its state frame reads; no label beside it. */
 /* The first row is the one action among page entries: same height and grey palette as the others, set apart by a tile

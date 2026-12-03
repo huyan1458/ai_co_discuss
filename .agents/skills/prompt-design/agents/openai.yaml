@@ -1,0 +1,5 @@
+interface:
+  display_name: "提示词设计原则"
+
+policy:
+  allow_implicit_invocation: false

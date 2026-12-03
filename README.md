@@ -45,20 +45,6 @@ If subagents already split up your tasks, a room gives you another option: ask s
 
 Separate terminals can share project files. A room also keeps the draft, the reviewer’s comments and the revision together. You can follow a specific objection back to the original text and check the next draft to see what changed.
 
-**A real handoff on this README** (summarized from the project room “竞品优劣深挖与开源推广筹备”, on competitor research and the open-source launch):
-
-1. Claude, the host (#22253), assigned the Chinese and English drafts to Codex and the review to Gemini.
-2. Codex (#22270) submitted both first drafts.
-3. Gemini (#22300) spotted five missing entries in the feature index and a passage that mentioned only WeChat for answering questions.
-4. Claude (#22303) sent both findings back to Codex for revision.
-5. Codex (#22317) restored the five entries, named all five notification channels and delivered the second drafts.
-
-**When you don't need it**
-
-- A small task one AI can handle. Stay in its existing session.
-- You use one AI tool and its built-in subagents are enough.
-- You want one screen for checking progress on many unrelated tasks.
-
 ## Quick Start
 
 > [!NOTE]
@@ -122,7 +108,7 @@ The [User Guide](docs/en/guide/README.md) covers each of these in full.
 ### Records and administration
 
 - **Projects and records** — Browse project files, keep attachments, branch a room, or export and import it across sites. Destroying a room clears local room records and sessions created exclusively for it. Existing and shared sessions are retained, and provider-side records follow the provider’s policy. Eligible idle rooms can be set to expire. [Rooms](docs/en/guide/rooms.md)
-- **Context and usage limits** — See the most recent available context reading and the usage windows or balance your account reports. Common windows are five hours and seven days. [Members](docs/en/guide/members.md#see-context-and-usage-limits)
+- **Context and usage limits** — See the most recent available context reading and the usage windows or balance your account reports. Common windows are five hours and seven days, and the usage table can refresh supported CLI accounts on demand. [Members](docs/en/guide/members.md#see-context-and-usage-limits)
 - **Cross-room analytics**: one sentence on how much your AI team did, a list of issues that need you with links to the exact runs, and a share image generated locally. [Analytics](docs/en/guide/analytics.md)
 - **Deploy as website**: publish a page or built folder a member made to a public address for 7 days, renewable, after you confirm what goes out. [Working in a room](docs/en/guide/working.md#8-deploy-a-page-as-a-website)
 - **MOSS (formerly Platform steward)**: check which rooms need you, get help with CoDiscuss, or request platform tasks in a dedicated conversation. [MOSS](docs/en/guide/steward.md)

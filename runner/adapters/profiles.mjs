@@ -9,6 +9,20 @@ export const HOST_MODEL_RULES = Object.freeze([Object.freeze({
 })]);
 
 const HOST_MODEL_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const HOST_MODEL_RULE_PREFIX = 'model:';
+
+/** Return the rule key shared by a model and its named effort variants. */
+export function host_model_rule_id(model) {
+  const effort = HOST_MODEL_EFFORTS.find(value => model.endsWith(`-${value}`));
+  return HOST_MODEL_RULE_PREFIX + (effort ? model.slice(0, -effort.length - 1) : model);
+}
+
+/** Extract a canonical model ID from a custom rule key, or return an empty string. */
+export function custom_host_rule_model(id) {
+  if (!id.startsWith(HOST_MODEL_RULE_PREFIX)) return '';
+  const model = id.slice(HOST_MODEL_RULE_PREFIX.length);
+  return /^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,255}$/.test(model) && host_model_rule_id(model) === id ? model : '';
+}
 
 /** Whether delivery can apply the model configured on the member card. Project ownership alone is not a model choice. */
 export function uses_configured_model(profile, { inbox = false } = {}) {
@@ -18,16 +32,22 @@ export function uses_configured_model(profile, { inbox = false } = {}) {
 
 /** Project the rule editor and CLI view from bundled defaults and local overrides. */
 export function effective_host_model_rules(overrides = {}) {
-  return HOST_MODEL_RULES.map(rule => {
+  const builtins = HOST_MODEL_RULES.map(rule => {
     const custom = overrides?.[rule.id];
     return { ...rule, text: custom?.text ?? rule.text, enabled: custom?.enabled !== false, modified: typeof custom?.text === 'string' };
   });
+  const custom = Object.entries(overrides ?? {}).flatMap(([id, value]) => {
+    const model = custom_host_rule_model(id);
+    if (!model || !value) return [];
+    return [{ id, model, role: 'host', label: model, text: value.text ?? '', enabled: value.enabled !== false, custom: true }];
+  });
+  return [...builtins, ...custom];
 }
 
 /** Resolve declared variants without matching unrelated IDs or guessing aliases. */
 export function host_model_rules(model_identity, role, overrides) {
   const id = model_identity?.id;
-  return effective_host_model_rules(overrides).filter(rule => rule.enabled && rule.role === role && (id === rule.model
+  return effective_host_model_rules(overrides).filter(rule => rule.enabled && rule.text && rule.role === role && (id === rule.model
     || HOST_MODEL_EFFORTS.some(effort => id === `${rule.model}-${effort}`)));
 }
 

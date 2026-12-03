@@ -306,8 +306,12 @@ function change_moss_routes(home, change) {
 }
 
 /** Use the same inbox-to-answer mapping when a scheduled report is due on the owner's channel. */
+export function scheduled_report_channel(home) {
+  return enabled_channels(home).find(item => item.bound(home) && item.ready(home));
+}
+
 export function route_scheduled_report(home, config, submission, message_id) {
-  const channel = enabled_channels(home).find(item => item.bound(home) && item.ready(home));
+  const channel = scheduled_report_channel(home);
   if (!channel) return;
   change_moss_routes(home, routes => { routes[submission] ??= { room: config.room, channel: channel.id, message_id }; });
 }

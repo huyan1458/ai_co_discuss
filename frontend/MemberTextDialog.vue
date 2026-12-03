@@ -64,12 +64,14 @@ function save() {
           <button type="button" :disabled="source.disabled" @click="draft = source.text">{{ source.action }}</button>
         </div>
         <div v-if="caption" class="member-text-caption"><span>{{ caption }}</span><small>{{ hint }}</small></div>
-        <UTextarea v-model="draft" :rows="rows" :maxlength="max" autoresize :maxrows="rows * 2" autofocus class="w-full" :aria-label="label" :placeholder="placeholder" :readonly="readonly"
-          @keydown.enter.ctrl.prevent="save" @keydown.enter.meta.prevent="save" />
-        <div class="member-text-meta">
-          <span>{{ note }}</span>
-          <span :class="{ 'is-near': near_limit }">{{ draft.length }} / {{ max }}</span>
-        </div>
+        <slot name="editor" :save="save">
+          <UTextarea v-model="draft" :rows="rows" :maxlength="max" autoresize :maxrows="rows * 2" autofocus class="w-full" :aria-label="label" :placeholder="placeholder" :readonly="readonly"
+            @keydown.enter.ctrl.prevent="save" @keydown.enter.meta.prevent="save" />
+          <div class="member-text-meta">
+            <span>{{ note }}</span>
+            <span :class="{ 'is-near': near_limit }">{{ draft.length }} / {{ max }}</span>
+          </div>
+        </slot>
         <slot name="below" />
         <div class="member-text-footer">
           <div><slot name="extra" /></div>

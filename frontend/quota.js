@@ -21,6 +21,20 @@ const remaining_percent = (used) => {
   return remaining === null ? '—' : `${remaining > 0 ? Math.max(1, Math.round(remaining * 100)) : 0}%`;
 };
 const clock = (seconds) => format_datetime(seconds * 1000, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const QUOTA_STALE_SECONDS = 3600;
+
+/** Display an expired window as reset without changing the stored reading. */
+export function display_quota(quota, now = Date.now() / 1000) {
+  if (!quota) return null;
+  const stale = read_at => Boolean(read_at && now - read_at > QUOTA_STALE_SECONDS);
+  return { ...quota, stale: stale(quota.updated_at), windows: (quota.windows || []).map(item => {
+    const read_at = item.read_at || quota.updated_at;
+    const reset = item.resets_at > 0 && item.resets_at <= now;
+    return { ...item, read_at, stale: stale(read_at), ...(reset && { used: 0, reset }) };
+  }) };
+}
+
+export const quota_read_at = updated_at => updated_at ? t('读取于 {time}', { time: clock(updated_at) }) : '';
 // A reset within a day reads as a time of day, a later one with its weekday (#15754).
 const DAY_SECONDS = 86400;
 // 24-hour clock in the page's language, never the browser's “04:10 AM” (#15866).
@@ -40,16 +54,16 @@ export function context_fraction(usage) {
 }
 
 /** The account quota by account name: the site's list, with the open room's newer reading over it; null when none. */
-export function account_quota(view, account) {
+export function account_quota(view, account, now) {
   if (!account) return null;
   const listed = view?.quotas?.[account], room = view?.room?.free?.quotas?.[account];
-  return (room?.updated_at || 0) >= (listed?.updated_at || 0) ? room || listed || null : listed;
+  return display_quota((room?.updated_at || 0) >= (listed?.updated_at || 0) ? room || listed : listed, now);
 }
 
 /**
  * Only the windows that bind a model, where the software keeps a quota per group of models (agy's Gemini group and its
- * Claude and GPT group): the groups listing the model, with any window that names no models. Unchanged when the model
- * is unknown; where no group lists it, the windows that list other models are left out.
+ * Claude and GPT group): the groups listing the model, with any window that names no models. If the model is unknown,
+ * only account-wide windows are shown.
  */
 export function for_model(quota, model) {
   const id = String(model || '').toLowerCase();
@@ -59,16 +73,18 @@ export function for_model(quota, model) {
   // the model's family (`gemini` in "Gemini Models") is taken.
   const family = (item) => Boolean(item.group) && item.group.toLowerCase().includes(id.split(/[-_.]/)[0]);
   const fits = windows.some(listed) ? listed : windows.some(family) ? family : null;
-  if (!id) return quota;
+  if (!id) return quota && { ...quota, windows: windows.filter(item => !item.models?.length && !item.group) };
   // No group fits: a window that lists other models (Claude's Fable limit for an Opus member, #17070) is left out.
   if (!fits) return { ...quota, windows: windows.filter((item) => !item.models?.length) };
   return { ...quota, windows: windows.filter((item) => (!item.models?.length && !item.group) || fits(item)) };
 }
 
-/** The quota of the account a room member draws on, for the model it last ran with, or null. */
+/** The member's account quota for its execution model or, before a model is reported, its configured model. */
 export function member_quota(view, name) {
   const member = view?.room?.free?.members?.find((item) => item.name === name);
-  return for_model(account_quota(view, member?.usage?.account), member?.execution?.model);
+  const saved = view?.launch?.room_models;
+  const configured_model = saved?.room_id === view?.room?.id ? saved?.participants?.[name]?.model : '';
+  return for_model(account_quota(view, member?.usage?.account), member?.execution?.model || configured_model);
 }
 
 /** The quota of the account a configured software card draws on, for its chosen model, or null. */
@@ -98,6 +114,14 @@ function groups(quota) {
   return [...grouped];
 }
 
+/** A model-specific window alongside account-wide limits adds a cap, not a separate allowance. */
+function has_open_five_hour(quota, group, items) {
+  const alias = group?.toLowerCase().replace(/\s+only$/, '').replace(/\s+/g, '-');
+  const nested = alias && items.some(item => item.models?.length &&
+    (item.models.includes(alias) || quota.windows.some(window => !window.group)));
+  return !nested && items.some(item => item.kind === 'seven_day') && !items.some(item => item.kind === 'five_hour');
+}
+
 /**
  * The windows to show, with the 5-hour limit an account does not have written out as such (#15627): a group that
  * reports a weekly window but no 5-hour one sets no 5-hour limit (Codex answers `secondary: null` for such a plan; agy
@@ -106,7 +130,7 @@ function groups(quota) {
  */
 export function shown_windows(quota) {
   // agy too: its Gemini group lists only a weekly bucket while its other group keeps a 5-hour one (2026-11-28, #15731).
-  return groups(quota).flatMap(([group, items]) => items.some((item) => item.kind === 'seven_day') && !items.some((item) => item.kind === 'five_hour')
+  return groups(quota).flatMap(([group, items]) => has_open_five_hour(quota, group, items)
     ? [{ kind: 'five_hour', minutes: 300, group, open: true }, ...items] : items);
 }
 
@@ -227,24 +251,29 @@ export function account_label(view, account) {
   return member?.name || 'API';
 }
 
-export function quota_lines(view) {
+export function quota_lines(view, now) {
   const accounts = [...new Set([...Object.keys(view?.quotas || {}), ...room_accounts(view).map((item) => item.account)])].sort();
   const lines = accounts.flatMap((account) => {
-    const quota = account_quota(view, account);
+    const quota = account_quota(view, account, now);
     const name = account_label(view, account);
     if (!quota) return [];
-    if (quota.balance) return [{ key: `${account}|`, account, name, group: '', five: null, seven: null, balance: quota.balance,
-      auto_plan: '', plan: '', plan_options: [], updated_at: quota.updated_at, level: '' }];
+    if (quota.balance) return [{ key: `${account}|`, account, name, group: '', five: null, seven: null, child_windows: [], balance: quota.balance,
+      auto_plan: '', plan: '', plan_options: [], updated_at: quota.updated_at, stale: quota.stale, level: '' }];
     const auto_plan = quota.plan || '';
     const plan_options = auto_plan ? [] : account_plan_options(account);
     const plan = auto_plan || view?.quota_plans?.[account] || '';
-    return groups(quota).map(([group, items]) => {
+    const account_windows = groups(quota);
+    const child_groups = new Set(account_windows.some(([group]) => !group)
+      ? account_windows.filter(([group, items]) => group && items.some(item => item.models?.length)).map(([group]) => group)
+      : []);
+    return account_windows.filter(([group]) => !child_groups.has(group)).map(([group, items]) => {
       const pick = (kind) => items.find((item) => item.kind === kind) || null;
       const seven = pick('seven_day');
-      const five = pick('five_hour') || (seven ? { open: true } : null);
+      const five = pick('five_hour') || (has_open_five_hour(quota, group, items) ? { open: true } : null);
       const used = Math.max(0, ...items.map((item) => item.used || 0));
-      return { key: `${account}|${group || ''}`, account, name, group: group || '', five, seven, balance: null,
-        auto_plan, plan, plan_options, updated_at: quota.updated_at, level: used_level(used) };
+      const child_windows = group ? [] : quota.windows.filter(item => child_groups.has(item.group));
+      return { key: `${account}|${group || ''}`, account, name, group: group || '', five, seven, child_windows, balance: null,
+        auto_plan, plan, plan_options, updated_at: quota.updated_at, stale: quota.stale, level: used_level(used) };
     });
   });
   // A group for another vendor's models inside one account (agy's "Claude and GPT models") is left out where that vendor
@@ -275,6 +304,7 @@ export function cell_text(window) {
 
 /** A compact window reading with its meaning spelled out for tooltips and screen readers. */
 export function cell_detail(window) {
+  if (window?.reset) return t('已重置');
   if (window?.open) return t('不限');
   return Number.isFinite(window?.used) ? t('剩余 {value1}', { value1: cell_text(window) }) : '—';
 }
