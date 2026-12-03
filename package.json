@@ -1,6 +1,6 @@
 {
   "name": "ai_co_discuss",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "bin": {
     "codiscuss": "runner/codiscuss.mjs"
   },
@@ -112,6 +112,10 @@
     ".agents/skills/discuss-session/**",
     ".agents/steward-skills/share-card/**",
     ".agents/skills/workflow-creator/**",
+    ".agents/skills/prompt-design/**",
+    ".agents/skills/model-generation/**",
+    ".agents/skills/video-generation/**",
+    ".agents/skills/screen-acceptance/**",
     ".agents/steward-skills/local-tts-setup/**",
     ".agents/steward-skills/local-stt-setup/**",
     ".agents/steward-skills/notify-setup/**",
