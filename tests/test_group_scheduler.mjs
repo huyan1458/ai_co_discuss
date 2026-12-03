@@ -60,3 +60,18 @@ test('MOSS group output checks only when there are new messages and suppresses e
   assert.equal((await check(0.01, undefined)).send, false);
   assert.equal((await decide_group_output(...scope, output, offline)).send, false);
 });
+
+test('MOSS group relation is scoped to a running task and ignores low confidence', async t => {
+  const scope = fixture(t);
+  const decide = (choice, confidence, busy = { text: '正在找三家活动场地' }) =>
+    decide_group_message(...scope, { ...input, busy }, answer({
+      group_reply: { type: 'choice', choice: 'respond', probabilities: { respond: 0.95 } },
+      requests_work: predicate(0.1), needs_ack: predicate(0.1), explicit_detail: predicate(0.1), costly: predicate(0.1),
+      relation: { type: 'choice', choice, probabilities: { [choice]: confidence } },
+    }));
+  for (const choice of ['redirect', 'supplement', 'cancel', 'unrelated']) {
+    assert.equal((await decide(choice, 0.8)).relation, choice);
+  }
+  assert.equal((await decide('unrelated', 0.79)).relation, null);
+  assert.equal((await decide('unrelated', 0.99, false)).input.questions.some(item => item.name === 'relation'), false);
+});

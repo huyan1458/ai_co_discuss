@@ -226,6 +226,15 @@ function add_invite_preset(preset) {
   invite_picks.value = [...invite_picks.value, { id: ++invite_pick_seq, name, mode: "cli", preset: true }];
 }
 
+/** `{ scope, project_id?, id }` from a workflow key; a bare ID is a global workflow. */
+function workflow_target(key) {
+  if (key.startsWith("project:")) {
+    const [, project_id = "", ...rest] = key.split(":");
+    return { scope: "project", project_id, id: rest.join(":") };
+  }
+  return { scope: "global", id: key.startsWith("global:") ? key.slice("global:".length) : key };
+}
+
 /** Replace the workflow picks; reuse its still-present members and ask before recalling anyone who left. */
 async function choose_workflow(id) {
   if (submitting.value) return;
@@ -233,16 +242,20 @@ async function choose_workflow(id) {
   const request = ++workflow_request;
   loading.value = true;
   failure.value = "";
+  // `id` is a workflow key (`global:<id>` or `project:<project_id>:<id>`), so a project workflow and a global one with
+  // the same ID are never confused; the project is looked up among this room's.
+  const target = workflow_target(id);
   let workflow;
-  try { workflow = await bridge.local_request("workflows", { action: "get", id }); }
+  try { workflow = await bridge.local_request("workflows", { action: "get", ...target, ...(target.scope === "project" ? { room_id: room.value.id } : {}) }); }
   catch (error) { if (request === workflow_request) failure.value = error.message; return; }
   finally { if (request === workflow_request) loading.value = false; }
   if (request !== workflow_request) return;
   invite_picks.value = invite_picks.value.filter(pick => !pick.card);
   const binding = view.value.launch.room_models?.workflow;
-  const existing = workflow.agents.map(agent => ({ ...record(binding?.id === id ? binding.members?.[agent.card] : ""), card: agent.card }))
+  const same = binding?.id === target.id && (binding.scope || "global") === target.scope && (target.scope !== "project" || binding.project_id === target.project_id);
+  const existing = workflow.agents.map(agent => ({ ...record(same ? binding.members?.[agent.card] : ""), card: agent.card }))
     .filter(member => ["active", "away"].includes(member.status));
-  invite_workflow.value = { id, label: workflow.label || id, existing, members: {} };
+  invite_workflow.value = { ...target, label: workflow.label || target.id, existing, members: {} };
   for (const agent of workflow.agents) {
     if (existing.some(member => member.card === agent.card)) continue;
     add_invite_preset(bridge.workflow_preset(agent));
@@ -294,7 +307,7 @@ async function submit_invitation() {
   if (guest_card.value && !invite_picks.value.length && !external_drafts.value.length) await add_guest();
   // The workflow is bound once all its cards joined; a failure leaves the rest picked for a retry.
   if (workflow && Object.keys(workflow.members).length && !invite_picks.value.some((pick) => pick.card)) {
-    if (!await act("enable_room_workflow", { id: workflow.id, members: workflow.members })) return await refresh_after(invited_any);
+    if (!await act("enable_room_workflow", { id: workflow.id, scope: workflow.scope, ...(workflow.project_id ? { project_id: workflow.project_id } : {}), members: workflow.members })) return await refresh_after(invited_any);
     invite_workflow.value = null;
   }
   // A seat that failed keeps its card here for a retry instead of closing the dialog on it.

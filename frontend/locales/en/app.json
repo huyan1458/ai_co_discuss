@@ -1,4 +1,6 @@
 {
+  "全放开：禁用 Grok 沙箱并自动批准工具调用": "Full access: disable the Grok sandbox and automatically approve tool calls",
+  "全放开：禁用 DeepSeek Harness 沙箱，不进行工具审批": "Full access: disable the DeepSeek Harness sandbox and run without tool approvals",
   "已还原 {count} 个文件": "Restored {count} files",
   "没有文件需要还原": "No files needed to be restored",
   "无法确认部分文件的还原结果，请核对项目目录。": "Some file restore results could not be confirmed. Check the project folder.",
@@ -905,8 +907,8 @@
   "来源": "Source",
   "通过云盘打开": "Open via cloud drive",
   "“{name}”下载较慢，已通过云盘下载": "“{name}” was slow to download and switched to cloud drive",
-  "“{name}”上传较慢，已通过云盘上传（{days} 天后过期，可转存到云盘）": "“{name}” was slow to upload and switched to cloud drive (expires in {days} days, or keep it in cloud drive)",
-  "“{name}”上传较慢，已通过云盘上传": "“{name}” uploaded via cloud drive because the original upload was slow",
+  "正在通过云盘加速上传 {percent}%": "Uploading faster via cloud drive {percent}%",
+  "已通过云盘加速上传": "Uploaded faster via cloud drive",
   "附件加载较慢，可手动通过云盘打开或下载": "This attachment is slow to load. You can open or download it via cloud drive.",
   "正在通过云盘打开…": "Opening via cloud drive…",
   "正在通过云盘加速打开…": "Opening faster via cloud drive…",
@@ -916,5 +918,7 @@
   "正在通过云盘下载“{name}”…": "Downloading “{name}” via cloud drive…",
   "图片保存失败，请重试": "Could not save image. Please try again",
   "主持策略未保存：{value1}": "Host strategy not saved: {value1}",
-  "个人策略未保存：{value1}": "Personal strategies not saved: {value1}"
+  "个人策略未保存：{value1}": "Personal strategies not saved: {value1}",
+  "旁观席已换成 {name}，没有撤下；已刷新为最新状态。": "The observer seat has changed to {name}, so nobody was removed; refreshed to the latest state.",
+  "旁观席已经撤下；已刷新为最新状态。": "The observer seat is already empty; refreshed to the latest state."
 }

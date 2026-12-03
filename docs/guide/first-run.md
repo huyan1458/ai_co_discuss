@@ -31,6 +31,8 @@ npm install --global ai_co_discuss@latest
 codiscuss setup
 ```
 
+安装器可检测并配置 Codex CLI、Claude Code CLI、Antigravity CLI（Gemini）、Grok Build CLI 和 CodeBuddy Code CLI。它先查命令路径，再查已知的原生安装位置，并用 `--version` 核对，不会登录。要单独配置 Grok 与 CodeBuddy，可以运行 `codiscuss setup --clients grok,codebuddy`，也可用 `--grok PATH` 或 `--codebuddy PATH` 指定原生程序。Cursor CLI 需显式选择，只安装手动参与的技能。
+
 按提示确认检测到的软件并安装内置技能，包括用于制作三维模型的 `model-generation` 和用于制作视频的 `video-generation`。交互安装的“安装配置”中，还可按需勾选可选随包技能（如社区与视频站查逛技能 `forum-browsing`）、随包工作流，以及在 Windows 上创建“共议”快捷方式（非交互运行可用 `--optional-skills`、`--workflows`）。默认配置完成后，浏览器打开 `http://127.0.0.1:8765`。如果只看到终端输出，手动打开它列出的本机地址；如果提示“待处理”，根据对应项目的提示修正后再运行 `codiscuss setup`。
 
 以后打开房间用 `codiscuss local open`，查看状态用 `codiscuss local status`，停止本机站点及其管理的服务用 `codiscuss local stop`。

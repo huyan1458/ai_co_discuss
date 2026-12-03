@@ -13,6 +13,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { bot_channel } from './channel_bot.mjs';
 import { t } from './i18n.mjs';
+import { QQ_FACE_NAMES } from './qq_faces.mjs';
 
 const ACTION_TIMEOUT_MS = 15_000;
 const GROUP_MEMBER_CHECK_MS = 4_000;
@@ -65,17 +66,113 @@ async function call(account, action, params, options = {}) {
   } finally { socket.close(); }
 }
 
-/** The text and quoted message id of a OneBot message, whether it came as segments or as a CQ-code string. */
+const unescape_cq = value => value.replace(/&#44;/g, ',').replace(/&#91;/g, '[').replace(/&#93;/g, ']').replace(/&amp;/g, '&');
+const web_link = value => /^https?:\/\//i.test(String(value || '')) ? String(value) : '';
+
+/**
+ * A shared card (a link shared from another app, e.g. Xiaohongshu or Bilibili) as plain text: title, description and
+ * link. QQ sends it as an ark `json` segment whose `meta` holds one object (`news`, `detail_1`…); the standard OneBot
+ * `share` segment carries the same fields directly. Returns '' when nothing readable is in it.
+ */
+function card_text(type, data) {
+  let fields = data || {};
+  if (type === 'json') {
+    let ark;
+    try { ark = JSON.parse(String(data?.data ?? '')); } catch { return ''; }
+    fields = Object.values(ark?.meta || {}).find(item => item && typeof item === 'object') || {};
+    fields = { ...fields, source: fields.tag || (fields.qqdocurl ? fields.title : '') };
+  }
+  const url = web_link(fields.qqdocurl) || web_link(fields.jumpUrl) || web_link(fields.url);
+  const title = String((fields.qqdocurl ? fields.desc : fields.title) || '').trim();
+  const desc = String((fields.qqdocurl ? '' : fields.desc || fields.content) || '').trim();
+  if (!url && !title) return '';
+  const head = fields.source && fields.source !== title
+    ? t('分享了一张{source}卡片：{title}', { source: fields.source, title })
+    : t('分享了一张卡片：{title}', { title });
+  return [head, desc, url].filter(Boolean).join('\n');
+}
+
+// `mface` is a sticker from the QQ sticker store; it arrives with an image address like an animated sticker.
+const FILE_SEGMENTS = new Set(['image', 'mface', 'file', 'record', 'video']);
+
+/** One received image, sticker, file, voice or video segment: its kind, a display name and whatever locates its bytes. */
+function file_part(segment_type, data = {}) {
+  const type = segment_type === 'mface' ? 'image' : segment_type;
+  if (segment_type === 'mface' && !web_link(data.url)) return null;
+  const name = String(data.name || data.file_name || data.file || '').split(/[\\/]/).pop().trim()
+    || { mface: 'sticker.gif', image: 'image.jpg', record: 'voice.amr', video: 'video.mp4' }[segment_type] || 'file';
+  return { kind: type === 'image' ? 'image' : 'file', type, name: name.replace(/^\{|\}(?=\.)/g, ''),
+    url: web_link(data.url), file: String(data.file || ''), file_id: String(data.file_id || data.id || ''),
+    ...(data.busid != null ? { busid: Number(data.busid) } : {}) };
+}
+
+/** The `key=value` parameters of one CQ code. */
+function cq_params(body) {
+  return Object.fromEntries(body.split(',').slice(1).map(pair => {
+    const at = pair.indexOf('=');
+    return [pair.slice(0, at), unescape_cq(pair.slice(at + 1))];
+  }));
+}
+
+/**
+ * The words a segment adds in place: its text, a system face as its name, and the caption QQ gives a sticker
+ * (an animated sticker is an image with `sub_type: 1`; a store sticker is `mface`), whose picture is also kept as a file.
+ */
+function inline_text(type, data = {}) {
+  if (type === 'text') return data.text ?? '';
+  if (type === 'face') {
+    const name = QQ_FACE_NAMES[Number(data.id)];
+    return name ? t('[QQ表情：{name}]', { name }) : t('[QQ表情 {id}]', { id: data.id ?? '' });
+  }
+  if (type === 'mface' || type === 'image' && Number(data.sub_type) === 1) return String(data.summary || '');
+  return '';
+}
+
+/**
+ * The text, quoted message ids and received files of a OneBot message, whether it came as segments or as a CQ-code
+ * string. `media` marks a message with nothing readable.
+ */
 export function message_parts(message) {
   if (Array.isArray(message)) {
-    const text = message.filter(part => part.type === 'text').map(part => part.data?.text ?? '').join('').trim();
+    const cards = message.filter(part => ['json', 'share'].includes(part.type)).map(part => card_text(part.type, part.data));
+    const typed = message.map(part => inline_text(part.type, part.data)).join('').trim();
+    const text = [typed, ...cards].filter(Boolean).join('\n');
     const quoted = message.filter(part => part.type === 'reply' && part.data?.id != null).map(part => ({ id: String(part.data.id), text: '' }));
-    return { text, quoted, media: !text && message.some(part => part.type !== 'reply') };
+    const files = message.filter(part => FILE_SEGMENTS.has(part.type)).map(part => file_part(part.type, part.data)).filter(Boolean);
+    return { text, quoted, files, media: !text && !files.length && message.some(part => part.type !== 'reply') };
   }
   const raw = String(message ?? '');
   const quoted = [...raw.matchAll(/\[CQ:reply,(?:[^\]]*,)?id=(-?\d+)[^\]]*\]/g)].map(match => ({ id: match[1], text: '' }));
-  const text = raw.replace(/\[CQ:[^\]]*\]/g, '').replace(/&#91;/g, '[').replace(/&#93;/g, ']').replace(/&amp;/g, '&').trim();
-  return { text, quoted, media: !text && /\[CQ:/.test(raw) };
+  const cards = [...raw.matchAll(/\[CQ:json,data=([^\]]*)\]/g)].map(match => card_text('json', { data: unescape_cq(match[1]) }));
+  const files = [...raw.matchAll(/\[CQ:(image|mface|file|record|video)((?:,[^\]]*)?)\]/g)]
+    .map(match => file_part(match[1], cq_params(match[0].slice(4, -1)))).filter(Boolean);
+  // Escaped text and the words of faces and stickers, in the order they were written.
+  const typed = raw.split(/(\[CQ:[^\]]*\])/).map(piece => {
+    const code = piece.match(/^\[CQ:(\w+)((?:,[^\]]*)?)\]$/);
+    return code ? inline_text(code[1], cq_params(piece.slice(4, -1))) : unescape_cq(piece);
+  }).join('').trim();
+  const text = [typed, ...cards].filter(Boolean).join('\n');
+  return { text, quoted, files, media: !text && !files.length && /\[CQ:/.test(raw) };
+}
+
+/**
+ * Give each received file a download address. Images and files usually carry one; a voice message is resolved with
+ * `get_file`, and a private or group file without one with the matching `get_*_file_url` action. A file that cannot
+ * be resolved keeps an empty `url`, and the router says it could not be saved.
+ */
+async function resolve_files(account, item, signal) {
+  if (!item?.files?.length) return item;
+  const files = await Promise.all(item.files.map(async file => {
+    if (file.url) return file;
+    const attempt = async (action, params) => web_link((await call(account, action, params, { signal }).catch(() => ({}))).url);
+    const url = file.type === 'file' && file.file_id
+      ? item.chat?.kind === 'group'
+        ? await attempt('get_group_file_url', { group_id: Number(item.chat.id), file_id: file.file_id, ...(file.busid != null ? { busid: file.busid } : {}) })
+        : await attempt('get_private_file_url', { user_id: Number(item.sender_id), file_id: file.file_id })
+      : file.file ? await attempt('get_file', { file: file.file, file_id: file.file }) : '';
+    return { ...file, url };
+  }));
+  return { ...item, files };
 }
 
 /** A private message from a person, in the shape `channel_bot.mjs` routes. */
@@ -94,14 +191,14 @@ export function onebot_group_message(event, self_id) {
       || event.group_id == null || event.user_id == null || event.message_id == null
       || !self_id || String(event.user_id) === String(self_id)) return null;
   const raw = event.message ?? event.raw_message;
-  const { text, quoted } = message_parts(raw);
-  if (!text) return null;
+  const { text, quoted, files } = message_parts(raw);
+  if (!text && !files.length) return null;
   const sender_id = String(event.user_id);
   const mentions = Array.isArray(raw) ? raw.filter(part => part.type === 'at').map(part => String(part.data?.qq))
     : [...String(raw ?? '').matchAll(/\[CQ:at,qq=(\d+)(?:,[^\]]*)?\]/g)].map(match => match[1]);
   return { chat: { kind: 'group', id: String(event.group_id), title: String(event.group_name || '') },
     sender: { id: sender_id, name: String(event.sender?.card || event.sender?.nickname || sender_id) },
-    sender_id, text, quoted, mentioned: mentions.includes(String(self_id)), message_id: String(event.message_id) };
+    sender_id, text, quoted, files, mentioned: mentions.includes(String(self_id)), message_id: String(event.message_id) };
 }
 
 /** Read memberships live from the logged-in OneBot instance. */
@@ -151,7 +248,7 @@ async function send_group(account, text, options) {
   const { chat, reply_to, mention, media = [] } = options;
   const message = [
     ...(reply_to ? [{ type: 'reply', data: { id: String(reply_to) } }] : []),
-    ...(mention ? [{ type: 'at', data: { qq: String(mention) } }] : []),
+    ...[mention].flat().filter(Boolean).map(qq => ({ type: 'at', data: { qq: String(qq) } })),
     ...(text ? [{ type: 'text', data: { text } }] : []),
     ...media.map(media_segment),
   ];
@@ -169,8 +266,8 @@ async function listen(account, options) {
     socket.addEventListener('message', event => {
       let data;
       try { data = JSON.parse(String(event.data)); } catch { return; }
-      const item = owner_message(data) || (options.accept_group ? onebot_group_message(data, account.self_id) : null);
-      if (item) queue = queue.then(() => {
+      const parsed = owner_message(data) || (options.accept_group ? onebot_group_message(data, account.self_id) : null);
+      if (parsed) queue = queue.then(() => resolve_files(account, parsed, options.signal)).then(item => {
         if (item.chat?.kind !== 'group') return options.accept(item);
         const current = group_account(options.home);
         if (options.signal.aborted || !current?.owner_id || current.generation !== account.generation) return;

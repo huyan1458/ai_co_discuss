@@ -369,12 +369,13 @@ const comparable = computed(() => Boolean(prev_range_label.value));
 
 /**
  * The change against the previous period as `{ diff, text }`; null without a previous period.
- * `phrase(diff)` returns the whole translated sentence for this figure's unit.
+ * `phrase(diff, sign, magnitude)` returns the whole translated sentence for this figure's unit.
  */
 function change(now, before, phrase = (diff) => t("较上期 {diff}", { diff })) {
   if (!comparable.value || before === null || before === undefined) return null;
   const diff = Math.round(Number(now || 0) - Number(before || 0));
-  return { diff, text: diff ? phrase(`${diff > 0 ? "+" : "−"}${Math.abs(diff)}`) : t("与上期持平") };
+  const sign = diff > 0 ? "+" : "−";
+  return { diff, text: diff ? phrase(`${sign}${Math.abs(diff)}`, sign, Math.abs(diff)) : t("与上期持平") };
 }
 
 /** The four figures that open the page, each with its change against the previous period. */
@@ -385,7 +386,9 @@ const figures = computed(() => {
   return [
     { key: "hours", label: t("AI 累计工作"), value: format_duration(execution_total.value.value),
       note: has_active_seconds.value ? t("实际运行 {duration}", { duration: format_duration(active_total.value.value) }) : "",
-      change: change(hours, before.execution_seconds === undefined ? null : before.execution_seconds / 3600, (diff) => t("较上期 {diff} 小时", { diff })) },
+      change: change(hours, before.execution_seconds === undefined ? null : before.execution_seconds / 3600, (diff, sign, hours) => hours >= 24
+        ? t("较上期 {sign}{days} 天 {hours} 小时", { sign, days: Math.floor(hours / 24), hours: hours % 24 })
+        : t("较上期 {diff} 小时", { diff })) },
     { key: "tasks", label: t("推进的任务"), value: Math.round(task_count.value.value), change: change(overview.value?.initiated, before.initiated) },
     { key: "experts", label: t("最多同时在跑"), value: t("{count} 位", { count: Math.round(peak_members.value.value) }),
       note: t("{count} 个房间", { count: peak.value.rooms || 0 }), change: change(peak.value.members, before.peak_members) },

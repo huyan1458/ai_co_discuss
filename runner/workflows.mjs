@@ -129,10 +129,15 @@ export function workflow_directory(home, id) {
 }
 
 /** One `key: value` frontmatter line split in two; quotes around a value are YAML's, not part of it. */
-function frontmatter_pair(line, label) {
+function frontmatter_pair(line, label, metadata = false) {
   const colon = line.indexOf(':');
   if (colon < 1) throw new Error(`${label} 的头信息只支持单行 key: value：${line.trim()}`);
-  return [line.slice(0, colon).trim(), line.slice(colon + 1).trim().replace(/^(["'])(.*)\1$/, '$2')];
+  const key = line.slice(0, colon).trim(), value = line.slice(colon + 1).trim();
+  // Category is an opaque string, including unknown values. Decode the JSON-style quoting used by the writer.
+  if (metadata && key === 'category' && value.startsWith('"')) {
+    try { return [key, JSON.parse(value)]; } catch { /* Legacy literal quoting still works below. */ }
+  }
+  return [key, value.replace(/^(["'])(.*)\1$/, '$2')];
 }
 
 /**
@@ -150,7 +155,7 @@ export function parse_markdown(text, label) {
     if (!line.trim()) continue;
     if (/^\s/.test(line)) {
       if (!map) throw new Error(`${label} 的头信息缩进行须在无值的 key: 之下：${line.trim()}`);
-      const [key, value] = frontmatter_pair(line, label);
+      const [key, value] = frontmatter_pair(line, label, map === fields.metadata);
       map[key] = value;
       continue;
     }
@@ -180,18 +185,20 @@ function skill_label(fields) {
   return (fields.metadata && typeof fields.metadata === 'object' ? fields.metadata.label : '') || (typeof fields.label === 'string' ? fields.label : '');
 }
 
-/** Human-facing display metadata under `metadata:` (`author`, `source`), never sent to the host. */
+/** Human-facing display metadata under `metadata:`, never sent to the host. */
 function skill_meta(fields) {
   const meta = fields.metadata && typeof fields.metadata === 'object' ? fields.metadata : {};
   const pick = key => (typeof meta[key] === 'string' ? meta[key].trim() : '');
   const author = pick('author'), source = pick('source');
-  return { ...(author ? { author } : {}), ...(source ? { source } : {}) };
+  return { ...(author ? { author } : {}), ...(source ? { source } : {}),
+    ...(typeof meta.category === 'string' ? { category: meta.category } : {}) };
 }
 
 /** SKILL.md frontmatter as the Agent Skills format writes it: display fields (and a sub-workflow's `attach`) go under `metadata`. */
 function skill_fields(id, label, description, attach = [], meta = {}) {
-  const { author, source } = meta;
+  const { author, source, category } = meta;
   return { name: id, description, metadata: { label, ...(author ? { author } : {}), ...(source ? { source } : {}),
+    ...(category === undefined ? {} : { category: JSON.stringify(category) }),
     ...(attach?.length ? { attach: attach.join(', ') } : {}) } };
 }
 
@@ -557,7 +564,7 @@ function keep_resources(directory, staging) {
  */
 export function validate_workflow(input, validate_card) {
   if (!input || typeof input !== 'object') throw new Error('工作流须为对象');
-  const { id } = input;
+  const { id, category } = input;
   workflow_directory('.', id);
   // Checked only when saving: a workflow saved earlier under one of these names can still be read and deleted.
   if (RESERVED_WORKFLOW_IDS.includes(id)) throw new Error(`工作流 ID 不能用 ${id}：它是内置模式 /${id} 的命令`);
@@ -567,6 +574,8 @@ export function validate_workflow(input, validate_card) {
   if (description.length > MAX_WORKFLOW_DESCRIPTION || /\n/.test(description)) throw new Error(`工作流描述最多 ${MAX_WORKFLOW_DESCRIPTION} 字，且不能换行`);
   if (author.length > MAX_WORKFLOW_AUTHOR || /\n/.test(author)) throw new Error(`工作流作者最多 ${MAX_WORKFLOW_AUTHOR} 字，且不能换行`);
   if (source.length > MAX_WORKFLOW_SOURCE || /\n/.test(source)) throw new Error(`工作流出处最多 ${MAX_WORKFLOW_SOURCE} 字，且不能换行`);
+  if (category !== undefined && (typeof category !== 'string' || /[\r\n]/.test(category)))
+    throw workflow_failure('invalid_workflow_category', '工作流分类须为单行字符串');
   if (!skill) throw new Error('SKILL.md 正文不能为空');
   if (skill.length > MAX_WORKFLOW_SKILL) throw new Error(`SKILL.md 正文最多 ${MAX_WORKFLOW_SKILL} 字`);
   const agents = input.agents || [];
@@ -580,6 +589,7 @@ export function validate_workflow(input, validate_card) {
   workflow_cards({ agents: normalized, sub_workflows });
   const flow = validate_flow(input.flow, main_cards, sub_workflows?.map(sub => sub.id));
   return { id, label, description, ...(author ? { author } : {}), ...(source ? { source } : {}), skill, agents: normalized,
+    ...(category === undefined ? {} : { category }),
     ...(resources === undefined ? {} : { resources }),
     ...(sub_workflows === undefined ? {} : { sub_workflows }),
     ...(flow === undefined ? {} : { flow }) };
@@ -712,6 +722,7 @@ export function list_workflows(home, card_ready = null) {
         return { id, label: workflow.label || id, description: workflow.description,
           ...(workflow.author ? { author: workflow.author } : {}),
           ...(workflow.source ? { source: workflow.source } : {}),
+          ...(workflow.category === undefined ? {} : { category: workflow.category }),
           cards: workflow.agents.length, total_cards: all_cards.length, sub_workflow_count: workflow.sub_workflows.length,
           card_platforms: all_cards.map(card_platform),
           directory: workflow.directory,
@@ -797,7 +808,7 @@ function read_saved_workflow(home, id) {
 }
 
 /** A refusal the page shows in its own language (template and parameters) with a stable code. */
-function workflow_failure(code, template, params) {
+function workflow_failure(code, template, params = {}) {
   const message = template.replace(/\{(\w+)\}/g, (match, name) => Object.hasOwn(params, name) ? String(params[name]) : match);
   return Object.assign(new Error(message), { code, error_text: { template, params } });
 }
@@ -993,7 +1004,10 @@ export function save_workflow(home, input, validate_card, base = {}) {
       const carry = { folders: card_folders(directory), replace: base.overwrite === true || base.replace === true || !existsSync(directory),
         backup: (card, folder) => backups.push(backup_card(home, workflow.id, card, folder)) };
       mkdirSync(join(staging, 'experts'), { recursive: true });
-      writeFileSync(join(staging, 'SKILL.md'), serialize_markdown(skill_fields(workflow.id, workflow.label, workflow.description, [], workflow), workflow.skill));
+      const category = workflow.category ?? (carry.replace ? undefined :
+        skill_meta(parse_markdown(readFileSync(join(directory, 'SKILL.md'), 'utf8'), 'SKILL.md').fields).category);
+      const meta = { ...workflow, category };
+      writeFileSync(join(staging, 'SKILL.md'), serialize_markdown(skill_fields(workflow.id, workflow.label, workflow.description, [], meta), workflow.skill));
       write_cards(join(staging, 'experts'), workflow.agents, carry);
       if (workflow.resources) write_resources(staging, workflow.resources);
       else if (existsSync(directory)) keep_resources(directory, staging);
@@ -1323,6 +1337,8 @@ export function workflow_in_use(workflow, room_members) {
 /** Write a room's workflow binding into its configuration object (the caller saves it). */
 export function bind_room_workflow(config, { id, enabled, members, extra_members, scope, project_id }) {
   workflow_directory('.', id);
+  if (scope !== undefined && !['global', 'project'].includes(scope))
+    throw workflow_failure('invalid_workflow_scope', '工作流作用域无效');
   if (members && (typeof members !== 'object' || Array.isArray(members)
     || Object.entries(members).some(([card, name]) => !CARD_ID_PATTERN.test(card) || typeof name !== 'string' || !name))) {
     throw new Error('workflow.members 须为 {卡片ID: 成员名}');

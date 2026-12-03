@@ -781,6 +781,7 @@ const PLATFORM_IDENTITIES = {
   "用户": { label: "User", initials: "U", style: "user", icon: "/icons/user.svg", description: t('发起与协助') },
   Claude: { initials: "CL", style: "claude", icon: "/icons/claude.svg", description: t('AI 身份') },
   Codex: { initials: "CX", style: "codex", icon: "/icons/openai.svg", api_label: "OpenAI API", description: t('AI 身份') },
+  CodeBuddy: { initials: "CB", style: "codebuddy", icon: "/icons/codebuddy.svg", description: t('AI 身份') },
   // The platform ID is Antigravity (the software); screens show its nickname Gemini.
   Antigravity: { label: "Gemini", initials: "GM", style: "gemini", icon: "/icons/gemini.svg", description: t('AI 身份') },
   DeepSeek: { initials: "DS", style: "deepseek", icon: "/icons/deepseek.svg", description: t('AI 身份') },
@@ -967,6 +968,8 @@ state.admin = { loaded: false, local: false, registered: false, setup_available:
 state.device = { id: "", needs: "", pairing_code: "", pairing_fp: "", pairing_machine: "", list: null, prompt: null };
 state.launch = { available: false, remote: false, local_open: false, relay: null, connect_command: "", computer_version: "", profiles: {}, projects: [], presets: [], project_presets: [], create_project_roots: [], builtin_presets: [], hidden_builtins: [], skilled_presets: [], skilled_project_presets: [], workflows: [], project_workflows: [], project_roots: [], description_templates: {}, workspace: {}, scheduler: {}, create_preferences: {}, storage: null, storage_loading: false, storage_error: "", storage_read_at: 0, storage_cleaning: [], error: "", recoveries: [] };
 state.create_host_workflows = false;
+// The workflow the new room starts with (#24780): `{ scope, project_id?, id, label, members: { card: name }, auto: [names] }`.
+state.create_workflow = null;
 state.create_host_permissions = null;
 // Mirrors DEFAULT_API_MAX_REQUESTS in runner/adapters/profiles.mjs; this classic script cannot import it.
 const DEFAULT_API_MAX_REQUESTS = 300;
@@ -992,7 +995,7 @@ for (const name of Object.keys(PLATFORM_IDENTITIES).filter(name => name !== "用
 }
 // A platform is a type; `Claude-review` is another instance of it. Lookups by instance name fall back to the
 // platform, while iteration still lists the platforms only.
-const INSTANCE_PATTERN = /^(Codex|Claude|Antigravity|DeepSeek|Qwen|Grok|OpenAI|Custom)(?:-[0-9A-Za-z_]{1,16})?$/;
+const INSTANCE_PATTERN = /^(Codex|Claude|CodeBuddy|Antigravity|DeepSeek|Qwen|Grok|OpenAI|Custom)(?:-[0-9A-Za-z_]{1,16})?$/;
 /** The platform of an AI instance name, or null for the user and invalid names. */
 function platform_of(name) { return INSTANCE_PATTERN.exec(String(name))?.[1] ?? null; }
 /** Resolve instance names to their platform's entry without listing instances as keys. */
@@ -3151,6 +3154,7 @@ function reset_create_form(folder = null) {
 function restore_create_defaults() {
   active_room_template_id = "";
   state.create_model_specialist = "";
+  state.create_workflow = null;
   element("room-form").reset();
   render_expert_inputs("new-expert-modes", default_experts());
   render_host_options("new-room-host", [], "");
@@ -4079,9 +4083,12 @@ function shown_room() {
   }
   for (const change of member_changes) {
     if (room?.id !== change.room_id) continue;
-    const { member_id, action, role, name } = change;
+    const { member_id, action, role, name, seated } = change;
     const members = rows => rows?.flatMap(member => {
-      if (member.id !== member_id) return [action === "role" && role === "host" && member.role === "host" ? { ...member, role: "member" } : member];
+      // A room has one observer seat: seating a member unseats whoever held it.
+      if (member.id !== member_id) return [action === "role" && role === "host" && member.role === "host" ? { ...member, role: "member" }
+        : action === "observer" && seated && member.observer ? { ...member, observer: false } : member];
+      if (action === "observer") return [{ ...member, observer: Boolean(seated) }];
       if (["remove", "revoke"].includes(action)) return [];
       if (change.member) return [{ ...member, ...change.member }];
       if (action === "role") return [{ ...member, role }];
@@ -4191,7 +4198,7 @@ async function save_intervention_reason(room_id, target, reason) {
 async function change_member(input) {
   const room_id = state.room.id;
   const previous = [...member_changes].filter(item => item.room_id === room_id && !item.done &&
-    (item.member_id === input.member_id || (item.action === "role" && input.action === "role")));
+    (item.member_id === input.member_id || (["role", "observer"].includes(input.action) && item.action === input.action)));
   const previous_host_name = shown_room()?.members?.find(member => member.role === "host")?.name;
   const current = state.room.free?.members || state.room.members;
   const access = current?.find(member => member.id === input.member_id)?.access;
@@ -4253,9 +4260,20 @@ async function change_members_presence({ action, members }) {
 }
 
 /** Owner changes use the website; only automatic members need the local service to reconnect. */
-async function write_member({ room_id, previous_host_name, access, member_id, name, action, role, latest_id, quiet = false }) {
+async function write_member({ room_id, previous_host_name, access, member_id, name, action, role, seated, latest_id, quiet = false }) {
   if (action === "revoke" || action === "narrow") {
     return request_json(`/api/rooms/${room_id}/external-members/${member_id}`, action === "revoke" ? { action } : { action: "update", scope: "discuss" });
+  }
+  if (action === "observer") {
+    // Owner only, read then write: the seat's revision comes from a fresh read, and a seat changed meanwhile is refused.
+    const { seat, revision } = await request_json(`/api/rooms/${room_id}/observer`);
+    // A menu left open in another window may show a seat that has since changed: unseating must not remove the newcomer.
+    if (!seated && seat?.member_id !== member_id) {
+      void refresh_room().catch(() => {});
+      throw new Error(seat ? t("旁观席已换成 {name}，没有撤下；已刷新为最新状态。", { name: seat.label || seat.name })
+        : t("旁观席已经撤下；已刷新为最新状态。"));
+    }
+    return request_json(`/api/rooms/${room_id}/observer`, { member: seated ? name : null, revision });
   }
   if (action === "rejoin") {
     const token = localStorage.getItem(`discuss-access:${room_id}`);
@@ -5208,13 +5226,8 @@ async function upload_draft(room_id, actor, item) {
       }
     });
     transfer?.finish(attachment && attachment.storage !== "object" ? "complete" : "cancelled");
+    // The switch shows on the draft's own card as a cloud badge, not a toast (user 2026-12-03, #24721).
     if (!attachment && !draft_upload_cancelled(item)) return upload_draft(room_id, actor, item);
-    if (!item.removed && attachment) {
-      const name = item.file.name;
-      notify("info", attachment.storage === "object"
-        ? t('“{name}”上传较慢，已通过云盘上传（{days} 天后过期，可转存到云盘）', { name, days: state.object_retention_days || 7 })
-        : t('“{name}”上传较慢，已通过云盘上传', { name }));
-    }
     return;
   } finally {
     transfer?.stop();
@@ -5286,6 +5299,7 @@ async function upload_object_draft(room_id, actor, item, { via_cloud = false } =
   item.cloud_upload_submission ??= new_submission_id();
   const already_bound = item.use_object_upload;
   item.use_object_upload = true;
+  item.upload_via_cloud = via_cloud;
   let reserved = false;
   report_upload_percent(item, 0);
   try {
@@ -5310,6 +5324,7 @@ async function upload_object_draft(room_id, actor, item, { via_cloud = false } =
     else if (!reserved && !already_bound && ([400, 401, 403, 404, 409, 413, 422].includes(error.status)
         || error.code === "object_unreserved")) item.use_object_upload = false;
     if (item.removed) discard_draft_upload(item);
+    item.upload_via_cloud = false;
     report_upload_percent(item, null);
     throw error;
   }
@@ -5375,16 +5390,21 @@ function send_to_object_storage(upload, item, on_progress = null) {
  * whole view for every part would redraw the room while the reader scrolls.
  */
 function report_upload_percent(item, percent, phase = "upload") {
-  if ((item.upload_percent ?? null) === percent && (percent === null || item.upload_phase === phase)) return;
+  const via_cloud = Boolean(item.upload_via_cloud);
+  if ((item.upload_percent ?? null) === percent && (percent === null || item.upload_phase === phase) && item.reported_via_cloud === via_cloud) return;
   item.upload_percent = percent;
   item.upload_phase = phase;
-  document.dispatchEvent(new CustomEvent("discuss:upload-percent", { detail: { id: item.id, percent, phase } }));
+  item.reported_via_cloud = via_cloud;
+  document.dispatchEvent(new CustomEvent("discuss:upload-percent", { detail: { id: item.id, percent, phase, via_cloud } }));
 }
 
-/** How far a draft file in the composer or being sent has come; its percent is null when none is measured. */
+/**
+ * How far a draft file in the composer or being sent has come; its percent is null when none is measured, and
+ * `via_cloud` is set once a slow upload switched to the cloud space.
+ */
 function upload_progress(id) {
   const item = [...state.attachment_drafts, ...send_queue.flatMap(job => job.drafts)].find(draft => draft.id === id);
-  return { percent: item?.upload_percent ?? null, phase: item?.upload_phase ?? "upload" };
+  return { percent: item?.upload_percent ?? null, phase: item?.upload_phase ?? "upload", via_cloud: Boolean(item?.upload_via_cloud) };
 }
 
 /**
@@ -6807,7 +6827,7 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
   // Media settings need a runner registration even when the room has no automatically woken members.
   const launchable = state.launch.available || (!computer_rooms_only() && Boolean(state.launch.relay));
   const options = creation_launch_options();
-  const launching = Object.values(payload.experts).includes("cli")
+  const launching = Object.values(payload.experts).includes("cli") || Boolean(options.workflow)
     || (launchable && Boolean(options.scheduler || options.image_generation || options.video_generation || options.model_generation || state.launch.workspace.cwd || state.launch.workspace.local_project));
   if (launching && !launchable) throw new Error(t('本机唤醒的成员需要连接本机服务；也可改为手动接入'));
   const launch_draft = launching ? options : null;
@@ -10704,9 +10724,22 @@ function creation_launch_options() {
   const { enabled, provider, model, api_key_ref } = state.launch.scheduler;
   return { ...launch_options(), ...(enabled && provider && model && api_key_ref ? { scheduler: { provider, model, api_key_ref } } : {}),
     ...(state.create_host_workflows ? { host_workflows: true, ...(state.create_host_permissions ? { host_permissions: state.create_host_permissions } : {}) } : {}),
+    ...(state.create_workflow ? { workflow: create_workflow_binding(state.create_workflow) } : {}),
     ...(state.create_api_max_requests !== DEFAULT_API_MAX_REQUESTS ? { api_max_requests: state.create_api_max_requests } : {}),
     ...(state.create_image_generation ? { image_generation: true, image_mode: state.create_image_mode } : {}),
     ...(state.create_video_generation ? { video_generation: true } : {}), ...(state.create_model_generation ? { model_generation: true, ...(state.create_model_specialist ? { model_specialist: state.create_model_specialist } : {}) } : {}) };
+}
+
+/** The workflow binding a new room is launched with: its source (scope, project) and which member plays each card. */
+function create_workflow_binding({ scope, project_id, id, members }) {
+  return { id, scope, ...(scope === "project" && project_id ? { project_id } : {}), members };
+}
+
+/** Choose (or clear, with null) the workflow the new room starts with; the panel adds and removes its cards' members. */
+function write_create_workflow(value) {
+  state.create_workflow = value ? JSON.parse(JSON.stringify(value)) : null;
+  create_form_edited = true;
+  publish_view();
 }
 
 /** Whether the new room lets its members draw with this computer's image service. */
@@ -12732,7 +12765,7 @@ function view_snapshot() {
       days: share_draft.days || SHARE_DEFAULT_DAYS, linked: Boolean(share_draft.linked || share_link(share_draft.room_id)), link: share_draft.link || null, cover_images: share_draft.cover_images || [], sites: share_draft.sites || [], card_defaults: share_draft.card_defaults || null, upload: share_draft.upload ? { ...share_draft.upload } : null } : null,
     share_links: SHARE ? {} : share_links(), share_days: SHARE_DAYS,
     tab: state.tab, snapshot_id: state.snapshot_id, context_dirty: state.context_dirty,
-    theme: document.documentElement.dataset.theme, fields, experts, launch, active_room_template_id: launch.room_templates.some(item => item.id === active_room_template_id) ? active_room_template_id : "", named_followup: state.named_followup, create_discussion: state.create_discussion, create_goal: state.create_goal, create_chain_rounds: state.create_chain_rounds, create_host_workflows: state.create_host_workflows, create_host_permissions: state.create_host_permissions, create_api_max_requests: state.create_api_max_requests, create_auto_destroy: state.create_auto_destroy || 0, create_relay_rounds: state.create_relay_rounds ?? 0, create_image_generation: state.create_image_generation,
+    theme: document.documentElement.dataset.theme, fields, experts, launch, active_room_template_id: launch.room_templates.some(item => item.id === active_room_template_id) ? active_room_template_id : "", named_followup: state.named_followup, create_discussion: state.create_discussion, create_goal: state.create_goal, create_chain_rounds: state.create_chain_rounds, create_host_workflows: state.create_host_workflows, create_host_permissions: state.create_host_permissions, create_workflow: state.create_workflow, create_api_max_requests: state.create_api_max_requests, create_auto_destroy: state.create_auto_destroy || 0, create_relay_rounds: state.create_relay_rounds ?? 0, create_image_generation: state.create_image_generation,
     create_host_strategy: state.create_host_strategy || "", host_strategies: state.launch.host_strategies || [],
     host_strategy_pending: Object.fromEntries([...(state.host_strategy_writes || [])].map(([room_id, write]) => [room_id, write.value])) };
 }
@@ -13881,7 +13914,7 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   attachment_preview_download_url, download_attachment_via_cloud, open_attachment_local,
   can_cloud_open_attachment, open_attachment_url, attachment_url_is_external,
   write_expert: write_view_expert, add_instance: add_view_instance, add_preset: add_preset_instance, platform_of, execute: execute_view_action, theme: change_view_theme,
-  reload_workflows, save_card_preset, import_expert, workflow_preset, write_create_host_workflows, write_create_api_max_requests, write_create_auto_destroy, write_create_image_generation, set_room_api_max_requests, set_room_image_generation, set_room_scheduler, set_room_extra_directories, set_room_project_directory,
+  reload_workflows, save_card_preset, import_expert, workflow_preset, write_create_workflow, write_create_host_workflows, write_create_api_max_requests, write_create_auto_destroy, write_create_image_generation, set_room_api_max_requests, set_room_image_generation, set_room_scheduler, set_room_extra_directories, set_room_project_directory,
   write_create_host_strategy, set_room_host_strategy, save_host_strategy_preset, delete_host_strategy_preset,
   admin: { register: register_admin, login: login_admin, logout: logout_admin,
     update_profile: update_admin_profile, avatar_from_file: admin_avatar_from_file, validate: validate_admin_form,

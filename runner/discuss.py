@@ -65,6 +65,7 @@ SESSION_VARIABLES = (("CLAUDE_CODE_SESSION_ID", "claude"), ("CODEX_THREAD_ID", "
 READ_ONLY_HEADER = "X-Discussion-Read-Only"
 # What a room-scoped credential may read beyond its room on its site: the room list and every room's read routes.
 CROSS_ROOM_READ_PATH = re.compile(r"/api/rooms(?:/[^/]+(?:/.*)?)?|/r/[^/]+(?:/.*)?")
+GROUP_RECORD_PATH = re.compile(r"/api/rooms/[^/]+(?:/messages(?:/[0-9]+)?|/attachments(?:/[0-9a-f]{32}(?:/content)?)?)?")
 MAX_TEXT_LENGTH = 32000
 MAX_SUMMARY_LENGTH = 1000
 # An inline `message post --body` is for a one- or two-sentence reply: it cannot carry line breaks, so a longer answer
@@ -74,13 +75,13 @@ MAX_BRIEF_LENGTH = 1600
 MAX_MEMBER_HANDLE = 80
 PARTICIPANTS = ("用户", "Codex", "Claude", "Antigravity", "DeepSeek", "Qwen", "Grok", "OpenAI", "Custom")
 # A platform is a type; `Claude-review` is a second Claude instance with its own session. Mirrors backend/identity.py.
-INSTANCE_PATTERN = re.compile(r"(Codex|Claude|Antigravity|DeepSeek|Qwen|Grok|OpenAI|Custom)(?:-[0-9A-Za-z_]{1,16})?")
+INSTANCE_PATTERN = re.compile(r"(Codex|Claude|CodeBuddy|Antigravity|DeepSeek|Qwen|Grok|OpenAI|Custom)(?:-[0-9A-Za-z_]{1,16})?")
 KINDS = ("opinion", "moderation", "chat")
 # Room IDs are the first 12 hex characters of a UUID (backend/server.py create_room).
 ROOM_ID_LENGTH = 12
-OVERVIEW_FIELDS = ("id", "title", "goal", "host", "phase", "focus", "message_count",
+OVERVIEW_FIELDS = ("id", "title", "goal", "host", "observer", "phase", "focus", "message_count",
                    "latest_id", "state_until", "current_turn", "queued_turns", "held_since", "limits", "completed_rounds", "answered_turns", "duplicate", "submission_id",
-                   "mode", "members", "free", "descriptions", "experts", "field_notes", "host_strategy")
+                   "mode", "members", "free", "descriptions", "experts", "field_notes", "host_strategy", "group_history")
 # Agent tools cut long command output (Claude Code past 30000 characters, Codex CLI past 10000 tokens), so a page stays inside both.
 LIST_OUTPUT_CHARS = 8000
 # An attachment shown inside its message: identity, type, size, content hash and where to read it.
@@ -160,6 +161,7 @@ class RequestPlan:
     attachment_directory: str | None = None
     task_attachment_directory: Path | None = None
     attachment_read_scope: dict | None = None
+    group_attachment: bool = False
     recovered_answer: dict | None = None
 
 
@@ -392,6 +394,12 @@ def room_commands(subcommands, registry):
             parser.add_argument("--submission-id", type=submission_id, help="按建房提交编号精确查询")
         elif action in ("view", "brief"):
             parser.add_argument("--request", type=positive_int, help="手动成员：按自己的有效请求限制可读原文")
+    observer = add_leaf(subcommands, registry, "room observer",
+                        "房主先读取旁观席，再带 revision 指定或撤下 / Owner reads the observer seat before setting or clearing it", True)
+    seat = observer.add_mutually_exclusive_group()
+    seat.add_argument("--member", type=member_handle, help="指定只读成员 / Seat a read-only member")
+    seat.add_argument("--clear", action="store_true", help="撤下旁观席 / Clear the observer seat")
+    observer.add_argument("--revision", help="读取旁观席返回的版本 / Revision from the preceding seat read")
     strategy = add_leaf(subcommands, registry, "room host-strategy", "读取或设置房间主持策略 / Read or set the room host strategy", True)
     selection = strategy.add_mutually_exclusive_group()
     selection.add_argument("--text")
@@ -438,6 +446,9 @@ def message_commands(subcommands, registry):
     paging.add_argument("--page", type=positive_int, default=1)
     paging.add_argument("--after", type=non_negative_int, help="只读此消息编号之后的内容；按 next_after 续读")
     listing.add_argument("--query", help="关键词或消息编号")
+    listing.add_argument("--since", help=attachment_text("起始日期或 ISO 时间（含）"))
+    listing.add_argument("--until", help=attachment_text("结束日期（含当天）或 ISO 时间（不含）"))
+    listing.add_argument("--has-attachment", action="store_true", help=attachment_text("只列带附件的消息"))
     listing.add_argument("--author", type=member_handle, help="只列该成员的消息（显示名或成员 ID）")
     listing.add_argument("--mention", type=participant)
     listing.add_argument("--kind", choices=KINDS, help="筛选观点、主持说明或协作消息")
@@ -464,6 +475,8 @@ def message_commands(subcommands, registry):
                       help="已上传附件 ID；可重复指定，最多 10 个")
     add_text(post, "summary")
     post.add_argument("--kind", choices=("chat", "moderation"), default="chat")
+    post.add_argument("--no-finding", action="store_true",
+                      help="无声结束本次自动旁观 / Complete an automatic observation without posting")
     post.add_argument("--execution", type=positive_int, help="自由房间：本次执行编号；省略时用凭据绑定的执行。执行失效后不能改作普通发言；只被本机服务判失败、未被重试的执行仍收下回答")
     post.add_argument("--experience", help="派活依据的经验编号 / Host experience ID for this dispatch")
     post.add_argument("--to", type=member_handle, action="append", default=[],
@@ -519,6 +532,7 @@ def attachment_commands(subcommands, registry):
     listing = add_leaf(subcommands, registry, "attachment list", "分页读取已发送附件；按提交编号核对上传", True)
     listing.add_argument("--page", type=positive_int, default=1)
     listing.add_argument("--message", type=positive_int, help="只读指定消息的附件")
+    listing.add_argument("--name", help=attachment_text("按文件名筛选，可用部分名称"))
     listing.add_argument("--submission-id", type=submission_id, help="核对一次上传，包含尚未发送的文件")
     view = add_leaf(subcommands, registry, "attachment view", "读取文件名、类型、大小与下载地址", True)
     view.add_argument("id", type=attachment_id)
@@ -1000,6 +1014,10 @@ def plan_room(args):
             payload["folder_id"] = args.folder_id
         return RequestPlan("/api/rooms", "POST", payload, "overview")
     base = f"/api/rooms/{args.room}"
+    if args.action == "observer":
+        if args.member or args.clear:
+            return RequestPlan(base + "/observer", "POST", {"member": args.member, "revision": args.revision})
+        return RequestPlan(base + "/observer")
     if args.action == "host-strategy":
         return plan_host_strategy(args, base)
     if args.action == "read":
@@ -1042,6 +1060,7 @@ def plan_message(args):
     if args.action == "list":
         params = {"page": args.page, "q": args.query, "author": args.author, "mention": args.mention,
                   "after": args.after, "kind": args.kind, "submission_id": args.submission_id,
+                  "since": args.since, "until": args.until, "has_attachment": "1" if args.has_attachment else None,
                   "max_output_chars": LIST_OUTPUT_CHARS, "fold_visuals": "1", **read_context_params(args)}
         return RequestPlan(base, params={key: value for key, value in params.items() if value is not None}, view="message_list")
     actor = require_actor(args)
@@ -1049,6 +1068,12 @@ def plan_message(args):
         raise CliError("--proactive 只用于 chat 消息，不能与 --execution / --request 同用")
     if not args.execution and not args.request and not args.proactive:
         args.execution = bound_execution(args)
+    if args.no_finding:
+        if not args.execution or any((args.request, args.to, args.detach, args.proactive, args.attachment,
+                                      getattr(args, "body", None), getattr(args, "body_file", None), args.changes, args.patch_file)):
+            raise CliError("--no-finding 须绑定自动旁观执行，不带正文或派活 / "
+                           "--no-finding requires an automatic observer execution without a message or dispatch")
+        return RequestPlan(base, "POST", {"no_finding": True, "execution_id": args.execution, "author": actor})
     if (args.to or args.handoff) and args.kind != "chat":
         raise CliError("--to / --handoff 仅用于 chat 消息")
     if args.kind == "moderation" and not (args.execution or args.request):
@@ -1148,7 +1173,7 @@ def plan_attachment(args):
     """Keep file bytes outside JSON messages and all storage targets explicit."""
     base = f"/api/rooms/{args.room}/attachments"
     if args.action == "list":
-        params = {"page": args.page, "message_id": args.message, "submission_id": args.submission_id}
+        params = {"page": args.page, "message_id": args.message, "name": args.name, "submission_id": args.submission_id}
         return RequestPlan(base, params={key: value for key, value in params.items() if value is not None})
     if args.action == "upload":
         path = Path(args.file)
@@ -2052,6 +2077,10 @@ def prepare_attachment_upload(plan, url, timeout, headers):
 def send_request(plan, url, timeout, headers=None):
     """Send once it is accepted, retrying only a refused connection, with TLS verification and bounded waiting."""
     if plan.download_file is not None:
+        if plan.group_attachment:
+            cache = RequestPlan(plan.path.removesuffix("/content") + "/cache",
+                                params={"lease": plan.cache_lease} if plan.cache_lease else None)
+            return attachment_request(cache, url, max(timeout, TRANSFER_SECONDS), headers)
         attachment = attachment_request(RequestPlan(plan.path.removesuffix("/content")), url, timeout, headers)
         require_object_download_available(attachment)
         task_default = plan.download_file == "" and plan.task_attachment_directory is not None
@@ -2363,8 +2392,10 @@ def finish_creation_access(args, site, plan, value):
 
 def cross_room_read(access, site, method, target):
     """Whether this credential permits a plain read of another room on the same site."""
-    return (method == "GET" and access.get("window") != "group" and access.get("site", "").rstrip("/") == site
-            and CROSS_ROOM_READ_PATH.fullmatch(target) is not None)
+    group = access.get("window") == "group"
+    path = GROUP_RECORD_PATH if group else CROSS_ROOM_READ_PATH
+    return (method == "GET" and not (group and access.get("private_chat"))
+            and access.get("site", "").rstrip("/") == site and path.fullmatch(target) is not None)
 
 
 def access_headers(args, site, path, method="GET"):
@@ -2386,12 +2417,21 @@ def access_headers(args, site, path, method="GET"):
             token = access.get("token")
             if not isinstance(token, str) or not 32 <= len(token) <= 256:
                 raise CliError("凭据文件中的 token 无效")
-            return {READ_ONLY_HEADER: "1", "X-Discussion-Token": token}
+            headers = {READ_ONLY_HEADER: "1", "X-Discussion-Token": token}
+            execution = access.get("execution_id")
+            if type(execution) is int and 0 < execution < 2**63:
+                headers["X-Discussion-Execution"] = str(execution)
+            return headers
         raise CliError("凭据文件不属于本次站点和房间")
     token = access.get("token")
     if not isinstance(token, str) or not 32 <= len(token) <= 256:
         raise CliError("凭据文件中的 token 无效")
     headers = {"X-Discussion-Token": token}
+    execution = access.get("execution_id")
+    if (access.get("window") == "group" or access.get("restricted_group_report")) and method == "GET" and type(execution) is int and 0 < execution < 2**63:
+        headers["X-Discussion-Execution"] = str(execution)
+    if access.get("restricted_group_report"):
+        return headers  # Its standalone session must not replace the Direct messages conversation.
     # A hosting Claude Code or Codex session reports itself on any call, so a manual member can be taken over before it first speaks.
     for variable, client in SESSION_VARIABLES:
         session_id = os.getenv(variable, "").strip()
@@ -2418,9 +2458,8 @@ def check_task_files(args):
         except CliError:
             access = {}
     if access.get("window") == "group" and access.get("private_chat") and getattr(args, "operation", "") not in (
-            "room view", "message view", "message list"):
-        raise CliError("群窗口的私聊只能读取房间和消息，不能从命令行发言或修改房间。 / "
-                       "Group-window private chats can only read the room and its messages from the command line.", 2)
+            "room view", "message view", "message list", "attachment list", "attachment view"):
+        raise CliError(attachment_text("群窗口的私聊只能查看房间、消息和附件信息，不能发言或修改房间。"), 2)
     check_file_scope(args, access.get("file_scope"))
 
 
@@ -2556,8 +2595,16 @@ def attachment_destination_preview(args, plan):
         return {}
     if plan.download_file:
         return {"destination": plan.download_file}
-    root = task_download_directory(args, load_access(args)) or Path("attachment-cache")
+    access = load_access(args)
+    root = (Path("attachment-views") / access["room"] / str(access.get("execution_id") or "<execution>")
+            if is_group_attachment_download(args, access) else task_download_directory(args, access) or Path("attachment-cache"))
     return {"destination": str(root / plan.path.split("/")[-2] / "<原文件名>")}
+
+
+def is_group_attachment_download(args, access):
+    """Group turns and reads of a delegated task's source group use the service's read-only projection."""
+    return access.get("window") == "group" or (
+        bool(access.get("moss_source_window")) and access["moss_source_window"] == args.room)
 
 
 def run(args, registry):
@@ -2587,7 +2634,10 @@ def run(args, registry):
         access = load_access(args)
         plan.cache_lease = access.get("attachment_cache_lease")
         plan.attachment_directory = access.get("attachment_directory")
-        if plan.download_file == "" and access.get("transport") != "external":
+        plan.group_attachment = plan.download_file is not None and is_group_attachment_download(args, access)
+        if plan.group_attachment and plan.download_file:
+            raise CliError(attachment_text("群附件下载到执行的只读缓存，不支持 --dest"), 2)
+        if plan.download_file == "" and not plan.group_attachment and access.get("transport") != "external":
             plan.task_attachment_directory = task_download_directory(args, access)
         plan.attachment_read_scope = access.get("file_scope")
         key_file = access.get("entry_key_file")

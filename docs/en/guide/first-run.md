@@ -29,6 +29,8 @@ npm install --global ai_co_discuss@latest
 codiscuss setup
 ```
 
+Setup can detect and configure Codex CLI, Claude Code CLI, Antigravity CLI (Gemini), Grok Build CLI, and CodeBuddy Code CLI. It checks PATH and known native install locations, then verifies the executable with `--version` without signing in. To configure just Grok and CodeBuddy, run `codiscuss setup --clients grok,codebuddy`. Use `--grok PATH` or `--codebuddy PATH` to specify a native executable. Cursor CLI must be selected explicitly and installs skills for manual participation only.
+
 Confirm the detected tools and install the built-in skills, including `model-generation` for 3D models and `video-generation` for videos. Under **Install settings**, interactive setup also lets you select optional bundled skills (such as `forum-browsing`), bundled workflows, and on Windows **Create CoDiscuss shortcut** (for non-interactive runs, pass `--optional-skills` or `--workflows`). By default, setup opens `http://127.0.0.1:8765`. If only the terminal output appears, open the local address it prints. If setup reports **Configuration needs attention**, follow the instructions for the affected item and rerun `codiscuss setup`.
 
 Later, use `codiscuss local open` to open the site, `codiscuss local status` to check it, and `codiscuss local stop` to stop the site and its managed services.

@@ -207,6 +207,9 @@ function create_library({ view, bridge }) {
     if (flows.get(key)?.raw !== raw) flows.set(key, { raw, flow: JSON.parse(raw).flow || null });
     return flows.get(key).flow;
   }
+  // 新建房间并启用 (#24780): `start_request` asks the workspace to open the new-room panel for a workflow (it leaves this
+  // page first, asking about unsaved changes); once it did, `create_start` holds the workflow until the panel takes it.
+  const start_request = ref(null), create_start = ref(null);
   // The workflow whose deletion awaits confirmation (its composite key), and the action waiting on "放弃未保存的修改？".
   const deleting = ref(""), leaving = ref(null);
   // Why the open workflow cannot simply be saved: "changed" or "exists".
@@ -748,11 +751,28 @@ function create_library({ view, bridge }) {
     finally { pending_items.value.delete(key); }
   }
 
+  /** Why a workflow cannot start a room now, or "": paused, unreadable, or some cards' software is not set up here. */
+  function start_problem(item) {
+    if (!item) return t("工作流已不在库里");
+    if (item.disabled) return t("工作流已停用，启用后才能用它建房");
+    return workflow_problem(item);
+  }
+
+  /** 新建房间并启用: open the new-room panel with this workflow chosen (a project workflow also chooses its project). */
+  function request_start(item) {
+    const problem = start_problem(item);
+    if (problem) { bridge.notify("warning", problem); return; }
+    start_request.value = { scope: item.scope || "global", id: item.id, label: item.label || item.id,
+      ...(item.scope === "project" ? { project_id: item.project_id, project_name: item.project_name || "", ...(item.saved_project_id ? { saved_project_id: item.saved_project_id } : {}) } : {}), at: Date.now() };
+  }
+
   /** An entry's "…" menu, tailored to global, writable project, and read-only project workflows. */
   function item_menu(item) {
     const is_project = item.scope === "project";
     const key = workflow_key(item);
-    const groups = [];
+    const groups = [[
+      { label: t("新建房间并启用"), icon: "i-lucide-square-plus", disabled: Boolean(start_problem(item)), onSelect: () => request_start(item) },
+    ]];
     if (is_project && item.readonly) {
       return [...groups, [
         { label: t("导出"), icon: "i-lucide-download", disabled: Boolean(item.error), onSelect: () => export_workflow(item) },
@@ -850,5 +870,6 @@ function create_library({ view, bridge }) {
     skill_request, stacked, dirty, add_items, reference_drafts_for, invalidate_saved,
     guard, discard, select, create_blank, close_page, on_zip, on_folder, save,
     remove, move_workflow, copy_workflow, item_menu, start_rename, commit_rename,
+    load_all, start_request, create_start, start_problem, request_start,
   };
 }

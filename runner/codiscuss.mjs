@@ -180,21 +180,30 @@ async function moss_window_guard(args) {
   const file = process.env.DISCUSS_ACCESS_FILE || (flag >= 0 ? args[flag].split(/=(.*)/s)[1] ?? args[flag + 1] : '');
   if (!file) return;
   const { readFileSync } = await import('node:fs');
-  const { window, private_chat } = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  const { window, private_chat, restricted_group_report } = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   if (!['private', 'group'].includes(window)) return;
   bound_access_guard(args, { DISCUSS_ACCESS_FILE: file });
   const [command, sub, action] = args;
   if (window === 'group' && private_chat) {
     if (['help', '--help', '-h'].includes(command) || (command === 'room' && sub === 'view') ||
-        (command === 'message' && ['view', 'list'].includes(sub))) return;
-    throw new Error(t('群窗口的私聊只能读取房间和消息，不能从命令行发言或修改房间。'));
+        (['message', 'attachment'].includes(command) && ['view', 'list'].includes(sub))) return;
+    throw new Error(t('群窗口的私聊只能查看房间、消息和附件信息，不能发言或修改房间。'));
+  }
+  if (window === 'group' || restricted_group_report) {
+    const controls = restricted_group_report ? ['windows', 'rooms', 'room-post'] : ['windows', 'create-room', 'room-post'];
+    if (['help', '--help', '-h'].includes(command) ||
+        (command === 'launch' && sub === 'host-control' && controls.includes(action)) ||
+        (command === 'room' && ['view', 'protocol'].includes(sub)) ||
+        (command === 'execution' && ['status', 'view'].includes(sub)) ||
+        ['message', 'attachment', 'question'].includes(command) ||
+        (window === 'group' && (command === 'memory' || command === 'channel' && sub === 'send'))) return;
+    throw new Error(t('此窗口执行无权使用该命令。'));
   }
   const input = args.some(arg => /^--(?:file|stdin)(?:=|$)/.test(arg));
   const status = !input && (['settings', 'object-storage-settings', 'presets', 'projects', 'image-settings', 'tts-settings',
     'local-speech', 'weixin', 'devices', 'browse-directory'].includes(sub) ||
     (sub === 'notify' && [undefined, 'status', 'groups'].includes(action)));
-  const room_control = sub === 'host-control' && (window === 'group' ? ['create-room', 'room-post'].includes(action)
-    : ['rooms', 'folders', 'create-room', 'room-post', 'archive-room'].includes(action));
+  const room_control = sub === 'host-control' && ['windows', 'rooms', 'folders', 'create-room', 'room-post', 'archive-room'].includes(action);
   const service_read = (command === 'service' && ['status', 'list', 'help', '--help', '-h'].includes(sub)) ||
     (command === '--json' && ['status', 'list'].includes(sub));
   const private_skill = window === 'private' && (['analytics', 'schema'].includes(command) ||
@@ -239,11 +248,12 @@ async function main(args = process.argv.slice(2)) {
   if (command === 'launch') return launch_main(args.slice(1));
   if (command === 'channel' && args[1] === 'send') {
     const { values } = parseArgs({ args: args.slice(2), options: { text: { type: 'string' },
-      'body-file': { type: 'string' }, attachment: { type: 'string', multiple: true }, ticket: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
-    if (values.help) return process.stdout.write(t('用法：codiscuss channel send --text 正文或 --body-file FILE [--ticket TICKET]。群窗口另支持 --attachment ID。') + '\n');
+      'body-file': { type: 'string' }, attachment: { type: 'string', multiple: true }, channel: { type: 'string' },
+      ticket: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
+    if (values.help) return process.stdout.write(t('用法：codiscuss channel send --text 正文或 --body-file FILE [--ticket TICKET]。群窗口另支持 --attachment ID；私信可用 --channel 选择本轮补充消息的来源渠道。') + '\n');
     const { host_control } = await import('./discussion_launch.mjs');
     const result = await host_control(service_home(), 'channel-send', { access_file: process.env.DISCUSS_ACCESS_FILE,
-      text: values.text, body_file: values['body-file'], ticket: values.ticket, attachments: values.attachment });
+      text: values.text, body_file: values['body-file'], ticket: values.ticket, attachments: values.attachment, channel: values.channel });
     return process.stdout.write(JSON.stringify(result) + '\n');
   }
   if (command === 'memory') {

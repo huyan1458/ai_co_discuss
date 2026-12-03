@@ -26,7 +26,7 @@ const REPEAT = Math.max(1, Number.parseInt(options.repeat, 10) || 1);
 
 /** Run one case through the same function the runner uses; returns what the system did and what the model chose. */
 async function run_case(item) {
-  if (['moss_group', 'moss_group_output', 'moss_group_costly'].includes(item.scene)) return run_group_case(item);
+  if (['moss_group', 'moss_group_output', 'moss_group_costly', 'moss_group_relation'].includes(item.scene)) return run_group_case(item);
   const context = item.context || [];
   const message = { id: Math.max(0, ...context.map(entry => entry.id)) + 1, author: '用户', text: item.message, reply_to: item.reply_to };
   const free = fixtures.free;
@@ -86,6 +86,11 @@ async function run_group_case(item) {
     const evidence = result.detail[index];
     result.detail = [{ ...evidence, probabilities: { costly: evidence.probabilities['是'], small: evidence.probabilities['否'] } }];
     return { result, acted: result.action === 'respond' ? result.costly ? 'costly' : 'small' : result.action };
+  }
+  if (item.scene === 'moss_group_relation') {
+    const index = result.input.questions.findIndex(question => question.name === 'relation');
+    result.detail = [result.detail[index]];
+    return { result, acted: result.relation };
   }
   const acted = result.action === 'owner' && result.visibility === 'private' ? 'owner_private' : result.action;
   return { result, acted };

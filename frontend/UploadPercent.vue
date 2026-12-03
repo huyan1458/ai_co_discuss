@@ -1,7 +1,7 @@
 <script setup>
 /**
  * How far one draft file has come, handed to the slot as `percent` (0–100, or null when none is measured) and `phase`
- * ("compress" or "upload"). It listens by itself, so a percent changing redraws only what the slot shows, even inside
+ * ("compress" or "upload"), and `via_cloud` once a slow upload switched to the cloud space. It listens by itself, so a percent changing redraws only what the slot shows, even inside
  * the memoized transcript.
  */
 import { onBeforeUnmount, ref, watch } from "vue";
@@ -23,5 +23,5 @@ onBeforeUnmount(() => document.removeEventListener("discuss:upload-percent", upd
 </script>
 
 <template>
-  <slot :percent="progress.percent" :phase="progress.phase" />
+  <slot :percent="progress.percent" :phase="progress.phase" :via_cloud="progress.via_cloud" />
 </template>

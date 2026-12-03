@@ -19,6 +19,9 @@ import WebSearchSettings from "./WebSearchSettings.vue";
 import HostWorkflowSwitch from "./HostWorkflowSwitch.vue";
 import HostStrategySettings from "./HostStrategySettings.vue";
 import ExternalExpertCard from "./ExternalExpertCard.vue";
+import WorkflowPicker from "./WorkflowPicker.vue";
+import { picker_candidates } from "./workflow-categories.js";
+import { use_workflow_library, workflow_key } from "./workflow-library.js";
 import PlatformConfigDialog from "./PlatformConfigDialog.vue";
 import { invite_after_creation } from "./external-members.js";
 import { download_expert, expert_files_from_folder, expert_files_from_md, expert_files_from_zip } from "./workflow-files.js";
@@ -109,6 +112,8 @@ const needs_connection = computed(() => automatic.value && !launchable.value);
 let connection_timer = 0;
 /** Why the create button is disabled, in the order the user can fix it. */
 const blocker = computed(() => {
+  if (workflow_reading.value) return t("正在读取工作流的成员卡片");
+  if (workflow_missing.value.length) return t("工作流「{name}」需要 {names} 由本机唤醒；可重新选择或清除工作流", { name: chosen_workflow.value.label, names: workflow_missing.value.map((name) => bridge.member_label(name)).join(t("、")) });
   if (discussing.value && selected.value[host.value] !== "cli") return t("开启讨论需要先添加一位由本机唤醒的主持人");
   if (goal.value && selected.value[host.value] !== "cli") return t("开启 Goal 需要先添加一位由本机唤醒的主持人");
   if (goal.value && !goal.value.objective.trim()) return t("填写 Goal 目标");
@@ -118,7 +123,8 @@ const blocker = computed(() => {
   if (unready.length && relay.value) return t("在电脑「{computer}」上配置 {names}", { computer: relay.value.name, names: unready.join(t("、")) });
   return unready.length ? t("补齐 {names} 的接入配置", { names: unready.join(t("、")) }) : scheduler_unready.value ? t("补齐决策模型配置，或移出决策模型") : "";
 });
-const submit_disabled = computed(() => !room_ready.value || Boolean(blocker.value) || scheduler_unready.value || is_running("create"));
+// While a chosen workflow's cards are still being read, the form is not what it will be, so it cannot be submitted yet.
+const submit_disabled = computed(() => !room_ready.value || Boolean(blocker.value) || scheduler_unready.value || is_running("create") || workflow_reading.value);
 
 /** Keep the host inside the selected members that answer by themselves. */
 function ensure_host() {
@@ -410,6 +416,10 @@ function apply_host_access() {
 /** Remove a role, repair the host and return keyboard focus to the library entry. */
 function remove_expert(name) {
   set_expert_mode(name, "");
+  // A member the workflow added that the user removes is no longer the workflow's to take back: added again by hand
+  // under the same name, it is the user's, and clearing or switching the workflow keeps it.
+  const current = chosen_workflow.value;
+  if (current?.auto?.includes(name)) bridge.write_create_workflow({ ...current, auto: current.auto.filter((item) => item !== name) });
   nextTick(() => library.value?.focus_first());
 }
 
@@ -449,9 +459,96 @@ async function quick_create() {
   submit({ auto_archive: QUICK_ARCHIVE_DAYS });
 }
 
+// The workflow the room starts with (#24780): choosing one adds a member per card beside the ones the user picked, and a
+// project workflow also chooses its project; switching or clearing takes back only what the last choice added. The room
+// is created with the binding in the same launch, so its first wake already follows the workflow.
+const workflow_library = use_workflow_library();
+const chosen_workflow = computed(() => view.value.create_workflow || null);
+const workflow_open = ref(false), workflow_reading = ref(false), workflow_listed = ref(Boolean(workflow_library.all_list.value));
+let workflow_request = 0;
+const workflow_candidates = computed(() => picker_candidates(workflow_library.all_list.value
+  ? [...workflow_library.all_project.value, ...workflow_library.all_global.value] : workflow_library.global_workflows.value));
+// Cards whose member was removed or switched to manual: the launch could not bind them, so creating waits.
+const workflow_missing = computed(() => chosen_workflow.value ? Object.values(chosen_workflow.value.members).filter((name) => selected.value[name] !== "cli") : []);
+// A project workflow's own `project_id` comes from its folder's path; the list also gives `saved_project_id`, the saved
+// project (as this computer and a paired device list it) that folder is, and only that chooses the project here.
+const workflow_project = (target) => target.saved_project_id
+  ? ((relay.value ? relay.value.projects : view.value.launch.projects) || []).find((project) => project.id === target.saved_project_id) : null;
+const same_path = (left, right) => String(left || "").replace(/[\\/]+$/, "").toLowerCase() === String(right || "").replace(/[\\/]+$/, "").toLowerCase();
+watch(workflow_open, (open) => {
+  if (open) workflow_library.load_all()?.finally?.(() => { workflow_listed.value = true; });
+});
+
+/** Take back the members the last chosen workflow added that are still in the form, and forget the workflow. */
+function drop_workflow() {
+  for (const name of chosen_workflow.value?.auto || []) if (selected.value[name]) set_expert_mode(name, "");
+  bridge.write_create_workflow(null);
+}
+
+/** A choice still being read is dropped: its late result must not reach the form. */
+function cancel_workflow_read() {
+  workflow_request++;
+  workflow_reading.value = false;
+}
+onBeforeUnmount(cancel_workflow_read);
+
+/** Clear the workflow (the "×", or its project directory changed): a choice still being read is dropped too. */
+function clear_workflow() {
+  cancel_workflow_read();
+  drop_workflow();
+}
+
+/** Choose a workflow: read its cards, put its project in place, add one member per card (and a host if there is none). */
+async function choose_workflow(target) {
+  workflow_open.value = false;
+  if (chosen_workflow.value && workflow_key(chosen_workflow.value) === workflow_key(target)) { cancel_workflow_read(); return; }
+  const request = ++workflow_request;
+  workflow_reading.value = true;
+  let workflow;
+  try { workflow = await bridge.local_request("workflows", { action: "get", id: target.id, scope: target.scope || "global", ...(target.scope === "project" ? { project_id: target.project_id } : {}) }); }
+  catch (error) { if (request === workflow_request) bridge.notify("error", error.message); return; }
+  finally { if (request === workflow_request) workflow_reading.value = false; }
+  if (request !== workflow_request) return;
+  const project = target.scope === "project" ? workflow_project(target) : null;
+  if (target.scope === "project" && !project) return bridge.notify("error", t("找不到工作流「{name}」所属的项目，请先在项目目录里添加该项目", { name: workflow.label || target.id }));
+  drop_workflow();
+  if (project) relay.value ? bridge.write_launch("workspace", "local_project", project.id) : bridge.write_launch("workspace", "cwd", project.path);
+  const auto = [];
+  // The host organizes the workflow, so a form without members first gets the same host quick creation would add.
+  if (!selected_names.value.length) {
+    const host_name = experts.value.find((item) => bridge.launch_clients[item] && (bridge.default_launch_entry(item), bridge.launch_ready(item)));
+    if (host_name) { add_expert(host_name); auto.push(host_name); }
+  }
+  const members = {};
+  for (const agent of workflow.agents || []) {
+    const name = bridge.add_preset(EXPERT_CONTAINER, bridge.workflow_preset(agent), "cli");
+    members[agent.card] = name;
+    auto.push(name);
+  }
+  bridge.write_create_workflow({ scope: target.scope || "global", id: target.id, label: workflow.label || target.label || target.id,
+    ...(project ? { project_id: target.project_id, saved_project_id: project.id, project_name: project.name } : {}), members, auto });
+  nextTick(ensure_host);
+}
+
+// 新建房间并启用 from the 工作流 page hands its workflow over once the panel is open.
+watch(workflow_library.create_start, (target) => {
+  if (!target) return;
+  workflow_library.create_start.value = null;
+  choose_workflow(target);
+}, { immediate: true });
+// A project workflow belongs to its project: choosing another directory (or none) drops it, and says why.
+watch(() => [view.value.launch.workspace?.cwd || "", view.value.launch.workspace?.local_project || ""], ([cwd, local_project]) => {
+  const current = chosen_workflow.value;
+  if (current?.scope !== "project") return;
+  const project = workflow_project(current);
+  if (project && (relay.value ? local_project === project.id : same_path(cwd, project.path))) return;
+  clear_workflow();
+  bridge.notify("warning", t("已清除工作流「{name}」：它属于项目「{project}」，项目目录已更换", { name: current.label, project: current.project_name || current.project_id }));
+});
+
 const summary = computed(() => {
   const names = Object.keys(selected.value);
-  const parts = [t("协作房间"), names.length ? t("{count} 位 AI", { count: names.length }) : t("暂无成员"), host.value ? t("{name} 主持", { name: bridge.member_label(host.value) }) : t("暂无主持人")];
+  const parts = [chosen_workflow.value ? t("工作流「{name}」", { name: chosen_workflow.value.label }) : t("协作房间"), names.length ? t("{count} 位 AI", { count: names.length }) : t("暂无成员"), host.value ? t("{name} 主持", { name: bridge.member_label(host.value) }) : t("暂无主持人")];
   if (external_drafts.value.length) parts.splice(2, 0, t("{count} 位外部专家待签到", { count: external_drafts.value.length }));
   if (discussing.value) {
     const rounds = value("limit-max_rounds"), minutes = value("limit-max_minutes");
@@ -482,6 +579,26 @@ const summary = computed(() => {
       <section class="create-section">
         <h3><span>2</span>{{ t("谁来参与") }}</h3>
         <PlatformConfigDialog v-model="configuring" />
+        <div class="create-workflow">
+          <span id="create-workflow-label">{{ t("工作流") }}</span>
+          <UPopover v-model:open="workflow_open" :content="{ align: 'start', sideOffset: 6 }" :ui="{ content: 'create-workflow-popover' }">
+            <button type="button" class="create-workflow-trigger" :class="{ 'is-empty': !chosen_workflow }" aria-labelledby="create-workflow-label" :disabled="!launchable"
+              :title="!launchable ? t('连接本机服务后可选工作流') : chosen_workflow ? t('工作流「{name}」：已按卡片带入成员', { name: chosen_workflow.label }) : t('选一个工作流，按它的卡片带入成员，创建时一并启用')">
+              <UIcon :name="workflow_reading ? 'i-lucide-loader-circle' : 'i-lucide-network'" :class="{ 'animate-spin': workflow_reading }" />
+              <span>{{ chosen_workflow ? chosen_workflow.label : t("不使用工作流") }}</span>
+              <small v-if="chosen_workflow?.project_name">{{ chosen_workflow.project_name }}</small>
+              <UIcon name="i-lucide-chevron-down" class="create-workflow-chevron" />
+            </button>
+            <template #content>
+              <div class="create-workflow-panel">
+                <WorkflowPicker v-if="workflow_candidates.length || !workflow_listed" :items="workflow_candidates" :loading="!workflow_candidates.length && !workflow_listed"
+                  :selected="chosen_workflow ? workflow_key(chosen_workflow) : ''" max-height="min(46vh, 330px)" @pick="choose_workflow" />
+                <p v-else class="create-workflow-empty">{{ t("还没有可用的工作流。可在左栏“工作流”页新建或导入。") }}</p>
+              </div>
+            </template>
+          </UPopover>
+          <UButton v-if="chosen_workflow || workflow_reading" icon="i-lucide-x" size="xs" color="neutral" variant="ghost" :aria-label="t('清除工作流')" :title="t('清除工作流：撤下它带入的成员，你自己加的保留')" @click="clear_workflow" />
+        </div>
         <RosterAdd ref="library" :label="t('添加 AI')" :primary-label="t('官方')" :items="library_items" @add="add_expert" @configure="configure_platform" @remove="remove_preset" @reorder="reorder_experts" />
         <div class="create-expert-io">
           <UDropdownMenu :items="expert_items" :ui="{ content: 'channel-menu' }"><UButton :label="t('导入导出专家')" icon="i-lucide-arrow-down-up" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
@@ -589,6 +706,17 @@ const summary = computed(() => {
 </template>
 
 <style scoped>
+.create-workflow { display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--ui-text-dimmed); font-size: 12px; }
+.create-workflow > span { flex-shrink: 0; }
+.create-workflow-trigger { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 6px; min-width: 0; max-width: 100%; height: 30px; padding: 0 10px; border: 1px solid var(--channel-edge-control, var(--ui-border)); border-radius: 8px; color: var(--ui-text-highlighted); font-size: 13px; }
+.create-workflow-trigger.is-empty { color: var(--ui-text-muted); }
+.create-workflow-trigger:hover:not(:disabled) { border-color: var(--ui-border-accented); }
+.create-workflow-trigger:disabled { opacity: .55; cursor: default; }
+.create-workflow-trigger > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.create-workflow-trigger > small { flex-shrink: 1; min-width: 0; overflow: hidden; color: var(--ui-text-dimmed); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.create-workflow-trigger > [class*="icon"] { flex-shrink: 0; width: 14px; height: 14px; color: var(--ui-text-dimmed); }
+.create-workflow-panel { width: min(600px, calc(100vw - 32px)); padding: 12px; }
+.create-workflow-empty { margin: 0; padding: 16px 4px; color: var(--ui-text-muted); font-size: 13px; }
 .create-expert-io { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 .create-expert-conflict { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--ui-text-muted); }
 /* A fixed height keeps the dialog still when switching room use or delivery adds or removes sections. */

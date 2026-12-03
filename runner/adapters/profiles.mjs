@@ -174,6 +174,14 @@ const GOOGLE_PLANS = [
 
 const DEFAULT_TERMINAL = { command: 'Command', edit: 'Edit', search: 'Search', plan: 'Plan', bullet: '●', accent: 'var(--ui-primary)' };
 
+/** Setup can also install skills for a client without an automatic adapter. */
+export function setup_clients() {
+  const clients = Object.entries(ADAPTER_PROFILES).flatMap(([adapter, profile]) => profile.setup_probe
+    ? [{ ...profile.setup_probe, name: profile.platform, adapter }] : []);
+  return [...clients, { key: 'cursor', name: 'Cursor CLI', commands: ['agent', 'cursor-agent'],
+    skills: ['.cursor', 'skills'], allow_cmd: true, reject_version: /^grok\s/i }];
+}
+
 /** Presentation of this adapter's steps in the private transcript. */
 export function terminal_style(id) {
   return ADAPTER_PROFILES[id]?.terminal ?? DEFAULT_TERMINAL;
@@ -181,6 +189,8 @@ export function terminal_style(id) {
 
 export const ADAPTER_PROFILES = {
   codex_cli: {
+    setup_probe: { key: 'codex', commands: ['codex'], skills: ['.agents', 'skills'],
+      windows_npm: ['@openai', 'codex.exe'] },
     terminal: { command: 'Shell', edit: 'Patch', search: 'Search', plan: 'Plan', bullet: '›', accent: '#539bc5' },
     plan_labels: CODEX_PLANS,
     platform: 'Codex', label: 'Codex CLI', kind: 'cli', location: 'executable', fields: ['project_id', 'project_name'],
@@ -208,6 +218,8 @@ export const ADAPTER_PROFILES = {
     capabilities: { delivery: IN_APP, rewind: 'cut', project: true, chat: true, capture: false },
   },
   claude: {
+    setup_probe: { key: 'claude', commands: ['claude'], skills: ['.claude', 'skills'],
+      windows_paths: [['USERPROFILE', '.local', 'bin', 'claude.exe']], posix_paths: [['HOME', '.local', 'bin', 'claude']] },
     terminal: { command: 'Bash', edit: 'Update', search: 'Search', plan: 'Plan', bullet: '●', accent: '#d77757' },
     plan_labels: CLAUDE_PLANS,
     platform: 'Claude', label: 'Claude Code', kind: 'cli', location: 'executable', fields: [],
@@ -234,7 +246,60 @@ export const ADAPTER_PROFILES = {
     rules: [PROGRESS_RULE],
     task_rules(cli, options) { return rules_text(this.rules, cli, options); },
   },
+  // WorkBuddy's engine as a CLI (CodeBuddy Code 2.188.1, measured 2026-12-03 against a local mock model, Windows).
+  codebuddy: {
+    setup_probe: { key: 'codebuddy', commands: ['codebuddy'], skills: ['.codebuddy', 'skills'],
+      windows_paths: [['LOCALAPPDATA', 'codebuddy', 'bin', 'codebuddy.exe']],
+      posix_paths: [['HOME', '.local', 'bin', 'codebuddy']] },
+    terminal: { command: 'Bash', edit: 'Edit', search: 'Search', plan: 'Plan', bullet: '●', accent: '#2f7cf6' },
+    platform: 'CodeBuddy', label: 'CodeBuddy Code（WorkBuddy）', kind: 'cli', location: 'executable', fields: [],
+    efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'], models: true, models_open: true, access_levels: ALL_ACCESS,
+    access_hints: {
+      read: t('主项目只读：可查网页、读技能、写草稿与可写额外目录；命令行仅放行房间子命令'),
+      write: t('项目内可写：可编辑主项目与可写额外目录，保护只读目录；命令行仅放行房间子命令'),
+      auto: t('CodeBuddy 自动审批：由它自带的审核模型判断放行（未经真实模型实测）'),
+      full: t('全放开（bypassPermissions）：跳过命令与目录审批，高危命令在后台仍可能被拒，不承诺保护只读额外目录'),
+    },
+    client: 'codebuddy', adopt: 'own_cwd', host_existing: true, restore_manual: true, browse_sessions: true, copy_bound: true,
+    resume_command: session_id => `codebuddy --resume ${session_id}`,
+    windows_command: 'codiscuss',
+    // An interjection interrupts the running turn (control request `interrupt`) and is answered next in the same process,
+    // confirmed by the CLI's reply to the interrupt; read and write confine shell reads with the lockdown hook (2026-12-03).
+    capabilities: { steer_receipt: true, live_details: true, compact_context: true, delivery: PROCESS, rewind: 'cut', project: true,
+      access_env: true, limits_directories: true, confines_reads: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
+      system_prompt: 'launch' },
+    rules: [PROGRESS_RULE],
+    task_rules(cli, options) { return rules_text(this.rules, cli, options); },
+  },
+  grok_cli: {
+    setup_probe: { key: 'grok', commands: ['grok'], skills: ['.grok', 'skills'],
+      windows_paths: [['USERPROFILE', '.grok', 'bin', 'grok.exe']], posix_paths: [['HOME', '.grok', 'bin', 'grok']] },
+    terminal: { command: 'Shell', edit: 'Edit', search: 'Search', plan: 'Plan', bullet: '◆', accent: 'var(--ui-primary)' },
+    platform: 'Grok', label: 'Grok Build CLI', kind: 'cli', location: 'executable', fields: [],
+    client: 'grok', efforts: null, models: true, access_levels: ['full'], host_existing: false, copy_bound: true,
+    browse_sessions: true,
+    access_hints: { full: t('全放开：禁用 Grok 沙箱并自动批准工具调用') },
+    capabilities: { delivery: PROCESS, rewind: 'kept', project: true, access_env: true, resume: true,
+      live_details: true, capture: FINAL_REMARK, close_grace_ms: 1500, chat: true, compact_context: true, system_prompt: 'session' },
+    rules: [PROGRESS_RULE],
+    task_rules(cli, options) { return rules_text(this.rules, cli, options); },
+  },
+  deepseek_harness: {
+    setup_probe: { key: 'dsh', commands: ['dsh'], skills: ['.agents', 'skills'], allow_cmd: true },
+    terminal: { command: 'Shell', edit: 'Edit', search: 'Search', plan: 'Plan', bullet: '◆', accent: 'var(--ui-primary)' },
+    platform: 'DeepSeek', label: 'DeepSeek Harness', kind: 'cli', location: 'executable', fields: [],
+    client: 'dsh', efforts: null, access_levels: ['full'], host_existing: false,
+    access_hints: { full: t('全放开：禁用 DeepSeek Harness 沙箱，不进行工具审批') },
+    capabilities: { delivery: PROCESS, rewind: 'kept', project: true, access_env: true, resume: true,
+      live_details: true, capture: FINAL_REMARK },
+    rules: [PROGRESS_RULE],
+    task_rules(cli, options) { return rules_text(this.rules, cli, options); },
+  },
   antigravity_cli: {
+    setup_probe: { key: 'antigravity', commands: ['agy'], skills: ['.gemini', 'config', 'skills'],
+      windows_paths: [['LOCALAPPDATA', 'agy', 'bin', 'agy.exe']], posix_paths: [['HOME', '.local', 'bin', 'agy']],
+      skills_config: ['.gemini', 'config', 'skills.json'],
+      legacy_skills: ['.gemini', 'antigravity-cli', 'skills'] },
     terminal: { command: 'run_command', edit: 'Edit', search: 'Search', plan: 'Plan', bullet: '◆', accent: '#9272bc' },
     plan_options: GOOGLE_PLANS,
     platform: 'Antigravity', label: 'Antigravity CLI', kind: 'cli', location: 'executable', fields: ['project_id', 'project_name'],

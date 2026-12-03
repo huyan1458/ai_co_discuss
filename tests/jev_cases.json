@@ -20,6 +20,12 @@
     }
   },
   "cases": [
+    {"id":"MR01","scene":"moss_group_relation","note":"同一任务改交付","input":{"busy":{"text":"请整理本月活动的三个场地，写成表格。"},"message":{"author":"小林","mentioned":true,"text":"MOSS，刚才那份别做表格了，直接按价格从低到高列三条。"}},"expect":"redirect"},
+    {"id":"MR02","scene":"moss_group_relation","note":"补充可用时段","input":{"busy":{"text":"正在找周六团建地点。"},"message":{"author":"小林","mentioned":true,"text":"MOSS，补一个信息，周六大家下午两点以后都有空，地点还是按你原来的条件选。"}},"expect":"supplement"},
+    {"id":"MR03","scene":"moss_group_relation","note":"明确取消在办任务","input":{"busy":{"text":"帮群里制作周末报名网页。"},"message":{"author":"小林","mentioned":true,"text":"MOSS，刚才的报名网页不用做了，活动已经取消。"}},"expect":"cancel"},
+    {"id":"MR04","scene":"moss_group_relation","note":"明确找 MOSS 问另一件事","input":{"busy":{"text":"正在比三家周六活动场地。"},"message":{"author":"小林","mentioned":true,"text":"MOSS，帮我解释为什么月亮有时是红色的。"}},"expect":"unrelated"},
+    {"id":"MR05","scene":"moss_group_relation","note":"词相同但对象不同","input":{"busy":{"text":"整理今年社区运动会报名规则。"},"message":{"author":"小林","mentioned":true,"text":"MOSS，顺便查下市图书馆的读书会怎么报名。"}},"expect":"unrelated"},
+    {"id":"MR06","scene":"moss_group_relation","note":"方向改变而非停止","input":{"busy":{"text":"找周六聚餐的三家餐馆，只搜火锅。"},"message":{"author":"小林","mentioned":true,"text":"MOSS，先别找火锅，大家决定改吃烤肉，还是列三家餐馆。"}},"expect":"redirect"},
     {"id":"MC01","scene":"moss_group_costly","note":"制作报告并交付文件","input":{"message":{"author":"小林","mentioned":true,"text":"请比较三家场馆本月报价、交通路线和退款政策，做成有出处的完整文档给我们。"}},"expect":"costly"},
     {"id":"MC02","scene":"moss_group_costly","note":"深挖论坛、多源整理","input":{"message":{"author":"小林","mentioned":true,"text":"请你逛三个论坛深挖大家怎么评价这个相机，把不同观点和讨论链接汇总。"}},"expect":"costly"},
     {"id":"MC03","scene":"moss_group_costly","note":"制作静态网页","input":{"message":{"author":"小林","mentioned":true,"text":"请做一个带筛选和地图的静态活动介绍网页，把成品交给我。"}},"expect":"costly"},

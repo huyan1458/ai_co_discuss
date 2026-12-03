@@ -160,10 +160,10 @@ class GroupWindowTests(unittest.TestCase):
             "system_kind": "steward", "members": [{"name": "Codex", "token": other_member}],
             "submission_id": uuid.uuid4().hex}, other_owner)
         self.assertEqual(status, 201, ordinary)
-        for token in (other_owner, other_member):
+        for token, expected in ((other_owner, 200), (other_member, 403)):
             self.assertEqual(self.request(f"/api/rooms/{group_id}", token=token)[0], 403)
             status, feed = self.request(f"/api/rooms/{group_id}/messages", token=token, headers=lookup_headers)
-            self.assertEqual(status, 200, feed)
+            self.assertEqual(status, expected, feed)
         cross_read = self.request(f"/api/rooms/{ordinary['id']}/messages", token=self.member, headers=lookup_headers)
         self.assertEqual(cross_read[0], 200)
 

@@ -1707,7 +1707,8 @@ test('a slow upload aborts the original after silence and preserves draft recove
   assert.equal(slow.upload_submission, 'before');
   assert.equal(requests[0].token, false);
   assert.equal(requests[1].token, false);
-  assert.deepEqual(notices, ['“{name}”上传较慢，已通过云盘上传（{days} 天后过期，可转存到云盘）']);
+  assert.equal(slow.upload_via_cloud, true);
+  assert.deepEqual(notices, []);
 
   const removed = draft();
   pending = upload('room', '用户', removed);
@@ -1742,6 +1743,7 @@ test('a slow upload aborts the original after silence and preserves draft recove
     original();
     await pending;
     assert.equal(interrupted.uploaded, 'direct');
+    assert.equal(interrupted.upload_via_cloud, false);
     reserve_error = failure_stage = null;
   }
 
@@ -1766,7 +1768,8 @@ test('a slow upload aborts the original after silence and preserves draft recove
   advance(12_000);
   await pending;
   assert.equal(picture.uploaded, 'local');
-  assert.equal(notices.at(-1), '“{name}”上传较慢，已通过云盘上传');
+  assert.equal(picture.upload_via_cloud, true);
+  assert.deepEqual(notices, []);
   assert.equal(thumbnails.length, 1);
   assert.equal(thumbnails[0].attachment, completed);
   assert.equal(thumbnails[0].bitmap.file, picture.file);
@@ -4932,6 +4935,67 @@ test('a host creates a room inside its project, linked both ways, that cannot cr
   assert.deepEqual(load_config(launched.config_path).spawned_rooms, [{ room: replacement.room_id, submission_id: 'second-room' }]);
 });
 
+test('workflow CLI checks and saves a project category separately from the same global ID', async t => {
+  const f = await fixture(t), cwd = join(f.directory, 'project'), dir = join(f.directory, 'input');
+  mkdirSync(cwd);
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'SKILL.md'), '---\nname: shared\nmetadata:\n  category: business\n---\n项目流程。\n');
+  save_workflow(f.home, { id: 'shared', skill: '全局流程。', category: 'writing' }, validate_preset, REPLACE);
+  const command = (...args) => {
+    const result = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', ...args], {
+      encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: f.home }, windowsHide: true });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const scope = ['--scope', 'project', '--project', cwd];
+  assert.equal(command('workflow-check', '--dir', dir, ...scope).category, 'business');
+  const saved = command('workflow-save', '--dir', dir, ...scope);
+  assert.equal(saved.scope, 'project');
+  assert.equal(saved.category, 'business');
+  writeFileSync(join(dir, 'SKILL.md'), '---\nname: shared\nmetadata:\n  category: office\n---\n项目流程。\n');
+  assert.equal(command('workflow-save', '--dir', dir, ...scope, '--revision', saved.revision).category, 'office');
+  assert.equal(get_workflow(f.home, 'shared').category, 'writing');
+});
+
+test('same-ID workflows stay distinct when preflighting, creating and enabling in a room', async t => {
+  const f = await fixture(t), cwd = join(f.directory, 'project');
+  mkdirSync(cwd);
+  save_launch_projects(f.home, { projects: [{ name: '项目', path: cwd }] });
+  const { id: project_id } = account_roots(f.home).find(root => root.kind === 'project');
+  const id = 'shared', token = randomUUID() + randomUUID();
+  save_workflow(f.home, { id, label: '全局流程', skill: '全局。' }, validate_preset, REPLACE);
+  save_workflow({ service_home: f.home, project_dir: cwd, project_id }, { id, label: '项目流程', skill: '项目。',
+    agents: [{ card: 'lead', name: 'Codex-lead', project_access: 'read' }] }, validate_preset, REPLACE);
+  const workflow = { id, scope: 'project', project_id, members: { lead: 'Codex' } };
+  const input = { site: f.site, entry: 'web', cwd, token, participants: f.input.participants, workflow,
+    room: { title: '同名工作流验证', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } };
+  const file = join(f.directory, 'start.json');
+  writeFileSync(file, JSON.stringify(input));
+  const checked = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'start', '--file', file, '--dry-run'], {
+    encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: f.home }, windowsHide: true });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.equal(JSON.parse(checked.stdout).dry_run, true);
+  await assert.rejects(launch_discussion(f.home, { ...input, workflow: { id, scope: 'global', members: workflow.members } }, f.options), /lead/);
+  assert.equal((await request(f.site, '/api/rooms')).body.rooms.length, 0);
+  const start = () => launch_discussion(f.home, JSON.parse(readFileSync(file, 'utf8')), f.options);
+  const launched = await start(), config = load_config(launched.config_path);
+  assert.deepEqual(config.workflow, { ...workflow, enabled: true });
+  assert.equal((await start()).room.id, launched.room.id);
+  assert.equal(f.starts.length, 1);
+  const first_prompt = free_task_files(config, { name: 'Codex', role: 'host' }, { id: 1, read_until: 0, requests: [] }, {}, {
+    workflow: (await import('../runner/workflows.mjs')).load_room_workflow(config), room_members: [{ name: 'Codex', label: 'Codex', status: 'active' }],
+  });
+  assert.match(readFileSync(first_prompt.task_path, 'utf8'), /项目流程/);
+  const owner = { site: f.site, room_id: config.room, token, action: 'enable' };
+  const global = await room_workflow(f.home, { ...owner, workflow: { id, scope: 'global', members: {} } });
+  assert.deepEqual([global.workflow.scope, global.workflow.label, global.workflow.members], ['global', '全局流程', {}]);
+  const { relayed_command } = await import('../runner/remote_launch.mjs');
+  const paired = relayed_command(f.site, 'room-workflow', { ...owner, workflow });
+  assert.deepEqual(paired.input.workflow, workflow);
+  const project = await room_workflow(f.home, paired.input);
+  assert.deepEqual([project.workflow.scope, project.workflow.project_id, project.workflow.label], ['project', project_id, '项目流程']);
+});
+
 test('a workflow bound at creation ends when its members are sent away, resumes with their sessions, and is replaced by another', async t => {
   const f = await fixture(t), token = randomUUID() + randomUUID();
   save_workflow(f.home, { id: 'writing', label: '写作', skill: '先拟提纲，再写正文。', agents: [
@@ -4996,6 +5060,39 @@ test('a card added to a workflow in use joins when the host names it, and a refr
   assert.deepEqual(load_config(launched.config_path).workflow, { id: 'writing', enabled: true, members: { writer: 'Claude' } });
   assert.equal((await api(config, '')).free.members.find(member => member.name === 'Claude-reviewer').status, 'active');
 });
+
+for (const configured of [false, true]) {
+  test(`DeepSeek and Grok workflow cards ${configured ? 'prefer configured local software over an API key' : 'fall back to a saved official API key without local settings'}`, async t => {
+    const f = await fixture(t), token = randomUUID() + randomUUID(), id = 'provider-test';
+    const providers = [['DeepSeek', 'deepseek_harness'], ['Grok', 'grok_cli']];
+    const local = Object.fromEntries(providers.map(([platform, adapter]) => [platform, { adapter, executable: process.execPath }]));
+    const keys = Object.fromEntries(providers.map(([platform]) => [platform,
+      save_api_key(f.home, { base_url: API_PROVIDERS[platform].base_url, api_key: 'test-only' }).api_key_ref]));
+    save_launch_settings(f.home, { participants: { ...f.input.participants, ...(configured ? local : {}) } });
+    const workflow = { id, label: 'Provider test', skill: 'Try the configured providers.', agents: [] };
+    save_workflow(f.home, workflow, validate_preset, REPLACE);
+    const launched = await launch_discussion(f.home, { site: f.site, entry: 'web', participants: f.input.participants, token,
+      workflow: { id, members: {} }, room: { title: 'Provider test', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } }, f.options);
+    const agents = providers.map(([platform]) => ({ card: platform.toLowerCase(), name: platform + '-' + platform.toLowerCase(), project_access: 'full' }));
+    save_workflow(f.home, { ...workflow, agents }, validate_preset, REPLACE);
+    const joined = await room_workflow(f.home, { site: f.site, room_id: launched.room.id, token, action: 'sync' });
+    const members = load_config(launched.config_path).participants;
+    for (const [platform, adapter] of providers) {
+      const name = platform + '-' + platform.toLowerCase();
+      assert.equal(joined.members[platform.toLowerCase()], name);
+      const member = members[name];
+      if (configured) {
+        assert.equal(member.adapter, adapter);
+        assert.equal(member.executable, process.execPath);
+        assert.equal(member.api_key_ref, undefined);
+      } else {
+        assert.equal(member.adapter, 'api');
+        assert.equal(member.base_url, API_PROVIDERS[platform].base_url);
+        assert.equal(member.api_key_ref, keys[platform]);
+      }
+    }
+  });
+}
 
 test('a sub-workflow brings its own cards only when the host uses it, and sends them away when done', async t => {
   const f = await fixture(t), token = randomUUID() + randomUUID();

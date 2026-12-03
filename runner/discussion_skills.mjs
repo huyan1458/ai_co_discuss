@@ -13,7 +13,7 @@ import { WORKFLOW_ID_PATTERN, install_workflow_folder, parse_markdown, workflow_
 
 const SOURCE = fileURLToPath(new URL('../.agents/skills/', import.meta.url));
 export const SKILLS = [
-  'discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session',
+  'discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session', 'discuss-observer',
   'workflow-creator', 'prompt-design', 'model-generation', 'video-generation', 'screen-acceptance',
 ];
 const FORMER_STEWARD_SKILLS = ['discuss-report', 'share-card', 'local-tts-setup', 'local-stt-setup', 'notify-setup', 'codiscuss-draft-cleanup'];

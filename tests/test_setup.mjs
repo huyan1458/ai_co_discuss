@@ -111,20 +111,25 @@ test('setup removes only the global agy rules earlier versions recorded, keeping
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('CLI detection is limited to Claude, Codex, agy and Cursor command aliases', () => {
+test('existing CLI declarations keep their command aliases and Cursor remains skills-only', () => {
   const directory = mkdtempSync(join(tmpdir(), 'codiscuss-cli fixtures-'));
   try {
     for (const command of ['claude', 'codex', 'agy', 'agent']) fixture_cli(directory, command);
-    const clients = detect_clients({}, directory);
+    const clients = detect_clients({}, directory, {}).filter(item => item.executable);
     assert.deepEqual(clients.map(item => item.key), ['codex', 'claude', 'antigravity', 'cursor']);
     assert(clients.every(item => item.executable.startsWith(directory)));
     assert.equal(clients.find(item => item.key === 'cursor').adapter, undefined);
     const agent = clients.find(item => item.key === 'cursor').executable;
     rmSync(agent);
     const alias = fixture_cli(directory, 'cursor-agent');
-    assert.equal(detect_clients({}, directory).find(item => item.key === 'cursor').executable, alias);
+    assert.equal(detect_clients({}, directory, {}).find(item => item.key === 'cursor').executable, alias);
     rmSync(alias);
-    assert.equal(detect_clients({}, directory).find(item => item.key === 'cursor').executable, '');
+    assert.equal(detect_clients({}, directory, {}).find(item => item.key === 'cursor').executable, '');
+    const windows = process.platform === 'win32';
+    writeFileSync(join(directory, windows ? 'agent.cmd' : 'agent'),
+      windows ? '@echo grok 2.0.9\r\n' : '#!/bin/sh\nprintf "grok 2.0.9\\n"\n', { mode: 0o755 });
+    const cursor = fixture_cli(directory, 'cursor-agent');
+    assert.equal(detect_clients({}, directory, {}).find(item => item.key === 'cursor').executable, cursor);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -134,8 +139,8 @@ test('complete skills install idempotently, preserve user edits and keep hashes 
     const skills = join(directory, 'skills'), record = join(directory, 'service', 'skills-manifest.json');
     assert(install_skills(skills, record).every(item => item.status === 'installed'));
     assert(existsSync(join(skills, 'discuss-host/references/manual.md')));
-    assert.deepEqual(SKILLS, ['discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session', 'workflow-creator', 'prompt-design', 'model-generation', 'video-generation', 'screen-acceptance']);
-    for (const name of ['model-generation', 'video-generation', 'screen-acceptance']) {
+    assert.deepEqual(SKILLS, ['discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session', 'discuss-observer', 'workflow-creator', 'prompt-design', 'model-generation', 'video-generation', 'screen-acceptance']);
+    for (const name of ['discuss-observer', 'model-generation', 'video-generation', 'screen-acceptance']) {
       assert(existsSync(join(skills, name, 'SKILL.md')), `Missing installed skill: ${name}`);
     }
     assert.deepEqual(readdirSync(skills).sort(), [...SKILLS].sort());
@@ -187,6 +192,8 @@ test('shipped workflows install only when asked, replacing a different copy afte
       assert.equal(preview_workflow({ folder: shipped }, validate_preset, () => true).id, id);
     }
     assert.deepEqual(install_workflows(home).map(item => [item.name, item.status]), shipped_ids.map(id => [id, 'installed']));
+    for (const [id, category] of Object.entries({ 'story-serial': 'writing', 'decision-council': 'business', 'trpg-classic': 'entertainment' }))
+      assert.equal(get_workflow(home, id).category, category);
     assert.equal(get_workflow(home, 'story-serial').commands[0].id, 'state-check');
     assert(install_workflows(home).every(item => item.status === 'unchanged'));
     // An edited copy is replaced by the shipped one, and the edit survives in the backup.
@@ -265,10 +272,20 @@ test('Claude, Codex and agy detection uses only executable CLI entries', () => {
   const directory = mkdtempSync(join(tmpdir(), 'codiscuss-three-cli-'));
   try {
     for (const command of ['claude', 'codex', 'agy']) fixture_cli(directory, command);
-    const selected = detect_clients({}, directory).filter(client => client.adapter);
+    const selected = detect_clients({}, directory, {}).filter(client => client.adapter && client.executable);
     assert.deepEqual(selected.map(client => client.key), ['codex', 'claude', 'antigravity']);
     assert(selected.every(client => client.executable.startsWith(directory)));
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('setup finds the native Codex executable behind a Windows npm shim', { skip: process.platform !== 'win32' }, t => {
+  const directory = mkdtempSync(join(tmpdir(), 'codiscuss-npm-native-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const vendor = join(directory, 'node_modules', '@openai', 'codex-win32-x64', 'vendor');
+  mkdirSync(vendor, { recursive: true });
+  writeFileSync(join(directory, 'codex.cmd'), '@echo npm shim\r\n');
+  const executable = fixture_cli(vendor, 'codex');
+  assert.equal(detect_clients({}, directory, {}).find(item => item.key === 'codex').executable, executable);
 });
 
 test('install validates Python and explicit client paths before writing the package or settings', () => {
@@ -392,6 +409,31 @@ test('Cursor setup installs complete skills without writing an unsupported launc
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('setup detects native Grok and CodeBuddy and saves the normal launch profiles', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'codiscuss-native-clis-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const home = join(directory, 'service');
+  const grok_bin = join(directory, '.grok', 'bin');
+  const buddy_bin = join(directory, process.platform === 'win32' ? 'codebuddy' : '.local', 'bin');
+  mkdirSync(grok_bin, { recursive: true });
+  mkdirSync(buddy_bin, { recursive: true });
+  const grok = fixture_cli(grok_bin, 'grok');
+  const buddy = fixture_cli(buddy_bin, 'codebuddy');
+  const roots = { HOME: directory, USERPROFILE: directory, LOCALAPPDATA: directory };
+  const detected = detect_clients({}, '', roots);
+  assert.equal(detected.find(item => item.key === 'grok').executable, grok);
+  assert.equal(detected.find(item => item.key === 'codebuddy').executable, buddy);
+  assert.throws(() => detect_clients({ grok: join(grok_bin, 'missing') }, '', roots), /Grok/);
+  const env = { ...process.env, ...roots, PATH: '', DISCUSS_SERVICE_HOME: home, PYTHONDONTWRITEBYTECODE: '1' };
+  const args = ['setup', '--clients', 'grok,codebuddy', '--skills-home', directory, '--python', detect_python(), '--no-start', '--json'];
+  const setup = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8' });
+  assert([0, 2].includes(setup.status), setup.stderr);
+  const { participants } = JSON.parse(readFileSync(join(home, 'launch-settings.json'), 'utf8'));
+  assert.deepEqual(participants, { Grok: { adapter: 'grok_cli', executable: grok },
+    CodeBuddy: { adapter: 'codebuddy', executable: buddy } });
+  for (const name of ['.grok', '.codebuddy']) assert(existsSync(join(directory, name, 'skills', 'discuss-participant', 'SKILL.md')));
+});
+
 
 test('codiscuss installs the Pi release package.json pins, switching only to one that passes its check', async t => {
   const home = mkdtempSync(join(tmpdir(), 'codiscuss-pi-'));
@@ -442,7 +484,7 @@ test('optional shipped skills stay out by default, install across clients on --o
 
   assert(shipped_optional_skills().some(item => item.name === 'forum-browsing' && item.label && item.description));
 
-  assert.deepEqual(SKILLS, ['discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session', 'workflow-creator', 'prompt-design', 'model-generation', 'video-generation', 'screen-acceptance']);
+  assert.deepEqual(SKILLS, ['discuss-host', 'discuss-participant', 'discuss-goal', 'discuss-session', 'discuss-observer', 'workflow-creator', 'prompt-design', 'model-generation', 'video-generation', 'screen-acceptance']);
 
   const plain = execute([]);
   assert([0, 2].includes(plain.status), plain.stderr);

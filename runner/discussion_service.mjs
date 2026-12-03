@@ -1017,10 +1017,10 @@ export class DiscussionService {
     if (ops) await route_moss_group(this.home, ops, item);
   }
 
-  async weixin_reply({ site, room, text, question_id, version, channel, label, owner_notice, platform_id }) {
+  async weixin_reply({ site, room, text, files, question_id, version, channel, label, owner_notice, platform_id }) {
     const worker = [...this.workers.values()].find(item => item.config?.site === site && item.config?.room === room);
     if (!worker) throw new Error('这台电脑已不再接入该房间');
-    if ((worker.config.steward || worker.config.steward_private) && channel) return this.moss_reply({ channel, label, text, question_id }, worker);
+    if ((worker.config.steward || worker.config.steward_private) && channel) return this.moss_reply({ channel, label, text, files, question_id }, worker);
     if (worker.config.moss_window && question_id) {
       const ops = group_ops(this.home, worker.config, this.log, () => worker.wake());
       return ops ? answer_moss_group_question(this.home, ops, { question_id, version, text }) : '';
@@ -1175,6 +1175,8 @@ export function remove_room_files(home, config_path, data_directory, room_id) {
     attempt(() => cleanup_room(directory));
     attempt(() => remove_tree(service_drafts(home, directory)));
   }
+  if (/^[A-Za-z0-9_-]+$/.test(room_id || ''))
+    attempt(() => remove_tree(join(home, 'attachment-views', room_id)));
   if (dirname(folder) === resolve(home, 'launches')) attempt(() => remove_tree(folder));
   if (first_error) throw first_error;
 }

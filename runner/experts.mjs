@@ -1,4 +1,4 @@
-import { BUILTIN_EXPERT_PRESETS } from './expert_prompts.mjs';
+import { ARCHITECT_PRESET, BUILTIN_EXPERT_PRESETS } from './expert_prompts.mjs';
 import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -132,7 +132,8 @@ function backup_legacy_skills(source, destination) {
 /** Migrate legacy definitions once, retaining the source and copies of shared platform skills. */
 export function ensure_global_experts_migrated(home) {
   const marker = join(home, 'experts-migrated-v1');
-  if (existsSync(marker)) return;
+  const architect_marker = join(home, 'expert-architect-installed');
+  if (existsSync(marker)) return install_architect_preset(home, architect_marker);
   with_expert_lock(home, () => {
     if (existsSync(marker)) return;
     const legacy = join(home, 'expert-presets.json'), archived = legacy + '.migrated';
@@ -175,6 +176,17 @@ export function ensure_global_experts_migrated(home) {
     }
     update_templates(home, data.description_templates);
     if (existsSync(legacy)) renameSync(legacy, archived);
+    writeFileSync(architect_marker, '1\n');
+    writeFileSync(marker, '1\n');
+  });
+}
+
+function install_architect_preset(home, marker) {
+  if (existsSync(marker)) return;
+  with_expert_lock(home, () => {
+    if (existsSync(marker)) return;
+    if (!project_experts(home, null).some(preset => preset.name === ARCHITECT_PRESET.name))
+      update_definition(home, null, { action: 'save', preset: ARCHITECT_PRESET });
     writeFileSync(marker, '1\n');
   });
 }

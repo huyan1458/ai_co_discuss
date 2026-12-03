@@ -55,6 +55,9 @@ export const host_permissions = config => normalize_host_permissions(config?.hos
 /** Whether the owner lets this room's host do what `item` covers. */
 export const host_allowed = (config, item) => host_permissions(config).items.includes(item);
 
+/** Full host control does not extend to the observer seat. */
+export const host_observer_protected = member => Boolean(member?.observer);
+
 /** How many rooms this room's host may create from it; Infinity when the owner set no limit. */
 export const host_room_limit = config => host_permissions(config).room_limit || Infinity;
 

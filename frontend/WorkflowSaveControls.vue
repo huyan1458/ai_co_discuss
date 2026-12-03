@@ -6,11 +6,14 @@
  * stays greyed in place. A phone or an upright tablet keeps both on the canvas's toolbar (WorkflowLibrary.vue).
  */
 import { computed } from "vue";
-import { use_workflow_library } from "./workflow-library.js";
+import { use_workflow_library, workflow_key } from "./workflow-library.js";
 import { t } from "./i18n.js";
 
 const library = use_workflow_library();
-const { draft, saved_id, writable_roots, active_scope, active_project_name, scope_label, target_scope_items, draft_readonly, dirty, busy, loading } = library;
+const { draft, saved_id, saved_key, workflows, writable_roots, active_scope, active_project_name, scope_label, target_scope_items, draft_readonly, dirty, busy, loading } = library;
+// 新建房间并启用 stays in place for an unsaved draft, greyed with the reason, so the bar does not move once it is saved.
+const saved_item = computed(() => saved_id.value ? workflows.value.find((item) => workflow_key(item) === saved_key.value) || null : null);
+const start_blocked = computed(() => !saved_id.value ? t("保存后才能用它建房") : library.start_problem(saved_item.value));
 const scope_locked = computed(() => !draft.value || Boolean(saved_id.value) || !writable_roots.value.length);
 const scope_title = computed(() => {
   if (!draft.value) return loading.value || "";
@@ -22,6 +25,8 @@ const save_title = computed(() => draft_readonly.value ? t("只读项目目录�
 
 <template>
   <span class="workflow-save-controls">
+    <UTooltip :text="start_blocked || t('用这个工作流新建房间：打开新建房间面板，成员已按卡片带入')"><span class="workflow-save-button">
+      <UButton icon="i-lucide-square-plus" :label="t('新建房间并启用')" size="sm" color="neutral" variant="ghost" :disabled="!draft || Boolean(start_blocked)" @click="library.request_start(saved_item)" /></span></UTooltip>
     <UDropdownMenu :items="target_scope_items" :disabled="scope_locked" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
       <UButton :icon="draft_readonly ? 'i-lucide-lock' : active_scope === 'project' ? 'i-lucide-folder' : 'i-lucide-globe'" :label="scope_label"
         :trailing-icon="scope_locked ? undefined : 'i-lucide-chevron-down'" :title="scope_title" :aria-label="t('保存归属：{scope}', { scope: scope_label })"

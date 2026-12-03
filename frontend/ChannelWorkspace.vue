@@ -12,6 +12,7 @@ import SiteDeployDialog from "./SiteDeployDialog.vue";
 import ChannelSidebar from "./ChannelSidebar.vue";
 import FreeBoard from "./FreeBoard.vue";
 import TopicCard from "./TopicCard.vue";
+import ComposerModeSwitch from "./ComposerModeSwitch.vue";
 import DiscussionHistory from "./DiscussionHistory.vue";
 import RoomOverview from "./RoomOverview.vue";
 import StewardSettings from "./StewardSettings.vue";
@@ -638,6 +639,12 @@ function create_channel(folder = null) {
   nav_open.value = false;
   bridge.reset_create_form(folder); target_folder.value = folder; modal.value = "create";
 }
+// 新建房间并启用 on the 工作流 page: leave the page (asking about unsaved changes), then open the panel with the workflow chosen.
+watch(workflow_library.start_request, (target) => {
+  if (!target) return;
+  workflow_library.start_request.value = null;
+  workflow_library.close_page(() => { create_channel(null); workflow_library.create_start.value = target; });
+});
 // Leave an invited room or analytics page only once a new room is actually submitted, not when opening the dialog and cancelling.
 watch(() => view.value.creating_room?.opened, (opened) => { if (opened) { experience_page.value = false; steward_setup.value = false; invited_rooms.close(); analytics.close(); } });
 
@@ -929,7 +936,8 @@ function resize_nav_by_key(event) {
           <h2>{{ creating_preview.title }}</h2>
           <p>{{ t("正在创建房间…") }}</p>
         </div></div>
-        <div class="channel-composer-dock"><div class="channel-composer-column">
+        <div class="channel-composer-dock"><div class="channel-composer-column has-composer-rail">
+          <ComposerModeSwitch variant="rail" class="composer-media-rail" model-value="text" disabled />
           <UChatPrompt model-value="" disabled :autofocus="false" :rows="1" :placeholder="t('发消息到 # {value1}', { value1: creating_preview.title })" :aria-label="t('留言正文')" variant="outline" color="neutral" class="channel-composer" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }">
             <template #footer>
               <UButton type="button" icon="i-lucide-paperclip" class="channel-attach-button" :aria-label="t('添加附件')" color="neutral" variant="ghost" size="sm" disabled />

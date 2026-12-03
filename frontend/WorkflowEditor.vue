@@ -10,6 +10,7 @@
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import SkillFiles from "./SkillFiles.vue";
 import { use_workflow_library } from "./workflow-library.js";
+import { category_of, workflow_categories } from "./workflow-categories.js";
 import { t } from "./i18n.js";
 import { create_latest_guard } from "./latest-guard.js";
 
@@ -31,6 +32,10 @@ const commands = computed(() => props.sub ? [] : workflow.value.commands || []);
 // An import carrying an ID already in the library replaces that workflow when saved.
 const replaced = computed(() => !props.saved && !props.sub && (view.value.launch.workflows || []).find((item) => item.id === workflow.value.id));
 const rendered = computed(() => editing.value ? "" : window.discuss_markdown.render_markdown(workflow.value.skill || ""));
+
+// The main flow's category (#24780): an unknown value shows as 其他 and is kept until the user picks another one here.
+const categories = workflow_categories();
+const category = computed(() => category_of(workflow.value));
 
 const SKILL_FILE = "SKILL.md";
 // The panel's place in the shared file view (SkillFiles): SKILL.md first.
@@ -140,6 +145,12 @@ watch([source, () => workflow.value.skill], () => nextTick(fit_source));
         <span>{{ t('一句话描述') }} <small>{{ t('主持人凭它判断何时使用') }}</small></span>
         <textarea v-model="workflow.description" :readonly="readonly" class="workflow-description-text" rows="1" :maxlength="500" :placeholder="sub ? t('做什么、什么时候用（必填）') : t('做什么、什么时候用')" />
       </label>
+      <label v-if="!sub" class="workflow-skill-description">
+        <span>{{ t('分类') }} <small>{{ t('工作流页和选择工作流时按它分组') }}</small></span>
+        <select :value="category" :disabled="readonly" @change="workflow.category = $event.target.value">
+          <option v-for="item in categories" :key="item.id" :value="item.id">{{ item.label }}</option>
+        </select>
+      </label>
       <!-- Author and source: display only, never sent to the host; folded into one quiet line under the description. -->
       <details v-if="!sub" class="workflow-skill-meta">
         <summary :title="t('仅用于展示，不发给主持人')">{{ workflow.author || workflow.source
@@ -187,6 +198,8 @@ watch([source, () => workflow.value.skill], () => nextTick(fit_source));
 .workflow-description-text:focus-visible { outline: none; border-inline-start-color: var(--channel-accent, var(--ui-primary)); }
 .workflow-skill-description input { height: 30px; padding: 0 8px; border: 1px solid var(--ui-border-muted); border-radius: 7px; background: var(--ui-bg-elevated); color: var(--ui-text);
   font-size: 13px; outline: none; }
+.workflow-skill-description select { height: 30px; padding: 0 6px; border: 1px solid var(--ui-border-muted); border-radius: 7px; background: var(--ui-bg-elevated); color: var(--ui-text); font-size: 13px; outline: none; }
+.workflow-skill-description select:focus { border-color: var(--channel-accent, var(--ui-primary)); }
 .workflow-skill-description input:focus { border-color: var(--channel-accent, var(--ui-primary)); }
 .workflow-skill-meta { display: grid; gap: 6px; }
 .workflow-skill-meta > summary { overflow: hidden; color: var(--ui-text-dimmed); font-size: 11px; white-space: nowrap; text-overflow: ellipsis; cursor: pointer; }

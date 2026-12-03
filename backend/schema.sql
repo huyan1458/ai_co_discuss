@@ -229,6 +229,17 @@ CREATE TABLE IF NOT EXISTS moss_windows (
     chat_id TEXT NOT NULL,
     UNIQUE(channel,chat_id)
 );
+-- Group delegations and upward reports share a daily allowance, retained across conversation clears.
+CREATE TABLE IF NOT EXISTS moss_group_deliveries (
+    channel TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('task','report')),
+    submission_id TEXT NOT NULL,
+    charged INTEGER NOT NULL CHECK(charged IN (0,1)),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(channel,chat_id,kind,submission_id)
+);
+CREATE INDEX IF NOT EXISTS moss_group_delivery_time ON moss_group_deliveries(channel,chat_id,created_at);
 -- Clearing a window retires a conversation, not its settings or the group it belonged to.
 CREATE TABLE IF NOT EXISTS moss_window_clears (
     previous_room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
@@ -627,6 +638,29 @@ CREATE TABLE IF NOT EXISTS member_requests (
     UNIQUE(message_id,member_id)
 );
 CREATE INDEX IF NOT EXISTS member_requests_open ON member_requests(member_id,status);
+CREATE TABLE IF NOT EXISTS room_observer_eligible (
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    member_id INTEGER PRIMARY KEY REFERENCES room_members(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS room_observer_seats (
+    room_id TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
+    member_id INTEGER REFERENCES room_members(id) ON DELETE SET NULL,
+    generation INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS observer_handoffs (
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    batch_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    handoff_message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    member_id INTEGER NOT NULL REFERENCES room_members(id) ON DELETE CASCADE,
+    request_id INTEGER REFERENCES member_requests(id) ON DELETE SET NULL,
+    PRIMARY KEY(room_id,batch_id)
+);
+CREATE INDEX IF NOT EXISTS observer_handoffs_request ON observer_handoffs(request_id);
+CREATE UNIQUE INDEX IF NOT EXISTS observer_pending_request ON member_requests(member_id)
+    WHERE purpose='observe' AND created_by='system' AND status='pending';
+CREATE TABLE IF NOT EXISTS observation_messages (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS member_requests_execution ON member_requests(execution_id);
 CREATE INDEX IF NOT EXISTS member_requests_answer ON member_requests(answer_id);
 CREATE INDEX IF NOT EXISTS member_requests_room_answer ON member_requests(room_id,answer_id);
@@ -757,6 +791,22 @@ CREATE TABLE IF NOT EXISTS execution_interjections (
     UNIQUE(room_id,submission_id)
 );
 CREATE INDEX IF NOT EXISTS execution_interjections_execution ON execution_interjections(execution_id);
+CREATE TABLE IF NOT EXISTS interjection_messages (
+    interjection_id INTEGER NOT NULL REFERENCES execution_interjections(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    -- A request may contain more messages than fit. Keep its whole membership for idempotent replay.
+    accepted INTEGER NOT NULL CHECK(accepted IN (0,1)),
+    PRIMARY KEY(interjection_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS accepted_interjection_messages ON interjection_messages(message_id) WHERE accepted=1;
+CREATE TABLE IF NOT EXISTS group_interjection_transports (
+    interjection_id INTEGER PRIMARY KEY REFERENCES execution_interjections(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS execution_window_reads (
+    execution_id INTEGER NOT NULL REFERENCES member_executions(id) ON DELETE CASCADE,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    PRIMARY KEY(execution_id, room_id)
+);
 -- The owner's private chat with one room member: each row is one thing the owner said and the member's reply, outside
 -- the room's messages, so other members never read it. It runs in the member's own session: while the member works on
 -- a room execution that takes interjections it goes in as one (`interjected`, execution_id); otherwise it waits

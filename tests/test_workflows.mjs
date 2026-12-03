@@ -1093,6 +1093,29 @@ test('workflow display metadata (author, source) round-trips, survives rename, c
 });
 
 
+test('workflow category round-trips through preview, save, list, get, rename and export', t => {
+  const home = home_fixture(t), other = home_fixture(t), id = 'categorized';
+  const command = (action, fields = {}) => workflows_command(home, { action, id, ...fields });
+  for (const category of [undefined, 'entertainment', 'office', 'business', 'design-2d', 'design-3d', 'video', 'writing', 'other', '  旧分类: "原值"  ']) {
+    const header = category === undefined ? '' : `metadata:\n  category: '${category}'\n`;
+    const preview = command('preview', { files: { 'SKILL.md': `---\nname: ${id}\n${header}---\n按计划进行。` } });
+    assert.equal(preview.category, category);
+    const saved = command('save', { workflow: preview, overwrite: true });
+    assert.equal(saved.category, category);
+    assert.equal(command('list').workflows[0].category, category);
+    const { category: omitted, ...edit } = command('get');
+    assert.equal(omitted, category);
+    assert.equal(command('save', { workflow: { ...edit, description: '更新描述' }, base_revision: saved.revision }).category, category);
+    assert.throws(() => command('save', { workflow: edit, base_revision: saved.revision }), { code: 'workflow_changed' });
+    command('rename', { label: '新名字' });
+    const { files } = command('export');
+    const imported = workflows_command(other, { action: 'preview', files });
+    assert.equal(workflows_command(other, { action: 'save', workflow: imported, overwrite: true }).category, category);
+    assert.equal(imported.label, '新名字');
+  }
+  for (const category of [17, 'two\nlines']) assert.throws(() => command('save', { workflow: { ...NOVEL, category } }), { code: 'invalid_workflow_category' });
+});
+
 test('project and global workflow IDs are independent', t => {
   const home = home_fixture(t), cwd = home_fixture(t);
   const local = { cwd, scope: 'project' }, id = NOVEL.id;
@@ -1101,6 +1124,9 @@ test('project and global workflow IDs are independent', t => {
   const listed = workflows_command(home, { action: 'list', cwd });
   assert.equal(listed.project_workflows[0].label, 'Project');
   assert.equal(listed.workflows[0].label, NOVEL.label);
+  assert.equal(workflows_command(home, { action: 'get', scope: 'global', id }).label, NOVEL.label);
+  assert.equal(workflows_command(home, { ...local, action: 'get', id, project_id: listed.project_workflows[0].project_id }).label, 'Project');
+  assert.throws(() => workflows_command(home, { ...local, action: 'get', id, project_id: 'not-this-project' }), /找不到已授权/);
   assert.deepEqual(readdirSync(join(cwd, '.codiscuss')), ['workflows']);
   const card = join(cwd, '.codiscuss', 'workflows', id, 'experts', 'writer.md');
   assert.throws(() => workflows_command(home, { ...local, action: 'move', id, target_scope: 'global' }), { code: 'workflow_exists' });
@@ -1114,19 +1140,23 @@ test('project and global workflow IDs are independent', t => {
 test('one workflow list includes all saved projects through the same paired-device operation', async t => {
   const home = home_fixture(t), first = home_fixture(t), second = home_fixture(t), empty = home_fixture(t);
   const unsaved = home_fixture(t), missing = join(home, 'missing-project');
-  const projects = [{ name: '项目甲', path: first }, { name: '项目乙', path: second }, { name: '空项目', path: empty }, { name: '不在了', path: missing }];
+  const projects = [{ id: '1234567890abcdef', name: '项目甲', path: first }, { id: 'abcdef1234567890', name: '项目乙', path: second },
+    { name: '空项目', path: empty }, { name: '不在了', path: missing }];
   writeFileSync(join(home, 'launch-projects.json'), JSON.stringify({ projects }));
   const other_sub = { id: 'review', label: '复核', description: '复核正文', skill: '复核。',
     agents: [{ card: 'second_review', name: 'Antigravity-second_review' }] };
-  const workflow = { ...NOVEL, sub_workflows: [ADVISOR, other_sub] };
+  const workflow = { ...NOVEL, category: 'writing', sub_workflows: [ADVISOR, other_sub] };
   const platforms = ['DeepSeek', 'Antigravity', 'Claude', 'Antigravity'];
   workflows_command(home, { action: 'save', workflow });
   for (const [cwd, label] of [[first, '甲的工作流'], [second, '乙的工作流'], [unsaved, '未保存项目的工作流']]) {
-    workflows_command(home, { action: 'save', scope: 'project', cwd, workflow: { ...workflow, label } });
+    workflows_command(home, { action: 'save', scope: 'project', cwd, workflow: { ...workflow, label, category: 'business' } });
   }
   const scoped = workflows_command(home, { action: 'list', cwd: first });
   assert.deepEqual(scoped.workflows.map(item => item.card_platforms), [platforms]);
   assert.deepEqual(scoped.project_workflows.map(item => item.card_platforms), [platforms]);
+  assert.equal(scoped.project_workflows[0].saved_project_id, projects[0].id);
+  const unsaved_list = workflows_command(home, { action: 'list', cwd: unsaved });
+  assert.equal(Object.hasOwn(unsaved_list.project_workflows[0], 'saved_project_id'), false);
   const input = { action: 'list', all_projects: true };
   const listed = workflows_command(home, input);
   const [root] = listed.project_roots;
@@ -1134,6 +1164,9 @@ test('one workflow list includes all saved projects through the same paired-devi
   assert.deepEqual(listed.workflows.map(item => [item.scope, item.id, item.card_platforms]), [['global', NOVEL.id, platforms]]);
   assert.deepEqual(listed.project_workflows.map(item => [item.project_name, item.label, item.total_cards, item.sub_workflow_count, item.card_platforms]),
     [['项目甲', '甲的工作流', 4, 2, platforms], ['项目乙', '乙的工作流', 4, 2, platforms]]);
+  assert.deepEqual(listed.project_workflows.map(item => item.saved_project_id), projects.slice(0, 2).map(project => project.id));
+  assert.equal(listed.project_workflows[0].project_id, root.id);
+  assert.notEqual(root.id, projects[0].id);
   assert.equal(Object.hasOwn(root, 'path'), false);
   assert.equal(Object.hasOwn(listed.project_workflows[0], 'directory'), false);
   assert.equal(workflows_command(home, { action: 'get', scope: 'project', project_id: root.id, id: NOVEL.id }, true).label, '甲的工作流');
@@ -1145,6 +1178,13 @@ test('one workflow list includes all saved projects through the same paired-devi
   assert.equal(relayed.status, 200);
   assert.deepEqual(relayed.body.project_roots, listed.project_roots);
   assert.deepEqual(relayed.body.project_workflows, listed.project_workflows);
+  assert.equal(relayed.body.workflows[0].category, 'writing');
+  assert.equal(relayed.body.project_workflows[0].category, 'business');
+  const get = { action: 'get', scope: 'project', project_id: root.id, id: NOVEL.id };
+  const opened = await run_launch_command(relayed_command('http://localhost:8765', 'workflows', get));
+  assert.equal(opened.status, 200);
+  assert.deepEqual([opened.body.project_id, opened.body.category], [root.id, 'business']);
+  assert.equal(Object.hasOwn(opened.body, 'saved_project_id'), false);
 });
 
 test('experts carry no project access and readonly roots refuse saves', t => {

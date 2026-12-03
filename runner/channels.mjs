@@ -235,14 +235,16 @@ function reply_target(store, channel, quoted = [], strict_quote = false, moss = 
 /** Route one owner message to its room; returns the receipt to send back. */
 async function route(home, channel, item, on_reply, on_moss, log) {
   const target = reply_target(read_store(home), channel.id, item.quoted, item.strict_quote, Boolean(on_moss));
-  if (!item.text) return item.media ? t('目前只能转发文字回复。') : '';
+  // Received files go to MOSS (a new message, or a reply to one of its answers); other rooms take text only.
+  const files = on_moss && (!target || target.key?.startsWith('moss:')) ? item.files || [] : [];
+  if (!item.text && !files.length) return item.media || item.files?.length ? t('目前只能转发文字回复。') : '';
   if (target?.web_only) return target.text;
   if (!target && !on_moss && item.strict_quote && item.quoted?.length) return t('找不到所引用的通知，这条回复没有发回房间。');
   if (!target && !on_moss) return t('已收到。还没有房间给你发过通知，这条回复没有可发往的房间。');
   if (target && !target.room) return t('已收到。这条通知不对应任何房间，回复不会转发；要回复某个房间，请引用那个房间的通知。');
   try {
-    if (!target) return await on_moss({ channel: channel.id, label: channel.label, text: item.text });
-    return await on_reply({ site: target.site, room: target.room, text: item.text,
+    if (!target) return await on_moss({ channel: channel.id, label: channel.label, text: item.text, ...(files.length ? { files } : {}) });
+    return await on_reply({ site: target.site, room: target.room, text: item.text, ...(files.length ? { files } : {}),
       ...(on_moss ? { channel: channel.id, label: channel.label } : {}),
       ...(target.key?.startsWith('moss-group-owner:') ? { owner_notice: target.key, platform_id: item.message_id } : {}),
       ...(target.question_id ? { question_id: target.question_id, version: target.version } : {}) });
@@ -261,6 +263,10 @@ export async function receive_replies(home, { on_reply, on_moss, on_group, log =
     log, signal, fetch_impl, websocket_impl })));
 }
 
+// Files received on a channel are copied into the room; larger ones are refused with a note instead of filling memory.
+export const CHANNEL_FILE_MAX_BYTES = 50 * 1024 * 1024;
+const CHANNEL_FILE_TIMEOUT_MS = 120_000;
+const CHANNEL_FILE_NAME_LIMIT = 200;
 const MOSS_MAX_PARTS = 3;
 const MOSS_OVERVIEW_CHARACTERS = 500;
 // Weixin already splits by UTF-8 bytes. Use the other transports' text limits, with a conservative QQ bot limit.
@@ -290,6 +296,16 @@ function record_moss_queue_receipt(home, now = Date.now()) {
 function moss_routes(home) {
   try { return JSON.parse(readFileSync(moss_routes_path(home), 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
+}
+
+/**
+ * Where the owner left the latest of these requests, from local routing receipts: the channel's label (e.g. "QQ（个人号）"),
+ * or '' when it was written on the website.
+ */
+export function moss_request_source(home, room, requests) {
+  const latest = requests.at(-1);
+  const route = latest && Object.values(moss_routes(home)).find(item => item.room === room && item.message_id === latest.message_id);
+  return route ? CHANNELS.find(channel => channel.id === route.channel)?.label || route.channel : '';
 }
 
 /** A private-channel task is identified by local routing receipts, not by strings in a user message. */
@@ -329,34 +345,108 @@ function pending_moss_question(room) {
   return room?.free?.questions?.some(question => question.blocking);
 }
 
-function moss_execution(room, routes, channel) {
+function moss_execution(room, routes, channel, cross_source) {
   const execution = room.free?.members?.find(member => member.execution?.capabilities?.steer === true
-    && ['started', 'dispatched'].includes(member.execution.status))?.execution;
+    && !member.execution.paused_at && ['started', 'dispatched'].includes(member.execution.status))?.execution;
   const inputs = room.free?.requests?.filter(item => item.execution_id === execution?.id) || [];
+  if (cross_source && execution) return execution;
   // An answer can contain every input to its turn. Do not steer across channels or into a web-originated turn.
   if (execution && inputs.length && inputs.every(input =>
     routes.some(route => route.message_id === input.message_id && route.channel === channel))) return execution;
   return null;
 }
 
-export async function route_moss_message(home, { config, channel, label, text, request, post }) {
+const IMAGE_SIGNATURES = [['gif', '474946'], ['png', '89504e47'], ['jpg', 'ffd8ff'], ['webp', '52494646']];
+
+/** Give an image the extension its bytes show: QQ names animated stickers `.jpg` though they are GIFs. */
+function image_name(name, data) {
+  const head = data.subarray(0, 4).toString('hex');
+  const [extension] = IMAGE_SIGNATURES.find(([, signature]) => head.startsWith(signature)) || [];
+  if (!extension || extension === 'webp' && data.subarray(8, 12).toString('latin1') !== 'WEBP') return name;
+  const base = name.replace(/\.[A-Za-z0-9]{1,5}$/, '');
+  return new RegExp(`\\.${extension === 'jpg' ? 'jpe?g' : extension}$`, 'i').test(name) ? name : `${base}.${extension}`;
+}
+
+async function bounded_channel_file(response) {
+  const too_large = () => new Error(t('超过 {limit} MiB', { limit: CHANNEL_FILE_MAX_BYTES / 1024 / 1024 }));
+  if (Number(response.headers.get('content-length')) > CHANNEL_FILE_MAX_BYTES) {
+    await response.body?.cancel();
+    throw too_large();
+  }
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of response.body || []) {
+    bytes += chunk.byteLength;
+    if (bytes > CHANNEL_FILE_MAX_BYTES) throw too_large();
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, bytes);
+}
+
+/**
+ * Download files received on a channel (`[{kind: 'image'|'file', name, url}]`) and upload them to the room as the
+ * owner's attachments. Returns their ids and the text to add: `[图片 #n]` / `[文件 #n]` placeholders numbered within
+ * the message (the site renumbers them room-wide), and a note for each file that could not be saved.
+ */
+export async function store_channel_files(config, files, submission_id, { fetch_impl = fetch, fetch_site = site_fetch } = {}) {
+  const attachment_ids = [], marks = [];
+  for (const [index, file] of files.entries()) {
+    const name = [...String(file.name || 'file').replace(/[/\\\x00-\x1f\x7f]/g, '_')].slice(-CHANNEL_FILE_NAME_LIMIT).join('');
+    try {
+      if (!file.url) throw new Error(t('渠道没有提供下载地址'));
+      const response = await fetch_impl(file.url, { redirect: 'follow', signal: AbortSignal.timeout(CHANNEL_FILE_TIMEOUT_MS) });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await bounded_channel_file(response);
+      const query = new URLSearchParams({ actor: '用户', file_name: file.kind === 'image' ? image_name(name, data) : name,
+        submission_id: `${submission_id}-file-${index}` });
+      const upload = await fetch_site(`${config.site}/api/rooms/${config.room}/attachments?${query}`, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(CHANNEL_FILE_TIMEOUT_MS), body: data,
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Discussion-Token': config.token } });
+      const result = await upload.json().catch(() => ({}));
+      if (!upload.ok || !result.attachment?.id) throw new Error(result.error || `HTTP ${upload.status}`);
+      attachment_ids.push(result.attachment.id);
+      marks.push(`[${file.kind === 'image' ? '图片' : '文件'} #${attachment_ids.length}]`);
+    } catch (error) {
+      marks.push(t('（{name} 未能转存：{error}）', { name, error: error.message }));
+    }
+  }
+  return { attachment_ids, text: marks.join(' ') };
+}
+
+export async function route_moss_message(home, { config, channel, label, text, files = [], request, post, store_files = store_channel_files }) {
   const room = await request(config, '');
   const waiting_question = pending_moss_question(room);
   const submission_id = randomUUID();
-  const content = `${t('来源渠道：{channel}', { channel: label })}\n\n${text}`;
+  const stored = files.length ? await store_files(config, files, submission_id) : { attachment_ids: [], text: '' };
+  let content = `${t('来源渠道：{channel}', { channel: label })}\n\n${[text, stored.text].filter(Boolean).join('\n')}`;
   const routes = Object.values(moss_routes(home)).filter(route => route.room === config.room);
-  const execution = waiting_question ? null : moss_execution(room, routes, channel);
+  const cross_source = Boolean(config.steward_private);
+  const execution = waiting_question || (!cross_source && stored.attachment_ids.length) ? null : moss_execution(room, routes, channel, cross_source);
+  let files_linked = false;
   if (execution) {
+    if (stored.attachment_ids.length) {
+      await request(config, '/messages', { author: '用户', kind: 'chat', text: content, no_wake: true,
+        submission_id: `${submission_id}-files`, attachment_ids: stored.attachment_ids });
+      files_linked = true;
+      content += '\n' + stored.attachment_ids.map(id => `codiscuss attachment download ${id}`).join('\n');
+    }
+    let steering_content = content;
+    if (cross_source && !moss_execution(room, routes, channel, false)) {
+      steering_content += '\n\n' + t('这条补充不改变原请求的回答去向。如需回到这个渠道，单独使用两步发送 codiscuss channel send --channel {channel}。', { channel });
+      change_moss_routes(home, all => { all[submission_id] = { room: config.room, channel, supplement_execution: execution.id }; });
+    }
     try {
-      await request(config, `/executions/${execution.id}`, { action: 'interject', text: content, submission_id, live_only: true });
+      await request(config, `/executions/${execution.id}`, { action: 'interject', text: steering_content, submission_id, live_only: true });
       return '';
     } catch (error) {
       if (![400, 409].includes(error.status) && !/^HTTP 40[09]\b/.test(error.message)) throw error;
+      change_moss_routes(home, all => { delete all[submission_id]; });
     }
   }
   const route = { room: config.room, channel };
   change_moss_routes(home, all => { all[submission_id] = route; });
-  const result = await post(config, { text: content, submission_id }, request);
+  const result = await post(config, { text: content, submission_id,
+    ...(!files_linked && stored.attachment_ids.length ? { attachment_ids: stored.attachment_ids } : {}) }, request);
   change_moss_routes(home, all => { if (all[submission_id]) Object.assign(all[submission_id], result); });
   if (!result.queued) return '';
   record_moss_queue_receipt(home);
@@ -367,6 +457,7 @@ export async function route_moss_message(home, { config, channel, label, text, r
 async function resolve_moss_routes(home, config, room, request) {
   const routes = Object.entries(moss_routes(home)).filter(([, route]) => route.room === config.room);
   for (const [id, route] of routes) {
+    if (route.supplement_execution) continue;
     if (route.message_id || room.free?.queued_messages?.items?.some(item => item.id === route.queued)) continue;
     const result = await request(config, `/messages?submission_id=${encodeURIComponent(id)}`);
     route.message_id = result.messages?.[0]?.id;
@@ -397,13 +488,17 @@ function split_moss_answer(text, channel) {
 }
 
 /** Resolve the recipient from trusted routing records and the owner's channel bindings. */
-export function moss_send_requirements(home, config, requests, habits) {
+export function moss_send_requirements(home, config, requests, habits, supplement = {}) {
   const group = config.moss_window;
   const incoming = Object.values(moss_routes(home)).filter(route => route.room === config.room &&
     requests.some(request => request.message_id === route.message_id));
   const channels = new Set(incoming.map(route => route.channel));
-  if (channels.size > 1) throw new Error(t('本次执行包含多个渠道，请在网页回复。'));
-  const channel = group ? channel_of(group.channel) : channels.size ? channel_of([...channels][0])
+  if (supplement.channel && (!config.steward_private || !Object.values(moss_routes(home)).some(route =>
+    route.room === config.room && route.channel === supplement.channel && route.supplement_execution === supplement.execution_id))) {
+    throw new Error(t('该渠道不是本次私信执行的补充来源。'));
+  }
+  if (!supplement.channel && channels.size > 1) throw new Error(t('本次执行包含多个渠道，请在网页回复。'));
+  const channel = supplement.channel ? channel_of(supplement.channel) : group ? channel_of(group.channel) : channels.size ? channel_of([...channels][0])
     : enabled_channels(home).find(item => item.ready(home));
   if (!channel || !channel.bound(home)) throw new Error(t('没有可用的已绑定消息渠道'));
   const target = { channel: channel.id, chat_id: group?.chat_id ?? String(channel.owner_id?.(home) || channel.status(home).owner_id || '') };
@@ -423,8 +518,7 @@ export function moss_send_requirements(home, config, requests, habits) {
   return { target, requirements, reply_to: requests.at(-1)?.message_id };
 }
 
-function moss_answer_parts(message, link, isolated, channel) {
-  if (!isolated) return [t('MOSS 已处理，完整回答请在网页查看。{link}', { link })];
+function moss_answer_parts(message, link, channel) {
   const body = String(message.text || '');
   const parts = split_moss_answer(body, channel);
   if (parts.length <= MOSS_MAX_PARTS) return parts;
@@ -435,7 +529,7 @@ function moss_answer_parts(message, link, isolated, channel) {
 }
 
 async function send_moss_parts(home, target, parts, send) {
-  const key = `moss:${target.room.room}:${target.answer_id}`;
+  const key = target.key || `moss:${target.room.room}:${target.answer_id}`;
   for (let index = 0; index < parts.length; index += 1) {
     const result = await send(home, { key: index ? `${key}:${index + 1}` : key, only: target.channel,
       room: target.room, paragraphs: [parts[index]], verbatim: true }, { markdown: target.marked });
@@ -468,9 +562,12 @@ export async function flush_moss_channel_replies(home, { config, room, request, 
     const marked = outbound?.channel === channel;
     if (!marked || outbound.state === 'pending') {
       const prefix = config.steward_private ? t('【MOSS 私信】') : t('【MOSS 主理人】');
-      const text = marked ? prefix + message.text : prefix + t('MOSS 已处理，完整回答请在网页查看。{link}', { link });
-      const parts = moss_answer_parts({ ...message, text, summary: message.summary && prefix + message.summary }, link, true, channel);
-      const target = { answer_id, channel, marked, room: { site: config.site, room: config.room, title: room.title } };
+      // MOSS chooses where to answer: `channel send` goes to the channel; a window-only answer leaves just a link there.
+      const text = prefix + (marked ? message.text : t('MOSS 已处理，完整回答请在网页查看。{link}', { link }));
+      const parts = moss_answer_parts({ ...message, text, summary: message.summary && prefix + message.summary }, link, channel);
+      const key = `moss:${config.room}:${answer_id}`;
+      const target = { answer_id, channel, marked, key: marked || !outbound ? key : `${key}:original:${channel}`,
+        room: { site: config.site, room: config.room, title: room.title } };
       let delivered;
       try { delivered = await send_moss_parts(home, target, parts, send); }
       catch (error) { if (!marked) throw error; delivered = false; }
@@ -483,6 +580,10 @@ export async function flush_moss_channel_replies(home, { config, room, request, 
     }
     change_moss_routes(home, all => { for (const id of job.routes) delete all[id]; });
   }
+  const finished = new Set(requests.filter(item => item.answer_id || ['failed', 'cancelled'].includes(item.status)).map(item => item.execution_id));
+  if (routes.some(([, route]) => finished.has(route.supplement_execution))) change_moss_routes(home, all => {
+    for (const [id, route] of routes) if (route.supplement_execution && finished.has(route.supplement_execution)) delete all[id];
+  });
 }
 
 /** Every channel's settings state, for the notifications section. */

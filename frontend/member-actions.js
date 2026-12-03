@@ -118,10 +118,24 @@ export function member_actions(member, { view, act, describe, external, revoke, 
     ...(member.access === "manual" ? [{ label: t('复制凭证文本'), icon: "i-lucide-key-round", rail: "join", disabled: locked || !available, onSelect: () => act("copy_member_access_text", member.name) }] : []),
   ], [
     ...(busy(member) ? [{ ...change(t('停止'), "i-lucide-circle-stop", "interrupt"), color: "error" }] : []),
-    ...(member.status === "active" && member.role !== "host" ? [change(t('设为主持人'), "i-lucide-crown", "role", { role: "host" })] : []),
+    ...(member.status === "active" && member.role !== "host" && !member.observer ? [change(t('设为主持人'), "i-lucide-crown", "role", { role: "host" })] : []),
+    ...observer_actions(member, view, change),
     ...(current_host ? [] : [member.status === "active" ? change(t('离开'), "i-lucide-log-out", "away") : { ...change(t('请回'), "i-lucide-log-in", "rejoin"), disabled: locked || (member.access === "runner" && !view.launch.available) }]),
   ], ...(current_host ? [] : [[{ ...change(t('移除'), "i-lucide-trash-2", "remove"), rail: "removal", color: "error",
     ...(confirm_remove ? { onSelect: () => confirm_remove(member) } : {}) }]])];
+}
+
+/**
+ * The room's one observer seat: only the owner seats or unseats a member. Whether a member may sit comes only from the
+ * website's `observer_eligible`, which the local service reports once it has checked the member reads only; a member
+ * that may not sit keeps the entry greyed, saying why.
+ */
+function observer_actions(member, view, change) {
+  if (member.observer) return [change(t('撤下旁观席'), "i-lucide-eye-off", "observer", { seated: false })];
+  if (member.status !== "active" || member.role === "host") return [];
+  const reason = member.observer_eligible ? "" : t('只有本机核验过只读的成员可以坐旁观席：项目与附加目录都只读，且接入方式能强制只读');
+  return [{ ...change(t('设为旁观席'), "i-lucide-eye", "observer", { seated: true }),
+    ...(reason ? { disabled: true, title: reason, description: t('本机核验为只读后才能坐席') } : {}) }];
 }
 
 /**

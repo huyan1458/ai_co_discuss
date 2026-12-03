@@ -68,7 +68,7 @@ export function bot_channel(spec) {
       save(home, { ...live, owner_id: item.sender_id, chat_id: item.chat_id, bind_code: '', bind_until: 0 });
       return;
     }
-    if (item.sender_id !== live.owner_id || item.chat_id !== live.chat_id || !item.text && !item.media) return;
+    if (item.sender_id !== live.owner_id || item.chat_id !== live.chat_id || !item.text && !item.media && !item.files?.length) return;
     const receipt = await options.on_message({ ...item, strict_quote: true });
     if (receipt && current(home, snapshot) && !options.signal.aborted) {
       try { await spec.send(live, receipt, options); }

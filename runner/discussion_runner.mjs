@@ -162,7 +162,9 @@ export async function api(config, tail, body, token = config.token) {
   });
   const result = await response.json();
   // A classified refusal keeps its code (e.g. `schedule_stopped`), so the caller can tell it apart without reading prose.
-  if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}: ${result.error || '请求失败'}`), { status: response.status, ...(result.code ? { code: result.code } : {}) });
+  if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}: ${result.error || '请求失败'}`),
+    { status: response.status, ...(result.code ? { code: result.code } : {}),
+      ...(Array.isArray(result.message_ids) ? { message_ids: result.message_ids } : {}) });
   return result;
 }
 

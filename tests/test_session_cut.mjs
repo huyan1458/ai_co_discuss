@@ -1,6 +1,7 @@
 /** Branch member sessions before taken-back executions, from each software's own session format; originals stay intact. */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,6 +16,46 @@ import { codex_usage, session_path } from '../runner/adapters/codex_cli.mjs';
 import { browse_sessions, wipe_histories } from '../runner/discussion_launch.mjs';
 import { capture_base, file_diffs } from '../runner/file_diff.mjs';
 import { destroy_draft_space, destroy_room_sessions } from '../runner/room_destruction.mjs';
+
+test('Grok makes a pending native fork at the latest turn and starts fresh for historical branches', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'grok-sessions-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const original = randomUUID();
+  const profile = { adapter: 'grok_cli' };
+  const options = { always: true, env: { GROK_HOME: home } };
+  const branch = await branch_session(profile, original, [], options);
+  assert.notEqual(branch.session_id, original);
+  assert.deepEqual(branch.fork, { from: original });
+  assert.equal(session_exists(profile.adapter, branch.session_id, options), false);
+  // Observed on authenticated Grok Build 2.0.9. Only file existence is part of the adapter contract.
+  const native = join(home, 'agent-host', 'sessions', branch.session_id);
+  mkdirSync(native, { recursive: true });
+  writeFileSync(join(native, 'session.sqlite'), '');
+  assert.equal(session_exists(profile.adapter, branch.session_id, options), true);
+  assert.deepEqual(await branch_session(profile, original, [22], options), { session_id: '' });
+  assert.equal(await branch_session(profile, original, [22], { ...options, always: false }), null);
+});
+
+test('Grok history lists only sessions with one verified workspace in the allowed scope', t => {
+  const home = mkdtempSync(join(tmpdir(), 'grok-history-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const workspaces = ['first', 'second'].map(name => join(home, name));
+  workspaces.forEach(path => mkdirSync(path));
+  const make_session = workspacePaths => {
+    const id = randomUUID(), folder = join(home, '.grok', 'agent-host', 'sessions', id);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'session.sqlite'), '');
+    writeFileSync(join(folder, 'meta.json'), JSON.stringify({ schemaVersion: 1, sessionId: id,
+      isArchived: false, workspacePaths, updatedAtMs: 1796321489132, title: 'Test' }));
+    return id;
+  };
+  const id = make_session([workspaces[0]]);
+  make_session([workspaces[1]]);
+  make_session(workspaces);
+  make_session(['relative']);
+  assert.deepEqual(software_sessions('grok_cli', { home, env: {}, cwd: workspaces[0] }).sessions.map(item => item.id), [id]);
+  assert.equal(software_sessions('grok_cli', { home, env: {}, accept: () => false }).sessions.length, 0);
+});
 
 test('Claude processes split UTF-8 progress and a final denial without a trailing newline', async t => {
   const directory = home_fixture(t), access_path = join(directory, 'access.json');

@@ -103,6 +103,14 @@
 - `codiscuss steward ask codiscuss-draft-cleanup --note "盘点草稿，不删除"` 盘点本机草稿。服务必须仍能派发主理人任务。
 - `codiscuss steward ask cloudflare-deploy --confirm` 请平台主理人部署或更新自己的 Cloudflare 线上站点；写入 Cloudflare 前它仍会逐步征求同意。
 - `codiscuss steward history` 列出以前换软件时存档的旧 MOSS 对话（现在换软件保留原对话，不再存档）；`codiscuss steward delete ROOM --confirm` 删除其中一个。
+- MOSS 执行中可用 `codiscuss launch host-control room-post --room ROOM --interrupt --body-file FILE` 定向补充本窗口仍有效的委托。不能实时插入时按普通传话投递，不会停止或撤回执行。私信的补充来自其他渠道时，只有明确选择才用 `codiscuss channel send --channel CHANNEL` 两步发送。
+- `codiscuss launch host-control windows` 列出当前 MOSS 可联系的窗口与动作。群只见 `private` 上报地址，用 `codiscuss launch host-control room-post --room private --body-file FILE [--expect reply|none]` 提交。缺私信窗口返回 409，不会改投。私信按原上报编号和来源群回复。
+
+### 查群记录与附件
+
+- `codiscuss message list ROOM --since 2026-12-01 --until 2026-12-03 --has-attachment` 查指定日期内带附件的消息。日期按运行共议的电脑时区计算，两天都包含。也可传带时区的 ISO 时间，结束时间不包含。
+- `codiscuss attachment list ROOM --message 42 --name 报价` 按消息号和文件名片段找附件。两项筛选可单独使用。拿到 ID 后运行 `codiscuss attachment download ROOM ID`，在群任务中下载到项目之外的本轮只读缓存，不指定 `--dest`。
+- 持有群任务的凭据时，`codiscuss room view` 的 `group_history` 列出清空前的本群窗口编号。群委托需要查来源群时，建房用 `launch host-control create-room --preset task --project-access write`。
 
 ### 备份、导出与导入
 

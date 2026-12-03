@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { channel_command, CHANNELS, flush_moss_channel_replies, moss_queue_receipts, moss_setup_text, notice_sent,
-  moss_send_requirements, receive_replies, route_moss_message, send_notice } from '../runner/channels.mjs';
+  moss_send_requirements, receive_replies, route_moss_message, send_notice, store_channel_files } from '../runner/channels.mjs';
 import { post_steward_channel_message, steward_status } from '../runner/steward.mjs';
 
 /** A ready fake channel that records what it sent, or fails every send. */
@@ -250,4 +250,84 @@ test('new channel messages go to MOSS, ordinary quoted notices do not, and a web
     assert.doesNotMatch(receipt, /HTTP|upstream/);
   }
   assert.equal(logs.filter(value => value.includes(reason)).length, 2);
+});
+
+test('oversized channel files are not uploaded even when their length is unknown', async () => {
+  const chunk = new Uint8Array(1024 * 1024);
+  let cancelled = false;
+  const body = new ReadableStream({
+    pull(controller) { controller.enqueue(chunk); },
+    cancel() { cancelled = true; },
+  });
+  const stored = await store_channel_files({}, [{ kind: 'file', name: 'big.bin', url: 'https://example.test/files/big' }], 'oversize', {
+    fetch_impl: async () => new Response(body),
+    fetch_site: async () => assert.fail('a file over 50 MiB must not be uploaded'),
+  });
+  assert.equal(cancelled, true);
+  assert.deepEqual(stored.attachment_ids, []);
+  assert.match(stored.text, /50 MiB/);
+});
+
+test('files received on a channel become room attachments on the MOSS message, and a failed one leaves a note', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'codiscuss-channel-files-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const config = { site: 'http://site', room: 'moss', token: 'owner' };
+  const uploads = [];
+  // The image is a GIF that QQ names `.jpg`, as it does animated stickers; it is stored under its real type.
+  const fetch_impl = async url => url === 'https://cdn/a.png' ? new Response(Buffer.from('GIF89a')) : new Response('', { status: 404 });
+  const fetch_site = async (url, init) => {
+    const query = new URL(url).searchParams;
+    uploads.push({ path: new URL(url).pathname, actor: query.get('actor'), name: query.get('file_name'), token: init.headers['X-Discussion-Token'], size: init.body.length });
+    return Response.json({ attachment: { id: 'a'.repeat(32) } }, { status: 201 });
+  };
+  const files = [{ kind: 'image', name: 'a.jpg', url: 'https://cdn/a.png' }, { kind: 'file', name: 'gone.zip', url: 'https://cdn/gone' }, { kind: 'file', name: 'voice.amr', url: '' }];
+  const stored = await store_channel_files(config, files, 'submission-1', { fetch_impl, fetch_site });
+  assert.deepEqual(uploads, [{ path: '/api/rooms/moss/attachments', actor: '用户', name: 'a.gif', token: 'owner', size: 6 }]);
+  assert.deepEqual(stored.attachment_ids, ['a'.repeat(32)]);
+  assert.ok(stored.text.startsWith('[图片 #1] ') && stored.text.includes('gone.zip') && stored.text.includes('voice.amr'));
+
+  const calls = [];
+  const room = { free: { requests: [], questions: [], members: [{ execution: { id: 9, status: 'started', capabilities: { steer: true } } }] } };
+  const request = async (_config, path, payload) => { if (!path) return room; calls.push({ path, payload }); return { message: { id: 30 } }; };
+  await route_moss_message(home, { config, channel: 'onebot', label: 'QQ', text: '看图', files, request, post: post_steward_channel_message,
+    store_files: async () => ({ attachment_ids: ['b'.repeat(32)], text: '[图片 #1]' }) });
+  assert.equal(calls.length, 1, 'a message with files is not sent as an interjection');
+  assert.deepEqual(calls[0].payload.attachment_ids, ['b'.repeat(32)]);
+  assert.ok(calls[0].payload.text.endsWith('看图\n[图片 #1]'));
+});
+
+test('private MOSS accepts a cross-source supplement without moving the original reply', async t => {
+  for (const from_web of [true, false]) await t.test(from_web ? 'web answer remains on web' : 'original channel remains the recipient', async subtest => {
+    const home = mkdtempSync(join(tmpdir(), 'moss-private-mix-'));
+    subtest.after(() => rmSync(home, { recursive: true, force: true }));
+    const config = { room: 'private', site: 'http://site.test', steward_private: true };
+    const execution = { id: 10, status: 'started', capabilities: { steer: true } };
+    const room = { free: { members: [], requests: [] } };
+    const calls = [];
+    const request = async (_, path, body) => {
+      if (!path) return room;
+      if (path === '/messages/30') return { text: 'final answer' };
+      calls.push([path, body]);
+      return { message: { id: 26 } };
+    };
+    const post = async () => ({ message_id: 20 });
+    if (!from_web) await route_moss_message(home, { config, channel: 'first', label: 'first', text: 'original', request, post });
+    room.free.members = [{ role: 'host', execution }];
+    room.free.requests = [{ message_id: 20, execution_id: 10 }];
+    const file = 'b'.repeat(32);
+    await route_moss_message(home, { config, channel: 'second', label: 'second', text: 'supplement', files: [{ kind: 'file' }],
+      request, post: async () => assert.fail('must not queue'), store_files: async () => ({ attachment_ids: [file], text: '[文件 #1]' }) });
+    assert.equal(calls[0][0], '/messages');
+    assert.equal(calls[0][1].no_wake, true);
+    assert.deepEqual(calls[0][1].attachment_ids, [file]);
+    assert.equal(calls[1][0], '/executions/10');
+    assert.match(calls[1][1].text, new RegExp(`attachment download ${file}`));
+    assert.match(calls[1][1].text, /channel send --channel second/);
+    const recipients = [];
+    room.free.requests[0].answer_id = 30;
+    await flush_moss_channel_replies(home, { config, room, request, link: '', send: async (_, notice) => {
+      recipients.push(notice.only); return { status: 'sent' };
+    } });
+    assert.deepEqual(recipients, from_web ? [] : ['first']);
+  });
 });

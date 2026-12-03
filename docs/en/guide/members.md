@@ -23,6 +23,16 @@ On the back of a member card, select the bookmark to “Save as preset”. In �
 
 Presets carry no project permission: a member added from a preset starts read-only like any other, and you raise it on the card when needed. You can use presets from read-only project folders and save changes to a writable location.
 
+## Observer seat
+
+In member management, the room owner can use “Make observer” to assign or replace the observer and “Remove from observer seat” to clear it. The observer must be an active non-host member whose software can enforce read-only access to the project and any additional directories it can reach. For software projects, start with the “架构师 / Architect” preset and choose a connection that can enforce read-only access.
+
+For other settings, create a preset such as a target user, screenwriter, or reviewer. A member using that preset can take the seat if it meets the same read-only requirements. The host cannot change the observer’s settings, remove them, or interrupt them.
+
+You or the host can mention the observer to ask for advice. It does not take implementation tasks. It also checks batches that report file changes when they return to the host, without blocking the host or using a task round. It posts a single observation if it finds an issue. An automatic check with no findings shows “Looked, no findings” on the execution card without posting a message.
+
+From the CLI, read the seat and revision with `codiscuss room observer ROOM`, then pass `--revision REV` and either `--member NAME` or `--clear` to change it.
+
 ## Resume an existing session
 
 Use “History” to bring context from an existing local AI conversation into a room. This is supported by Claude Code, Codex, and Gemini (the Antigravity CLI, `agy`).
@@ -92,6 +102,9 @@ Read-only members can edit drafts and extra folders marked writable, but not the
 | **Model API** | Read-only, Can write, Full access | Read-only and Can write use Pi’s file tools and run only the CoDiscuss subcommands listed in the task. Full access allows general commands. Native edits still protect read-only extra folders and other protected locations, but general commands are not subject to that check. Existing Can write settings are not upgraded to Full access. Windows requires Git for Windows and reports the run as not delivered if it is missing. Borrowed members have separate limits. |
 | **Claude Code CLI** | Read-only, Can write, Automatic, Full access | Read-only and Can write can run only the CoDiscuss subcommands listed in the task. Only Can write can edit the main project. Automatic lets the app review actions. Full access skips confirmation and does not guarantee protection for read-only extra folders. |
 | **Gemini (Antigravity CLI, `agy`)** | Read-only, Can write, Full access | Read-only and Can write use session-level rules and run only the CoDiscuss subcommands listed in the task. Only Can write can edit the main project. Automatic is not available in background runs. An out-of-scope read or a command that is not allowed interrupts the run. CoDiscuss tries to resume the same session with guidance on how to correct it. Full access does not guarantee protection for read-only extra folders. |
+| **CodeBuddy Code CLI (WorkBuddy’s engine, `codebuddy`)** | Read-only, Can write, Automatic, Full access | Read-only and Can write run only the CoDiscuss subcommands listed in the task (a local hook also blocks the read-only commands CodeBuddy would allow on its own), and only Can write can edit the main project; read-only and skill folders are protected. Automatic uses CodeBuddy’s built-in review model. Full access skips approval, though high-risk commands may still be refused in background runs, and does not guarantee protection for read-only extra folders. Set the member to the native build, `%LOCALAPPDATA%\codebuddy\bin\codebuddy.exe` (installed with `codebuddy install`). A message sent during a run interrupts its current step, including a running command, and it then answers the message. |
+| **Grok Build CLI (preview)** | Full access | The native sandbox did not enforce restrictions on Windows 2.0.9. Tool rules did not reliably constrain writes either: a directory junction inside the project let edits reach outside it. Read-only, Can write, and Automatic are unavailable. |
+| **DeepSeek Harness** | Full access | On Windows 0.2.2-rc.3, read-only still allowed reads outside the project, and file tools under workspace-write could write outside it. This connection does not limit extra directories or offer tool approvals. |
 | **Codex App, Antigravity App, and manual connections** | Existing app settings | The service cannot enforce permissions outside the app. The task states the requested limits, but the app’s settings determine actual access. |
 
 When a member’s working directory is outside all room project directories, it works in its own directory. Check the member card’s room-directory permission. If it says “read-only (asked in the task only; not enforced)”, the app may still write to a room directory. Actual enforcement depends on the connection, permission level, and sandbox availability.
@@ -99,6 +112,34 @@ When a member’s working directory is outside all room project directories, it 
 Read-only and Can write members in regular rooms can still look up web pages. Model API members need a configured search service to search the web.
 
 If an operation is blocked, check “Denied operations” on the corresponding card. You cannot approve individual operations there. If the task really needs broader access, change the member’s permission level first. On a standalone failure card, “Retry” immediately reassigns the original request to the same member. In a reply card’s run report, “Resend” puts the original message in the composer without overwriting an existing draft, so you can review it before sending.
+
+## Grok Build CLI preview
+
+Install the official Grok Build CLI 2.x on the connected computer. In a new terminal, check `grok --version`, then run `grok login` and finish in your browser. Run `codiscuss setup --clients grok`, or select “Grok Build CLI” in the local Grok settings and enter the full executable path (typically `%USERPROFILE%\.grok\bin\grok.exe` on Windows). Select that connection and explicitly choose “Full access” for the member. The adapter was tested with a signed-in session on Windows 2.0.9.
+
+Keep the project directory the same when resuming a conversation. A room branch from the latest state copies the conversation on its first run. A branch from an earlier message starts a new conversation for Grok. Room rewind keeps the original Grok conversation. Open-window control and mid-turn steering are unavailable.
+
+The Grok CLI also reports the plan, quota used, and next reset. When Grok omits the period, the interface shows the generic quota label. Completed executions show uncached input, cache reads and writes, and total output tokens. Context usage is shown for turns with one model call. Version 2.0.9 on Windows did not enforce its native read-only and workspace sandboxes in testing.
+
+You can browse local sessions with a recorded project directory. Previews use the CLI installed in its default location. Grok supports private chat and context compaction. After changing a member system prompt, an existing Grok session may retain the old prompt. New sessions use the new prompt.
+
+By default, `setup` installs the room skills in `~/.grok/skills/`. Grok can also read the absolute skill paths listed in its task file. In a trusted project, Grok loads `AGENTS.md` and `.grok/rules/*.md` from the repository root down to the working directory. It also discovers `.grok/skills/` and `.grok/agents/` along the same path. To enable these files, open the project in Grok’s own terminal and grant folder trust. Put user-level rules in `~/.grok/AGENTS.md` and custom subagents in `~/.grok/agents/`. CoDiscuss passes member system prompts through the session, so you can maintain Grok’s rule files separately.
+
+Grok Build CLI currently has no manual room takeover, manual restore from backups, reasoning-effort selector, or native image attachments. In Grok’s own terminal, you can resume your session with `grok --resume SESSION_ID`.
+
+Grok model API members use a separate API key configuration.
+
+## DeepSeek Harness
+
+Install the official npm package `@deepseek-ai/dsh` on the connected computer and check `dsh --version` (`dsh.cmd --version` also works on Windows). Run `codiscuss setup --clients dsh`, or select “DeepSeek Harness” in your local DeepSeek settings and enter the complete path to `dsh` (the npm-installed `dsh.cmd` on Windows). Select this connection on the member card and explicitly choose “Full access”.
+
+The default headless profile gets `DEEPSEEK_API_KEY` from its launch environment or the Harness `.env` files. It does not use the desktop sign-in or the key CoDiscuss stores for DeepSeek model API members. To check the model configuration before adding a member, run `dsh --profile headless --json "Reply with one line"`.
+
+If your key is saved only in the Harness desktop app, you can enable the Harness credential store for headless mode by following [the Harness headless credentials guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/headless/README.md#credentials). You do not need to copy the key into CoDiscuss.
+
+On Windows, using the npm-installed `dsh.cmd` for 0.2.2-rc.3 requires CoDiscuss to run on Node.js 24.9.0 or newer.
+
+Rooms show step, tool, and text progress. They can stop a turn and resume the session in the same project directory. Rewinding the room keeps the original Harness session unchanged, and branching a room starts a new session. This connection does not offer open-window takeover, mid-turn steering, private chat, direct image input, model selection in CoDiscuss, or quota lookup. Delivery, stop, and resume after stop were verified with a live model on Windows 0.2.2-rc.3, with the Harness credential store temporarily enabled for headless mode.
 
 ## Manual connection
 

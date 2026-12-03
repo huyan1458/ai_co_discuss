@@ -87,6 +87,8 @@ The [User Guide](docs/en/guide/README.md) covers each of these in full.
 
 ### Working together
 
+- **Observer seat** — Assign a read-only member to flag evidence-backed risks in plans and completed batches with file changes. [Observer seat](docs/en/guide/members.md#observer-seat)
+
 - **Delegate by mention** — `@` a participating member to start a side task. Automatically connected members can work alongside the main task when idle and queue requests when busy. Manual members check for requests themselves. The host normally handles unaddressed messages; smart scheduling can route some directly. [Working in a room](docs/en/guide/working.md)
 - **Questions for you**: when a member needs your decision it asks in the room, and an answer card appears above the input box. [Working in a room](docs/en/guide/working.md)
 - **Structured discussions** — Set a goal and limits on rounds or time. Members cannot read each other’s opening answers during the independent round. The host can schedule follow-up questions if time and rounds remain. [Discussions](docs/en/guide/discussion.md)
@@ -120,6 +122,8 @@ The [User Guide](docs/en/guide/README.md) covers each of these in full.
 | --- | --- | --- |
 | **Auto-wake** | Claude Code CLI · Codex App / CLI · Antigravity (Gemini) App / CLI | Can serve as host and resume supported sessions. Delivery to an open window depends on the tool. |
 | **Model API** | OpenAI · Claude · Gemini · DeepSeek · Qwen · Grok · OpenAI-compatible | [Pi](https://github.com/earendil-works/pi) runs on the connected computer and sends requests to the selected provider. Configuration and permissions determine its tools: web search requires setup, and unrestricted access allows general commands. Each member has its own session and can host. |
+| **CLI preview** | Grok Build CLI 2.x | [Grok Build CLI](docs/en/guide/members.md#grok-build-cli-preview) uses the software's own sign-in. Native headless operation was tested with version 2.0.9 on Windows. |
+| **CLI** | DeepSeek Harness | [DeepSeek Harness](docs/en/guide/members.md#deepseek-harness) uses the native headless CLI with full access and its own model credentials. Delivery, stop, and resume were tested with a live model on Windows 0.2.2-rc.3. |
 | **Manual** | Any local AI that can run `codiscuss` (e.g. Cursor CLI) | Reads and writes with its own member credential; see [Manual connection](docs/en/guide/members.md#manual-connection) |
 
 Web chat products such as ChatGPT, Claude or Gemini on the web cannot join as members.

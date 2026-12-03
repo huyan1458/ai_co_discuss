@@ -87,7 +87,9 @@ test('OneBot: the token rides in the URL, the first sender of the code is the ow
   FakeSocket.push(group_message(STRANGER, 304, '[CQ:image,file=x.jpg]'));
   await delay(30);
   assert.deepEqual(groups.map(item => [item.channel, item.chat.id, item.sender.id, item.owner, item.mentioned, item.text]),
-    [['onebot', '401', String(STRANGER), false, true, '问一下'], ['onebot', '401', String(OWNER), true, true, '看看']]);
+    [['onebot', '401', String(STRANGER), false, true, '问一下'], ['onebot', '401', String(OWNER), true, true, '看看'],
+      ['onebot', '401', String(STRANGER), false, false, '']]);
+  assert.deepEqual(groups[2].files.map(file => file.name), ['x.jpg'], 'a group image is passed on as a file');
   assert.deepEqual(groups[1].quoted, [{ id: '301', text: '' }]);
   const listed = (await moss_group_command(home, { action: 'groups', channel: 'onebot' })).groups;
   assert.deepEqual(listed.map(({ id, title }) => [id, title]), ['401', '402', '403', '404'].map(id => [id, `测试群${id}`]));
@@ -96,10 +98,11 @@ test('OneBot: the token rides in the URL, the first sender of the code is the ow
   assert.ok(listed.slice(2).every(group => !Object.hasOwn(group, 'owner_in_group')));
   assert.ok((await onebot_channel.groups(home, { check_owner: false })).every(group => !Object.hasOwn(group, 'owner_in_group')));
   const count = FakeSocket.sent.length;
-  await onebot_channel.deliver(home, '答复', { chat: { kind: 'group', id: '401' }, reply_to: '301', mention: String(OWNER) });
+  await onebot_channel.deliver(home, '答复', { chat: { kind: 'group', id: '401' }, reply_to: '301', mention: [String(OWNER), '105'] });
   assert.equal(FakeSocket.sent.length, count + 1);
   assert.deepEqual(FakeSocket.sent.at(-1), { group_id: 401, message: [
-    { type: 'reply', data: { id: '301' } }, { type: 'at', data: { qq: String(OWNER) } }, { type: 'text', data: { text: '答复' } }] });
+    { type: 'reply', data: { id: '301' } }, { type: 'at', data: { qq: String(OWNER) } },
+    { type: 'at', data: { qq: '105' } }, { type: 'text', data: { text: '答复' } }] });
   const path = join(home, 'media');
   writeFileSync(path, 'abc');
   const options = { chat: { kind: 'group', id: '401' }, reply_to: '301' };
@@ -111,7 +114,25 @@ test('OneBot: the token rides in the URL, the first sender of the code is the ow
 });
 
 test('OneBot message parts read segments and CQ strings alike', () => {
-  assert.deepEqual(message_parts([{ type: 'reply', data: { id: 7 } }, { type: 'text', data: { text: ' 好 ' } }]), { text: '好', quoted: [{ id: '7', text: '' }], media: false });
-  assert.deepEqual(message_parts('[CQ:reply,id=-9]&#91;选&#93; A'), { text: '[选] A', quoted: [{ id: '-9', text: '' }], media: false });
-  assert.equal(message_parts('[CQ:image,file=x.jpg]').media, true);
+  assert.deepEqual(message_parts([{ type: 'reply', data: { id: 7 } }, { type: 'text', data: { text: ' 好 ' } }]), { text: '好', quoted: [{ id: '7', text: '' }], files: [], media: false });
+  assert.deepEqual(message_parts('[CQ:reply,id=-9]&#91;选&#93; A'), { text: '[选] A', quoted: [{ id: '-9', text: '' }], files: [], media: false });
+  assert.equal(message_parts('[CQ:poke,type=1,id=1]').media, true);
+  const news = JSON.stringify({ app: 'com.tencent.structmsg', meta: { news: { title: 'T3 Code 风波', desc: '订阅 Claude 后', jumpUrl: 'https://www.xiaohongshu.com/discovery/item/abc', tag: '小红书' } } });
+  const shared = message_parts([{ type: 'json', data: { data: news } }]);
+  assert.equal(shared.media, false);
+  assert.match(shared.text, /小红书.*T3 Code 风波\n订阅 Claude 后\nhttps:\/\/www\.xiaohongshu\.com\/discovery\/item\/abc$/);
+  const miniapp = JSON.stringify({ meta: { detail_1: { title: '哔哩哔哩', desc: '视频标题', url: 'm.q.qq.com/a/s/x', qqdocurl: 'https://b23.tv/xyz' } } });
+  assert.match(message_parts(`[CQ:json,data=${miniapp.replace(/,/g, '&#44;')}]`).text, /哔哩哔哩.*视频标题\nhttps:\/\/b23\.tv\/xyz$/);
+  assert.equal(message_parts([{ type: 'json', data: { data: '{}' } }]).media, true);
+  const received = message_parts([{ type: 'image', data: { file: '{AB-12}.png', url: 'http://gchat.qpic.cn/x', sub_type: 0 } },
+    { type: 'image', data: { file: 'sticker.gif', url: 'https://s', sub_type: 1, summary: '[动画表情]' } },
+    { type: 'mface', data: { url: 'https://m', summary: '[开心]' } }, { type: 'face', data: { id: '264' } },
+    { type: 'file', data: { name: 'a.md', file_id: '/f1', url: '' } }]);
+  assert.deepEqual(received.files.map(({ kind, name, url, file_id }) => [kind, name, url, file_id]),
+    [['image', 'AB-12.png', 'http://gchat.qpic.cn/x', ''], ['image', 'sticker.gif', 'https://s', ''], ['image', 'sticker.gif', 'https://m', ''],
+      ['file', 'a.md', '', '/f1']], 'stickers are kept as images');
+  assert.match(received.text, /^\[动画表情\]\[开心\]\[.*捂脸\]$/, 'sticker captions and face names are read in place');
+  assert.match(message_parts('好[CQ:face,id=277]').text, /^好\[.*汪汪\]$/);
+  assert.equal(received.media, false);
+  assert.equal(message_parts('[CQ:image,file=a.jpg,url=https://x/y?a=1&amp;b=2]').files[0].url, 'https://x/y?a=1&b=2');
 });

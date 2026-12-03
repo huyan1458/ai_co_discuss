@@ -33,7 +33,7 @@ DISPATCHED_BACKGROUND_SQL = "(r.purpose='ask' AND r.created_by='host' AND r.batc
 SUPPLEMENT_EXECUTION_SQL = f"""(EXISTS(SELECT 1 FROM detached_executions d WHERE d.execution_id=e.id) OR (
     EXISTS(SELECT 1 FROM member_requests r WHERE r.execution_id=e.id AND {DISPATCHED_BACKGROUND_SQL})
     AND NOT EXISTS(SELECT 1 FROM member_requests r WHERE r.execution_id=e.id AND NOT {DISPATCHED_BACKGROUND_SQL})))"""
-BACKGROUND_SQL = f"""({DETACHED_SQL} OR (r.purpose='ask' AND r.created_by='host'
+BACKGROUND_SQL = f"""({DETACHED_SQL} OR (r.purpose='observe' AND r.created_by='system') OR (r.purpose='ask' AND r.created_by='host'
     AND (r.batch_id=0 OR EXISTS(SELECT 1 FROM member_requests k WHERE k.message_id=r.message_id AND k.purpose='keep_working'))))"""
 
 

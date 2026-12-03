@@ -394,7 +394,9 @@ function access_menu(member) {
   const adapter = saved.participants[member.name].adapter;
   return [{ label: t("项目权限"), icon: "i-lucide-folder-lock", disabled: !files.editable,
     children: access_options(adapter, bridge.full_only_hint?.(adapter)).map((option) => ({
-      type: "checkbox", label: t(option.label), checked: files.value === option.value, disabled: option.disabled,
+      // The observer seat holds only a read-only member; the website refuses raising it.
+      type: "checkbox", label: t(option.label), checked: files.value === option.value, disabled: option.disabled || (member.observer && option.value !== "read"),
+      description: member.observer && option.value !== "read" ? t("旁观席成员只能只读，撤下旁观席后再调高") : undefined,
       onSelect: () => switch_access(member, files.value, option.value) })) }];
 }
 
@@ -698,7 +700,7 @@ watch(() => room.value.id, () => { starting.value = false; });
             <UContextMenu :items="member_menu(member)" :ui="{ content: 'channel-menu' }" @update:open="load_member_model_menu(member, $event)"><div class="pb-member-context">
             <UAvatar :src="bridge.identities[member.name]?.icon" :text="bridge.identities[member.name]?.initials" :alt="member.name" size="xs" class="channel-avatar" :class="bridge.identities[member.name]?.style" />
             <div class="pb-member-body" :data-member="member.name">
-              <div class="pb-member-name"><MemberNameEdit :name="member.name" :editable="can_describe" /><UIcon v-if="member.role === 'host'" name="i-lucide-crown" :title="t('主持人')" /><small translate="no" class="notranslate" :title="member_tag(member, false) || undefined">{{ member_tag(member) }}</small></div>
+              <div class="pb-member-name"><MemberNameEdit :name="member.name" :editable="can_describe" /><UIcon v-if="member.role === 'host'" name="i-lucide-crown" :title="t('主持人')" /><UIcon v-else-if="member.observer" name="i-lucide-eye" class="pb-member-observer" :title="t('旁观席')" /><small translate="no" class="notranslate" :title="member_tag(member, false) || undefined">{{ member_tag(member) }}</small></div>
               <div v-if="member_setup(member) || in_workflow(member.name)" class="pb-member-model" :title="external_of(member) ? external_tag(member, clock, { full: true }) : bridge.participant_session_hint(member.name, room, view.launch.room_models)"><small v-if="in_workflow(member.name)" class="pb-workflow-member" :title="t('来自工作流「{value1}」', { value1: workflow.label })">{{ t('工作流') }}</small>{{ member_setup(member) }}</div>
               <div class="pb-member-status" :class="`is-${member_tone(member)}`"><span class="pb-dot"></span><span class="pb-member-status-text" :title="member.execution?.status === 'failed' ? member.execution.result : member.execution?.stale || member.held_until || protection_of(member)?.paused ? member_status(member, item.state) : undefined">{{ member_status(member, item.state) }}</span><span v-if="quota_state(member_quota(view, member.name))" class="pb-member-quota">{{ quota_state(member_quota(view, member.name)) }}</span><SpeedBadge v-if="member_speed_tier(member)" class="pb-speed-badge" :tier="member_speed_tier(member)" size="xs" /><ContextMeter :usage="member_usage(view, member.name)" mode="row" class="pb-member-usage" /></div>
             </div>
@@ -757,7 +759,7 @@ watch(() => room.value.id, () => { starting.value = false; });
         <header class="pb-card-head">
           <UAvatar :src="bridge.identities[card.name]?.icon" :text="bridge.identities[card.name]?.initials" :alt="card.name" size="md" class="channel-avatar" :class="bridge.identities[card.name]?.style" />
           <div class="pb-card-title">
-            <span class="pb-card-name"><strong>{{ bridge.display_name(card.name) }}</strong><em v-if="card_member.role === 'host'" class="is-host">{{ t('主持人') }}</em><em v-if="in_workflow(card.name)">{{ t('工作流') }}</em></span>
+            <span class="pb-card-name"><strong>{{ bridge.display_name(card.name) }}</strong><em v-if="card_member.role === 'host'" class="is-host">{{ t('主持人') }}</em><em v-else-if="card_member.observer">{{ t('旁观席') }}</em><em v-if="in_workflow(card.name)">{{ t('工作流') }}</em></span>
             <small>{{ [member_tag(card_member, false), member_setup(card_member)].filter(Boolean).join(' · ') }}</small>
           </div>
         </header>

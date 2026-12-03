@@ -976,6 +976,7 @@ function recall(event, step) {
     </div>
     </div>
     <div class="term-status" :class="{ 'is-running': running_item && !paused }">
+      <span v-if="error || unsupported" class="term-mobile-warning term-warn" role="status" :title="error || unsupported">{{ error || unsupported }}</span>
       <span class="term-status-text" role="status" :title="status_line">
         <span v-if="running_item && !paused" class="term-spin">{{ SPINNER[frame] }}</span><span>{{ status_line }}</span>
       </span>
@@ -1142,6 +1143,7 @@ function recall(event, step) {
 .term-status-text { display: flex; align-items: center; gap: 1ch; min-width: 0; flex: 1; }
 .term-status-text > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .term-status.is-running { color: var(--term-accent); }
+.term-mobile-warning { display: none; }
 .term-spin { display: inline-block; flex: none; width: 1ch; text-align: center; }
 /* The input box looks like the message composer: a filled, rounded field on the page colour. */
 .term-input { display: flex; align-items: flex-start; gap: 1ch; width: calc(100% - 2 * var(--term-gutter)); max-width: calc(var(--term-width) - 2 * var(--term-gutter));
@@ -1200,6 +1202,14 @@ function recall(event, step) {
 @media (max-width: 640px) {
   .term { --term-size: 13px; --term-line: 22px; --term-gutter: 12px; }
   .term-screen { padding: 12px 0 8px; }
+  .term-background-line { min-height: 0; padding-block: 0; }
+  .term-mobile-warning { display: block; min-width: 0; flex: 1; line-height: 16px; max-height: 32px; overflow: auto; }
+  .term-mobile-warning + .term-status-text, .term > .term-hint > .term-warn { display: none; }
+  /* One compact row, including when there is no reading. Keep the touch targets and add the safe area only here. */
+  .term > .term-hint { flex: none; align-items: center;
+    height: calc(32px + env(safe-area-inset-bottom)); padding-block: 0 env(safe-area-inset-bottom);
+    line-height: 16px; overflow: auto hidden; scrollbar-width: none; white-space: nowrap; }
+  .term-composer .term-hint { height: auto; padding-block: 0; }
 }
 .term-step .term-body { display: flex; align-items: baseline; overflow: hidden; }
 .term-approval { margin-block: 6px; padding: 8px 12px; border: 1px solid var(--term-border); border-radius: 5px; }

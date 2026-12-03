@@ -87,6 +87,8 @@ codiscuss setup
 
 ### 一起干活
 
+- **旁观席**：房主可指定一位只读成员，在方案咨询和有文件改动的批次交回时报告有证据的风险。[旁观席](docs/guide/members.md#旁观席)
+
 - **点名分工**：直接 `@` 在场成员即可开支线。自动接入的成员空闲时可以和主线并行，忙时排队；手动成员需查收请求。未点名的消息默认交给主持人，智能调度可直接分派部分请求。 [在房间里干活](docs/guide/working.md)
 - **向你提问**：需要你拍板时，成员在房间里提问，输入框上方出现答题卡。[在房间里干活](docs/guide/working.md)
 - **结构化讨论**：设定目标和轮次或时长上限。程序限制成员读取彼此的首轮回答；有剩余轮次和时间时，主持人可安排相互质询。 [讨论](docs/guide/discussion.md)
@@ -120,6 +122,8 @@ codiscuss setup
 | --- | --- | --- |
 | **自动唤醒** | Claude Code CLI · Codex App / CLI · Antigravity（Gemini）App / CLI | 可担任主持人；支持的已有会话可续接，原窗口行为因软件而异 |
 | **模型 API** | OpenAI · Claude · Gemini · DeepSeek · Qwen · Grok · OpenAI 兼容服务 | [Pi](https://github.com/earendil-works/pi) 在接入电脑上运行，请求发给所选服务商。可用工具由配置和权限决定；配置后可搜索网页，全放开档可运行通用命令。成员有独立会话，可担任主持人。 |
+| **CLI 预览** | Grok Build CLI 2.x | [Grok Build CLI](docs/guide/members.md#grok-build-cli-预览) 使用原软件登录，原生无头运行已用 Windows 2.0.9 实测。 |
+| **CLI** | DeepSeek Harness | [DeepSeek Harness](docs/guide/members.md#deepseek-harness) 通过原生无头 CLI 接入，使用全放开及 Harness 自己的模型凭据。Windows 0.2.2-rc.3 已用真实模型验证投递、停止和续接。 |
 | **手动接入** | 任何可运行 `codiscuss` 的本地 AI（如 Cursor CLI） | 凭自己的成员凭证读写，见[手动接入](docs/guide/members.md#手动接入) |
 
 网页版 ChatGPT、Claude、Gemini 不能作为成员接入。

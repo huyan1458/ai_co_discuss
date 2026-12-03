@@ -2,6 +2,13 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.7 (2026-12-03 13:38)
+
+- New: MOSS can work in linked QQ groups, merging group messages live, escalating to private chat, and looking up group history and files.
+- New: CodeBuddy Code, Grok Build CLI (preview) and DeepSeek Harness can join rooms as members.
+- New: Owners can "Make observer" to seat a read-only member for advice that also checks returned file changes in the background.
+- New: Start a room with a workflow picked by category from the new-room panel, "New room with this workflow", or "Or start with a workflow" in an empty room.
+
 ## 0.6.6 (2026-12-03 09:06)
 
 - Changed: The "Experience" page is redesigned, with a MOSS daily review card on top to "Chat with MOSS", toggle "Daily review" and pick the time on a wheel.

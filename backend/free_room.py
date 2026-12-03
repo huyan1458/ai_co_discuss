@@ -21,7 +21,7 @@ from .analytics_live import ROUND_WAITS_SQL
 from .chat_approvals import approval_decisions
 from .execution_diagnostics import diagnostic_detail, record_diagnostics
 from .identity import MAX_ROOM_AGENTS, default_label, is_ai, platform_of
-from . import message_queue
+from . import message_queue, observer
 from .message_queue import BACKGROUND_SQL as REQUEST_BACKGROUND_SQL, DETACHED_SQL, pause as pause_queue, queue_view
 from .runner_room_revision import fingerprint as runner_room_fingerprint
 from .texts import BoundaryError, Text, incoming_text, load_texts, save_text, text_payload
@@ -37,6 +37,7 @@ REVIEW_STATE_SQL = """SELECT json_object(
  'room',json_array(id,title,goal,(SELECT archived FROM room_directory WHERE room_id=rooms.id)),
  'latest',(SELECT COALESCE(MAX(id),0) FROM messages WHERE room_id=rooms.id),
  'members',(SELECT json_group_array(json_array(id,name,role,status,access,session_mode,adapter,token_hash)) FROM (SELECT * FROM room_members WHERE room_id=rooms.id ORDER BY id)),
+ 'observer',(SELECT member_id FROM room_observer_seats WHERE room_id=rooms.id),
  'caps',(SELECT json_group_array(json_array(c.member_id,c.member_revision,c.config_version,c.generation)) FROM member_review_capabilities c JOIN room_members m ON m.id=c.member_id WHERE m.room_id=rooms.id),
  'requests',(SELECT json_group_array(json_array(id,member_id,message_id,status,execution_id,answer_id,chain_id,batch_id,purpose)) FROM (SELECT * FROM member_requests WHERE room_id=rooms.id ORDER BY id)),
  'executions',(SELECT json_group_array(json_array(id,status,result,changes)) FROM (SELECT * FROM member_executions WHERE room_id=rooms.id ORDER BY id)),
@@ -160,6 +161,8 @@ MAX_RETRY_REASON = 500
 MAX_INTERJECTION_LENGTH = 2000
 MAX_INTERJECTIONS = 20
 INTERJECTION_ENDED = Text("送达前本次执行已结束")
+INTERJECTION_UNCERTAIN = Text("插话已尝试交给软件，结果未知，未重新投递")
+GROUP_TRANSPORT_CONFIRM_SECONDS = 60
 ACTIVE = ("dispatched", "started")
 ACCESS_MODES = ("runner", "manual")
 SCHEDULER_PROVIDERS = ("jev", "decisions")
@@ -183,7 +186,8 @@ MAX_CONTINUE_REASON = 300
 # A host that left gives up the role; the first active runner member (else manual) then takes it.
 RELEASE_HOST = "UPDATE room_members SET role='member' WHERE room_id=? AND role='host' AND status<>'active'"
 ASSIGN_HOST = """UPDATE room_members SET role='host' WHERE id=(SELECT id FROM room_members WHERE room_id=? AND status='active'
-    AND access<>'external' ORDER BY access='runner' DESC, id LIMIT 1)
+    AND access<>'external' AND NOT EXISTS(SELECT 1 FROM room_observer_seats s WHERE s.member_id=room_members.id)
+    ORDER BY access='runner' DESC, id LIMIT 1)
     AND NOT EXISTS (SELECT 1 FROM room_members WHERE room_id=? AND role='host' AND status='active')"""
 TERMINAL = ("completed", "cancelled", "failed")
 # A queued member has been asked once its request for that message exists.
@@ -358,8 +362,9 @@ def review_roster(connection, room_id, token):
     rows = connection.execute("""SELECT m.*,c.config_version,c.member_revision,c.generation FROM room_members m
         JOIN member_review_capabilities c ON c.member_id=m.id WHERE m.room_id=? AND m.status='active'
         AND m.access='runner' AND m.session_mode='new' ORDER BY m.id""", (room_id,)).fetchall()
+    selected = observer.seat_id(connection, room_id)
     members = [{"id": row["id"], "name": row["name"], "adapter": row["adapter"], "config_version": row["config_version"]}
-               for row in rows if row["member_revision"] == review_member_revision(row, row["generation"])]
+               for row in rows if row["id"] != selected and row["member_revision"] == review_member_revision(row, row["generation"])]
     state = connection.execute(REVIEW_STATE_SQL, (room_id,)).fetchone()["state"]
     reason = "" if members else Text("没有可核验只读的评审成员")
     return {"members": members, "revision": hashlib.sha256(state.encode("utf-8")).hexdigest(),
@@ -388,7 +393,7 @@ def checked_review_plan(connection, room_id, actor, payload):
         raise ValueError(Text("评审者不能是该批次的实现者"))
     reviewer = connection.execute("""SELECT m.*,c.config_version,c.member_revision,c.generation FROM room_members m
         JOIN member_review_capabilities c ON c.member_id=m.id WHERE m.room_id=? AND m.name=?""", (room_id, payload["next_review"])).fetchone()
-    if not reviewer or reviewer["status"] != "active" or reviewer["member_revision"] != review_member_revision(reviewer, reviewer["generation"]) or not reviewer["config_version"]:
+    if not reviewer or reviewer["id"] == observer.seat_id(connection, room_id) or reviewer["status"] != "active" or reviewer["member_revision"] != review_member_revision(reviewer, reviewer["generation"]) or not reviewer["config_version"]:
         raise FileExistsError(Text("没有可核验只读的评审成员：指定成员未上报有效能力或已失效"))
     chain_id = answered_chain(connection, payload, actor)
     if not chain_id or out_of_rounds(connection, room_id, chain_id):
@@ -1502,7 +1507,10 @@ def assemble_executions(connection, room_id, rows):
     texts = batch_texts(connection, "execution", ids)
     retries = grouped_rows(connection, """SELECT execution_id,attempt,retry_at,reason,stopped FROM execution_retries
         WHERE execution_id IN (SELECT value FROM json_each(?))""", ids, "execution_id")
-    interjections = grouped_rows(connection, """SELECT * FROM execution_interjections
+    interjections = grouped_rows(connection, """SELECT i.*,
+        (SELECT json_group_array(message_id) FROM interjection_messages WHERE interjection_id=i.id AND accepted=1) AS message_ids,
+        EXISTS(SELECT 1 FROM group_interjection_transports g WHERE g.interjection_id=i.id) AS transport_claimed
+        FROM execution_interjections i
         WHERE execution_id IN (SELECT value FROM json_each(?)) ORDER BY id""", ids, "execution_id")
     progress = execution_progress(connection, ids)
     proposals = proposal_summaries(connection, ids)
@@ -1860,10 +1868,15 @@ def free_member_views(connection, room_id, now):
         AND phase IN ('command','tool','editing') GROUP BY execution_id,tool,phase ORDER BY MIN(seq)""",
         active, "execution_id") if active else {}
     usage = batch_member_usage(connection, [row["id"] for row in rows])
+    selected = observer.seat_id(connection, room_id)
+    eligible = {item["member_id"] for item in observer.eligible_members(connection, room_id)}
     members = []
     for row in rows:
         member = {key: row[key] for key in (*MEMBER_FIELDS, "registered_at", "reported_session", "reported_client",
                                            "adopt_error", "pending")}
+        member["observer_eligible"] = row["id"] in eligible
+        if row["id"] == selected:
+            member["observer"] = True
         latest = executions.get(row["latest_id"])
         execution = member["execution"] = public_execution(latest)
         if latest:
@@ -1913,6 +1926,7 @@ def free_view_snapshot(connection, room_id):
     sources = batch_request_sources(connection, request_rows)
     requests = [{**dict(row), "member": names.get(row["member_id"], ""), "retried": bool(row["retried"]),
                  "next_batch": row["id"] in next_batch, **sources[row["id"]]} for row in request_rows]
+    tag_request_relays(connection, room_id, requests)
     tag_group_requests(connection, room_id, requests)
     chains = [dict(row) for row in connection.execute(
         "SELECT chain_id,reason FROM free_chains WHERE room_id=? ORDER BY chain_id DESC LIMIT 10", (room_id,))]
@@ -2020,6 +2034,8 @@ def authorize_free_write(connection, room_id, token, operation, payload):
         # Checked again under the claimed name, so a member taken over by the local service learns which credential to use.
         require_member(connection, room_id, token, str(author))
         raise
+    if operation == "messages" and payload.get("no_finding") is True and author is None and "submitted_by" not in payload:
+        return member
     if author == member["name"] and payload.get("submitted_by", author) == author:
         return member
     raise PermissionError(Text("成员只能以本人身份发言"))
@@ -2178,6 +2194,9 @@ def check_answer(connection, room_id, member, payload):
 
     Only the AI host dispatches work; other members' targets remain suggestions. A proactive post is checked apart.
     """
+    if member["id"] == observer.seat_id(connection, room_id) and any(
+            field in payload for field in ("to", "detach", "next_review", "proactive")):
+        raise PermissionError(Text("旁观席只能回答咨询或旁观请求，不能派活"))
     if payload.get("proactive") is not None:
         check_proactive(connection, room_id, member, payload)
         return None
@@ -2322,6 +2341,8 @@ def keep_working(connection, room_id, host, message_id, chain_id, execution_id):
 
 def insert_request(connection, room_id, member_id, message_id, chain_id, purpose, created_by, batch_id=0):
     """Queue one request; every request belongs to the chain its owner message started."""
+    if purpose in ("ask", "all") and member_id == observer.seat_id(connection, room_id):
+        purpose, batch_id = "observe", 0
     connection.execute("""INSERT INTO member_requests (room_id,member_id,message_id,chain_id,batch_id,purpose,created_by,created_at)
         VALUES (?,?,?,?,?,?,?,?)""", (room_id, member_id, message_id, chain_id, batch_id, purpose, created_by, int(time.time())))
 
@@ -2710,7 +2731,8 @@ def wake_for_mentions(connection, room_id):
     needs a round left in it, so a member cannot keep the host going past the owner's limit.
     """
     host = connection.execute("SELECT id FROM room_members WHERE room_id=? AND role='host' AND status='active'", (room_id,)).fetchone()
-    if not host or connection.execute("SELECT 1 FROM member_requests WHERE room_id=? AND status IN ('pending','delivering')",
+    if not host or connection.execute("""SELECT 1 FROM member_requests WHERE room_id=? AND status IN ('pending','delivering')
+                                      AND NOT (purpose='observe' AND created_by='system')""",
                                       (room_id,)).fetchone():
         return
     for row in connection.execute("""SELECT s.message_id,m.author,m.created_at,
@@ -2745,8 +2767,17 @@ def dispatch(connection, room_id, host, message_id, names, chain_id, handoff=Fal
     them, and a failure of theirs reaches the host like any request outside a batch.
     """
     plan = plan or {}
-    member_ids = named_members(active_members(connection, room_id), names, exclude=host["name"])
+    active = active_members(connection, room_id)
+    member_ids = named_members(active, names, exclude=host["name"])
+    selected = observer.seat_id(connection, room_id)
+    consult = selected in member_ids
+    if consult:
+        insert_request(connection, room_id, selected, message_id, chain_id, "observe", "host")
+        member_ids.remove(selected)
+        names = [name for name in names if active[name]["id"] != selected]
     if not member_ids or not chain_id:
+        if consult:
+            send_detached(connection, room_id, host, message_id, chain_id, detach)
         return
     need = plan.get("need")
     remaining = None if plan.get("relay") else rounds_left(connection, room_id, chain_id)
@@ -2812,20 +2843,24 @@ def settle_batches(connection, room_id):
         own = connection.execute("SELECT purpose FROM member_requests WHERE message_id=? AND member_id=?", (batch["batch_id"], host["id"])).fetchone()
         if not own:
             insert_request(connection, room_id, host["id"], batch["batch_id"], batch["chain_id"], "handoff", "host")
+            observer.record_handoff(connection, room_id, batch["batch_id"], batch["batch_id"])
         elif own["purpose"] == "keep_working":
             # The host went on working after this dispatch, on a request of its own on the same message: the hand-back
             # reaches it as a notice, delivered once that work ends.
-            wake_host(connection, room_id, batch["chain_id"], handoff_notice(connection, room_id, batch["batch_id"], False),
-                      f"handoff:{batch['batch_id']}")
+            key = f"handoff:{batch['batch_id']}"
+            if wake_host(connection, room_id, batch["chain_id"], handoff_notice(connection, room_id, batch["batch_id"], False), key):
+                observer.notice_handoff(connection, room_id, batch["batch_id"], key)
         elif "failed" not in statuses and reopen_review_handoff(connection, room_id, batch["batch_id"], host["id"]):
             # A preauthorized review waits on this hand-back: the failure's hand-back was handled, so it opens once more
             # now that every delivery succeeded, and the host can advance the review from it (K22).
+            observer.record_handoff(connection, room_id, batch["batch_id"], batch["batch_id"])
             continue
         else:
             # The batch already came back once (it had failed) and the owner retried it: its new answers reach the host as a notice.
             retried = connection.execute("SELECT MAX(id) FROM member_requests WHERE room_id=? AND batch_id=?", (room_id, batch["batch_id"])).fetchone()[0]
-            wake_host(connection, room_id, batch["chain_id"], handoff_notice(connection, room_id, batch["batch_id"], True),
-                      f"retried:{batch['batch_id']}:{retried}")
+            key = f"retried:{batch['batch_id']}:{retried}"
+            if wake_host(connection, room_id, batch["chain_id"], handoff_notice(connection, room_id, batch["batch_id"], True), key):
+                observer.notice_handoff(connection, room_id, batch["batch_id"], key)
     summarize_groups(connection, room_id)
     advance_queues(connection, room_id)
     resume_host(connection, room_id)
@@ -2901,6 +2936,10 @@ def review_batch_of(connection, message_id):
 def queue_in_turn(connection, room_id, message_id, member_ids):
     """Line the named members up for one owner message in the room's speaking order; only the first is asked now."""
     chosen = set(member_ids)
+    selected = observer.seat_id(connection, room_id)
+    if selected in chosen:
+        insert_request(connection, room_id, selected, message_id, message_id, "observe", "user")
+        chosen.remove(selected)
     members = [dict(row) for row in connection.execute("SELECT id,name,role FROM room_members WHERE room_id=?", (room_id,))]
     for member in default_order(connection, room_id, [member for member in members if member["id"] in chosen]):
         connection.execute("INSERT INTO free_queue (room_id,message_id,member_id) VALUES (?,?,?)", (room_id, message_id, member["id"]))
@@ -2917,7 +2956,8 @@ def advance_queues(connection, room_id):
     connection.execute(f"""INSERT OR IGNORE INTO member_requests (room_id,member_id,message_id,chain_id,batch_id,purpose,created_by,created_at)
         SELECT q.room_id,q.member_id,q.message_id,q.message_id,0,'ask','user',? FROM free_queue_waiting q
         WHERE q.id IN (SELECT MIN(id) FROM free_queue_waiting WHERE room_id=? GROUP BY message_id)
-        AND NOT EXISTS(SELECT 1 FROM member_requests r WHERE r.message_id=q.message_id AND r.status IN ('pending','delivering') AND NOT {DETACHED_SQL})""",
+        AND NOT EXISTS(SELECT 1 FROM member_requests r WHERE r.message_id=q.message_id AND r.status IN ('pending','delivering')
+            AND r.purpose<>'observe' AND NOT {DETACHED_SQL})""",
                        (int(time.time()), room_id))
 
 
@@ -3076,6 +3116,7 @@ def sequence_step(connection, room_id, sequence, host, position, pass_number, me
     limit); later steps ride on it.
     """
     present = {row["id"]: name for name, row in active_members(connection, room_id).items()}
+    present.pop(observer.seat_id(connection, room_id), None)
     member_ids = [member_id for member_id in relay_steps(sequence)[position] if member_id in present]
     steps = json.loads(sequence["steps"]) + [[pass_number, stored_step(member_ids), message_id, position]]
     connection.execute("UPDATE free_sequences SET status='running',pass=?,position=?,batch_id=?,steps=? WHERE id=?",
@@ -3087,6 +3128,7 @@ def sequence_step(connection, room_id, sequence, host, position, pass_number, me
 def next_present(connection, room_id, sequence, start):
     """The first position from `start` with a member still here who can be asked; steps whose members all left are skipped."""
     present = {row["id"] for row in active_members(connection, room_id).values()}
+    present.discard(observer.seat_id(connection, room_id))
     return next((index for index, step in enumerate(relay_steps(sequence)) if index >= start and present.intersection(step)), None)
 
 
@@ -3134,6 +3176,7 @@ def advance_sequence(connection, room_id, sequence, host, completed, failed=Fals
     connection.execute("UPDATE free_sequences SET status=?,answer_id=?,handoff_request=?,position=? WHERE id=?",
                        ("checkpoint" if gate else "done", answer_id, request_id, gate["after"] if gate else sequence["position"],
                         sequence["id"]))
+    observer.record_handoff(connection, room_id, sequence["batch_id"], sequence["batch_id"])
 
 
 def sequence_view(connection, room_id, sequence_id, token):
@@ -3708,11 +3751,13 @@ def finish_execution(connection, execution_id, status, result, request_status, c
         record_cancel_reasons(connection, "execution_id=? AND status='delivering'", (execution_id,), cancel_reason)
     discussion_requests = discussion.open_discussion_requests(connection, execution_id)
     delivered = connection.execute("""SELECT id,member_id,message_id,chain_id,batch_id FROM member_requests
-        WHERE execution_id=? AND status='delivering'""", (execution_id,)).fetchall() if request_status == "failed" else []
+        WHERE execution_id=? AND status='delivering' AND NOT (purpose='observe' AND created_by='system')""", (execution_id,)).fetchall() if request_status == "failed" else []
     connection.execute("UPDATE member_executions SET status=?,finished_at=?,result=? WHERE id=? AND status IN ('dispatched','started')",
                        (status, int(time.time()), str(result)[:MAX_EXECUTION_RESULT], execution_id))
     stored_result = result if len(result) <= MAX_EXECUTION_RESULT else str(result)[:MAX_EXECUTION_RESULT]
     save_text(connection, "execution", execution_id, "result", stored_result)
+    if request_status == "pending":
+        observer.merge_requeued(connection, execution_id)
     connection.execute("UPDATE member_requests SET status=?,execution_id=CASE WHEN ?='pending' THEN NULL ELSE execution_id END WHERE execution_id=? AND status='delivering'",
                        (request_status, request_status, execution_id))
     if status == "failed" and request_status == "failed":
@@ -3808,6 +3853,7 @@ def stop_room_work(connection, room_id, reason, cancel_reason):
     # A relay waiting for the owner has nothing running to cancel; stopping everything ends it too.
     connection.execute("UPDATE free_sequences SET status='stopped' WHERE room_id=? AND status='checkpoint' AND handoff_request=0", (room_id,))
     settle_batches(connection, room_id)
+    connection.execute("DELETE FROM observer_handoffs WHERE room_id=? AND request_id IS NULL", (room_id,))
 
 
 HOST_WITHDRAW_RESULT = "主持人撤回派活"
@@ -3911,6 +3957,7 @@ def fire_host_checkin(connection, room_id):
     if row["due_at"] > now:
         return
     busy = connection.execute("""SELECT 1 FROM member_requests WHERE room_id=? AND status IN ('pending','delivering') AND member_id<>?
+        AND NOT (purpose='observe' AND created_by='system')
         UNION SELECT 1 FROM free_sequences WHERE room_id=? AND status='running'""", (room_id, row["host_id"], room_id)).fetchone()
     chain_id = row["chain_id"]
     due_at = row["due_at"]
@@ -4035,8 +4082,11 @@ def inbox_view(connection, room_id):
         [row["id"] for row in rows], "member_id")
     from .private_chat import chat_files
 
+    selected = observer.seat_id(connection, room_id)
     for row in rows:
         member_view = {key: row[key] for key in (*MEMBER_FIELDS, "schedule_stopped_at", "rewind", "image_model")}
+        if row["id"] == selected:
+            member_view["observer"] = True
         member_view["label"] = row["label"] or default_label(row["name"])
         revision = review_member_revision(row, row["generation"] or 0)
         capability = {"config_version": row["config_version"], "adapter": row["review_adapter"]} if row["member_revision"] == revision else None
@@ -4062,10 +4112,7 @@ def inbox_view(connection, room_id):
                    "followup_of": (connection.execute("SELECT source_id FROM execution_followups WHERE execution_id=?",
                                                       (row["id"],)).fetchone() or [None])[0],
                    "scheduled": bool(connection.execute("SELECT 1 FROM execution_schedules WHERE execution_id=?", (row["id"],)).fetchone()),
-                   "interjections": [dict(item) for item in connection.execute(
-                       """SELECT i.id,i.text,COALESCE(a.author,'') AS author FROM execution_interjections i
-                       LEFT JOIN interjection_authors a ON a.interjection_id=i.id WHERE i.execution_id=? AND i.status='pending' ORDER BY i.id""",
-                       (row["id"],))]}
+                   "interjections": pending_interjections(connection, row["id"])}
                   for row in connection.execute(
          f"""SELECT {EXECUTION_PUBLIC_COLUMNS},m.name FROM member_executions e JOIN room_members m ON m.id=e.member_id
          WHERE e.room_id=? AND e.status IN ('dispatched','started') ORDER BY e.id""", (room_id,))]
@@ -4077,7 +4124,7 @@ def inbox_view(connection, room_id):
 
 def pending_requests(connection, member_id):
     """A member's pending requests with the context its software needs: discussion turn, review, relay, hand-back, question."""
-    pending = [dict(item) for item in connection.execute("""SELECT r.id,r.message_id,r.purpose,r.batch_id,
+    pending = [dict(item) for item in connection.execute("""SELECT r.id,r.message_id,r.purpose,r.batch_id,r.created_by,
         (SELECT source_room_id FROM message_relays WHERE message_id=r.message_id) AS relay_room,
         sr.id AS session_request_id,sr.session_id,sr.round,sr.position,sr.read_until,sr.question AS source_question,
         t.cause_kind,t.cause_message_id AS source_message_id,t.cause_request_id,
@@ -4086,7 +4133,7 @@ def pending_requests(connection, member_id):
         LEFT JOIN task_message_sources t ON t.session_request_id=sr.id
         WHERE r.member_id=? AND r.status='pending' ORDER BY r.id""", (member_id,))]
     return [{**request, **review_request_context(connection, request), **sequence_request_context(connection, request), **handoff_outcome(connection, request),
-             **questions.request_context(connection, request)} for request in pending]
+             **questions.request_context(connection, request), **observer.request_context(connection, request)} for request in pending]
 
 
 def host_route_request(connection, message_id):
@@ -4120,6 +4167,8 @@ def release_recommendations(connection, room_id):
     for row in connection.execute(f"""SELECT rec.* FROM member_recommendations rec JOIN member_requests r ON r.message_id=rec.message_id AND r.purpose='route'
         WHERE rec.room_id=? AND rec.status='waiting' AND (r.status IN ('completed','cancelled','failed') OR {DETACHED_SQL})""", (room_id,)).fetchall():
         connection.execute("UPDATE member_recommendations SET status='adopted' WHERE message_id=?", (row["message_id"],))
+        if row["member_id"] == observer.seat_id(connection, room_id):
+            continue
         if connection.execute("SELECT 1 FROM room_members WHERE id=? AND status='active'", (row["member_id"],)).fetchone():
             connection.execute("""INSERT OR IGNORE INTO member_requests (room_id,member_id,message_id,chain_id,purpose,created_by,created_at)
                 VALUES (?,?,?,?,'ask','user',?)""", (room_id, row["member_id"], row["message_id"], row["message_id"], int(time.time())))
@@ -4167,8 +4216,9 @@ def route_group(connection, room_id, group, payload):
     else:
         connection.execute("UPDATE member_requests SET purpose='all' WHERE id=?", (group["id"],))
         connection.execute(f"""INSERT OR IGNORE INTO member_requests (room_id,member_id,message_id,chain_id,purpose,created_by,created_at)
-            SELECT room_id,id,?,?,'all','user',? FROM room_members WHERE room_id=? AND status='active' AND {REGISTERED_MEMBER} ORDER BY id""",
-                           (group["message_id"], group["chain_id"], int(time.time()), room_id))
+            SELECT room_id,id,?,?,CASE WHEN id=(SELECT member_id FROM room_observer_seats WHERE room_id=?) THEN 'observe' ELSE 'all' END,
+            'user',? FROM room_members WHERE room_id=? AND status='active' AND {REGISTERED_MEMBER} ORDER BY id""",
+                           (group["message_id"], group["chain_id"], room_id, int(time.time()), room_id))
         # The host answers its own share like everyone, then sums up once all answers end (2026-11-21 user decision).
         connection.execute("INSERT OR IGNORE INTO group_summaries (message_id,room_id,chain_id) VALUES (?,?,?)",
                            (group["message_id"], room_id, group["chain_id"]))
@@ -4208,7 +4258,8 @@ def route_wide(connection, room_id, message_id, payload):
         # Same as a group answered one after another: the host's request gives way to the queue, which includes the host.
         connection.execute("DELETE FROM member_requests WHERE id=?", (route["id"],))
         members = connection.execute(f"SELECT id FROM room_members WHERE room_id=? AND status='active' AND {REGISTERED_MEMBER}", (room_id,))
-        queue_in_turn(connection, room_id, message_id, [row["id"] for row in members])
+        selected = observer.seat_id(connection, room_id)
+        queue_in_turn(connection, room_id, message_id, [row["id"] for row in members if row["id"] != selected])
         connection.execute("INSERT INTO group_routes (message_id,room_id,request_id,action) VALUES (?,?,?,?)",
                            (message_id, room_id, route["id"], action))
     elif action == "none":
@@ -4220,8 +4271,9 @@ def route_wide(connection, room_id, message_id, payload):
         # The host keeps its row (one request per message and member) and now answers its own share, without dispatching.
         connection.execute("UPDATE member_requests SET purpose='all' WHERE id=?", (route["id"],))
         connection.execute(f"""INSERT OR IGNORE INTO member_requests (room_id,member_id,message_id,chain_id,purpose,created_by,created_at)
-            SELECT room_id,id,?,?,'all','user',? FROM room_members WHERE room_id=? AND status='active' AND {REGISTERED_MEMBER} ORDER BY id""",
-                           (message_id, message_id, int(time.time()), room_id))
+            SELECT room_id,id,?,?,'all','user',? FROM room_members WHERE room_id=? AND status='active' AND {REGISTERED_MEMBER}
+            AND id IS NOT (SELECT member_id FROM room_observer_seats WHERE room_id=?) ORDER BY id""",
+                           (message_id, message_id, int(time.time()), room_id, room_id))
     requests = connection.execute("SELECT * FROM member_requests WHERE message_id=? ORDER BY id", (message_id,)).fetchall()
     return {"action": action, "requests": [dict(row) for row in requests]}
 
@@ -4236,6 +4288,9 @@ def route_some(connection, room_id, route, names):
     if missing:
         raise FileExistsError(Text("这些成员不在场或未注册：{value1}", value1='、'.join(missing)))
     ids = [found[name] for name in dict.fromkeys(names)]
+    selected = observer.seat_id(connection, room_id)
+    if selected in ids:
+        ids.remove(selected)
     if route["member_id"] in ids:
         # The host is one of them: it keeps its row and answers its own share, without dispatching.
         connection.execute("UPDATE member_requests SET purpose='all' WHERE id=?", (route["id"],))
@@ -4355,6 +4410,8 @@ def open_followup(connection, room_id, member, payload):
     source = connection.execute("SELECT * FROM member_executions WHERE room_id=? AND id=?", (room_id, source_id)).fetchone()
     if not source or source["member_id"] != member["id"]:
         raise LookupError(Text("原执行不存在或不属于该成员"))
+    if observer.is_observation_answer(connection, source_id) or member["id"] == observer.seat_id(connection, room_id):
+        raise FileExistsError(Text("旁观席只能回答咨询或旁观请求，不能派活"))
     if source["status"] in ("cancelled", "failed"):
         # A stopped, withdrawn or rewound execution is not carried on, nor answered for later (`stopped_executions`).
         raise FileExistsError(Text("原执行 E{value1} 已被停止或判为失败，不再接收续报", value1=source_id))
@@ -4516,6 +4573,25 @@ def one_line(connection, member_id, request_filter, request_values):
     return (f"{request_filter} AND NOT {MAIN_LINE} AND NOT (purpose='ask' AND created_by<>?)", (*request_values, branch[0]))
 
 
+def isolate_private_external(connection, member_id, request_filter, request_values):
+    """Keep group reports and external work in their own private-window execution."""
+    room = connection.execute("""SELECT m.room_id FROM room_members m JOIN room_directory d ON d.room_id=m.room_id
+        WHERE m.id=? AND d.system_kind='steward_private'""", (member_id,)).fetchone()
+    if not room:
+        return request_filter, request_values
+    candidates = [row["id"] for row in connection.execute(f"""SELECT id FROM member_requests
+        WHERE member_id=? AND status='pending' AND {request_filter} ORDER BY id""", (member_id, *request_values))]
+    if not candidates:
+        return request_filter, request_values
+    external = sorted({row["request_id"] for row in relay_execution_roots(
+        connection, room["room_id"], member_id, None, request_ids=candidates) if external_relay_root(row) or private_group_report(row)})
+    if not external:
+        return request_filter, request_values
+    if candidates[0] == external[0]:
+        return "id=?", (external[0],)
+    return f"{request_filter} AND id NOT IN (SELECT value FROM json_each(?))", (*request_values, json.dumps(external))
+
+
 def next_batch_filter(connection, member_id, request_ids=None):
     """Return `(where_sql, values)` selecting the pending requests `open_execution` will bundle next, or `None` if none."""
     # A group request waits for the runner to choose how everyone answers; it is never delivered itself.
@@ -4532,17 +4608,19 @@ def next_batch_filter(connection, member_id, request_ids=None):
         return None
     if session_purpose:
         request_filter, request_values = "purpose=?", (session_purpose,)
+    elif pending[0]["purpose"] == "observe":
+        request_filter, request_values = "id=?", (pending[0]["id"],)
     elif pending[0]["review"]:
         request_filter, request_values = "id=?", (pending[0]["id"],)
     else:
-        request_filter = "purpose<>'group' AND NOT EXISTS(SELECT 1 FROM review_plans WHERE review_batch_id=member_requests.message_id AND reviewer_id=member_requests.member_id)"
+        request_filter = "purpose NOT IN ('group','observe') AND NOT EXISTS(SELECT 1 FROM review_plans WHERE review_batch_id=member_requests.message_id AND reviewer_id=member_requests.member_id)"
         request_values = ()
     if request_ids is not None:
         request_filter += f" AND id IN ({','.join('?' * len(request_ids))})"
         request_values = (*request_values, *request_ids)
     if not session_purpose and not pending[0]["review"]:
         request_filter, request_values = one_line(connection, member_id, request_filter, request_values)
-    return request_filter, request_values
+    return isolate_private_external(connection, member_id, request_filter, request_values)
 
 
 def next_batch_request_ids(connection, members):
@@ -4610,9 +4688,31 @@ def execution_detail(connection, row):
         if origin:
             request["origin"] = origin
     requests = [{**request, **review_request_context(connection, request), **sequence_request_context(connection, request), **handoff_outcome(connection, request),
-                 **questions.request_context(connection, request), "texts": request_texts(connection, request["id"], request.get("session_request_id"))} for request in requests]
+                 **questions.request_context(connection, request), **observer.request_context(connection, request),
+                 "texts": request_texts(connection, request["id"], request.get("session_request_id"))} for request in requests]
+    tag_request_relays(connection, row["room_id"], requests)
     tag_group_requests(connection, row["room_id"], requests)
     detail = public_execution(row)
+    kind = connection.execute("SELECT system_kind FROM room_directory WHERE room_id=?", (row["room_id"],)).fetchone()
+    if kind and kind["system_kind"] in ("steward", "steward_private"):
+        roots = relay_execution_roots(connection, row["room_id"], row["member_id"], row["id"])
+        if any(root["window_read"] for root in roots):
+            detail["read_lower_window"] = True
+        if kind["system_kind"] == "steward_private":
+            if any(private_group_report(root) for root in roots):
+                detail["restricted_group_report"] = True
+                report_ids = {root["root"] for root in roots if private_group_report(root)}
+                if len(report_ids) == 1:
+                    source = connection.execute("""SELECT source_room_id AS room_id,message_id,expect FROM message_relays
+                        WHERE message_id=?""", (next(iter(report_ids)),)).fetchone()
+                    if source:
+                        detail["group_report_source"] = dict(source)
+            if detail.get("restricted_group_report") or any(external_relay_root(root) for root in roots):
+                detail["restricted_origin"] = True
+    if kind and kind["system_kind"] == "steward_group":
+        from .moss_window_messages import tag_waking_messages
+        tag_waking_messages(connection, row["room_id"], row["id"], requests)
+        detail["interjections"] = execution_interjections(connection, row["id"], row["status"])
     detail["background_supplement"] = bool(message_queue.background_requests(connection, row["room_id"], row["id"]))
     proposal = proposal_summaries(connection, [row["id"]]).get(row["id"])
     if proposal:
@@ -5062,29 +5162,72 @@ def record_interjection_result(connection, room_id, execution_id, payload, now):
                                                        (payload.get("interjection_id"), room_id, execution_id)).fetchone():
         raise LookupError(Text("插话不存在"))
     if updated.rowcount:
+        if status == "failed" and payload.get("transport_uncertain") is not True:
+            connection.execute("DELETE FROM group_interjection_transports WHERE interjection_id=?", (payload["interjection_id"],))
         save_text(connection, "execution", execution_id, f"interjection_reason:{payload.get('interjection_id')}", reason)
 
 
+def claim_group_interjection_transport(connection, row, identifier, now):
+    """Reserve the one non-idempotent software hand-off before attempting it."""
+    if row["status"] not in ACTIVE or row["paused_at"] or lease_expired(row["lease_until"], now):
+        raise FileExistsError(Text("本次执行已失效"))
+    result = connection.execute("""INSERT OR IGNORE INTO group_interjection_transports
+        SELECT i.id FROM execution_interjections i WHERE i.id=? AND i.execution_id=? AND i.status='pending'
+        AND EXISTS (SELECT 1 FROM interjection_messages m WHERE m.interjection_id=i.id AND m.accepted=1)""",
+                                (identifier, row["id"]))
+    if result.rowcount:
+        connection.execute("UPDATE execution_interjections SET updated_at=? WHERE id=?", (now, identifier))
+    return {"claimed": bool(result.rowcount)}
+
+
 def public_interjection(row, execution_status):
-    """One interjection as the page shows it; one still pending when its execution ended never reached the software."""
+    """Describe an ended interjection without turning an unconfirmed hand-off into a definite outcome."""
     ended = row["status"] == "pending" and execution_status not in ACTIVE
-    reason_text = text_payload(INTERJECTION_ENDED) if ended else None
+    claimed = "transport_claimed" in row.keys() and row["transport_claimed"]
+    outcome = ("pending_confirmation" if ended and int(time.time()) - row["updated_at"] < GROUP_TRANSPORT_CONFIRM_SECONDS
+               else "unknown") if claimed and (ended or row["status"] == "failed") else ""
+    reason = (INTERJECTION_UNCERTAIN if claimed else INTERJECTION_ENDED) if ended else row["reason"]
+    reason_text = text_payload(reason) if ended else None
     texts = {"reason": reason_text} if reason_text else {}
     return {"id": row["id"], "text": row["text"], "status": "failed" if ended else row["status"],
-            "reason": INTERJECTION_ENDED if ended else row["reason"],
-            "reason_text": reason_text, "texts": texts, "created_at": row["created_at"]}
+            "reason": reason,
+            "reason_text": reason_text, "texts": texts, "created_at": row["created_at"],
+            **({"delivery_outcome": outcome} if outcome else {})}
+
+
+def pending_interjections(connection, execution_id):
+    """Project source IDs only for a group pack, without changing ordinary interjections."""
+    items = []
+    for row in connection.execute("""SELECT i.id,i.text,COALESCE(a.author,'') AS author,
+        (SELECT json_group_array(message_id) FROM interjection_messages WHERE interjection_id=i.id AND accepted=1) AS message_ids
+        FROM execution_interjections i LEFT JOIN interjection_authors a ON a.interjection_id=i.id
+        WHERE i.execution_id=? AND i.status='pending' ORDER BY i.id""", (execution_id,)):
+        message_ids = json.loads(row["message_ids"])
+        items.append({"id": row["id"], "text": row["text"], "author": row["author"],
+                      **({"message_ids": message_ids} if message_ids else {})})
+    return items
 
 
 def execution_interjections(connection, execution_id, execution_status):
     """Every interjection of one execution in the order the owner sent them."""
     stored = load_texts(connection, "execution", execution_id)
     return [interjection_with_text(row, execution_status, stored) for row in connection.execute(
-        "SELECT * FROM execution_interjections WHERE execution_id=? ORDER BY id", (execution_id,))]
+        """SELECT i.*, (SELECT json_group_array(message_id) FROM interjection_messages
+        WHERE interjection_id=i.id AND accepted=1) AS message_ids,
+        (SELECT json_group_array(message_id) FROM interjection_messages
+        WHERE interjection_id=i.id) AS requested_message_ids,
+        EXISTS(SELECT 1 FROM group_interjection_transports g WHERE g.interjection_id=i.id) AS transport_claimed
+        FROM execution_interjections i WHERE execution_id=? ORDER BY id""", (execution_id,))]
 
 
 def interjection_with_text(row, execution_status, metadata):
     """Expose an interjection with translated failure text when it failed."""
     item = public_interjection(row, execution_status)
+    if message_ids := json.loads(row["message_ids"]):
+        item["message_ids"] = message_ids
+        if "requested_message_ids" in row.keys():
+            item["requested_message_ids"] = sorted(json.loads(row["requested_message_ids"]))
+        item["submission_id"] = row["submission_id"]
     reason = metadata.get(f"interjection_reason:{row['id']}")
     if reason and item["status"] == "failed":
         item["texts"] = {"reason": reason}
@@ -5184,6 +5327,7 @@ def execution_action(connection, room_id, execution_id, token, payload, member=N
         raise LookupError(Text("执行不存在"))
     if member and member["id"] != row["member_id"]:
         raise PermissionError(Text("只能报告自己执行的失败") if action == "fail" else Text("执行编号不属于本成员"))
+    observer.reject_host_control(connection, room_id, row["member_id"], payload.get("by_host"))
     now = int(time.time())
     if action == "detach":
         if member:
@@ -5210,6 +5354,8 @@ def execution_action(connection, room_id, execution_id, token, payload, member=N
             changes = changed_files(payload)
             connection.execute("UPDATE member_executions SET changes=?,edited=?,diffs=?,changes_provisional=? WHERE id=?",
                                (json.dumps(changes, ensure_ascii=False), edited_files(payload, changes), file_diffs(payload, changes), int(provisional), execution_id))
+            if changes:
+                observer.report_changes(connection, room_id, execution_id)
     elif action == "model":
         # What the runner's adapter says this execution ran with: the chosen model on delivery, then the session log's
         # after it ends, so a finished execution may still report. An empty field keeps what was reported before.
@@ -5268,6 +5414,8 @@ def execution_action(connection, room_id, execution_id, token, payload, member=N
         connection.execute("""INSERT INTO execution_background_tasks (execution_id,room_id,tasks,updated_at) VALUES (?,?,?,?)
             ON CONFLICT(execution_id) DO UPDATE SET tasks=excluded.tasks,updated_at=excluded.updated_at""",
                            (execution_id, room_id, json.dumps(tasks, ensure_ascii=False), now))
+    elif action == "claim_group_interjection":
+        return claim_group_interjection_transport(connection, row, payload.get("interjection_id"), now)
     elif action == "interjection":
         # The runner's report on one interjection: it reached the software, or why it could not; a repeated report changes nothing.
         record_interjection_result(connection, room_id, execution_id, payload, now)
@@ -5414,7 +5562,7 @@ def retry_failed(connection, room_id, execution):
     """
     if execution["status"] != "failed":
         raise FileExistsError(Text("只有失败的执行可以重试"))
-    if message_queue.background_requests(connection, room_id, execution["id"]):
+    if observer.is_observation_answer(connection, execution["id"]) or message_queue.background_requests(connection, room_id, execution["id"]):
         raise FileExistsError(Text("后台执行失败后不重试，请按需另派任务"))
     requests = connection.execute("""SELECT id,batch_id,chain_id FROM member_requests r WHERE execution_id=? AND status='failed'
         AND NOT EXISTS(SELECT 1 FROM message_withdrawals w WHERE w.message_id=r.message_id)
@@ -5446,6 +5594,8 @@ def revive_failed(connection, room_id, execution):
         already has another live execution (one live execution per member).
     """
     if execution["status"] != "failed":
+        return None
+    if observer.is_observation_answer(connection, execution["id"]) != (execution["member_id"] == observer.seat_id(connection, room_id)):
         return None
     if connection.execute("SELECT 1 FROM member_executions WHERE member_id=? AND id<>? AND status IN ('dispatched','started')",
                           (execution["member_id"], execution["id"])).fetchone():
@@ -5503,6 +5653,7 @@ def interrupt_member(connection, room_id, member_id, token, by_host=""):
     `by_host` names the host when it stopped the member through host-control, so the result says who did it.
     """
     owned_member(connection, room_id, member_id, token)
+    observer.reject_host_control(connection, room_id, member_id, by_host)
     pause_queue(connection, room_id)
     reason = Text("主持人 {host} 打断", host=by_host) if by_host else Text(OWNER_INTERRUPT_RESULT)
     if not by_host:
@@ -6204,6 +6355,28 @@ def tag_group_requests(connection, room_id, requests):
         tag_requests(connection, room_id, requests)
 
 
+def tag_request_relays(connection, room_id, requests):
+    """Project stored relay origins and trust only an owner relay from a superior window."""
+    if not requests:
+        return
+    relays = {row["message_id"]: row for row in connection.execute("""SELECT r.message_id,r.source_room_id,
+        r.origin,r.host,r.expect,s.system_kind AS source_kind,t.system_kind AS target_kind
+        FROM message_relays r JOIN room_directory t ON t.room_id=?
+        LEFT JOIN room_directory s ON s.room_id=r.source_room_id
+        WHERE r.message_id IN (SELECT value FROM json_each(?))""",
+        (room_id, json.dumps([item["message_id"] for item in requests])))}
+    for request in requests:
+        row = relays.get(request["message_id"])
+        if not row:
+            continue
+        superior = ((row["source_kind"] == "steward" and row["target_kind"] in ("steward_group", "steward_private"))
+                    or (row["source_kind"] == "steward_private" and row["target_kind"] == "steward_group"))
+        request["relay"] = {"origin": row["origin"], "authority": "superior" if superior and row["origin"] == "owner" else "",
+                            **({"group_report": True} if row["source_kind"] == "steward_group" and row["target_kind"] == "steward_private" else {}),
+                            "from_room": row["source_room_id"], "host": row["host"], "expect": row["expect"],
+                            "message_id": row["message_id"]}
+
+
 def relay_execution_roots(connection, room_id, member_id, execution_id, *, request_ids=None):
     """Resolve each request through its question history, so an answer never starts a new owner root."""
     scope = "member_id=:member AND execution_id=:execution" if request_ids is None else "id IN (SELECT value FROM json_each(:requests))"
@@ -6228,7 +6401,7 @@ def relay_execution_roots(connection, room_id, member_id, execution_id, *, reque
             WHERE qm.host_reply
         ),
         questions AS (
-            SELECT qr.message_id,
+            SELECT qr.message_id, COALESCE(r.execution_id,q.execution_id) AS execution_id,
                    COALESCE(NULLIF(r.chain_id,0),r.message_id,0) AS root,
                    r.id IS NULL OR r.purpose IN ('followup','keep_working') OR (r.purpose='notice' AND r.message_id!=r.chain_id)
                    OR EXISTS (SELECT 1 FROM message_withdrawals w
@@ -6237,28 +6410,48 @@ def relay_execution_roots(connection, room_id, member_id, execution_id, *, reque
             LEFT JOIN member_requests r ON r.id=qr.request_id AND r.room_id=q.room_id
                 AND COALESCE(NULLIF(r.chain_id,0),r.message_id)<qr.message_id
         ),
-        lineage(id,root,report) AS (
+        lineage(id,root,report,execution_id) AS (
             SELECT id,COALESCE(NULLIF(chain_id,0),message_id),
-                   purpose IN ('followup','keep_working') OR (purpose='notice' AND message_id!=chain_id)
+                   purpose IN ('followup','keep_working') OR (purpose='notice' AND message_id!=chain_id),execution_id
             FROM member_requests WHERE room_id=:room AND {scope}
             UNION
-            SELECT l.id,q.root,l.report OR q.report FROM lineage l JOIN questions q
+            SELECT l.id,q.root,l.report OR q.report,q.execution_id FROM lineage l JOIN questions q
                 ON l.root=q.message_id AND q.root<l.root
+        ),
+        inputs(id,root,report,window_read) AS (
+            SELECT l.id,l.root,l.report,0 FROM lineage l
+            WHERE NOT EXISTS (SELECT 1 FROM questions q WHERE l.root=q.message_id AND q.root<l.root)
+            UNION
+            SELECT l.id,im.message_id,l.report,0 FROM lineage l
+            JOIN execution_interjections i ON i.execution_id=l.execution_id AND i.room_id=:room
+            JOIN interjection_messages im ON im.interjection_id=i.id AND im.accepted=1
+            UNION
+            SELECT l.id,l.root,1,1 FROM lineage l
+            WHERE EXISTS (SELECT 1 FROM execution_window_reads w WHERE w.execution_id=l.execution_id)
         )
         SELECT r.id AS request_id,r.message_id,r.status,l.root,m.author,m.source,relay.chain,relay.origin,
                r.purpose, EXISTS(SELECT 1 FROM question_messages qm WHERE qm.message_id=r.message_id) AS question_message,
                l.report OR EXISTS (SELECT 1 FROM question_messages qm WHERE qm.message_id=l.root) AS report,
-               d.system_kind AS relay_kind,s.owner AS external_owner,t.template,
+               d.system_kind AS relay_kind,s.owner AS external_owner,t.template,l.window_read,
                EXISTS (SELECT 1 FROM message_withdrawals w WHERE w.message_id IN (l.root,r.message_id)) AS withdrawn
-        FROM lineage l JOIN member_requests r ON r.id=l.id
+        FROM inputs l JOIN member_requests r ON r.id=l.id
         LEFT JOIN messages m ON m.id=l.root AND m.room_id=:room
         LEFT JOIN message_relays relay ON relay.message_id=m.id
         LEFT JOIN room_directory d ON d.room_id=relay.source_room_id
         LEFT JOIN external_message_sources s ON s.room_id=:room AND s.message_id=m.id
         LEFT JOIN stored_texts t ON t.owner='message' AND t.owner_id=m.id AND t.field='trigger'
-        WHERE NOT EXISTS (SELECT 1 FROM questions q WHERE l.root=q.message_id AND q.root<l.root)
         ORDER BY r.id,l.root DESC""",
         {"room": room_id, "member": member_id, "execution": execution_id, "requests": json.dumps(request_ids)}).fetchall()
+
+
+def external_relay_root(row):
+    """A verified group guest stays external even when bundled with owner work or other reports."""
+    return row["origin"] == "external" or row["external_owner"] == 0
+
+
+def private_group_report(row):
+    """An upward relay from a group remains report material even after an owner confirmation."""
+    return row["relay_kind"] == "steward_group"
 
 
 def relay_provenance(connection, room_id, member_id, execution_id, roots=None):
@@ -6277,7 +6470,8 @@ def relay_provenance(connection, room_id, member_id, execution_id, roots=None):
             origins.add(row["template"].removeprefix("steward_"))
         else:
             origins.add("owner" if row["author"] == "用户" and row["source"] not in ("guest", "system") else "report")
-    return list(dict.fromkeys([*chain, room_id])), origins.pop() if len(origins) == 1 else "report"
+    origin = "external" if "external" in origins else origins.pop() if len(origins) == 1 else "report"
+    return list(dict.fromkeys([*chain, room_id])), origin
 
 
 def save_message_relay(connection, room_id, message_id, relay):
@@ -6351,6 +6545,7 @@ def batch_member_presence(connection, room_id, token, payload):
     if protected:
         raise ValueError(Text("主持人和外部成员不能批量离开或移除：{names}", names="、".join(protected)))
     for member in members:
+        observer.reject_host_control(connection, room_id, member["id"], payload.get("by_host"))
         if action != "away" or member["status"] != "away":
             member_action(connection, room_id, member["id"], token, {"action": action}, return_view=False)
     return free_view(connection, room_id)
@@ -6365,6 +6560,12 @@ def member_action(connection, room_id, member_id, token, payload, *, return_view
     """
     member = owned_member(connection, room_id, member_id, token)
     action = payload.get("action")
+    observer.reject_host_control(connection, room_id, member_id, payload.get("by_host"))
+    if member_id == observer.seat_id(connection, room_id):
+        if action in ("role", "adopt"):
+            raise FileExistsError(Text("请先撤下旁观席，再更换该成员的角色或接入方式"))
+        if action in ("away", "remove"):
+            connection.execute("UPDATE room_observer_seats SET member_id=NULL,generation=generation+1 WHERE room_id=?", (room_id,))
     if action in ("away", "remove", "role"):
         directory = connection.execute("SELECT system_kind FROM room_directory WHERE room_id=?", (room_id,)).fetchone()
         if directory and directory["system_kind"] in ("steward", "steward_private", "steward_group"):

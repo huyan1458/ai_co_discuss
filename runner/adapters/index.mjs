@@ -64,17 +64,20 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { extname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { antigravity } from './antigravity_app.mjs';
 import { antigravity_cli } from './antigravity_cli.mjs';
 import { api } from './api.mjs';
 import { claude } from './claude.mjs';
+import { codebuddy } from './codebuddy.mjs';
 import { codex } from './codex_app.mjs';
 import { codex_cli } from './codex_cli.mjs';
+import { grok_cli } from './grok_cli.mjs';
+import { deepseek_harness } from './deepseek_harness.mjs';
 import { execution_marker, MODEL_PATTERN, not_sent, project_skill_directories } from './common.mjs';
 import { adapter_capabilities, adapter_profile, ADAPTER_IDS, lockdown_support, quota_account, takes_images, uses_configured_model } from './profiles.mjs';
 
@@ -82,12 +85,20 @@ export { close_log_worker } from './log_worker.mjs';
 export { execution_marker, project_skill_directories };
 export { adapter_capabilities as capabilities_of, lockdown_support, takes_images };
 
-export const ADAPTERS = Object.fromEntries([codex_cli, codex, claude, antigravity_cli, antigravity, api]
+export const ADAPTERS = Object.fromEntries([codex_cli, codex, claude, codebuddy, antigravity_cli, antigravity, grok_cli, deepseek_harness, api]
   .map(behaviour => [behaviour.id, { ...adapter_profile(behaviour.id), ...behaviour }]));
 const SESSION_PATTERN = /^[0-9A-Za-z_-]{8,128}$/;
 
 /** The descriptor of a configured adapter, or null for a value this version does not support. */
 export function adapter_of(id) { return ADAPTERS[id] || null; }
+
+/** Check the configured file against the adapter's supported Windows entry points. */
+export function valid_software_executable(id, path) {
+  if (!path || !statSync(path, { throwIfNoEntry: false })?.isFile()) return false;
+  if (process.platform !== 'win32') return true;
+  const extension = extname(path).toLowerCase();
+  return extension === '.exe' || (extension === '.cmd' && adapter_profile(id)?.setup_probe?.allow_cmd === true);
+}
 
 /** Local artifact roots this adapter can expose as read-only file inputs. */
 export function readonly_artifact_directories(profile) {

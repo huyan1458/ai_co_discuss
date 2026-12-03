@@ -7,6 +7,7 @@
  */
 import { computed, inject, ref, watch } from "vue";
 import { use_workflow_library, workflow_key, workflow_problem } from "./workflow-library.js";
+import { category_of, workflow_categories } from "./workflow-categories.js";
 import HelpTip from "./HelpTip.vue";
 import WorkflowThumb from "./WorkflowThumb.vue";
 import { t } from "./i18n.js";
@@ -51,6 +52,9 @@ const filter = computed(() => filters.value.some((item) => item.key === overview
 // Under 全部 a card says where it lives (全局 or its project); under one filter that is already known.
 const cards = computed(() => groups.value.filter((group) => filter.value === "all" || group.key === filter.value)
   .flatMap((group) => group.items.map((item) => ({ item, home: filter.value === "all" ? group.label : "" }))));
+// The shown cards by category (#24780), in the categories' fixed order; a category with nothing shown is left out.
+const sections = computed(() => workflow_categories().map((category) => ({ ...category, cards: cards.value.filter(({ item }) => category_of(item) === category.id) }))
+  .filter((section) => section.cards.length));
 // With one place chosen, 新建 creates there at once; a read-only project, or 全部, keeps the menu of places.
 const create_target = computed(() => {
   if (filter.value === "global") return { scope: "global" };
@@ -96,7 +100,7 @@ function lineup(item) {
     <header class="workflow-overview-head">
       <div class="workflow-overview-filters" role="group" :aria-label="t('筛选工作流')">
         <button v-for="item in filters" :key="item.key" type="button" class="workflow-overview-filter" :aria-pressed="filter === item.key" @click="overview_filter = item.key">{{ item.label }}<small>{{ item.count }}</small></button>
-        <HelpTip :text="t('在房间里用输入框的“/”或右栏启用。')" />
+        <HelpTip :text="t('在房间里用输入框的“/”或右栏启用；卡片菜单里的“新建房间并启用”直接用它建房。')" />
       </div>
       <div v-if="available" class="workflow-overview-actions">
         <UButton :icon="layout === 'grid' ? 'i-lucide-list' : 'i-lucide-layout-grid'" size="sm" color="neutral" variant="ghost"
@@ -113,8 +117,10 @@ function lineup(item) {
     <p v-if="!available" class="workflow-overview-empty">{{ t("连接本机服务后管理工作流") }}</p>
     <p v-else-if="!groups.length && filter === 'all'" class="workflow-overview-empty">{{ t("还没有工作流。点右上角“新建”，或导入别人分享的工作流。") }}</p>
     <p v-else-if="!cards.length" class="workflow-overview-empty">{{ t("这里还没有工作流，点右上角“新建”。") }}</p>
-    <ul v-else class="workflow-overview-grid" :class="{ 'is-list': layout === 'list' }">
-      <li v-for="{ item, home } in cards" :key="workflow_key(item)" class="workflow-overview-card" :class="{ 'is-disabled': item.disabled, 'is-pending': pending_items.has(workflow_key(item)) }">
+    <template v-else><section v-for="section in sections" :key="section.id" class="workflow-overview-section" :aria-label="section.label">
+    <h3 class="workflow-overview-category">{{ section.label }}<small>{{ section.cards.length }}</small></h3>
+    <ul class="workflow-overview-grid" :class="{ 'is-list': layout === 'list' }">
+      <li v-for="{ item, home } in section.cards" :key="workflow_key(item)" class="workflow-overview-card" :class="{ 'is-disabled': item.disabled, 'is-pending': pending_items.has(workflow_key(item)) }">
         <!-- The picture and the name both open the canvas; the words between them are read, not clicked. -->
         <button v-if="layout === 'grid'" type="button" class="workflow-overview-thumb" tabindex="-1" aria-hidden="true" @click="library.select(item)"><WorkflowThumb :flow="library.flow_of(item)" /></button>
         <div class="workflow-overview-body">
@@ -141,6 +147,7 @@ function lineup(item) {
         </div>
       </li>
     </ul>
+    </section></template>
   </section>
 </template>
 
@@ -155,6 +162,9 @@ function lineup(item) {
 @media (hover: hover) { .workflow-overview-filter:hover { border-color: var(--ui-border-accented); color: var(--ui-text-highlighted); } }
 .workflow-overview-filter[aria-pressed="true"] { border-color: transparent; background: var(--channel-ghost-active, color-mix(in srgb, var(--ui-text) 12%, transparent)); color: var(--ui-text-highlighted); font-weight: 600; }
 .workflow-overview-actions { display: flex; gap: 8px; }
+.workflow-overview-section { display: grid; gap: 10px; min-width: 0; }
+.workflow-overview-category { display: flex; align-items: baseline; gap: 6px; margin: 0; color: var(--ui-text-highlighted); font-size: 14px; font-weight: 600; }
+.workflow-overview-category > small { color: var(--ui-text-dimmed); font-size: 12px; font-weight: 400; }
 .workflow-overview-empty { margin: 0; padding: 48px 0; color: var(--ui-text-muted); font-size: 14px; text-align: center; }
 .workflow-overview-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: 16px; margin: 0; padding: 0; list-style: none; }
 .workflow-overview-card { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid var(--ui-border-muted); border-radius: 14px; background: color-mix(in srgb, var(--ui-text) 3%, transparent); transition: border-color .12s, background .12s; }

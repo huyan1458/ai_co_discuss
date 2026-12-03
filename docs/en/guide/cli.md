@@ -103,6 +103,14 @@ Used by room AI members or locally from the terminal to build custom share-card 
 - `codiscuss steward ask codiscuss-draft-cleanup --note "Inspect drafts only; do not delete"` requests a local draft inventory. The service must still be able to dispatch steward tasks.
 - `codiscuss steward ask cloudflare-deploy --confirm` asks the platform steward to deploy or update your own Cloudflare online site. It still asks for approval before each write to Cloudflare.
 - `codiscuss steward history` lists old MOSS conversations archived by earlier software switches (switching software now keeps the conversation); `codiscuss steward delete ROOM --confirm` deletes one of them.
+- During a MOSS execution, `codiscuss launch host-control room-post --room ROOM --interrupt --body-file FILE` can supplement an active delegation from that window. If it cannot interject live, it sends an ordinary relay without stopping or withdrawing the execution. In Direct messages, use the two-step `codiscuss channel send --channel CHANNEL` only to explicitly reply on another channel that sent a supplement.
+- `codiscuss launch host-control windows` lists the windows the current MOSS can contact and their actions. A group sees only the `private` address and can submit a report with `codiscuss launch host-control room-post --room private --body-file FILE [--expect reply|none]`. If Direct messages is unavailable, it returns 409 and does not redirect. Direct messages uses the report ID and its source group to reply.
+
+### Look up group records and attachments
+
+- `codiscuss message list ROOM --since 2026-12-01 --until 2026-12-03 --has-attachment` lists messages with attachments in that date range. Dates use the computer running CoDiscuss and include both days. You can also pass ISO timestamps with time zones. An end timestamp is exclusive.
+- `codiscuss attachment list ROOM --message 42 --name quote` finds attachments by message number and part of the file name. You can use either filter alone. Then run `codiscuss attachment download ROOM ID`. In a group task, it downloads to a read-only cache outside the project. Do not specify `--dest`.
+- From a group task, `codiscuss room view` lists IDs of that group’s cleared windows in `group_history`. Use `launch host-control create-room --preset task --project-access write` when a delegated room needs its source group’s records.
 
 ### Backups, export, and import
 

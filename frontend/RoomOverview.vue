@@ -112,6 +112,8 @@ const MOSS_ACCESS = { steward_private: ["read", "auto"], steward_group: ["read"]
 function access_choices(member) {
   const adapter = saved.value?.participants?.[member.name]?.adapter;
   const options = access_options(adapter, bridge.full_only_hint?.(adapter));
+  // The observer seat holds only a read-only member; the website refuses raising it, so the other levels stay greyed.
+  if (live(member).observer) return options.map((option) => option.value === "read" ? option : { ...option, disabled: true, hint: t("旁观席成员只能只读，撤下旁观席后再调高") });
   const allowed = MOSS_ACCESS[room.value.system_kind];
   if (!allowed) return options;
   const hint = room.value.system_kind === "steward_group" ? t("群窗口固定只读") : t("私信窗口只能只读或自动");
@@ -761,6 +763,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
             <div class="member-card-name"><strong v-if="moss">{{ t("MOSS") }}</strong><strong v-else><MemberNameEdit :name="member.name" :editable="Boolean(view.access?.can_manage)" /></strong><small v-if="moss">{{ software_label(member) }}</small><small v-else-if="room.descriptions?.[member.name]" :title="room.descriptions[member.name]">{{ room.descriptions[member.name] }}</small></div>
             <!-- The host's crown sits where the other cards offer 设为主持人, so every card shows it in one place. -->
             <span v-if="member.role === 'host' && !moss" class="member-card-host is-current" :title="t('主持人')"><UIcon name="i-lucide-crown" /><span data-slot="label">{{ t('主持人') }}</span></span>
+            <span v-else-if="live(member).observer && !moss" class="member-card-host is-current is-observer" :title="t('旁观席：只读审视决策与改动，只有房主能撤下')"><UIcon name="i-lucide-eye" /><span data-slot="label">{{ t('旁观席') }}</span></span>
             <UButton v-else-if="!moss && actions(member).host" class="member-card-host" :title="actions(member).host.label" :icon="actions(member).host.icon" :label="actions(member).host.label" size="xs" variant="ghost" color="neutral" :disabled="actions(member).host.disabled" @click="actions(member).host.onSelect()" />
             <span v-if="in_workflow(member.name)" class="member-card-workflow" :aria-label="t('来自工作流「{name}」，提示词按工作流卡片发送', { name: workflow.label })" :title="t('来自工作流「{name}」，提示词按工作流卡片发送', { name: workflow.label })"><UIcon name="i-lucide-network" /><span data-slot="label">{{ t("工作流") }}</span></span>
             <SpeedBadge v-if="speed_tier(member)" class="member-card-speed" :tier="speed_tier(member)" size="sm" />
@@ -820,7 +823,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
             <div><UButton v-for="item in [...actions(member).taking_part, ...prompt_tools(member)]" :key="item.label" class="member-card-tool" :icon="item.icon" :label="item.label" size="xs" variant="ghost" color="neutral" :disabled="item.disabled" :title="item.title" @click="item.onSelect()" />
               <!-- A phone folds these into one menu, so a card's actions fit on a single line. -->
               <UDropdownMenu v-if="actions(member).taking_part.length || prompt_tools(member).length" :items="[[...actions(member).taking_part, ...prompt_tools(member)]]" :content="{ align: 'start' }" :ui="{ content: 'channel-menu' }"><UButton class="member-card-more" icon="i-lucide-ellipsis" size="xs" variant="ghost" color="neutral" :aria-label="t('更多操作')" /></UDropdownMenu></div>
-            <div v-if="actions(member).place.length"><UButton v-for="item in actions(member).place" :key="item.label" :icon="item.icon" :label="item.label" size="xs" variant="ghost" :color="item.color || 'neutral'" :disabled="item.disabled" @click="item.onSelect()" /></div>
+            <div v-if="actions(member).place.length"><UButton v-for="item in actions(member).place" :key="item.label" :icon="item.icon" :label="item.label" size="xs" variant="ghost" :color="item.color || 'neutral'" :disabled="item.disabled" :title="item.title" @click="item.onSelect()" /></div>
           </footer>
         </li>
         </MemoBlock>
@@ -1126,6 +1129,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .member-card-host { flex-shrink: 0; }
 .member-card-host.is-current { display: inline-flex; flex-shrink: 0; align-items: center; gap: 6px; padding: 0 8px; color: var(--ui-warning, #e5b54a); font-size: 12px; }
 .member-card-host.is-current > [class*="icon"] { width: 16px; height: 16px; }
+.member-card-host.is-observer { color: var(--ui-info, #5b9bd5); }
 .member-card-workflow { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 4px; height: 22px; padding: 0 7px; border: 1px solid var(--ui-border); border-radius: 6px; color: var(--ui-text-muted); font-size: 11px; line-height: 1; white-space: nowrap; }
 .member-card-workflow > [class*="icon"] { flex-shrink: 0; width: 13px; height: 13px; }
 .member-card-status, .member-card-speed { flex-shrink: 0; white-space: nowrap; }

@@ -361,7 +361,7 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-intent-line > .channel-message-text { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 28px; }
 .channel-intent-text { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* MOSS's daily review: one row per suggestion it pushed, the whole row opens it; a status change swaps words in place. */
-.channel-review-outputs > ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.channel-review-outputs > ul { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin: 0; padding: 0; list-style: none; }
 .channel-review-row { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 28px; padding: 2px 6px; border-radius: 6px; text-align: left; }
 @media (hover: hover) { .channel-review-row:hover { background: color-mix(in srgb, currentColor 7%, transparent); } }
 .channel-review-kind { flex-shrink: 0; }
@@ -602,6 +602,7 @@ html[data-theme^="channel"] .pb-end:hover { border-color: color-mix(in srgb, #f0
 .pb-member-body { min-width: 0; }
 .pb-member-name { display: flex; align-items: center; gap: 5px; color: var(--ui-text-highlighted); font-weight: 500; }
 .pb-member-name [class*="icon"] { width: 12px; height: 12px; color: #e5a50a; }
+.pb-member-name .pb-member-observer { color: var(--ui-info, #5b9bd5); }
 /* The access, role, model and effort share the name's line; the name keeps its width and the rest truncates, in full on hover. */
 .pb-member-name { min-width: 0; white-space: nowrap; }
 .pb-member-name .member-name-text { flex-shrink: 0; max-width: 100%; }
@@ -1255,6 +1256,10 @@ html[data-theme^="channel"] .channel-round-button:active:not(:disabled) { transf
    keeps iOS from zooming the page on focus. */
 .selection-comment.is-docked { inset: auto 0 0; width: auto; max-width: none; gap: 8px; padding: 14px 16px calc(max(var(--keyboard-inset, 0px), env(safe-area-inset-bottom)) + 12px);
   border-width: 1px 0 0; border-radius: 16px 16px 0 0; box-shadow: 0 -8px 24px #0006; }
+/* With the keyboard open, hang the bar from the visible area's bottom edge, as the fitted composer does: browsers that
+   shrink innerHeight with the keyboard report no inset, and a bar fixed to the window's bottom stayed behind the
+   keyboard (2026-12-03 user #24954). */
+:root[style*="--keyboard-viewport-height"] .selection-comment.is-docked { top: var(--keyboard-viewport-height); bottom: auto; transform: translateY(-100%); padding-bottom: 12px; }
 .selection-comment.is-docked textarea { min-height: 22px; max-height: 40dvh; font-size: 16px; line-height: 22px; }
 .selection-comment.is-docked .selection-comment-actions { justify-content: flex-start; gap: 12px; }
 .selection-comment.is-docked button { width: 40px; height: 40px; }
@@ -1769,6 +1774,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-phase { color: var(--ui-text-muted); background: #f2f2f2; }
   .channel-connection > span.connected { background: #1a7f37; }
   .channel-person-label strong [class*="icon"], .pb-member-name [class*="icon"] { color: #8c6d1f; }
+  .pb-member-name .pb-member-observer { color: var(--ui-info, #2f6fb0); }
   .pb-free-note.is-warning { color: var(--ui-warning); }
   .channel-sending-status { color: var(--ui-text-muted); }
   .channel-filter-summary { color: #0969da; background: #f3f7fd; border-color: #cddff5; }
@@ -2431,4 +2437,42 @@ ol[data-slot="viewport"] { z-index: 2050; }
 /* Phones: notices sit just below the room tabs, measured by App.vue's place_notices(). */
 @media (max-width: 700px) {
   ol[data-slot="viewport"] { top: var(--notice-top, 1rem); }
+}
+
+/* Composer mode rail (ChannelDiscussion composer and the room-being-created placeholder share it). */
+@media (min-width: 701px) {
+  .channel-composer-dock:has(.composer-media-rail) { overflow: visible; }
+  .channel-composer-dock > .channel-composer-column.has-composer-rail {
+    --composer-rail-width: 40px;
+    --composer-rail-gap: 8px;
+    padding-inline-start: max(16px, calc(16px + var(--composer-rail-width) + var(--composer-rail-gap) - max(0px, (100% - var(--channel-reading-width)) / 2)));
+  }
+  /* The sensing slot is taller than a one-line box; it hangs below the box's bottom edge by half the difference so the
+     island sits on the box's vertical center in its resting state (user #22633), and stays put as a draft grows. */
+  .composer-media-rail {
+    --composer-single-line-height: 92px;
+    --composer-rail-slot-height: 121px;
+    position: absolute;
+    inset-inline-end: calc(100% + var(--composer-rail-gap, 8px));
+    bottom: calc((var(--composer-single-line-height) - var(--composer-rail-slot-height)) / 2);
+  }
+}
+@media (min-width: 701px) and (pointer: coarse) {
+  .composer-media-rail { --composer-single-line-height: 98px; --composer-rail-slot-height: 129px; }
+}
+/* The rail hangs into the 84px message-map column instead of pushing the box inward, so on a tablet in portrait the
+   box lines up with the cards above and the bottom-left corner is not left empty (user #22618). Short windows keep the
+   inset: the vertically centered map would reach down beside the rail. */
+@media (min-width: 701px) and (min-height: 720px) {
+  .channel-composer-dock > .channel-composer-column.has-composer-rail { padding-inline-start: 16px; }
+}
+@media (max-width: 700px) {
+  .channel-composer-dock > .channel-composer-column.has-composer-rail {
+    padding-inline-start: 22px;
+  }
+  .composer-media-rail {
+    position: absolute;
+    inset-inline-end: calc(100% + 4px);
+    bottom: 2px;
+  }
 }

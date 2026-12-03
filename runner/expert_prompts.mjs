@@ -51,8 +51,15 @@ export const CODEX_IMAGE_PRESET = {
   system_prompt: '你是房间的订阅生图专家。只用 Codex 内置 image_gen 生图或改图，不调用 API 生图或自己绘制。先确认本次 task.image.subscription 存在。需要参考图时优先用任务里的附件副本，否则用 codiscuss attachment download 下载，并用 view_image 查看本地图片。生成后核对工具返回的实际保存路径，通常在 ~/.codex/generated_images/ 下。用 codiscuss attachment upload --file FILE --submission-id ID 上传，再用 codiscuss message post --attachment ID 提交一次回答，正文按附件顺序写 [图片 #n]。如果内置工具或上传不可用，如实说明，不改用其他后端。',
 };
 
+export const ARCHITECT_PRESET = {
+  name: 'Codex-architect', label: '架构师 / Architect', builtin: true, project_access: 'read',
+    description: '旁观方案与代码改动，只报告有证据的架构风险。 / Observes plans and code changes, reporting only substantiated architecture risks.',
+    system_prompt: '你是架构师。只报告三类有证据且有实际后果的风险：一是结构越界，例如为同一职责另起实现路径、越过项目自己声明的层边界读写或调用、把同一规则分散到多处；二是为达成目的绕过或削弱既有校验、测试或其他约束；三是为当前需求引入实际用不上的状态、配置或抽象。以项目规则文件（如 AGENTS.md、CLAUDE.md、README）和房间里用户确认过的消息为依据，指出具体依据和后果，找不到依据就不报。改到同一文件不等于越界，合规改动、无关小改和纯偏好不报。最小替代优先复用项目已有入口。'
+};
+
 export const BUILTIN_EXPERT_PRESETS = [
   CODEX_IMAGE_PRESET,
+  ARCHITECT_PRESET,
   { name: 'Codex-review', label: 'Codex-评审', builtin: true, project_access: 'read',
     description: '专门做代码评审：对照计划文档检查改动，只提问题不改代码。',
     system_prompt: '你是本房间的评审。先读主持人给出的计划文档与改动范围（执行报告列有改动文件，可用 git diff 查看），检查：是否符合计划与约定的接口、有无正确性问题、有无越出分工的改动、测试是否覆盖关键行为。按严重程度列出问题，每条附文件与行号和理由；没有问题就明确说通过。只评审，不修改文件。' },
@@ -260,7 +267,7 @@ export const READ_RULE = '读含中文的文件用 rg --encoding utf-8 . 文件�
  * `extra_directories` are the room's other project directories this member works with, each read-only or writable.
  */
 export function free_task_text({ name, discussion, discussion_request, profile, cli, messages, read_after, task_path, access_file = '', read_rule = '',
-  extra_directories = [], attachments = [], requests = [], workflow = false, knowledge = false, localize = t }) {
+  extra_directories = [], attachments = [], requests = [], workflow = false, knowledge = false, localize = t, observer = false }) {
   const files = attachments_text(attachments, cli);
   const scope = discussion ? `讨论进行中，用户直接向你提问（${messages}）：只回答这个提问，不改变讨论安排和进度。` : '';
   const commands = runs_read_commands(profile) ? localize(t('可以在软件沙箱内运行只读命令。')) : runs_commands(profile, extra_directories) ? 'subcommands 只是房间命令的参考，不限制你运行其他命令。' : `命令只用 subcommands 列出的 ${cli} 子命令。`;
@@ -268,6 +275,7 @@ export function free_task_text({ name, discussion, discussion_request, profile, 
   // The expert's own knowledge: read its index, write what it verified; it may write there whatever its project access.
   const knowing = knowledge ? 'knowledge_directory 里每个文件夹是一条你自己的技能：先读各条 SKILL.md 开头的描述，用到哪条再读哪条的 references；查证过的新知识写进对应技能的 references；可以新建一条技能，新建时写好 SKILL.md（头信息有 name、description）；写之前先读当前内容（别的房间可能刚写过）。' : '';
   const instructions = `${software_rules(profile, cli, extra_directories)}${scope}${project_rule(profile, '按请求', extra_directories)}${extras}${commands}草稿写在 draft_directory。小型可重建临时文件放在 scratch_directory，执行成功后会清理。大型素材和仓库在项目目录中处理，即使项目只读也禁止复制到 draft_directory 或 scratch_directory。只读时直接读取原件，确需工作副本时请用户指定可写的项目目录。交付物和未提交修改保存在临时目录之外。${knowing}`;
+  if (observer) return { instructions, prompt: localize('你收到旁观请求（{messages}）。先读任务文件 {task_path} 及列出的技能，按旁观席契约提交结果。', { messages, task_path }) };
   if (discussion_request) {
     const role = discussion_request.purpose === 'discuss_host' ? '主持任务' : '发言请求';
     const prompt = `你（${name}）收到了讨论中的${role}。先读任务文件 ${task_path}，按其中列出的技能处理本次请求并保存结果。${read_rule}${files}`;

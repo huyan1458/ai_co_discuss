@@ -1,5 +1,6 @@
 <script>
 import { host_allowed } from '../runner/host_permissions.mjs';
+import { PINYIN_QUERY, pinyin_match } from '../runner/pinyin.mjs';
 import { ref as module_ref } from "vue";
 // Kept outside the component so creating a room or visiting the welcome page (which unmounts this view while no room
 // is open) does not refold expanded messages, rewinds or execution notes when returning to the previous room.
@@ -79,6 +80,7 @@ import QuestionCard from "./QuestionCard.vue";
 import WeixinFailureNotice from "./WeixinFailureNotice.vue";
 import { active_workflow } from "./workflow-state.js";
 import { workflow_problem } from "./workflow-library.js";
+import WorkflowQuickStart from "./WorkflowQuickStart.vue";
 import { open_private_chat } from "./private-chat.js";
 import { ENTER_SENDS } from "./enter-sends.js";
 import { speech_switches, take_speech_switches, use_read_aloud } from "./read-aloud.js";
@@ -1687,11 +1689,13 @@ const execution_reports = stable_computed(() => {
     // that edited files holds the card's place meanwhile, so the list does not appear from nothing (user 2026-11-19, #5665).
     const tallying = !execution.proposal && execution.status === "completed" && execution.edits > 0 && execution.changes_recorded === false
       && Math.max(tally_now.value, Math.floor(Date.now() / 1000)) - execution.finished_at < TALLY_WAIT_SECONDS;
-    if (execution.status === "completed" && !change_count && !execution.denials?.length && !tallying) continue;
+    // An observer that looked and found nothing leaves no message, only this line on the card it was asked about.
+    const no_finding = execution.status === "completed" && execution.result === "no_finding";
+    if (execution.status === "completed" && !change_count && !execution.denials?.length && !tallying && !no_finding) continue;
     // A failed free-room execution keeps its own card in the slot it worked in, and so does a delivered one that was voided.
     if (execution.status === "failed" || (execution.status === "cancelled" && execution.capabilities)) continue;
     const message_id = execution.answer_id || execution.request_message_id;
-    const report = { ...execution, proposal, changes, change_count, tallying, label: execution.status === "cancelled" ? bridge.stop_label(execution) : { completed: t('已完成'), failed: t('失败') }[execution.status] };
+    const report = { ...execution, proposal, changes, change_count, tallying, no_finding, label: execution.status === "cancelled" ? bridge.stop_label(execution) : { completed: t('已完成'), failed: t('失败') }[execution.status] };
     reports.set(message_id, [...(reports.get(message_id) || []), report]);
   }
   return reports;
@@ -1872,11 +1876,14 @@ const mention_all = computed(() => free.value && free_members.value.length > 1);
 const mention_index = ref(null);
 const mention_list = ref(null);
 let mention_composing = false;
+/** Members follow the room's speaking order, as on the room page; letters also find a display name by its pinyin ("oub" for 欧包). */
 const mention_members = computed(() => {
   if (mention_context.value?.command) return [];
-  const names = [...(mention_all.value ? Object.keys(GROUP_MENTIONS) : []), ...free_members.value.map(member => member.name)];
+  const names = [...(mention_all.value ? Object.keys(GROUP_MENTIONS) : []), ...in_turn(free_members.value).map(member => member.name)];
   const query = mention_context.value?.query.toLocaleLowerCase() || "";
-  return names.filter(name => (GROUP_MENTIONS[name] ? `${name} ${GROUP_MENTIONS[name].search}` : `${name} ${bridge.display_name(name)}`).toLocaleLowerCase().includes(query));
+  const by_pinyin = PINYIN_QUERY.test(query);
+  return names.filter(name => (GROUP_MENTIONS[name] ? `${name} ${GROUP_MENTIONS[name].search}` : `${name} ${bridge.display_name(name)}`).toLocaleLowerCase().includes(query)
+    || (by_pinyin && !GROUP_MENTIONS[name] && pinyin_match(bridge.display_name(name), query)));
 });
 /**
  * Files under the room's project directory follow the members. A bare @ lists the project root, a keyword searches
@@ -1981,6 +1988,21 @@ const workflow_blocked = computed(() => !free_members.value.some((member) => mem
   : !host_allowed(room_models.value, 'workflows') ? t('需先在电脑上的“成员与设置 → 协作设置”勾选主持人权限“工作流”') : "");
 const project_workflows = computed(() => room_models.value?.project_workflows || view.value.launch.project_workflows || []);
 const global_workflows = computed(() => view.value.launch.workflows || []);
+/**
+ * The blank room's workflow choice (#24780): only in an ordinary room the user manages whose history is read and truly
+ * empty, with no workflow enabled yet. Until the room's settings are first read it shows placeholders, but only when the
+ * library already lists workflows; a room whose settings could not be read keeps the plain empty state.
+ */
+const quick_start = computed(() => {
+  if (!can_pick_workflow.value || is_moss.value || room.value?.system_kind || room.value?.message_count !== 0) return null;
+  const models = room_models.value;
+  if (!models || models.error) return null;
+  const first_read = models.loading && !models.participants;
+  // The room's own setting decides: a workflow stays enabled while all its members are away, and picking another would replace it.
+  if (!first_read && models.workflow?.enabled) return null;
+  const items = [...project_workflows.value.map((item) => ({ scope: "project", ...item })), ...global_workflows.value.map((item) => ({ scope: "global", ...item }))];
+  return first_read ? (global_workflows.value.length ? { items: [], loading: true } : null) : { items, loading: false };
+});
 function workflow_insertion(workflow) {
   const matching = [...project_workflows.value, ...global_workflows.value].filter((item) => item.id === workflow.id);
   return slash_insertion(workflow.id, matching.length > 1 ? workflow : undefined);
@@ -5738,7 +5760,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <div class="channel-message-byline">
               <UAvatar :src="message_identity(message)?.icon" :icon="message.relay_room && !message_identity(message)?.icon ? 'i-lucide-link' : undefined" :text="message_identity(message)?.initials || '?'" :alt="message_name(message)" size="md" class="channel-avatar" :class="message_identity(message)?.style" />
               <div class="channel-message-meta">
-                <div class="channel-message-author"><strong>{{ message_name(message) }}</strong><UBadge v-if="message.external?.owner" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('你绑定的账号在群里的发言')">{{ t('房主') }}</UBadge><UBadge v-else-if="is_group_window && !message.external && !message.relay_room && message.author === '用户'" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('房主直接在网页下达的指令，不是群聊发言')">{{ t('房主指令') }}</UBadge><UBadge v-if="message.silent && !card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('这条回答没有经两步发送，只留在这里，没有发到群里')">{{ t('未发往群') }}</UBadge><UBadge v-if="card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="card.channel_out_title">{{ card.channel_out }}</UBadge><UBadge v-if="card.scheduled_duty" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('职责：{text}', { text: card.scheduled_duty })">{{ t('定时汇报') }}</UBadge><UBadge v-if="message.interjection_parent_id && !message.interjection_restarted" size="xs" color="neutral" variant="soft" class="channel-source">{{ interjection_label(message) }}</UBadge><span class="channel-message-round">{{ card.round_label }}</span><UBadge v-for="badge in card.line.badges.filter((item) => !item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="!QUIET_SOURCES.has(message.source)" size="xs" color="neutral" variant="soft" class="channel-source">{{ bridge.sources[message.source] }}</UBadge><UBadge v-if="message.kind === 'receipt'" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('运行回执') }}</UBadge><UBadge v-if="message.proactive" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员在自己的窗口里应用户要求主动发言，不是在回答房间的请求')">{{ t('主动发言') }}</UBadge><UBadge v-if="message.relay_room" :disabled="message.relay_title == null" as="button" type="button" size="xs" color="neutral" variant="soft" class="channel-source channel-relay-source" :title="t('另一房间的主持人经房主凭据在本房间发言；点击打开该房间')" @click="message.relay_title !== null && act('room', message.relay_room)">{{ relay_label(message) }}</UBadge><UBadge v-if="message.relay_room && is_group_window" size="xs" color="neutral" variant="soft" class="channel-source" :title="message.relay?.speak ? t('上级窗口要求 MOSS 把回答发到群里') : t('只办事并回报上级窗口，回答不发到群里')">{{ relay_mode(message.relay?.speak) }}</UBadge><UBadge v-if="message.submitted_by && message.submitted_by !== message.author && !(message.source === 'proxy' && message.submitted_by === '用户') && !message.author?.startsWith('guest:')" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('{value1} 代发', { value1: bridge.display_name(message.submitted_by) }) }}</UBadge><UBadge v-if="message.source === 'auto'" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员结束时没有提交回答，本机服务把它最后一段回复收录为本次回答')">{{ t('自动收录') }}</UBadge><UBadge v-for="badge in card.line.badges.filter((item) => item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="card.waits" size="xs" color="neutral" variant="soft" class="channel-source" :title="card.speaking_expert ? t('{value1} 说完后交给主持人处理', { value1: bridge.display_name(card.speaking_expert) }) : t('等待主持人处理')">{{ t('待主持人处理') }}</UBadge></div>
+                <div class="channel-message-author"><strong>{{ message_name(message) }}</strong><UBadge v-if="message.external?.owner" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('你绑定的账号在群里的发言')">{{ t('房主') }}</UBadge><UBadge v-else-if="is_group_window && !message.external && !message.relay_room && message.author === '用户'" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('房主直接在网页下达的指令，不是群聊发言')">{{ t('房主指令') }}</UBadge><UBadge v-if="message.silent && !card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="t('这条回答没有经两步发送，只留在这里，没有发到群里')">{{ t('未发往群') }}</UBadge><UBadge v-if="card.channel_out" size="xs" color="neutral" variant="soft" class="channel-source channel-window-mark" :title="card.channel_out_title">{{ card.channel_out }}</UBadge><UBadge v-if="card.scheduled_duty" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('职责：{text}', { text: card.scheduled_duty })">{{ t('定时汇报') }}</UBadge><UBadge v-if="message.interjection_parent_id && !message.interjection_restarted" size="xs" color="neutral" variant="soft" class="channel-source">{{ interjection_label(message) }}</UBadge><span class="channel-message-round">{{ card.round_label }}</span><UBadge v-for="badge in card.line.badges.filter((item) => !item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="!QUIET_SOURCES.has(message.source)" size="xs" color="neutral" variant="soft" class="channel-source">{{ bridge.sources[message.source] }}</UBadge><UBadge v-if="message.kind === 'receipt'" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('运行回执') }}</UBadge><UBadge v-if="message.proactive" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员在自己的窗口里应用户要求主动发言，不是在回答房间的请求')">{{ t('主动发言') }}</UBadge><UBadge v-if="message.observation" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('旁观席成员的意见：它只读审视决策与改动，不派活')">{{ t('旁观意见') }}</UBadge><UBadge v-if="message.relay_room" :disabled="message.relay_title == null" as="button" type="button" size="xs" color="neutral" variant="soft" class="channel-source channel-relay-source" :title="t('另一房间的主持人经房主凭据在本房间发言；点击打开该房间')" @click="message.relay_title !== null && act('room', message.relay_room)">{{ relay_label(message) }}</UBadge><UBadge v-if="message.relay_room && is_group_window" size="xs" color="neutral" variant="soft" class="channel-source" :title="message.relay?.speak ? t('上级窗口要求 MOSS 把回答发到群里') : t('只办事并回报上级窗口，回答不发到群里')">{{ relay_mode(message.relay?.speak) }}</UBadge><UBadge v-if="message.submitted_by && message.submitted_by !== message.author && !(message.source === 'proxy' && message.submitted_by === '用户') && !message.author?.startsWith('guest:')" size="xs" color="neutral" variant="soft" class="channel-source">{{ t('{value1} 代发', { value1: bridge.display_name(message.submitted_by) }) }}</UBadge><UBadge v-if="message.source === 'auto'" size="xs" color="neutral" variant="soft" class="channel-source" :title="t('成员结束时没有提交回答，本机服务把它最后一段回复收录为本次回答')">{{ t('自动收录') }}</UBadge><UBadge v-for="badge in card.line.badges.filter((item) => item.goes)" :key="badge.key" size="xs" color="neutral" variant="soft" class="channel-source channel-line-badge" :title="badge.title">{{ badge.label }}</UBadge><UBadge v-if="card.waits" size="xs" color="neutral" variant="soft" class="channel-source" :title="card.speaking_expert ? t('{value1} 说完后交给主持人处理', { value1: bridge.display_name(card.speaking_expert) }) : t('等待主持人处理')">{{ t('待主持人处理') }}</UBadge></div>
                 <span v-if="card.model || card.effort" class="channel-message-provenance channel-message-model" :title="[card.model, card.effort].filter(Boolean).join(' · ')"><bdi v-if="card.model" class="channel-model-id">{{ card.model }}</bdi><span v-if="card.effort" class="channel-model-effort">{{ card.model ? ` · ${card.effort}` : card.effort }}</span></span>
               </div>
               <div class="channel-message-provenance channel-message-facts"><RequestStatus v-if="card.badges?.length" :badges="card.badges" @locate="(id) => locate({ id })" /><time :title="format_datetime(message.created_at)">{{ short_clock_time(message.created_at) }}</time><UButton :label="`#${message.id}`" color="neutral" variant="link" size="xs" :aria-label="t('查看原文 #{value1}', { value1: message.id })" class="channel-message-id" @click="emit('detail', message.id)" /></div>
@@ -5808,6 +5830,10 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                   <p v-if="report.result">{{ report.result }}</p>
                   <UButton v-if="failed" :label="t('重发')" icon="i-lucide-rotate-ccw" size="xs" variant="soft" color="neutral" :aria-label="t('把执行 #{value1} 的原消息填回输入框重发', { value1: report.id })" @click="resend_failed(report)" />
                 </div>
+              </div>
+              <div v-if="report.no_finding" class="channel-answer-summary">
+                <small>{{ t('旁观') }}</small>
+                <div class="channel-message-text"><p>{{ t('{name} 已看，无发现', { name: bridge.display_name(report.member) }) }}</p></div>
               </div>
               <ExecutionDenials v-if="report.denials?.length" :denials="report.denials" :folded="completed" />
             </div>
@@ -5970,7 +5996,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       <div v-if="view.messages_loading && !transcript_messages.length" class="channel-message-group channel-loading-skeleton grid gap-6 py-6" role="status" :aria-label="t('正在读取消息')"><div v-for="row in 3" :key="row" class="grid gap-3"><USkeleton class="h-5 w-28" /><USkeleton class="h-4 w-full" /><USkeleton class="h-4 w-2/3" /></div></div>
       <div v-else-if="view.messages_failure && !transcript_messages.length" class="channel-empty" role="status"><p>{{ view.messages_failure }}</p><UButton :label="t('重新读取消息')" icon="i-lucide-refresh-cw" color="neutral" variant="soft" @click="act('refresh')" /></div>
       <div v-else-if="is_moss && !view_query && !view_source_filter && !view.messages_loading && !transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length" class="channel-empty is-moss"><img class="moss-avatar" :class="`is-${moss_picture.state}`" :src="moss_picture.src" :title="moss_picture.title" alt="" /><template v-if="is_private_window"><h2>{{ t("这是你给 MOSS 的私信") }}</h2><p>{{ t("你在各聊天渠道里发给 MOSS 的私信都汇到这里，它和主理人的对话、记忆互不相通；之前渠道里的私信记录留在主理人里。安装、部署和配置请到主理人。") }}</p></template><template v-else><h2>{{ t("我是 MOSS，有什么可以帮你？") }}</h2><p>{{ t("问我各房间现在怎么样、有什么等你处理；平台的安装、部署和配置也可以交给我。") }}</p></template></div>
-      <div v-else-if="!transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length && !visible_media_jobs.length" class="channel-empty"><UIcon :name="view_query || view_source_filter ? 'i-lucide-search' : 'i-lucide-hash'" /><h2>{{ view_query || view_source_filter ? t('没有找到消息') : room.title }}</h2><p>{{ view_query || view_source_filter ? t('试试其他关键词，或清除筛选。') : bridge.empty_discussion_message(room) }}</p></div>
+      <div v-else-if="!transcript_messages.length && !free_working.length && !view.sending_preview && !view.failed_sends.length && !visible_media_jobs.length" class="channel-empty"><UIcon :name="view_query || view_source_filter ? 'i-lucide-search' : 'i-lucide-hash'" /><h2>{{ view_query || view_source_filter ? t('没有找到消息') : room.title }}</h2><p>{{ view_query || view_source_filter ? t('试试其他关键词，或清除筛选。') : bridge.empty_discussion_message(room) }}</p><WorkflowQuickStart v-if="quick_start && !view_query && !view_source_filter" :items="quick_start.items" :loading="quick_start.loading" /></div>
       <div ref="transcript_end" aria-hidden="true" style="overflow-anchor: none" />
     </div>
     <!-- Back from the background: the opening load covers the old cards until the room is read again (state.resuming). -->
@@ -6097,7 +6123,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               <img v-if="file.preview_url" :src="file.preview_url" :alt="file.file_name" :title="file.file_name">
               <template v-else>
                 <span v-html="bridge.attachment_file_icon(file.file_name)"></span>
-                <span class="attachment-name"><span :title="file.file_name">{{ file.file_name }}</span><small>{{ bridge.attachment_size(file.size) }}<UploadPercent :id="file.id" v-slot="{ percent, phase }"><template v-if="file.cloud"> · {{ percent === null ? t('经云空间上传') : percent < 100 ? t('上传到云空间 {percent}%', { percent }) : t('已上传到云空间') }}</template><template v-else-if="percent !== null"> · {{ phase === 'compress' ? t('压缩中 {percent}%', { percent }) : percent < 100 ? t('上传中 {percent}%', { percent }) : t('已上传') }}</template></UploadPercent></small></span>
+                <span class="attachment-name"><span :title="file.file_name">{{ file.file_name }}</span><small>{{ bridge.attachment_size(file.size) }}<UploadPercent :id="file.id" v-slot="{ percent, phase, via_cloud }"><template v-if="via_cloud"> · {{ percent === null || percent < 100 ? t('正在通过云盘加速上传 {percent}%', { percent: percent ?? 0 }) : t('已通过云盘加速上传') }}</template><template v-else-if="file.cloud"> · {{ percent === null ? t('经云空间上传') : percent < 100 ? t('上传到云空间 {percent}%', { percent }) : t('已上传到云空间') }}</template><template v-else-if="percent !== null"> · {{ phase === 'compress' ? t('压缩中 {percent}%', { percent }) : percent < 100 ? t('上传中 {percent}%', { percent }) : t('已上传') }}</template></UploadPercent></small></span>
               </template>
               <AttachmentUploadRing v-if="file.preview_url" :id="file.id" />
               <UploadPercent v-else :id="file.id" v-slot="{ percent, phase }">
@@ -6171,32 +6197,6 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
 .channel-composer.is-media-mode {
   border-color: color-mix(in srgb, var(--channel-accent) 34%, var(--channel-edge-panel, var(--ui-border))) !important;
 }
-@media (min-width: 701px) {
-  .channel-composer-dock:has(.composer-media-rail) { overflow: visible; }
-  .channel-composer-dock > .channel-composer-column.has-composer-rail {
-    --composer-rail-width: 40px;
-    --composer-rail-gap: 8px;
-    padding-inline-start: max(16px, calc(16px + var(--composer-rail-width) + var(--composer-rail-gap) - max(0px, (100% - var(--channel-reading-width)) / 2)));
-  }
-  /* The sensing slot is taller than a one-line box; it hangs below the box's bottom edge by half the difference so the
-     island sits on the box's vertical center in its resting state (user #22633), and stays put as a draft grows. */
-  .composer-media-rail {
-    --composer-single-line-height: 92px;
-    --composer-rail-slot-height: 121px;
-    position: absolute;
-    inset-inline-end: calc(100% + var(--composer-rail-gap, 8px));
-    bottom: calc((var(--composer-single-line-height) - var(--composer-rail-slot-height)) / 2);
-  }
-}
-@media (min-width: 701px) and (pointer: coarse) {
-  .composer-media-rail { --composer-single-line-height: 98px; --composer-rail-slot-height: 129px; }
-}
-/* The rail hangs into the 84px message-map column instead of pushing the box inward, so on a tablet in portrait the
-   box lines up with the cards above and the bottom-left corner is not left empty (user #22618). Short windows keep the
-   inset: the vertically centered map would reach down beside the rail. */
-@media (min-width: 701px) and (min-height: 720px) {
-  .channel-composer-dock > .channel-composer-column.has-composer-rail { padding-inline-start: 16px; }
-}
 .composer-footer-divider {
   width: 1px;
   height: 14px;
@@ -6217,14 +6217,6 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
   background: color-mix(in srgb, var(--ui-error) 10%, var(--ui-bg));
 }
 @media (max-width: 700px) {
-  .channel-composer-dock > .channel-composer-column.has-composer-rail {
-    padding-inline-start: 22px;
-  }
-  .composer-media-rail {
-    position: absolute;
-    inset-inline-end: calc(100% + 4px);
-    bottom: 2px;
-  }
   .composer-footer-divider {
     display: none;
   }

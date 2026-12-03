@@ -9,6 +9,7 @@ import { Worker } from 'node:worker_threads';
 
 import { atomic_json } from './files.mjs';
 import { is_legacy_codiscuss_agy_rule } from './adapters/antigravity_cli.mjs';
+import { setup_clients } from './adapters/profiles.mjs';
 import { launch_settings, save_launch_settings } from './discussion_launch.mjs';
 import { assert_shared_home, service_home } from './discussion_service.mjs';
 import { SKILLS, install_optional_skills, install_skills, install_workflows, remove_legacy_skills, retire_steward_skills, shipped_optional_skills, shipped_workflows } from './discussion_skills.mjs';
@@ -28,25 +29,18 @@ const AGY_SETTINGS = ['.gemini', 'antigravity-cli', 'settings.json'];
 const AGY_RULE_RECORD = 'agy-permission.json';
 const AGY_SETTINGS_BACKUP = 'agy-settings.backup.json';
 const SKILL_RECORD = 'skills-manifest.json';
-const AGY_SKILL_CONFIG = ['.gemini', 'config', 'skills.json'];
-const CLIENTS = {
-  codex: { name: 'Codex', commands: ['codex'], adapter: 'codex_cli', skills: ['.agents', 'skills'] },
-  claude: { name: 'Claude', commands: ['claude'], adapter: 'claude', skills: ['.claude', 'skills'] },
-  antigravity: { name: 'Antigravity', commands: ['agy'], adapter: 'antigravity_cli', skills: ['.gemini', 'config', 'skills'],
-    legacy_skills: ['.gemini', 'antigravity-cli', 'skills'] },
-  cursor: { name: 'Grok（Cursor CLI）', commands: ['agent', 'cursor-agent'], skills: ['.cursor', 'skills'] },
-};
+const CLIENTS = Object.fromEntries(setup_clients().map(client => [client.key, client]));
 const OPTIONS = { yes: { type: 'boolean' }, clients: { type: 'string' }, python: { type: 'string' },
-  codex: { type: 'string' }, claude: { type: 'string' }, antigravity: { type: 'string' }, cursor: { type: 'string' },
+  ...Object.fromEntries(Object.keys(CLIENTS).map(key => [key, { type: 'string' }])),
   port: { type: 'string' }, prefix: { type: 'string' }, 'skills-home': { type: 'string' },
   'no-start': { type: 'boolean' }, hosting: { type: 'boolean' }, 'no-hosting': { type: 'boolean' }, 'no-open': { type: 'boolean' }, workflows: { type: 'boolean' }, 'optional-skills': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   'public-host': { type: 'string' }, 'tunnel-name': { type: 'string' }, 'entry-port': { type: 'string' } };
 const HELP = t(`用法：codiscuss install [选项] / codiscuss setup [选项]
 install 将当前 npm 包安装为持久命令，再运行 setup；setup 配置已有安装。
   --yes                     使用已检测且支持自动接入的软件，冲突保留并报告
-  --clients codex,claude,antigravity,cursor  选择 CLI；none 只配置网站
+  --clients codex,claude,antigravity,grok,codebuddy,cursor  选择 CLI；none 只配置网站
   --python PATH             指定 Python 3.10+ 原生可执行文件
-  --codex/--claude/--antigravity/--cursor PATH  指定 CLI（Windows 为 .exe，Cursor 也支持 .cmd）
+  --codex/--claude/--antigravity/--grok/--codebuddy/--cursor PATH  指定 CLI（Windows 为 .exe，Cursor 也支持 .cmd）
   --port PORT               本机网站端口，默认 8765
   --no-start / --no-open     只配置 / 启动但不打开浏览器
   --prefix DIR              npm 安装前缀（install）
@@ -60,7 +54,7 @@ install 将当前 npm 包安装为持久命令，再运行 setup；setup 配置�
                             交互运行时也可在“安装配置”里逐个勾选；不选则不安装，选择不会记住
   --optional-skills         安装全部可选随包技能（如 forum-browsing）到已选软件的技能目录；本地已有改动的保留原件并报告冲突；
                             交互运行时也可在“安装配置”里逐个勾选；不选则不安装，选择不会记住
-Antigravity（显示名 Gemini）使用 agy；Grok 使用 Cursor CLI（agent / cursor-agent）。仅检测 CLI。
+仅检测 CLI。Antigravity（显示名 Gemini）使用 agy；Grok Build 使用 grok；CodeBuddy Code 使用 codebuddy。
 Cursor 当前只安装技能，可手动参与；全自动接入尚未提供。已有软件设置保留。
 显式软件路径可更新已支持的 CLI 配置。安装不会开始讨论。
 中文摘要写入 stderr；输出被重定向或加 --json 时结果 JSON 写入 stdout；退出码 0=完成，2=配置待处理，1=失败。
@@ -97,7 +91,7 @@ function environment_line(python, port) {
 }
 
 /** Find executable PATH entries, explicitly allowing Cursor's Windows .cmd launcher. */
-function path_program(name, search_path = process.env.PATH || '', allow_cmd = false) {
+function* path_programs(name, search_path, allow_cmd = false) {
   const suffixes = process.platform === 'win32' ? (allow_cmd ? ['.exe', '.cmd'] : ['.exe']) : [''];
   for (const directory of search_path.split(delimiter).filter(Boolean)) {
     for (const suffix of suffixes) {
@@ -105,23 +99,26 @@ function path_program(name, search_path = process.env.PATH || '', allow_cmd = fa
       try {
         if (!statSync(path).isFile()) continue;
         accessSync(path, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
-        return path;
+        yield path;
       } catch { /* Continue through PATH when an entry is absent or not executable. */ }
     }
   }
-  return '';
 }
 
-/** Locate npm Codex's native binary inside its package when only its shim is on PATH; dot directories are npm upgrade leftovers. */
-function codex_binary(search_path) {
+function path_program(name, search_path = process.env.PATH || '', allow_cmd = false) {
+  return path_programs(name, search_path, allow_cmd).next().value || '';
+}
+
+/** Find native Windows executables behind npm shims, skipping upgrade leftovers. */
+function npm_native_binary(search_path, [scope, binary]) {
   const roots = search_path.split(delimiter).filter(Boolean)
-    .map(directory => join(directory, 'node_modules', '@openai'));
+    .map(directory => join(directory, 'node_modules', scope));
   const queue = roots.filter(existsSync).map(path => [path, 0]);
   for (let index = 0; index < queue.length; index++) {
     const [directory, depth] = queue[index];
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name);
-      if (entry.isFile() && entry.name === 'codex.exe') return path;
+      if (entry.isFile() && entry.name === binary) return path;
       if (entry.isDirectory() && !entry.name.startsWith('.') && depth < 7) queue.push([path, depth + 1]);
     }
   }
@@ -156,16 +153,33 @@ function probe_cli(executable, allow_cmd) {
   return spawnSync(executable, ['--version'], options);
 }
 
-/** Detect only the four supported CLI families; no App, login or model invocation checks. */
-export function detect_clients(options = {}, search_path = process.env.PATH || '') {
+function* native_candidates(client, search_path, env) {
+  const windows = process.platform === 'win32';
+  const defaults = (windows ? client.windows_paths : client.posix_paths) || [];
+  for (const command of client.commands) yield* path_programs(command, search_path, client.allow_cmd);
+  for (const [root, ...parts] of defaults) if (env[root]) yield join(env[root], ...parts);
+  if (windows && client.windows_npm) {
+    const path = npm_native_binary(search_path, client.windows_npm);
+    if (path) yield path;
+  }
+}
+
+function find_native_client(client, candidates) {
+  for (const path of candidates) {
+    const probe = probe_cli(path, client.allow_cmd);
+    if (probe?.status === 0 && !client.reject_version?.test((probe.stdout || probe.stderr || '').trim())) return path;
+  }
+  return '';
+}
+
+/** Verify declared CLI entry points, without checking login or calling a model. */
+export function detect_clients(options = {}, search_path = process.env.PATH || '', env = process.env) {
   return Object.entries(CLIENTS).map(([key, client]) => {
-    const allow_cmd = key === 'cursor';
-    const executable = options[key] ? resolve(options[key])
-      : client.commands.map(command => path_program(command, search_path, allow_cmd)).find(Boolean)
-        || (key === 'codex' && process.platform === 'win32' ? codex_binary(search_path) : '');
-    const probe = executable ? probe_cli(executable, allow_cmd) : null;
-    if (options[key] && probe?.status !== 0) throw new Error(t('{value1} 路径无法运行：{value2}', { value1: client.name, value2: executable }));
-    return { key, ...client, executable: probe?.status === 0 ? executable : '' };
+    const explicit = options[key] && resolve(options[key]);
+    const candidates = explicit ? [explicit] : native_candidates(client, search_path, env);
+    const executable = find_native_client(client, candidates);
+    if (explicit && !executable) throw new Error(t('{value1} 路径无法运行：{value2}', { value1: client.name, value2: explicit }));
+    return { ...client, executable: executable || '' };
   });
 }
 
@@ -340,9 +354,10 @@ function entry_loads_skills(entry) {
   return SKILLS.every(name => (!include || matches(include, name)) && !matches(exclude, name));
 }
 
-/** Absolute directories agy loads the discussion skills from through its global skills.json; agy leaves ~/ unexpanded on Windows. */
-function agy_skill_entries(user_home) {
-  const path = join(user_home, ...AGY_SKILL_CONFIG);
+/** Absolute directories in the client's skill config; on Windows it leaves ~/ unexpanded. */
+function configured_skill_entries(user_home, config_path) {
+  if (!config_path) return [];
+  const path = join(user_home, ...config_path);
   let config;
   try { config = JSON.parse(readFileSync(path, 'utf8')); } catch { return []; }
   return (Array.isArray(config?.entries) ? config.entries : [])
@@ -354,10 +369,10 @@ function agy_skill_entries(user_home) {
 /** Pick the directory each client really reads; agy reuses a skills.json entry instead of its own folder. */
 function skill_targets(selected, user_home) {
   const own = new Map(selected.map(client => [client.key, real_directory(join(user_home, ...client.skills))]));
-  const entries = agy_skill_entries(user_home);
   return selected.map(client => {
     const directory = own.get(client.key);
-    if (client.key !== 'antigravity' || !entries.length) return { client, directory, own: directory };
+    const entries = configured_skill_entries(user_home, client.skills_config);
+    if (!entries.length) return { client, directory, own: directory };
     const others = selected.filter(item => item.key !== client.key).map(item => own.get(item.key));
     return { client, directory: entries.find(entry => others.includes(entry)) || entries[0], own: directory };
   });
