@@ -167,8 +167,9 @@ def require_writable(state_dir, output_path):
     except OSError as error:
         emit({"ok": False, "error": "state_not_writable", "path": str(state_dir),
               "detail": f"{type(error).__name__}: {error.strerror or error}",
-              "fix": "当前进程不能写状态目录，常见于沙箱运行。不要改用临时状态目录；"
-                     "请主持人或用户把 ~/.forum-browsing 加为该成员的可写目录，"
+              "fix": "当前进程不能写状态目录，常见于沙箱运行。不要改用临时状态目录。"
+                     "能申请提权时，申请提权后重跑同一条命令（如 Codex 自动档会自动审核放行）；"
+                     "不能提权或被拒时，请主持人或用户把 ~/.forum-browsing 加为该成员的可写目录，"
                      "或改派给不受沙箱限制的成员（如 Claude Code）。"}, output_path)
         sys.stderr.write(f"state_not_writable: {state_dir}" + chr(10))
         return False

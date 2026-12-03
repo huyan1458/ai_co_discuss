@@ -129,7 +129,7 @@ X 的「查」最多 2 次搜索或列表、3 个帖子；每次翻页也算一�
 
 沙箱通常只放行工作区写入，而脚本要写 `~/.forum-browsing` 下的限速记录、锁和登录会话。这时脚本返回 `"error": "state_not_writable"` 并退出，请求没有发出，不是风控或掉登录。
 
-- **成员**：不要用 `FORUM_STATE_DIR` 把状态目录改到临时位置，那样会丢失登录，并绕开多个窗口共享的限速与冷却。停止该站，按原错误码汇报，其余免写状态站（V2EX、Hacker News、Reddit）照常运行。
+- **成员**：软件能申请提权时（如 Codex 自动档），先申请提权重跑同一条命令；不能提权或被拒时再按下文处理。不要用 `FORUM_STATE_DIR` 把状态目录改到临时位置，那样会丢失登录，并绕开多个窗口共享的限速与冷却。停止该站，按原错误码汇报，其余免写状态站（V2EX、Hacker News、Reddit）照常运行。
 - **共议（AI CoDiscuss）房间权限档位**：
   - 房间成员在 `read` 或 `write` 档位下，Claude Code 与 Gemini（Antigravity CLI）默认只放行 `codiscuss` 房间子命令，不能运行外部脚本。
   - **Codex CLI 沙箱边界**：`read` 与 `write` 档位下，不写 `~/.forum-browsing` 的免状态查询（`v2ex.py`、`hackernews.py`、`reddit.py`）可直接运行；而 `check.py`（写 `sites.json`）及需保存限速锁或会话的站点均要写入 `~/.forum-browsing`，在沙箱默认只读下会返回 `state_not_writable`。Codex 的 `auto` 档仍运行在沙箱中，仅可申请自动审批放行、不保证可写状态目录。
