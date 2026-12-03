@@ -6514,7 +6514,7 @@ test("private chat bottom placement does not defer layout as a reader gesture", 
     ${follow}
     ({ follow_bottom, on_scroll, idle: () => scrolled_at === -Infinity, following: () => stick })
   `, {
-    screen: { value: element }, BOTTOM_ROUNDING_PX: 1, performance: { now: () => 500 },
+    screen: { value: element }, positioning: { value: "bottom" }, BOTTOM_ROUNDING_PX: 1, performance: { now: () => 500 },
     requestAnimationFrame: callback => { frame = callback; return 1; }, apply_when_still() {},
   });
   runtime.follow_bottom(element);
@@ -6522,7 +6522,13 @@ test("private chat bottom placement does not defer layout as a reader gesture", 
   assert.equal(runtime.idle(), true);
   frame();
   assert.equal(runtime.idle(), true);
-  element.scrollHeight += 100;
+  element.scrollHeight -= 200;
+  element.scrollTop = 800; // The browser clamps the old member's offset before Vue places the new one.
+  runtime.follow_bottom(element);
+  runtime.on_scroll();
+  frame();
+  assert.equal(runtime.idle(), true, "a pending clamp event is not a gesture even if placement did not move");
+  element.scrollHeight += 300;
   runtime.follow_bottom(element);
   element.scrollTop -= 10;
   runtime.on_scroll();

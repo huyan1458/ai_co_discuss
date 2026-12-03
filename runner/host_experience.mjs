@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { isAbsolute, normalize, relative, sep } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { t } from './i18n.mjs';
 
 const LIMIT = 20;
@@ -15,34 +14,24 @@ const INTENT_CHARS = 120;
 const LEGACY = 'host';
 const now = () => new Date().toISOString();
 
-function entry(id, text, scope, source) {
+function entry(id, text, source) {
   const created_at = now();
-  return { id, text, scope, source, enabled: true, created_at, updated_at: created_at, uses: 0, last_used_at: null };
+  return { id, text, scope: 'global', source, enabled: true, created_at, updated_at: created_at, uses: 0, last_used_at: null };
 }
 
 /** Read a legacy paragraph as one entry until the next atomic settings write persists it. */
 export function experiences(settings) {
   if (settings.host_experience) return settings.host_experience;
   const text = settings.system_prompts?.host;
-  return { entries: text ? [entry(LEGACY, text, 'global', { kind: 'user' })] : [], suggestions: [] };
+  return { entries: text ? [entry(LEGACY, text, { kind: 'user' })] : [], suggestions: [] };
 }
 
 export function legacy_text(state) { return state.entries.find(item => item.id === LEGACY)?.text || ''; }
 
-function same_scope(left, right) {
-  return left === right || (left !== 'global' && right && right !== 'global' && !relative(left, right));
-}
-
-export function applies(scope, directory) {
-  if (scope === 'global') return true;
-  if (!directory || !scope || !isAbsolute(scope) || !isAbsolute(directory)) return false;
-  const rest = relative(scope, directory);
-  return !isAbsolute(rest) && rest !== '..' && !rest.startsWith('..' + sep);
-}
-
-/** Render the enabled rules for this room's primary project. */
-export function applicable_text(state, directory) {
-  return state.entries.filter(item => item.enabled && applies(item.scope, directory))
+/** Render all enabled rules for the host. */
+export function applicable_text(state) {
+  if (state.organized?.entries_revision === experience_entries_revision(state) && state.organized.text) return state.organized.text;
+  return state.entries.filter(item => item.enabled)
     .map(item => `[${item.id}] ${item.text}`).join('\n\n');
 }
 
@@ -77,16 +66,9 @@ function checked_text(value) {
   return value.trim();
 }
 
-function checked_scope(scope = 'global') {
-  if (scope === 'global') return scope;
-  if (typeof scope !== 'string' || !isAbsolute(scope)) throw new Error(t('请选择全局或项目的绝对路径。'));
-  return normalize(scope);
-}
-
 function replace_entry(state, current, replacement) {
-  const rest = state.entries.filter(item => item !== current);
-  if (replacement.enabled && rest.filter(item => item.enabled && same_scope(item.scope, replacement.scope)).length >= LIMIT)
-    throw new Error(t('每个范围最多启用 20 条经验。'));
+  if (replacement.enabled && !current?.enabled && state.entries.filter(item => item.enabled).length >= LIMIT)
+    throw new Error(t('最多启用 20 条经验。'));
   if (current) state.entries[state.entries.indexOf(current)] = replacement;
   else state.entries.push(replacement);
   return replacement;
@@ -115,14 +97,17 @@ function answer_suggestion(state, action, id, input) {
   }
   if (action === 'unrefine') {
     // A refused send undoes only its own binding; the owner's 撤回 (no submission) undoes any.
+    // A send-back the owner withdrew is finished too: sending that same submission again must not take over a later round.
     if (suggestion.status === 'refining' && (!input.submission || stored.refine_submission === input.submission))
-      Object.assign(stored, { status: 'pending', refine_at: null, refine_submission: null });
+      Object.assign(stored, { status: 'pending', refine_at: null, refine_submission: null,
+        refined_by: input.submission ? stored.refined_by : [...(stored.refined_by || []), stored.refine_submission].filter(Boolean) });
     return;
   }
   if (action === 'refine') {
     if (intent || suggestion.source?.kind !== 'moss') throw new Error(t('只有每日复盘的建议可以交给 MOSS 继续深化。'));
     // The same send-back sent again (an unanswered first try) changes nothing once bound or already answered by MOSS.
-    if (input.submission && (stored.refine_submission === input.submission || (stored.refined_by || []).includes(input.submission))) return;
+    if (input.submission && (stored.refine_submission === input.submission || (stored.refined_by || []).includes(input.submission) ||
+        (suggestion.status === 'refining' && stored.refine_submission))) return;
     Object.assign(stored, { status: 'refining', refine_at: now(), refine_submission: input.submission || null });
     return;
   }
@@ -137,7 +122,7 @@ function answer_suggestion(state, action, id, input) {
     return settle(state, suggestion, 'accepted', suggestion.target);
   }
   const text = input.text ?? suggestion.text;
-  const saved = change_experience(state, { action: old ? 'edit' : 'add', id: old?.id, scope: suggestion.scope, text }, suggestion.source);
+  const saved = change_experience(state, { action: old ? 'edit' : 'add', id: old?.id, text }, suggestion.source);
   if (saved.text !== suggestion.text) saved.user_modified = true;
   settle(state, suggestion, saved.text !== suggestion.text ? 'edited' : 'accepted', saved.id);
 }
@@ -165,22 +150,18 @@ function propose(state, input, source, current) {
     throw new Error(t('找不到要完成的意图。'));
   if (input.update != null && (!previous || previous.status !== 'refining' || source.kind !== 'moss'))
     throw new Error(t('只能更新正在深化的建议。'));
-  // A refinement is checked against the room the suggestion came from, not MOSS's own window it was discussed in.
-  const project = input.update != null ? previous.source.project : source.project;
-  if (kind === 'rule' && current && !applies(current.scope, project)) throw new Error(t('请选择当前项目或全局范围。'));
   if ((input.remove && (source.kind !== 'moss' || !id)) || (id && !current)) throw new Error(t('经验编号不存在。'));
-  const scope = kind === 'rule' ? checked_scope(input.scope ?? current?.scope ?? (input.update != null ? previous.scope : undefined)) : 'global';
-  if (kind === 'rule' && !applies(scope, project)) throw new Error(t('请选择当前项目或全局范围。'));
   const limit = stage === 'intent' ? INTENT_CHARS : 300;
   if (typeof input.text === 'string' && [...input.text].length > limit)
     throw new Error(stage === 'intent' ? t('意图最多 {max} 字。', { max: INTENT_CHARS }) : t('主持人建议最多 300 字。'));
-  // Intents do not hold a place; finished suggestions are limited per scope, workflow drafts together.
-  const waiting = state.suggestions.filter(item => item !== previous && (item.stage || 'product') === 'product' &&
-    (item.kind || 'rule') === kind && (kind === 'workflow' || same_scope(item.scope, scope)));
-  if (stage === 'product' && waiting.length >= PENDING) throw new Error(t('每个范围最多保留 10 条待确认建议。'));
+  // A finished suggestion being updated already occupies its place.
+  const replacing_product = previous && (previous.stage || 'product') === 'product';
+  if (stage === 'product' && !replacing_product &&
+      state.suggestions.filter(item => (item.stage || 'product') === 'product').length >= PENDING)
+    throw new Error(t('最多保留 10 条待确认建议。'));
   const sources = [source, ...(Array.isArray(input.extra_sources) ? input.extra_sources : [])];
   const suggestion = { id: previous?.id || randomUUID(), kind, stage, status: 'pending', origin: previous?.origin || (stage === 'intent' ? 'intent' : 'review'), target: id || previous?.target || null, previous: current?.text || previous?.previous || '',
-    previous_version: current?.updated_at ?? previous?.previous_version, remove: input.remove === true || (input.update != null && Boolean(previous?.remove)), scope, text: checked_text(input.text),
+    previous_version: current?.updated_at ?? previous?.previous_version, remove: input.remove === true || (input.update != null && Boolean(previous?.remove)), scope: 'global', text: checked_text(input.text),
     complete: stage === 'intent' && input.complete === true, workflow: kind !== 'workflow' ? null : typeof input.workflow === 'string' ? input.workflow : previous?.workflow ?? null,
     source: previous?.source || source, sources: previous ? merged_sources(previous, sources) : sources,
     execution_id: previous?.execution_id ?? source.execution_id ?? null, review_id: previous?.review_id ?? source.review_id ?? null,
@@ -210,18 +191,257 @@ export function change_experience(state, input, source = null) {
   if (['accept', 'reject', 'dismiss', 'go', 'fail', 'refine', 'unrefine'].includes(action)) return answer_suggestion(state, action, id, input);
   if (action === 'propose') return propose(state, input, source, current);
   if (action === 'add') {
-    return replace_entry(state, null, entry(randomUUID(), checked_text(input.text), checked_scope(input.scope), source || { kind: 'user' }));
+    return replace_entry(state, null, entry(randomUUID(), checked_text(input.text), source || { kind: 'user' }));
   }
   if (!current) throw new Error(t('经验编号不存在。'));
   if (action === 'remove') { state.entries = state.entries.filter(item => item !== current); return; }
   if (!['enable', 'disable', 'edit'].includes(action)) throw new Error(t('未知的经验操作。'));
-  const patch = action === 'edit' ? { text: checked_text(input.text), scope: checked_scope(input.scope ?? current.scope), source: source || current.source, user_modified: !source || Boolean(current.user_modified) }
+  const patch = action === 'edit' ? { text: checked_text(input.text), scope: 'global', source: source || current.source, user_modified: !source || Boolean(current.user_modified) }
     : { enabled: action === 'enable' };
   return replace_entry(state, current, { ...current, ...patch, updated_at: now() });
 }
 
-export function replace_legacy(state, text) {
-  const current = state.entries.find(item => item.id === LEGACY);
-  if (!text) { if (current) change_experience(state, { action: 'remove', id: LEGACY }); return; }
-  replace_entry(state, current, { ...entry(LEGACY, text, 'global', { kind: 'user' }), created_at: current?.created_at || now() });
+const ADMISSION_TIMEOUT = 10 * 60000;
+const CLOSED = new Set(['effective', 'unreviewed', 'dismissed']);
+const SECTIONS = ['requirements', 'delegation', 'progress'];
+const source_rows = row => row?.sources || (row?.source ? [row.source] : []);
+const same_source = (left, right) => left.room_id === right.room_id && left.message_id === right.message_id;
+const timed_out = job => job.deadline && Date.parse(job.deadline) <= Date.now();
+
+/** Version only the ledger, not page acknowledgements or pending work. */
+export function experience_entries_revision(state) {
+  return createHash('sha256').update(JSON.stringify(state.entries)).digest('hex');
+}
+
+export function admission_view(state, moss_configured = true) {
+  const revision = experience_entries_revision(state);
+  return { entries_revision: revision,
+    organized: state.organized ? { ...state.organized, stale: state.organized.entries_revision !== revision } : null,
+    admissions: (state.admissions || []).filter(job => CLOSED.has(job.status) || !job.suggestion_id ||
+      active_suggestions(state).some(row => row.id === job.suggestion_id)).map(job => ({
+        ...job,
+        ...(job.status === 'checking' && timed_out(job) ? { status: 'failed', failure: 'timeout' } : {}),
+        can_direct_enable: can_direct_enable(job, revision, moss_configured),
+      })) };
+}
+
+function start_check(state, job) {
+  const revision = experience_entries_revision(state);
+  const review_again = Boolean(job.entries_revision && job.entries_revision !== revision) || Boolean(job.review_again);
+  Object.assign(job, { status: 'checking', attempt: randomUUID(), entries_revision: revision, review_again,
+    submitted_at: null, deadline: null, failure: null, proposal: null, conflicts: null });
+  return job;
+}
+
+function enqueue_admission(state, input, suggestion = null) {
+  const operation = input.action;
+  const target = suggestion?.target ?? (operation === 'add' ? null : input.id);
+  const row = state.entries.find(item => item.id === target);
+  if (operation !== 'add' && !row) throw new Error(t('经验编号不存在。'));
+  const revoke_source = operation === 'revoke-source' ? { room_id: input.room_id, message_id: Number(input.message_id) } : null;
+  if (revoke_source && (!revoke_source.room_id || !Number.isSafeInteger(revoke_source.message_id) ||
+      !source_rows(row).some(source => same_source(source, revoke_source)))) throw new Error(t('未找到要撤销的经验出处。'));
+  const job = { id: suggestion?.id || randomUUID(), entry_id: target || randomUUID(), target, operation,
+    origin: suggestion ? 'ai' : 'owner', suggestion_id: suggestion?.id ?? null,
+    text: checked_text(input.text ?? suggestion?.text ?? row?.text),
+    sources: suggestion ? source_rows(suggestion) : [], revoke_source, created_at: now() };
+  const rest = (state.admissions || []).filter(row => row.id !== job.id);
+  const waiting = rest.filter(row => !row.suggestion_id && !CLOSED.has(row.status)).length;
+  const suggestions = state.suggestions.filter(row => row.stage !== 'intent' && row.id !== suggestion?.id).length;
+  if (waiting + suggestions >= PENDING) throw new Error(t('最多保留 10 条待确认建议。'));
+  state.admissions = [...rest.filter(row => !CLOSED.has(row.status)), ...rest.filter(row => CLOSED.has(row.status)).slice(-HISTORY), job];
+  if (suggestion) Object.assign(suggestion, { admission_id: job.id, stage: 'product', complete: false, status: 'pending' });
+  return start_check(state, job);
+}
+
+function sections_text(entries, sections) {
+  if (!sections || Object.keys(sections).length !== SECTIONS.length || SECTIONS.some(key => !Array.isArray(sections[key])))
+    throw new Error(t('整理稿须包含三个规定章节。'));
+  const ids = SECTIONS.flatMap(key => sections[key]);
+  const enabled = entries.filter(row => row.enabled);
+  if (ids.length !== enabled.length || new Set(ids).size !== ids.length || ids.some(id => !enabled.some(row => row.id === id)))
+    throw new Error(t('整理稿必须恰好引用每条启用经验一次。'));
+  const labels = [t('硬性要求'), t('选人与分工'), t('推进与确认')];
+  return SECTIONS.map((key, i) => sections[key].length ? '### ' + labels[i] + '\n' +
+    sections[key].map(id => '- ' + entries.find(row => row.id === id).text + ' [' + id + ']').join('\n') : '').filter(Boolean).join('\n\n');
+}
+
+function next_sources(row, job) {
+  if (job.operation === 'revoke-source') return source_rows(row).filter(source => !same_source(source, job.revoke_source));
+  if (row?.distilled || job.operation === 'distill') return [];
+  const sources = source_rows(row).slice();
+  for (const source of job.sources) if (!sources.some(old => same_source(old, source))) sources.push(source);
+  return sources;
+}
+
+function candidate_entries(state, job, { text, merge_into = null }, reviewed = true) {
+  const id = merge_into || job.entry_id;
+  const row = state.entries.find(item => item.id === id);
+  if ((job.target && !state.entries.some(item => item.id === job.target)) ||
+      (merge_into && (!row?.enabled || job.target || job.operation !== 'add')))
+    throw new Error(t('原经验已变更，请重新复盘。'));
+  const sources = next_sources(row, job);
+  const removes = job.operation === 'remove' || (job.operation === 'revoke-source' && !sources.length);
+  const drop = job.resolution?.choice === 'replace' ? job.resolution.ids : [];
+  const next = state.entries.filter(item => !(item.id !== id && drop.includes(item.id)) && !(removes && item.id === id));
+  if (removes) return next;
+  const replacement = { ...(row || entry(id, text, { kind: 'user' })), text, scope: 'global', sources, source: sources[0] || { kind: 'user' },
+    enabled: job.operation !== 'disable' && (!row || row.enabled || job.operation === 'enable'),
+    distilled: job.operation === 'distill' || Boolean(row?.distilled), unreviewed: !reviewed, updated_at: now(),
+    user_modified: job.origin === 'owner' || Boolean(row?.user_modified) };
+  if (row) next[next.findIndex(item => item.id === id)] = replacement;
+  else next.push(replacement);
+  if (next.filter(item => item.enabled).length > Math.max(LIMIT, state.entries.filter(item => item.enabled).length))
+    throw new Error(t('最多启用 20 条经验。'));
+  return next;
+}
+
+function apply_admission(state, job, proposal, reviewed) {
+  const entries = candidate_entries(state, job, proposal, reviewed);
+  const text = reviewed ? sections_text(entries, proposal.sections) : null;
+  const affected = new Set([job.target, proposal.merge_into, ...(job.resolution?.choice === 'replace' ? job.resolution.ids : [])]);
+  state.entry_history = [...(state.entry_history || []), ...state.entries.filter(row => affected.has(row.id))
+    .map(row => ({ ...row, admission_id: job.id, superseded_at: now() }))].slice(-HISTORY);
+  state.entries = entries;
+  if (reviewed) state.organized = { text, sections: proposal.sections, entries_revision: experience_entries_revision(state),
+    version: (state.organized?.version || 0) + 1 };
+  const suggestion = state.suggestions.find(item => item.id === job.suggestion_id);
+  if (suggestion) settle(state, suggestion, 'accepted', proposal.merge_into || job.entry_id);
+  Object.assign(job, { status: reviewed ? 'effective' : 'unreviewed', applied_at: now() });
+  return job;
+}
+
+function check_conflicts(state, job, input) {
+  const list = input.conflicts;
+  if (!Array.isArray(list) || !list.length || new Set(list.map(item => item?.id)).size !== list.length)
+    throw new Error(t('请提供冲突经验编号和冲突场景。'));
+  const conflicts = list.map(item => {
+    const row = state.entries.find(row => row.enabled && row.id === item?.id && row.id !== job.entry_id);
+    if (!row) throw new Error(t('请提供冲突经验编号和冲突场景。'));
+    return { id: row.id, text: row.text, scenario: checked_text(item.scenario) };
+  });
+  Object.assign(job, { status: 'conflict', conflicts });
+  return job;
+}
+
+function finish_check(state, job, input) {
+  if (job.status !== 'checking' || job.attempt !== input.attempt || job.entries_revision !== input.entries_revision || timed_out(job))
+    throw new Error(t('这次经验检查已失效，请重新读取。'));
+  if (job.entries_revision !== experience_entries_revision(state)) return start_check(state, job);
+  if (input.outcome === 'conflict') return check_conflicts(state, job, input);
+  if (input.outcome === 'failed') return Object.assign(job, { status: 'failed', failure: 'moss' });
+  if (!['pass', 'revise'].includes(input.outcome)) throw new Error(t('经验检查结果无效。'));
+  const text = checked_text(input.text ?? job.text), merge_into = input.merge_into || null;
+  const entries = candidate_entries(state, job, { text, merge_into });
+  const organized_text = sections_text(entries, input.sections);
+  const id = merge_into || job.entry_id;
+  const removed = state.entries.filter(row => !entries.some(entry => entry.id === row.id)).map(row => ({ id: row.id, text: row.text }));
+  const proposal = { text, merge_into, sections: input.sections, organized_text, removed,
+    before: state.entries.find(row => row.id === id)?.text ?? null, after: entries.find(row => row.id === id)?.text ?? null };
+  if (input.outcome === 'pass' && text === job.text && !merge_into && !job.resolution && !job.review_again && job.origin === 'owner' &&
+      ['add', 'edit', 'enable'].includes(job.operation))
+    return apply_admission(state, job, proposal, true);
+  return Object.assign(job, { status: 'awaiting_confirmation', proposal });
+}
+
+function dismiss_admission(state, job) {
+  const suggestion = state.suggestions.find(item => item.id === job.suggestion_id);
+  if (suggestion) settle(state, suggestion, 'dismissed');
+  return Object.assign(job, { status: 'dismissed' });
+}
+
+function confirm_admission(state, job, input) {
+  if (input.attempt !== job.attempt || input.entries_revision !== job.entries_revision) {
+    const missing = !input.attempt || !input.entries_revision;
+    throw Object.assign(new Error(t('这次经验检查已失效，请重新读取。')), {
+      code: missing ? 'experience_check_required' : 'stale_experience_check', http_status: missing ? 400 : 409, details: {},
+    });
+  }
+  if (job.entries_revision !== experience_entries_revision(state)) return start_check(state, job);
+  if (input.action === 'confirm') return apply_admission(state, job, job.proposal, true);
+  if (input.choice === 'discard') return dismiss_admission(state, job);
+  if (!['replace', 'separate'].includes(input.choice)) throw new Error(t('经验检查结果无效。'));
+  job.resolution = { choice: input.choice, ids: job.conflicts.map(item => item.id) };
+  if (input.choice === 'separate' && input.text) job.text = checked_text(input.text);
+  return start_check(state, job);
+}
+
+function admission_failed(job) {
+  return job.status === 'failed' || (job.status === 'checking' && timed_out(job));
+}
+
+function can_direct_enable(job, revision, moss_configured) {
+  return !moss_configured && admission_failed(job) && job.origin === 'owner' &&
+    ['add', 'edit', 'enable'].includes(job.operation) && !job.resolution && job.entries_revision === revision;
+}
+
+function manage_admission(state, job, input, internal, moss_configured) {
+  const { action } = input;
+  if (action === 'admission-result' && internal) return finish_check(state, job, input);
+  if (action === 'admission-refresh' && internal) {
+    if (job.status === 'checking' && job.attempt === input.attempt && job.entries_revision !== experience_entries_revision(state))
+      return start_check(state, job);
+    return job;
+  }
+  if (action === 'admission-delivery' && internal) {
+    if (job.status !== 'checking' || job.attempt !== input.attempt) return job;
+    if (input.failure) return Object.assign(job, { status: 'failed', failure: input.failure });
+    if (!job.deadline) job.deadline = new Date(Date.now() + ADMISSION_TIMEOUT).toISOString();
+    if (!input.begin && !job.submitted_at) job.submitted_at = now();
+    return job;
+  }
+  if (action === 'direct-enable' && can_direct_enable(job, experience_entries_revision(state), moss_configured))
+    return apply_admission(state, job, { text: job.text }, false);
+  if (action === 'retry' && admission_failed(job)) return start_check(state, job);
+  if (action === 'reject' && !CLOSED.has(job.status)) return dismiss_admission(state, job);
+  if ((action === 'confirm' && job.status === 'awaiting_confirmation') || (action === 'resolve' && job.status === 'conflict'))
+    return confirm_admission(state, job, input);
+  throw new Error(t('当前状态不能执行此经验操作。'));
+}
+
+/** The account boundary: rules are checked before becoming active; workflow drafts keep their existing flow. */
+export function change_managed_experience(state, input, source, internal = false, moss_configured = true) {
+  const { action, id } = input;
+  prune(state);
+  if (state.admissions) state.admissions = state.admissions.filter(row => CLOSED.has(row.status) ||
+    !row.suggestion_id || state.suggestions.some(item => item.id === row.suggestion_id));
+  const job = state.admissions?.find(item => item.id === id);
+  const suggestion = state.suggestions.find(item => item.id === id);
+  if (job && ['admission-result', 'admission-delivery', 'admission-refresh', 'confirm', 'resolve', 'direct-enable', 'retry', 'reject', 'dismiss', 'accept'].includes(action))
+    return manage_admission(state, job, { ...input, action: action === 'dismiss' ? 'reject' : action === 'accept' ? 'confirm' : action }, internal, moss_configured);
+  if (job && ['refine', 'unrefine'].includes(action)) throw new Error(t('当前状态不能执行此经验操作。'));
+  if (['add', 'edit', 'enable', 'disable', 'remove', 'revoke-source', 'distill'].includes(action))
+    return enqueue_admission(state, input);
+  if ((action === 'go' || action === 'accept') && suggestion && suggestion.kind !== 'workflow') {
+    if ((action === 'go' && suggestion.stage !== 'intent') || suggestion.status === 'refining')
+      throw new Error(t('找不到要完成的意图。'));
+    return queue_rule(state, suggestion, suggestion.stage === 'intent' ? undefined : input.text);
+  }
+  if (Array.isArray(input.ids) && ['accept', 'reject', 'dismiss', 'refine', 'unrefine'].includes(action)) {
+    for (const item of input.ids) change_managed_experience(state, { ...input, ids: undefined, id: item }, source);
+    return;
+  }
+  if (action === 'propose' && input.intent && state.suggestions.find(item => item.id === input.intent)?.kind !== 'workflow')
+    throw new Error(t('经验意图由 MOSS 整理。'));
+  const result = change_experience(state, input, source);
+  if (action === 'propose') {
+    const added = input.update ? state.suggestions.find(item => item.id === input.update) : state.suggestions.at(-1);
+    if (added?.stage === 'product' && added.kind === 'rule') return queue_rule(state, added);
+  }
+  return result;
+}
+
+function queue_rule(state, suggestion, text) {
+  const operation = suggestion.remove ? 'remove' : suggestion.target ? 'edit' : 'add';
+  const original = suggestion.stage === 'intent' ? suggestion.source?.full_text || suggestion.source?.excerpt : null;
+  return enqueue_admission(state, { action: operation, text: text ?? (original || suggestion.text) }, suggestion);
+}
+
+/** Keep the legacy CLI write path under the same admission gate while preserving its known entry ID. */
+export function queue_legacy_experience(state, text) {
+  const current = state.entries.find(row => row.id === LEGACY);
+  if (!text && !current) return;
+  const job = enqueue_admission(state, { action: !text ? 'remove' : current ? 'edit' : 'add', id: current?.id, text: text || current?.text });
+  job.entry_id = LEGACY;
+  return job;
 }

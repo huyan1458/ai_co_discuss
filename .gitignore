@@ -54,6 +54,7 @@ __pycache__/
 node_modules/
 .wrangler/
 dist/
+!/workflows/human-writing/experts/writer/skills/human-writing/dist/
 .nuxt-ui/
 components.d.ts
 .dev.vars*

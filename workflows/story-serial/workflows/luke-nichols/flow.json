@@ -4,7 +4,7 @@
       "id": "start",
       "type": "start",
       "x": 0,
-      "y": 0
+      "y": -30
     },
     {
       "id": "scene",
@@ -20,50 +20,50 @@
           "label": "验收前·点名核实"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 216,
+      "y": -67
     },
     {
       "id": "plan_dispatch",
       "type": "host",
       "label": "给阶段处境",
-      "x": 0,
-      "y": 0
+      "x": 643,
+      "y": -110
     },
     {
       "id": "luke_nichols_plan",
       "type": "card",
       "card": "luke_nichols",
-      "x": 0,
-      "y": 0
+      "x": 1070,
+      "y": -110
     },
     {
       "id": "ruling_plan",
       "type": "host",
       "label": "裁定·写入处境",
-      "x": 0,
-      "y": 0
+      "x": 1464,
+      "y": -110
     },
     {
       "id": "review_dispatch",
       "type": "host",
       "label": "指定核实段落",
-      "x": 0,
-      "y": 0
+      "x": 643,
+      "y": 14
     },
     {
       "id": "luke_nichols_review",
       "type": "card",
       "card": "luke_nichols",
-      "x": 0,
-      "y": 0
+      "x": 1070,
+      "y": 14
     },
     {
       "id": "ruling_review",
       "type": "host",
       "label": "裁定·不进循环",
-      "x": 0,
-      "y": 0
+      "x": 1464,
+      "y": 14
     }
   ],
   "edges": [

@@ -99,6 +99,7 @@ import UTooltip from "@nuxt/ui/components/Tooltip.vue";
 import { animate, motion, useSpring, useTransform } from "motion-v";
 import FlipDigit from "./FlipDigit.vue";
 import { t } from './i18n.js';
+import { experience_status, experience_with_admission } from "./experience-status.js";
 import ExternalMemberDialog from "./ExternalMemberDialog.vue";
 import { declined, awaiting_member, copy_seat_link as copy_seat } from "./external-members.js";
 import GuestPresence from "./GuestPresence.vue";
@@ -830,7 +831,8 @@ const owner_experience = computed(() => can_manage.value && !is_share.value && !
 const intent_lines = computed(() => {
   const data = owner_experience.value, lines = new Map();
   if (!data) return lines;
-  for (const item of [...(data.history || []), ...(data.suggestions || [])]) {
+  for (const source of [...(data.history || []), ...(data.suggestions || [])]) {
+    const item = experience_with_admission(source, data.admissions || []);
     const room_of = item.source?.room_id ?? item.room_id;
     if ((item.origin || "review") !== "intent" || room_of !== current_room_id.value || item.execution_id == null) continue;
     if (["dismissed", "expired"].includes(item.status)) { lines.delete(item.execution_id); continue; }
@@ -839,14 +841,17 @@ const intent_lines = computed(() => {
   return lines;
 });
 // On MOSS's daily-review report: what it pushed that day and what became of each, from this computer's list (owner only).
-function review_outputs(message) {
+const experience_outputs = computed(() => {
   const data = owner_experience.value;
-  if (!data || !message.request_message_id) return [];
-  return [...(data.suggestions || []), ...(data.history || [])]
-    .filter(item => item.review_id === message.request_message_id && (item.stage || "product") !== "intent");
-}
-const REVIEW_STATUS = { pending: "待确认", refining: "深化中", accepted: "已采纳", edited: "改后采纳", dismissed: "已忽略", expired: "已过期" };
-const review_status = item => t(REVIEW_STATUS[item.status || "pending"] || "待确认");
+  const reports = new Map();
+  if (!data) return reports;
+  for (const item of [...(data.suggestions || []), ...(data.history || [])]) {
+    if (item.review_id == null || item.stage === "intent") continue;
+    if (!reports.has(item.review_id)) reports.set(item.review_id, []);
+    reports.get(item.review_id).push(experience_with_admission(item, data.admissions || []));
+  }
+  return reports;
+});
 const intent_busy = reactive({});
 async function answer_intent(item, action) {
   if (intent_busy[item.id]) return;
@@ -4826,6 +4831,8 @@ function message_card(message) {
     rate_dispatch: Boolean(message.host_dispatch && view.value.access?.can_manage && !is_share.value),
     intervention_note: intervention_note(message),
     mute: mute_state(message), scheduled_duty: scheduled_duty(message),
+    experience_intent: intent_lines.value.get(message.execution_id),
+    experience_outputs: experience_outputs.value.get(message.request_message_id) || NO_ITEMS,
     channel_out: channel_out_label(message)[0], channel_out_title: channel_out_label(message)[1],
   };
   // Set after the dependencies are read: a fresh object each time would re-render every card; its text and edge stand in for it.
@@ -5388,7 +5395,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       <UIcon name="i-lucide-loader" class="animate-spin" aria-hidden="true" />
       <span>{{ t('正在读取更早的消息…') }}</span>
     </div>
-    <div ref="transcript" v-memo="transcript_memo([display_timezone(), fold_area, expanded_rewinds.size, opened_folded, open_notice_groups, quiet_checkins, notice_runs, mounted_rows, render_window, top_topic_visible, view.has_earlier, view.messages_loading, view.messages_failure, sending_previews, failed_sends, visible_media_jobs, message_round_labels, free, session, can_manage, expanded_answers.size, reader.state.message_id, room.title, view.query, view.source_filter, view.authors, view.card_kinds, topic_anchor, end_anchor, request_badges, execution_reports, recommendations, adopting, mute_open, mute_sending, muted_answers.size, proactive_requests.size, scheduler_decisions, host_arrangements, is_running('rewind_and_send'), is_running('skip_turn'), is_running('pause_discussion'), is_running('retry_delivery'), open_working_notes, editing, rewound_runs, retracting_id, armed_cards.size, menu_open_id, stopping_member, late_answers, has_draft, view.sending_message, routing_messages, speaking_turn, free_shape, excerpt_marks, room.intervention_notes])" class="channel-transcript" :aria-label="t('聊天记录')" @click.capture="keep_toggle_place" @click="open_message_ref" @scroll="schedule_track_scroll" @wheel.passive="resume_tracking($event); stop_following($event)" @touchstart.passive="resume_tracking" @touchmove.passive="stop_following" @touchend.passive="end_touch" @touchcancel.passive="end_touch" @pointerdown="stop_following" @keydown="resume_tracking($event); stop_following($event)" @codiscuss-visual-input="on_visual_input">
+    <div ref="transcript" v-memo="transcript_memo([display_timezone(), fold_area, expanded_rewinds.size, opened_folded, open_notice_groups, quiet_checkins, notice_runs, mounted_rows, render_window, top_topic_visible, view.has_earlier, view.messages_loading, view.messages_failure, sending_previews, failed_sends, visible_media_jobs, message_round_labels, free, session, can_manage, expanded_answers.size, reader.state.message_id, room.title, view.query, view.source_filter, view.authors, view.card_kinds, topic_anchor, end_anchor, request_badges, execution_reports, recommendations, adopting, mute_open, mute_sending, muted_answers.size, proactive_requests.size, scheduler_decisions, host_arrangements, is_running('rewind_and_send'), is_running('skip_turn'), is_running('pause_discussion'), is_running('retry_delivery'), open_working_notes, editing, rewound_runs, retracting_id, armed_cards.size, menu_open_id, stopping_member, late_answers, has_draft, view.sending_message, routing_messages, speaking_turn, free_shape, excerpt_marks, room.intervention_notes, owner_experience])" class="channel-transcript" :aria-label="t('聊天记录')" @click.capture="keep_toggle_place" @click="open_message_ref" @scroll="schedule_track_scroll" @wheel.passive="resume_tracking($event); stop_following($event)" @touchstart.passive="resume_tracking" @touchmove.passive="stop_following" @touchend.passive="end_touch" @touchcancel.passive="end_touch" @pointerdown="stop_following" @keydown="resume_tracking($event); stop_following($event)" @codiscuss-visual-input="on_visual_input">
       <div ref="before_window" aria-hidden="true" :style="{ height: render_window.before + 'px', overflowAnchor: 'none' }" />
       <div v-if="top_topic_visible && !is_moss && !is_group_window" class="channel-message-group channel-topic-group"><TopicCard :ref="(card) => topic_card = card" @edit="emit('edit')" /></div>
       <div v-for="{ message, divider } in mounted_rows" :key="transcript_key(message)" v-measure-row v-send-entry="message_send_key(message)" :data-sending-id="message.preview?.id" :data-transcript-row="message.id" class="channel-message-group transcript-row" :class="{ 'transcript-row-windowed': !is_share }">
@@ -5772,10 +5779,16 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                 <UButton variant="link" size="xs" color="neutral" :label="t('这条不对')" @click="open_experience(message.experience.id, true)" />
               </div>
             </div>
-            <div v-for="intent in intent_lines.has(message.execution_id) ? [intent_lines.get(message.execution_id)] : []" :key="intent.id" class="channel-answer-summary channel-intent-line" role="group" :aria-label="t('主持人的意图')">
+            <div v-for="intent in card.experience_intent ? [card.experience_intent] : []" :key="intent.id" class="channel-answer-summary channel-intent-line" role="group" :aria-label="t('主持人的意图')">
               <small>{{ intent.kind === "workflow" ? t("想存成工作流") : t("想记下") }}</small>
               <div class="channel-message-text">
-                <template v-if="intent.stage === 'intent' && intent.status === 'working'">
+                <template v-if="intent.admission">
+                  <span v-if="intent.status === 'checking'" class="channel-intent-text" role="status"><UIcon name="i-lucide-loader" class="animate-spin" />{{ experience_status(intent.status) }}</span>
+                  <button v-else type="button" class="channel-intent-text channel-dispatch-basis-text" @click="open_experience(intent.decided_at ? intent.entry_id : intent.admission.id)">
+                    {{ t("{status} · {text}", { status: experience_status(intent.status), text: intent.text }) }}
+                  </button>
+                </template>
+                <template v-else-if="intent.stage === 'intent' && intent.status === 'working'">
                   <span class="channel-intent-text"><UIcon name="i-lucide-loader" class="animate-spin" />{{ t("后台处理中…") }}</span>
                 </template>
                 <template v-else-if="intent.stage === 'intent' && intent.status === 'failed'">
@@ -5785,7 +5798,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
                 </template>
                 <template v-else-if="intent.stage === 'intent'">
                   <span class="channel-intent-text" :title="intent.text">{{ intent.text }}</span>
-                  <UButton size="xs" variant="soft" :label="intent.complete ? t('采纳') : t('去做')" :disabled="intent_busy[intent.id]" @click="answer_intent(intent, intent.complete ? 'accept' : 'go')" />
+                  <UButton size="xs" variant="soft" :label="intent.kind === 'workflow' && intent.complete ? t('采纳') : t('去做')" :disabled="intent_busy[intent.id]" @click="answer_intent(intent, intent.kind === 'workflow' && intent.complete ? 'accept' : 'go')" />
                   <UButton size="xs" color="neutral" variant="ghost" :label="t('不用')" :disabled="intent_busy[intent.id]" @click="answer_intent(intent, 'dismiss')" />
                 </template>
                 <button v-else-if="intent.decided_at" type="button" class="channel-intent-text channel-dispatch-basis-text" :title="intent.text" @click="intent.entry_id && open_experience(intent.entry_id)">
@@ -5813,14 +5826,14 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               </template>
             </div>
             <div v-if="card.scheduled_duty" class="channel-proactive-mute is-done"><UIcon name="i-lucide-alarm-clock" /><span>{{ t("定时汇报 · {text}", { text: card.scheduled_duty }) }}</span></div>
-            <div v-if="card.scheduled_duty && review_outputs(message).length" class="channel-answer-summary channel-review-outputs">
+            <div v-if="card.scheduled_duty && card.experience_outputs.length" class="channel-answer-summary channel-review-outputs">
               <small>{{ t("本次产出") }}</small>
               <ul class="channel-message-text">
-                <li v-for="item in review_outputs(message)" :key="item.id">
-                  <button type="button" class="channel-review-row" @click="open_experience(item.decided_at ? item.entry_id || item.id : item.id)">
+                <li v-for="item in card.experience_outputs" :key="item.id">
+                  <button type="button" class="channel-review-row" @click="open_experience(item.decided_at ? item.entry_id || item.id : item.admission?.id || item.id)">
                     <UIcon :name="item.kind === 'workflow' ? 'i-lucide-workflow' : 'i-lucide-lightbulb'" class="channel-review-kind" :class="item.kind === 'workflow' ? 'is-workflow' : 'is-rule'" />
                     <span class="channel-intent-text" :title="item.text">{{ item.text }}</span>
-                    <span class="channel-review-status" :class="`is-${item.status || 'pending'}`">{{ review_status(item) }}</span>
+                    <span class="channel-review-status" :class="`is-${item.status || 'pending'}`">{{ experience_status(item.status) }}</span>
                     <UIcon name="i-lucide-chevron-right" class="channel-review-arrow" />
                   </button>
                 </li>

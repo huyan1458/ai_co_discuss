@@ -15,6 +15,7 @@ import { parseArgs } from 'node:util';
 import { account_projects, account_space, create_or_restore_account_project, draft_folder, hide_account_projects, listed_account_projects } from './account_space.mjs';
 import { request_share_job, sharing_available } from './share_service.mjs';
 import { atomic_json } from './files.mjs';
+import { read_wakeup_text } from './wakeup_text.mjs';
 import { MODEL_CACHE_MS, model_catalog_key, model_catalog_reader, unknown_model } from './model_catalog.mjs';
 export { unknown_model } from './model_catalog.mjs';
 import { builtin_room_templates, default_room_template, read_room_templates, room_templates_command } from './room_templates.mjs';
@@ -41,7 +42,7 @@ import { stt_part } from './stt.mjs';
 import { image_check, image_settings, MODEL_ID, room_image, save_image_settings, validate_image_limits } from './image_service.mjs';
 import { open_project } from './adapters/api_files.mjs';
 import { redact_media_text, run_image_tool } from './adapters/api_images.mjs';
-import { active_suggestions, change_experience, experiences, legacy_text, replace_legacy } from './host_experience.mjs';
+import { active_suggestions, admission_view, change_managed_experience, experiences, legacy_text, queue_legacy_experience } from './host_experience.mjs';
 import { access_levels, BUILTIN_EXPERT_PRESETS, BUILTIN_HOST_STRATEGIES, CODEX_IMAGE_PRESET, MAX_EXPERT_PROMPT, PROJECT_ACCESS } from './expert_prompts.mjs';
 import { acquire_lock, api, check_extra_directories, DiscussionStore, overlapping_directories, room_media_fields, service_drafts, validate_config } from './discussion_runner.mjs';
 import { room_video, save_video_settings, validate_video_limits, video_check, video_settings } from './video_service.mjs';
@@ -222,6 +223,8 @@ const help_text = () => `用法：codiscuss launch settings [--file FILE]
       codiscuss launch experience list|add|edit|remove|enable|disable|accept|reject|dismiss|go|refine [--id ID] [--file JSON]
       codiscuss launch experience-propose --message ID --file JSON
       codiscuss launch experience review on|off [--at HH:MM]
+        ${t('所有经验均为全局。添加或编辑时，JSON 文件填 text。')}
+      codiscuss launch experience confirm|resolve|direct-enable|retry|revoke-source|distill --id ID [--file JSON]
       codiscuss launch experience-moss --file JSON
       codiscuss launch prompts [list [--builtin] | get program|host|平台 | set program|host|平台 --file FILE]
       codiscuss launch machine-link --file FILE
@@ -1346,13 +1349,17 @@ const DETAIL_LOG_TAIL_BYTES = 4 * 1024 * 1024;
  * `available: false` when the execution kept no such log (an App or manual member, or an API member).
  */
 export async function execution_details_command(home, raw, { trust = false } = {}) {
-  const { input, config } = await member_room_context(home, raw, { trust });
+  const wakeup_text = raw?.wakeup_text === true;
+  const { input, config, path } = await member_room_context(home, wakeup_text ? { ...raw, _moss_owner: false } : raw,
+    { trust: trust && !wakeup_text });
   // A private chat turn (`chat_id`) keeps its log the same way as an execution.
   const chat = input.chat_id !== undefined;
   const execution_id = Number(chat ? input.chat_id : input.execution_id);
   if (!Number.isSafeInteger(execution_id) || execution_id <= 0) throw new Error(chat ? '私聊编号无效' : '执行编号无效');
-  const suffix = `-${chat ? 'chat' : 'free'}-${execution_id}.log`;
-  const directory = config.directory;
+  const turn = `${chat ? 'chat' : 'free'}-${execution_id}`;
+  const directory = resolve(config.data_directory || join(dirname(path), `discussion-${input.room_id}`));
+  if (wakeup_text) return { wakeup_text: read_wakeup_text(directory, turn) };
+  const suffix = `-${turn}.log`;
   const log = () => {
     const name = existsSync(directory) ? readdirSync(directory).find(file => file.endsWith(suffix)) : undefined;
     const info = name && statSync(join(directory, name), { throwIfNoEntry: false });
@@ -1363,7 +1370,7 @@ export async function execution_details_command(home, raw, { trust = false } = {
   }
   const { name, revision } = log();
   if (input.wait === true && revision === input.revision) return { revision, unchanged: true };
-  const parsed = name ? execution_details(name.slice(0, -suffix.length), read_log_tail(join(config.directory, name))) : null;
+  const parsed = name ? execution_details(name.slice(0, -suffix.length), read_log_tail(join(directory, name))) : null;
   return { room_id: input.room_id, [chat ? 'chat_id' : 'execution_id']: execution_id, available: Boolean(parsed), revision, ...parsed };
 }
 
@@ -1505,7 +1512,8 @@ function experience_view(home, state) {
         usage = db.prepare('SELECT experience_id, count(*) AS uses,max(m.created_at) AS last_used_at,count(w.redirect_message_id) AS redirects FROM message_host_experience e JOIN messages m ON m.id=e.message_id LEFT JOIN dispatch_withdrawals w ON m.id=w.message_id GROUP BY experience_id').all();
     } finally { db.close(); }
   }
-  return { revision: state.revision || 0, entries: state.entries.map(item => ({ ...item, ...usage.find(row => row.experience_id === item.id) })), suggestions: active_suggestions(state), reviews: state.reviews || [], history: state.history || [], seen_reviews: state.seen_reviews || [], review: experience_review_status(home) };
+  const review = experience_review_status(home);
+  return { revision: state.revision || 0, ...admission_view(state, review.configured), entries: state.entries.map(item => ({ ...item, scope: 'global', ...usage.find(row => row.experience_id === item.id) })), suggestions: active_suggestions(state).map(item => ({ ...item, scope: 'global' })), reviews: state.reviews || [], history: state.history || [], seen_reviews: state.seen_reviews || [], review };
 }
 
 function has_expired_experience(state) { return active_suggestions(state).length !== state.suggestions.length; }
@@ -1524,6 +1532,7 @@ function account_experiences(home, input) {
  */
 export async function start_intent(home, id) {
   const intent = account_experiences(home, { action: 'list' }).suggestions.find(item => item.id === id);
+  if (intent?.kind !== 'workflow') return account_experiences(home, { action: 'go', id });
   if (!intent || intent.stage !== 'intent' || intent.complete || !(['pending', 'failed'].includes(intent.status) || intent.unconfirmed)) throw new Error(t('找不到要完成的意图。'));
   const path = read_registry(home).find(item => registered_identity(item)?.room === intent.source.room_id);
   if (!path) throw new Error(t('本机没有登记这个房间。'));
@@ -1562,6 +1571,7 @@ export async function refine_send(home, input) {
 }
 
 const verified_source = Symbol();
+const internal_admission = Symbol();
 
 /** Read schedule state from the same duty list MOSS manages. */
 function experience_review_status(home) {
@@ -1615,6 +1625,7 @@ export async function moss_experience(home, access_file, input) {
   if (!current || current.config.room !== access.room || current.config.site !== access.site ||
       !Object.values(current.config.members).some(member => member.token === access.token))
     throw new Error(t('只有主理人能跨房间提交经验建议。'));
+  if (['admission-read', 'admission-result'].includes(input.action)) return moss_admission(home, current, access, input);
   if (input.action === 'data') {
     const data = account_experiences(home, { action: 'list' });
     const records = await experience_dispatches(home, current.config.site, access.token, input);
@@ -1659,6 +1670,60 @@ export async function moss_experience(home, access_file, input) {
     { extra, review_id: await current_review(current.config, access) });
 }
 
+function write_admission(home, input) {
+  return save_launch_settings(home, { experience: input, [internal_admission]: true }).host_experience;
+}
+
+async function moss_admission(home, current, access, input) {
+  const job = admission_view(experiences(launch_settings(home))).admissions.find(row => row.id === input.id);
+  if (!job || job.status !== 'checking' || job.attempt !== input.attempt)
+    throw new Error(t('这次经验检查已失效，请重新读取。'));
+  const member = current.room.host || current.config.host;
+  const requests = (current.room.free?.requests || []).filter(row =>
+    row.execution_id === access.execution_id && row.status === 'delivering');
+  const live = current.room.free?.members?.find(row => row.name === member)?.execution;
+  if (!Number.isSafeInteger(access.execution_id) || current.config.members?.[member]?.token !== access.token ||
+      live?.id !== access.execution_id || !['dispatched', 'started'].includes(live?.status) || !requests.length)
+    throw new Error(t('只能由主理人主窗口的本次检查回交。'));
+  const messages = await Promise.all(requests.map(row => api(current.config, '/messages/' + row.message_id)));
+  if (!messages.some(row => row.submission_id === 'experience-admission-' + job.attempt))
+    throw new Error(t('只能由主理人主窗口的本次检查回交。'));
+  if (input.action === 'admission-read') {
+    const state = experiences(launch_settings(home));
+    const view = admission_view(state);
+    const fresh = view.admissions.find(row => row.id === job.id);
+    if (fresh?.attempt !== job.attempt || fresh?.status !== 'checking') return { superseded: true };
+    if (job.entries_revision !== view.entries_revision) {
+      write_admission(home, { ...input, action: 'admission-refresh' });
+      return { superseded: true };
+    }
+    return { job: fresh, entries: state.entries, organized: view.organized, entries_revision: view.entries_revision };
+  }
+  const updated = write_admission(home, input);
+  return { job: admission_view(updated).admissions.find(row => row.id === job.id) };
+}
+
+/** Use the same primary-window request as the management panel; deterministic submission IDs make recovery safe. */
+export async function deliver_experience_admission(home, deliver = steward_command) {
+  const settings = launch_settings(home);
+  const view = admission_view(experiences(settings));
+  if (view.admissions.some(row => row.status === 'checking' && row.submitted_at)) return;
+  const job = view.admissions.find(row => row.status === 'checking' && !row.submitted_at);
+  if (!job) return;
+  const base = { action: 'admission-delivery', id: job.id, attempt: job.attempt };
+  write_admission(home, { ...base, begin: true });
+  try {
+    await deliver(home, 'steward-request', { skill: 'dispatch-analysis', lang: settings.channel_locale,
+      submission_id: 'experience-admission-' + job.attempt,
+      context: { mode: 'admission', id: job.id, attempt: job.attempt } }, { queue: true });
+    write_admission(home, base);
+  } catch (error) {
+    // A missing reply may still have queued the request. Only definite refusal settles it as failed.
+    if ([409, 429].includes(error.status) || ['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET'].includes(error.cause?.code || error.code)) return;
+    write_admission(home, { ...base, failure: error.code === 'steward_not_configured' ? 'not_configured' : 'delivery' });
+  }
+}
+
 /** The daily-review trigger this MOSS execution is answering, so its suggestions join that report and no other. */
 async function current_review(config, access) {
   if (!Number.isSafeInteger(access.execution_id)) return null;
@@ -1690,7 +1755,8 @@ function verified_message_source(message, config, number, kind, input = {}) {
 }
 
 function save_experience_review(home, config, message, number, input, kind, { execution_id = null, extra = [], review_id = null } = {}) {
-  const source = { ...verified_message_source(message, config, number, kind, input), ...(execution_id ? { execution_id } : {}), ...(review_id ? { review_id } : {}) };
+  const source = { ...verified_message_source(message, config, number, kind, input),
+    ...(input.stage === 'intent' && input.kind !== 'workflow' ? { full_text: String(message.text || '').slice(0, 4000) } : {}), ...(execution_id ? { execution_id } : {}), ...(review_id ? { review_id } : {}) };
   // Only fields the program verified travel with the suggestion: further sources are replaced by the checked list.
   const { extra_sources: _unchecked, ...fields } = input;
   const experience = { ...fields, action: input.action === 'record' ? 'record' : 'propose', ...(extra.length ? { extra_sources: extra } : {}) };
@@ -1732,8 +1798,9 @@ export function save_launch_settings(home, input, steward_patch = null, update_s
     if (Object.hasOwn(prompts || {}, 'host') || input.experience) {
       settings.host_experience = experiences(previous);
       const expired = has_expired_experience(settings.host_experience);
-      if (Object.hasOwn(prompts || {}, 'host')) replace_legacy(settings.host_experience, prompts.host);
-      if (input.experience) change_experience(settings.host_experience, input.experience, input[verified_source]);
+      if (Object.hasOwn(prompts || {}, 'host')) queue_legacy_experience(settings.host_experience, prompts.host);
+      if (input.experience) change_managed_experience(settings.host_experience, input.experience, input[verified_source],
+        input[internal_admission] === true, Boolean(settings.steward?.adapter));
       if (expired || input.experience?.action !== 'list') settings.host_experience.revision = (settings.host_experience.revision || 0) + 1;
     }
     if (prompts) settings.system_prompts = merge_system_prompts(previous.system_prompts, prompts);
@@ -6081,6 +6148,7 @@ export async function poll_steward_proactive(home) {
   const settings = launch_settings(home).steward;
   const proactive = current();
   const registration = proactive.duties.some(item => item.schedule || proactive.enabled) ? await registered_steward(home, settings?.room_id) : null;
+  await deliver_experience_admission(home);
   await steward_proactive_tick(home, registration?.config, proactive, { current });
 }
 
@@ -6356,7 +6424,7 @@ export async function steward_command(home, action, input = {}, options = {}) {
     if (current) rmSync(join(home, 'steward-launch.json'), { force: true });
     if (current && existsSync(steward_renew_path(current.path))) {
       const { config, busy } = await renew_steward(home, current);
-      if (action === 'steward-request') return await post_steward_request(config, input);
+      if (action === 'steward-request') return await post_steward_request(config, input, options.queue === true);
       return { ...steward_status(home, settings, config.room), busy };
     }
     if (current && !switched && action === 'steward') return steward_status(home, settings, current.config.room);
@@ -6365,7 +6433,7 @@ export async function steward_command(home, action, input = {}, options = {}) {
     current ||= await create_steward(home, view, prepared, { ...options, lang: input.lang });
     const { config, busy } = await configure_steward(current, view, prepared);
     if (action === 'steward') return { ...steward_status(home, settings, current.config.room), ...(busy ? { busy: true } : {}) };
-    return await post_steward_request(config, input);
+    return await post_steward_request(config, input, options.queue === true);
   } finally { release?.(); }
 }
 

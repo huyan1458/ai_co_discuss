@@ -5099,29 +5099,26 @@ def has_host_dispatch_targets(actor, payload):
 def dispatch_experience(connection, room_id, identifier):
     """Resolve an enabled rule from the account which controls this registered room."""
     home = connection.service_home
-    error = ValueError(Text("经验编号不存在、已停用或不适用于本房间。"))
+    error = ValueError(Text("经验编号不存在或已停用。"))
     if not home or not isinstance(identifier, str):
         raise error
     try:
         settings = json.loads((home / "launch-settings.json").read_text(encoding="utf-8-sig"))
         paths = json.loads((home / "rooms.json").read_text(encoding="utf-8-sig"))["configs"]
-        directories = set()
         for path in paths:
             try:
                 config = json.loads(Path(path).read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 continue
-            if config.get("room") == room_id:
-                if api_actor(connection, room_id, config.get("token", "")) == "owner":
-                    directories.add(Path(os.path.abspath(config["cwd"])) if config.get("cwd") else None)
-        if not directories:
+            if config.get("room") == room_id and api_actor(connection, room_id, config.get("token", "")) == "owner":
+                break
+        else:
             raise error
         entries = settings.get("host_experience", {}).get("entries", [])
         if "host_experience" not in settings and settings.get("system_prompts", {}).get("host"):
             entries = [{"id": "host", "text": settings["system_prompts"]["host"], "scope": "global", "enabled": True}]
         for item in entries:
-            if item["id"] == identifier and item["enabled"] and (item["scope"] == "global" or
-                    all(directory and directory.is_relative_to(Path(os.path.abspath(item["scope"]))) for directory in directories)):
+            if item["id"] == identifier and item["enabled"]:
                 return item["text"]
     except (OSError, KeyError, json.JSONDecodeError):
         pass
@@ -8013,6 +8010,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             if command in ("start", "room-config", "room-models", "quota-refresh", "room-skills", "room-files", "open-file", "share-job", "room-page", "room-media", "execution-details", "room-member", "room-member-access", "room-member-adapter", "room-member-model", "room-profiles", "room-restore", "room-fork", "room-workflow", "room-settings", "workflows") + SITE_COMMANDS:
                 payload.pop("access_file", None)
                 payload.update(site=site, entry="web")
+            if command == "execution-details" and payload.get("wakeup_text") is True:
+                self.authorize_wakeup_text(payload)
             if command in ("quota-refresh", "room-skills", "room-files", "open-file", "share-job", "room-page", "room-media", "execution-details", "room-workflow", "room-settings", "room-member", "room-member-access", "room-member-model", "room-member-adapter") + SITE_COMMANDS and payload.get("room_id") and not payload.get("token") and not self.bridge_origin:
                 with closing(connect_db(self.server.database)) as connection:
                     if (command in ("room-member-access", "room-member-model", "room-member-adapter", "room-settings")
@@ -8053,6 +8052,30 @@ class DiscussionHandler(BaseHTTPRequestHandler):
             return self.open_local_room_attachment(payload)
         # A connected website's page is another device's entry: it gets the same limits as the relay.
         return self.run_local_command(command, payload, remote=bool(self.bridge_origin) and command != "machine-link")
+
+    def authorize_wakeup_text(self, payload):
+        """Never lift an explicit member or cross-room identity to owner when reading wakeup text."""
+        if self.read_only_request() or any(self.headers.get(header) is not None for header in
+                                           (ACTING_MEMBER_HEADER, PROPOSAL_ACTING_MEMBER_HEADER)):
+            raise PermissionError(Text('需要本房间的控制凭据'))
+        room_id = payload.get("room_id")
+        token = payload.get("token")
+        header = self.headers.get("X-Discussion-Token", "")
+        if not isinstance(room_id, str) or not room_id or (token is not None and not isinstance(token, str)):
+            raise PermissionError(Text('需要本房间的控制凭据'))
+        if token and header and token != header:
+            raise PermissionError(Text('需要本房间的控制凭据'))
+        token = token or header
+        if self.bridge_origin:
+            if not token:
+                raise PermissionError(Text('需要本房间的控制凭据'))
+        else:
+            with closing(connect_db(self.server.database)) as connection:
+                if not token:
+                    self.admin_as_owner(connection, room_id)
+                    token = self.headers.get("X-Discussion-Token", "")
+                require_owner(connection, room_id, token)
+        payload["token"] = token
 
     def handle_local_media_command(self, command, site):
         """Pin owner-scoped media and patch commands to the authenticated origin."""

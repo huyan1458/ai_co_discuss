@@ -16,6 +16,7 @@ import { adapter_profile, API_PROVIDERS, host_model_rules, managed_project_acces
 import { account_quota, adapter_of, BRANCHABLE_ADAPTERS, lockdown_support, branch_session, capabilities_of, chosen_settings, cleanup_room, deliver_task, delivery_model_identity, project_skill_directories, delivery_receipt, preflight_stoppable, readonly_artifact_directories, reads_quota, recover_turn, session_exists, observe_session, software_defaults_stamp, stored_delivery, takes_images } from './adapters/index.mjs';
 import { acquire_lock, api as raw_api, overlapping_directories, read_rule, room_draft_key } from './discussion_runner.mjs';
 import { SegmentLog } from './execution_progress.mjs';
+import { record_wakeup_text } from './wakeup_text.mjs';
 import { cwd_key } from './file_diff.mjs';
 import { capture_workspace, commit_workspace_checkpoint, diff_workspace, discard_workspace } from './workspace_worker.mjs';
 import { cleanup_room_checkpoints, inspect_checkpoint_root, observe_checkpoint_write, restore_rewound_checkpoints } from './file_checkpoint.mjs';
@@ -493,7 +494,7 @@ export async function request_attachments(config, execution, member_directory = 
       options.signal?.throwIfAborted();
       const number = Number.isInteger(file.number) ? file.number : index + 1;
       const entry = { message_id, number, placeholder: attachment_placeholder(file, number), file_name: file.file_name,
-        content_type: file.content_type, size: file.size, id: file.id, path: '' };
+        content_type: file.content_type, size: file.size, id: file.id, actor: file.actor, path: '' };
       // The owner freed this file's bytes; say so instead of failing a download.
       if (file.cleared_at) { entry.error = '附件已被房主清理，原文件不可用'; result.push(entry); continue; }
       try {
@@ -787,9 +788,10 @@ export function free_task_files(config, member, execution, binding, { session = 
       { from: previous_access, to: profile.project_access });
   const prompt = [task_text.prompt, access_note, recent, from_guest ? GUEST_SOURCE_NOTE : '', task_room_note, window_note,
     config.steward_private ? steward_note : '', memory_note, continuation_note].filter(Boolean).join('\n\n');
-  // Software that declares it takes images gets them with the prompt, like a screenshot pasted into its own window.
+  // Keep member handoffs out of the user-input history. Members can open the file or read the attachment by ID.
   const images = takes_images(profile) && !inbox
-    ? attachments.filter(item => item.path && item.storage !== 'object' && IMAGE_TYPES.has(item.content_type)).map(item => ({ path: item.path, content_type: item.content_type, size: item.size }))
+    ? attachments.filter(item => (!item.actor || item.actor === '用户') && item.path && item.storage !== 'object' && IMAGE_TYPES.has(item.content_type))
+      .map(item => ({ path: item.path, content_type: item.content_type, size: item.size }))
     : [];
   const skills = discussion_request || direct_question
     ? ['discuss-participant/SKILL.md', 'discuss-session/SKILL.md',
@@ -935,10 +937,10 @@ export function member_platform(name) {
 }
 
 /** The owner's prompts for every member and for each platform, kept in launch-settings.json (never on the website). */
-export function prompt_layers(home, cwd) {
+export function prompt_layers(home) {
   try {
     const settings = JSON.parse(readFileSync(join(home, 'launch-settings.json'), 'utf8'));
-    return { ...settings.system_prompts, host: applicable_text(experiences(settings), cwd) };
+    return { ...settings.system_prompts, host: applicable_text(experiences(settings)) };
   } catch { return {}; }
 }
 
@@ -1083,9 +1085,9 @@ export function chat_task_files(config, member, chat, binding, { protection = ''
   const relaunched = !group && Boolean(adapter?.capabilities.system_prompt) && profile.project_access !== 'own';
   const shares_host_history = prompt_record?.host_rule && prompt_record.session_id === binding.session_id;
   const delivery = builtin || shares_host_history ? expert_prompt_delivery(prompt, profile, adapter, binding, false, prompt_record, {
-    layers: prompt_layers(config.api_home, config.cwd), platform, role, builtin,
+    layers: prompt_layers(config.api_home), platform, role, builtin,
   }) : { prompt, ...(relaunched ? {
-    system_text: system_text(profile, prompt_layers(config.api_home, config.cwd), platform, PLATFORM_LABELS[platform], role) || undefined,
+    system_text: system_text(profile, prompt_layers(config.api_home), platform, PLATFORM_LABELS[platform], role) || undefined,
   } : {}) };
   return { id, participant: member.name, directory: config.directory, member_directory, draft_directory, extra_directories, attachment_directories,
     ...(knowledge_directory && !readonly_knowledge ? { knowledge_directory } : {}),
@@ -2193,7 +2195,7 @@ export class FreeRoomRunner {
         session, suggestions: scheduler_suggestions, reviews: review_handoffs, stopped, workflow, room_members: this.room?.members,
         goal: this.room?.goal_state?.goal || null, attachments, room: this.room, model_change, request_texts, linked_rooms,
         host_strategy, host_strategy_record: this.prompt_record(member.name, 'host-strategy'), roster_runtime,
-        prompt_record, prompt_layers: prompt_layers(this.config.api_home, this.config.cwd), protection, attachment_cache_lease, steward_continuation,
+        prompt_record, prompt_layers: prompt_layers(this.config.api_home), protection, attachment_cache_lease, steward_continuation,
         host_rule_text: prior_strategy ? prior_strategy.host_rule_text || '' : resume ? '' : undefined,
         editable_text: prior_strategy?.editable_text, retained_prompt_hash,
         model_observation: this.session_observations.get(member.name), recent,
@@ -2223,6 +2225,7 @@ export class FreeRoomRunner {
       const workflow_binding = workflow_execution_binding(workflow, member, Boolean(task.workflow));
       this.record_diagnostics(execution.id, { workflow: workflow_binding });
       if (warning) this.note(execution.id, warning);
+      record_wakeup_text(task.directory, task.id, delivery_prompt);
       const result = await this.timed_delivery_step(execution.id, 'adapter_delivery', () => this.deliver(review_request ? structuredClone(task.profile) : task.profile, binding, { ...task, child_environment: () => model_environment(this.config, member), prompt: delivery_prompt, ...(resume ? { images: [] } : {}), room_title: this.room_title,
         ...(review_request || network_binding ? { before_model_start: async () => {
           if (review_request) await this.timed_delivery_step(execution.id, 'review_before_model', () => this.check_review_delivery(member, review_request));
@@ -3937,6 +3940,7 @@ export class FreeRoomRunner {
     const history = chats
       .filter(item => item.id !== chat.id && item.status === 'answered' && item.kind !== 'compact').map(item => ({ text: item.text, reply: item.reply }));
     turn.delivery_started = true;
+    record_wakeup_text(task.directory, task.id, task.prompt);
     const result = await this.deliver(task.profile, binding, { ...task, child_environment: () => model_environment(this.config, null), room_title: this.room_title, chat: true, chat_history: history,
       api_context: { site: this.config.site, room: this.config.room, token: this.config.members[member.name].token,
         home: this.config.api_home, mode: 'free', role: task.role,

@@ -4,14 +4,14 @@
       "id": "start",
       "type": "start",
       "x": 0,
-      "y": 0
+      "y": -30
     },
     {
       "id": "sort",
       "type": "host",
       "label": "分拣·查排线表",
-      "x": 0,
-      "y": 0
+      "x": 216,
+      "y": -48
     },
     {
       "id": "sort_gate",
@@ -27,15 +27,15 @@
           "label": "动设定或牵多集"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 576,
+      "y": -67
     },
     {
       "id": "user_confirm",
       "type": "user",
       "label": "确认影响清单选项",
-      "x": 0,
-      "y": 0
+      "x": 936,
+      "y": -140
     },
     {
       "id": "dispatch_mode",
@@ -51,22 +51,22 @@
           "label": "少文件或有依赖"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 1341,
+      "y": -67
     },
     {
       "id": "writer_1",
       "type": "card",
       "card": "writer",
-      "x": 0,
-      "y": 0
+      "x": 1757,
+      "y": -110
     },
     {
       "id": "writer_2",
       "type": "card",
       "card": "writer",
-      "x": 0,
-      "y": 0
+      "x": 1757,
+      "y": 14
     },
     {
       "id": "review_route",
@@ -86,29 +86,29 @@
           "label": "仅设定或多集"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 2117,
+      "y": -82
     },
     {
       "id": "critic_people",
       "type": "card",
       "card": "critic_people",
-      "x": 0,
-      "y": 0
+      "x": 2511,
+      "y": -110
     },
     {
       "id": "critic",
       "type": "card",
       "card": "critic",
-      "x": 0,
-      "y": 0
+      "x": 2511,
+      "y": 14
     },
     {
       "id": "accept",
       "type": "host",
       "label": "验收·校排线清台",
-      "x": 0,
-      "y": 0
+      "x": 2883,
+      "y": -48
     },
     {
       "id": "accept_gate",
@@ -128,22 +128,22 @@
           "label": "通过·无账变动"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 3243,
+      "y": -82
     },
     {
       "id": "recorder",
       "type": "card",
       "card": "recorder",
-      "x": 0,
-      "y": 0
+      "x": 3648,
+      "y": -110
     },
     {
       "id": "finish",
       "type": "host",
       "label": "直接收尾",
-      "x": 0,
-      "y": 0
+      "x": 3648,
+      "y": 14
     }
   ],
   "edges": [

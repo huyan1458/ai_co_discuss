@@ -21,9 +21,11 @@ import { PHASE_LABELS } from "./timeline-model.js";
 import BackgroundTaskList from "./BackgroundTaskList.vue";
 import ContextMeter from "./ContextMeter.vue";
 import AccountQuotas from "./AccountQuotas.vue";
+import WakeupText from "./WakeupText.vue";
 import { background_events } from "./background-tasks.js";
 
 const { view, bridge, act } = inject("discussion");
+const can_read_wakeup_text = computed(() => Boolean(view.value.access?.can_manage && !view.value.guest && !view.value.share));
 const LIVE_RECONNECT_MS = 1000;
 // Turns whose steps are read at once, and how long (s) a failed read waits before it is tried again.
 const READ_CONCURRENCY = 4;
@@ -130,7 +132,8 @@ let serial = 0;
 const screen = ref(null);
 const screen_width = ref(null);
 const content = ref(null);
-const entering = ref(true);
+const positioning = ref("bottom");
+let position_frame = 0;
 // Set when output arrives while the owner reads further up, so a button can bring the screen back to it.
 const unread = ref(false);
 let touching = false;
@@ -341,7 +344,7 @@ function on_visibility() {
 document.addEventListener("visibilitychange", on_visibility);
 // A string key: the room object is replaced on every refresh, and only another room or member starts the page over.
 watch(member_key, (key) => {
-  if (session_key && screen.value) scroll_positions.set(session_key, { top: screen.value.scrollTop, stick, unread: unread.value });
+  if (session_key && screen.value) scroll_positions.set(session_key, remember_position());
   save_session();
   session_key = key;
   const saved = private_session(key);
@@ -352,21 +355,13 @@ watch(member_key, (key) => {
   const position = scroll_positions.get(key);
   last_height = last_top = 0;
   last_layout = "";
-  if (!position || position.stick) to_bottom();
-  else {
-    stick = false;
-    nextTick(() => {
-      const element = screen.value;
-      if (session_key !== key || !element) return;
-      last_height = element.scrollHeight;
-      last_layout = screen_layout(element);
-      element.scrollTop = position.top;
-      last_top = element.scrollTop;
-      unread.value = position.unread;
-      update_away();
-      remember_anchor();
-    });
-  }
+  scrolled_at = -Infinity;
+  touching = anchor_pending = scroll_event_pending = false;
+  touch_y = placed_top = null;
+  stick = !position || position.stick;
+  positioning.value = stick ? "bottom" : "reading";
+  cancelAnimationFrame(position_frame);
+  nextTick(() => { if (session_key === key && screen.value) restore_position(position); });
   refresh();
 }, { immediate: true });
 watch(room, (next, previous) => {
@@ -661,10 +656,42 @@ function place_scroll(element, target) {
   const previous_top = element.scrollTop;
   element.scrollTop = target;
   last_top = element.scrollTop;
-  if (last_top !== previous_top) placed_top = last_top;
+  // A member switch can clamp the old offset before this write. Its queued scroll event is still programmatic.
+  if (positioning.value || last_top !== previous_top) placed_top = last_top;
 }
 function follow_bottom(element) {
   if (stick) place_scroll(element, element.scrollHeight);
+}
+/** Keep a line reference across members, even if unmeasured turns before it change the scroll range. */
+function remember_position() {
+  const element = screen.value;
+  if (!stick && anchor?.scroll_top !== element.scrollTop) remember_anchor();
+  const turn = anchor?.line.closest(".term-turn");
+  return {
+    top: element.scrollTop, stick, unread: unread.value,
+    line: turn && anchor.scroll_top === element.scrollTop
+      ? { key: turn.dataset.key, index: Array.prototype.indexOf.call(turn.children, anchor.line), offset: anchor.top }
+      : null,
+  };
+}
+/** Measure the new DOM and set its reading position before the browser paints the selected member. */
+function restore_position(position) {
+  const element = screen.value;
+  if (stick) follow_bottom(element);
+  else if (position) {
+    const saved = position.line;
+    const line = saved && content.value.querySelector(`.term-turn[data-key="${CSS.escape(saved.key)}"]`)?.children[saved.index];
+    const top = line
+      ? element.scrollTop + line.getBoundingClientRect().top - element.getBoundingClientRect().top - saved.offset
+      : position.top;
+    place_scroll(element, top);
+    unread.value = position.unread;
+  }
+  on_resize();
+  // Keep those turns laid out through the first paint, then let offscreen turns skip layout again.
+  position_frame = requestAnimationFrame(() => {
+    position_frame = requestAnimationFrame(() => { positioning.value = ""; });
+  });
 }
 /** Jump to the newest output and follow it again. */
 function to_bottom() {
@@ -701,10 +728,8 @@ onMounted(() => {
   observer = new ResizeObserver(on_resize);
   observer.observe(screen.value);
   observer.observe(content.value);
-  // Lay out the cached tail before the first bottom placement, then let offscreen turns skip layout again.
-  requestAnimationFrame(() => requestAnimationFrame(() => { entering.value = false; }));
 });
-onBeforeUnmount(() => { observer?.disconnect(); cancelAnimationFrame(anchor_frame); clearTimeout(target_timer); clearTimeout(still_timer); });
+onBeforeUnmount(() => { observer?.disconnect(); cancelAnimationFrame(anchor_frame); cancelAnimationFrame(position_frame); clearTimeout(target_timer); clearTimeout(still_timer); });
 
 /*
  * The member's background work for its latest room task, as in Claude Code: one line under the input box says how much
@@ -883,18 +908,19 @@ function recall(event, step) {
     <div class="term-stage">
     <div ref="screen" class="term-screen" :class="{ 'has-aside': aside }" @scroll.passive="on_scroll" @wheel.passive="on_wheel"
       @touchstart.passive="on_touch_start" @touchmove.passive="on_touch_move" @touchend="on_touch_end" @touchcancel="on_touch_end">
-      <div ref="content" class="term-content" :class="{ 'is-entering': entering }">
+      <div ref="content" class="term-content" :class="{ 'is-entering': positioning === 'bottom', 'is-restoring': positioning === 'reading' }">
       <div v-if="member" class="term-welcome">
         <div><span class="term-accent">✻</span> {{ t('和') }} <b>{{ bridge.display_name(name) }}</b> {{ t('私聊') }}</div>
         <div class="term-dim">{{ external ? t('它在对方电脑上运行，这里只显示它在房间里收到的任务和回答') : group_window ? t('私聊只在这里，不会发到群；MOSS 正在群里回复时，私聊会等它回复完再处理') : t('用它在房间里的同一个会话回答，记录只有你看得到') }}</div>
       </div>
       <p v-else class="term-dim">{{ t('房间里还没有 AI 成员') }}</p>
       <section v-for="item in shown_items" :key="item.key" class="term-turn" :class="{ 'is-target': target === item.key }" :data-key="item.key"
-        v-memo="[display_timezone(), item.at, item.prompt, item.reply, JSON.stringify(item.tail), running(item), item.chat && chat_note(item.chat), JSON.stringify(item.chat?.attachments), details.get(item.key), errors.get(item.key), open_output, terminal, target === item.key, approvals_by_chat.get(item.chat?.id), approvals_by_chat.get(item.chat?.id)?.some(card => ['pending', 'queued'].includes(card.status)) ? now : null, deciding.size]">
+        v-memo="[display_timezone(), item.at, item.prompt, item.reply, JSON.stringify(item.tail), running(item), item.chat && chat_note(item.chat), JSON.stringify(item.chat?.attachments), details.get(item.key), errors.get(item.key), open_output, terminal, target === item.key, approvals_by_chat.get(item.chat?.id), approvals_by_chat.get(item.chat?.id)?.some(card => ['pending', 'queued'].includes(card.status)) ? now : null, deciding.size, can_read_wakeup_text]">
         <div v-for="meta in [turn_meta(item)]" :key="'meta'" class="term-meta">
           <time :title="meta.sent_title">{{ meta.sent }}</time><span>{{ meta.source }}</span>
           <span v-if="meta.replied" class="term-meta-end">{{ t('回复于') }} <time :title="meta.replied_title">{{ meta.replied }}</time></span>
         </div>
+        <WakeupText v-if="can_read_wakeup_text" :room_id="room.id" :execution_id="item.execution?.id" :chat_id="item.chat?.id" @opening="stick = false" />
         <div v-if="item.prompt" class="term-prompt">
           <span v-for="prompt in [displayed_prompt(item)]" :key="item.key" class="term-body">
             <template v-for="(part, index) in prompt.parts" :key="index"><button v-if="part.id" type="button" class="message-ref" :data-message-ref="part.id">{{ part.text }}</button><template v-else>{{ part.text }}</template></template>
@@ -1067,7 +1093,7 @@ function recall(event, step) {
 @supports not (font: -apple-system-body) {
   /* An unmeasured turn must not shrink the scroll range when scrolling brings it into layout. */
   .term-turn { content-visibility: auto; contain-intrinsic-block-size: auto 0px; }
-  .is-entering .term-turn:nth-last-child(-n+2) { content-visibility: visible; }
+  .is-entering .term-turn:nth-last-child(-n+2), .is-restoring .term-turn { content-visibility: visible; }
 }
 .term-prompt { display: grid; grid-template-columns: 1ch minmax(0, 1fr); column-gap: 1ch; padding: 3px 10px; border-radius: 4px;
   background: var(--term-band); color: var(--term-text); }

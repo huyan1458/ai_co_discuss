@@ -181,7 +181,7 @@ test('shipped workflows install only when asked, replacing a different copy afte
   const home = mkdtempSync(join(tmpdir(), 'codiscuss-workflows-'));
   try {
     // What ships passes the same check as any import, so the library can read it.
-    const shipped_ids = ['decision-council', 'story-serial', 'task-dispatch', 'tri-model-dev', 'trpg-classic'];
+    const shipped_ids = ['decision-council', 'human-writing', 'story-serial', 'task-dispatch', 'tri-model-dev', 'trpg-classic'];
     for (const id of shipped_ids) {
       const shipped = fileURLToPath(new URL(`../workflows/${id}`, import.meta.url));
       assert.equal(preview_workflow({ folder: shipped }, validate_preset, () => true).id, id);
@@ -190,12 +190,12 @@ test('shipped workflows install only when asked, replacing a different copy afte
     assert.equal(get_workflow(home, 'story-serial').commands[0].id, 'state-check');
     assert(install_workflows(home).every(item => item.status === 'unchanged'));
     // An edited copy is replaced by the shipped one, and the edit survives in the backup.
-    const edited = join(home, 'workflows', 'story-serial', 'agents', 'critic.md');
+    const edited = join(home, 'workflows', 'story-serial', 'experts', 'critic.md');
     writeFileSync(edited, 'my own critic');
     const [result] = install_workflows(home, ['story-serial']);
     assert.equal(result.status, 'updated');
     assert.notEqual(readFileSync(edited, 'utf8'), 'my own critic');
-    assert.equal(readFileSync(join(result.backup, 'agents', 'critic.md'), 'utf8'), 'my own critic');
+    assert.equal(readFileSync(join(result.backup, 'experts', 'critic.md'), 'utf8'), 'my own critic');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -239,7 +239,7 @@ test('setup configures native CLI, preserves existing profile and uses configure
     assert(!existsSync(join(directory, '.agents/skills/forum-browsing')));
     const asked = execute(['setup', ...options, '--workflows']);
     assert.deepEqual(JSON.parse(asked.stdout).workflows.map(item => [item.name, item.status]),
-      ['decision-council', 'story-serial', 'task-dispatch', 'tri-model-dev', 'trpg-classic'].map(id => [id, 'installed']));
+      ['decision-council', 'human-writing', 'story-serial', 'task-dispatch', 'tri-model-dev', 'trpg-classic'].map(id => [id, 'installed']));
     assert(!existsSync(join(directory, '.agents/skills/forum-browsing')));
     // Installing or skipping hosting components never changes the hosting service switch.
     if (process.platform === 'win32') {

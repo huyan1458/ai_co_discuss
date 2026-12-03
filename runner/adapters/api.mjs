@@ -119,8 +119,11 @@ function role_tools(context) {
     tool('read_goal', '读取 Goal 的目标、状态、续跑次数、用时与是否空闲'),
     // With Pi's own tools (a writable member) its read/edit/write/bash replace our file tools and registered commands.
     ...repo_tools(context), ...project_tools(context), ...web_tools(context), ...image_tools(context.image)];
-  if (context.moss_experience_access) tools.push(tool('moss_experience', t('读取每日排查数据或按原消息编号提交经验建议。'),
+  if (context.moss_experience_access) tools.push(tool('moss_experience', t('读取每日排查数据、提交建议，或先读取待入库草稿再回交本次检查结果。'),
     { action: TEXT, room_id: TEXT, message_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, remove: { type: 'boolean' }, after: NUMBER, view: TEXT,
+      attempt: TEXT, entries_revision: TEXT, outcome: TEXT, merge_into: TEXT,
+      sections: { type: 'object', properties: { requirements: { type: 'array', items: TEXT }, delegation: { type: 'array', items: TEXT }, progress: { type: 'array', items: TEXT } } },
+      conflicts: { type: 'array', items: { type: 'object', properties: { id: TEXT, scenario: TEXT } } },
       kind: TEXT, workflow: TEXT, update: TEXT, extra_sources: { type: 'array', items: { type: 'object', properties: { room_id: TEXT, message_id: NUMBER } } } }, ['action']));
   if (context.experience_access) tools.push(tool('propose_experience', t('建议须引用本房间的用户消息或派活记录。'),
     { message_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, action: TEXT, stage: TEXT, intent: TEXT, complete: { type: 'boolean' }, kind: TEXT, workflow: TEXT }, ['message_id', 'text']));
@@ -706,8 +709,7 @@ function skill_text(name, file = 'SKILL.md') {
 
 /** What this member can do with project files, in its environment notes. */
 function project_text(project, commands, image_input = false, native_shell = false) {
-  // A model the owner marked as reading images gets the woken messages' images with the task, as task.attachments lists.
-  const seen = image_input ? '唤醒你的消息里的图片（task.attachments 中的 [图片 #n]）已随任务附上，可以直接看；其余' : '';
+  const seen = image_input ? '已随任务显示的图片可直接看；其余' : '';
   const attachments = `${seen}消息附件用 read_attachment 按 ID 读取：UTF-8 文本能读到正文${image_input ? '，图片随结果附上' : ''}，返回 readable: false 时内容读不到`;
   if (!project) return `- 本地文件你读不到；${attachments}。读不到的以其他成员贴出的为准，不凭文件名猜测；回答涉及时说明你没有读取，缺信息就写明缺什么。`;
   if (native_shell) {

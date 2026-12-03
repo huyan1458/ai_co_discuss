@@ -2284,7 +2284,9 @@ def text_output(value):
             if isinstance(item, (dict, list)):
                 lines.append(f"{key}:\n{text_output(item)}")
             else:
-                lines.append(f"{key}: {item if item is not None else '—'}")
+                # Indent continuation lines so a multi-line body stays visibly part of its field.
+                rendered = str(item if item is not None else '—').replace("\n", "\n  ")
+                lines.append(f"{key}: {rendered}")
         return "\n".join(lines)
     if isinstance(value, list):
         return "\n\n".join(text_output(item) for item in value) or "（空）"

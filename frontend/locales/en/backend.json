@@ -1,7 +1,7 @@
 {
   "介入原因须为 1 至 300 字。": "Enter a reason between 1 and 300 characters.",
   "找不到可补充原因的派活或已停止执行。": "No matching dispatch or stopped execution was found.",
-  "经验编号不存在、已停用或不适用于本房间。": "The experience ID is unknown, disabled, or outside this room’s project.",
+  "经验编号不存在或已停用。": "The experience ID is unknown or disabled.",
   "只有主持人派活可以引用经验。": "Only a host assigning work can cite experience.",
   "审批请求编号无效": "Invalid approval request ID",
   "审批决定只能提交放行或拒绝": "An approval decision must contain only Allow or Deny and the request ID",

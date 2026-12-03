@@ -2,6 +2,13 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.2 (2026-12-03 01:09)
+
+- New: Expand "Wake-up text" at the start of each private-chat turn to view and copy exactly what the member received.
+- Changed: Experience to remember is checked by MOSS first; review before and after under "Waiting for you", and choose how to keep it on a "Conflict".
+- Changed: Active experience entries show their "Source", and you can withdraw any single source.
+- Changed: Images you send go straight to members that can view images, with no separate download.
+
 ## 0.6.1 (2026-12-02 23:58)
 
 - New: The host's "Experience" page manages experience rules; turn on "Daily review" and MOSS reviews each day, suggesting rules and workflow drafts you can apply.

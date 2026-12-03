@@ -211,7 +211,6 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
   position: absolute; inset: 0; border-radius: inherit; pointer-events: none; content: "";
   box-shadow: 0 0 6px color-mix(in srgb, var(--lamp) 60%, transparent); animation: channel-room-halo 2s ease-in-out infinite;
 }
-.channel-room-select[data-waiting] .channel-room-name > span:not([class*="icon"]) { color: var(--ui-text-highlighted); -webkit-text-stroke: .2px currentColor; }
 .channel-room-select > span:not([class*="icon"]) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 /* The message count stays visible after a long title, hinting when a room has grown long (user 2026-11-25, #10417). */
 .channel-room-name { display: flex; align-items: center; }
@@ -371,6 +370,9 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-review-status { flex-shrink: 0; margin-left: auto; padding: 0 8px; border-radius: 999px; background: color-mix(in srgb, currentColor 10%, transparent); color: var(--ui-text-muted); font-size: 12px; line-height: 18px; }
 .channel-review-status.is-accepted, .channel-review-status.is-edited { color: var(--ui-success); }
 .channel-review-status.is-refining { color: var(--channel-accent); }
+.channel-review-status.is-checking { color: var(--channel-accent); }
+.channel-review-status.is-conflict, .channel-review-status.is-failed { color: var(--ui-warning); }
+.channel-review-status.is-effective { color: var(--ui-success); }
 .channel-review-arrow { flex-shrink: 0; color: var(--ui-text-muted); }
 .channel-intent-done { color: var(--ui-success); }
 .channel-answer-summary > .channel-message-text { margin: 0; color: #c3c9d3; font-size: calc(14px * var(--card-text-scale, 1)); line-height: var(--channel-process-line); }

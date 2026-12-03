@@ -1,0 +1,917 @@
+{
+  "nodes": [
+    {
+      "id": "start",
+      "type": "start",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "roster_chk",
+      "type": "host",
+      "label": "核三审与异构席",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "route",
+      "type": "branch",
+      "label": "这次要做什么",
+      "branches": [
+        {
+          "id": "first",
+          "label": "新作品首次"
+        },
+        {
+          "id": "ep",
+          "label": "按批给集配图"
+        },
+        {
+          "id": "rework",
+          "label": "单图返修"
+        },
+        {
+          "id": "sheet",
+          "label": "补设定页"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "style_try",
+      "type": "host",
+      "label": "场景出画风样张",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "style_pick",
+      "type": "user",
+      "label": "定画风",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "cast",
+      "type": "host",
+      "label": "人物定妆锁脸",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "cast_ok",
+      "type": "user",
+      "label": "确认定妆与补设定",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sheet_make",
+      "type": "host",
+      "label": "设定页粗稿与排版",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sheet_rf",
+      "type": "card",
+      "card": "rev_codex",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sheet_rv",
+      "type": "card",
+      "card": "rev_gemini",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sheet_rc",
+      "type": "card",
+      "card": "rev_cont",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sheet_q",
+      "type": "branch",
+      "label": "设定页验收结果",
+      "branches": [
+        {
+          "id": "pass",
+          "label": "通过"
+        },
+        {
+          "id": "redo",
+          "label": "返工复验"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sheet_fix",
+      "type": "host",
+      "label": "局部返修设定页",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sheet_re_q",
+      "type": "branch",
+      "label": "按受影响席复验",
+      "branches": [
+        {
+          "id": "rf",
+          "label": "回事实席"
+        },
+        {
+          "id": "rv",
+          "label": "回真实感席"
+        },
+        {
+          "id": "rc",
+          "label": "回连贯席"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sheet_done",
+      "type": "host",
+      "label": "登记设定表收尾",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "scenes",
+      "type": "card",
+      "card": "illust_writer",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "merge",
+      "type": "host",
+      "label": "合并工作单场次",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "timeline",
+      "type": "host",
+      "label": "更新状态时间线",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "recur",
+      "type": "host",
+      "label": "列重复人与实物",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "recur_ok",
+      "type": "user",
+      "label": "确认穿着与实物",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "pick_pts",
+      "type": "host",
+      "label": "合并选点小表",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "tick",
+      "type": "user",
+      "label": "勾选选点",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "base_q",
+      "type": "branch",
+      "label": "现行基准图齐否",
+      "branches": [
+        {
+          "id": "ok",
+          "label": "已齐"
+        },
+        {
+          "id": "miss",
+          "label": "缺母版"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "base_make",
+      "type": "host",
+      "label": "补母版与状态版",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "base_ok",
+      "type": "user",
+      "label": "看新补基准图",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "facts_draft",
+      "type": "card",
+      "card": "illust_writer",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "facts",
+      "type": "host",
+      "label": "核事实清单四格",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "gate",
+      "type": "host",
+      "label": "五样齐备闸门",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sample",
+      "type": "host",
+      "label": "先做一集样张",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sample_ok",
+      "type": "user",
+      "label": "审看样张",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "prompt",
+      "type": "card",
+      "card": "illust_writer",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "draw",
+      "type": "host",
+      "label": "按条件抽卡生图",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "self",
+      "type": "host",
+      "label": "裁图放大填自查",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "self_q",
+      "type": "branch",
+      "label": "自查结果",
+      "branches": [
+        {
+          "id": "bad",
+          "label": "无可用候选"
+        },
+        {
+          "id": "send",
+          "label": "拼对照图送审"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "pack",
+      "type": "host",
+      "label": "拼双锚点对照图",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "rev_fact",
+      "type": "card",
+      "card": "rev_codex",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "rev_view",
+      "type": "card",
+      "card": "rev_gemini",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "rev_cont",
+      "type": "card",
+      "card": "rev_cont",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "rev_q",
+      "type": "branch",
+      "label": "三席回执结论",
+      "branches": [
+        {
+          "id": "pass",
+          "label": "三席通过"
+        },
+        {
+          "id": "fix",
+          "label": "有必须改"
+        },
+        {
+          "id": "clash",
+          "label": "意见分歧"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "final",
+      "type": "host",
+      "label": "主持人裁定",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "final_q",
+      "type": "branch",
+      "label": "裁定后流向",
+      "branches": [
+        {
+          "id": "pass",
+          "label": "维持通过"
+        },
+        {
+          "id": "fix",
+          "label": "退回重抽"
+        },
+        {
+          "id": "ask",
+          "label": "交用户拍板"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "round_q",
+      "type": "branch",
+      "label": "付费前额度门禁",
+      "branches": [
+        {
+          "id": "can_draw",
+          "label": "未满两轮或已授权"
+        },
+        {
+          "id": "at_cap",
+          "label": "已满两轮无授权"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "cap_user",
+      "type": "user",
+      "label": "定收或废或换锚句",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "cap_q",
+      "type": "branch",
+      "label": "两轮到限处置",
+      "branches": [
+        {
+          "id": "keep",
+          "label": "裁定留存"
+        },
+        {
+          "id": "drop",
+          "label": "取消该点"
+        },
+        {
+          "id": "reanchor",
+          "label": "换锚句重选"
+        },
+        {
+          "id": "auth_more",
+          "label": "事前授权加轮"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "drop_mark",
+      "type": "host",
+      "label": "登记取消选点",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "rework_one",
+      "type": "host",
+      "label": "单图重出并拼卡",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "out",
+      "type": "host",
+      "label": "存图插正文写回",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "sync_sheets",
+      "type": "host",
+      "label": "生巡检卡与摘要",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "cont_sign",
+      "type": "card",
+      "card": "rev_cont",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "write_sign",
+      "type": "host",
+      "label": "回填指纹与回执",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "check",
+      "type": "host",
+      "label": "跑在线回执核验",
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "check_q",
+      "type": "branch",
+      "label": "完成检查结果",
+      "branches": [
+        {
+          "id": "ok",
+          "label": "检查通过"
+        },
+        {
+          "id": "no",
+          "label": "未过补齐"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "next_q",
+      "type": "branch",
+      "label": "后续安排",
+      "branches": [
+        {
+          "id": "done",
+          "label": "本批交付结束"
+        },
+        {
+          "id": "more",
+          "label": "继续下一批"
+        }
+      ],
+      "x": 0,
+      "y": 0
+    },
+    {
+      "id": "decide",
+      "type": "user",
+      "label": "收总览与定出入",
+      "x": 0,
+      "y": 0
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "roster_chk"
+    },
+    {
+      "source": "roster_chk",
+      "target": "route"
+    },
+    {
+      "source": "route",
+      "branch": "first",
+      "target": "style_try"
+    },
+    {
+      "source": "style_try",
+      "target": "style_pick",
+      "label": "多画风同场比选"
+    },
+    {
+      "source": "style_pick",
+      "target": "cast"
+    },
+    {
+      "source": "cast",
+      "target": "cast_ok"
+    },
+    {
+      "source": "cast_ok",
+      "target": "scenes",
+      "label": "转入按批配图"
+    },
+    {
+      "source": "route",
+      "branch": "ep",
+      "target": "scenes"
+    },
+    {
+      "source": "route",
+      "branch": "rework",
+      "target": "rework_one"
+    },
+    {
+      "source": "rework_one",
+      "target": "pack",
+      "label": "送三审与连贯审"
+    },
+    {
+      "source": "route",
+      "branch": "sheet",
+      "target": "sheet_make"
+    },
+    {
+      "source": "sheet_make",
+      "target": "sheet_rf"
+    },
+    {
+      "source": "sheet_make",
+      "target": "sheet_rv"
+    },
+    {
+      "source": "sheet_make",
+      "target": "sheet_rc"
+    },
+    {
+      "source": "sheet_rf",
+      "target": "sheet_q"
+    },
+    {
+      "source": "sheet_rv",
+      "target": "sheet_q"
+    },
+    {
+      "source": "sheet_rc",
+      "target": "sheet_q"
+    },
+    {
+      "source": "sheet_q",
+      "branch": "redo",
+      "target": "sheet_fix",
+      "label": "局部修订"
+    },
+    {
+      "source": "sheet_fix",
+      "target": "sheet_re_q"
+    },
+    {
+      "source": "sheet_re_q",
+      "branch": "rf",
+      "target": "sheet_rf"
+    },
+    {
+      "source": "sheet_re_q",
+      "branch": "rv",
+      "target": "sheet_rv"
+    },
+    {
+      "source": "sheet_re_q",
+      "branch": "rc",
+      "target": "sheet_rc"
+    },
+    {
+      "source": "sheet_q",
+      "branch": "pass",
+      "target": "sheet_done"
+    },
+    {
+      "source": "scenes",
+      "target": "merge",
+      "label": "可多位并行"
+    },
+    {
+      "source": "merge",
+      "target": "timeline"
+    },
+    {
+      "source": "timeline",
+      "target": "recur"
+    },
+    {
+      "source": "recur",
+      "target": "recur_ok",
+      "label": "实物先找图"
+    },
+    {
+      "source": "recur_ok",
+      "target": "pick_pts"
+    },
+    {
+      "source": "pick_pts",
+      "target": "tick",
+      "label": "定目标成图路径"
+    },
+    {
+      "source": "tick",
+      "target": "base_q"
+    },
+    {
+      "source": "base_q",
+      "branch": "miss",
+      "target": "base_make"
+    },
+    {
+      "source": "base_make",
+      "target": "base_ok"
+    },
+    {
+      "source": "base_ok",
+      "target": "facts_draft"
+    },
+    {
+      "source": "base_q",
+      "branch": "ok",
+      "target": "facts_draft"
+    },
+    {
+      "source": "facts_draft",
+      "target": "facts"
+    },
+    {
+      "source": "facts",
+      "target": "gate"
+    },
+    {
+      "source": "gate",
+      "target": "sample"
+    },
+    {
+      "source": "sample",
+      "target": "sample_ok",
+      "label": "默认交用户看"
+    },
+    {
+      "source": "sample_ok",
+      "target": "prompt",
+      "label": "意见写入提示词"
+    },
+    {
+      "source": "prompt",
+      "target": "draw"
+    },
+    {
+      "source": "draw",
+      "target": "self"
+    },
+    {
+      "source": "self",
+      "target": "self_q"
+    },
+    {
+      "source": "self_q",
+      "branch": "bad",
+      "target": "round_q"
+    },
+    {
+      "source": "self_q",
+      "branch": "send",
+      "target": "pack"
+    },
+    {
+      "source": "pack",
+      "target": "rev_fact"
+    },
+    {
+      "source": "pack",
+      "target": "rev_view"
+    },
+    {
+      "source": "pack",
+      "target": "rev_cont"
+    },
+    {
+      "source": "rev_fact",
+      "target": "rev_q"
+    },
+    {
+      "source": "rev_view",
+      "target": "rev_q"
+    },
+    {
+      "source": "rev_cont",
+      "target": "rev_q"
+    },
+    {
+      "source": "rev_q",
+      "branch": "pass",
+      "target": "out"
+    },
+    {
+      "source": "rev_q",
+      "branch": "fix",
+      "target": "round_q"
+    },
+    {
+      "source": "rev_q",
+      "branch": "clash",
+      "target": "final"
+    },
+    {
+      "source": "final",
+      "target": "final_q"
+    },
+    {
+      "source": "final_q",
+      "branch": "pass",
+      "target": "out"
+    },
+    {
+      "source": "final_q",
+      "branch": "fix",
+      "target": "round_q"
+    },
+    {
+      "source": "final_q",
+      "branch": "ask",
+      "target": "cap_user"
+    },
+    {
+      "source": "round_q",
+      "branch": "can_draw",
+      "target": "prompt",
+      "label": "改输入条件重抽"
+    },
+    {
+      "source": "round_q",
+      "branch": "at_cap",
+      "target": "cap_user"
+    },
+    {
+      "source": "cap_user",
+      "target": "cap_q"
+    },
+    {
+      "source": "cap_q",
+      "branch": "keep",
+      "target": "out",
+      "label": "登记异议留存链"
+    },
+    {
+      "source": "cap_q",
+      "branch": "drop",
+      "target": "drop_mark",
+      "label": "不进成图"
+    },
+    {
+      "source": "drop_mark",
+      "target": "sync_sheets",
+      "label": "转后续集或收尾"
+    },
+    {
+      "source": "cap_q",
+      "branch": "reanchor",
+      "target": "pick_pts",
+      "label": "换点重拟清单"
+    },
+    {
+      "source": "cap_q",
+      "branch": "auth_more",
+      "target": "prompt",
+      "label": "记录加轮授权号"
+    },
+    {
+      "source": "out",
+      "target": "sync_sheets"
+    },
+    {
+      "source": "sync_sheets",
+      "target": "cont_sign",
+      "label": "常驻组变动时"
+    },
+    {
+      "source": "cont_sign",
+      "target": "write_sign"
+    },
+    {
+      "source": "write_sign",
+      "target": "check"
+    },
+    {
+      "source": "check",
+      "target": "check_q"
+    },
+    {
+      "source": "check_q",
+      "branch": "no",
+      "target": "out",
+      "label": "补齐缺口再验"
+    },
+    {
+      "source": "check_q",
+      "branch": "ok",
+      "target": "next_q"
+    },
+    {
+      "source": "next_q",
+      "branch": "done",
+      "target": "decide",
+      "label": "附总览正式交付"
+    },
+    {
+      "source": "next_q",
+      "branch": "more",
+      "target": "scenes",
+      "label": "带验收意见进下批"
+    }
+  ],
+  "stages": [
+    {
+      "id": "setup",
+      "label": "设定与连贯（前一半）",
+      "nodes": [
+        "scenes",
+        "merge",
+        "timeline",
+        "recur",
+        "recur_ok",
+        "pick_pts",
+        "tick",
+        "base_q",
+        "base_make",
+        "base_ok",
+        "facts_draft",
+        "facts",
+        "gate"
+      ]
+    },
+    {
+      "id": "draw_half",
+      "label": "出图与三审签收（后一半）",
+      "nodes": [
+        "sample",
+        "sample_ok",
+        "prompt",
+        "draw",
+        "self",
+        "self_q",
+        "pack",
+        "rev_fact",
+        "rev_view",
+        "rev_cont",
+        "rev_q",
+        "final",
+        "final_q",
+        "round_q",
+        "cap_user",
+        "cap_q",
+        "drop_mark",
+        "rework_one",
+        "out",
+        "sync_sheets",
+        "cont_sign",
+        "write_sign",
+        "check",
+        "check_q",
+        "next_q"
+      ]
+    }
+  ]
+}

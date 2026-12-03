@@ -365,13 +365,18 @@ onMounted(() => {
   }, { immediate: true });
 });
 onBeforeUnmount(() => document.removeEventListener("discuss:experience", open_experience));
-let experience_timer;
+let experience_timer, admission_timer;
 function refresh_experience() {
   if (!document.hidden && !share.value && (view.value.admin?.local || view.value.admin?.logged_in))
     bridge.manage_experience().catch(() => {});
 }
-onMounted(() => { experience_timer = setInterval(refresh_experience, 60000); });
-onBeforeUnmount(() => clearInterval(experience_timer));
+onMounted(() => {
+  experience_timer = setInterval(refresh_experience, 60000);
+  admission_timer = setInterval(() => {
+    if (view.value.launch.host_experience?.admissions?.some(row => row.status === "checking")) refresh_experience();
+  }, 4000);
+});
+onBeforeUnmount(() => { clearInterval(experience_timer); clearInterval(admission_timer); });
 const analytics = use_analytics_page();
 const { page_open: analytics_page } = analytics;
 const middle_page = computed(() => workflow_page.value || invited_page.value || analytics_page.value || experience_page.value || steward_setup.value);

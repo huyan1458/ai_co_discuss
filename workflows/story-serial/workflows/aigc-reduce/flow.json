@@ -4,14 +4,14 @@
       "id": "start",
       "type": "start",
       "x": 0,
-      "y": 0
+      "y": -30
     },
     {
       "id": "check",
       "type": "host",
       "label": "查分与定位",
-      "x": 0,
-      "y": 0
+      "x": 216,
+      "y": -48
     },
     {
       "id": "check_gate",
@@ -27,29 +27,29 @@
           "label": "有高分块需改"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 576,
+      "y": -67
     },
     {
       "id": "report_user",
       "type": "user",
       "label": "查看查分报告",
-      "x": 0,
-      "y": 0
+      "x": 981,
+      "y": -110
     },
     {
       "id": "writer",
       "type": "card",
       "card": "writer",
-      "x": 0,
-      "y": 0
+      "x": 981,
+      "y": 14
     },
     {
       "id": "retest",
       "type": "host",
       "label": "复测与全篇重查",
-      "x": 0,
-      "y": 0
+      "x": 1341,
+      "y": -48
     },
     {
       "id": "retest_gate",
@@ -73,36 +73,36 @@
           "label": "过关·只动口气"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 1701,
+      "y": -97
     },
     {
       "id": "stuck_user",
       "type": "user",
       "label": "看三版结果拍板",
-      "x": 0,
-      "y": 0
+      "x": 2073,
+      "y": -388
     },
     {
       "id": "critic_people",
       "type": "card",
       "card": "critic_people",
-      "x": 0,
-      "y": 0
+      "x": 2073,
+      "y": -264
     },
     {
       "id": "critic",
       "type": "card",
       "card": "critic",
-      "x": 0,
-      "y": 0
+      "x": 2073,
+      "y": -140
     },
     {
       "id": "note",
       "type": "host",
       "label": "通读·记知识库",
-      "x": 0,
-      "y": 0
+      "x": 2433,
+      "y": -48
     },
     {
       "id": "deliver_gate",
@@ -118,22 +118,22 @@
           "label": "无账目变动"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 2793,
+      "y": -67
     },
     {
       "id": "recorder",
       "type": "card",
       "card": "recorder",
-      "x": 0,
-      "y": 0
+      "x": 3209,
+      "y": -110
     },
     {
       "id": "deliver_user",
       "type": "user",
       "label": "确认删改与文风",
-      "x": 0,
-      "y": 0
+      "x": 3209,
+      "y": 14
     }
   ],
   "edges": [

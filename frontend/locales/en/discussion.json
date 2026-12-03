@@ -1,4 +1,5 @@
 {
+  "{status} · {text}": "{status} · {text}",
   "补记原因": "Add a reason",
   "介入原因：{reason}": "Reason: {reason}",
   "无法定位 #{value1}：消息已撤回": "Can't find #{value1}: the message was withdrawn.",

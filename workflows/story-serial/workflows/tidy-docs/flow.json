@@ -4,14 +4,14 @@
       "id": "start",
       "type": "start",
       "x": 0,
-      "y": 0
+      "y": -30
     },
     {
       "id": "scope",
       "type": "host",
       "label": "定范围·查未提交",
-      "x": 0,
-      "y": 0
+      "x": 216,
+      "y": -48
     },
     {
       "id": "git_gate",
@@ -27,29 +27,29 @@
           "label": "工作区干净"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 576,
+      "y": -67
     },
     {
       "id": "user_backup",
       "type": "user",
       "label": "选提交或备份原文",
-      "x": 0,
-      "y": 0
+      "x": 936,
+      "y": -140
     },
     {
       "id": "checkup",
       "type": "host",
       "label": "体检四类文档",
-      "x": 0,
-      "y": 0
+      "x": 1296,
+      "y": -48
     },
     {
       "id": "recorder_check",
       "type": "card",
       "card": "recorder",
-      "x": 0,
-      "y": 0
+      "x": 1712,
+      "y": -119
     },
     {
       "id": "opt_check",
@@ -65,43 +65,43 @@
           "label": "文风触发信号"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 1712,
+      "y": 5
     },
     {
       "id": "screenwriter",
       "type": "card",
       "card": "screenwriter",
-      "x": 0,
-      "y": 0
+      "x": 2095,
+      "y": -264
     },
     {
       "id": "writer_check",
       "type": "card",
       "card": "writer",
-      "x": 0,
-      "y": 0
+      "x": 2095,
+      "y": -140
     },
     {
       "id": "make_list",
       "type": "host",
       "label": "汇总瘦身清单",
-      "x": 0,
-      "y": 0
+      "x": 2455,
+      "y": -48
     },
     {
       "id": "user_confirm",
       "type": "user",
       "label": "确认清单与待定项",
-      "x": 0,
-      "y": 0
+      "x": 2849,
+      "y": -48
     },
     {
       "id": "exec_host",
       "type": "host",
       "label": "改四类·派执行",
-      "x": 0,
-      "y": 0
+      "x": 3209,
+      "y": -48
     },
     {
       "id": "exec_gate",
@@ -117,36 +117,36 @@
           "label": "含文风一并执行"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 3569,
+      "y": -67
     },
     {
       "id": "recorder_exec",
       "type": "card",
       "card": "recorder",
-      "x": 0,
-      "y": 0
+      "x": 3985,
+      "y": -172
     },
     {
       "id": "writer_exec",
       "type": "card",
       "card": "writer",
-      "x": 0,
-      "y": 0
+      "x": 3985,
+      "y": 76
     },
     {
       "id": "critic",
       "type": "card",
       "card": "critic",
-      "x": 0,
-      "y": 0
+      "x": 3985,
+      "y": -48
     },
     {
       "id": "verify",
       "type": "host",
       "label": "抽查账本·量上限",
-      "x": 0,
-      "y": 0
+      "x": 4345,
+      "y": -48
     },
     {
       "id": "verify_gate",
@@ -162,22 +162,22 @@
           "label": "全部通过"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 4705,
+      "y": -67
     },
     {
       "id": "report_fail",
       "type": "user",
       "label": "停下报告待处理",
-      "x": 0,
-      "y": 0
+      "x": 5110,
+      "y": -110
     },
     {
       "id": "wrap",
       "type": "host",
       "label": "补落实·记进展",
-      "x": 0,
-      "y": 0
+      "x": 5110,
+      "y": 14
     }
   ],
   "edges": [

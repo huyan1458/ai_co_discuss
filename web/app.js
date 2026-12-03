@@ -10231,8 +10231,9 @@ async function read_room_page(room_id, path, root = 0) {
  * Read what a member did in one execution, or in one private chat turn (`{chat_id}`), from the computer's own log; the
  * details never pass through the website.
  */
-function read_execution_details(room_id, execution_id, { chat_id, revision, wait, signal } = {}) {
-  return local_launch_request("execution-details", { room_id, ...(chat_id ? { chat_id } : { execution_id }), revision, wait, token: localStorage.getItem(`discuss-access:${room_id}`) }, signal);
+function read_execution_details(room_id, execution_id, { chat_id, revision, wait, signal, wakeup_text } = {}) {
+  return local_launch_request("execution-details", { room_id, ...(chat_id ? { chat_id } : { execution_id }), revision, wait,
+    ...(wakeup_text ? { wakeup_text: true } : {}), token: localStorage.getItem(`discuss-access:${room_id}`) }, signal);
 }
 
 /** The owner's private chat with one member, as the website keeps it (owner only). */
@@ -10317,13 +10318,15 @@ function participant_model(name, room, saved, brief = false) {
   // A thread setting cannot confirm or override the known per-turn choice.
   const current_tier = profile.actual_service_tier_source === 'thread' && !profile.model_pending && profile.service_tier
     ? profile.service_tier : profile.actual_service_tier ?? (profile.service_tier || profile.default_service_tier);
-  const tier = supports_speed ? service_tier_label(brief && profile.model_pending ? profile.service_tier : current_tier) : "";
+  // Fast and Ultrafast are shown by the speed badge beside the member, so the model line does not repeat them.
+  const shown_tier = brief && profile.model_pending ? profile.service_tier : current_tier;
+  const tier = supports_speed && !["priority", "ultrafast"].includes(shown_tier) ? service_tier_label(shown_tier) : "";
   const shown = model === t('默认') && effort === t('默认') && !tier ? t('默认') : [model, effort, tier].filter(Boolean).join(" · ");
   if (brief || app || !profile.actual_model) return shown;
   // A change not yet started with is named with when it applies, whether or not it can be told from what last ran.
   if (profile.model_pending) {
     const setting = `${profile.model || (profile.default_model ? t('软件默认 · {value1}', { value1: profile.default_model }) : t('软件默认模型'))} · ${profile.effort || default_effort || t('默认')}`;
-    const target = [setting, supports_speed ? service_tier_label(profile.service_tier) : ""].filter(Boolean).join(" · ");
+    const target = [setting, supports_speed && !["priority", "ultrafast"].includes(profile.service_tier) ? service_tier_label(profile.service_tier) : ""].filter(Boolean).join(" · ");
     return profile.model_pending === "window"
       ? t('{shown}（设置为 {model}，它自己的窗口关闭后生效）', { shown, model: target })
       : t('{shown}（设置为 {model}，下次生效）', { shown, model: target });
@@ -13856,7 +13859,7 @@ window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, 
   request: request_json, room_patch, rewind_plan, load_earlier_messages, load_messages_until, can_retract_message, identities: IDENTITIES, platform_identity: name => PLATFORM_IDENTITIES[name], display_name, mention_handles, mentioned_members, render_room_markdown, sources: SOURCE_LABELS,
   set_member_access, set_member_model, set_member_prompt, manage_experience, start_experience_intent, refine_with_moss, read_system_prompts, save_system_prompts, set_member_adapter, reload_room_models, experience_notification_link, save_intervention_reason, service_tier_label, participant_speed_tier, speed_tier_badge, load_storage, clean_storage, read_attachment_usage, clear_attachments, read_member_skills, read_room_files, manage_room_files, save_project_to_cloud, project_cloud_status, upload_project_via_cloud, upload_to_cloud_space, save_cloud_thumbnail, cloud_thumbnail_url, download_project_via_cloud, download_project_entry, preview_cloud_file, opened_on_this_computer, can_open_local, is_local_open_blocked, open_project_local, upload_project_file, upload_project_file_local, download_project_file, download_project_folder, room_title, read_room_page, local_page_info, local_page_url, open_project_preview, uses_direct_project_preview, read_room_media, read_room_thumbnail, project_media_route, project_media_url, read_execution_details, interject_execution, read_member_chat, send_member_chat, stop_member_chat, decide_chat_approval, pause_execution, limits_label, stop_reason_label, participant_model, participant_files, participant_session_hint, participant_access,
   turn_label, turn_guidance, round_groups, limit_rounds, progress_speaker, brief_meta, max_message_length: MAX_MESSAGE_LENGTH, provenance: message_provenance, format_time,
-  download_private_attachment, discard_draft_upload,
+  download_private_attachment, discard_draft_upload, copy_text,
   rooms_read_seq: () => state.rooms_read_seq || 0 };
 
 window.codiscuss_i18n?.on_timezone_change?.(() => {

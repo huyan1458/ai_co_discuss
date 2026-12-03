@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { applicable_text, change_experience, experiences } from '../runner/host_experience.mjs';
+import { applicable_text, change_experience, change_managed_experience, experiences } from '../runner/host_experience.mjs';
 import { room_text, room_payload } from '../runner/room_text.mjs';
 
 test('room-owned reasons carry source templates while replies and truncated text retain original content', () => {
@@ -44,6 +44,7 @@ import { glob_regex, open_project, run_file_tool } from '../runner/adapters/api_
 import { DiscussionService, migrate_platform_ids, migrate_service_home, persisted_env, read_registry, register_room, remove_room_files, service_pid, service_ready, start_service, sweep_service_home, unregister_room } from '../runner/discussion_service.mjs';
 import { host_control, restore_room, room_profiles, save_launch_settings } from '../runner/discussion_launch.mjs';
 import { adapter_of, capabilities_of, delivery_model_identity, deliver_task, execution_details, recover_turn } from '../runner/adapters/index.mjs';
+import { read_wakeup_text } from '../runner/wakeup_text.mjs';
 import { inherited_access, managed_project_access, NO_DESKTOP_VARIABLE, project_access_rank } from '../runner/adapters/profiles.mjs';
 
 test('a user wake-up carries the unread messages before it, shortened', async t => {
@@ -883,7 +884,7 @@ test('a discussion host and a goal host get their occasional pages by what woke 
 
 test('woken messages bring their attachments: local copies by placeholder, images only to software that takes them', async t => {
   const image = Buffer.from('89504e470d0a1a0a', 'hex'), sha = data => createHash('sha256').update(data).digest('hex');
-  const files = [{ id: 'a'.repeat(32), file_name: 'shot.png', content_type: 'image/png', size: image.length, sha256: sha(image) },
+  const files = [{ id: 'a'.repeat(32), actor: '用户', file_name: 'shot.png', content_type: 'image/png', size: image.length, sha256: sha(image) },
     { id: 'b'.repeat(32), file_name: 'notes.pdf', content_type: 'application/pdf', size: 3, sha256: sha('bad') },
     { id: 'c'.repeat(32), file_name: 'large.png', content_type: 'image/png', size: image.length, storage: 'object', stored: true },
     { id: 'd'.repeat(32), file_name: 'oversize.zip', content_type: 'application/zip', size: 2 * 1024 ** 3 + 1, storage: 'object', stored: true }];
@@ -891,6 +892,10 @@ test('woken messages bring their attachments: local copies by placeholder, image
   const server = createServer((request, response) => {
     const url = new URL(request.url, 'http://local');
     if (url.pathname.endsWith('/attachments')) return response.end(JSON.stringify({ attachments: url.searchParams.get('message_id') === '9' ? files : [] }));
+    if (url.pathname.endsWith('/cache')) {
+      response.writeHead(404);
+      return response.end(JSON.stringify({ error: 'No server-side cache' }));
+    }
     const metadata = files.find(file => url.pathname.endsWith(`/attachments/${file.id}`));
     if (metadata) return response.end(JSON.stringify({ attachment: metadata }));
     requested.push(url.pathname);
@@ -915,6 +920,7 @@ test('woken messages bring their attachments: local copies by placeholder, image
   config.members = Object.fromEntries(Object.keys(config.participants).map(name => [name, { token: name[0].repeat(32) }]));
   const execution = { id: 4, read_until: 0, requests: [{ id: 1, message_id: 9, purpose: 'ask' }] };
   const attachments = await request_attachments(config, execution);
+  assert.ok(attachments[2].path, attachments[2].error);
   assert.deepEqual(attachments.map(item => [item.placeholder, Boolean(item.path), Boolean(item.error)]),
     [['[图片 #1]', true, false], ['[文件 #2]', false, true], ['[图片 #3]', true, false], ['[文件 #4]', false, true]]);
   assert.equal(requested.filter(path => path.endsWith(`/${files[0].id}/content`)).length, 1);
@@ -948,6 +954,10 @@ test('woken messages bring their attachments: local copies by placeholder, image
   assert.deepEqual(claude.images.map(item => item.path), [attachments[0].path]);
   assert.deepEqual(agy.images, []);
   assert.equal(task('Vision').images.length, 1);
+  const handoff_image = { ...attachments[0], actor: 'Editor', message_id: 10, id: 'e'.repeat(32), path: join(dirname(attachments[0].path), 'review.png') };
+  const mixed = free_task_files(config, { name: 'Vision' }, execution, {}, { attachments: [handoff_image, attachments[0]] });
+  assert.deepEqual(mixed.images.map(item => item.path), [attachments[0].path]);
+  assert.equal(JSON.parse(readFileSync(mixed.task_path, 'utf8')).attachments[0].id, handoff_image.id);
   assert.deepEqual(task('Text').images, []);
   assert.deepEqual(pi_provider(config.participants.Vision, 'https://api.test/v1').models[0].input, ['text', 'image']);
   assert.deepEqual(pi_provider(config.participants.Text, 'https://api.test/v1').models[0].input, ['text']);
@@ -1710,6 +1720,7 @@ test('host strategy recovery retains a confirmed legacy prompt and defers change
   f.add_request();
   await runner.tick();
   assert.match(deliveries[2].prompt, /以下用户提示替换[\s\S]*Updated host preference\./);
+  assert.equal(read_wakeup_text(f.config.directory, deliveries[2].id), deliveries[2].prompt);
   assert.notEqual(deliveries[2].expert_prompt_hash, base_hash);
 });
 
@@ -6938,6 +6949,8 @@ test('free room configurations require a member credential for every participant
 
 test('a paused free execution stops its turn, waits, and resumes the same execution in its session with the owner words', async t => {
   const { state, store, config } = await free_fixture(t);
+  state.pending = [{ id: 2, message_id: 12, created_by: 'user' }];
+  state.messages = [{ id: 11, author: '用户', source: 'user', text: '保留这条未读背景。' }];
   const tasks = [];
   const runner = new FreeRoomRunner(config, store, async (adapter, binding, task) => {
     const child = Object.assign(new EventEmitter(), { killed: false, kill() { this.killed = true; this.emit('close'); } });
@@ -6946,6 +6959,8 @@ test('a paused free execution stops its turn, waits, and resumes the same execut
     return { status: 'accepted', session_id: 'session-1' };
   });
   await runner.tick();
+  assert.match(tasks[0].task.prompt, /#11 用户：保留这条未读背景。/);
+  assert.equal(read_wakeup_text(config.directory, 'free-1'), tasks[0].task.prompt);
   state.executions[0].paused_at = 1;
   await runner.tick();
   assert.equal(tasks[0].child.killed, true, 'a pause stops the software turn');
@@ -6959,6 +6974,7 @@ test('a paused free execution stops its turn, waits, and resumes the same execut
   assert.equal(tasks.length, 2);
   assert.equal(tasks[1].session, 'session-1', 'the same session goes on');
   assert.match(tasks[1].task.prompt, /执行 #1[\s\S]*改用第三人称/);
+  assert.equal(read_wakeup_text(config.directory, 'free-1'), tasks[1].task.prompt);
   assert.equal(state.executions[0].paused_at, 0);
   assert.ok(state.calls.includes('POST /executions/1 interjection'));
   // The stopped turn reporting late cannot fail the resumed one.
@@ -7308,6 +7324,7 @@ test('a private chat line runs as a turn of the idle member session and reports 
   const task = JSON.parse(process_fixture.calls[0].input);
   assert.equal(task.thread_id, 'room-session', 'the line runs in the member session of the room');
   assert.match(task.prompt, /私聊[\s\S]*先说结论$/);
+  assert.equal(read_wakeup_text(f.config.directory, 'chat-5'), task.prompt);
   assert.equal(f.executions.size, 0, 'a private chat is not a room execution');
 });
 
@@ -7348,6 +7365,7 @@ test('private chat attachments wait through both busy modes and go to the idle s
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].binding.session_id, 'private-room-session');
   assert.match(delivered[0].prompt, /read my notes[\s\S]*notes\.txt/);
+  assert.equal(read_wakeup_text(f.config.directory, `chat-${chat.id}`), delivered[0].prompt);
   assert.deepEqual(readFileSync(join(delivered[0].directories[0], 'notes.txt')), bytes);
 });
 
@@ -7717,7 +7735,9 @@ test('host experience migrates a multiline preference once and preserves the leg
     const stored = JSON.parse(readFileSync(path, 'utf8'));
     assert.equal(stored.system_prompts.host, undefined);
     assert.deepEqual(stored.host_experience.entries.map(item => item.text), ['first\nsecond']);
-    assert.equal(save_launch_settings(home, { system_prompts: { host: 'new' } }).system_prompts.host, 'new');
+    const queued = save_launch_settings(home, { system_prompts: { host: 'new' } });
+    assert.equal(queued.system_prompts.host, 'first\nsecond');
+    assert.equal(queued.host_experience.admissions[0].status, 'checking');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -7750,6 +7770,11 @@ test('room intents and daily-review suggestions move through their states only b
   assert.deepEqual([daily.id, 'A2', 'pending'], [state.suggestions.at(-1).id, state.suggestions.at(-1).text, state.suggestions.at(-1).status]);
   change_experience(state, { action: 'refine', ids: [daily.id], submission: 'send-back-1' });
   assert.equal(state.suggestions.at(-1).status, 'pending');
+  change_experience(state, { action: 'refine', ids: [daily.id], submission: 'send-back-2' });
+  change_experience(state, { action: 'unrefine', ids: [daily.id] });
+  change_experience(state, { action: 'refine', ids: [daily.id], submission: 'send-back-3' });
+  change_experience(state, { action: 'refine', ids: [daily.id], submission: 'send-back-2' });
+  assert.equal(state.suggestions.at(-1).refine_submission, 'send-back-3');
   assert.equal(state.suggestions.at(-1).review_id, 100);
   assert.equal(state.suggestions.at(-1).sources.length, 2);
   change_experience(state, { action: 'propose', kind: 'workflow', text: 'Steps', workflow: 'wf' }, moss);
@@ -7767,7 +7792,10 @@ test('host experience bounds and expires suggestions and preserves reviewed prov
   const source = { kind: 'host', room_id: 'demo', message_id: 3, project: sub };
   const submit = text => change_experience(state, { action: 'propose', scope: project, text }, source);
   assert.throws(() => submit('x'.repeat(301)));
-  for (let i = 0; i < 10; i++) submit('x'.repeat(300));
+  for (let i = 0; i < 10; i++) {
+    submit('x'.repeat(300));
+    state.suggestions.at(-1).scope = resolve('legacy', String(i));
+  }
   assert.throws(() => submit('full'));
   state.suggestions[0].created_at = '2000-01-01';
   submit('new');
@@ -7779,8 +7807,23 @@ test('host experience bounds and expires suggestions and preserves reviewed prov
   change_experience(state, { action: 'edit', id: state.entries[0].id, text: 'edited' });
   assert.deepEqual(state.entries[0].source, source);
   assert.equal(state.entries[0].user_modified, true);
-  assert.match(applicable_text(state, sub), /edited/);
-  assert.equal(applicable_text(state, project + '-foreign'), '');
+  assert.match(applicable_text(state), /edited/);
+  assert.equal(state.entries[0].scope, 'global');
+});
+
+test('host experience applies legacy project rules and counts all enabled rules toward one cap', () => {
+  const entries = Array.from({ length: 20 }, (_, index) => ({
+    id: String(index), scope: resolve('legacy', String(index)), text: 'Legacy rule', enabled: true,
+  }));
+  const state = experiences({ host_experience: { entries, suggestions: [] } });
+  assert.equal(applicable_text(state).split('\n\n').length, 20);
+  assert.throws(() => change_experience(state, { action: 'add', text: 'Another rule' }));
+  change_experience(state, { action: 'edit', id: '0', text: 'Edited rule', scope: 'ignored' });
+  assert.equal(state.entries.find(item => item.id === '0').scope, 'global');
+  change_experience(state, { action: 'disable', id: '1' });
+  change_experience(state, { action: 'add', text: 'Another rule', scope: 'ignored' });
+  assert.throws(() => change_experience(state, { action: 'enable', id: '1' }));
+  assert.doesNotMatch(applicable_text(state), /\[1\]/);
 });
 
 test('host experience removal suggestions require owner acceptance', () => {
@@ -7794,16 +7837,112 @@ test('host experience removal suggestions require owner acceptance', () => {
   assert.deepEqual(state.suggestions, []);
 });
 
-test('host experience rejects missing provenance and injects an accepted rule only for its project', () => {
+test('host experience rejects missing provenance and injects an accepted rule globally', () => {
   const state = experiences({});
   const scope = resolve('project'), input = { action: 'propose', text: 'Prefer a reviewer', scope };
   assert.throws(() => change_experience(state, input));
   change_experience(state, input, { kind: 'host', room_id: 'demo', message_id: 123, project: scope });
-  assert.equal(applicable_text(state, scope), '');
+  assert.equal(applicable_text(state), '');
   change_experience(state, { action: 'accept', id: state.suggestions[0].id });
   const id = state.entries[0].id;
-  assert.equal(applicable_text(state, scope), `[${id}] Prefer a reviewer`);
-  assert.equal(applicable_text(state, resolve('other')), '');
+  assert.equal(applicable_text(state), `[${id}] Prefer a reviewer`);
+  assert.equal(state.entries[0].scope, 'global');
   change_experience(state, { action: 'disable', id });
-  assert.equal(applicable_text(state, scope), '');
+  assert.equal(applicable_text(state), '');
+});
+
+const admission_token = job => ({ id: job.id, attempt: job.attempt, entries_revision: job.entries_revision });
+const admission_sections = (...ids) => ({ requirements: ids, delegation: [], progress: [] });
+const run_admission = (state, job, fields) => change_managed_experience(state,
+  { action: 'admission-result', ...admission_token(job), ...fields }, null, true);
+
+test('experience admission applies unchanged handwriting and invalidates stale confirmations', () => {
+  const state = experiences({});
+  const a = change_managed_experience(state, { action: 'add', text: 'Review' });
+  const b = change_managed_experience(state, { action: 'add', text: 'Publish' });
+  assert.equal(applicable_text(state), '');
+  const result = { outcome: 'revise', text: 'Publish after review', sections: admission_sections(b.entry_id) };
+  assert.throws(() => change_managed_experience(state, { action: 'admission-result', ...admission_token(b), ...result }));
+  run_admission(state, b, result);
+  assert.equal(b.proposal.after, 'Publish after review');
+  run_admission(state, a, { outcome: 'pass', sections: admission_sections(a.entry_id) });
+  assert.equal(a.status, 'effective');
+  assert.match(applicable_text(state), /^### /);
+  const obsolete = admission_token(b);
+  change_managed_experience(state, { action: 'confirm', ...obsolete });
+  assert.equal(b.status, 'checking');
+  assert.notEqual(b.attempt, obsolete.attempt);
+  assert.throws(() => change_managed_experience(state, { action: 'admission-result', ...obsolete, ...result }, null, true));
+  run_admission(state, b, { ...result, sections: admission_sections(a.entry_id, b.entry_id) });
+  change_managed_experience(state, { action: 'confirm', ...admission_token(b) });
+  assert.equal(state.organized.version, 2);
+  assert.equal(state.entries.length, 2);
+});
+
+test('experience admission retains evidence through conflict resolution, source withdrawal and distillation', () => {
+  const state = experiences({});
+  const source = { kind: 'moss', room_id: 'r', message_id: 1 };
+  const extra = { kind: 'moss', room_id: 'r', message_id: 2 };
+  const add = change_managed_experience(state, { action: 'propose', text: 'Review migrations', extra_sources: [extra] }, source);
+  run_admission(state, add, { outcome: 'pass', sections: admission_sections(add.entry_id) });
+  assert.equal(add.status, 'awaiting_confirmation');
+  change_managed_experience(state, { action: 'confirm', ...admission_token(add) });
+  const conflict = change_managed_experience(state, { action: 'add', text: 'No review for small changes' });
+  run_admission(state, conflict, { outcome: 'conflict', conflicts: [{ id: add.entry_id, scenario: 'Small migrations' }] });
+  assert.deepEqual(conflict.conflicts[0].text, 'Review migrations');
+  change_managed_experience(state, { action: 'resolve', ...admission_token(conflict), choice: 'separate', text: 'No review for small non-migrations' });
+  run_admission(state, conflict, { outcome: 'pass', sections: admission_sections(add.entry_id, conflict.entry_id) });
+  change_managed_experience(state, { action: 'confirm', ...admission_token(conflict) });
+  const revoke = change_managed_experience(state, { action: 'revoke-source', id: add.entry_id, room_id: 'r', message_id: 1 });
+  run_admission(state, revoke, { outcome: 'revise', text: 'Review data migrations', sections: admission_sections(add.entry_id, conflict.entry_id) });
+  change_managed_experience(state, { action: 'confirm', ...admission_token(revoke) });
+  assert.deepEqual(state.entries[0].sources, [extra]);
+  const distill = change_managed_experience(state, { action: 'distill', id: add.entry_id });
+  run_admission(state, distill, { outcome: 'revise', text: 'Independently review data migrations', sections: admission_sections(add.entry_id, conflict.entry_id) });
+  change_managed_experience(state, { action: 'confirm', ...admission_token(distill) });
+  assert.equal(state.entries[0].distilled, true);
+  assert.deepEqual(state.entries[0].sources, []);
+  assert.deepEqual(state.entry_history.at(-1).sources, [extra]);
+});
+
+test('experience admission fallback is owner-only and uses the verified source of room intentions', () => {
+  const state = experiences({});
+  change_managed_experience(state, { action: 'propose', stage: 'intent', text: 'Short summary' },
+    { kind: 'host', room_id: 'r', message_id: 1, full_text: 'Verified original' });
+  const intent = state.suggestions[0];
+  const ai = change_managed_experience(state, { action: 'go', id: intent.id });
+  assert.equal(ai.text, 'Verified original');
+  run_admission(state, ai, { outcome: 'failed' });
+  assert.throws(() => change_managed_experience(state, { action: 'direct-enable', id: ai.id }, null, false, false));
+  const owned = change_managed_experience(state, { action: 'add', text: 'Handwritten' });
+  assert.throws(() => change_managed_experience(state, { action: 'direct-enable', id: owned.id }));
+  change_managed_experience(state, { action: 'admission-delivery', ...admission_token(owned), failure: 'not_configured' }, null, true);
+  assert.throws(() => change_managed_experience(state, { action: 'direct-enable', id: owned.id }, null, false, true));
+  change_managed_experience(state, { action: 'direct-enable', id: owned.id }, null, false, false);
+  assert.deepEqual([owned.status, state.entries[0].unreviewed], ['unreviewed', true]);
+  assert.match(applicable_text(state), /Handwritten/);
+});
+
+test('experience admission rejects incomplete drafts and limits replacement to the confirmed conflict', () => {
+  const state = experiences({});
+  change_experience(state, { action: 'add', text: 'Old rule' });
+  change_experience(state, { action: 'add', text: 'Other rule' });
+  const [old, other] = state.entries;
+  const conflicted = () => {
+    const job = change_managed_experience(state, { action: 'add', text: 'New rule' });
+    run_admission(state, job, { outcome: 'conflict', conflicts: [{ id: old.id, scenario: 'Small changes' }] });
+    return job;
+  };
+  const discarded = conflicted();
+  change_managed_experience(state, { action: 'resolve', ...admission_token(discarded), choice: 'discard' });
+  assert.equal(discarded.status, 'dismissed');
+  const revised = conflicted();
+  change_managed_experience(state, { action: 'resolve', ...admission_token(revised), choice: 'replace' });
+  assert.throws(() => run_admission(state, revised, { outcome: 'pass', sections: admission_sections(revised.entry_id) }));
+  run_admission(state, revised, { outcome: 'pass', sections: admission_sections(revised.entry_id, other.id) });
+  assert.deepEqual(revised.proposal.removed, [{ id: old.id, text: old.text }]);
+  assert.throws(() => change_managed_experience(state, { action: 'confirm', id: revised.id }), { http_status: 400 });
+  assert.throws(() => change_managed_experience(state, { action: 'confirm', ...admission_token(revised), attempt: 'old' }), { http_status: 409 });
+  change_managed_experience(state, { action: 'confirm', ...admission_token(revised) });
+  assert.deepEqual(state.entries.map(row => row.id), [other.id, revised.entry_id]);
 });

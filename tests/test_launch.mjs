@@ -33,6 +33,8 @@ import { save_site_connection } from '../runner/discussion_local.mjs';
 import { software_models, software_skills } from '../runner/adapters/index.mjs';
 import { device_command, pairing_passkey_challenge, pairing_proof, start_pairing } from '../runner/device_auth.mjs';
 import { software_device, software_passkey } from './passkey_authenticator.mjs';
+import { remote_execution_details } from '../runner/discussion_launch.mjs';
+import { record_wakeup_text } from '../runner/wakeup_text.mjs';
 
 /** Pair a software browser with this computer the way a phone does after scanning the code. */
 async function pair_test_device(home, machine_id) {
@@ -324,6 +326,36 @@ async function request(site, path, body, headers = {}) {
     outgoing.end(text);
   });
 }
+
+test('wakeup text uses execution details but only the room owner can read it', async t => {
+  const f = await fixture(t);
+  const config = load_config((await launch_discussion(f.home, f.input, f.options)).config_path);
+  const route = '/api/local/execution-details';
+  const local = { 'X-CoDiscuss-Local': '1' };
+  const raw = '  原始唤醒文本\n含第二行和空白\n';
+  mkdirSync(config.directory, { recursive: true });
+  record_wakeup_text(config.directory, 'free-12', raw);
+  record_wakeup_text(config.directory, 'chat-12', '不同的私聊轮次');
+  const input = { room_id: config.room, execution_id: 12, wakeup_text: true };
+  const owner = { ...input, token: config.token };
+  const result = await request(f.site, route, owner, local);
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(result.body, { wakeup_text: raw });
+  assert.match(result.headers['cache-control'], /no-store/);
+  assert.deepEqual((await request(f.site, route, { ...owner, chat_id: 12 }, local)).body, { wakeup_text: '不同的私聊轮次' });
+  assert.deepEqual((await request(f.site, route, { ...owner, execution_id: 13 }, local)).body, { wakeup_text: null });
+  assert.ok(!Object.hasOwn((await request(f.site, route, { ...owner, wakeup_text: false }, local)).body, 'wakeup_text'));
+  for (const member of ['Codex', 'Claude']) {
+    const token = config.members[member].token;
+    assert.equal((await request(f.site, route, { ...input, token }, local)).status, 403);
+    assert.equal((await request(f.site, route, input, { ...local, 'X-Discussion-Token': token })).status, 403);
+    assert.equal((await request(f.site, route, owner, { ...local, 'X-Discussion-Token': token })).status, 403);
+    await assert.rejects(remote_execution_details(f.home, { ...input, site: f.site, token }), /403/);
+  }
+  assert.equal((await request(f.site, route, owner, { ...local, 'X-CoDiscuss-Acting-Member': 'Claude' })).status, 403);
+  await assert.rejects(remote_execution_details(f.home, { ...input, site: f.site, _moss_owner: true }), /控制凭据/);
+  assert.deepEqual(await remote_execution_details(f.home, { ...owner, site: f.site }), { wakeup_text: raw });
+});
 
 test('project cloud upload returns a pollable task and checks the project and room owner', async t => {
   const f = await fixture(t);
@@ -3834,7 +3866,7 @@ test('experience CLI checks source messages and refuses member management', asyn
   const { home, config, directory, access_file } = await host_management_fixture(t);
   const env = { ...process.env, DISCUSS_SERVICE_HOME: home, DISCUSS_ACCESS_FILE: access_file };
   const file = join(directory, 'proposal.json');
-  writeFileSync(file, JSON.stringify({ text: 'Review changes' }));
+  writeFileSync(file, JSON.stringify({ text: 'Review changes', scope: 'not-a-project-path' }));
   const settingsFile = join(directory, 'settings-input.json');
   writeFileSync(settingsFile, JSON.stringify({ experience: { action: 'list' } }));
   const cli = (args, input) => spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', ...args],
@@ -3867,6 +3899,7 @@ test('experience CLI checks source messages and refuses member management', asyn
   const valid = propose(user.message.id);
   assert.equal(valid.status, 0, valid.stderr);
   assert.equal(launch_settings(home).host_experience.suggestions[0].source.excerpt, 'Source words');
+  assert.equal(launch_settings(home).host_experience.suggestions[0].scope, 'global');
   await api(config, '/messages/' + user.message.id + '/retract', {});
   assert.notEqual(propose(user.message.id).status, 0);
   const path = join(home, 'launch-settings.json'), saved = JSON.parse(readFileSync(path, 'utf8'));
@@ -4111,7 +4144,8 @@ test('launch prompts model rules preserve local overrides across CLI and setting
   const id = 'carbon-single-stage';
   const file = join(home, 'rule.txt');
   writeFileSync(file, 'Local Carbon advice.');
-  save_launch_settings(home, { system_prompts: { host: 'Global host preference.', host_model_rules: { [id]: { enabled: false } } } });
+  writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ participants: {}, system_prompts: { host: 'Global host preference.' } }));
+  save_launch_settings(home, { system_prompts: { host_model_rules: { [id]: { enabled: false } } } });
   const run = (...args) => {
     const child = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'prompts', ...args],
       { encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: home } });
@@ -4491,6 +4525,53 @@ test('MOSS task preset runs in a separate workspace and its delivered result ope
   assert.equal(second_review.requests[0].steward_review.text, rework_text);
 });
 
+test('experience admission delivers through MOSS and binds results to the active main-window check', async t => {
+  const f = await fixture(t);
+  const { deliver_experience_admission, moss_experience, steward_command } = await import('../runner/discussion_launch.mjs');
+  mkdirSync(f.home, { recursive: true });
+  writeFileSync(join(f.home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(f.site).port) }));
+  const owner = text => save_launch_settings(f.home, { experience: { action: 'add', text } }).host_experience.admissions.at(-1);
+  const no_moss = owner('Offline note');
+  await deliver_experience_admission(f.home);
+  assert.equal(launch_settings(f.home).host_experience.admissions[0].failure, 'not_configured');
+  assert.equal(launch_settings(f.home).host_experience.entries.length, 0);
+  const owner_env = { ...process.env, DISCUSS_SERVICE_HOME: f.home };
+  const direct = () => spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'experience', 'direct-enable', '--id', no_moss.id],
+    { env: owner_env, encoding: 'utf8' });
+  save_launch_settings(f.home, {}, { adapter: 'codex_cli' });
+  assert.notEqual(direct().status, 0, 'configuring MOSS invalidates a previously offered bypass');
+  assert.equal(launch_settings(f.home).host_experience.entries.length, 0);
+  save_launch_settings(f.home, {}, { adapter: '' });
+  const enabled = direct();
+  assert.equal(enabled.status, 0, enabled.stderr);
+  assert.equal(JSON.parse(enabled.stdout).entries[0].unreviewed, true);
+  const remote = spawnSync(process.execPath, [join(ROOT, 'runner', 'discussion_launch.mjs'), 'settings', '--remote', '--stdin'],
+    { env: owner_env, encoding: 'utf8', input: JSON.stringify({ experience: { action: 'list' } }) });
+  assert.equal(remote.status, 0, remote.stderr);
+  assert.equal(JSON.parse(remote.stdout).host_experience.admissions[0].status, 'unreviewed');
+  save_launch_settings(f.home, { participants: f.input.participants }, { adapter: 'codex_cli' });
+  const { room_id } = await steward_command(f.home, 'steward', { open: true }, f.options);
+  const job = owner('Review migrations');
+  await deliver_experience_admission(f.home);
+  const config = load_config(read_registry(f.home)[0]), access = join(f.directory, 'admission.access.json');
+  const room = await api(config, '');
+  const host = room.free.members.find(member => member.name === room.host);
+  const request = { action: 'admission-read', id: job.id, attempt: job.attempt };
+  const credential = { site: f.site, room: room_id, token: config.members[host.name].token };
+  writeFileSync(access, JSON.stringify(credential));
+  await assert.rejects(moss_experience(f.home, access, request));
+  const run = await api(config, '/executions', { member_id: host.id, client_id: randomUUID() });
+  writeFileSync(access, JSON.stringify({ ...credential, execution_id: run.id, room: 'not-the-main-window' }));
+  await assert.rejects(moss_experience(f.home, access, request));
+  writeFileSync(access, JSON.stringify({ ...credential, execution_id: run.id }));
+  const read = await moss_experience(f.home, access, request);
+  assert.equal(read.job.text, 'Review migrations');
+  const result = { ...request, action: 'admission-result', entries_revision: read.job.entries_revision, outcome: 'pass',
+    sections: { requirements: [job.entry_id], delegation: [], progress: [no_moss.entry_id] } };
+  assert.equal((await moss_experience(f.home, access, result)).job.status, 'effective');
+  await assert.rejects(moss_experience(f.home, access, result));
+});
+
 test('daily experience review shares the MOSS duty and validates cross-room sources and limits', async t => {
   const f = await fixture(t);
   const { experience_review, moss_experience, steward_command } = await import('../runner/discussion_launch.mjs');
@@ -4526,7 +4607,7 @@ test('daily experience review shares the MOSS duty and validates cross-room sour
     room: { title: 'Review source', mode: 'free', host: 'Codex', members: ['Codex'], submission_id: randomUUID() } }, f.options);
   const config = load_config(config_path);
   const message = (await api(config, '/messages', { author: '用户', text: 'Actual excerpt', submission_id: randomUUID() })).message;
-  const input = { room_id: config.room, message_id: message.id, text: 'Review access changes' };
+  const input = { room_id: config.room, message_id: message.id, text: 'Review access changes', scope: 'not-a-project-path' };
   const db = new DatabaseSync(join(f.directory, 'site.sqlite3'));
   const rejected_sources = {};
   try {
@@ -4550,6 +4631,7 @@ test('daily experience review shares the MOSS duty and validates cross-room sour
   const state = launch_settings(f.home).host_experience;
   assert.equal(state.suggestions.length, 10);
   assert.equal(state.suggestions[0].source.kind, 'moss');
+  assert.ok(state.suggestions.every(item => item.scope === 'global'));
   assert.equal(state.suggestions[0].source.excerpt, 'Actual excerpt');
   assert.deepEqual(state.reviews.map(item => item.text), ['Nothing to adjust.', 'No change needed']);
 });

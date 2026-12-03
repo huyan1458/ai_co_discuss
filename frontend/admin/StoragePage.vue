@@ -14,8 +14,8 @@ import { cloud_delete_notices, connection_test_notice, delete_cloud_files, objec
   object_storage_providers, object_storage_values, s3_connection_payload, setting_change_warning } from "../object-storage-fields.js";
 
 const { state, notify, refreshed, reload, storage_raw: raw, storage_loading: loading, storage_error: error, load_storage, accept_storage } = inject("panel");
+const repair_open = ref(false);
 const preview = ref(null);
-const selected = ref(false);
 const repairing = ref(false);
 const analyzing = ref(false);
 const groups = computed(() => ({
@@ -34,17 +34,30 @@ async function analyze_storage() {
   finally { analyzing.value = false; }
 }
 
-async function repair(apply = false) {
-  if (repairing.value || (apply && (!selected.value || !window.confirm(t("确认删除所选日志？此操作无法撤销。"))))) return;
+let repair_seq = 0;
+/** Open the deep-repair dialog at once and estimate the removable logs inside it. */
+async function open_repair() {
+  const seq = ++repair_seq;
+  preview.value = null;
+  repair_open.value = true;
+  try {
+    const result = await call("storage/repair", {});
+    if (seq === repair_seq && repair_open.value) preview.value = result;
+  } catch (failure) {
+    if (seq === repair_seq) repair_open.value = false;
+    notify("error", failure.message);
+  }
+}
+
+/** Delete finished execution logs once the dialog is confirmed. */
+async function apply_repair() {
+  if (repairing.value || !preview.value?.freed_bytes) return;
   repairing.value = true;
   try {
-    const result = await call("storage/repair", apply ? { logs: true, confirm: true } : {});
-    preview.value = apply ? null : result;
-    selected.value = false;
-    if (apply) {
-      notify(result.failed ? "warning" : "info", t("已释放 {size}，跳过 {count} 项", { size: format_storage_bytes(result.freed_bytes), count: result.failed }));
-      await load_storage();
-    }
+    const result = await call("storage/repair", { logs: true, confirm: true });
+    repair_open.value = false;
+    notify(result.failed ? "warning" : "info", t("已释放 {size}，跳过 {count} 项", { size: format_storage_bytes(result.freed_bytes), count: result.failed }));
+    await load_storage();
   } catch (failure) { notify("error", failure.message); }
   finally { repairing.value = false; }
 }
@@ -435,7 +448,9 @@ watch(refreshed, () => load_storage());
               <UIcon :name="cleaning.has('__all__') ? 'i-lucide-loader' : 'i-lucide-trash-2'" :class="{ 'animate-spin': cleaning.has('__all__') }" />
               {{ cleaning.has('__all__') ? t("清理中…") : t("安全清理") }}
             </button>
-            <button class="panel-button is-outline is-small storage-danger" :disabled="repairing" @click="repair()">{{ t("深度修理") }}</button>
+            <button type="button" class="panel-button is-outline is-small storage-danger" @click="open_repair()">
+              <UIcon name="i-lucide-wrench" />{{ t("深度修理") }}
+            </button>
           </div>
         </div>
         <ul v-if="raw?.groups" class="storage-member-list">
@@ -444,13 +459,6 @@ watch(refreshed, () => load_storage());
             <span class="storage-member-size">{{ format_storage_bytes(raw.groups[key]) }}</span>
           </li>
         </ul>
-        <p v-if="preview && snapshot.unreadable" class="panel-note is-amber">{{ t("无法核实不可读目录的大小、内容和当前使用者，已保留。") }}</p>
-        <p v-if="preview && raw?.groups?.['panel-window']" class="panel-note">{{ t("窗口配置占 {size}。无法确认所有窗口进程已退出，已保留登录和窗口数据。", { size: format_storage_bytes(raw.groups['panel-window']) }) }}</p>
-        <div v-if="preview" class="panel-row">
-          <label><input type="checkbox" v-model="selected"> {{ t("删除已结束执行的日志（含最近 24 小时），之后无法排查这些执行。预计释放 {size}。", { size: format_storage_bytes(preview.freed_bytes) }) }}</label>
-          <button class="panel-button storage-danger" :disabled="!selected || repairing" @click="repair(true)">{{ t("确认深度修理") }}</button>
-          <button class="panel-button" :disabled="repairing" @click="preview = null">{{ t("取消") }}</button>
-        </div>
         <div class="panel-row">
           <div class="panel-tile"><UIcon name="i-lucide-folder-archive" /></div>
           <div class="panel-main">
@@ -612,10 +620,34 @@ watch(refreshed, () => load_storage());
       </div>
     </template>
   </UModal>
+  <UModal :open="repair_open" :title="t('深度修理')" @update:open="(open) => { if (!open && !repairing) repair_open = false; }">
+    <template #body>
+      <p style="margin: 0; color: #4b5563; font-size: 14px; line-height: 1.7">{{ t("删除已结束执行的日志（含最近 24 小时），之后无法排查这些执行。此操作无法撤销。") }}</p>
+      <div class="storage-repair-size">
+        <span>{{ t("预计释放") }}</span>
+        <strong>{{ preview ? format_storage_bytes(preview.freed_bytes) : t("预估中…") }}</strong>
+      </div>
+      <ul v-if="snapshot?.unreadable || raw?.groups?.['panel-window']" class="storage-repair-kept">
+        <li v-if="snapshot?.unreadable">{{ t("{count} 处不可读目录：无法核实大小、内容和当前使用者，会保留。", { count: snapshot.unreadable }) }}</li>
+        <li v-if="raw?.groups?.['panel-window']">{{ t("管理面板窗口缓存 {size}：无法确认所有窗口进程已退出，会保留登录和窗口数据。", { size: format_storage_bytes(raw.groups['panel-window']) }) }}</li>
+      </ul>
+      <div class="panel-form-foot">
+        <button type="button" class="panel-button is-plain" :disabled="repairing" @click="repair_open = false">{{ t("取消") }}</button>
+        <button type="button" class="panel-button is-primary storage-repair-confirm" :disabled="!preview?.freed_bytes || repairing" @click="apply_repair">
+          {{ repairing ? t("删除中…") : t("删除日志") }}
+        </button>
+      </div>
+    </template>
+  </UModal>
 </template>
 
 <style scoped>
 .storage-danger { color: var(--panel-red); }
+.storage-repair-size { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 14px; padding: 10px 12px; border-radius: 12px; background: var(--panel-tint); font-size: 14px; }
+.storage-repair-size strong { font-variant-numeric: tabular-nums; }
+.storage-repair-kept { margin: 12px 0 0; padding-left: 18px; color: var(--panel-muted); font-size: 13px; line-height: 1.6; }
+.panel-button.storage-repair-confirm { background: var(--panel-red); }
+.panel-button.storage-repair-confirm:hover:not(:disabled) { background: #dc2626; }
 .storage-head-actions { display: flex; align-items: center; gap: 6px; }
 .storage-banner { margin-bottom: 12px; }
 .storage-object-form { flex-direction: column; align-items: stretch; gap: 12px; min-width: 0; max-width: 520px; margin: 0; padding-inline: 0; border: 0; }

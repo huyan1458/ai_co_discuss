@@ -92,8 +92,14 @@ function select_skills(skills, checked) {
     else selected.value.delete(skill.name);
   }
 }
-// The installed list is long (the owner's often holds dozens), so it starts folded with a count per source.
-const installed_open = ref(false);
+// A short installed list starts open so its names show at once; a long one (the owner's often holds dozens) starts
+// folded with a count per source. Once the owner toggles it, that choice stays.
+const INSTALLED_OPEN_MAX = 12;
+const installed_toggled = ref(null);
+const installed_open = computed({
+  get: () => installed_toggled.value ?? installed.value.length <= INSTALLED_OPEN_MAX,
+  set: (value) => { installed_toggled.value = value; },
+});
 const summary = computed(() => {
   const counts = new Map();
   for (const skill of installed.value) counts.set(source(skill).label, (counts.get(source(skill).label) || 0) + 1);
@@ -101,12 +107,15 @@ const summary = computed(() => {
 });
 // Shown on the folded row too, so a newer shipped version is noticed without opening the list.
 const outdated = computed(() => installed.value.filter(skill => skill.outdated));
-function state_label(skill) {
+/** The state tag of a shipped skill in the official list, or null while it is not installed. */
+function state_tag(skill) {
   const current = installed_skill(skill.name);
-  if (current?.outdated) return t('更新');
-  if (current?.modified) return t('已本地修改');
-  return current?.official ? t('已安装') : replacing(skill.name) ? t('替换安装') : '';
+  if (current?.outdated) return { label: t('可更新'), tag: 'is-blue' };
+  if (current?.modified) return { label: t('已本地修改'), tag: 'is-amber' };
+  if (current?.official) return { label: t('已安装'), tag: 'is-green' };
+  return replacing(skill.name) ? { label: t('同名技能已存在'), tag: 'is-gray' } : null;
 }
+const official_installed = computed(() => official.value.filter(skill => installed_skill(skill.name)?.official).length);
 const layout_ok = computed(() => env.value?.layout && Object.values(env.value.layout).every(Boolean));
 
 async function init() {
@@ -186,6 +195,8 @@ function close_library() { library_open.value = false; load(); }
           <button type="button" class="env-toggle" :disabled="!installed.length" @click="installed_open = !installed_open">
             <strong>{{ t('已安装（{value1}）', { value1: installed.length }) }}</strong><small>{{ installed.length ? summary : t('暂无已安装技能') }}</small>
             <span v-if="outdated.length" class="panel-tag is-blue">{{ t('{value1} 个可更新', { value1: outdated.length }) }}</span>
+            <span v-else-if="env && installed.some(skill => skill.discussion || skill.official)" class="panel-tag is-green"
+              :title="t('共议内置技能随共议更新自动同步；官方随包技能有新版时这里显示可更新。技能库与手动安装的技能不检查版本。')">{{ t('随包技能均为最新') }}</span>
             <UIcon v-if="installed.length" :name="installed_open ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" /></button>
           <button v-if="outdated.length" type="button" class="panel-button is-outline is-small" :disabled="outdated.every(skill => pending.has(operation_key(skill.name)))"
             @click="change(outdated.map(skill => official_skill(skill.name) || skill), 'official')">{{ t('全部更新') }}</button>
@@ -197,10 +208,8 @@ function close_library() { library_open.value = false; load(); }
         </div>
       </div>
 
-      <div class="env-block">
+      <div v-if="available.length" class="env-block">
         <strong>{{ t('可从技能库安装') }}</strong>
-        <p v-if="!library.length" class="env-empty">{{ t('技能库为空。请先通过“管理技能库”导入技能。') }}</p>
-        <p v-else-if="!available.length" class="env-empty">{{ t('技能库中的技能均已安装。') }}</p>
         <div v-for="skill in available" :key="skill.name" class="env-skill">
           <span><b>{{ skill.name }}</b><small :title="skill.description">{{ skill.description || t('（SKILL.md 没写描述）') }}</small></span>
           <button type="button" class="panel-button is-outline is-small" :disabled="pending.has(operation_key(skill.name))" @click="change([skill], 'library')">
@@ -208,7 +217,8 @@ function close_library() { library_open.value = false; load(); }
         </div>
       </div>
       <div class="env-block">
-        <strong>{{ t('官方随包技能') }}</strong>
+        <div class="env-heading"><strong>{{ t('官方随包技能') }}</strong>
+          <small v-if="official.length">{{ t('已安装 {installed} / {total}', { installed: official_installed, total: official.length }) }}</small></div>
         <input v-model="search" :disabled="!env && !catalog_cache" class="panel-input" type="search" :placeholder="t('搜索技能名称或描述')" :aria-label="t('搜索技能名称或描述')" />
         <div v-if="!env && !catalog_cache" role="status" :aria-label="t('读取中…')">
           <USkeleton class="env-skeleton h-5 w-20 bg-accented" /><div class="env-skill"><USkeleton class="env-skeleton h-7 w-40 bg-accented" /></div>
@@ -222,7 +232,7 @@ function close_library() { library_open.value = false; load(); }
               @change="select_skills([skill], $event.target.checked)" />
             <span><b>{{ skill.label }}</b><small :title="skill.description">{{ skill.name }} · {{ skill.description }}</small>
               <small v-if="replacing(skill.name)" class="env-backup-note">{{ t('内容不同时，替换前会自动备份已安装的副本') }}</small></span>
-            <small>{{ state_label(skill) }}</small>
+            <em v-if="state_tag(skill)" :class="state_tag(skill).tag">{{ state_tag(skill).label }}</em>
           </label>
         </div>
         <div class="env-actions"><button type="button" class="panel-button is-primary is-small" :disabled="!selection.picked.length"
@@ -266,6 +276,9 @@ function close_library() { library_open.value = false; load(); }
 .env-text small { color: var(--panel-faint); font-size: 12px; }
 .env-block { display: flex; flex-direction: column; gap: 4px; padding: 14px 4px; border-top: 1px solid var(--panel-line); }
 .env-block > strong { margin-bottom: 4px; font-size: 14px; }
+.env-heading { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+.env-heading strong { font-size: 14px; }
+.env-heading small { color: var(--panel-faint); font-size: 12px; }
 .env-empty { margin: 0; color: var(--panel-faint); font-size: 13px; }
 .env-skill { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 6px 10px; border-radius: 10px; }
 .env-skill:hover { background: var(--panel-tint); }

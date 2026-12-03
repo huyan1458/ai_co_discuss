@@ -19,6 +19,7 @@ metadata:
 | 用户要求整理文档、给文档瘦身；或你在约定时机提出、用户同意 | 子工作流 `tidy-docs` |
 | 作品 README 声明了寒区生存顾问，走到阶段构思；或要核实寒区生存段落 | 子工作流 `luke-nichols`（卢克） |
 | 作品 README 声明了航海顾问，走到阶段构思；或要核实航海段落 | 子工作流 `jack-sparrow`（杰克船长） |
+| 用户要求给作品配图，出定妆照、设定图、地图、某几集插图或单图返修 | 子工作流 `story-illust` |
 | 问答、讨论设定、其他不动正文的事 | 按普通请求处理 |
 
 **讨论请谁**：讨论由编剧、批评家·设定、写手、批评家·人物参加，读者和记录员不参加。除主持人外，同一家模型只上一位专家，免得观点雷同。议题牵涉多集时，主持人先竖查排线表，把排线表列进讨论材料，编剧和批评家·设定必读。
@@ -228,3 +229,4 @@ metadata:
 | 整理文档（`tidy-docs`） | 用户要求整理文档、瘦身；阶段通读裁定后、开新一部前、改完一大批已写的集后，由你提出、用户同意才用 | `workflows/tidy-docs/SKILL.md`；标准见 `workflows/tidy-docs/references/文档标准.md` |
 | 卢克（`luke-nichols`） | 作品 README 声明用这位寒区生存顾问时；挂在阶段构思、验收前加审两步 | `workflows/luke-nichols/SKILL.md` |
 | 杰克船长（`jack-sparrow`） | 作品 README 声明用这位航海顾问时；挂在阶段构思、验收前加审两步 | `workflows/jack-sparrow/SKILL.md` |
+| 插图与美术设定（`story-illust`） | 用户要求给作品配图，出定妆照、设定图、地图、某几集插图或单图返修时用；不在写集、改集中途顺带做 | `workflows/story-illust/SKILL.md` |

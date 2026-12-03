@@ -5,9 +5,10 @@ const workflow_cache = new Map();
 <script setup>
 /**
  * The workflows in one account's library, each with its name, roles and state. The header behaves like the version
- * check on the overview page: a tag says whether the library matches the shipped workflows; one icon button re-checks
- * while it does, and once something differs turns into "同步到最新版", which asks first, then installs the shipped ones
- * the library lacks and replaces those whose copy differs (edited or older), backing each replaced copy up first.
+ * check on the overview page: a tag says whether the library matches the shipped workflows, an icon button re-checks,
+ * and "同步到最新版" (enabled once something differs) asks first, then installs the shipped ones the library lacks and
+ * replaces those whose copy differs (edited or older), backing each replaced copy up first. The rows mark which
+ * workflows differ, and list the missing shipped ones after the installed ones.
  * `account` is "" for the owner. Workflows are edited and disabled in the CoDiscuss site's sidebar, not here.
  */
 import { computed, inject, onMounted, ref, watch } from "vue";
@@ -45,7 +46,8 @@ watch(base, (target) => {
 
 const missing = computed(() => result.value?.missing || []);
 /** Shown names of the workflows that differ from the shipped version. */
-const outdated = computed(() => (result.value?.outdated || []).map((id) => result.value.workflows.find((flow) => flow.id === id)?.label || id));
+const outdated_ids = computed(() => new Set(result.value?.outdated || []));
+const outdated = computed(() => [...outdated_ids.value].map((id) => result.value.workflows.find((flow) => flow.id === id)?.label || id));
 const behind = computed(() => missing.value.length + outdated.value.length > 0);
 
 /** Install the missing shipped workflows, then replace the differing ones (each backed up first). */
@@ -90,12 +92,10 @@ async function sync() {
       <div class="flows-actions">
         <button type="button" class="panel-icon-button" :class="{ 'is-spinning': loading }" :disabled="loading || syncing"
           :title="t('检查随包工作流')" :aria-label="t('检查随包工作流')" @click="load(true)"><UIcon name="i-lucide-refresh-cw" /></button>
-        <span :title="loading ? t('正在检查…') : !behind ? (result && !result.error ? t('已是最新') : t('暂不可用')) : t('同步到最新版')">
-          <button type="button" class="panel-icon-button flows-sync" :disabled="!behind || loading || syncing"
-            :aria-label="t('同步到最新版')" @click="confirming = true">
-            <UIcon :name="syncing ? 'i-lucide-loader' : 'i-lucide-download'" :class="{ 'animate-spin': syncing }" />
-          </button>
-        </span>
+        <button type="button" class="panel-button is-primary is-small" :disabled="!behind || loading || syncing"
+          :title="behind ? '' : t('已是最新')" @click="confirming = true">
+          <UIcon :name="syncing ? 'i-lucide-loader' : 'i-lucide-download'" :class="{ 'animate-spin': syncing }" />{{ t('同步到最新版') }}
+        </button>
       </div>
     </div>
     <p v-if="result?.error" class="panel-note is-amber"><UIcon name="i-lucide-circle-alert" />{{ result.error }}</p>
@@ -106,19 +106,23 @@ async function sync() {
       </div>
     </div>
     <template v-else>
-      <p v-if="behind" class="flows-status">
-        <span v-if="missing.length">{{ t('缺少随包工作流：{value1}', { value1: missing.join("、") }) }}</span>
-        <span v-if="outdated.length">{{ t('与随包最新版不同：{value1}', { value1: outdated.join("、") }) }}</span>
-      </p>
-      <p v-if="!result.workflows.length" class="flows-empty">{{ t('暂无工作流。') }}</p>
+      <p v-if="!result.workflows.length && !missing.length" class="flows-empty">{{ t('暂无工作流。') }}</p>
       <div v-for="flow in result.workflows" :key="flow.id" class="flows-row">
         <UIcon name="i-lucide-workflow" class="flows-icon" />
         <div class="flows-text">
           <strong>{{ flow.label }}
             <span class="panel-tag is-gray">{{ t('{value1} 个角色', { value1: flow.cards }) }}</span>
+            <span v-if="outdated_ids.has(flow.id)" class="panel-tag is-blue" :title="t('与随包最新版不同，同步时会先备份再替换')">{{ t('有新版本') }}</span>
             <span v-if="flow.disabled" class="panel-tag is-gray">{{ t('已停用') }}</span>
             <span v-if="flow.error" class="panel-tag is-amber">{{ t('无法读取') }}</span></strong>
           <small :title="flow.error || flow.description">{{ flow.error || flow.description || flow.id }}</small>
+        </div>
+      </div>
+      <div v-for="id in missing" :key="id" class="flows-row is-missing">
+        <UIcon name="i-lucide-workflow" class="flows-icon" />
+        <div class="flows-text">
+          <strong>{{ id }} <span class="panel-tag is-blue">{{ t('未安装') }}</span></strong>
+          <small>{{ t('随包工作流，同步到最新版时补装') }}</small>
         </div>
       </div>
     </template>
@@ -146,15 +150,19 @@ async function sync() {
 .flows-badge { display: flex; align-items: center; }
 .flows-head small { display: -webkit-box; height: 32px; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; color: var(--panel-faint); font-weight: 400; line-height: 16px; }
 .flows-actions { display: inline-flex; flex-shrink: 0; gap: 4px; }
-.flows-actions > span { display: inline-flex; }
 .flows-empty { margin: 0; padding: 12px 4px; border-top: 1px solid var(--panel-line); color: var(--panel-faint); font-size: 13px; }
 .flows-row { display: flex; align-items: center; gap: 12px; padding: 12px 4px; border-top: 1px solid var(--panel-line); }
 .flows-icon { width: 20px; height: 20px; flex-shrink: 0; color: var(--panel-muted); }
 .flows-text { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
 .flows-text strong { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; }
 .flows-text small { overflow: hidden; color: var(--panel-faint); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
-.flows-status { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 8px 4px; color: var(--panel-amber); font-size: 13px; }
-.flows-sync:not(:disabled) { background: var(--panel-blue); color: #fff; }
-.flows-sync:hover:not(:disabled) { background: #2563eb; color: #fff; }
+.flows-row.is-missing .flows-icon, .flows-row.is-missing strong { color: var(--panel-faint); }
+.flows-actions > button { white-space: nowrap; }
+.flows-text strong { flex-wrap: wrap; row-gap: 4px; }
+.flows-text strong .panel-tag { flex-shrink: 0; white-space: nowrap; }
+@media (max-width: 640px) {
+  .flows-head { flex-wrap: wrap; }
+  .flows-actions { margin-left: auto; }
+}
 .flows-confirm { margin: 0 0 8px; font-size: 14px; }
 </style>

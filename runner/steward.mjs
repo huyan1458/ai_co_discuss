@@ -297,7 +297,8 @@ export function steward_message(skill, context, lang, confirmed = false) {
   const locale = /^en(?:-|$)/i.test(lang || '') ? 'en' : 'zh-CN';
   const empty = context == null || context === '' || (typeof context === 'object' && !Object.keys(context).length);
   const words = typeof context === 'string' && !empty;
-  const [request, consent] = SKILL_REQUESTS[skill]?.(locale)
+  const [request, consent] = (skill === 'dispatch-analysis' && context?.mode === 'admission'
+    ? [t('请只检查本次待入库经验，不跑每日排查。', {}, locale), ''] : SKILL_REQUESTS[skill]?.(locale))
     || [words ? context : t('请用这个技能处理，结果在这里回复我。', {}, locale), ''];
   // A sentence from the caller is shown as written; structured data from scripts keeps its labelled JSON block.
   const detail = empty || request === context ? '' : words ? context
@@ -361,10 +362,10 @@ export function steward_profile(home, settings, view, resolve_profile) {
 }
 
 /** Submit once as the user. Retries with the same submission ID use the server's ordinary deduplication. */
-export async function post_steward_request(config, input) {
+export async function post_steward_request(config, input, queue = false) {
   const result = await api(config, '/messages', {
     author: '用户', submitted_by: '用户', kind: 'chat', text: steward_message(input.skill, input.context, input.lang, input.confirmed),
-    queue: false, submission_id: input.submission_id || randomUUID(),
+    queue, submission_id: input.submission_id || randomUUID(),
   });
   return { room_id: config.room, message_id: result.message?.id ?? result.id };
 }

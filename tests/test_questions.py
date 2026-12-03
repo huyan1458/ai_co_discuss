@@ -315,8 +315,8 @@ class QuestionTests(base.HostRoomTests):
         host = next(member for member in self.request(self.path, token=self.owner)[1]["free"]["members"] if member["name"] == "Claude")
         self.assertEqual(host["pending"], 1)
 
-    def test_experience_dispatch_rejects_wrong_project_and_preserves_the_cited_text(self):
-        """Check the dispatch endpoint against this account's registered project and rules."""
+    def test_experience_dispatch_accepts_legacy_project_and_preserves_the_cited_text(self):
+        """Check the dispatch endpoint against enabled account rules, regardless of their old project directory."""
         from pathlib import Path
         import json
 
@@ -328,13 +328,13 @@ class QuestionTests(base.HostRoomTests):
         extra = home / "second.json"
         extra.write_bytes(config.read_bytes())
         (home / "rooms.json").write_text(json.dumps({"configs": [str(config), str(extra)]}))
-        rules = [{"id": "rule", "enabled": True, "scope": str(home / "other"), "text": "Review"}]
+        rules = [{"id": "rule", "enabled": False, "scope": str(home / "other"), "text": "Review"}]
         settings = home / "launch-settings.json"
         settings.write_text(json.dumps({"host_experience": {"entries": rules}}))
         self.say("Delegate")
         run = self.reserve_for("Claude")[1]["id"]
         self.assertEqual(self.answer(run, to=["Codex"], experience_id="rule")[0], 400)
-        rules[0]["scope"] = str(home)
+        rules[0]["enabled"] = True
         settings.write_text(json.dumps({"host_experience": {"entries": rules}}))
         status, saved = self.answer(run, to=["Codex"], experience_id="rule")
         self.assertEqual(status, 201, saved)

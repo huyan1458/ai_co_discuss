@@ -1,0 +1,156 @@
+{
+  "nodes": [
+    {
+      "id": "start",
+      "type": "start",
+      "x": 0,
+      "y": -30
+    },
+    {
+      "id": "intake",
+      "type": "host",
+      "label": "收题与材料",
+      "x": 216,
+      "y": -48
+    },
+    {
+      "id": "writer",
+      "type": "card",
+      "card": "writer",
+      "x": 576,
+      "y": -48
+    },
+    {
+      "id": "material_gate",
+      "type": "branch",
+      "label": "材料够不够",
+      "branches": [
+        {
+          "id": "short",
+          "label": "材料不足"
+        },
+        {
+          "id": "draft",
+          "label": "交成稿"
+        }
+      ],
+      "x": 936,
+      "y": -67
+    },
+    {
+      "id": "ask_user",
+      "type": "user",
+      "label": "回答追问（≤3问）",
+      "x": 1296,
+      "y": -143
+    },
+    {
+      "id": "accept",
+      "type": "host",
+      "label": "脚本与冷读验收",
+      "x": 1296,
+      "y": 47
+    },
+    {
+      "id": "accept_gate",
+      "type": "branch",
+      "label": "验收结论",
+      "branches": [
+        {
+          "id": "fail",
+          "label": "不过"
+        },
+        {
+          "id": "pass",
+          "label": "通过"
+        }
+      ],
+      "x": 1656,
+      "y": -67
+    },
+    {
+      "id": "deliver",
+      "type": "user",
+      "label": "收稿",
+      "x": 2016,
+      "y": -48
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "intake"
+    },
+    {
+      "source": "intake",
+      "target": "writer"
+    },
+    {
+      "source": "writer",
+      "target": "material_gate"
+    },
+    {
+      "source": "material_gate",
+      "branch": "short",
+      "target": "ask_user"
+    },
+    {
+      "source": "ask_user",
+      "target": "writer",
+      "label": "补材料后重写"
+    },
+    {
+      "source": "material_gate",
+      "branch": "draft",
+      "target": "accept"
+    },
+    {
+      "source": "accept",
+      "target": "accept_gate"
+    },
+    {
+      "source": "accept_gate",
+      "branch": "fail",
+      "target": "writer",
+      "label": "退回原地改"
+    },
+    {
+      "source": "accept_gate",
+      "branch": "pass",
+      "target": "deliver"
+    }
+  ],
+  "stages": [
+    {
+      "id": "intake",
+      "label": "收题",
+      "nodes": [
+        "intake"
+      ]
+    },
+    {
+      "id": "write",
+      "label": "写稿",
+      "nodes": [
+        "writer",
+        "material_gate",
+        "ask_user"
+      ]
+    },
+    {
+      "id": "accept",
+      "label": "验收",
+      "nodes": [
+        "accept",
+        "accept_gate"
+      ]
+    },
+    {
+      "id": "deliver",
+      "label": "交付",
+      "nodes": [
+        "deliver"
+      ]
+    }
+  ]
+}

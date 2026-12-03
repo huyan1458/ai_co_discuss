@@ -4,7 +4,7 @@
       "id": "start",
       "type": "start",
       "x": 0,
-      "y": 0
+      "y": -30
     },
     {
       "id": "entry",
@@ -24,50 +24,50 @@
           "label": "单审已写定的集"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 216,
+      "y": -82
     },
     {
       "id": "dispatch_plan",
       "type": "host",
       "label": "请角色·同时派活",
-      "x": 0,
-      "y": 0
+      "x": 576,
+      "y": -110
     },
     {
       "id": "plan_chars",
       "type": "host",
       "label": "派相关人物推演",
-      "x": 0,
-      "y": 0
+      "x": 992,
+      "y": -234
     },
     {
       "id": "screenwriter",
       "type": "card",
       "card": "screenwriter",
-      "x": 0,
-      "y": 0
+      "x": 992,
+      "y": -110
     },
     {
       "id": "plan_char_a",
       "type": "card",
       "card": "character",
-      "x": 0,
-      "y": 0
+      "x": 1408,
+      "y": -388
     },
     {
       "id": "plan_char_b",
       "type": "card",
       "card": "character",
-      "x": 0,
-      "y": 0
+      "x": 1408,
+      "y": -264
     },
     {
       "id": "plan_ruling",
       "type": "host",
       "label": "裁定·写进处境",
-      "x": 0,
-      "y": 0
+      "x": 1768,
+      "y": -119
     },
     {
       "id": "plan_gate",
@@ -87,50 +87,50 @@
           "label": "直接改任务书"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 2173,
+      "y": 65
     },
     {
       "id": "plan_user",
       "type": "user",
       "label": "用户确认取舍",
-      "x": 0,
-      "y": 0
+      "x": 2533,
+      "y": -140
     },
     {
       "id": "brief_done",
       "type": "host",
       "label": "定任务书·回主线",
-      "x": 0,
-      "y": 0
+      "x": 2893,
+      "y": -48
     },
     {
       "id": "dispatch_review",
       "type": "host",
       "label": "派角色各审一次",
-      "x": 0,
-      "y": 0
+      "x": 576,
+      "y": 14
     },
     {
       "id": "review_char_a",
       "type": "card",
       "card": "character",
-      "x": 0,
-      "y": 0
+      "x": 992,
+      "y": 14
     },
     {
       "id": "review_char_b",
       "type": "card",
       "card": "character",
-      "x": 0,
-      "y": 0
+      "x": 992,
+      "y": 138
     },
     {
       "id": "review_ruling",
       "type": "host",
       "label": "逐条裁定·请离",
-      "x": 0,
-      "y": 0
+      "x": 1408,
+      "y": -140
     },
     {
       "id": "review_gate",
@@ -146,22 +146,22 @@
           "label": "直接交回验收"
         }
       ],
-      "x": 0,
-      "y": 0
+      "x": 1768,
+      "y": 5
     },
     {
       "id": "next_fix",
       "type": "host",
       "label": "交写审或改集",
-      "x": 0,
-      "y": 0
+      "x": 2173,
+      "y": -183
     },
     {
       "id": "review_done",
       "type": "host",
       "label": "交回主线验收",
-      "x": 0,
-      "y": 0
+      "x": 2173,
+      "y": -59
     }
   ],
   "edges": [
