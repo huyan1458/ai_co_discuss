@@ -6,13 +6,11 @@ import { t } from "./i18n.js";
 const props = defineProps({
   modelValue: { type: String, default: "text" },
   variant: { type: String, default: "rail" },
-  imageReady: Boolean,
-  imageHint: String,
   imageStatus: { type: String, default: "" },
   videoStatus: { type: String, default: "" },
   disabled: Boolean,
 });
-const emit = defineEmits(["update:modelValue", "blocked-touch"]);
+const emit = defineEmits(["update:modelValue"]);
 const slot_el = ref(null);
 
 // Phone (<= 700px) single-shell morphing state: resting 12×42 left wing <-> expanded rightward mode sheet.
@@ -52,7 +50,6 @@ const TOUCH_BUTTON_HEIGHT = 40;
 const SLOT_GAP = 3;
 
 const options = computed(() => {
-  const img_fallback = props.imageHint || t("未开启，请到顶部“房间”页开启并设置 API 生图");
   return [
     {
       value: "text",
@@ -67,9 +64,9 @@ const options = computed(() => {
       value: "image",
       icon: "i-lucide-image",
       menuTitle: t("生图"),
-      desc: props.imageReady ? t("直接生成或修改图片，不唤醒成员") : img_fallback,
-      ready: !props.disabled && props.imageReady,
-      hint: img_fallback,
+      desc: t("交给主持人，或调用 API 生图"),
+      ready: !props.disabled,
+      hint: "",
       status: props.imageStatus,
     },
     {
@@ -405,8 +402,7 @@ function pick(option) {
 }
 
 function pick_rail(option) {
-  if (!option.ready && touch_click) emit("blocked-touch", option.hint);
-  else pick(option);
+  pick(option);
 }
 
 onBeforeUnmount(() => {

@@ -1422,6 +1422,7 @@ export default {
   "区分大小写": "Match case",
   "全字匹配": "Match whole words",
   "使用正则表达式": "Use a regular expression",
+  "全部房间搜索的排序：relevance 按相关度（标题命中、命中数），recent 按最近发言": "Order of an all-rooms search: relevance (title matches, then match count) or recent (newest match first)",
   "更新房主的房间已读位置": "Update the owner’s room read position",
   "指定消息编号，省略时读取房间最新消息编号": "Use this message ID, or read the latest room message ID if omitted",
   "标为未读": "Mark as unread",

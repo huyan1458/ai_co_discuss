@@ -21,6 +21,9 @@ const KIND_LABELS = { message: t("消息"), execution: t("执行"), attachment: 
 const query = ref("");
 const options = reactive({ case: false, word: false, regex: false });
 const all_rooms = ref(false);
+// Every room's results by relevance (title, then match count) or by the newest match.
+const order = ref("relevance");
+const ORDERS = [{ value: "relevance", label: t("相关度") }, { value: "recent", label: t("最近发言") }];
 // Every room's results come as groups; `matches` is them in one row for stepping, each entry knowing its room.
 const result = reactive({ matches: [], rooms: [], total: 0, truncated: false, loading: false, error: "", searched: "" });
 const index = ref(-1);
@@ -49,7 +52,7 @@ const count_text = computed(() => {
 const scope_label = computed(() => all_rooms.value ? t("范围：全部房间（点击只查本房间）") : t("范围：本房间（点击查全部房间）"));
 
 /** What the current search asks, to tell a stale answer from the latest one; every room's search does not depend on the room. */
-function key() { return `${all_rooms.value ? "*" : props.roomId}\n${query.value}\n${options.case}${options.word}${options.regex}`; }
+function key() { return `${all_rooms.value ? `*${order.value}` : props.roomId}\n${query.value}\n${options.case}${options.word}${options.regex}`; }
 
 /** Ask the site for this room's or every room's matches; only the latest answer is kept. */
 async function run_search() {
@@ -65,7 +68,7 @@ async function run_search() {
   result.loading = true;
   try {
     if (all_rooms.value) {
-      const data = await bridge.request(`/api/search?${search_params(query.value, options, { archived: "1" })}`);
+      const data = await bridge.request(`/api/search?${search_params(query.value, options, { archived: "1", order: order.value })}`);
       if (!wanted()) return;
       const rooms = data.rooms || [];
       const matches = rooms.flatMap((room) => (room.matches || []).map((match) => ({ ...match, room_id: room.room_id })));
@@ -197,7 +200,7 @@ function on_outside_press(event) {
 /** Back in the box after Esc closed the panel: show it again. */
 function reopen_panel() { panel_hidden.value = false; }
 
-watch([query, all_rooms, () => options.case, () => options.word, () => options.regex], schedule_search, { flush: "sync" });
+watch([query, all_rooms, order, () => options.case, () => options.word, () => options.regex], schedule_search, { flush: "sync" });
 // Another room starts with an empty bar in this room's scope; over every room the search and position carry on.
 let refocus = false;
 watch(() => props.roomId, (room_id) => {
@@ -299,6 +302,10 @@ onBeforeUnmount(() => {
     <UButton icon="i-lucide-x" color="neutral" variant="ghost" size="xs" class="channel-find-button" :aria-label="t('清除查找')" :title="t('清除查找（Esc）')" :disabled="disabled || (!has_query && !filtering && !bar_open)" @click="close_bar" />
     <!-- Over every room the results float under the bar, as VSCode's widgets float over the editor; nothing moves aside. -->
     <div v-if="show_panel" ref="panel" class="channel-find-results" role="listbox" :aria-label="t('全部房间的查找结果')">
+      <div class="channel-find-results-order" role="radiogroup" :aria-label="t('排序')">
+        <span>{{ t("排序") }}</span>
+        <UButton v-for="item in ORDERS" :key="item.value" color="neutral" :variant="order === item.value ? 'soft' : 'ghost'" size="xs" role="radio" :aria-checked="order === item.value" @mousedown.prevent @click="order = item.value">{{ item.label }}</UButton>
+      </div>
       <p v-if="result.loading && result.searched !== key()" class="channel-find-results-note">{{ t("正在搜索…") }}</p>
       <p v-else-if="result.error" class="channel-find-results-note is-error">{{ result.error }}</p>
       <p v-else-if="!result.rooms.length" class="channel-find-results-note">{{ t("全部房间都没有找到") }}</p>

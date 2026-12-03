@@ -36,7 +36,7 @@
 
 ### 订阅生图
 
-`task.image.subscription` 存在时，优先用 `specialist_members` 中现有专家的显示名派活。名单没有合适成员且 `can_invite` 为 true 时，可用 `codiscuss launch host-control invite --preset Codex-image` 请进只读的 Codex 生图专家，再用加入后的显示名派活；不能邀请时请房主添加，不自行扩权。派活说明生成要求和参考附件编号，让专家按[生图规则](../../discuss-participant/references/situations.md#生图)把图片直接作为房间附件交付。两种入口都在时尊重用户指定的 API 或订阅，不重复调用。
+`task.image.subscription` 存在时，优先用 `specialist_members` 中现有专家的显示名派活。名单没有合适成员且 `can_invite` 为 true 时，从 `invite_platforms` 选一个平台，用 `codiscuss launch host-control invite --name 平台 --new` 请进只读的生图成员，再用加入后的显示名派活；不能邀请时请房主添加，不自行扩权。用户指定订阅但该入口不可用时，说明原因，不改走 API。派活说明生成要求和参考附件编号，让专家按[生图规则](../../discuss-participant/references/situations.md#生图)把图片直接作为房间附件交付。两种入口都在时尊重用户指定的 API 或订阅，不重复调用。
 
 ### 生成模型
 

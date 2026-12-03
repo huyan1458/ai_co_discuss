@@ -39,7 +39,7 @@ import { local_service_stop, local_services } from './tts_providers.mjs';
 import { CHANNELS, can_notify, moss_send_requirements, channel_command, weixin_command } from './channels.mjs';
 import { ask_group_task_limit, change_moss_window, clear_moss_group_pending, moss_group_enabled, moss_group_failure, moss_group_task_usage, moss_window_key, moss_window_habits, moss_window_preferences, moss_window_usage, moss_windows, moss_windows_patch } from './moss_windows.mjs';
 import { stt_part } from './stt.mjs';
-import { image_check, image_settings, MODEL_ID, room_image, save_image_settings, validate_image_limits } from './image_service.mjs';
+import { image_check, image_settings, MODEL_ID, native_image_platforms, room_image, save_image_settings, validate_image_limits } from './image_service.mjs';
 import { open_project } from './adapters/api_files.mjs';
 import { redact_media_text, run_image_tool } from './adapters/api_images.mjs';
 import { active_suggestions, admission_view, change_managed_experience, experiences, legacy_text, queue_legacy_experience } from './host_experience.mjs';
@@ -659,6 +659,7 @@ export async function room_models(home, raw, { read_defaults = profile => cached
     api_max_requests: config.api_max_requests ?? DEFAULT_API_MAX_REQUESTS,
     // Whether members may draw here, and whether this computer has an image service to draw with.
     image_generation: Boolean(config.image_generation), image_mode: config.image_mode ?? 'api', image_configured: image_settings(home).configured,
+    native_image_configured: native_image_platforms(home).length > 0,
     model_specialist: config.model_specialist || '', model_generation: Boolean(config.model_generation), model_configured: model_configured(home),
     video_generation: Boolean(config.video_generation), video_configured: video_settings(home).configured };
 }
@@ -5834,7 +5835,7 @@ async function create_steward(home, view, prepared, options, private_window = fa
 
 function moss_group_profile(home, settings, channel, chat_id, preferences) {
   const adapter = preferences.adapter || settings.steward?.adapter;
-  const [platform, saved] = steward_software(settings, adapter);
+  const [platform, saved] = steward_software(settings, adapter, preferences.adapter ? preferences.preset : settings.steward?.preset);
   if (!saved || !lockdown_support(adapter, { project_access: 'read' }).supported) throw new Error(t('当前 MOSS 软件无法按群窗口要求以只读档运行。'));
   const cwd = moss_group_cwd(home, moss_window_key(channel, chat_id));
   const { executable, ipc_directory, base_url, api_protocol, api_key_ref } = saved;
@@ -6154,7 +6155,7 @@ export async function poll_steward_proactive(home) {
 
 /** Check both platform identity and the selected adapter using generic profile metadata. */
 function steward_software_changed(config, view, settings) {
-  const [platform] = steward_software(settings, view.adapter);
+  const [platform] = steward_software(settings, view.adapter, view.preset);
   const [name, profile] = Object.entries(config.participants)[0];
   return Boolean(platform && (platform_of(name) !== platform || profile.adapter !== view.adapter));
 }
@@ -6217,7 +6218,7 @@ function prepare_group_delivery(home, config, settings) {
   const { channel, chat_id } = config.moss_window;
   const key = moss_window_key(channel, chat_id);
   const preferences = moss_window_preferences(settings.steward?.windows?.[key]);
-  preferences.adapter ||= Object.values(config.participants)[0].adapter;
+  if (!preferences.adapter) [preferences.preset, { adapter: preferences.adapter }] = Object.entries(config.participants)[0];
   const prepared = moss_group_profile(home, settings, channel, chat_id, preferences);
   return { prepared, view: { cwd: prepared.cwd, group_defaults: prepared.defaults,
     extra_directories: group_read_directories(preferences.read_directories) } };
@@ -6236,7 +6237,7 @@ function prepare_steward_renewal(home, config, settings, changed) {
 
 /** Save only supplied choices, then replace the member using the latest window settings. */
 async function renew_steward(home, current, input = {}) {
-  const selection = Object.fromEntries(['adapter', 'model', 'effort'].filter(key => Object.hasOwn(input, key)).map(key => [key, input[key]]));
+  const selection = Object.fromEntries(['adapter', 'preset', 'model', 'effort'].filter(key => Object.hasOwn(input, key)).map(key => [key, input[key]]));
   let settings = launch_settings(home);
   const patch = Object.keys(selection).length ? moss_room_preferences_patch(home, settings, moss_room_selector(current.config), selection) : null;
   if (patch) settings = { ...settings, steward: merge_steward_settings(settings.steward, patch) };
@@ -6297,9 +6298,10 @@ async function activate_group_software(home, config, queued) {
 function group_delivery_changed(home, config, key) {
   const settings = launch_settings(home);
   const preferences = moss_window_preferences(settings.steward?.windows?.[key]);
-  const [profile] = Object.values(config.participants);
-  preferences.adapter ||= profile.adapter;
-  if (preferences.adapter === profile.adapter && (profile.model || '') === (preferences.model || config.moss_window.default_model || '') &&
+  const [name, profile] = Object.entries(config.participants)[0];
+  if (!preferences.adapter) Object.assign(preferences, { adapter: profile.adapter, preset: name });
+  const [platform] = steward_software(settings, preferences.adapter, preferences.preset);
+  if (preferences.adapter === profile.adapter && (!platform || platform === name) && (profile.model || '') === (preferences.model || config.moss_window.default_model || '') &&
       (profile.effort || '') === (preferences.effort || config.moss_window.default_effort || '') &&
       JSON.stringify(config.extra_directories || []) === JSON.stringify(group_read_directories(preferences.read_directories))) return null;
   return settings;

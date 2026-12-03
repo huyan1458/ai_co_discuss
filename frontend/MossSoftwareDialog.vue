@@ -25,6 +25,7 @@ const group = computed(() => kind.value === "steward_group");
 // The window's saved choice; a group without its own software follows 主理人's (`fallback`).
 const original = ref(null);
 const fallback = ref("");
+const fallback_preset = ref("");
 const draft = ref({});
 const touched = new Set();
 let load_seq = 0;
@@ -32,7 +33,8 @@ let load_seq = 0;
 function apply_settings(settings) {
   const own = kind.value === "steward_private" ? settings.private || {} : group.value ? settings.windows?.[window_key.value] || {} : settings;
   fallback.value = group.value ? settings.adapter || "" : "";
-  original.value = { adapter: own.adapter || "", model: own.model || "", effort: own.effort || "" };
+  fallback_preset.value = group.value ? settings.preset || "" : "";
+  original.value = { adapter: own.adapter || "", preset: own.preset || "", model: own.model || "", effort: own.effort || "" };
   draft.value = Object.fromEntries(Object.entries(original.value).map(([key, value]) =>
     [key, touched.has(key) ? draft.value[key] : value]));
 }
@@ -47,6 +49,7 @@ async function load() {
   touched.clear();
   original.value = null;
   fallback.value = "";
+  fallback_preset.value = "";
   draft.value = {};
   if (moss_steward.settings) apply_settings(moss_steward.settings);
   try { await load_moss_steward(bridge); }
@@ -61,14 +64,27 @@ watch([open, scope, () => view.value.room?.id], ([value]) => {
 watch(() => moss_steward.settings, (settings) => { if (open.value && settings) apply_settings(settings); });
 
 const adapter_of = (choice) => choice.adapter || fallback.value;
+// The preset actually used: the named one if it still runs this software, else the software's first preset (as the runner does).
+const preset_of = (choice) => {
+  const adapter = adapter_of(choice), named = choice.adapter ? choice.preset : fallback_preset.value;
+  const saved = Object.entries(view.value.launch.saved_profiles || {});
+  return (saved.find(([name, profile]) => name === named && profile.adapter === adapter) || saved.find(([, profile]) => profile.adapter === adapter) || [""])[0];
+};
 const changes = computed(() => {
   if (!original.value) return {};
-  const differs = (key) => key === "adapter" ? adapter_of(draft.value) !== adapter_of(original.value) : (draft.value[key] || "") !== (original.value[key] || "");
-  return Object.fromEntries(["adapter", "model", "effort"].filter((key) => differs(key) && touched.has(key)).map((key) => [key, draft.value[key] || ""]));
+  const differs = (key) => key === "adapter" ? adapter_of(draft.value) !== adapter_of(original.value)
+    : key === "preset" ? preset_of(draft.value) !== preset_of(original.value) : (draft.value[key] || "") !== (original.value[key] || "");
+  const keys = ["adapter", "preset", "model", "effort"].filter((key) => differs(key) && touched.has(key));
+  // A software change always names its preset, so a stale one saved earlier never points the new software elsewhere.
+  if (keys.includes("adapter") && !keys.includes("preset")) keys.push("preset");
+  return Object.fromEntries(keys.map((key) => [key, draft.value[key] || ""]));
 });
 const changed = computed(() => Object.keys(changes.value).length > 0);
-const software_changed = computed(() => original.value && adapter_of(draft.value) !== adapter_of(original.value));
-const software_name = computed(() => { const facts = adapter_profile(adapter_of(draft.value)); return facts ? t(facts.label) : adapter_of(draft.value); });
+const software_changed = computed(() => original.value && (adapter_of(draft.value) !== adapter_of(original.value) || preset_of(draft.value) !== preset_of(original.value)));
+const software_name = computed(() => {
+  const preset = preset_of(draft.value), facts = adapter_profile(adapter_of(draft.value));
+  return facts?.platform ? t(facts.label) : preset || (facts ? t(facts.label) : adapter_of(draft.value));
+});
 // One line on what the two buttons do for the choice at hand; always one line, so the buttons do not move.
 const note = computed(() => software_changed.value
   ? t("换软件总会开始新的会话：“切换”会让 {name} 接着这个窗口最近的对话往下聊，原会话里没写进对话的过程带不过去；“新开对话”从头开始。", { name: software_name.value })
@@ -113,7 +129,7 @@ async function save_choice(renew) {
   <UModal v-model:open="open" :title="t('软件与模型')" :content="{ onInteractOutside: (event) => event.preventDefault() }" :ui="{ content: 'glass-panel studio-modal', body: 'dialog-body' }">
     <template #body>
       <div class="moss-software-dialog">
-        <MossSoftwareCard v-if="original" :value="draft" :fallback="fallback" :lockdown="group" changing @update="update_draft" />
+        <MossSoftwareCard v-if="original" :value="draft" :fallback="fallback" :fallback-preset="fallback_preset" :lockdown="group" changing @update="update_draft" />
         <USkeleton v-else class="h-40 w-full" :aria-label="t('正在读取…')" />
         <p class="moss-software-note">{{ note }}</p>
         <div class="moss-software-actions">

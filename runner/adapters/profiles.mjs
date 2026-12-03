@@ -251,7 +251,7 @@ export const ADAPTER_PROFILES = {
     unsupported_hints: { auto: t('agy 只在交互窗口提供自动模式，后台运行（-p）不支持') },
     // Only a conversation this tool created gets its session rules; an existing one keeps its own project and permissions.
     client: 'antigravity', adopt: 'session', host_existing: false, own_project_when_bound: true, browse_sessions: true, copy_bound: true,
-    capabilities: { steer_receipt: false, live_details: true, compact_context: false, delivery: PROCESS, rewind: 'cut', project: true, access_env: true, limits_directories: true, confines_reads: true, chat: true, resume: true, capture: FINAL_REMARK },
+    capabilities: { steer_receipt: false, live_details: true, compact_context: false, delivery: PROCESS, rewind: 'cut', project: true, access_env: true, limits_directories: true, confines_reads: true, chat: true, resume: true, capture: FINAL_REMARK, native_image_gen: true },
     // In read and write, agy allows only codiscuss commands and headless agy ends the turn on a denied one; agy streams no
     // thinking text, so without a word at each turning point the page cannot show how far it got.
     // A denied command ends headless agy's turn at once (1.5.16, 2026-11-25), so it must not list or read through the shell.

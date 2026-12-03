@@ -100,6 +100,7 @@ function website_cli(args) {
         case: t('区分大小写'),
         word: t('全字匹配'),
         regex: t('使用正则表达式'),
+        order: t('全部房间搜索的排序：relevance 按相关度（标题命中、命中数），recent 按最近发言'),
       }) },
   });
   if (result.error) throw new Error(t('网站操作需要 Python 3.10+，无法启动 {value1}：{value2}', { value1: executable, value2: result.error.message }));

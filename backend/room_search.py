@@ -2,7 +2,7 @@
 
 from bisect import bisect_right
 from contextlib import closing
-from heapq import nsmallest
+from heapq import nlargest, nsmallest
 import json
 import os
 from pathlib import Path
@@ -191,8 +191,13 @@ def execution_hits(connection, scope, layout):
         yield (*order, 2, row["seq"] or 0), row["text"], False, field
 
 
-def search_transcript(connection, scope, pattern, message_query, limit):
-    """Search one room, count all matching fields and return only the earliest matches."""
+def hit_time(item):
+    """Order a hit by when it was said; message and execution times share the first 19 ISO characters."""
+    return (item[3]["created_at"] or "")[:19], item[0]
+
+
+def search_transcript(connection, scope, pattern, message_query, limit, newest=False):
+    """Search one room, count all matching fields and return the earliest matches, or the newest first."""
     connection.create_function("regexp", 2, pattern.matches, deterministic=True)
     room = scope["room"]
     messages = message_rows(connection, room, scope["cutoff"], message_query)
@@ -207,7 +212,8 @@ def search_transcript(connection, scope, pattern, message_query, limit):
                 total += 1
                 yield hit
 
-    earliest = nsmallest(limit, counted_hits(), key=lambda item: item[0])
+    earliest = (nlargest(limit, counted_hits(), key=hit_time) if newest
+                else nsmallest(limit, counted_hits(), key=lambda item: item[0]))
     names = member_display_names(connection, room) if earliest else {}
     matches = []
     for _, text, by_number, field in earliest:
@@ -219,18 +225,27 @@ def search_transcript(connection, scope, pattern, message_query, limit):
 
 
 def search(connection, scopes, params, message_query, grouped):
-    """Apply the same search and caps to a single room or a directory of authorized rooms."""
+    """Apply the same search and caps to a single room or a directory of authorized rooms.
+
+    Across rooms `order=recent` lists the rooms and their matches newest first; otherwise (relevance) rooms whose title
+    matches come first, then rooms with more matches, each room's matches in timeline order.
+    """
     pattern = SearchPattern(params)
     if not grouped:
         return (search_transcript(connection, scopes[0][1], pattern, message_query, ROOM_LIMIT)
                 if pattern.query else {"matches": [], "total": 0, "truncated": False})
+    newest = params.get("order") == "recent"
     rooms, total, truncated = [], 0, False
     for summary, scope in scopes if pattern.query else ():
-        result = search_transcript(connection, scope, pattern, message_query, GROUP_LIMIT)
+        result = search_transcript(connection, scope, pattern, message_query, GROUP_LIMIT, newest)
         if result["total"]:
             rooms.append({**summary, "matches": result["matches"], "total": result["total"]})
             total += result["total"]
             truncated |= result["truncated"]
+    if newest:
+        rooms.sort(key=lambda room: (room["matches"][0]["created_at"] or "")[:19], reverse=True)
+    else:
+        rooms.sort(key=lambda room: (not pattern.matches(1, room.get("title") or ""), -room["total"]))
     return {"rooms": rooms, "total": total, "truncated": truncated}
 
 

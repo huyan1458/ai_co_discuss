@@ -739,6 +739,8 @@ def build_parser(prog="discuss"):
     search.add_argument("--case", action="store_true", help=search_help.get("case", "区分大小写"))
     search.add_argument("--word", action="store_true", help=search_help.get("word", "全字匹配"))
     search.add_argument("--regex", action="store_true", help=search_help.get("regex", "使用正则表达式"))
+    search.add_argument("--order", choices=("relevance", "recent"), default="relevance",
+                        help=search_help.get("order", "全部房间搜索的排序：relevance 按相关度（标题命中、命中数），recent 按最近发言"))
     add_leaf(subcommands, registry, "health", "检查目标站点的 HTTP 健康接口")
     api = add_leaf(subcommands, registry, "api", "直接调用本站 /api 或 /r；请求体原样传送")
     api.add_argument("path", help="本站路径，可含查询参数；禁止完整 URL")
@@ -1410,7 +1412,7 @@ def plan_search(args):
     """Send the same search parameters as the page, with any bound room read context."""
     params = {"q": args.keyword, **{key: str(int(getattr(args, key))) for key in ("case", "word", "regex")}}
     if args.search_room is None:
-        return RequestPlan("/api/search", params={**params, "archived": "1"})
+        return RequestPlan("/api/search", params={**params, "archived": "1", "order": args.order})
     args.room = args.search_room
     return RequestPlan(f"/api/rooms/{args.room}/search", params={**params, **read_context_params(args)})
 

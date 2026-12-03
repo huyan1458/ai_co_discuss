@@ -10,13 +10,13 @@ const props = defineProps({
   imageSettings: { type: Object, default: () => ({}) },
   videoSettings: { type: Object, default: () => ({}) },
   attachments: { type: Array, default: () => [] },
-  // Ways to produce the result ({ value, label, icon, disabled, hint }); `method` is the one in effect.
+  // Ways to produce the result ({ value, label, short, icon, desc, disabled, hint }); `method` is the one in effect.
   methods: { type: Array, default: () => [] },
   method: { type: String, default: "" },
-  defaultMethod: { type: String, default: "" },
   disabled: Boolean,
   settingsDisabled: Boolean,
   generating: Boolean,
+  viaHost: Boolean,
 });
 const emit = defineEmits(["update:params", "open-settings"]);
 const panel_open = ref(false);
@@ -25,6 +25,13 @@ const IMAGE_PIXELS = 8294400;
 const HOST_VIDEO_MAX_SECONDS = 600;
 const IMAGE_SIZES = ["1024x1024", "1536x1024", "1024x1536"];
 const VIDEO_SIZES = ["720x1280", "1280x720", "1024x1792", "1792x1024"];
+// A video the room makes itself is not bound to a video model's sizes and lengths: aspect ratio and definition instead.
+const HOST_VIDEO_SIZES = [
+  { value: "1920x1080", label: "16:9 · 1080p" }, { value: "1080x1920", label: "9:16 · 1080p" },
+  { value: "1280x720", label: "16:9 · 720p" }, { value: "1080x1080", label: "1:1 · 1080p" },
+];
+const HOST_VIDEO_SECONDS = [10, 30, 60];
+const SERVICE_VIDEO_SECONDS = [4, 8, 12];
 const QUALITIES = ["low", "medium", "high", "xhigh", "max"];
 const IMAGE_RATIO_META = {
   "1024x1024": { short: "1:1", shape: "square" },
@@ -34,15 +41,13 @@ const IMAGE_RATIO_META = {
 
 const is_image = computed(() => props.mode === "image");
 const is_model = computed(() => props.mode === "model");
-// A request written for the host instead of a call to the media service.
-const via_host = computed(() => is_model.value || (props.mode === "video" && props.method !== "service"));
 const settings = computed(() => is_image.value ? props.imageSettings : is_model.value ? {} : props.videoSettings);
 const limits = computed(() => settings.value?.limits || {});
 const max_n = computed(() => props.params.output_format === "svg" ? 1 : limits.value.max_n ?? 10);
 const max_pixels = computed(() => limits.value.max_pixels ?? IMAGE_PIXELS);
 const max_megapixels = computed(() => (max_pixels.value / 1_000_000).toFixed(1).replace(/\.0$/, ""));
 const service_seconds = computed(() => limits.value.max_seconds ?? 12);
-const max_seconds = computed(() => via_host.value ? HOST_VIDEO_MAX_SECONDS : service_seconds.value);
+const max_seconds = computed(() => props.viaHost ? HOST_VIDEO_MAX_SECONDS : service_seconds.value);
 const max_quality = computed(() => limits.value.max_quality ?? "max");
 const pictures = computed(() => props.attachments.filter(item =>
   (item.file?.type || item.content_type || item.type || "").startsWith("image/")));
@@ -81,22 +86,20 @@ const image_size_cards = computed(() => [
   { value: "custom", label: t("自定义"), shape: "custom" },
 ]);
 
-function video_shape(size) {
-  const [width, height] = size.split("x").map(Number);
-  if (!width || !height || width === height) return "square";
-  return width > height ? "wide" : "tall";
-}
-
+const service_video_sizes = computed(() => limits.value.allowed_sizes ?? VIDEO_SIZES);
 const video_size_cards = computed(() => [
-  { value: "", label: t("默认"), shape: "auto" },
-  ...(limits.value.allowed_sizes ?? VIDEO_SIZES).map(size => ({
-    value: size,
-    label: size.replace("x", "×"),
-    shape: video_shape(size),
-  })),
+  { value: "", label: t("默认") },
+  ...(props.viaHost ? HOST_VIDEO_SIZES : service_video_sizes.value.map(size => ({ value: size, label: size.replace("x", "×") }))),
 ]);
 
-const video_duration_presets = computed(() => [4, 8, 12].filter(sec => sec <= service_seconds.value));
+// Both kinds of method fill the same number of cells, so the grid keeps its rows (and the panel its height) when a
+// video service offers fewer sizes than the room's own list, or more. The cells left over are empty and unseen.
+const video_size_pads = computed(() => Math.max(HOST_VIDEO_SIZES.length, service_video_sizes.value.length) + 1
+  - video_size_cards.value.length);
+
+// A preset beyond the service's cap stays in its place, greyed, instead of leaving and widening the others.
+const video_duration_presets = computed(() => (props.viaHost ? HOST_VIDEO_SECONDS : SERVICE_VIDEO_SECONDS)
+  .map(seconds => ({ seconds, disabled: !props.viaHost && seconds > service_seconds.value })));
 const quality_options = computed(() => automatic(QUALITIES.slice(0, QUALITIES.indexOf(max_quality.value) + 1)));
 const format_options = computed(() => [
   { value: "", label: t("默认") },
@@ -133,13 +136,18 @@ const models = computed(() => [...new Set(settings.value?.catalog || [])]
   .map(value => ({ value, label: value })));
 const { items: model_items, on_input: search_models, on_open: reset_model_search } = use_model_search(() => models.value);
 
-const unavailable_method = computed(() => props.methods.find(item => item.disabled && item.hint));
-const chosen_method_label = computed(() => props.params.method
-  ? props.methods.find(item => item.value === props.method)?.label : "");
+const chosen_method = computed(() => props.methods.find(item => item.value === props.method));
+// An unavailable method cannot be chosen; pressing it shows why on the line that otherwise describes the chosen one.
+const peeked_method = ref("");
+const method_note = computed(() => {
+  const peeked = props.methods.find(item => item.value === peeked_method.value && item.disabled);
+  return peeked ? t("{method}：{hint}", { method: peeked.label, hint: peeked.hint }) : chosen_method.value?.desc || "";
+});
 const panel_title = computed(() => is_image.value ? t("生图参数") : is_model.value ? t("模型参数") : t("视频参数"));
 const panel_icon = computed(() => is_image.value ? "i-lucide-image" : is_model.value ? "i-lucide-box" : "i-lucide-clapperboard");
 
-const has_custom_params = computed(() => Object.keys(props.params).some(key => key !== "n"));
+// The method is a remembered choice of route, not a parameter: it neither marks the draft as customised nor resets.
+const has_custom_params = computed(() => Object.keys(props.params).some(key => key !== "n" && key !== "method"));
 const image_count = computed(() => Math.min(props.params.n ?? 1, max_n.value));
 const active_size_caption = computed(() => {
   if (!props.params.size || props.params.size === "auto") return "";
@@ -148,30 +156,25 @@ const active_size_caption = computed(() => {
 
 const trigger_summary = computed(() => {
   if (props.generating) return t("生成中");
+  // The button always names the method in effect, so where the draft goes shows without opening the panel.
+  const parts = chosen_method.value ? [chosen_method.value.short || chosen_method.value.label] : [];
   if (is_image.value) {
-    const parts = [];
     if (is_custom_size.value) parts.push(`${dimensions.value[0]}×${dimensions.value[1]}`);
     else if (props.params.size && props.params.size !== "auto")
       parts.push(IMAGE_RATIO_META[props.params.size]?.short || props.params.size.replace("x", "×"));
     if (props.params.quality) parts.push(props.params.quality);
     if (props.params.output_format) parts.push(props.params.output_format.toUpperCase());
-    if (parts.length) return parts.slice(0, 3).join(" · ");
-    if (props.params.model) return props.params.model;
-    return t("媒体参数");
-  }
-  const parts = chosen_method_label.value ? [chosen_method_label.value] : [];
-  if (is_model.value) {
+  } else if (is_model.value) {
     if (props.params.split) parts.push(t("拆分部件"));
-    return parts.length ? parts.join(" · ") : t("媒体参数");
+  } else {
+    const size = video_size_cards.value.find(card => card.value && card.value === props.params.size);
+    if (size) parts.push(size.label);
+    if (props.params.seconds) parts.push(`${props.params.seconds}s`);
   }
-  if (props.params.size) parts.push(props.params.size.replace("x", "×"));
-  if (props.params.seconds) parts.push(`${props.params.seconds}s`);
-  if (parts.length) return parts.slice(0, 3).join(" · ");
-  if (props.params.model && !via_host.value) return props.params.model;
-  return t("媒体参数");
+  return parts.length ? parts.slice(0, 3).join(" · ") : t("媒体参数");
 });
 
-const quota_summary = computed(() => via_host.value ? t("交给主持人")
+const quota_summary = computed(() => props.viaHost ? t("交给主持人")
   : is_image.value ? t("最高 {quality} · {mp} MP", { quality: max_quality.value, mp: max_megapixels.value })
     : t("最长 {seconds} 秒", { seconds: max_seconds.value }));
 
@@ -181,16 +184,18 @@ function update(patch) {
   emit("update:params", params);
 }
 
-function set_method(value) {
-  // The service caps a clip's length; a length chosen for another method is brought back under it.
-  const seconds = value === "service" && props.params.seconds > service_seconds.value ? service_seconds.value : props.params.seconds;
-  update({ method: value === props.defaultMethod ? undefined : value, seconds });
-}
-
-function pick_file(key, event) {
-  const [file] = event.target.files;
-  event.target.value = "";
-  if (file) update({ [key]: file });
+function set_method(item) {
+  peeked_method.value = item.disabled ? item.value : "";
+  if (item.disabled) return;
+  const patch = { method: item.value };
+  if (props.mode === "video") {
+    // A video model has its own sizes and caps a clip's length; values chosen for the other kind of method do not carry over.
+    const service = item.value === "service";
+    const sizes = service ? service_video_sizes.value : HOST_VIDEO_SIZES.map(size => size.value);
+    if (props.params.size && !sizes.includes(props.params.size)) patch.size = undefined;
+    if (service && props.params.seconds > service_seconds.value) patch.seconds = service_seconds.value;
+  }
+  update(patch);
 }
 
 function set_image_count(event) {
@@ -199,7 +204,8 @@ function set_image_count(event) {
 }
 
 function reset_options() {
-  emit("update:params", is_image.value && props.params.n > 1 ? { n: props.params.n } : {});
+  const { n, method } = props.params;
+  emit("update:params", { ...(is_image.value && n > 1 ? { n } : {}), ...(method ? { method } : {}) });
 }
 
 function set_option(key, value) {
@@ -280,7 +286,7 @@ function role_disabled(item, role) {
               <span class="media-quota-pill" :title="quota_summary">{{ quota_summary }}</span>
             </div>
             <div class="media-panel-actions">
-              <button v-if="has_custom_params" type="button" class="media-head-btn" @click="reset_options">
+              <button type="button" class="media-head-btn" :disabled="!has_custom_params" @click="reset_options">
                 {{ t('恢复默认') }}
               </button>
               <button type="button" class="media-head-btn" :disabled="disabled || settingsDisabled" @click="panel_open = false; emit('open-settings', mode)">
@@ -302,19 +308,19 @@ function role_disabled(item, role) {
                   role="radio"
                   class="media-ratio-btn"
                   :aria-checked="method === item.value"
-                  :disabled="item.disabled"
+                  :aria-disabled="item.disabled || undefined"
                   :title="item.disabled ? item.hint : item.label"
-                  @click="set_method(item.value)"
+                  @click="set_method(item)"
                 >
                   <UIcon v-if="item.icon" :name="item.icon" class="media-method-icon" aria-hidden="true" />
                   <span>{{ item.label }}</span>
                 </button>
               </div>
-              <small v-if="unavailable_method" class="media-method-hint">{{ t('{method}：{hint}', { method: unavailable_method.label, hint: unavailable_method.hint }) }}</small>
+              <small class="media-method-hint" aria-live="polite">{{ method_note }}</small>
             </div>
 
             <!-- Model selector -->
-            <div v-if="!is_model" class="media-block" :class="{ 'is-off': via_host }">
+            <div v-if="!is_model" class="media-block" :class="{ 'is-off': viaHost }">
               <div class="media-label-row">
                 <span class="media-label">{{ t('模型') }}</span>
                 <small v-if="settings?.model && !params.model" class="media-meta">{{ settings.model }}</small>
@@ -327,7 +333,7 @@ function role_disabled(item, role) {
                 value-key="value"
                 :placeholder="settings?.model || t('默认')"
                 :aria-label="t('模型')"
-                :disabled="via_host"
+                :disabled="viaHost"
                 :ui="{ content: 'channel-select-menu model-select-menu' }"
                 size="xs"
                 class="w-full min-w-0"
@@ -376,6 +382,9 @@ function role_disabled(item, role) {
                 </div>
               </div>
 
+              <!-- Quality, format, background, complexity and count are what the owner wants of the picture, whoever
+                   makes it: they stay open for a request to the host and are written into it. Only what the image
+                   interface alone understands is set aside there. -->
               <div class="media-block">
                 <span class="media-label">{{ t('画质') }}</span>
                 <div class="media-seg-strip" role="radiogroup" :aria-label="t('画质')">
@@ -421,36 +430,37 @@ function role_disabled(item, role) {
                   </span>
                 </label>
 
-                <label class="media-field">
+                <label class="media-field" :class="{ 'is-off': viaHost }" :title="viaHost ? t('仅用于 API 生图') : undefined">
                   <span class="media-label">{{ t('内容审核') }}</span>
                   <span class="media-select-wrap">
-                    <select :value="params.moderation ?? ''" @change="set_option('moderation', $event.target.value)">
+                    <select :value="params.moderation ?? ''" :disabled="viaHost" @change="set_option('moderation', $event.target.value)">
                       <option v-for="item in moderation_options" :key="item.value" :value="item.value">{{ item.label }}</option>
                     </select>
                     <UIcon name="i-lucide-chevron-down" class="media-select-caret" aria-hidden="true" />
                   </span>
                 </label>
 
-                <label v-if="is_edit" class="media-field">
+                <label v-if="is_edit" class="media-field" :class="{ 'is-off': viaHost }" :title="viaHost ? t('仅用于 API 生图') : undefined">
                   <span class="media-label">{{ t('输入保真度') }}</span>
                   <span class="media-select-wrap">
-                    <select :value="params.input_fidelity ?? ''" @change="set_option('input_fidelity', $event.target.value)">
+                    <select :value="params.input_fidelity ?? ''" :disabled="viaHost" @change="set_option('input_fidelity', $event.target.value)">
                       <option v-for="item in fidelity_options" :key="item.value" :value="item.value">{{ item.label }}</option>
                     </select>
                     <UIcon name="i-lucide-chevron-down" class="media-select-caret" aria-hidden="true" />
                   </span>
                 </label>
 
-                <label v-if="params.output_format === 'jpeg' || params.output_format === 'webp'" class="media-field">
+                <label v-if="params.output_format === 'jpeg' || params.output_format === 'webp'" class="media-field" :class="{ 'is-off': viaHost }" :title="viaHost ? t('仅用于 API 生图') : undefined">
                   <span class="media-label">{{ t('压缩率') }}</span>
                   <span class="media-input-suffix">
-                    <input type="number" :value="params.output_compression ?? ''" :placeholder="t('默认')" :min="0" :max="100" step="1" @change="set_number('output_compression', $event, 0, 100, 1)">
+                    <input type="number" :disabled="viaHost" :value="params.output_compression ?? ''" :placeholder="t('默认')" :min="0" :max="100" step="1" @change="set_number('output_compression', $event, 0, 100, 1)">
                     <small>%</small>
                   </span>
                 </label>
               </div>
 
               <!-- Format-specific advanced subcard -->
+              <fieldset v-if="is_edit || params.output_format === 'gif' || params.output_format === 'svg'" class="media-image-api" :class="{ 'is-off': viaHost }" :disabled="viaHost" :title="viaHost ? t('仅用于 API 生图') : undefined">
               <div v-if="params.output_format === 'gif'" class="media-subcard media-grid-2">
                 <label class="media-field">
                   <span class="media-label">{{ t('GIF 帧数') }}</span>
@@ -496,29 +506,11 @@ function role_disabled(item, role) {
                   </span>
                 </label>
               </div>
+              </fieldset>
             </template>
 
-            <!-- 3D model request -->
-            <template v-else-if="is_model">
-              <div class="media-grid-2">
-                <div v-for="picker in [{ key: 'image', label: t('参考图'), icon: 'i-lucide-image', accept: 'image/*' }, { key: 'mesh', label: t('参考模型'), icon: 'i-lucide-box', accept: '.glb,.gltf,.obj,.fbx,.stl' }]" :key="picker.key" class="media-field">
-                  <span class="media-label">{{ picker.label }}</span>
-                  <span class="media-file">
-                    <label class="media-file-pick" :title="params[picker.key]?.name">
-                      <UIcon :name="params[picker.key] ? picker.icon : 'i-lucide-upload'" aria-hidden="true" />
-                      <span class="media-file-name" :class="{ 'is-empty': !params[picker.key] }">{{ params[picker.key]?.name || t('选择文件') }}</span>
-                      <input type="file" :accept="picker.accept" :aria-label="picker.label" @change="pick_file(picker.key, $event)">
-                    </label>
-                    <button v-if="params[picker.key]" type="button" class="media-file-clear" :aria-label="t('移除{label}', { label: picker.label })" @click="update({ [picker.key]: undefined })">
-                      <UIcon name="i-lucide-x" aria-hidden="true" />
-                    </button>
-                  </span>
-                </div>
-              </div>
-            </template>
-
-            <!-- Video parameters -->
-            <template v-else>
+            <!-- Video parameters. A 3D model request has none here: its references are ordinary attachments. -->
+            <template v-else-if="!is_model">
               <div class="media-block">
                 <span class="media-label">{{ t('分辨率') }}</span>
                 <div class="media-ratio-grid is-video" role="radiogroup" :aria-label="t('分辨率')">
@@ -531,21 +523,22 @@ function role_disabled(item, role) {
                     :aria-checked="(params.size || '') === card.value"
                     @click="set_option('size', card.value)"
                   >
-                    <i v-if="card.shape !== 'auto'" class="media-ratio-frame" :data-shape="card.shape" aria-hidden="true" />
                     <span>{{ card.label }}</span>
                   </button>
+                  <i v-for="pad in video_size_pads" :key="`pad-${pad}`" class="media-ratio-pad" aria-hidden="true" />
                 </div>
               </div>
 
               <div class="media-block">
                 <div class="media-label-row">
                   <span class="media-label">{{ t('时长（秒）') }}</span>
-                  <small v-if="!via_host" class="media-meta">{{ t('最长 {seconds} 秒', { seconds: max_seconds }) }}</small>
+                  <small class="media-meta">{{ t('最长 {seconds} 秒', { seconds: max_seconds }) }}</small>
                 </div>
                 <div class="media-duration-row">
                   <div class="media-seg-strip" role="group" :aria-label="t('时长（秒）')">
                     <button type="button" :aria-checked="!params.seconds" @click="update({ seconds: undefined })">{{ t('默认') }}</button>
-                    <button v-for="sec in video_duration_presets" :key="sec" type="button" :aria-checked="params.seconds === sec" @click="update({ seconds: sec })">{{ sec }}s</button>
+                    <button v-for="preset in video_duration_presets" :key="preset.seconds" type="button" :aria-checked="params.seconds === preset.seconds" :disabled="preset.disabled"
+                      :title="preset.disabled ? t('最长 {seconds} 秒', { seconds: max_seconds }) : undefined" @click="update({ seconds: preset.seconds })">{{ preset.seconds }}s</button>
                   </div>
                   <span class="media-input-suffix media-duration-input">
                     <input type="number" :value="params.seconds ?? ''" :placeholder="t('默认')" :min="1" :max="max_seconds" step="1" :aria-label="t('时长（秒）')" @change="set_number('seconds', $event, 1, max_seconds, 1)">
@@ -554,9 +547,9 @@ function role_disabled(item, role) {
                 </div>
               </div>
 
-              <div v-if="is_edit && !via_host" class="media-video-ref-note">
+              <div v-if="is_edit" class="media-video-ref-note">
                 <UIcon name="i-lucide-image" aria-hidden="true" />
-                <span>{{ t('视频使用第一张图片附件作为参考图。') }}</span>
+                <span>{{ viaHost ? t('图片附件将随请求发给主持人。') : t('视频使用第一张图片附件作为参考图。') }}</span>
               </div>
             </template>
 
@@ -714,7 +707,7 @@ function role_disabled(item, role) {
   display: flex;
   flex-direction: column;
   width: min(412px, calc(100vw - 24px));
-  max-height: min(68dvh, 510px);
+  max-height: min(72dvh, 552px);
   font-size: 12px;
 }
 
@@ -837,8 +830,19 @@ function role_disabled(item, role) {
   gap: 5px;
 }
 
-.media-ratio-grid.is-video {
-  grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+.media-ratio-pad {
+  min-height: 30px;
+}
+
+.media-seg-strip button:disabled {
+  opacity: .45;
+}
+
+/* Five text-only cards on one row, the same count and places whichever method supplies the sizes. */
+.media-ratio-grid.is-video .media-ratio-btn {
+  padding: 0 2px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .media-ratio-btn {
@@ -858,9 +862,15 @@ function role_disabled(item, role) {
   transition: border-color .12s ease, background-color .12s ease, color .12s ease;
 }
 
-.media-ratio-btn:not(:disabled):hover {
+.media-ratio-btn:not(:disabled):not([aria-disabled="true"]):hover {
   border-color: var(--ui-border-accented);
   color: var(--ui-text-highlighted);
+}
+
+/* An unavailable method stays pressable: pressing it says why on the line below. */
+.media-ratio-btn[aria-disabled="true"] {
+  opacity: .6;
+  cursor: help;
 }
 
 .media-ratio-btn[aria-checked="true"] {
@@ -903,9 +913,10 @@ function role_disabled(item, role) {
 
 .media-method-grid .media-ratio-btn > span {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.15;
+  white-space: normal;
 }
+.media-method-grid .media-ratio-btn { min-height: 34px; }
 
 .media-method-icon {
   flex-shrink: 0;
@@ -914,88 +925,32 @@ function role_disabled(item, role) {
   opacity: .85;
 }
 
+/* Always holds the chosen method's description; two lines are kept so a longer one moves nothing below. */
 .media-method-hint {
-  color: var(--ui-text-dimmed);
+  min-height: 2.9em;
+  color: var(--ui-text-muted);
   font-size: 11px;
   line-height: 1.45;
 }
 
-.media-block.is-off {
+.media-image-api {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 12px;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.media-head-btn:disabled,
+.media-panel .is-off {
   opacity: .5;
 }
 
-/* Reference file pickers */
-.media-file {
-  display: flex;
-  align-items: center;
-  height: 30px;
-  min-width: 0;
-  border: 1px dashed var(--channel-edge-control, var(--ui-border));
-  border-radius: 6px;
-  background: var(--ui-bg);
-}
-
-.media-file:hover,
-.media-file:focus-within {
-  border-color: var(--ui-border-accented);
-}
-
-.media-file-pick {
-  position: relative;
-  display: flex;
-  flex: 1;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  height: 100%;
-  padding: 0 8px;
-  cursor: pointer;
-}
-
-.media-file-pick > [class*="icon"] {
-  flex-shrink: 0;
-  width: 13px;
-  height: 13px;
-  color: var(--ui-text-dimmed);
-}
-
-.media-file-pick input {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  opacity: 0;
-  pointer-events: none;
-}
-
-.media-file-name {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--ui-text);
-  font-size: 12px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.media-file-name.is-empty {
-  color: var(--ui-text-muted);
-}
-
-.media-file-clear {
-  display: grid;
-  flex-shrink: 0;
-  place-items: center;
-  width: 26px;
-  height: 100%;
-  color: var(--ui-text-dimmed);
-}
-
-.media-file-clear:hover {
-  color: var(--ui-text-highlighted);
-}
-
-.media-file-clear > [class*="icon"] {
-  width: 12px;
-  height: 12px;
+/* Greyed text on the light theme's white fell below a readable contrast; the labels stay legible, the fields look off. */
+:global(:root[data-theme="channel-light"]) .media-head-btn:disabled,
+:global(:root[data-theme="channel-light"]) .media-panel .is-off {
+  opacity: .68;
 }
 
 /* Switch */
@@ -1124,7 +1079,7 @@ function role_disabled(item, role) {
   transition: background-color .12s ease, color .12s ease;
 }
 
-.media-seg-strip button:hover {
+.media-seg-strip button:not(:disabled):hover {
   color: var(--ui-text-highlighted);
 }
 

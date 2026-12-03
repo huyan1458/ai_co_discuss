@@ -571,6 +571,8 @@
   "清除查找（Esc）": "Clear find (Esc)",
   "正在搜索…": "Searching…",
   "范围：全部房间（点击只查本房间）": "Scope: all rooms (click to search only this room)",
+  "相关度": "Relevance",
+  "排序": "Sort",
   "范围：本房间（点击查全部房间）": "Scope: this room (click to search all rooms)",
   "在全部房间中查找": "Find in all rooms",
   "全部房间的查找结果": "Find results in all rooms",

@@ -7,7 +7,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { api_base_url, api_models, read_saved_api_key } from './discussion_api.mjs';
-import { IMAGE_MODELS } from './adapters/profiles.mjs';
+import { adapter_capabilities, IMAGE_MODELS } from './adapters/profiles.mjs';
 import { atomic_json } from './files.mjs';
 import { t } from './i18n.mjs';
 
@@ -50,16 +50,23 @@ export function validate_image_limits(args, limits) {
   return quality === 'auto' && max_quality !== 'max' ? { ...args, quality: max_quality } : args;
 }
 
-/**
- * Before this service existed, an API member's card named its own image model at its own address; the first such saved
- * default becomes these settings.
- */
-function legacy_settings(home) {
+function saved_participants(home) {
+  if (!home) return {};
   try {
-    const participants = JSON.parse(readFileSync(join(home, 'launch-settings.json'), 'utf8')).participants || {};
-    const profile = Object.values(participants).find(item => item?.image_model && item.base_url && item.api_key_ref);
-    return profile ? { base_url: profile.base_url, model: profile.image_model, api_key_ref: profile.api_key_ref } : null;
-  } catch { return null; }
+    return JSON.parse(readFileSync(join(home, 'launch-settings.json'), 'utf8')).participants || {};
+  } catch { return {}; }
+}
+
+/** Configured local platforms whose adapters provide native subscription image generation. */
+export function native_image_platforms(home) {
+  return Object.entries(saved_participants(home)).filter(([, profile]) =>
+    profile?.executable && adapter_capabilities(profile.adapter).native_image_gen).map(([name]) => name);
+}
+
+/** Migrate the first saved image model from a legacy API member card. */
+function legacy_settings(home) {
+  const profile = Object.values(saved_participants(home)).find(item => item?.image_model && item.base_url && item.api_key_ref);
+  return profile ? { base_url: profile.base_url, model: profile.image_model, api_key_ref: profile.api_key_ref } : null;
 }
 
 /** This computer's image settings `{base_url, model, api_key_ref, configured, catalog}`; never the key itself. */

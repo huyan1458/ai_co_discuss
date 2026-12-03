@@ -20,14 +20,14 @@ import { record_wakeup_text } from './wakeup_text.mjs';
 import { cwd_key } from './file_diff.mjs';
 import { capture_workspace, commit_workspace_checkpoint, diff_workspace, discard_workspace } from './workspace_worker.mjs';
 import { cleanup_room_checkpoints, inspect_checkpoint_root, observe_checkpoint_write, restore_rewound_checkpoints } from './file_checkpoint.mjs';
-import { CODEX_IMAGE_PRESET, correctable_refusals, free_task_text, HOST_MODEL_RULE_HEADING, HOST_MODEL_RULE_REPLACED, HOST_MODEL_RULE_REVOKED, HOST_STRATEGY_HEADING, HOST_STRATEGY_REVOKED, MAX_REFUSAL_RETRIES, PROMPTS_REPLACED, PROMPTS_REVOKED, refusal_retry_prompt, restart_resume_prompt, runs_commands, runs_read_commands, system_text, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
+import { correctable_refusals, free_task_text, HOST_MODEL_RULE_HEADING, HOST_MODEL_RULE_REPLACED, HOST_MODEL_RULE_REVOKED, HOST_STRATEGY_HEADING, HOST_STRATEGY_REVOKED, MAX_REFUSAL_RETRIES, PROMPTS_REPLACED, PROMPTS_REVOKED, refusal_retry_prompt, restart_resume_prompt, runs_commands, runs_read_commands, system_text, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
 import { host_skill_digest } from './discussion_skills.mjs';
 import { entry_access, owner_key_file, site_fetch } from './entry_client.mjs';
 import { ATTACHMENT_MAX_BYTES, CACHE_HEARTBEAT_MS, create_cache_lease, download_cached_attachment, drop_cache_lease, touch_cache_lease } from './attachment_cache.mjs';
 import { atomic_json } from './files.mjs';
 import { cached_model_default, MODEL_CACHE_MS, model_catalog_reader, unknown_model } from './model_catalog.mjs';
 import { t, with_channel_locale } from './i18n.mjs';
-import { image_settings } from './image_service.mjs';
+import { image_settings, native_image_platforms } from './image_service.mjs';
 import { outside_directory, project_html_kind, read_only_enforced, room_directories, room_directory_entries } from './project_files.mjs';
 import { DELIVERED_GRACE_SECONDS, named_deliverable_paths } from './share_shared.mjs';
 import { SessionDriver } from './session_driver.mjs';
@@ -669,23 +669,20 @@ function task_room_roster(config, room, protection, runtime) {
 
 /** Describe the enabled image paths without disclosing provider settings or granting host actions. */
 function task_image(config, member, room_members, protection, cli) {
-  if (!config.image_generation) return null;
-  const mode = ['codex', 'both'].includes(config.image_mode) ? config.image_mode : 'api';
-  const image = mode === 'codex' ? null : image_settings(config.api_home);
+  const image = config.image_generation && config.image_mode !== 'codex' ? image_settings(config.api_home) : null;
   const api = image?.configured
     ? { model: image.model, catalog: image.catalog, limits: image.limits, command: `${cli} launch image --file REQUEST.json` } : null;
-  const { name: preset, label } = CODEX_IMAGE_PRESET;
-  const subscription = mode === 'api' ? null : {
-    preset, label,
-    specialist_members: room_members.filter(item => {
-      const profile = config.participants[item.name];
-      const suffix = item.name.startsWith(preset) && item.name.slice(preset.length);
-      return item.status === 'active' && capabilities_of(profile?.adapter).native_image_gen
-        && (item.name === preset || /^\d+$/.test(suffix) || item.label === label);
-    }).map(item => item.label || item.name),
-    can_invite: member.role === 'host' && !protection && host_allowed(config, HOST_ACTION_ITEMS.invite),
-  };
+  const specialist_members = room_members
+    .filter(item => item.status === 'active' && item.access !== 'external'
+      && capabilities_of(config.participants[item.name]?.adapter).native_image_gen)
+    .map(item => item.label || item.name);
+  const platforms = native_image_platforms(config.api_home);
+  const can_invite = Boolean(platforms.length && member.role === 'host' && !protection && host_allowed(config, HOST_ACTION_ITEMS.invite));
+  const subscription = platforms.length || specialist_members.length ? {
+    specialist_members, can_invite, ...(can_invite ? { invite_platforms: platforms } : {}),
+  } : null;
   if (!api && !subscription) return null;
+  const mode = api && subscription ? 'both' : api ? 'api' : 'codex';
   return { mode, ...(api ? { model: api.model, command: api.command, api } : {}), ...(subscription ? { subscription } : {}) };
 }
 
@@ -722,7 +719,12 @@ export function free_task_files(config, member, execution, binding, { session = 
   }))];
   const readable_directories = [...extra_directories, ...attachment_directories.map(path => ({ path, access: 'read' }))];
   const window_memory = config.cwd && (config.steward || config.steward_private || config.moss_window) ? steward_memory_path(config.cwd) : '';
-  const extra_commands = config.moss_window ? { extra_commands: GROUP_EXTRA_COMMANDS } : {};
+  // The adapters build their command allow rules from extra_commands, so every command added to subcommands below
+  // must be listed here too, or a restricted software refuses it (MOSS Direct messages could not run channel send).
+  const steward_commands = config.steward || config.steward_private ? ['channel send', 'room dispatches',
+    ...(config.steward ? ['launch experience-moss'] : []), 'launch host-control create-room', 'launch host-control room-post', ...MEMORY_COMMANDS] : [];
+  const extra_commands = config.moss_window ? { extra_commands: GROUP_EXTRA_COMMANDS }
+    : steward_commands.length ? { extra_commands: steward_commands } : {};
   // The expert this member plays keeps its own knowledge, which only it may write (its project access stays as set).
   const knowledge_directory = member_knowledge(config.api_home, member.name, workflow, room_directories(config), profile);
   const inbox = Boolean(adapter?.into_window?.(profile, binding));
@@ -730,7 +732,8 @@ export function free_task_files(config, member, execution, binding, { session = 
   const steward_window = config.moss_window ? 'group' : config.steward_private ? 'private' : config.steward ? 'main' : '';
   const readonly_knowledge = read_only_knowledge(config, knowledge_directory);
   const cli = process.platform === 'win32' ? adapter?.windows_command || 'codiscuss.cmd' : 'codiscuss';
-  const image = task_image(config, member, room_members, protection, cli);
+  const image = config.steward || config.steward_private || config.moss_window ? null
+    : task_image(config, member, room_members, protection, cli);
   const model_member = member.role === 'host' && room_members.find(item => is_model_specialist(config, item) && item.status === 'active');
   atomic_json(access_path, { ...entry_access(), site: config.site, room: config.room, member: member.name, token: config.members[member.name].token,
     ...(config.steward ? { steward: true } : {}),
@@ -890,7 +893,7 @@ export function free_task_files(config, member, execution, binding, { session = 
       tripo_configured: Boolean(config.model_generation && model_configured(config.api_home)) } } : {}),
     ...(image ? { image } : {}),
     cli, subcommands: config.moss_window ? ['room view', 'message list', 'message view', 'message post', 'question', ...GROUP_EXTRA_COMMANDS]
-      : config.steward || config.steward_private ? [...TASK_SUBCOMMANDS, 'channel send', 'room dispatches', ...(config.steward ? ['launch experience-moss'] : []), 'launch host-control create-room', 'launch host-control room-post', ...MEMORY_COMMANDS] : TASK_SUBCOMMANDS,
+      : [...TASK_SUBCOMMANDS, ...steward_commands],
     ...(bound_access ? { access_env: 'DISCUSS_ACCESS_FILE' } : { access_file: access_path }),
     instructions });
   const strategy = member.role === 'host' ? host_strategy : '';

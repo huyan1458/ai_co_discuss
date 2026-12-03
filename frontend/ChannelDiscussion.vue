@@ -52,7 +52,7 @@ function remove_media_job(key) {
 import { format_datetime, format_date, format_clock_time, calendar_day, short_clock_time, display_timezone } from "./timezone.js";
 import AccountQuotas from "./AccountQuotas.vue";
 import ComposerModeSwitch from "./ComposerModeSwitch.vue";
-import ModelSettings from "./ModelSettings.vue";
+import { adapter_capabilities } from "../runner/adapters/profiles.mjs";
 import ComposerMediaBar from "./ComposerMediaBar.vue";
 import MediaRequestCard from "./MediaRequestCard.vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
@@ -1287,11 +1287,11 @@ const recipient_hint = computed(() => {
     // The prompt already says 给 MOSS 发消息; the line below speaks only when sending would queue (#15598).
     return busy ? t('{value1} 正忙，这条先排队；可在排队项上插话或打断', { value1: t("MOSS") }) : "";
   }
-  if (composer_mode.value === "image") {
+  if (composer_mode.value === "image" && !host_request.value) {
     if (media_job.value?.running) return t("正在生成图片，完成后作为附件发到房间，不唤醒成员");
     return t("API 生图（{model}）· 生成结果作为附件发到房间，不唤醒成员", { model: media_params.value.model || image_settings.value?.model || t("默认") });
   }
-  if (composer_mode.value === "video" && video_method.value === "service") {
+  if (composer_mode.value === "video" && !host_request.value) {
     if (media_job.value?.running) return t("正在生成视频，完成后作为附件发到房间，不唤醒成员");
     return t("API 视频生成（{model}）· 生成结果作为附件发到房间，不唤醒成员", { model: media_params.value.model || video_settings.value?.model || t("默认") });
   }
@@ -1449,58 +1449,83 @@ function media_mode_status(mode) {
 }
 const media_controls = computed(() => !is_moss.value && !is_group_window.value);
 const media_connected = computed(() => Boolean(view.value.launch.available || view.value.launch.remote));
-const image_settings = computed(() => cached_media_settings(view.value.file_cache_scope, "image"));
-const model_settings_open = ref(false);
-const tripo_ready = computed(() => room_models.value?.model_generation && (cached_media_settings(view.value.file_cache_scope, "model")?.configured ?? room_models.value?.model_configured));
-const tripo_hint = computed(() => !room_models.value?.model_generation ? t("请在房间的协作设置中添加 Tripo") : t("未填 Tripo API Key，请点面板右上角“设置”填写"));
-const model_methods = computed(() => [
-  { value: "", label: t("由主持人判断"), icon: "i-lucide-crown" },
-  { value: "blender", label: t("Blender CLI 建模"), icon: "i-lucide-square-terminal" },
-  { value: "parametric", label: t("参数化模型"), icon: "i-lucide-ruler" },
-  { value: "tripo", label: "Tripo", icon: "i-lucide-box", disabled: !tripo_ready.value, hint: tripo_hint.value },
-]);
-const selected_model_method = computed(() => media_params.value.method === "tripo" && !tripo_ready.value ? "" : media_params.value.method || "");
-const video_settings = computed(() => cached_media_settings(view.value.file_cache_scope, "video"));
+const media_settings = computed(() => Object.fromEntries(["image", "video", "model"].map(mode =>
+  [mode, cached_media_settings(view.value.file_cache_scope, mode)])));
+const image_settings = computed(() => media_settings.value.image);
+const video_settings = computed(() => media_settings.value.video);
 const media_can_manage = computed(() => Boolean(view.value.access?.can_manage));
 const media_token = computed(() => media_can_manage.value && room.value?.id
   ? localStorage.getItem(`discuss-access:${room.value.id}`) || "" : "");
 const media_allowed = computed(() => media_controls.value && media_connected.value && media_can_manage.value);
 const media_blocked_hint = computed(() => !media_connected.value ? t("电脑端服务未连接，暂不可用")
   : !media_can_manage.value ? t("仅房主本人可在此生成图片或视频") : "");
-const subscription_only = computed(() => Boolean(room_models.value?.image_generation && room_image_mode(room_models.value) === "codex"));
-const image_configured = computed(() => image_settings.value?.configured ?? room_models.value?.image_configured);
-const video_configured = computed(() => video_settings.value?.configured ?? room_models.value?.video_configured);
-const image_ready = computed(() => Boolean(media_can_manage.value && (has_media_job("image")
-  || (media_allowed.value && !subscription_only.value && room_models.value?.image_generation && image_configured.value))));
-const video_ready = computed(() => Boolean(media_can_manage.value && (has_media_job("video")
-  || (media_allowed.value && room_models.value?.video_generation && video_configured.value))));
-const image_hint = computed(() => media_blocked_hint.value || (subscription_only.value
-  ? t("当前仅开了 Codex 订阅生图：直接在“文字”里让成员画，或到“房间”页开启 API 生图")
-  : !room_models.value?.image_generation ? t("未开启，请到顶部“房间”页开启 API 生图")
-    : !image_configured.value ? t("未填接口密钥，请到顶部“房间”页完成生图设置") : ""));
-const video_hint = computed(() => media_blocked_hint.value || (!room_models.value?.video_generation ? t("未开启，请到顶部“房间”页开启视频生成")
-  : !video_configured.value ? t("未填接口密钥，请到顶部“房间”页完成视频设置") : ""));
-// A video is made by the room (the host decides, or a member writes code and renders it) or by the video model service.
-// Unset, the method follows a video task already tracked here, so its result can still be published from the send button.
-const video_methods = computed(() => [
-  { value: "host", label: t("由主持人判断"), icon: "i-lucide-crown" },
-  { value: "code", label: t("AI 代码制作"), icon: "i-lucide-code-xml" },
-  { value: "service", label: t("视频模型"), icon: "i-lucide-clapperboard", disabled: !video_ready.value, hint: video_hint.value },
-]);
-const default_video_method = computed(() => has_media_job("video") ? "service" : "host");
-const video_method = computed(() => {
-  const method = media_params.value.method || default_video_method.value;
-  return method === "service" && !video_ready.value ? "host" : method;
+
+function service_method(mode, value, label, icon, desc) {
+  const enabled = room_models.value?.[`${mode}_generation`] && (mode !== "image" || room_image_mode(room_models.value) !== "codex");
+  const configured = media_settings.value[mode]?.configured ?? room_models.value?.[`${mode}_configured`];
+  const has_job = mode !== "model" && media_can_manage.value && has_media_job(mode);
+  const hint = has_job ? "" : media_blocked_hint.value || (!enabled ? t("请点“设置”在协作设置中启用")
+    : !configured ? t("未填接口密钥，请点“设置”完成配置") : "");
+  return { value, label, icon, desc, disabled: Boolean(hint), hint };
+}
+
+// Each method's `desc` says who does the work, how long it tends to take and whose allowance it uses: the panel shows it
+// under the cards, so the owner knows what pressing send will set off.
+const media_methods = computed(() => {
+  const mode = composer_mode.value;
+  const host = { value: "host", label: t("由主持人判断"), short: t("主持人判断"), icon: "i-lucide-crown" };
+  if (mode === "image") {
+    const available = room_models.value?.native_image_configured || room.value?.members?.some(member =>
+      member.status === "active" && member.access !== "external" && adapter_capabilities(room_models.value?.participants?.[member.name]?.adapter).native_image_gen);
+    const hint = !available ? t("本机未配置支持订阅生图的软件") : "";
+    return [{ ...host, desc: t("主持人看描述决定谁来画、怎么画；会唤醒成员，通常要等几分钟。") },
+      { value: "subscription", label: t("订阅生图"), icon: "i-lucide-image", disabled: Boolean(hint), hint,
+        desc: t("成员用自己软件的生图能力画，用该成员的订阅额度，通常要等几分钟。") },
+      service_method(mode, "service", t("API 生图"), "i-lucide-cloud", t("直接调用生图接口，按接口账号计费，不唤醒成员，通常更快。"))];
+  }
+  if (mode === "video") return [{ ...host, desc: t("主持人看描述决定用代码制作还是视频模型；会唤醒成员。") },
+    { value: "code", label: t("AI 代码制作"), icon: "i-lucide-code-xml",
+      desc: t("成员写动画代码并渲染成视频，适合讲解和图文动效，用成员的额度，通常要等几分钟。") },
+    service_method(mode, "service", t("视频模型"), "i-lucide-clapperboard", t("直接调用视频模型接口，按接口账号计费，不唤醒成员。"))];
+  if (mode === "model") return [{ ...host, desc: t("主持人看描述和参考附件决定建模方式；会唤醒成员。") },
+    { value: "blender", label: t("Blender CLI 建模"), icon: "i-lucide-square-terminal", desc: t("成员写 Blender 脚本建模，适合规则形体，用成员的额度。") },
+    { value: "parametric", label: t("参数化模型"), icon: "i-lucide-ruler", desc: t("成员按尺寸参数生成模型，之后改尺寸方便，用成员的额度。") },
+    service_method(mode, "tripo", "Tripo", "i-lucide-box", t("成员调用 Tripo 从描述或参考图生成，按次扣 Tripo 积分。"))];
+  return [];
 });
+// The method last chosen for each mode is kept in this browser and offered again in every room; a first use starts with
+// the host deciding. A video or image task already tracked here keeps the service, so its result can still be published.
+const MEDIA_METHOD_STORAGE = "discuss-media-method:";
+const remembered_media_methods = ref(Object.fromEntries(["image", "video", "model"].map(mode =>
+  [mode, localStorage.getItem(MEDIA_METHOD_STORAGE + mode) || ""])));
+const default_media_method = computed(() => has_media_job(composer_mode.value) ? "service"
+  : remembered_media_methods.value[composer_mode.value] || "host");
+const media_method = computed(() => media_methods.value.find(item =>
+  item.value === (media_params.value.method || default_media_method.value) && !item.disabled) || media_methods.value[0]);
+
+function set_media_params(params) {
+  const mode = composer_mode.value;
+  if (params.method && params.method !== media_params.value.method) {
+    remembered_media_methods.value = { ...remembered_media_methods.value, [mode]: params.method };
+    localStorage.setItem(MEDIA_METHOD_STORAGE + mode, params.method);
+  }
+  set_media_draft({ [mode]: params });
+}
 /** The draft goes to the host as a request instead of calling a media service. */
-const host_request = computed(() => composer_mode.value === "model" || (composer_mode.value === "video" && video_method.value !== "service"));
+const host_request = computed(() => Boolean(media_method.value && media_method.value.value !== "service"));
+
+async function open_media_settings(mode) {
+  await act("tab", "overview");
+  await nextTick();
+  document.getElementById(`room-media-${mode}`)?.scrollIntoView({ block: "center" });
+}
 const media_attachments = computed(() => visible_attachments.value.map(file => ({
   ...file, content_type: file.content_type || (file.preview_url ? "image/*" : ""),
 })));
-const composer_send_ready = computed(() => host_request.value ? Boolean(text.value.trim() || media_params.value.image || media_params.value.mesh || visible_attachments.value.length) : composer_mode.value === "text" ? has_draft.value
+const composer_send_ready = computed(() => host_request.value ? Boolean(text.value.trim() || visible_attachments.value.length) : composer_mode.value === "text" ? has_draft.value
   : media_can_manage.value && !media_job.value
-    && Boolean(media_prompt() && (composer_mode.value === "image" ? image_ready.value : video_ready.value)));
-const media_send_label = computed(() => host_request.value ? (composer_send_ready.value ? t("发送给主持人") : composer_mode.value === "model" ? t("请输入模型描述或添加参考附件") : t("请输入视频描述或添加参考附件")) : media_job.value?.partial ? t("发布已生成附件")
+    && Boolean(media_prompt() && media_method.value?.value === "service"));
+const media_send_label = computed(() => host_request.value ? (composer_send_ready.value ? t("发送给主持人") : t("请输入描述或添加参考附件")) : media_job.value?.partial ? t("发布已生成附件")
   : media_job.value?.message_submission_id ? t("重试发布媒体")
     : media_job.value?.request ? t("继续查询媒体任务") : t("生成媒体"));
 const composer_has_picture_draft = computed(() => media_attachments.value.some(item => item.content_type.startsWith("image/")));
@@ -5239,44 +5264,44 @@ function confirm_discard_media() {
   if (pending && pending.submission_id === composer_media_jobs.value.get(pending.key)?.request?.submission_id) discard_composer_media(pending.key);
 }
 
+/** Format a media request for the host, keeping the description and attachment references intact. */
+function host_media_text(description) {
+  const { size, seconds, split } = media_params.value;
+  const fields = {
+    method: media_method.value.label, description: description.trim(),
+    size: size ? size.replace("x", "×") : t("默认"),
+  };
+  if (composer_mode.value === "model") {
+    return t("请生成三维模型。生成方式：{method}；拆分部件：{split}。{description}", {
+      ...fields, split: split ? t("是") : t("否"),
+    });
+  }
+  if (composer_mode.value === "image") {
+    const { quality, output_format, background, complexity, n } = media_params.value;
+    const levels = { low: t("低"), medium: t("中"), high: t("高") };
+    return t("请生成图片。生成方式：{method}；尺寸：{size}；画质：{quality}；格式：{format}；背景：{background}；复杂度：{complexity}；数量：{count}。{description}", {
+      ...fields, quality: quality || t("默认"), format: output_format ? output_format.toUpperCase() : t("默认"),
+      background: background === "transparent" ? t("透明") : background === "opaque" ? t("不透明") : t("默认"),
+      complexity: levels[complexity] || t("默认"), count: n > 1 ? n : 1,
+    });
+  }
+  return t("请生成视频。生成方式：{method}；分辨率：{size}；时长：{seconds}。{description}", {
+    ...fields, seconds: seconds ? t("{seconds} 秒", { seconds }) : t("默认"),
+  });
+}
+
 /** Send the shared draft through the established idempotent controller. */
 async function send() {
   if (composer_blocked.value || !composer_send_ready.value) return;
   mention_context.value = null;
-  const model = composer_mode.value === "model", requested = host_request.value;
+  const requested = host_request.value;
   if (!requested && composer_mode.value !== "text") return send_media();
   const recipient = requested ? free_host.value?.name : undefined;
   if (requested && !recipient) return bridge.notify("warning", t("请先为房间指定主持人"));
-  if (model) {
-    const { image, mesh } = media_params.value;
-    const files = [image, mesh].filter(Boolean);
-    if (files.length) {
-      const before = view.value.attachment_drafts.length;
-      bridge.add_attachments(files);
-      const updated = bridge.snapshot();
-      if (updated.attachment_drafts.length !== before + files.length) return;
-      text.value = updated.fields["message-input"];
-      const { image: _image, mesh: _mesh, ...kept } = media_params.value;
-      set_media_draft({ model: kept });
-    }
-  }
   const draft = text.value;
   const extra = [file_refs_line(), excerpts_markdown(excerpts.value)].filter(Boolean).join("\n\n");
   if (extra) text.value = draft.trim() ? `${draft.trimEnd()}\n\n${extra}` : extra;
-  if (model) {
-    const method = model_methods.value.find(item => item.value === selected_model_method.value);
-    text.value = t("请生成三维模型。生成方式：{method}；拆分部件：{split}。{description}", {
-      method: method?.label || t("由主持人判断"),
-      split: media_params.value.split ? t("是") : t("否"), description: text.value.trim(),
-    });
-  } else if (requested) {
-    const { size, seconds } = media_params.value;
-    text.value = t("请生成视频。生成方式：{method}；分辨率：{size}；时长：{seconds}。{description}", {
-      method: video_methods.value.find(item => item.value === video_method.value).label,
-      size: size ? size.replace("x", "×") : t("默认"),
-      seconds: seconds ? t("{seconds} 秒", { seconds }) : t("默认"), description: text.value.trim(),
-    });
-  }
+  if (requested) text.value = host_media_text(text.value);
   const sent_text = text.value;
   // The cards leave the composer with the text at once, as the message goes out; a failed send brings them back.
   const sent_refs = file_refs.value, sent_excerpts = file_preview.excerpts;
@@ -5569,11 +5594,11 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <span class="channel-message-provenance channel-working-elapsed" :title="message.replaced && !message.attempt ? replaced_title(message.replaced) : undefined">{{ working_elapsed(message, now, { show_replaced: true }) }}</span></LiveClock>
             <span v-if="can_manage" class="channel-working-actions">
                 <UTooltip v-if="message.execution_id && !message.detached" :text="message.detach_blocked ? t('主持人正在安排讨论，转到后台会让讨论停住') : t('不等它，转到后台继续执行')">
-                  <span class="inline-flex" :tabindex="message.detach_blocked ? 0 : undefined" :title="message.detach_blocked ? t('主持人正在安排讨论，转到后台会让讨论停住') : undefined"><UButton icon="i-lucide-split" size="xs" variant="ghost" color="neutral" :disabled="message.detach_blocked" :aria-label="t('不等它')" @click="detach_execution(message)" /></span>
+                  <span class="inline-flex" :tabindex="message.detach_blocked ? 0 : undefined" :title="message.detach_blocked ? t('主持人正在安排讨论，转到后台会让讨论停住') : undefined"><UButton icon="i-lucide-split" variant="solid" color="neutral" class="channel-stop-button channel-retry-button" :disabled="message.detach_blocked" :aria-label="t('不等它')" @click="detach_execution(message)" /></span>
                 </UTooltip>
                 <!-- In a discussion, stopping the current speaker skips the turn so the next one speaks. -->
                 <template v-if="!message.detached && speaking_turn?.expert === message.author && message.discussion_request">
-                  <UTooltip :text="t('暂停讨论')"><UButton icon="i-lucide-pause" size="xs" variant="ghost" color="neutral" :aria-label="t('暂停讨论，停止 {value1} 本次发言', { value1: bridge.display_name(message.author) })" :loading="is_running('pause_discussion')" @click="act('pause_discussion')" /></UTooltip>
+                  <UTooltip :text="t('暂停讨论')"><UButton icon="i-lucide-pause" variant="solid" color="neutral" class="channel-stop-button channel-retry-button" :aria-label="t('暂停讨论，停止 {value1} 本次发言', { value1: bridge.display_name(message.author) })" :loading="is_running('pause_discussion')" @click="act('pause_discussion')" /></UTooltip>
                   <UTooltip :text="t('停止本次发言，轮到下一位')"><UButton variant="solid" color="neutral" class="channel-stop-button" :aria-label="t('停止 {value1} 本次发言，轮到下一位', { value1: bridge.display_name(message.author) })" :loading="is_running('skip_turn')"
                     @click="act('skip_turn')"><span v-if="!is_running('skip_turn')" class="channel-stop-square" /></UButton></UTooltip>
                 </template>
@@ -6008,7 +6033,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
            second box over the messages (user #15911). -->
       <QueuedMessages v-if="room.free?.queued_messages" :queue="room.free.queued_messages" :room-id="room.id" />
       <div class="composer-card-anchor">
-        <ComposerModeSwitch v-if="media_controls" variant="rail" class="composer-media-rail" :model-value="composer_mode" :image-ready="image_ready" :image-hint="image_hint" :image-status="media_mode_status('image')" :video-status="media_mode_status('video')" @update:model-value="select_composer_mode" @blocked-touch="bridge.notify('info', $event)" />
+        <ComposerModeSwitch v-if="media_controls" variant="rail" class="composer-media-rail" :model-value="composer_mode" :image-status="media_mode_status('image')" :video-status="media_mode_status('video')" @update:model-value="select_composer_mode" />
         <UChatPrompt ref="prompt" v-model="text" :submit-on-enter="ENTER_SENDS" :enterkeyhint="ENTER_SENDS ? 'send' : 'enter'" :autofocus="false" :rows="1" :maxrows="EDITOR_MAX_ROWS" :placeholder="composer_placeholder" :aria-label="t('留言正文')" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" :aria-expanded="!!mention_context" :aria-controls="mention_context ? 'channel-mention-list' : undefined" :aria-activedescendant="mention_context && mention_active ? `channel-mention-${mention_options.indexOf(mention_active)}` : undefined" variant="outline" color="neutral" class="channel-composer" :class="{ 'has-mentions': mention_mirror, 'is-media-mode': composer_mode !== 'text' }" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }" @submit="send">
         <template #header>
           <div v-if="visible_attachments.length || file_refs.length || excerpts.length" class="attachment-drafts">
@@ -6081,18 +6106,15 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
             <span v-if="media_controls && composer_mode !== 'text'" class="composer-footer-divider" aria-hidden="true" />
             <ComposerMediaBar v-if="media_controls && composer_mode !== 'text'" :key="media_key" :mode="composer_mode" :params="media_params"
               :image-settings="image_settings" :video-settings="video_settings" :attachments="media_attachments"
-              :methods="composer_mode === 'model' ? model_methods : composer_mode === 'video' ? video_methods : undefined"
-              :method="composer_mode === 'model' ? selected_model_method : composer_mode === 'video' ? video_method : undefined"
-              :default-method="composer_mode === 'video' ? default_video_method : undefined"
-              :disabled="composer_mode === 'image' && !image_ready" :settings-disabled="composer_mode === 'model' && !media_allowed"
+              :methods="media_methods" :method="media_method?.value"
+              :settings-disabled="!media_allowed || !room_models?.registered" :via-host="host_request"
               :generating="!host_request && Boolean(media_job?.running)"
-              @update:params="set_media_draft({ [composer_mode]: $event })" @open-settings="$event === 'model' ? (model_settings_open = true) : act('tab', 'overview')" />
-            <ModelSettings v-if="media_controls" v-model:open="model_settings_open" />
+              @update:params="set_media_params" @open-settings="open_media_settings" />
             <!-- Phones only (the note line under the box carries it on wider screens): the account rings before the voice controls. -->
             <span class="channel-quota-ring"><AccountQuotas ring /></span>
             <UTooltip v-if="speech_ready" :text="broadcast.on.value ? t('关闭语音播报') : t('语音播报：新回复自动朗读摘要')"><UButton type="button" icon="i-lucide-radio" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-broadcast-button" :class="{ 'is-on': broadcast.on.value }" :aria-pressed="broadcast.on.value" :aria-label="broadcast.on.value ? t('关闭语音播报') : t('开启语音播报')" @click="broadcast.toggle()" /></UTooltip>
             <UTooltip v-if="voice_input_ready" :text="ENTER_SENDS ? t('语音输入 · 也可按住空格说话') : t('按住说话，或轻点开始')"><UButton type="button" icon="i-lucide-mic" color="neutral" variant="ghost" size="sm" class="channel-voice-button channel-voice-mic" :aria-label="t('语音输入')" @pointerdown="voice_press.pointerdown" @click="voice_press.click" @contextmenu.prevent /></UTooltip>
-            <UButton type="button" :icon="composer_mode === 'text' ? 'i-lucide-arrow-up' : media_job?.message_submission_id ? 'i-lucide-check' : media_job?.request ? 'i-lucide-rotate-cw' : 'i-lucide-sparkles'" color="neutral" size="sm" class="channel-primary-button channel-round-button channel-send"
+            <UButton type="button" :icon="composer_mode === 'text' || host_request ? 'i-lucide-arrow-up' : media_job?.message_submission_id ? 'i-lucide-check' : media_job?.request ? 'i-lucide-rotate-cw' : 'i-lucide-sparkles'" color="neutral" size="sm" class="channel-primary-button channel-round-button channel-send"
               :aria-label="composer_mode === 'text' ? t('发送') : media_send_label"
               :title="composer_mode === 'text' ? (ENTER_SENDS ? t('发送 Enter · 换行 Shift + Enter') : t('发送')) : media_send_label"
               :loading="!host_request && Boolean(media_job?.running)" :disabled="!composer_send_ready" @click="send" />

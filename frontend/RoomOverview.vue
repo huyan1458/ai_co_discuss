@@ -951,15 +951,15 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
         <div><dt>{{ t("智能调度") }}</dt><dd>
           <SchedulerSettings v-if="saved?.registered" room compact :free="free" :disabled="!view.access?.can_manage || room.archived" />
           <template v-else>{{ scheduler }}</template></dd></div>
-        <div v-if="saved?.registered"><dt>{{ t("生图") }}</dt><dd>
+        <div v-if="saved?.registered" id="room-media-image"><dt>{{ t("生图") }}</dt><dd>
           <ImageService compact :enabled="Boolean(room_media.image_generation)" :mode="room_image_mode(room_media)"
             :disabled="!view.access?.can_manage || room.archived"
             @update:enabled="set_room_media({ image_generation: $event })"
             @update:mode="set_room_media({ image_mode: $event })" /></dd></div>
-        <div v-if="saved?.registered"><dt>{{ t("视频生成") }}</dt><dd>
+        <div v-if="saved?.registered" id="room-media-video"><dt>{{ t("视频生成") }}</dt><dd>
           <VideoService compact :enabled="Boolean(room_media.video_generation)" :disabled="!view.access?.can_manage || room.archived"
             @update:enabled="set_room_media({ video_generation: $event })" /></dd></div>
-        <div v-if="saved?.registered"><dt class="sr-only">{{ t("生成模型") }}</dt><dd class="col-span-full">
+        <div v-if="saved?.registered" id="room-media-model"><dt class="sr-only">{{ t("生成模型") }}</dt><dd class="col-span-full">
           <ImageService model-service :enabled="Boolean(room_media.model_generation)" :disabled="!view.access?.can_manage || room.archived"
             :specialist="room_media.model_specialist"
             :specialist-options="(room.members || []).filter(item => item.status === 'active').map(item => ({ value: item.name, label: item.label || bridge.display_name(item.name) }))"

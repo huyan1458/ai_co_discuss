@@ -24,7 +24,7 @@ const CONFIRMATION_SKILLS = ['local-stt-setup', 'local-tts-setup', 'notify-setup
 export { EXPERIENCE_REVIEW_DUTY } from './steward_proactive.mjs';
 const SKILLS = ['rooms-overview', 'codiscuss-help', 'dispatch-analysis', 'share-card', 'codiscuss-draft-cleanup', ...CONFIRMATION_SKILLS];
 const platform_skill = id => CONFIRMATION_SKILLS.includes(id.toLowerCase());
-const FIELDS = ['adapter', 'model', 'effort', 'cwd', 'skills', 'create_rooms'];
+const FIELDS = ['adapter', 'preset', 'model', 'effort', 'cwd', 'skills', 'create_rooms'];
 
 const MOSS_DISPATCH_PROMPT = `# 主理人和私信的分流与验收
 
@@ -103,11 +103,11 @@ export function steward_skill(skill, project = PROJECT) {
 /** Resolve local defaults without creating a directory or returning private software settings. */
 export function steward_defaults(home, settings, project = PROJECT) {
   const saved = settings.steward || {};
-  const adapter = saved.adapter || '';
-  const [, profile = {}] = steward_software(settings, adapter);
+  const adapter = saved.adapter || '', preset = saved.preset || '';
+  const [, profile = {}] = steward_software(settings, adapter, preset);
   const available = SKILLS.filter(skill => steward_skill(skill, project));
   return {
-    adapter, model: saved.model ?? profile.model ?? '', effort: saved.effort ?? profile.effort ?? '',
+    adapter, preset, model: saved.model ?? profile.model ?? '', effort: saved.effort ?? profile.effort ?? '',
     project_access: steward_access(adapter), cwd: saved.cwd || join(account_space(home).workspace, 'steward'),
     extra_directories: saved.extra_directories || [],
     skills: saved.skills?.filter(id => id !== RETIRED_STEWARD_SKILL) ?? available, create_rooms: saved.create_rooms !== false, proactive: scheduled_duties(home, proactive_settings(saved.proactive)),
@@ -187,17 +187,17 @@ export function steward_settings_patch(input) {
 /** Private preferences never inherit the main member or expose its platform skills. */
 export function steward_private_patch(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error(t('MOSS 设置无效'));
-  const { adapter, model, effort, skills, project_access, extra_directories } = input;
+  const { adapter, preset, model, effort, skills, project_access, extra_directories } = input;
   if (project_access !== undefined && !['read', 'auto'].includes(project_access) ||
       Array.isArray(skills) && skills.some(id => CONFIRMATION_SKILLS.includes(id))) throw new Error(t('MOSS 设置无效'));
-  const patch = steward_settings_patch(Object.fromEntries(Object.entries({ adapter, model, effort, skills, extra_directories }).filter(([, value]) => value !== undefined)));
+  const patch = steward_settings_patch(Object.fromEntries(Object.entries({ adapter, preset, model, effort, skills, extra_directories }).filter(([, value]) => value !== undefined)));
   return { ...patch, ...(project_access !== undefined ? { project_access } : {}) };
 }
 
 export function steward_private_defaults(home, settings) {
   const saved = settings.steward?.private || {};
   const view = steward_defaults(home, { ...settings, steward: saved });
-  return { adapter: view.adapter, model: view.model, effort: view.effort, project_access: saved.project_access || 'read',
+  return { adapter: view.adapter, preset: view.preset, model: view.model, effort: view.effort, project_access: saved.project_access || 'read',
     cwd: join(account_space(home).workspace, 'steward-private'), extra_directories: view.extra_directories,
     skills: view.skills.filter(id => !CONFIRMATION_SKILLS.includes(id)) };
 }
@@ -340,15 +340,16 @@ export function steward_site(home) {
 }
 
 /** Identify the configured platform behind the selected adapter, without opening its work directory. */
-export function steward_software(settings, adapter) {
+export function steward_software(settings, adapter, preset = '') {
   const facts = adapter_profile(adapter);
   const entries = Object.entries(settings.participants || {});
-  return facts ? entries.find(([, profile]) => profile.adapter === adapter) || entries.find(([name]) => name === facts.platform) || [] : [];
+  const named = preset && entries.find(([name, profile]) => name === preset && profile.adapter === adapter);
+  return facts ? named || entries.find(([, profile]) => profile.adapter === adapter) || entries.find(([name]) => name === facts.platform) || [] : [];
 }
 
 /** Resolve the single member's profile and do not inherit a conversation or directory from another room. */
 export function steward_profile(home, settings, view, resolve_profile) {
-  const [platform, saved] = steward_software(settings, view.adapter);
+  const [platform, saved] = steward_software(settings, view.adapter, view.preset);
   if (!saved) throw new Error(t('请先配置MOSS的本机软件'));
   const access = view.project_access;
   if (view.cwd === join(account_space(home).workspace, 'steward-private')) {

@@ -157,10 +157,14 @@ test('steward defaults are read-only until launch and settings may only change e
   add_skill(home, '.agents/steward-skills', 'dispatch-analysis');
   const settings = { participants: { Claude: { adapter: 'claude', model: 'opus', effort: 'high' } } };
   const defaults = steward_defaults(home, settings, home);
-  assert.deepEqual(defaults, { adapter: '', model: '', effort: '', project_access: 'full',
+  assert.deepEqual(defaults, { adapter: '', preset: '', model: '', effort: '', project_access: 'full',
     cwd: join(`${home}-workspace`, 'steward'), skills: ['dispatch-analysis', 'share-card'], create_rooms: true, proactive: proactive_settings(),
     habits: { private: '', group: '' }, windows: {}, extra_directories: [] });
   assert.equal(steward_defaults(home, { ...settings, steward: { adapter: 'claude' } }, home).model, 'opus');
+  // Two presets of one software: the saved preset picks its own profile; a stale one falls back to the first (#24035).
+  const apis = { participants: { OpenAI: { adapter: 'api', model: 'gpt' }, DeepSeek: { adapter: 'api', model: 'deepseek-chat' } } };
+  assert.equal(steward_defaults(home, { ...apis, steward: { adapter: 'api', preset: 'DeepSeek' } }, home).model, 'deepseek-chat');
+  assert.equal(steward_defaults(home, { ...apis, steward: { adapter: 'api', preset: 'Claude' } }, home).model, 'gpt');
   assert.equal(existsSync(defaults.cwd), false);
   assert.deepEqual(steward_settings_patch({ room_id: 'wrong', skills: ['share-card', 'share-card'], effort: '' }), { skills: ['share-card'], effort: '' });
   assert.throws(() => steward_settings_patch({ cwd: 'relative', skills: ['discuss-host'] }));

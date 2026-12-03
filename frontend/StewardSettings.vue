@@ -27,7 +27,7 @@ function apply_settings(settings) {
   if (!settings) return;
   const choice = props.window === "private" ? settings.private || {} : settings;
   saved.value = choice;
-  draft.value = Object.fromEntries(["adapter", "model", "effort"].map((key) =>
+  draft.value = Object.fromEntries(["adapter", "preset", "model", "effort"].map((key) =>
     [key, touched.has(key) ? draft.value[key] : choice[key] || ""]));
 }
 watch(() => [scope.value, props.window], async () => {

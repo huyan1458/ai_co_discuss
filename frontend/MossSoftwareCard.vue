@@ -1,50 +1,59 @@
 <script setup>
 /**
  * The software one MOSS window runs on, the same for 主理人, the private chat and a group (#16489): a single-choice row of
- * this computer's configured software (shown when choosing or changing), then a card with the chosen one's model and
+ * this computer's configured software, one per saved preset so two API presets both show (#24035; shown when choosing or
+ * changing), then a card with the chosen one's model and
  * strength (the expert card's `ModelEffortPicker`) and 更换软件. A group lists only software that the runner can start read-only
- * (`lockdown`, `lockdown_support`). `fallback` is the software used while nothing is chosen (a group follows 主理人).
+ * (`lockdown`, `lockdown_support`). `fallback` / `fallbackPreset` is the software used while nothing is chosen (a group
+ * follows 主理人). A saved choice without `preset` (or with one no longer configured) means the first preset of its software.
  *
- * Props: `value` (`{adapter, model, effort}`), `choosing` (MOSS's first page: the row always, a hint before a pick),
- * `lockdown`, `fallback`; v-model `changing`. Emits `update` with `{adapter, model, effort}` patches.
+ * Props: `value` (`{adapter, preset, model, effort}`), `choosing` (MOSS's first page: the row always, a hint before a pick),
+ * `lockdown`, `fallback`, `fallbackPreset`; v-model `changing`. Emits `update` with `{adapter, preset, model, effort}` patches.
  */
 import { computed, inject } from "vue";
 import { adapter_profile, lockdown_support } from "../runner/adapters/profiles.mjs";
 import ModelEffortPicker from "./ModelEffortPicker.vue";
 import { t } from "./i18n.js";
 
-const props = defineProps({ value: { type: Object, default: () => ({}) }, choosing: Boolean, lockdown: Boolean, fallback: { type: String, default: "" } });
+const props = defineProps({ value: { type: Object, default: () => ({}) }, choosing: Boolean, lockdown: Boolean, fallback: { type: String, default: "" }, fallbackPreset: { type: String, default: "" } });
 const changing = defineModel("changing", { type: Boolean, default: false });
 const emit = defineEmits(["update"]);
 const { view, bridge } = inject("discussion");
 
-const adapters = computed(() => {
+// Keyed by the saved preset name (`Claude`, `OpenAI-2`); presets sharing a display name add the preset name to tell apart.
+const presets = computed(() => {
   const result = new Map();
-  for (const [platform, { adapter }] of Object.entries(view.value.launch.saved_profiles || {})) {
+  for (const [preset, { adapter }] of Object.entries(view.value.launch.saved_profiles || {})) {
     const software = adapter_profile(adapter);
-    if (!software || result.has(adapter) || (props.lockdown && !lockdown_support(adapter, { no_desktop: Boolean(view.value.launch.full_access_only?.includes(adapter)) }).supported)) continue;
-    const name = software.platform || bridge.platform_of(platform);
-    result.set(adapter, { ...bridge.identities[name], platform: name, value: adapter, name: software.platform ? t(software.label) : bridge.default_name(name) });
+    if (!software || (props.lockdown && !lockdown_support(adapter, { no_desktop: Boolean(view.value.launch.full_access_only?.includes(adapter)) }).supported)) continue;
+    const name = software.platform || bridge.platform_of(preset);
+    result.set(preset, { ...bridge.identities[name], preset, adapter, name: software.platform ? t(software.label) : bridge.default_name(name) });
   }
+  const items = [...result.values()];
+  for (const item of items) if (items.some((other) => other !== item && other.name === item.name)) item.name = `${item.name} · ${item.preset}`;
   return result;
 });
-const current = computed(() => props.value.adapter || props.fallback);
-const candidates = computed(() => [...adapters.value.values()].map((item) => ({ ...item, selected: item.value === current.value })));
-const chosen = computed(() => adapters.value.get(current.value) || null);
-const platform = computed(() => chosen.value?.platform || adapter_profile(current.value)?.platform);
-const profile = computed(() => ({ ...(view.value.launch.profiles?.[platform.value] || {}), adapter: current.value, model: props.value.model || "", effort: props.value.effort || "" }));
+const current = computed(() => {
+  const adapter = props.value.adapter || props.fallback, preset = props.value.adapter ? props.value.preset : props.fallbackPreset;
+  const named = presets.value.get(preset);
+  return named?.adapter === adapter ? named : [...presets.value.values()].find((item) => item.adapter === adapter) || null;
+});
+const adapter = computed(() => props.value.adapter || props.fallback);
+const candidates = computed(() => [...presets.value.values()].map((item) => ({ ...item, selected: item === current.value })));
+const chosen = computed(() => current.value);
+const profile = computed(() => ({ ...(view.value.launch.profiles?.[chosen.value?.preset] || {}), adapter: adapter.value, model: props.value.model || "", effort: props.value.effort || "" }));
 const show_row = computed(() => (props.choosing || changing.value || !chosen.value) && candidates.value.length);
 
-function choose(adapter) {
-  if (adapter === current.value && props.value.adapter) return;
-  emit("update", { adapter, model: "", effort: "" });
+function choose(item) {
+  if (item === current.value && props.value.adapter) return;
+  emit("update", { adapter: item.adapter, preset: item.preset, model: "", effort: "" });
 }
 </script>
 
 <template>
   <div class="moss-software">
     <div v-if="show_row" class="steward-software-choices" role="radiogroup" :aria-label="t('选择 MOSS 软件')">
-      <button v-for="item in candidates" :key="item.value" type="button" role="radio" :aria-checked="item.selected" :class="{ 'is-selected': item.selected }" @click="choose(item.value)">
+      <button v-for="item in candidates" :key="item.preset" type="button" role="radio" :aria-checked="item.selected" :class="{ 'is-selected': item.selected }" @click="choose(presets.get(item.preset))">
         <UAvatar :src="item.icon" :text="item.initials" size="2xs" class="channel-avatar" :class="item.style" /><span>{{ item.name }}</span>
       </button>
     </div>
@@ -53,7 +62,7 @@ function choose(adapter) {
       <div class="steward-software-name"><UAvatar :src="chosen.icon" :text="chosen.initials" size="sm" class="channel-avatar" :class="chosen.style" /><strong>{{ chosen.name }}</strong>
         <small v-if="!value.adapter && fallback" class="steward-software-follow">{{ t("跟主理人相同") }}</small></div>
       <!-- The expert card's own model list, refresh and strength (#15717): one way to choose a model across the site. -->
-      <ModelEffortPicker v-if="platform" :key="current" :name="platform" :profile="profile" portable hide-speed
+      <ModelEffortPicker :key="chosen.preset" :name="chosen.preset" :profile="profile" portable hide-speed
         @model="emit('update', { model: $event === '__default__' ? '' : String($event || '').trim(), effort: '' })"
         @effort="emit('update', { effort: $event })" @reset="emit('update', { model: '', effort: '' })" />
     </div>

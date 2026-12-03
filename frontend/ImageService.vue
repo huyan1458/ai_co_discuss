@@ -64,7 +64,7 @@ const VIDEO_SIZES = ["720x1280", "1280x720", "1024x1792", "1792x1024"];
 const VIDEO_LIMITS = { max_seconds: 12, allowed_sizes: VIDEO_SIZES };
 const IMAGE_LIMITS = { max_n: 10, max_quality: "max", max_pixels: 8294400 };
 const QUALITIES = ["low", "medium", "high", "xhigh", "max"];
-const mode_labels = computed(() => ({ api: t("API 生图"), codex: t("Codex 订阅生图"), both: t("两者都开") }));
+const mode_labels = computed(() => ({ api: t("API 生图"), codex: t("订阅生图"), both: t("两者都开") }));
 const subscription_only = computed(() => !props.video && props.mode === "codex");
 const service_label = computed(() => props.modelService ? t("生成模型") : props.video ? t("视频生成") : t("生图"));
 const action_label = computed(() => props.modelService ? t("设置 Tripo") : props.video ? t("设置视频服务") : t("设置生图服务"));
@@ -245,7 +245,7 @@ const card_detail = computed(() => {
   return `${model_text} · ${cap_text}`;
 });
 const summary = computed(() => props.modelService ? (props.enabled ? `Tripo · ${status.value.text}` : t("未添加 Tripo")) : !props.enabled
-  ? (props.video && unavailable.value ? t("未开启 · 需连接本机服务") : t("未开启 · 可用 {value1}", { value1: props.video ? LABEL : t("API 与 Codex 订阅生图") }))
+  ? (props.video && unavailable.value ? t("未开启 · 需连接本机服务") : t("未开启 · 可用 {value1}", { value1: props.video ? LABEL : t("API 生图") }))
   : subscription_only.value ? active_label.value : `${active_label.value} · ${status.value.tone === "ready" ? settings.model : status.value.text}`);
 function remove() {
   close_settings();
@@ -263,12 +263,12 @@ function remove() {
       @update:enabled="toggle" @update:editing="$event ? open_settings() : close_settings()" />
     <div v-else>
       <p class="image-title">{{ service_label }}<UBadge size="xs" variant="soft" class="image-badge">{{ modelService ? 'Tripo' : video ? t('视频模型') : t('图片模型') }}</UBadge><small>{{ t('可选') }}</small></p>
-      <p class="image-description">{{ modelService ? t('使用 Tripo 根据描述或参考图生成三维模型。') : video ? t('通过兼容 OpenAI /v1/videos 的接口生成视频。') : t('允许房间使用 API 或 Codex 订阅生图。') }}</p>
+      <p class="image-description">{{ modelService ? t('使用 Tripo 根据描述或参考图生成三维模型。') : video ? t('通过兼容 OpenAI /v1/videos 的接口生成视频。') : t('管理 API 生图。订阅生图由主持人安排，不受此开关限制。') }}</p>
     </div>
 
     <RosterAdd v-if="!compact" ref="add_row" :label="modelService ? t('添加 Tripo') : video ? t('添加视频服务') : t('添加生图服务')" :items="add_items" @add="add" />
 
-    <p v-if="!enabled && !compact" class="image-empty">{{ modelService ? t('未添加。房间里的成员不能生成三维模型。') : video ? t('未添加。房间里的成员不能生成视频。') : t('未添加。房间里的成员不能画图。') }}</p>
+    <p v-if="!enabled && !compact" class="image-empty">{{ modelService ? t('未添加。房间里的成员不能生成三维模型。') : video ? t('未添加。房间里的成员不能生成视频。') : t('未添加。此房间不能调用 API 生图。') }}</p>
 
     <!-- Create Room summary card when enabled & folded -->
     <div v-else-if="enabled && !compact && !editing" class="service-summary-slot">
@@ -341,7 +341,7 @@ function remove() {
         </div>
 
         <p v-if="subscription_only" class="service-sub-note">
-          {{ t('仅使用房间内 Codex 成员自身的订阅生图，无需在此填写 API 密钥；如需从输入框直接生图，请选择“API 生图”或“两者都开”。') }}
+          {{ t('此房间未开启 API 生图。要开启，请选择“API 生图”或“两者都开”。') }}
         </p>
 
         <div v-else class="service-grid">

@@ -496,6 +496,33 @@ function session_task(config, { role = 'host', ...options } = {}, binding = {}) 
     { session: { id: 3, status: 'active', phase: 'initial' }, process_access: false, ...options });
 }
 
+test('subscription images use capable active members and configured invite platforms independently of the room API switch', t => {
+  const { config } = task_fixture(t);
+  const home = config.api_home = config.directory;
+  const settings = join(home, 'launch-settings.json');
+  config.participants.Gemini = { adapter: 'antigravity_cli', executable: process.execPath };
+  const room_members = [{ name: 'Gemini', label: 'Image maker', status: 'active' }];
+  const task = (members, role = 'host', protection = '') => {
+    const result = session_task(config, { role, room_members: members, protection });
+    return JSON.parse(readFileSync(result.task_path, 'utf8')).image;
+  };
+  assert.equal(task([]), undefined);
+  assert.deepEqual(task(room_members).subscription, { specialist_members: ['Image maker'], can_invite: false });
+  writeFileSync(settings, JSON.stringify({ participants: {
+    Antigravity: config.participants.Gemini, Claude: { adapter: 'claude', executable: process.execPath },
+  } }));
+  config.host_permissions = { items: ['roster'] };
+  assert.deepEqual(task([]).subscription, { specialist_members: [], can_invite: true, invite_platforms: ['Antigravity'] });
+  assert.equal(task([], 'member').subscription.can_invite, false);
+  assert.equal(task([], 'host', 'read').subscription.can_invite, false);
+  assert.equal(task([{ ...room_members[0], status: 'away' }]).subscription.specialist_members.length, 0);
+  writeFileSync(join(home, 'image-settings.json'), JSON.stringify({ api_key_ref: 'a'.repeat(36) }));
+  config.image_generation = true;
+  assert.equal(task(room_members).mode, 'both');
+  config.image_mode = 'codex';
+  assert.equal(task(room_members).api, undefined);
+});
+
 test('a resumed member is told when its project access changed since its last execution', t => {
   const { config } = task_fixture(t);
   config.participants.Codex.project_access = 'full';

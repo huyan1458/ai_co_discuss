@@ -2,6 +2,12 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.3 (2026-12-03 02:08)
+
+- New: Switch the find bar to "All rooms", or press Ctrl+Shift+F to search across every room.
+- Changed: Image, video and model modes open without setting up a service first; "Settings" in each panel's title leads to its setup.
+- Changed: In media modes, the button next to the paperclip shows the current method and opens its options; add reference images and models with the paperclip.
+
 ## 0.6.2 (2026-12-03 01:09)
 
 - New: Expand "Wake-up text" at the start of each private-chat turn to view and copy exactly what the member received.

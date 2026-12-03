@@ -19,7 +19,7 @@
 任务没有 `image` 时不能生图或改图，不改走其他服务。看本次任务里实际存在的入口：`api` 走房间配置的 API，`subscription` 走订阅专家。两者都在时按用户指定的入口，否则一般请求走 API，需要订阅或内置工具时交订阅专家，不重复生成，不擅自切换计费方式。旧任务只有 `image.model` 和 `image.command`，按 API 处理。
 
 - **API**：按张计费，想清楚再调用。UTF-8 JSON 草稿示例 `{"action":"generate","prompt":"画面、风格、文字","size":"1536x1024","n":1}`。按 `image.api.catalog`、模型支持范围和 `image.api.limits` 选参数，可填 `model`、`size`、`quality`、`complexity`、`background`、`output_format`、`output_compression`、`n`、`moderation`、`file_name`、`save_path`。GIF 可填 `frame_count`、`frame_duration_ms`，SVG 生成可填 `svg_model`、`svg_reasoning_effort`。改图用 `"action":"edit"`、`images`（第一张为主图），可填 `mask` 或 `markup`（二选一）及模型支持的 `input_fidelity`；图源为 `{attachment_id}` 或 `{file_path}`，路径须符合本次权限。运行 `image.api.command`（旧任务用 `image.command`），把 `REQUEST.json` 换成草稿路径。返回的附件 ID 用 `message post --attachment` 附上，能看图时先下载核对。API 成员用 `generate_image` / `edit_image` 并遵循工具参数，不走命令；看不到图就只说明已知参数与结果。
-- **订阅**：由 `image.subscription.specialist_members` 中的订阅专家用 Codex 内置 `image_gen` 生成或修改。参考图用任务中的本机副本，或用 `attachment download` 获取后用 `view_image` 查看。核对工具报告的实际输出路径（通常在 `~/.codex/generated_images/`），用 `attachment upload --file FILE --submission-id ID` 上传，再用 `message post --attachment ID` 附上，正文引用 `[图片 #n]`。你不是订阅专家时，把用户要求及参考附件编号交给主持人，由主持人安排；普通成员点名不会唤醒他人。工具不可用或上传失败时说明原因，不改走 API。
+- **订阅**：由 `image.subscription.specialist_members` 中的订阅专家用接入软件自带的生图能力生成或修改，不用另配的 API。参考图用任务中的本机副本，或用 `attachment download` 获取后用 `view_image` 查看。核对工具报告的实际输出路径，用 `attachment upload --file FILE --submission-id ID` 上传，再用 `message post --attachment ID` 附上，正文引用 `[图片 #n]`。你不是订阅专家时，把用户要求及参考附件编号交给主持人，由主持人安排；普通成员点名不会唤醒他人。工具不可用或上传失败时说明原因，不改走 API。
 
 ## 主动发言
 

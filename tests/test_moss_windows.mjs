@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
@@ -14,6 +14,7 @@ import { activate_steward_for_delivery, host_control, launch_settings, moss_grou
 import { api, DiscussionStore } from '../runner/discussion_runner.mjs';
 import { configuration_snapshot, DiscussionService, read_registry } from '../runner/discussion_service.mjs';
 import { FreeRoomRunner, free_task_files, member_drafts, user_request_texts } from '../runner/free_runner.mjs';
+import { TASK_SUBCOMMANDS } from '../runner/adapters/common.mjs';
 import { adapter_capabilities } from '../runner/adapters/profiles.mjs';
 import { answer_moss_group_question, flush_moss_group, moss_group_task_usage, moss_window_delegation, moss_window_habits, moss_windows, route_moss_group, save_moss_window, send_moss_group_question } from '../runner/moss_windows.mjs';
 import { group_public_text } from '../runner/channels.mjs';
@@ -21,9 +22,16 @@ import { mark_question_public } from '../runner/question_weixin.mjs';
 import { relayed_command, run_launch_command } from '../runner/remote_launch.mjs';
 import { decide_group_message, SCHEDULER_PROVIDERS } from '../runner/scheduler.mjs';
 
+const fixture_homes = [];
+
+// Per-test hooks stop the Python backends before this file-level cleanup runs.
+after(() => {
+  for (const home of fixture_homes) rmSync(home, { recursive: true, force: true });
+});
+
 function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), 'moss-window-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  t.after(() => fixture_homes.push(home));
   const chat = { kind: 'group', id: '7', title: '测试群' };
   const sent = [], notices = [], errors = [], requests = [], receipts = new Map();
   const channel = { id: 'fake', label: 'Fake', capabilities: { groups: true, text_limit: 160 },
@@ -558,6 +566,9 @@ test('MOSS room controls persist window settings and enforce group and private b
   const [member] = (await api(current, '')).free.members;
   const execution = await api(current, '/executions', { member_id: member.id, client_id: 'verify-moss-room-settings' });
   const task = free_task_files(current, member, execution, {});
+  const contract = JSON.parse(readFileSync(task.task_path, 'utf8'));
+  assert.ok(task.extra_commands?.includes('channel send') && task.extra_commands.includes('memory view'));
+  assert.deepEqual(task.extra_commands, contract.subcommands.filter(command => !TASK_SUBCOMMANDS.includes(command)));
   assert.equal(task.profile.model, model);
   assert.deepEqual(task.extra_directories, extra_directories);
   await steward_command(home, 'steward-settings', { window: 'private', extra_directories: [] });

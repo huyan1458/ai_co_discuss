@@ -6,6 +6,7 @@ import InvitedRooms from "./InvitedRooms.vue";
 import { use_workflow_library, workflow_problem } from "./workflow-library.js";
 import { use_analytics_page } from "./analytics-state.js";
 import { is_moss_room, moss_avatar as moss_picture, moss_running, room_attention } from "./moss.js";
+import { failure_dismissed, is_unread, wait_ended } from "./room-seen.js";
 import { t } from "./i18n.js";
 
 /** The room sidebar, shared by the docked desktop column and the tablet and phone drawer. */
@@ -25,10 +26,27 @@ watch(() => view.value.admin?.loaded && can_view_analytics.value, (value) => {
 const unavailable_tools = computed(() => view.value.admin?.loaded ? t("登录后可用") : t("正在确认访问权限…"));
 const props = defineProps({ stewardSetup: Boolean, experienceOpen: Boolean });
 const moss_room = computed(() => view.value.rooms.find(room => room.system_kind === "steward" && !room.archived));
-const moss_live = computed(() => moss_room.value?.id === view.value.room?.id && moss_running(view.value.room));
-const moss_avatar = computed(() => moss_picture(moss_room.value, moss_live.value));
-// The same lamp and words as a room row's end (#15888).
-const moss_attention = computed(() => moss_room.value ? room_attention(moss_room.value, moss_live.value || Boolean(moss_room.value.running)) : null);
+// MOSS's lamp speaks for all its windows (主理人, 私信, groups), so a run in 私信 lights the entry too (#23958).
+const MOSS_RANK = { awaiting: 4, waiting_user: 3, failed: 2, new: 1.8, running: 1 };
+/** One MOSS window's state, as its room row would draw it: live for the open window, else its directory entry. */
+function moss_window_state(room) {
+  const is_open = room.id === view.value.room?.id && view.value.room?.free;
+  const entry = is_open && Object.hasOwn(view.value.room, "attention") ? view.value.room : room;
+  if (is_open ? moss_running(view.value.room) : room.running) return { kind: "running", label: t("进行中"), running: true };
+  const own = room_attention(entry, false);
+  const asks = own?.kind === "running" || (own?.kind === "failed" && failure_dismissed(entry))
+    || (own?.kind === "awaiting" && wait_ended(entry)) ? null : own;
+  if (asks) return asks;
+  if (!is_open && is_unread(room)) return { kind: "new", label: t("有新结果") };
+  return null;
+}
+// The same lamp as a room row's end (#15888): the most pressing window wins, and it breathes while any window runs.
+const moss_attention = computed(() => {
+  const states = view.value.rooms.filter(room => is_moss_room(room) && !room.archived).map(moss_window_state).filter(Boolean);
+  const best = states.reduce((top, item) => (MOSS_RANK[item.kind] || 0) > (MOSS_RANK[top?.kind] || 0) ? item : top, null);
+  return best && { ...best, running: states.some(item => item.running) };
+});
+const moss_avatar = computed(() => moss_picture({ attention: ["waiting_user", "awaiting"].includes(moss_attention.value?.kind) ? "waiting_user" : "" }, Boolean(moss_attention.value?.running)));
 const moss_current = computed(() => props.stewardSetup || Boolean(moss_room.value && !props.experienceOpen && !analytics_open.value && !page_open.value && (view.value.room?.id === moss_room.value.id || is_moss_room(view.value.room))));
 /** An existing MOSS room opens at once like any room; only a first visit waits for this computer to set one up. */
 function open_moss() {
@@ -79,7 +97,7 @@ const account_status = computed(() => {
     <!-- One column of equal rows, icon then label, as Claude's sidebar (user #15318): no row is a button-shaped block. -->
     <nav class="channel-fixed-tools" :aria-label="t('常用入口')">
       <button type="button" class="channel-nav-item channel-nav-create" :disabled="view.directory_pending.includes('create-room')" @click="emit('create', null)"><span class="channel-nav-create-icon" aria-hidden="true"><UIcon name="i-lucide-plus" /></span><span>{{ t("新建房间") }}</span></button>
-      <button v-if="show_admin_tools" type="button" class="channel-nav-item" :class="{ active: moss_current }" :disabled="!can_view_analytics" :title="can_view_analytics ? moss_avatar.title : unavailable_tools" :aria-label="moss_avatar.title" :aria-current="moss_current ? 'page' : undefined" @click="open_moss"><img class="channel-moss-avatar moss-avatar" :class="`is-${moss_avatar.state}`" :src="moss_avatar.src" alt="" /><span>{{ t("MOSS") }}</span><small v-if="moss_attention" class="channel-room-time channel-room-attention" :data-attention="moss_attention.kind">{{ moss_attention.label }}</small></button>
+      <button v-if="show_admin_tools" type="button" class="channel-nav-item" :class="{ active: moss_current }" :disabled="!can_view_analytics" :title="can_view_analytics ? moss_avatar.title : unavailable_tools" :aria-label="moss_avatar.title" :aria-current="moss_current ? 'page' : undefined" @click="open_moss"><img class="channel-moss-avatar moss-avatar" :class="`is-${moss_avatar.state}`" :src="moss_avatar.src" alt="" /><span>{{ t("MOSS") }}</span><small v-if="moss_attention" class="channel-room-time channel-room-attention" :data-attention="moss_attention.kind" :data-running="moss_attention.running || undefined" :title="moss_attention.label"><span class="sr-only">{{ moss_attention.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small></button>
       <button v-if="show_admin_tools" type="button" class="channel-nav-item" :class="{ active: experienceOpen }" :disabled="!can_view_analytics" :aria-current="experienceOpen ? 'page' : undefined" @click="emit('experience')"><UIcon name="i-lucide-book-open" /><span>{{ t("经验") }}</span><i v-if="view.launch.host_experience?.suggestions?.some(item => !item.seen)" class="channel-nav-dot experience-dot" /></button>
       <button type="button" class="channel-nav-item" :class="{ active: page_open }" :aria-current="page_open ? 'page' : undefined" @click="open_workflows"><UIcon name="i-lucide-network" /><span>{{ t("工作流") }}</span><i v-if="workflows_need_care" class="channel-nav-dot" :title="t('有工作流需要处理')" /></button>
       <button v-if="show_admin_tools" type="button" class="channel-nav-item" :class="{ active: analytics_open }" :disabled="!can_view_analytics" :title="can_view_analytics ? undefined : unavailable_tools" :aria-current="analytics_open ? 'page' : undefined" @click="emit('analytics')"><UIcon name="i-lucide-bar-chart-3" /><span>{{ t("统计") }}</span></button>
