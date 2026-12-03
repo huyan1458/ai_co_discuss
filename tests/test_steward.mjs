@@ -157,7 +157,7 @@ test('steward defaults are read-only until launch and settings may only change e
   add_skill(home, '.agents/steward-skills', 'dispatch-analysis');
   const settings = { participants: { Claude: { adapter: 'claude', model: 'opus', effort: 'high' } } };
   const defaults = steward_defaults(home, settings, home);
-  assert.deepEqual(defaults, { adapter: '', preset: '', model: '', effort: '', project_access: 'full',
+  assert.deepEqual(defaults, { adapter: '', preset: '', model: '', effort: '', service_tier: '', project_access: 'full',
     cwd: join(`${home}-workspace`, 'steward'), skills: ['dispatch-analysis', 'share-card'], create_rooms: true, proactive: proactive_settings(),
     habits: { private: '', group: '' }, windows: {}, extra_directories: [] });
   assert.equal(steward_defaults(home, { ...settings, steward: { adapter: 'claude' } }, home).model, 'opus');
@@ -170,6 +170,22 @@ test('steward defaults are read-only until launch and settings may only change e
   assert.throws(() => steward_settings_patch({ cwd: 'relative', skills: ['discuss-host'] }));
   assert.deepEqual(steward_settings_patch({ project_access: 'own' }), {});
   assert.throws(() => steward_settings_patch({ create_rooms: 'off' }));
+});
+
+test('MOSS status keeps each window speed separate and reports an explicit clear', t => {
+  const home = temp(t);
+  const settings = { participants: { Codex: { adapter: 'codex_cli', service_tier: 'priority' } }, steward: {
+    adapter: 'codex_cli', service_tier: 'default', private: { adapter: 'codex_cli', service_tier: '' },
+    windows: { 'onebot:123': { adapter: 'codex_cli', service_tier: 'ultrafast' } },
+  } };
+  const { settings: view } = steward_status(home, settings);
+  assert.equal(view.service_tier, 'default');
+  assert.equal(view.private.service_tier, '');
+  assert.equal(view.windows['onebot:123'].service_tier, 'ultrafast');
+  assert.deepEqual(steward_settings_patch({ windows: { 'onebot:123': { service_tier: '' } } }),
+    { windows: { 'onebot:123': { service_tier: '' } } });
+  assert.deepEqual(steward_settings_patch({ windows: { 'onebot:123': { model: 'other-model' } } }),
+    { windows: { 'onebot:123': { model: 'other-model' } } });
 });
 
 test('skills require permission and are resolved only in the package steward directory', t => {
@@ -296,6 +312,10 @@ test('request text localizes full sentences and CLI and remote actions use the s
   const dispatch = (...args) => args;
   assert.deepEqual(await steward_cli(['settings', '--effort', 'high', '--skills', 'share-card'], dispatch),
     ['steward-settings', { effort: 'high', skills: ['share-card'] }]);
+  assert.deepEqual(await steward_cli(['settings', '--service-tier', 'default'], dispatch),
+    ['steward-settings', { service_tier: 'default' }]);
+  assert.deepEqual(await steward_cli(['settings', '--private', '--service-tier='], dispatch),
+    ['steward-settings', { window: 'private', service_tier: '' }]);
   assert.deepEqual(await steward_cli(['settings', '--create-rooms', 'off'], dispatch), ['steward-settings', { create_rooms: false }]);
   assert.deepEqual(await steward_cli(['settings', '--create-rooms', 'on'], dispatch), ['steward-settings', { create_rooms: true }]);
   await assert.rejects(steward_cli(['settings', '--room-limit', '4'], dispatch), { code: 'ERR_PARSE_ARGS_UNKNOWN_OPTION' });
@@ -327,8 +347,8 @@ test('steward CLI lists archived conversations and requires confirmation before 
   const dispatch = (...args) => args;
   assert.deepEqual(await steward_cli(['history'], dispatch), ['steward-history', {}]);
   assert.deepEqual(await steward_cli(['renew'], dispatch), ['steward-renew', {}]);
-  assert.deepEqual(await steward_cli(['renew', '--window', 'private', '--adapter', 'codex_cli', '--model=', '--effort', 'high'], dispatch),
-    ['steward-renew', { window: 'private', adapter: 'codex_cli', model: '', effort: 'high' }]);
+  assert.deepEqual(await steward_cli(['renew', '--window', 'private', '--adapter', 'codex_cli', '--model=', '--effort', 'high', '--service-tier', 'ultrafast'], dispatch),
+    ['steward-renew', { window: 'private', adapter: 'codex_cli', model: '', effort: 'high', service_tier: 'ultrafast' }]);
   await assert.rejects(steward_cli(['delete', 'old'], dispatch), /--confirm/);
   assert.deepEqual(await steward_cli(['delete', 'old', '--confirm'], dispatch), ['steward-delete', { room_id: 'old' }]);
   await assert.rejects(steward_cli(['ask', 'cloudflare-deploy'], dispatch), /--confirm/);

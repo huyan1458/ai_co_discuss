@@ -3917,6 +3917,27 @@ watch(() => view.value.tab, (tab) => {
   reset_preview();
   if (tab === "discussion") follow_messages();
 });
+// Each room keeps its reading place while another room is open, MOSS's windows included (#24119): the card on the
+// reading line and how far its top sits from that line. A room left at its end reopens at its end as before.
+const room_reading = new Map();
+const pending_reading = ref(null);
+watch(() => view.value.room?.id, (next, previous) => {
+  const element = transcript.value;
+  if (previous && element) {
+    const id = active_message.value;
+    const card = !follow_tail.value && typeof id === "number" ? card_element(element, id) : null;
+    if (card) room_reading.set(previous, { id, offset: card.getBoundingClientRect().top - reading_top(element) });
+    else room_reading.delete(previous);
+  }
+  pending_reading.value = room_reading.get(next) || null;
+}, { flush: "sync" });
+watch(() => Boolean(pending_reading.value && !view.value.messages_loading && view.value.messages.length), async (ready) => {
+  if (!ready) return;
+  const spot = pending_reading.value;
+  pending_reading.value = null;
+  await nextTick();
+  void jump_to(spot.id, { keep_focus: true, offset: spot.offset });
+});
 watch(() => view.value.room?.id, () => {
   expanded_answers.value.clear();
   expanded_rewinds.value = new Set();
@@ -3962,7 +3983,7 @@ function card_element(element, id) {
 
 /** Mount the target directly, even if it is far from the current viewport. */
 /** Bring message `id` on screen and focus it; `keep_focus` leaves focus where it is (the find bar keeps its box). */
-async function jump_to(id, { keep_focus = false } = {}) {
+async function jump_to(id, { keep_focus = false, offset = READING_OFFSET } = {}) {
   const token = ++jump_align_token;
   awaiting_jump = null;
   const requested = id;
@@ -4004,7 +4025,7 @@ async function jump_to(id, { keep_focus = false } = {}) {
   jump_target.value = typeof id === "number" ? id : null;
   if (typeof id === "number") active_message.value = id;
   const align = () => {
-    const target_top = reading_top(element) + READING_OFFSET;
+    const target_top = reading_top(element) + offset;
     const max_scroll = Math.max(0, element.scrollHeight - element.clientHeight);
     const next = Math.max(0, Math.min(max_scroll, element.scrollTop + message.getBoundingClientRect().top - target_top));
     if (Math.abs(next - element.scrollTop) > device_pixel()) write_scroll(element, next);

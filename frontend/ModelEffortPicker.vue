@@ -1,5 +1,6 @@
 <script>
 import { computed, defineComponent, h, ref } from "vue";
+import { t as speed_text } from "./i18n.js";
 /** Filter from actual edits, never from the saved ID that autocomplete displays on open. */
 export function use_model_search(get_items) {
   const query = ref("");
@@ -15,7 +16,7 @@ export function use_model_search(get_items) {
 
 /** The same speed segments in expert cards, room cards, and model settings. */
 export const SpeedTierSwitch = defineComponent({
-  props: { items: { type: Array, required: true }, value: String, label: { type: String, required: true }, locked: Boolean },
+  props: { items: { type: Array, default: () => [] }, value: String, label: { type: String, required: true }, locked: Boolean },
   emits: ["change"],
   setup(props, { emit }) {
     const selected = item => item.value === (props.value || "__default__");
@@ -33,6 +34,10 @@ export const SpeedTierSwitch = defineComponent({
       buttons[next].click();
     }
     return () => {
+      if (!props.items.length) {
+        const reason = speed_text("此软件不支持设置速度档位。");
+        return h("div", { class: "speed-tier-unavailable", role: "group", "aria-label": props.label, "aria-disabled": "true", title: reason }, reason);
+      }
       const tabbable = props.items.find(item => selected(item) && !disabled(item)) || props.items.find(item => !disabled(item));
       return h("div", { class: ["expert-card-modes", "speed-tier-switch", { "is-locked": props.locked }],
         role: "radiogroup", "aria-label": props.label, onKeydown: on_key }, props.items.map(item =>
@@ -101,7 +106,7 @@ defineExpose({ load_models, models });
       <EffortSlider v-if="effort_items" :caption="t('强度')" :items="effort_items" :model-value="profile.effort || ''" :label="t('{value1} 的思考强度', { value1: name })" @update:model-value="emit('effort', $event)" />
       <p v-else class="model-effort-note" :title="models.effort_note">{{ models.effort_note }}</p>
     </div>
-    <div v-if="models.service_tier_items?.length && !hideSpeed" class="expert-card-field model-speed-slot">
+    <div v-if="!hideSpeed" class="expert-card-field model-speed-slot">
       <span>{{ t('速度') }}</span>
       <SpeedTierSwitch :value="profile.service_tier" :items="models.service_tier_items" :label="t('速度')" @change="emit('service-tier', $event)" />
     </div>
@@ -115,4 +120,18 @@ defineExpose({ load_models, models });
 .model-catalog-slot > span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-effort-slot { display: grid; align-items: center; min-width: 0; block-size: 46px; }
 .model-effort-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin: 0; color: var(--ui-text-muted); font-size: 11px; line-height: 1.6; }
+</style>
+
+<style>
+.speed-tier-unavailable {
+  display: block;
+  height: 28px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ui-text-muted);
+  font-size: 11px;
+  line-height: 28px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 </style>

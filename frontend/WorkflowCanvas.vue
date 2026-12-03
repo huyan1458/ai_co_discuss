@@ -85,7 +85,7 @@ const LOOP_STACK = 22;
 const PRESET_PREFIX = "preset:";
 // A card ID becomes the member name's suffix; 16 characters at most, so a numbered one keeps room for its digits.
 const CARD_BASE = /^[a-z0-9_]{1,14}$/;
-const PRESET_FIELDS = ["label", "description", "project_access", "model", "effort", "system_prompt"];
+const PRESET_FIELDS = ["label", "description", "project_access", "model", "effort", "service_tier", "system_prompt"];
 
 /** First guess for a node's height before Vue Flow measures it; branch nodes grow with their branches. */
 function estimated_height(node) {

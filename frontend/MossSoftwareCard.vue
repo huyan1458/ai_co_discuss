@@ -7,8 +7,8 @@
  * (`lockdown`, `lockdown_support`). `fallback` / `fallbackPreset` is the software used while nothing is chosen (a group
  * follows 主理人). A saved choice without `preset` (or with one no longer configured) means the first preset of its software.
  *
- * Props: `value` (`{adapter, preset, model, effort}`), `choosing` (MOSS's first page: the row always, a hint before a pick),
- * `lockdown`, `fallback`, `fallbackPreset`; v-model `changing`. Emits `update` with `{adapter, preset, model, effort}` patches.
+ * Props: `value` (`{adapter, preset, model, effort, service_tier}`), `choosing` (MOSS's first page: the row always, a hint before a pick),
+ * `lockdown`, `fallback`, `fallbackPreset`; v-model `changing`. Emits `update` with patches to the choice.
  */
 import { computed, inject } from "vue";
 import { adapter_profile, lockdown_support } from "../runner/adapters/profiles.mjs";
@@ -41,12 +41,25 @@ const current = computed(() => {
 const adapter = computed(() => props.value.adapter || props.fallback);
 const candidates = computed(() => [...presets.value.values()].map((item) => ({ ...item, selected: item === current.value })));
 const chosen = computed(() => current.value);
-const profile = computed(() => ({ ...(view.value.launch.profiles?.[chosen.value?.preset] || {}), adapter: adapter.value, model: props.value.model || "", effort: props.value.effort || "" }));
+const profile = computed(() => ({ ...(view.value.launch.profiles?.[chosen.value?.preset] || {}), adapter: adapter.value, model: props.value.model || "", effort: props.value.effort || "", service_tier: props.value.service_tier || "" }));
 const show_row = computed(() => (props.choosing || changing.value || !chosen.value) && candidates.value.length);
 
 function choose(item) {
   if (item === current.value && props.value.adapter) return;
-  emit("update", { adapter: item.adapter, preset: item.preset, model: "", effort: "" });
+  const patch = { adapter: item.adapter, preset: item.preset, model: "", effort: "" };
+  const target = { ...view.value.launch.profiles?.[item.preset], ...patch };
+  emit("update", { ...patch, ...incompatible_speed(item.preset, target) });
+}
+
+function incompatible_speed(preset, target) {
+  if (!profile.value.service_tier) return {};
+  const { service_tier_items } = bridge.launch_model_state(preset, view.value.launch, target, true);
+  return service_tier_items?.some(({ value, disabled }) => value === profile.value.service_tier && !disabled) ? {} : { service_tier: "" };
+}
+
+function change_model(value) {
+  const model = value === "__default__" ? "" : String(value || "").trim();
+  emit("update", { model, effort: "", ...incompatible_speed(chosen.value.preset, { ...profile.value, model }) });
 }
 </script>
 
@@ -62,9 +75,9 @@ function choose(item) {
       <div class="steward-software-name"><UAvatar :src="chosen.icon" :text="chosen.initials" size="sm" class="channel-avatar" :class="chosen.style" /><strong>{{ chosen.name }}</strong>
         <small v-if="!value.adapter && fallback" class="steward-software-follow">{{ t("跟主理人相同") }}</small></div>
       <!-- The expert card's own model list, refresh and strength (#15717): one way to choose a model across the site. -->
-      <ModelEffortPicker :key="chosen.preset" :name="chosen.preset" :profile="profile" portable hide-speed
-        @model="emit('update', { model: $event === '__default__' ? '' : String($event || '').trim(), effort: '' })"
-        @effort="emit('update', { effort: $event })" @reset="emit('update', { model: '', effort: '' })" />
+      <ModelEffortPicker :key="chosen.preset" :name="chosen.preset" :profile="profile" portable
+        @model="change_model" @effort="emit('update', { effort: $event })"
+        @service-tier="emit('update', { service_tier: $event })" @reset="emit('update', { model: '', effort: '', service_tier: '' })" />
     </div>
     <!-- Before a pick, one hint line instead of an empty card's worth of blank (#17302); the card comes with the user's pick. -->
     <p v-else-if="choosing && candidates.length" class="steward-software-hint">{{ t("先选一个软件") }}</p>
@@ -88,6 +101,8 @@ function choose(item) {
 .steward-software-card :deep(.model-effort-slot) { grid-area: effort; }
 /* The shared model picker as it sits in MOSS's card: label and control in two columns, its notes and 恢复默认 in the flow. */
 .steward-software-card :deep(.expert-card-field) { grid-area: field; display: grid; grid-template-columns: 3em minmax(0, 1fr); align-items: center; gap: 8px; color: var(--ui-text-muted); font-size: 12px; }
+.steward-software-card:has(.model-speed-slot) { grid-template-areas: "name name" "field field" "effort effort" "speed speed" "defaults catalog"; }
+.steward-software-card :deep(.expert-card-field.model-speed-slot) { grid-area: speed; }
 .steward-software-card :deep(.expert-card-catalog) { grid-area: catalog; display: flex; gap: 8px; min-width: 0; color: var(--ui-text-dimmed); font-size: 11px; text-align: right; }
 .steward-software-card :deep(.expert-card-catalog > button) { flex-shrink: 0; color: var(--channel-accent); }
 .steward-software-card :deep(.expert-card-note) { margin: 0; color: var(--ui-text-muted); font-size: 12px; }

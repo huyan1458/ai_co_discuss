@@ -4447,7 +4447,7 @@ async function finish_message(result, job) {
   const attachment_start = job.preview.attachment_start || 1;
   const attachments = job.drafts.filter(item => item.uploaded).map((item, index) => ({ id: item.uploaded, room_id, message_id: saved_id, file_name: item.file.name,
     content_type: item.file.type || "application/octet-stream", size: item.file.size, number: attachment_start + index,
-    ...(item.width ? { width: item.width, height: item.height } : {}),
+    ...(item.width ? { width: item.width, height: item.height } : {}), ...item.uploaded_storage,
     url: `/api/rooms/${encodeURIComponent(room_id)}/attachments/${encodeURIComponent(item.uploaded)}/content` }));
   const sent_message = { ...result.message, text: job.payload.text || "", attachments, reply_to: job.payload.reply_to ?? result.message.reply_to ?? null,
     ...(job.payload.attachment_start ? { attachment_start: job.payload.attachment_start } : {}), source: "user", just_sent: true };
@@ -5309,6 +5309,8 @@ function finish_draft_cloud_upload(item, attachment) {
   item.cloud_completion_pending = false;
   item.pending_object = null;
   item.uploaded = attachment.id;
+  // A temporary cloud file draws as a file card, not a player; the sent card must say so before the room's next read.
+  item.uploaded_storage = attachment.storage === "object" ? { storage: "object", stored: attachment.stored, expires_at: attachment.expires_at } : null;
   report_upload_percent(item, 100);
   if (attachment.storage !== "object" && !attachment.thumbnail_url && /^image\/(png|jpeg|webp)$/.test(attachment.content_type)) {
     createImageBitmap(item.file).then(bitmap => store_attachment_thumbnail(attachment, bitmap)).catch(() => {});
@@ -5721,8 +5723,27 @@ function object_attachment_markup(file) {
   const path = `/api/rooms/${encodeURIComponent(file.room_id)}/attachments/${encodeURIComponent(file.id)}/content`;
   const label = escape_html(t("下载 {name}", { name: file.file_name }));
   const link = `href="#" data-object-href="${escape_html(path)}" data-file-name="${name}"`;
+  if (/^(audio|video)\//.test(file.content_type)) return object_media_markup(file, link, label);
   return `<div class="attachment-file" data-object-state="stored"${attachment_local_title(file)}><a class="attachment-file-main" ${link} aria-label="${label}">${attachment_file_icon(file.file_name)}<span class="attachment-name"><span title="${name}">${name}</span><small>${escape_html(t("临时文件 · {size}", { size: attachment_size(file.size) }))}${expiry_markup(file) ? ` · ${expiry_markup(file)}` : ""}</small></span></a>
     ${attachment_actions(file)}</div>`;
+}
+
+/**
+ * A temporary cloud video or audio plays in place like a computer's file (user #24195); its bytes load only when asked,
+ * through a short-lived signed link, so drawing a message signs nothing.
+ */
+function object_media_markup(file, link, label) {
+  const name = escape_html(file.file_name);
+  const tag = file.content_type.startsWith("video/") ? "video" : "audio";
+  const skinned = Boolean(customElements.get(`${tag}-player`));
+  const poster = tag === "video" ? 'poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" ' : "";
+  const height = !skinned && tag === "video" ? ROUND_MEDIA_HEIGHT : "";
+  const media = `<${tag} ${poster}${skinned ? "" : "controls "}preload="none" playsinline aria-label="${name}"${height}></${tag}>`;
+  const expiry = expiry_markup(file);
+  const size = `<small>${escape_html(t("临时文件 · {size}", { size: attachment_size(file.size) }))}${expiry ? ` · ${expiry}` : ""}</small>`;
+  return `<div class="attachment-media attachment-${tag}" data-object-state="stored"${attachment_local_title(file)}>${skinned ? `<${tag}-player><${tag}-skin class="attachment-player">${media}</${tag}-skin></${tag}-player>` : media}
+    <span class="attachment-media-failed">${escape_html(t("浏览器无法播放这个文件的格式，请点下面的文件名下载后用本机软件打开。"))}</span>
+    <div class="attachment-media-bar"><button type="button" class="attachment-media-name" data-attachment-load ${attachment_data_attributes(file)}>${escape_html(t("点击加载媒体"))}<small>${attachment_size(file.size)}</small></button><a class="attachment-media-name" ${link} title="${label}">${name}${size}</a>${attachment_actions(file)}</div></div>`;
 }
 
 // What a cloud space file can be looked at as: the type only picks the viewer, anything else is downloaded.
@@ -8642,6 +8663,7 @@ function open_requested_attachment_media(media, box, button, file) {
     try {
       if (manual_cloud) cloud_started = Date.now();
       const url = manual_cloud ? await attachment_url(file, { via_cloud: true, signal: original.signal })
+        : file.storage === "object" ? await cloud_link(file)
         : await open_attachment_url(file, {
           signal: original.signal, on_cloud: (enabled = true) => { cloud_started = enabled ? Date.now() : undefined; },
           on_cloud_transfer: finish => { cloud_finish = finish; },

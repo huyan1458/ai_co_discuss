@@ -13,8 +13,9 @@ import { free_task_files } from '../runner/free_runner.mjs';
 import { external_task_text, TASK_SUBCOMMANDS } from '../runner/expert_prompts.mjs';
 import { agy_denial, antigravity_cli } from '../runner/adapters/antigravity_cli.mjs';
 import { allowed_command } from '../runner/adapters/claude_lockdown_hook.mjs';
-import { APPROVAL_TIMEOUT_MS, fingerprint_of, invite_proof, invited_command, key_id_of, member_api, MEMBER_API, parse_invite, poll_record, proxy_request,
+import { APPROVAL_TIMEOUT_MS, external_main, fingerprint_of, invite_proof, invited_command, key_id_of, member_api, MEMBER_API, parse_invite, poll_record, proxy_request,
   read_store, RENEW_MS, repo_command, use_plain_secrets } from '../runner/external_client.mjs';
+import { model_catalog_key } from '../runner/model_catalog.mjs';
 
 use_plain_secrets();
 
@@ -302,6 +303,31 @@ test('a newly joined computer wakes when named, without asking again', async t =
   assert.equal(woke.execution_id, 100);
   assert.equal(delivery.runs[0].profile.project_access, 'read');
   assert.deepEqual(read_store(home).records[record.id].approvals, []);
+});
+
+test('external AI speed is stored per record and reaches the adapter', async t => {
+  const b = fake_b(), delivery = fake_deliver(), home = home_dir(t);
+  const software = { adapter: 'codex_cli', executable: process.execPath };
+  writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ participants: { Codex: software } }));
+  writeFileSync(join(home, 'model-catalogs.json'), JSON.stringify({
+    [model_catalog_key(software)]: { result: { models: [{ id: 'model', service_tiers: ['default', 'priority'] }] } },
+  }));
+  const command = (verb, args) => external_main(verb, [...args, '--json'],
+    { home, deps: deps(b, delivery, { software }), write: JSON.parse });
+  const { record } = await command('join', [link(b.fingerprint), '--adapter', 'codex_cli', '--model', 'model', '--service-tier', 'priority']);
+  assert.equal(record.ai.service_tier, 'priority');
+  const edit = (...args) => command('invited', ['ai', record.id, ...args]);
+  await assert.rejects(edit('--service-tier', 'ultrafast'), { code: 'ai_model_speed_unsupported' });
+  assert.equal((await edit('--effort', 'high')).record.ai.service_tier, 'priority');
+  await command('invited', ['trust', record.id, 'auto', '--unconfined']);
+  b.state.pending = [{ id: 7, message_id: 40, purpose: 'host_ask', created_by: 'host' }];
+  await poll_record(home, record.id, deps(b, delivery, { software }));
+  assert.equal(delivery.runs[0].profile.service_tier, 'priority');
+  assert.equal((await edit('--service-tier', 'default')).record.ai.service_tier, 'default');
+  assert.equal((await edit('--service-tier=')).record.ai.service_tier, '');
+  await edit('--service-tier', 'priority');
+  assert.equal((await edit('--adapter', 'claude')).record.ai.service_tier, undefined);
+  await assert.rejects(edit('--service-tier', 'priority'), { code: 'ai_speed_unsupported' });
 });
 
 test('joining can resume a conversation this computer holds, and an external member takes no prompt of its own', async t => {

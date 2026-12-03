@@ -46,7 +46,7 @@ import { format_date, format_clock_time, calendar_day } from "./timezone.js";
  */
 import { computed, inject, nextTick, ref, watch } from "vue";
 import MossJoinGroup from "./MossJoinGroup.vue";
-import { load_moss_steward, moss_avatar, moss_running, moss_steward, moss_window_key, room_attention, use_moss_scope } from "./moss.js";
+import { load_moss_steward, moss_avatar, moss_steward, moss_window_key, moss_window_state, use_moss_scope } from "./moss.js";
 import { t } from "./i18n.js";
 
 // `tabs`: a narrow screen's top bar (Fable #16822, #16829): the same windows in the same order as one row of tabs, name
@@ -77,11 +77,10 @@ const groups = computed(() => live("steward_group").map((room) => ({ room, state
 watch(() => [scope.value, ...[main_room.value, private_room.value, ...groups.value.map((item) => item.room)].filter(Boolean).map((room) => `${room.id}:${room.latest_id}`)].join(","),
   () => { for (const room of [main_room.value, private_room.value, ...groups.value.map((item) => item.room)]) if (room) load_excerpt(bridge, room); }, { immediate: true });
 
-const STATES = { running: () => t("工作中"), awaiting: () => t("等你回答"), waiting_user: () => t("等你回答"), failed: () => t("执行失败") };
+const STATES = { running: () => t("工作中"), awaiting: () => t("等你回答"), waiting_user: () => t("等你回答"), failed: () => t("执行失败"), new: () => t("有新结果") };
+// The same judgement as the sidebar's MOSS lamp, so a window at work lights its tab even when another window is open (#24197).
 function state_of(room) {
-  if (!room) return { kind: "idle", label: t("空闲") };
-  const running = room.id === view.value.room?.id && moss_running(view.value.room);
-  const attention = room_attention(room, running);
+  const attention = room ? moss_window_state(room, view.value.room) : null;
   return { kind: attention?.kind || "idle", label: STATES[attention?.kind]?.() || t("空闲") };
 }
 function time_of(room) {
@@ -236,11 +235,12 @@ async function join({ channel, group, settings, introduce }) {
 .moss-window-card-icon > img { width: 30px; height: 30px; object-fit: contain; }
 .moss-window-card-icon > :deep(svg) { width: 17px; height: 17px; }
 .moss-window-card-initial { color: var(--ui-text-toned); font-size: 15px; font-weight: 600; line-height: 1; }
-/* The state lamp on the picture's corner: grey idle, accent working, amber waiting on you, red failed. */
+/* The state lamp on the picture's corner: grey idle, green working, amber waiting on you, red failed: the room lamps colours (#24099). */
 .moss-window-card-lamp { position: absolute; right: -1px; bottom: -1px; width: 11px; height: 11px; border: 2px solid var(--moss-windows-bg, var(--ui-bg)); border-radius: 50%; background: var(--ui-text-dimmed); }
-.moss-window-card[data-state="running"] .moss-window-card-lamp { background: var(--channel-accent, var(--ui-primary)); }
-.moss-window-card:is([data-state="awaiting"], [data-state="waiting_user"], [data-state="owner"]) .moss-window-card-lamp { background: var(--ui-warning); }
-.moss-window-card[data-state="failed"] .moss-window-card-lamp { background: var(--ui-error); }
+.moss-window-card[data-state="running"] .moss-window-card-lamp { background: var(--status-running); animation: channel-room-breathe 2s ease-in-out infinite; }
+.moss-window-card:is([data-state="awaiting"], [data-state="waiting_user"], [data-state="owner"]) .moss-window-card-lamp { background: var(--status-waiting); }
+.moss-window-card[data-state="failed"] .moss-window-card-lamp { background: var(--status-error); }
+.moss-window-card[data-state="new"] .moss-window-card-lamp { background: var(--status-new); }
 .moss-window-card-body { display: grid; grid-template-rows: 20px 18px; min-width: 0; }
 .moss-window-card-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .moss-window-card-top > strong { flex: 1; min-width: 0; overflow: hidden; color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
@@ -268,11 +268,12 @@ async function join({ channel, group, settings, introduce }) {
 .moss-window-tab-avatar { width: 18px; height: 18px; object-fit: contain; }
 .moss-window-tab-name { max-width: 8em; overflow: hidden; text-overflow: ellipsis; }
 .moss-window-tab-dot { flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--ui-text-dimmed); }
-.moss-window-tab[data-state="running"] .moss-window-tab-dot { background: var(--channel-accent, var(--ui-primary)); }
-.moss-window-tab:is([data-state="awaiting"], [data-state="waiting_user"]) .moss-window-tab-dot { background: var(--ui-warning); }
-.moss-window-tab[data-state="failed"] .moss-window-tab-dot { background: var(--ui-error); }
+.moss-window-tab[data-state="running"] .moss-window-tab-dot { background: var(--status-running); animation: channel-room-breathe 2s ease-in-out infinite; }
+.moss-window-tab:is([data-state="awaiting"], [data-state="waiting_user"]) .moss-window-tab-dot { background: var(--status-waiting); }
+.moss-window-tab[data-state="failed"] .moss-window-tab-dot { background: var(--status-error); }
+.moss-window-tab[data-state="new"] .moss-window-tab-dot { background: var(--status-new); }
 /* A group waiting on your answer: the brightest dot, with a ring so it reads at a glance. */
-.moss-window-tab[data-state="owner"] .moss-window-tab-dot { width: 8px; height: 8px; background: var(--ui-warning); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-warning) 30%, transparent); }
+.moss-window-tab[data-state="owner"] .moss-window-tab-dot { width: 8px; height: 8px; background: var(--status-waiting); box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-waiting) 30%, transparent); }
 .moss-private-help { display: grid; gap: 10px; color: var(--ui-text-toned); font-size: 14px; line-height: 1.6; }
 .moss-private-help > p { margin: 0; }
 .moss-private-help > button { justify-self: start; }

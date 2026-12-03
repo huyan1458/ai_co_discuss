@@ -2,6 +2,12 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.4 (2026-12-03 04:16)
+
+- New: Choose a "Speed" tier for MOSS, when joining as an external member, and on workflow agent cards, including Fast where supported.
+- New: Right-click a MOSS software row to change "Model", "Reasoning effort", "Speed" and "Project access".
+- Changed: In full-screen image view, switch to other images in the room with side buttons, arrow keys or a swipe on mobile.
+
 ## 0.6.3 (2026-12-03 02:08)
 
 - New: Switch the find bar to "All rooms", or press Ctrl+Shift+F to search across every room.

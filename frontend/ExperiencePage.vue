@@ -3,10 +3,12 @@
  * The Experience page shows pending suggestions above the saved rules, each editable in place.
  */
 import { computed, inject, nextTick, onMounted, ref, watch } from "vue";
+import { Time } from "@internationalized/date";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import { use_workflow_library } from "./workflow-library.js";
 import { experience_status, experience_with_admission } from "./experience-status.js";
 import { t } from "./i18n.js";
+import { display_timezone, format_clock_time } from "./timezone.js";
 
 const emit = defineEmits(["source"]);
 const props = defineProps({ target: String, correcting: Boolean, restore: Object });
@@ -205,7 +207,7 @@ function open_draft(item) {
   if (item.workflow) workflows.select({ id: item.workflow, scope: "global" });
   else bridge.notify("warning", t("这条建议没有附上工作流草稿。"));
 }
-const review_label = computed(() => review.value.enabled ? t("每日排查 · {time}", { time: review.value.at }) : t("每日排查 · 未开启"));
+const review_label = computed(() => review.value.enabled ? t("每日排查 · {time}", { time: review_at.value }) : t("每日排查 · 未开启"));
 
 // Daily-review suggestions can be chosen together and applied, dismissed or sent back to MOSS at once.
 const selected = ref([]);
@@ -264,15 +266,22 @@ onMounted(async () => {
 
 // Suggestions shown here count as seen, so the sidebar dot lights again only for new ones.
 const review = computed(() => confirmed.value.review || { configured: false, enabled: false, at: "08:00" });
-function open_review() { time_edited.value = false; at.value = review.value.at; review_open.value = true; refresh(); }
+// UInputTime works on Time objects; the saved schedule stays "HH:MM".
+const at_time = computed({
+  get: () => at.value ? new Time(...at.value.split(":").map(Number)) : undefined,
+  set: (time) => { at.value = time ? time.toString().slice(0, 5) : ""; time_edited.value = true; },
+});
+// The schedule is saved with the display time zone; showing it via next_run keeps it right after the display zone changes.
+const review_at = computed(() => review.value.next_run ? format_clock_time(review.value.next_run, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) : review.value.at);
+function open_review() { time_edited.value = false; at.value = review_at.value; review_open.value = true; refresh(); }
 function open_history() { history_open.value = true; refresh(); }
-watch(() => review.value.at, (time) => { if (!time_edited.value) at.value = time; });
+watch(review_at, (time) => { if (!time_edited.value) at.value = time; });
 async function save_review(enabled) {
   review_busy.value = enabled;
   try {
-    await bridge.manage_experience({ action: "review", mode: enabled ? "on" : "off", at: at.value });
+    await bridge.manage_experience({ action: "review", mode: enabled ? "on" : "off", at: at.value, timezone: display_timezone() });
     time_edited.value = false;
-    at.value = review.value.at;
+    at.value = review_at.value;
   }
   catch (error) { bridge.notify("error", error.message); }
   finally { review_busy.value = null; }
@@ -553,8 +562,8 @@ function save() {
         <div class="experience-editor">
           <p>{{ t("每天由 MOSS 复盘你介入较多的房间，建议放到这里待你确认。") }}</p>
           <USwitch :label="t('每日排查')" :model-value="review_busy ?? review.enabled" :disabled="!review.configured || review_busy !== null" @update:model-value="save_review" />
-          <label>{{ t("时间") }} <input v-model="at" class="experience-field" type="time" required :disabled="!review.configured || review_busy !== null" @input="time_edited = true" /></label>
-          <UButton size="sm" :label="t('保存')" :disabled="!review.enabled || review_busy !== null || !at || at === review.at" @click="save_review(true)" />
+          <label>{{ t("时间") }} <UInputTime v-model="at_time" :hour-cycle="24" class="w-full" :disabled="!review.configured || review_busy !== null" /></label>
+          <UButton size="sm" :label="t('保存')" :disabled="!review.enabled || review_busy !== null || !at || at === review_at" @click="save_review(true)" />
           <p v-if="!review.configured">{{ t("请先配置 MOSS。") }}</p>
         </div>
       </template>

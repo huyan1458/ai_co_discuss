@@ -24,7 +24,7 @@ const CONFIRMATION_SKILLS = ['local-stt-setup', 'local-tts-setup', 'notify-setup
 export { EXPERIENCE_REVIEW_DUTY } from './steward_proactive.mjs';
 const SKILLS = ['rooms-overview', 'codiscuss-help', 'dispatch-analysis', 'share-card', 'codiscuss-draft-cleanup', ...CONFIRMATION_SKILLS];
 const platform_skill = id => CONFIRMATION_SKILLS.includes(id.toLowerCase());
-const FIELDS = ['adapter', 'preset', 'model', 'effort', 'cwd', 'skills', 'create_rooms'];
+const FIELDS = ['adapter', 'preset', 'model', 'effort', 'service_tier', 'cwd', 'skills', 'create_rooms'];
 
 const MOSS_DISPATCH_PROMPT = `# 主理人和私信的分流与验收
 
@@ -108,6 +108,7 @@ export function steward_defaults(home, settings, project = PROJECT) {
   const available = SKILLS.filter(skill => steward_skill(skill, project));
   return {
     adapter, preset, model: saved.model ?? profile.model ?? '', effort: saved.effort ?? profile.effort ?? '',
+    service_tier: saved.service_tier ?? (adapter_profile(adapter)?.service_tiers ? profile.service_tier ?? '' : ''),
     project_access: steward_access(adapter), cwd: saved.cwd || join(account_space(home).workspace, 'steward'),
     extra_directories: saved.extra_directories || [],
     skills: saved.skills?.filter(id => id !== RETIRED_STEWARD_SKILL) ?? available, create_rooms: saved.create_rooms !== false, proactive: scheduled_duties(home, proactive_settings(saved.proactive)),
@@ -187,17 +188,17 @@ export function steward_settings_patch(input) {
 /** Private preferences never inherit the main member or expose its platform skills. */
 export function steward_private_patch(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error(t('MOSS 设置无效'));
-  const { adapter, preset, model, effort, skills, project_access, extra_directories } = input;
+  const { adapter, preset, model, effort, service_tier, skills, project_access, extra_directories } = input;
   if (project_access !== undefined && !['read', 'auto'].includes(project_access) ||
       Array.isArray(skills) && skills.some(id => CONFIRMATION_SKILLS.includes(id))) throw new Error(t('MOSS 设置无效'));
-  const patch = steward_settings_patch(Object.fromEntries(Object.entries({ adapter, preset, model, effort, skills, extra_directories }).filter(([, value]) => value !== undefined)));
+  const patch = steward_settings_patch(Object.fromEntries(Object.entries({ adapter, preset, model, effort, service_tier, skills, extra_directories }).filter(([, value]) => value !== undefined)));
   return { ...patch, ...(project_access !== undefined ? { project_access } : {}) };
 }
 
 export function steward_private_defaults(home, settings) {
   const saved = settings.steward?.private || {};
   const view = steward_defaults(home, { ...settings, steward: saved });
-  return { adapter: view.adapter, preset: view.preset, model: view.model, effort: view.effort, project_access: saved.project_access || 'read',
+  return { adapter: view.adapter, preset: view.preset, model: view.model, effort: view.effort, service_tier: view.service_tier, project_access: saved.project_access || 'read',
     cwd: join(account_space(home).workspace, 'steward-private'), extra_directories: view.extra_directories,
     skills: view.skills.filter(id => !CONFIRMATION_SKILLS.includes(id)) };
 }
@@ -357,7 +358,7 @@ export function steward_profile(home, settings, view, resolve_profile) {
     mkdirSync(view.cwd, { recursive: true });
   } else if (!settings.steward?.cwd) mkdirSync(view.cwd, { recursive: true });
   const { cwd, session_id, source_thread_id, project_name, project_id, allowed_tools, ...base } = saved;
-  const profile = { ...base, adapter: view.adapter, cwd: view.cwd, model: view.model, effort: view.effort, project_access: access };
+  const profile = { ...base, adapter: view.adapter, cwd: view.cwd, model: view.model, effort: view.effort, service_tier: view.service_tier, project_access: access };
   const extra_directories = check_extra_directories(view.cwd, view.extra_directories || []);
   return { platform, profile: resolve_profile(platform, {}, { participants: { [platform]: profile }, cwd: view.cwd, extra_directories, entry: 'web' }, false) };
 }
@@ -387,9 +388,9 @@ export function duty_schedule_options(values) {
 
 /** Parse the public CLI into the same local actions the browser calls. */
 export async function steward_cli(args, dispatch) {
-  const help = () => process.stdout.write(t('用法：codiscuss steward status | settings [--adapter ID --model MODEL --effort LEVEL --cwd DIR --skills SKILL,... --create-rooms on|off] | ask SKILL [--room ROOM --note TEXT --confirm] | history | delete ROOM --confirm') + '\n');
+  const help = () => process.stdout.write(t('用法：codiscuss steward status | settings [--adapter ID --model MODEL --effort LEVEL --service-tier TIER --cwd DIR --skills SKILL,... --create-rooms on|off] | ask SKILL [--room ROOM --note TEXT --confirm] | history | delete ROOM --confirm') + '\n');
   const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
-    help: { type: 'boolean', short: 'h' }, adapter: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' },
+    help: { type: 'boolean', short: 'h' }, adapter: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, 'service-tier': { type: 'string' },
     cwd: { type: 'string' }, skills: { type: 'string' }, room: { type: 'string' },
     note: { type: 'string' }, confirm: { type: 'boolean' }, 'create-rooms': { type: 'string' },
     proactive: { type: 'string' }, 'active-hours': { type: 'string' }, 'digest-at': { type: 'string' },
@@ -398,9 +399,10 @@ export async function steward_cli(args, dispatch) {
   const [command, target, ...extra] = positionals;
   if (!command || command === 'help' || values.help) {
     help();
-    process.stdout.write(t('开始新会话：codiscuss steward renew [--window main|private|CHANNEL:CHAT] [--adapter ID] [--model MODEL] [--effort LEVEL]') + '\n');
+    process.stdout.write(t('开始新会话：codiscuss steward renew [--window main|private|CHANNEL:CHAT] [--adapter ID] [--model MODEL] [--effort LEVEL] [--service-tier TIER]') + '\n');
     process.stdout.write(t('清空窗口对话：codiscuss steward clear --window main|private|CHANNEL:CHAT --confirm') + '\n');
-    process.stdout.write(t('私信设置：codiscuss steward settings --private [--adapter ID --model MODEL --effort LEVEL --project-access read|auto --skills SKILL,...]') + '\n');
+    process.stdout.write(t('私信设置：codiscuss steward settings --private [--adapter ID --model MODEL --effort LEVEL --service-tier TIER --project-access read|auto --skills SKILL,...]') + '\n');
+    process.stdout.write(t('速度：--service-tier default（标准）、priority（Fast）或 ultrafast；用 --service-tier= 跟随软件，省略则保留。') + '\n');
     return process.stdout.write(t('主动汇报：settings --proactive on|off --active-hours 09:00-22:00 --digest-at 21:00；duty add --text 正文 [--at HH:MM --weekdays 0,1 --deliver channel|window] | duty remove --id ID | duty list；mute MESSAGE_ID --reason 原因') + '\n');
   }
   if (command === 'duty' && ['add', 'remove', 'list'].includes(target) && extra.length <= 1) {
@@ -411,8 +413,8 @@ export async function steward_cli(args, dispatch) {
   const window = values.window ? { window: values.window } : values.private ? { window: 'private' } : {};
   if (command === 'status') return dispatch('steward', window);
   if (command === 'renew') {
-    const { adapter, model, effort } = values;
-    const selection = Object.fromEntries(Object.entries({ adapter, model, effort }).filter(([, value]) => value !== undefined));
+    const { adapter, model, effort, 'service-tier': service_tier } = values;
+    const selection = Object.fromEntries(Object.entries({ adapter, model, effort, service_tier }).filter(([, value]) => value !== undefined));
     return dispatch('steward-renew', { ...window, ...selection });
   }
   if (command === 'history') return dispatch('steward-history', window);
@@ -426,7 +428,7 @@ export async function steward_cli(args, dispatch) {
     return dispatch('steward-delete', { ...window, room_id: target });
   }
   if (command === 'settings') {
-    const { adapter, model, effort, cwd, skills } = values;
+    const { adapter, model, effort, 'service-tier': service_tier, cwd, skills } = values;
     const create = values['create-rooms'];
     const { proactive, 'active-hours': hours, 'digest-at': digest } = values;
     if (proactive !== undefined && !['on', 'off'].includes(proactive)) throw new Error(t('--proactive 只能指定 on 或 off'));
@@ -436,7 +438,7 @@ export async function steward_cli(args, dispatch) {
       ...(digest !== undefined ? { digest_at: digest } : {}) };
     if (Object.keys(report).length) proactive_patch(report);
     if (create !== undefined && !['on', 'off'].includes(create)) throw new Error(t('--create-rooms 只能指定 on 或 off'));
-    const patch = Object.fromEntries(Object.entries({ adapter, model, effort, cwd,
+    const patch = Object.fromEntries(Object.entries({ adapter, model, effort, service_tier, cwd,
       create_rooms: create === undefined ? undefined : create === 'on',
       proactive: Object.keys(report).length ? report : undefined,
       skills: skills?.split(',').map(item => item.trim()).filter(Boolean) }).filter(([, value]) => value !== undefined));

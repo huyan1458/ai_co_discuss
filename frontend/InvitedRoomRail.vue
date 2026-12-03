@@ -6,6 +6,7 @@ import { format_datetime } from "./timezone.js";
  */
 import { computed, inject, ref, watch } from "vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
+import SpeedBadge from "./SpeedBadge.vue";
 import TrustLevelField from "./TrustLevelField.vue";
 import { LEVEL_SHORT, WAKE_LABELS, end_label, lockdown_problem, remaining_label, runner_message, scope_label, time_ms, use_invited_rooms } from "./external-members.js";
 import { t } from "./i18n.js";
@@ -106,7 +107,8 @@ const status = computed(() => {
       <h4>{{ t("详情") }}</h4>
       <dl class="invited-facts">
         <div><dt>{{ t("对方开放") }}</dt><dd>{{ LEVEL_SHORT[open_level] || open_level }}</dd></div>
-        <div><dt>{{ t("你的 AI") }}</dt><dd>{{ [record.member_label || record.member, record.ai?.model, record.ai?.effort].filter(Boolean).join(" · ") }}</dd></div>
+        <div><dt>{{ t("你的 AI") }}</dt><dd>{{ [record.member_label || record.member, record.ai?.model, record.ai?.effort, record.ai?.service_tier === "default" ? t("标准") : ""].filter(Boolean).join(" · ") }}
+          <SpeedBadge v-if="['priority', 'ultrafast'].includes(record.ai?.service_tier)" :tier="record.ai.service_tier" /></dd></div>
         <div><dt>{{ t("被点名时") }}</dt><dd>{{ WAKE_LABELS[record.wake] || record.wake }}</dd></div>
         <div><dt>{{ t("本机权限") }}</dt><dd>{{ scope_label(record.confined) }}</dd></div>
         <div v-if="!ended && expires_at"><dt>{{ t("借出到") }}</dt><dd>{{ date(expires_at) }}</dd></div>

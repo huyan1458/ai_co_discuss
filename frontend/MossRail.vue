@@ -1,17 +1,19 @@
 <script setup>
 import { computed, inject, reactive, ref, watch } from "vue";
 import { adapter_profile } from "../runner/adapters/profiles.mjs";
+import { access_label, access_levels, access_options } from "../runner/expert_prompts.mjs";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import ContextMeter from "./ContextMeter.vue";
 import MossSoftwareDialog from "./MossSoftwareDialog.vue";
-import { delegation_state, load_moss_steward, load_moss_work, moss_running, moss_scope_state, moss_steward, moss_window_key, moss_work, report_state_label, report_tone, room_attention, use_moss_scope } from "./moss.js";
+import SpeedBadge from "./SpeedBadge.vue";
+import { member_efforts, pick_member_model } from "./member-actions.js";
+import { begin_moss_change, delegation_state, load_moss_steward, load_moss_work, moss_running, moss_scope_state, moss_steward, moss_window_key, moss_work, patch_moss_window, report_state_label, report_tone, room_attention, use_moss_scope } from "./moss.js";
 import { member_usage } from "./quota.js";
 import { t } from "./i18n.js";
 
 /**
  * MOSS's rail, laid out as a room's rail is (#15890): the software it runs on as one member row (state light, context
- * ring, the 软件与模型 button), then the work it has sent out with where each piece stands. Settings open in a
- * dialog from here (#15598). MOSS has no project access to show: it always runs with full access (#15951).
+ * ring and configuration menu), then the work it has sent out with where each piece stands.
  * Emits `open-room` with a room id when a row is chosen.
  */
 const { view, bridge, act } = inject("discussion");
@@ -49,7 +51,7 @@ const window_software = computed(() => {
   if (kind.value === "steward_private") return value?.private || {};
   if (kind.value === "steward_group") {
     const own = value?.windows?.[settings_window.value] || {};
-    return own.adapter ? own : { ...own, adapter: value?.adapter || "" };
+    return own.adapter ? own : { ...own, adapter: value?.adapter || "", preset: value?.preset || "" };
   }
   return value || {};
 });
@@ -58,10 +60,139 @@ const software = computed(() => {
   if (!value?.adapter) return null;
   const profile = adapter_profile(value.adapter);
   const platform = profile?.platform || bridge.platform_of(value.adapter);
-  return { name: profile ? t(profile.label) : value.adapter, identity: bridge.identities[platform] || {},
-    setup: [value.model || t("软件默认模型"), value.effort].filter(Boolean).join(" · ") };
+  return { name: profile ? t(profile.label) : value.adapter, identity: bridge.identities[platform] || {} };
 });
 
+/** Project this window's preferences over the last registered member without editing the room snapshot. */
+const rail_models = computed(() => {
+  const name = moss_member.value?.name, { room, launch } = view.value;
+  const models = launch.room_models;
+  const choice = window_software.value;
+  if (!name || !choice.adapter) return models;
+  const registered = models?.room_id === room.id ? models.participants?.[name] : null;
+  const profile = registered?.adapter === choice.adapter ? { ...registered } : { adapter: choice.adapter };
+  for (const field of ["model", "effort"]) {
+    const value = choice[field];
+    // An explicit choice (or a reset of a registered choice) wins. Otherwise keep the last observed value.
+    if (value === undefined || (!value && !profile[field])) continue;
+    profile[field] = value;
+    delete profile[`actual_${field}`];
+    delete profile.model_pending;
+    if (value) delete profile.defaults_pending;
+  }
+  if (choice.service_tier !== undefined) {
+    profile.service_tier = choice.service_tier;
+    // "Follow software" uses its known default, never the previous turn's speed.
+    delete profile.actual_service_tier;
+  }
+  return { room_id: room.id, participants: { [name]: profile } };
+});
+const model_summary = computed(() => moss_member.value
+  ? bridge.participant_model(moss_member.value.name, view.value.room, rail_models.value) : "");
+const speed_tier = computed(() => moss_member.value
+  ? bridge.participant_speed_tier(moss_member.value.name, view.value.room, rail_models.value) : "");
+
+const settings_reason = computed(() => {
+  if (!view.value.access?.can_manage || view.value.share) return t("只有房主可以修改 MOSS 的配置。");
+  if (!view.value.launch.available || !settings.value) return t("连接本机服务后读取模型列表");
+  return "";
+});
+const preset = computed(() => {
+  const { adapter, preset } = window_software.value;
+  const profiles = view.value.launch.saved_profiles || {};
+  return profiles[preset]?.adapter === adapter ? preset : Object.keys(profiles).find(name => profiles[name].adapter === adapter);
+});
+const draft = computed(() => {
+  const { adapter, model, effort, service_tier } = window_software.value;
+  return { ...view.value.launch.profiles?.[preset.value], adapter, model: model || "", effort: effort || "", service_tier: service_tier || "" };
+});
+
+function load_menu(open) {
+  if (open && !settings_reason.value && preset.value && adapter_profile(draft.value.adapter)?.models) {
+    bridge.load_launch_models(preset.value, false, draft.value);
+  }
+}
+
+/** Save only the selected window's changed fields and keep its current session. */
+async function save_window(patch) {
+  const window = settings_window.value, generation = moss_scope_state.generation, room_id = view.value.room.id;
+  const [channel, chat_id] = window.split(":");
+  const changes = Object.entries(patch).map(([key, value]) => begin_moss_change(`rail:${window}:${key}`,
+    settings => patch_moss_window(settings, window, { [key]: value })));
+  const settle = ok => changes.map(finish => finish(ok)).some(Boolean);
+  try {
+    const status = channel && chat_id
+      ? await bridge.local_request("notify", { action: "group-settings", channel, chat_id, settings: patch })
+      : await bridge.local_request("steward-settings", window ? { private: patch } : patch);
+    if (generation !== moss_scope_state.generation || !settle(true)) return;
+    bridge.notify(status?.busy ? "warning" : "info", status?.busy
+      ? t("MOSS 正在工作，切换会在它这一轮做完后生效")
+      : t("已切换，下一次对话起生效，保留当前会话"));
+    if (view.value.room?.id === room_id) bridge.reload_room_models()?.catch(() => {});
+  } catch (error) {
+    if (generation === moss_scope_state.generation && settle(false)) bridge.notify("error", error.message);
+  } finally {
+    if (generation === moss_scope_state.generation) load_moss_steward(bridge).catch(() => {});
+  }
+}
+
+function choice_menu(label, icon, reason, items, choice) {
+  return { label, icon, disabled: Boolean(reason), description: reason || undefined,
+    children: items.map(item => ({ type: "checkbox", label: item.label, checked: item.value === choice.current,
+      disabled: item.disabled, description: item.hint,
+      onSelect: () => { if (!item.disabled && item.value !== choice.current) choice.select(item.value); } })) };
+}
+
+function select_model(value) {
+  const current = draft.value;
+  const next = pick_member_model(preset.value, current, value, view.value.launch, bridge);
+  save_window(Object.fromEntries(["model", "effort", "service_tier"]
+    .filter(key => next[key] !== current[key]).map(key => [key, next[key]])));
+}
+
+function model_actions() {
+  const current = draft.value;
+  const facts = adapter_profile(current.adapter);
+  const reason = settings_reason.value || (!preset.value && t("尚未读取成员的模型设置。"))
+    || (facts?.kind === "app" && t("模型与思考强度在 App 原聊天中选择，本页不覆盖 App 设置。"));
+  const state = !reason && bridge.launch_model_state(preset.value, view.value.launch, current, true);
+  const models = state?.items || [], efforts = state ? member_efforts(current, state) : [];
+  const speeds = state?.service_tier_items || [];
+  const no_catalog = state?.loading ? t("正在读取软件模型列表…") : state?.error;
+  return [
+    choice_menu(t("模型"), "i-lucide-cpu", reason || (!models.some(item => !item.disabled && item.value !== "__default__")
+      && (no_catalog || t("请在“软件与模型”中设置模型。"))), models,
+    { current: current.model || "__default__", select: select_model }),
+    choice_menu(t("思考强度"), "i-lucide-brain", reason || (!efforts.length && (no_catalog || state?.effort_note
+      || t("所选模型不提供单独思考强度。"))), efforts, { current: current.effort, select: effort => save_window({ effort }) }),
+    choice_menu(t("速度"), "i-lucide-gauge", reason || (!speeds.length && t("此软件不支持设置速度档位。")), speeds,
+      { current: current.service_tier || "__default__", select: value => save_window({ service_tier: value === "__default__" ? "" : value }) }),
+  ];
+}
+
+function access_action() {
+  const adapter = window_software.value.adapter;
+  const is_private = kind.value === "steward_private", group = kind.value === "steward_group";
+  const current = is_private ? window_software.value.project_access || "read" : group ? "read"
+    : settings.value?.project_access || access_levels(adapter).at(-1);
+  const allowed = is_private ? ["read", "auto"] : [current];
+  const restriction = is_private ? t("私信窗口只能只读或自动") : group ? t("群窗口固定只读")
+    : t("主理人固定使用软件支持的最高档。");
+  const options = access_options(adapter, bridge.full_only_hint?.(adapter)).map(option => ({
+    ...option, label: t(option.label), disabled: !is_private || !allowed.includes(option.value) || option.disabled,
+    hint: !is_private || !allowed.includes(option.value) ? restriction : option.disabled ? t(option.hint) : undefined,
+  }));
+  return choice_menu(t("项目权限"), "i-lucide-shield", settings_reason.value, options, {
+    current, select: project_access => {
+      if (is_private && allowed.includes(project_access)) save_window({ project_access });
+    },
+  });
+}
+
+const menu = computed(() => [[...model_actions(), access_action()], [{
+  label: t("软件与模型"), icon: "i-lucide-arrow-left-right", disabled: Boolean(settings_reason.value),
+  description: settings_reason.value || undefined, onSelect: () => { choosing.value = true; },
+}]]);
 
 // The work MOSS sent out: rooms it created and rooms it delegated to, one row each, waiting on the user first.
 // The site lists them with each room's latest delegation (`steward-work`, #15610); a site without that list leaves the
@@ -119,9 +250,9 @@ const loaded_work = computed(() => {
   <div class="moss-rail progress-board is-docked">
     <header class="pb-header"><strong>MOSS</strong></header>
     <section class="pb-section" :aria-label="t('软件')">
-      <!-- Settings are on the 房间 tab only (#17133): no 设置 link here. -->
       <h4 class="moss-heading">{{ t("软件") }}</h4>
       <!-- The same three lines whether loading or loaded, so nothing below moves when the settings arrive. -->
+      <UContextMenu :items="menu" :ui="{ content: 'channel-menu' }" @update:open="load_menu">
       <div class="pb-member moss-member">
         <UAvatar v-if="software" :src="software.identity.icon" :text="software.identity.initials" size="xs" class="channel-avatar" :class="software.identity.style" />
         <USkeleton v-else class="size-6 shrink-0 rounded-full" />
@@ -130,14 +261,17 @@ const loaded_work = computed(() => {
             <template v-if="settings"><span class="moss-member-label">{{ software?.name || t("还没有选择软件") }}</span></template>
             <USkeleton v-else class="h-3 w-28" :aria-label="t('正在读取…')" />
           </div>
-          <div class="moss-setup" translate="no" :title="software?.setup">
-            <span v-if="settings" class="notranslate">{{ software?.setup || "—" }}</span>
+          <div class="moss-setup" translate="no" :title="model_summary || undefined">
+            <span v-if="settings" class="notranslate">{{ model_summary || "—" }}</span>
             <USkeleton v-else class="h-2.5 w-20" />
           </div>
-          <div class="pb-member-status" :class="`is-${status.tone}`"><span class="pb-dot"></span><span class="pb-member-status-text" role="status">{{ status.label }}</span><ContextMeter :usage="moss_usage" mode="row" class="pb-member-usage" /></div>
+          <div class="pb-member-status" :class="`is-${status.tone}`"><span class="pb-dot"></span><span class="pb-member-status-text" role="status">{{ status.label }}</span><SpeedBadge v-if="speed_tier" class="pb-speed-badge" :tier="speed_tier" size="xs" /><ContextMeter :usage="moss_usage" mode="row" class="pb-member-usage" /></div>
         </div>
-        <UButton icon="i-lucide-arrow-left-right" size="xs" color="neutral" variant="ghost" :title="t('软件与模型')" :aria-label="t('软件与模型')" :disabled="!settings" @click="choosing = true" />
+        <UDropdownMenu :items="menu" :content="{ align: 'end' }" :ui="{ content: 'channel-menu' }" @update:open="load_menu">
+          <UButton icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :aria-label="t('{value1} 的更多操作', { value1: 'MOSS' })" />
+        </UDropdownMenu>
       </div>
+      </UContextMenu>
     </section>
     <section class="pb-section moss-work" :aria-label="t('派出的工作')">
       <h4 class="moss-heading">{{ t("派出的工作") }}<span v-if="work.length">{{ work.length }}</span></h4>

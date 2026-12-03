@@ -16,6 +16,7 @@ import { EXPERT_PROMPT_PRESETS, MAX_EXPERT_PROMPT, access_options } from "../run
 import { use_workflow_library } from "./workflow-library.js";
 import { download_expert, expert_files_from_folder, expert_files_from_md, expert_files_from_zip } from "./workflow-files.js";
 import ExpertSkills from "./ExpertSkills.vue";
+import { SpeedTierSwitch } from "./ModelEffortPicker.vue";
 import { t } from './i18n.js';
 
 const open = defineModel("open", { type: Boolean, default: false });
@@ -176,7 +177,7 @@ const identity = (agent) => bridge.identities[platform(agent)] || {};
 const title_of = (agent) => agent.label || agent.card;
 /** The software settings the card would start from here, with the card's own choices on top. */
 function profile(agent) {
-  return { ...view.value.launch.profiles[platform(agent)], model: "", effort: "", project_access: "read", ...agent };
+  return { ...view.value.launch.profiles[platform(agent)], model: "", effort: "", service_tier: "", project_access: "read", ...agent };
 }
 
 function missing(agent) { return ready.value.length > 0 && !ready.value.includes(platform(agent)); }
@@ -191,7 +192,7 @@ function platform_items(agent) {
 /** A software without a model list (a model API) takes a typed model ID. */
 function typed_model(agent) { return !adapter_profile(profile(agent).adapter)?.models; }
 
-function models(agent) { return bridge.launch_model_state(agent.name, view.value.launch, profile(agent)); }
+function models(agent) { return bridge.launch_model_state(agent.name, view.value.launch, profile(agent), true); }
 
 function effort_items(agent) {
   const levels = models(agent).efforts || adapter_profile(profile(agent).adapter)?.efforts;
@@ -214,12 +215,19 @@ function update(part, card, patch) {
 function change_platform(part, agent, name) {
   const adapter = view.value.launch.profiles[name]?.adapter;
   const allowed = access_options(adapter, bridge.full_only_hint(adapter)).filter((option) => !option.disabled).map((option) => option.value);
-  update(part, agent.card, { name: `${name}-${agent.card}`, model: "", effort: "",
-    project_access: allowed.includes(agent.project_access) ? agent.project_access : allowed.includes("read") ? "read" : allowed[0] });
+  const patch = { name: `${name}-${agent.card}`, model: "", effort: "",
+    project_access: allowed.includes(agent.project_access) ? agent.project_access : allowed.includes("read") ? "read" : allowed[0] };
+  update_model_settings(part, agent, patch);
 }
 
 function change_model(part, agent, value) {
-  update(part, agent.card, { model: value === DEFAULT_MODEL ? "" : value, effort: "" });
+  update_model_settings(part, agent, { model: value === DEFAULT_MODEL ? "" : value, effort: "" });
+}
+
+function update_model_settings(part, agent, patch) {
+  const items = models({ ...agent, ...patch }).service_tier_items;
+  if (agent.service_tier && !items?.some(({ value, disabled }) => value === agent.service_tier && !disabled)) patch.service_tier = "";
+  update(part, agent.card, patch);
 }
 
 // Model lists are read when the dialog opens, as a card's back did when it turned over.
@@ -309,6 +317,11 @@ watch([open, () => entries.value.map((entry) => entry.agent.name).join()], ([sho
                 <label class="workflow-experts-field"><span>{{ t('项目权限') }}</span>
                   <USelect :model-value="current.agent.project_access || 'read'" :items="access_items(current.agent)" class="w-full"
                     @update:model-value="update(current.part, current.agent.card, { project_access: $event })" /></label>
+                <div class="workflow-experts-field col-span-full">
+                  <span>{{ t('速度') }}</span>
+                  <SpeedTierSwitch :value="current.agent.service_tier" :items="models(current.agent).service_tier_items" :label="t('速度')"
+                    @change="update(current.part, current.agent.card, { service_tier: $event })" />
+                </div>
               </div>
             </div>
             <label v-else-if="tab === 'prompt'" class="workflow-experts-field workflow-experts-prompt">

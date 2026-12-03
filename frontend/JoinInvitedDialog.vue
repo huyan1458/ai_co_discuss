@@ -105,6 +105,7 @@ async function submit() {
   open.value = false;
   const joining = invited.join({ invite: link, room_title: link_room_title(link),
     adapter: profile.value.adapter, model: profile.value.model || "", effort: profile.value.effort || "", trust: trust.value, duration: trust.value.duration,
+    ...(profile.value.service_tier !== undefined ? { service_tier: profile.value.service_tier } : {}),
     ...(profile.value.session_id ? { session_id: profile.value.session_id } : {}) });
   // `join` marks the join as under way before its first wait, so the page has something to open on.
   invited.open(PENDING_JOIN_ID);

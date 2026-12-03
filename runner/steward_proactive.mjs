@@ -42,7 +42,8 @@ export function revise_proactive_list(settings, field, action, input) {
     if (!schedule || typeof schedule.at !== 'string' || !TIME.test(schedule.at) || (days !== undefined && (!Array.isArray(days) || !days.length ||
         days.some(day => !Number.isInteger(day) || day < 0 || day > 6))) ||
         !['window', 'channel'].includes(input.deliver ?? 'window')) throw new Error(t('MOSS 职责或屏蔽记录参数无效'));
-    entry.schedule = { at: schedule.at, ...(days ? { weekdays: [...new Set(days)].sort() } : {}) };
+    if (schedule.timezone !== undefined && !valid_timezone(schedule.timezone)) throw new Error(t('MOSS 职责或屏蔽记录参数无效'));
+    entry.schedule = { at: schedule.at, ...(days ? { weekdays: [...new Set(days)].sort() } : {}), ...(schedule.timezone ? { timezone: schedule.timezone } : {}) };
     entry.deliver = input.deliver ?? 'window';
   }
   return field === 'mutes' ? [...settings[field], { ...entry, text: [...text].slice(0, MUTE_TEXT_LENGTH).join(''), reason }].slice(-MAX_MUTES)
@@ -117,12 +118,36 @@ async function read_rooms(site) {
   return (await response.json()).rooms;
 }
 
-/** Locate one occurrence in local calendar time, including across a week boundary. */
-function occurrence(schedule, now, direction) {
+function valid_timezone(zone) {
+  if (typeof zone !== 'string' || !zone) return false;
+  try { new Intl.DateTimeFormat('en', { timeZone: zone }); return true; } catch { return false; }
+}
+
+/** Wall-clock fields of an instant in a zone; no zone means this computer's zone. */
+function zoned_fields(date, zone) {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' }).formatToParts(date);
+  const field = type => Number(parts.find(part => part.type === type).value);
+  return { year: field('year'), month: field('month'), day: field('day'), hour: field('hour'), minute: field('minute') };
+}
+
+/** Instant of a wall-clock time in a zone, correcting once for the zone offset on that day. */
+function zoned_instant(year, month, day, hour, minute, zone) {
+  let guess = Date.UTC(year, month - 1, day, hour, minute);
+  for (let pass = 0; pass < 2; pass++) {
+    const seen = zoned_fields(new Date(guess), zone);
+    guess -= Date.UTC(seen.year, seen.month - 1, seen.day, seen.hour, seen.minute) - Date.UTC(year, month - 1, day, hour, minute);
+  }
+  return new Date(guess);
+}
+
+/** Locate one occurrence in the schedule's calendar time (its zone, else this computer's), including across a week boundary. */
+export function occurrence(schedule, now, direction) {
   const [hour, minute] = schedule.at.split(':').map(Number);
+  const today = zoned_fields(now, schedule.timezone);
   for (let offset = 0; offset <= 7; offset++) {
-    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + direction * offset, hour, minute);
-    if ((!schedule.weekdays || schedule.weekdays.includes(date.getDay())) && (direction > 0 ? date > now : date <= now)) return date;
+    const day = new Date(Date.UTC(today.year, today.month - 1, today.day + direction * offset));
+    const date = zoned_instant(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), hour, minute, schedule.timezone);
+    if ((!schedule.weekdays || schedule.weekdays.includes(day.getUTCDay())) && (direction > 0 ? date > now : date <= now)) return date;
   }
 }
 

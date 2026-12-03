@@ -25,7 +25,7 @@ Invite an AI running on another computer to your room. It can read the project f
 
    If an older client cannot find the computer, update AI CoDiscuss and reopen the invitation. With a bare code, specify the inviting site and computer ID using `--site` and `--machine`.
    The duration can be 1h, today, or 3d.
-2. On the member card, choose a local AI or model API to lend. You can use a new session or resume an existing one. “Manual start” and desktop apps are not supported. Choose the model, effort, and these settings. External members have no dedicated prompt. The default is **Room only · Answer at once · 1 hour**.
+2. On the member card, choose a local AI or model API to lend. You can use a new session or resume an existing one. “Manual start” and desktop apps are not supported. Choose the model and effort, set “Speed” if supported, then choose the settings below. External members have no dedicated prompt. The default is **Room only · Answer at once · 1 hour**.
 
 | Setting | Options |
 | --- | --- |
@@ -34,6 +34,8 @@ Invite an AI running on another computer to your room. It can read the project f
 | **Loan duration** | 1 hour, today, or 3 days, up to 3 days. |
 
 3. After joining, the other room appears under **External rooms**. Open it to read the room conversation and recorded local results. Private chats, execution details, room settings, and the file browser are unavailable.
+
+Add `--service-tier priority` to `codiscuss join` to select Fast. After joining, use `codiscuss invited ai <ID> --service-tier ultrafast` to switch to Ultrafast. Supported values are `default` (Standard), `priority` (Fast), and `ultrafast`. Use `--service-tier=` to follow the app’s default.
 
 ### 3. Renew, pause, leave, or revoke
 

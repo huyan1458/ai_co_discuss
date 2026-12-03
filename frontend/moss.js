@@ -4,6 +4,7 @@ import moss_waiting_src from "./moss-waiting.png";
 import { computed, effectScope, reactive, watch } from "vue";
 import { cache_scope, create_latest_guard } from "./latest-guard.js";
 import { locale, t } from "./i18n.js";
+import { failure_dismissed, is_unread, wait_ended } from "./room-seen.js";
 
 /**
  * MOSS's three kinds of window (`.dev/plans/MOSS对外窗口/` §12.1): the owner's own (主理人), the private chat every channel
@@ -35,7 +36,7 @@ export function duty_schedule_label(schedule) {
 /** A group window's settings when the owner has not set them (the computer's own defaults, `group-settings`). */
 // `adapter` empty: the group runs on 主理人's software. `read_directories`: the folders it may read (#16489; an older
 // computer keeps one in `read_directory`, see `read_directories_of`).
-export const WINDOW_DEFAULTS = { habit: "", about: "", work_policy: "small", daily_limit: 30, daily_tasks: 5, adapter: "", model: "", effort: "", read_directories: [], skills: [] };
+export const WINDOW_DEFAULTS = { habit: "", about: "", work_policy: "small", daily_limit: 30, daily_tasks: 5, adapter: "", model: "", effort: "", service_tier: "", read_directories: [], skills: [] };
 /** A group's readable folders, from the list or an older single `read_directory`. */
 export const read_directories_of = (value = {}) => Array.isArray(value.read_directories) ? value.read_directories : value.read_directory ? [value.read_directory] : [];
 /** The fields of one group's draft that differ from what is saved, defaults filled in: what `group-settings` is sent. */
@@ -74,6 +75,25 @@ export function room_attention(room, running) {
 /** Whether the open room has a run going, from its live member states (fresher than the room list). */
 export function moss_running(room) {
   return (room?.free?.members || []).some((member) => ["dispatched", "started"].includes(member.execution?.status));
+}
+
+/**
+ * One MOSS window's state as its room row would draw it, shared by the sidebar entry and the window tabs (#23958, #24197):
+ * live for the open window, else its directory entry, so a window not on screen still shows it is at work.
+ * @param {object} room The window's room from the room list.
+ * @param {object} [open_room] The room on screen, with its live member states.
+ * @returns {{ kind: string, label: string, running?: boolean } | null}
+ */
+export function moss_window_state(room, open_room) {
+  const is_open = Boolean(open_room?.free) && room.id === open_room.id;
+  const entry = is_open && Object.hasOwn(open_room, "attention") ? open_room : room;
+  if (is_open ? moss_running(open_room) : room.running) return { kind: "running", label: t("进行中"), running: true };
+  const own = room_attention(entry, false);
+  const asks = own?.kind === "running" || (own?.kind === "failed" && failure_dismissed(entry))
+    || (own?.kind === "awaiting" && wait_ended(entry)) ? null : own;
+  if (asks) return asks;
+  if (!is_open && is_unread(room)) return { kind: "new", label: t("有新结果") };
+  return null;
 }
 
 /** The tone each report state is drawn in: amber only when the user is the one waited on. */

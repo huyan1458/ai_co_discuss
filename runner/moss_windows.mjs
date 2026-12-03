@@ -72,16 +72,16 @@ export const RETIRED_STEWARD_SKILL = 'discuss-report';
 
 /** Validate the owner's editable preferences without accepting room identity or usage from the caller. */
 export function moss_window_preferences(value = {}) {
-  const { work_policy = 'small', daily_limit = DEFAULT_DAILY_LIMIT, daily_tasks = 5, adapter = '', preset = '', model = '', effort = '', read_directory = '', skills = [] } = value;
+  const { work_policy = 'small', daily_limit = DEFAULT_DAILY_LIMIT, daily_tasks = 5, adapter = '', preset = '', model = '', effort = '', service_tier = '', read_directory = '', skills = [] } = value;
   const read_directories = value.read_directories ?? (read_directory ? [read_directory] : []);
   if (!WORK_POLICIES.has(work_policy) || !Number.isSafeInteger(daily_limit) || daily_limit < 0 ||
       !Number.isSafeInteger(daily_tasks) || daily_tasks < 0 || typeof adapter !== 'string' || typeof preset !== 'string' || typeof read_directory !== 'string' ||
       !Array.isArray(read_directories) || read_directories.length > MAX_EXTRA_DIRECTORIES || read_directories.some(path => typeof path !== 'string' || !isAbsolute(path)) ||
       !Array.isArray(skills) || skills.some(id => typeof id !== 'string' || !/^[a-z0-9][a-z0-9_-]*$/i.test(id) ||
         ['local-stt-setup', 'local-tts-setup', 'notify-setup', 'cloudflare-deploy'].includes(id.toLowerCase())) ||
-      typeof model !== 'string' || typeof effort !== 'string') throw new Error(t('MOSS 群窗口设置无效。'));
+      typeof model !== 'string' || typeof effort !== 'string' || typeof service_tier !== 'string') throw new Error(t('MOSS 群窗口设置无效。'));
   return { habit: window_text(value.habit ?? ''), about: window_text(value.about ?? ''), work_policy, daily_limit, daily_tasks,
-    adapter, preset, model, effort, read_directories, read_directory: read_directories[0] || '', skills: [...new Set(skills.filter(id => id.toLowerCase() !== RETIRED_STEWARD_SKILL))] };
+    adapter, preset, model, effort, service_tier, read_directories, read_directory: read_directories[0] || '', skills: [...new Set(skills.filter(id => id.toLowerCase() !== RETIRED_STEWARD_SKILL))] };
 }
 
 /** Resolve preferences at task time. An empty override uses the group default. */

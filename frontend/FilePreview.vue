@@ -1056,18 +1056,9 @@ function minimize() {
 
 // Folding and unfolding move the window between its place and the floating button, which sits at the top-right of the
 // screen (below the room header, clear of the navigation) and can be dragged to either side.
-// Phones also fold it by pulling it down.
 const FOLD_MS = 240;
 const FLOAT_GAP = 12;
 const FLOAT_FALLBACK_TOP = 80;
-// A pull folds once it passes this share of the window height, or moves down this fast (px/ms) past a short distance.
-const PULL_FOLD_SHARE = 0.25;
-const PULL_FOLD_SPEED = 0.6;
-const PULL_FOLD_MIN = 40;
-// A pull starts only past this downward distance, so a tap's small drift stays a tap (blocking its touchmove cancels the click).
-const PULL_START = 10;
-// While pulled, the window shrinks by up to this much.
-const PULL_SHRINK = 0.15;
 const frame = ref(null);
 
 // On a wide window the preview is a split pane on the right, beside the messages; narrower ones keep the centered window.
@@ -1148,11 +1139,21 @@ function dock_key(event) {
 const modal_content = {
   onInteractOutside: (event) => event.preventDefault(),
   onEscapeKeyDown: (event) => { if (docked.value) event.preventDefault(); },
+  // On a phone, handing focus back to the file card made iOS scroll the room to it after a fold (#24209).
+  onCloseAutoFocus: (event) => { if (!can_dock.value) event.preventDefault(); },
 };
+// The modal also refocuses the element focused when it opened once it stops being present, with no event to cancel.
+// Safari leaves focus on the tapped card rather than its button, and focusing that tall card scrolled the room up by
+// a hundred pixels after a fold, so the "back to latest" button showed (#24236). With nothing focused it has nothing to refocus.
+watch(preview_visible, (visible) => { if (visible && !can_dock.value) document.activeElement?.blur?.(); }, { flush: "sync" });
+// The fold already shrinks the window away: the dim fades with it and the modal's own closing animation is skipped,
+// which would otherwise redraw the full window for its scale-out and leave the dim lingering after the fold (#24209).
+const fold_fading = ref(false);
+watch(open, (value) => { if (value) fold_fading.value = false; }, { flush: "sync" });
 
 const float_place = ref({ left: 0, right: 0, top: FLOAT_FALLBACK_TOP });
 const motion_disabled = () => document.documentElement.dataset.motion === "off";
-let pull = null, folding = false;
+let folding = false;
 
 // The floating button can be dragged anywhere (mouse or finger) and sticks to the nearer side of the content column when
 // let go: its left edge or its right edge (the right rail's left edge, user 2026-11-22). A press that moves less than this stays a tap.
@@ -1279,6 +1280,7 @@ function fold(after) {
   if (folding) return;
   remember_scroll();
   place_float();
+  fold_fading.value = true;
   const element = frame.value;
   const finish = () => { folding = false; minimize(); if (typeof after === "function") after(); };
   if (!element || motion_disabled() || docked.value) { finish(); return; }
@@ -1327,51 +1329,6 @@ async function toggle_dock() {
   settle_frame();
 }
 
-/**
- * A downward pull on a touch screen: from the tab strip or breadcrumbs, or from the text once it is scrolled to the top.
- * Not while text is selected, so moving selection handles never folds the window.
- */
-function pull_start(event) {
-  pull = null;
-  if (folding || docked.value || event.touches.length !== 1 || !window.matchMedia("(pointer: coarse)").matches || commenting.value) return;
-  if (event.target.closest?.("input, textarea, .file-selection-offer, .file-listen-dock")) return;
-  const selection = document.getSelection();
-  if (selection && !selection.isCollapsed) return;
-  const content = scroller();
-  const from_bar = Boolean(event.target.closest?.(".project-editor-head"));
-  if (!from_bar && !(content?.contains(event.target) && content.scrollTop <= 0)) return;
-  const touch = event.touches[0];
-  pull = { x: touch.clientX, y: touch.clientY, time: event.timeStamp, distance: 0, speed: 0, active: false, height: frame.value?.offsetHeight || window.innerHeight };
-}
-
-function pull_move(event) {
-  if (!pull) return;
-  const touch = event.touches[0], dx = touch.clientX - pull.x, dy = touch.clientY - pull.y;
-  if (!pull.active) {
-    // Upward or sideways first: scrolling or tab strip swiping, not a pull.
-    if (dy <= 0 || Math.abs(dx) > dy) { if (Math.abs(dx) + Math.abs(dy) > 4) pull = null; return; }
-    if (dy < PULL_START) return;
-    pull.active = true;
-  }
-  if (event.cancelable) event.preventDefault();
-  const elapsed = Math.max(1, event.timeStamp - pull.time);
-  pull.speed = (dy - pull.distance) / elapsed;
-  pull.time = event.timeStamp;
-  pull.distance = Math.max(0, dy);
-  const scale = 1 - Math.min(1, pull.distance / pull.height) * PULL_SHRINK;
-  const transform = `translate(${(frame.value?.offsetWidth || 0) * (1 - scale) / 2}px, ${pull.distance}px) scale(${scale})`;
-  set_frame(transform, { radius: "14px", transition: false });
-}
-
-/** Fold when pulled far or fast enough; otherwise spring back. */
-function pull_end(cancelled = false) {
-  const done = pull;
-  pull = null;
-  if (!done?.active) return;
-  if (!cancelled && (done.distance > done.height * PULL_FOLD_SHARE || (done.speed > PULL_FOLD_SPEED && done.distance > PULL_FOLD_MIN))) fold();
-  else settle_frame();
-}
-
 const PREVIEW_SWIPE_LOCK = 10;
 const SYSTEM_BACK_EDGE = 24;
 const PREVIEW_BACK_EDGE = 76;
@@ -1395,7 +1352,6 @@ function preview_touch_start(event) {
   if (!open.value || docked.value || folding || commenting.value || !window.matchMedia("(pointer: coarse)").matches) return;
   const touch = event.touches[0];
   if (touch.clientX < SYSTEM_BACK_EDGE || document.getSelection()?.isCollapsed === false) return;
-  pull_start(event);
   if (media_kind.value || event.target.closest?.(".project-editor-head, .file-selection-offer, .file-listen-dock")
       || moves_sideways(event.target, frame.value)) return;
   const rect = frame.value.getBoundingClientRect();
@@ -1453,7 +1409,7 @@ function show_corner_drag(gesture, touch, target) {
 function preview_touch_move(event) {
   if (event.touches.length !== 1) { cancel_touch(); return; }
   const gesture = preview_gesture, touch = event.touches[0];
-  if (!gesture) { pull_move(event); return; }
+  if (!gesture) return;
   const dx = touch.clientX - gesture.x, dy = touch.clientY - gesture.y;
   if (!gesture.mode && Math.abs(dx) + Math.abs(dy) < PREVIEW_SWIPE_LOCK) return;
   const target = fold_target(touch);
@@ -1465,11 +1421,9 @@ function preview_touch_move(event) {
   }
   if (!gesture.mode || !event.cancelable) {
     cancel_preview_drag(gesture.mode && gesture.dx !== 0);
-    if (!gesture.mode) pull_move(event);
     return;
   }
   event.preventDefault();
-  pull = null;
   gesture.speed = (dx - gesture.dx) / Math.max(1, event.timeStamp - gesture.time);
   gesture.dx = dx;
   gesture.time = event.timeStamp;
@@ -1491,7 +1445,7 @@ function preview_touch_end(event) {
   const gesture = preview_gesture, target = fold_corner.value;
   preview_gesture = null;
   fold_corner.value = null;
-  if (!gesture?.mode) { pull_end(); return; }
+  if (!gesture?.mode) return;
   const touch = event.changedTouches[0];
   if (gesture.mode === "corner" && target?.active && touch && fold_target(touch).active) { fold(); return; }
   const dx = touch ? touch.clientX - gesture.x : gesture.dx;
@@ -1510,7 +1464,6 @@ function cancel_preview_drag(active = Boolean(preview_gesture?.mode)) {
 
 function cancel_touch() {
   cancel_preview_drag();
-  pull_end(true);
 }
 
 /** Close the file shown and show its folder in the room's file list; the window folds away with any other files. */
@@ -1914,8 +1867,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <UModal :open="preview_visible" :title="preview_name" :description="active_path" :content="modal_content" :modal="!can_dock" :overlay="!can_dock" :transition="!can_dock"
-    :ui="{ content: `project-editor${can_dock ? ' is-switchable' : ''}${docked ? ' is-docked' : ''}` }" @update:open="value => value ? (open = true) : fold()">
+  <UModal :open="preview_visible" :title="preview_name" :description="active_path" :content="modal_content" :modal="!can_dock" :overlay="!can_dock" :transition="!can_dock && !fold_fading"
+    :ui="{ content: `project-editor${can_dock ? ' is-switchable' : ''}${docked ? ' is-docked' : ''}`, overlay: fold_fading ? 'project-editor-overlay-folding' : '' }" @update:open="value => value ? (open = true) : fold()">
     <template #content>
      <div ref="frame" class="project-editor-frame" :class="{ 'is-docked': docked }" :style="{ '--file-device-pixel': `${1 / device_ratio}px` }" :data-preview-room="tab?.room_id" @touchstart.passive="preview_touch_start" @touchmove="preview_touch_move"
        @touchend="preview_touch_end" @touchcancel="cancel_touch">
@@ -2124,10 +2077,11 @@ onBeforeUnmount(() => {
 <style scoped>
 /* Preview: a VS Code editor group — tab strip, breadcrumbs, gutter + text, status bar. */
 /* Centered by margins, not the modal's -50% translate, which lands on half pixels and blurs the text. */
+:global(.project-editor-overlay-folding) { opacity: 0; transition: opacity 240ms ease; }
 :global(.project-editor) { display: flex; flex-direction: column; width: min(1120px, calc(100vw - 48px)); max-width: none; height: calc(100dvh - 64px); max-height: none; overflow: visible;
   inset: 0; margin: auto; --tw-translate-x: 0 !important; --tw-translate-y: 0 !important;
   padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
-/* The window itself, moved and scaled as a whole when it folds into the floating button or is pulled down. */
+/* The window itself, moved and scaled as a whole when it folds into the floating button, or is dragged toward the corner or edge. */
 .project-editor-frame { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; border: 1px solid var(--ui-border-accented); border-radius: 10px;
   background: var(--ui-bg); box-shadow: 0 24px 80px #0000008c; }
 @media (min-width: 641px) {

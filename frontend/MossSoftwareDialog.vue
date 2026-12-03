@@ -32,9 +32,10 @@ let load_seq = 0;
 
 function apply_settings(settings) {
   const own = kind.value === "steward_private" ? settings.private || {} : group.value ? settings.windows?.[window_key.value] || {} : settings;
-  fallback.value = group.value ? settings.adapter || "" : "";
-  fallback_preset.value = group.value ? settings.preset || "" : "";
-  original.value = { adapter: own.adapter || "", preset: own.preset || "", model: own.model || "", effort: own.effort || "" };
+  const next_software = own.window_software;
+  fallback.value = group.value ? next_software?.adapter ?? settings.adapter ?? "" : "";
+  fallback_preset.value = group.value ? next_software?.preset ?? settings.preset ?? "" : "";
+  original.value = { adapter: own.adapter || "", preset: own.preset || "", model: own.model || "", effort: own.effort || "", service_tier: own.service_tier || "" };
   draft.value = Object.fromEntries(Object.entries(original.value).map(([key, value]) =>
     [key, touched.has(key) ? draft.value[key] : value]));
 }
@@ -74,7 +75,7 @@ const changes = computed(() => {
   if (!original.value) return {};
   const differs = (key) => key === "adapter" ? adapter_of(draft.value) !== adapter_of(original.value)
     : key === "preset" ? preset_of(draft.value) !== preset_of(original.value) : (draft.value[key] || "") !== (original.value[key] || "");
-  const keys = ["adapter", "preset", "model", "effort"].filter((key) => differs(key) && touched.has(key));
+  const keys = Object.keys(original.value).filter((key) => differs(key) && touched.has(key));
   // A software change always names its preset, so a stale one saved earlier never points the new software elsewhere.
   if (keys.includes("adapter") && !keys.includes("preset")) keys.push("preset");
   return Object.fromEntries(keys.map((key) => [key, draft.value[key] || ""]));
@@ -88,7 +89,7 @@ const software_name = computed(() => {
 // One line on what the two buttons do for the choice at hand; always one line, so the buttons do not move.
 const note = computed(() => software_changed.value
   ? t("换软件总会开始新的会话：“切换”会让 {name} 接着这个窗口最近的对话往下聊，原会话里没写进对话的过程带不过去；“新开对话”从头开始。", { name: software_name.value })
-  : changed.value ? t("“切换”保留当前会话，从下一轮起用新的模型与强度；“新开对话”清掉当前会话的上下文。")
+  : changed.value ? t("“切换”保留当前会话，新的设置从下一轮起生效；“新开对话”清掉当前会话的上下文。")
     : t("“新开对话”清掉当前会话的上下文；对话记录、职责、配置和记忆都保留。"));
 
 const sending = ref(false);
@@ -134,7 +135,7 @@ async function save_choice(renew) {
         <p class="moss-software-note">{{ note }}</p>
         <div class="moss-software-actions">
           <UButton :label="t('取消')" color="neutral" variant="ghost" @click="open = false" />
-          <UButton :label="t('切换')" color="neutral" variant="outline" :disabled="!changed || sending" :title="changed ? undefined : t('没有改动软件、模型或强度')" @click="save_choice(false)" />
+          <UButton :label="t('切换')" color="neutral" variant="outline" :disabled="!changed || sending" :title="changed ? undefined : t('没有改动软件、模型、强度或速度')" @click="save_choice(false)" />
           <UButton :label="t('新开对话')" class="channel-primary-button" :disabled="!original || sending" @click="save_choice(true)" />
         </div>
         <div v-if="MOSS_KINDS.includes(kind)" class="clear-action">

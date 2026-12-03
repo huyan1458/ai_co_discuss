@@ -96,7 +96,8 @@ Used by room AI members or locally from the terminal to build custom share-card 
 ### Platform steward
 
 - `codiscuss steward status` shows the [platform steward](steward.md) conversation, settings, and skill availability.
-- `codiscuss steward settings --help` lists options for software, model, effort, working directory, and allowed skills.
+- `codiscuss steward settings --help` lists options for software, model, effort, speed, working directory, and allowed skills.
+- Where the app and model support it, add `--service-tier TIER` to `codiscuss steward settings` for the Steward or `codiscuss steward settings --private` for Direct messages. To start a new conversation, use `codiscuss steward renew [--window main|private|CHANNEL:CHAT] [--service-tier TIER]`. The Steward is the default window. Values are `default` (Standard), `priority` (Fast), and `ultrafast`. Omit the option to keep the current speed, or pass `--service-tier=` to follow the app’s default.
 - `codiscuss steward duty add --text "Report how yesterday's runs went" --at 09:00 [--weekdays 1,3] [--deliver channel|window]` gives MOSS a scheduled duty: `--at` is a time on the computer running MOSS; `--weekdays` uses 0–6 for Sunday to Saturday and means every day when left out; `--deliver channel` sends the result to your message channel and `window` keeps it in the Steward window, with `channel` the default once a channel is linked. Without `--at`, the duty reminds you from room state. `codiscuss steward duty list` lists duties and `codiscuss steward duty remove --id ID` deletes one.
 - `codiscuss steward ask share-card --room ROOM` requests a share card for a room. View the result in the steward conversation.
 - `codiscuss steward ask codiscuss-draft-cleanup --note "Inspect drafts only; do not delete"` requests a local draft inventory. The service must still be able to dispatch steward tasks.

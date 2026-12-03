@@ -4482,10 +4482,118 @@ test('renewing MOSS keeps its room and message history and does not interrupt an
   assert.ok(dividers[0].id > messages.find(message => message.text === 'Keep this answer').id);
 });
 
+test('MOSS private speed changes reach the next delivery and survive renewal until switching software', async t => {
+  const f = await fixture(t);
+  const { steward_command } = await import('../runner/discussion_launch.mjs');
+  const participants = { ...f.input.participants, Codex: { ...f.input.participants.Codex, service_tier: 'priority' } };
+  save_launch_settings(f.home, { participants }, {
+    adapter: 'codex_cli', service_tier: 'priority', private: { adapter: 'codex_cli', model: 'test-model', effort: 'high', service_tier: '', skills: [] },
+  });
+  writeFileSync(join(f.home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(f.site).port) }));
+  const command = (action = 'steward', input = {}) => steward_command(f.home, action, { window: 'private', ...input }, f.options);
+  const { room_id } = await command('steward', { open: true });
+  const current = () => load_config(read_registry(f.home)[0]);
+  const original = current(), [name] = Object.keys(original.members), delivered = [];
+  const service = new DiscussionService(f.home, (config, store) => new FreeRoomRunner(config, store,
+    async (profile, binding, task) => { delivered.push({ profile, task }); return { status: 'accepted', session_id: 'private-thread' }; }));
+  try {
+    await command('steward-settings', { service_tier: 'ultrafast' });
+    assert.equal(current().participants[name].service_tier || '', '');
+    await api(original, '/messages', { author: '用户', text: 'Use the new speed', submission_id: randomUUID() });
+    for (let attempt = 0; attempt < 5 && !delivered.length; attempt++) await service.tick();
+    assert.equal(delivered.length, 1);
+    const [{ profile, task }] = delivered;
+    assert.deepEqual([profile.model, profile.effort, profile.service_tier], ['test-model', 'high', 'ultrafast']);
+    assert.equal((await command()).settings.service_tier, 'ultrafast');
+    const { execution_id } = JSON.parse(readFileSync(task.task_path, 'utf8'));
+    await api(original, '/messages', { author: name, text: 'Delivered', execution_id, submission_id: randomUUID() }, original.members[name].token);
+    await service.tick();
+  } finally { await service.close(); }
+  const update = speed => room_member_model(f.home, { site: f.site, room_id, name, token: original.token, service_tier: speed });
+  assert.equal((await update('default')).service_tier, 'default');
+  assert.equal((await command()).settings.service_tier, 'default');
+  assert.equal((await command('steward-renew')).room_id, room_id);
+  assert.equal(Object.values(current().participants)[0].service_tier, 'default');
+  assert.equal((await command('steward-renew', { service_tier: '' })).settings.service_tier, '');
+  assert.equal((await command('steward-renew', { service_tier: 'priority' })).settings.service_tier, 'priority');
+  const switched = await command('steward-renew', { adapter: 'claude', model: '', effort: '' });
+  assert.equal(switched.settings.service_tier, '');
+  assert.equal(Object.values(current().participants)[0].service_tier, undefined);
+  assert.equal(launch_settings(f.home).steward.service_tier, 'priority');
+});
+
+async function moss_group_speed_fixture(t, adapter) {
+  let service;
+  t.after(() => service?.close());
+  const f = await fixture(t);
+  const { moss_group_command, steward_command } = await import('../runner/discussion_launch.mjs');
+  save_launch_settings(f.home, { participants: f.input.participants }, { adapter, skills: [] });
+  writeFileSync(join(f.home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(f.site).port) }));
+  const channel = { id: 'fake', label: 'Fake', capabilities: { groups: true }, ready: () => true,
+    groups: async () => ['7', '8'].map(id => ({ id, title: `Group ${id}` })) };
+  const group = (action, settings, chat_id = '7') => moss_group_command(f.home, { action, settings, chat_id, channel: channel.id },
+    { ...f.options, channels: [channel] });
+  const steward = (action = 'steward', input = {}) => steward_command(f.home, action, input, f.options);
+  const config = room_id => read_registry(f.home).map(load_config).find(item => item.room === room_id);
+  const delivered = [];
+  service = new DiscussionService(f.home, (config, store) => new FreeRoomRunner(config, store,
+    async (profile, binding, task) => { delivered.push({ profile, task }); return { status: 'accepted' }; }));
+  const turn = async room_id => {
+    const count = delivered.length;
+    await api(config(room_id), '/messages', { author: '用户', text: 'Check group speed', submission_id: randomUUID() });
+    for (let attempt = 0; attempt < 5 && delivered.length === count; attempt++) await service.tick();
+    assert.equal(delivered.length, count + 1);
+    const { profile, task } = delivered.at(-1);
+    const { execution_id, member } = JSON.parse(readFileSync(task.task_path, 'utf8'));
+    const current = config(room_id);
+    await api(current, '/messages', { author: member, text: 'Delivered', execution_id, submission_id: randomUUID() }, current.members[member].token);
+    await service.tick();
+    return profile;
+  };
+  return { ...f, group, steward, config, turn };
+}
+
+test('MOSS group validates against its next software and applies a speed-only change on the next delivery', async t => {
+  const f = await moss_group_speed_fixture(t, 'claude');
+  const { room_id } = await f.group('group-enable');
+  assert.equal(Object.values(f.config(room_id).participants)[0].adapter, 'claude');
+  await f.steward('steward-settings', { adapter: 'codex_cli' });
+  const preferences = (await f.steward()).settings.windows['fake:7'];
+  assert.equal(preferences.adapter || '', '');
+  assert.equal(preferences.window_software.adapter, 'codex_cli');
+  assert.equal((await f.group('group-settings', { service_tier: 'priority' })).service_tier, 'priority');
+  assert.equal((await f.turn(room_id)).service_tier, 'priority');
+  const [member] = Object.keys(f.config(room_id).participants);
+  assert.equal((await f.group('group-settings', { service_tier: 'ultrafast' })).window_software.adapter, 'codex_cli');
+  assert.equal(f.config(room_id).participants[member].service_tier, 'priority');
+  assert.equal((await f.turn(room_id)).service_tier, 'ultrafast');
+  assert.ok(f.config(room_id).participants[member]);
+});
+
+test('MOSS group clears the speed override when its next software has no speed tiers', async t => {
+  const f = await moss_group_speed_fixture(t, 'codex_cli');
+  const { room_id } = await f.group('group-enable', { service_tier: 'priority' });
+  await f.steward('steward-settings', { adapter: 'claude' });
+  const preferences = (await f.steward()).settings.windows['fake:7'];
+  assert.equal(preferences.window_software.adapter, 'claude');
+  assert.equal(preferences.service_tier, '');
+  assert.equal(launch_settings(f.home).steward.windows['fake:7'].service_tier, '');
+  await assert.rejects(f.group('group-settings', { service_tier: 'priority' }), /速度档位|speed tier/);
+  const delivered = await f.turn(room_id);
+  assert.equal(delivered.adapter, 'claude');
+  assert.equal(delivered.service_tier || '', '');
+
+  const old_settings = launch_settings(f.home).steward.windows;
+  save_launch_settings(f.home, {}, { windows: { ...old_settings, 'fake:8': { service_tier: 'ultrafast' } } });
+  const enabled = await f.group('group-enable', undefined, '8');
+  assert.equal(enabled.group.window_software.adapter, 'claude');
+  assert.equal(launch_settings(f.home).steward.windows['fake:8'].service_tier, '');
+});
+
 test('MOSS task preset runs in a separate workspace and its delivered result opens a review of the original request', async t => {
   const f = await fixture(t);
   const { steward_command } = await import('../runner/discussion_launch.mjs');
-  save_launch_settings(f.home, { participants: f.input.participants }, { adapter: 'codex_cli', model: 'review-model', skills: [] });
+  save_launch_settings(f.home, { participants: f.input.participants }, { adapter: 'codex_cli', model: 'review-model', service_tier: 'priority', skills: [] });
   writeFileSync(join(f.home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(f.site).port) }));
   const { room_id } = await steward_command(f.home, 'steward', { open: true }, f.options);
   const moss = load_config(read_registry(f.home)[0]);
@@ -4498,6 +4606,7 @@ test('MOSS task preset runs in a separate workspace and its delivered result ope
   const child = read_registry(f.home).map(load_config).find(config => config.room === spawned.room_id);
   assert.equal((await api(child, '')).preset, 'task');
   const project_host = (await api(child, '')).free.members[0];
+  assert.equal(child.participants[project_host.name].service_tier, 'priority');
   assert.notEqual(child.cwd, moss.cwd);
   const run = await api(child, '/executions', { member_id: project_host.id, client_id: randomUUID() });
   await api(child, '/messages', { author: project_host.name, text: 'The report is ready', execution_id: run.id,
@@ -4581,6 +4690,10 @@ test('daily experience review shares the MOSS duty and validates cross-room sour
   const { room_id } = await steward_command(f.home, 'steward', { open: true }, f.options);
   assert.equal((await experience_review(f.home, { mode: 'on' })).review.at, '08:00');
   assert.equal((await experience_review(f.home, { mode: 'on', at: '09:30' })).review.at, '09:30');
+  const zoned = (await experience_review(f.home, { mode: 'on', at: '09:30', timezone: 'Asia/Tokyo' })).review;
+  assert.equal(zoned.timezone, 'Asia/Tokyo');
+  assert.equal(new Date(zoned.next_run).getUTCHours(), 0);
+  await assert.rejects(experience_review(f.home, { mode: 'on', at: '09:30', timezone: 'Mars/Base' }));
   const duties = (await steward_command(f.home, 'steward-duty', { action: 'list' })).duties;
   assert.equal(duties.length, 1);
   assert.equal(duties[0].schedule.at, '09:30');

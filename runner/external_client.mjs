@@ -18,6 +18,7 @@ import { adapter_capabilities, adapter_profile, API_PROVIDERS, lockdown_support 
 import { correctable_refusals, external_task_text, MAX_REFUSAL_RETRIES, refusal_retry_prompt, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
 import { atomic_json } from './files.mjs';
 import { t } from './i18n.mjs';
+import { model_catalog_reader } from './model_catalog.mjs';
 import { mirror_pin, mirror_proposal, mirror_pull, mirror_rm, mirror_status } from './patch_mirror.mjs';
 
 export const WAKES = ['auto', 'ask'];
@@ -411,14 +412,26 @@ export async function member_api(home, id, method, path, body, deps = {}) {
 
 // ---- Local commands ----
 
-function check_ai(input) {
+function check_ai(home, input) {
   const adapter = String(input.adapter || '');
   const profile = adapter_profile(adapter);
   // The AI reaches the other room only through this computer's codiscuss (a CLI) or this module (the model API's room
   // and repo tools); App windows do neither.
   if (!['cli', 'api'].includes(profile?.kind)) throw failure('ai_unsupported', '外部成员只能派命令行软件（如 Claude Code）或模型 API');
   // An external member takes no prompt of its own (user 2026-11-25): it answers in another person's room by that room's rules.
-  return { adapter, model: String(input.model || ''), effort: String(input.effort || '') };
+  const model = String(input.model || '');
+  const service_tier = input.service_tier === undefined ? '' : input.service_tier;
+  if (typeof service_tier !== 'string' || (service_tier && !profile.service_tiers?.includes(service_tier))) {
+    throw failure('ai_speed_unsupported', '所选软件不支持该速度档位');
+  }
+  if (model && service_tier && service_tier !== 'default') {
+    const software = software_profile(home, { adapter, model });
+    const entry = model_catalog_reader(home)({ ...software, adapter })?.find(item => item.id === model);
+    if (Array.isArray(entry?.service_tiers) && !entry.service_tiers.includes(service_tier)) {
+      throw failure('ai_model_speed_unsupported', '所选模型不支持该速度档位');
+    }
+  }
+  return { adapter, model, effort: String(input.effort || ''), ...(profile.service_tiers ? { service_tier } : {}) };
 }
 
 /** The saved model API this AI runs on, as `[participant name, settings]`; empty when this computer has none. */
@@ -485,7 +498,7 @@ export async function lend(home, { id, duration }, deps = {}) {
 /** Accept an invitation: check the computer's fingerprint when the link carries one, redeem with a new key, keep the record. */
 export async function join_invite(home, input, deps = {}) {
   const invite = parse_invite(input.invite, input);
-  const ai = check_ai(input);
+  const ai = check_ai(home, input);
   const expires_at = lend_until(input.duration || '1h', deps.now?.() ?? Date.now());
   // A conversation this computer's software already holds, picked to carry its context into the room.
   const session_id = String(input.session_id || '');
@@ -746,7 +759,12 @@ export async function invited_command(home, action, input = {}, deps = {}) {
   }
   if (action === 'invited-join') return join_invite(home, input, deps);
   if (action === 'invited-trust') return set_trust(home, input);
-  if (action === 'invited-ai') return change_record(home, id, (record, now, store) => { record.ai = check_ai({ ...record.ai, ...input }); return { record: record_view(record, store) }; });
+  if (action === 'invited-ai') return change_record(home, id, (record, now, store) => {
+    const ai = { ...record.ai, ...input };
+    if (input.adapter !== undefined && !adapter_profile(ai.adapter)?.service_tiers && input.service_tier === undefined) delete ai.service_tier;
+    record.ai = check_ai(home, ai);
+    return { record: record_view(record, store) };
+  });
   if (action === 'invited-pause') return change_record(home, id, (record, now, store) => { record.paused = input.paused !== false; return { record: record_view(record, store) }; });
   if (action === 'invited-approve') return approve(home, input);
   if (action === 'invited-refuse') return refuse_approval(home, input, deps);
@@ -878,6 +896,7 @@ async function start_run(home, record, execution, { confined, software, end, res
   // 不受限 means the AI works on this computer as usual (全放开): a sandbox would run its commands as another Windows
   // account, which cannot open the record's credential (DPAPI, current user), so its `codiscuss` calls would all fail.
   const profile = { adapter: record.ai.adapter, ...software, model: record.ai.model || software.model || '', effort: record.ai.effort, cwd: workdir, project_access: confined ? 'read' : 'full',
+    ...(adapter_profile(record.ai.adapter)?.service_tiers ? { service_tier: record.ai.service_tier ?? '' } : {}),
     // No own prompt, not even one left in an older record or in this software's local settings.
     system_prompt: '' };
   const log_path = join(base, `external-${execution.id}.log`);
@@ -1183,10 +1202,10 @@ function print_record(record) {
 const HELP = () => t(`外部房间（本机 AI 作为外部成员参加另一台电脑上的房间）
 
 用法：
-  codiscuss join <链接|配对码> [--site 站点] [--machine 电脑编号] --adapter 软件 [--model M] [--effort E] [--session 会话] [--duration 1h|today|3d]
+  codiscuss join <链接|配对码> [--site 站点] [--machine 电脑编号] --adapter 软件 [--model M] [--effort E] [--service-tier TIER] [--session 会话] [--duration 1h|today|3d]
   codiscuss invited list
   codiscuss invited trust ID auto|ask [--unconfined|--confined]
-  codiscuss invited ai ID [--adapter 软件] [--model M] [--effort E]
+  codiscuss invited ai ID [--adapter 软件] [--model M] [--effort E] [--service-tier TIER]
   codiscuss invited pause ID | resume ID
   codiscuss invited lend ID 1h|today|3d
   codiscuss invited approve ID 待确认编号 | refuse ID 待确认编号
@@ -1199,7 +1218,7 @@ const HELP = () => t(`外部房间（本机 AI 作为外部成员参加另一台
 借出时间：加入时用 --duration 选择（默认 1h），之后用 lend 从现在起重新计算，最长 3 天。
 --session 续接这个软件已有的会话（带着原上下文加入）。
 同意后由本机服务唤醒 AI，请保持 codiscuss 服务运行。加 --json 输出 JSON。
-`);
+`) + t('速度：--service-tier default（标准）、priority（Fast）或 ultrafast；用 --service-tier= 跟随软件，省略则保留。') + '\n';
 
 const REPO_HELP = () => t(`只读查看任务授权的项目（本机受限只读任务或外部成员）
 
@@ -1218,7 +1237,7 @@ const REPO_HELP = () => t(`只读查看任务授权的项目（本机受限只�
 export async function external_main(command, args, { home, deps = {}, write = text => process.stdout.write(text), read_stdin = () => readFileSync(0, 'utf8') } = {}) {
   const service = home || (await import('./discussion_service.mjs')).service_home();
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
-    site: { type: 'string' }, machine: { type: 'string' }, adapter: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' },
+    site: { type: 'string' }, machine: { type: 'string' }, adapter: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, 'service-tier': { type: 'string' },
     session: { type: 'string' }, duration: { type: 'string' },
     label: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     unconfined: { type: 'boolean' }, confined: { type: 'boolean' },
@@ -1241,7 +1260,8 @@ export async function external_main(command, args, { home, deps = {}, write = te
     return out(await repo_command(service, op, options, access, deps));
   }
   if (values.help || (command === 'invited' && !positionals.length) || (command === 'join' && !positionals.length)) return write(HELP());
-  const ai = { ...(values.adapter ? { adapter: values.adapter } : {}), ...(values.model !== undefined ? { model: values.model } : {}), ...(values.effort !== undefined ? { effort: values.effort } : {}) };
+  const ai = { ...(values.adapter ? { adapter: values.adapter } : {}), ...(values.model !== undefined ? { model: values.model } : {}),
+    ...(values.effort !== undefined ? { effort: values.effort } : {}), ...(values['service-tier'] !== undefined ? { service_tier: values['service-tier'] } : {}) };
   let result;
   if (command === 'join') result = await join_invite(service, { invite: positionals[0], site: values.site, machine: values.machine, label: values.label, ...(values.session ? { session_id: values.session } : {}), ...(values.duration ? { duration: values.duration } : {}), ...ai }, deps);
   else {

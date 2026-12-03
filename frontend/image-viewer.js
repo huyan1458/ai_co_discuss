@@ -154,6 +154,8 @@ const STEP_IDLE_MS = 2500;
 const FILM_GAP = 24;
 const SWIPE_SLOP = 8;
 const SWIPE_SIDEWAYS_RATIO = 1.5;
+// Safari's own back and forward gestures start this close to the screen's edges; a swipe starting there is left to it (#24237).
+const SYSTEM_EDGE = 24;
 const SWIPE_TRAVEL = .55;
 const SWIPE_VELOCITY_MAX_AGE = 65;
 const FILM_DAMPING_RATIO = .92;
@@ -414,6 +416,7 @@ class ImageStrip {
     if (this.fingers.size > 1) { this.reset(); this.controls(); return; }
     const viewer = this.options.viewer();
     if (this.count() < 2 || !centered(viewer) || viewer.imageData?.ratio > viewer.initialImageData?.ratio + .001) return;
+    if (event.clientX < SYSTEM_EDGE || event.clientX > window.innerWidth - SYSTEM_EDGE) return;
     this.drag = { id: event.pointerId, x: event.clientX, y: event.clientY, start: this.position, active: false, last: this.position, time: event.timeStamp, speed: 0 };
   }
 

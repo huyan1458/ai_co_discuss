@@ -39,10 +39,28 @@ const KEYBOARD_MIN_HEIGHT_PX = 120;
  * the bottom ends up behind the toolbar. While the keyboard is open, size the workspace to the visible area and pin it to
  * the top so the composer sits directly above the keyboard; clear the override once the keyboard closes.
  */
+let keyboard_free_width = 0;
+let keyboard_free_height = 0;
+
+/**
+ * Height the visible area would have without the keyboard. Some iOS Safari versions shrink `innerHeight` together with
+ * the visual viewport when the keyboard opens, so it alone cannot reveal the keyboard; the tallest visible area seen at
+ * the current width can. A width change (rotation) starts the record over.
+ */
+function keyboard_free_viewport_height(viewport) {
+  if (window.innerWidth !== keyboard_free_width) {
+    keyboard_free_width = window.innerWidth;
+    keyboard_free_height = 0;
+  }
+  keyboard_free_height = Math.max(keyboard_free_height, window.innerHeight, viewport.height);
+  return keyboard_free_height;
+}
+
 function fit_workspace_to_keyboard() {
   const viewport = window.visualViewport;
   const root = document.documentElement.style;
-  if (viewport.scale > 1.01 || window.innerHeight - viewport.height < KEYBOARD_MIN_HEIGHT_PX) {
+  const open_height = keyboard_free_viewport_height(viewport);
+  if (viewport.scale > 1.01 || open_height - viewport.height < KEYBOARD_MIN_HEIGHT_PX) {
     root.removeProperty("--keyboard-viewport-height");
     root.removeProperty("--keyboard-inset");
     return;
@@ -55,6 +73,7 @@ function fit_workspace_to_keyboard() {
   if (window.scrollY) window.scrollTo(0, 0);
 }
 window.visualViewport?.addEventListener("resize", fit_workspace_to_keyboard);
+if (window.visualViewport) keyboard_free_viewport_height(window.visualViewport);
 
 /**
  * With the workspace fitted to the keyboard there is nothing to scroll the page to, yet iOS still scrolls it while typing
