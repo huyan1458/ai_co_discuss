@@ -1,6 +1,6 @@
 {
   "name": "ai_co_discuss",
-  "version": "0.6.6",
+  "version": "0.6.7",
   "bin": {
     "codiscuss": "runner/codiscuss.mjs"
   },
@@ -111,6 +111,7 @@
     ".agents/skills/discuss-participant/**",
     ".agents/skills/discuss-goal/**",
     ".agents/skills/discuss-session/**",
+    ".agents/skills/discuss-observer/**",
     ".agents/steward-skills/share-card/**",
     ".agents/skills/workflow-creator/**",
     ".agents/skills/prompt-design/**",
