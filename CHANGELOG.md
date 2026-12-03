@@ -2,6 +2,10 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.5 (2026-12-03 07:51)
+
+- Fixed: On touch screens, the mode switcher beside the composer no longer shifts out of place when expanded, and its buttons are more compact.
+
 ## 0.6.4 (2026-12-03 04:16)
 
 - New: Choose a "Speed" tier for MOSS, when joining as an external member, and on workflow agent cards, including Fast where supported.

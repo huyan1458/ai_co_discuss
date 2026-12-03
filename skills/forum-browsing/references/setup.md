@@ -85,6 +85,16 @@ python scripts/check.py --site hackernews,v2ex --deep
      - 建议用小号，因为同一个账号的网页端只能登录一处。
   3. 服务第一次启动时会自己下载浏览器，可能要等几分钟。
 
+## 可选增强
+
+本技能只读文字。下面的能力由其他技能提供，不装不影响查帖；用户需要时再装，不替用户自动安装。
+
+- **看视频画面**：[claude-video](https://github.com/bradautomates/claude-video)（MIT，技能名 `watch`，用法 `/watch <链接或本地文件> <问题>`）。它把视频抽成带时间戳的画面帧和文字稿交给 AI 看，B 站、YouTube 的教程类视频字幕说不清画面时用它。
+  - Claude Code：在会话里依次输入 `/plugin marketplace add bradautomates/claude-video`、`/plugin install watch@claude-video`，然后新开会话。
+  - Codex：在终端依次运行 `codex plugin marketplace add bradautomates/claude-video`、`codex plugin add watch@claude-video`。
+  - 其他支持 Agent Skills 的软件：`npx skills add bradautomates/claude-video -g --skill watch`（需要 Node.js）。
+  - 它另需 Python 3.10+、FFmpeg 和最新版 yt-dlp，YouTube 还需要 Deno；缺什么它会提示。安装步骤以它的 README 为准（2026-12-03 核对）。
+
 ## 共享运行环境（沙箱或 uv 缓存不可用时）
 
 `uv run` 每次在 `uv` 缓存里建环境。沙箱里缓存目录常常不可写；把缓存挪到深层目录又会让 curl_cffi 的 DLL 因路径过长加载失败。所以在短路径预装一份共享环境，由用户或不受沙箱限制的成员建一次：

@@ -47,7 +47,7 @@ function build_forbidden_rules() {
     { label: '维护者内部服务名 (Hermes)', pattern: /\bHermes\b|\.hermes\b/i },
     { label: '个人浏览器配置记录 (Profile 2)', pattern: /\bProfile 2\b/ },
     { label: '已剥离维护记录引用 (maintenance.md)', pattern: /\bmaintenance\.md\b/ },
-    { label: '个人私有技能引用 (social-reader / claude-video)', pattern: /\b(?:social-reader|claude-video)\b/ },
+    { label: '个人私有技能引用 (social-reader)', pattern: /\bsocial-reader\b/ },
   ];
   let username = '';
   try { username = userInfo().username || ''; } catch { /* Ignore unavailable OS account info. */ }

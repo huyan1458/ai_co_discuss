@@ -46,7 +46,7 @@ const PULL_SPRING = { mass: 1, stiffness: 511.6, damping: 42.98 };
 const MAX_DT = 1 / 30;
 const SUBSTEP = 1 / 240;
 const DESKTOP_BUTTON_HEIGHT = 26;
-const TOUCH_BUTTON_HEIGHT = 40;
+const TOUCH_BUTTON_HEIGHT = 32;
 const SLOT_GAP = 3;
 
 const options = computed(() => {
@@ -460,7 +460,7 @@ function face_clip(face_top, face_width, face_height) {
 const compact_style = computed(() => {
   const p = morph_pos.value;
   const opacity = Math.max(0, Math.min(1, 1 - p * 2.7));
-  const top = touch_growth.value * p / 2 - COMPACT_FACE.height / 2;
+  const top = -touch_growth.value * p / 2 - COMPACT_FACE.height / 2;
   return {
     opacity: opacity.toFixed(3),
     transform: `translate3d(0, ${top.toFixed(2)}px, 0)`,
@@ -472,7 +472,8 @@ const expanded_style = computed(() => {
   const p = morph_pos.value;
   const count = options.value.length;
   const face_height = count * button_height.value + (count - 1) * SLOT_GAP + 6;
-  const top = -touch_growth.value * (1 - p) / 2 - face_height / 2;
+  // Follow the shell's centre, which rises by touch_growth/2 so its bottom stays put (user #24418).
+  const top = -touch_growth.value * p / 2 - face_height / 2;
   return {
     opacity: smooth_step(RAIL_KEYS_IN[0], RAIL_KEYS_IN[1], p).toFixed(3),
     transform: `translate3d(0, ${top.toFixed(2)}px, 0)`,
@@ -591,7 +592,7 @@ function phone_item_style(index) {
 
 <template>
   <div class="composer-mode-host" :class="{ 'is-touch-sized': touch_button_height }">
-    <!-- Desktop & Tablet (> 700px): Dynamic Island C-wing (22×46 resting -> 40×92 hover / 40×134 touch). -->
+    <!-- Desktop & Tablet (> 700px): Dynamic Island C-wing (22×46 resting -> 40×121 hover / 40×153 touch). -->
     <div
       v-if="variant !== 'mobile'"
       ref="slot_el"
