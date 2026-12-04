@@ -21,8 +21,9 @@ const { view, bridge, act } = inject("discussion");
 const experience_waiting = computed(() => {
   const data = view.value.launch.host_experience;
   if (!data) return 0;
-  const open = (data.admissions || []).filter(job => ["awaiting_confirmation", "conflict", "failed"].includes(job.status)).length;
-  return open + (data.suggestions || []).filter(item => !item.admission_id && item.stage !== "intent").length;
+  // Candidates still to decide, plus a MOSS merge stuck in conflict (same count as the experience page's 总览).
+  const conflict = (data.admissions || []).filter(job => job.operation === "merge").at(-1)?.status === "conflict" ? 1 : 0;
+  return conflict + (data.suggestions || []).filter(item => item.stage !== "intent" && !item.merge_id && !item.decided_at).length;
 });
 function open_experience_page() { document.dispatchEvent(new CustomEvent("discuss:experience", { detail: {} })); }
 const emit = defineEmits(["open-room"]);

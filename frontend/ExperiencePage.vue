@@ -5,8 +5,10 @@
  */
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
+import { diff_parts } from "./experience-diff.js";
 import LimitPicker from "./LimitPicker.vue";
 import ExperiencePreview from "./ExperiencePreview.vue";
+import ExperienceCandidates from "./ExperienceCandidates.vue";
 import ExperienceMembers from "./ExperienceMembers.vue";
 import ExperienceBuiltin from "./ExperienceBuiltin.vue";
 import { effective_host_model_rules, host_model_rule_id } from "../runner/adapters/profiles.mjs";
@@ -49,7 +51,8 @@ const data = computed(() => {
     const item = linked.get(job.id);
     return { ...item, id: job.id, admission: job, status: job.status, text: job.proposal?.after ?? job.text,
       previous: job.proposal?.before ?? (job.proposal?.after != null && job.proposal.after !== job.text ? job.text : null),
-      source: item?.source || job.sources?.[0], kind: "rule" };
+      source: item?.source || job.sources?.[0],
+      kind: item?.kind || (job.operation === "workflow" ? "workflow" : job.operation === "room_strategy" ? "room_strategy" : "rule") };
   });
   return { entries, suggestions: [...waiting, ...legacy] };
 });
@@ -58,8 +61,13 @@ const enabled_count = computed(() => data.value.entries.filter(item => item.enab
 // Three views of the same knowledge; the choice is remembered in this browser, and a return from another page restores it.
 // Five views: what an AI reads (预览), the host's rules, the members' notes, the built-in rules, and the review log.
 // Values remembered before the five tabs map onto them: 经验 → 主持人, 主持人读到的 → 预览, 复盘记录 → 记录.
-const TAB_KEY = "codiscuss.experience_tab", TABS = ["overview", "host", "members", "builtin", "preview", "workflows", "log"];
-const OLD_TABS = { rules: "host", organized: "preview" };
+const TAB_KEY = "codiscuss.experience_tab", TABS = ["overview", "host", "members", "builtin", "workflows", "log"];
+// The preview is not a page of its own any more: it opens from 主持人 or 成员 (user #25916).
+const OLD_TABS = { rules: "host", organized: "host", preview: "host" };
+const NAV_GROUPS = { host: () => t("提示词"), workflows: () => t("工作流") };
+const preview_open = ref(""), preview_role = ref("host");
+function open_preview(role) { preview_role.value = role; preview_open.value = role; }
+function preview_go(target) { preview_open.value = ""; go(target); }
 const tab_name = value => TABS.includes(OLD_TABS[value] || value) ? OLD_TABS[value] || value : "";
 const tab = ref(tab_name(props.restore?.tab) || remembered_tab());
 function remembered_tab() {
@@ -73,16 +81,46 @@ const TAB_NOTES = {
   host: () => t("调度策略 · {count} 条", { count: enabled_count.value }),
   members: () => t("给各平台成员的 · {count} 段", { count: [prompts.value?.program, ...Object.values(prompts.value?.platforms || {})].filter(Boolean).length }),
   builtin: () => t("程序自带，可改可重置"),
-  preview: () => t("某个 AI 读到的当前配置"),
   workflows: () => t("该新建或该改的工作流"),
   log: () => t("每次复盘和每次改动"),
 };
 // The waiting suggestions: all on 总览, only workflow ones on 工作流建议.
 const shown_groups = computed(() => tab.value !== "workflows" ? groups_waiting.value
   : groups_waiting.value.map(group => ({ ...group, rows: group.rows.filter(item => item.kind === "workflow") })).filter(group => group.rows.length));
-const waiting_rules = computed(() => data.value.suggestions.filter(item => item.kind !== "workflow").length);
-const waiting_workflows = computed(() => data.value.suggestions.filter(item => item.kind === "workflow").length);
-const nav_count = name => name === "overview" ? data.value.suggestions.length : name === "workflows" ? waiting_workflows.value : 0;
+// What the owner still has to decide: candidates not yet submitted (workflow suggestions included), plus a merge in conflict.
+const open_candidates = computed(() => (confirmed.value.suggestions || []).filter(item => item.stage !== "intent" && !item.merge_id && !item.decided_at));
+const merge_conflict = computed(() => (admissions.value.filter(job => job.operation === "merge").at(-1)?.status === "conflict") ? 1 : 0);
+const waiting_rules = computed(() => open_candidates.value.filter(item => item.kind !== "workflow").length);
+const waiting_workflows = computed(() => open_candidates.value.filter(item => item.kind === "workflow").length);
+const nav_count = name => name === "overview" ? open_candidates.value.length + merge_conflict.value : name === "workflows" ? waiting_workflows.value : 0;
+// 记录 → 改动: merges that took effect or were undone, candidates tucked away after 7 days (grouped by moment), the
+// owner's direct edits, and candidates a conflict left out. Newest first.
+const change_log = computed(() => {
+  const rows = [];
+  for (const job of admissions.value.filter(item => item.operation === "merge" && ["effective"].includes(item.status)))
+    rows.push({ key: "merge:" + job.id, kind: "merge", at: job.decided_at || job.updated_at, title: t("MOSS 合并 · {count} 条 · 已生效", { count: job.candidate_ids?.length || 0 }),
+      lines: [job.before ? t("合并前：{text}", { text: job.before }) : "", job.after ? t("合并后：{text}", { text: job.after }) : ""].filter(Boolean) });
+  const expired = new Map();
+  for (const item of confirmed.value.history || []) {
+    if (item.status === "merge_undone") rows.push({ key: "undo:" + (item.id || item.decided_at), kind: "undo", at: item.decided_at, title: t("MOSS 合并 · {count} 条 · 已撤销", { count: item.candidate_ids?.length || 0 }), lines: [] });
+    else if (item.status === "direct_edit") rows.push({ key: "edit:" + (item.id || item.decided_at), kind: "edit", at: item.decided_at, title: t("你改了“{text}”", { text: first_line(item.after || item.text || item.before || "").slice(0, 40) }),
+      lines: [item.before != null ? t("改前：{text}", { text: item.before }) : "", item.after != null ? t("改后：{text}", { text: item.after }) : ""].filter(Boolean) });
+    else if (item.status === "not_adopted") rows.push({ key: "na:" + item.id, kind: "na", at: item.decided_at, title: t("{text} · 没采纳", { text: first_line(item.text).slice(0, 40) }), lines: [item.text] });
+    else if (item.status === "expired" && !item.entry_id) {
+      const at = String(item.decided_at || "").slice(0, 16);
+      if (!expired.has(at)) expired.set(at, { key: "exp:" + at, kind: "expired", at: item.decided_at, items: [], lines: [] });
+      expired.get(at).items.push(item); expired.get(at).lines.push(item.text);
+    }
+  }
+  for (const row of expired.values()) rows.push({ ...row, title: t("7 天没处理，收起 {count} 条", { count: row.items.length }) });
+  return rows.sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 50);
+});
+async function restore_candidates(items) {
+  for (const item of items) {
+    try { await bridge.manage_experience({ action: "restore-candidate", id: item.id }); }
+    catch (error) { bridge.notify("error", error.message); return; }
+  }
+}
 // Workflow suggestions already decided, newest first.
 const workflow_history = computed(() => [...(confirmed.value.history || [])].filter(item => item.kind === "workflow" && item.decided_at)
   .sort((a, b) => String(b.decided_at).localeCompare(String(a.decided_at))).slice(0, 30));
@@ -132,7 +170,11 @@ onMounted(() => {
 onBeforeUnmount(() => page_observer?.disconnect());
 watch([tab, narrow], async () => {
   await nextTick();
-  page.value?.querySelector('.experience-nav-item[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  // Scroll only the top row sideways; scrollIntoView would also move the page.
+  const nav = page.value?.querySelector(".experience-nav"), item = nav?.querySelector('[aria-current="page"]');
+  if (!narrow.value || !item) return;
+  if (item.offsetLeft < nav.scrollLeft) nav.scrollLeft = item.offsetLeft - 8;
+  else if (item.offsetLeft + item.offsetWidth > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = item.offsetLeft + item.offsetWidth - nav.clientWidth + 8;
 });
 load_prompts(bridge);
 watch(tab, value => { try { localStorage.setItem(TAB_KEY, value); } catch { /* storage blocked: it lasts this visit */ } });
@@ -167,9 +209,13 @@ const last_attempt = computed(() => {
   return result && result.status !== "recorded" ? result : null;
 });
 // Short enough for one phone line; the full time is in the tooltip.
+// A run skipped because nothing new happened since the last review is normal, not a failure (#25968).
+const no_activity = result => result?.status === "skipped" && result.reason === "no_activity";
+const attempt_warning = result => result && result.status !== "sent" && !no_activity(result);
 function attempt_text(result) {
   const date = short_date(result.at || result.scheduled_for);
   if (result.status === "sent") return t("{date} 已交给 MOSS · 等结果", { date });
+  if (no_activity(result)) return t("{date} 没有新活动，跳过", { date });
   const reason = result.reason === "delivery_error" ? t("没送到 MOSS") : result.reason === "missing_receipt" ? t("MOSS 没回应") : t("电脑没开");
   return t("{date} 没跑成 · {reason}", { date, reason });
 }
@@ -263,19 +309,22 @@ const report_scope = row => {
   return samples ? t("{range} · 任务链 {chains} · 派活 {messages}", { range, chains: samples.chains, messages: samples.messages }) : range;
 };
 // The newest report shows as one line under the header until it is opened; opened it stays for this visit.
-const report_open = ref(false), report_shown = ref(null);
+const open_report_id = ref(null);
+const is_report_open = row => row != null && row.source.message_id === open_report_id.value;
 const unread_report = computed(() => {
   const row = reports.value.at(-1);
   return row && !(confirmed.value.seen_reviews || []).includes(row.source.message_id) ? row : null;
 });
-const shown_report = computed(() => report_open.value ? report_shown.value : unread_report.value);
 function report_counts(row) {
   const items = report_items(row);
   return { rules: items.filter(item => (item.kind || "rule") === "rule").length, drafts: items.filter(item => item.kind === "workflow").length };
 }
-async function open_report(row) {
-  report_shown.value = row;
-  report_open.value = true;
+async function toggle_report(row) {
+  if (is_report_open(row)) {
+    open_report_id.value = null;
+    return;
+  }
+  open_report_id.value = row.source.message_id;
   try { await bridge.manage_experience({ action: "seen", reviews: [row.source.message_id] }); }
   catch (error) { bridge.notify("error", error.message); }
 }
@@ -292,7 +341,7 @@ const groups_waiting = computed(() => {
   const items = data.value.suggestions, list = [];
   for (const row of reports.value) {
     const rows = items.filter(item => daily(item) && item.review_id === row.source.message_id);
-    if (rows.length || row === unread_report.value || (report_open.value && report_shown.value === row)) list.push({ key: `review:${row.source.message_id}`, report: row, rows });
+    if (rows.length || row === unread_report.value || is_report_open(row)) list.push({ key: `review:${row.source.message_id}`, report: row, rows });
   }
   list.reverse();
   const loose = items.filter(item => daily(item) && !report_of(item));
@@ -355,39 +404,6 @@ function admission_failure(failure) {
 
 // Changed characters between the old and new wording, by longest common subsequence; none when most of it changed,
 // where marks everywhere would only get in the way.
-const MAX_DIFF = 0.6;
-function diff_parts(before, after) {
-  const a = [...String(before || "")], b = [...String(after || "")];
-  if (!a.length || a.length * b.length > 2_000_000) return null;
-  const table = Array.from({ length: a.length + 1 }, () => new Uint16Array(b.length + 1));
-  for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--)
-    table[i][j] = a[i] === b[j] ? table[i + 1][j + 1] + 1 : Math.max(table[i + 1][j], table[i][j + 1]);
-  const kept = table[0][0];
-  if (1 - kept / Math.max(a.length, b.length) > MAX_DIFF) return null;
-  const added = [], removed = [];
-  const push = (list, text, changed) => { const last = list.at(-1); if (last && last.changed === changed) last.text += text; else list.push({ text, changed }); };
-  let i = 0, j = 0;
-  while (i < a.length || j < b.length) {
-    if (i < a.length && j < b.length && a[i] === b[j]) { push(added, b[j], false); push(removed, a[i], false); i++; j++; }
-    else if (j < b.length && (i >= a.length || table[i][j + 1] >= table[i + 1][j])) { push(added, b[j], true); j++; }
-    else { push(removed, a[i], true); i++; }
-  }
-  return { added: tidy(added), removed: tidy(removed) };
-}
-// Two changes only a character or two apart read as one; a change of punctuation or spaces alone is not marked.
-const TRIVIAL = /^[\s\p{P}]*$/u;
-function tidy(parts) {
-  const merged = [];
-  for (const part of parts) {
-    const last = merged.at(-1), before = merged.at(-2);
-    if (part.changed && last && !last.changed && before?.changed && [...last.text].length <= 2) {
-      merged.pop();
-      before.text += last.text + part.text;
-    } else if (last && last.changed === part.changed) last.text += part.text;
-    else merged.push({ ...part });
-  }
-  return merged.map(part => part.changed && TRIVIAL.test(part.text) ? { ...part, changed: false } : part);
-}
 const diffs = computed(() => Object.fromEntries(data.value.suggestions.filter(item => item.previous && !item.remove)
   .map(item => [item.id, diff_parts(item.previous, item.text)])));
 function more_menu(item) {
@@ -580,8 +596,9 @@ function save() {
       <!-- Left column (top row when narrow): one page per kind of thing, like the MOSS window's list. -->
       <nav class="experience-nav" :aria-label="t('经验视图')">
         <template v-for="name in TABS" :key="name">
-          <h3 v-if="name === 'host'" class="experience-nav-group">{{ t("提示词") }}</h3>
-          <button type="button" class="experience-nav-item" :class="{ 'is-gap': name === 'workflows' }" :aria-current="tab === name ? 'page' : undefined" @click="tab = name">
+          <h3 v-if="NAV_GROUPS[name]" class="experience-nav-group">{{ NAV_GROUPS[name]() }}</h3>
+          <hr v-if="name === 'log'" class="experience-nav-rule" />
+          <button type="button" class="experience-nav-item" :class="{ 'is-gap': NAV_GROUPS[name] || name === 'log' }" :aria-current="tab === name ? 'page' : undefined" @click="tab = name">
             <span class="experience-nav-name">{{ TAB_LABELS[name]() }}<span v-if="nav_count(name)" class="experience-count">{{ nav_count(name) }}</span></span>
             <small class="experience-nav-note">{{ TAB_NOTES[name]() }}</small>
           </button>
@@ -591,6 +608,8 @@ function save() {
       <header class="experience-head">
         <div class="experience-head-text"><h2>{{ TAB_LABELS[tab]() }}</h2><p>{{ TAB_NOTES[tab]() }}</p></div>
         <div id="experience-head-action" class="experience-head-action">
+          <UButton v-if="tab === 'host' || tab === 'members'" icon="i-lucide-eye" :label="t('预览')" size="sm" color="neutral" variant="ghost"
+            :title="tab === 'host' ? t('看主持人实际读到的全文') : t('看成员实际读到的全文')" @click="open_preview(tab === 'host' ? 'host' : 'member')" />
           <UButton v-if="tab === 'host'" icon="i-lucide-plus" :label="t('添加')" size="sm" class="channel-primary-button" @click="start()" />
         </div>
       </header>
@@ -598,7 +617,7 @@ function save() {
       <section v-if="tab === 'overview'" class="experience-card experience-status" :class="`is-${moss_state}`" :aria-label="t('每日复盘')">
         <button type="button" class="experience-moss" :title="moss_picture.title" @click="moss_state === 'unconfigured' ? setup_moss() : bridge.open_steward()">
           <img :src="moss_picture.src" alt="" class="experience-moss-avatar" />
-          <i class="experience-moss-dot" :class="moss_state === 'unconfigured' ? 'is-off' : moss_busy ? 'is-busy' : last_attempt && last_attempt.status !== 'sent' ? 'is-warning' : 'is-idle'" />
+          <i class="experience-moss-dot" :class="moss_state === 'unconfigured' ? 'is-off' : moss_busy ? 'is-busy' : attempt_warning(last_attempt) ? 'is-warning' : 'is-idle'" />
         </button>
         <div class="experience-status-text">
           <button type="button" class="experience-status-title" @click="moss_state === 'unconfigured' ? setup_moss() : bridge.open_steward()">
@@ -609,7 +628,7 @@ function save() {
             <template v-else-if="moss_state === 'off'">{{ t("开启后，MOSS 每天复盘你介入较多的房间，建议放到这里。") }}</template>
             <template v-else-if="last_attempt">
               <span class="experience-status-when">{{ t("每天 {time}", { time: review_at }) }}</span><span class="experience-status-sep"> · </span>
-              <span class="experience-status-last" :class="{ 'is-warning': last_attempt.status !== 'sent' }" :title="short_time(last_attempt.at || last_attempt.scheduled_for)">{{ attempt_text(last_attempt) }}</span>
+              <span class="experience-status-last" :class="{ 'is-warning': attempt_warning(last_attempt) }" :title="no_activity(last_attempt) && last_attempt.activity ? t('新任务链 {chains} 条，介入 {interventions} 次，不到唤醒门槛', { chains: last_attempt.activity.new_chains, interventions: last_attempt.activity.interventions }) : short_time(last_attempt.at || last_attempt.scheduled_for)">{{ attempt_text(last_attempt) }}</span>
             </template>
             <template v-else-if="last_report">
               <span class="experience-status-when">{{ t("每天 {time}", { time: review_at }) }}</span><span class="experience-status-sep"> · </span>
@@ -631,171 +650,12 @@ function save() {
         </div>
       </section>
 
-      <!-- ② What waits for the owner; absent when nothing does. -->
-      <p v-if="(tab === 'overview' || tab === 'workflows') && !shown_groups.length" class="experience-meta experience-none">{{ tab !== "workflows" ? t("没有要你处理的。") : workflow_history.length ? t("还没有待确认的工作流建议。") : t("还没有工作流建议。") }}</p>
-      <section v-if="(tab === 'overview' || tab === 'workflows') && shown_groups.length" class="experience-section experience-waiting" :aria-label="t('待你确认')">
-        <h2 class="experience-waiting-heading">{{ t("待你确认") }}<span class="experience-count">{{ shown_groups.reduce((sum, group) => sum + group.rows.length, 0) }}</span></h2>
-        <div v-for="group in shown_groups" :key="group.key" class="experience-group experience-waiting-group">
-          <header class="experience-waiting-head" :class="{ 'is-moss': group.report || group.moss }">
-            <UIcon :name="group.report || group.moss ? 'i-lucide-sparkles' : group.owner ? 'i-lucide-pencil-line' : 'i-lucide-messages-square'" class="experience-waiting-icon" />
-            <button v-if="group.report" type="button" class="experience-waiting-title is-toggle" :aria-expanded="report_open && report_shown === group.report"
-              @click="report_open && report_shown === group.report ? (report_open = false) : open_report(group.report)">
-              <strong>{{ t("MOSS 复盘 · {time}", { time: short_time(group.report.created_at) }) }}<UIcon name="i-lucide-chevron-down" class="experience-waiting-chevron" :class="{ 'is-up': report_open && report_shown === group.report }" /><span v-if="report_scope(group.report)" class="experience-waiting-scope">{{ report_scope(group.report) }}</span></strong>
-              <span v-if="!(report_open && report_shown === group.report)" class="experience-waiting-summary">{{ first_line(group.report.text) }}</span>
-            </button>
-            <div v-else class="experience-waiting-title">
-              <strong>{{ group.moss ? t("MOSS 复盘") : group.owner ? t("你提交的") : group.summary != null ? t("房间总结 · {room} · {time}", { room: room_name(group.room), time: short_time(group.at) }) : t("来自房间 · {room}", { room: room_name(group.room) }) }}</strong>
-            </div>
-            <UButton v-if="group.report" icon="i-lucide-external-link" size="xs" color="neutral" variant="ghost" class="experience-waiting-source"
-              :aria-label="t('MOSS 记录')" :title="t('MOSS 记录')" @click="follow_source(group.report.source)" />
-            <p v-if="group.report && report_open && report_shown === group.report" class="experience-text experience-report-text">{{ group.report.text }}</p>
-          </header>
-          <p v-if="!group.rows.length" class="experience-waiting-none">{{ t("这次没有需要你确认的建议。") }}</p>
-          <template v-for="item in group.rows" :key="item.id">
-          <article v-if="item.admission" :id="'experience-' + item.id" class="experience-pending experience-admission"
-            :class="{ 'is-highlighted': highlighted === item.id, 'is-checking': item.status === 'checking' }" tabindex="-1">
-            <span class="experience-kind is-rule"><UIcon name="i-lucide-lightbulb" /></span>
-            <div class="experience-pending-main">
-              <p v-if="['checking', 'failed'].includes(item.status)" class="experience-admission-line">{{ item.text }}</p>
-              <button v-else type="button" class="experience-admission-line" :aria-expanded="admission_open(item)"
-                @click="opened[item.id] = !admission_open(item)">
-                <template v-if="diffs[item.id]"><span v-for="(part, index) in diffs[item.id].added" :key="index" :class="{ 'experience-added': part.changed }">{{ part.text }}</span></template>
-                <template v-else>{{ item.text }}</template>
-                <UIcon v-if="item.status !== 'conflict'" name="i-lucide-chevron-down" class="experience-admission-chevron" :class="{ 'is-up': admission_open(item) }" />
-              </button>
-              <div class="experience-admission-foot">
-                <div class="experience-tags">
-                  <span class="experience-tag" :class="{ 'is-busy': item.status === 'checking', 'is-warning': item.status === 'conflict', 'is-error': item.status === 'failed' && review.configured !== false }" role="status"
-                    :title="item.status === 'failed' ? (review.configured === false ? t('没有配置 MOSS，未经检查') : admission_failure(item.admission.failure)) : undefined">
-                    <UIcon v-if="item.status === 'checking'" name="i-lucide-loader" class="animate-spin" />
-                    {{ item.status === "checking" ? t("检查中") : item.status === "conflict" ? t("有冲突") : item.status === "failed" ? (review.configured === false ? t("未检查") : item.admission.failure === "timeout" ? t("检查超时") : item.admission.failure === "delivery" ? t("没送到 MOSS") : t("检查失败")) : item.admission.proposal?.merge_into ? t("并入已有的一条") : item.status === "awaiting_confirmation" ? admission_operation(item.admission.operation) : experience_status(item.status) }}
-                  </span>
-                  <span class="experience-tag">{{ item.kind === "workflow" || item.admission.operation === "workflow" ? t("工作流") : t("提示词") }}</span>
-                  <span v-if="item.admission.operation === 'room_strategy' && (item.admission.room_id || item.room_id)" class="experience-tag">{{ room_name(item.admission.room_id || item.room_id) }}</span>
-                  <span v-if="(item.admission.evidence_count ?? item.evidence_count) === 1" class="experience-tag" :title="t('你在房间里要求总结，只有一处你的原话作依据')">{{ t("1 处依据") }}</span>
-                  <span v-if="item.admission.expires_at || item.expires_at" class="experience-tag">{{ t("到 {date}", { date: short_date(item.admission.expires_at || item.expires_at) }) }}</span>
-                </div>
-                <div class="experience-pending-tools">
-                <UButton v-if="item.status === 'checking'" icon="i-lucide-external-link" size="xs" color="neutral" variant="ghost" :aria-label="t('打开 MOSS')" :title="t('打开 MOSS')" @click="bridge.open_steward()" />
-                <UButton v-else-if="item.status === 'awaiting_confirmation'" size="xs" variant="soft" :label="t('生效')" :loading="pending[item.id]" @click="decide(item.admission, 'confirm')" />
-                <UButton v-else-if="item.status === 'conflict'" size="xs" :variant="admission_open(item) ? 'ghost' : 'soft'" :color="admission_open(item) ? 'neutral' : undefined"
-                  :label="admission_open(item) ? t('收起') : t('处理')" @click="opened[item.id] = !admission_open(item)" />
-                <template v-else-if="item.status === 'failed'">
-                  <UButton v-if="item.admission.can_direct_enable && review.configured === false" size="xs" variant="soft" :disabled="pending[item.id]" :label="t('启用')" :title="t('没有配置 MOSS，未经检查直接启用')" @click="change('direct-enable', item.id)" />
-                  <UButton v-if="review.configured !== false" size="xs" variant="soft" :disabled="pending[item.id]" :label="t('重试')" @click="change('retry', item.id)" />
-                </template>
-                <UDropdownMenu v-if="['awaiting_confirmation', 'failed', 'conflict'].includes(item.status)" :items="[[
-                  ...(review.configured ? [{ label: t('和 MOSS 聊这条'), icon: 'i-lucide-message-circle', onSelect: () => bridge.chat_with_moss(item.text) }] : []),
-                  { label: t('不要了'), icon: 'i-lucide-x', onSelect: () => change('reject', item.id) }]]" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
-                  <UButton icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :disabled="pending[item.id]" :aria-label="t('更多操作')" :title="t('更多操作')" />
-                </UDropdownMenu>
-              </div>
-              </div>
-              <div v-if="!['checking', 'failed'].includes(item.status) && admission_open(item)" class="experience-pending-detail">
-                <template v-if="item.status === 'awaiting_confirmation'">
-                  <small>{{ item.admission.proposal?.before == null && item.previous ? t("提交原文") : t("原来") }}</small>
-                  <p class="experience-previous"><template v-if="diffs[item.id]"><span v-for="(part, index) in diffs[item.id].removed" :key="index" :class="{ 'experience-removed': part.changed }">{{ part.text }}</span></template><template v-else>{{ item.previous ?? t("没有旧条目") }}</template></p>
-                  <small>{{ t("生效后") }}</small>
-                  <p v-if="item.admission.proposal?.after != null"><template v-if="diffs[item.id]"><span v-for="(part, index) in diffs[item.id].added" :key="index" :class="{ 'experience-added': part.changed }">{{ part.text }}</span></template><template v-else>{{ item.admission.proposal.after }}</template></p>
-                  <p v-else>{{ t("这条经验将被移除。") }}</p>
-                  <template v-for="removed in item.admission.proposal?.removed || []" :key="removed.id">
-                    <template v-if="removed.id !== item.admission.target"><small>{{ t("将删除") }}</small><p class="experience-previous">{{ removed.text }}</p></template>
-                  </template>
-                  <details v-if="item.admission.proposal?.organized_text" class="experience-draft-text">
-                    <summary>{{ t("查看整理稿全文") }}</summary>
-                    <div class="markdown-body experience-organized" @click="organized_click" v-html="organized_html(item.admission.proposal.organized_text)" />
-                  </details>
-                </template>
-                <template v-else-if="item.status === 'conflict'">
-                  <template v-for="conflict in item.admission.conflicts || []" :key="conflict.id">
-                    <small>{{ t("已有的一条") }}</small><p class="experience-previous">{{ conflict.text }}</p>
-                    <small>{{ t("冲突在哪") }}</small><p>{{ conflict.scenario }}</p>
-                  </template>
-                  <div class="experience-actions">
-                    <UButton size="xs" color="neutral" variant="outline" :disabled="pending[item.id]" :label="t('都保留')" :title="t('两条都留，写清各管什么')" @click="separation[item.id] = item.admission.text" />
-                    <UButton size="xs" color="neutral" variant="outline" :disabled="pending[item.id]" :label="t('替换')" :title="t('用新的替换旧的')" @click="decide(item.admission, 'resolve', 'replace')" />
-                    <UButton size="xs" color="neutral" variant="ghost" :disabled="pending[item.id]" :label="t('放弃')" :title="t('不要新的')" @click="decide(item.admission, 'resolve', 'discard')" />
-                  </div>
-                  <form v-if="separation[item.id] !== undefined" class="experience-editor" @submit.prevent="decide(item.admission, 'resolve', 'separate')">
-                    <label>{{ t("写清新旧条目各在什么情况下适用") }}<textarea v-model="separation[item.id]" class="experience-field" rows="3" maxlength="4000" required /></label>
-                    <div class="experience-actions">
-                      <UButton size="xs" variant="soft" type="submit" :disabled="pending[item.id] || !separation[item.id]?.trim() || separation[item.id].trim() === item.admission.text" :label="t('提交检查')" />
-                      <UButton size="xs" color="neutral" variant="ghost" :label="t('取消')" @click="delete separation[item.id]" />
-                    </div>
-                  </form>
-                </template>
-                <ul v-if="item.admission.sources?.length" class="experience-sources">
-                  <li v-for="from in item.admission.sources" :key="from.room_id + ':' + from.message_id">
-                    <button type="button" class="experience-link" @click="follow_source(from)">{{ t("{room} #{id}", { room: room_name(from.room_id), id: from.message_id }) }}</button>
-                  </li>
-                </ul>
-              </div>
-            </div>
-          </article>
-          <article v-else :id="'experience-' + item.id" class="experience-pending"
-            :class="{ 'is-highlighted': highlighted === item.id, 'is-refining': item.status === 'refining', 'is-open': opened[item.id], 'is-selected': selected.includes(item.id) }" tabindex="-1">
-            <div class="experience-pending-check">
-              <UCheckbox v-if="daily(item)" :model-value="selected.includes(item.id)" :disabled="item.status === 'refining'" :aria-label="t('选择这条建议')" @update:model-value="toggle(item, $event)" />
-            </div>
-            <span class="experience-kind" :class="item.kind === 'workflow' ? 'is-workflow' : 'is-rule'" :title="item.kind === 'workflow' ? t('工作流') : t('经验')">
-              <UIcon :name="item.kind === 'workflow' ? 'i-lucide-workflow' : 'i-lucide-lightbulb'" />
-            </span>
-            <div class="experience-pending-main">
-              <button type="button" class="experience-pending-text" :aria-expanded="Boolean(opened[item.id])" @click="opened[item.id] = !opened[item.id]">
-                <template v-if="diffs[item.id]"><span v-for="(part, index) in diffs[item.id].added" :key="index" :class="{ 'experience-added': part.changed }">{{ part.text }}</span></template>
-                <template v-else>{{ item.text }}</template>
-              </button>
-              <div class="experience-tags">
-                <span v-if="item.status === 'refining'" class="experience-tag is-busy"><UIcon name="i-lucide-loader" class="animate-spin" />{{ t("MOSS 正在修改") }}</span>
-                <span v-else-if="item.refined_at" class="experience-tag is-accent">{{ t("MOSS 已更新") }}</span>
-                <span v-if="item.kind === 'workflow'" class="experience-tag">{{ t("工作流") }}</span>
-                <span v-if="item.kind !== 'workflow'" class="experience-tag">{{ kind_of(item) }}</span>
-                <button v-for="from in item.sources || [item.source]" :key="from.room_id + ':' + from.message_id" type="button" class="experience-tag is-link"
-                  :title="from.excerpt || undefined" @click="follow_source(from)">{{ t("{room} #{id}", { room: room_name(from.room_id), id: from.message_id }) }}</button>
-              </div>
-              <div v-if="opened[item.id]" class="experience-pending-detail">
-                <template v-if="item.previous">
-                  <small>{{ item.remove ? t("将删除") : t("原来") }}</small>
-                  <p class="experience-previous"><template v-if="diffs[item.id]"><span v-for="(part, index) in diffs[item.id].removed" :key="index" :class="{ 'experience-removed': part.changed }">{{ part.text }}</span></template><template v-else>{{ item.previous }}</template></p>
-                </template>
-                <template v-if="item.source?.excerpt">
-                  <small>{{ item.source.cited === "dispatch" ? t("派活记录") : t("你当时说") }} · {{ t("{room} #{id}", { room: room_name(item.source.room_id), id: item.source.message_id }) }}</small>
-                  <p class="experience-quote">{{ item.source.excerpt }}</p>
-                </template>
-                <textarea v-if="edits[item.id] !== undefined" v-model="edits[item.id]" class="experience-field" maxlength="4000" rows="3" :aria-label="t('经验正文')" />
-                <div class="experience-actions">
-                  <template v-if="edits[item.id] !== undefined">
-                    <UButton size="xs" variant="soft" :disabled="pending[item.id]" :label="daily(item) ? t('保存并应用') : t('保存并采纳')" @click="change('accept', item.id, { text: edits[item.id] })" />
-                    <UButton size="xs" color="neutral" variant="ghost" :label="t('取消')" @click="delete edits[item.id]" />
-                  </template>
-                  <template v-else-if="item.status !== 'refining'">
-                    <UButton v-if="!item.remove && item.kind !== 'workflow'" size="xs" color="neutral" variant="outline" :label="t('修改')" @click="edits[item.id] = item.text" />
-                    <UButton v-if="daily(item)" size="xs" color="neutral" variant="outline" :label="t('聊聊')" :title="t('和 MOSS 继续聊')" @click="refine([item])" />
-                    <UButton size="xs" color="neutral" variant="outline" :label="daily(item) ? t('忽略') : t('拒绝')" :disabled="pending[item.id]" @click="change(daily(item) ? 'dismiss' : 'reject', item.id)" />
-                  </template>
-                </div>
-              </div>
-            </div>
-            <div class="experience-pending-tools">
-              <UButton v-if="item.status === 'refining'" size="xs" color="neutral" variant="ghost" :label="t('撤回')" @click="change('unrefine', item.id)" />
-              <template v-else>
-                <UButton v-if="item.kind === 'workflow'" size="xs" variant="soft" class="experience-main-action" :label="t('查看草稿')" @click="open_draft(item)" />
-                <UButton v-else size="xs" variant="soft" class="experience-main-action" :disabled="pending[item.id]" :label="daily(item) ? t('应用') : t('采纳')" @click="change('accept', item.id, { text: item.text })" />
-                <UDropdownMenu :disabled="Boolean(opened[item.id])" :items="more_menu(item)" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
-                  <UButton icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :class="{ 'experience-placeholder': opened[item.id] }" :tabindex="opened[item.id] ? -1 : undefined" :aria-hidden="opened[item.id] ? 'true' : undefined" :aria-label="t('更多操作')" :title="t('更多操作')" />
-                </UDropdownMenu>
-              </template>
-            </div>
-          </article>
-          </template>
-        </div>
-      </section>
+      <!-- ② What waits for the owner: candidates to choose and submit, and the batch MOSS is merging. -->
+      <ExperienceCandidates v-if="tab === 'overview' || tab === 'workflows'" :workflows-only="tab === 'workflows'" @source="follow_source" @draft="open_draft" />
 
       <!-- ③ The pages; the waiting suggestions above show on 总览 (all) and 工作流建议 (workflows only). -->
       <button v-if="tab === 'host' && waiting_rules" type="button" class="experience-link experience-waiting-jump" @click="tab = 'overview'">{{ t("{count} 条待确认", { count: waiting_rules }) }} ›</button>
-      <ExperiencePreview v-if="tab === 'preview'" head-target="#experience-head-action" :entries="data.entries" :revision="String(confirmed.revision ?? '')" :render-strategy="organized_html"
-        @go="go" @entry="id => go({ tab: 'host', focus: id })" @options="list => { preview_hosts = list.filter(item => item.role === 'host' && item.in_use).map(item => item.model); }" />
-      <ExperienceMembers v-else-if="tab === 'members'" :key="'members' + jump.key" :focus="jump.focus" :add="jump.add" head-target="#experience-head-action" />
+      <ExperienceMembers v-if="tab === 'members'" :key="'members' + jump.key" :focus="jump.focus" :add="jump.add" head-target="#experience-head-action" />
       <ExperienceBuiltin v-else-if="tab === 'builtin'" :key="'builtin' + jump.key" :focus="jump.focus" :in-use="preview_hosts" @write="write_model_rule" />
 
       <!-- ④-A The rules, grouped by where they came from. -->
@@ -927,6 +787,24 @@ function save() {
         </ul>
       </section>
 
+      <section v-if="tab === 'log' && change_log.length" class="experience-section">
+        <h2 class="experience-group-title">{{ t("改动") }}</h2>
+        <ul class="experience-group">
+          <li v-for="row in change_log" :key="row.key" class="experience-log-row">
+            <div class="experience-log-line">
+              <button type="button" class="experience-log-main" @click="log_open[row.key] = !log_open[row.key]">
+                <span class="experience-log-text">{{ row.title }}</span>
+                <span class="experience-tags"><span class="experience-tag">{{ short_time(row.at) }}</span></span>
+              </button>
+              <UButton v-if="row.kind === 'expired'" size="xs" color="neutral" variant="ghost" :label="t('放回')" @click="restore_candidates(row.items)" />
+            </div>
+            <ul v-if="log_open[row.key]" class="experience-sources">
+              <li v-for="(line, index) in row.lines" :key="index" class="experience-meta">{{ line }}</li>
+            </ul>
+          </li>
+        </ul>
+      </section>
+
       <section v-if="tab === 'workflows' && workflow_history.length" class="experience-section">
         <h2 class="experience-group-title">{{ t("已处理") }}</h2>
         <ul class="experience-group">
@@ -950,6 +828,12 @@ function save() {
       </div>
       </div>
     </template>
+    <USlideover :open="Boolean(preview_open)" :title="t('预览')" :description="t('某个 AI 读到的当前配置')" :ui="{ content: 'experience-preview-panel' }" @update:open="value => { if (!value) preview_open = ''; }">
+      <template #body>
+        <ExperiencePreview v-if="preview_open" :role="preview_role" :entries="data.entries" :revision="String(confirmed.revision ?? '')" :render-strategy="organized_html"
+          @go="preview_go" @entry="id => preview_go({ tab: 'host', focus: id })" @options="list => { preview_hosts = list.filter(item => item.role === 'host' && item.in_use).map(item => item.model); }" />
+      </template>
+    </USlideover>
     <USlideover v-model:open="review_open" :title="t('每日复盘')">
       <template #body>
         <div class="review-settings" :class="{ 'is-off': !review.configured || !(review_busy ?? review.enabled), 'is-unconfigured': !review.configured }">
@@ -1025,16 +909,21 @@ function save() {
 .experience-page:has(> .experience-nav) { grid-template-columns: 220px minmax(0, 880px); justify-content: center; column-gap: 24px; padding-inline: 28px; }
 .experience-page.is-narrow:has(> .experience-nav) { grid-template-columns: minmax(0, 880px); }
 .experience-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-content: start; min-width: 0; }
-.experience-nav { position: sticky; top: 0; align-self: start; display: grid; gap: 2px; }
+.experience-nav { position: sticky; top: 0; align-self: start; display: grid; gap: 2px; padding: 8px; border: 1px solid var(--ui-border-muted); border-radius: 12px; background: color-mix(in srgb, var(--ui-text) 3%, var(--ui-bg)); }
+.experience-nav-rule { margin: 6px 4px; border: 0; border-top: 1px solid var(--ui-border-muted); }
+.experience-preview-panel { max-width: min(720px, 100vw); }
+.experience-preview-pick { display: flex; gap: 8px; }
+.experience-preview-pick .experience-preview-role { width: 110px; flex-shrink: 0; }
+.experience-preview-pick .experience-preview-target { flex: 1; min-width: 0; max-width: none; }
 .experience-nav-group { margin: 12px 10px 2px; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 400; }
 .experience-nav-item { display: grid; gap: 2px; min-height: 52px; padding: 8px 10px; border-radius: 9px; text-align: left; }
-.experience-nav-item.is-gap { margin-top: 10px; }
 @media (hover: hover) { .experience-nav-item:hover { background: color-mix(in srgb, var(--ui-text) 5%, transparent); } }
 .experience-nav-item[aria-current="page"] { background: color-mix(in srgb, var(--ui-text) 10%, transparent); }
 .experience-nav-item[aria-current="page"] .experience-nav-name { font-weight: 600; color: var(--ui-text-highlighted); }
 .experience-nav-name { display: flex; align-items: center; gap: 6px; color: var(--ui-text); font-size: 14px; }
 .experience-nav-note { overflow: hidden; color: var(--ui-text-dimmed); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.experience-page.is-narrow .experience-nav { position: static; display: flex; flex-shrink: 0; min-height: 38px; gap: 4px; margin: 0 -4px; padding: 0 4px 2px; overflow-x: auto; scrollbar-width: none; }
+.experience-page.is-narrow .experience-nav { position: static; display: flex; flex-shrink: 0; box-sizing: border-box; height: 42px; gap: 4px; padding: 3px; overflow-x: auto; scrollbar-width: none; }
+.experience-page.is-narrow .experience-nav-rule { display: none; }
 .experience-page.is-narrow .experience-nav-group, .experience-page.is-narrow .experience-nav-note { display: none; }
 .experience-page.is-narrow .experience-nav-item { flex-shrink: 0; min-height: 34px; padding: 6px 12px; white-space: nowrap; }
 .experience-page.is-narrow .experience-nav-item.is-gap { margin: 0 0 0 10px; }
@@ -1105,6 +994,30 @@ function save() {
 .experience-status-tools { display: flex; flex-shrink: 0; align-items: center; gap: 4px; }
 .experience-expiry { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .experience-expiry .experience-field { width: auto; padding: 2px 8px; font-size: 13px; }
+.experience-group.experience-merge { display: grid; gap: 8px; padding: 12px 14px; }
+.experience-merge.is-conflict, .experience-merge.is-failed { border-color: color-mix(in srgb, var(--ui-warning) 55%, transparent); }
+.experience-merge.is-conflict .experience-merge-head, .experience-merge.is-failed .experience-merge-head { color: var(--ui-warning); }
+.experience-merge.is-effective .experience-merge-head > [class*="icon"] { color: var(--ui-success); }
+.experience-merge-head { display: flex; align-items: flex-start; gap: 10px; }
+.experience-merge-head > [class*="icon"] { flex-shrink: 0; width: 16px; height: 16px; margin-top: 2px; }
+.experience-merge-title { flex: 1; display: grid; gap: 2px; min-width: 0; text-align: left; }
+.experience-merge-title strong { color: var(--ui-text-highlighted); font-size: 14px; }
+.experience-merge-title small { color: var(--ui-text-muted); font-size: 12px; }
+.experience-merge-body { display: grid; gap: 4px; padding-left: 26px; }
+.experience-merge-body > small { color: var(--ui-text-dimmed); font-size: 11px; margin-top: 4px; }
+.experience-merge-line { margin: 0; font-size: 13px; line-height: 1.6; }
+.experience-merge-body > .experience-link { justify-self: start; margin-top: 4px; }
+.experience-merge-full { display: grid; gap: 8px; margin-top: 6px; }
+.experience-merge-full small { color: var(--ui-text-dimmed); font-size: 11px; }
+.experience-merge-actions { justify-content: flex-end; }
+.experience-conflict { display: grid; gap: 6px; margin: 0; padding: 0; border: 0; }
+.experience-conflict-side { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; padding: 8px 10px; border: 1px solid var(--ui-border-muted); border-radius: 8px; cursor: pointer; }
+.experience-conflict-side > small { grid-column: 2; }
+.experience-conflict-side.is-chosen { border-color: var(--channel-accent); background: color-mix(in srgb, var(--channel-accent) 8%, transparent); }
+.experience-candidate.is-chosen { background: color-mix(in srgb, var(--channel-accent) 5%, transparent); }
+.experience-candidate .is-chosen { font-weight: 600; }
+.experience-submit-bar { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border: 1px solid var(--ui-border-muted); border-radius: 12px; background: var(--ui-bg); box-shadow: 0 -4px 16px #0003; }
+.experience-submit-bar > span { color: var(--ui-text-toned); font-size: 13px; }
 .experience-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px; }
 .experience-toolbar-note { color: var(--ui-text-dimmed); font-size: 12px; }
 .experience-tab-count { margin-left: 4px; color: var(--ui-text-dimmed); font-size: 12px; }

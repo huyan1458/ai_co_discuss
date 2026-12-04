@@ -6507,6 +6507,31 @@ def dispatch_chain_record(connection, source, events):
             "tokens": tokens, "retried": retried, "host_versions": chain_host_versions(connection, execution_ids)}
 
 
+def dispatch_review_activity(connection, window):
+    """Count owner activity by its own timestamp, even on a previously reviewed chain."""
+    start, end = window
+    rooms = connection.execute("""WITH bounds AS (
+            SELECT julianday(?) AS start_day, julianday(?) AS end_day
+        ), activity AS (
+            SELECT e.room_id,json_extract(e.data,'$.operation') AS operation
+            FROM room_events e, bounds b WHERE e.kind='dispatch.user_intervention'
+                AND e.at > ROUND((b.start_day-2440587.5)*86400000)
+                AND e.at <= ROUND((b.end_day-2440587.5)*86400000)
+            UNION ALL
+            SELECT m.room_id,f.rating FROM dispatch_feedback f JOIN messages m ON m.id=f.message_id, bounds b
+            WHERE julianday(f.created_at)>b.start_day AND julianday(f.created_at)<=b.end_day
+            UNION ALL
+            SELECT m.room_id,'redirect' FROM messages m, bounds b
+            WHERE julianday(m.created_at)>b.start_day AND julianday(m.created_at)<=b.end_day
+                AND EXISTS(SELECT 1 FROM dispatch_withdrawals w WHERE w.redirect_message_id=m.id)
+        )
+        SELECT a.room_id,a.operation,COUNT(*) AS count FROM activity a
+        JOIN room_directory d ON d.room_id=a.room_id AND d.system_kind=''
+        WHERE a.operation IN ('stop','retract','rewind','redirect','good','bad')
+        GROUP BY a.room_id,a.operation""", (start, end))
+    return {"records": [dict(row) for row in rooms]}
+
+
 def list_dispatch_chains(connection, after, room_id=None, window=(None, None)):
     """Page current task chains by the globally ordered initiating message ID."""
     if not connection.in_transaction:
@@ -8400,7 +8425,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 if self.has_explicit_room_token:
                     with closing(connect_db(self.server.database)) as connection:
                         require_owner(connection, payload.get("room_id", ""), self.headers.get("X-Discussion-Token", ""))
-            if command == "settings" and isinstance(payload.get("experience"), dict) and payload["experience"].get("action") == "expiry":
+            if (command == "settings" and isinstance(payload.get("experience"), dict)
+                    and payload["experience"].get("action") not in ("list", "dispatches")):
                 if self.has_explicit_room_token or self.read_only_request() or any(self.headers.get(header) is not None for header in
                         (ACTING_MEMBER_HEADER, PROPOSAL_ACTING_MEMBER_HEADER)):
                     raise PermissionError(Text('需要管理员登录'))
@@ -9287,6 +9313,8 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                     or not (self.admin_session(connection) or analytics_view and self.bridged)):
                 raise AdminError(Text('需要登录管理员账号'), 401)
             view = params.get("view", "chains" if analytics_view else "messages")
+            if view == "review-activity" and not analytics_view:
+                return self.respond(dispatch_review_activity(connection, (params.get("from"), params.get("to"))))
             after = int(params.get("after", 0))
             if view not in ("messages", "chains") or not 0 <= after < 2**63:
                 raise ValueError(Text('派活记录的视图或游标无效'))

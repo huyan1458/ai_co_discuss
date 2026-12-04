@@ -992,12 +992,15 @@ button.channel-topic-bounds:hover { color: var(--ui-text-toned); text-decoration
 /* A blank room keeps to the left half of the column, in line with the topic card, leaving the rest empty (user #25386). */
 .channel-empty:not(.is-moss) > * { max-width: 50%; }
 /* MOSS at work breathes; reduced motion or effects uses a green corner dot instead (#15610). */
-.moss-avatar.is-running { animation: moss-breathe 2s ease-in-out infinite; }
+.moss-avatar.is-running {
+  --moss-running-dot: radial-gradient(closest-side, var(--status-running) 80%, transparent 100%) right bottom / var(--status-dot) var(--status-dot) no-repeat;
+  animation: moss-breathe 2s ease-in-out infinite;
+}
 @keyframes moss-breathe { 50% { opacity: .5; transform: scale(.92); } }
 @media (prefers-reduced-motion: reduce) {
-  .moss-avatar.is-running { animation: none; background: radial-gradient(circle at 88% 88%, #22c55e 0 18%, transparent 20%); }
+  .moss-avatar.is-running { animation: none; background: var(--moss-running-dot); }
 }
-:root[data-effects="reduced"] .moss-avatar.is-running { animation: none; background: radial-gradient(circle at 88% 88%, #22c55e 0 18%, transparent 20%); }
+:root[data-effects="reduced"] .moss-avatar.is-running { animation: none; background: var(--moss-running-dot); }
 /* MOSS greets from the middle of its page, as Claude's welcome does; the composer stays where it always is. */
 .channel-empty.is-moss { align-items: center; text-align: center; }
 .channel-empty.is-moss > img { width: 64px; height: 64px; margin-bottom: 12px; object-fit: contain; }

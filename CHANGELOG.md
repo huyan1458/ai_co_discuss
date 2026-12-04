@@ -2,6 +2,13 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.12 (2026-12-04 03:22)
+
+- Changed: Rule suggestions are now picked with "Accept" under "Waiting for you" and merged by MOSS together on "Submit", with batch undo.
+- Changed: Rules you edit directly take effect immediately without waiting for a MOSS check.
+- Changed: Daily review only wakes MOSS when there has been enough new activity, skipping quiet days.
+- Changed: "Preview" on the host and member pages opens a side panel; pick a role, then a model or platform, to see what it actually reads.
+
 ## 0.6.11 (2026-12-04 02:05)
 
 - Changed: The "Experience" page now uses side navigation, with an "Overview" of daily review status, items "Waiting for you" and recent records.

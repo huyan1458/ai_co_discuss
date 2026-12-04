@@ -133,7 +133,8 @@ function role_tools(context) {
     { action: TEXT, room_id: TEXT, message_id: NUMBER, review_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, remove: { type: 'boolean' }, after: NUMBER, view: TEXT,
       attempt: TEXT, entries_revision: TEXT, outcome: TEXT, merge_into: TEXT,
       sections: { type: 'object', properties: { requirements: { type: 'array', items: TEXT }, delegation: { type: 'array', items: TEXT }, progress: { type: 'array', items: TEXT } } },
-      conflicts: { type: 'array', items: { type: 'object', properties: { id: TEXT, scenario: TEXT } } },
+      rules: { type: 'array', items: { type: 'object', properties: { id: TEXT, text: TEXT, merge_ids: { type: 'array', items: TEXT } } } },
+      conflicts: { type: 'array', items: { type: 'object', properties: { id: TEXT, left_id: TEXT, right_id: TEXT, scenario: TEXT } } },
       kind: TEXT, workflow: TEXT, update: TEXT, extra_sources: { type: 'array', items: { type: 'object', properties: { room_id: TEXT, message_id: NUMBER } } } }, ['action']));
   if (context.experience_access) tools.push(tool('propose_experience', t('建议须引用本房间的用户消息或派活记录。房主主动总结时，先核实来源，再提交发起消息编号与建议列表。'),
     { message_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, action: TEXT, stage: TEXT, intent: TEXT, complete: { type: 'boolean' }, kind: TEXT, workflow: TEXT,

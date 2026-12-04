@@ -136,6 +136,8 @@ const REVIEW_KINDS = ['rule', 'workflow'];
 const DEFAULT_REVIEW_LENSES = ['friction', 'smooth'];
 const REVIEW_LENSES = [...DEFAULT_REVIEW_LENSES, 'costly', 'used_rules'];
 const REVIEW_ROOM_LIMIT = 6;
+const REVIEW_MIN_NEW_CHAINS = 3;
+const REVIEW_ACTIVITY_TYPES = ['stop', 'retract', 'rewind', 'redirect', 'good', 'bad'];
 const ROOM_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const REVIEW_CONTEXT_MARKER = '\n\nreview_context: ';
 
@@ -172,7 +174,9 @@ export function review_context(duty, reviews, now = new Date(), manual = false) 
   const end = +now;
   const recorded = reviews.filter(row => row.source?.kind === 'moss' && row.source?.cited === 'scheduled')
     .map(row => Date.parse(row.created_at)).filter(date => date <= end);
-  const start = recorded.length ? Math.max(end - REVIEW_LOOKBACK_MS, ...recorded) : end - DAY_MS;
+  const baseline = Date.parse(!manual ? duty?.activity_from : '');
+  const start = Math.max(end - REVIEW_LOOKBACK_MS,
+    recorded.length ? Math.max(...recorded) : Number.isFinite(baseline) && baseline <= end ? baseline : end - DAY_MS);
   const room_summaries = {};
   if (!manual) for (const row of reviews) {
     const at = Date.parse(row.created_at);
@@ -280,26 +284,45 @@ export function select_review_rooms(context, chains, dispatches) {
   });
 }
 
+async function review_dispatch_page(config, context, view, after = 0) {
+  const token = config.members?.[config.host]?.token || Object.values(config.members || {})[0]?.token;
+  const params = new URLSearchParams({ view, after: String(after), from: context.from, to: context.to });
+  const response = await site_fetch(`${config.site}/api/dispatches?${params}`, {
+    headers: { 'X-Discussion-Token': token }, redirect: 'error', signal: AbortSignal.timeout(10_000),
+  });
+  if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+  return response.json();
+}
+
 async function dispatch_pages(config, context, view) {
-  const records = [], token = config.members?.[config.host]?.token || Object.values(config.members || {})[0]?.token;
+  const records = [];
   let after = 0;
   do {
-    const params = new URLSearchParams({ view, after: String(after), from: context.from, to: context.to });
-    const response = await site_fetch(`${config.site}/api/dispatches?${params}`, {
-      headers: { 'X-Discussion-Token': token }, redirect: 'error', signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
-    const page = await response.json();
+    const page = await review_dispatch_page(config, context, view, after);
     records.push(...review_records(page.records, context));
     after = page.next_after;
   } while (after != null);
   return records;
 }
 
+function review_activity(context, chains, rows) {
+  const operations = Object.fromEntries(REVIEW_ACTIVITY_TYPES.map(key => [key, 0]));
+  for (const { room_id, operation, count } of rows) {
+    if (Object.hasOwn(operations, operation) && !context.exclude_rooms.includes(room_id)) operations[operation] += count;
+  }
+  return { new_chains: chains.filter(row => row.dispatch_messages > 0 && Date.parse(row.started_at) > Date.parse(context.from)).length,
+    interventions: Object.values(operations).reduce((sum, count) => sum + count, 0),
+    pinned_rooms: context.pinned_rooms.length, operations, min_new_chains: REVIEW_MIN_NEW_CHAINS };
+}
+
+/** Prepare the original evidence snapshot, plus activity counters for scheduled runs only. */
 export async function prepare_review_context(config, duty, reports, now, manual = false) {
   const context = review_context(duty, reports, now, manual);
-  const [chains, dispatches] = await Promise.all(['chains', 'messages'].map(view => dispatch_pages(config, context, view)));
-  return { ...context, samples: { chains: chains.length, messages: dispatches.length },
+  const [chains, dispatches, extra] = await Promise.all([
+    dispatch_pages(config, context, 'chains'), dispatch_pages(config, context, 'messages'),
+    manual ? null : review_dispatch_page(config, context, 'review-activity'),
+  ]);
+  return { ...context, ...(extra ? { activity: review_activity(context, chains, extra.records) } : {}), samples: { chains: chains.length, messages: dispatches.length },
     rooms: select_review_rooms(context, chains, dispatches), pin_tokens: duty.pin_tokens || {} };
 }
 
@@ -357,7 +380,8 @@ const day_key = (date, zone) => {
 function review_day(slot, duty) { return day_key(new Date(slot), duty.schedule.timezone); }
 
 function review_already_sent(previous, date, duty) {
-  return (previous.last_run_date || (previous.last_run && review_day(previous.last_run, duty))) === date;
+  return previous.skipped_date === date ||
+    (previous.last_run_date || (previous.last_run && review_day(previous.last_run, duty))) === date;
 }
 
 function next_review(duty, now, previous) {
@@ -408,8 +432,18 @@ async function run_review(path, state, duty, { config, now, send, log, home, pre
   if (!pending) delete row.pending_text;
   state.scheduled[duty.id] = row;
   try {
-    row.pending_text ??= pending && !previous.pending_date ? duty.text :
-      review_text(duty, await prepare(config, duty, account_reports(home), now));
+    if (!row.pending_text) {
+      const context = pending && !previous.pending_date ? null : await prepare(config,
+        previous.activity_from ? { ...duty, activity_from: previous.activity_from } : duty, account_reports(home), now);
+      const activity = context?.activity;
+      if (activity && activity.new_chains < REVIEW_MIN_NEW_CHAINS && !activity.interventions && !activity.pinned_rooms) {
+        state.scheduled[duty.id] = { last_run: previous.last_run, last_run_date: previous.last_run_date,
+          activity_from: context.from, skipped_date: date, skipped_at: scheduled_for, last_result: { ...result, status: 'skipped', reason: 'no_activity', activity } };
+        atomic_json(path, state);
+        return;
+      }
+      row.pending_text = context ? review_text(duty, context) : duty.text;
+    }
     atomic_json(path, state);
     const receipt = await send(config, { duty, text: row.pending_text, slot: scheduled_for, id: duty.id + '-' + key });
     if (receipt.message?.id) {

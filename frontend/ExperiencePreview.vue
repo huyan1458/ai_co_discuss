@@ -16,7 +16,7 @@ import { custom_host_rule_model } from "../runner/adapters/profiles.mjs";
 import { t } from "./i18n.js";
 import { prompts } from "./system-prompts-store.js";
 
-const props = defineProps({ entries: { type: Array, default: () => [] }, revision: { type: String, default: "" }, renderStrategy: Function, headTarget: String });
+const props = defineProps({ entries: { type: Array, default: () => [] }, revision: { type: String, default: "" }, renderStrategy: Function, role: { type: String, default: "" } });
 const emit = defineEmits(["go", "entry", "options"]);
 const { bridge } = inject("discussion");
 const FOLDED_LINES = 6;
@@ -25,7 +25,13 @@ const options = ref(last_options || []), target_key = ref(""), preview = ref(nul
 const key_of = target => target ? [target.role, target.platform || "", target.model || ""].join("|") : "";
 const target_of = key => options.value.find(item => key_of(item) === key);
 const option_label = item => item.role === "host" ? t("{model} 主持人", { model: item.label }) : t("{platform} 成员", { platform: item.label });
-const select_items = computed(() => options.value.map(item => ({ value: key_of(item), label: option_label(item) })));
+// Two choices instead of one long list: who (host or member), then which model or platform.
+const ROLE_ITEMS = [{ value: "host", label: t("主持人") }, { value: "member", label: t("成员") }];
+const role = computed({
+  get: () => target_of(target_key.value)?.role || props.role || "host",
+  set: value => { if (value !== role.value) target_key.value = key_of(options.value.find(item => item.role === value)) || target_key.value; },
+});
+const select_items = computed(() => options.value.filter(item => item.role === role.value).map(item => ({ value: key_of(item), label: item.label })));
 let request = 0;
 async function load(key = target_key.value) {
   const mine = ++request, target = target_of(key);
@@ -35,7 +41,10 @@ async function load(key = target_key.value) {
     if (mine !== request) return;
     options.value = last_options = result.options || [];
     emit("options", options.value);
-    const shown = key || key_of(result.target || result.default_target);
+    const wanted = !key && props.role ? (result.options || []).find(item => item.role === props.role) : null;
+    const shown = key || key_of(wanted || result.target || result.default_target);
+    // Opened for a role whose default is not what came back: read that one right away.
+    if (wanted && key_of(wanted) !== key_of(result.target)) { target_key.value = shown; load(shown); return; }
     target_key.value = shown;
     cache.set(shown, result);
     preview.value = result;
@@ -79,10 +88,11 @@ function strategy_click(event) {
 
 <template>
   <section class="experience-section">
-    <Teleport defer :to="headTarget || 'body'" :disabled="!headTarget">
+    <div class="experience-preview-pick">
+      <USelect v-model="role" :items="ROLE_ITEMS" size="sm" class="experience-preview-role" :aria-label="t('身份')" />
       <USelect v-model="target_key" :items="select_items" size="sm" class="experience-preview-target" :aria-label="t('预览对象')"
         :content="{ align: 'end', sideOffset: 4, collisionPadding: 16 }" :ui="{ content: 'experience-select-menu', itemLabel: 'experience-select-label' }" />
-    </Teleport>
+    </div>
     <div v-if="preview && !segments.length" class="experience-group experience-empty-card is-first">
       <p>{{ t("还没有给{target}写过提示。", { target: target ? option_label(target) : "" }) }}</p>
       <UButton icon="i-lucide-plus" size="sm" variant="soft" :label="t('写一条')" @click="write_one" />

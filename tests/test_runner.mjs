@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { applicable_text, change_experience, change_managed_experience, experiences } from '../runner/host_experience.mjs';
+import { applicable_text, change_experience, admission_view, change_managed_experience, experience_entries_revision, experience_suggestions, experiences } from '../runner/host_experience.mjs';
 import { room_text, room_payload } from '../runner/room_text.mjs';
 import { EXPERIENCE_REVIEW_DUTY, occurrence, proactive_settings, read_review_context, review_context, review_preferences, review_records, select_review_rooms, scheduled_review_status, steward_proactive_tick } from '../runner/steward_proactive.mjs';
 
@@ -8626,9 +8626,10 @@ test('host experience migrates a multiline preference once and preserves the leg
     const stored = JSON.parse(readFileSync(path, 'utf8'));
     assert.equal(stored.system_prompts.host, undefined);
     assert.deepEqual(stored.host_experience.entries.map(item => item.text), ['first\nsecond']);
-    const queued = save_launch_settings(home, { system_prompts: { host: 'new' } });
-    assert.equal(queued.system_prompts.host, 'first\nsecond');
-    assert.equal(queued.host_experience.admissions[0].status, 'checking');
+    const changed = save_launch_settings(home, { system_prompts: { host: 'new' } });
+    assert.equal(changed.system_prompts.host, 'new');
+    assert.equal(changed.host_experience.entries[0].id, 'host');
+    assert.deepEqual(changed.host_experience.admissions ?? [], []);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -8747,98 +8748,126 @@ const admission_sections = (...ids) => ({ requirements: ids, delegation: [], pro
 const run_admission = (state, job, fields) => change_managed_experience(state,
   { action: 'admission-result', ...admission_token(job), ...fields }, null, true);
 
-test('experience admission applies unchanged handwriting and invalidates stale confirmations', () => {
+const merge_candidates = (state, ids, moss = true) => change_managed_experience(state,
+  { action: 'merge', ids, entries_revision: experience_entries_revision(state) }, null, false, moss);
+const add_candidate = (state, input) => {
+  change_managed_experience(state, { action: 'suggest', ...input });
+  return state.suggestions.at(-1);
+};
+
+test('experience batch holds candidates, merges the full ledger once and restores it on undo', () => {
   const state = experiences({});
-  const a = change_managed_experience(state, { action: 'add', text: 'Review' });
-  const b = change_managed_experience(state, { action: 'add', text: 'Publish' });
-  assert.equal(applicable_text(state), '');
-  const result = { outcome: 'revise', text: 'Publish after review', sections: admission_sections(b.entry_id) };
-  assert.throws(() => change_managed_experience(state, { action: 'admission-result', ...admission_token(b), ...result }));
-  run_admission(state, b, result);
-  assert.equal(b.proposal.after, 'Publish after review');
-  run_admission(state, a, { outcome: 'pass', sections: admission_sections(a.entry_id) });
-  assert.equal(a.status, 'effective');
-  assert.match(applicable_text(state), /^### /);
-  const obsolete = admission_token(b);
-  change_managed_experience(state, { action: 'confirm', ...obsolete });
-  assert.equal(b.status, 'checking');
-  assert.notEqual(b.attempt, obsolete.attempt);
-  assert.throws(() => change_managed_experience(state, { action: 'admission-result', ...obsolete, ...result }, null, true));
-  run_admission(state, b, { ...result, sections: admission_sections(a.entry_id, b.entry_id) });
-  change_managed_experience(state, { action: 'confirm', ...admission_token(b) });
-  assert.equal(state.organized.version, 2);
-  assert.equal(state.entries.length, 2);
+  const old = change_managed_experience(state, { action: 'add', text: 'Review changes' });
+  const disabled = change_managed_experience(state, { action: 'add', text: 'Disabled note' });
+  change_managed_experience(state, { action: 'disable', id: disabled.id });
+  const source = { kind: 'host', room_id: 'r', message_id: 1 };
+  change_managed_experience(state, { action: 'propose', text: 'Review migrations' }, source);
+  const [host_draft] = state.suggestions;
+  const owner_draft = add_candidate(state, { text: 'Publish after review' });
+  assert.deepEqual(experience_suggestions(state).map(row => row.selected), [false, true]);
+  assert.throws(() => change_managed_experience(state, { action: 'merge', ids: [owner_draft.id] }), { http_status: 400 });
+
+  const job = merge_candidates(state, [host_draft.id, owner_draft.id]);
+  const remaining = add_candidate(state, { text: 'Other' });
+  change_managed_experience(state, { action: 'select', id: remaining.id, selected: false });
+  assert.equal(job.status, 'checking');
+  assert.throws(() => merge_candidates(state, [remaining.id]), { http_status: 409 });
+  const result = { outcome: 'pass', rules: [
+    { id: old.id, merge_ids: [host_draft.id], text: 'Review changes including migrations' },
+    { id: owner_draft.id, text: owner_draft.text },
+  ], sections: admission_sections(old.id, owner_draft.id) };
+  assert.throws(() => run_admission(state, job, { ...result, rules: result.rules.slice(1) }));
+  assert.deepEqual(state.entries.map(row => row.text), ['Review changes', 'Disabled note']);
+  run_admission(state, job, result);
+  assert.equal(job.status, 'effective');
+  assert.equal(admission_view(state).admissions.at(-1).can_undo, true);
+  assert.match(job.before, /Review changes/);
+  assert.match(job.after, /including migrations/);
+  assert.equal(state.entries.find(row => row.id === old.id).sources.at(-1).message_id, 1);
+  assert.equal(state.entries.find(row => row.id === disabled.id).enabled, false);
+  assert.deepEqual(state.suggestions.map(row => row.id), [remaining.id]);
+  change_managed_experience(state, { action: 'undo-merge', id: job.id });
+  assert.deepEqual(state.entries.map(row => row.text), ['Review changes', 'Disabled note']);
+  assert.deepEqual(state.suggestions.map(row => [row.id, row.selected]), [[remaining.id, false], [host_draft.id, true], [owner_draft.id, true]]);
+  assert.equal(state.history.at(-1).status, 'merge_undone');
 });
 
-test('experience admission retains evidence through conflict resolution, source withdrawal and distillation', () => {
+test('experience batch conflict and stale results do not modify the ledger', () => {
   const state = experiences({});
-  const source = { kind: 'moss', room_id: 'r', message_id: 1 };
-  const extra = { kind: 'moss', room_id: 'r', message_id: 2 };
-  const add = change_managed_experience(state, { action: 'propose', text: 'Review migrations', extra_sources: [extra] }, source);
-  run_admission(state, add, { outcome: 'pass', sections: admission_sections(add.entry_id) });
-  assert.equal(add.status, 'awaiting_confirmation');
-  change_managed_experience(state, { action: 'confirm', ...admission_token(add) });
-  const conflict = change_managed_experience(state, { action: 'add', text: 'No review for small changes' });
-  run_admission(state, conflict, { outcome: 'conflict', conflicts: [{ id: add.entry_id, scenario: 'Small migrations' }] });
-  assert.deepEqual(conflict.conflicts[0].text, 'Review migrations');
-  change_managed_experience(state, { action: 'resolve', ...admission_token(conflict), choice: 'separate', text: 'No review for small non-migrations' });
-  run_admission(state, conflict, { outcome: 'pass', sections: admission_sections(add.entry_id, conflict.entry_id) });
-  change_managed_experience(state, { action: 'confirm', ...admission_token(conflict) });
-  const revoke = change_managed_experience(state, { action: 'revoke-source', id: add.entry_id, room_id: 'r', message_id: 1 });
-  run_admission(state, revoke, { outcome: 'revise', text: 'Review data migrations', sections: admission_sections(add.entry_id, conflict.entry_id) });
-  change_managed_experience(state, { action: 'confirm', ...admission_token(revoke) });
-  assert.deepEqual(state.entries[0].sources, [extra]);
-  const distill = change_managed_experience(state, { action: 'distill', id: add.entry_id });
-  run_admission(state, distill, { outcome: 'revise', text: 'Independently review data migrations', sections: admission_sections(add.entry_id, conflict.entry_id) });
-  change_managed_experience(state, { action: 'confirm', ...admission_token(distill) });
-  assert.equal(state.entries[0].distilled, true);
-  assert.deepEqual(state.entries[0].sources, []);
-  assert.deepEqual(state.entry_history.at(-1).sources, [extra]);
+  const old = change_managed_experience(state, { action: 'add', text: 'Always review' });
+  const draft = add_candidate(state, { text: 'Never review' });
+  const first = merge_candidates(state, [draft.id]);
+  run_admission(state, first, { outcome: 'conflict', conflicts: [{ left_id: old.id, right_id: draft.id, scenario: 'All changes' }] });
+  assert.deepEqual(first.conflicts, [{ left_id: old.id, right_id: draft.id, left_text: 'Always review', right_text: 'Never review',
+    left_candidate_id: null, right_candidate_id: draft.id, left_source: null, right_source: { kind: 'user' }, scenario: 'All changes' }]);
+  assert.equal(state.suggestions[0].selected, false);
+  assert.throws(() => merge_candidates(state, [draft.id]), { http_status: 409 });
+  const second = change_managed_experience(state, { action: 'retry-merge', id: first.id, entries_revision: experience_entries_revision(state),
+    choices: [{ left_id: old.id, right_id: draft.id, keep_id: draft.id }] });
+  assert.deepEqual(second.staged_entries.map(row => row.text), ['Never review']);
+  assert.equal(state.entries[0].text, 'Always review');
+  change_managed_experience(state, { action: 'edit', id: old.id, text: 'Review only data migrations' });
+  run_admission(state, second, { outcome: 'pass' });
+  assert.equal(second.failure, 'stale');
+  assert.equal(state.entries[0].text, 'Review only data migrations');
+  const offline = merge_candidates(state, [draft.id], false);
+  assert.equal(offline.status, 'effective');
+  assert.equal(offline.after, null);
+  assert.equal(state.entries[1].text, draft.text);
+  change_managed_experience(state, { action: 'disable', id: old.id });
+  assert.equal(admission_view(state).admissions.at(-1).can_undo, false);
+  assert.throws(() => change_managed_experience(state, { action: 'undo-merge', id: offline.id }), { http_status: 409 });
 });
 
-test('experience admission fallback is owner-only and uses the verified source of room intentions', () => {
+test('experience batch choices apply only after recheck, and timeout returns candidates to selection', () => {
   const state = experiences({});
-  change_managed_experience(state, { action: 'propose', stage: 'intent', text: 'Short summary' },
-    { kind: 'host', room_id: 'r', message_id: 1, full_text: 'Verified original' });
-  const intent = state.suggestions[0];
-  const ai = change_managed_experience(state, { action: 'go', id: intent.id });
-  assert.equal(ai.text, 'Verified original');
-  run_admission(state, ai, { outcome: 'failed' });
-  assert.throws(() => change_managed_experience(state, { action: 'direct-enable', id: ai.id }, null, false, false));
-  const owned = change_managed_experience(state, { action: 'add', text: 'Handwritten' });
-  assert.throws(() => change_managed_experience(state, { action: 'direct-enable', id: owned.id }));
-  change_managed_experience(state, { action: 'admission-delivery', ...admission_token(owned), failure: 'not_configured' }, null, true);
-  assert.throws(() => change_managed_experience(state, { action: 'direct-enable', id: owned.id }, null, false, true));
-  change_managed_experience(state, { action: 'direct-enable', id: owned.id }, null, false, false);
-  assert.deepEqual([owned.status, state.entries[0].unreviewed], ['unreviewed', true]);
-  assert.match(applicable_text(state), /Handwritten/);
+  const old = change_managed_experience(state, { action: 'add', text: 'Always review' });
+  const draft = add_candidate(state, { text: 'Never review' });
+  const first = merge_candidates(state, [draft.id]);
+  run_admission(state, first, { outcome: 'conflict', conflicts: [{ left_id: old.id, right_id: draft.id, scenario: 'All changes' }] });
+  const retry = () => change_managed_experience(state, { action: 'retry-merge', id: first.id,
+    entries_revision: experience_entries_revision(state), choices: [{ left_id: old.id, right_id: draft.id, keep_id: old.id }] });
+  const job = retry();
+  assert.equal(state.entries[0].text, 'Always review');
+  run_admission(state, job, { outcome: 'pass', rules: [{ id: old.id, text: old.text }], sections: admission_sections(old.id) });
+  assert.equal(state.suggestions.length, 0);
+  assert.equal(state.history.find(row => row.id === draft.id).status, 'dismissed');
+  const next = add_candidate(state, { text: 'Another candidate' });
+  const timed = merge_candidates(state, [next.id]);
+  timed.deadline = '2000-01-01T00:00:00.000Z';
+  change_managed_experience(state, { action: 'list' });
+  assert.deepEqual([timed.status, timed.failure, next.merge_id, next.selected], ['failed', 'timeout', undefined, false]);
+  assert.throws(() => run_admission(state, timed, { outcome: 'pass' }));
+  change_managed_experience(state, { action: 'release-merge', id: timed.id });
+  assert.equal(timed.status, 'dismissed');
 });
 
-test('experience admission rejects incomplete drafts and limits replacement to the confirmed conflict', () => {
+test('experience candidates preserve the proposed comparison and expire into history after seven days', () => {
   const state = experiences({});
-  change_experience(state, { action: 'add', text: 'Old rule' });
-  change_experience(state, { action: 'add', text: 'Other rule' });
-  const [old, other] = state.entries;
-  const conflicted = () => {
-    const job = change_managed_experience(state, { action: 'add', text: 'New rule' });
-    run_admission(state, job, { outcome: 'conflict', conflicts: [{ id: old.id, scenario: 'Small changes' }] });
-    return job;
-  };
-  const discarded = conflicted();
-  change_managed_experience(state, { action: 'resolve', ...admission_token(discarded), choice: 'discard' });
-  assert.equal(discarded.status, 'dismissed');
-  const revised = conflicted();
-  change_managed_experience(state, { action: 'resolve', ...admission_token(revised), choice: 'replace' });
-  assert.throws(() => run_admission(state, revised, { outcome: 'pass', sections: admission_sections(revised.entry_id) }));
-  run_admission(state, revised, { outcome: 'pass', sections: admission_sections(revised.entry_id, other.id) });
-  assert.deepEqual(revised.proposal.removed, [{ id: old.id, text: old.text }]);
-  assert.throws(() => change_managed_experience(state, { action: 'confirm', id: revised.id }), { http_status: 400 });
-  assert.throws(() => change_managed_experience(state, { action: 'confirm', ...admission_token(revised), attempt: 'old' }), { http_status: 409 });
-  change_managed_experience(state, { action: 'confirm', ...admission_token(revised) });
-  assert.deepEqual(state.entries.map(row => row.id), [other.id, revised.entry_id]);
+  const old = change_managed_experience(state, { action: 'add', text: 'Old note' });
+  const draft = add_candidate(state, { id: old.id, text: 'New note' });
+  const [view] = experience_suggestions(state);
+  assert.deepEqual([view.before, view.after, view.operation, view.selected], ['Old note', 'New note', 'edit', true]);
+  draft.created_at = new Date(Date.now() - 7 * 86400_000 - 1000).toISOString();
+  change_managed_experience(state, { action: 'list' });
+  assert.equal(state.suggestions.length, 0);
+  assert.deepEqual([state.history.at(-1).status, state.history.at(-1).before, state.history.at(-1).after],
+    ['expired', 'Old note', 'New note']);
+  change_managed_experience(state, { action: 'restore-candidate', id: draft.id });
+  assert.deepEqual(state.suggestions.map(row => [row.id, row.text, row.selected]), [[draft.id, 'New note', false]]);
+  assert.ok(Date.parse(state.suggestions[0].created_at) > Date.parse(draft.created_at));
 });
 
-test('room summary products have distinct outcomes and expiry is recorded once', () => {
+test('experience upgrades keep pending legacy checks as candidates without modifying live rules', () => {
+  const state = experiences({});
+  state.admissions = [{ id: 'old-job', operation: 'add', text: 'Preserved draft', status: 'checking', created_at: new Date().toISOString() }];
+  change_managed_experience(state, { action: 'list' });
+  assert.equal(state.admissions.length, 0);
+  assert.equal(state.entries.length, 0);
+  assert.deepEqual(state.suggestions.map(row => [row.id, row.text, row.selected]), [['old-job', 'Preserved draft', true]]);
+});
+
+test('room summary candidates preserve workflow draft flow, room strategy scope and rule expiry', () => {
   const state = experiences({});
   const source = { kind: 'host', room_id: 'r', message_id: 1, cited: 'user', summary_message_id: 2 };
   const cutoff = new Date(Date.now() + 3600_000).toISOString();
@@ -8850,34 +8879,24 @@ test('room summary products have distinct outcomes and expiry is recorded once',
     ] };
   change_managed_experience(state, summary, source);
   change_managed_experience(state, summary, source);
-  const [rule, workflow, room] = state.admissions;
-  assert.equal(state.admissions.length, 3);
+  assert.deepEqual(state.admissions ?? [], []);
+  const [rule, workflow, room] = state.suggestions;
   assert.equal(rule.evidence_count, 1);
-  run_admission(state, rule, { outcome: 'pass', sections: admission_sections(rule.entry_id) });
-  assert.equal(state.entries.length, 0);
-  change_managed_experience(state, { action: 'confirm', ...admission_token(rule) });
+  assert.throws(() => merge_candidates(state, [workflow.id, room.id]));
+  merge_candidates(state, [rule.id], false);
   assert.equal(state.entries[0].expires_at, cutoff);
-  for (const job of [workflow, room]) {
-    assert.throws(() => change_managed_experience(state, { action: 'confirm', ...admission_token(job) }));
-    change_managed_experience(state, { action: 'admission-refresh', ...admission_token(job) }, null, true);
-    run_admission(state, job, { outcome: 'pass', sections: admission_sections(rule.entry_id) });
-    change_managed_experience(state, { action: 'confirm', ...admission_token(job) });
-  }
-  assert.equal(room.application_pending, true);
-  assert.equal(workflow.status, 'effective');
+  const confirmation = change_managed_experience(state, { action: 'accept', id: room.id });
+  assert.equal(confirmation.application_pending, true);
   change_managed_experience(state, { action: 'strategy-applied', id: room.id }, null, true);
-  assert.equal(room.status, 'effective');
+  assert.equal(confirmation.status, 'effective');
   state.entries[0].expires_at = '2000-01-01T00:00:00.000Z';
   assert.equal(applicable_text(state), '');
   change_managed_experience(state, { action: 'list' });
   change_managed_experience(state, { action: 'list' });
   assert.equal(state.entries[0].enabled, false);
   assert.equal(state.history.filter(row => row.status === 'expired').length, 1);
-  const removal = change_managed_experience(state, { action: 'propose', kind: 'rule', id: rule.entry_id,
-    text: 'Retire temporary rule', remove: true }, source);
-  run_admission(state, removal, { outcome: 'pass', sections: admission_sections() });
-  assert.equal(state.entries.length, 1);
-  change_managed_experience(state, { action: 'confirm', ...admission_token(removal) });
+  change_managed_experience(state, { action: 'propose', id: rule.id, text: 'Retire temporary rule', remove: true }, source);
+  merge_candidates(state, [state.suggestions.at(-1).id], false);
   assert.equal(state.entries.length, 0);
 });
 
@@ -8902,7 +8921,8 @@ function daily_review_fixture(t) {
   const tick = (clock, options = {}) => steward_proactive_tick(home, config, proactive_settings({ duties: [duty, ...(options.duties || [])] }),
     { now: new Date(clock), send: async (_, batch) => { sent.push(batch); return { message: { id: sent.length } }; },
       skip: async (_, slot) => skipped.push(slot), log: () => {},
-      prepare: async (_, entry, reports, now) => ({ ...review_context(entry, reports, now), rooms: [] }), ...options });
+      prepare: async (_, entry, reports, now) => ({ ...review_context(entry, reports, now), rooms: [],
+        activity: { new_chains: 3, interventions: 0, pinned_rooms: 0 } }), ...options });
   return { home, duty, tick, sent, skipped };
 }
 
@@ -8917,6 +8937,46 @@ test('MOSS daily review catches up only the newest missed slot and leaves ordina
   await tick('2026-12-03T13:00:00Z');
   await tick('2026-12-03T22:00:00Z');
   assert.deepEqual(sent.map(row => row.id), ['host-experience-review-2026-12-03', 'host-experience-review-2026-12-04']);
+});
+
+test('MOSS daily review skips low activity once per date without discarding the accumulated window', async t => {
+  const { home, duty, tick, sent, skipped } = daily_review_fixture(t);
+  const from = '2026-12-02T00:00:00.000Z';
+  const counts = { new_chains: 2, interventions: 0, pinned_rooms: 0 };
+  const checks = [];
+  const prepare = async (_, entry, reports, now) => {
+    const context = review_context(entry, reports, now);
+    checks.push(context.from);
+    return { ...context, activity: { ...counts } };
+  };
+  await tick('2026-12-03T00:00:00Z', { prepare });
+  await tick('2026-12-03T01:00:00Z', { prepare });
+  const { last_result, next_run } = scheduled_review_status(home, duty, [], new Date('2026-12-03T01:00:00Z'));
+  assert.deepEqual([last_result.status, last_result.reason, last_result.activity], ['skipped', 'no_activity', counts]);
+  assert.equal(next_run, '2026-12-03T20:00:00.000Z');
+  assert.deepEqual(checks, [from]);
+  assert.deepEqual(skipped, []);
+  assert.equal(sent.length, 0);
+  counts.new_chains = 3;
+  await tick('2026-12-04T00:00:00Z', { prepare });
+  assert.deepEqual(checks, [from, from]);
+  assert.equal(sent[0].id, 'host-experience-review-2026-12-04');
+});
+
+test('MOSS daily review wakes for an intervention or a pinned room even without new chains', async t => {
+  const { home, tick, sent } = daily_review_fixture(t);
+  const report = { source: { kind: 'moss', cited: 'scheduled', room_id: 'moss-test', message_id: 1 }, created_at: '2026-12-02T23:00:00Z' };
+  writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ host_experience: { reviews: [report] } }));
+  const activity = { new_chains: 0, interventions: 1, pinned_rooms: 0 };
+  const prepare = async (_, entry, reports, now) => {
+    const context = review_context(entry, reports, now);
+    assert.equal(context.from, new Date(report.created_at).toISOString());
+    return { ...context, activity: { ...activity } };
+  };
+  await tick('2026-12-03T00:00:00Z', { prepare });
+  Object.assign(activity, { interventions: 0, pinned_rooms: 1 });
+  await tick('2026-12-04T00:00:00Z', { prepare });
+  assert.equal(sent.length, 2);
 });
 
 test('MOSS daily review uses a calendar date across schedule edits and enable cycles', async t => {

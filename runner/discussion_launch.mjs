@@ -42,7 +42,7 @@ import { stt_part } from './stt.mjs';
 import { image_check, image_settings, MODEL_ID, native_image_platforms, room_image, save_image_settings, validate_image_limits } from './image_service.mjs';
 import { open_project } from './adapters/api_files.mjs';
 import { redact_media_text, run_image_tool } from './adapters/api_images.mjs';
-import { active_suggestions, admission_view, change_managed_experience, experiences, has_expired_entries, legacy_text, normalize_experience_expiry, queue_legacy_experience } from './host_experience.mjs';
+import { active_suggestions, admission_view, change_managed_experience, experience_suggestions, experiences, has_expired_entries, legacy_text, needs_experience_maintenance, normalize_experience_expiry, set_legacy_experience } from './host_experience.mjs';
 import { access_levels, BUILTIN_EXPERT_PRESETS, BUILTIN_HOST_STRATEGIES, CODEX_IMAGE_PRESET, MAX_EXPERT_PROMPT, PROJECT_ACCESS } from './expert_prompts.mjs';
 import { acquire_lock, api, check_extra_directories, DiscussionStore, overlapping_directories, room_media_fields, service_drafts, validate_config } from './discussion_runner.mjs';
 import { room_video, save_video_settings, validate_video_limits, video_check, video_settings } from './video_service.mjs';
@@ -229,6 +229,13 @@ const help_text = () => `用法：codiscuss launch settings [--file FILE]
         [--at HH:MM] [--timezone IANA] [--rule on|off] [--workflow on|off]
         [--lenses friction,smooth,costly,used_rules] [--exclude-rooms ROOM1,ROOM2] [--pin-rooms ROOM1,ROOM2]
         ${t('所有经验均为全局。添加或编辑时，JSON 文件填 text。')}
+      codiscuss launch experience suggest --file JSON [--id EXISTING_ID]
+      codiscuss launch experience select --file JSON
+      codiscuss launch experience merge --file JSON
+      codiscuss launch experience retry-merge --id BATCH_ID --file JSON
+      codiscuss launch experience undo-merge|release-merge --id BATCH_ID
+      codiscuss launch experience restore-candidate --id CANDIDATE_ID
+        ${t('先用 experience list 读取账本版本；merge 的 JSON 填 ids 与 entries_revision。')}
       codiscuss launch experience expiry --id ID (--at ISO | --clear)
         ${t('只修改期限，不重新启用已停用的经验。')}
       codiscuss launch experience confirm|resolve|direct-enable|retry|revoke-source|distill --id ID [--file JSON]
@@ -1537,11 +1544,11 @@ function experience_view(home, state) {
     } finally { db.close(); }
   }
   const review = experience_review_status(home);
-  return { revision: state.revision || 0, ...admission_view(state, review.configured), entries: state.entries.map(item => ({ ...item, scope: 'global', ...usage.find(row => row.experience_id === item.id) })), suggestions: active_suggestions(state).map(item => ({ ...item, scope: 'global' })), reviews: state.reviews || [], history: state.history || [], seen_reviews: state.seen_reviews || [], review };
+  return { revision: state.revision || 0, ...admission_view(state, review.configured), entries: state.entries.map(item => ({ ...item, scope: 'global', ...usage.find(row => row.experience_id === item.id) })), suggestions: experience_suggestions(state).map(item => ({ ...item, scope: 'global' })), reviews: state.reviews || [], history: state.history || [], seen_reviews: state.seen_reviews || [], review };
 }
 
 function has_expired_experience(state) {
-  return has_expired_entries(state) || active_suggestions(state).length !== state.suggestions.length;
+  return has_expired_entries(state) || needs_experience_maintenance(state) || active_suggestions(state).length !== state.suggestions.length;
 }
 
 const EXPERIENCE_DISPATCH_DEFAULT = 30;
@@ -1951,7 +1958,10 @@ async function moss_admission(home, current, access, input) {
       write_admission(home, { ...input, action: 'admission-refresh' });
       return { superseded: true };
     }
-    return { job: fresh, entries: state.entries, organized: view.organized, entries_revision: view.entries_revision };
+    const batch = state.admissions.find(row => row.id === fresh.id);
+    const merge = batch.operation === 'merge' ? { staged_entries: batch.staged_entries,
+      candidates: experience_suggestions(state).filter(row => batch.candidate_ids.includes(row.id)) } : {};
+    return { job: fresh, entries: state.entries, organized: view.organized, entries_revision: view.entries_revision, ...merge };
   }
   const updated = write_admission(home, input);
   return { job: admission_view(updated).admissions.find(row => row.id === job.id) };
@@ -1961,7 +1971,7 @@ async function moss_admission(home, current, access, input) {
 export async function deliver_experience_admission(home, deliver = steward_command) {
   const settings = launch_settings(home);
   let state = experiences(settings);
-  if (has_expired_entries(state)) state = save_launch_settings(home, { experience: { action: 'list' } }).host_experience;
+  if (has_expired_experience(state)) state = save_launch_settings(home, { experience: { action: 'list' } }).host_experience;
   const view = admission_view(state);
   if (view.admissions.some(row => row.status === 'checking' && row.submitted_at)) return;
   const job = view.admissions.find(row => row.status === 'checking' && !row.submitted_at);
@@ -2122,7 +2132,7 @@ export function save_launch_settings(home, input, steward_patch = null, update_s
     if (Object.hasOwn(prompts || {}, 'host') || input.experience) {
       settings.host_experience = experiences(previous);
       const expired = has_expired_experience(settings.host_experience);
-      if (Object.hasOwn(prompts || {}, 'host')) queue_legacy_experience(settings.host_experience, prompts.host);
+      if (Object.hasOwn(prompts || {}, 'host')) set_legacy_experience(settings.host_experience, prompts.host);
       if (input[review_policy]) {
         verify_review_suggestion(previous, input[review_policy].input, input[review_policy].snapshot);
         verify_review_evidence(previous, input[review_policy]);
