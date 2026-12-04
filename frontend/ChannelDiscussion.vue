@@ -2049,6 +2049,8 @@ const workflow_options = computed(() => {
 const PLATFORM_SKILL_COMMANDS = [
   { id: "workflow-creator", label: t('新建 / 修改工作流'), search: "workflow creator 新建 创建 修改 工作流",
     description: t('请主持人按 workflow-creator 技能写工作流'), prompt: "$workflow-creator " },
+  { id: "experience-summary", label: t('总结经验'), search: "experience summary 总结 经验 复盘",
+    description: t('请主持人把这个房间的做法总结成经验或工作流，后面可写方向'), prompt: "$experience-summary " },
 ];
 const can_call_skill = computed(() => free.value && !room.value?.archived && free_members.value.some((member) => member.role === "host"));
 /**
@@ -2658,19 +2660,24 @@ async function locate_member(name) {
 }
 /** Where reading was (and which tab, when not here) before a `#123` reference showed its message in place; the return pill goes back. */
 const peek_origin = ref(null);
+let peek_serial = 0;
+onBeforeUnmount(() => { peek_serial += 1; });
+watch(() => [room.value?.id, view.value.tab], () => { peek_serial += 1; }, { flush: "sync" });
 watch(() => room.value?.id, () => { peek_origin.value = null; });
 /** Show one message in place in the full transcript, keeping the first origin while the reader follows further references.
  * `way_back: false` shows it without the 返回原位置 pill (the room switch already has its own way back). */
-async function peek_message(id, back_to_tab = null, { way_back = true } = {}) {
+async function peek_message(id, from_tab = null, { way_back = true } = {}) {
+  const mine = ++peek_serial;
+  const back_to_tab = from_tab && from_tab !== "discussion" ? () => act("tab", from_tab) : null;
   // Message numbers are shared by all rooms: a `#123` quoted from another room is not here; ask which room holds it.
   if (!view.value.messages.some((message) => message.id === id)) {
     const room_id = room.value?.id;
     try { await bridge.request(`/api/rooms/${room_id}/messages/${id}`); }
     catch (error) {
-      if (room.value?.id !== room_id) return;
+      if (mine !== peek_serial) return;
       let place = null;
       try { place = await bridge.request(`/api/search?message=${id}`); } catch { /* Not in any room this reader may open: say why below. */ }
-      if (room.value?.id !== room_id) return;
+      if (mine !== peek_serial) return;
       if (place?.room_id && place.room_id !== room_id) {
         const origin = peek_origin.value;
         const filter = { query: view.value.query || "", options: view.value.query_options || null, mention: Boolean(view.value.mention_only), host: Boolean(view.value.host_only),
@@ -2681,10 +2688,13 @@ async function peek_message(id, back_to_tab = null, { way_back = true } = {}) {
         return;
       }
       bridge.notify("warning", t('无法定位 #{value1}：{value2}',{ value1: id, value2: error.message }));
-      if (!peek_origin.value) back_to_tab?.();
       return;
     }
-    if (room.value?.id !== room_id) return;
+    if (mine !== peek_serial) return;
+  }
+  if (back_to_tab) {
+    await act("tab", "discussion");
+    await nextTick();
   }
   if (!peek_origin.value && way_back) peek_origin.value = { tail: follow_tail.value, anchor: active_message.value, back_to_tab };
   if (view.value.query || view.value.source_filter) {
@@ -2764,6 +2774,29 @@ function unrelated_sent_summary(message, state, args) {
   if (state === 'queued' || (message.relay_sent_queued_id && !state)) return t('主持人 {host} 向房间「{title}」发送了消息（排队中）', args);
   if (state === 'delivered') return args.id ? t('主持人 {host} 向房间「{title}」发送了消息 #{id}（已送达）', args) : t('主持人 {host} 向房间「{title}」发送了消息（已送达）', args);
   return args.id ? t('主持人 {host} 向房间「{title}」发送了消息 #{id}', args) : t('主持人 {host} 向房间「{title}」发送了消息', args);
+}
+/** The sending host's identity for the sent card's avatar and name colour; the row records the host by display name. */
+function sent_identity(message) {
+  const identity = bridge.identities[message.relay_sent_host]
+    || Object.values(bridge.identities).find(item => item.label === message.relay_sent_host);
+  return identity?.style === "user" ? undefined : identity;
+}
+const sent_expanded = (id) => expanded_answers.value.has(id);
+/** Where the message went, as the badge beside the host's name; it opens that room. */
+function sent_target_label(message) {
+  const title = message.relay_sent_title ?? t('已删除的房间');
+  return message.relay_sent_relation === 'child' ? t('发往子房间「{title}」', { title })
+    : message.relay_sent_relation === 'parent' ? t('发往父房间「{title}」', { title }) : t('发往房间「{title}」', { title });
+}
+/** Delivery state on the right of the sent card, with the number the message got in the other room. */
+function sent_state_label(message) {
+  const id = message.relay_sent_message_id;
+  const state = message.relay_sent_state;
+  if (state === 'replied') return t('已回复');
+  if (state === 'cancelled') return t('已取消');
+  if (state === 'queued' || (message.relay_sent_queued_id && !state)) return t('排队中');
+  if (state === 'delivered' || message.relay_sent_interrupted || id) return id ? t('已送达 #{id}', { id }) : t('已送达');
+  return '';
 }
 async function open_sent_room(message, target = message.relay_sent_message_id) {
   await act('room', message.relay_sent_room);
@@ -5514,16 +5547,26 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
           <p v-if="message.relay_report_summary" class="channel-delegation-summary">{{ message.relay_report_summary }}</p>
           <details class="channel-delegation-request"><summary>{{ t('委派内容') }}</summary><div class="markdown-body" v-html="message.rendered_text"></div></details>
         </section>
-        <template v-else-if="message.source === 'room_relay_sent'">
-        <ScheduleCard class="channel-relay-sent" icon="i-lucide-send" plain toggle-line :label="t('跨房发送')" :toggle-label="t('展开或收起发出的消息正文')">
-          <template #text><bdi dir="auto" :title="sent_summary(message)">{{ sent_summary(message) }}</bdi></template>
-          <template #actions><span v-if="report_label(message)" class="channel-relay-report" :data-state="message.relay_report_state">{{ report_label(message) }}</span><small v-if="!message.relay_sent_title">{{ t('该房间已删除') }}</small><UButton v-else-if="!view.share" size="xs" variant="link" :label="t('打开房间')" @click.stop="open_sent_room(message)" /></template>
-          <div class="markdown-body" v-html="message.rendered_text"></div>
-        </ScheduleCard>
-        <!-- What the child room sent back, under the card that asked for it; the program delivers it, not the child's host. -->
-        <p v-if="message.relay_report_summary" class="channel-relay-report-summary"><span>{{ t('结论：{summary}', { summary: message.relay_report_summary }) }}</span>
-          <UButton v-if="message.relay_sent_title && message.relay_report_message_id && !view.share" size="xs" variant="link" :label="t('查看结果')" @click.stop="open_sent_room(message, message.relay_report_message_id)" /></p>
-        </template>
+        <!-- The host's message to another room reads as that host's message card, mirroring the incoming relay card in a
+             neutral tone (user #25522): the host left nothing else here, so a bare event line hid what was said. -->
+        <UChatMessage v-else-if="message.source === 'room_relay_sent'" :id="String(message.id)" :data-message-id="message.id" :data-author="sent_identity(message)?.style" role="assistant" :parts="[]" side="left" variant="naked" color="neutral" class="channel-message channel-relay-sent-message" :ui="{ header: 'channel-message-header', container: 'channel-message-container', body: 'channel-message-body' }">
+          <template #body><template v-for="preview in [answer_preview(message)]" :key="message.id">
+            <div class="channel-message-byline">
+              <UAvatar :src="sent_identity(message)?.icon" :icon="sent_identity(message)?.icon ? undefined : 'i-lucide-send'" :text="sent_identity(message)?.initials || '?'" :alt="message.relay_sent_host" size="md" class="channel-avatar" :class="sent_identity(message)?.style" />
+              <div class="channel-message-meta">
+                <div class="channel-message-author"><strong>{{ message.relay_sent_host }}</strong><UBadge :disabled="!message.relay_sent_title || view.share" as="button" type="button" size="xs" color="neutral" variant="soft" class="channel-source channel-relay-source" :title="message.relay_sent_title ? sent_summary(message) : t('该房间已删除')" @click="message.relay_sent_title && !view.share && open_sent_room(message)">{{ sent_target_label(message) }}</UBadge></div>
+              </div>
+              <div class="channel-message-provenance channel-message-facts"><span v-if="report_label(message)" class="channel-relay-report" :data-state="message.relay_report_state">{{ report_label(message) }}</span><span v-else-if="sent_state_label(message)" class="channel-relay-report">{{ sent_state_label(message) }}</span><time :title="format_datetime(message.created_at)">{{ short_clock_time(message.created_at) }}</time></div>
+            </div>
+            <div class="channel-answer" :class="sent_expanded(message.id) ? 'answer-expanded' : 'answer-folded'">
+              <div :id="`channel-answer-${message.id}`" class="channel-message-text markdown-body" v-html="preview.html"></div>
+              <UButton v-if="preview.truncated" :label="sent_expanded(message.id) ? t('收起') : t('展开全文')" :trailing-icon="sent_expanded(message.id) ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" variant="link" color="neutral" size="xs" class="channel-answer-toggle" :aria-label="`${sent_expanded(message.id) ? t('收起回答') : t('展开完整回答')} #${message.id}`" :aria-expanded="sent_expanded(message.id)" :aria-controls="`channel-answer-${message.id}`" @click="toggle_answer(message, $event)" />
+            </div>
+            <!-- What the child room sent back, under the message that asked for it; the program delivers it, not the child's host. -->
+            <p v-if="message.relay_report_summary" class="channel-relay-sent-report"><span>{{ t('结论：{summary}', { summary: message.relay_report_summary }) }}</span>
+              <UButton v-if="message.relay_sent_title && message.relay_report_message_id && !view.share" size="xs" variant="link" :label="t('查看结果')" @click.stop="open_sent_room(message, message.relay_report_message_id)" /></p>
+          </template></template>
+        </UChatMessage>
         <!-- Unlinking removes the link, so its cards (and the 已解除 card itself) have no room to open. -->
         <ScheduleCard v-else-if="message.source === 'room_link'" class="channel-room-link" icon="i-lucide-link" plain :expandable="false" :label="t('关联房间')">
           <template #text>{{ message.text }}</template>
@@ -6010,7 +6053,10 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
       <span v-if="reader.state.message_id && reader.state.loading" class="channel-listen-pill" role="status"><UIcon name="i-lucide-loader-circle" class="animate-spin" />{{ t('加载中') }}</span>
       <button v-else-if="reader.state.message_id" type="button" class="channel-listen-pill" :class="{ 'is-on': reader.state.following }" :aria-pressed="reader.state.following" :title="reader.state.following ? t('手动滚动即取消跟随') : t('页面跟随朗读位置滚动')" @click="reader.state.following ? (reader.state.following = false) : reader.follow()"><UIcon name="i-lucide-locate-fixed" />{{ reader.state.following ? t('跟随中') : t('跟随') }}</button>
       <button v-if="reader.state.reading" type="button" class="channel-listen-pill" :aria-label="t('停止朗读')" @click="reader.stop()"><UIcon name="i-lucide-square" />{{ t('停止') }}</button>
-      <button v-if="peek_origin" type="button" class="channel-listen-pill" @click="return_from_peek"><UIcon name="i-lucide-undo-2" />{{ t('返回原位置') }}</button>
+      <span v-if="peek_origin" class="channel-listen-pill channel-room-return">
+        <button type="button" @click="return_from_peek"><UIcon name="i-lucide-undo-2" />{{ t('返回原位置') }}</button>
+        <button type="button" :title="t('关闭返回位置提示')" :aria-label="t('关闭返回位置提示')" @click="peek_origin = null"><UIcon name="i-lucide-x" /></button>
+      </span>
       <span v-if="props.roomReturn" class="channel-listen-pill channel-room-return">
         <button type="button" @click="emit('return-room')"><UIcon name="i-lucide-undo-2" />{{ props.roomReturn.title ? t('返回「{title}」', { title: props.roomReturn.title }) : t('返回原房间') }}</button>
         <button type="button" :title="t('关闭返回房间提示')" :aria-label="t('关闭返回房间提示')" @click="emit('dismiss-room-return')"><UIcon name="i-lucide-x" /></button>
@@ -6187,10 +6233,15 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
 <style scoped>
 .channel-intervention-note { color: var(--ui-text-muted); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .channel-conversation .channel-latest-dock { z-index: 4; flex-wrap: wrap; justify-content: center; margin-inline: 48px; }
-/* Back to latest sits under the cards' action column (the ⋯ and read-aloud keys), at the reading column's edge rather
-   than the window's (2026-11-28: at the far right it looked stray); it stays put whatever the pills beside it show. */
+/* Back to latest stays near the reading column rather than the window's edge (2026-11-28: at the far right it looked
+   stray); it stays put whatever the pills beside it show. */
 .channel-latest-anchor { grid-area: 2 / 2 / 3 / 3; align-self: end; justify-self: center; z-index: 4; display: flex; justify-content: flex-end; width: 100%; max-width: var(--channel-reading-width); padding: 0 max(16px, calc(var(--message-inset-end, 16px) - var(--message-action-gap, 0px) - var(--message-action-width, 0px) / 2 - 16px)) 12px 16px; pointer-events: none; }
 .channel-latest-anchor > * { pointer-events: auto; }
+/* Desktop: the key sat right under the action column and covered the last card's hover keys (2026-12-04), so it moves
+   out past the column's right edge when the window has room; a narrow window keeps it at the column's edge. */
+@media (min-width: 701px) {
+  .channel-latest-anchor { max-width: calc(var(--channel-reading-width) + 64px); padding-right: 8px; }
+}
 .composer-card-anchor {
   position: relative;
   z-index: 1;
@@ -6237,6 +6288,7 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
 .channel-filter-count { display: grid; flex: none; inline-size: 13ch; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .channel-filter-count > span { grid-area: 1 / 1; text-align: end; overflow: hidden; text-overflow: ellipsis; }
 .channel-filter-summary > button { flex: none; white-space: nowrap; }
+.channel-filter-count:lang(en) { inline-size: max-content; }
 /* Keep any child's trailing margin inside the measured box, independent of card style. */
 .channel-message-group.transcript-row { display: flow-root; }
 .channel-message-group.transcript-row-windowed :deep([data-message-id]) { content-visibility: visible; }

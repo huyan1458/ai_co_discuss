@@ -145,21 +145,34 @@ function create_library({ view, bridge }) {
   const scope_label = computed(() => active_scope.value === "project"
     ? (active_project_name.value ? t("项目 · {name}", { name: active_project_name.value }) : t("项目"))
     : t("全局"));
-  // Where an unsaved draft will be saved: the open room's writable projects or 全局 (header bar, or the canvas on a phone).
-  const target_scope_items = computed(() => [[
-    ...writable_roots.value.map((root) => ({
-      label: t("项目 · {name}", { name: root.name }),
+  /** The writable saved projects as a submenu, each with its folder when this page knows it (#25645). */
+  function project_choices(on_pick, checked_id = "") {
+    const paths = new Map((view.value.launch.projects || []).map((project) => [project.name, project.path]));
+    return writable_roots.value.map((root) => ({
+      label: root.name,
+      description: paths.get(root.name) ? bridge.display_path(paths.get(root.name)) : undefined,
       icon: "i-lucide-folder",
-      trailingIcon: active_scope.value === "project" && active_project_id.value === root.id ? "i-lucide-check" : undefined,
-      onSelect: () => set_draft_target("project", root.id),
-    })),
-    {
-      label: t("全局"),
-      icon: "i-lucide-globe",
-      trailingIcon: active_scope.value === "global" ? "i-lucide-check" : undefined,
-      onSelect: () => set_draft_target("global"),
-    },
-  ]]);
+      trailingIcon: checked_id === root.id ? "i-lucide-check" : undefined,
+      onSelect: () => on_pick(root),
+    }));
+  }
+  // 全局, or a project picked from the saved projects; without any, the project entry stays in place, greyed.
+  function scope_choices({ global_label, project_label, on_global, on_project, checked = null }) {
+    const has_roots = writable_roots.value.length > 0;
+    return [
+      { label: global_label, icon: "i-lucide-globe", description: t("本账号所有房间可用"),
+        trailingIcon: checked?.scope === "global" ? "i-lucide-check" : undefined, onSelect: on_global },
+      { label: project_label, icon: "i-lucide-folder-plus", disabled: !has_roots,
+        description: has_roots ? t("从常用项目中选择") : t("先添加常用项目"),
+        ...(has_roots ? { children: [project_choices(on_project, checked?.scope === "project" ? checked.project_id : "")] } : {}) },
+    ];
+  }
+  // Where an unsaved draft will be saved: 全局 or one of the writable projects (header bar, or the canvas on a phone).
+  const target_scope_items = computed(() => [scope_choices({
+    global_label: t("全局"), project_label: t("项目"),
+    on_global: () => set_draft_target("global"), on_project: (root) => set_draft_target("project", root.id),
+    checked: { scope: active_scope.value, project_id: active_project_id.value },
+  })]);
 
   // Which canvas of the workflow is shown: "" for its main flow, else a sub-workflow's ID; all of them save together.
   const scope = ref("");
@@ -325,9 +338,8 @@ function create_library({ view, bridge }) {
     read_version++;
     loading.value = "";
     failure.value = "";
-    if (target) set_draft_target(target.scope, target.project_id);
-    else if (writable_roots.value.length) set_draft_target("project", writable_roots.value[0].id);
-    else set_draft_target("global", "");
+    // A draft without a chosen place saves 全局 by default (#25645).
+    set_draft_target(target?.scope || "global", target?.project_id || "");
     show({ agents: [], ...JSON.parse(JSON.stringify(value)), id: value.id || `workflow-${Date.now().toString(36)}` }, null);
     page_open.value = true;
     if (value.commands?.length) skill_request.value++;
@@ -485,7 +497,7 @@ function create_library({ view, bridge }) {
   // If an unsaved draft targets a project root that is no longer in the current room, fall back cleanly.
   watch(writable_roots, (roots) => {
     if (!saved_id.value && draft_scope.value === "project" && !roots.some((root) => root.id === draft_project_id.value)) {
-      set_draft_target(roots.length ? "project" : "global", roots[0]?.id || "");
+      set_draft_target("global", "");
     }
   });
   watch(available, (value) => { if (value) refresh_list({ force: true }); }, { immediate: true });
@@ -519,32 +531,17 @@ function create_library({ view, bridge }) {
     guard(() => inputs[kind]?.click());
   }
 
-  const add_items = computed(() => {
-    const roots = writable_roots.value;
-    if (!roots.length) {
-      return [[
-        { label: t("新建"), icon: "i-lucide-plus", onSelect: () => create_blank({ scope: "global" }) },
-        { label: t("导入 zip"), icon: "i-lucide-file-archive", onSelect: () => trigger_import("zip", { scope: "global" }) },
-        { label: t("导入文件夹"), icon: "i-lucide-folder-input", onSelect: () => trigger_import("folder", { scope: "global" }) },
-      ]];
-    }
-    const create_group = roots.length === 1
-      ? [
-        { label: t("新建到当前项目（{name}）", { name: roots[0].name }), icon: "i-lucide-folder-plus", onSelect: () => create_blank({ scope: "project", project_id: roots[0].id }) },
-        { label: t("新建全局工作流"), icon: "i-lucide-globe", onSelect: () => create_blank({ scope: "global" }) },
-      ]
-      : [
-        ...roots.map((root) => ({ label: t("新建到项目「{name}」", { name: root.name }), icon: "i-lucide-folder-plus", onSelect: () => create_blank({ scope: "project", project_id: root.id }) })),
-        { label: t("新建全局工作流"), icon: "i-lucide-globe", onSelect: () => create_blank({ scope: "global" }) },
-      ];
-    return [
-      create_group,
-      [
-        { label: t("导入 zip"), icon: "i-lucide-file-archive", onSelect: () => trigger_import("zip", { scope: "project", project_id: roots[0].id }) },
-        { label: t("导入文件夹"), icon: "i-lucide-folder-input", onSelect: () => trigger_import("folder", { scope: "project", project_id: roots[0].id }) },
-      ],
-    ];
-  });
+  // 新建 offers only 全局 (first, the default) and a project picked from the saved projects (#25645); imports start 全局.
+  const add_items = computed(() => [
+    scope_choices({
+      global_label: t("新建全局工作流"), project_label: t("新建项目工作流"),
+      on_global: () => create_blank({ scope: "global" }), on_project: (root) => create_blank({ scope: "project", project_id: root.id }),
+    }),
+    [
+      { label: t("导入 zip"), icon: "i-lucide-file-archive", onSelect: () => trigger_import("zip", { scope: "global" }) },
+      { label: t("导入文件夹"), icon: "i-lucide-folder-input", onSelect: () => trigger_import("folder", { scope: "global" }) },
+    ],
+  ]);
 
   /** Read the opened files, let the local service check them, and put the result on the canvas; nothing is saved yet. */
   async function import_files(read) {

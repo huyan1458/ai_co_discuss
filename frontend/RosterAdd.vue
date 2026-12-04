@@ -141,6 +141,7 @@ defineExpose({ focus_first });
 .roster-add-remove:hover { color: var(--ui-error, #e5484d); }
 .roster-add-remove > span { width: 12px; height: 12px; }
 .roster-add-manage { flex-shrink: 0; width: 40px; height: 30px; padding: 0 8px; color: var(--ui-text-muted); font-size: 12px; }
+.roster-add-manage:lang(en) { width: calc(8ch + 16px); white-space: nowrap; }
 .roster-add-manage:hover, .roster-add-manage[aria-pressed="true"] { color: var(--ui-text-highlighted); }
 /* Touch screens: chips, delete buttons and 管理 get finger-sized targets. */
 @media (pointer: coarse) {

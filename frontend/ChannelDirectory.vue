@@ -20,6 +20,7 @@ const child_listed_counts = module_ref(new Map());
 <script setup>
 import { format_datetime, format_clock_time, display_timezone } from "./timezone.js";
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { PINYIN_QUERY, pinyin_match } from "../runner/pinyin.mjs";
 import ImportDialog from "./ImportDialog.vue";
 import { reference_name } from "./attachment-tokens.js";
 import ConfirmDialog from "./ConfirmDialog.vue";
@@ -74,6 +75,33 @@ function confirm_convert_room() {
   if (room) act("manage_channel", { id: room.id, action: "convert" });
 }
 const rooms = computed(() => project_rooms.value.filter((room) => !room.archived));
+const search_open = ref(false);
+const search_text = ref("");
+const search_input = ref(null);
+const search_query = computed(() => search_text.value.trim().toLowerCase());
+const search_matches = (room) => room.title.toLowerCase().includes(search_query.value)
+  || (PINYIN_QUERY.test(search_query.value) && pinyin_match(room.title, search_query.value));
+
+/** Show or hide the filter field under the heading; hiding it clears the filter. */
+function toggle_search(open = !search_open.value) {
+  search_open.value = open;
+  if (!open) search_text.value = "";
+  else nextTick(() => search_input.value?.inputRef?.focus());
+}
+
+/** Enter opens the first room left in the filtered list, Esc closes the filter. */
+function search_keydown(event) {
+  if (event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    toggle_search(false);
+  } else if (event.key === "Enter") {
+    const first = folders.value.flatMap(folder => directory_rows(folder)).find(entry => entry.room && search_matches(entry.room));
+    if (!first) return;
+    event.preventDefault();
+    emit("select", first.room.id);
+  }
+}
 const is_waiting = (room) => room.waiting_user_since > 0 && !wait_ended(room);
 const waiting_count = computed(() => rooms.value.filter(is_waiting).length);
 const archived_count = computed(() => project_rooms.value.filter((room) => room.archived).length);
@@ -193,6 +221,20 @@ function toggle_parent(id) {
 }
 const folders = computed(() => (view.value.folder_groups || []).map((folder) => ({ ...folder,
   rooms: rooms.value.filter((room) => (room.folder_id || "") === folder.id) })));
+// While filtering, a room stays listed when it or any of its descendants matches, so matches keep their place in the tree.
+const search_kept = computed(() => {
+  const kept = new Set();
+  if (!search_query.value) return kept;
+  const visit = (room) => {
+    const kid_kept = (children.value.get(room.id) || []).map(visit).some(Boolean);
+    if (kid_kept || search_matches(room)) kept.add(room.id);
+    return kept.has(room.id);
+  };
+  rooms.value.filter(room => !mounted.value.has(room.id)).forEach(visit);
+  return kept;
+});
+const shown_folders = computed(() => (search_query.value
+  ? folders.value.filter(folder => folder.rooms.some(room => search_kept.value.has(room.id))) : folders.value));
 const manual_order = computed(() => view.value.directory_sort !== "recent");
 const source = computed(() => view.value.room_source || {});
 // A website that keeps no rooms of its own lists the paired computer's, and says why while it cannot.
@@ -430,16 +472,17 @@ function directory_rows(folder) {
   const rows = [];
   function append(group, depth) {
     group.forEach((room, index) => {
-      const kids = child_rooms(room.id);
-      const expanded = open_parents.value.has(room.id);
+      const kids = search_query.value ? child_rooms(room.id).filter(kid => search_kept.value.has(kid.id)) : child_rooms(room.id);
+      const expanded = search_query.value ? kids.length > 0 : open_parents.value.has(room.id);
       const label = kids.length && (expanded ? t("收起子房间") : t("展开 {count} 个子房间", { count: kids.length }));
       const folded = kids.length && !expanded;
       rows.push({ key: room.id, room, index, count: group.length, depth, expanded, label,
         highlight: folded && !middle_page.value && branches.value.get(room.id).selected,
         rollup: folded ? folded_rollup(branches.value.get(room.id)) : null });
       if (expanded) {
-        const shown = visible_children(room.id, kids);
+        const shown = search_query.value ? kids : visible_children(room.id, kids);
         append(shown, depth + 1);
+        if (search_query.value) return;
         const more = toggle_label_for(kids, shown, listed_count(room.id, child_listed_counts));
         if (more) {
           rows.push({ key: `more:${room.id}`, toggle: true, parent_id: room.id, depth: depth + 1,
@@ -448,7 +491,7 @@ function directory_rows(folder) {
       }
     });
   }
-  append(visible_rooms(folder), 0);
+  append(search_query.value ? top_rooms(folder).filter(room => search_kept.value.has(room.id)) : visible_rooms(folder), 0);
   return rows;
 }
 /** Count rooms waiting for the user in one room and its descendants. */
@@ -500,6 +543,7 @@ function toggle_label_for(all_rooms, visible_list, count) {
   return count > ROOM_BATCH_COUNT ? t("收起") : "";
 }
 function list_toggle_label(folder) {
+  if (search_query.value) return "";
   return toggle_label_for(top_rooms(folder), visible_rooms(folder), listed_count(folder.id));
 }
 /** Reveal the next batch of hidden rooms, or fold back to the first batch once none are hidden. */
@@ -527,7 +571,7 @@ function folder_head(folder, index) {
     creating: view.value.directory_pending.includes("create-room"), lamp: collapsed ? hidden_lamp(top_rooms(folder)) : null,
     waiting: collapsed ? folder.rooms.filter(is_waiting).length : 0 };
   head.key = [folder.id, folder.order_id, folder.display_name || folder.name, folder.pending, collapsed, head.active,
-    head.creating, head.lamp?.kind, head.lamp?.label, head.lamp?.running, head.waiting,
+    head.creating, folder.rooms.length, head.lamp?.kind, head.lamp?.label, head.lamp?.running, head.waiting,
     ...items.flatMap(group => group.flatMap(item => [item.label, item.disabled]))];
   return head;
 }
@@ -547,8 +591,8 @@ ${view.value.room?.folder_id || ""}`, (key) => {
 watch(() => view.value.creating_room?.folder_id, (folder) => {
   if (folder && !expanded.value.has(folder)) expanded.value = new Set([...expanded.value, folder]);
 });
-/** Whether one folder's rooms are shown; the unfiled group is always shown. */
-function folder_open(id) { return !id || expanded.value.has(id); }
+/** Whether one folder's rooms are shown; the unfiled group is always shown, and every folder left by a filter. */
+function folder_open(id) { return !id || Boolean(search_query.value) || expanded.value.has(id); }
 const current_folder = (folder) => folders.value.find(item => item.order_id === folder.order_id) || folder;
 
 /** Keep folder editing and keyboard-equivalent movement on the folder's own menu. */
@@ -759,7 +803,7 @@ function unread_descendants(room) {
     @pointerdown.capture="pointer_focus = true; directory_focused = false"
     @keydown.capture="pointer_focus = false; directory_focused = true"
     @focusin="directory_focused = !pointer_focus && $event.target.matches(':focus-visible')" @focusout="directory_focus_out">
-    <div class="channel-directory-heading">
+    <div class="channel-directory-heading" :class="{ 'is-searching': search_open }">
       <button type="button" class="channel-section-toggle" :aria-expanded="rooms_open" @click="rooms_open = !rooms_open">
         <UIcon :name="rooms_open ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" />{{ directory_title }}
         <small v-if="!rooms_open && waiting_count" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: waiting_count })">
@@ -768,11 +812,19 @@ function unread_descendants(room) {
         </small>
       </button>
       <div class="channel-directory-actions">
+        <UButton icon="i-lucide-search" color="neutral" :variant="search_open ? 'soft' : 'ghost'" size="xs" :aria-label="t('搜索房间')" :title="t('搜索房间')" :aria-expanded="search_open" @click="toggle_search()" />
         <UTooltip v-if="!touch_layout" :text="t('新建文件夹')"><UButton icon="i-lucide-folder-plus" color="neutral" variant="ghost" size="xs" :aria-label="t('新建文件夹')" :disabled="view.directory_pending.includes('create-folder')" @click="emit('create-folder')" /></UTooltip>
         <UTooltip :text="t('新建房间')"><UButton icon="i-lucide-plus" color="neutral" variant="ghost" size="xs" :aria-label="t('新建房间')" :disabled="view.directory_pending.includes('create-room')" @click="emit('create', null)" /></UTooltip>
         <UDropdownMenu :items="directory_actions" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu channel-directory-menu' }"><UButton icon="i-lucide-ellipsis" :aria-label="t('房间目录选项')" :title="t('排列、导入与导出')" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
         <input ref="import_input" type="file" accept=".zip,.json" multiple hidden :aria-label="t('选择房间备份')" @change="choose_imports">
       </div>
+    </div>
+    <div v-if="search_open && rooms_open" class="channel-room-search" role="search">
+      <UInput ref="search_input" v-model="search_text" variant="none" size="sm" autocomplete="off" class="channel-search-input channel-room-search-input"
+        :aria-label="t('输入房间名或拼音')" :placeholder="t('输入房间名或拼音')" @keydown="search_keydown">
+        <template #leading><UIcon name="i-lucide-search" class="size-4 text-dimmed" aria-hidden="true" /></template>
+        <template #trailing><UButton icon="i-lucide-x" color="neutral" variant="ghost" size="xs" :aria-label="t('关闭')" :title="t('关闭（Esc）')" @click="toggle_search(false)" /></template>
+      </UInput>
     </div>
     <nav v-show="rooms_open" :aria-label="t('协作房间列表')" class="channel-room-list" :class="{ 'is-recent': !manual_order }" data-room-directory>
       <div v-for="item in unconfirmed_launches" :key="`launch-${item.id}`" class="channel-room-row channel-room-unconfirmed">
@@ -781,12 +833,12 @@ function unread_descendants(room) {
           <button type="button" class="channel-room-select" :title="item.error || t('结果未确认，点击重试或删除记录')"><span>{{ item.title }}</span><small class="channel-room-time">{{ t("未确认") }}</small></button>
         </UDropdownMenu>
       </div>
-      <section v-for="(folder, folder_index) in folders" :key="folder.order_id" class="channel-folder-section" :data-room-folder="folder.id" :data-drag-folder="folder.order_id">
+      <section v-for="(folder, folder_index) in shown_folders" :key="folder.order_id" class="channel-folder-section" :data-room-folder="folder.id" :data-drag-folder="folder.order_id">
        <template v-for="head in [folder_head(folder, folder_index)]" :key="folder.order_id">
        <MemoBlock v-if="folder.id" :deps="head.key">
        <UContextMenu :items="head.items" :ui="{ content: 'channel-menu channel-topic-menu' }">
        <div class="channel-folder-row" :class="{ active: head.collapsed && head.active }">
-       <button class="channel-folder-heading" data-drop-folder data-drag-handle type="button" :disabled="folder.pending" :aria-label="folder.display_name || folder.name" :aria-expanded="!head.collapsed" :title="t('拖动文件夹排序；上下方向键移动')" @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_folder', { id: folder.order_id, direction: -1 })" @keydown.down.prevent="act('move_folder', { id: folder.order_id, direction: 1 })" @click="toggle_folder(folder.id)"><UIcon :name="head.collapsed ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'" /><UIcon name="i-lucide-folder" /><span class="channel-folder-name">{{ folder.display_name || folder.name }}</span><small v-if="head.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: head.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: head.waiting }) }}</span><span aria-hidden="true">{{ head.waiting }}</span></small><small v-if="head.lamp && !folder.pending" class="channel-directory-count channel-room-attention" :data-attention="head.lamp.kind" :data-running="head.lamp.running || undefined" :title="head.lamp.label"><span class="sr-only">{{ head.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else-if="folder.pending" class="channel-directory-count" aria-hidden="true">{{ t('保存中') }}</small></button>
+       <button class="channel-folder-heading" data-drop-folder data-drag-handle type="button" :disabled="folder.pending" :aria-label="folder.display_name || folder.name" :aria-expanded="!head.collapsed" :title="t('拖动文件夹排序；上下方向键移动')" @pointerdown="bridge.start_drag($event)" @keydown.up.prevent="act('move_folder', { id: folder.order_id, direction: -1 })" @keydown.down.prevent="act('move_folder', { id: folder.order_id, direction: 1 })" @click="toggle_folder(folder.id)"><UIcon :name="head.collapsed ? 'i-lucide-chevron-right' : 'i-lucide-chevron-down'" /><UIcon name="i-lucide-folder" /><span class="channel-folder-name">{{ folder.display_name || folder.name }}</span><small class="channel-room-count channel-folder-room-count" :title="t('{count} 个房间', { count: folder.rooms.length })">{{ folder.rooms.length }}</small><small v-if="head.waiting" class="channel-waiting-count" :title="t('{count} 个房间在等你', { count: head.waiting })"><span class="sr-only">{{ t("{count} 个房间在等你", { count: head.waiting }) }}</span><span aria-hidden="true">{{ head.waiting }}</span></small><small v-if="head.lamp && !folder.pending" class="channel-directory-count channel-room-attention" :data-attention="head.lamp.kind" :data-running="head.lamp.running || undefined" :title="head.lamp.label"><span class="sr-only">{{ head.lamp.label }}</span><span class="channel-room-dot" aria-hidden="true" /></small><small v-else-if="folder.pending" class="channel-directory-count" aria-hidden="true">{{ t('保存中') }}</small></button>
         <div class="channel-folder-actions">
           <UTooltip :text="t('在{name}中新建房间', { name: folder.display_name || folder.name })"><UButton icon="i-lucide-plus" :aria-label="t('在{name}中新建房间', { name: folder.display_name || folder.name })" :disabled="folder.pending || head.creating" size="xs" color="neutral" variant="ghost" @click="emit('create', current_folder(folder))" /></UTooltip>
           <UDropdownMenu :items="head.items" :content="{ align: 'start', side: 'bottom', sideOffset: 6 }" :ui="{ content: 'channel-menu channel-topic-menu' }"><UButton icon="i-lucide-ellipsis" :aria-label="t('管理文件夹 {name}', { name: folder.display_name || folder.name })" :title="t('文件夹选项')" size="xs" color="neutral" variant="ghost" /></UDropdownMenu>
@@ -828,6 +880,7 @@ function unread_descendants(room) {
       </div>
        </div>
       </section>
+      <p v-if="search_query && !shown_folders.length" role="status" class="channel-directory-empty">{{ t("没有匹配的房间") }}</p>
       <div v-if="!rooms.length && view.rooms_loading" :aria-label="t('正在读取房间…')" aria-busy="true">
         <div class="channel-room-row pointer-events-none" aria-hidden="true">
           <span></span>

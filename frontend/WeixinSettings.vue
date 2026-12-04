@@ -225,6 +225,10 @@ async function act(action, message) {
 .weixin-header span { min-width: 0; margin-left: auto; overflow: hidden; color: var(--ui-text-dimmed); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .weixin-header span.is-ready { color: var(--ui-success); }
 .weixin-header > :last-child { align-self: center; color: var(--ui-text-dimmed); }
+.weixin-header:lang(en) { display: grid; grid-template-columns: max-content minmax(0, 1fr) auto; align-content: center; row-gap: 2px; }
+.weixin-header:lang(en) > small { white-space: normal; }
+.weixin-header:lang(en) > span:not(:last-child) { grid-area: 2 / 1 / 3 / 3; margin-left: 0; }
+.weixin-header:lang(en) > :last-child { grid-area: 1 / 3 / 3 / 4; }
 @media (max-width: 480px) { .weixin-header small { display: none; } }
 .weixin-settings { display: grid; gap: 10px; padding-top: 10px; }
 .weixin-settings .fine-print { margin: 0; }

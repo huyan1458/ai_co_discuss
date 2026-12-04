@@ -7,14 +7,13 @@
  * caller turns the group on and shows its card at once. Emits `notify-settings` when a chat channel has to be bound first.
  */
 import { computed, inject, ref, watch } from "vue";
-import { load_moss_local, moss_local, use_moss_scope, window_changes } from "./moss.js";
+import { GROUP_NOTE_LIMIT, load_moss_local, moss_local, use_moss_scope, window_changes } from "./moss.js";
 import { t } from "./i18n.js";
 
 const open = defineModel("open", { type: Boolean, default: false });
 const emit = defineEmits(["confirm", "notify-settings"]);
 const { view, bridge } = inject("discussion");
 const SKELETON_ROWS = 3;
-const ABOUT_LIMIT = 500;
 
 const step = ref(1);
 // The groups come from the list shared with the window list (#17306): shown at once from what was last read, refreshed
@@ -116,11 +115,11 @@ function set_draft(patch) {
           <p v-if="chosen.owner_in_group === false" class="moss-join-note is-warn">{{ t("你自己的 QQ 号不在这个群里：拿不准的事没法在群里问你，会改发私信给你。") }}</p>
           <!-- Only what turning it on needs (user #17368): one optional line about the group; every other setting keeps its
                default and is changed later on the group window's 房间 page. -->
-          <UFormField :label="t('群说明（可不填）')" :description="t('这个群是什么群、里面是谁、MOSS 在这里的角色、可以答应什么。')">
-            <UTextarea :model-value="draft.about || ''" :maxlength="ABOUT_LIMIT" :rows="2" autoresize :maxrows="5" class="w-full" @update:model-value="set_draft({ about: $event })" />
+          <UFormField :label="t('本群备注（可不填）')" :description="t('这个群是什么群、里面是谁、MOSS 在这里的角色、可以答应什么。')">
+            <UTextarea :model-value="draft.note || ''" :maxlength="GROUP_NOTE_LIMIT" :rows="2" autoresize :maxrows="5" class="w-full" @update:model-value="set_draft({ note: $event })" />
           </UFormField>
           <UCheckbox v-model="introduce" :label="t('进群后说一句自我介绍')" :description="t('不勾时它安静地开始听，有人对它说话才回应。')" />
-          <p class="moss-join-note">{{ t("其余都用默认设置：说话方式、别人让它做事时怎么办、每天次数、可读目录、软件和技能。开启后在这个群的“房间”页里随时可改。") }}</p>
+          <p class="moss-join-note">{{ t("其余设置先用默认值，开启后可在这个群的“房间”页调整。") }}</p>
         </template>
         <div v-if="step === 2" class="moss-join-actions">
           <UButton icon="i-lucide-check" :label="t('开启')" @click="confirm" />
@@ -137,6 +136,8 @@ function set_draft(patch) {
 .moss-join-howto > p { margin: 0; }
 .moss-join-howto > p + p { color: var(--ui-text-muted); font-size: 12px; }
 .moss-join-search { display: flex; gap: 8px; }
+.moss-join-search:lang(en) > .grow { min-width: 0; }
+.moss-join-search:lang(en) > button { flex-shrink: 0; }
 /* As tall as its groups, up to a scrolling limit: no empty box for a short list (#16043). Nothing sits below it in step 1
    (the dialog closes from its header), so a list that grows when it loads moves nothing. */
 .moss-join-groups { display: grid; align-content: start; gap: 2px; max-height: min(320px, 46dvh); margin: 0; padding: 0; overflow-y: auto; list-style: none; }

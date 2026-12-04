@@ -455,6 +455,8 @@ async function refresh_after(invited_any) {
 .pb-invite-launches li.pb-invite-qr { justify-content: center; padding: 10px; }
 .pb-invite-qr :deep(svg) { display: block; width: 160px; height: 160px; padding: 6px; border-radius: 8px; background: #fff; }
 .pb-invite-launches li > .pb-launch-button { margin-left: auto; min-width: 112px; justify-content: center; }
+.pb-invite-launches:lang(en) li { flex-wrap: wrap; }
+.pb-invite-launches:lang(en) .pb-launch-button { max-inline-size: 100%; white-space: normal; }
 .pb-invite-launches .channel-avatar { flex-shrink: 0; width: 22px; height: 22px; font-size: 9px; }
 .pb-invite-mode { display: flex; align-items: center; gap: 12px; color: var(--ui-text-muted); font-size: 12px; }
 .pb-invite-options { display: flex; gap: 3px; padding: 3px; border-radius: 6px; background: var(--ui-bg-muted); }
@@ -466,4 +468,5 @@ async function refresh_after(invited_any) {
 /* Grows with the cards (no standing blank); the dialog is top-anchored in channel.css so adding a card never moves the pickers above. */
 .pb-invite-content { max-height: min(50dvh, 32rem); overflow: auto; scrollbar-gutter: stable; }
 .pb-invite-footer { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; }
+.pb-invite-footer:lang(en) { flex-wrap: wrap; }
 </style>

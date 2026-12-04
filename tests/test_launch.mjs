@@ -34,6 +34,7 @@ import { software_models, software_skills } from '../runner/adapters/index.mjs';
 import { device_command, pairing_passkey_challenge, pairing_proof, start_pairing } from '../runner/device_auth.mjs';
 import { software_device, software_passkey } from './passkey_authenticator.mjs';
 import { remote_execution_details } from '../runner/discussion_launch.mjs';
+import { change_managed_experience } from '../runner/host_experience.mjs';
 import { record_wakeup_text } from '../runner/wakeup_text.mjs';
 
 /** Pair a software browser with this computer the way a phone does after scanning the code. */
@@ -3914,6 +3915,61 @@ test('experience CLI checks source messages and refuses member management', asyn
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).host_experience.suggestions, []);
 });
 
+test('room summary CLI binds the owner trigger and verified evidence to the active host', async t => {
+  const { home, config, directory, access_file } = await host_management_fixture(t);
+  const say = text => api(config, '/messages', { author: '用户', text, submission_id: randomUUID() });
+  const evidence = (await say('Review migrations')).message.id;
+  const trigger = (await say('$experience-summary migrations')).message.id;
+  const host = (await api(config, '')).free.members.find(row => row.role === 'host');
+  const execution = await api(config, '/executions', { member_id: host.id, client_id: randomUUID() });
+  const access = JSON.parse(readFileSync(access_file, 'utf8'));
+  writeFileSync(access_file, JSON.stringify({ ...access, execution_id: execution.id }));
+  const file = join(directory, 'room-summary.json');
+  const propose = (id, suggestions) => {
+    writeFileSync(file, JSON.stringify({ summary_message_id: id, suggestions }));
+    return spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'experience-propose', '--file', file],
+      { env: { ...process.env, DISCUSS_SERVICE_HOME: home, DISCUSS_ACCESS_FILE: access_file }, encoding: 'utf8', windowsHide: true });
+  };
+  const rule = { message_id: evidence, text: 'Review migrations', expires_at: new Date(Date.now() + 3600_000).toISOString() };
+  assert.notEqual(propose(evidence, [rule]).status, 0);
+  assert.notEqual(propose(trigger, [rule, { kind: 'room_strategy', room_id: 'other', message_id: evidence, text: 'Review' }]).status, 0);
+  assert.equal(launch_settings(home).host_experience?.suggestions.length ?? 0, 0);
+  const strategy = { kind: 'room_strategy', room_id: config.room, message_id: evidence, text: 'Review here' };
+  const result = propose(trigger, [rule, strategy]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(propose(trigger, [rule, strategy]).status, 0);
+  const state = launch_settings(home).host_experience;
+  assert.deepEqual(state.suggestions.map(row => [row.summary_message_id, row.evidence_count]), [[trigger, 1], [trigger, 1]]);
+  assert.equal(state.suggestions[0].expires_at, rule.expires_at);
+  assert.equal(state.admissions[0].status, 'checking');
+
+  // Supply a checked result in the isolated account fixture, without invoking an AI.
+  const job = state.admissions.find(row => row.operation === 'room_strategy');
+  const confirmation = { id: job.id, attempt: job.attempt, entries_revision: job.entries_revision };
+  change_managed_experience(state, { action: 'admission-result', ...confirmation, outcome: 'pass',
+    sections: { requirements: [], delegation: [], progress: [] } }, null, true);
+  const settings = launch_settings(home);
+  writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ ...settings, host_experience: state }));
+  writeFileSync(file, JSON.stringify(confirmation));
+  const owner_env = { ...process.env, DISCUSS_SERVICE_HOME: home };
+  delete owner_env.DISCUSS_ACCESS_FILE;
+  const confirmed = spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'experience', 'confirm', '--file', file],
+    { env: owner_env, encoding: 'utf8', windowsHide: true });
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal((await api(config, '')).host_strategy, 'Review here');
+  assert.equal(launch_settings(home).host_experience.admissions.find(row => row.id === job.id).status, 'effective');
+});
+
+test('room strategy append requires its owner and replays without undoing later edits', async t => {
+  const { config } = await host_management_fixture(t);
+  const append = { append: 'Review', submission_id: randomUUID() };
+  await api(config, '/host-strategy', { host_strategy: 'Existing strategy' });
+  await assert.rejects(api(config, '/host-strategy', append, config.members.Codex.token));
+  assert.equal((await api(config, '/host-strategy', append)).host_strategy, 'Existing strategy\n\nReview');
+  await api(config, '/host-strategy', { host_strategy: 'New owner strategy' });
+  assert.equal((await api(config, '/host-strategy', append)).host_strategy, 'New owner strategy');
+});
+
 test('host invite presets identity with roster alone and batch presence is idempotent', async t => {
   const { home, config, access_file, grant, control, notices } = await host_management_fixture(t);
   await grant(['roster']);
@@ -4139,6 +4195,88 @@ test('launch prompts list --builtin returns only the shared read-only rules', ()
     { encoding: 'utf8', windowsHide: true });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), HOST_MODEL_RULES);
+});
+
+test('settings prompt preview preserves actual host delivery order, wording and fixed rules', async t => {
+  const f = await fixture(t);
+  const { free_task_files, prompt_layers } = await import('../runner/free_runner.mjs');
+  const { experience_entries_revision } = await import('../runner/host_experience.mjs');
+  const platform = 'Antigravity', model = 'gemini-4-neon';
+  const configured = { adapter: 'antigravity_cli', model, project_access: 'read', cwd: f.directory };
+  const state = { entries: [{ id: 'rule-a', enabled: true, text: '经验甲' }, { id: 'rule-b', enabled: false, text: '经验乙' }], suggestions: [] };
+  state.organized = { text: '整理后的经验 [rule-a]', entries_revision: experience_entries_revision(state) };
+  const settings = { participants: { [platform]: configured }, host_experience: state, system_prompts: {
+    managed: '管理员原文', program: '成员原文', platforms: { [platform]: '平台原文' },
+    host_model_rules: { 'neon-ui-delivery': { text: ' 模型原文\n不改字 ' } },
+  } };
+  mkdirSync(f.home, { recursive: true });
+  const file = join(f.home, 'launch-settings.json'), original = JSON.stringify(settings);
+  writeFileSync(file, original);
+  const payload = { prompts: { action: 'preview', target: { role: 'host', platform, model }, lang: 'en' } };
+  const result = await request(f.site, '/api/local/settings', payload, { 'X-CoDiscuss-Local': '1' });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const preview = result.body.prompt_preview;
+  assert.deepEqual(preview.segments.map(section => section.kind),
+    ['host_model_rule', 'managed', 'program', 'dispatch_strategy', 'platform', 'fixed_rule', 'fixed_rule']);
+  assert.equal(preview.segments[1].label, 'Administrator');
+  assert.deepEqual(preview.segments[3].locator, { experience_ids: ['rule-a'] });
+  assert.equal(preview.segments[3].text, state.organized.text);
+  assert.ok(preview.options.some(option => option.role === 'member' && option.platform === platform));
+  const config = { mode: 'free', site: f.site, room: 'preview-fixture', api_home: f.home, directory: f.directory, project: ROOT,
+    members: { [platform]: { token: 'm'.repeat(32) } }, participants: { [platform]: configured } };
+  const actual = free_task_files(config, { name: platform, role: 'host', access: 'runner' },
+    { id: 1, read_until: 0, requests: [{ message_id: 7, purpose: 'ask', created_by: 'user' }] }, {}, { prompt_layers: prompt_layers(f.home) });
+  const wire = channel => preview.segments.filter(section => section.channel === channel).map(section => section.wire_text);
+  const configured_text = wire('configured_prompt').join('\n\n');
+  if (actual.system_text !== undefined) assert.equal(actual.system_text, configured_text);
+  else assert.ok(actual.prompt.endsWith('\n\n' + configured_text), actual.prompt);
+  assert.ok(JSON.parse(readFileSync(actual.task_path, 'utf8')).instructions.startsWith(wire('task_instructions').join('')));
+  const relay = spawnSync(process.execPath, [join(ROOT, 'runner/discussion_launch.mjs'), 'settings', '--remote', '--stdin'], {
+    input: JSON.stringify(payload), encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: f.home }, windowsHide: true,
+  });
+  assert.equal(relay.status, 0, relay.stderr);
+  assert.deepEqual(JSON.parse(relay.stdout), result.body);
+  const cli = spawnSync(process.execPath, [join(ROOT, 'runner/codiscuss.mjs'), 'launch', 'prompts', 'preview', 'member', '--platform', platform], {
+    encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: f.home }, windowsHide: true,
+  });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout).segments.map(section => section.kind), ['managed', 'program', 'platform', 'fixed_rule', 'fixed_rule']);
+  assert.equal(readFileSync(file, 'utf8'), original);
+});
+
+test('preview host options and experience citations come from the account room database', async t => {
+  const f = await fixture(t);
+  const { prompts_preview, cited_experience_dispatches } = await import('../runner/discussion_launch.mjs');
+  mkdirSync(join(f.home, 'local'), { recursive: true });
+  const db = new DatabaseSync(join(f.home, 'local', 'discuss.sqlite3'));
+  try {
+    db.exec(readFileSync(join(ROOT, 'backend', 'schema.sql'), 'utf8'));
+    db.exec(`INSERT INTO rooms (id,title,goal,created_at) VALUES ('room','项目','', '2026-12-01T00:00:00Z');
+      INSERT INTO room_members (id,room_id,name,adapter,role,token_hash,created_at)
+        VALUES (1,'room','Codex','codex_cli','host','','2026-12-01T00:00:00Z');
+      INSERT INTO member_executions (id,room_id,member_id,client_id,created_at,model)
+        VALUES (1,'room',1,'fixture',1,'gpt-6.2-sol');
+      INSERT INTO host_execution_versions VALUES (1,'0.0.0','',NULL);
+      INSERT INTO messages (id,room_id,author,text,source,submission_id,created_at) VALUES
+        (1,'room','Codex','first','cli','first','2026-12-01T00:00:00Z'),
+        (2,'room','Codex','second','cli','second','2026-12-02T00:00:00Z'),
+        (3,'room','Codex','unrelated','cli','third','2026-12-03T00:00:00Z');
+      INSERT INTO message_host_experience VALUES (1,'rule-a','old'),(2,'rule-a','new'),(3,'other','other');`);
+  } finally { db.close(); }
+  const preview = prompts_preview(f.home);
+  assert.deepEqual(preview.default_target, { role: 'host', platform: 'Codex', model: 'gpt-6.2-sol' });
+  assert.equal(preview.options.find(option => option.model === 'gpt-6.2-sol').in_use, true);
+  const result = await request(f.site, '/api/local/settings', { experience: { action: 'dispatches', id: 'rule-a', limit: 1 } }, { 'X-CoDiscuss-Local': '1' });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(result.body, { host_experience: { id: 'rule-a', dispatches: [
+    { room_id: 'room', room_title: '项目', message_id: 2, created_at: '2026-12-02T00:00:00Z' },
+  ] } });
+  assert.deepEqual(cited_experience_dispatches(f.home, { id: 'rule-a' }).dispatches.map(row => row.message_id), [2, 1]);
+  const cli = spawnSync(process.execPath, [join(ROOT, 'runner/codiscuss.mjs'), 'launch', 'experience', 'dispatches', '--id', 'rule-a', '--limit', '1'], {
+    encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: f.home }, windowsHide: true,
+  });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), result.body.host_experience);
 });
 
 test('launch prompts model rules preserve local overrides across CLI and settings writes', t => {

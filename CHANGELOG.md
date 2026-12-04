@@ -2,6 +2,14 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.10 (2026-12-04 00:40)
+
+- New: Type "/" and pick "Summarize lessons" so the host distills up to five lessons from the room, checked by MOSS and confirmed on the "Experience" page.
+- New: Choose a "Host strategy" for a new room: "Balanced", "Fast", "Thorough" or "Save tokens".
+- New: Click "Join a group" under the MOSS window list to add MOSS to a QQ group and fill in "Group notes".
+- New: Room search matches Chinese titles by pinyin and pinyin initials.
+- Changed: System prompts moved to the "Experience" page; host rules per model are toggled and edited under "Built-in".
+
 ## 0.6.9 (2026-12-03 22:23)
 
 - New: Click "Review now" to run a "Daily review" right away; if the last one failed or is still pending, the card shows when and why in orange.

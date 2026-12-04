@@ -125,6 +125,8 @@ function remove(id) {
 .workflow-parts-action:hover { background: color-mix(in srgb, var(--ui-text) 10%, transparent); color: var(--ui-text-highlighted); }
 .workflow-parts-action.is-danger:hover { color: var(--ui-error, #e5484d); }
 .workflow-parts-confirm { flex: 1; min-width: 0; padding: 0 8px; overflow: hidden; color: var(--ui-text-highlighted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.workflow-parts-confirm:lang(en) { white-space: normal; overflow-wrap: anywhere; }
+.workflow-parts-row.is-confirming:lang(en) > :deep(button) { flex-shrink: 0; white-space: nowrap; }
 /* Touch (tablet, phone): larger targets, and a row's tools always show beside it since there is no hover. */
 @media (pointer: coarse) {
   .workflow-parts-toggle, .workflow-parts-back, .workflow-parts-item, .workflow-parts-action { min-height: 40px; }

@@ -62,6 +62,24 @@ export function panel_clear_attachments(local, body) {
   return room_attachments_request(local, body.room_id, 'clear', { ids: body.ids });
 }
 
+/** Clear explicit per-room ID lists through the existing owner-only endpoint, returning each room's outcome. */
+export async function panel_clear_attachment_batch(local, body) {
+  const rooms = body?.rooms;
+  const valid = Array.isArray(rooms) && rooms.length && rooms.every(room =>
+    typeof room?.room_id === 'string' && ROOM_ID.test(room.room_id)
+    && Array.isArray(room.ids) && room.ids.length && room.ids.every(id => typeof id === 'string' && id.length));
+  if (!valid || new Set(rooms.map(room => room.room_id)).size !== rooms.length)
+    throw new Error(t('请为每个房间提供一份非空的附件 ID 列表'));
+  const results = [];
+  for (const room of rooms) {
+    try {
+      const result = await panel_clear_attachments(local, room);
+      results.push({ ...result, room_id: room.room_id });
+    } catch (failure) { results.push({ room_id: room.room_id, error: failure.message }); }
+  }
+  return results;
+}
+
 function account_file(path, apply, result) {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat?.isFile() || stat.nlink !== 1) return;

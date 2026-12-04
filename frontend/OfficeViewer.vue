@@ -282,6 +282,9 @@ onBeforeUnmount(() => { version++; detach_pinch?.(); release(); });
 .office-viewer-cover { position: absolute; inset: 0; z-index: 1; background: var(--ui-bg); }
 .office-viewer-failed { display: flex; gap: 8px; align-items: center; justify-content: center; padding: 24px; color: var(--ui-text-muted); font-size: 13px; }
 .office-viewer-failed p { margin: 0; max-width: 520px; }
+.office-viewer-failed:lang(en) { align-content: center; flex-wrap: wrap; }
+.office-viewer-failed:lang(en) > p { flex: 1 1 min(420px, calc(100% - 36px)); min-width: 0; overflow-wrap: anywhere; }
+.office-viewer-failed:lang(en) > button { flex: none; white-space: nowrap; }
 .office-viewer-sheet-bar { display: flex; flex: 0 0 36px; align-items: center; gap: 4px; padding: 0 8px; border-bottom: 1px solid var(--ui-border); }
 .office-viewer-sheets { display: flex; flex: 1; min-width: 0; gap: 4px; overflow-x: auto; scrollbar-width: none; }
 .office-viewer-sheet-info { display: flex; flex: 0 0 28px; justify-content: center; }

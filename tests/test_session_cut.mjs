@@ -178,7 +178,7 @@ test('Claude forks on its next turn at the last answer before the first taken-ba
 });
 
 /** A Codex app server that answers initialize and thread/fork, recording what it was asked. */
-function codex_server(calls) {
+function codex_server(calls, { stale_profile = '' } = {}) {
   return (executable, args) => {
     const child = new EventEmitter();
     Object.assign(child, { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill: () => {} });
@@ -188,7 +188,11 @@ function codex_server(calls) {
         const message = JSON.parse(line);
         calls.push(message);
         if (message.method === 'initialize') child.stdout.write(`${JSON.stringify({ id: message.id, result: {} })}\n`);
-        if (message.method === 'thread/fork') child.stdout.write(`${JSON.stringify({ id: message.id, result: { thread: { id: 'forked-thread' } } })}\n`);
+        if (message.method !== 'thread/fork') continue;
+        // Codex 0.174.0 reports a saved permission profile name that is no longer defined.
+        const refused = stale_profile && !message.params.sandbox;
+        child.stdout.write(`${JSON.stringify(refused ? { id: message.id, error: { message: `failed to load configuration: Could not load saved permission profile \`${stale_profile}\`` } }
+          : { id: message.id, result: { thread: { id: 'forked-thread' } } })}\n`);
       }
     });
     return child;
@@ -214,6 +218,16 @@ test('Codex forks through the turn before the first taken-back prompt with its a
   calls.length = 0;
   assert.deepEqual(await branch_session(profile, SESSION, [7], { ...options, always: true }), { session_id: 'forked-thread' });
   assert.equal(calls.find(call => call.method === 'thread/fork').params.lastTurnId, undefined);
+  // A room thread's saved profile name was defined only for the run that wrote it: the fork is asked again read-only.
+  calls.length = 0;
+  assert.deepEqual(await branch_session(profile, SESSION, [2], { ...options, spawn_process: codex_server(calls, { stale_profile: `codiscuss-${randomUUID()}` }) }), { session_id: 'forked-thread' });
+  assert.deepEqual(calls.filter(call => call.method === 'thread/fork').map(call => call.params.sandbox), [undefined, 'read-only']);
+  assert.equal(calls.at(-1).params.approvalPolicy, 'never');
+  for (const stale_profile of [`custom-${randomUUID()}`, 'codiscuss-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']) {
+    calls.length = 0;
+    await assert.rejects(branch_session(profile, SESSION, [2], { ...options, spawn_process: codex_server(calls, { stale_profile }) }), /Could not load saved permission profile/);
+    assert.deepEqual(calls.filter(call => call.method === 'thread/fork').map(call => call.params.sandbox), [undefined]);
+  }
 });
 
 test('agy copies its conversation database without the steps from the first taken-back prompt on', async t => {

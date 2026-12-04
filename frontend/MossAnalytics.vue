@@ -70,4 +70,7 @@ const runs = computed(() => stats.value?.executions || null);
 .moss-analytics-figures dd { display: grid; gap: 2px; margin: 0; color: var(--ui-text-highlighted); font-size: 20px; font-weight: 650; }
 .moss-analytics-value { align-self: center; height: 1.5em; width: 2em; }
 .moss-analytics-figures dd small { min-height: 2.75em; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 400; }
+.moss-analytics-figures:lang(en) { grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 1fr)); }
+.moss-analytics-figures:lang(en) > div { grid-row: span 2; grid-template-rows: subgrid; }
+.moss-analytics-figures:lang(en) dt { overflow-wrap: anywhere; }
 </style>

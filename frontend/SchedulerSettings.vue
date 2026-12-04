@@ -253,4 +253,7 @@ async function save_key() {
 .scheduler-description { margin: 2px 0 0; color: var(--ui-text-muted); font-size: 13px; }
 .scheduler-title small { color: var(--ui-text-dimmed); font-size: 11px; font-weight: 400; }
 .scheduler-badge { color: var(--channel-accent); }
+.scheduler-title:lang(en) { flex-wrap: wrap; }
+.scheduler-facts:lang(en) { grid-template-columns: max-content minmax(0, 1fr); }
+.scheduler-facts:lang(en) > div { grid-template-columns: subgrid; grid-column: 1 / -1; column-gap: 8px; }
 </style>

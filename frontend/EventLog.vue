@@ -238,6 +238,7 @@ function on_key(event) {
 .ev-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; border-bottom: 1px solid var(--ev-border); }
 .ev-ledger > .ev-head { display: grid; grid-template-columns: 13ch minmax(0, 1fr) max-content; }
 .ev-ledger .ev-title, .ev-filter-slot > button { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ev-ledger:lang(en) > .ev-head { grid-template-columns: 17ch minmax(0, 1fr) max-content; }
 .ev-title { font-weight: 600; font-family: var(--ev-mono); font-size: 12px; }
 .ev-actions { display: inline-flex; gap: 4px; margin-left: auto; }
 .ev-icon { width: 24px; height: 24px; border-radius: 6px; color: var(--ev-muted); }
@@ -281,5 +282,10 @@ function on_key(event) {
   .ev-inspector-empty { display: none; }
   .ev.has-inspector .ev-ledger { visibility: hidden; }
   .ev-row { grid-template-columns: max-content 32px minmax(0, 1fr); }
+}
+/* Keep the message column aligned even when the translated badge is wider. */
+.ev-row:lang(en) { grid-template-columns: 92px 76px minmax(0, 1fr); }
+@container (max-width: 660px) {
+  .ev-row:lang(en) { grid-template-columns: max-content 76px minmax(0, 1fr); }
 }
 </style>

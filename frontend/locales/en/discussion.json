@@ -15,7 +15,7 @@
   "请基于工作区最新版本重出提案。冲突文件如下。": "Regenerate the proposal against the latest workspace. The following files conflict.",
   "拟改 {count} 个文件": "Proposed changes to {count} files",
   "高敏路径": "Sensitive path",
-  "请成员重出": "Ask member to regenerate",
+  "请成员重出": "Request revision",
   "撤销应用": "Undo application",
   "应用到工作区": "Apply to workspace",
   "撤销中": "Undoing",
@@ -220,6 +220,7 @@
   "复制正文": "Copy text",
   "返回原位置": "Back to where you were",
   "关闭返回房间提示": "Dismiss return-to-room prompt",
+  "关闭返回位置提示": "Dismiss return-to-position prompt",
   "返回「{title}」": "Back to “{title}”",
   "返回原房间": "Back to previous room",
   "房间还没加载完，未能定位 #{id}": "The room hasn't finished loading, so #{id} couldn't be shown",
@@ -551,5 +552,7 @@
   "在消息中查看 #{value1}": "Show #{value1} in messages",
   "加载更早的记录": "Load earlier records",
   "智能调度记录": "Smart scheduling records",
-  "在自己的房间里，这里按时间列出智能调度对每条消息的判断：选了什么、各选项的概率、模型看到的输入。分享页不包含这些记录。": "In your own room, this lists smart scheduling's decision on each message over time: what it chose, each option's probability, and the input the model saw. Share pages don't include these records."
+  "在自己的房间里，这里按时间列出智能调度对每条消息的判断：选了什么、各选项的概率、模型看到的输入。分享页不包含这些记录。": "In your own room, this lists smart scheduling's decision on each message over time: what it chose, each option's probability, and the input the model saw. Share pages don't include these records.",
+  "总结经验": "Summarize lessons",
+  "请主持人把这个房间的做法总结成经验或工作流，后面可写方向": "Ask the host to turn this room's ways of working into rules or workflows; add a focus after it if you like"
 }

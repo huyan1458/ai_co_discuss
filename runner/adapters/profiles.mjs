@@ -1,10 +1,10 @@
 /** Built-in room-host advice, keyed by explicit standard model IDs only. */
 export const HOST_MODEL_RULES = Object.freeze([Object.freeze({
-  id: 'neon-ui-delivery', role: 'host', model: 'gemini-4-neon',
+  id: 'neon-ui-delivery', role: 'host', model: 'gemini-4-neon', platform: 'Antigravity',
   label: 'Gemini 4 Neon',
   text: '界面活能由同一席实现并核验就一次交回。派前查工具、权限及可邀或请回席位，缺条件不单人硬扛。写清谁验、验哪些状态和签收证据；修复后查最终产物，不能漏验。同环境失败先确认条件有变再派。',
 }), Object.freeze({
-  id: 'carbon-single-stage', role: 'host', model: 'gemini-4-carbon', label: 'Gemini 4 Carbon',
+  id: 'carbon-single-stage', role: 'host', model: 'gemini-4-carbon', platform: 'Antigravity', label: 'Gemini 4 Carbon',
   text: '手上的活告一段落就先交回并向用户汇报，要接着做用 `--continue`，不要把几批工作攒在一次执行里做完才开口：用户看不到进展就没法介入。用户提问、表示没看懂或叫停时，先停手用两三句回答。汇报先写结论和要用户决定的事；校验值、脚本输出和命令参数只写给用得上的成员。',
 })]);
 
@@ -108,7 +108,7 @@ export function host_model_rules(model_identity, role, overrides) {
  *   absent when it cannot, and the prompt goes into the first task sent to each session instead.
  * - `session_family`: profiles sharing one session store; switching among them keeps the conversation.
  * - `windows_command`: how its shell names the codiscuss CLI on Windows.
- * - `task_rules(cli, {runs_commands})`: fixed task text this software needs, added by the runner so no member prompt drops it;
+ * - `rules`: fixed task text this software needs, added by the runner so no member prompt drops it;
  *   built from `rules`: each `{ id, when, text(cli) }`, `when` being `always` or `read_only` (only while general
  *   commands are unavailable). The settings page shows each by its `id` with a line for people (SystemPrompts.vue).
  * - `sandbox_needs_desktop`: its sandbox cannot start in a background session without a desktop, so there it runs without
@@ -123,10 +123,6 @@ const t = text => text;
  */
 const PROGRESS_RULE = { id: 'progress', when: 'always', text: () => '多步任务中，转入新的一段工作时（如读完代码开始修改、改完开始验证）先用一句话说明再继续：'
   + '用户等待时网页卡片只显示这些话，看不到你的思考。用请求者的语言写，即使代码和工具输出是英文；一句即可，不打断手头的工作。' };
-/** The fixed task text of a software's rules that apply now. */
-function rules_text(rules, cli, { runs_commands }) {
-  return rules.filter(rule => rule.when === 'always' || !runs_commands).map(rule => rule.text(cli)).join('');
-}
 /**
  * Set to '1' by the start script of an instance running as a background task of its own Windows user. Codex CLI 0.169's
  * sandbox process exits with 0xC0000142 there, while the same settings start on a desktop (tested 2026-11-18).
@@ -244,7 +240,6 @@ export const ADAPTER_PROFILES = {
     // The card shows only Claude's text between tool calls, not its thinking; without this rule it wrote one line per
     // five to fourteen calls, often in English (2026-11-21 session record).
     rules: [PROGRESS_RULE],
-    task_rules(cli, options) { return rules_text(this.rules, cli, options); },
   },
   // WorkBuddy's engine as a CLI (CodeBuddy Code 2.188.1, measured 2026-12-03 against a local mock model, Windows).
   codebuddy: {
@@ -269,7 +264,6 @@ export const ADAPTER_PROFILES = {
       access_env: true, limits_directories: true, confines_reads: true, chat: true, resume: true, images: true, capture: FINAL_REMARK,
       system_prompt: 'launch' },
     rules: [PROGRESS_RULE],
-    task_rules(cli, options) { return rules_text(this.rules, cli, options); },
   },
   grok_cli: {
     setup_probe: { key: 'grok', commands: ['grok'], skills: ['.grok', 'skills'],
@@ -282,7 +276,6 @@ export const ADAPTER_PROFILES = {
     capabilities: { delivery: PROCESS, rewind: 'kept', project: true, access_env: true, resume: true,
       live_details: true, capture: FINAL_REMARK, close_grace_ms: 1500, chat: true, compact_context: true, system_prompt: 'session' },
     rules: [PROGRESS_RULE],
-    task_rules(cli, options) { return rules_text(this.rules, cli, options); },
   },
   deepseek_harness: {
     setup_probe: { key: 'dsh', commands: ['dsh'], skills: ['.agents', 'skills'], allow_cmd: true },
@@ -293,7 +286,6 @@ export const ADAPTER_PROFILES = {
     capabilities: { delivery: PROCESS, rewind: 'kept', project: true, access_env: true, resume: true,
       live_details: true, capture: FINAL_REMARK },
     rules: [PROGRESS_RULE],
-    task_rules(cli, options) { return rules_text(this.rules, cli, options); },
   },
   antigravity_cli: {
     setup_probe: { key: 'antigravity', commands: ['agy'], skills: ['.gemini', 'config', 'skills'],
@@ -322,7 +314,6 @@ export const ADAPTER_PROFILES = {
     // A denied command ends headless agy's turn at once (1.5.16, 2026-11-25), so it must not list or read through the shell.
     rules: [{ id: 'commands_only', when: 'read_only', text: cli => `无人值守下 run_command 只能运行 ${cli} 的 subcommands 子命令，其他命令会被自动拒绝，本轮任务随即中断；列目录、搜索或读取文件用你环境自带的文件工具，不要经 run_command。` },
       PROGRESS_RULE],
-    task_rules(cli, options) { return rules_text(this.rules, cli, options); },
   },
   antigravity: {
     terminal: { command: 'run_command', edit: 'Edit', search: 'Search', plan: 'Plan', bullet: '◆', accent: '#9272bc' },

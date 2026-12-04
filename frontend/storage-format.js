@@ -3,6 +3,18 @@ const KIB = 1024;
 const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
 const UNITS = [[GIB, "GiB"], [MIB, "MiB"], [KIB, "KiB"]];
+const ARCHIVE = /\.(zip|7z|rar|tar|gz|tgz|xz|bz2|\d{3})$/i;
+const DOCUMENT = /\.(pdf|docx?|xlsx?|pptx?|md|txt|csv|json|html?)$/i;
+
+/** Classify a stored attachment for the cleanup views. */
+export function attachment_kind(file) {
+  const type = file.content_type || "";
+  if (type.startsWith("image/")) return "image";
+  if (/^(video|audio)\//.test(type)) return "video";
+  if (ARCHIVE.test(file.file_name)) return "archive";
+  if (type === "application/pdf" || DOCUMENT.test(file.file_name)) return "document";
+  return "other";
+}
 
 export const DEFAULT_LIMITS = {
   room_draft_bytes: 1 * GIB,

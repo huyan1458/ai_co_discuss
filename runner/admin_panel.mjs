@@ -13,7 +13,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { appendFileSync, closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, realpathSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
-import { panel_clean, panel_clear_attachments, panel_room_attachments, panel_storage, panel_repair } from './admin_maintenance.mjs';
+import { panel_clean, panel_clear_attachment_batch, panel_clear_attachments, panel_room_attachments, panel_storage, panel_repair } from './admin_maintenance.mjs';
 import { manage_attachment_cache } from './attachment_cache.mjs';
 import { homedir, tmpdir } from 'node:os';
 import tls from 'node:tls';
@@ -24,7 +24,8 @@ import { parseArgs } from 'node:util';
 import { account_home, add_account, data_home, entry_settings, entry_status, instance_home as plain_instance_home, read_accounts, remove_account, reset_password, save_entry_settings,
   instance_key, set_account_disabled, set_account_protected, set_instance_wanted, start_entry, stop_entry, ENTRY_WAYS } from '../gateway/gateway.mjs';
 import { owner_key_file, signed_site_url, site_fetch, verified_connection } from './entry_client.mjs';
-import { API_PROVIDERS, save_api_key } from './discussion_api.mjs';
+import { API_PROVIDERS, admin_key_record, api_base_url, save_api_key, saved_api_keys, update_api_key } from './discussion_api.mjs';
+import { speech_key_ref } from './tts.mjs';
 import { STT_PROVIDERS, TTS_PROVIDERS } from './tts_providers.mjs';
 import { ensure_tunnel, stop_tunnel, start_tunnel_setup, tunnel_setup_state, tunnel_status } from './hosting_tunnel.mjs';
 import { pairing_origins, update_pairing_origins, RELAY_REGIONS } from './device_auth.mjs';
@@ -793,21 +794,96 @@ export function key_use(base_url, storage_url = '') {
 
 export function list_keys(service) {
   const directory = join(service, 'api-keys');
-  if (!existsSync(directory)) return [];
-  const { base_url: storage_url } = object_storage_status(service);
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return [];
+  const storage = key_settings(join(service, 'object-storage-settings.json'));
   return readdirSync(directory).filter(name => KEY_FILE.test(name)).map(name => {
-    const path = join(directory, name);
-    try {
-      const saved = JSON.parse(readFileSync(path, 'utf8'));
-      return { ref: name.slice(0, -5), base_url: saved.base_url, managed: saved.managed === true, provider: saved.secret_key ? 's3' : 'resource_center', tail: String(saved.access_key || saved.api_key || '').slice(-4), time: statSync(path).mtimeMs,
-        ...key_use(saved.base_url, storage_url) };
-    } catch { return null; }
+    const ref = name.slice(0, -5);
+    try { return key_metadata(ref, admin_key_record(service, ref), storage); } catch { return null; }
   }).filter(Boolean).sort((left, right) => right.time - left.time);
 }
 
+function key_settings(path) {
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return {};
+  try { return JSON.parse(readFileSync(path, 'utf8')) || {}; }
+  catch { throw panel_error('无法读取密钥用途配置'); }
+}
+
+function key_metadata(ref, record, storage) {
+  const { saved, time } = record;
+  const base_url = api_base_url(saved.base_url);
+  const credential = String(saved.access_key || saved.api_key || '');
+  return { ref, base_url, managed: saved.managed === true, provider: saved.secret_key ? 's3' : 'resource_center',
+    tail: credential.length > 4 ? credential.slice(-4) : '', time,
+    ...key_use(base_url, storage.api_key_ref === ref ? base_url : '') };
+}
+
+function speech_references(service, ref) {
+  const config = key_settings(join(service, 'tts-settings.json'));
+  const providers = config.providers || { volcengine: { api_key_ref: config.api_key_ref } };
+  if (Object.values(providers).some(provider => provider?.api_key_ref === ref)) return true;
+  const keys = saved_api_keys(service);
+  return TTS_PROVIDERS.some(provider => speech_key_ref(keys, provider, providers[provider.id]?.api_key_ref) === ref)
+    || STT_PROVIDERS.some(provider => provider.local && speech_key_ref(keys, provider) === ref);
+}
+
+function key_references(service, ref) {
+  const storage = key_settings(join(service, 'object-storage-settings.json'));
+  const rooms = join(service, 'launches');
+  const members = [];
+  let other = false;
+  if (lstatSync(rooms, { throwIfNoEntry: false })?.isDirectory()) {
+    for (const directory of readdirSync(rooms, { withFileTypes: true }).filter(entry => entry.isDirectory())) {
+      const config = key_settings(join(rooms, directory.name, 'config.json'));
+      for (const [name, profile] of Object.entries(config.participants || {})) {
+        if (profile?.api_key_ref === ref) members.push({ room: config.room || '', name: config.members?.[name]?.label || name });
+      }
+      other ||= config.scheduler?.api_key_ref === ref;
+    }
+  }
+  for (const file of ['launch-settings.json', 'image-settings.json', 'video-settings.json']) {
+    const config = key_settings(join(service, file));
+    other ||= config.api_key_ref === ref || Object.values(config.participants || {}).some(profile => profile?.api_key_ref === ref);
+  }
+  return { storage, members, other, speech: speech_references(service, ref) };
+}
+
+function require_key(service, ref) {
+  if (typeof ref !== 'string' || !KEY_FILE.test(`${ref}.json`)) throw panel_error('密钥编号无效');
+  const record = admin_key_record(service, ref);
+  if (!record) throw Object.assign(panel_error('密钥编号不存在'), { status: 404 });
+  return record;
+}
+
+function key_detail(service, ref, record = require_key(service, ref)) {
+  const { storage, members, speech, other } = key_references(service, ref);
+  return { ...key_metadata(ref, record, storage), members, speech_configured: speech, other_uses: other };
+}
+
+function edit_key(service, body) {
+  const record = require_key(service, body.ref);
+  if (record.saved.secret_key) throw panel_error('请在“存储”页修改 S3 密钥');
+  const base_url = body.base_url === undefined ? record.saved.base_url : api_base_url(body.base_url);
+  const api_key = body.api_key === undefined ? record.saved.api_key : body.api_key;
+  if (typeof api_key !== 'string' || !api_key.trim() || /[\r\n]/.test(api_key.trim())) throw panel_error('API Key 不能为空或包含换行');
+  if (base_url !== record.saved.base_url) {
+    const { members, storage, speech, other } = key_references(service, body.ref);
+    if (members.length || storage.api_key_ref === body.ref || speech || other) throw panel_error('密钥正在使用，不能修改接口地址');
+  }
+  update_api_key(record, { base_url, api_key: api_key.trim() });
+  return { api_key_ref: body.ref };
+}
+
 function remove_key(service, ref) {
-  if (!/^[a-f0-9-]{36}$/i.test(ref)) throw panel_error('密钥编号无效');
-  rmSync(join(service, 'api-keys', `${ref}.json`), { force: true });
+  const { path } = require_key(service, ref);
+  rmSync(path);
+}
+
+function panel_keys(op, service, method, action, body, managed) {
+  if (method === 'GET') return action ? key_detail(service, action) : op.list_keys(service);
+  if (method === 'POST' && !action) return op.save_api_key(service, { base_url: body.base_url, api_key: body.api_key, managed });
+  if (method === 'POST' && action === 'edit') return edit_key(service, body);
+  if (method === 'POST' && action === 'remove') { op.remove_key(service, body.ref); return { ok: true }; }
+  throw panel_error('接口不存在');
 }
 
 function panel_object_storage(home, method, action, body, options) {
@@ -1033,6 +1109,7 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     if (path === '/api/storage/repair' && method === 'POST') return panel_repair(data, site_url(data), body);
     if (path === '/api/storage/attachments' && method === 'POST') return panel_room_attachments(site_url(data), body);
     if (path === '/api/storage/attachments/clear' && method === 'POST') return panel_clear_attachments(site_url(data), body);
+    if (path === '/api/storage/attachments/clear-batch' && method === 'POST') return panel_clear_attachment_batch(site_url(data), body);
     if (method === 'GET' && section === 'state' && name === 'self-hosted-sites') {
       return self_hosted_sites(data, op.service_overview(data).version || VERSION);
     }
@@ -1091,9 +1168,7 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
       if (method === 'POST' && name === 'workflows' && action === 'install') { install_workflows(data, op.account_workflows(data).missing); return op.account_workflows(data); }
       // Replace the ones that differ from the shipped version; each old copy is backed up first (as setup --workflows).
       if (method === 'POST' && name === 'workflows' && action === 'update') { install_workflows(data, outdated_workflows(data)); return op.account_workflows(data); }
-      if (method === 'GET' && name === 'keys') return op.list_keys(data);
-      if (method === 'POST' && name === 'keys' && action === 'remove') { op.remove_key(data, String(body.ref || '')); return { ok: true }; }
-      if (method === 'POST' && name === 'keys') return op.save_api_key(data, { base_url: body.base_url, api_key: body.api_key });
+      if (name === 'keys' && parts.length <= 3) return panel_keys(op, data, method, action, body, false);
       throw panel_error('接口不存在');
     }
     if (method === 'GET' && section === 'official-skills' && !name) {
@@ -1269,9 +1344,7 @@ export function create_panel({ data, key, port, ops = {}, sessions = new Set() }
     // Set up again (safe to repeat): it installs the shipped workflows the account lacks and keeps the rest.
     if (method === 'POST' && action === 'workflows' && extra === 'install') { await op.prepare_account(data, name); return op.account_workflows(service); }
     if (method === 'POST' && action === 'workflows' && extra === 'update') { install_workflows(service, outdated_workflows(service)); return op.account_workflows(service); }
-    if (method === 'GET' && action === 'keys') return op.list_keys(service);
-    if (method === 'POST' && action === 'keys' && extra === 'remove') { op.remove_key(service, String(body.ref || '')); return { ok: true }; }
-    if (method === 'POST' && action === 'keys') return op.save_api_key(service, { base_url: body.base_url, api_key: body.api_key, managed: true });
+    if (action === 'keys' && parts.length <= 4) return panel_keys(op, service, method, extra, body, true);
     throw panel_error('接口不存在');
   }
 

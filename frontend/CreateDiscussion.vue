@@ -760,6 +760,7 @@ const summary = computed(() => {
 .create-host-access { width: 280px; max-width: 100%; }
 .create-host-access.is-locked { opacity: 0.5; }
 .create-host-access button { padding: 0 8px; white-space: nowrap; }
+.create-discussion:lang(en) :is(.create-drive .expert-card-modes, .create-host-access) button { flex-basis: auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .create-preference-help { color: var(--ui-text-muted); font-size: 12px; line-height: 1.6; }
 .create-modes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
 .create-mode { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--channel-edge-control, var(--ui-border)); border-radius: 8px; text-align: left; background: color-mix(in srgb, var(--ui-bg-elevated) 35%, transparent); color: var(--ui-text-muted); }
@@ -787,6 +788,8 @@ const summary = computed(() => {
 .create-hint { margin-top: -4px !important; }
 .create-footer { flex-shrink: 0; padding: 14px 26px 16px; border-top: 1px solid var(--ui-border-muted); }
 .create-footer-row { display: flex; align-items: center; gap: 8px; }
+.create-footer-row:lang(en) > button[type="submit"] { flex: 0 1 14.5rem; min-width: 0; justify-content: center; white-space: normal; text-align: center; }
+.create-footer-row:lang(en) > button:not([type="submit"]) { flex-shrink: 0; }
 .create-summary { flex: 1; min-width: 0; overflow: hidden; color: var(--ui-text-muted); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
 .create-connect { display: flex; flex-direction: column; gap: 10px; max-height: 30dvh; overflow: auto; margin-bottom: 8px; padding: 12px; border: 1px solid color-mix(in srgb, #e0b44a 45%, transparent); border-radius: 8px; background: color-mix(in srgb, #e0b44a 8%, transparent); font-size: 12px; }
 .create-connect p { display: flex; align-items: flex-start; gap: 8px; margin: 0; color: var(--ui-text-toned); line-height: 1.6; }
@@ -816,7 +819,12 @@ const summary = computed(() => {
   .create-summary:not(.is-blocked) { display: none; }
   /* Three buttons do not fit a phone's width: Cancel gives way to the header's close button, and a blocker gets its own line. */
   .create-footer-row { flex-wrap: wrap; justify-content: flex-end; }
+  .create-footer-row:lang(en) { display: grid; grid-template-columns: max-content minmax(0, 14.5rem); }
+  .create-footer-row:lang(en) .create-summary.is-blocked { grid-column: 1 / -1; }
   .create-summary.is-blocked { flex-basis: 100%; white-space: normal; }
   .create-cancel { display: none; }
+}
+@media (max-width: 420px) {
+  .create-footer-row:lang(en) > button[type="submit"].channel-primary-button { min-height: calc(2lh + 14px); }
 }
 </style>

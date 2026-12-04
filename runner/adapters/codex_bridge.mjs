@@ -3,7 +3,8 @@
  * its event handling while the owner can interject mid-turn (`turn/steer`), which `codex exec` cannot take.
  *
  * usage: node codex_bridge.mjs <codex executable> [codex app-server options...]
- * stdin: first line `{prompt, thread_id?, cwd, model?, effort?, full?, images?, developer_instructions?}` (`images`: local
+ * stdin: first line `{prompt, thread_id?, cwd, model?, effort?, service_tier?, full?, auto?, permissions?, images?, developer_instructions?}` (`permissions`: the
+ * permission profile, defined in the app-server options, that the thread must run under; `images`: local
  * image paths sent with the prompt; `developer_instructions`: system-level rules of a new thread); later lines carry an interjection, a linger request or the decision on a proposed follow-up.
  * stdout: `thread.started`, `turn.started`, `item.started|completed`, `turn.completed|failed`, `error` events in the
  * shape `codex exec --json` prints. The process exits when the turn and any tracked background reports end; exit 1 with the reason on stderr otherwise.
@@ -11,6 +12,8 @@
  */
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+
+import { t } from '../i18n.mjs';
 import { tree_killable } from './common.mjs';
 
 /**
@@ -283,16 +286,41 @@ async function steer(text, id) {
   catch (error) { pending_steers.delete(id); process.stderr.write(`插话未送达：${error.message}\n`); }
 }
 
+/** Use the current CLI config, not the saved model group or workspace settings of a cold-resumed thread. */
+async function open_thread(task) {
+  const governed = task.full || task.permissions;
+  const access = task.full ? { sandbox: 'danger-full-access', approvalPolicy: 'never' }
+    : task.permissions ? { permissions: task.permissions, approvalPolicy: task.auto ? 'on-request' : 'never',
+      ...(task.auto ? { approvalsReviewer: 'auto_review' } : {}) } : {};
+  const settings = governed ? await current_thread_settings(task) : {};
+  const params = { cwd: task.cwd, ...access, ...settings };
+  // Codex keeps a thread's developer instructions from its start: a resumed thread ignores new ones (tested 0.169.1).
+  const opened = task.thread_id ? await request('thread/resume', { threadId: task.thread_id, ...params })
+    : await request('thread/start', { ...params, ...(task.developer_instructions ? { developerInstructions: task.developer_instructions } : {}) });
+  const wrong_sandbox = task.full ? opened.sandbox?.type !== 'dangerFullAccess'
+    : opened.activePermissionProfile?.id !== task.permissions || opened.sandbox?.type === 'dangerFullAccess';
+  if (governed && (wrong_sandbox || opened.approvalPolicy !== access.approvalPolicy
+    || (task.auto && opened.approvalsReviewer !== access.approvalsReviewer))) {
+    throw new Error(t('Codex 会话未采用本次权限配置，未开始本轮；请更新 Codex CLI'));
+  }
+  return opened;
+}
+
+/** Specifying the provider resets Codex's saved model group even if the native model and effort are unset. */
+async function current_thread_settings(task) {
+  const { config } = await request('config/read', { cwd: task.cwd, includeLayers: false });
+  const model = task.model || config.model;
+  const effort = task.effort || config.model_reasoning_effort;
+  return { modelProvider: config.model_provider || 'openai', serviceTier: config.service_tier || 'default',
+    ...(model ? { model } : {}), ...(effort ? { config: { model_reasoning_effort: effort } } : {}) };
+}
+
 /** Open or resume the thread, then start the turn with the prompt. */
 async function start(task) {
   task_options = task;
   await request('initialize', { capabilities: { experimentalApi: true }, clientInfo: { name: 'codiscuss', version: '0.1.0' } });
   server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialized', params: {} })}\n`);
-  // 全放开 has no permission profile; the thread itself runs without sandbox or approval.
-  const access = task.full ? { sandbox: 'danger-full-access', approvalPolicy: 'never' } : {};
-  // Codex keeps a thread's developer instructions from its start: a resumed thread ignores new ones (tested 0.169.1).
-  const opened = task.thread_id ? await request('thread/resume', { threadId: task.thread_id, cwd: task.cwd, ...access })
-    : await request('thread/start', { cwd: task.cwd, ...access, ...(task.developer_instructions ? { developerInstructions: task.developer_instructions } : {}) });
+  const opened = await open_thread(task);
   thread_id = opened.thread.id;
   emit({ type: 'thread.started', thread_id });
   // The task's images go in as `localImage` inputs after the text, as a screenshot attached in Codex itself does.

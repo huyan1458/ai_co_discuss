@@ -36,7 +36,8 @@ export function duty_schedule_label(schedule) {
 /** A group window's settings when the owner has not set them (the computer's own defaults, `group-settings`). */
 // `adapter` empty: the group runs on 主理人's software. `read_directories`: the folders it may read (#16489; an older
 // computer keeps one in `read_directory`, see `read_directories_of`).
-export const WINDOW_DEFAULTS = { habit: "", about: "", work_policy: "small", daily_limit: 30, daily_tasks: 5, adapter: "", model: "", effort: "", service_tier: "", read_directories: [], skills: [] };
+export const GROUP_NOTE_LIMIT = 1000;
+export const WINDOW_DEFAULTS = { note: "", work_policy: "small", daily_limit: 30, daily_tasks: 5, adapter: "", model: "", effort: "", service_tier: "", read_directories: [], skills: [] };
 /** A group's readable folders, from the list or an older single `read_directory`. */
 export const read_directories_of = (value = {}) => Array.isArray(value.read_directories) ? value.read_directories : value.read_directory ? [value.read_directory] : [];
 /** The fields of one group's draft that differ from what is saved, defaults filled in: what `group-settings` is sent. */
@@ -234,7 +235,7 @@ export function load_moss_steward(bridge) {
   steward_reading = Promise.resolve().then(async () => {
     try {
       if (!reads.is_current(token, key)) return;
-      const status = await bridge.local_request("steward", {});
+      const status = await bridge.local_request("steward", { lang: locale });
       if (!reads.is_current(token, key)) return;
       confirmed = status.settings || {};
       moss_steward.status = status;

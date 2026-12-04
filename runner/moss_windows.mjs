@@ -12,6 +12,7 @@ import { decide_group_message, decide_group_output, GROUP_RELATION_ACCEPTED } fr
 import { match_reply, question_is_public } from './question_weixin.mjs';
 
 const WINDOW_TEXT_LIMIT = 500;
+const NOTE_LIMIT = 1000;
 const GROUP_MESSAGE_LIMIT = 2_000;
 const GROUP_MESSAGE_MAX_FILES = 10;
 const DEFAULT_DAILY_LIMIT = 30;
@@ -69,8 +70,19 @@ export function change_moss_window(home, key, change) {
 }
 
 function window_text(value) {
-  if (typeof value !== 'string' || [...value].length > WINDOW_TEXT_LIMIT) throw new Error(t('MOSS 发言习惯和群说明须为不超过 500 字的文本。'));
+  if (typeof value !== 'string' || [...value].length > WINDOW_TEXT_LIMIT) throw new Error(t('MOSS 说话方式须为不超过 500 字的文本。'));
   return value;
+}
+
+/** Enforce the note limit on new edits without truncating combined legacy data. */
+export function note_text(value) {
+  if (typeof value !== 'string' || [...value].length > NOTE_LIMIT) throw new Error(t('本群备注须为不超过 1000 字的文本。'));
+  return value;
+}
+
+/** A group saved before 本群备注 (#25612) kept its description and speaking style apart; read them as one note, description first. */
+export function legacy_group_note(value = {}) {
+  return [value.about, value.habit].filter(text => typeof text === 'string' && text.trim()).join('\n\n');
 }
 
 export const RETIRED_STEWARD_SKILL = 'discuss-report';
@@ -87,17 +99,15 @@ export function moss_window_preferences(value = {}) {
       !Array.isArray(skills) || skills.some(id => typeof id !== 'string' || !/^[a-z0-9][a-z0-9_-]*$/i.test(id) ||
         ['local-stt-setup', 'local-tts-setup', 'notify-setup', 'cloudflare-deploy'].includes(id.toLowerCase())) ||
       typeof model !== 'string' || typeof effort !== 'string' || typeof service_tier !== 'string') throw new Error(t('MOSS 群窗口设置无效。'));
-  return { habit: window_text(value.habit ?? ''), about: window_text(value.about ?? ''), work_policy, daily_limit, daily_tasks,
+  return { note: value.note ?? legacy_group_note(value), work_policy, daily_limit, daily_tasks,
     adapter, preset, model, effort, service_tier, project_access, read_directories, read_directory: read_directories[0] || '', skills: [...new Set(skills.filter(id => id.toLowerCase() !== RETIRED_STEWARD_SKILL))] };
 }
 
-/** Resolve preferences at task time. An empty override uses the group default. */
-export function moss_window_habits(settings, key, { configured_only = false } = {}) {
+/** Resolve preferences at task time: the private window's speaking style, or a group's saved preferences and note. */
+export function moss_window_habits(settings, key) {
   const { habits = {}, windows = {} } = settings || {};
   if (!key) return { habit: window_text(habits.private || '') };
-  const preferences = moss_window_preferences(windows[key]);
-  return { ...preferences, habit: preferences.habit || window_text(habits.group || '') ||
-    (configured_only ? '' : t('简短、口语，不用 Markdown，只回答问题和查资料。')) };
+  return moss_window_preferences(windows[key]);
 }
 
 /** Use only levels this window's current software can enforce. */
@@ -107,10 +117,10 @@ export function moss_group_access(adapter, access, owner = true) {
   return owner || configured === 'read' ? configured : levels.includes('write') ? 'write' : 'read';
 }
 
-/** Apply only the two editable defaults, preserving fields not included in this update. */
+/** Apply only the private window's speaking style; the groups' default style now lives in 群聊通用规则. */
 export function moss_habits_patch(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(t('MOSS 群窗口设置无效。'));
-  return Object.fromEntries(['private', 'group'].filter(key => Object.hasOwn(value, key)).map(key => [key, window_text(value[key])]));
+  return Object.fromEntries(['private'].filter(key => Object.hasOwn(value, key)).map(key => [key, window_text(value[key])]));
 }
 
 /** Validate the full set submitted by the settings editor (omitting a field resets it to the default). */
@@ -122,6 +132,7 @@ export function moss_windows_patch(value) {
       throw new Error(t('MOSS 群窗口设置无效。'));
     }
     const validated = moss_window_preferences(settings);
+    if (Object.hasOwn(settings, 'note')) validated.note = note_text(settings.note);
     if (Object.hasOwn(settings, 'read_directories') || Object.hasOwn(settings, 'read_directory')) {
       if (validated.read_directories.some(path => !existsSync(path) || !statSync(path).isDirectory())) throw new Error(t('MOSS 群窗口设置无效。'));
       validated.read_directories = validated.read_directories.map(path => realpathSync(path));
@@ -168,8 +179,7 @@ export function moss_window_prompt(window) {
     window.work_policy === 'answer' ? t('群友委托实际工作时先向房主确认。')
       : window.work_policy === 'small' ? t('群友委托的小事可以直接做，超过一两分钟或需要多来源检索时先向房主确认。') : '',
     window.reply?.owner_answer_to && t('房主的当前答复接续消息 #{id}。先读取原消息，再按房主的答复继续。', { id: window.reply.owner_answer_to }),
-    window.about && t('群说明（房主设定）：\n{text}', { text: window.about }),
-    habit,
+    window.note && t('本群备注（房主设定）：\n{text}', { text: window.note }),
   ];
   return instructions.filter(Boolean).join('\n\n');
 }

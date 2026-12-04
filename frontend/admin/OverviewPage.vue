@@ -142,7 +142,7 @@ watch(refreshed, () => check(true));
   <section>
     <h3 class="panel-section-title"><UIcon name="i-lucide-monitor" />{{ t('本机') }}</h3>
     <div class="panel-rows">
-      <div class="panel-row">
+      <div class="panel-row service-row">
         <div class="panel-tile"><UIcon name="i-lucide-server" /></div>
         <div class="panel-main">
           <div class="panel-title">{{ t('共议服务') }} <span class="panel-tag" :class="service.running ? 'is-green' : service.website ? 'is-amber' : 'is-gray'">
@@ -291,6 +291,8 @@ watch(refreshed, () => check(true));
 <style scoped>
 .runtime-row .panel-title, .version-row .panel-title { flex-wrap: nowrap; overflow: hidden; white-space: nowrap; }
 .runtime-row .panel-button, .version-row .panel-button { min-inline-size: 9rem; justify-content: center; white-space: nowrap; }
+.runtime-row:lang(en) .panel-title, .version-row:lang(en) .panel-title { flex-wrap: wrap; white-space: normal; overflow-wrap: anywhere; }
+.runtime-row:lang(en) .panel-tag, .version-row:lang(en) .panel-tag { height: auto; min-height: 24px; }
 .version-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; block-size: 3lh; }
 /* The note changes with the switch's state; a fixed height keeps the rows below in place. */
 .hosting-note { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; block-size: 2lh; }
@@ -301,6 +303,14 @@ watch(refreshed, () => check(true));
 
   .hosting-note { -webkit-line-clamp: 3; block-size: 3lh; }
   .runtime-row .panel-button, .version-row .panel-button { min-inline-size: 0; inline-size: 7.6rem; padding-inline: 5px; }
+  :is(.service-row, .runtime-row, .version-row):lang(en) {
+    display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 6px 14px;
+  }
+  :is(.service-row, .runtime-row, .version-row):lang(en) > .panel-side {
+    grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end;
+  }
+  .version-row:lang(en) > .panel-side { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .version-row:lang(en) .panel-button { inline-size: 100%; height: 42px; white-space: normal; }
 }
 .version-select { width: 100%; margin-bottom: 12px; }
 .update-steps { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; font-size: 14px; }

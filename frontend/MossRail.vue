@@ -184,11 +184,10 @@ function access_action() {
   const current = is_private ? window_software.value.project_access || "read" : group
     ? rail_models.value?.participants?.[moss_member.value?.name]?.project_access || window_software.value.project_access || "read"
     : settings.value?.project_access || access_levels(adapter).at(-1);
-  const allowed = is_private ? ["read", "auto"] : group ? access_levels(adapter) : [];
-  const restriction = is_private ? t("私信窗口只能只读或自动") : t("主理人固定使用软件支持的最高档。");
+  const allowed = is_private || group ? access_levels(adapter) : [];
   const options = access_options(adapter, bridge.full_only_hint?.(adapter)).map(option => ({
     ...option, label: t(option.label), disabled: !allowed.includes(option.value) || option.disabled,
-    hint: group || allowed.includes(option.value) ? (option.disabled ? t(option.hint) : undefined) : restriction,
+    hint: allowed.includes(option.value) ? (option.disabled ? t(option.hint) : undefined) : t("主理人固定使用软件支持的最高档。"),
   }));
   return choice_menu(t("项目权限"), "i-lucide-shield", settings_reason.value, options, {
     current, select: async project_access => {
@@ -341,6 +340,8 @@ const loaded_work = computed(() => {
 .moss-work li > button.is-archived { opacity: .6; }
 .moss-work-icon { flex-shrink: 0; width: 14px; height: 14px; color: var(--ui-text-dimmed); }
 .moss-work-title { flex: 1; min-width: 0; overflow: hidden; color: var(--ui-text-toned); text-overflow: ellipsis; white-space: nowrap; }
+.moss-work:lang(en) .moss-work-archive { flex: none; }
+.moss-work:lang(en) .channel-relay-report { max-width: 55%; height: auto; min-height: 18px; padding-block: 2px; line-height: 12px; white-space: normal; }
 .moss-work-empty { margin: 0; color: var(--ui-text-dimmed); font-size: 12px; line-height: 1.7; }
 .moss-work-archived { margin-top: 8px; }
 </style>

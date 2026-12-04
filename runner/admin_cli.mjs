@@ -85,7 +85,9 @@ export const HELP = t(`用法：codiscuss admin <命令> [参数]（与管理面
   logout <目标> <程序>
 
 API 密钥、技能、工作流、系统提示词（目标同上）
-  key list <目标>  /  key add <目标> --base-url <地址> --key <密钥>  /  key remove <目标> <编号>
+  key list <目标>  /  key add <目标> --base-url <地址> --key-file <文件|->  /  key remove <目标> <编号>
+  key show <目标> <编号>  /  key edit <目标> <编号> [--base-url <地址>] [--key-file <文件|->]
+  请从文件读取密钥，或用 --key-file - 从标准输入读取，避免在命令行中写入明文。
   skill library  /  skill import <文件夹或.zip>  /  skill delete <名>
   skill list <目标>  /  skill install <目标> <名>...  /  skill remove <目标> <名>...
   workflow list <目标>  /  workflow install <目标>  /  workflow update <目标>
@@ -107,6 +109,7 @@ API 密钥、技能、工作流、系统提示词（目标同上）
   + t('  storage object [share ID [--days N] | shares ID | revoke-share ID SHARE_ID] [--account NAME]  管理云空间分享链接') + '\n'
   + t('    大附件保留 1–90 天（默认 7 天），空间上限默认 10240 MiB，走云空间门槛默认 20 MiB 且不超过附件上限') + '\n'
   + t('  storage attachments [ROOM [clear ID... --confirm]]  按房间查看附件占用、列出某房间附件或清理所选附件原件') + '\n'
+  + t('  storage attachments clear-batch --file FILE --confirm  按 JSON 中的 rooms、room_id 和 ids 批量清理附件原件') + '\n'
   + t('  account add <名> --project-data-root <目录>   将新账号的项目、工作区和成员草稿放在指定目录') + '\n'
   + t('  account migrate-data <名> --project-data-root <目录>   停止实例并迁移项目数据') + '\n'
   + t('  account migration-backups <名>   查看各迁移备份的位置与字节数') + '\n'
@@ -230,10 +233,22 @@ function login_methods(methods = {}) {
     : t('{value1}：{value2}（login set <目标> {value3} {value4} {value5}）', { value1: item.key, value2: item.label, value3: cli, value4: item.key, value5: (item.fields || []).map(field => `--set ${field}=…`).join(' ') })))]));
 }
 
+/** Read a plain-text API key from a file or standard input without echoing it. */
+function read_key_input(file) {
+  try { return readFileSync(file === '-' ? 0 : file, 'utf8').trim(); }
+  catch { throw new Error(t('无法读取 API 密钥，请检查文件或标准输入')); }
+}
+
 async function key_command(call, [action, who, ref], values) {
   const base = is_owner(need(who, t('目标'))) ? 'owner/keys' : `accounts/${who}/keys`;
+  const key_file = values['key-file'];
   if (action === 'list') return call(base);
-  if (action === 'add') return call(base, { base_url: need(values['base-url'], '--base-url'), api_key: need(values.key, '--key') });
+  if (action === 'add') return call(base, { base_url: need(values['base-url'], '--base-url'), api_key: read_key_input(need(key_file, '--key-file')) });
+  if (action === 'show') return call(`${base}/${encodeURIComponent(need(ref, t('编号')))}`);
+  if (action === 'edit') {
+    if (values['base-url'] === undefined && key_file === undefined) throw new Error(HELP);
+    return call(`${base}/edit`, { ref: need(ref, t('编号')), base_url: values['base-url'], api_key: key_file === undefined ? undefined : read_key_input(need(key_file, '--key-file')) });
+  }
   if (action === 'remove') return call(`${base}/remove`, { ref: need(ref, t('编号')) });
   throw new Error(HELP);
 }
@@ -572,7 +587,7 @@ export async function admin_cli(args, { client = panel_client, print = text => p
     url: { type: 'string' }, 'key-file': { type: 'string' }, 'use-admin': { type: 'boolean' }, 'retention-days': { type: 'string' }, test: { type: 'boolean' }, clear: { type: 'boolean' }, account: { type: 'string' },
     'quota-mib': { type: 'string' }, 'threshold-mib': { type: 'string' },
     days: { type: 'string' }, purge: { type: 'boolean' }, folder: { type: 'boolean' },
-    set: { type: 'string', multiple: true }, 'base-url': { type: 'string' }, key: { type: 'string' }, file: { type: 'string' }, group: { type: 'string' },
+    set: { type: 'string', multiple: true }, 'base-url': { type: 'string' }, file: { type: 'string' }, group: { type: 'string' },
     full: { type: 'boolean' }, config: { type: 'string' }, site: { type: 'string' }, source: { type: 'string' },
   } });
   const [command, ...rest] = positionals;
@@ -641,6 +656,10 @@ export async function admin_cli(args, { client = panel_client, print = text => p
       if (rest.length === 1 && rest[0] === 'clean') return call('storage/clean', {});
       if (rest[0] === 'attachments') {
         const [, room_id, action, ...ids] = rest;
+        if (room_id === 'clear-batch') {
+          if (action || !values.file || !values.confirm) throw new Error(HELP);
+          return call('storage/attachments/clear-batch', JSON.parse(readFileSync(values.file, 'utf8').replace(/^\uFEFF/, '')));
+        }
         if (!room_id) return call('storage').then(report => report.attachment_rooms || []);
         if (!action) return call('storage/attachments', { room_id });
         if (action === 'clear' && ids.length && values.confirm) return call('storage/attachments/clear', { room_id, ids });

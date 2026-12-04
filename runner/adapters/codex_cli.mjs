@@ -178,7 +178,9 @@ async function check_codex_permissions(config, task, permissions, spawn_process)
 /**
  * One turn through `codex_bridge.mjs`, which runs `codex app-server` under the per-run permission profile and prints
  * `codex exec --json` events, so an interjection can enter the running turn. Every continuation names the exact bound
- * thread; 全放开 has no profile and opens the thread without sandbox or approval instead.
+ * thread; 全放开 has no profile and opens the thread without sandbox or approval instead. The bridge selects this run's
+ * profile by name when it opens the thread: a resumed thread otherwise keeps the permissions saved with it, and its
+ * saved profile name, defined only for the run that wrote it, no longer loads (tested 0.174.0, §3.13-10).
  */
 function invocation(config, binding, task) {
   const refusal = codex_sandbox_refusal(config);
@@ -188,7 +190,9 @@ function invocation(config, binding, task) {
   // The bridge sets these only when it starts a thread; the runner sends the member's prompt only for a new one.
   const developer_instructions = [codex_developer_instructions(), task.system_text || ''].filter(Boolean).join('\n\n');
   const input = `${JSON.stringify({ prompt: task.prompt, ...(task.on_followup ? { background: true } : {}), thread_id: binding.session_id || '', cwd: launch_directory(config, task),
-    model: config.model || '', effort: config.effort || '', service_tier: config.service_tier || '', full, ...(developer_instructions ? { developer_instructions } : {}),
+    model: config.model || '', effort: config.effort || '', service_tier: config.service_tier || '', full,
+    ...(permissions.name ? { permissions: permissions.name, ...(config.project_access === 'auto' ? { auto: true } : {}) } : {}),
+    ...(developer_instructions ? { developer_instructions } : {}),
     ...(task.images?.length ? { images: task.images.map(image => image.path) } : {}) })}\n`;
   return { executable: process.execPath, args: [CODEX_BRIDGE, config.executable, ...(full ? [] : permissions.args)], input,
     steer: (text, interjection_id) => `${JSON.stringify({ steer: text, interjection_id })}\n`,
@@ -504,13 +508,21 @@ function codex_fork(profile, thread_id, last_turn, spawn_process) {
     child.once('close', () => finish(new Error('Codex app-server 未完成分叉就退出了')));
     child.stdin.on('error', error => finish(error));
     child.stderr.resume();
+    const fork = access => send({ id: 2, method: 'thread/fork', params: { threadId: thread_id, excludeTurns: true, ...(last_turn ? { lastTurnId: last_turn } : {}), ...access } });
+    let retried = false;
     lines.on('line', line => {
       let reply;
       try { reply = JSON.parse(line); } catch { return; }
+      // Copying a borrowed thread has no delivery profile. Only retry a stale CoDiscuss-generated name, and do not
+      // give the copy new privileges. The next delivery will select its own freshly generated profile.
+      if (reply.id === 2 && !retried && /Could not load saved permission profile `codiscuss-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}`/i.test(reply.error?.message || '')) {
+        retried = true;
+        return fork({ sandbox: 'read-only', approvalPolicy: 'never' });
+      }
       if (reply.error && [1, 2].includes(reply.id)) return finish(new Error(`Codex 分叉会话失败：${reply.error.message}`));
       if (reply.id === 1) {
         send({ method: 'initialized', params: {} });
-        send({ id: 2, method: 'thread/fork', params: { threadId: thread_id, excludeTurns: true, ...(last_turn ? { lastTurnId: last_turn } : {}) } });
+        fork();
       } else if (reply.id === 2) {
         const id = reply.result?.thread?.id;
         finish(id ? null : new Error('Codex 分叉会话没有返回新会话 ID'), id);

@@ -1278,7 +1278,7 @@ function open_entry(entry) {
         <!-- The same four icons in the same order on every tab and in every folder (user 2026-11-28, #15757): adding files,
              a new folder, how they are shown, the transfer list, the recycle bin, then "更多操作" (refreshing, the recycle area). One that does not apply
              is greyed out in place, its wrapper saying why (a disabled button shows no tooltip of its own). -->
-        <UButton v-if="clipboard && mode === 'folder'" icon="i-lucide-clipboard-paste" color="neutral" variant="soft" size="sm" :label="t('粘贴')" :title="t('粘贴 {value1}', { value1: clipboard.name })" :disabled="busy" @click="paste" />
+        <UButton v-if="clipboard && mode === 'folder'" class="project-files-paste" icon="i-lucide-clipboard-paste" color="neutral" variant="soft" size="sm" :label="t('粘贴')" :title="t('粘贴 {value1}', { value1: clipboard.name })" :disabled="busy" @click="paste" />
         <span class="project-files-tool" :title="tool_blocks.upload || (mode === 'cloud' ? t('上传文件或文件夹（单个不超过 2 GiB）') : project_upload_available ? t('上传文件或文件夹') : view.object_storage ? t('上传文件（单个不超过 2 GiB）') : t('上传文件（单个不超过 {limit} MiB）', { limit: view.attachment_limit_mib }))">
           <UDropdownMenu v-if="(mode === 'cloud' || project_upload_available) && !tool_blocks.upload" :items="upload_items" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
             <UButton icon="i-lucide-upload" color="neutral" variant="ghost" size="sm" :aria-label="t('上传')" />
@@ -1765,6 +1765,16 @@ function open_entry(entry) {
 .project-files-footer { display: flex; align-items: center; justify-content: space-between; height: 36px; padding: 0 14px; border-top: 1px solid var(--ui-border); color: var(--ui-text-dimmed); font-size: 12px; }
 .project-files-empty { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 40px 12px; font-size: 13px; color: var(--ui-text-muted); }
 .project-files-empty.is-small { padding: 8px 12px; justify-content: flex-start; font-size: 12px; }
+
+.project-files-footer:lang(en) { height: auto; min-height: 36px; gap: 8px; padding-block: 4px; }
+.project-files-footer:lang(en) > button { flex-shrink: 0; white-space: nowrap; }
+
+@media (max-width: 480px) {
+  .project-files-heading:lang(en) { position: relative; flex-direction: column; align-items: stretch; gap: 6px; }
+  .project-files-heading:lang(en) > div:first-child { display: flex; align-items: center; min-height: 32px; padding-inline-end: 90px; }
+  .project-files-tools:lang(en) { justify-content: flex-end; }
+  .project-files-paste:lang(en) { position: absolute; inset: 0 0 auto auto; }
+}
 
 @media (max-width: 640px) {
   .project-explorer-path { min-height: 36px; padding: 4px 8px 4px 2px; font-size: 12px; line-height: 18px; }

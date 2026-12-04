@@ -1,7 +1,8 @@
 /** Provider presets and independent wire protocols; model IDs are never rewritten. */
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { atomic_json } from './files.mjs';
 
 export { API_PROVIDERS } from './adapters/profiles.mjs';
 const PROTOCOLS = ['responses', 'chat', 'anthropic', 'gemini'];
@@ -42,6 +43,24 @@ export function save_api_key(home, input) {
   return { api_key_ref };
 }
 
+/** Read a key for the administrator without following links supplied by a hosted account. */
+export function admin_key_record(home, ref) {
+  if (!/^[a-f0-9-]{36}$/i.test(ref)) return null;
+  const directory = join(home, 'api-keys'), path = join(directory, `${ref}.json`);
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return null;
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat?.isFile()) return null;
+  let saved;
+  try { saved = JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+  if (!saved || typeof saved.base_url !== 'string') return null;
+  return { saved, path, time: stat.mtimeMs };
+}
+
+/** Replace the saved record atomically without changing its reference or administrator marker. */
+export function update_api_key(record, { base_url, api_key }) {
+  atomic_json(record.path, { ...record.saved, base_url, api_key, selection_time: record.saved.selection_time ?? record.time });
+}
+
 /** The references of keys the computer owner provided (see save_api_key). */
 export function managed_api_keys(home) {
   const directory = join(home, 'api-keys');
@@ -51,15 +70,18 @@ export function managed_api_keys(home) {
   }).map(name => name.slice(0, -5));
 }
 
-/** Map each API root to its most recently saved key reference, so a new form need not ask again. */
+/** Map each API root to its newest key reference without changing precedence on edits. */
 export function saved_api_keys(home) {
   const directory = join(home, 'api-keys');
-  if (!existsSync(directory)) return {};
+  if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return {};
   const saved = readdirSync(directory).filter(name => /^[a-f0-9-]{36}\.json$/i.test(name)).map(name => {
-    const path = join(directory, name);
-    try { return { ref: name.slice(0, -5), base_url: JSON.parse(readFileSync(path, 'utf8')).base_url, time: statSync(path).mtimeMs }; }
+    const ref = name.slice(0, -5);
+    try {
+      const record = admin_key_record(home, ref);
+      return record && { ref, base_url: record.saved.base_url, time: record.saved.selection_time ?? record.time };
+    }
     catch { return null; }
-  }).filter(Boolean).sort((a, b) => a.time - b.time);
+  }).filter(Boolean).sort((a, b) => a.time - b.time || a.ref.localeCompare(b.ref));
   return Object.fromEntries(saved.map(item => [item.base_url, item.ref]));
 }
 

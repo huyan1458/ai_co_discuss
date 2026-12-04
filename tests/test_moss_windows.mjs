@@ -960,8 +960,12 @@ test('a group turns on only from the web page, the owner can stop it over the ch
   const read_directory = join(home, 'reference');
   mkdirSync(read_directory);
   const result = await moss_group_command(home, { action: 'group-settings', channel: channel.id, chat_id: '7',
-    settings: { read_directory, daily_tasks: 1, skills: ['share-card'] } },
+    settings: { read_directory, daily_tasks: 1, skills: ['share-card'], note: '本群备注测试' } },
     { channels: [channel], start_service: async () => ({ running: true }) });
+  assert.equal(result.note, '本群备注测试');
+  await assert.rejects(moss_group_command(home, { action: 'group-settings', channel: channel.id, chat_id: '7',
+    settings: { note: '字'.repeat(1001) } }, { channels: [channel], start_service: async () => ({ running: true }) }),
+  /1000|1,000/);
   const [registration] = read_registry(home);
   const { config } = configuration_snapshot(registration);
   assert.equal(config.room, result.room_id);
@@ -979,10 +983,10 @@ test('a group turns on only from the web page, the owner can stop it over the ch
   assert.equal(message.external.message_id, 'live-1');
   const member = room.free.members[0];
   const execution = await api(config, '/executions', { member_id: member.id, client_id: 'group-client' });
-  save_launch_settings(home, {}, { habits: { group: '短答测试' } });
   const task = free_task_files(config, member, execution, {});
   const contract = JSON.parse(readFileSync(task.task_path, 'utf8'));
-  assert.equal(contract.window.habit, '短答测试');
+  assert.equal(contract.window.note, '本群备注测试');
+  assert.match(task.prompt, /本群备注测试/);
   assert.equal(contract.untrusted_speakers, true);
   assert.deepEqual(contract.skills, []);
   assert.deepEqual(contract.host_permissions, ['create_rooms']);
@@ -1164,7 +1168,9 @@ test('MOSS room controls persist window settings and enforce group and private b
       settings: { adapter: 'codex_cli' } }, options);
     assert.equal(changed.adapter, 'codex_cli');
   }
-  await assert.rejects(room_member_access(home, { ...private_input, project_access: 'full' }), /自动档|automatic/);
+  assert.equal((await room_member_access(home, { ...private_input, project_access: 'full' })).project_access, 'full');
+  assert.equal(launch_settings(home).steward.private.project_access, 'full');
+  await assert.rejects(room_member_access(home, { ...private_input, project_access: 'auto' }), /不支持这个项目权限|does not support this project access/);
   for (const action of ['add', 'rejoin', 'remove', 'away', 'role']) await assert.rejects(room_member(home, { ...group_input, action }), /成员名单|roster/);
   await assert.rejects(room_settings(home, { ...private_input, cwd: home }), /工作目录固定|working folder is fixed/);
   await assert.rejects(room_settings(home, { ...group_input, extra_directories: [{ path: home, access: 'read' }] }), /互相包含|overlap/);
@@ -1777,10 +1783,10 @@ test('a group allows only one interjection in flight and merges the next arrival
 });
 
 test('window habits are scoped', () => {
-  const settings = { habits: { private: '私聊', group: '默认群' }, windows: { 'fake:7': { habit: '群覆盖' } } };
+  const settings = { habits: { private: '私聊', group: '默认群' }, windows: { 'fake:7': { note: '群备注' } } };
   assert.equal(moss_window_habits(settings).habit, '私聊');
-  assert.equal(moss_window_habits(settings, 'fake:7').habit, '群覆盖');
-  assert.equal(moss_window_habits(settings, 'fake:8').habit, '默认群');
+  assert.equal(moss_window_habits(settings, 'fake:7').note, '群备注');
+  assert.equal(moss_window_habits(settings, 'fake:8').note, '');
 });
 
 test('a public group question tags the actual owner once; an unmarked question stays private', async t => {

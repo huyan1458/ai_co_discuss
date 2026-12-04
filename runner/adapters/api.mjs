@@ -135,8 +135,13 @@ function role_tools(context) {
       sections: { type: 'object', properties: { requirements: { type: 'array', items: TEXT }, delegation: { type: 'array', items: TEXT }, progress: { type: 'array', items: TEXT } } },
       conflicts: { type: 'array', items: { type: 'object', properties: { id: TEXT, scenario: TEXT } } },
       kind: TEXT, workflow: TEXT, update: TEXT, extra_sources: { type: 'array', items: { type: 'object', properties: { room_id: TEXT, message_id: NUMBER } } } }, ['action']));
-  if (context.experience_access) tools.push(tool('propose_experience', t('建议须引用本房间的用户消息或派活记录。'),
-    { message_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, action: TEXT, stage: TEXT, intent: TEXT, complete: { type: 'boolean' }, kind: TEXT, workflow: TEXT }, ['message_id', 'text']));
+  if (context.experience_access) tools.push(tool('propose_experience', t('建议须引用本房间的用户消息或派活记录。房主主动总结时，先核实来源，再提交发起消息编号与建议列表。'),
+    { message_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, action: TEXT, stage: TEXT, intent: TEXT, complete: { type: 'boolean' }, kind: TEXT, workflow: TEXT,
+      summary_message_id: NUMBER, suggestions: { type: 'array', items: { type: 'object', properties: {
+        message_id: NUMBER, text: TEXT, kind: TEXT, id: TEXT, remove: { type: 'boolean' },
+        expires_at: { type: ['string', 'null'] }, room_id: TEXT, workflow: TEXT, workflow_action: TEXT,
+        extra_sources: { type: 'array', items: { type: 'object', properties: { message_id: NUMBER } } },
+      } } } }, []));
   if (context.channel_send_access) tools.push(tool('channel_send', t('先读渠道发送要求，再带凭据提交回答。'),
     { text: TEXT, ticket: TEXT, ...(context.private_channel_supplements ? { channel: TEXT } : {}),
       ...(context.moss_window_access ? { attachments: { type: 'array', items: TEXT } } : {}) }, ['text']));

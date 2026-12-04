@@ -21,7 +21,7 @@ import { format_date } from "./timezone.js";
  */
 import { computed, onMounted, ref } from "vue";
 import { t } from "./i18n.js";
-import { format_storage_bytes } from "./storage-format.js";
+import { attachment_kind, format_storage_bytes } from "./storage-format.js";
 import CloudShares from "./CloudShares.vue";
 
 const props = defineProps({ load: { type: Function, required: true }, clear: { type: Function, required: true }, cloud: Boolean,
@@ -71,8 +71,6 @@ const emit = defineEmits(["cleared", "failed"]);
 const DAY_MS = 86400000;
 const KINDS = [["all", t("全部")], ["image", t("图片")], ["video", t("音视频")], ["archive", t("压缩包")], ["document", t("文档")], ["other", t("其他")]];
 const AGES = [[0, t("全部时间")], [7, t("7 天前")], [30, t("30 天前")]];
-const ARCHIVE = /\.(zip|7z|rar|tar|gz|tgz|xz|bz2|\d{3})$/i;
-const DOCUMENT = /\.(pdf|docx?|xlsx?|pptx?|md|txt|csv|json|html?)$/i;
 
 const files = ref([]);
 const loading = ref(true);
@@ -84,26 +82,17 @@ const kind = ref("all");
 const age = ref(0);
 const chosen = ref(new Set());
 
-/** Which filter group a file falls in, from its type and then its name. */
-function kind_of(file) {
-  if (file.content_type.startsWith("image/")) return "image";
-  if (/^(video|audio)\//.test(file.content_type)) return "video";
-  if (ARCHIVE.test(file.file_name)) return "archive";
-  if (file.content_type === "application/pdf" || DOCUMENT.test(file.file_name)) return "document";
-  return "other";
-}
-
 const kept = computed(() => files.value.filter(file => !file.cleared_at));
 const shown = computed(() => {
   const cutoff = age.value ? Date.now() - age.value * DAY_MS : Infinity;
   // A room's files are freed largest first; the cloud space reads as a list of what was saved, newest first.
   const needle = query.value.trim().toLocaleLowerCase();
-  return kept.value.filter(file => (kind.value === "all" || kind_of(file) === kind.value) && Date.parse(file.created_at) < cutoff
+  return kept.value.filter(file => (kind.value === "all" || attachment_kind(file) === kind.value) && Date.parse(file.created_at) < cutoff
     && (!needle || String(file.file_name).toLocaleLowerCase().includes(needle)))
     .sort(props.cloud ? (a, b) => String(b.created_at).localeCompare(String(a.created_at)) : (a, b) => b.size - a.size);
 });
 const kind_bytes = computed(() => Object.fromEntries(KINDS.map(([key]) => [key,
-  kept.value.filter(file => key === "all" || kind_of(file) === key).reduce((sum, file) => sum + file.size, 0)])));
+  kept.value.filter(file => key === "all" || attachment_kind(file) === key).reduce((sum, file) => sum + file.size, 0)])));
 const chosen_bytes = computed(() => kept.value.filter(file => chosen.value.has(file.id)).reduce((sum, file) => sum + file.size, 0));
 const all_shown_chosen = computed(() => shown.value.length > 0 && shown.value.every(file => chosen.value.has(file.id)));
 const cleared_count = computed(() => files.value.length - kept.value.length);
@@ -243,8 +232,8 @@ defineExpose({ reload });
 .cleaner-download:disabled { opacity: .3; cursor: default; }
 .cleaner-download svg { width: 16px; height: 16px; }
 .cleaner-filters { display: flex; flex-wrap: wrap; gap: 6px; }
-.cleaner-chip { display: inline-flex; align-items: baseline; gap: 5px; padding: 3px 10px; color: inherit; font: inherit; font-size: 12px; background: transparent; border: 1px solid color-mix(in srgb, currentColor 22%, transparent); border-radius: 999px; cursor: pointer; }
-.cleaner-chip small { width: 8ch; text-align: right; white-space: nowrap; opacity: .6; font-variant-numeric: tabular-nums; }
+.cleaner-chip { display: inline-flex; align-items: baseline; gap: 5px; padding: 3px 10px; color: inherit; font: inherit; font-size: 12px; white-space: nowrap; background: transparent; border: 1px solid color-mix(in srgb, currentColor 22%, transparent); border-radius: 999px; cursor: pointer; }
+.cleaner-chip small { min-width: 8ch; text-align: right; opacity: .6; font-variant-numeric: tabular-nums; }
 .cleaner-chip[aria-pressed="true"] { color: #3973f9; border-color: #3973f9; background: color-mix(in srgb, #3973f9 10%, transparent); }
 .cleaner-list { height: min(39vh, 320px); margin: 0; padding: 0; overflow-y: auto; scrollbar-gutter: stable; list-style: none; }
 .cleaner-list > .cleaner-empty { padding: 8px 4px; }
@@ -255,6 +244,7 @@ defineExpose({ reload });
 .cleaner-size { flex-shrink: 0; width: 76px; text-align: right; font-variant-numeric: tabular-nums; }
 .cleaner-all { opacity: .8; }
 .cleaner-footer { display: grid; grid-template-columns: minmax(0, 1fr) min(42%, 13rem); align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+.cleaner-footer:lang(en) { grid-template-columns: minmax(0, 1fr) min(50%, 13rem); }
 .cleaner-footer > span { display: -webkit-box; height: 2lh; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .cleaner-clear { min-height: 42px; padding: 4px 8px; color: #f05252; font: inherit; font-size: 12px; background: transparent; border: 1px solid #f05252; border-radius: 6px; cursor: pointer; }
 .cleaner-clear.is-confirming { color: #fff; background: #f05252; }

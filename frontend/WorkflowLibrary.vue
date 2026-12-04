@@ -205,6 +205,9 @@ function start_resize(event) {
 .workflow-library-conflict { position: absolute; top: 56px; left: 50%; transform: translateX(-50%); z-index: 5; display: flex; align-items: center; gap: 8px;
   padding: 6px 10px; border-radius: 10px; border: 1px solid var(--ui-warning); background: var(--ui-bg-elevated); color: var(--ui-text); font-size: 13px; max-width: calc(100% - 32px); }
 .workflow-library-conflict.is-readonly { border-color: var(--ui-border-accented); color: var(--ui-text-muted); }
+.workflow-library-conflict:lang(en) { width: max-content; }
+.workflow-library-conflict:lang(en) > span:nth-child(2) { min-width: 0; }
+.workflow-library-conflict:lang(en) > :deep(button) { flex-shrink: 0; white-space: nowrap; }
 .workflow-library-loading { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; color: var(--ui-text-dimmed); pointer-events: none; font-size: 13px; }
 .workflow-library-loading > span { width: 28px; height: 28px; }
 .workflow-library-loading > span:last-child { width: auto; height: auto; }

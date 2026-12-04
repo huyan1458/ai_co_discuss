@@ -211,6 +211,7 @@ async function save() {
 .room-template-form { display: grid; gap: 14px; }
 .room-template-target .expert-card-modes { width: 100%; }
 .room-template-target .expert-card-modes button { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.room-template-target:lang(en) .expert-card-modes > button { padding-inline: 4px; white-space: normal; overflow-wrap: anywhere; }
 .room-template-summary { padding: 10px 12px; border: 1px solid var(--ui-border-muted); border-radius: 8px; background: color-mix(in srgb, var(--ui-bg-elevated) 45%, transparent); }
 .room-template-summary h4 { margin: 0 0 6px; color: var(--ui-text-muted); font-size: 12px; font-weight: 600; }
 .room-template-summary dl { display: grid; gap: 4px; margin: 0; }

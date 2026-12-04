@@ -3037,8 +3037,9 @@ def record_api_event(database, record):
                 payload_to_log = {**payload_to_log, "proposal": True}
             if record["path"].startswith("/executions/") and isinstance(payload_to_log, dict):
                 payload_to_log = {key: value for key, value in payload_to_log.items() if key != "diagnostics"}
-            if isinstance(payload_to_log, dict) and "host_strategy" in payload_to_log:
-                payload_to_log = {**payload_to_log, "host_strategy": bool(payload_to_log["host_strategy"])}
+            if isinstance(payload_to_log, dict) and record["path"] == "/host-strategy":
+                payload_to_log = {key: bool(value) if key in ("host_strategy", "append") else value
+                                  for key, value in payload_to_log.items()}
             redacted_payload = redact_payload(payload_to_log, redacted_texts)
             data.setdefault("texts", {}).update({field: text_payload(value) for field, value in redacted_texts.items()})
             payload = json.dumps(redacted_payload, ensure_ascii=False)
@@ -3113,10 +3114,28 @@ def host_strategy_text(value):
 def set_host_strategy(connection, room_id, token, payload):
     """Save one room strategy under the owner credential."""
     require_owner(connection, room_id, token)
-    strategy = host_strategy_text(payload.get("host_strategy"))
     begin_write(connection)
     if connection.execute("SELECT archived FROM room_directory WHERE room_id=?", (room_id,)).fetchone()[0]:
         raise ValueError(Text("房间已存档；恢复后才能修改话题资料"))
+    if "append" in payload:
+        return append_host_strategy(connection, room_id, payload)
+    strategy = host_strategy_text(payload.get("host_strategy"))
+    connection.execute("UPDATE rooms SET host_strategy=? WHERE id=?", (strategy, room_id))
+    return {"host_strategy": strategy}
+
+
+def append_host_strategy(connection, room_id, payload):
+    """Append one owner-confirmed suggestion exactly once."""
+    key = payload.get("submission_id")
+    addition = host_strategy_text(payload["append"])
+    if not addition or not isinstance(key, str) or not re.fullmatch(r"[0-9a-f-]{36}", key):
+        raise ValueError(Text("{field} 须为不超过 {limit} 字的文本", field="submission_id", limit=36))
+    current = connection.execute("SELECT host_strategy FROM rooms WHERE id=?", (room_id,)).fetchone()[0]
+    applied = connection.execute(
+        "INSERT OR IGNORE INTO room_strategy_appends VALUES (?,?)", (room_id, key)).rowcount
+    if not applied:
+        return {"host_strategy": current}
+    strategy = host_strategy_text("\n\n".join(filter(None, (current, addition))))
     connection.execute("UPDATE rooms SET host_strategy=? WHERE id=?", (strategy, room_id))
     return {"host_strategy": strategy}
 
@@ -5226,7 +5245,9 @@ def dispatch_experience(connection, room_id, identifier):
             entries = [{"id": "host", "text": settings["system_prompts"]["host"], "scope": "global", "enabled": True}]
         for item in entries:
             if item["id"] == identifier and item["enabled"]:
-                return item["text"]
+                expires = item.get("expires_at")
+                if not expires or datetime.fromisoformat(expires.replace("Z", "+00:00")) > datetime.now(timezone.utc):
+                    return item["text"]
     except (OSError, KeyError, json.JSONDecodeError):
         pass
     raise error

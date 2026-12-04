@@ -170,6 +170,7 @@ const status = computed(() => {
 .invited-facts dd { min-width: 0; margin: 0; color: var(--ui-text-toned); text-align: right; overflow-wrap: anywhere; }
 .invited-actions { display: flex; flex-direction: column; gap: 6px; }
 .invited-action-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 6px; }
+.invited-action-row:lang(en) { grid-template-columns: repeat(auto-fit, minmax(min(116px, 100%), 1fr)); }
 /* Leaving is rare: it stays quiet beside 暂停 and turns red only when pointed at. */
 .invited-edit-actions { margin-top: 16px; }
 .invited-edit-note { margin: 10px 0 0; }

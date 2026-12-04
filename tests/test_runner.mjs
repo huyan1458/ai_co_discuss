@@ -1985,6 +1985,80 @@ test('Codex bridge confirms an interjection only on the matching completed user 
   assert.doesNotMatch(output, /private text/);
 });
 
+test('Codex bridge selects this run\'s permission profile when it opens a thread and starts no turn under another', { timeout: 20000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'codex-profile-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  // As Codex 0.174.0: a stored thread opens with the profile saved in it unless the request selects one, and refuses
+  // when that saved name is not defined; `kept` stands for a thread that last ran with full access.
+  writeFileSync(join(directory, 'app-server'), `
+    const send = message => process.stdout.write(JSON.stringify(message) + '\\n');
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (!id) return;
+      require('node:fs').appendFileSync('requests.jsonl', JSON.stringify({ method, params }) + '\\n');
+      if (method === 'config/read') return send({ id, result: { config: { model: 'native-model', model_reasoning_effort: 'low', service_tier: 'priority', model_provider: 'native-provider' } } });
+      if (method === 'thread/start' || method === 'thread/resume') {
+        if (params.sandbox) return send({ id, result: { thread: { id: params.threadId }, activePermissionProfile: null, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never' } });
+        if (method === 'thread/resume' && !params.permissions) return send({ id, error: { code: -32600, message: 'failed to load configuration: Could not load saved permission profile \`codiscuss-old\`' } });
+        return send({ id, result: { thread: { id: params.threadId || 'thread' },
+          activePermissionProfile: params.threadId === 'kept' ? null : { id: params.permissions }, sandbox: { type: 'workspaceWrite' },
+          approvalPolicy: params.threadId === 'old-approval' ? 'on-request' : params.approvalPolicy,
+          approvalsReviewer: params.approvalsReviewer } });
+      }
+      send({ id, result: method === 'turn/start' ? { turn: { id: 'turn' } } : {} });
+      if (method === 'turn/start') {
+        send({ method: 'turn/started', params: { threadId: params.threadId, turn: { id: 'turn' } } });
+        send({ method: 'turn/completed', params: { threadId: params.threadId, turn: { id: 'turn', status: 'completed' } } });
+      }
+    });`);
+  const run = async (config, binding) => {
+    rmSync(join(directory, 'requests.jsonl'), { force: true });
+    const call = adapter_of('codex_cli').invocation({ executable: process.execPath, cwd: directory, ...config }, binding, { prompt: 'start', draft_directory: directory });
+    const bridge = spawn(call.executable, call.args, { cwd: directory, stdio: ['pipe', 'pipe', 'pipe'] });
+    t.after(() => { if (bridge.exitCode === null) bridge.kill(); });
+    let stderr = '';
+    bridge.stderr.on('data', chunk => { stderr += chunk; });
+    bridge.stdout.resume();
+    bridge.stdin.write(call.input);
+    const [code] = await once(bridge, 'close');
+    const requests = readFileSync(join(directory, 'requests.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    return { code, stderr, requests, name: JSON.parse(call.input).permissions, opened: requests.find(request => request.method.startsWith('thread/')) };
+  };
+  const turned = result => result.requests.some(request => request.method === 'turn/start');
+
+  // A new thread, and a thread whose saved profile name was defined only for an earlier run, both open under this run's.
+  for (const session_id of ['', 'newly-created', 'stored']) {
+    const override = session_id === 'newly-created';
+    const result = await run({ project_access: override ? 'auto' : 'read',
+      ...(override ? { model: 'card-model', effort: 'high', service_tier: 'default' } : {}) }, { session_id });
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.name, /^codiscuss-/);
+    assert.equal(result.opened.method, session_id ? 'thread/resume' : 'thread/start');
+    assert.equal(result.opened.params.permissions, result.name);
+    assert.equal(result.opened.params.sandbox, undefined);
+    assert.equal(result.opened.params.approvalPolicy, override ? 'on-request' : 'never');
+    assert.equal(result.opened.params.approvalsReviewer, override ? 'auto_review' : undefined);
+    assert.equal(result.opened.params.modelProvider, 'native-provider');
+    assert.equal(result.opened.params.model, override ? 'card-model' : 'native-model');
+    assert.equal(result.opened.params.config.model_reasoning_effort, override ? 'high' : 'low');
+    assert.equal(result.opened.params.serviceTier, 'priority');
+    assert.equal(result.requests.find(request => request.method === 'turn/start').params.serviceTierForTurn, override ? 'default' : undefined);
+    assert.ok(turned(result));
+  }
+  // 全放开 names no profile: the thread opens without a sandbox, whatever was saved.
+  const full = await run({ project_access: 'full' }, { session_id: 'stored' });
+  assert.equal(full.code, 0, full.stderr);
+  assert.equal(full.opened.params.sandbox, 'danger-full-access');
+  assert.equal(full.opened.params.permissions, undefined);
+  // A server that keeps the saved full access instead of this run's profile gets no turn.
+  for (const session_id of ['kept', 'old-approval']) {
+    const kept = await run({ project_access: 'read' }, { session_id });
+    assert.equal(kept.code, 1);
+    assert.match(kept.stderr, /未采用本次权限配置|did not apply this run's permission settings/);
+    assert.equal(turned(kept), false);
+  }
+});
+
 for (const outcome of ['accept', 'refuse', 'interrupted', 'keep', 'same-turn', 'list-timeout']) {
   test(`Codex bridge gates late background reports on the runner: ${outcome}`, { timeout: 10000 }, async t => {
     const directory = mkdtempSync(join(tmpdir(), 'codex-background-'));
@@ -3656,9 +3730,11 @@ test(`${adapter} starts headlessly, binds emitted identity and preserves UTF-8 p
     // The bridge runs the configured Codex as app-server; the task travels as its first stdin line.
     assert.equal(call.executable, process.execPath); assert.match(call.args[0], /codex_bridge\.mjs$/); assert.equal(call.args[1], f.config.executable);
     const input = JSON.parse(readFileSync(join(f.task.draft_directory, 'stdin.txt'), 'utf8'));
-    assert.deepEqual(input, { prompt: f.task.prompt, thread_id: '', cwd: f.task.draft_directory, model: '', effort: '', service_tier: '', full: false });
-    assert.equal(typeof f.result.steer, 'function', 'a running Codex turn takes interjections');
     const overrides = call.args.filter((arg, index) => call.args[index - 1] === '-c');
+    // The bridge is told which profile of the overrides the thread must run under.
+    const permissions = JSON.parse(overrides[0].replace('default_permissions=', ''));
+    assert.deepEqual(input, { prompt: f.task.prompt, thread_id: '', cwd: f.task.draft_directory, model: '', effort: '', service_tier: '', full: false, permissions });
+    assert.equal(typeof f.result.steer, 'function', 'a running Codex turn takes interjections');
     assert.equal(overrides[2], 'approval_policy="never"');
     // On Windows the sandbox's TEMP moves into the writable drafts, so PowerShell keeps FullLanguage and UTF-8 output.
     const drafts = JSON.stringify(resolve(f.task.draft_directory).replaceAll('\\', '/'));
@@ -5956,6 +6032,31 @@ test('steward storage inventory and cleanup stay within the selected CoDiscuss r
   assert.ok(existsSync(backup));
   assert.equal(script('cleanup.py', ...backup_args, '--apply').status, 0);
   assert.ok(!existsSync(backup));
+});
+
+test('admin attachment batch validates all groups then returns independent room outcomes', async t => {
+  const { panel_clear_attachment_batch } = await import('../runner/admin_maintenance.mjs');
+  const calls = [];
+  const server = createServer(async (request, response) => {
+    let data = '';
+    for await (const chunk of request) data += chunk;
+    calls.push([request.method, request.url, JSON.parse(data)]);
+    const denied = request.url.includes('/denied/');
+    if (denied) response.statusCode = 403;
+    response.end(JSON.stringify(denied ? { error: 'not owner' } : { cleared: JSON.parse(data).ids, freed_bytes: 42 }));
+  });
+  await listen_local(server);
+  t.after(() => server.close());
+  const local = `http://127.0.0.1:${server.address().port}`;
+  const rooms = [{ room_id: 'first', ids: ['aa'] }, { room_id: 'denied', ids: ['bb'] }, { room_id: 'last', ids: ['cc', 'dd'] }];
+  await assert.rejects(panel_clear_attachment_batch(local, { rooms: [...rooms, { room_id: 'empty', ids: [] }] }));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await panel_clear_attachment_batch(local, { rooms }), [
+    { room_id: 'first', cleared: ['aa'], freed_bytes: 42 },
+    { room_id: 'denied', error: 'not owner' },
+    { room_id: 'last', cleared: ['cc', 'dd'], freed_bytes: 42 },
+  ]);
+  assert.deepEqual(calls, rooms.map(({ room_id, ids }) => ['POST', `/api/rooms/${room_id}/attachments/clear`, { ids }]));
 });
 
 test('idle storage stays cached and concurrent retries verify the whole blocked home immediately', async t => {
@@ -8735,6 +8836,60 @@ test('experience admission rejects incomplete drafts and limits replacement to t
   assert.throws(() => change_managed_experience(state, { action: 'confirm', ...admission_token(revised), attempt: 'old' }), { http_status: 409 });
   change_managed_experience(state, { action: 'confirm', ...admission_token(revised) });
   assert.deepEqual(state.entries.map(row => row.id), [other.id, revised.entry_id]);
+});
+
+test('room summary products have distinct outcomes and expiry is recorded once', () => {
+  const state = experiences({});
+  const source = { kind: 'host', room_id: 'r', message_id: 1, cited: 'user', summary_message_id: 2 };
+  const cutoff = new Date(Date.now() + 3600_000).toISOString();
+  const summary = { action: 'room-summary', counts: { rule: 1, workflow: 1, room_strategy: 1 },
+    suggestions: [
+      { source, input: { kind: 'rule', text: 'Temporary rule', expires_at: cutoff } },
+      { source, input: { kind: 'workflow', workflow: 'sample', workflow_action: 'remove', text: 'Retire sample' } },
+      { source, input: { kind: 'room_strategy', text: 'Room-only rule' } },
+    ] };
+  change_managed_experience(state, summary, source);
+  change_managed_experience(state, summary, source);
+  const [rule, workflow, room] = state.admissions;
+  assert.equal(state.admissions.length, 3);
+  assert.equal(rule.evidence_count, 1);
+  run_admission(state, rule, { outcome: 'pass', sections: admission_sections(rule.entry_id) });
+  assert.equal(state.entries.length, 0);
+  change_managed_experience(state, { action: 'confirm', ...admission_token(rule) });
+  assert.equal(state.entries[0].expires_at, cutoff);
+  for (const job of [workflow, room]) {
+    assert.throws(() => change_managed_experience(state, { action: 'confirm', ...admission_token(job) }));
+    change_managed_experience(state, { action: 'admission-refresh', ...admission_token(job) }, null, true);
+    run_admission(state, job, { outcome: 'pass', sections: admission_sections(rule.entry_id) });
+    change_managed_experience(state, { action: 'confirm', ...admission_token(job) });
+  }
+  assert.equal(room.application_pending, true);
+  assert.equal(workflow.status, 'effective');
+  change_managed_experience(state, { action: 'strategy-applied', id: room.id }, null, true);
+  assert.equal(room.status, 'effective');
+  state.entries[0].expires_at = '2000-01-01T00:00:00.000Z';
+  assert.equal(applicable_text(state), '');
+  change_managed_experience(state, { action: 'list' });
+  change_managed_experience(state, { action: 'list' });
+  assert.equal(state.entries[0].enabled, false);
+  assert.equal(state.history.filter(row => row.status === 'expired').length, 1);
+  const removal = change_managed_experience(state, { action: 'propose', kind: 'rule', id: rule.entry_id,
+    text: 'Retire temporary rule', remove: true }, source);
+  run_admission(state, removal, { outcome: 'pass', sections: admission_sections() });
+  assert.equal(state.entries.length, 1);
+  change_managed_experience(state, { action: 'confirm', ...admission_token(removal) });
+  assert.equal(state.entries.length, 0);
+});
+
+test('MOSS daily selection skips a summarized room until a new dispatch', () => {
+  const clock = new Date('2026-12-04T10:00:00Z');
+  const context = review_context({ lenses: ['used_rules'] }, [
+    { source: { kind: 'host', room_id: 'r', summary_message_id: 2 }, created_at: '2026-12-04T08:00:00Z' },
+  ], clock);
+  const dispatch = { room_id: 'r', experience_id: 'rule', created_at: '2026-12-04T07:00:00Z' };
+  assert.deepEqual(select_review_rooms(context, [], [dispatch]), []);
+  assert.deepEqual(select_review_rooms(context, [], [dispatch, { ...dispatch, created_at: '2026-12-04T09:00:00Z' }])
+    .map(row => row.room_id), ['r']);
 });
 
 function daily_review_fixture(t) {

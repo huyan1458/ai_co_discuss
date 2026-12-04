@@ -371,9 +371,14 @@ watch([open, () => entries.value.map((entry) => entry.agent.name).join()], ([sho
 .workflow-experts-detail { display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; }
 .workflow-experts-head { display: flex; align-items: center; gap: 10px; }
 .workflow-experts-title { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.workflow-experts-title:lang(en) { min-width: 25%; }
 .workflow-experts-name :deep(input) { padding-inline: 0; font-size: 17px; font-weight: 600; }
 .workflow-experts-title small { overflow: hidden; color: var(--ui-text-dimmed); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .workflow-experts-actions { display: flex; flex-shrink: 0; align-items: center; gap: 6px; }
+.workflow-experts-actions:lang(en) { flex-shrink: 1; min-width: 0; }
+.workflow-experts-actions:lang(en) > :deep(button:first-child) { min-width: 0; white-space: normal; text-align: start; }
+.workflow-experts-actions:lang(en) > :deep(button:first-child [data-slot="label"]) { white-space: normal; overflow-wrap: anywhere; }
+.workflow-experts-actions:lang(en) > :deep(button:last-child) { flex-shrink: 0; margin-inline-start: auto; white-space: nowrap; }
 /* Not `-status`: that is the footer's save state, whose flex: 1 here stretched this row over the tabs (#16895). */
 .workflow-experts-alert { min-height: 18px; }
 .workflow-experts-missing { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--ui-warning, #e0a33a); font-size: 12px; line-height: 18px; }
@@ -394,6 +399,7 @@ watch([open, () => entries.value.map((entry) => entry.agent.name).join()], ([sho
 .workflow-experts-skill-form { display: flex; align-items: center; gap: 6px; }
 .workflow-experts-skill-grow { flex: 1; min-width: 0; }
 .workflow-experts-status { flex: 1; color: var(--ui-text-dimmed); font-size: 12px; }
+.workflow-experts-status:lang(en) { min-width: 0; }
 .workflow-experts-status.is-dirty { color: var(--ui-warning, #e0a33a); }
 /* Phone and upright tablet: the list and the chosen card one at a time. */
 @media (max-width: 900px) {

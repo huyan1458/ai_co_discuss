@@ -30,6 +30,7 @@ MEMORY.local.md
 !.agents/skills/discuss-observer/
 !.agents/skills/workflow-creator/
 !.agents/skills/prompt-design/
+!.agents/skills/experience-summary/
 !.agents/skills/model-generation/
 !.agents/skills/video-generation/
 !.agents/skills/screen-acceptance/

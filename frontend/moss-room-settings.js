@@ -1,7 +1,7 @@
 import { computed, inject, reactive, ref, watch } from "vue";
 import { MOSS_KINDS, WINDOW_DEFAULTS, begin_moss_change, load_moss_local, load_moss_steward, moss_local, moss_scope_state, moss_steward, moss_window_key, patch_moss_window, read_directories_of, use_moss_scope } from "./moss.js";
+import { locale, t } from "./i18n.js";
 import { create_latest_guard } from "./latest-guard.js";
-import { t } from "./i18n.js";
 
 /** The room whose memory editor should open after switching tabs. */
 export const memory_editor_room = ref("");
@@ -111,12 +111,19 @@ export function use_moss_room_settings(bridge, room_of) {
   /** Save the top-level or private settings without overwriting other in-flight fields. */
   function save_steward(field, patch) {
     const private_patch = patch.private;
-    const habit = field === "private_habit" ? "private" : field === "group_default_habit" ? "group" : "";
     const apply = (settings) => private_patch ? patch_moss_window(settings, "private", private_patch)
-      : habit ? { ...settings, habits: { ...settings.habits, [habit]: patch.habits[habit] } }
+      : patch.habits ? { ...settings, habits: { ...settings.habits, ...patch.habits } }
         : patch.proactive ? { ...settings, proactive: { ...settings.proactive, ...patch.proactive } }
           : { ...settings, ...patch };
-    return save(`${private_patch ? "private" : "main"}:${field}`, apply, () => bridge.local_request("steward-settings", patch));
+    return save(`${private_patch ? "private" : "main"}:${field}`, apply, () => bridge.local_request("steward-settings", { ...patch, lang: locale }));
+  }
+
+  /** Save and optimistically update only the channels included in this edit. */
+  function save_platform_formats(patch) {
+    const apply = (settings) => ({ ...settings, platform_format_items:
+      (settings.platform_format_items || []).map((item) => Object.hasOwn(patch, item.id) ? { ...item, value: patch[item.id] } : item) });
+    return save("platform-formats", apply,
+      () => bridge.local_request("steward-settings", { platform_formats: patch, lang: locale }));
   }
 
   function save_group(field, patch) {
@@ -189,5 +196,5 @@ export function use_moss_room_settings(bridge, room_of) {
     finally { entry.deleting.delete(room_id); }
   }
 
-  return { state, kind, group_key, group_value, save_steward, save_group, save_memory, set_group_enabled, remove_listed, save_roster, delete_history };
+  return { state, kind, group_key, group_value, save_steward, save_platform_formats, save_group, save_memory, set_group_enabled, remove_listed, save_roster, delete_history };
 }

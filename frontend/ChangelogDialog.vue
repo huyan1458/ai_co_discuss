@@ -73,4 +73,5 @@ function open_feedback() {
 .changelog-more:hover { background: var(--ui-bg-accented); color: var(--ui-text); }
 .changelog-empty { color: var(--ui-text-muted); }
 .changelog-feedback { display: flex; align-items: center; gap: 2px; margin: 0; color: var(--ui-text-muted); font-size: 13px; }
+.changelog-feedback:lang(en) { flex-wrap: wrap; }
 </style>

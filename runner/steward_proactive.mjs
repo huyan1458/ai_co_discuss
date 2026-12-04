@@ -162,7 +162,15 @@ export function review_context(duty, reviews, now = new Date(), manual = false) 
   const recorded = reviews.filter(row => row.source?.kind === 'moss' && row.source?.cited === 'scheduled')
     .map(row => Date.parse(row.created_at)).filter(date => date <= end);
   const start = recorded.length ? Math.max(end - REVIEW_LOOKBACK_MS, ...recorded) : end - DAY_MS;
-  return { ...review_preferences(duty), from: new Date(start).toISOString(), to: now.toISOString(), manual };
+  const room_summaries = {};
+  if (!manual) for (const row of reviews) {
+    const at = Date.parse(row.created_at);
+    const room_id = row.source?.room_id;
+    if (row.source?.summary_message_id && room_id && at >= end - REVIEW_LOOKBACK_MS && at <= end &&
+        at > (room_summaries[room_id] ?? 0)) room_summaries[room_id] = at;
+  }
+  return { ...review_preferences(duty), from: new Date(start).toISOString(), to: now.toISOString(), manual,
+    ...(Object.keys(room_summaries).length ? { room_summaries } : {}) };
 }
 
 export function review_records(records, context) {
@@ -234,7 +242,14 @@ function review_rankings(rows) {
 
 /** Deterministic, round-robin selection, with pinned rooms outside the ordinary limit. */
 export function select_review_rooms(context, chains, dispatches) {
-  const rooms = review_metrics(review_records(chains, context), review_records(dispatches, context));
+  const messages = review_records(dispatches, context);
+  const rooms = review_metrics(review_records(chains, context), messages);
+  const pinned = new Set(context.pinned_rooms || []);
+  const with_new_dispatch = new Set(messages.filter(row =>
+    Date.parse(row.created_at) > (context.room_summaries?.[row.room_id] ?? 0)).map(row => row.room_id));
+  for (const id of Object.keys(context.room_summaries || {})) {
+    if (!pinned.has(id) && !with_new_dispatch.has(id)) rooms.delete(id);
+  }
   const ranks = review_rankings([...rooms.values()]);
   const enabled = REVIEW_LENSES.filter(lens => context.lenses.includes(lens));
   const pins = context.pinned_rooms || [];
@@ -272,7 +287,8 @@ async function dispatch_pages(config, context, view) {
 export async function prepare_review_context(config, duty, reports, now, manual = false) {
   const context = review_context(duty, reports, now, manual);
   const [chains, dispatches] = await Promise.all(['chains', 'messages'].map(view => dispatch_pages(config, context, view)));
-  return { ...context, rooms: select_review_rooms(context, chains, dispatches), pin_tokens: duty.pin_tokens || {} };
+  return { ...context, samples: { chains: chains.length, messages: dispatches.length },
+    rooms: select_review_rooms(context, chains, dispatches), pin_tokens: duty.pin_tokens || {} };
 }
 
 function review_text(duty, context) { return duty.text + REVIEW_CONTEXT_MARKER + JSON.stringify(context); }
@@ -284,7 +300,9 @@ export function read_review_context(message) {
   try {
     const context = JSON.parse(text.slice(split + REVIEW_CONTEXT_MARKER.length));
     if (!Number.isFinite(Date.parse(context.from)) || !(Date.parse(context.from) <= Date.parse(context.to))) return null;
-    return { ...review_preferences({}, context), from: context.from, to: context.to, manual: context.manual === true,
+    const samples = Number.isSafeInteger(context.samples?.chains) && Number.isSafeInteger(context.samples?.messages)
+      ? { samples: { chains: context.samples.chains, messages: context.samples.messages } } : {};
+    return { ...review_preferences({}, context), from: context.from, to: context.to, manual: context.manual === true, ...samples,
       ...(Array.isArray(context.rooms) ? { rooms: context.rooms, pin_tokens: context.pin_tokens || {} } : {}) };
   } catch { return null; }
 }

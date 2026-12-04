@@ -6,6 +6,11 @@
 import { computed, inject, nextTick, onMounted, ref, watch } from "vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import LimitPicker from "./LimitPicker.vue";
+import ExperiencePreview from "./ExperiencePreview.vue";
+import ExperienceMembers from "./ExperienceMembers.vue";
+import ExperienceBuiltin from "./ExperienceBuiltin.vue";
+import { effective_host_model_rules, host_model_rule_id } from "../runner/adapters/profiles.mjs";
+import { load_prompts, prompts, save_host_rule } from "./system-prompts-store.js";
 import { use_workflow_library } from "./workflow-library.js";
 import { experience_status, experience_with_admission } from "./experience-status.js";
 import { moss_avatar } from "./moss.js";
@@ -51,20 +56,64 @@ const data = computed(() => {
 const enabled_count = computed(() => data.value.entries.filter(item => item.enabled).length);
 
 // Three views of the same knowledge; the choice is remembered in this browser, and a return from another page restores it.
-const TAB_KEY = "codiscuss.experience_tab", TABS = ["rules", "organized", "log"];
-const tab = ref(props.restore?.tab || remembered_tab());
+// Five views: what an AI reads (预览), the host's rules, the members' notes, the built-in rules, and the review log.
+// Values remembered before the five tabs map onto them: 经验 → 主持人, 主持人读到的 → 预览, 复盘记录 → 记录.
+const TAB_KEY = "codiscuss.experience_tab", TABS = ["preview", "host", "members", "builtin", "log"];
+const OLD_TABS = { rules: "host", organized: "preview" };
+const tab_name = value => TABS.includes(OLD_TABS[value] || value) ? OLD_TABS[value] || value : "";
+const tab = ref(tab_name(props.restore?.tab) || remembered_tab());
 function remembered_tab() {
-  try { const saved = localStorage.getItem(TAB_KEY); return TABS.includes(saved) ? saved : "rules"; } catch { return "rules"; }
+  try { return tab_name(localStorage.getItem(TAB_KEY)) || "preview"; } catch { return "preview"; }
 }
+const TAB_LABELS = { preview: () => t("预览"), host: () => t("主持人"), members: () => t("成员"), builtin: () => t("内置"), log: () => t("记录") };
+// A jump from the preview (or another tab) to where a part is edited: which tab, what to show, what to start adding.
+const jump = ref({ key: 0, focus: "", add: "" });
+function go(target) {
+  jump.value = { key: jump.value.key + 1, focus: target.focus || "", add: target.add === true ? "" : target.add || "" };
+  tab.value = target.tab;
+  if (target.tab === "host" && target.add === true) start();
+  if (target.tab === "host" && target.focus) nextTick(() => focus_id(target.focus));
+}
+// Host rules of the owner's own for one model (内置 → 另写一条); they show in the 主持人 tab under 按模型.
+const model_rules = computed(() => effective_host_model_rules(prompts.value?.host_model_rules).filter(rule => rule.custom));
+const rule_draft = ref(null);
+function write_model_rule(model) {
+  const id = host_model_rule_id(model);
+  rule_draft.value = { id, model, text: prompts.value?.host_model_rules?.[id]?.text || "" };
+  tab.value = "host";
+  nextTick(() => document.getElementById("experience-" + id)?.scrollIntoView({ block: "center" }));
+}
+async function save_model_rule() {
+  const { id, text } = rule_draft.value;
+  rule_draft.value = null;
+  if (text.trim()) await save_host_rule(bridge, id, prompts.value?.host_model_rules?.[id] ? { text: text.trim() } : { create: true, text: text.trim() });
+}
+function model_rule_menu(rule) {
+  return [[{ label: t("编辑"), icon: "i-lucide-pencil", onSelect: () => { rule_draft.value = { id: rule.id, model: rule.model, text: rule.text }; } },
+    { label: t("删除"), icon: "i-lucide-trash-2", color: "error", onSelect: () => save_host_rule(bridge, rule.id, null) }]];
+}
+// "n 次派活引用": opened in place, read from the computer once per rule.
+const citations = ref({});
+async function toggle_citations(row) {
+  if (citations.value[row.id]) { delete citations.value[row.id]; return; }
+  citations.value[row.id] = { rows: null };
+  try { citations.value[row.id] = { rows: await bridge.read_experience_dispatches(row.id) }; }
+  catch (error) { delete citations.value[row.id]; bridge.notify("error", error.message); }
+}
+const preview_hosts = ref([]);
+load_prompts(bridge);
 watch(tab, value => { try { localStorage.setItem(TAB_KEY, value); } catch { /* storage blocked: it lasts this visit */ } });
 
 // The rules grouped by where they came from, decided by the program: the owner's own, learned in reviews, settled.
 const learned = row => [row.source, ...(row.sources || [])].some(source => ["host", "moss"].includes(source?.kind));
+const raised_by = row => !learned(row) ? "" : [row.source, ...(row.sources || [])].find(source => ["host", "moss"].includes(source?.kind)).kind;
 const entry_groups = computed(() => {
   const rows = data.value.entries;
   return [
     { key: "mine", title: t("你写的 {count}", { count: rows.filter(row => !row.distilled && !learned(row)).length }), rows: rows.filter(row => !row.distilled && !learned(row)) },
-    { key: "learned", title: t("从复盘学到的 {count}", { count: rows.filter(row => !row.distilled && learned(row)).length }), rows: rows.filter(row => !row.distilled && learned(row)) },
+    // Learned rules by who raised them, going by the first source: MOSS's reviews, or a host summarizing in a room.
+    { key: "moss", title: t("MOSS 总结 {count}", { count: rows.filter(row => !row.distilled && raised_by(row) === "moss").length }), rows: rows.filter(row => !row.distilled && raised_by(row) === "moss") },
+    { key: "room", title: t("房间总结 {count}", { count: rows.filter(row => !row.distilled && raised_by(row) === "host").length }), rows: rows.filter(row => !row.distilled && raised_by(row) === "host") },
     { key: "settled", title: t("已沉淀 {count}", { count: rows.filter(row => row.distilled).length }), rows: rows.filter(row => row.distilled) },
   ];
 });
@@ -108,11 +157,7 @@ function source_label(source) {
   if (source?.kind !== "host") return t("你写的");
   return t("主持人复盘 · 来自「{room}」#{id}", { room: room_name(source.room_id), id: source.message_id });
 }
-function usage_label(row) {
-  if (!row.uses) return "";
-  const date = short_date(row.last_used_at);
-  return date ? t("用过 {count} 次，最近 {date}", { count: row.uses, date }) : t("用过 {count} 次", { count: row.uses });
-}
+const usage_label = row => row.uses ? t("{count} 次派活引用", { count: row.uses }) : "";
 const long_text = text => String(text || "").split("\n").length > FOLDED_LINES || String(text || "").length > 240;
 function row_menu(row) {
   return [[{ label: t("编辑"), icon: "i-lucide-pencil", onSelect: () => start(row) },
@@ -152,7 +197,7 @@ function log_result(row) {
 const highlighted = ref("");
 async function focus_id(id) {
   if (!id) return;
-  if (!data.value.suggestions.some(item => item.id === id)) tab.value = "rules";
+  if (!data.value.suggestions.some(item => item.id === id)) tab.value = "host";
   await nextTick();
   const element = document.getElementById("experience-" + id);
   if (!element) return;
@@ -176,6 +221,13 @@ const report_items = row => [...(confirmed.value.suggestions || []), ...(confirm
   .filter(item => item.review_id === row.source.message_id && (item.stage || "product") !== "intent")
   .map(item => experience_with_admission(item, admissions.value));
 const report_date = row => short_date(row?.created_at);
+/** The review window and sample totals the program recorded, shown in the display time zone. */
+const report_scope = row => {
+  const { from, to, samples } = row?.source || {};
+  if (!from || !to) return "";
+  const range = t("{from} 至 {to}", { from: short_time(from), to: short_time(to) });
+  return samples ? t("{range} · 任务链 {chains} · 派活 {messages}", { range, chains: samples.chains, messages: samples.messages }) : range;
+};
 // The newest report shows as one line under the header until it is opened; opened it stays for this visit.
 const report_open = ref(false), report_shown = ref(null);
 const unread_report = computed(() => {
@@ -221,8 +273,14 @@ const first_line = text => String(text || "").split("\n").find(line => line.trim
 const kind_of = item => item.remove ? t("删除") : item.previous ? t("修改") : t("新增");
 const admission_operation = operation => ({
   add: t("新增"), edit: t("修改"), enable: t("启用"), disable: t("停用"), remove: t("删除"),
-  distill: t("沉淀"), "revoke-source": t("撤掉这处依据"),
+  distill: t("沉淀"), "revoke-source": t("撤掉这处依据"), room_strategy: t("房间策略"), workflow: t("工作流"),
 })[operation];
+// Short-term rules end on a date the user chose; shown as days left in the user's time zone.
+function expiry_label(value) {
+  if (!value) return "";
+  const days = Math.ceil((new Date(value) - Date.now()) / 86400000);
+  return days > 0 ? t("还剩 {count} 天", { count: days }) : t("今天到期");
+}
 function decide(job, action, choice) {
   const fields = { attempt: job.attempt, entries_revision: job.entries_revision };
   if (choice) fields.choice = choice;
@@ -505,7 +563,7 @@ function save() {
             <UIcon :name="group.report || group.moss ? 'i-lucide-sparkles' : group.owner ? 'i-lucide-pencil-line' : 'i-lucide-messages-square'" class="experience-waiting-icon" />
             <button v-if="group.report" type="button" class="experience-waiting-title is-toggle" :aria-expanded="report_open && report_shown === group.report"
               @click="report_open && report_shown === group.report ? (report_open = false) : open_report(group.report)">
-              <strong>{{ t("{date} MOSS 复盘", { date: report_date(group.report) }) }}<UIcon name="i-lucide-chevron-down" class="experience-waiting-chevron" :class="{ 'is-up': report_open && report_shown === group.report }" /></strong>
+              <strong>{{ t("{date} MOSS 复盘", { date: report_date(group.report) }) }}<UIcon name="i-lucide-chevron-down" class="experience-waiting-chevron" :class="{ 'is-up': report_open && report_shown === group.report }" /><span v-if="report_scope(group.report)" class="experience-waiting-scope">{{ report_scope(group.report) }}</span></strong>
               <span v-if="!(report_open && report_shown === group.report)" class="experience-waiting-summary">{{ first_line(group.report.text) }}</span>
             </button>
             <div v-else class="experience-waiting-title">
@@ -535,6 +593,9 @@ function save() {
                     <UIcon v-if="item.status === 'checking'" name="i-lucide-loader" class="animate-spin" />
                     {{ item.status === "checking" ? t("检查中") : item.status === "conflict" ? t("有冲突") : item.status === "failed" ? (review.configured === false ? t("未检查") : item.admission.failure === "timeout" ? t("检查超时") : item.admission.failure === "delivery" ? t("没送到 MOSS") : t("检查失败")) : item.admission.proposal?.merge_into ? t("并入已有的一条") : item.status === "awaiting_confirmation" ? admission_operation(item.admission.operation) : experience_status(item.status) }}
                   </span>
+                  <span v-if="item.admission.operation === 'room_strategy' && (item.admission.room_id || item.room_id)" class="experience-tag">{{ room_name(item.admission.room_id || item.room_id) }}</span>
+                  <span v-if="(item.admission.evidence_count ?? item.evidence_count) === 1" class="experience-tag" :title="t('你在房间里要求总结，只有一处你的原话作依据')">{{ t("1 处依据") }}</span>
+                  <span v-if="item.admission.expires_at || item.expires_at" class="experience-tag">{{ t("到 {date}", { date: short_date(item.admission.expires_at || item.expires_at) }) }}</span>
                 </div>
                 <div class="experience-pending-tools">
                 <UButton v-if="item.status === 'checking'" icon="i-lucide-external-link" size="xs" color="neutral" variant="ghost" :aria-label="t('打开 MOSS')" :title="t('打开 MOSS')" @click="bridge.open_steward()" />
@@ -652,20 +713,26 @@ function save() {
         </div>
       </section>
 
-      <!-- ③ Three views over the same knowledge. -->
+      <!-- ③ Five views. -->
       <div class="experience-tabs" role="tablist" :aria-label="t('经验视图')">
         <button v-for="name in TABS" :key="name" type="button" role="tab" :aria-selected="tab === name" @click="tab = name">
-          {{ name === "rules" ? t("经验 {count}", { count: enabled_count }) : name === "organized" ? t("主持人读到的") : t("复盘记录") }}
+          {{ TAB_LABELS[name]() }}<span v-if="name === 'host' && enabled_count" class="experience-tab-count">{{ enabled_count }}</span>
         </button>
       </div>
 
+      <ExperiencePreview v-if="tab === 'preview'" :entries="data.entries" :revision="String(confirmed.revision ?? '')" :render-strategy="organized_html"
+        @go="go" @entry="id => go({ tab: 'host', focus: id })" @options="list => { preview_hosts = list.filter(item => item.role === 'host' && item.in_use).map(item => item.model); }" />
+      <ExperienceMembers v-else-if="tab === 'members'" :key="'members' + jump.key" :focus="jump.focus" :add="jump.add" />
+      <ExperienceBuiltin v-else-if="tab === 'builtin'" :key="'builtin' + jump.key" :focus="jump.focus" :in-use="preview_hosts" @write="write_model_rule" />
+
       <!-- ④-A The rules, grouped by where they came from. -->
-      <template v-if="tab === 'rules'">
+      <template v-else-if="tab === 'host'">
+        <div class="experience-toolbar">
+          <span />
+          <UButton icon="i-lucide-plus" :label="t('添加')" size="sm" class="channel-primary-button" @click="start()" />
+        </div>
         <section v-for="group in entry_groups.filter(group => group.key === 'mine' || group.rows.length)" :key="group.key" class="experience-section">
-          <div class="experience-group-head">
-            <h2 class="experience-group-title">{{ group.title }}</h2>
-            <UButton v-if="group.key === 'mine'" icon="i-lucide-plus" :label="t('添加')" size="sm" class="channel-primary-button" @click="start()" />
-          </div>
+          <h2 class="experience-group-title">{{ group.title }}</h2>
           <form v-if="group.key === 'mine' && draft && !draft.id" class="experience-group experience-editor experience-new" @submit.prevent="save">
             <label>{{ t("经验正文") }}<textarea v-model="draft.text" class="experience-field" rows="3" maxlength="4000" required /></label>
             <div class="experience-actions"><UButton type="submit" size="sm" variant="soft" :label="t('保存')" :disabled="!draft.text.trim() || pending.new" /><UButton size="sm" color="neutral" variant="ghost" :label="t('取消')" @click="draft = null" /></div>
@@ -692,10 +759,17 @@ function save() {
                     <button v-if="entry_sources(row).length" type="button" class="experience-link" :aria-expanded="Boolean(sources_open[row.id])" @click="sources_open[row.id] = !sources_open[row.id]">{{ t('出处 {count} 处', { count: entry_sources(row).length }) }}</button>
                     <span v-else-if="!row.distilled && learned(row)">{{ source_label(row.source) }}</span>
                     <span>{{ entry_sources(row).length || (!row.distilled && learned(row)) ? " · " : "" }}{{ short_date(row.updated_at) }}</span>
-                    <span v-if="usage_label(row)"> · {{ usage_label(row) }}</span>
+                    <template v-if="usage_label(row)"> · <button type="button" class="experience-link" :aria-expanded="Boolean(citations[row.id])" @click="toggle_citations(row)">{{ usage_label(row) }}</button></template>
+                    <span v-if="row.expires_at" class="experience-tag" :title="short_time(row.expires_at)">{{ expiry_label(row.expires_at) }}</span>
                     <span v-if="row.unreviewed" class="experience-tag">{{ t("未经整理") }}</span>
                     <span v-if="row.user_modified && learned(row)" class="experience-tag">{{ t("你改过") }}</span>
                   </p>
+                  <ul v-if="citations[row.id]" class="experience-sources">
+                    <li v-if="!citations[row.id].rows" class="experience-meta">{{ t("读取中…") }}</li>
+                    <li v-for="item in citations[row.id].rows || []" :key="item.room_id + ':' + item.message_id">
+                      <button type="button" class="experience-link" @click="follow_source(item)">{{ t("{room} #{id}", { room: item.room_title || room_name(item.room_id), id: item.message_id }) }} · {{ short_time(item.created_at) }}</button>
+                    </li>
+                  </ul>
                   <ul v-if="sources_open[row.id] && entry_sources(row).length" class="experience-sources">
                     <li v-for="from in entry_sources(row)" :key="from.room_id + ':' + from.message_id" class="experience-source-row">
                       <button type="button" class="experience-link" @click="follow_source(from)">{{ t("{room} #{id}", { room: room_name(from.room_id), id: from.message_id }) }}</button>
@@ -714,25 +788,36 @@ function save() {
             </li>
           </ul>
         </section>
-      </template>
-
-      <!-- ④-B What the host reads: MOSS's organized text, or the rules one by one when there is none. -->
-      <section v-else-if="tab === 'organized'" class="experience-card experience-panel">
-        <h2 class="experience-panel-title">{{ t("主持人每次被唤醒读到的") }}</h2>
-        <template v-if="organized?.text">
-          <p class="experience-meta">{{ organized_at ? t("MOSS 整理于 {time} · 依据 {count} 条经验", { time: organized_at, count: organized_count }) : t("MOSS 整理 · 依据 {count} 条经验", { count: organized_count }) }}</p>
-          <div class="markdown-body experience-organized" @click="organized_click" v-html="organized_html(organized.text)" />
-        </template>
-        <p v-else-if="!enabled_count" class="experience-meta">{{ t("还没有启用的经验。") }}</p>
-        <template v-else>
-          <p class="experience-meta">{{ t("现在按条交给主持人。") }}</p>
-          <ul class="experience-organized-fallback">
-            <template v-for="row in data.entries.filter(item => item.enabled)" :key="row.id">
-              <li v-for="(line, index) in bullet_lines(row.text) || [row.text]" :key="index" class="experience-text">{{ line }}</li>
-            </template>
+        <section v-if="model_rules.length || (rule_draft && !model_rules.some(rule => rule.id === rule_draft.id))" class="experience-section">
+          <h2 class="experience-group-title">{{ t("按模型") }}</h2>
+          <ul class="experience-group">
+            <li v-if="rule_draft && !model_rules.some(rule => rule.id === rule_draft.id)" :id="'experience-' + rule_draft.id" class="experience-row">
+              <form class="experience-editor" @submit.prevent="save_model_rule">
+                <label>{{ t("{model} 主持时", { model: rule_draft.model }) }}<textarea v-model="rule_draft.text" class="experience-field" rows="3" maxlength="4000" required /></label>
+                <div class="experience-actions"><UButton type="submit" size="sm" variant="soft" :label="t('保存')" :disabled="!rule_draft.text.trim()" /><UButton size="sm" color="neutral" variant="ghost" :label="t('取消')" @click="rule_draft = null" /></div>
+              </form>
+            </li>
+            <li v-for="rule in model_rules" :id="'experience-' + rule.id" :key="rule.id" class="experience-row" :class="{ 'is-off': !rule.enabled, 'is-highlighted': highlighted === rule.id }" tabindex="-1">
+              <form v-if="rule_draft?.id === rule.id" class="experience-editor" @submit.prevent="save_model_rule">
+                <textarea v-model="rule_draft.text" class="experience-field" rows="3" maxlength="4000" required :aria-label="rule.model" />
+                <div class="experience-actions"><UButton type="submit" size="sm" variant="soft" :label="t('保存')" :disabled="!rule_draft.text.trim()" /><UButton size="sm" color="neutral" variant="ghost" :label="t('取消')" @click="rule_draft = null" /></div>
+              </form>
+              <template v-else>
+                <div class="experience-row-main">
+                  <p class="experience-text">{{ rule.text }}</p>
+                  <p class="experience-tags"><span class="experience-tag">{{ t("{model} 主持时", { model: rule.model }) }}</span></p>
+                </div>
+                <div class="experience-row-tools">
+                  <USwitch :model-value="rule.enabled" size="sm" :aria-label="rule.model" @update:model-value="save_host_rule(bridge, rule.id, { enabled: $event })" />
+                  <UDropdownMenu :items="model_rule_menu(rule)" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
+                    <UButton icon="i-lucide-ellipsis" size="xs" color="neutral" variant="ghost" :aria-label="t('更多操作')" :title="t('更多操作')" />
+                  </UDropdownMenu>
+                </div>
+              </template>
+            </li>
           </ul>
-        </template>
-      </section>
+        </section>
+      </template>
 
       <!-- ④-C The review log: each row opens where it happened. -->
       <section v-else class="experience-section">
@@ -745,6 +830,7 @@ function save() {
                 <span class="experience-tags">
                   <span class="experience-tag">{{ row.source.kind === "moss" ? t("MOSS 每日复盘") : row.source.kind === "host" ? room_name(row.source.room_id) : t("你") }}</span>
                   <span class="experience-tag">{{ short_time(row.created_at) }}</span>
+                  <span v-if="report_scope(row)" class="experience-tag">{{ report_scope(row) }}</span>
                   <span v-if="log_result(row)" class="experience-tag is-result">{{ log_result(row) }}</span>
                 </span>
               </button>
@@ -839,7 +925,8 @@ function save() {
   </section>
 </template>
 
-<style scoped>
+<style>
+/* Not scoped: the page's tab components (成员, 内置, 预览) share these experience-/review- classes. */
 /* The page scrolls itself like 工作流; rules are paragraphs, so the column stays at 880px to keep lines readable. */
 .experience-page { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-content: start; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 24px max(28px, calc((100% - 880px) / 2)) 40px; overflow-wrap: anywhere; }
 /* 神 #24489: four regions, 14px apart, each a 12px-rounded container. */
@@ -887,16 +974,32 @@ function save() {
 .experience-empty-card.is-first { display: grid; justify-items: center; gap: 6px; padding: 36px 20px; text-align: center; }
 .experience-empty-card.is-first strong { color: var(--ui-text-highlighted); font-size: 14px; }
 .experience-empty-card.is-first p { margin: 0 0 8px; }
-.experience-panel .experience-organized :deep(:is(h1, h2, h3, h4, h5, h6)) { margin: 14px 0 4px; font-size: 13px; font-weight: 600; }
-.experience-panel .experience-organized > :deep(:first-child) { margin-top: 0; }
-.experience-organized :deep(.experience-anchor) { display: inline-flex; min-width: 18px; height: 16px; padding: 0 4px; justify-content: center; align-items: center; border-radius: 4px; background: color-mix(in srgb, var(--ui-text) 8%, transparent); color: var(--ui-text-muted); font-size: 11px; line-height: 1; vertical-align: 1px; }
-@media (hover: hover) { .experience-organized :deep(.experience-anchor:hover) { color: var(--ui-text-highlighted); background: color-mix(in srgb, var(--ui-text) 14%, transparent); } }
+.experience-panel .experience-organized :is(h1, h2, h3, h4, h5, h6), .experience-preview-part .experience-organized :is(h1, h2, h3, h4, h5, h6) { margin: 14px 0 4px; font-size: 13px; font-weight: 600; }
+.experience-panel .experience-organized > :first-child, .experience-preview-part .experience-organized > :first-child { margin-top: 0; }
+.experience-organized .experience-anchor { display: inline-flex; min-width: 18px; height: 16px; padding: 0 4px; justify-content: center; align-items: center; border-radius: 4px; background: color-mix(in srgb, var(--ui-text) 8%, transparent); color: var(--ui-text-muted); font-size: 11px; line-height: 1; vertical-align: 1px; }
+@media (hover: hover) { .experience-organized .experience-anchor:hover { color: var(--ui-text-highlighted); background: color-mix(in srgb, var(--ui-text) 14%, transparent); } }
 .experience-status-last { color: inherit; text-align: left; }
 .experience-status-last.is-warning { color: var(--ui-warning); }
 @media (hover: hover) { .experience-status-title:hover, .experience-status-last:hover { text-decoration: underline; text-underline-offset: 2px; } }
 .experience-status-tools { display: flex; flex-shrink: 0; align-items: center; gap: 4px; }
+.experience-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px; }
+.experience-toolbar-note { color: var(--ui-text-dimmed); font-size: 12px; }
+.experience-tab-count { margin-left: 4px; color: var(--ui-text-dimmed); font-size: 12px; }
+.experience-preview-target { min-width: 0; max-width: 60%; }
+.experience-group.experience-preview-part { display: grid; gap: 6px; padding: 12px 14px; }
+.experience-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.experience-organized.is-folded { display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
+.experience-fixed-head { justify-content: space-between; width: 100%; color: var(--ui-text-muted); font-size: 13px; text-align: left; }
+.experience-fixed-chevron { flex-shrink: 0; transition: transform .15s; }
+.experience-fixed-chevron.is-up { transform: rotate(180deg); }
+.experience-fixed-note { text-align: left; }
 .experience-tabs { display: flex; gap: 2px; padding: 2px; border-radius: 9px; background: color-mix(in srgb, var(--ui-text) 8%, transparent); }
 .experience-tabs > button { flex: 1; height: 30px; overflow: hidden; border-radius: 7px; color: var(--ui-text-muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.experience-tabs > button:lang(en) { min-width: 0; padding-inline: 2px; }
+@media (max-width: 640px) {
+  .experience-tabs > button:lang(en) { height: 34px; line-height: 14px; white-space: normal; }
+  .experience-tabs .experience-tab-count:lang(en) { display: inline-block; }
+}
 .experience-tabs > button[aria-selected="true"] { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); box-shadow: 0 1px 3px rgb(0 0 0 / .2); }
 .experience-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
 .experience-empty-card { padding: 20px 14px; color: var(--ui-text-muted); font-size: 13px; text-align: center; }
@@ -950,12 +1053,13 @@ function save() {
 .experience-history-arrow { color: var(--ui-text-muted); }
 .experience-tag.is-accepted, .experience-tag.is-edited { color: var(--ui-success); }
 .experience-waiting-group { border-radius: 12px; }
-.experience-waiting-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 10px 16px; }
+.experience-waiting-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 10px; padding: 10px 16px; }
 .experience-waiting-head.is-moss { background: color-mix(in srgb, var(--channel-accent) 7%, transparent); }
-.experience-waiting-icon { flex-shrink: 0; color: var(--ui-text-muted); }
+.experience-waiting-icon { flex-shrink: 0; margin-top: 2px; color: var(--ui-text-muted); }
 .experience-waiting-head.is-moss .experience-waiting-icon { color: var(--channel-accent); }
 .experience-waiting-title { flex: 1; display: grid; gap: 2px; min-width: 0; }
 .experience-waiting-title strong { flex-shrink: 0; font-size: 13px; font-weight: 600; }
+.experience-waiting-scope { margin-left: 8px; color: var(--ui-text-muted); font-size: 12px; font-weight: 400; }
 .experience-waiting-summary { display: -webkit-box; min-width: 0; overflow: hidden; color: var(--ui-text-muted); font-size: 12px; line-height: 1.5; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .experience-waiting-none { margin: 0; padding: 12px 16px; border-top: 1px solid var(--ui-border-muted); color: var(--ui-text-muted); font-size: 13px; }
 .experience-pending { display: grid; grid-template-columns: 20px 24px minmax(0, 1fr) auto; align-items: start; gap: 10px; padding: 12px 16px; border-top: 1px solid var(--ui-border-muted); border-left: 3px solid transparent; transition: border-color .3s; }

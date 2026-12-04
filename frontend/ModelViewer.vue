@@ -389,6 +389,8 @@ onBeforeUnmount(() => {
 .model-footer { position: absolute; left: 12px; right: 12px; bottom: 10px; display: flex; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--ui-text-muted); pointer-events: none; }
 .model-stats { font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .model-hint { white-space: nowrap; transition: opacity 0.4s ease; }
+.model-footer:lang(en) { align-items: flex-end; }
+.model-hint:lang(en) { flex: 0 1 auto; max-width: 55%; white-space: normal; text-align: end; }
 .model-hint.is-hidden { opacity: 0; }
 @media (max-width: 520px) { .model-hint { display: none; } }
 @keyframes model-spin { to { transform: rotate(360deg); } }

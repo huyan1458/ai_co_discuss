@@ -751,6 +751,9 @@ function remove() {
   line-height: 1.3;
 }
 
+.service-mode-tabs:lang(en) { flex-wrap: wrap; }
+.service-mode-tabs:lang(en) button { flex: 1 0 auto; }
+
 .service-mode-tabs button,
 .service-quality-tabs button {
   padding: 0 8px;

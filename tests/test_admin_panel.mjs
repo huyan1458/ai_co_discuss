@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import { ensure_tunnel, stop_tunnel } from '../runner/hosting_tunnel.mjs';
 import { add_account, entry_status, start_entry, instance_home, read_accounts, save_entry_settings, set_account_disabled, set_instance_wanted, stop_entry } from '../gateway/gateway.mjs';
-import { managed_api_keys, save_api_key } from '../runner/discussion_api.mjs';
+import { managed_api_keys, read_api_key, save_api_key, saved_api_keys } from '../runner/discussion_api.mjs';
 import { account_skill_runtime, create_panel, instance_conforms, instance_state, list_keys, protect_account, relay_operator_events, update_step } from '../runner/admin_panel.mjs';
 import { blocking_paths, execute_account_job, instance_key_file, open_account_shell, os_user_name, place_instance_key, read_output, run_account_shell_launcher, run_powershell, secure_folder, secure_shared_root, sync_shared_skills } from '../runner/os_users.mjs';
 import { tray_script } from '../runner/tray.mjs';
@@ -22,6 +23,7 @@ import { relay_commands, relayed_command } from '../runner/remote_launch.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { service_drafts } from '../runner/discussion_runner.mjs';
 import { member_drafts } from '../runner/free_runner.mjs';
+import { tts_settings } from '../runner/tts.mjs';
 
 process.env.CODISCUSS_LANG = 'zh-CN';
 
@@ -951,11 +953,71 @@ test('a key the owner gives an account is marked as provided and never returned 
   const listed = await (await request('/api/accounts/demo/keys', { cookie })).json();
   assert.deepEqual(listed.map(key => [key.base_url, key.managed, key.tail]).sort(), [['https://api.deepseek.com/v1', true, '1234'], ['https://api.openai.com/v1', false, '5678']]);
   assert.ok(!JSON.stringify(listed).includes('sk-secret'));
-  assert.deepEqual(managed_api_keys(service), [listed.find(key => key.managed).ref]);
-  const removed = await request('/api/accounts/demo/keys/remove', { cookie, body: { ref: listed[0].ref } });
+  const { api_key_ref: ref } = await saved.json();
+  assert.deepEqual(managed_api_keys(service), [ref]);
+  const profile = { adapter: 'api', api_protocol: 'chat', model: 'test', base_url: 'https://api.deepseek.com/v1', api_key_ref: ref };
+  mkdirSync(join(service, 'launches', 'test-room'), { recursive: true });
+  writeFileSync(join(service, 'launches', 'test-room', 'config.json'), JSON.stringify({ room: 'test-room', participants: { member: profile } }));
+  writeFileSync(join(service, 'object-storage-settings.json'), JSON.stringify({ base_url: profile.base_url, api_key_ref: ref }));
+  const path = '/api/accounts/demo/keys';
+  assert.equal((await request(`${path}/${ref}`)).status, 401);
+  assert.equal((await request(`${path}/edit`, { body: { ref, api_key: 'must-not-write' } })).status, 401);
+  const detail = await (await request(`${path}/${ref}`, { cookie })).json();
+  assert.deepEqual(detail.members, [{ room: 'test-room', name: 'member' }]);
+  assert.equal(detail.object_storage, true);
+  assert.equal(detail.managed, true);
+  assert.ok(!JSON.stringify(detail).includes('sk-secret-1234'));
+  const edited = await request(`${path}/edit`, { cookie, body: { ref, api_key: 'sk-replacement-9999' } });
+  assert.deepEqual(await edited.json(), { api_key_ref: ref });
+  assert.equal(read_api_key(service, profile), 'sk-replacement-9999');
+  assert.deepEqual(managed_api_keys(service), [ref]);
+  const updated = await (await request(`${path}/${ref}`, { cookie })).json();
+  assert.equal(updated.tail, '9999');
+  assert.ok(!JSON.stringify(updated).includes('sk-replacement-9999'));
+  assert.equal((await request(`${path}/edit`, { cookie, body: { ref, base_url: 'https://new.example/v1' } })).status, 400);
+  assert.equal(read_api_key(service, profile), 'sk-replacement-9999');
+  const removed = await request(`${path}/remove`, { cookie, body: { ref } });
   assert.equal(removed.status, 200);
+  assert.equal((await request(`${path}/remove`, { cookie, body: { ref } })).status, 404);
   assert.equal(list_keys(service).length, 1);
   assert.equal(readdirSync(join(service, 'api-keys')).length, 1);
+});
+
+test('rotating an older key preserves the default reference for the same endpoint', async () => {
+  const { data, ops } = fixture();
+  const { api } = create_panel({ data, key: KEY, port: 0, ops });
+  const base_url = 'https://test.example/v1';
+  const older = save_api_key(data, { base_url, api_key: 'test-older' }).api_key_ref;
+  const newer = save_api_key(data, { base_url, api_key: 'test-newer' }).api_key_ref;
+  // Model legacy files with deterministic timestamps before the first edit.
+  for (const [ref, timestamp] of [[older, 1000], [newer, 2000]]) {
+    utimesSync(join(data, 'api-keys', ref + '.json'), timestamp, timestamp);
+  }
+  assert.equal(saved_api_keys(data)[base_url], newer);
+  for (const api_key of ['test-rotation-1', 'test-rotation-2']) {
+    assert.deepEqual(await api('POST', '/api/owner/keys/edit', { ref: older, api_key }), { api_key_ref: older });
+    assert.equal(saved_api_keys(data)[base_url], newer);
+    assert.equal(read_api_key(data, { api_protocol: 'chat', model: 'test', base_url, api_key_ref: older }), api_key);
+  }
+});
+
+test('speech key address edits protect the runtime default after rotating another key', async () => {
+  const { data, ops } = fixture();
+  const { api } = create_panel({ data, key: KEY, port: 0, ops });
+  const base_url = tts_settings(data).catalog.find(provider => provider.id === 'openai').key_base_url;
+  writeFileSync(join(data, 'tts-settings.json'), JSON.stringify({ provider: 'openai' }));
+  const older = save_api_key(data, { base_url, api_key: 'test-older' }).api_key_ref;
+  const newer = save_api_key(data, { base_url, api_key: 'test-newer' }).api_key_ref;
+  utimesSync(join(data, 'api-keys', older + '.json'), 1000, 1000);
+  utimesSync(join(data, 'api-keys', newer + '.json'), 2000, 2000);
+  const edit = body => api('POST', '/api/owner/keys/edit', body);
+  await edit({ ref: older, api_key: 'test-rotated' });
+  assert.equal(tts_settings(data).api_key_ref, newer);
+  const new_url = 'https://new.example/v1';
+  await assert.rejects(edit({ ref: newer, base_url: new_url }), /密钥正在使用/);
+  assert.deepEqual(await edit({ ref: older, base_url: new_url }), { api_key_ref: older });
+  assert.equal(saved_api_keys(data)[new_url], older);
+  assert.equal(tts_settings(data).api_key_ref, newer);
 });
 
 test('the panel starts the real entry in the background, keeps only an https public address, and stops it', async t => {
@@ -1402,10 +1464,24 @@ test('the admin command line works the panel with the owner key only, and does w
   await run(['site', 'origins', 'add', proxy, '--subdomains']);
   assert.deepEqual((await run(['site', 'origins', 'list'])).rules, [{ origin: proxy, subdomains: true }]);
   assert.deepEqual((await run(['site', 'origins', 'remove', proxy])).origins, [site]);
-  const created = await run(['key', 'add', 'demo', '--base-url', 'https://api.deepseek.com/v1', '--key', 'sk-secret-5678']);
+  const key_file = join(data, 'test-key.txt');
+  writeFileSync(key_file, 'sk-secret-5678\r\n');
+  const created = await run(['key', 'add', 'demo', '--base-url', 'https://api.deepseek.com/v1', '--key-file', key_file]);
   assert.ok(created);
   const keys = await run(['key', 'list', 'demo']);
   assert.ok(keys.some(item => item.managed) && !JSON.stringify(keys).includes('sk-secret-5678'), 'added as the owner gives it, never shown in full');
+  const ref = created.api_key_ref;
+  assert.equal((await run(['key', 'show', 'demo', ref])).tail, '5678');
+  const cli = fileURLToPath(new URL('../runner/codiscuss.mjs', import.meta.url));
+  const child = spawn(process.execPath, [cli, 'admin', 'key', 'edit', 'demo', ref, '--key-file', '-', '--data', data]);
+  const exited = once(child, 'close');
+  child.stdout.resume();
+  child.stderr.resume();
+  child.stdin.end('sk-secret-9876\r\n');
+  assert.equal((await exited)[0], 0);
+  assert.equal((await run(['key', 'show', 'demo', ref])).tail, '9876');
+  assert.deepEqual(await run(['key', 'edit', 'demo', ref, '--base-url', 'https://proxy.example/v1']), { api_key_ref: ref });
+  assert.equal((await run(['key', 'show', 'demo', ref])).base_url, 'https://proxy.example/v1');
 });
 
 test('admin status and the panel use the same fresh relay snapshot', async () => {

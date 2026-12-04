@@ -546,6 +546,8 @@ function close_share(open) {
 .share-done-copy-badge { padding: 1px 7px; border-radius: 999px; background: var(--ui-bg-accented); color: var(--ui-text-muted); font-size: 11px; line-height: 1.5; }
 .share-done-copy-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .share-done-copy-actions > button { justify-content: center; white-space: nowrap; }
+.share-done-copy-actions:lang(en) { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 100%; }
+.share-done-copy-actions:lang(en) > button { white-space: normal; text-align: center; }
 .share-done-copy-input :deep(textarea) { font-size: 12.5px; line-height: 1.6; resize: none; scrollbar-width: thin; scrollbar-color: var(--ui-border-accented) transparent; }
 .share-done-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--ui-border-muted); }
 .share-done-foot p { margin: 0; color: var(--ui-text-muted); font-size: 12px; line-height: 1.5; }

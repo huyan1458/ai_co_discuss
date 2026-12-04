@@ -381,6 +381,8 @@ const date = (time) => format_datetime(time, { month: "numeric", day: "numeric",
 /* Labels in one column, fields in the next; the computer's number spans to the edge, the code leaves room for "配对". */
 .device-pair-fields { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; align-items: center; gap: 8px 10px; }
 .device-pair-fields > label { color: var(--ui-text-toned); font-size: 12px; white-space: nowrap; }
+.device-pair-fields:lang(en) { grid-template-columns: fit-content(25%) minmax(0, 1fr) max-content; }
+.device-pair-fields > label:lang(en) { white-space: normal; }
 .device-pair-fields > .device-pair-machine { grid-column: 2 / -1; }
 .device-pair-fields :deep(input) { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: .02em; }
 .device-scan { position: relative; display: flex; flex-direction: column; align-items: center; gap: 8px; }

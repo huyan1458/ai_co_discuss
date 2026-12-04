@@ -331,7 +331,7 @@ const keep_open = (event) => event.preventDefault();
       <form v-else-if="rendered_mode === 'delete-folder'" class="dialog-form" @submit.prevent="remove_folder(false)">
         <p class="fine-print">{{ t("仅移除「{name}」时，房间变为未分组，所有消息和存档状态都会保留。", { name: targetFolder?.display_name || targetFolder?.name }) }}</p>
         <p v-if="folder_rooms.length" class="fine-print">{{ t("也可以连同其中的 {count} 个房间一起销毁（项目文件保留），无法恢复。", { count: folder_rooms.length }) }}</p>
-        <div class="dialog-actions"><UButton :label="t('取消')" color="neutral" variant="ghost" @click="mode = ''" /><UButton v-if="folder_rooms.length" :label="t('连同 {count} 个房间销毁', { count: folder_rooms.length })" color="error" variant="soft" @click="ask_final(folder_rooms.length, () => remove_folder(true))" /><UButton type="submit" :label="t('仅移除文件夹')" color="neutral" variant="solid" /></div>
+        <div class="dialog-actions channel-folder-remove-actions"><UButton :label="t('取消')" color="neutral" variant="ghost" @click="mode = ''" /><UButton v-if="folder_rooms.length" :label="t('连同 {count} 个房间销毁', { count: folder_rooms.length })" color="error" variant="soft" @click="ask_final(folder_rooms.length, () => remove_folder(true))" /><UButton type="submit" :label="t('仅移除文件夹')" color="neutral" variant="solid" /></div>
       </form>
       <form v-else-if="rendered_mode === 'archive-folder'" class="dialog-form" @submit.prevent="archive_folder">
         <p class="fine-print">{{ t("存档「{name}」中的 {count} 个房间，文件夹保留。存档后可在侧栏「已存档」中查阅与恢复；尚未收束的讨论会暂停。", { name: targetFolder?.display_name || targetFolder?.name, count: folder_rooms.length }) }}</p>
@@ -451,3 +451,10 @@ const keep_open = (event) => event.preventDefault();
     </template>
   </UModal>
 </template>
+
+<style scoped>
+.channel-folder-remove-actions:lang(en) { flex-wrap: wrap; }
+.channel-folder-remove-actions > button:lang(en) { white-space: nowrap; }
+.channel-destroy-export:lang(en) { align-items: flex-start; }
+.channel-destroy-export > button:lang(en) { flex-shrink: 0; white-space: nowrap; }
+</style>

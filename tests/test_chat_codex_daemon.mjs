@@ -28,7 +28,11 @@ test('Codex compaction resumes one thread and requires its compaction completion
         if (message.method === 'initialize') setImmediate(() => output({ id: message.id, result: {} }));
         if (message.method === 'thread/resume') {
           assert.equal(message.params.threadId, THREAD);
-          setImmediate(() => output({ id: message.id, result: { thread: { id: THREAD } } }));
+          // As Codex 0.174.0 with a saved permission profile name that is no longer defined: asked again read-only.
+          const refused = !message.params.sandbox;
+          assert.equal(message.params.sandbox, refused ? undefined : 'read-only');
+          setImmediate(() => output(refused ? { id: message.id, error: { message: 'failed to load configuration: Could not load saved permission profile `codiscuss-old`' } }
+            : { id: message.id, result: { thread: { id: THREAD } } }));
         }
         if (message.method === 'thread/compact/start') setImmediate(() => {
           assert.equal(message.params.threadId, THREAD);
@@ -41,7 +45,7 @@ test('Codex compaction resumes one thread and requires its compaction completion
     },
   });
   assert.deepEqual(result, { status: 'completed' });
-  assert.deepEqual(methods, ['initialize', 'initialized', 'thread/resume', 'thread/compact/start']);
+  assert.deepEqual(methods, ['initialize', 'initialized', 'thread/resume', 'thread/resume', 'thread/compact/start']);
 });
 
 /** One unmasked server text frame. */

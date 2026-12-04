@@ -160,6 +160,9 @@ async function sync() {
 .flows-actions > button { white-space: nowrap; }
 .flows-text strong { flex-wrap: wrap; row-gap: 4px; }
 .flows-text strong .panel-tag { flex-shrink: 0; white-space: nowrap; }
+.flows-head:lang(en) { flex-wrap: wrap; }
+.flows-title:lang(en) { flex-wrap: wrap; height: auto; min-height: 24px; white-space: normal; }
+.flows-head:lang(en) .flows-heading { flex: 1 0 min(100%, 13rem); }
 @media (max-width: 640px) {
   .flows-head { flex-wrap: wrap; }
   .flows-actions { margin-left: auto; }

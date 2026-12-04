@@ -103,6 +103,7 @@ function change_model(value) {
 .steward-software-card :deep(.expert-card-field) { grid-area: field; display: grid; grid-template-columns: 3em minmax(0, 1fr); align-items: center; gap: 8px; color: var(--ui-text-muted); font-size: 12px; }
 .steward-software-card:has(.model-speed-slot) { grid-template-areas: "name name" "field field" "effort effort" "speed speed" "defaults catalog"; }
 .steward-software-card :deep(.expert-card-field.model-speed-slot) { grid-area: speed; }
+.steward-software-card:lang(en) :deep(.speed-tier-switch) { flex-wrap: wrap; }
 .steward-software-card :deep(.expert-card-catalog) { grid-area: catalog; display: flex; gap: 8px; min-width: 0; color: var(--ui-text-dimmed); font-size: 11px; text-align: right; }
 .steward-software-card :deep(.expert-card-catalog > button) { flex-shrink: 0; color: var(--channel-accent); }
 .steward-software-card :deep(.expert-card-note) { margin: 0; color: var(--ui-text-muted); font-size: 12px; }

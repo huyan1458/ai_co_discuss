@@ -157,4 +157,7 @@ async function save_choice(renew) {
 .clear-action { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-top: 1px solid var(--ui-border); padding-top: 12px; }
 .clear-action p { margin: 0; font-size: 12px; color: var(--ui-text-muted); }
 .clear-action button { flex-shrink: 0; }
+.clear-action:lang(en) { flex-wrap: wrap; }
+.clear-action:lang(en) p { flex: 1 1 12em; }
+.clear-action:lang(en) button { margin-inline-start: auto; white-space: nowrap; }
 </style>

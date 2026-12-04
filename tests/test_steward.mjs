@@ -17,6 +17,7 @@ import { relayed_command, run_launch_command } from '../runner/remote_launch.mjs
 import { configuration_snapshot, DiscussionService, read_registry } from '../runner/discussion_service.mjs';
 import { proactive_settings, revise_proactive_list, steward_proactive_tick } from '../runner/steward_proactive.mjs';
 import { require_steward_skill, steward_cli, steward_defaults, steward_message, steward_settings_patch, steward_skill, steward_status, steward_task_catalog, sync_steward_platform_skills } from '../runner/steward.mjs';
+import { CHANNELS } from '../runner/channels.mjs';
 
 function temp(t) {
   const root = mkdtempSync(join(tmpdir(), 'steward-'));
@@ -159,7 +160,7 @@ test('steward defaults are read-only until launch and settings may only change e
   const defaults = steward_defaults(home, settings, home);
   assert.deepEqual(defaults, { adapter: '', preset: '', model: '', effort: '', service_tier: '', project_access: 'full',
     cwd: join(`${home}-workspace`, 'steward'), skills: ['dispatch-analysis', 'share-card'], create_rooms: true, proactive: proactive_settings(),
-    habits: { private: '', group: '' }, windows: {}, extra_directories: [] });
+    habits: { private: '' }, windows: {}, extra_directories: [] });
   assert.equal(steward_defaults(home, { ...settings, steward: { adapter: 'claude' } }, home).model, 'opus');
   // Two presets of one software: the saved preset picks its own profile; a stale one falls back to the first (#24035).
   const apis = { participants: { OpenAI: { adapter: 'api', model: 'gpt' }, DeepSeek: { adapter: 'api', model: 'deepseek-chat' } } };
@@ -318,6 +319,10 @@ test('request text localizes full sentences and CLI and remote actions use the s
     ['steward-settings', { window: 'private', service_tier: '' }]);
   assert.deepEqual(await steward_cli(['settings', '--create-rooms', 'off'], dispatch), ['steward-settings', { create_rooms: false }]);
   assert.deepEqual(await steward_cli(['settings', '--create-rooms', 'on'], dispatch), ['steward-settings', { create_rooms: true }]);
+  assert.deepEqual(await steward_cli(['settings', '--group-rules=', '--platform-format', 'feishu='], dispatch),
+    ['steward-settings', { group_rules: '', platform_formats: { feishu: '' } }]);
+  assert.deepEqual(await steward_cli(['settings', '--window', 'feishu:chat', '--group-note='], dispatch),
+    ['notify', { action: 'group-settings', channel: 'feishu', chat_id: 'chat', settings: { note: '' } }]);
   await assert.rejects(steward_cli(['settings', '--room-limit', '4'], dispatch), { code: 'ERR_PARSE_ARGS_UNKNOWN_OPTION' });
   assert.deepEqual(await steward_cli(['settings', '--proactive', 'on', '--active-hours', '09:00-22:00', '--digest-at', '21:00'], dispatch),
     ['steward-settings', { proactive: { enabled: true, active_hours: { start: '09:00', end: '22:00' }, digest_at: '21:00' } }]);
@@ -550,22 +555,52 @@ test('MOSS Sidecar records its first prompt against the session confirmed after 
   } finally { reopened.close(); }
 });
 
-test('MOSS status excludes retired skills from saved group preferences without writing the file', async t => {
+test('MOSS reads legacy group notes and speaking style without migrating on read, then clears the old style on reset', async t => {
   const { home, options } = await steward_fixture(t);
   const path = join(home, 'launch-settings.json');
   const saved = JSON.parse(readFileSync(path, 'utf8'));
+  saved.steward.habits = { private: 'direct style', group: 'old style' };
   saved.steward.windows = {
-    'weixin:group': { skills: ['discuss-report', 'rooms-overview'], habit: 'short' },
+    'weixin:group': { skills: ['discuss-report', 'rooms-overview'], about: 'topic', habit: 'short' },
     'weixin:other': { skills: ['share-card'] },
   };
   const data = JSON.stringify(saved);
   writeFileSync(path, data);
-  const status = await steward_command(home, 'steward', {}, options);
+  const command = (action, input) => steward_command(home, action, { ...input, lang: 'en' }, options);
+  const status = await command('steward');
   assert.deepEqual(status.settings.windows, {
-    'weixin:group': { skills: ['rooms-overview'], habit: 'short' },
-    'weixin:other': { skills: ['share-card'] },
+    'weixin:group': { skills: ['rooms-overview'], note: 'topic\n\nshort' },
+    'weixin:other': { skills: ['share-card'], note: '' },
   });
   assert.equal(readFileSync(path, 'utf8'), data);
+  assert.match(status.settings.group_rules, /\nSpeaking style: old style$/);
+  assert.doesNotMatch(status.settings.group_rules_default, /old style/);
+  await command('steward-settings', { habits: { private: 'new direct style' } });
+  assert.equal(launch_settings(home).steward.habits.group, 'old style');
+  const reset = await command('steward-settings', { group_rules: '' });
+  assert.equal(reset.settings.group_rules, '');
+  assert.deepEqual(launch_settings(home).steward.habits, { private: 'new direct style' });
+});
+
+test('MOSS edits platform formats by channel and lists only bound channels', async t => {
+  const { home, options } = await steward_fixture(t);
+  const channels = ['fixture-first', 'fixture-second', 'fixture-unbound'].map(id => ({
+    id, label: id, bound: target => target === home && id !== 'fixture-unbound', send_guidance: { en: 'Default format' },
+  }));
+  CHANNELS.push(...channels);
+  t.after(() => { for (const channel of channels) CHANNELS.splice(CHANNELS.indexOf(channel), 1); });
+  const save = input => steward_command(home, 'steward-settings', { ...input, lang: 'en' }, options);
+  await save({ group_rules: 'Owner rules', platform_formats: { 'fixture-first': 'First override', 'fixture-second': 'Second override' } });
+  const { settings } = await save({ platform_formats: { 'fixture-first': '' } });
+  assert.equal(settings.group_rules, 'Owner rules');
+  assert.deepEqual(settings.platform_format_items, [
+    { id: 'fixture-first', label: 'fixture-first', value: '', default: 'Default format' },
+    { id: 'fixture-second', label: 'fixture-second', value: 'Second override', default: 'Default format' },
+  ]);
+  assert.deepEqual(launch_settings(home).steward.platform_formats, { 'fixture-second': 'Second override' });
+  await assert.rejects(save({ group_rules: '字'.repeat(2001) }));
+  await assert.rejects(save({ platform_formats: { 'fixture-first': '字'.repeat(501) } }));
+  await assert.rejects(save({ platform_formats: { 'unknown-channel': 'Unknown' } }));
 });
 
 test('MOSS uses saved project defaults and an isolated task preset, with no child-room cap', async t => {
@@ -978,6 +1013,10 @@ test('marked task credentials block platform changes through the CLI while allow
   const run = args => spawnSync(process.execPath, ['runner/codiscuss.mjs', ...args], {
     encoding: 'utf8', env: { ...process.env, DISCUSS_SERVICE_HOME: home, DISCUSS_ACCESS_FILE: file }, windowsHide: true,
   });
+  writeFileSync(file, JSON.stringify({ token: 'fixture-token' }));
+  const group_note = run(['steward', 'settings', '--window', 'telegram:7', '--group-note=']);
+  assert.equal(group_note.status, 1);
+  assert.match(group_note.stderr, /只能由用户发起|Only the user/i);
   for (const window of ['private', 'group']) {
     writeFileSync(file, JSON.stringify({ window, token: 'fixture-token' }));
     for (const args of [['admin', 'status'], ['setup'], ['install'], ['update'], ['uninstall'], ['local', 'settings'], ['site', 'publish'],

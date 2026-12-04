@@ -115,6 +115,8 @@ async function copy_new() {
 .site-dialog-warn ul, .site-dialog-files { margin: 6px 0; padding-left: 18px; max-height: 30vh; overflow-y: auto; font-size: 12px; }
 .site-dialog-warn p { margin: 0; color: var(--ui-text-muted); }
 .site-dialog-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.site-dialog-foot:lang(en) { flex-wrap: wrap; }
+.site-dialog-foot:lang(en) > * { white-space: nowrap; }
 .site-password-settings { display: grid; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--ui-border); }
 .site-password-settings p, .site-password-result { margin: 0; font-size: 12px; color: var(--ui-text-muted); }
 .site-password-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

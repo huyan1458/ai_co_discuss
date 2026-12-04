@@ -2172,6 +2172,7 @@ onBeforeUnmount(() => {
 .file-comment { position: absolute; z-index: 4; max-width: calc(100% - 16px); }
 .file-comment.is-docked { inset: auto 0 0; max-width: none; padding-bottom: calc(var(--keyboard-inset, 0px) + 12px); }
 .file-listen-dock { position: absolute; inset: auto 0 12px; z-index: 3; display: flex; justify-content: center; gap: 8px; pointer-events: none; }
+.file-listen-dock:lang(en) { flex-wrap: wrap; padding-inline: 8px; }
 .project-html-loading { position: absolute; inset: 0; pointer-events: none; }
 .project-html-preview { display: block; flex: 1; width: 100%; min-width: 0; border: 0; background: white; }
 /* Keep the rendering viewport at its final size without showing its blank first paint. */

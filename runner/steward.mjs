@@ -7,8 +7,8 @@ import { parseArgs } from 'node:util';
 
 import { account_space } from './account_space.mjs';
 import { adapter_capabilities, adapter_profile, lockdown_support } from './adapters/profiles.mjs';
-import { moss_queue_receipts } from './channels.mjs';
-import { moss_habits_patch, moss_windows_patch, RETIRED_STEWARD_SKILL } from './moss_windows.mjs';
+import { CHANNELS, default_group_rules, group_rules, moss_queue_receipts, platform_format_items } from './channels.mjs';
+import { legacy_group_note, moss_habits_patch, moss_window_key, moss_windows_patch, RETIRED_STEWARD_SKILL } from './moss_windows.mjs';
 import { acquire_lock, api, check_extra_directories } from './discussion_runner.mjs';
 import { local_settings } from './discussion_setup.mjs';
 import { access_levels, PROJECT_ACCESS } from './expert_prompts.mjs';
@@ -25,6 +25,8 @@ export { EXPERIENCE_REVIEW_DUTY } from './steward_proactive.mjs';
 const SKILLS = ['rooms-overview', 'codiscuss-help', 'dispatch-analysis', 'share-card', 'codiscuss-draft-cleanup', ...CONFIRMATION_SKILLS];
 const platform_skill = id => CONFIRMATION_SKILLS.includes(id.toLowerCase());
 const FIELDS = ['adapter', 'preset', 'model', 'effort', 'service_tier', 'cwd', 'skills', 'create_rooms'];
+const GROUP_RULES_LIMIT = 2000;
+const PLATFORM_FORMAT_LIMIT = 500;
 
 const MOSS_DISPATCH_PROMPT = `# 主理人和私信的分流与验收
 
@@ -116,18 +118,29 @@ export function steward_defaults(home, settings, project = PROJECT) {
     project_access: steward_access(adapter), cwd: saved.cwd || join(account_space(home).workspace, 'steward'),
     extra_directories: saved.extra_directories || [],
     skills: saved.skills?.filter(id => id !== RETIRED_STEWARD_SKILL) ?? available, create_rooms: saved.create_rooms !== false, proactive: scheduled_duties(home, proactive_settings(saved.proactive)),
-    habits: saved.habits || { private: '', group: '' },
-    windows: Object.fromEntries(Object.entries(saved.windows || {}).map(([key, window]) => [key,
-      Array.isArray(window?.skills) ? { ...window, skills: window.skills.filter(id => String(id).toLowerCase() !== RETIRED_STEWARD_SKILL) } : window])),
+    habits: { private: saved.habits?.private || '' },
+    windows: Object.fromEntries(Object.entries(saved.windows || {}).map(([key, window]) => [key, group_window_settings(window)])),
   };
 }
 
+function group_window_settings(window = {}) {
+  const { about, habit, ...settings } = window;
+  settings.note ??= legacy_group_note({ about, habit });
+  if (Array.isArray(settings.skills)) settings.skills = settings.skills.filter(id => String(id).toLowerCase() !== RETIRED_STEWARD_SKILL);
+  return settings;
+}
+
 /** Return skill availability separately from the owner's allowed IDs. */
-export function steward_status(home, settings, room_id) {
+export function steward_status(home, settings, room_id, lang) {
   const view = steward_defaults(home, settings);
+  const saved = settings.steward || {};
+  const locale = ['zh-CN', 'en'].includes(lang) ? lang : undefined;
   const duty_runs = Object.fromEntries(view.proactive.duties.filter(duty => duty.schedule)
     .map(({ id, last_run, next_run, skipped_at }) => [id, { last_run: last_run ?? null, next_run, skipped_at: skipped_at ?? null }]));
-  return { configured: Boolean(view.adapter), room_id: room_id || null, settings: { ...view, private: {
+  return { configured: Boolean(view.adapter), room_id: room_id || null, settings: { ...view,
+    group_rules: saved.group_rules || (saved.habits?.group ? group_rules(saved, locale) : ''),
+    group_rules_default: default_group_rules(undefined, locale),
+    platform_format_items: platform_format_items(home, saved, locale), private: {
       ...steward_private_defaults(home, settings), room_id: settings.steward?.private?.room_id || null } },
     duty_runs, channel_queue_receipts: moss_queue_receipts(home), group_skills: steward_group_skill_choices(),
     group_adapters: [...new Set(Object.values(settings.participants || {}).map(profile => profile.adapter)
@@ -170,6 +183,14 @@ export function steward_access(adapter) {
   return PROJECT_ACCESS.findLast(level => levels.includes(level)) || 'full';
 }
 
+function platform_formats_patch(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.entries(value).some(([id, text]) =>
+    !CHANNELS.some(channel => channel.id === id) || typeof text !== 'string' || [...text].length > PLATFORM_FORMAT_LIMIT)) {
+    throw new Error(t('每项平台格式须对应已知渠道，且为不超过 500 字的文本。'));
+  }
+  return value;
+}
+
 /** Validate a partial settings update, keeping private room bookkeeping outside the caller's input. */
 export function steward_settings_patch(input) {
   const patch = Object.fromEntries(FIELDS.filter(key => Object.hasOwn(input, key)).map(key => [key, input[key]]));
@@ -183,6 +204,12 @@ export function steward_settings_patch(input) {
   if (Array.isArray(patch.skills)) patch.skills = [...new Set(patch.skills.filter(id => id !== RETIRED_STEWARD_SKILL))];
   if (Object.hasOwn(input, 'proactive')) patch.proactive = proactive_patch(input.proactive);
   if (Object.hasOwn(input, 'habits')) patch.habits = moss_habits_patch(input.habits);
+  if (Object.hasOwn(input, 'group_rules')) {
+    if (typeof input.group_rules !== 'string' || [...input.group_rules].length > GROUP_RULES_LIMIT)
+      throw new Error(t('群聊通用规则须为不超过 2000 字的文本。'));
+    patch.group_rules = input.group_rules;
+  }
+  if (Object.hasOwn(input, 'platform_formats')) patch.platform_formats = platform_formats_patch(input.platform_formats);
   if (Object.hasOwn(input, 'windows')) patch.windows = moss_windows_patch(input.windows);
   if (Object.hasOwn(input, 'private')) patch.private = steward_private_patch(input.private);
   if (Object.hasOwn(input, 'extra_directories')) patch.extra_directories = input.extra_directories;
@@ -193,7 +220,7 @@ export function steward_settings_patch(input) {
 export function steward_private_patch(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error(t('MOSS 设置无效'));
   const { adapter, preset, model, effort, service_tier, skills, project_access, extra_directories } = input;
-  if (project_access !== undefined && !['read', 'auto'].includes(project_access) ||
+  if (project_access !== undefined && !['read', 'write', 'auto', 'full'].includes(project_access) ||
       Array.isArray(skills) && skills.some(id => CONFIRMATION_SKILLS.includes(id))) throw new Error(t('MOSS 设置无效'));
   const patch = steward_settings_patch(Object.fromEntries(Object.entries({ adapter, preset, model, effort, service_tier, skills, extra_directories }).filter(([, value]) => value !== undefined)));
   return { ...patch, ...(project_access !== undefined ? { project_access } : {}) };
@@ -390,6 +417,28 @@ export function duty_schedule_options(values) {
     { weekdays: values.weekdays.split(',').map(day => /^[0-6]$/.test(day) ? Number(day) : -1) }) }, deliver: values.deliver };
 }
 
+function group_settings_cli(values, window, patch, dispatch) {
+  if (values['group-note'] !== undefined) {
+    const [channel, chat_id] = (window.window || '').split(':');
+    if (!channel || !chat_id || moss_window_key(channel, chat_id) !== window.window || values.private || Object.keys(patch).length ||
+        values['group-rules'] !== undefined || values['platform-format'] !== undefined)
+      throw new Error(t('请单独使用 --window CHANNEL:CHAT --group-note TEXT 修改本群备注。'));
+    return dispatch('notify', { action: 'group-settings', channel, chat_id, settings: { note: values['group-note'] } });
+  }
+  if (values['group-rules'] !== undefined || values['platform-format'] !== undefined) {
+    if (values.private || (window.window && !['main', 'steward'].includes(window.window)))
+      throw new Error(t('群聊通用规则和平台格式只能在主理人设置中修改。'));
+    if (values['group-rules'] !== undefined) patch.group_rules = values['group-rules'];
+    if (values['platform-format'] !== undefined) {
+      const entry = values['platform-format'];
+      const separator = entry.indexOf('=');
+      if (separator < 1) throw new Error(t('--platform-format 须为 CHANNEL=TEXT。'));
+      patch.platform_formats = { [entry.slice(0, separator)]: entry.slice(separator + 1) };
+    }
+  }
+  return Object.keys(patch).length ? dispatch('steward-settings', { ...patch, ...window }) : dispatch('steward', window);
+}
+
 /** Parse the public CLI into the same local actions the browser calls. */
 export async function steward_cli(args, dispatch) {
   const help = () => process.stdout.write(t('用法：codiscuss steward status | settings [--adapter ID --model MODEL --effort LEVEL --service-tier TIER --cwd DIR --skills SKILL,... --create-rooms on|off] | ask SKILL [--room ROOM --note TEXT --confirm] | history | delete ROOM --confirm') + '\n');
@@ -398,6 +447,7 @@ export async function steward_cli(args, dispatch) {
     cwd: { type: 'string' }, skills: { type: 'string' }, room: { type: 'string' },
     note: { type: 'string' }, confirm: { type: 'boolean' }, 'create-rooms': { type: 'string' },
     proactive: { type: 'string' }, 'active-hours': { type: 'string' }, 'digest-at': { type: 'string' },
+    'group-rules': { type: 'string' }, 'platform-format': { type: 'string' }, 'group-note': { type: 'string' },
     at: { type: 'string' }, weekdays: { type: 'string' }, deliver: { type: 'string' }, text: { type: 'string' }, id: { type: 'string' }, reason: { type: 'string' }, private: { type: 'boolean' }, window: { type: 'string' }, 'project-access': { type: 'string' },
   } });
   const [command, target, ...extra] = positionals;
@@ -405,7 +455,9 @@ export async function steward_cli(args, dispatch) {
     help();
     process.stdout.write(t('开始新会话：codiscuss steward renew [--window main|private|CHANNEL:CHAT] [--adapter ID] [--model MODEL] [--effort LEVEL] [--service-tier TIER]') + '\n');
     process.stdout.write(t('清空窗口对话：codiscuss steward clear --window main|private|CHANNEL:CHAT --confirm') + '\n');
-    process.stdout.write(t('私信设置：codiscuss steward settings --private [--adapter ID --model MODEL --effort LEVEL --service-tier TIER --project-access read|auto --skills SKILL,...]') + '\n');
+    process.stdout.write(t('私信设置：codiscuss steward settings --private [--adapter ID --model MODEL --effort LEVEL --service-tier TIER --project-access read|write|auto|full --skills SKILL,...]') + '\n');
+    process.stdout.write(t('群聊通用规则与平台格式：codiscuss steward settings [--group-rules TEXT] [--platform-format CHANNEL=TEXT]，空文本恢复默认。') + '\n');
+    process.stdout.write(t('本群备注：codiscuss steward settings --window CHANNEL:CHAT --group-note TEXT，空文本清除备注。') + '\n');
     process.stdout.write(t('速度：--service-tier default（标准）、priority（Fast）或 ultrafast；用 --service-tier= 跟随软件，省略则保留。') + '\n');
     return process.stdout.write(t('主动汇报：settings --proactive on|off --active-hours 09:00-22:00 --digest-at 21:00；duty add --text 正文 [--at HH:MM --weekdays 0,1 --deliver channel|window] | duty remove --id ID | duty list；mute MESSAGE_ID --reason 原因') + '\n');
   }
@@ -447,7 +499,7 @@ export async function steward_cli(args, dispatch) {
       proactive: Object.keys(report).length ? report : undefined,
       skills: skills?.split(',').map(item => item.trim()).filter(Boolean) }).filter(([, value]) => value !== undefined));
     if (values.private && values['project-access'] !== undefined) patch.project_access = values['project-access'];
-    return Object.keys(patch).length ? dispatch('steward-settings', { ...patch, ...window }) : dispatch('steward', window);
+    return group_settings_cli(values, window, patch, dispatch);
   }
   if (command !== 'ask' || !target) throw new Error(t('MOSS 命令参数无效'));
   const skill = target;

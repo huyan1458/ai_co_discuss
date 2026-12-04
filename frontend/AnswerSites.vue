@@ -121,4 +121,8 @@ a.site-card-address:hover { color: var(--ui-text-highlighted); }
 .site-card-life i { display: block; height: 100%; background: color-mix(in srgb, var(--ui-success) 70%, transparent); }
 .site-card.is-soon .site-card-life i { background: var(--ui-warning); }
 @media (max-width: 520px) { .site-card-body { display: grid; } .site-card-actions { justify-content: flex-end; } }
+.site-card-body:lang(en) { flex-wrap: wrap; }
+.site-card-text:lang(en) { flex-basis: 12rem; }
+.site-card-text:lang(en) small { white-space: normal; }
+.site-card-actions:lang(en) { margin-inline-start: auto; }
 </style>

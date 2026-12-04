@@ -173,7 +173,9 @@ const END_TEXTS = {
 .guest-clock.is-ending { color: var(--ui-error); }
 .guest-offline { margin: 0; padding: 6px 16px; background: color-mix(in srgb, var(--ui-warning) 14%, transparent); color: var(--ui-warning); font-size: 12px; }
 .guest-tabs { display: flex; gap: 2px; padding: 6px 12px 0; border-bottom: 1px solid var(--ui-border); overflow-x: auto; }
+.guest-tabs:lang(en) { flex: none; flex-wrap: wrap; }
 .guest-tabs button { display: inline-flex; flex: none; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border-bottom: 2px solid transparent; color: var(--ui-text-muted); font-size: 13px; }
+.guest-tabs button:lang(en) { white-space: nowrap; }
 .guest-tabs button > span { width: 14px; height: 14px; }
 .guest-tabs button[aria-selected="true"] { border-bottom-color: var(--ui-primary); color: var(--ui-text-highlighted); }
 .guest-tabs button.is-locked { opacity: .45; }

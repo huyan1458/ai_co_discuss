@@ -34,8 +34,10 @@ const PROVIDER_IDS = TTS_PROVIDERS.map(provider => provider.id);
 const provider_of = (id) => TTS_PROVIDERS.find(provider => provider.id === id);
 const STT_IDS = STT_PROVIDERS.map(provider => provider.id);
 
-/** The latest key saved for a service's root, or else for its former root (the local services' fixed ports before 2026-11-11). */
-const latest_key_ref = (keys, service) => keys[service.key_base_url] || keys[service.legacy_key_base_url] || '';
+/** Use an explicit speech key, or the default for shared and local services, preferring the current root to the legacy root. */
+export function speech_key_ref(keys, service, explicit_ref = '') {
+  return explicit_ref || ((service.local || service.shared_key) && (keys[service.key_base_url] || keys[service.legacy_key_base_url])) || '';
+}
 
 /**
  * Read a service's saved key by reference; a local service's token saved for its former root is still accepted.
@@ -77,7 +79,7 @@ export function tts_settings(home) {
   const keys = saved_api_keys(home);
   const providers = Object.fromEntries(TTS_PROVIDERS.map(provider => {
     const own = provider_settings(provider, Object.fromEntries(Object.entries(stored[provider.id] || {}).filter(([, value]) => value !== undefined)));
-    return [provider.id, (provider.local || provider.shared_key) && !own.api_key_ref ? { ...own, api_key_ref: latest_key_ref(keys, provider) } : own];
+    return [provider.id, { ...own, api_key_ref: speech_key_ref(keys, provider, own.api_key_ref) }];
   }));
   // Never chosen: the service on this computer once installed (it needs no key), unless an older file holds a Volcengine key.
   const provider = PROVIDER_IDS.includes(saved.provider) ? saved.provider
@@ -85,13 +87,13 @@ export function tts_settings(home) {
   const active = providers[provider];
   const ready = Boolean(active.api_key_ref && (!provider_of(provider).region || active.region));
   const local_stt = STT_PROVIDERS.find(item => item.local);
-  const stt_provider = STT_IDS.includes(saved.stt_provider) ? saved.stt_provider : latest_key_ref(keys, local_stt) ? local_stt.id : 'volcengine';
+  const stt_provider = STT_IDS.includes(saved.stt_provider) ? saved.stt_provider : speech_key_ref(keys, local_stt) ? local_stt.id : 'volcengine';
   const stt = STT_PROVIDERS.find(item => item.id === stt_provider);
   // Switched off in "Settings → Speech": the service stays configured, but the pages hide its buttons on every device.
   return { provider, speech_rate: saved.speech_rate ?? 0, providers, catalog: TTS_PROVIDERS,
     reading_enabled: saved.reading_enabled !== false, input_enabled: saved.input_enabled !== false,
     api_key_ref: ready ? active.api_key_ref : '', speaker: active.speaker, member_voices: active.member_voices, file_voice: active.file_voice,
-    stt_provider, stt_catalog: STT_PROVIDERS, stt_key_ref: stt.local ? latest_key_ref(keys, stt) : providers[stt.id]?.api_key_ref || '' };
+    stt_provider, stt_catalog: STT_PROVIDERS, stt_key_ref: stt.local ? speech_key_ref(keys, stt) : providers[stt.id]?.api_key_ref || '' };
 }
 
 /** Validate one service's part as the page sent it. */

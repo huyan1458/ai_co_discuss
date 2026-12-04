@@ -2103,6 +2103,12 @@ UPDATE scheduler_decision_inputs SET input=replace(replace(input,'"Gemini"','"An
 -- is covered and later edits cannot forget it. State tables are overwritten in place; this log keeps the order of
 -- what happened (which request was created under which message, why it was cancelled, which batch handed back) so the
 -- timeline page can list and replay it. `at` is epoch milliseconds; `data` holds ids, names resolve at read time.
+CREATE TABLE IF NOT EXISTS room_strategy_appends (
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    submission_id TEXT NOT NULL,
+    PRIMARY KEY (room_id, submission_id)
+);
+
 CREATE TABLE IF NOT EXISTS room_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,

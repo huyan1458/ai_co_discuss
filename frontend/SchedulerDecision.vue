@@ -204,3 +204,12 @@ const correction_options = computed(() => [{ label: t('未指定'), value: UNSET
     <FeedbackPreview :load="() => bridge.load_decision_input(decision.id)" :report="(base) => decision_report(base, correcting)" />
   </form>
 </template>
+
+<style scoped>
+.channel-schedule-meta:lang(en) { flex-wrap: wrap; }
+.channel-schedule-meta:lang(en) .channel-schedule-model { flex-shrink: 1; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.channel-schedule-odds:lang(en) span { max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere; }
+.channel-schedule-input:lang(en) p > b { white-space: normal; overflow-wrap: anywhere; }
+.channel-schedule-correction-actions:lang(en) { flex-wrap: wrap; max-inline-size: 100%; }
+.channel-schedule-correction-actions:lang(en) > button { white-space: nowrap; }
+</style>

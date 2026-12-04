@@ -167,6 +167,8 @@ const uid = useId();
 .external-invite-empty { margin: 0; padding: 10px; border: 1px dashed var(--ui-border); border-radius: 6px; color: var(--ui-text-muted); font-size: 11px; text-align: center; }
 .external-invite-field .expert-card-modes { max-width: 360px; }
 .external-invite-field .expert-card-modes button { padding: 0 8px; white-space: nowrap; }
+.external-invite-field:lang(en) .expert-card-modes { flex-wrap: wrap; }
+.external-invite-field:lang(en) .expert-card-modes button { flex: 1 0 auto; max-inline-size: 100%; white-space: normal; overflow-wrap: anywhere; }
 .external-invite-folders { display: flex; flex-wrap: wrap; gap: 6px 16px; min-width: 0; }
 .external-invite-folders > * { min-width: 0; max-width: 100%; }
 /* Warning and the card's own action sit under a divider, as the facts do on the card's front. */
@@ -178,6 +180,7 @@ const uid = useId();
 .external-invite-generate { flex-shrink: 0; }
 .external-invite-result { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px; padding-top: 10px; border-top: 1px solid var(--ui-border-muted); }
 .external-invite-result-body { display: flex; flex: 1; flex-direction: column; gap: 6px; min-width: 200px; }
+.external-invite-result-body:lang(en) { min-width: min(200px, 100%); }
 .external-invite-result-body > p:first-child { margin: 0; color: var(--ui-text-toned); font-size: 12px; }
 /* The QR code keeps a white plate in both themes so phone cameras read it (same as device pairing). */
 .external-invite-qr { flex-shrink: 0; width: 148px; height: 148px; padding: 6px; border-radius: 8px; background: #fff; }

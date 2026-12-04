@@ -110,3 +110,8 @@ function message_line(item) {
     <UButton v-if="has_more && decisions.length" :label="t('加载更早的记录')" :loading="loading" color="neutral" variant="soft" size="sm" class="scheduler-log-more" @click="load_page()" />
   </section>
 </template>
+
+<style scoped>
+.scheduler-log:lang(en) .timeline-switch { flex-wrap: wrap; }
+.scheduler-log:lang(en) .timeline-switch > button { white-space: nowrap; }
+</style>

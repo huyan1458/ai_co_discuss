@@ -1464,6 +1464,13 @@ html[data-theme="channel-light"] .workflow-canvas .workflow-edge-note.is-loop { 
 /* Phone: zoom in, zoom out and fit, opened from the one zoom button in the top-right corner. */
 .workflow-canvas-zoom { display: flex; padding: 2px; border-radius: 9px; }
 .workflow-canvas-add-body { display: grid; gap: 10px; justify-items: start; }
+.workflow-canvas-add-body:lang(en) { grid-template-columns: minmax(0, 1fr); }
+.workflow-canvas-add-body:lang(en) > :is(.workflow-canvas-add-again, .workflow-canvas-add-more) > button {
+  max-width: 100%; white-space: normal; text-align: start;
+}
+.workflow-canvas-add-body:lang(en) > :is(.workflow-canvas-add-again, .workflow-canvas-add-more) > button [data-slot="label"] {
+  white-space: normal; overflow-wrap: anywhere;
+}
 .workflow-canvas-add-more { display: flex; flex-wrap: wrap; gap: 6px; }
 .workflow-canvas-add-more:empty { display: none; }
 .workflow-canvas-add-again { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 520px; padding-top: 8px; border-top: 1px solid var(--ui-border-muted); }

@@ -123,3 +123,12 @@ async function save_and_send() {
     </form>
   </div>
 </template>
+
+<style scoped>
+.channel-schedule-correction-actions:lang(en) {
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.channel-schedule-correction-actions:lang(en) > :deep(button) { white-space: nowrap; }
+</style>

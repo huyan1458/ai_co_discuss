@@ -37,7 +37,7 @@ export const BUILTIN_HOST_STRATEGIES = [
   },
 ];
 
-// A software's must-know rules are fixed by the runner (its adapter profile's task_rules, API in its system prompt), so no preset is needed now.
+// A software's must-know rules are fixed by the runner (its adapter profile's rules, API in its system prompt), so no preset is needed now.
 export const EXPERT_PROMPT_PRESETS = {};
 
 /**
@@ -97,16 +97,23 @@ export const PLATFORM_PROMPT_HEADING = '用户为 {platform} 平台的成员设�
  * card), as one block with a heading each; '' when none is set. `layers` is `system_prompts` of launch-settings.json.
  */
 export function system_text(profile, layers = {}, platform = '', platform_label = platform, role = '') {
+  return system_prompt_sections(profile, layers, platform, platform_label, role).map(section => section.wire_text).join('\n\n');
+}
+
+/** Ordered source text and its exact representation on the wire. */
+export function system_prompt_sections(profile, layers = {}, platform = '', platform_label = platform, role = '') {
   const managed = String(layers?.managed || '').trim();
   const program = String(layers?.program || '').trim();
   // The owner's own preferences for whoever hosts a room, such as whom to give which work (user 2026-11-27, #14368).
   const host = role === 'host' ? String(layers?.host || '').trim() : '';
   const shared = String(layers?.platforms?.[platform] || '').trim();
   const own = expert_prompt(profile);
-  return [managed && `${MANAGED_PROMPT_HEADING}\n${managed}`, program && `${PROGRAM_PROMPT_HEADING}\n${program}`,
-    host && `${HOST_PROMPT_HEADING}\n${host}`,
-    shared && `${PLATFORM_PROMPT_HEADING.replace('{platform}', platform_label)}\n${shared}`,
-    own && `${EXPERT_PROMPT_HEADING}\n${own}`].filter(Boolean).join('\n\n');
+  return [
+    ['managed', MANAGED_PROMPT_HEADING, managed], ['program', PROGRAM_PROMPT_HEADING, program],
+    ['dispatch_strategy', HOST_PROMPT_HEADING, host],
+    ['platform', PLATFORM_PROMPT_HEADING.replace('{platform}', platform_label), shared],
+    ['member', EXPERT_PROMPT_HEADING, own],
+  ].filter(([, , text]) => text).map(([kind, heading, text]) => ({ kind, text, wire_text: `${heading}\n${text}` }));
 }
 
 /*
@@ -250,7 +257,14 @@ export function project_rule(profile, purpose, extra_directories = []) {
 
 /** The fixed rules one software needs in every task, from its adapter profile; no member prompt can drop them. */
 export function software_rules(config, cli, extra_directories = []) {
-  return adapter_profile(config.adapter)?.task_rules?.(cli, { runs_commands: runs_read_commands(config) || runs_commands(config, extra_directories) }) || '';
+  return software_rule_sections(config, cli, extra_directories).map(rule => rule.text).join('');
+}
+
+/** The same conditional software rules used in the task file, retaining the IDs for preview. */
+export function software_rule_sections(config, cli, extra_directories = []) {
+  const commands = runs_read_commands(config) || runs_commands(config, extra_directories);
+  return (adapter_profile(config.adapter)?.rules || []).filter(rule => rule.when === 'always' || !commands)
+    .map(rule => ({ id: rule.id, when: rule.when, text: rule.text(cli) }));
 }
 
 /** Windows PowerShell mis-decodes UTF-8 files; the runner adds this where the member's commands can run rg. */

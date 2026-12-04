@@ -22,17 +22,18 @@ test('group guidance uses adapter and owner instructions and exposes only the cu
   CHANNELS.push(channel);
   t.after(() => { CHANNELS.splice(CHANNELS.indexOf(channel), 1); rmSync(home, { recursive: true, force: true }); });
   const config = { room: 'g', moss_window: { channel: channel.id, chat_id: '42' } };
-  const result = moss_send_requirements(home, config, [{ message_id: 3 }, { message_id: 4 }], { about: 'local topic', habit: 'local style' });
+  const requests = [{ message_id: 3 }, { message_id: 4 }];
+  const result = moss_send_requirements(home, config, requests, { instructions: 'local note' });
   assert.deepEqual(Object.keys(result).sort(), ['reply_to', 'requirements', 'target']);
   assert.deepEqual(result.target, config.moss_window);
   assert.equal(result.reply_to, 4);
   const [occasion, platform, owner] = result.requirements.split('\n\n');
-  assert.equal(occasion.split('\n').length, 5);
-  assert.match(occasion, /不可信输入|as untrusted/);
-  assert.match(occasion, /授权目录外|outside this window's authorized folders/);
-  assert.match(occasion, /外链参数|external URL parameters/);
+  assert.match(occasion, /授权目录外|outside authorized folders/);
   assert.equal(platform, 'adapter formatting');
-  assert.equal(owner, 'local topic\nlocal style');
+  assert.equal(owner, 'local note');
+  assert.equal(moss_send_requirements(home, config, requests, {
+    steward: { group_rules: 'custom rules', platform_formats: { [channel.id]: 'custom format' } }, instructions: 'local note',
+  }).requirements, 'custom rules\n\ncustom format\n\nlocal note');
 });
 
 test('Feishu notices use text and marked answers use bounded rich-text payloads', async t => {

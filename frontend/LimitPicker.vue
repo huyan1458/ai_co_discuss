@@ -412,6 +412,11 @@ defineExpose({ settle });
 .limit-trigger-value { display: flex; flex-wrap: wrap; gap: 0 5px; min-width: 0; }
 .limit-trigger-value > span { white-space: nowrap; }
 .limit-trigger > [class*="icon"] { flex-shrink: 0; width: 13px; height: 13px; color: var(--ui-text-muted); }
+/* Keep the triggers aligned when one English heading needs a second line. */
+.limit-picker:not(.is-append):lang(en) > .limit-field { display: grid; grid-row: span 2; grid-template-rows: subgrid; row-gap: 0; }
+.limit-field-heading:lang(en) label { overflow-wrap: anywhere; }
+.limit-unlimited:lang(en) { white-space: nowrap; }
+.limit-trigger:lang(en) { min-width: 0; overflow-wrap: anywhere; }
 .limit-trigger[data-state="open"] { border-color: var(--ui-border-accented); }
 .limit-trigger:disabled { color: var(--ui-text-muted); }
 .limit-trigger:disabled > [class*="icon"] { opacity: .35; }

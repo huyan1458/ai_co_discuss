@@ -20,7 +20,7 @@
 - **“存储”页**：
   - 查看本机 `.codiscuss` 数据总量（上限 10 GiB，不含语音模型）、全机草稿区占用（上限 3 GiB，单房间 1 GiB）、**房间记录与附件（`local/`）**占用、所在磁盘剩余空间与安全线，以及按房间与成员拆分的草稿占用和权限不可读条目计数；本机朗读与语音识别模型单独列出，不计入 10 GiB 上限（兼容旧目录与自定义模型目录，服务根目录为目录联接时也可正常计量）。
   - 当 `.codiscuss` 数据达到 8 GiB 预警线时，“存储”标签显示提示圆点并弹出警告；超过上限或磁盘低于安全线时停止新的派活。总量分为五个具名目录和“其他”。“安全清理”回收已登记的失败执行临时目录、朗读缓存、无主空目录和仅剩登记文件的过期启动目录，以及本机站点已结束超过 24 小时的执行文件。清除朗读缓存后，用云端语音重听旧内容会重新合成并计费。“深度修理”打开弹窗预估可释放的容量并列出会保留的内容，确认后删除含最近一天在内的已结束执行日志。
-  - “房间附件”按占用从大到小列出各房间已发出、尚未清理的附件；点“管理附件”展开，与房间页的附件管理相同（见[管理房间](rooms.md)“存储空间与上限”）。
+  - “房间附件”按占用从大到小列出各房间。勾选房间可一次选中其全部附件，也可展开后按类型或单个附件选取。可以跨房间勾选，收起不丢选择。核对底部预计释放空间后，点“清理所选附件”，在确认框里核对各房间的清理范围。只清理已发送附件的原件，保留房间与消息。
   - “附件缓存”是成员读取云空间附件时下载到这台电脑的副本，显示占用与上限（默认 20 GiB），单独计算、不计入 10 GiB 数据上限，超过上限时按最久未用自动清理。点“清空”并确认后删除这些副本：只清掉本机下载的副本，云空间里的原件不受影响；正在使用的文件会跳过，成员下次需要时会重新下载。命令行为 `codiscuss admin storage cache [clear] [--account NAME]`。省略 `--account` 操作本机管理员缓存。
   - 点“让平台主理人分析占用”，或运行 `codiscuss admin storage analyze`，可盘点本账号的成员草稿、运行日志、工作流备份、房间附件和本机语音模型。结果在[平台主理人](steward.md)对话查看。默认不删除，清理前须逐项确认，不扫描整个磁盘。
   - **超限脱困与边界**：若全机限制已拦住主理人，先从管理面板查看占用并释放空间。房间记录不会自动删除；附件可单独清理，销毁旧房间前请先导出备份。沙箱创建的不可读目录不计入配额，页面会标出数量；所有限额均为定期采样检查（有执行时每 2 秒查磁盘余量、每 30 秒扫描占用），并非文件系统写入层硬拦截，不能保证磁盘绝不写满。
@@ -119,7 +119,7 @@ Windows 可以从托盘打开面板。macOS 和 Linux 的命令行入口见下�
 3. **配置外网入口（二选一或同时开启）**：
    - **自建中转（无需自己的域名）**：先按[部署指南](../deployment.md#托管账号的入口可选)部署好入口 Worker；在部署电脑的“概览 → 本机 → 自建中转”生成接入码后，在这台电脑的管理面板“概览 → 本机 → 自建中转”绑定并打开“托管账号入口”里的“自建中转”（命令行一步完成：`codiscuss admin entry join <接入码>`）。
    - **Cloudflare 隧道**：在“托管账号入口 → Cloudflare 隧道”点配置，按提示授权 Cloudflare 隧道并绑定托管在 Cloudflare 上的域名（命令行 `codiscuss admin entry tunnel <域名>`）。更改代理或网络设置后，点“重新连接”或运行 `codiscuss admin entry tunnel reconnect` 让隧道使用新路由。隧道持续 3 分钟连不上 Cloudflare 时，管理面板会自动重启它。切换时访问可能短暂中断，已登录的客户保留会话。
-4. **管理账号**：在托管账号页面可以启动/停止实例、停用/启用账号、重设密码、删除账号、配置由管理员提供的 API 密钥（对方界面只显示“管理员提供”，无法查看或更换），并复制登录地址与账号发给对方。邀请外部专家需要该实例具备可用的线上中转入口。面板每分钟检查已要求运行的实例，端口拒绝连接时自动重启，10 分钟内最多 3 次。达到上限仍失败时，账号行显示最后原因，`codiscuss admin status` 可查最近一次尝试。修好原因后手动启动可恢复巡检。
+4. **管理账号**：在托管账号页面可以启动/停止实例、停用/启用账号、重设密码、删除账号、配置由管理员提供的 API 密钥，并复制登录地址与账号发给对方。邀请外部专家需要该实例具备可用的线上中转入口。面板每分钟检查已要求运行的实例，端口拒绝连接时自动重启，10 分钟内最多 3 次。达到上限仍失败时，账号行显示最后原因，`codiscuss admin status` 可查最近一次尝试。修好原因后手动启动可恢复巡检。
 
 ### 把已有账号的项目数据迁到另一块盘
 
@@ -132,6 +132,12 @@ Windows 可以从托盘打开面板。macOS 和 Linux 的命令行入口见下�
 ### macOS 和 Linux 能不能用？
 
 - **托管服务目前只能在 Windows 上开启。** 在 macOS 和 Linux 上，面板的“托管服务”开关置灰，`codiscuss admin hosting on` 会拒绝。管理面板的其他功能可以先运行 `codiscuss panel start` 启动后台，再用 `codiscuss admin` 命令管理。
+
+### 管理 API 密钥
+
+在“账号”页选中管理员或托管账号，在“API 密钥”区块添加、查看、修改或删除密钥。“密钥详情”只显示地址、类型、用途、提供者、修改时间和尾号，不显示明文。托管账号的网页只显示“管理员提供”，不显示密钥明文，也不能在网页上更换。该账号运行的 AI 仍可从本机密钥文件读取明文。同一地址保存多把密钥时，轮换不会改变默认选用的密钥。
+
+“修改密钥”保留编号，填写新密钥即可替换，现有引用不用改。没有被引用的密钥可以修改接口地址。仍在使用的密钥不可直接改地址，要迁移请先为新地址添加密钥，再到对应设置中切换。S3 密钥通过“前往存储”到“存储”页修改。删除前会列出已记录的房间成员、云空间和其他引用，删除不存在的编号会报错。
 
 ## 经 SSH 用命令行管理（`codiscuss admin`）
 
@@ -147,12 +153,15 @@ Windows 可以从托盘打开面板。macOS 和 Linux 的命令行入口见下�
 | 查看存储占用与清理临时文件 | `codiscuss admin storage`、`storage clean`、`storage repair`（预览）、`storage repair logs --confirm` |
 | 让平台主理人分析占用 | `codiscuss admin storage analyze` |
 | 按房间查看与清理附件 | `codiscuss admin storage attachments`（各房间占用）、`storage attachments ROOM`（列出附件）、`storage attachments ROOM clear ID... --confirm` |
+| 批量清理多房间附件 | `codiscuss admin storage attachments clear-batch --file FILE --confirm`。先列出各房间附件，用明确的 ID 写入 JSON，例如 `{"rooms":[{"room_id":"ROOM","ids":["ID"]}]}`。结果按房间返回。 |
 | 绑定/解绑自建中转、生成接入码 | `codiscuss admin site status`、`site connect <接入码\|站点>`、`site disconnect`、`entry code` |
 | 托管入口与隧道 | `codiscuss admin entry start\|stop`、`entry join <接入码>`、`entry open\|close relay\|tunnel`、`entry tunnel <域名>`、`entry tunnel reconnect` |
 | 托管账号生命周期 | `codiscuss admin account list`、`account add <名>`、`account start\|stop\|disable\|enable\|remove\|password <名>`、`account isolate\|protect <名>`、`shell <名>` |
-| 登录、密钥、技能与提示词 | `codiscuss admin login status <对象>`、`key add <对象> --base-url … --key …`、`skill official`、`skill install <对象> <技能> [--source official\|library]`、`skill install <对象> --group <组名>`、`workflow install <对象>`、`workflow update <对象>`、`prompt set <对象> --file …` |
+| 登录、密钥、技能与提示词 | `codiscuss admin login status <对象>`、`key add <对象> --base-url … --key-file <文件>`、`skill official`、`skill install <对象> <技能> [--source official\|library]`、`skill install <对象> --group <组名>`、`workflow install <对象>`、`workflow update <对象>`、`prompt set <对象> --file …` |
 
 注：`<对象>` 填 `owner` 代表管理员自己，填托管账号名代表对应托管账号。`account add` 中途失败时，解决问题后重跑同一命令会自动从缺少的步骤续做。
+
+查看密钥详情用 `codiscuss admin key show <对象> <编号>`。修改用 `codiscuss admin key edit <对象> <编号> --key-file <文件>` 或 `--base-url <地址>`，至少提供一项。添加和修改均可用 `--key-file -` 从标准输入读取，避免把密钥明文写在命令行里。删除用 `codiscuss admin key remove <对象> <编号>`。
 
 ## 要注意什么
 

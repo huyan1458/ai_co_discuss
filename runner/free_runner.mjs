@@ -20,7 +20,7 @@ import { record_wakeup_text } from './wakeup_text.mjs';
 import { cwd_key } from './file_diff.mjs';
 import { capture_workspace, commit_workspace_checkpoint, diff_workspace, discard_workspace } from './workspace_worker.mjs';
 import { cleanup_room_checkpoints, inspect_checkpoint_root, observe_checkpoint_write, restore_rewound_checkpoints } from './file_checkpoint.mjs';
-import { correctable_refusals, free_task_text, HOST_MODEL_RULE_HEADING, HOST_MODEL_RULE_REPLACED, HOST_MODEL_RULE_REVOKED, HOST_STRATEGY_HEADING, HOST_STRATEGY_REVOKED, MAX_REFUSAL_RETRIES, PROMPTS_REPLACED, PROMPTS_REVOKED, refusal_retry_prompt, restart_resume_prompt, runs_commands, runs_read_commands, system_text, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
+import { correctable_refusals, free_task_text, HOST_MODEL_RULE_HEADING, HOST_MODEL_RULE_REPLACED, HOST_MODEL_RULE_REVOKED, HOST_STRATEGY_HEADING, HOST_STRATEGY_REVOKED, MAX_REFUSAL_RETRIES, PROMPTS_REPLACED, PROMPTS_REVOKED, refusal_retry_prompt, restart_resume_prompt, runs_commands, runs_read_commands, software_rule_sections, system_prompt_sections, system_text, TASK_SUBCOMMANDS } from './expert_prompts.mjs';
 import { host_skill_digest } from './discussion_skills.mjs';
 import { entry_access, owner_key_file, site_fetch } from './entry_client.mjs';
 import { ATTACHMENT_MAX_BYTES, CACHE_HEARTBEAT_MS, create_cache_lease, download_cached_attachment, drop_cache_lease, touch_cache_lease } from './attachment_cache.mjs';
@@ -654,9 +654,9 @@ function task_window(config, requests) {
   const group = config.moss_window;
   if (group) {
     const key = moss_window_key(group.channel, group.chat_id);
-    const { habit, about, work_policy } = moss_window_habits(moss_task_settings(config.api_home), key);
+    const { note, work_policy } = moss_window_habits(moss_task_settings(config.api_home), key);
     const reply = moss_windows(config.api_home)[key]?.pending?.[requests[0]?.message_id]?.reply;
-    return { kind: 'group', channel_label: group.channel_label, title: group.title, habit, about, work_policy,
+    return { kind: 'group', channel_label: group.channel_label, title: group.title, note, work_policy,
       owner_instruction: requests.length > 0 && requests.every(request => request.owner_instruction === true),
       mixed_owner_instruction: requests.some(request => request.owner_instruction === true) &&
         requests.some(request => request.owner_instruction !== true),
@@ -795,7 +795,7 @@ export function free_task_files(config, member, execution, binding, { session = 
   const bound_access = process_access && !inbox && Boolean(adapter?.capabilities.access_env);
   const steward_window = config.moss_window ? 'group' : config.steward_private ? 'private' : config.steward ? 'main' : '';
   const readonly_knowledge = read_only_knowledge(config, knowledge_directory);
-  const cli = process.platform === 'win32' ? adapter?.windows_command || 'codiscuss.cmd' : 'codiscuss';
+  const cli = task_cli(adapter);
   const image = config.steward || config.steward_private || config.moss_window ? null
     : task_image(config, member, room_members, protection, cli);
   const model_member = member.role === 'host' && room_members.find(item => is_model_specialist(config, item) && item.status === 'active');
@@ -1017,6 +1017,13 @@ export function expert_prompt_hash(text) {
 // Platform IDs shown under another name (web/app.js PLATFORM_IDENTITIES).
 const PLATFORM_LABELS = { Antigravity: 'Gemini' };
 
+/** Display name used in the heading of the platform prompt. */
+export function prompt_platform_label(platform) { return PLATFORM_LABELS[platform] || platform; }
+
+function task_cli(adapter) {
+  return process.platform === 'win32' ? adapter?.windows_command || 'codiscuss.cmd' : 'codiscuss';
+}
+
 /** A member's platform ID from the fixed platform list (`Claude-2` → `Claude`), '' for any other name. */
 export function member_platform(name) {
   const text = String(name || '');
@@ -1024,16 +1031,34 @@ export function member_platform(name) {
 }
 
 /** The owner's prompts for every member and for each platform, kept in launch-settings.json (never on the website). */
-export function prompt_layers(home) {
+export function prompt_layers(home, settings) {
   try {
-    const settings = JSON.parse(readFileSync(join(home, 'launch-settings.json'), 'utf8'));
+    settings ??= JSON.parse(readFileSync(join(home, 'launch-settings.json'), 'utf8'));
     return { ...settings.system_prompts, host: applicable_text(experiences(settings)) };
   } catch { return {}; }
 }
 
 /** A member running in its own window keeps that window's user prompts. */
 function editable_prompt(profile, layers, platform, role) {
-  return profile.project_access === 'own' ? '' : system_text(profile, layers, platform, PLATFORM_LABELS[platform] || platform, role);
+  return profile.project_access === 'own' ? '' : system_text(profile, layers, platform, prompt_platform_label(platform), role);
+}
+
+function host_rule_section(text) { return text ? `${HOST_MODEL_RULE_HEADING}\n${text}` : ''; }
+
+function ordered_prompt_parts(builtin, host, editable) { return [builtin, host, editable].flat().filter(Boolean); }
+
+/** Current account prompt segments for a fresh managed target, without room-specific text. */
+export function account_prompt_sections(profile, layers, target) {
+  const { platform, role, model } = target;
+  const rules = host_model_rules({ id: model }, role, layers.host_model_rules).map((rule, index) => ({
+    kind: 'host_model_rule', text: rule.text, wire_text: index ? rule.text : host_rule_section(rule.text),
+    model_rule_id: rule.id, label: rule.label,
+  }));
+  const prompt_platform = member_platform(platform);
+  const editable = profile.project_access === 'own' ? [] : system_prompt_sections({}, layers, prompt_platform, prompt_platform_label(prompt_platform), role);
+  const fixed = software_rule_sections(profile, task_cli(adapter_of(profile.adapter)))
+    .map(rule => ({ kind: 'fixed_rule', ...rule, wire_text: rule.text }));
+  return [...ordered_prompt_parts(null, rules, editable), ...fixed];
 }
 
 /**
@@ -1043,8 +1068,8 @@ function editable_prompt(profile, layers, platform, role) {
  */
 export function expert_prompt_delivery(prompt, profile, adapter, binding, inbox, prompt_record, { layers = {}, platform = '', role = '', builtin = '', host_rule_text = '', editable_text } = {}) {
   const editable = editable_text ?? editable_prompt(profile, layers, platform, role);
-  const host_block = host_rule_text ? `${HOST_MODEL_RULE_HEADING}\n${host_rule_text}` : '';
-  const text = [builtin, host_block, editable].filter(Boolean).join('\n\n');
+  const host_block = host_rule_section(host_rule_text);
+  const text = ordered_prompt_parts(builtin, host_block, editable).join('\n\n');
   const hash = expert_prompt_hash(text);
   const slot = inbox ? '' : adapter?.capabilities.system_prompt || '';
   const starts = !binding.session_id && !binding.fork;

@@ -1440,6 +1440,7 @@ const selected_notes = computed(() => {
 .wf-toolbar .wf-tools.is-inactive { opacity: .4; }
 .wf-state.is-placeholder { visibility: hidden; }
 .wf-head-line .wf-state { width: 11em; overflow: hidden; white-space: nowrap; }
+.wf-head-line .wf-state:lang(en) { flex: none; width: 15em; }
 .wf-tools, .wf-speeds { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .wf-tools { display: grid; grid-template-columns: 2rem 2rem repeat(4, minmax(0, 6.5rem)); justify-content: start; }
 .wf-tools .wf-tool-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -1729,6 +1730,9 @@ const selected_notes = computed(() => {
 
 /* Narrow pages (a small window, or both rails open): a shorter label column, so the lanes keep room. */
 .execution-timeline { container: wf / inline-size; }
+@container wf (width > 640px) {
+  .wf-tools:lang(en) { grid-template-columns: 2rem 2rem repeat(4, minmax(0, 8rem)); }
+}
 @container wf (max-width: 900px) {
   .wf { --wf-label-col: 200px; }
   .wf-grid { grid-template-columns: var(--wf-label-col) minmax(0, 1fr) 68px; }

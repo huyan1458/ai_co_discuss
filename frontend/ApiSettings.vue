@@ -41,6 +41,7 @@ const provided = computed(() => view.value.launch.projects_restricted && (view.v
 <style scoped>
 .api-settings { display: grid; gap: 7px; min-width: 0; }
 .api-field { display: grid; grid-template-columns: 26px minmax(0, 1fr); align-items: center; gap: 8px; color: var(--ui-text-dimmed); font-size: 11px; }
+.api-field:lang(en) { grid-template-columns: 5em minmax(0, 1fr); }
 .api-inline { display: flex; gap: 4px; min-width: 0; }
 .api-inline > button { flex-shrink: 0; }
 .api-hint { color: var(--ui-text-muted); font-size: 10px; align-self: center; }

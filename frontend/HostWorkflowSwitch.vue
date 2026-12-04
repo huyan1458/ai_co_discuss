@@ -92,8 +92,10 @@ function write_limit(value) {
       <span v-if="edits.has(roomId)" class="host-saving">{{ t('保存中…') }}</span>
     </template>
     <template #item="{ item, checked }">
-      <div v-if="item.value === 'create_rooms' && checked" class="host-room-limit"><span>{{ t('最多新建') }}</span>
-        <UInput type="number" size="xs" :min="1" :model-value="unlimited ? finite_limit : current.room_limit" :disabled="disabled || unlimited" :aria-label="t('主持人最多新建的房间数')" @update:model-value="write_limit" /><span>{{ t('个房间') }}</span>
+      <div v-if="item.value === 'create_rooms' && checked" class="host-room-limit">
+        <div class="host-room-limit-count"><span>{{ t('最多新建') }}</span>
+          <UInput type="number" size="xs" :min="1" :model-value="unlimited ? finite_limit : current.room_limit" :disabled="disabled || unlimited" :aria-label="t('主持人最多新建的房间数')" @update:model-value="write_limit" /><span>{{ t('个房间') }}</span>
+        </div>
         <UCheckbox :model-value="unlimited" :disabled="disabled" :label="t('不限')" :aria-label="t('主持人新建房间数不限')" :ui="{ root: 'items-center' }" @update:model-value="send(current.items, $event ? UNLIMITED_HOST_ROOM_LIMIT : finite_limit)" />
       </div>
     </template>
@@ -103,5 +105,8 @@ function write_limit(value) {
 <style scoped>
 .host-saving { position: absolute; right: 0; top: 0; font-size: 12px; color: var(--ui-text-muted); }
 .host-room-limit { display: flex; align-items: center; gap: 6px; margin: 6px 0 0 26px; color: var(--ui-text-muted); font-size: 12px; }
+.host-room-limit-count { display: contents; }
+.host-room-limit:lang(en) { flex-wrap: wrap; }
+.host-room-limit-count:lang(en) { display: inline-flex; align-items: center; gap: 6px; }
 .host-room-limit :deep(input) { width: 64px; }
 </style>

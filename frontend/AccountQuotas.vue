@@ -331,6 +331,7 @@ function move_by_key(line, step, event) {
 .account-quota-handle .iconify { width: 12px; height: 12px; }
 @media (max-width: 700px) {
   .account-quota-panel { width: var(--reka-popover-content-available-width, 100vw); }
+  .account-quota-panel:lang(en) { min-width: 0; overflow-x: auto; }
 }
 @media (pointer: coarse) {
   .account-quota-handle button, .account-quota-plan-cell button { width: 32px; height: 32px; }

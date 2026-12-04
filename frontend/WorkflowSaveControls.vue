@@ -18,7 +18,7 @@ const scope_locked = computed(() => !draft.value || Boolean(saved_id.value) || !
 const scope_title = computed(() => {
   if (!draft.value) return loading.value || "";
   if (draft_readonly.value) return t("只读项目目录，不可修改");
-  return active_scope.value === "project" ? t("项目工作流：{name}", { name: active_project_name.value || t("当前项目") }) : t("全局工作流：所有房间可用");
+  return active_scope.value === "project" ? t("项目工作流：{name}", { name: active_project_name.value || t("当前项目") }) : t("全局工作流：本账号所有房间可用");
 });
 const save_title = computed(() => draft_readonly.value ? t("只读项目目录中的工作流不能修改") : dirty.value ? t("保存（Ctrl+S）：有未保存的修改") : t("没有未保存的修改"));
 </script>

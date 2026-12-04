@@ -358,7 +358,7 @@ function open_experience(event) {
     invited_rooms.close();
     analytics.close();
     experience_page.value = true;
-    experience_restore.value = null;
+    experience_restore.value = event?.detail?.tab ? { tab: event.detail.tab, scroll: 0 } : null;
     experience_target.value = event?.detail?.id || "";
     experience_correcting.value = Boolean(event?.detail?.edit);
   });
@@ -457,10 +457,9 @@ async function open_find_room({ room_id, anchor_message_id }) {
     await new Promise((resolve) => setTimeout(resolve, 100));
     if (mine !== find_room_serial) return;
   }
-  if (room.value?.id !== room_id) return;
-  if (view.value.tab !== "discussion") await act("tab", "discussion");
+  if (room.value?.id !== room_id || view.value.tab !== "discussion") return;
   await nextTick();
-  if (mine === find_room_serial && anchor_message_id != null) show_find_match(anchor_message_id);
+  if (mine === find_room_serial && room.value?.id === room_id && !middle_page.value && view.value.tab === "discussion" && anchor_message_id != null) show_find_match(anchor_message_id);
 }
 
 /** The find bar's current match: show its row in the transcript. */
@@ -517,7 +516,7 @@ async function open_room_message({ room_id, message_id }) {
   for (let tries = 0; tries < 50 && room.value?.id !== room_id; tries += 1) await new Promise((resolve) => setTimeout(resolve, 100));
   if (room.value?.id !== room_id) return;
   await nextTick();
-  open_detail(message_id);
+  if (!middle_page.value && room.value?.id === room_id && view.value.tab === "discussion") open_detail(message_id);
 }
 
 /** A `#123` from another room was opened in its own room: where reading was, so the transcript's pill leads back. */
@@ -546,17 +545,14 @@ async function open_experience_source({ room_id, message_id }, restore) {
     if (jump === experience_jump && experience_page.value) bridge.notify("warning", t('无法定位 #{value1}：{value2}', { value1: message_id, value2: error.message }));
     return;
   }
-  const origin = { title: t("经验"), target: room_id, experience: restore };
+  room_return.value = { title: t("经验"), target: room_id, experience: restore };
   choose_room(room_id, true);
   const shown = await room_shown(room_id);
-  if (jump !== experience_jump || experience_page.value) return;
+  if (jump !== experience_jump || !room_return.value || middle_page.value || room.value?.id !== room_id || view.value.tab !== "discussion") return;
   if (shown) {
-    room_return.value = origin;
-    if (view.value.tab !== "discussion") { await act("tab", "discussion"); await nextTick(); }
     discussion_view.value?.peek_message(Number(message_id), null, { way_back: false });
   } else {
     bridge.notify("warning", t('房间还没加载完，未能定位 #{id}', { id: message_id }));
-    restore_experience(restore);
   }
 }
 function restore_experience(restore) {
@@ -572,8 +568,10 @@ async function open_quoted_message({ room_id, message_id, from }) {
   room_return.value = origin.room_id === room_id ? null : { ...origin, target: room_id };
   if (view.value.tab !== "discussion") act("tab", "discussion");
   choose_room(room_id);
-  if (await room_shown(room_id)) discussion_view.value?.peek_message(Number(message_id), null, { way_back: false });
-  else if (room.value?.id === room_id) bridge.notify("warning", t('房间还没加载完，未能定位 #{id}', { id: message_id }));
+  const shown = await room_shown(room_id);
+  if (middle_page.value || room.value?.id !== room_id || view.value.tab !== "discussion") return;
+  if (shown) discussion_view.value?.peek_message(Number(message_id), null, { way_back: false });
+  else bridge.notify("warning", t('房间还没加载完，未能定位 #{id}', { id: message_id }));
 }
 /** Back to the room, its filter, reading place and tab before the jump. */
 async function return_to_room() {
@@ -596,14 +594,9 @@ async function return_to_room() {
   origin.back_to_tab?.();
 }
 /** Show a message in place in the transcript for a moment; the transcript offers a way back to where reading (and the tab) was. */
-async function open_detail(id) {
+function open_detail(id) {
   info_open.value = false;
-  const from_tab = view.value.tab;
-  if (from_tab !== "discussion") {
-    await act("tab", "discussion");
-    await nextTick();
-  }
-  discussion_view.value?.peek_message(Number(id), from_tab === "discussion" ? null : () => act("tab", from_tab));
+  discussion_view.value?.peek_message(Number(id), view.value.tab);
 }
 /** Jump the transcript to one member's latest message or ongoing work card. */
 async function locate_member(name, { close_drawer = false } = {}) {
@@ -825,7 +818,7 @@ function resize_nav_by_key(event) {
             <div class="channel-title"><div class="channel-title-copy"><h1 v-if="!workflow_draft">{{ t("工作流") }}</h1><h1 v-else>
               <input v-model="workflow_draft.label" class="channel-title-input" :maxlength="32" :placeholder="t('未命名工作流')" :aria-label="t('工作流名称')" :title="t('点击改名')"
                 :style="{ width: `calc(${Math.max(5, Math.min(16, (workflow_draft.label || '').length + 1))}em + 14px)` }" @keydown.enter="$event.target.blur()" /></h1></div></div>
-            <span v-if="workflow_draft" class="channel-header-context">{{ t("工作流") }}<span>·</span>{{ workflow_saved ? t('{count} 位成员', { count: workflow_draft.agents?.length || 0 }) : t('未保存') }}<template v-if="workflow_stacked && (workflow_saved || !workflow_writable_roots.length)"><span>·</span><bdi class="channel-header-scope" :title="workflow_scope === 'project' ? t('项目工作流：{name}', { name: workflow_project_name || t('当前项目') }) : t('全局工作流：所有房间可用')">{{ workflow_scope_label }}</bdi></template></span>
+            <span v-if="workflow_draft" class="channel-header-context">{{ t("工作流") }}<span>·</span>{{ workflow_saved ? t('{count} 位成员', { count: workflow_draft.agents?.length || 0 }) : t('未保存') }}<template v-if="workflow_stacked && (workflow_saved || !workflow_writable_roots.length)"><span>·</span><bdi class="channel-header-scope" :title="workflow_scope === 'project' ? t('项目工作流：{name}', { name: workflow_project_name || t('当前项目') }) : t('全局工作流：本账号所有房间可用')">{{ workflow_scope_label }}</bdi></template></span>
           </template>
           <template v-else-if="invited_page">
             <span class="channel-title-icon"><UIcon name="i-lucide-monitor-smartphone" /></span>

@@ -5,7 +5,7 @@ import { LEVELS, LEVEL_SHORT, awaiting_member, copy_seat_link, external_ai, exte
  * Everything about who is in the room and how it is set up, laid out in full: the rail's member menu is only the quick
  * entry to the same actions, so nothing here hides behind a menu.
  */
-import { computed, inject, nextTick, onBeforeUnmount, ref, shallowRef, watch } from "vue";
+import { computed, inject, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import { cache_scope } from "./latest-guard.js";
 import { find_room_storage, format_storage_bytes, normalize_storage_snapshot, storage_ratio, storage_tone } from "./storage-format.js";
 import ApiRequestsField from "./ApiRequestsField.vue";
@@ -41,11 +41,12 @@ import { adapter_profile } from "../runner/adapters/profiles.mjs";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import RoomTemplateDialog from "./RoomTemplateDialog.vue";
 import MossSoftwareDialog from "./MossSoftwareDialog.vue";
+import MossTextDialog from "./MossTextDialog.vue";
 import RosterAdd from "./RosterAdd.vue";
 import SettingChecklistRow from "./SettingChecklistRow.vue";
 import SettingSummaryRow from "./SettingSummaryRow.vue";
 import SettingToggleRow from "./SettingToggleRow.vue";
-import { MOSS_KINDS, duty_schedule_label, moss_window_key } from "./moss.js";
+import { GROUP_NOTE_LIMIT, MOSS_KINDS, duty_schedule_label, moss_window_key } from "./moss.js";
 import MossClearDialog from "./MossClearDialog.vue";
 import { can_clear_window, memory_editor_room, use_moss_room_settings } from "./moss-room-settings.js";
 import { is_platform_skill, skill_label } from "./moss-skills.js";
@@ -107,16 +108,12 @@ function set_room_media(patch) {
 // MOSS's own settings below; inviting, hosting, ordering and the room's collaboration settings do not apply to it.
 const moss = computed(() => MOSS_KINDS.includes(room.value?.system_kind));
 const moss_window = computed(() => room.value.system_kind === "steward_private" ? "private" : room.value.system_kind === "steward_group" ? moss_window_key(room.value) : "");
-const MOSS_ACCESS = { steward_private: ["read", "auto"] };
 function access_choices(member) {
   const adapter = saved.value?.participants?.[member.name]?.adapter;
   const options = access_options(adapter, bridge.full_only_hint?.(adapter));
   // The observer seat holds only a read-only member; the website refuses raising it, so the other levels stay greyed.
   if (live(member).observer) return options.map((option) => option.value === "read" ? option : { ...option, disabled: true, hint: t("旁观席成员只能只读，撤下旁观席后再调高") });
-  const allowed = MOSS_ACCESS[room.value.system_kind];
-  if (!allowed) return options;
-  const hint = t("私信窗口只能只读或自动");
-  return options.map((option) => allowed.includes(option.value) ? option : { ...option, disabled: true, hint });
+  return options;
 }
 /** Explain which requests use the selected setting and how the adapter handles reads. */
 function group_access_hint(member) {
@@ -138,43 +135,73 @@ const moss_rows = use_moss_room_settings(bridge, () => room.value);
 const moss_state = moss_rows.state;
 const moss_settings = computed(() => moss_state.settings || {});
 const moss_editable = computed(() => Boolean(view.value.access?.can_manage) && !room.value.archived && Boolean(moss_state.settings));
+const GROUP_RULES_LIMIT = 2000;
+const PLATFORM_FORMAT_LIMIT = 500;
+const platform_formats = computed(() => moss_settings.value.platform_format_items || []);
+const platform_format_preview = computed(() => {
+  const item = platform_formats.value.find((field) => field.value) || platform_formats.value[0];
+  return item ? t('{name} · {text}', { name: item.label, text: first_sentence(item.value || item.default) }) : t("没有已绑定的聊天渠道");
+});
 const clear_confirm = ref(false);
-const editing_memory = ref(false);
+const moss_editor_key = ref("group_rules");
+const moss_editor_open = ref(false);
 const memory_section = ref(null);
-watch(() => [memory_editor_room.value, room.value.id, moss_editable.value, moss_state.memory, memory_section.value], async () => {
-  if (memory_editor_room.value !== room.value.id || !moss_editable.value || !moss_state.memory || !memory_section.value) return;
+watch(() => room.value.id, () => { moss_editor_open.value = false; });
+watch(() => [memory_editor_room.value, room.value.id, moss_editable.value, moss_state.memory, memory_section.value], () => {
+  if (memory_editor_room.value !== room.value.id || !moss_editable.value || !moss_state.memory || moss_state.memory.error || !memory_section.value) return;
   memory_editor_room.value = "";
-  editing_memory.value = true;
-  await nextTick();
   memory_section.value?.scrollIntoView({ block: "center" });
-  memory_section.value?.querySelector("textarea")?.focus({ preventScroll: true });
+  open_moss_editor("memory");
 }, { flush: "post" });
 const history_target = ref(null);
 const MEMORY_LIMIT_FALLBACK = 20 * 1024;
 const kilobytes = (bytes) => (bytes / 1024).toFixed(bytes < 10240 ? 1 : 0);
-const first_line = (text) => String(text || "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) || "";
+const first_sentence = (text) => String(text || "").trim().split(/\r?\n|(?<=[。！？])|(?<=[.!?])\s/)[0];
 const memory_bytes = (text) => new TextEncoder().encode(text || "").length;
 const memory_summary = computed(() => {
   const memory = moss_state.memory;
   if (!memory) return t("读取中…");
   if (memory.error) return t("读不到记忆：{error}", { error: memory.error });
   const size = t("{used} / {limit} KB", { used: kilobytes(memory_bytes(memory.text)), limit: kilobytes(memory.limit || MEMORY_LIMIT_FALLBACK) });
-  return memory.text.trim() ? `${first_line(memory.text)} · ${size}` : t("还没有记忆 · {size}", { size });
+  return memory.text.trim() ? `${first_sentence(memory.text)} · ${size}` : t("还没有记忆 · {size}", { size });
 });
-/** A text row saved when its box loses focus: memory, how MOSS talks, a group's description. */
-function save_text(field, value) {
-  const text = String(value ?? "");
-  if (field === "memory") {
-    if (text === (moss_state.memory?.text ?? "")) return;
-    if (memory_bytes(text) > (moss_state.memory?.limit || MEMORY_LIMIT_FALLBACK)) { bridge.notify("error", t("记忆超过上限 {limit} KB，删减后才能保存", { limit: kilobytes(moss_state.memory?.limit || MEMORY_LIMIT_FALLBACK) })); return; }
-    moss_rows.save_memory(text);
-  } else if (field === "private_habit") {
-    if (text === (moss_settings.value.habits?.private || "")) return;
-    moss_rows.save_steward(field, { habits: { ...(moss_settings.value.habits || {}), private: text } });
-  } else if (field === "group_default_habit") {
-    if (text === (moss_settings.value.habits?.group || "")) return;
-    moss_rows.save_steward(field, { habits: { ...(moss_settings.value.habits || {}), group: text } });
-  } else if (moss_rows.group_value.value[field] !== text) moss_rows.save_group(field, { [field]: text });
+
+const moss_editors = computed(() => ({
+  group_rules: {
+    title: t("群聊通用规则"), description: t("MOSS 向任何群发送消息前都会读取这份规则。"),
+    fields: [{ id: "text", value: moss_settings.value.group_rules || "", default_text: moss_settings.value.group_rules_default || "", limit: GROUP_RULES_LIMIT }],
+    save: ({ text }) => moss_rows.save_steward("group_rules", { group_rules: text }),
+  },
+  platform_formats: {
+    title: t("平台格式"), description: t("MOSS 向已绑定的聊天渠道发送消息时，按各渠道的格式撰写。"), sections: true,
+    fields: platform_formats.value.map((item) => ({ id: item.id, label: item.label, value: item.value, default_text: item.default, limit: PLATFORM_FORMAT_LIMIT })),
+    save: moss_rows.save_platform_formats,
+  },
+  note: {
+    title: t("本群备注"), description: t("仅在这个群生效。可以写群的用途、MOSS 的角色和回复偏好。"),
+    fields: [{ id: "text", value: moss_rows.group_value.value.note, limit: GROUP_NOTE_LIMIT }],
+    save: ({ text }) => moss_rows.save_group("note", { note: text }),
+  },
+  private_habit: {
+    title: t("说话方式"), description: t("仅用于 MOSS 私信窗口。留空时沿用 MOSS 自带的说话方式。"),
+    fields: [{ id: "text", value: moss_settings.value.habits?.private || "", default_text: "", limit: PLATFORM_FORMAT_LIMIT }],
+    save: ({ text }) => moss_rows.save_steward("private_habit", { habits: { private: text } }),
+  },
+  memory: {
+    title: t("记忆"), description: room.value.system_kind === "steward_group"
+      ? t("群里只有你本人的消息能让 MOSS 写入记忆。换脑、清空、换软件都不影响它。")
+      : t("MOSS 需要时读取；换脑、清空、换软件都不影响它。"),
+    fields: [{ id: "text", value: moss_state.memory?.text || "", bytes: true, limit: moss_state.memory?.limit || MEMORY_LIMIT_FALLBACK,
+      placeholder: t("还没有记忆。MOSS 会把需要长期记住的事写在这里，你也可以直接写。") }],
+    save: ({ text }) => moss_rows.save_memory(text),
+  },
+}));
+const moss_editor = computed(() => moss_editors.value[moss_editor_key.value]);
+
+/** Open one editor without changing the summary row's layout. */
+function open_moss_editor(key) {
+  moss_editor_key.value = key;
+  moss_editor_open.value = true;
 }
 // Skills: 主理人 may use them all; the private chat and a group never get the platform ones (install, deploy, configure).
 const skill_items = (list, platform_off) => list.map((skill) => ({ value: skill.id, label: skill_label(skill),
@@ -841,10 +868,12 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
       <header v-if="can_save_template" class="overview-settings-head"><h3>{{ t("协作设置") }}</h3>
         <UButton icon="i-lucide-bookmark-plus" :label="t('存为模板')" size="xs" color="neutral" variant="ghost" :title="t('把成员与协作设置存成模板，新建房间时一键套用；不改变这个房间')" @click="template_saving = true" /></header>
       <h3 v-else>{{ t("协作设置") }}</h3>
-      <!-- MOSS's window (#16948, #16957; order unified by #17380): first the rows an ordinary room has too, under the same
-           names (主持人权限, 联网搜索, API 请求上限), then the rows every MOSS window has in one order (说话方式, 可用的技能),
-           then what only this kind of window needs, and last 记忆 and 旧对话. -->
+      <!-- The group note leads in a group window. Shared room controls follow, then MOSS-specific settings and history. -->
       <dl v-if="moss" class="overview-settings">
+          <div v-if="room.system_kind === 'steward_group'" :key="room.id"><dt>{{ t("本群备注") }}</dt><dd>
+            <SettingSummaryRow dialog :modified="Boolean(moss_rows.group_value.value.note)"
+              :summary="first_sentence(moss_rows.group_value.value.note) || t('还没写这个群是什么群、MOSS 在这里的角色')"
+              :disabled="!moss_editable" :label="t('本群备注')" @open-editor="open_moss_editor('note')" /></dd></div>
           <div v-if="room.system_kind === 'steward'"><dt>{{ t("主持人权限") }}</dt><dd>
             <SettingToggleRow :enabled="moss_settings.create_rooms !== false" :summary="moss_settings.create_rooms !== false ? roster_summary : t('关闭后 MOSS 不能建房，也不能给其他房间传话')" tone="ready" :disabled="!moss_editable" :label="t('允许 MOSS 新建房间')"
               @update:enabled="moss_rows.save_steward('create_rooms', { create_rooms: $event })">
@@ -869,13 +898,9 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
           <div v-if="saved?.registered"><dt>{{ t("API 请求上限") }}</dt><dd>
             <ApiRequestsField :model-value="requests_shown" :disabled="!view.access?.can_manage || room.archived || saving_requests" @update:model-value="save_requests" /></dd></div>
           <div v-if="room.system_kind === 'steward_private'"><dt>{{ t("说话方式") }}</dt><dd>
-            <SettingSummaryRow :summary="moss_settings.habits?.private || t('沿用 MOSS 现在的说话方式')" :disabled="!moss_editable" :label="t('说话方式')">
-              <UTextarea :model-value="moss_settings.habits?.private || ''" :maxlength="500" :rows="2" autoresize :maxrows="6" class="w-full" :placeholder="t('留空沿用 MOSS 现在的说话方式')" :aria-label="t('说话方式')" @change="save_text('private_habit', $event.target.value)" />
-            </SettingSummaryRow></dd></div>
-          <div v-else-if="room.system_kind === 'steward_group'"><dt>{{ t("说话方式") }}</dt><dd>
-            <SettingSummaryRow :summary="moss_rows.group_value.value.habit || t('用群的默认说话方式')" :disabled="!moss_editable" :label="t('说话方式')">
-              <UTextarea :model-value="moss_rows.group_value.value.habit" :maxlength="500" :rows="2" autoresize :maxrows="6" class="w-full" :placeholder="t('留空用群的默认说话方式')" :aria-label="t('说话方式')" @change="save_text('habit', $event.target.value)" />
-            </SettingSummaryRow></dd></div>
+            <SettingSummaryRow dialog :modified="Boolean(moss_settings.habits?.private)"
+              :summary="first_sentence(moss_settings.habits?.private) || t('沿用 MOSS 现在的说话方式')"
+              :disabled="!moss_editable" :label="t('说话方式')" @open-editor="open_moss_editor('private_habit')" /></dd></div>
           <div><dt>{{ t("可用的技能") }}</dt><dd>
             <SettingChecklistRow v-if="room.system_kind === 'steward'" :items="skill_items(moss_state.skills, false)" :selected="moss_settings.skills || []" :disabled="!moss_editable" @update:selected="moss_rows.save_steward('skills', { skills: $event })" />
             <SettingChecklistRow v-else-if="room.system_kind === 'steward_private'" :items="skill_items(moss_state.skills, true)" :selected="moss_settings.private?.skills || []" :disabled="!moss_editable" @update:selected="moss_rows.save_steward('skills', { private: { skills: $event } })" />
@@ -907,21 +932,19 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
             </ul>
             <span v-else class="overview-muted">{{ t("还没有职责。在对话里交代一句，MOSS 会记下；要按时执行就说明时间，如“每天 9 点汇报昨天的运行情况”。") }}</span>
           </dd></div>
-          <!-- Which groups MOSS is in has one entry, 加入群 in the window list (#17380); only the groups' default stays. -->
-          <div><dt>{{ t("群的默认说话方式") }}</dt><dd>
-            <SettingSummaryRow :summary="moss_settings.habits?.group || t('简短、口语、不用 Markdown，只回答问题和查资料')" :disabled="!moss_editable" :label="t('群的默认说话方式')">
-              <UTextarea :model-value="moss_settings.habits?.group || ''" :maxlength="500" :rows="2" autoresize :maxrows="6" class="w-full" :placeholder="t('简短、口语、不用 Markdown，只回答问题和查资料')" :aria-label="t('群的默认说话方式')" @change="save_text('group_default_habit', $event.target.value)" />
-            </SettingSummaryRow></dd></div>
+          <div><dt>{{ t("群聊通用规则") }}</dt><dd>
+            <SettingSummaryRow dialog :modified="Boolean(moss_settings.group_rules)"
+              :summary="first_sentence(moss_settings.group_rules || moss_settings.group_rules_default) || t('读取中…')"
+              :disabled="!moss_editable || !moss_settings.group_rules_default" :label="t('群聊通用规则')" @open-editor="open_moss_editor('group_rules')" /></dd></div>
+          <div><dt>{{ t("平台格式") }}</dt><dd>
+            <SettingSummaryRow dialog :modified="platform_formats.some((item) => item.value)" :summary="platform_format_preview"
+              :disabled="!moss_editable || !platform_formats.length" :label="t('平台格式')" @open-editor="open_moss_editor('platform_formats')" /></dd></div>
         </template>
         <template v-else-if="room.system_kind === 'steward_group'">
           <!-- Turning a group off lives on its own page now that 主理人 no longer lists the groups (#17380). -->
           <div><dt>{{ t("在这个群里") }}</dt><dd>
-            <SettingToggleRow :enabled="moss_state.group?.enabled !== false" :summary="moss_state.group?.enabled !== false ? t('MOSS 在听这个群，按下面的规矩回应') : t('已停下：不听也不回应，记录和设置都保留')"
+            <SettingToggleRow :enabled="moss_state.group?.enabled !== false" :summary="moss_state.group?.enabled !== false ? t('MOSS 在听这个群，按设置回应') : t('已停下：不听也不回应，记录和设置都保留')"
               tone="ready" :disabled="!moss_editable || !moss_state.group" :label="t('让 MOSS 在这个群里回应')" @update:enabled="moss_state.group && moss_rows.set_group_enabled(moss_state.group, $event)" /></dd></div>
-          <div><dt>{{ t("群说明") }}</dt><dd>
-            <SettingSummaryRow :summary="moss_rows.group_value.value.about || t('还没写这个群是什么群、MOSS 在这里的角色')" :disabled="!moss_editable" :label="t('群说明')">
-              <UTextarea :model-value="moss_rows.group_value.value.about" :maxlength="500" :rows="2" autoresize :maxrows="6" class="w-full" :placeholder="t('这个群是什么群、里面是谁、MOSS 在这里的角色、可以答应什么。')" :aria-label="t('群说明')" @change="save_text('about', $event.target.value)" />
-            </SettingSummaryRow></dd></div>
           <div><dt>{{ t("别人让它做事时") }}</dt><dd class="overview-destroy">
             <USelect :model-value="moss_rows.group_value.value.work_policy" :items="WORK_POLICY_ITEMS" size="sm" class="overview-archive-select" :aria-label="t('别人让它做事时')" :disabled="!moss_editable" @update:model-value="moss_rows.save_group('work_policy', { work_policy: $event })" />
             <span class="overview-muted">{{ WORK_POLICY_NOTES[moss_rows.group_value.value.work_policy] }}</span></dd></div>
@@ -932,10 +955,8 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
             </SettingSummaryRow></dd></div>
         </template>
         <div ref="memory_section"><dt>{{ t("记忆") }}</dt><dd>
-          <SettingSummaryRow v-model:editing="editing_memory" :summary="memory_summary" :disabled="!moss_editable || !moss_state.memory || Boolean(moss_state.memory.error)" :label="t('记忆')">
-            <UTextarea :model-value="moss_state.memory?.text || ''" :rows="4" autoresize :maxrows="14" class="w-full" :placeholder="t('还没有记忆。MOSS 会把需要长期记住的事写在这里，你也可以直接写。')" :aria-label="t('记忆')" @change="save_text('memory', $event.target.value)" />
-            <span class="overview-muted">{{ room.system_kind === "steward_group" ? t("群里只有你本人的消息能让 MOSS 写入记忆。换脑、清空、换软件都不影响它。") : t("MOSS 需要时读取；换脑、清空、换软件都不影响它。") }}</span>
-          </SettingSummaryRow></dd></div>
+          <SettingSummaryRow dialog :modified="Boolean(moss_state.memory?.text?.trim())" :summary="memory_summary"
+            :disabled="!moss_editable || !moss_state.memory || Boolean(moss_state.memory.error)" :label="t('记忆')" @open-editor="open_moss_editor('memory')" /></dd></div>
         <div><dt>{{ t("旧对话") }}</dt><dd>
           <SettingSummaryRow :summary="moss_state.history === null ? t('读取中…') : moss_state.history.length ? t('{count} 段，清空对话时留下的', { count: moss_state.history.length }) : t('没有存档的 MOSS 对话')" :disabled="!moss_state.history?.length" :label="t('旧对话')">
             <div v-for="item in moss_state.history" :key="item.room_id" class="flex items-center gap-2" :title="item.room_id">
@@ -1071,6 +1092,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
     <ConfirmDialog :open="Boolean(history_target)" :title="t('删除 MOSS 旧对话')" :description="t('这会永久删除该对话的历史记录，不能撤销。')" :confirm-label="t('删除')" danger
       @update:open="!$event && (history_target = null)" @confirm="moss_rows.delete_history(history_target.room_id); history_target = null" />
     <MossSoftwareDialog v-if="moss" v-model:open="software_dialog" />
+    <MossTextDialog v-if="moss" :key="room.id" v-model:open="moss_editor_open" v-bind="moss_editor" />
     <RoomTemplateDialog v-if="can_save_template" v-model:open="template_saving" source="room" :directory="saved?.project_directory || ''" />
     <ExternalMemberDialog v-model:open="external_open" :member="external_member" :reinvite="external_reinvite" />
 
@@ -1163,6 +1185,12 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .overview-muted { color: var(--ui-text-muted); }
 .overview-switch { width: max-content; max-width: 100%; }
 .overview-switch button { padding: 0 10px; white-space: nowrap; }
+.member-card-facts .overview-switch:lang(en) { flex-wrap: wrap; }
+.member-card-facts .overview-switch:lang(en) button { flex: 1 0 auto; }
+.overview-workflow:lang(en) { flex-wrap: wrap; }
+@media (min-width: 721px) {
+  .member-card-facts:lang(en) { grid-template-columns: minmax(120px, max-content) minmax(0, 1fr) fit-content(55%); }
+}
 .overview-switch button:disabled { cursor: default; }
 .overview-switch button:disabled:not([aria-checked="true"]) { opacity: 0.55; }
 /* A switch that cannot change here (API, web members, a discussion in progress) stays visible but greyed out. */

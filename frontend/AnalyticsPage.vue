@@ -2035,6 +2035,10 @@ async function copy_share_card() {
 @container (max-width: 480px) {
   .analytics-share-button { width: 30px; padding: 0; justify-content: center; }
   .analytics-share-button span { display: none; }
+  .analytics-controls:lang(en) > .analytics-segmented > button {
+    flex: 1 1 0; min-width: 0; min-height: 28px; padding: 0 4px; line-height: 14px; white-space: normal;
+  }
+  .analytics-controls:lang(en) > .analytics-segmented > .analytics-custom-trigger { flex: 0 0 auto; white-space: nowrap; }
 }
 /* Captions with both cumulative and active duration can reach three lines on narrow phones; keep the same height for every period. */
 @container (max-width: 520px) {

@@ -115,6 +115,8 @@ function escape(event) {
 /* Two-character labels in Chinese; 3.5em leaves room for the English ones (Folders, Status); a card with longer
    English labels widens the column with --flip-label. */
 .expert-card-back-body :slotted(.expert-card-field) { display: grid; grid-template-columns: var(--flip-label, 3.5em) minmax(0, 1fr); align-items: center; gap: 8px; color: var(--ui-text-dimmed); font-size: 11px; }
+.expert-card-back-body:lang(en) :slotted(.expert-card-field) .expert-card-modes { flex-wrap: wrap; }
+.expert-card-back-body:lang(en) :slotted(.expert-card-field) .expert-card-modes > button { flex: 1 0 auto; max-inline-size: 100%; padding: 2px 6px; overflow-wrap: anywhere; }
 .expert-card-back-body :slotted(.expert-card-field.is-top) { align-items: start; }
 .expert-card-back-body :slotted(.expert-card-hint) { margin: -4px 0 0 calc(var(--flip-label, 3.5em) + 8px); color: var(--ui-text-muted); font-size: 11px; line-height: 16px; }
 .expert-card-back-body :slotted(.expert-card-hint.is-warn) { color: var(--ui-warning, #e0a33a); }

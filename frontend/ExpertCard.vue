@@ -661,7 +661,7 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
         </div>
         <span class="expert-card-flip-actions">
           <template v-if="view.launch.available && !workflow && !preset && !joining">
-            <button type="button" class="expert-card-flip is-cancel" :disabled="saving_preset" :aria-label="t('{value1}预设「{value2}」', { value1: own_preset ? t('更新') : t('存为'), value2: own_preset ? bridge.preset_origin(name) || name : name })" :title="t('存下描述、提示词、项目权限、模型与强度，之后在“预设”行一键加入')" @click="save_preset">{{ saving_preset ? t('保存中…') : own_preset ? t('更新预设') : t('存为预设') }}</button>
+            <button type="button" class="expert-card-flip is-cancel expert-card-save-preset" :disabled="saving_preset" :aria-label="t('{value1}预设「{value2}」', { value1: own_preset ? t('更新') : t('存为'), value2: own_preset ? bridge.preset_origin(name) || name : name })" :title="t('存下描述、提示词、项目权限、模型与强度，之后在“预设”行一键加入')" @click="save_preset">{{ saving_preset ? t('保存中…') : own_preset ? t('更新预设') : t('存为预设') }}</button>
           </template>
           <button type="button" class="expert-card-flip is-cancel" :aria-label="t('放弃 {value1} 的修改', { value1: name })" @click="cancel">{{ t('取消') }}</button>
           <button ref="back_button" type="button" class="expert-card-flip is-done" :aria-label="t('保存并返回 {value1} 角色卡片', { value1: name })" @click="flip(false)"><UIcon name="i-lucide-check" />{{ t('完成') }}</button>
@@ -715,7 +715,10 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
 /* At rest the card lies flat: both rotations cancel out, and dropping them keeps text out of a 3D layer. */
 .expert-card:not(.is-turning) .expert-card-turn { transform: none !important; }
 .expert-card-back-body { display: flex; flex: 1; flex-direction: column; gap: 10px; min-height: 0; padding: 2px; overflow-y: auto; scrollbar-width: thin; }
-.expert-card-project-modes button:lang(en) { padding: 0 3px; font-size: 10px; line-height: 1; white-space: nowrap; }
+.expert-card-back-body:lang(en) .expert-card-modes { flex-wrap: wrap; }
+.expert-card-back-body:lang(en) .expert-card-modes > button { flex: 1 0 auto; max-inline-size: 100%; padding: 2px 6px; overflow-wrap: anywhere; }
+.expert-card-back-body:lang(en) :deep(.speed-tier-switch) { flex-wrap: wrap; }
+.expert-card-project-modes:lang(en):has(> button:nth-child(4)) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .expert-card:hover .expert-card-face { border-color: var(--ui-border-accented); }
 .expert-card-open { display: flex; flex: 1; flex-direction: column; gap: 10px; width: 100%; min-width: 0; padding: 12px 12px 48px; text-align: left; border-radius: inherit; outline: none; }
 .expert-card-open.is-static { cursor: default; padding-bottom: 12px; }
@@ -746,6 +749,7 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
 .expert-card-facts { display: grid; gap: 4px; width: 100%; margin: 0; padding-top: 10px; border-top: 1px solid var(--ui-border-muted); font-size: 11px; }
 .expert-card-facts > div { display: grid; grid-template-columns: 3em minmax(0, 1fr); gap: 8px; }
 .expert-card-facts dt { color: var(--ui-text-dimmed); white-space: nowrap; }
+.expert-card-facts:lang(en) dt { white-space: normal; overflow-wrap: anywhere; }
 .expert-card-facts dd { overflow: hidden; margin: 0; color: var(--ui-text-toned); white-space: nowrap; text-overflow: ellipsis; }
 .expert-card-flip { position: absolute; right: 8px; bottom: 8px; display: inline-flex; align-items: center; gap: 4px; min-height: 22px; padding: 2px 6px; border-radius: 4px; color: var(--ui-text-dimmed); font-size: 11px; }
 .expert-card-flip > span:not(.expert-card-flip-label) { width: 12px; height: 12px; }
@@ -753,6 +757,9 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
 .expert-card-flip.is-done:hover, .expert-card-flip.is-cancel:hover { background: var(--ui-bg-accented); }
 .expert-card-flip-actions { display: flex; flex-shrink: 0; justify-content: flex-end; gap: 2px; margin-right: -4px; }
 .expert-card-flip-actions > .expert-card-flip { position: static; }
+.expert-card-flip-actions:lang(en) { flex-wrap: wrap; gap: 4px; margin-right: 0; }
+.expert-card-flip-actions:lang(en) > .expert-card-flip { white-space: nowrap; }
+.expert-card-save-preset:lang(en) { min-inline-size: 8em; justify-content: center; }
 .expert-card-flip.is-cancel:hover { color: var(--ui-text-highlighted); }
 /* The front's settings button has the start switch's height and fill (.expert-card-modes) and sits on its line. */
 .expert-card-flip.is-open { right: 12px; bottom: 10px; min-height: 28px; padding: 0 10px; border-radius: 5px; background: var(--ui-bg-muted); color: var(--ui-text-toned); font-weight: 500; }
@@ -798,6 +805,11 @@ onBeforeUnmount(() => { document.removeEventListener("pointerdown", close_on_out
 .expert-card.is-joining .expert-card-facts > div, .expert-card.is-joining :deep(.expert-card-field) { grid-template-columns: 4.5em minmax(0, 1fr); }
 .expert-card.is-joining :deep(.expert-card-catalog) { margin-left: calc(4.5em + 8px); }
 .expert-card-warning { margin: -4px 0 0 calc(4.5em + 8px); color: var(--ui-warning, #e0a33a); font-size: 11px; line-height: 1.5; }
+.expert-card:lang(en) .expert-card-facts > div,
+.expert-card:lang(en) :deep(.expert-card-field) { grid-template-columns: 5.5em minmax(0, 1fr); }
+.expert-card:lang(en) :deep(.expert-card-catalog),
+.expert-card:lang(en) .expert-card-warning { margin-left: calc(5.5em + 8px); }
+.expert-card:lang(en) :deep(.expert-card-defaults) { position: static; align-self: flex-start; }
 /* A manual card is set by the user's own AI session, not this page: a dashed frame and a system-given name. */
 .expert-card.is-manual .expert-card-face { border-style: dashed; }
 .expert-card-manual { display: grid; gap: 4px; width: 100%; color: var(--ui-text-muted); font-size: 11px; line-height: 1.7; }

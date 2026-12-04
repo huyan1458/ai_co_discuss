@@ -47,6 +47,8 @@ const disabled = (option) => option.value && Boolean(props.confine_reason);
 /* Options share the row equally, so both rows line up whatever the labels. */
 .trust-segments { display: flex; flex: 1; min-width: 0; gap: 3px; padding: 3px; border-radius: 6px; background: var(--ui-bg-muted); }
 .trust-segments button { flex: 1 1 0; min-width: 0; min-height: 26px; padding: 0 8px; border-radius: 4px; font-size: 12px; color: var(--ui-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trust-segments:lang(en) { flex-wrap: wrap; }
+.trust-segments:lang(en) button { flex: 1 0 auto; max-width: 100%; }
 /* A narrow rail puts each label above its options instead of squeezing them beside it (user 2026-11-19, #5446). */
 @container (max-width: 320px) {
   .trust-row { flex-direction: column; align-items: stretch; gap: 6px; }

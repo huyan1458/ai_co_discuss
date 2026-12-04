@@ -25,8 +25,10 @@ watch(() => props.modelValue, (value) => { if (value !== UNLIMITED) finite.value
     <span class="limit-field-row">
       <span v-if="title" class="limit-field-title">{{ title }}</span>
       <span class="limit-field-controls">
-        <NumberStepper :model-value="modelValue === UNLIMITED ? finite : modelValue" :max="MAX_CHAIN_ROUNDS" :label="name || t('主持人连续派活轮数')" :disabled="disabled || modelValue === UNLIMITED" :title="modelValue === UNLIMITED ? t('已设为不限') : undefined" @update:model-value="emit('update:modelValue', $event)" />
-        <span>{{ unit || t("轮") }}</span>
+        <span class="limit-field-count">
+          <NumberStepper :model-value="modelValue === UNLIMITED ? finite : modelValue" :max="MAX_CHAIN_ROUNDS" :label="name || t('主持人连续派活轮数')" :disabled="disabled || modelValue === UNLIMITED" :title="modelValue === UNLIMITED ? t('已设为不限') : undefined" @update:model-value="emit('update:modelValue', $event)" />
+          <span>{{ unit || t("轮") }}</span>
+        </span>
         <UCheckbox :model-value="modelValue === UNLIMITED" :disabled="disabled" :label="t('不限')" :aria-label="unlimitedLabel || t('主持人连续派活轮数不限')" :ui="{ root: 'items-center' }" @update:model-value="emit('update:modelValue', $event ? UNLIMITED : finite)" />
       </span>
     </span>
@@ -39,5 +41,8 @@ watch(() => props.modelValue, (value) => { if (value !== UNLIMITED) finite.value
 .limit-field-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 28px; }
 .limit-field-title { color: var(--ui-text); font-size: 13px; }
 .limit-field-controls { display: inline-flex; align-items: center; gap: 8px; color: var(--ui-text); font-size: 13px; white-space: nowrap; }
+.limit-field-count { display: contents; }
+.limit-field-controls:lang(en) { max-width: 100%; flex-wrap: wrap; }
+.limit-field-count:lang(en) { display: inline-flex; align-items: center; gap: 8px; }
 .limit-field-help { color: var(--ui-text-muted); font-size: 12px; line-height: 1.6; }
 </style>

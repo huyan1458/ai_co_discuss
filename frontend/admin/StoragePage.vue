@@ -1,5 +1,4 @@
 <script setup>
-import { format_date } from "../timezone.js";
 /**
  * Storage view in the management panel: total `.codiscuss` usage against the 10 GiB limit,
  * separate speech-model directories, per-room & per-member draft breakdown, and finished temp cleanup.
@@ -9,6 +8,7 @@ import { call } from "./api.js";
 import { t } from "../i18n.js";
 import { format_storage_bytes, normalize_storage_snapshot, storage_ratio, storage_tone } from "../storage-format.js";
 import AttachmentCleaner from "../AttachmentCleaner.vue";
+import RoomAttachments from "./RoomAttachments.vue";
 import SecretKeyInput from "../SecretKeyInput.vue";
 import { cloud_delete_notices, connection_test_notice, delete_cloud_files, object_storage_fields, object_storage_key_saved, object_storage_provider,
   object_storage_providers, object_storage_values, s3_connection_payload, setting_change_warning } from "../object-storage-fields.js";
@@ -63,12 +63,6 @@ async function apply_repair() {
 }
 const cleaning = ref(new Set());
 const expanded = ref(new Set());
-// The room whose attachments are open for clearing; one at a time, as each lists every file of its room.
-const attachment_room = ref("");
-function attachments_cleared(result) {
-  notify("info", t("已释放 {size}", { size: format_storage_bytes(result.freed_bytes) }));
-  load_storage();
-}
 
 const snapshot = computed(() => normalize_storage_snapshot(raw.value));
 const total_tone = computed(() => {
@@ -510,33 +504,7 @@ watch(refreshed, () => load_storage());
         </div>
       </div>
 
-      <template v-if="raw?.attachment_rooms?.length">
-        <h3 class="panel-section-title"><UIcon name="i-lucide-images" />{{ t("房间附件") }}</h3>
-        <div class="panel-rows">
-          <template v-for="item in raw.attachment_rooms" :key="item.room_id">
-            <div class="panel-row">
-              <div class="panel-tile"><UIcon name="i-lucide-paperclip" /></div>
-              <div class="panel-main">
-                <div class="panel-title">
-                  <span>{{ item.title || item.room_id }}</span>
-                  <span class="panel-tag is-gray">{{ format_storage_bytes(item.bytes) }}</span>
-                </div>
-                <span class="panel-sub">{{ t("{count} 个附件 · 最近 {date}", { count: item.count, date: format_date(item.latest_at) }) }}</span>
-              </div>
-              <div class="panel-side">
-                <button type="button" class="panel-button is-outline is-small" @click="attachment_room = attachment_room === item.room_id ? '' : item.room_id">
-                  {{ attachment_room === item.room_id ? t("收起") : t("管理附件") }}
-                </button>
-              </div>
-            </div>
-            <div v-if="attachment_room === item.room_id" class="panel-row-extra storage-attachments">
-              <AttachmentCleaner :load="() => call('storage/attachments', { room_id: item.room_id })"
-                :clear="(ids) => call('storage/attachments/clear', { room_id: item.room_id, ids })"
-                @cleared="attachments_cleared" @failed="(message) => notify('error', message)" />
-            </div>
-          </template>
-        </div>
-      </template>
+      <RoomAttachments v-if="raw?.attachment_rooms?.length" :rooms="raw.attachment_rooms" />
 
       <h3 class="panel-section-title"><UIcon name="i-lucide-audio-lines" />{{ t("语音模型（不计入 10 GiB 上限）") }}</h3>
       <div class="panel-rows">
@@ -649,6 +617,10 @@ watch(refreshed, () => load_storage());
 .panel-button.storage-repair-confirm { background: var(--panel-red); }
 .panel-button.storage-repair-confirm:hover:not(:disabled) { background: #dc2626; }
 .storage-head-actions { display: flex; align-items: center; gap: 6px; }
+@media (max-width: 600px) {
+  .panel-section-title:lang(en):has(> .storage-head-actions, > .panel-tag) { flex-wrap: wrap; height: auto; min-height: 34px; }
+  .storage-head-actions:lang(en) { flex: 1 0 100%; flex-wrap: wrap; justify-content: flex-end; }
+}
 .storage-banner { margin-bottom: 12px; }
 .storage-object-form { flex-direction: column; align-items: stretch; gap: 12px; min-width: 0; max-width: 520px; margin: 0; padding-inline: 0; border: 0; }
 .storage-object-accounts { margin-bottom: 8px; }
@@ -673,7 +645,6 @@ watch(refreshed, () => load_storage());
 .storage-sub-row { min-height: 54px; padding: 10px 0 10px 54px; }
 .storage-sub-title { font-size: 14px; font-weight: 500; }
 .storage-members { padding-top: 2px; }
-.storage-attachments { display: block; padding: 4px 0 12px 54px; }
 .storage-member-list { display: flex; flex: 1; flex-direction: column; gap: 6px; margin: 0; padding: 8px 12px; list-style: none; border-radius: 12px; background: var(--panel-tint); font-size: 13px; }
 .storage-member-list li { display: flex; align-items: center; gap: 8px; }
 .storage-member-name { color: var(--panel-text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
