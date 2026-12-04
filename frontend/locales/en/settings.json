@@ -1341,5 +1341,10 @@
   "{text} · 没采纳": "{text} · not taken",
   "7 天没处理，收起 {count} 条": "Untouched for 7 days, {count} tucked away",
   "{date} 没有新活动，跳过": "{date} nothing new, skipped",
-  "新任务链 {chains} 条，介入 {interventions} 次，不到唤醒门槛": "{chains} new task chains, {interventions} interventions: below the wake threshold"
+  "新任务链 {chains} 条，介入 {interventions} 次，不到唤醒门槛": "{chains} new task chains, {interventions} interventions: below the wake threshold",
+  "这批里的": "In this batch",
+  "这批不合并，候选回到列表": "Don't merge this batch; the candidates go back to the list",
+  "和 MOSS 谈": "Talk to MOSS",
+  "· {scenario}：「{left}」和「{right}」": "· {scenario}: “{left}” vs “{right}”",
+  "这批经验合并有冲突（批次 {id}），我们理一下，确认后请替我重新合并：": "This experience merge hit a conflict (batch {id}). Let's sort it out; once I confirm, please merge again for me:"
 }

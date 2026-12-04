@@ -4896,6 +4896,53 @@ test('experience batch dispatches once to the active MOSS check and supports own
   assert.deepEqual(JSON.parse(undone.stdout).entries.map(row => row.text), ['Offline note']);
 });
 
+test('experience conflict retry requires the current MOSS owner message and stages only authorized candidate edits', async t => {
+  const f = await fixture(t);
+  const { deliver_experience_admission, moss_experience, steward_command } = await import('../runner/discussion_launch.mjs');
+  mkdirSync(f.home, { recursive: true });
+  writeFileSync(join(f.home, 'local-settings.json'), JSON.stringify({ port: Number(new URL(f.site).port) }));
+  save_launch_settings(f.home, { participants: f.input.participants }, { adapter: 'codex_cli' });
+  const { room_id } = await steward_command(f.home, 'steward', { open: true }, f.options);
+  const update = experience => save_launch_settings(f.home, { experience }).host_experience;
+  const old = update({ action: 'add', text: 'Prefer remaining subscription capacity.' }).entries[0];
+  const state = update({ action: 'suggest', text: 'Always assign backend work to Sol.' });
+  const [draft] = state.suggestions;
+  const pending = update({ action: 'merge', ids: [draft.id], entries_revision: experience_entries_revision(state) }).admissions.at(-1);
+  await deliver_experience_admission(f.home);
+  const config = load_config(read_registry(f.home)[0]), access = join(f.directory, 'conflict.access.json');
+  const host = (await api(config, '')).free.members.find(row => row.role === 'host');
+  const token = config.members[host.name].token;
+  const start = async () => {
+    const run = await api(config, '/executions', { member_id: host.id, client_id: randomUUID() });
+    writeFileSync(access, JSON.stringify({ site: f.site, room: room_id, token, execution_id: run.id }));
+    return run.id;
+  };
+  const run = await start();
+  const trigger = (await api(config, '/messages')).messages.find(row => row.submission_id === 'experience-admission-' + pending.attempt);
+  const check = { id: pending.id, attempt: pending.attempt, entries_revision: pending.entries_revision };
+  const pair = { left_id: old.id, right_id: draft.id, scenario: 'Only the other subscription has capacity.' };
+  const result = await moss_experience(f.home, access, { action: 'admission-result', ...check,
+    outcome: 'conflict', reason: 'The constraints can disagree.', conflicts: [pair] });
+  assert.equal(result.job.reason, 'The constraints can disagree.');
+  const retry = { action: 'conflict-retry', id: pending.id, entries_revision: pending.entries_revision,
+    edits: [{ id: draft.id, text: 'Use Sol when its subscription has capacity.' }] };
+  await assert.rejects(moss_experience(f.home, access, { ...retry, message_id: trigger.id }), { http_status: 403 });
+  await api(config, '/messages', { author: host.name, execution_id: run, submission_id: randomUUID(), text: 'Waiting for confirmation.' }, token);
+  const user = (await api(config, '/messages', { author: '用户', submission_id: randomUUID(), text: 'Use Sol only when its subscription has capacity.' })).message;
+  await start();
+  const read = await moss_experience(f.home, access, { action: 'conflict-read', id: pending.id });
+  assert.equal(read.candidates[0].id, draft.id);
+  await assert.rejects(moss_experience(f.home, access, { ...retry, message_id: user.id, entries_revision: 'stale' }), { http_status: 409 });
+  await assert.rejects(moss_experience(f.home, access, { ...retry, message_id: user.id, edits: [{ id: old.id, text: 'Unrelated' }] }));
+  const retried = (await moss_experience(f.home, access, { ...retry, message_id: user.id })).job;
+  assert.deepEqual([retried.status, retried.retry_of, retried.authorization.message_id], ['checking', pending.id, user.id]);
+  const saved = launch_settings(f.home).host_experience;
+  assert.equal(saved.entries[0].text, old.text);
+  assert.equal(saved.suggestions[0].text, draft.text);
+  assert.equal(saved.admissions.at(-1).staged_entries.find(row => row.id === draft.id).text, retry.edits[0].text);
+  await assert.rejects(moss_experience(f.home, access, { ...retry, message_id: user.id }), { http_status: 409 });
+});
+
 test('daily experience review merges paired configuration, refuses excluded evidence, and runs manually without consuming the schedule', async t => {
   const f = await fixture(t);
   const { experience_review, moss_experience, steward_command } = await import('../runner/discussion_launch.mjs');

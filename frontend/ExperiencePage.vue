@@ -1010,7 +1010,10 @@ function save() {
 .experience-merge-full { display: grid; gap: 8px; margin-top: 6px; }
 .experience-merge-full small { color: var(--ui-text-dimmed); font-size: 11px; }
 .experience-merge-actions { justify-content: flex-end; }
-.experience-conflict { display: grid; gap: 6px; margin: 0; padding: 0; border: 0; }
+.experience-conflict { display: grid; gap: 6px; }
+.experience-conflict > p { margin: 0; }
+.experience-conflict-text { display: grid; gap: 2px; padding: 8px 10px; border: 1px solid var(--ui-border-muted); border-radius: 8px; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
+.experience-conflict-text > small { color: var(--ui-text-dimmed); font-size: 11px; }
 .experience-conflict-side { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; padding: 8px 10px; border: 1px solid var(--ui-border-muted); border-radius: 8px; cursor: pointer; }
 .experience-conflict-side > small { grid-column: 2; }
 .experience-conflict-side.is-chosen { border-color: var(--channel-accent); background: color-mix(in srgb, var(--channel-accent) 8%, transparent); }

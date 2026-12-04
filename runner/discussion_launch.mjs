@@ -240,6 +240,7 @@ const help_text = () => `用法：codiscuss launch settings [--file FILE]
         ${t('只修改期限，不重新启用已停用的经验。')}
       codiscuss launch experience confirm|resolve|direct-enable|retry|revoke-source|distill --id ID [--file JSON]
       codiscuss launch experience-moss --file JSON
+        ${t('处理冲突先读 conflict-read，再用 conflict-retry 带房主确认消息编号和账本版本提交。')}
       codiscuss launch prompts [list [--builtin] | get program|host|平台 | set program|host|平台 --file FILE]
       codiscuss launch prompts preview [host --model MODEL [--platform PLATFORM] | member --platform PLATFORM]
       codiscuss launch machine-link --file FILE
@@ -1876,6 +1877,7 @@ export async function moss_experience(home, access_file, input) {
       !Object.values(current.config.members).some(member => member.token === access.token))
     throw new Error(t('只有主理人能跨房间提交经验建议。'));
   if (['admission-read', 'admission-result'].includes(input.action)) return moss_admission(home, current, access, input);
+  if (['conflict-read', 'conflict-retry'].includes(input.action)) return moss_conflict(home, current, access, input);
   const settings = launch_settings(home);
   const report_id = input.action === 'record' && input.room_id === current.config.room ? input.message_id : input.review_id;
   const review = await current_review(current.config, access, report_id == null ? null : Number(report_id));
@@ -1935,17 +1937,49 @@ function write_admission(home, input) {
   return save_launch_settings(home, { experience: input, [internal_admission]: true }).host_experience;
 }
 
+function live_moss_requests(current, access) {
+  const member = current.room.host || current.config.host;
+  const live = current.room.free?.members?.find(row => row.name === member)?.execution;
+  if (!Number.isSafeInteger(access.execution_id) || current.config.members?.[member]?.token !== access.token ||
+      live?.id !== access.execution_id || !['dispatched', 'started'].includes(live?.status)) return [];
+  return (current.room.free?.requests || []).filter(row =>
+    row.execution_id === access.execution_id && row.status === 'delivering');
+}
+
+/** Read the current conflict, or act on a confirmation delivered to this main-window execution. */
+async function moss_conflict(home, current, access, input) {
+  const requests = live_moss_requests(current, access);
+  const message_id = Number(input.message_id);
+  const confirmation_error = () => Object.assign(new Error(t('重新合并须引用主理人主窗口本次收到的房主确认消息。')), {
+    http_status: 403, code: 'owner_conflict_message_required',
+  });
+  if (!requests.length) throw confirmation_error();
+  const view = account_experiences(home, { action: 'list' });
+  const job = view.admissions.find(row => row.id === input.id && row.operation === 'merge' && row.status === 'conflict');
+  if (!job) throw Object.assign(new Error(t('这批经验已不在冲突状态。')), { http_status: 409, code: 'experience_conflict_closed' });
+  if (input.action === 'conflict-read') {
+    const candidates = view.suggestions.filter(row => job.candidate_ids.includes(row.id));
+    return { job, candidates, entries_revision: view.entries_revision };
+  }
+  if (!Number.isSafeInteger(message_id) || !requests.some(row => row.message_id === message_id && row.created_by === 'user'))
+    throw confirmation_error();
+  const message = await api(current.config, '/messages/' + message_id, undefined, access.token);
+  if (message.withdrawn || message.kind !== 'chat' || !verified_owner_message(message) ||
+      message.submission_id?.startsWith('experience-admission-') || message.texts?.template?.startsWith('steward_'))
+    throw confirmation_error();
+  const updated = write_admission(home, { action: 'conflict-retry', id: job.id, entries_revision: input.entries_revision,
+    choices: input.choices, edits: input.edits, authorization: { room_id: current.config.room, message_id } });
+  const next = admission_view(updated).admissions.find(row => row.operation === 'merge' && row.retry_of === job.id &&
+    row.authorization?.room_id === current.config.room && row.authorization?.message_id === message_id && row.status !== 'dismissed');
+  return { job: next };
+}
+
 async function moss_admission(home, current, access, input) {
   const job = admission_view(experiences(launch_settings(home))).admissions.find(row => row.id === input.id);
   if (!job || job.status !== 'checking' || job.attempt !== input.attempt)
     throw new Error(t('这次经验检查已失效，请重新读取。'));
-  const member = current.room.host || current.config.host;
-  const requests = (current.room.free?.requests || []).filter(row =>
-    row.execution_id === access.execution_id && row.status === 'delivering');
-  const live = current.room.free?.members?.find(row => row.name === member)?.execution;
-  if (!Number.isSafeInteger(access.execution_id) || current.config.members?.[member]?.token !== access.token ||
-      live?.id !== access.execution_id || !['dispatched', 'started'].includes(live?.status) || !requests.length)
-    throw new Error(t('只能由主理人主窗口的本次检查回交。'));
+  const requests = live_moss_requests(current, access);
+  if (!requests.length) throw new Error(t('只能由主理人主窗口的本次检查回交。'));
   const messages = await Promise.all(requests.map(row => api(current.config, '/messages/' + row.message_id)));
   if (!messages.some(row => row.submission_id === 'experience-admission-' + job.attempt))
     throw new Error(t('只能由主理人主窗口的本次检查回交。'));
@@ -2070,10 +2104,14 @@ export async function propose_experience(home, access_file, number, input) {
   return save_experience_review(home, config, message, number, input, 'host', { execution_id });
 }
 
+function verified_owner_message(message) {
+  return message.author === '用户' && !['guest', 'system', 'external', 'notice'].includes(message.source) &&
+    !message.relay_room && !message.guest && !message.external;
+}
+
 /** The verified source of a suggestion: the owner's own words or a dispatch, never a guest, relay or notice. */
 function verified_message_source(message, config, number, kind, input = {}) {
-  const owner = message.author === '用户' && !['guest', 'system', 'external', 'notice'].includes(message.source) &&
-    !message.relay_room && !message.guest && !message.external;
+  const owner = verified_owner_message(message);
   const scheduled = kind === 'moss' && input.action === 'record' && message.texts?.template === 'steward_scheduled';
   if (message.withdrawn || !(owner || message.host_dispatch || scheduled))
     throw new Error(t('建议须引用本房间的用户消息或派活记录。'));

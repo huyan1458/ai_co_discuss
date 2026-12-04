@@ -2,6 +2,10 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.13 (2026-12-04 04:32)
+
+- Changed: When merging rules hits a conflict, click "Talk to MOSS" to settle which wording to keep and let MOSS resubmit, or "Put back".
+
 ## 0.6.12 (2026-12-04 03:22)
 
 - Changed: Rule suggestions are now picked with "Accept" under "Waiting for you" and merged by MOSS together on "Submit", with batch undo.

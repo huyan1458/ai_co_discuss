@@ -8797,7 +8797,11 @@ test('experience batch conflict and stale results do not modify the ledger', () 
   const old = change_managed_experience(state, { action: 'add', text: 'Always review' });
   const draft = add_candidate(state, { text: 'Never review' });
   const first = merge_candidates(state, [draft.id]);
-  run_admission(state, first, { outcome: 'conflict', conflicts: [{ left_id: old.id, right_id: draft.id, scenario: 'All changes' }] });
+  const conflict = { outcome: 'conflict', reason: 'The rules disagree.', conflicts: [{ left_id: old.id, right_id: draft.id, scenario: 'All changes' }] };
+  assert.throws(() => run_admission(state, first, { ...conflict, reason: 'First sentence. Another sentence.' }));
+  assert.throws(() => run_admission(state, first, { ...conflict, conflicts: [{ ...conflict.conflicts[0], scenario: '第一句。第二句。' }] }));
+  run_admission(state, first, conflict);
+  assert.equal(first.reason, conflict.reason);
   assert.deepEqual(first.conflicts, [{ left_id: old.id, right_id: draft.id, left_text: 'Always review', right_text: 'Never review',
     left_candidate_id: null, right_candidate_id: draft.id, left_source: null, right_source: { kind: 'user' }, scenario: 'All changes' }]);
   assert.equal(state.suggestions[0].selected, false);

@@ -330,7 +330,7 @@ export function steward_message(skill, context, lang, confirmed = false) {
   const empty = context == null || context === '' || (typeof context === 'object' && !Object.keys(context).length);
   const words = typeof context === 'string' && !empty;
   const [request, consent] = (skill === 'dispatch-analysis' && context?.mode === 'admission'
-    ? [t('请只检查本次待入库经验，不跑每日排查。', {}, locale), ''] : SKILL_REQUESTS[skill]?.(locale))
+    ? [t('请只处理本次经验入库任务，按任务上下文合并或检查，不跑每日排查。', {}, locale), ''] : SKILL_REQUESTS[skill]?.(locale))
     || [words ? context : t('请用这个技能处理，结果在这里回复我。', {}, locale), ''];
   // A sentence from the caller is shown as written; structured data from scripts keeps its labelled JSON block.
   const detail = empty || request === context ? '' : words ? context

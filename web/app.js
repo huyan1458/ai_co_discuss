@@ -4132,10 +4132,11 @@ function room_with_intervention(room, { type, id, reason }) {
   return { ...room, intervention_notes: { ...notes, [type]: { ...notes?.[type], [id]: reason } } };
 }
 /** Open MOSS's window with a rule quoted in the composer; the owner adds a line and sends it. Nothing is sent by itself. */
-async function chat_with_moss(text) {
+async function chat_with_moss(text, raw = false) {
   await open_steward();
   if (!state.room || state.room.system_kind !== "steward") return;
-  const quoted = t("关于这条经验：{text}", { text: String(text || "").replace(/\n+/g, " ") });
+  // raw: the caller wrote the whole message (a merge conflict to talk through); else it quotes one rule.
+  const quoted = raw ? String(text || "") : t("关于这条经验：{text}", { text: String(text || "").replace(/\n+/g, " ") });
   const current = element("message-input").value.trim();
   fill_composer(current ? `${current}\n\n${quoted}\n` : `${quoted}\n`, state.attachment_drafts, state.reply_to ? { id: state.reply_to, label: element("reply-label").textContent } : null);
   element("message-input").focus();

@@ -105,6 +105,12 @@ async function resubmit() {
   await act({ action: "retry-merge", id: job.id, entries_revision: data.value.entries_revision, ...(job.status === "conflict" ? { choices } : {}) });
 }
 const release = () => act({ action: "release-merge", id: card.value.id });
+// Opens MOSS's window with the conflict written out; MOSS asks there and merges again once the owner has decided.
+function talk_conflict() {
+  const job = card.value;
+  const lines = (job.conflicts || []).map(item => t("· {scenario}：「{left}」和「{right}」", { scenario: item.scenario, left: item.left_text, right: item.right_text }));
+  bridge.chat_with_moss([t("这批经验合并有冲突（批次 {id}），我们理一下，确认后请替我重新合并：", { id: job.id }), ...lines].join(String.fromCharCode(10)), true);
+}
 const undo = () => act({ action: "undo-merge", id: card.value.id });
 
 // What changed in an effective batch, sentence by sentence: changed (paired), added and removed.
@@ -174,20 +180,18 @@ defineExpose({ waiting_count });
           <div><small>{{ t("合并后") }}</small><p class="experience-text">{{ card.after }}</p></div>
         </div>
       </div>
+      <!-- A conflict is talked through in MOSS's window (its question controls are there), not picked here (#26015). -->
       <div v-if="card.status === 'conflict'" class="experience-merge-body">
-        <fieldset v-for="item in card.conflicts || []" :key="conflict_key(item)" class="experience-conflict">
-          <legend class="experience-meta">{{ item.scenario }}</legend>
-          <label v-for="side in [{ id: item.left_id, text: item.left_text, cand: item.left_candidate_id }, { id: item.right_id, text: item.right_text, cand: item.right_candidate_id }]" :key="side.id"
-            class="experience-conflict-side" :class="{ 'is-chosen': chosen_side(item) === side.id }">
-            <input type="radio" :name="conflict_key(item)" :checked="chosen_side(item) === side.id" @change="keep[conflict_key(item)] = side.id" />
-            <span class="experience-text">{{ side.text }}</span>
-            <small class="experience-meta">{{ side.cand ? t("候选") : t("现在的规则") }}</small>
-          </label>
-        </fieldset>
+        <div v-for="item in card.conflicts || []" :key="conflict_key(item)" class="experience-conflict">
+          <p class="experience-meta">{{ item.scenario }}</p>
+          <p class="experience-conflict-text"><small>{{ item.left_candidate_id ? t("这批里的") : t("现在的规则") }}</small>{{ item.left_text }}</p>
+          <p class="experience-conflict-text"><small>{{ item.right_candidate_id ? t("这批里的") : t("现在的规则") }}</small>{{ item.right_text }}</p>
+        </div>
       </div>
       <div v-if="['conflict', 'failed'].includes(card.status)" class="experience-actions experience-merge-actions">
-        <UButton size="sm" color="neutral" variant="ghost" :label="t('放回')" @click="release" />
-        <UButton size="sm" class="channel-primary-button" :label="card.status === 'conflict' ? t('再提交') : t('重试')" @click="resubmit" />
+        <UButton size="sm" color="neutral" variant="ghost" :label="t('放回')" :title="t('这批不合并，候选回到列表')" @click="release" />
+        <UButton v-if="card.status === 'conflict'" size="sm" class="channel-primary-button" icon="i-lucide-message-circle" :label="t('和 MOSS 谈')" @click="talk_conflict" />
+        <UButton v-else size="sm" class="channel-primary-button" :label="t('重试')" @click="resubmit" />
       </div>
     </article>
 
@@ -241,7 +245,7 @@ defineExpose({ waiting_count });
     </div>
 
     <!-- Bottom bar: sticks to the bottom of the content while there are candidates. -->
-    <div v-if="mergeable && !workflowsOnly" class="experience-submit-bar">
+    <div v-if="mergeable && !workflowsOnly && !['conflict', 'failed'].includes(card?.status)" class="experience-submit-bar">
       <span>{{ busy ? t("上一批处理完才能再提交") : !chosen_ids.length ? t("还没选")
         : moss_configured ? t("已选 {count} 条 · 交给 MOSS 合并后生效", { count: chosen_ids.length }) : t("已选 {count} 条 · 原样加入，不合并", { count: chosen_ids.length }) }}</span>
       <UButton size="sm" :class="{ 'channel-primary-button': !busy && card?.status !== 'conflict' }" :color="busy || !chosen_ids.length ? 'neutral' : 'primary'"

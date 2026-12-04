@@ -129,9 +129,12 @@ function role_tools(context) {
     tool('read_goal', '读取 Goal 的目标、状态、续跑次数、用时与是否空闲'),
     // With Pi's own tools (a writable member) its read/edit/write/bash replace our file tools and registered commands.
     ...repo_tools(context), ...project_tools(context), ...web_tools(context), ...image_tools(context.image)];
-  if (context.moss_experience_access) tools.push(tool('moss_experience', t('读取每日排查数据、提交建议，或先读取待入库草稿再回交本次检查结果。'),
+  if (context.moss_experience_access) tools.push(tool('moss_experience', t('读取每日排查数据、提交建议，或先读取待入库草稿再回交本次检查结果。') + ' ' +
+    t('处理冲突先读 conflict-read，再用 conflict-retry 带房主确认消息编号和账本版本提交。'),
     { action: TEXT, room_id: TEXT, message_id: NUMBER, review_id: NUMBER, text: TEXT, scope: TEXT, id: TEXT, remove: { type: 'boolean' }, after: NUMBER, view: TEXT,
-      attempt: TEXT, entries_revision: TEXT, outcome: TEXT, merge_into: TEXT,
+      attempt: TEXT, entries_revision: TEXT, outcome: TEXT, merge_into: TEXT, reason: TEXT,
+      choices: { type: 'array', items: { type: 'object', properties: { left_id: TEXT, right_id: TEXT, keep_id: TEXT } } },
+      edits: { type: 'array', items: { type: 'object', properties: { id: TEXT, text: TEXT } } },
       sections: { type: 'object', properties: { requirements: { type: 'array', items: TEXT }, delegation: { type: 'array', items: TEXT }, progress: { type: 'array', items: TEXT } } },
       rules: { type: 'array', items: { type: 'object', properties: { id: TEXT, text: TEXT, merge_ids: { type: 'array', items: TEXT } } } },
       conflicts: { type: 'array', items: { type: 'object', properties: { id: TEXT, left_id: TEXT, right_id: TEXT, scenario: TEXT } } },

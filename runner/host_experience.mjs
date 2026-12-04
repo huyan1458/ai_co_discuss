@@ -411,6 +411,15 @@ function apply_batch(state, job, entries, sections) {
   return Object.assign(job, { status: 'effective', before, after: organized_text, applied_at: now() });
 }
 
+const CONFLICT_SENTENCE_LIMIT = 160;
+
+function conflict_sentence(value) {
+  const text = checked_text(value);
+  if ([...text].length > CONFLICT_SENTENCE_LIMIT || /[\r\n]|[。！？!?]\s*\S|\.\s+\S/u.test(text))
+    throw new Error(t('冲突原因和场景须各为一句，不超过 {limit} 字。', { limit: CONFLICT_SENTENCE_LIMIT }));
+  return text;
+}
+
 function batch_conflicts(state, job, conflicts) {
   const rows = new Map(job.staged_entries.map(row => [row.id, row.text]));
   const candidates = new Map(state.suggestions.filter(row => row.merge_id === job.id && !job.dismiss_ids?.includes(row.id))
@@ -422,7 +431,7 @@ function batch_conflicts(state, job, conflicts) {
     const left = candidates.get(left_id), right = candidates.get(right_id);
     return { left_id, right_id, left_text: rows.get(left_id), right_text: rows.get(right_id),
       left_candidate_id: left?.id ?? null, right_candidate_id: right?.id ?? null,
-      left_source: left?.source ?? null, right_source: right?.source ?? null, scenario: checked_text(scenario) };
+      left_source: left?.source ?? null, right_source: right?.source ?? null, scenario: conflict_sentence(scenario) };
   });
 }
 
@@ -452,7 +461,11 @@ function finish_batch(state, job, input) {
   if (job.entries_revision !== experience_entries_revision(state) || has_expired_entries({ entries: job.staged_entries }))
     return finish_batch_failure(state, job, 'failed', { failure: 'stale' });
   if (input.outcome === 'failed') return finish_batch_failure(state, job, 'failed', { failure: 'moss' });
-  if (input.outcome === 'conflict') return finish_batch_failure(state, job, 'conflict', { conflicts: batch_conflicts(state, job, input.conflicts) });
+  if (input.outcome === 'conflict') {
+    const conflicts = batch_conflicts(state, job, input.conflicts);
+    const reason = conflict_sentence(input.reason ?? conflicts[0].scenario);
+    return finish_batch_failure(state, job, 'conflict', { conflicts, reason });
+  }
   if (input.outcome !== 'pass' || !input.sections) throw new Error(t('经验检查结果无效。'));
   return apply_batch(state, job, merged_batch_entries(job, input.rules), input.sections);
 }
@@ -477,13 +490,35 @@ function conflict_choices(job, choices) {
   return { dismiss_ids: [...dismiss], remove_ids: [...remove] };
 }
 
-function retry_batch(state, input, moss_configured) {
+function conflict_edits(state, job, edits) {
+  const ids = new Set(job.conflicts.flatMap(row => [row.left_candidate_id, row.right_candidate_id]).filter(Boolean));
+  if (!Array.isArray(edits) || !edits.length || edits.length > ids.size || new Set(edits.map(row => row?.id)).size !== edits.length)
+    throw new Error(t('只能修改这一批中出现冲突的候选正文。'));
+  const additions = edits.map(row => {
+    const candidate = state.suggestions.find(candidate => candidate.id === row?.id);
+    if (!ids.has(row?.id) || !candidate || candidate.remove) throw new Error(t('只能修改这一批中出现冲突的候选正文。'));
+    return [row.id, checked_text(row.text)];
+  });
+  return Object.assign({}, job.candidate_edits, Object.fromEntries(additions));
+}
+
+function retry_batch(state, input, moss_configured, authorization = null) {
   const previous = state.admissions?.find(row => row.id === input.id && row.operation === 'merge');
+  if (authorization && previous?.status !== 'conflict')
+    throw Object.assign(new Error(t('这批经验已不在冲突状态。')), { http_status: 409, code: 'experience_conflict_closed' });
   if (!previous || !['conflict', 'failed'].includes(previous.status)) throw new Error(t('当前状态不能执行此经验操作。'));
   checked_revision(state, input.entries_revision);
   if (previous.status === 'conflict') checked_revision(state, previous.entries_revision);
-  const resolution = previous.status === 'conflict' ? conflict_choices(previous, input.choices)
-    : previous.entries_revision === input.entries_revision ? { dismiss_ids: previous.dismiss_ids, remove_ids: previous.remove_ids } : {};
+  if (authorization && (input.choices === undefined) === (input.edits === undefined))
+    throw new Error(t('请提交冲突取舍或候选改文，二选一。'));
+  const matching = previous.entries_revision === input.entries_revision;
+  const resolution = matching ? { dismiss_ids: previous.dismiss_ids, remove_ids: previous.remove_ids,
+    candidate_edits: previous.candidate_edits, authorization: previous.authorization } : {};
+  if (previous.status === 'conflict') {
+    if (authorization && input.edits !== undefined) resolution.candidate_edits = conflict_edits(state, previous, input.edits);
+    else Object.assign(resolution, conflict_choices(previous, input.choices));
+  }
+  if (authorization) Object.assign(resolution, { authorization, retry_of: previous.id });
   const result = submit_batch(state, { ids: previous.candidate_ids, entries_revision: input.entries_revision }, moss_configured, resolution, previous);
   previous.status = 'dismissed';
   return result;
@@ -509,7 +544,7 @@ function submit_batch(state, input, moss_configured, resolution = {}, previous =
   let entries = state.entries.filter(row => !resolution.remove_ids?.includes(row.id));
   for (const row of applying) {
     if (row.expires_at && expired_entry(row) && !row.remove) throw new Error(t('短期经验已到期。'));
-    entries = candidate_entries({ entries }, candidate_job(row), { text: row.text }, true, true);
+    entries = candidate_entries({ entries }, candidate_job(row), { text: resolution.candidate_edits?.[row.id] ?? row.text }, true, true);
   }
   const job = { id: randomUUID(), operation: 'merge', candidate_ids: candidates.map(row => row.id),
     created_at: now(), staged_entries: entries, ...resolution };
@@ -736,6 +771,8 @@ export function change_managed_experience(state, input, source, internal = false
   if (!source && action === 'merge') return submit_batch(state, input, moss_configured);
   if (!source && action === 'undo-merge') return undo_batch(state, id);
   if (!source && action === 'retry-merge') return retry_batch(state, input, moss_configured);
+  if (internal && action === 'conflict-retry' && input.authorization)
+    return retry_batch(state, input, moss_configured, input.authorization);
   if (!source && action === 'restore-candidate') return restore_candidate(state, id);
   if (!source && action === 'release-merge') {
     const job = state.admissions?.find(row => row.id === id && row.operation === 'merge');
