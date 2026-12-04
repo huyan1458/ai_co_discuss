@@ -8457,7 +8457,10 @@ async function load_relay_media(media) {
       if (media.tagName !== "IMG") show_attachment_media_error(media, t("媒体加载失败，请重试或下载。"));
     }
   };
-  const deadline = setTimeout(() => { mark_failed(); release_relay_media(media); }, RELAY_MEDIA_TIMEOUT_MS);
+  // A Markdown file's images all queue when it opens, so time spent waiting behind the others would count against
+  // the later ones; they are not timed (#26089).
+  const deadline = media.closest("[data-markdown-image]") ? 0
+    : setTimeout(() => { mark_failed(); release_relay_media(media); }, RELAY_MEDIA_TIMEOUT_MS);
   const release = () => {
     clearTimeout(deadline);
     if (relay_media_reads.get(media) === release) relay_media_reads.delete(media);
@@ -8507,7 +8510,10 @@ function show_relay_images(records) {
     for (const node of record.addedNodes) {
       if (node.nodeType !== Node.ELEMENT_NODE || !node.isConnected) continue;
       for (const image of node.matches(selector) ? [node] : node.querySelectorAll(selector)) {
-        if (relay_media_observer) watch_relay_media(image);
+        // A project Markdown file's images are read as soon as it opens, in document order through the shared queue
+        // (user 2026-12-04, #26089): its preview scrolls inside its own box, which clips the observer's margin to
+        // nothing, so each image only started reading once it was already on screen.
+        if (relay_media_observer && !image.closest("[data-markdown-image]")) watch_relay_media(image);
         else load_relay_media(image);
       }
     }

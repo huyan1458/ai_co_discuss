@@ -2,6 +2,10 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.14 (2026-12-04 09:11)
+
+- Fixed: Large blank gaps between pending items on the Experience page on iPhone, and the project files header taking an extra row on phones.
+
 ## 0.6.13 (2026-12-04 04:32)
 
 - Changed: When merging rules hits a conflict, click "Talk to MOSS" to settle which wording to keep and let MOSS resubmit, or "Put back".

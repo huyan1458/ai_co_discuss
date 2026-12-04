@@ -1017,6 +1017,11 @@ function save() {
 .experience-conflict-side { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; padding: 8px 10px; border: 1px solid var(--ui-border-muted); border-radius: 8px; cursor: pointer; }
 .experience-conflict-side > small { grid-column: 2; }
 .experience-conflict-side.is-chosen { border-color: var(--channel-accent); background: color-mix(in srgb, var(--channel-accent) 8%, transparent); }
+/* Flex, not grid: iOS Safari sizes a grid row from the one-line title as if it wrapped, leaving tall blank bands (#26051). */
+.experience-pending.experience-candidate { display: flex; align-items: flex-start; gap: 10px; }
+.experience-candidate > .experience-kind { flex-shrink: 0; }
+.experience-candidate > .experience-pending-main { display: flex; flex: 1; flex-direction: column; gap: 6px; min-width: 0; }
+.experience-candidate .experience-admission-line { width: 100%; min-width: 0; }
 .experience-candidate.is-chosen { background: color-mix(in srgb, var(--channel-accent) 5%, transparent); }
 .experience-candidate .is-chosen { font-weight: 600; }
 .experience-submit-bar { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border: 1px solid var(--ui-border-muted); border-radius: 12px; background: var(--ui-bg); box-shadow: 0 -4px 16px #0003; }
