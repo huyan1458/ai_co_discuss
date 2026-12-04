@@ -139,7 +139,6 @@ function size(bytes) {
 .external-member-facts { display: grid; gap: 4px; margin: 0; font-size: 12px; }
 .external-member-facts > div { display: grid; grid-template-columns: 7em minmax(0, 1fr); gap: 8px; }
 .external-member-facts dt { color: var(--ui-text-dimmed); white-space: nowrap; }
-.external-member-facts dt:lang(en) { white-space: normal; overflow-wrap: anywhere; }
 .external-member-facts dd { margin: 0; color: var(--ui-text-toned); overflow-wrap: anywhere; }
 .external-member-facts .external-member-directories { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .external-member-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-block: 1px solid var(--ui-border-muted); }

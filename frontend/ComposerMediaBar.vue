@@ -1305,15 +1305,6 @@ function role_disabled(item, role) {
   }
 }
 
-@media (max-width: 435px) {
-  .media-panel-head:lang(en) {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .media-panel-actions:lang(en) { justify-content: flex-end; }
-  .media-duration-row .media-seg-strip:lang(en) { flex-wrap: wrap; }
-}
-
 @media (max-width: 359px) {
   .media-trigger-text,
   .media-trigger-caret {

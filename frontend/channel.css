@@ -464,7 +464,6 @@ html[data-theme^="channel"] .channel-directory-menu [data-slot="itemTrailingIcon
 .channel-answer .markdown-body tr:where(:not(.markdown-folded-row)) > :is(th, td) { padding-block: 7px; padding-block: round(nearest, .45em, 1px); line-height: 24px; line-height: round(nearest, calc(1em * var(--channel-body-leading)), 1px); }
 .channel-answer .markdown-body th { background: #ffffff03; }
 .channel-header { display: flex; align-items: center; gap: 10px; padding: 0 20px; height: 56px; flex-shrink: 0; border-bottom: 1px solid var(--channel-topbar-divider); }
-.channel-title-icon { display: grid; place-items: center; width: 24px; height: 24px; overflow: visible; color: #89909c; font-size: 24px; flex-shrink: 0; }
 .channel-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .channel-title > :not(.channel-title-copy) { flex-shrink: 0; }
 .channel-title-copy { display: grid; gap: 1px; min-width: 0; }
@@ -1497,7 +1496,6 @@ html[data-theme^="channel"] .theme-choices small { color: #a1aab9; }
 .channel-effect-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .channel-reading-setting .fine-print { margin-top: 8px; }
 .channel-reading-options button { justify-content: center; border-radius: 5px; min-height: 32px; color: #a1aab9; font-size: 12px; }
-.channel-settings-modal .channel-reading-options button:lang(en) { min-width: 0; white-space: normal; text-align: center; }
 .channel-reading-options button.chosen { color: #eef0ff; background: #414552; box-shadow: 0 1px 3px #0003; }
 
 /* The same control finishes continue through the host, summary and access views. */
@@ -1586,7 +1584,7 @@ html[data-theme^="channel"] .advanced-fields { border-color: #414957; }
   .channel-header-actions { grid-column: 3; grid-row: 1; min-width: 0; max-width: 52vw; margin-left: 0; gap: 3px; }
   .channel-info-button { grid-column: 4; grid-row: 1; }
   .channel-moss-tabs { grid-column: 2; grid-row: 1; }
-  .channel-title-icon, .channel-search { display: none; }
+  .channel-search { display: none; }
   /* Phone: the open find bar is its own panel across the whole top, tall enough to cover the whole topbar (title row, tabs and optional brief). */
   .channel-header .channel-find.is-open { top: 0; right: 0; left: 0; max-width: none; min-height: calc(var(--channel-topbar-height, 100%) + 1px); align-content: center; row-gap: 6px; padding: 8px 10px; border-width: 0 0 1px; border-radius: 0; }
   .channel-work-status { max-width: 132px; padding: 0 6px; }
@@ -1734,7 +1732,7 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-room-row,
   .channel-connection, .channel-room-grip,
   .channel-room-select > [class*="icon"], .channel-directory-empty,
-  .channel-title-icon, .channel-floor-status, .channel-header-context, .channel-header-context > span,
+  .channel-floor-status, .channel-header-context, .channel-header-context > span,
   .channel-search-input [class*="icon"], .channel-overview-heading, .channel-overview-goal,
   .channel-current-focus p, .channel-person-label small, .channel-round-number,
   .channel-nav-preview-header > span:last-child, .channel-nav-preview-meta, .channel-message-round,
@@ -1854,7 +1852,6 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
   .channel-room-row { border-radius: 5px; }
   .channel-room-row.active .channel-room-select > [class*="icon"] { color: var(--channel-accent); }
   .channel-title h1 { font-weight: 600; letter-spacing: .01em; }
-  .channel-title-icon { color: #8c8c8c; }
   .channel-search-input input { border: 1px solid #dedede; border-radius: 6px; background: #ffffff; }
   .channel-brief-toggle { color: #242424; }
   .channel-brief-toggle strong { font-weight: 600; }

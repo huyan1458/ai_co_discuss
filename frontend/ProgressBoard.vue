@@ -97,6 +97,5 @@ async function finish() {
 .pb-fixed-detail { block-size: 3.2em; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .pb-actions.pb-discussion-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .pb-discussion-actions > .pb-action { justify-content: center; min-width: 0; }
-.pb-discussion-actions:lang(en) { align-items: stretch; }
 .pb-discussion-actions:lang(en) > .pb-action { padding-inline: 4px; gap: 4px; white-space: normal; overflow-wrap: anywhere; }
 </style>

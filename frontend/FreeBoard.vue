@@ -55,7 +55,7 @@ const discussion = computed(() => ["active", "paused"].includes(room.value.sessi
 const goal = computed(() => ["active", "paused"].includes(room.value.goal_state?.goal?.status) ? room.value.goal_state.goal : null);
 // Outside a discussion the brief bar is hidden, so past briefs, consensus and discussions open from here.
 const has_history = computed(() => !discussion.value && !!(room.value.host_brief?.text || room.value.state_text || room.value.discussions?.length));
-const emit = defineEmits(["history", "locate"]);
+const emit = defineEmits(["history", "locate", "manage"]);
 // The rail is narrow: about four lines of objective show before it folds.
 const GOAL_PREVIEW_LENGTH = 60;
 const goal_usage = computed(() => {
@@ -301,7 +301,7 @@ async function continue_chain(chain_id, rounds) {
 }
 
 const status = computed(() => {
-  if (room.value.archived) return { tone: "neutral", title: t('已存档'), detail: "" };
+  if (room.value.archived) return { tone: "neutral", title: t('已存档'), detail: t('房间已存档；恢复后才能继续协作') };
   if (!read.value) return { tone: "neutral", title: "", detail: "" };
   const working = (free.value.members || []).filter(busy);
   if (working.some((member) => member.execution?.stale)) return { tone: "warning", title: t('等待接入程序续租'), can_stop: true };
@@ -637,6 +637,7 @@ watch(() => room.value.id, () => { starting.value = false; });
           <template #content>
             <div class="pb-status-popover">
               <p class="pb-popover-note">{{ status.detail || status.title }}</p>
+              <UButton v-if="room.archived && view.access?.can_manage" :label="t('销毁房间')" icon="i-lucide-flame" size="xs" color="error" variant="soft" class="pb-destroy-room" @click="emit('manage', { room, action: 'delete' })" />
               <div v-if="rounds_meter" class="pb-meter pb-rounds" :class="{ 'is-warning': status.tone === 'warning' }" :title="t('主持人连续派活的轮数；到上限自动停下，可继续')">
                 <div class="pb-meter-label"><span>{{ t('连续派活') }}</span><b>{{ rounds_meter.text }}</b></div>
                 <div v-if="rounds_meter.ratio != null" class="pb-bar"><i :style="{ width: `${Math.round(rounds_meter.ratio * 100)}%` }"></i></div>
@@ -653,6 +654,8 @@ watch(() => room.value.id, () => { starting.value = false; });
         <UDropdownMenu v-else-if="view.access?.can_manage && !room.archived && status.continue_chain" :items="continue_actions" :content="{ align: 'end' }" :ui="{ content: 'channel-menu' }">
           <UButton :label="t('继续')" icon="i-lucide-play" size="xs" color="success" variant="soft" class="pb-primary-slot pb-continue-chain" :title="status.detail" :loading="Boolean(continuing)" :disabled="Boolean(continuing)" />
         </UDropdownMenu>
+        <UButton v-else-if="view.access?.can_manage && room.archived" :label="t('恢复')" icon="i-lucide-archive-restore" size="xs" color="primary" variant="soft" class="pb-primary-slot pb-restore-room" :title="t('恢复房间')"
+          :loading="is_running('manage_channel')" @click="act('manage_channel', { id: room.id, action: 'restore' })" />
         <UButton v-else-if="view.access?.can_manage && !room.archived" :label="t('全部停止')" size="xs" color="error" variant="soft" class="pb-primary-slot pb-stop-all" :title="status.can_stop ? t('停止所有成员正在做的工作，并取消还没投递的请求；发新消息即重新开始') : status.title"
           :disabled="!status.can_stop" :loading="is_running('stop_room')" @click="act('stop_room')">
           <template #leading><span v-if="!is_running('stop_room')" class="pb-stop-glyph" aria-hidden="true"></span></template>
@@ -812,6 +815,7 @@ watch(() => room.value.id, () => { starting.value = false; });
 .pb-status-popover { display: grid; gap: 10px; width: min(19rem, calc(100vw - 24px)); max-height: 60dvh; overflow: auto; padding: 12px; }
 .pb-popover-note { margin: 0; color: var(--ui-text-toned); font-size: 12px; line-height: 19px; overflow-wrap: anywhere; }
 .pb-status-popover .pb-checkin { margin: 0; }
+.pb-status-popover .pb-destroy-room { justify-self: start; }
 .pb-status-popover .pb-rounds.is-warning .pb-bar > i { background: #e5a50a; }
 @media (pointer: coarse) {
   .pb-status-line, .pb-status-line > .pb-primary-slot { min-height: 36px; }

@@ -87,8 +87,6 @@ const complete_weeks = (item) => item.weeks.filter((week) => week.complete).leng
 .subscription-scale { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; color: var(--ui-text-muted); font-size: 12px; }
 .subscription-scale input { flex: 1 1 160px; max-width: 280px; }
 .subscription-scale strong { min-width: 3.5em; color: var(--ui-text-highlighted); font-weight: 600; text-align: left; }
-.subscription-scale:lang(en) { display: grid; grid-template-columns: minmax(min-content, max-content) minmax(0, 280px) auto; justify-content: start; }
-.subscription-scale:lang(en) input { width: 100%; min-width: 0; }
 .subscription-card { display: grid; gap: 10px; padding: 12px 14px; border: 1px solid var(--ui-border-muted); border-radius: 10px; }
 .subscription-card header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
 .subscription-card header strong { color: var(--ui-text-highlighted); font-size: 13px; font-weight: 600; }

@@ -21,6 +21,4 @@ function open_experience() { document.dispatchEvent(new CustomEvent("discuss:exp
 .prompts-header { display: flex; width: 100%; align-items: baseline; gap: 8px; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; text-align: left; }
 .prompts-header h3 { flex-shrink: 0; margin: 0; white-space: nowrap; }
 .prompts-header span { margin-left: auto; color: var(--ui-text-dimmed); font-size: 12px; white-space: nowrap; }
-.prompts-header:lang(en) :is(h3, span) { flex-shrink: 1; white-space: normal; }
-.prompts-header:lang(en) span { text-align: end; }
 </style>

@@ -137,7 +137,7 @@ let position_frame = 0;
 // Set when output arrives while the owner reads further up, so a button can bring the screen back to it.
 const unread = ref(false);
 let touching = false;
-let touch_y = null;
+let touch_point = null;
 // The line at the top of the screen and its distance from the screen's top, as of the last scroll.
 let anchor = null;
 // The screen and stream dimensions as on_resize last saw them.
@@ -357,7 +357,7 @@ watch(member_key, (key) => {
   last_layout = "";
   scrolled_at = -Infinity;
   touching = anchor_pending = scroll_event_pending = false;
-  touch_y = placed_top = null;
+  touch_point = placed_top = null;
   stick = !position || position.stick;
   positioning.value = stick ? "bottom" : "reading";
   cancelAnimationFrame(position_frame);
@@ -566,28 +566,51 @@ function update_scroll_position() {
     if (!still_timer) apply_when_still();
   }
 }
-/** A finger on the screen holds the following still until it lifts. */
+/** A finger on the screen only holds updates if the reader has left the bottom. */
 function on_touch_start(event) {
-  touching = true;
-  touch_y = event.touches.length === 1 ? event.touches[0].clientY : null;
+  touching = !stick;
+  touch_point = event.touches.length === 1 ? event.touches[0] : null;
 }
 function on_touch_move(event) {
-  if (touch_y === null || event.touches.length !== 1) return;
-  const next_y = event.touches[0].clientY;
-  if (next_y > touch_y) stick = false;
-  touch_y = next_y;
+  if (!touch_point || event.touches.length !== 1) return;
+  const next = event.touches[0];
+  const delta = touch_point.clientY - next.clientY;
+  const horizontal = touch_point.clientX - next.clientX;
+  touch_point = next;
+  if (!delta || Math.abs(horizontal) >= Math.abs(delta)) return;
+  if (scroll_has_inner_target(event.target, screen.value, delta)) {
+    touching = true;
+    return;
+  }
+  if (delta > 0 && stick) {
+    event.preventDefault();
+    touching = false;
+    if (still_timer) apply_when_still();
+    return;
+  }
+  touching = true;
+  if (delta < 0) stick = false;
   scrolled_at = performance.now();
 }
 function on_touch_end() {
   touching = false;
-  touch_y = null;
+  touch_point = null;
 }
-/**
- * A wheel turn counts as scrolling even when the screen cannot move (already at the bottom, so no scroll event fires):
- * otherwise a running turn's new output lands mid-turn, on_resize writes scrollTop into the browser's smooth wheel
- * animation, the animation pulls back to its old end, and the lines at the bottom jerk with every poll.
- */
+/** Whether the input can scroll nested output without moving the transcript. */
+function scroll_has_inner_target(target, screen, delta) {
+  for (let node = target; node && node !== screen; node = node.parentElement) {
+    const remaining = delta > 0 ? distance_to_bottom(node) : node.scrollTop;
+    if (remaining > BOTTOM_ROUNDING_PX && /^(auto|scroll)$/.test(getComputedStyle(node).overflowY)) return true;
+  }
+  return false;
+}
+/** Consume an exhausted downward wheel so its native animation cannot race the live bottom placement. */
 function on_wheel(event) {
+  const element = screen.value;
+  if (event.deltaY > Math.abs(event.deltaX || 0) && stick && element) {
+    if (!scroll_has_inner_target(event.target, element, event.deltaY)) event.preventDefault();
+    return;
+  }
   scrolled_at = performance.now();
   if (event.deltaY < 0) stick = false;
 }
@@ -906,8 +929,8 @@ function recall(event, step) {
     </nav>
     </div>
     <div class="term-stage">
-    <div ref="screen" class="term-screen" :class="{ 'has-aside': aside }" @scroll.passive="on_scroll" @wheel.passive="on_wheel"
-      @touchstart.passive="on_touch_start" @touchmove.passive="on_touch_move" @touchend="on_touch_end" @touchcancel="on_touch_end">
+    <div ref="screen" class="term-screen" :class="{ 'has-aside': aside }" @scroll.passive="on_scroll" @wheel="on_wheel"
+      @touchstart.passive="on_touch_start" @touchmove="on_touch_move" @touchend="on_touch_end" @touchcancel="on_touch_end">
       <div ref="content" class="term-content" :class="{ 'is-entering': positioning === 'bottom', 'is-restoring': positioning === 'reading' }">
       <div v-if="member" class="term-welcome">
         <div><span class="term-accent">✻</span> {{ t('和') }} <b>{{ bridge.display_name(name) }}</b> {{ t('私聊') }}</div>

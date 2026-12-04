@@ -800,7 +800,7 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
               <div class="overview-entry"><dt>{{ t("接入") }}</dt><dd>{{ [t("外部"), external_of(live(member)).computer].filter(Boolean).join(" · ") }}</dd></div>
               <div class="overview-model-field"><dt>{{ t("模型") }}</dt><dd class="overview-model"><span>{{ external_ai(live(member)) || t("对方未说明") }}</span></dd></div>
               <div class="overview-files"><dt>{{ t("对方能看到") }}</dt><dd>
-                <div class="expert-card-modes overview-switch" :class="{ 'is-locked': !view.access?.can_manage || external_of(live(member)).level !== 'read' }" role="radiogroup"
+                <div class="expert-card-modes overview-switch overview-external-switch" :class="{ 'is-locked': !view.access?.can_manage || external_of(live(member)).level !== 'read' }" role="radiogroup"
                   :aria-label="t('{name} 能看到的内容', { name: member.name })" :title="external_of(live(member)).level === 'read' ? t('可改为只看消息；再开放项目须重新邀请') : t('再开放项目须重新邀请')">
                   <button v-for="option in LEVELS" :key="option.value" type="button" role="radio" :aria-checked="external_of(live(member)).level === option.value" :title="option.description"
                     :disabled="!view.access?.can_manage || external_of(live(member)).level !== 'read'" @click="narrow_external(member, option.value)">{{ option.label }}</button>
@@ -1185,8 +1185,8 @@ watch(() => room.value.id, () => { if (view.value.launch.available) bridge.load_
 .overview-muted { color: var(--ui-text-muted); }
 .overview-switch { width: max-content; max-width: 100%; }
 .overview-switch button { padding: 0 10px; white-space: nowrap; }
-.member-card-facts .overview-switch:lang(en) { flex-wrap: wrap; }
-.member-card-facts .overview-switch:lang(en) button { flex: 1 0 auto; }
+.overview-external-switch:lang(en) { flex-wrap: wrap; }
+.overview-external-switch:lang(en) button { flex: 1 0 auto; }
 .overview-workflow:lang(en) { flex-wrap: wrap; }
 @media (min-width: 721px) {
   .member-card-facts:lang(en) { grid-template-columns: minmax(120px, max-content) minmax(0, 1fr) fit-content(55%); }

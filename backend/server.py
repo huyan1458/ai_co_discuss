@@ -8400,6 +8400,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
                 if self.has_explicit_room_token:
                     with closing(connect_db(self.server.database)) as connection:
                         require_owner(connection, payload.get("room_id", ""), self.headers.get("X-Discussion-Token", ""))
+            if command == "settings" and isinstance(payload.get("experience"), dict) and payload["experience"].get("action") == "expiry":
+                if self.has_explicit_room_token or self.read_only_request() or any(self.headers.get(header) is not None for header in
+                        (ACTING_MEMBER_HEADER, PROPOSAL_ACTING_MEMBER_HEADER)):
+                    raise PermissionError(Text('需要管理员登录'))
             payload.pop("_local_paths", None)
             payload.pop("attachment_file_name", None)
             if command == "room-files" and self.can_open_local_files():

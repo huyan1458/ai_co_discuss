@@ -58,8 +58,9 @@ def ensure_service():
     if port_open():
         return
     if not SERVICE_EXE.exists():
-        raise ForumError(f"未安装小红书服务：从 {RELEASES_URL} 下载 v2.7.3 及以上的 "
-                         f"{SERVICE_EXE.name} 和 {LOGIN_EXE.name}，放到 {SERVICE_DIR}，再扫码登录。")
+        raise ForumError(f"未安装小红书服务：征得用户同意后从 {RELEASES_URL}/latest/download/ 下载 "
+                         f"{SERVICE_EXE.name} 和 {LOGIN_EXE.name}，放到 {SERVICE_DIR}（命令见 references/setup.md），"
+                         "再请用户扫码登录。")
     if sys.platform == "win32":
         detach = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
     else:

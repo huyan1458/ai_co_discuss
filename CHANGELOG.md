@@ -2,6 +2,13 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.11 (2026-12-04 02:05)
+
+- Changed: The "Experience" page now uses side navigation, with an "Overview" of daily review status, items "Waiting for you" and recent records.
+- New: Short-term rules show days left; use "End date" to change it or "Make long-term".
+- New: After opening a source message from the Experience page, return to where you were in one click.
+- New: An archived room you are viewing can be restored with "Restore" or removed with "Destroy room" directly.
+
 ## 0.6.10 (2026-12-04 00:40)
 
 - New: Type "/" and pick "Summarize lessons" so the host distills up to five lessons from the room, checked by MOSS and confirmed on the "Experience" page.

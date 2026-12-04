@@ -1,7 +1,8 @@
 /**
  * Workflow categories (#24780, #24787, #25158): one fixed, single-level list kept in the main SKILL.md's `metadata.category`.
  * A missing or unknown value shows under 未分类 and is kept as written until the user picks another category.
- * A project workflow belongs to one project, so it is not sorted by category: it shows under 项目 (user #25439).
+ * A project workflow belongs to one project, so it is not sorted by category: it shows under 项目 (user #25439), by
+ * default the last group (user #25821).
  * The 工作流 page's list, the editor, the new-room panel and the blank room all group by this one list.
  */
 import { t } from "./i18n.js";
@@ -9,8 +10,8 @@ import { workflow_key } from "./workflow-library.js";
 
 export const OTHER_CATEGORY = "other";
 export const PROJECT_CATEGORY = "project";
-// Work comes first, entertainment last (user #25434); 未分类 only collects old values and stays at the end.
-const CATEGORY_IDS = [PROJECT_CATEGORY, "development", "office", "business", "design-2d", "design-3d", "video", "writing", "entertainment", OTHER_CATEGORY];
+// Work comes first, entertainment after it (user #25434); 未分类 only collects old values, and 项目 is the last group (#25821).
+const CATEGORY_IDS = ["development", "office", "business", "design-2d", "design-3d", "video", "writing", "entertainment", OTHER_CATEGORY, PROJECT_CATEGORY];
 
 /**
  * The categories in display order, each `{ id, label }` in the page's language (#25158). `order` is the order saved from

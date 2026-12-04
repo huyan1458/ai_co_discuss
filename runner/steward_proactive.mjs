@@ -156,6 +156,17 @@ export function review_preferences(saved = {}, input = {}) {
   return { kinds, lenses: [...new Set(lenses)], exclude_rooms: [...new Set(excluded)], pinned_rooms: [...new Set(pinned)] };
 }
 
+/** Render the same evidence window as local wall-clock text for MOSS to quote. */
+function review_display_times(from, to, timezone) {
+  const display_timezone = timezone || new Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const pad = number => String(number).padStart(2, '0');
+  const format = instant => {
+    const { year, month, day, hour, minute } = zoned_fields(new Date(instant), display_timezone);
+    return [String(year).padStart(4, '0'), pad(month), pad(day)].join('-') + ' ' + pad(hour) + ':' + pad(minute);
+  };
+  return { display_timezone, display_from: format(from), display_to: format(to) };
+}
+
 /** Freeze the evidence window when the trigger is created, using only records from successful reviews. */
 export function review_context(duty, reviews, now = new Date(), manual = false) {
   const end = +now;
@@ -169,7 +180,8 @@ export function review_context(duty, reviews, now = new Date(), manual = false) 
     if (row.source?.summary_message_id && room_id && at >= end - REVIEW_LOOKBACK_MS && at <= end &&
         at > (room_summaries[room_id] ?? 0)) room_summaries[room_id] = at;
   }
-  return { ...review_preferences(duty), from: new Date(start).toISOString(), to: now.toISOString(), manual,
+  const from = new Date(start).toISOString(), to = now.toISOString();
+  return { ...review_preferences(duty), from, to, manual, ...review_display_times(from, to, duty?.schedule?.timezone),
     ...(Object.keys(room_summaries).length ? { room_summaries } : {}) };
 }
 
@@ -293,7 +305,7 @@ export async function prepare_review_context(config, duty, reports, now, manual 
 
 function review_text(duty, context) { return duty.text + REVIEW_CONTEXT_MARKER + JSON.stringify(context); }
 
-export function read_review_context(message) {
+export function read_review_context(message, fallback_timezone) {
   const text = message?.texts?.text?.params?.events;
   const split = typeof text === 'string' ? text.lastIndexOf(REVIEW_CONTEXT_MARKER) : -1;
   if (split < 0) return null;
@@ -302,7 +314,9 @@ export function read_review_context(message) {
     if (!Number.isFinite(Date.parse(context.from)) || !(Date.parse(context.from) <= Date.parse(context.to))) return null;
     const samples = Number.isSafeInteger(context.samples?.chains) && Number.isSafeInteger(context.samples?.messages)
       ? { samples: { chains: context.samples.chains, messages: context.samples.messages } } : {};
+    const timezone = valid_timezone(context.display_timezone) ? context.display_timezone : fallback_timezone;
     return { ...review_preferences({}, context), from: context.from, to: context.to, manual: context.manual === true, ...samples,
+      ...review_display_times(context.from, context.to, timezone),
       ...(Array.isArray(context.rooms) ? { rooms: context.rooms, pin_tokens: context.pin_tokens || {} } : {}) };
   } catch { return null; }
 }

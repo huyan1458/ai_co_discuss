@@ -143,7 +143,7 @@ export function format_clock(epoch_seconds, tz = display_timezone()) {
 /**
  * Format a duration in seconds for compact display; null becomes an em dash. The smaller unit is always shown once the
  * larger one appears ("11 小时 0 分", not "11 小时"), so a value that lands on a whole hour does not look truncated and the
- * text keeps its shape while a number counts up. From 24 hours on it shows days and hours ("14 天 16 小时").
+ * text keeps its shape while a number counts up.
  */
 export function format_duration(seconds) {
   if (seconds === null || seconds === undefined || !Number.isFinite(Number(seconds))) return "—";
@@ -154,14 +154,9 @@ export function format_duration(seconds) {
     const rem = total % 60;
     return t("{minutes} 分 {seconds} 秒", { minutes, seconds: rem });
   }
-  if (total < 86400) {
-    const hours = Math.floor(total / 3600);
-    const minutes = Math.floor((total % 3600) / 60);
-    return t("{hours} 小时 {minutes} 分", { hours, minutes });
-  }
-  const days = Math.floor(total / 86400);
-  const hours = Math.floor((total % 86400) / 3600);
-  return t("{days} 天 {hours} 小时", { days, hours });
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  return t("{hours} 小时 {minutes} 分", { hours, minutes });
 }
 
 /** Keep sub-ten-second model calls distinguishable in the scheduler report. */

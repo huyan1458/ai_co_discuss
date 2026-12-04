@@ -368,7 +368,6 @@ onBeforeUnmount(stop_preview);
 .speech-row { display: grid; grid-template-columns: 56px minmax(0, 1fr); align-items: center; gap: 10px; color: var(--ui-text-dimmed); font-size: 12px; }
 .speech-inline { display: flex; gap: 6px; min-width: 0; }
 .speech-row > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.speech-row:lang(en):has(> .speech-process) > span:first-child { white-space: normal; }
 /* Notes keep to one line, so their length never shifts the rows below; the full text shows on hover. */
 .speech-settings .speech-note { padding-left: 66px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .speech-settings .speech-note:lang(en):not(:has(a)) { white-space: normal; }

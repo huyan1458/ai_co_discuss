@@ -1730,9 +1730,6 @@ const selected_notes = computed(() => {
 
 /* Narrow pages (a small window, or both rails open): a shorter label column, so the lanes keep room. */
 .execution-timeline { container: wf / inline-size; }
-@container wf (width > 640px) {
-  .wf-tools:lang(en) { grid-template-columns: 2rem 2rem repeat(4, minmax(0, 8rem)); }
-}
 @container wf (max-width: 900px) {
   .wf { --wf-label-col: 200px; }
   .wf-grid { grid-template-columns: var(--wf-label-col) minmax(0, 1fr) 68px; }

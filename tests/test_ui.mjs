@@ -6500,6 +6500,7 @@ test("referenced images group under their paragraph or list item without splitti
 test("private chat bottom placement does not defer layout as a reader gesture", () => {
   const component = readFileSync(new URL("../frontend/PrivateChat.vue", import.meta.url), "utf8");
   const position = component.slice(component.indexOf("function on_scroll()"), component.indexOf("/** A finger on the screen"));
+  const gestures = component.slice(component.indexOf("function on_touch_start("), component.indexOf("/** Measure the anchor's drift"));
   const follow = component.slice(component.indexOf("function place_scroll("), component.indexOf("/** Jump to the newest output"));
   let frame;
   const element = { clientHeight: 600, scrollHeight: 1400, top: 0,
@@ -6508,14 +6509,17 @@ test("private chat bottom placement does not defer layout as a reader gesture", 
   };
   const runtime = vm.runInNewContext(`
     let placed_top = null, scroll_event_pending = false, scrolled_at = -Infinity, last_top = 0, anchor_frame = 0, stick = true;
-    let anchor = null, anchor_pending = false, still_timer = 0;
+    let anchor = null, anchor_pending = false, still_timer = 0, touching = false, touch_point = null;
     const unread = {}, away = {};
     ${position}
     ${follow}
-    ({ follow_bottom, on_scroll, idle: () => scrolled_at === -Infinity, following: () => stick })
+    ${gestures}
+    ({ follow_bottom, on_scroll, on_wheel, on_touch_start, on_touch_move, on_touch_end,
+      idle: () => !touching && scrolled_at === -Infinity, following: () => stick })
   `, {
     screen: { value: element }, positioning: { value: "bottom" }, BOTTOM_ROUNDING_PX: 1, performance: { now: () => 500 },
     requestAnimationFrame: callback => { frame = callback; return 1; }, apply_when_still() {},
+    distance_to_bottom: e => e.scrollHeight - e.clientHeight - e.scrollTop,
   });
   runtime.follow_bottom(element);
   runtime.on_scroll();
@@ -6528,6 +6532,19 @@ test("private chat bottom placement does not defer layout as a reader gesture", 
   runtime.on_scroll();
   frame();
   assert.equal(runtime.idle(), true, "a pending clamp event is not a gesture even if placement did not move");
+  let consumed = false;
+  runtime.on_wheel({ deltaY: 120, target: element, preventDefault: () => { consumed = true; } });
+  assert.equal(consumed, true, "a downward wheel at the bottom cannot start a native animation");
+  assert.equal(runtime.idle(), true, "a downward wheel at the followed bottom does not defer new output");
+  consumed = false;
+  runtime.on_touch_start({ touches: [{ clientX: 100, clientY: 200 }] });
+  assert.equal(runtime.idle(), true, "touch contact alone at the followed bottom does not defer new output");
+  runtime.on_touch_move({ touches: [{ clientX: 120, clientY: 198 }], target: element });
+  assert.equal(runtime.idle(), true, "a mostly horizontal move does not hold updates");
+  runtime.on_touch_move({ touches: [{ clientX: 120, clientY: 180 }], target: element, preventDefault: () => { consumed = true; } });
+  assert.equal(consumed, true, "a downward touch at the bottom cannot start a native fling");
+  assert.equal(runtime.idle(), true, "output does not wait for the finger to lift");
+  runtime.on_touch_end();
   element.scrollHeight += 300;
   runtime.follow_bottom(element);
   element.scrollTop -= 10;

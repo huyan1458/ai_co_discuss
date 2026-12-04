@@ -303,14 +303,18 @@ watch(refreshed, () => check(true));
 
   .hosting-note { -webkit-line-clamp: 3; block-size: 3lh; }
   .runtime-row .panel-button, .version-row .panel-button { min-inline-size: 0; inline-size: 7.6rem; padding-inline: 5px; }
-  :is(.service-row, .runtime-row, .version-row):lang(en) {
+  .service-row, :is(.runtime-row, .version-row):lang(en) {
     display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 6px 14px;
   }
-  :is(.service-row, .runtime-row, .version-row):lang(en) > .panel-side {
+  .service-row > .panel-side, :is(.runtime-row, .version-row):lang(en) > .panel-side {
     grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end;
   }
-  .version-row:lang(en) > .panel-side { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .version-row:lang(en) .panel-button { inline-size: 100%; height: 42px; white-space: normal; }
+}
+@media (max-width: 350px) {
+  .version-row { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 6px 14px; }
+  .version-row .panel-title { flex-wrap: wrap; white-space: normal; }
+  .version-row > .panel-side { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .version-row .panel-button { inline-size: 100%; height: 42px; white-space: normal; }
 }
 .version-select { width: 100%; margin-bottom: 12px; }
 .update-steps { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; font-size: 14px; }

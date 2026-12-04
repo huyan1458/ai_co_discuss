@@ -3,7 +3,7 @@
  * The Experience page (神 #24489): MOSS's daily-review card on top, then what waits for the owner, then three tabs over
  * the same knowledge: the rules with their sources, what the host reads (MOSS's organized text) and the review log.
  */
-import { computed, inject, nextTick, onMounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import ConfirmDialog from "./ConfirmDialog.vue";
 import LimitPicker from "./LimitPicker.vue";
 import ExperiencePreview from "./ExperiencePreview.vue";
@@ -15,7 +15,7 @@ import { use_workflow_library } from "./workflow-library.js";
 import { experience_status, experience_with_admission } from "./experience-status.js";
 import { moss_avatar } from "./moss.js";
 import { t } from "./i18n.js";
-import { calendar_day, display_timezone, format_clock_time, format_datetime } from "./timezone.js";
+import { calendar_day, display_timezone, format_clock_time, format_datetime, local_midnight } from "./timezone.js";
 
 const emit = defineEmits(["source"]);
 const props = defineProps({ target: String, correcting: Boolean, restore: Object });
@@ -58,14 +58,34 @@ const enabled_count = computed(() => data.value.entries.filter(item => item.enab
 // Three views of the same knowledge; the choice is remembered in this browser, and a return from another page restores it.
 // Five views: what an AI reads (预览), the host's rules, the members' notes, the built-in rules, and the review log.
 // Values remembered before the five tabs map onto them: 经验 → 主持人, 主持人读到的 → 预览, 复盘记录 → 记录.
-const TAB_KEY = "codiscuss.experience_tab", TABS = ["preview", "host", "members", "builtin", "log"];
+const TAB_KEY = "codiscuss.experience_tab", TABS = ["overview", "host", "members", "builtin", "preview", "workflows", "log"];
 const OLD_TABS = { rules: "host", organized: "preview" };
 const tab_name = value => TABS.includes(OLD_TABS[value] || value) ? OLD_TABS[value] || value : "";
 const tab = ref(tab_name(props.restore?.tab) || remembered_tab());
 function remembered_tab() {
-  try { return tab_name(localStorage.getItem(TAB_KEY)) || "preview"; } catch { return "preview"; }
+  try { return tab_name(localStorage.getItem(TAB_KEY)) || "overview"; } catch { return "overview"; }
 }
-const TAB_LABELS = { preview: () => t("预览"), host: () => t("主持人"), members: () => t("成员"), builtin: () => t("内置"), log: () => t("记录") };
+const TAB_LABELS = { overview: () => t("总览"), preview: () => t("预览"), host: () => t("主持人"), members: () => t("成员"), builtin: () => t("内置"),
+  workflows: () => t("工作流建议"), log: () => t("记录") };
+// The second line under each page name: what is in it (shown on top of the page when the nav is a top row).
+const TAB_NOTES = {
+  overview: () => t("要你处理的，和最近的变化"),
+  host: () => t("调度策略 · {count} 条", { count: enabled_count.value }),
+  members: () => t("给各平台成员的 · {count} 段", { count: [prompts.value?.program, ...Object.values(prompts.value?.platforms || {})].filter(Boolean).length }),
+  builtin: () => t("程序自带，可改可重置"),
+  preview: () => t("某个 AI 读到的当前配置"),
+  workflows: () => t("该新建或该改的工作流"),
+  log: () => t("每次复盘和每次改动"),
+};
+// The waiting suggestions: all on 总览, only workflow ones on 工作流建议.
+const shown_groups = computed(() => tab.value !== "workflows" ? groups_waiting.value
+  : groups_waiting.value.map(group => ({ ...group, rows: group.rows.filter(item => item.kind === "workflow") })).filter(group => group.rows.length));
+const waiting_rules = computed(() => data.value.suggestions.filter(item => item.kind !== "workflow").length);
+const waiting_workflows = computed(() => data.value.suggestions.filter(item => item.kind === "workflow").length);
+const nav_count = name => name === "overview" ? data.value.suggestions.length : name === "workflows" ? waiting_workflows.value : 0;
+// Workflow suggestions already decided, newest first.
+const workflow_history = computed(() => [...(confirmed.value.history || [])].filter(item => item.kind === "workflow" && item.decided_at)
+  .sort((a, b) => String(b.decided_at).localeCompare(String(a.decided_at))).slice(0, 30));
 // A jump from the preview (or another tab) to where a part is edited: which tab, what to show, what to start adding.
 const jump = ref({ key: 0, focus: "", add: "" });
 function go(target) {
@@ -101,6 +121,19 @@ async function toggle_citations(row) {
   catch (error) { delete citations.value[row.id]; bridge.notify("error", error.message); }
 }
 const preview_hosts = ref([]);
+// The nav is a left column while the content keeps at least NARROW_CONTENT px beside it, else a top row (any screen).
+const NARROW_CONTENT = 800, NAV_SPACE = 220 + 24 + 56;
+const narrow = ref(false);
+let page_observer;
+onMounted(() => {
+  page_observer = new ResizeObserver(([item]) => { narrow.value = item.contentRect.width + 56 - NAV_SPACE < NARROW_CONTENT; });
+  if (page.value) page_observer.observe(page.value);
+});
+onBeforeUnmount(() => page_observer?.disconnect());
+watch([tab, narrow], async () => {
+  await nextTick();
+  page.value?.querySelector('.experience-nav-item[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+});
 load_prompts(bridge);
 watch(tab, value => { try { localStorage.setItem(TAB_KEY, value); } catch { /* storage blocked: it lasts this visit */ } });
 
@@ -161,6 +194,7 @@ const usage_label = row => row.uses ? t("{count} 次派活引用", { count: row.
 const long_text = text => String(text || "").split("\n").length > FOLDED_LINES || String(text || "").length > 240;
 function row_menu(row) {
   return [[{ label: t("编辑"), icon: "i-lucide-pencil", onSelect: () => start(row) },
+    { label: t("期限"), icon: "i-lucide-calendar-clock", onSelect: () => start_expiry(row) },
     ...(review.value.configured ? [{ label: t("和 MOSS 聊这条"), icon: "i-lucide-message-circle", onSelect: () => bridge.chat_with_moss(row.text) }] : []),
     ...(!row.distilled ? [{ label: t("沉淀"), icon: "i-lucide-gem", onSelect: () => change("distill", row.id) }] : []),
     { label: t("删除"), icon: "i-lucide-trash-2", color: "error", onSelect: () => { removing.value = row; } }]];
@@ -265,8 +299,16 @@ const groups_waiting = computed(() => {
   if (loose.length) list.push({ key: "moss", report: null, moss: true, rows: loose });
   const personal = items.filter(item => item.admission?.origin === "owner");
   if (personal.length) list.push({ key: "owner", report: null, owner: true, rows: personal });
-  const rooms = items.filter(item => !daily(item) && item.admission?.origin !== "owner");
-  if (rooms.length) list.push({ key: "rooms", report: null, rows: rooms });
+  // Room suggestions by the room summary they came from (or by room for single ideas), newest first.
+  const rooms = new Map();
+  for (const item of items.filter(row => !daily(row) && row.admission?.origin !== "owner")) {
+    const summary = item.summary_message_id ?? item.admission?.summary_message_id;
+    const room = item.source?.room_id ?? item.room_id ?? "";
+    const key = summary != null ? `summary:${summary}` : `room:${room}`;
+    if (!rooms.has(key)) rooms.set(key, { key, report: null, room, summary, at: item.created_at || item.admission?.created_at || "", rows: [] });
+    rooms.get(key).rows.push(item);
+  }
+  list.push(...[...rooms.values()].sort((a, b) => String(b.at).localeCompare(String(a.at))));
   return list;
 });
 const first_line = text => String(text || "").split("\n").find(line => line.trim()) || "";
@@ -276,6 +318,23 @@ const admission_operation = operation => ({
   distill: t("沉淀"), "revoke-source": t("撤掉这处依据"), room_strategy: t("房间策略"), workflow: t("工作流"),
 })[operation];
 // Short-term rules end on a date the user chose; shown as days left in the user's time zone.
+// 期限 on a rule: a date ends the rule after that day (display time zone); clearing it makes the rule long-term.
+// Applied at once without a MOSS check: it changes when the rule stops, not what it says.
+const expiry_draft = ref(null);
+function start_expiry(row) {
+  expiry_draft.value = { id: row.id, day: row.expires_at ? calendar_day(Date.parse(row.expires_at) - 1) : calendar_day(Date.now() + 7 * 86400000) };
+}
+async function save_expiry(id, day) {
+  expiry_draft.value = null;
+  let expires_at = null;
+  if (day) {
+    const next = new Date(Date.parse(`${day}T00:00:00Z`) + 86400000).toISOString().slice(0, 10);
+    expires_at = new Date(local_midnight(next)).toISOString();
+  }
+  try { await bridge.manage_experience({ action: "expiry", id, expires_at }); }
+  catch (error) { bridge.notify("error", error.message); }
+}
+const expiry_soon = value => value && Date.parse(value) - Date.now() <= 86400000;
 function expiry_label(value) {
   if (!value) return "";
   const days = Math.ceil((new Date(value) - Date.now()) / 86400000);
@@ -515,11 +574,28 @@ function save() {
 </script>
 
 <template>
-  <section ref="page" class="experience-page" :class="{ 'has-batch': selected_items.length }" :aria-label="t('经验')">
+  <section ref="page" class="experience-page" :class="{ 'has-batch': selected_items.length, 'is-narrow': narrow }" :aria-label="t('经验')">
     <p v-if="!available" class="experience-empty">{{ unavailable_reason }}</p>
     <template v-else>
+      <!-- Left column (top row when narrow): one page per kind of thing, like the MOSS window's list. -->
+      <nav class="experience-nav" :aria-label="t('经验视图')">
+        <template v-for="name in TABS" :key="name">
+          <h3 v-if="name === 'host'" class="experience-nav-group">{{ t("提示词") }}</h3>
+          <button type="button" class="experience-nav-item" :class="{ 'is-gap': name === 'workflows' }" :aria-current="tab === name ? 'page' : undefined" @click="tab = name">
+            <span class="experience-nav-name">{{ TAB_LABELS[name]() }}<span v-if="nav_count(name)" class="experience-count">{{ nav_count(name) }}</span></span>
+            <small class="experience-nav-note">{{ TAB_NOTES[name]() }}</small>
+          </button>
+        </template>
+      </nav>
+      <div class="experience-main">
+      <header class="experience-head">
+        <div class="experience-head-text"><h2>{{ TAB_LABELS[tab]() }}</h2><p>{{ TAB_NOTES[tab]() }}</p></div>
+        <div id="experience-head-action" class="experience-head-action">
+          <UButton v-if="tab === 'host'" icon="i-lucide-plus" :label="t('添加')" size="sm" class="channel-primary-button" @click="start()" />
+        </div>
+      </header>
       <!-- ① MOSS's daily review: set up or not, on or off, when it ran last and what it found. -->
-      <section class="experience-card experience-status" :class="`is-${moss_state}`" :aria-label="t('每日复盘')">
+      <section v-if="tab === 'overview'" class="experience-card experience-status" :class="`is-${moss_state}`" :aria-label="t('每日复盘')">
         <button type="button" class="experience-moss" :title="moss_picture.title" @click="moss_state === 'unconfigured' ? setup_moss() : bridge.open_steward()">
           <img :src="moss_picture.src" alt="" class="experience-moss-avatar" />
           <i class="experience-moss-dot" :class="moss_state === 'unconfigured' ? 'is-off' : moss_busy ? 'is-busy' : last_attempt && last_attempt.status !== 'sent' ? 'is-warning' : 'is-idle'" />
@@ -556,18 +632,19 @@ function save() {
       </section>
 
       <!-- ② What waits for the owner; absent when nothing does. -->
-      <section v-if="groups_waiting.length" class="experience-section experience-waiting" :aria-label="t('待你确认')">
-        <h2 class="experience-waiting-heading">{{ t("待你确认") }}<span v-if="data.suggestions.length" class="experience-count">{{ data.suggestions.length }}</span></h2>
-        <div v-for="group in groups_waiting" :key="group.key" class="experience-group experience-waiting-group">
+      <p v-if="(tab === 'overview' || tab === 'workflows') && !shown_groups.length" class="experience-meta experience-none">{{ tab !== "workflows" ? t("没有要你处理的。") : workflow_history.length ? t("还没有待确认的工作流建议。") : t("还没有工作流建议。") }}</p>
+      <section v-if="(tab === 'overview' || tab === 'workflows') && shown_groups.length" class="experience-section experience-waiting" :aria-label="t('待你确认')">
+        <h2 class="experience-waiting-heading">{{ t("待你确认") }}<span class="experience-count">{{ shown_groups.reduce((sum, group) => sum + group.rows.length, 0) }}</span></h2>
+        <div v-for="group in shown_groups" :key="group.key" class="experience-group experience-waiting-group">
           <header class="experience-waiting-head" :class="{ 'is-moss': group.report || group.moss }">
             <UIcon :name="group.report || group.moss ? 'i-lucide-sparkles' : group.owner ? 'i-lucide-pencil-line' : 'i-lucide-messages-square'" class="experience-waiting-icon" />
             <button v-if="group.report" type="button" class="experience-waiting-title is-toggle" :aria-expanded="report_open && report_shown === group.report"
               @click="report_open && report_shown === group.report ? (report_open = false) : open_report(group.report)">
-              <strong>{{ t("{date} MOSS 复盘", { date: report_date(group.report) }) }}<UIcon name="i-lucide-chevron-down" class="experience-waiting-chevron" :class="{ 'is-up': report_open && report_shown === group.report }" /><span v-if="report_scope(group.report)" class="experience-waiting-scope">{{ report_scope(group.report) }}</span></strong>
+              <strong>{{ t("MOSS 复盘 · {time}", { time: short_time(group.report.created_at) }) }}<UIcon name="i-lucide-chevron-down" class="experience-waiting-chevron" :class="{ 'is-up': report_open && report_shown === group.report }" /><span v-if="report_scope(group.report)" class="experience-waiting-scope">{{ report_scope(group.report) }}</span></strong>
               <span v-if="!(report_open && report_shown === group.report)" class="experience-waiting-summary">{{ first_line(group.report.text) }}</span>
             </button>
             <div v-else class="experience-waiting-title">
-              <strong>{{ group.moss ? t("MOSS 复盘") : group.owner ? t("你提交的经验") : t("来自房间") }}</strong>
+              <strong>{{ group.moss ? t("MOSS 复盘") : group.owner ? t("你提交的") : group.summary != null ? t("房间总结 · {room} · {time}", { room: room_name(group.room), time: short_time(group.at) }) : t("来自房间 · {room}", { room: room_name(group.room) }) }}</strong>
             </div>
             <UButton v-if="group.report" icon="i-lucide-external-link" size="xs" color="neutral" variant="ghost" class="experience-waiting-source"
               :aria-label="t('MOSS 记录')" :title="t('MOSS 记录')" @click="follow_source(group.report.source)" />
@@ -593,6 +670,7 @@ function save() {
                     <UIcon v-if="item.status === 'checking'" name="i-lucide-loader" class="animate-spin" />
                     {{ item.status === "checking" ? t("检查中") : item.status === "conflict" ? t("有冲突") : item.status === "failed" ? (review.configured === false ? t("未检查") : item.admission.failure === "timeout" ? t("检查超时") : item.admission.failure === "delivery" ? t("没送到 MOSS") : t("检查失败")) : item.admission.proposal?.merge_into ? t("并入已有的一条") : item.status === "awaiting_confirmation" ? admission_operation(item.admission.operation) : experience_status(item.status) }}
                   </span>
+                  <span class="experience-tag">{{ item.kind === "workflow" || item.admission.operation === "workflow" ? t("工作流") : t("提示词") }}</span>
                   <span v-if="item.admission.operation === 'room_strategy' && (item.admission.room_id || item.room_id)" class="experience-tag">{{ room_name(item.admission.room_id || item.room_id) }}</span>
                   <span v-if="(item.admission.evidence_count ?? item.evidence_count) === 1" class="experience-tag" :title="t('你在房间里要求总结，只有一处你的原话作依据')">{{ t("1 处依据") }}</span>
                   <span v-if="item.admission.expires_at || item.expires_at" class="experience-tag">{{ t("到 {date}", { date: short_date(item.admission.expires_at || item.expires_at) }) }}</span>
@@ -713,24 +791,15 @@ function save() {
         </div>
       </section>
 
-      <!-- ③ Five views. -->
-      <div class="experience-tabs" role="tablist" :aria-label="t('经验视图')">
-        <button v-for="name in TABS" :key="name" type="button" role="tab" :aria-selected="tab === name" @click="tab = name">
-          {{ TAB_LABELS[name]() }}<span v-if="name === 'host' && enabled_count" class="experience-tab-count">{{ enabled_count }}</span>
-        </button>
-      </div>
-
-      <ExperiencePreview v-if="tab === 'preview'" :entries="data.entries" :revision="String(confirmed.revision ?? '')" :render-strategy="organized_html"
+      <!-- ③ The pages; the waiting suggestions above show on 总览 (all) and 工作流建议 (workflows only). -->
+      <button v-if="tab === 'host' && waiting_rules" type="button" class="experience-link experience-waiting-jump" @click="tab = 'overview'">{{ t("{count} 条待确认", { count: waiting_rules }) }} ›</button>
+      <ExperiencePreview v-if="tab === 'preview'" head-target="#experience-head-action" :entries="data.entries" :revision="String(confirmed.revision ?? '')" :render-strategy="organized_html"
         @go="go" @entry="id => go({ tab: 'host', focus: id })" @options="list => { preview_hosts = list.filter(item => item.role === 'host' && item.in_use).map(item => item.model); }" />
-      <ExperienceMembers v-else-if="tab === 'members'" :key="'members' + jump.key" :focus="jump.focus" :add="jump.add" />
+      <ExperienceMembers v-else-if="tab === 'members'" :key="'members' + jump.key" :focus="jump.focus" :add="jump.add" head-target="#experience-head-action" />
       <ExperienceBuiltin v-else-if="tab === 'builtin'" :key="'builtin' + jump.key" :focus="jump.focus" :in-use="preview_hosts" @write="write_model_rule" />
 
       <!-- ④-A The rules, grouped by where they came from. -->
       <template v-else-if="tab === 'host'">
-        <div class="experience-toolbar">
-          <span />
-          <UButton icon="i-lucide-plus" :label="t('添加')" size="sm" class="channel-primary-button" @click="start()" />
-        </div>
         <section v-for="group in entry_groups.filter(group => group.key === 'mine' || group.rows.length)" :key="group.key" class="experience-section">
           <h2 class="experience-group-title">{{ group.title }}</h2>
           <form v-if="group.key === 'mine' && draft && !draft.id" class="experience-group experience-editor experience-new" @submit.prevent="save">
@@ -760,10 +829,16 @@ function save() {
                     <span v-else-if="!row.distilled && learned(row)">{{ source_label(row.source) }}</span>
                     <span>{{ entry_sources(row).length || (!row.distilled && learned(row)) ? " · " : "" }}{{ short_date(row.updated_at) }}</span>
                     <template v-if="usage_label(row)"> · <button type="button" class="experience-link" :aria-expanded="Boolean(citations[row.id])" @click="toggle_citations(row)">{{ usage_label(row) }}</button></template>
-                    <span v-if="row.expires_at" class="experience-tag" :title="short_time(row.expires_at)">{{ expiry_label(row.expires_at) }}</span>
+                    <span v-if="row.expires_at" class="experience-tag" :class="{ 'is-warning': expiry_soon(row.expires_at) }" :title="short_time(row.expires_at)">{{ expiry_label(row.expires_at) }}</span>
                     <span v-if="row.unreviewed" class="experience-tag">{{ t("未经整理") }}</span>
                     <span v-if="row.user_modified && learned(row)" class="experience-tag">{{ t("你改过") }}</span>
                   </p>
+                  <form v-if="expiry_draft?.id === row.id" class="experience-expiry" @submit.prevent="save_expiry(row.id, expiry_draft.day)">
+                    <input v-model="expiry_draft.day" type="date" class="experience-field" :min="calendar_day(Date.now())" :aria-label="t('期限')" required />
+                    <UButton type="submit" size="xs" variant="soft" :label="t('保存')" />
+                    <UButton v-if="row.expires_at" size="xs" color="neutral" variant="ghost" :label="t('改成长期')" @click="save_expiry(row.id, '')" />
+                    <UButton size="xs" color="neutral" variant="ghost" :label="t('取消')" @click="expiry_draft = null" />
+                  </form>
                   <ul v-if="citations[row.id]" class="experience-sources">
                     <li v-if="!citations[row.id].rows" class="experience-meta">{{ t("读取中…") }}</li>
                     <li v-for="item in citations[row.id].rows || []" :key="item.room_id + ':' + item.message_id">
@@ -820,10 +895,11 @@ function save() {
       </template>
 
       <!-- ④-C The review log: each row opens where it happened. -->
-      <section v-else class="experience-section">
+      <section v-else-if="tab === 'log' || tab === 'overview'" class="experience-section">
+        <div v-if="tab === 'overview'" class="experience-group-head"><h2 class="experience-group-title">{{ t("最近") }}</h2><button type="button" class="experience-link" @click="tab = 'log'">{{ t("全部") }} ›</button></div>
         <p v-if="!confirmed.reviews?.length" class="experience-group experience-empty-card">{{ t("还没有复盘记录。") }}</p>
         <ul v-else class="experience-group">
-          <li v-for="row in [...(confirmed.reviews || [])].reverse()" :key="row.source.room_id + ':' + row.source.message_id" class="experience-log-row">
+          <li v-for="row in [...(confirmed.reviews || [])].reverse().slice(0, tab === 'overview' ? 5 : undefined)" :key="row.source.room_id + ':' + row.source.message_id" class="experience-log-row">
             <div class="experience-log-line">
               <button type="button" class="experience-log-main" @click="follow_source(row.source)">
                 <span class="experience-log-text">{{ first_line(row.text) }}</span>
@@ -851,12 +927,27 @@ function save() {
         </ul>
       </section>
 
+      <section v-if="tab === 'workflows' && workflow_history.length" class="experience-section">
+        <h2 class="experience-group-title">{{ t("已处理") }}</h2>
+        <ul class="experience-group">
+          <li v-for="item in workflow_history" :key="item.id" class="experience-log-row">
+            <div class="experience-log-line">
+              <span class="experience-log-main">
+                <span class="experience-log-text">{{ item.text }}</span>
+                <span class="experience-tags"><span class="experience-tag" :class="`is-${item.status}`">{{ experience_status(item.status) }}</span><span class="experience-tag">{{ short_date(item.decided_at) }}</span></span>
+              </span>
+            </div>
+          </li>
+        </ul>
+      </section>
+
       <div v-if="selected_items.length" class="experience-batch" role="toolbar" :aria-label="t('批量操作')">
         <span>{{ t("已选 {count} 条", { count: selected_items.length }) }}</span>
         <UButton size="sm" variant="soft" :label="t('应用 {count} 条', { count: selected_items.length })" @click="batch('accept')" />
         <UButton size="sm" color="neutral" variant="ghost" :label="t('交给 MOSS')" @click="refine(selected_items)" />
         <UButton size="sm" color="neutral" variant="ghost" :label="t('忽略')" @click="batch('dismiss')" />
         <UButton size="sm" icon="i-lucide-x" color="neutral" variant="ghost" :aria-label="t('取消选择')" @click="selected = []" />
+      </div>
       </div>
     </template>
     <USlideover v-model:open="review_open" :title="t('每日复盘')">
@@ -931,6 +1022,36 @@ function save() {
 .experience-page { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-content: start; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 24px max(28px, calc((100% - 880px) / 2)) 40px; overflow-wrap: anywhere; }
 /* 神 #24489: four regions, 14px apart, each a 12px-rounded container. */
 .experience-page { gap: 14px; }
+.experience-page:has(> .experience-nav) { grid-template-columns: 220px minmax(0, 880px); justify-content: center; column-gap: 24px; padding-inline: 28px; }
+.experience-page.is-narrow:has(> .experience-nav) { grid-template-columns: minmax(0, 880px); }
+.experience-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; align-content: start; min-width: 0; }
+.experience-nav { position: sticky; top: 0; align-self: start; display: grid; gap: 2px; }
+.experience-nav-group { margin: 12px 10px 2px; color: var(--ui-text-dimmed); font-size: 11px; font-weight: 400; }
+.experience-nav-item { display: grid; gap: 2px; min-height: 52px; padding: 8px 10px; border-radius: 9px; text-align: left; }
+.experience-nav-item.is-gap { margin-top: 10px; }
+@media (hover: hover) { .experience-nav-item:hover { background: color-mix(in srgb, var(--ui-text) 5%, transparent); } }
+.experience-nav-item[aria-current="page"] { background: color-mix(in srgb, var(--ui-text) 10%, transparent); }
+.experience-nav-item[aria-current="page"] .experience-nav-name { font-weight: 600; color: var(--ui-text-highlighted); }
+.experience-nav-name { display: flex; align-items: center; gap: 6px; color: var(--ui-text); font-size: 14px; }
+.experience-nav-note { overflow: hidden; color: var(--ui-text-dimmed); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.experience-page.is-narrow .experience-nav { position: static; display: flex; flex-shrink: 0; min-height: 38px; gap: 4px; margin: 0 -4px; padding: 0 4px 2px; overflow-x: auto; scrollbar-width: none; }
+.experience-page.is-narrow .experience-nav-group, .experience-page.is-narrow .experience-nav-note { display: none; }
+.experience-page.is-narrow .experience-nav-item { flex-shrink: 0; min-height: 34px; padding: 6px 12px; white-space: nowrap; }
+.experience-page.is-narrow .experience-nav-item.is-gap { margin: 0 0 0 10px; }
+.experience-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; }
+.experience-head-text { min-width: 0; }
+.experience-head-text h2 { margin: 0; color: var(--ui-text-highlighted); font-size: 16px; font-weight: 600; }
+.experience-head-text p { margin: 0; overflow: hidden; color: var(--ui-text-dimmed); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.experience-head-action { display: flex; flex-shrink: 0; align-items: center; gap: 8px; }
+.experience-none { padding: 4px 2px; }
+.experience-waiting-jump { justify-self: start; }
+.experience-head-action .experience-preview-target { min-width: 240px; max-width: none; }
+.experience-select-menu { width: max-content; min-width: var(--reka-select-trigger-width); max-width: calc(100vw - 32px); }
+.experience-select-menu .experience-select-label { white-space: normal; }
+@media (max-width: 640px) {
+  .experience-page:has(> .experience-nav) { padding-inline: 14px; }
+  .experience-head-action .experience-preview-target { min-width: 0; max-width: 62vw; }
+}
 .experience-card { border: 1px solid var(--ui-border-muted); border-radius: 12px; }
 .experience-status { display: flex; align-items: center; gap: 12px; padding: 12px 14px; background: color-mix(in srgb, var(--channel-accent) 7%, transparent); }
 .experience-status.is-unconfigured { background: color-mix(in srgb, var(--ui-text) 5%, transparent); }
@@ -982,6 +1103,8 @@ function save() {
 .experience-status-last.is-warning { color: var(--ui-warning); }
 @media (hover: hover) { .experience-status-title:hover, .experience-status-last:hover { text-decoration: underline; text-underline-offset: 2px; } }
 .experience-status-tools { display: flex; flex-shrink: 0; align-items: center; gap: 4px; }
+.experience-expiry { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.experience-expiry .experience-field { width: auto; padding: 2px 8px; font-size: 13px; }
 .experience-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px; }
 .experience-toolbar-note { color: var(--ui-text-dimmed); font-size: 12px; }
 .experience-tab-count { margin-left: 4px; color: var(--ui-text-dimmed); font-size: 12px; }
@@ -995,11 +1118,8 @@ function save() {
 .experience-fixed-note { text-align: left; }
 .experience-tabs { display: flex; gap: 2px; padding: 2px; border-radius: 9px; background: color-mix(in srgb, var(--ui-text) 8%, transparent); }
 .experience-tabs > button { flex: 1; height: 30px; overflow: hidden; border-radius: 7px; color: var(--ui-text-muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
-.experience-tabs > button:lang(en) { min-width: 0; padding-inline: 2px; }
-@media (max-width: 640px) {
-  .experience-tabs > button:lang(en) { height: 34px; line-height: 14px; white-space: normal; }
-  .experience-tabs .experience-tab-count:lang(en) { display: inline-block; }
-}
+.experience-tabs > button { min-inline-size: max-content; }
+.experience-tabs > button:nth-child(2) { min-inline-size: 5em; }
 .experience-tabs > button[aria-selected="true"] { background: var(--ui-bg-elevated); color: var(--ui-text-highlighted); box-shadow: 0 1px 3px rgb(0 0 0 / .2); }
 .experience-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
 .experience-empty-card { padding: 20px 14px; color: var(--ui-text-muted); font-size: 13px; text-align: center; }

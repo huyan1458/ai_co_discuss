@@ -29,7 +29,7 @@ description: 在社区、X 和视频站（Linux.do、V2EX、小红书、X/Twitte
 
 ## 开始前
 
-先读 `~/.forum-browsing/sites.json`，看哪些站可用：`ready` 可以直接用；`partial` 只能用部分功能，看 `detail`；`unavailable` 本次跳过，只在回答末尾用一句话说明原因。如果这个文件不存在，或者某个站运行时报了环境错误（缺依赖、未安装、连不上、未登录），就先读 `references/setup.md`：新机首配先运行 `python scripts/check.py --site v2ex,hackernews,reddit`（macOS/Linux 用 `python3`；已装 `uv` 也可用 `uv run`）验证免登录零依赖站与网络，其余站点按其中的首配顺序用 `--site <站点>` 按需检查并引导配置，不在第一步拉起全部 12 站依赖。
+先读 `~/.forum-browsing/sites.json`，看哪些站可用：`ready` 可以直接用；`partial` 只能用部分功能，看 `detail`；`unavailable` 时，如果正是用户这次点名要查的站，按 `references/setup.md`“用到哪个站补哪个站”问一句是否补齐，同意后补好、复检再接着查；顺带的站本次跳过，只在回答末尾用一句话说明原因。如果这个文件不存在，或者某个站运行时报了环境错误（缺依赖、未安装、连不上、未登录），就先读 `references/setup.md`：新机首配先运行 `python scripts/check.py --site v2ex,hackernews,reddit`（macOS/Linux 用 `python3`；已装 `uv` 也可用 `uv run`）验证免登录零依赖站与网络，其余站点按其中的首配顺序用 `--site <站点>` 按需检查并引导配置，不在第一步拉起全部 12 站依赖。
 
 Linux.do 的状态记录只反映上次检查。遇到验证、限流或当前环境没有脚本入口时，停止直接访问本站，自动改用宿主提供的 web 搜索 `site:linux.do/t/ 关键词`；需要近期结果时加日期范围并核对帖子时间。公开索引可能延迟、漏帖或不含受限内容，不能作为实时全站结论，也不能将片段称为已读全文。无需先让用户处理验证才继续搜。不要轮换代理、复制 Cookie 或连续换词重试站内接口；用户愿意恢复时再按 `references/linuxdo.md` 操作。
 

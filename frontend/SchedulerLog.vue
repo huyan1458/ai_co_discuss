@@ -112,6 +112,4 @@ function message_line(item) {
 </template>
 
 <style scoped>
-.scheduler-log:lang(en) .timeline-switch { flex-wrap: wrap; }
-.scheduler-log:lang(en) .timeline-switch > button { white-space: nowrap; }
 </style>

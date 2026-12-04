@@ -41,7 +41,7 @@ Later, use `codiscuss local open` to open the site, `codiscuss local status` to 
 2. Under **Who takes part**, choose **Add AI** and select a configured platform. Its member card appears below. One member is enough for this test.
 3. For an API member such as OpenAI, select **Settings** on the front of the card. Check **Address** and **Protocol**, enter the **Key**, select a **Model**, and choose **Done**.
 4. The crown marks the host. To change hosts, select **Make host** on the desired card. For your first room, under **How to work (optional)** set **After creation** to **Off**.
-5. Select **Create and connect**. The right sidebar lists the members. If all members start manually, the button reads **Create room**. [Register a manual member](members.md#manual-connection) before sending work.
+5. Select **Create & connect**. The right sidebar lists the members. If all members start manually, the button reads **Create room**. [Register a manual member](members.md#manual-connection) before sending work.
 6. Type `@` in the composer, select the member, and write “Reply with one sentence to confirm you received this.” Choose **Send**. The card shows the processing status, followed by the member's reply in the conversation.
 
 ## 4. Create a room from an existing Claude Code or Codex conversation

@@ -8,6 +8,8 @@
 
 品牌名称与标志归相应权利人，使用仅用于识别参与者，不表示官方合作、认可或背书。`user.svg` 为项目自绘的指纹图形，使用根目录 MIT License。
 
+`codebuddy.svg` 使用腾讯 [WorkBuddy Code CLI 官方文档](https://www.workbuddy.ai/docs/cli/README) 页首标志的图形部分。The icon uses the symbol from the official WorkBuddy Code CLI documentation header.
+
 ## npm 依赖与构建产物
 
 PDF 站内预览使用 [Mozilla PDF.js](https://github.com/mozilla/pdf.js) 的 `pdfjs-dist 6.4.299`，遵循 Apache-2.0；完整许可证随 [web/pdfjs/LICENSE](../web/pdfjs/LICENSE) 分发。CMap、标准字体、ICC 与 WASM 解码器的独立许可证保留在 `web/pdfjs/cmaps/`、`standard_fonts/`、`iccs/`、`wasm/` 中。构建只复制所需运行文件及这些许可证，不使用远程 CDN。

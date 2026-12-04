@@ -1770,10 +1770,10 @@ function open_entry(entry) {
 .project-files-footer:lang(en) > button { flex-shrink: 0; white-space: nowrap; }
 
 @media (max-width: 480px) {
-  .project-files-heading:lang(en) { position: relative; flex-direction: column; align-items: stretch; gap: 6px; }
-  .project-files-heading:lang(en) > div:first-child { display: flex; align-items: center; min-height: 32px; padding-inline-end: 90px; }
-  .project-files-tools:lang(en) { justify-content: flex-end; }
-  .project-files-paste:lang(en) { position: absolute; inset: 0 0 auto auto; }
+  .project-files-heading { position: relative; flex-direction: column; align-items: stretch; gap: 6px; }
+  .project-files-heading > div:first-child { display: flex; align-items: center; min-height: 32px; padding-inline-end: 90px; }
+  .project-files-tools { justify-content: flex-end; }
+  .project-files-paste { position: absolute; inset: 0 0 auto auto; }
 }
 
 @media (max-width: 640px) {

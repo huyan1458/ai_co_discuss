@@ -182,6 +182,10 @@ const more_items = computed(() => [
   .site-row > .panel-side { width: 100%; padding-left: 54px; }
   .site-row > .panel-side > .relay-region { flex: 1; min-width: 0; }
 }
+@media (max-width: 400px) {
+  .site-row > .panel-side { padding-left: 0; flex-wrap: wrap; }
+  .site-row > .panel-side > .relay-region { flex-basis: 100%; }
+}
 .site-form { display: flex; flex-direction: column; gap: 12px; }
 .site-code { height: 72px; padding: 10px 14px; resize: none; font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
 .site-made { font-size: 12px; letter-spacing: 0; }

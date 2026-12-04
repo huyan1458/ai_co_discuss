@@ -106,7 +106,5 @@ function write_limit(value) {
 .host-saving { position: absolute; right: 0; top: 0; font-size: 12px; color: var(--ui-text-muted); }
 .host-room-limit { display: flex; align-items: center; gap: 6px; margin: 6px 0 0 26px; color: var(--ui-text-muted); font-size: 12px; }
 .host-room-limit-count { display: contents; }
-.host-room-limit:lang(en) { flex-wrap: wrap; }
-.host-room-limit-count:lang(en) { display: inline-flex; align-items: center; gap: 6px; }
 .host-room-limit :deep(input) { width: 64px; }
 </style>

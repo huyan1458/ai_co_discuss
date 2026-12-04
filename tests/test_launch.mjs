@@ -4775,6 +4775,79 @@ test('MOSS task preset runs in a separate workspace and its delivered result ope
   assert.equal(second_review.requests[0].steward_review.text, rework_text);
 });
 
+test('experience expiry changes only the deadline through owner settings and records the change', async t => {
+  const { home, site, config } = await host_management_fixture(t);
+  const source = { kind: 'host', room_id: config.room, message_id: 42 };
+  const rule = id => ({ id, text: 'Review migrations', enabled: true, source, sources: [source] });
+  const entries = [rule('active'), { ...rule('expired'), expires_at: '2000-01-01T00:00:00.000Z' },
+    { ...rule('disabled'), enabled: false }];
+  writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ host_experience: { entries, suggestions: [] } }));
+  const headers = { 'X-CoDiscuss-Local': '1' };
+  const expiry = (fields, auth = headers) => request(site, '/api/local/settings',
+    { experience: { action: 'expiry', ...fields } }, auth);
+  const deadline = '2099-12-02T09:30:00-08:00';
+  const utc = '2099-12-02T17:30:00.000Z';
+  assert.equal((await expiry({ id: 'active', expires_at: deadline },
+    { ...headers, 'X-Discussion-Token': config.members.Codex.token })).status, 403);
+  for (const expires_at of [undefined, '2000-01-01T00:00:00Z', '2099-12-02T09:30:00', '2099-02-30T09:30:00Z']) {
+    const refused = await expiry({ id: 'active', expires_at });
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.error, /ISO 8601/);
+  }
+  const unknown = await expiry({ id: 'unknown', expires_at: null });
+  assert.equal(unknown.status, 400);
+  assert.match(unknown.body.error, /经验编号不存在|Unknown experience ID/);
+  assert.deepEqual(launch_settings(home).host_experience.entries, entries);
+
+  for (const id of ['active', 'expired', 'disabled', 'active']) {
+    const result = await expiry({ id, expires_at: deadline });
+    assert.equal(result.status, 200, result.body.error);
+    const view = result.body.host_experience;
+    assert.deepEqual(view.entries.find(row => row.id === id), {
+      ...rule(id), enabled: id === 'active', expires_at: utc, scope: 'global',
+      updated_at: view.entries.find(row => row.id === id).updated_at,
+    });
+    assert.deepEqual(view.admissions, []);
+  }
+  const { history } = launch_settings(home).host_experience;
+  const changes = history.filter(row => row.status === 'expiry_changed');
+  assert.deepEqual(changes.map(row => [row.actor, row.entry_id, row.previous_expires_at, row.expires_at]),
+    [['owner', 'active', null, utc], ['owner', 'expired', entries[1].expires_at, utc], ['owner', 'disabled', null, utc]]);
+  assert.equal(history.filter(row => row.status === 'expired').length, 1);
+});
+
+test('experience expiry CLI and relayed settings share the owner update', async t => {
+  const { home, access_file } = await host_management_fixture(t);
+  const item = { id: 'rule', text: 'Review migrations', enabled: true };
+  writeFileSync(join(home, 'launch-settings.json'), JSON.stringify({ host_experience: { entries: [item], suggestions: [] } }));
+  const env = { ...process.env, DISCUSS_SERVICE_HOME: home };
+  const cli = (args, extra = {}) => spawnSync(process.execPath, [join(ROOT, 'runner', 'codiscuss.mjs'), 'launch', 'experience', ...args],
+    { env: { ...env, ...extra }, encoding: 'utf8' });
+  const at = '2099-12-02T17:30:00.000Z';
+  for (const flags of [[], ['--at', at, '--clear']]) {
+    const rejected = cli(['expiry', '--id', item.id, ...flags]);
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stderr, /--at ISO/);
+  }
+  assert.match(cli(['expiry', '--help']).stdout, /expiry --id ID.*--at ISO.*--clear/);
+  assert.notEqual(cli(['expiry', '--id', item.id, '--at', at], { DISCUSS_ACCESS_FILE: access_file }).status, 0);
+  const result = cli(['expiry', '--id', item.id, '--at', at]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).entries[0].expires_at, at);
+
+  const relay = spawnSync(process.execPath, [join(ROOT, 'runner', 'discussion_launch.mjs'), 'settings', '--remote', '--stdin'],
+    { env, encoding: 'utf8', input: JSON.stringify({ experience: { action: 'expiry', id: item.id, expires_at: null } }) });
+  assert.equal(relay.status, 0, relay.stderr);
+  assert.equal(JSON.parse(relay.stdout).host_experience.entries[0].expires_at, null);
+  assert.equal(cli(['expiry', '--id', item.id, '--at', at]).status, 0);
+  const cleared = cli(['expiry', '--id', item.id, '--clear']);
+  assert.equal(cleared.status, 0, cleared.stderr);
+  const view = JSON.parse(cleared.stdout);
+  assert.equal(view.entries[0].expires_at, null);
+  assert.equal(view.history.at(-1).previous_expires_at, at);
+  assert.equal(view.history.at(-1).expires_at, null);
+});
+
 test('experience admission delivers through MOSS and binds results to the active main-window check', async t => {
   const f = await fixture(t);
   const { deliver_experience_admission, moss_experience, steward_command } = await import('../runner/discussion_launch.mjs');
@@ -4852,21 +4925,29 @@ test('daily experience review merges paired configuration, refuses excluded evid
   await assert.rejects(moss_experience(f.home, access, { action: 'data', review_id: message_id + 1 }));
   const data = await moss_experience(f.home, access, { action: 'data', review_id: message_id });
   assert.deepEqual(data.review_context, context);
+  assert.equal(context.display_timezone, 'Asia/Shanghai');
+  const local_time = iso => new Date(Date.parse(iso) + 8 * 60 * 60_000).toISOString().slice(0, 16).replace('T', ' ');
+  assert.deepEqual([context.display_from, context.display_to], [local_time(context.from), local_time(context.to)]);
   await assert.rejects(moss_experience(f.home, access, { action: 'propose', kind: 'workflow', room_id: 'ok', message_id: 1 }), /未启用|disabled/);
   await assert.rejects(moss_experience(f.home, access, { action: 'propose', room_id: 'private-room', message_id: 1 }), /已排除|excluded/);
   await assert.rejects(moss_experience(f.home, access, { action: 'propose', room_id: 'ok', message_id: 1,
     extra_sources: [{ room_id: 'private-room', message_id: 2 }] }), /已排除|excluded/);
   assert.deepEqual(context.rooms.map(row => row.room_id), ['pinned-a', 'pinned-b']);
-  await experience_review(f.home, { mode: 'set', pinned_rooms: ['pinned-b', 'pinned-c'] });
+  await experience_review(f.home, { mode: 'set', timezone: 'America/Los_Angeles', pinned_rooms: ['pinned-b', 'pinned-c'] });
+  const reread = await moss_experience(f.home, access, { action: 'data', review_id: message_id });
+  assert.deepEqual(reread.review_context, context);
   const db = new DatabaseSync(join(f.directory, 'site.sqlite3'));
   try {
     db.prepare('INSERT INTO execution_usage (execution_id,room_id,member_id,input,cache_read,cache_write,output) VALUES (?,?,?,?,?,?,?)')
       .run(run.id, room_id, host.id, 8, 0, 0, 2);
   } finally { db.close(); }
-  await moss_experience(f.home, access, { action: 'record', room_id, message_id, text: 'Manual review complete.' });
+  const brief = ['Manual review complete.', context.display_from + ' – ' + context.display_to].join('\n');
+  await moss_experience(f.home, access, { action: 'record', room_id, message_id, text: brief });
   const saved = await experience_review(f.home, { mode: 'status' });
   assert.equal(saved.reviews.at(-1).source.manual, true);
+  assert.deepEqual([saved.reviews.at(-1).source.from, saved.reviews.at(-1).source.to], [context.from, context.to]);
   assert.deepEqual(saved.reviews.at(-1).rooms, context.rooms);
+  assert.deepEqual(saved.reviews.at(-1).text.split('\n').slice(0, 2), brief.split('\n'));
   assert.match(saved.reviews.at(-1).text, /pinned-a/);
   assert.equal(saved.reviews.at(-1).review_tokens, 10);
   assert.deepEqual(saved.review.pinned_rooms, ['pinned-c']);

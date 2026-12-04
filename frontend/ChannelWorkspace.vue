@@ -20,7 +20,7 @@ import StewardSettings from "./StewardSettings.vue";
 import MossRail from "./MossRail.vue";
 import MossWindowList, { preload_moss_windows } from "./MossWindowList.vue";
 import WorkflowOverview from "./WorkflowOverview.vue";
-import { is_moss_room, moss_avatar, moss_running, room_attention, use_moss_scope } from "./moss.js";
+import { is_moss_room, moss_avatar, room_attention, use_moss_scope } from "./moss.js";
 import { failure_dismissed, wait_ended } from "./room-seen.js";
 import ExecutionTimeline from "./ExecutionTimeline.vue";
 import EventLog from "./EventLog.vue";
@@ -121,7 +121,6 @@ function toggle_moss_rail() {
 }
 // Before MOSS has a room there is no state to show: its picture at rest.
 const moss_setup = computed(() => moss_avatar(null));
-const moss_title = computed(() => moss_avatar(view.value.rooms.find((item) => item.id === room.value?.id) || room.value, moss_running(room.value)));
 const discussion_view = ref(null);
 const managed_room = ref(null);
 const target_folder = ref(null);
@@ -450,6 +449,9 @@ function open_analytics() { nav_open.value = false; workflow_library.close_page(
 
 /** A find result in another room: open that room, then show the result there; a later step replaces an earlier one. */
 let find_room_serial = 0;
+function showing_discussion(room_id) {
+  return !middle_page.value && room.value?.id === room_id && view.value.tab === "discussion";
+}
 async function open_find_room({ room_id, anchor_message_id }) {
   const mine = ++find_room_serial;
   if (room.value?.id !== room_id) choose_room(room_id);
@@ -457,9 +459,8 @@ async function open_find_room({ room_id, anchor_message_id }) {
     await new Promise((resolve) => setTimeout(resolve, 100));
     if (mine !== find_room_serial) return;
   }
-  if (room.value?.id !== room_id || view.value.tab !== "discussion") return;
   await nextTick();
-  if (mine === find_room_serial && room.value?.id === room_id && !middle_page.value && view.value.tab === "discussion" && anchor_message_id != null) show_find_match(anchor_message_id);
+  if (mine === find_room_serial && showing_discussion(room_id) && anchor_message_id != null) show_find_match(anchor_message_id);
 }
 
 /** The find bar's current match: show its row in the transcript. */
@@ -516,7 +517,7 @@ async function open_room_message({ room_id, message_id }) {
   for (let tries = 0; tries < 50 && room.value?.id !== room_id; tries += 1) await new Promise((resolve) => setTimeout(resolve, 100));
   if (room.value?.id !== room_id) return;
   await nextTick();
-  if (!middle_page.value && room.value?.id === room_id && view.value.tab === "discussion") open_detail(message_id);
+  if (showing_discussion(room_id)) open_detail(message_id);
 }
 
 /** A `#123` from another room was opened in its own room: where reading was, so the transcript's pill leads back. */
@@ -548,7 +549,7 @@ async function open_experience_source({ room_id, message_id }, restore) {
   room_return.value = { title: t("经验"), target: room_id, experience: restore };
   choose_room(room_id, true);
   const shown = await room_shown(room_id);
-  if (jump !== experience_jump || !room_return.value || middle_page.value || room.value?.id !== room_id || view.value.tab !== "discussion") return;
+  if (jump !== experience_jump || !room_return.value || !showing_discussion(room_id)) return;
   if (shown) {
     discussion_view.value?.peek_message(Number(message_id), null, { way_back: false });
   } else {
@@ -566,10 +567,11 @@ async function open_quoted_message({ room_id, message_id, from }) {
   const origin = room_return.value && room_return.value.target === from.room_id ? room_return.value : from;
   // Back into the room the chain started from: there is no other room to return to.
   room_return.value = origin.room_id === room_id ? null : { ...origin, target: room_id };
+  const pending_return = room_return.value;
   if (view.value.tab !== "discussion") act("tab", "discussion");
   choose_room(room_id);
   const shown = await room_shown(room_id);
-  if (middle_page.value || room.value?.id !== room_id || view.value.tab !== "discussion") return;
+  if (!showing_discussion(room_id) || room_return.value !== pending_return) return;
   if (shown) discussion_view.value?.peek_message(Number(message_id), null, { way_back: false });
   else bridge.notify("warning", t('房间还没加载完，未能定位 #{id}', { id: message_id }));
 }
@@ -584,10 +586,12 @@ async function return_to_room() {
     if (room.value?.id === origin.room_id) bridge.notify("warning", t('房间还没加载完，未能回到原位置'));
     return;
   }
+  if (!showing_discussion(origin.room_id)) return;
   const filter = origin.filter;
   if (filter && (filter.query || filter.mention || filter.host || filter.authors.length || filter.kinds.length)) {
     await act("filter", filter);
     await nextTick();
+    if (!showing_discussion(origin.room_id)) return;
   }
   // The anchor belongs to that room's (filtered) view: show it there without clearing the filter.
   if (!origin.tail && typeof origin.anchor === "number") discussion_view.value?.show_match(origin.anchor);
@@ -809,7 +813,6 @@ function resize_nav_by_key(event) {
           <UTooltip v-if="rail_inline" :text="nav_collapsed ? t('展开房间栏') : t('收起房间栏')"><UButton icon="i-lucide-panel-left" color="neutral" variant="ghost" size="sm" class="channel-desktop-nav channel-icon-button channel-panel-toggle" :aria-label="nav_collapsed ? t('展开房间栏') : t('收起房间栏')" :aria-expanded="!nav_collapsed" aria-controls="channel-sidebar" @click="nav_collapsed = !nav_collapsed" /></UTooltip>
           <UButton v-else icon="i-lucide-panel-left" color="neutral" variant="ghost" size="sm" class="channel-mobile-nav channel-icon-button channel-panel-toggle" :aria-label="t('打开房间导航')" :aria-expanded="nav_open" @click="nav_open = true" />
           <template v-if="workflow_page && workflow_overview">
-            <span class="channel-title-icon"><UIcon name="i-lucide-network" /></span>
             <div class="channel-title"><div class="channel-title-copy"><h1>{{ t("工作流") }}</h1></div></div>
           </template>
           <template v-else-if="workflow_page">
@@ -821,27 +824,19 @@ function resize_nav_by_key(event) {
             <span v-if="workflow_draft" class="channel-header-context">{{ t("工作流") }}<span>·</span>{{ workflow_saved ? t('{count} 位成员', { count: workflow_draft.agents?.length || 0 }) : t('未保存') }}<template v-if="workflow_stacked && (workflow_saved || !workflow_writable_roots.length)"><span>·</span><bdi class="channel-header-scope" :title="workflow_scope === 'project' ? t('项目工作流：{name}', { name: workflow_project_name || t('当前项目') }) : t('全局工作流：本账号所有房间可用')">{{ workflow_scope_label }}</bdi></template></span>
           </template>
           <template v-else-if="invited_page">
-            <span class="channel-title-icon"><UIcon name="i-lucide-monitor-smartphone" /></span>
             <div class="channel-title"><div class="channel-title-copy"><h1 :title="invited_record?.room_title">{{ invited_record?.room_title || invited_rooms.pending_join.value?.room_title || t('外部房间') }}</h1></div></div>
             <span class="channel-header-context">{{ t("外部房间") }}<template v-if="invited_record?.machine_name"><span>·</span>{{ invited_record.machine_name }}</template></span>
           </template>
-          <template v-else-if="experience_page"><span class="channel-title-icon"><UIcon name="i-lucide-book-open" /></span><div class="channel-title"><h1>{{ t("经验") }}</h1></div></template>
+          <template v-else-if="experience_page"><div class="channel-title"><h1>{{ t("经验") }}</h1></div></template>
           <template v-else-if="analytics_page">
-            <span class="channel-title-icon"><UIcon name="i-lucide-bar-chart-3" /></span>
             <div class="channel-title"><div class="channel-title-copy"><h1>{{ t("统计") }}</h1></div></div>
             <span class="channel-header-context">{{ t("全房间行为分析") }}</span>
           </template>
           <template v-else-if="steward_setup">
-            <span class="channel-title-icon"><img class="channel-moss-title" :src="moss_setup.src" alt="" /></span>
             <div class="channel-title"><div class="channel-title-copy"><h1>{{ private_setup ? t("MOSS · 私信") : t("MOSS") }}</h1></div></div>
           </template>
           <div v-else-if="moss_tabs" class="channel-moss-tabs"><MossWindowList tabs @open-room="choose_room" @notify-settings="open_settings()" @all="moss_windows_open = true" /></div>
           <template v-else>
-            <div class="channel-title-icon">
-              <img v-if="room?.system_kind?.startsWith('steward')" class="channel-moss-title moss-avatar" :class="`is-${moss_title.state}`" :src="moss_title.src" :title="moss_title.title" :alt="moss_title.title" />
-              <LoadingOrb v-else-if="creating_preview || (view.messages_loading && !view.messages?.length)" state="working" :size="20" inline class="channel-title-orb" aria-hidden="true" />
-              <UIcon v-else name="i-lucide-hash" />
-            </div>
             <div class="channel-title"><div class="channel-title-copy"><h1 :title="room?.system_kind?.startsWith('steward') ? moss_page_title : room?.title || creating_title">{{ room?.system_kind?.startsWith('steward') ? moss_page_title : room?.title || creating_title || t('共议') }}</h1></div><UBadge v-if="room?.archived" color="neutral" variant="subtle" size="sm">{{ t("已存档") }}</UBadge></div>
           </template>
           <span v-if="room && !middle_page && !steward_room" class="channel-header-context">{{ tabs.find((item) => item.value === view.tab)?.label }}<span>·</span>{{ t("{count} 条记录", { count: room.message_count }) }}<template v-if="created_label"><span>·</span><time :datetime="room.created_at" :title="format_datetime(room.created_at, { hour12: false })">{{ created_label }}</time></template><template v-if="busy_label"><span>·</span><span :title="t('房间忙碌的累计时间：成员执行时段合并计算，不含空闲与等待')">{{ busy_label }}</span></template></span>
@@ -989,7 +984,7 @@ function resize_nav_by_key(event) {
     </UModal>
     <div v-if="show_rail" class="channel-rail-resizer" role="separator" tabindex="0" :aria-label="t('调整右侧栏宽度')" aria-orientation="vertical" aria-controls="channel-member-rail" :aria-valuemin="RAIL_MIN" :aria-valuemax="RAIL_MAX" :aria-valuenow="rail_width" :aria-valuetext="t('{count} 像素', { count: rail_width })" :title="t('拖动调整右侧栏宽度，也可使用左右方向键')" @pointerdown="start_rail_resize" @pointermove="resize_rail" @pointerup="finish_rail_resize" @pointercancel="finish_rail_resize" @lostpointercapture="finish_rail_resize" @keydown="resize_rail_by_key"></div>
     <aside v-if="show_rail" id="channel-member-rail" v-keep-reading class="channel-member-rail" :inert="share ? true : undefined" :aria-label="t('当前焦点与讨论进度')">
-      <section class="channel-rail-board"><InvitedRoomRail v-if="invited_page" /><MossRail v-else-if="steward_room" :key="room.id" @open-room="choose_room" /><FreeBoard v-else-if="room" @history="open_consensus()" @locate="locate_member" />
+      <section class="channel-rail-board"><InvitedRoomRail v-if="invited_page" /><MossRail v-else-if="steward_room" :key="room.id" @open-room="choose_room" /><FreeBoard v-else-if="room" @history="open_consensus()" @locate="locate_member" @manage="manage_room" />
         <div v-else-if="creating_preview" class="progress-board is-docked"><header class="pb-header"><strong>{{ t("房间") }}</strong><span class="pb-mode">{{ creating_preview.host_name ? t('{value1} 主持', { value1: creating_preview.host_name }) : t('无主持人') }}</span></header>
           <section class="pb-status is-primary" :aria-label="t('房间状态')"><div class="pb-status-line"><span class="pb-dot"></span><strong role="status">{{ t("正在创建") }}</strong></div><p class="pb-status-detail">{{ creating_preview.detail }}</p></section>
           <section class="pb-section" :aria-label="t('发言顺序')"><h4>{{ t('发言顺序') }}</h4><ul class="pb-members">
@@ -1007,7 +1002,7 @@ function resize_nav_by_key(event) {
       <template #content><ChannelSidebar  :steward-setup="steward_setup" :inert="share ? true : undefined" @select="choose_room" @manage="manage_room" @create="create_channel" @create-folder="create_folder" @manage-folder="edit_folder" @delete-folder="remove_folder" @archive-folder="archive_folder" @archives="open_archives" @destructions="nav_open = false; modal = 'destructions'" @workflows="open_workflows" @invited="open_invited" :experience-open="experience_page" @experience="open_experience" @analytics="open_analytics" @settings="open_settings" /></template>
     </USlideover>
     <USlideover v-if="room || invited_page" v-model:open="info_open" side="right" :content="{ onInteractOutside: keep_drawer_for_file_float }" :title="invited_page ? t('外部房间') : steward_room ? moss_page_title : room.title" :description="invited_page ? [invited_record?.room_title, invited_record?.machine_name].filter(Boolean).join(' · ') : room.host && !steward_room ? t('{value1} 主持', { value1: bridge.display_name(room.host) }) : ''" :ui="{ overlay: 'channel-drawer-overlay', content: 'progress-drawer', body: 'progress-drawer-body' }">
-      <template #body><InvitedRoomRail v-if="invited_page" drawer /><MossRail v-else-if="steward_room" :key="room.id" @open-room="info_open = false; choose_room($event)" /><div v-else-if="share" inert class="channel-share-inert"><FreeBoard /></div><FreeBoard v-else @history="info_open = false; open_consensus()" @locate="(name) => locate_member(name, { close_drawer: true })" /></template>
+      <template #body><InvitedRoomRail v-if="invited_page" drawer /><MossRail v-else-if="steward_room" :key="room.id" @open-room="info_open = false; choose_room($event)" /><div v-else-if="share" inert class="channel-share-inert"><FreeBoard /></div><FreeBoard v-else @history="info_open = false; open_consensus()" @locate="(name) => locate_member(name, { close_drawer: true })" @manage="info_open = false; manage_room($event)" /></template>
     </USlideover>
     <USlideover v-model:open="moss_windows_open" side="bottom" :title="t('MOSS 的窗口')" :ui="{ overlay: 'channel-drawer-overlay', content: 'channel-moss-windows-drawer' }">
       <template #body><MossWindowList drawer @open-room="moss_windows_open = false; choose_room($event)" @notify-settings="moss_windows_open = false; open_settings()" /></template>
@@ -1032,5 +1027,4 @@ function resize_nav_by_key(event) {
 .steward-setup-can > li { display: grid; gap: 6px; padding: 12px; border: 1px solid var(--ui-border-muted); border-radius: 10px; color: var(--ui-text-toned); font-size: 13px; line-height: 1.5; }
 .steward-setup-can > li > :deep(svg) { width: 16px; height: 16px; color: var(--channel-accent, var(--ui-primary)); }
 @media (max-width: 640px) { .steward-setup-can { grid-template-columns: minmax(0, 1fr); } .steward-setup-can > li { grid-template-columns: auto minmax(0, 1fr); align-items: start; } }
-.channel-moss-title { width: 24px; height: 24px; object-fit: contain; }
 </style>

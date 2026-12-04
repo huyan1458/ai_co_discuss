@@ -10,7 +10,7 @@ import { API_PROVIDERS } from "../runner/adapters/profiles.mjs";
 import { t } from "./i18n.js";
 import { prompts, save_member_prompt } from "./system-prompts-store.js";
 
-const props = defineProps({ focus: String, add: String });
+const props = defineProps({ focus: String, add: String, headTarget: String });
 const emit = defineEmits(["focused"]);
 const { bridge } = inject("discussion");
 const PROGRAM = "program", MAX_LENGTH = 4000, FOLDED_LINES = 4;
@@ -59,12 +59,11 @@ else if (props.focus) focus_group(props.focus);
 
 <template>
   <section class="experience-section">
-    <div class="experience-toolbar">
-      <span />
+    <Teleport defer :to="headTarget || 'body'" :disabled="!headTarget">
       <UDropdownMenu :items="add_items" :disabled="!addable.length" :content="{ align: 'end', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">
         <UButton icon="i-lucide-plus" :label="t('添加')" size="sm" class="channel-primary-button" :disabled="!addable.length" :title="addable.length ? undefined : t('都已添加')" />
       </UDropdownMenu>
-    </div>
+    </Teleport>
     <div v-if="!groups.length" class="experience-group experience-empty-card is-first">
       <p>{{ t("还没有给成员的提示。") }}</p>
       <UDropdownMenu :items="add_items" :content="{ align: 'center', sideOffset: 4 }" :ui="{ content: 'channel-menu' }">

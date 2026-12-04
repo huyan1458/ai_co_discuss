@@ -19,9 +19,24 @@
    - 若 `v2ex`、`hackernews`、`reddit` 已是 `ready`，且用户当前问题用这几个免登录站就能回答，直接开查即可。
    - 若连免登录海外站都不通，先按下方「本机配置与合规边界」引导用户在 `~/.forum-browsing/config.json` 配置 `proxy`，再重跑同一命令。
 2. **需要更多站点时，再按需补基础工具并分站检查**：
-   - 其余站点脚本通过 `uv` 自动拉取各自依赖，引导安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)；装好后对需要的免登录站点按站运行 `python scripts/check.py --site bilibili,youtube,linuxdo,douyin`（Linux.do、微信公众号搜索、知乎、抖音、即刻另需安装 Google Chrome）。
+   - 其余站点脚本通过 `uv` 自动拉取各自依赖。本机没有 `uv` 时，先问用户一句是否安装（装在当前账号下，不需要管理员），同意后由你直接运行官方安装命令，不要只报告缺失后停下：Windows `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`，macOS/Linux `curl -LsSf https://astral.sh/uv/install.sh | sh`（以 [uv 官方文档](https://docs.astral.sh/uv/getting-started/installation/) 为准）。装完新开的终端才能找到 `uv`，当前会话找不到时用安装输出里给出的完整路径。被沙箱或权限拦下时按本机方式申请放行，仍不行再请用户自己运行这条命令。装好后对需要的免登录站点按站运行 `python scripts/check.py --site bilibili,youtube,linuxdo,douyin`（Linux.do、微信公众号搜索、知乎、抖音、即刻另需安装 Google Chrome）。
 3. **只针对用户点名要用的站点逐个引导登录**：
    询问用户平时主要看哪几个需要登录的站点（如 Linux.do 站内搜索、知乎、X、小红书、B 站字幕、即刻、抖音搜索），**只给出他选中的那几个站点的 `login` 命令**；用户每完成一个，就运行 `python scripts/check.py --site <站点>` 复检确认状态变为 `ready`，不催促配置暂时不用的站点。
+
+## 用到哪个站补哪个站
+
+用户这次要查的站不是 `ready` 时，只补这个站缺的东西，补完运行 `python scripts/check.py --site <站点>` 复检，然后接着完成原来的查询。一次只问一句“要不要现在装 X”，不要把整张表抛给用户；顺带想查、用户没点名的站不可用时直接跳过，在回答末尾说明即可。
+
+| 站点 | 缺什么时 | 你征得同意后代做 | 只能用户本人做 |
+|---|---|---|---|
+| V2EX、Hacker News、Reddit | Python 3.10+；网络不通时配代理 | 用户给出代理端口后写入 `config.json` | — |
+| B 站 | `uv`（首次运行自动装 yt-dlp） | 装 `uv`（第 2 步命令） | 要字幕和完整评论时扫码登录 |
+| YouTube | `uv`；能访问 YouTube 的代理 | 装 `uv`；写代理配置 | 被人机验证拦截时导出 Cookie |
+| X | `uv`（首次运行自动装 twscrape） | 装 `uv` | 在终端隐藏输入本人的 `auth_token`、`ct0` |
+| Linux.do、微信公众号搜索、知乎、抖音、即刻 | `uv`；Google Chrome | 装 `uv` | 安装 Chrome；需要登录的站在弹窗里登录 |
+| 小红书 | xiaohongshu-mcp 两个程序文件 | 下载程序（见下方“小红书”） | 扫码登录 |
+
+`uv` 装一次，所有需要它的站共用。各站的具体命令见下方“各站点前提条件与首次设置”。
 
 ## 环境检查
 
@@ -78,6 +93,7 @@ python scripts/check.py --site hackernews,v2ex --deep
      | macOS | `xiaohongshu-mcp-darwin-arm64`、`xiaohongshu-login-darwin-arm64` |
      | Linux | `xiaohongshu-mcp-linux-amd64`、`xiaohongshu-login-linux-amd64` |
 
+     - 用户要查小红书而服务还没装时，先问一句是否下载（两个文件约 28 MB，Apache-2.0 开源，装在当前账号下），同意后由你直接下载，不要只报告缺失后停下。固定地址是 `https://github.com/xpzouying/xiaohongshu-mcp/releases/latest/download/<文件名>`，例如 Windows 在 PowerShell 运行 `New-Item -ItemType Directory -Force ~/.xiaohongshu-mcp; foreach ($f in 'xiaohongshu-mcp-windows-amd64.exe','xiaohongshu-login-windows-amd64.exe') { Invoke-WebRequest "https://github.com/xpzouying/xiaohongshu-mcp/releases/latest/download/$f" -OutFile "$HOME/.xiaohongshu-mcp/$f" }`。下载不了时（网络不通先配代理），再请用户从发布页手动下载。
      - macOS 和 Linux 下载后要执行 `chmod +x`。
      - 不要用 v2.5.5 及更早的版本，它们搜索时会挂起直到超时。
   2. 由用户扫码登录：把环境变量 `COOKIES_PATH` 设为 `~/.xiaohongshu-mcp/cookies.json`，运行登录程序，再用手机小红书扫码。

@@ -468,5 +468,4 @@ async function refresh_after(invited_any) {
 /* Grows with the cards (no standing blank); the dialog is top-anchored in channel.css so adding a card never moves the pickers above. */
 .pb-invite-content { max-height: min(50dvh, 32rem); overflow: auto; scrollbar-gutter: stable; }
 .pb-invite-footer { display: flex; justify-content: flex-end; gap: 8px; padding-top: 8px; }
-.pb-invite-footer:lang(en) { flex-wrap: wrap; }
 </style>

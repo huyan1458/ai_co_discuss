@@ -62,7 +62,6 @@ if (props.focus) focus_rule(props.focus);
 
 <template>
   <section class="experience-section">
-    <div class="experience-toolbar"><span class="experience-toolbar-note">{{ t("只在对应模型主持时生效") }}</span></div>
     <h2 class="experience-group-title">{{ t("主持规则") }}</h2>
     <ul class="experience-group">
       <li v-for="rule in rules" :id="'experience-builtin-' + rule.id" :key="rule.id" class="experience-row"

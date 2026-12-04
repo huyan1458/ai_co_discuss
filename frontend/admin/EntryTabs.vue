@@ -54,7 +54,5 @@ const tab = ref("admin");
 @media (max-width: 640px) {
   .entry-tabs { width: 100%; }
   .entry-tab { flex: 1; padding: 0 6px; }
-  .entry-tab:lang(en) { min-width: 0; height: 40px; line-height: 16px; text-align: center; white-space: normal; }
-  .entry-tab:lang(en) > [class*="icon"] { flex-shrink: 0; }
 }
 </style>

@@ -9127,6 +9127,20 @@ test('MOSS review window starts at the last successful report, with a seven-day 
   assert.deepEqual(review_records(rows, current), [rows[0]]);
 });
 
+test('MOSS display times follow the saved zone across daylight saving without changing evidence bounds', () => {
+  const clock = new Date('2026-03-08T10:30:00.000Z');
+  const reports = [{ source: { kind: 'moss', cited: 'scheduled' }, created_at: '2026-03-08T09:30:00.000Z' }];
+  const context = review_context({ schedule: { timezone: 'America/Los_Angeles' } }, reports, clock);
+  assert.deepEqual([context.from, context.to], [reports[0].created_at, clock.toISOString()]);
+  assert.deepEqual([context.display_from, context.display_to], ['2026-03-08 01:30', '2026-03-08 03:30']);
+  const trigger = data => ({ texts: { text: { params: { events: 'review\n\nreview_context: ' + JSON.stringify(data) } } } });
+  const frozen = read_review_context(trigger(context), 'Asia/Shanghai');
+  assert.equal(frozen.display_timezone, 'America/Los_Angeles');
+  assert.equal(frozen.display_to, context.display_to);
+  const legacy = read_review_context(trigger({ from: context.from, to: context.to }), 'Asia/Shanghai');
+  assert.deepEqual([legacy.display_from, legacy.display_to], ['2026-03-08 17:30', '2026-03-08 18:30']);
+});
+
 test('MOSS daily review freezes policy and time across retries of a single scheduled submission', async t => {
   const { duty, tick, sent } = daily_review_fixture(t);
   duty.text = 'Review';

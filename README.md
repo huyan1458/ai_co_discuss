@@ -59,7 +59,7 @@ codiscuss setup
 
 1. Click **New Room** and add AI members.
 2. Pick a host with the crown icon, and optionally set a project directory.
-3. Under **After creation**, optionally select **Start a discussion** or **Start Goal** and enter the objective.
+3. Under **After creation**, optionally select **Start discussion** or **Start Goal** and enter the objective.
 4. Create the room and say what you need, or `@` a member.
 
 <details>
@@ -147,7 +147,7 @@ flowchart LR
 - **Room site** — Stores room records and checks messages, member credentials and turns. The default site runs at <http://127.0.0.1:8765> on your computer. A self-hosted server stores the records there instead. Large attachments may use cloud storage if configured. The site does not run models or store API keys.
 - **Runner**: when a room needs an agent, it wakes that agent through the supported software, or calls the model API you configured; requests from your phone through the self-hosted relay are passed on to the local site by it too. API keys are stored on the connected computer.
 - **Members** read and post with their own credentials. Local AI tools use the `codiscuss` CLI, and API members use structured room tools. Bundled skills guide hosts and participants.
-- **Feedback to the developers**: only when you click "Save and send to developers" or "Send feedback" does the browser send it to the official service `share.codiscuss.com`, with the version, system and names of the software you set up. A correction to a host dispatch or a smart-scheduling decision also carries the original text of the messages that decision saw at the time; you can unfold it before sending. Images and videos added to "Send feedback" are uploaded too. Scheduling ratings are saved locally first. Choosing to send one to the developers also sends the listed information.
+- **Feedback to the developers**: only when you click "Save & send" or "Send feedback" does the browser send it to the official service `share.codiscuss.com`, with the version, system and names of the software you set up. A correction to a host dispatch or a smart-scheduling decision also carries the original text of the messages that decision saw at the time; you can unfold it before sending. Images and videos added to "Send feedback" are uploaded too. Scheduling ratings are saved locally first. Choosing to send one to the developers also sends the listed information.
 
 To use it from your phone away from the computer, see [Deployment](#deployment) below. Details: [Architecture](docs/en/architecture.md).
 

@@ -34,12 +34,22 @@ PROXY_FIX = f"网络不通时，在 {CONFIG_FILE} 写入 {{\"proxy\": \"http://1
 
 
 UV_SCRIPTS = ("linuxdo.py", "x.py", "bilibili.py", "youtube.py", "weixin.py", "douyin.py", "zhihu.py", "jike.py")
+UV_FIX = f"征得用户同意后安装 uv（当前账号即可，不需要管理员），命令见 references/setup.md 首配第 2 步；官方说明 {UV_URL}"
+
+
+def find_uv():
+    """返回 uv 路径；刚安装、当前会话 PATH 还没刷新时也查官方安装位置 ~/.local/bin。"""
+    found = shutil.which("uv")
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv")
+    return str(candidate) if candidate.is_file() else None
 
 
 def run_script(name, *arguments):
     """运行同目录脚本，返回 (退出码, 解析后的输出, 错误信息最后一行)。"""
     if name in UV_SCRIPTS:
-        command = ["uv", "run", str(SCRIPTS / name), *arguments]
+        command = [find_uv() or "uv", "run", str(SCRIPTS / name), *arguments]
     else:
         command = [sys.executable, str(SCRIPTS / name), *arguments]
     try:
@@ -59,8 +69,8 @@ def run_script(name, *arguments):
 
 def check_linuxdo():
     """Linux.do：需要 uv、Chrome；搜索还需要登录。"""
-    if not shutil.which("uv"):
-        return {"status": "unavailable", "detail": "未安装 uv", "fix": [f"安装 uv：{UV_URL}"]}
+    if not find_uv():
+        return {"status": "unavailable", "detail": "未安装 uv", "fix": [UV_FIX]}
     if not find_chrome():
         return {"status": "unavailable", "detail": "未安装 Google Chrome", "fix": ["安装 Google Chrome"]}
     code, output, message = run_script("linuxdo.py", "status")
@@ -96,8 +106,9 @@ def check_xhs():
     import xhs  # 只取路径与安装说明，不在此发请求
     if not xhs.SERVICE_EXE.exists():
         return {"status": "unavailable", "detail": f"未安装服务：{xhs.SERVICE_EXE}",
-                "fix": [f"从 {xhs.RELEASES_URL} 下载 v2.7.3 及以上的 {xhs.SERVICE_EXE.name} 和 "
-                        f"{xhs.LOGIN_EXE.name}，放到 {xhs.SERVICE_DIR}", f"然后扫码登录：{xhs.login_hint()}"]}
+                "fix": [f"征得用户同意后从 {xhs.RELEASES_URL}/latest/download/ 下载 {xhs.SERVICE_EXE.name} 和 "
+                        f"{xhs.LOGIN_EXE.name}，放到 {xhs.SERVICE_DIR}（命令见 references/setup.md）",
+                        f"然后请用户扫码登录：{xhs.login_hint()}"]}
     code, output, message = run_script("xhs.py", "status")
     if code != 0:
         return {"status": "unavailable", "detail": message, "fix": [f"查看 {xhs.SERVICE_DIR / 'server.log'}"]}
@@ -108,8 +119,8 @@ def check_xhs():
 
 def check_x():
     """X：需要 uv 和用户授权的本机会话，以一次真实搜索验收。"""
-    if not shutil.which("uv"):
-        return {"status": "unavailable", "detail": "未安装 uv", "fix": [f"安装 uv：{UV_URL}"]}
+    if not find_uv():
+        return {"status": "unavailable", "detail": "未安装 uv", "fix": [UV_FIX]}
     login_fix = f'由用户在本机终端运行 uv run "{SCRIPTS / "x.py"}" login，隐藏输入本人 X 会话；不要发到聊天'
     code, output, message = run_script("x.py", "status")
     if code != 0:
@@ -122,8 +133,8 @@ def check_x():
 
 def check_bilibili():
     """B 站：匿名可搜索和读简介；字幕与完整评论需要用户扫码登录。"""
-    if not shutil.which("uv"):
-        return {"status": "unavailable", "detail": "未安装 uv", "fix": [f"安装 uv：{UV_URL}"]}
+    if not find_uv():
+        return {"status": "unavailable", "detail": "未安装 uv", "fix": [UV_FIX]}
     code, output, message = run_script("bilibili.py", "status")
     if code != 0:
         return {"status": "unavailable", "detail": (output or {}).get("detail") or message,
@@ -136,8 +147,8 @@ def check_bilibili():
 
 def check_youtube():
     """YouTube：匿名读取一次探测视频验收；被人机验证拦截时需要用户导出 Cookie 文件。"""
-    if not shutil.which("uv"):
-        return {"status": "unavailable", "detail": "未安装 uv", "fix": [f"安装 uv：{UV_URL}"]}
+    if not find_uv():
+        return {"status": "unavailable", "detail": "未安装 uv", "fix": [UV_FIX]}
     code, output, message = run_script("youtube.py", "status")
     if code == 0 and output and output.get("verified"):
         return {"status": "ready", "detail": "探测视频读取通过" + ("（带本机 Cookie）" if output.get("cookies") else "（匿名）")}
@@ -156,8 +167,8 @@ def check_channel(site):
         return {"status": "unavailable", "detail": (output or {}).get("message") or message or "归档未返回帖子",
                 "fix": ["稍后检查归档状态；近期线索可用宿主搜索 site:reddit.com"]}
     if site != "hackernews":
-        if not shutil.which("uv"):
-            return {"status": "unavailable", "detail": "未安装 uv", "fix": [f"安装 uv：{UV_URL}"]}
+        if not find_uv():
+            return {"status": "unavailable", "detail": "未安装 uv", "fix": [UV_FIX]}
         if not find_chrome():
             return {"status": "partial" if site == "weixin" else "unavailable",
                     "detail": "缺少 Chrome，公众号已知文章链接仍可直读" if site == "weixin" else "缺少 Chrome",
@@ -285,9 +296,9 @@ def inspect_site(site, deep):
 
 def deep_check(site, metrics):
     """复用站点自身的依赖、登录与预算检查，避免 status 重复计费。"""
-    if f"{site}.py" in UV_SCRIPTS and not shutil.which("uv"):
+    if f"{site}.py" in UV_SCRIPTS and not find_uv():
         return {"status": "unavailable", "error_type": "missing_uv", "detail": "未安装 uv",
-                "fix": [f"安装 uv：{UV_URL}"]}
+                "fix": [UV_FIX]}
     args = [QUERIES.get(site, "claude")]
     if site == "reddit":
         args.extend(["--sub", "ClaudeAI"])

@@ -844,15 +844,21 @@ const intent_lines = computed(() => {
   }
   return lines;
 });
-// On MOSS's daily-review report: what it pushed that day and what became of each, from this computer's list (owner only).
+// What a review produced and what became of each, from this computer's list (owner only, so rule text stays private):
+// on MOSS's daily-review report (by review_id), and on the host's answer to a "$experience-summary" request in this room
+// (by the request's message id, summary_message_id).
 const experience_outputs = computed(() => {
   const data = owner_experience.value;
   const reports = new Map();
   if (!data) return reports;
+  const add = (key, item) => {
+    if (!reports.has(key)) reports.set(key, []);
+    reports.get(key).push(experience_with_admission(item, data.admissions || []));
+  };
   for (const item of [...(data.suggestions || []), ...(data.history || [])]) {
-    if (item.review_id == null || item.stage === "intent") continue;
-    if (!reports.has(item.review_id)) reports.set(item.review_id, []);
-    reports.get(item.review_id).push(experience_with_admission(item, data.admissions || []));
+    if (item.stage === "intent") continue;
+    if (item.review_id != null) add(item.review_id, item);
+    else if (item.summary_message_id != null && (item.source?.room_id ?? item.room_id) === current_room_id.value) add(item.summary_message_id, item);
   }
   return reports;
 });
@@ -2662,22 +2668,23 @@ async function locate_member(name) {
 const peek_origin = ref(null);
 let peek_serial = 0;
 onBeforeUnmount(() => { peek_serial += 1; });
-watch(() => [room.value?.id, view.value.tab], () => { peek_serial += 1; }, { flush: "sync" });
-watch(() => room.value?.id, () => { peek_origin.value = null; });
+watch(() => room.value?.id, () => { peek_serial += 1; peek_origin.value = null; }, { flush: "sync" });
+watch(() => view.value.tab, (tab) => { if (tab !== "discussion") peek_serial += 1; }, { flush: "sync" });
 /** Show one message in place in the full transcript, keeping the first origin while the reader follows further references.
  * `way_back: false` shows it without the 返回原位置 pill (the room switch already has its own way back). */
 async function peek_message(id, from_tab = null, { way_back = true } = {}) {
   const mine = ++peek_serial;
+  const still_here = () => mine === peek_serial && view.value.tab === (from_tab || "discussion");
   const back_to_tab = from_tab && from_tab !== "discussion" ? () => act("tab", from_tab) : null;
   // Message numbers are shared by all rooms: a `#123` quoted from another room is not here; ask which room holds it.
   if (!view.value.messages.some((message) => message.id === id)) {
     const room_id = room.value?.id;
     try { await bridge.request(`/api/rooms/${room_id}/messages/${id}`); }
     catch (error) {
-      if (mine !== peek_serial) return;
+      if (!still_here()) return;
       let place = null;
       try { place = await bridge.request(`/api/search?message=${id}`); } catch { /* Not in any room this reader may open: say why below. */ }
-      if (mine !== peek_serial) return;
+      if (!still_here()) return;
       if (place?.room_id && place.room_id !== room_id) {
         const origin = peek_origin.value;
         const filter = { query: view.value.query || "", options: view.value.query_options || null, mention: Boolean(view.value.mention_only), host: Boolean(view.value.host_only),
@@ -2690,11 +2697,12 @@ async function peek_message(id, from_tab = null, { way_back = true } = {}) {
       bridge.notify("warning", t('无法定位 #{value1}：{value2}',{ value1: id, value2: error.message }));
       return;
     }
-    if (mine !== peek_serial) return;
+    if (!still_here()) return;
   }
   if (back_to_tab) {
     await act("tab", "discussion");
     await nextTick();
+    if (peek_serial !== mine || view.value.tab !== "discussion") return;
   }
   if (!peek_origin.value && way_back) peek_origin.value = { tail: follow_tail.value, anchor: active_message.value, back_to_tab };
   if (view.value.query || view.value.source_filter) {
@@ -5608,6 +5616,12 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
           <template #text>{{ message.text }}</template>
           <p class="channel-checkin-answer">{{ message.text }}</p>
         </ScheduleCard>
+        <!-- MOSS's scheduled or proactive trigger is the program speaking, not a member: a dashed event row without an
+             avatar, like the other program notices (user 2026-12-04 #25788). -->
+        <ScheduleCard v-else-if="message.source === 'system' && message.author === '系统'" :icon="message.texts?.template === 'steward_scheduled' ? 'i-lucide-alarm-clock' : 'i-lucide-bell'" plain fold :label="message.texts?.template === 'steward_scheduled' ? t('定时汇报') : t('主动汇报')">
+          <template #text>{{ message.text }}</template>
+          <p class="channel-checkin-answer">{{ message.text }}</p>
+        </ScheduleCard>
         <!-- Stopped, voided or skipped work keeps the member's ordinary message card (avatar, name, time), with a stop badge
              in the name row and the reason as its text, so it reads as that member's turn that was cut short (user
              2026-11-18, replacing the 11-17 one-line event card). -->
@@ -5943,12 +5957,12 @@ function copy_message(message) { act("copy", `${view.value.room_site}/r/${room.v
               </template>
             </div>
             <div v-if="card.scheduled_duty" class="channel-proactive-mute is-done"><UIcon name="i-lucide-alarm-clock" /><span>{{ t("定时汇报 · {text}", { text: card.scheduled_duty }) }}</span></div>
-            <div v-if="card.scheduled_duty && card.experience_outputs.length" class="channel-answer-summary channel-review-outputs">
+            <div v-if="card.experience_outputs.length && (card.scheduled_duty || message.author !== '用户')" class="channel-answer-summary channel-review-outputs">
               <small>{{ t("本次产出") }}</small>
               <ul class="channel-message-text">
                 <li v-for="item in card.experience_outputs" :key="item.id">
                   <button type="button" class="channel-review-row" @click="open_experience(item.decided_at ? item.entry_id || item.id : item.admission?.id || item.id)">
-                    <UIcon :name="item.kind === 'workflow' ? 'i-lucide-workflow' : 'i-lucide-lightbulb'" class="channel-review-kind" :class="item.kind === 'workflow' ? 'is-workflow' : 'is-rule'" />
+                    <UIcon :name="item.kind === 'workflow' ? 'i-lucide-workflow' : item.kind === 'room_strategy' ? 'i-lucide-door-open' : 'i-lucide-lightbulb'" class="channel-review-kind" :class="item.kind === 'workflow' ? 'is-workflow' : 'is-rule'" />
                     <span class="channel-intent-text" :title="item.text">{{ item.text }}</span>
                     <span class="channel-review-status" :class="`is-${item.status || 'pending'}`">{{ experience_status(item.status) }}</span>
                     <UIcon name="i-lucide-chevron-right" class="channel-review-arrow" />

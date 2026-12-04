@@ -42,7 +42,7 @@ import { stt_part } from './stt.mjs';
 import { image_check, image_settings, MODEL_ID, native_image_platforms, room_image, save_image_settings, validate_image_limits } from './image_service.mjs';
 import { open_project } from './adapters/api_files.mjs';
 import { redact_media_text, run_image_tool } from './adapters/api_images.mjs';
-import { active_suggestions, admission_view, change_managed_experience, experiences, has_expired_entries, legacy_text, queue_legacy_experience } from './host_experience.mjs';
+import { active_suggestions, admission_view, change_managed_experience, experiences, has_expired_entries, legacy_text, normalize_experience_expiry, queue_legacy_experience } from './host_experience.mjs';
 import { access_levels, BUILTIN_EXPERT_PRESETS, BUILTIN_HOST_STRATEGIES, CODEX_IMAGE_PRESET, MAX_EXPERT_PROMPT, PROJECT_ACCESS } from './expert_prompts.mjs';
 import { acquire_lock, api, check_extra_directories, DiscussionStore, overlapping_directories, room_media_fields, service_drafts, validate_config } from './discussion_runner.mjs';
 import { room_video, save_video_settings, validate_video_limits, video_check, video_settings } from './video_service.mjs';
@@ -229,6 +229,8 @@ const help_text = () => `用法：codiscuss launch settings [--file FILE]
         [--at HH:MM] [--timezone IANA] [--rule on|off] [--workflow on|off]
         [--lenses friction,smooth,costly,used_rules] [--exclude-rooms ROOM1,ROOM2] [--pin-rooms ROOM1,ROOM2]
         ${t('所有经验均为全局。添加或编辑时，JSON 文件填 text。')}
+      codiscuss launch experience expiry --id ID (--at ISO | --clear)
+        ${t('只修改期限，不重新启用已停用的经验。')}
       codiscuss launch experience confirm|resolve|direct-enable|retry|revoke-source|distill --id ID [--file JSON]
       codiscuss launch experience-moss --file JSON
       codiscuss launch prompts [list [--builtin] | get program|host|平台 | set program|host|平台 --file FILE]
@@ -1871,7 +1873,7 @@ export async function moss_experience(home, access_file, input) {
   const report_id = input.action === 'record' && input.room_id === current.config.room ? input.message_id : input.review_id;
   const review = await current_review(current.config, access, report_id == null ? null : Number(report_id));
   if (input.review_id != null && !review) throw new Error(t('请提供真实来源编号，摘录由程序读取。'));
-  const snapshot = read_review_context(review);
+  const snapshot = read_review_context(review, experience_duty(settings)?.schedule?.timezone);
   if (input.action === 'data') {
     const data = account_experiences(home, { action: 'list' });
     const duty = experience_duty(settings);
@@ -2002,11 +2004,7 @@ async function room_summary_draft(config, token, draft, context) {
         !['add', 'edit', 'remove'].includes(draft.workflow_action))) ||
       (kind !== 'rule' && (draft.id || draft.remove || Object.hasOwn(draft, 'expires_at'))))
     throw new Error(t('房间总结的建议类型或目标无效。'));
-  const expires = draft.expires_at;
-  if (expires != null && (typeof expires !== 'string' ||
-      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(expires) ||
-      !(Date.parse(expires) > Date.now())))
-    throw new Error(t('到期时间须使用将来含时区的 ISO 8601 时间。'));
+  const expiry = Object.hasOwn(draft, 'expires_at') ? { expires_at: normalize_experience_expiry(draft.expires_at) } : {};
   const ids = [...new Set([draft.message_id, ...(draft.extra_sources || []).map(row => {
     if (row?.room_id != null && row.room_id !== config.room) throw new Error(t('建议须引用本房间的用户消息或派活记录。'));
     return row?.message_id;
@@ -2021,7 +2019,7 @@ async function room_summary_draft(config, token, draft, context) {
     input: { kind, text: draft.text, extra_sources,
       ...(kind === 'rule' ? { id: draft.id, remove: draft.remove === true } : {}),
       ...(kind === 'workflow' ? { workflow: draft.workflow, workflow_action: draft.workflow_action } : {}),
-      ...(Object.hasOwn(draft, 'expires_at') ? { expires_at: expires === null ? null : new Date(expires).toISOString() } : {}) } };
+      ...expiry } };
 }
 
 /** Verify the triggering owner message and complete the batch in one settings write. */
@@ -7058,7 +7056,7 @@ function host_rule_command(op, id, values) {
 export async function launch_main(args = process.argv.slice(2), input_text) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     file: { type: 'string' }, 'dry-run': { type: 'boolean' }, browser: { type: 'boolean' }, remote: { type: 'boolean' }, device: { type: 'string' },
-    'configuration-locked': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, overwrite: { type: 'boolean' }, at: { type: 'string' }, timezone: { type: 'string' }, rule: { type: 'string' }, lenses: { type: 'string' }, 'exclude-rooms': { type: 'string' }, 'pin-rooms': { type: 'string' }, weekdays: { type: 'string' }, deliver: { type: 'string' }, preset: { type: 'string' }, workflow: { type: 'string' }, from: { type: 'string' },
+    'configuration-locked': { type: 'boolean' }, help: { type: 'boolean', short: 'h' }, overwrite: { type: 'boolean' }, clear: { type: 'boolean' }, at: { type: 'string' }, timezone: { type: 'string' }, rule: { type: 'string' }, lenses: { type: 'string' }, 'exclude-rooms': { type: 'string' }, 'pin-rooms': { type: 'string' }, weekdays: { type: 'string' }, deliver: { type: 'string' }, preset: { type: 'string' }, workflow: { type: 'string' }, from: { type: 'string' },
     'overwrite-preset': { type: 'boolean' }, 'replace-knowledge': { type: 'boolean' },
     'project-id': { type: 'string' }, 'project-access': { type: 'string' }, scope: { type: 'string' }, project: { type: 'string' }, draft: { type: 'string' }, 'access-file': { type: 'string' }, dir: { type: 'string' }, card: { type: 'string' }, sub: { type: 'string' }, id: { type: 'string' },
     member: { type: 'string' }, order: { type: 'string' }, revision: { type: 'string' }, name: { type: 'string' }, access: { type: 'string' },
@@ -7136,6 +7134,11 @@ export async function launch_main(args = process.argv.slice(2), input_text) {
       { id: values.id ?? input.id, limit: values.limit === undefined ? input.limit : Number(values.limit) })) + '\n');
     input.action = positionals[1] || 'list';
     if (values.id) input.id = values.id;
+    if (input.action === 'expiry') {
+      if (!values.id || (values.at !== undefined) === Boolean(values.clear))
+        throw new Error(t('请指定 --id，并在 --at ISO 与 --clear 中二选一。'));
+      input.expires_at = values.clear ? null : values.at;
+    }
     if (input.action === 'go') return process.stdout.write(JSON.stringify(await start_intent(home, input.id)) + '\n');
     return process.stdout.write(JSON.stringify(await owner_experience(home, input)) + '\n');
   }

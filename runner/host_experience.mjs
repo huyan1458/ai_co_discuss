@@ -209,6 +209,35 @@ function propose(state, input, source, current) {
   else state.suggestions.push(suggestion);
 }
 
+/** Normalize an explicit future deadline, or clear it with null. */
+export function normalize_experience_expiry(value) {
+  if (value === null) return null;
+  const instant = typeof value === 'string' ? Date.parse(value) : NaN;
+  if (!(instant > Date.now()) ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ||
+      new Date(value.slice(0, 10)).toISOString().slice(0, 10) !== value.slice(0, 10))
+    throw new Error(t('到期时间须使用将来含时区的 ISO 8601 时间。'));
+  return new Date(instant).toISOString();
+}
+
+function update_entry_expiry(state, id, value) {
+  const item = state.entries.find(row => row.id === id);
+  if (!item) throw new Error(t('经验编号不存在。'));
+  const expires_at = normalize_experience_expiry(value);
+  const previous_expires_at = item.expires_at ?? null;
+  if (expires_at === previous_expires_at) return item;
+  const decided_at = now();
+  Object.assign(item, { expires_at, updated_at: decided_at });
+  state.history = [...(state.history || []), {
+    id: randomUUID(), kind: 'rule', status: 'expiry_changed', actor: 'owner', entry_id: item.id,
+    previous_expires_at, expires_at, decided_at,
+    text: t('房主将经验期限从 {before} 改为 {after}。', {
+      before: previous_expires_at ?? t('长期'), after: expires_at ?? t('长期'),
+    }),
+  }].slice(-HISTORY);
+  return item;
+}
+
 /** Apply one owner operation, or a proposal whose source has already been verified by the runner. */
 export function change_experience(state, input, source = null) {
   const { action, id } = input;
@@ -471,6 +500,7 @@ export function change_managed_experience(state, input, source, internal = false
   prune(state);
   if (state.admissions) state.admissions = state.admissions.filter(row => CLOSED.has(row.status) ||
     !row.suggestion_id || state.suggestions.some(item => item.id === row.suggestion_id));
+  if (action === 'expiry' && !source) return update_entry_expiry(state, id, input.expires_at);
   if (action === 'room-summary' && source?.kind === 'host' && source.summary_message_id) {
     const previous = (state.reviews || []).find(row => row.source.room_id === source.room_id &&
       row.source.summary_message_id === source.summary_message_id);

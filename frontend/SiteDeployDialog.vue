@@ -115,8 +115,6 @@ async function copy_new() {
 .site-dialog-warn ul, .site-dialog-files { margin: 6px 0; padding-left: 18px; max-height: 30vh; overflow-y: auto; font-size: 12px; }
 .site-dialog-warn p { margin: 0; color: var(--ui-text-muted); }
 .site-dialog-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-.site-dialog-foot:lang(en) { flex-wrap: wrap; }
-.site-dialog-foot:lang(en) > * { white-space: nowrap; }
 .site-password-settings { display: grid; gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--ui-border); }
 .site-password-settings p, .site-password-result { margin: 0; font-size: 12px; color: var(--ui-text-muted); }
 .site-password-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -126,6 +124,7 @@ async function copy_new() {
 .site-dialog-error { margin: 0 0 8px; color: var(--ui-error); font-size: 13px; }
 .share-done-link { display: flex; align-items: center; gap: 4px; padding: 5px 5px 5px 12px; border: 1px solid var(--ui-border-accented); border-radius: 11px; background: var(--ui-bg); }
 .share-done-link-icon { flex-shrink: 0; color: var(--ui-text-muted); }
+.share-done-link.is-protected:lang(en) .site-copy-link { min-inline-size: 11rem; justify-content: center; }
 .share-done-url { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--ui-text-highlighted); font-size: 13px; }
 @media (max-width: 480px) {
   .share-done-link.is-protected { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; row-gap: 6px; }

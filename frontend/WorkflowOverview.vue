@@ -5,7 +5,7 @@
  * name, description, line-up and state. A card opens its canvas; its own menu renames, stops, deletes, exports, moves or
  * copies it (`workflow-library.js`), not a second copy of those actions.
  */
-import { computed, inject, ref, watch } from "vue";
+import { computed, inject, nextTick, ref, watch } from "vue";
 import { use_workflow_library, workflow_key, workflow_problem } from "./workflow-library.js";
 import { category_of, workflow_categories } from "./workflow-categories.js";
 import HelpTip from "./HelpTip.vue";
@@ -54,11 +54,54 @@ const cards = computed(() => groups.value.filter((group) => filter.value === "al
   .flatMap((group) => group.items.map((item) => ({ item, home: filter.value === "all" ? group.label : "" }))));
 // The categories in the order saved with 分组顺序 (#25158); it applies to every workflow picker, on every device.
 const category_order = computed(() => workflow_categories(view.value.launch?.create_preferences?.workflow_category_order));
-/** Move one category up (-1) or down (+1) and save the whole order to this computer. */
-function move_category(index, step) {
+/** Move one category from one place to another and save the whole order to this computer. */
+function move_category(from, to) {
+  if (from === to || to < 0 || to >= category_order.value.length) return;
   const ids = category_order.value.map((category) => category.id);
-  [ids[index], ids[index + step]] = [ids[index + step], ids[index]];
+  ids.splice(to, 0, ...ids.splice(from, 1));
   bridge.write_create_preferences({ workflow_category_order: ids });
+}
+// Dragging a row (#25821), as the speaking order does: rows stay put and a line marks where it will land; Escape cancels.
+const order_list = ref(null), order_drag = ref(null);
+function start_order_drag(event, index) {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  event.currentTarget.setPointerCapture(event.pointerId);
+  order_drag.value = { pointer: event.pointerId, from: index, gap: index };
+}
+/** The drop gap is before the first row whose middle lies below the pointer (after the last one if none). */
+function move_order_drag(event) {
+  if (order_drag.value?.pointer !== event.pointerId) return;
+  const rows = [...order_list.value.children];
+  const below = rows.findIndex((row) => { const box = row.getBoundingClientRect(); return event.clientY < box.top + box.height / 2; });
+  order_drag.value = { ...order_drag.value, gap: below < 0 ? rows.length : below };
+}
+function finish_order_drag(event, cancelled = false) {
+  if (order_drag.value?.pointer !== event.pointerId) return;
+  const { from, gap } = order_drag.value;
+  order_drag.value = null;
+  if (!cancelled) move_category(from, gap > from ? gap - 1 : gap);
+}
+function cancel_order_drag(event) {
+  if (!order_drag.value || event.key !== "Escape") return;
+  event.preventDefault();
+  order_drag.value = null;
+}
+/** The line showing where the dragged row lands: before a row, or after the last one. */
+function order_drop_class(index) {
+  const drag = order_drag.value;
+  if (!drag) return "";
+  const source = index === drag.from ? "is-source" : "";
+  if (drag.gap === drag.from || drag.gap === drag.from + 1) return source;
+  return [source, index === drag.gap ? "drop-before" : "", drag.gap === category_order.value.length && index === drag.gap - 1 ? "drop-after" : ""].join(" ");
+}
+/** Arrow keys move the focused category one place, keeping focus on it. */
+async function step_category(event, index, step) {
+  event.preventDefault();
+  const id = category_order.value[index]?.id;
+  move_category(index, index + step);
+  await nextTick();
+  order_list.value?.querySelector(`[data-category="${id}"]`)?.focus();
 }
 // The shown cards by category (#24780), in the saved order; a category with nothing shown is left out.
 const sections = computed(() => category_order.value.map((category) => ({ ...category, cards: cards.value.filter(({ item }) => category_of(item) === category.id) }))
@@ -116,11 +159,13 @@ function lineup(item) {
           <template #content>
             <div class="workflow-category-order">
               <p>{{ t("分组顺序") }}</p>
-              <ol>
-                <li v-for="(category, index) in category_order" :key="category.id">
-                  <span>{{ category.label }}</span>
-                  <UButton icon="i-lucide-chevron-up" size="xs" color="neutral" variant="ghost" :disabled="index === 0" :aria-label="t('「{name}」上移', { name: category.label })" @click="move_category(index, -1)" />
-                  <UButton icon="i-lucide-chevron-down" size="xs" color="neutral" variant="ghost" :disabled="index === category_order.length - 1" :aria-label="t('「{name}」下移', { name: category.label })" @click="move_category(index, 1)" />
+              <ol ref="order_list" :class="{ 'is-dragging': order_drag }" @keydown.capture="cancel_order_drag">
+                <li v-for="(category, index) in category_order" :key="category.id" :class="order_drop_class(index)">
+                  <button type="button" :data-category="category.id" :aria-label="t('{value1}，第 {value2} 位；拖动或用上下方向键调整顺序', { value1: category.label, value2: index + 1 })"
+                    @pointerdown="start_order_drag($event, index)" @pointermove="move_order_drag" @pointerup="finish_order_drag" @pointercancel="finish_order_drag($event, true)"
+                    @keydown.up="step_category($event, index, -1)" @keydown.down="step_category($event, index, 1)">
+                    <UIcon name="i-lucide-grip-vertical" /><span>{{ category.label }}</span>
+                  </button>
                 </li>
               </ol>
             </div>
@@ -188,8 +233,16 @@ function lineup(item) {
 .workflow-category-order { display: grid; gap: 6px; min-width: 180px; padding: 10px; }
 .workflow-category-order > p { margin: 0 4px; color: var(--ui-text-muted); font-size: 12px; }
 .workflow-category-order > ol { display: grid; margin: 0; padding: 0; list-style: none; }
-.workflow-category-order li { display: flex; align-items: center; gap: 2px; padding: 0 0 0 4px; font-size: 13px; }
-.workflow-category-order li > span { flex: 1; min-width: 0; }
+.workflow-category-order li { position: relative; }
+.workflow-category-order li > button { display: flex; align-items: center; gap: 6px; width: 100%; height: 28px; padding: 0 6px; border-radius: 6px; color: var(--ui-text-toned); font-size: 13px; text-align: left; cursor: grab; touch-action: none; user-select: none; }
+.workflow-category-order li > button > :first-child { flex-shrink: 0; width: 14px; height: 14px; color: var(--ui-text-dimmed); }
+@media (hover: hover) { .workflow-category-order ol:not(.is-dragging) li > button:hover { background: color-mix(in srgb, var(--ui-text) 7%, transparent); color: var(--ui-text-highlighted); } }
+.workflow-category-order li > button:focus-visible { outline: 2px solid var(--channel-accent, var(--ui-primary)); outline-offset: -2px; }
+.workflow-category-order ol.is-dragging, .workflow-category-order ol.is-dragging button { cursor: grabbing; }
+.workflow-category-order li.is-source > button { opacity: .5; }
+.workflow-category-order li.drop-before::before, .workflow-category-order li.drop-after::after { content: ""; position: absolute; left: 4px; right: 4px; height: 2px; border-radius: 1px; background: var(--channel-accent, var(--ui-primary)); pointer-events: none; }
+.workflow-category-order li.drop-before::before { top: -1px; }
+.workflow-category-order li.drop-after::after { bottom: -1px; }
 .workflow-overview-section { display: grid; gap: 10px; min-width: 0; }
 .workflow-overview-category { display: flex; align-items: baseline; gap: 6px; margin: 0; color: var(--ui-text-highlighted); font-size: 14px; font-weight: 600; }
 .workflow-overview-category > small { color: var(--ui-text-dimmed); font-size: 12px; font-weight: 400; }

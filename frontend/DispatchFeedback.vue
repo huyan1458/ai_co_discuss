@@ -116,19 +116,10 @@ async function save_and_send() {
       <UInput v-model="correcting.note" maxlength="200" :placeholder="t('为什么（可选）')" :aria-label="t('这次派活为什么不好')" size="xs" class="channel-schedule-correction-note" />
       <span class="channel-schedule-correction-actions">
         <UButton type="submit" :label="t('保存')" size="xs" variant="soft" color="primary" />
-        <UButton :label="t('保存并发给开发者')" :loading="reporting" size="xs" variant="soft" color="neutral" @click="save_and_send" />
+        <UButton :label="t('保存并发给开发者')" :title="t('“发给开发者”会发送这次决策当时看到的消息内容')" :loading="reporting" size="xs" variant="soft" color="neutral" @click="save_and_send" />
         <UButton :label="t('关闭')" size="xs" variant="ghost" color="neutral" @click="correcting = null" />
       </span>
       <FeedbackPreview :load="() => bridge.load_dispatch_case(message.id)" :report="(base) => dispatch_report(base, correcting)" />
     </form>
   </div>
 </template>
-
-<style scoped>
-.channel-schedule-correction-actions:lang(en) {
-  max-width: 100%;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-}
-.channel-schedule-correction-actions:lang(en) > :deep(button) { white-space: nowrap; }
-</style>

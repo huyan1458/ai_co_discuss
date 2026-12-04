@@ -42,7 +42,5 @@ watch(() => props.modelValue, (value) => { if (value !== UNLIMITED) finite.value
 .limit-field-title { color: var(--ui-text); font-size: 13px; }
 .limit-field-controls { display: inline-flex; align-items: center; gap: 8px; color: var(--ui-text); font-size: 13px; white-space: nowrap; }
 .limit-field-count { display: contents; }
-.limit-field-controls:lang(en) { max-width: 100%; flex-wrap: wrap; }
-.limit-field-count:lang(en) { display: inline-flex; align-items: center; gap: 8px; }
 .limit-field-help { color: var(--ui-text-muted); font-size: 12px; line-height: 1.6; }
 </style>

@@ -16,7 +16,7 @@ import { custom_host_rule_model } from "../runner/adapters/profiles.mjs";
 import { t } from "./i18n.js";
 import { prompts } from "./system-prompts-store.js";
 
-const props = defineProps({ entries: { type: Array, default: () => [] }, revision: { type: String, default: "" }, renderStrategy: Function });
+const props = defineProps({ entries: { type: Array, default: () => [] }, revision: { type: String, default: "" }, renderStrategy: Function, headTarget: String });
 const emit = defineEmits(["go", "entry", "options"]);
 const { bridge } = inject("discussion");
 const FOLDED_LINES = 6;
@@ -79,10 +79,10 @@ function strategy_click(event) {
 
 <template>
   <section class="experience-section">
-    <div class="experience-toolbar">
-      <USelect v-model="target_key" :items="select_items" size="sm" class="experience-preview-target" :aria-label="t('预览对象')" />
-      <span class="experience-toolbar-note">{{ t("当前配置") }}</span>
-    </div>
+    <Teleport defer :to="headTarget || 'body'" :disabled="!headTarget">
+      <USelect v-model="target_key" :items="select_items" size="sm" class="experience-preview-target" :aria-label="t('预览对象')"
+        :content="{ align: 'end', sideOffset: 4, collisionPadding: 16 }" :ui="{ content: 'experience-select-menu', itemLabel: 'experience-select-label' }" />
+    </Teleport>
     <div v-if="preview && !segments.length" class="experience-group experience-empty-card is-first">
       <p>{{ t("还没有给{target}写过提示。", { target: target ? option_label(target) : "" }) }}</p>
       <UButton icon="i-lucide-plus" size="sm" variant="soft" :label="t('写一条')" @click="write_one" />
