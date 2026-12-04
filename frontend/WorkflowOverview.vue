@@ -13,7 +13,7 @@ import WorkflowThumb from "./WorkflowThumb.vue";
 import { t } from "./i18n.js";
 
 const library = use_workflow_library();
-const { bridge } = inject("discussion");
+const { view, bridge } = inject("discussion");
 // 卡片 (the canvas as a thumbnail) or 列表 (one row per workflow), remembered in this browser.
 const LAYOUT_KEY = "codiscuss.workflow_overview_layout";
 const layout = ref(remembered_layout());
@@ -52,8 +52,16 @@ const filter = computed(() => filters.value.some((item) => item.key === overview
 // Under 全部 a card says where it lives (全局 or its project); under one filter that is already known.
 const cards = computed(() => groups.value.filter((group) => filter.value === "all" || group.key === filter.value)
   .flatMap((group) => group.items.map((item) => ({ item, home: filter.value === "all" ? group.label : "" }))));
-// The shown cards by category (#24780), in the categories' fixed order; a category with nothing shown is left out.
-const sections = computed(() => workflow_categories().map((category) => ({ ...category, cards: cards.value.filter(({ item }) => category_of(item) === category.id) }))
+// The categories in the order saved with 分组顺序 (#25158); it applies to every workflow picker, on every device.
+const category_order = computed(() => workflow_categories(view.value.launch?.create_preferences?.workflow_category_order));
+/** Move one category up (-1) or down (+1) and save the whole order to this computer. */
+function move_category(index, step) {
+  const ids = category_order.value.map((category) => category.id);
+  [ids[index], ids[index + step]] = [ids[index + step], ids[index]];
+  bridge.write_create_preferences({ workflow_category_order: ids });
+}
+// The shown cards by category (#24780), in the saved order; a category with nothing shown is left out.
+const sections = computed(() => category_order.value.map((category) => ({ ...category, cards: cards.value.filter(({ item }) => category_of(item) === category.id) }))
   .filter((section) => section.cards.length));
 // With one place chosen, 新建 creates there at once; a read-only project, or 全部, keeps the menu of places.
 const create_target = computed(() => {
@@ -103,6 +111,21 @@ function lineup(item) {
         <HelpTip :text="t('在房间里用输入框的“/”或右栏启用；卡片菜单里的“新建房间并启用”直接用它建房。')" />
       </div>
       <div v-if="available" class="workflow-overview-actions">
+        <UPopover :content="{ align: 'end', sideOffset: 4 }">
+          <UButton icon="i-lucide-arrow-up-down" size="sm" color="neutral" variant="ghost" :aria-label="t('分组顺序')" :title="t('分组顺序')" />
+          <template #content>
+            <div class="workflow-category-order">
+              <p>{{ t("分组顺序") }}</p>
+              <ol>
+                <li v-for="(category, index) in category_order" :key="category.id">
+                  <span>{{ category.label }}</span>
+                  <UButton icon="i-lucide-chevron-up" size="xs" color="neutral" variant="ghost" :disabled="index === 0" :aria-label="t('「{name}」上移', { name: category.label })" @click="move_category(index, -1)" />
+                  <UButton icon="i-lucide-chevron-down" size="xs" color="neutral" variant="ghost" :disabled="index === category_order.length - 1" :aria-label="t('「{name}」下移', { name: category.label })" @click="move_category(index, 1)" />
+                </li>
+              </ol>
+            </div>
+          </template>
+        </UPopover>
         <UButton :icon="layout === 'grid' ? 'i-lucide-list' : 'i-lucide-layout-grid'" size="sm" color="neutral" variant="ghost"
           :aria-label="layout === 'grid' ? t('列表视图') : t('卡片视图')" :title="layout === 'grid' ? t('列表视图') : t('卡片视图')" @click="layout = layout === 'grid' ? 'list' : 'grid'" />
         <UButton v-if="create_target || single_create" icon="i-lucide-plus" :label="t('新建')" size="sm" class="channel-primary-button" @click="create_target ? library.create_blank(create_target) : single_create.onSelect()" />
@@ -162,6 +185,11 @@ function lineup(item) {
 @media (hover: hover) { .workflow-overview-filter:hover { border-color: var(--ui-border-accented); color: var(--ui-text-highlighted); } }
 .workflow-overview-filter[aria-pressed="true"] { border-color: transparent; background: var(--channel-ghost-active, color-mix(in srgb, var(--ui-text) 12%, transparent)); color: var(--ui-text-highlighted); font-weight: 600; }
 .workflow-overview-actions { display: flex; gap: 8px; }
+.workflow-category-order { display: grid; gap: 6px; min-width: 180px; padding: 10px; }
+.workflow-category-order > p { margin: 0 4px; color: var(--ui-text-muted); font-size: 12px; }
+.workflow-category-order > ol { display: grid; margin: 0; padding: 0; list-style: none; }
+.workflow-category-order li { display: flex; align-items: center; gap: 2px; padding: 0 0 0 4px; font-size: 13px; }
+.workflow-category-order li > span { flex: 1; min-width: 0; }
 .workflow-overview-section { display: grid; gap: 10px; min-width: 0; }
 .workflow-overview-category { display: flex; align-items: baseline; gap: 6px; margin: 0; color: var(--ui-text-highlighted); font-size: 14px; font-weight: 600; }
 .workflow-overview-category > small { color: var(--ui-text-dimmed); font-size: 12px; font-weight: 400; }

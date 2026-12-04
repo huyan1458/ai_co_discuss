@@ -39,7 +39,7 @@ import { question_notice } from './question_weixin.mjs';
 import { guest_protection, guest_state_of, HOST_ACTION_ITEMS, host_allowed, host_permissions } from './host_permissions.mjs';
 import { EXPERIENCE_REVIEW_DUTY, steward_memory_path, steward_system_prompt, steward_task_catalog, steward_task_permissions, steward_task_proactive, steward_task_skills } from './steward.mjs';
 import { CHANNEL_FILE_MAX_BYTES, moss_private_channel_task, moss_request_source, refresh_moss_private_routes } from './channels.mjs';
-import { moss_authority_rules, moss_group_enabled, moss_task_settings, moss_window_habits, moss_window_key, moss_window_prompt, moss_windows } from './moss_windows.mjs';
+import { moss_authority_rules, moss_group_access, moss_group_enabled, moss_task_settings, moss_window_habits, moss_window_key, moss_window_prompt, moss_windows } from './moss_windows.mjs';
 const room_snapshot_epochs = new WeakMap();
 const api = (config, path, payload, ...options) => {
   const epoch = room_snapshot_epochs.get(config);
@@ -73,6 +73,7 @@ export const WAIT_NOTICE_MS = 10 * 60_000;
 export const WAIT_COOLDOWN_MS = 30 * 60_000;
 // A failed Weixin notice is tried again after this long instead of on every tick.
 const NOTICE_RETRY_MS = 60_000;
+const OBSERVER_ELIGIBILITY_RETRY_MS = 60_000;
 // Background reports one follow-up (续报) carries at most (MAX_FOLLOWUP_REPORTS in backend/free_room.py), and the report
 // states that bring no result of their own (FOLLOWUP_ENDED_ONLY there).
 const MAX_FOLLOWUP_REPORTS = 20;
@@ -498,15 +499,18 @@ export async function request_attachments(config, execution, member_directory = 
   const message_ids = [...new Set((execution.requests || []).map(item => item.message_id).filter(Number.isInteger))];
   const result = [];
   let group_files = 0;
+  const seen = new Set();
   for (const message_id of message_ids) {
     options.signal?.throwIfAborted();
-    let files = [];
-    try { files = (await api(config, `/attachments?message_id=${message_id}`)).attachments || []; }
+    let files;
+    try { files = await task_message_attachments(config, message_id); }
     catch { continue; }
     for (const [index, file] of files.slice(0, MAX_MESSAGE_FILES).entries()) {
+      if (seen.has(file.id)) continue;
+      seen.add(file.id);
       options.signal?.throwIfAborted();
       const number = Number.isInteger(file.number) ? file.number : index + 1;
-      const entry = { message_id, number, placeholder: attachment_placeholder(file, number), file_name: file.file_name,
+      const entry = { message_id: file.message_id ?? message_id, number, placeholder: attachment_placeholder(file, number), file_name: file.file_name,
         content_type: file.content_type, size: file.size, id: file.id, actor: file.actor, path: '',
         ...(file.external_role ? { external_role: file.external_role } : {}) };
       // The owner freed this file's bytes; say so instead of failing a download.
@@ -543,6 +547,20 @@ export async function request_attachments(config, execution, member_directory = 
     }
   }
   return result;
+}
+
+async function task_message_attachments(config, message_id) {
+  const list = async id => (await api(config, `/attachments?message_id=${id}`)).attachments || [];
+  const attached = await list(message_id);
+  if (attached.length || !config.moss_window) return attached;
+  // OneBot can deliver the upload separately from the sender's next message.
+  const request = await api(config, `/messages/${message_id}`);
+  if (!request.external) return attached;
+  const { messages = [] } = await api(config, `/messages?before=${message_id}&limit=1`);
+  const previous = messages[0];
+  if (previous?.external?.sender_id !== request.external.sender_id ||
+      previous.external.owner !== request.external.owner) return attached;
+  return list(previous.id);
 }
 
 function attachment_on_loopback(url) {
@@ -709,6 +727,19 @@ function task_image(config, member, room_members, protection, cli) {
   return { mode, ...(api ? { model: api.model, command: api.command, api } : {}), ...(subscription ? { subscription } : {}) };
 }
 
+function group_task_profile(config, execution, profile) {
+  const { channel, chat_id } = config.moss_window;
+  const settings = moss_window_habits(moss_task_settings(config.api_home), moss_window_key(channel, chat_id));
+  const owner = execution.group_owner_only === true;
+  const cwd = owner ? config.cwd : join(config.cwd, 'group-work');
+  if (!owner) {
+    mkdirSync(cwd, { recursive: true });
+    if (realpathSync(cwd) !== join(realpathSync(config.cwd), 'group-work'))
+      throw new Error(t('群工作目录不能指向其他位置。'));
+  }
+  return { ...profile, cwd, project_access: moss_group_access(profile.adapter, settings.project_access, owner) };
+}
+
 export function free_task_files(config, member, execution, binding, { session = null, suggestions = [], reviews = [], stopped = [], process_access = true,
   workflow = null, room_members = [], goal = null, attachments = [], room = null, model_change = null, request_texts = [], linked_rooms = null,
   prompt_record = null, prompt_layers = {}, host_strategy = room?.host_strategy || '', host_strategy_record = null, protection = '', attachment_cache_lease = undefined,
@@ -726,7 +757,7 @@ export function free_task_files(config, member, execution, binding, { session = 
   // While an external user is in a conservative room the run goes into the protected level, without rewriting the setting.
   const effective = effective_profile(config.participants[member.name], member.name, workflow);
   const profile = execution.restricted_group_report ? { ...effective, cwd: scratch_directory, project_access: 'read' }
-    : config.moss_window ? { ...effective, cwd: config.cwd, project_access: 'read' } : protected_profile(effective, protection);
+    : protected_profile(config.moss_window ? group_task_profile(config, execution, effective) : effective, protection);
   const moss_source_window = room?.project_access === 'write' ? room.source_window_id : '';
   const attachment_view = config.api_home && (config.moss_window || moss_source_window)
     ? join(config.api_home, 'attachment-views', config.room, String(execution.id)) : '';
@@ -735,7 +766,7 @@ export function free_task_files(config, member, execution, binding, { session = 
   const host_workflow = member.role === 'host' && workflow && !workflow.error && workflow_in_use(workflow, room_members) ? workflow : null;
   const adapter = adapter_of(profile.adapter);
   const group_key = config.moss_window && moss_window_key(config.moss_window.channel, config.moss_window.chat_id);
-  const extra_directories = execution.restricted_group_report ? [] : group_key
+  const extra_directories = execution.restricted_group_report || (group_key && !execution.group_owner_only) ? [] : group_key
     ? moss_window_habits(moss_task_settings(config.api_home), group_key).read_directories.map(path => ({ path, access: 'read' }))
     : member_extra_directories(config, profile, protection);
   // Grant only verified cache entries and this execution's own fallback folder.
@@ -758,7 +789,7 @@ export function free_task_files(config, member, execution, binding, { session = 
   const extra_commands = config.moss_window ? { extra_commands: GROUP_EXTRA_COMMANDS }
     : steward_commands.length ? { extra_commands: steward_commands } : {};
   // The expert this member plays keeps its own knowledge, which only it may write (its project access stays as set).
-  const knowledge_directory = execution.restricted_group_report ? ''
+  const knowledge_directory = execution.restricted_group_report || (group_key && !execution.group_owner_only) ? ''
     : member_knowledge(config.api_home, member.name, workflow, room_directories(config), profile);
   const inbox = Boolean(adapter?.into_window?.(profile, binding));
   const bound_access = process_access && !inbox && Boolean(adapter?.capabilities.access_env);
@@ -1204,6 +1235,7 @@ export class FreeRoomRunner {
     this.checkpoints = join(config.directory, 'checkpoints');
     this.file_rewind_wait = new Map();
     this.room_epoch = { value: 0 };
+    this.observer_eligibility_retry = null;
     room_snapshot_epochs.set(config, this.room_epoch);
     this.storage_reports = new Map();
     this.storage_reason = null; // Managed rooms share the service's asynchronous storage check.
@@ -1236,6 +1268,7 @@ export class FreeRoomRunner {
     this.members = new Map();
     // An empty set proves every tracked handle for this execution closed; a missing set proves nothing after restart.
     this.execution_processes = new Map();
+    this.owner_process_started_cache = new Map();
     // Marks the handles this runner process tracks (`owner:ID` in metadata), so a later runner can tell inherited executions.
     this.instance = randomUUID();
     // Execution id -> why its session ended on its own, such as a command refused in unattended mode ('' when unknown).
@@ -1569,11 +1602,26 @@ export class FreeRoomRunner {
       && item.access === 'runner' && observer_read_only(this.config, this.config.participants[item.name]))
       .map(item => item.id).sort();
     const signature = JSON.stringify(members);
-    if (signature === this.observer_eligibility) return;
+    const roster = room.members || [];
+    const eligibility_known = roster.every(item => typeof item.observer_eligible === 'boolean');
+    if (eligibility_known) {
+      const reported = roster.filter(item => item.observer_eligible).map(item => item.id).sort();
+      if (JSON.stringify(reported) === signature) {
+        this.observer_eligibility_retry = null;
+        return;
+      }
+    }
+    if (!eligibility_known && signature === this.observer_eligibility) return;
+    if (this.observer_eligibility_retry?.signature === signature
+      && Date.now() < this.observer_eligibility_retry.retry_at) return;
     try {
       await api(this.config, '/observer/eligibility', { members });
       this.observer_eligibility = signature;
-    } catch (error) { this.log(`旁观席资格未同步：${error.message}`); }
+      this.observer_eligibility_retry = null;
+    } catch (error) {
+      this.observer_eligibility_retry = { signature, retry_at: Date.now() + OBSERVER_ELIGIBILITY_RETRY_MS };
+      this.log(`旁观席资格未同步：${error.message}`);
+    }
   }
   /** Hold only pending hand-backs with a declared next step while it is judged: a preauthorized review, or a loop's next pass. */
   schedule_handoffs(inbox) {
@@ -2143,7 +2191,7 @@ export class FreeRoomRunner {
       return this.fail(member.name, execution.id, t('MOSS 群窗口已关闭。'));
     }
     if (group && (!saved || !managed_read_support(saved).supported ||
-        saved.project_access !== 'read' || saved.cwd !== this.config.cwd || this.config.extra_directories?.length)) {
+        !this.config.cwd || saved.cwd !== this.config.cwd || this.config.extra_directories?.some(item => item.access !== 'read'))) {
       return this.fail(member.name, execution.id, t('当前 MOSS 软件无法按群窗口要求以只读档运行。'));
     }
     const group_settings = group ? moss_window_habits(moss_task_settings(this.config.api_home), moss_window_key(group.channel, group.chat_id)) : null;
@@ -2188,7 +2236,7 @@ export class FreeRoomRunner {
     }
     if (reason) return this.fail(member.name, execution.id, reason);
     if (this.context_errors.has(member.name)) return this.fail(member.name, execution.id, this.context_errors.get(member.name));
-    const profile = protected_profile(adapter, protection);
+    const profile = protected_profile(group ? group_task_profile(this.config, execution, adapter) : adapter, protection);
     const directory = capabilities_of(profile.adapter).project ? profile.cwd ?? this.config.cwd : undefined;
     let captured;
     const needs_capture = !this.snapshots.has(execution.id);
@@ -2208,7 +2256,16 @@ export class FreeRoomRunner {
     const drop_capture = () => owns_capture() ? this.drop_workspace(execution.id) : undefined;
     const settle_unstarted = latest => this.finish_preparation(member.name, execution.id, attempt, { prepare_cancelled: true, latest });
     const isolated_report = Boolean(execution.restricted_group_report);
-    const binding = isolated_report ? { session_id: '' } : this.store.binding(member.name);
+    const owner_group = Boolean(group && execution.group_owner_only);
+    const isolated_session = isolated_report || Boolean(group && !owner_group);
+    const group_binding_key = `group-owner-binding:${member.name}`;
+    const owner_binding = owner_group && this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(group_binding_key)?.value;
+    const binding = isolated_session || (owner_group && !owner_binding) ? { session_id: '' } : this.store.binding(member.name);
+    const bind_owner = session => {
+      if (isolated_session || !session) return;
+      this.store.bind(member.name, session);
+      if (owner_group) this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(group_binding_key, '1');
+    };
     let invoked = false;
     // Remarks before the software shows any work (an adapter's own "not started yet") are never its reply.
     let worked = false;
@@ -2228,9 +2285,9 @@ export class FreeRoomRunner {
         }
       }
       // A member whose session a rewind restarted is bound to '' and must not fall back to the session it was invited with.
-      if (!isolated_report) await wait('bind_session', () => this.bind_invited(member.name, adapter, binding, still_delivering));
+      if (!group && !isolated_report) await wait('bind_session', () => this.bind_invited(member.name, adapter, binding, still_delivering));
       // A resumed execution's session was already cut at its first delivery.
-      const warning = resume || isolated_report ? '' : await wait('rewind_session', () => this.cut_rewound(member.name, adapter, binding, execution, still_delivering));
+      const warning = resume || isolated_session || (owner_group && !owner_binding) ? '' : await wait('rewind_session', () => this.cut_rewound(member.name, adapter, binding, execution, still_delivering));
       const session_request = execution.requests?.find(item => item.session_request_id && ['discuss', 'discuss_host'].includes(item.purpose));
       // The room view keeps the discussion's phase beside its session; the task carries both together, and an ended
       // discussion not at all, so a member is not steered by a session that no longer runs (F5).
@@ -2264,11 +2321,11 @@ export class FreeRoomRunner {
       if (!this.can_deliver(latest)) return settle_unstarted(latest);
       const model_change = this.model_change(member.name);
       const delivery_config = group ? { ...this.config, participants: { [member.name]: adapter }, workflow: null, image_generation: false } : this.config;
-      const steward_continuation = !resume && !isolated_report && Boolean(this.config.steward || this.config.steward_private || group) &&
+      const steward_continuation = !resume && !isolated_report && !group && Boolean(this.config.steward || this.config.steward_private) &&
         this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(STEWARD_CONTINUATION)?.value === member.name;
       const strategy_key = `host-strategy-execution:${member.name}`;
       const prior_strategy = member.role === 'host' ? this.host_strategy_execution(strategy_key, execution.id) : null;
-      const prompt_record = isolated_report ? null : this.prompt_record(member.name);
+      const prompt_record = isolated_session || (owner_group && !owner_binding) ? null : this.prompt_record(member.name);
       // An older snapshot cannot replay the original text. Keep a confirmed delivery in the same session untouched.
       const retained_prompt_hash = resume && prior_strategy && !Object.hasOwn(prior_strategy, 'editable_text')
         && typeof prior_strategy.base_hash === 'string' && binding.session_id && binding.session_id === prompt_record?.session_id
@@ -2312,6 +2369,7 @@ export class FreeRoomRunner {
       if (warning) this.note(execution.id, warning);
       record_wakeup_text(task.directory, task.id, delivery_prompt);
       const result = await this.timed_delivery_step(execution.id, 'adapter_delivery', () => this.deliver(review_request ? structuredClone(task.profile) : task.profile, binding, { ...task, child_environment: () => model_environment(this.config, member), prompt: delivery_prompt, ...(resume ? { images: [] } : {}), room_title: this.room_title,
+        ...(group && !owner_group && !isolated_report ? { shared_group_workspace: true } : {}),
         ...(review_request || network_binding ? { before_model_start: async () => {
           if (review_request) await this.timed_delivery_step(execution.id, 'review_before_model', () => this.check_review_delivery(member, review_request));
           if (network_binding) {
@@ -2346,8 +2404,8 @@ export class FreeRoomRunner {
             .run(`recovery:${live()}`, JSON.stringify({ adapter: task.profile.adapter, record }));
         },
         on_binding: session => {
-          if (isolated_report) return;
-          this.store.bind(member.name, session);
+          if (isolated_session) return;
+          bind_owner(session);
           // Recorded once delivered, so a failed first delivery after a change still carries the access note on retry.
           if (!group) this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`project-access:${member.name}`, task.project_access || '');
           if (prompt_sent) this.remember_prompt(member.name, task.expert_prompt_hash, 'expert-prompt', task.expert_prompt_host_rule);
@@ -2359,7 +2417,7 @@ export class FreeRoomRunner {
           this.track(member.name, child, live());
         },
         // Background work this execution left started a new turn of the software: see `follow_up`.
-        on_followup: (reports, handle, options) => isolated_report ? false : this.follow_up(member.name, live(), reports, handle, options),
+        on_followup: (reports, handle, options) => isolated_session ? false : this.follow_up(member.name, live(), reports, handle, options),
         // A schedule the member set in its own software fired: see `schedule_fire`.
         on_schedule_listener: active => {
           if (this.store.db.isOpen === false) return;
@@ -2405,7 +2463,7 @@ export class FreeRoomRunner {
             ...(Number.isSafeInteger(reset_at) && reset_at > 0 ? { reset_at } : {}) });
           try {
             if (this.row(member.name)?.execution_id !== live()) return;
-            const retry_binding = !isolated_report && (resume_session ? `network:${adapter.adapter}:${resume_session}` : not_started && network_binding);
+            const retry_binding = !isolated_session && (resume_session ? `network:${adapter.adapter}:${resume_session}` : not_started && network_binding);
             if (retry_binding) this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`retry-reason:${live()}`, retry_binding);
             this.save(member.name, { error });
           } catch { /* Store may already be closed at shutdown. */ }
@@ -2438,20 +2496,20 @@ export class FreeRoomRunner {
         },
       }));
       if (steward_continuation && result.status !== 'sidecar_pending') this.consume_steward_continuation(member.name);
-      if (result.session_id && !isolated_report) this.store.bind(member.name, result.session_id);
-      if (prompt_sent && !isolated_report) {
+      bind_owner(result.session_id);
+      if (prompt_sent && !isolated_session) {
         if (result.status === 'sidecar_pending') {
           this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(`pending-prompt:${member.name}`,
             JSON.stringify({ execution_id: execution.id, hash: task.expert_prompt_hash, host_rule: task.expert_prompt_host_rule }));
         } else this.remember_prompt(member.name, task.expert_prompt_hash, 'expert-prompt', task.expert_prompt_host_rule);
       }
-      if (strategy_note && !isolated_report) this.remember_prompt(member.name, task.host_strategy_hash, 'host-strategy');
-      if (!isolated_report) this.clear_stopped(member.name);
+      if (strategy_note && !isolated_session) this.remember_prompt(member.name, task.host_strategy_hash, 'host-strategy');
+      if (!isolated_session) this.clear_stopped(member.name);
       this.save(member.name, { status: result.status === 'sidecar_pending' ? 'sidecar_pending' : 'running', attempts: 0 });
       if (result.steer && !isolated_report) this.steers.set(execution.id, result.steer);
       const delivery = result.capabilities || capabilities_of(adapter.adapter).delivery;
-      const reported = { ...delivery, steer: !isolated_report && Boolean(result.steer),
-        resume: !isolated_report && Boolean(capabilities_of(adapter.adapter).resume && delivery.stoppable) };
+      const reported = { ...delivery, steer: !isolated_report && Boolean(result.steer), group_owner_context: owner_group,
+        resume: !isolated_session && Boolean(capabilities_of(adapter.adapter).resume && delivery.stoppable) };
       this.delivery_caps.set(execution.id, reported);
       await this.timed_delivery_step(execution.id, 'report_delivery', () => this.report_delivery(execution.id, reported, member.name));
       // A task posted into the member's own open window runs with that window's model, so the card's choice is not applied;
@@ -3072,7 +3130,7 @@ export class FreeRoomRunner {
    * progress. Kept locally until the execution ends so a restarted runner still knows whether it could stop it.
    * A lost report is retained for the final stop result; sites and runners must use the same capability protocol.
    */
-  async report_delivery(execution_id, { stoppable, progress, ends = false, steer = false, resume = false }, member) {
+  async report_delivery(execution_id, { stoppable, progress, ends = false, steer = false, resume = false, group_owner_context = false }, member) {
     // `ends`: the adapter cannot stop or follow this turn but reports when it ends (`on_turn_end`); kept locally only.
     const detached = Boolean(this.snapshots.get(execution_id)?.detached);
     this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)')
@@ -3080,6 +3138,7 @@ export class FreeRoomRunner {
     this.store.db.prepare("UPDATE metadata SET value=json_set(value,'$.stoppable',?) WHERE key=?")
       .run(stoppable ? 1 : 0, `scratch:${execution_id}`);
     await api(this.config, `/executions/${execution_id}`, { action: 'delivery', stoppable, progress, steer, resume,
+      ...(group_owner_context ? { group_owner_context } : {}),
       diagnostics: this.diagnostics.get(execution_id) })
       .catch(error => this.log(`执行 #${execution_id} 的投递能力未能上报：${error.message}`));
   }
@@ -3247,15 +3306,34 @@ export class FreeRoomRunner {
     if (this.execution_processes.has(execution_id)) return null;
     const saved = JSON.parse(this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(`owner:${execution_id}`)?.value || 'null');
     if (!saved || saved.instance === this.instance) return null;
-    return { alive: saved.pids.some(process_alive) };
+    return { alive: saved.pids.some(pid => {
+      if (!process_alive(pid)) return false;
+      const observed_at = saved.observed_at_by_pid?.[pid];
+      if (!Number.isFinite(observed_at)) return true;
+      const cached = this.owner_process_started_cache.get(pid);
+      let started;
+      if (cached && Date.now() - cached.checked_at < 5000) started = cached.started;
+      else {
+        started = process_started(pid);
+        this.owner_process_started_cache.set(pid, { started, checked_at: Date.now() });
+      }
+      const started_at = Date.parse(started);
+      // `ps` reports whole seconds on Linux, so allow its timestamp rounding and small clock skew.
+      return !Number.isFinite(started_at) || started_at <= observed_at + 2000;
+    }) };
   }
   /** Record that this runner process tracks a handle of the execution, with its pid when it is a separate process. */
   record_owner(execution_id, pid) {
     const key = `owner:${execution_id}`;
     const saved = JSON.parse(this.store.db.prepare('SELECT value FROM metadata WHERE key=?').get(key)?.value || 'null');
     const pids = saved?.instance === this.instance ? saved.pids : [];
-    if (Number.isInteger(pid) && !pids.includes(pid)) pids.push(pid);
-    this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)').run(key, JSON.stringify({ instance: this.instance, pids }));
+    const observed_at_by_pid = saved?.instance === this.instance ? { ...(saved.observed_at_by_pid || {}) } : {};
+    if (Number.isInteger(pid)) {
+      if (!pids.includes(pid)) pids.push(pid);
+      observed_at_by_pid[pid] = Date.now();
+    }
+    this.store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)')
+      .run(key, JSON.stringify({ instance: this.instance, pids, observed_at_by_pid }));
   }
   /** Retain process handles while scratch still needs a close observation. */
   release_process_tracking(id) {
@@ -3839,6 +3917,7 @@ export class FreeRoomRunner {
    * the request simply follows when this turn ends.
    */
   async notice_queued(inbox) {
+    if (this.config.moss_window) return; // Group routing already separates messages outside the running context.
     for (const execution of inbox.executions || []) {
       const steer = this.steers.get(execution.id);
       const member = (inbox.members || []).find(item => item.name === execution.member);

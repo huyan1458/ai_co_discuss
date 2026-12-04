@@ -107,8 +107,7 @@ function set_room_media(patch) {
 // MOSS's own settings below; inviting, hosting, ordering and the room's collaboration settings do not apply to it.
 const moss = computed(() => MOSS_KINDS.includes(room.value?.system_kind));
 const moss_window = computed(() => room.value.system_kind === "steward_private" ? "private" : room.value.system_kind === "steward_group" ? moss_window_key(room.value) : "");
-// The project access a window allows (the computer refuses the rest too): a group only reads, the private chat reads or runs.
-const MOSS_ACCESS = { steward_private: ["read", "auto"], steward_group: ["read"] };
+const MOSS_ACCESS = { steward_private: ["read", "auto"] };
 function access_choices(member) {
   const adapter = saved.value?.participants?.[member.name]?.adapter;
   const options = access_options(adapter, bridge.full_only_hint?.(adapter));
@@ -116,18 +115,17 @@ function access_choices(member) {
   if (live(member).observer) return options.map((option) => option.value === "read" ? option : { ...option, disabled: true, hint: t("旁观席成员只能只读，撤下旁观席后再调高") });
   const allowed = MOSS_ACCESS[room.value.system_kind];
   if (!allowed) return options;
-  const hint = room.value.system_kind === "steward_group" ? t("群窗口固定只读") : t("私信窗口只能只读或自动");
+  const hint = t("私信窗口只能只读或自动");
   return options.map((option) => allowed.includes(option.value) ? option : { ...option, disabled: true, hint });
 }
-/** Explain the active group software's read boundary, not just its read-only project tier. */
+/** Explain which requests use the selected setting and how the adapter handles reads. */
 function group_access_hint(member) {
   if (room.value.system_kind !== "steward_group") return "";
   const adapter = saved.value?.participants?.[member.name]?.adapter;
   const profile = adapter_profile(adapter);
   if (!profile?.access_levels?.includes("read")) return "";
-  return profile.capabilities?.confines_reads
-    ? t("这个软件在群里固定只读，读不到本机其他文件。")
-    : t("这个软件在群里固定只读，但仍能读到本机其他文件，程序拦不住；介意的话换一个软件。");
+  const scope = t("纯房主请求用所选档位。含群友消息时最多可写群工作区，不挂项目目录。");
+  return profile.capabilities?.confines_reads ? scope : `${scope} ${t("这个软件在群里仍可能读到本机其他文件。")}`;
 }
 // 软件与模型 on MOSS's card opens the same dialog as its rail (#17383).
 const software_dialog = ref(false);

@@ -117,7 +117,8 @@ function invocation(config, binding, task) {
   // A member pinned to an installed version must not update itself between turns.
   return { args, input: codebuddy_input(task.prompt, task.images), steer,
     env: { ...process.env, DISABLE_AUTOUPDATER: '1', CODISCUSS_EXTRA_COMMANDS: JSON.stringify(task_extra_commands(task)),
-      CODISCUSS_WRITABLE: JSON.stringify(codebuddy_writable(config, task)) } };
+      CODISCUSS_WRITABLE: JSON.stringify(codebuddy_writable(config, task)),
+      CODISCUSS_PROTECTED_WORKSPACE_PATHS: JSON.stringify(task.protected_workspace_paths || []) } };
 }
 
 /** Choose the session ID before launch so the init event can be checked against it. */
@@ -380,6 +381,7 @@ function defaults(_profile, { env = process.env, home = homedir() } = {}) {
 
 export const codebuddy = {
   id: 'codebuddy', deliver, invocation, lifecycle, failure_class, recover_turn, recovery_log: true,
+  workspace_metadata: { files: ['CODEBUDDY.md', 'CODEBUDDY.local.md'], directories: ['.codebuddy'] },
   events: claude.events,
   session: { path: (id, options) => session_path(id, options), exists: session_exists, owns: session_exists, cwd: session_cwd,
     branch, remove: remove_session, list: list_sessions, preview: preview_session, usage: session_usage, compact: compact_context, settings: session_settings },

@@ -59,3 +59,7 @@ Exports may contain room, folder and member names, as well as message excerpts. 
 - **Approximate values**: durations that include deleted rooms can only be estimated from ranges and are marked with "≈".
 - **Small samples**: any ratio with a denominator under 10 shows counts only, not a percentage.
 - **No model calls**: statistics and insights are computed by fixed rules on the site backend. Your conversations are never sent to a model for analysis.
+
+## Room performance
+
+Expand Room performance under Details. The selected period includes active existing rooms, including archived rooms. Sort by a column, open a room by its name, or expand its row for model usage, median and 90th-percentile delivery time, failure types and estimated host overhead by tenure. Switch the model mix between weighted tokens and cumulative runtime. Token-based figures are muted when the room is below 80% usage coverage; when the room is covered, each model row also checks its own coverage. First-pass delivery counts retained answers without retries among ended requests that reached execution. Intervention counts runs interrupted or stopped by the user. Waste is the share of weighted tokens spent on failed and cancelled runs, including user interrupts and stops, matching wasted tokens in host dispatch. Waste skew above 2 means the model accounts for more than twice its token share in waste. Models with fewer than ten runs show numbers without highlighting.

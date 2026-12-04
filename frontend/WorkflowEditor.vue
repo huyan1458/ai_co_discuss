@@ -34,7 +34,7 @@ const replaced = computed(() => !props.saved && !props.sub && (view.value.launch
 const rendered = computed(() => editing.value ? "" : window.discuss_markdown.render_markdown(workflow.value.skill || ""));
 
 // The main flow's category (#24780): an unknown value shows as 其他 and is kept until the user picks another one here.
-const categories = workflow_categories();
+const categories = computed(() => workflow_categories(view.value.launch?.create_preferences?.workflow_category_order));
 const category = computed(() => category_of(workflow.value));
 
 const SKILL_FILE = "SKILL.md";

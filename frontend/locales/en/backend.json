@@ -125,6 +125,7 @@
   "群附件下载到执行的只读缓存，不支持 --dest": "Group attachments download to the execution's read-only cache, without --dest.",
   "只有群窗口可以按外部消息插话": "Only group windows can deliver external messages as live interjections.",
   "群插话须提供 execution_id、submission_id 和 1–{limit} 个不同的消息编号": "A group interjection requires execution_id, submission_id, and 1–{limit} distinct message IDs.",
+  "群友消息留待独立执行": "Messages from other group members will wait for a separate run.",
   "本次执行已达到群友插话上限 {limit}，余下消息留待下一轮": "This run reached the limit of {limit} guest interjections. Remaining messages will wait for the next run.",
   "软件尚未收到插话": "The interjection was not handed to the software.",
   "群消息已有请求或已进入另一条插话": "A group message already has a request or is in another interjection.",

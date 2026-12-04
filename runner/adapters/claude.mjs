@@ -243,6 +243,7 @@ export function claude_permissions(config, task, user_home = homedir()) {
   const unrestricted_commands = ['own', 'auto', 'full'].includes(project_access);
   const mcp_files = unrestricted_commands ? writable_extras.map(path => join(path, '.mcp.json')).filter(file => existsSync(file)) : [];
   const mcp = mcp_files.length ? ['--mcp-config', ...mcp_files] : [];
+  const settings = task.protected_workspace_paths ? ['--setting-sources', 'user'] : [];
   // Only the member's own runtime folder: the runtime directory holds every member's credential (凭据文件隔离).
   const protected_dirs = [...(task.skill_directories || []), ...claude_skill_directories(user_home), ...(task.attachment_directories || [])];
   const added = new Set([task.member_directory, task.draft_directory, task.knowledge_directory, ...protected_dirs, ...extras.map(item => item.path)].filter(Boolean));
@@ -254,7 +255,7 @@ export function claude_permissions(config, task, user_home = homedir()) {
   const writable = [task.draft_directory, task.knowledge_directory, ...writable_extras, project_access === 'write' && project].filter(Boolean);
   const project_skills = project_skill_directories([project, ...writable_extras], project_access);
   const read_only_project = project_access === 'read' ? project : '';
-  return [...mcp, ...mode, '--add-dir', ...added, '--allowedTools', 'WebSearch', 'WebFetch', ...commands,
+  return [...mcp, ...settings, ...mode, '--add-dir', ...added, '--allowedTools', 'WebSearch', 'WebFetch', ...commands,
     ...writable.map(directory => `Edit(${claude_rule_path(directory)}/**)`), ...edit_denial(task, [...protected_dirs, ...project_skills], read_only_project)];
 }
 
@@ -270,9 +271,10 @@ const COMMAND_HOOK_SETTINGS = JSON.stringify({ hooks: { PreToolUse: [{ matcher: 
  */
 function edit_denial(task, protected_dirs, read_only_project) {
   const read_only = (task.extra_directories || []).filter(item => item.access === 'read').map(item => item.path);
-  const denied = carve_protected([...new Set([task.member_directory, ...protected_dirs, ...read_only, read_only_project].filter(Boolean))], task.knowledge_directory);
+  const workspace_paths = task.protected_workspace_paths || [];
+  const denied = carve_protected([...new Set([task.member_directory, ...protected_dirs, ...read_only, ...workspace_paths, read_only_project].filter(Boolean))], task.knowledge_directory);
   const rules = denied.map(({ path, directory }) => `Edit(${claude_rule_path(path)}${directory ? '/**' : ''})`);
-  return ['--disallowedTools', ...new Set(rules)];
+  return ['--disallowedTools', ...new Set([...rules, ...workspace_paths.map(path => `Edit(${claude_rule_path(path)})`)])];
 }
 
 /** What Claude's stream-json events say the agent is doing, which tool it starts, and text it wrote to the user. */
@@ -1528,7 +1530,21 @@ function recover_turn(record) {
 }
 
 
-function claude_turn(entries) {
+/**
+ * Each message's final output count. stream-json repeats the count as of the message's start (a few tokens); the session
+ * log keeps the final one, so a turn summed from the stream alone undercounts output (24,020 logged as 96).
+ */
+function claude_final_outputs(file) {
+  const outputs = new Map();
+  if (!file || !existsSync(file)) return outputs;
+  for (const entry of log_entries(file)) {
+    const message = entry.message;
+    if (entry.type === 'assistant' && message?.id && Number.isFinite(message.usage?.output_tokens)) outputs.set(message.id, message.usage.output_tokens);
+  }
+  return outputs;
+}
+
+function claude_turn(entries, final_outputs = new Map()) {
   const messages = new Map();
   for (const entry of entries) {
     const message = entry.message;
@@ -1538,11 +1554,11 @@ function claude_turn(entries) {
   }
   if (!messages.size) return null;
   const turn = { input: 0, cache_read: 0, cache_write: 0, output: 0 };
-  for (const usage of messages.values()) {
+  for (const [id, usage] of messages) {
     turn.input += usage.input_tokens || 0;
     turn.cache_read += usage.cache_read_input_tokens || 0;
     turn.cache_write += usage.cache_creation_input_tokens || 0;
-    turn.output += usage.output_tokens || 0;
+    turn.output += Math.max(usage.output_tokens || 0, final_outputs.get(id) || 0);
   }
   return turn;
 }
@@ -1623,7 +1639,9 @@ function claude_usage(id, { env, home, log_path, profile, run_auth_status } = {}
   const window = Number.isFinite(reported) && reported > 0 ? reported
     : extended || used > CLAUDE_STANDARD_WINDOW ? CLAUDE_EXTENDED_WINDOW : 0;
   const context = usage && { used, window };
-  const turn = entries.length ? claude_turn(entries) : null;
+  let final_outputs;
+  try { final_outputs = claude_final_outputs(session_path(id, env, home)); } catch { final_outputs = new Map(); }
+  const turn = entries.length ? claude_turn(entries, final_outputs) : null;
   const plan = windows.length ? claude_auth_plan(profile?.executable, { env, home, run: run_auth_status }) : '';
   return context || windows.length || turn ? { context, account: { windows, ...(plan && { plan }) }, turn } : null;
 }
@@ -1702,6 +1720,7 @@ export const claude = {
   quota_identity: (_profile, { env = process.env } = {}) => env.CLAUDE_CONFIG_DIR || '',
   recover_turn,
   id: 'claude', catalog_source: 'claude-cli',
+  workspace_metadata: { files: ['CLAUDE.md', 'CLAUDE.local.md', '.mcp.json'], directories: ['.claude'] },
   into_window: claude_inbox_ready,
   // An attached window's stop handle is only confirmed during delivery.
   preflight_stoppable: (profile, binding) => !(profile.project_access === 'own' && profile.session_id

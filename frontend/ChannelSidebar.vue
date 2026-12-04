@@ -150,9 +150,16 @@ const account_status = computed(() => {
 @media (hover: hover) { .channel-nav-create:hover:not(:disabled) .channel-nav-create-icon { background: color-mix(in srgb, var(--ui-text-highlighted) 20%, transparent); } }
 .channel-nav-create:active:not(:disabled) .channel-nav-create-icon { background: color-mix(in srgb, var(--ui-text-highlighted) 26%, transparent); }
 .channel-nav-item > .channel-moss-avatar { width: 20px; height: 20px; margin: 0 -2px; object-fit: contain; flex-shrink: 0; }
-/* MOSS's lamp lines up with the room rows' lamps below (#24108): a row's dot sits inside the list's scrollbar gutter (10px),
-   its 8px side padding and the title button's 4px, none of which the entries above have. Phones draw tiles instead. */
-@media (min-width: 701px) { .channel-nav-item > .channel-room-attention { margin-inline-end: 22px; } }
+/* Every lamp in these entries (MOSS, experience, workflows) lines up with the room rows' lamps below (#24108, #25340).
+   The entries keep the same scrollbar gutter as the list, so classic and overlay scrollbars both match by themselves;
+   a row's dot then sits a further 12px in (the list's 8px padding and the title button's 4px), and on touch screens
+   behind the row's always-shown 32px "…" column too. Phones draw tiles instead. */
+.channel-fixed-tools { --nav-lamp-end: 12px; overflow-y: hidden; scrollbar-gutter: stable; }
+@media (hover: none), (pointer: coarse) { .channel-fixed-tools { --nav-lamp-end: 44px; } }
+@media (min-width: 701px) {
+  .channel-nav-item > .channel-room-attention { margin-inline-end: var(--nav-lamp-end); }
+  .channel-nav-item > .channel-nav-dot { margin-inline-end: calc(var(--nav-lamp-end) + 1px); }
+}
 /* Phone: pair the four entries into a quiet 2×2 tile grid so the room list below gets vertical space back (#18578, #18712).
    Placed after the desktop rules so margin-bottom and icon sizing override cleanly. */
 .channel-fixed-tools {

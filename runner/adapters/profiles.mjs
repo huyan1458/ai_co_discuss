@@ -467,3 +467,13 @@ export function adapter_capabilities(id) {
   return profile.sandbox_needs_desktop && no_desktop()
     ? { ...capabilities, no_sandbox: true, enforces_read_only: false, limits_directories: false, sandbox_commands: false, ...group_defaults } : capabilities;
 }
+
+/** Identify the model publisher independently of the software delivering the request. */
+export function model_vendor(model) {
+  const id = String(model || '').toLowerCase().split('/').pop();
+  if (/^(claude([-.]|$)|opus$|sonnet$|haiku$|fable$)/.test(id)) return 'Anthropic';
+  if (/^(gpt[-.]|o[134](-|$)|codex-)/.test(id)) return 'OpenAI';
+  if (/^(gemini|gemma)(-|$)/.test(id)) return 'Google';
+  if (/^deepseek(-|$)/.test(id)) return 'DeepSeek';
+  return '';
+}

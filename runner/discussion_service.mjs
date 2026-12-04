@@ -350,6 +350,11 @@ class RoomWorker {
     this.create_runner = create_runner;
     this.log = log;
     this.state = { config: path, status: 'starting', error: '' };
+    try {
+      const config = this.read_control().config;
+      this.state.site = config.site;
+      this.state.room = config.room;
+    } catch {}
     this.adopt_failed = new Set();
     // Set by the service: check this room again now.
     this.wake = () => {};
@@ -582,7 +587,7 @@ export class DiscussionService {
       }
       const worker = this.workers.get(path);
       const pending = this.bulk_wakes.get(worker.state.site)?.pending;
-      if (!worker.idle) pending?.delete(path);
+      if (worker.idle === false) pending?.delete(path);
       if (!worker.busy && worker.state.status === 'error' && worker.config_changed()) {
         this.start(path, worker);
         continue;
@@ -590,7 +595,7 @@ export class DiscussionService {
       const due = !this.stream_live(worker.state.site) && worker.fallback_at !== undefined
         ? worker.fallback_at : worker.next_at ?? 0;
       if (worker.busy || pending?.has(path) || (!wait && Date.now() < due)) continue;
-      if (!wait && worker.idle && worker.state.site) this.queue_bulk_wake(worker.state.site, path, worker);
+      if (!wait && worker.idle !== false && worker.state.site) this.queue_bulk_wake(worker.state.site, path, worker);
       else this.start(path, worker, { reuse_empty_guest: !wait && this.stream_live(worker.state.site) });
     }
     if (this.push) for (const site of new Set([...this.workers.values()].map(worker => worker.state.site).filter(Boolean))) this.watch(site);
@@ -693,7 +698,11 @@ export class DiscussionService {
           const revisions = (await response.json()).rooms || {};
           for (const [path, worker] of entries) {
             const revision = revisions[worker.state.room] ?? null;
-            if (worker.revision !== revision) { worker.revision = revision; this.start(path, worker); }
+            if (worker.revision !== revision) {
+              worker.revision = revision;
+              if (worker.idle !== false) this.queue_bulk_wake(site, path, worker);
+              else this.start(path, worker);
+            }
           }
         })
         // A failed check is retried at the next interval; idle rooms still get their safety tick.
@@ -708,7 +717,7 @@ export class DiscussionService {
     const queue = this.bulk_wakes.get(site) ?? { pending: new Map(), active: 0 };
     for (const [path, worker] of this.workers) {
       if (worker.state.site !== site) continue;
-      if (rooms === null && worker.idle) queue.pending.set(path, worker);
+      if (rooms === null && worker.idle !== false) queue.pending.set(path, worker);
       else if (rooms === null || rooms.includes(worker.state.room)) {
         queue.pending.delete(path);
         this.start(path, worker);
@@ -730,10 +739,17 @@ export class DiscussionService {
     if (this.closed) return;
     for (const [path, worker] of queue.pending) {
       if (queue.active >= BULK_WAKE_CONCURRENCY) break;
+      if (this.workers.get(path) !== worker || worker.state.site !== site) { queue.pending.delete(path); continue; }
+      if (worker.busy) {
+        if (!worker.bulk_wake_waiting) {
+          worker.bulk_wake_waiting = true;
+          worker.busy.then(() => { worker.bulk_wake_waiting = false; this.drain_bulk_wake(site, queue); });
+        }
+        continue;
+      }
       queue.pending.delete(path);
-      if (this.workers.get(path) !== worker || worker.state.site !== site) continue;
       this.start(path, worker);
-      if (!worker.idle) continue;
+      if (worker.idle === false) continue;
       queue.active++;
       const next = () => { queue.active--; this.drain_bulk_wake(site, queue); };
       worker.busy.then(next, next);

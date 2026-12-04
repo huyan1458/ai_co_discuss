@@ -37,7 +37,7 @@ import { SCHEDULER_PROVIDERS, scheduler_check } from './scheduler.mjs';
 import { save_tts_settings, tts_release, tts_settings, tts_speak } from './tts.mjs';
 import { local_service_stop, local_services } from './tts_providers.mjs';
 import { CHANNELS, can_notify, moss_send_requirements, channel_command, weixin_command } from './channels.mjs';
-import { ask_group_task_limit, change_moss_window, clear_moss_group_pending, moss_group_enabled, moss_group_failure, moss_group_task_usage, moss_window_key, moss_window_habits, moss_window_preferences, moss_window_usage, moss_windows, moss_windows_patch } from './moss_windows.mjs';
+import { ask_group_task_limit, change_moss_window, clear_moss_group_pending, moss_group_access, moss_group_enabled, moss_group_failure, moss_group_task_usage, moss_window_key, moss_window_habits, moss_window_preferences, moss_window_usage, moss_windows, moss_windows_patch } from './moss_windows.mjs';
 import { stt_part } from './stt.mjs';
 import { image_check, image_settings, MODEL_ID, native_image_platforms, room_image, save_image_settings, validate_image_limits } from './image_service.mjs';
 import { open_project } from './adapters/api_files.mjs';
@@ -626,6 +626,8 @@ export async function room_models(home, raw, { read_defaults = profile => cached
   if (paths.length > 1) throw new Error('本场存在多份登记配置，无法确定模型设置');
   const config = paths.length ? configuration_snapshot(paths[0]).config : {};
   const profiles = config.participants || {};
+  const group = config.moss_window;
+  const group_access = group && launch_settings(home).steward?.windows?.[moss_window_key(group.channel, group.chat_id)]?.project_access;
   let sessions = {};
   try { if (paths.length) sessions = bound_sessions(config, paths[0]); } catch { /* No readable runtime yet: fall back to borrowed sessions. */ }
   let applied = {};
@@ -648,7 +650,7 @@ export async function room_models(home, raw, { read_defaults = profile => cached
         ...(typeof actual.service_tier === 'string' ? { actual_service_tier: actual.service_tier } : {}),
         ...(actual.service_tier_source === 'thread' ? { actual_service_tier_source: 'thread' } : {}) } : {}),
       ...(actual.model ? { actual_model: actual.model } : {}), ...(actual.effort ? { actual_effort: actual.effort } : {}),
-      project_access: !facts?.capabilities.project ? 'read' : profile.project_access || config.project_access || 'read',
+      project_access: group ? moss_group_access(profile.adapter, group_access) : !facts?.capabilities.project ? 'read' : profile.project_access || config.project_access || 'read',
       // A member bound to its own conversation may keep that conversation's project, so this tool cannot set its access.
       own_project: Boolean(facts?.own_project_when_bound && profile.session_id),
       // A member working outside every project directory of the room only reads them; the page warns and names its directory.
@@ -1425,6 +1427,8 @@ const SETTINGS_LOCK_WAIT_MS = 5000;
 // The official row's saved order (user 2026-11-29, #16674) and preset rows' saved order; unknown keys are ignored by the page.
 const MAX_PLATFORM_ORDER = 100;
 const MAX_PRESET_ORDER = 200;
+// The 工作流 page's category order (#25158); the page owns the category list and ignores ids it does not know.
+const MAX_WORKFLOW_CATEGORIES = 50;
 
 /** Validate only reusable form choices; room text, members, paths and credentials are never preferences. */
 function validate_create_preferences(input) {
@@ -1440,6 +1444,7 @@ function validate_create_preferences(input) {
     else if (field === 'host_project_access') valid = ['read', 'write', 'auto', 'full'].includes(value);
     else if (field === 'platform_order') valid = Array.isArray(value) && value.length <= MAX_PLATFORM_ORDER && new Set(value).size === value.length && value.every(name => typeof name === 'string' && name.length <= MAX_PREFERENCE_MODEL_LENGTH);
     else if (field === 'preset_order') valid = Array.isArray(value) && value.length <= MAX_PRESET_ORDER && new Set(value).size === value.length && value.every(name => typeof name === 'string' && name.length <= MAX_PREFERENCE_MODEL_LENGTH);
+    else if (field === 'workflow_category_order') valid = Array.isArray(value) && value.length <= MAX_WORKFLOW_CATEGORIES && new Set(value).size === value.length && value.every(id => typeof id === 'string' && id.length <= MAX_PREFERENCE_MODEL_LENGTH);
     else if (field === 'members') valid = Array.isArray(value) && new Set(value).size === value.length && value.every(name => platform_of(name) && clients_of(name));
     else if (field === 'host') valid = value === '' || Boolean(platform_of(value) && clients_of(value));
     else if (field === 'workflow_id') valid = typeof value === 'string' && (!value || WORKFLOW_ID_PATTERN.test(value));
@@ -2503,7 +2508,6 @@ export async function room_settings(home, raw) {
 }
 
 function moss_project_access(window, adapter, access) {
-  if (window.includes(':') && access !== 'read') throw new Error(t('MOSS 群窗口的项目权限固定为只读。'));
   if (window === 'private' && (!['read', 'auto'].includes(access) || !access_levels(adapter).includes(access)))
     throw new Error(t('MOSS 私信只支持软件可用的只读或自动档。'));
   if (window === 'main' && access !== steward_access(adapter)) throw new Error(t('MOSS 主理人的项目权限固定为所用软件的最高档。'));
@@ -2558,7 +2562,7 @@ async function moss_room_settings(home, input, path, config, window) {
   const directory = cwd ?? steward_window(home, window).cwd;
   const current_dirs = group ? moss_window_preferences(launch_settings(home).steward?.windows?.[window]).read_directories : config.extra_directories || [];
   check_extra_directories(directory, dirs ?? current_dirs);
-  if (group && dirs?.some(entry => typeof entry !== 'string' && entry.access !== 'read')) throw new Error(t('MOSS 群窗口的项目权限固定为只读。'));
+  if (group && dirs?.some(entry => typeof entry !== 'string' && entry.access !== 'read')) throw new Error(t('MOSS 群窗口的额外目录只能设为只读。'));
   const read_directories = group ? (dirs ?? current_dirs).map(entry => typeof entry === 'string' ? entry : entry.path) : undefined;
   const extra_directories = group ? group_read_directories(read_directories) : (dirs ?? current_dirs);
   const patch = { ...(cwd !== undefined ? { cwd } : {}), ...(dirs !== undefined ? group ? { read_directories } : { extra_directories } : {}) };
@@ -2618,7 +2622,7 @@ export async function room_member_access(home, raw) {
     assert_member_project_access(config, profile, name, project_access);
     const next = { ...config, ...(window ? { project_access } : {}), participants: { ...config.participants, [name]: { ...profile, project_access } } };
     validate_config(next, dirname(path));
-    if (window === 'private') save_moss_room_preferences(home, window, { project_access });
+    if (window && window !== 'main') save_moss_room_preferences(home, window, { project_access });
     atomic_json(path, next);
     return { ...result, project_access, ...inheritance };
   } finally { release(); }
@@ -6018,7 +6022,8 @@ function moss_group_profile(home, settings, channel, chat_id, preferences, confi
   const defaults = { model: light_model || saved.model, effort: adapter_profile(adapter)?.efforts?.[0] || '' };
   const profile = { adapter, executable, ipc_directory, base_url, api_protocol, api_key_ref,
     model: preferences.model || defaults.model, effort: preferences.effort || defaults.effort,
-    service_tier: moss_group_speed(adapter, preferences.service_tier), cwd, project_access: 'read' };
+    service_tier: moss_group_speed(adapter, preferences.service_tier), cwd,
+    project_access: moss_group_access(adapter, preferences.project_access) };
   validate_moss_speed(home, profile);
   return { platform, cwd, defaults, profile: Object.fromEntries(Object.entries(profile).filter(([, value]) => value !== undefined)) };
 }
@@ -6037,7 +6042,7 @@ function moss_group_config(home, room_id) {
 function validate_moss_group_preferences(home, settings, key, input, strict_speed = false) {
   const preferences = moss_windows_patch({ [key]: moss_window_preferences(input) })[key];
   check_extra_directories(moss_group_cwd(home, key), preferences.read_directories);
-  if (!preferences.adapter && !preferences.service_tier) return preferences;
+  if (!preferences.adapter && !preferences.service_tier && !preferences.project_access) return preferences;
   const config = !preferences.adapter && moss_group_config(home, moss_windows(home)[key]?.room);
   const { adapter } = moss_group_software(settings, preferences, config);
   const tier = moss_group_speed(adapter, preferences.service_tier);
@@ -6052,7 +6057,8 @@ function moss_group_view(home, settings, preferences, room_id) {
     ? moss_group_config(home, room_id) : undefined;
   const { adapter, preset } = moss_group_software(settings, preferences, config);
   const [selected] = steward_software(settings, adapter, preset);
-  return { ...preferences, service_tier: moss_group_speed(adapter, preferences.service_tier), window_software: { adapter, preset: selected || preset } };
+  return { ...preferences, project_access: moss_group_access(adapter, preferences.project_access),
+    service_tier: moss_group_speed(adapter, preferences.service_tier), window_software: { adapter, preset: selected || preset } };
 }
 
 /** Window settings keep the selection separate from the software resolved for the next group delivery. */
@@ -6159,7 +6165,7 @@ async function create_moss_group(home, channel, chat, preferences, options) {
   mkdirSync(cwd, { recursive: true, mode: 0o700 });
   const room = { title: chat.title, mode: 'free', host: platform, members: [platform], system_kind: 'steward_group',
     window: { channel: channel.id, chat_id: chat.id }, submission_id: `moss-window-${createHash('sha256').update(cwd).digest('hex')}` };
-  const launched = await launch_discussion(home, { entry: 'web', site: steward_site(home), cwd, room, project_access: 'read',
+  const launched = await launch_discussion(home, { entry: 'web', site: steward_site(home), cwd, room, project_access: profile.project_access,
     extra_directories: group_read_directories(preferences.read_directories), without_saved_tools: true,
     participants: { [platform]: profile }, host_permissions: { items: [] } },
   { ...options, group_channel_label: channel.label, group_default_model: defaults.model, group_default_effort: defaults.effort });
@@ -6212,6 +6218,11 @@ export async function moss_group_command(home, input, options = {}) {
     const merged = { ...saved, ...input.settings };
     if (Object.hasOwn(input.settings || {}, 'read_directory') && !Object.hasOwn(input.settings, 'read_directories')) delete merged.read_directories;
     const preferences = validate_moss_group_preferences(home, settings, key, merged, input.settings?.service_tier !== undefined);
+    if (input.settings?.project_access) {
+      const view = moss_group_view(home, settings, preferences, current?.room);
+      if (view.project_access !== input.settings.project_access)
+        throw new Error(t('{software} 不支持此档位', { software: adapter_profile(view.window_software.adapter)?.label || 'MOSS' }));
+    }
     if (action === 'group-settings') {
       if (!current) throw new Error(t('请先开启此 MOSS 群窗口。'));
       save_launch_settings(home, {}, { windows: { ...all, [key]: preferences } });
@@ -6518,6 +6529,7 @@ function group_delivery_changed(home, config, key) {
   if (adapter === profile.adapter && (!platform || platform === platform_of(name)) && (profile.model || '') === (preferences.model || config.moss_window.default_model || '') &&
       (profile.effort || '') === (preferences.effort || config.moss_window.default_effort || '') &&
       (profile.service_tier || '') === moss_group_speed(adapter, preferences.service_tier) &&
+      profile.project_access === moss_group_access(adapter, preferences.project_access) &&
       JSON.stringify(config.extra_directories || []) === JSON.stringify(group_read_directories(preferences.read_directories))) return null;
   return settings;
 }

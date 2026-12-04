@@ -773,7 +773,8 @@ CREATE TABLE IF NOT EXISTS execution_capabilities (
     stop_result TEXT NOT NULL DEFAULT '' CHECK(stop_result IN ('','stopped','unstoppable','unconfirmed')),
     steer INTEGER CHECK(steer IN (0,1)),
     -- The runner can stop the software's turn and continue the same session, so a pause keeps the execution.
-    resume INTEGER CHECK(resume IN (0,1))
+    resume INTEGER CHECK(resume IN (0,1)),
+    group_owner_context INTEGER NOT NULL DEFAULT 0
 );
 -- What the owner said into one running execution without ending it (an interjection from the private-chat page), and
 -- whether the runner got it into the member's software: pending until the runner reports delivered or failed. A retry

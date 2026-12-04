@@ -181,18 +181,23 @@ function model_actions() {
 function access_action() {
   const adapter = window_software.value.adapter;
   const is_private = kind.value === "steward_private", group = kind.value === "steward_group";
-  const current = is_private ? window_software.value.project_access || "read" : group ? "read"
+  const current = is_private ? window_software.value.project_access || "read" : group
+    ? rail_models.value?.participants?.[moss_member.value?.name]?.project_access || window_software.value.project_access || "read"
     : settings.value?.project_access || access_levels(adapter).at(-1);
-  const allowed = is_private ? ["read", "auto"] : [current];
-  const restriction = is_private ? t("私信窗口只能只读或自动") : group ? t("群窗口固定只读")
-    : t("主理人固定使用软件支持的最高档。");
+  const allowed = is_private ? ["read", "auto"] : group ? access_levels(adapter) : [];
+  const restriction = is_private ? t("私信窗口只能只读或自动") : t("主理人固定使用软件支持的最高档。");
   const options = access_options(adapter, bridge.full_only_hint?.(adapter)).map(option => ({
-    ...option, label: t(option.label), disabled: !is_private || !allowed.includes(option.value) || option.disabled,
-    hint: !is_private || !allowed.includes(option.value) ? restriction : option.disabled ? t(option.hint) : undefined,
+    ...option, label: t(option.label), disabled: !allowed.includes(option.value) || option.disabled,
+    hint: group || allowed.includes(option.value) ? (option.disabled ? t(option.hint) : undefined) : restriction,
   }));
   return choice_menu(t("项目权限"), "i-lucide-shield", settings_reason.value, options, {
-    current, select: project_access => {
-      if (is_private && allowed.includes(project_access)) save_window({ project_access });
+    current, select: async project_access => {
+      if (!allowed.includes(project_access) || project_access === current) return;
+      if (!group) return save_window({ project_access });
+      if (!moss_member.value) return;
+      try {
+        if (await bridge.set_member_access({ name: moss_member.value.name, project_access })) bridge.notify("info", t("已保存"));
+      } catch (error) { bridge.notify("error", error.message); }
     },
   });
 }
@@ -281,7 +286,7 @@ const loaded_work = computed(() => {
       </div>
       </UContextMenu>
     </section>
-    <section class="pb-section moss-experience">
+    <section v-if="kind === 'steward'" class="pb-section moss-experience">
       <button type="button" class="moss-experience-link" :title="t('打开经验页')" @click="open_experience_page">
         <UIcon name="i-lucide-book-open" /><span>{{ t("经验") }}</span><span v-if="experience_waiting" class="moss-experience-count">{{ experience_waiting }}</span>
         <UIcon name="i-lucide-chevron-right" class="moss-experience-arrow" />

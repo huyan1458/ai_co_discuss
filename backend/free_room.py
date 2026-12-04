@@ -245,7 +245,7 @@ LATER_COLUMNS = {"room_members": {"access": "TEXT NOT NULL DEFAULT 'runner'", "s
                  "free_sequences": {"gates": "TEXT NOT NULL DEFAULT '[]'"},
                  "room_rewinds": {"restore_files": "INTEGER NOT NULL DEFAULT 0 CHECK(restore_files IN (0,1))",
                                   "restore_executions": "TEXT NOT NULL DEFAULT '[]'", "restore_result": "TEXT"},
-                 "execution_capabilities": {"steer": "INTEGER", "resume": "INTEGER"},
+                 "execution_capabilities": {"steer": "INTEGER", "resume": "INTEGER", "group_owner_context": "INTEGER NOT NULL DEFAULT 0"},
                  "member_capabilities": {"image_model": "TEXT NOT NULL DEFAULT ''"},
                  "execution_failures": {"reset_at": "INTEGER NOT NULL DEFAULT 0"},
                  "free_host_checkins": {"idle_notice": "INTEGER NOT NULL DEFAULT 0"},
@@ -2331,8 +2331,8 @@ def keep_working(connection, room_id, host, message_id, chain_id, execution_id):
     next_id = connection.execute("""INSERT INTO member_executions (room_id,member_id,client_id,session_id,lease_until,created_at,cwd,model,effort)
         VALUES (?,?,?,?,?,?,?,?,?)""", (room_id, host["id"], f"keep-working-{execution_id}", previous["session_id"],
                                         now + LEASE_SECONDS, now, previous["cwd"], previous["model"], previous["effort"])).lastrowid
-    connection.execute("""INSERT INTO execution_capabilities (execution_id,room_id,stoppable,progress,steer,resume)
-        SELECT ?,room_id,stoppable,progress,steer,resume FROM execution_capabilities WHERE execution_id=?""", (next_id, execution_id))
+    connection.execute("""INSERT INTO execution_capabilities (execution_id,room_id,stoppable,progress,steer,resume,group_owner_context)
+        SELECT ?,room_id,stoppable,progress,steer,resume,group_owner_context FROM execution_capabilities WHERE execution_id=?""", (next_id, execution_id))
     insert_request(connection, room_id, host["id"], message_id, chain_id, "keep_working", "host")
     connection.execute("UPDATE member_requests SET status='delivering',execution_id=? WHERE message_id=? AND member_id=?",
                        (next_id, message_id, host["id"]))
@@ -4710,8 +4710,11 @@ def execution_detail(connection, row):
             if detail.get("restricted_group_report") or any(external_relay_root(root) for root in roots):
                 detail["restricted_origin"] = True
     if kind and kind["system_kind"] == "steward_group":
+        from .moss_delegation import execution_roots, owner_execution
         from .moss_window_messages import tag_waking_messages
         tag_waking_messages(connection, row["room_id"], row["id"], requests)
+        roots = execution_roots(connection, row["room_id"], row["member_id"], row["id"])
+        detail["group_owner_only"] = owner_execution(connection, row["room_id"], row["member_id"], row["id"], roots)
         detail["interjections"] = execution_interjections(connection, row["id"], row["status"])
     detail["background_supplement"] = bool(message_queue.background_requests(connection, row["room_id"], row["id"]))
     proposal = proposal_summaries(connection, [row["id"]]).get(row["id"])
@@ -5404,10 +5407,12 @@ def execution_action(connection, room_id, execution_id, token, payload, member=N
         # Older runners report no `steer` or `resume`; their deliveries take no interjection and no pause.
         if type(payload.get("steer", False)) is not bool or type(payload.get("resume", False)) is not bool:
             raise ValueError(Text("delivery 的 steer 与 resume 须为布尔值"))
-        connection.execute("""INSERT INTO execution_capabilities (execution_id,room_id,stoppable,progress,steer,resume) VALUES (?,?,?,?,?,?)
+        connection.execute("""INSERT INTO execution_capabilities (execution_id,room_id,stoppable,progress,steer,resume,group_owner_context) VALUES (?,?,?,?,?,?,?)
             ON CONFLICT(execution_id) DO UPDATE SET stoppable=excluded.stoppable,progress=excluded.progress,steer=excluded.steer,
-            resume=excluded.resume""", (execution_id, room_id, int(payload["stoppable"]), int(payload["progress"]),
-                                        int(payload.get("steer", False)), int(payload.get("resume", False))))
+            resume=excluded.resume,group_owner_context=MAX(group_owner_context,excluded.group_owner_context)""",
+                           (execution_id, room_id, int(payload["stoppable"]), int(payload["progress"]),
+                            int(payload.get("steer", False)), int(payload.get("resume", False)),
+                            int(payload.get("group_owner_context") is True)))
     elif action == "background_tasks":
         # The latest list replaces the earlier one; it may arrive just after the execution ended, with the final states.
         tasks = checked_background_tasks(payload)

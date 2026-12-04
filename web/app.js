@@ -6871,7 +6871,8 @@ async function submit_room(event, folder_id = null, { accepted = null, rejected 
   try {
     room = await update_directory({ key: "create-room", label: t('「{value1}」创建', { value1: payload.title }),
       error_message: launching ? error => `「${payload.title}」${error.message}` : null,
-      apply: () => { state.creating_room = { ...payload, launch_summary, free: { max_rounds }, opened: Boolean(accepted), submission_id: pending.id }; },
+      // `quick_start`: the finished room will offer its workflow choice (none chosen, nothing said yet), so the placeholder lays it out too (#25207).
+      apply: () => { state.creating_room = { ...payload, launch_summary, free: { max_rounds }, opened: Boolean(accepted), submission_id: pending.id, quick_start: !options.workflow && !discussion && !goal }; },
       rollback: () => {
         state.creating_room = null;
         // Someone who moved on to another room stays there.
@@ -12022,6 +12023,11 @@ async function load_decision_input(decision_id) {
   return request_json(`/api/rooms/${state.room.id}/scheduler-decisions/${decision_id}`);
 }
 
+/** One page of the room's smart-scheduling decisions, newest first, older than decision `before` when given. */
+function load_decision_page(room_id, before = null) {
+  return request_json(`/api/rooms/${room_id}/scheduler-decisions${before ? `?before=${before}` : ""}`);
+}
+
 /** Render independently configurable expert modes without changing identity names. */
 function render_expert_inputs(container_id, experts) {
   element(container_id).innerHTML = [...new Set([...Object.keys(default_experts()), ...Object.keys(experts).filter(platform_of)])].map((name) =>
@@ -13902,7 +13908,7 @@ function change_view_theme(theme) {
   try { localStorage.setItem(THEME_STORAGE_KEY, document.documentElement.dataset.theme); } catch { /* Keep the session preference. */ }
 }
 
-window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, rate_dispatch, load_dispatch_case, feedback_software, send_feedback, upload_feedback_file, upload_progress,
+window.discuss_view = { snapshot: view_snapshot, write_field: write_view_field, write_create_preferences, notify, load_decision_input, load_decision_page, rate_dispatch, load_dispatch_case, feedback_software, send_feedback, upload_feedback_file, upload_progress,
   apply_room_template, capture_create_template_draft, capture_room_template_draft, save_room_template, rename_room_template, delete_room_template, set_default_room_template,
   write_launch: write_launch_field, default_launch_entry, launch_ready, platform_configured, description_template, save_description_template, description_draft, write_description_draft, clear_card_drafts, preset_origin, preset_origin_info, preset_skilled, describe_member, set_chain_rounds, continue_chain, expert_presets, project_presets, reorder_expert_presets, load_project_presets, clear_project_presets, apply_expert_preset, unique_instance, member_label, default_name, label_draft, write_label_draft, preset_identity, save_expert_preset, delete_expert_preset, workflow_key, preset_key, write_room_connection, write_room_adapter, launch_clients: LAUNCH_CLIENTS,
   save_quota_pins, save_quota_plan, refresh_account_quotas, launch_model_state, sort_model_items, load_launch_models, write_launch_model, save_launch_api_key, create_launch_project, remove_launch_projects, display_path, write_scheduler, save_scheduler_api_key, save_search_api_key, check_scheduler, write_named_followup, write_create_discussion, write_create_goal, write_create_chain_rounds, write_create_relay_rounds, check_launch_api, launch_summary, launch_can_set_access, full_only_hint, pick_launch_directory, browse_local_directory, list_remote_directories, save_launch_projects, restore_launch_profile, reset_create_form, empty_discussion_message,

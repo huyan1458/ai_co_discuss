@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { adapter_profile } from './adapters/profiles.mjs';
 import { atomic_json } from './files.mjs';
 import { MAX_EXTRA_DIRECTORIES } from './discussion_runner.mjs';
 import { group_private_sites, group_public_text, send_group_attachment, store_channel_files } from './channels.mjs';
@@ -77,15 +78,17 @@ export const RETIRED_STEWARD_SKILL = 'discuss-report';
 /** Validate the owner's editable preferences without accepting room identity or usage from the caller. */
 export function moss_window_preferences(value = {}) {
   const { work_policy = 'small', daily_limit = DEFAULT_DAILY_LIMIT, daily_tasks = 5, adapter = '', preset = '', model = '', effort = '', service_tier = '', read_directory = '', skills = [] } = value;
+  const { project_access = '' } = value;
   const read_directories = value.read_directories ?? (read_directory ? [read_directory] : []);
-  if (!WORK_POLICIES.has(work_policy) || !Number.isSafeInteger(daily_limit) || daily_limit < 0 ||
+  if (!['', 'read', 'write', 'auto', 'full'].includes(project_access) ||
+      !WORK_POLICIES.has(work_policy) || !Number.isSafeInteger(daily_limit) || daily_limit < 0 ||
       !Number.isSafeInteger(daily_tasks) || daily_tasks < 0 || typeof adapter !== 'string' || typeof preset !== 'string' || typeof read_directory !== 'string' ||
       !Array.isArray(read_directories) || read_directories.length > MAX_EXTRA_DIRECTORIES || read_directories.some(path => typeof path !== 'string' || !isAbsolute(path)) ||
       !Array.isArray(skills) || skills.some(id => typeof id !== 'string' || !/^[a-z0-9][a-z0-9_-]*$/i.test(id) ||
         ['local-stt-setup', 'local-tts-setup', 'notify-setup', 'cloudflare-deploy'].includes(id.toLowerCase())) ||
       typeof model !== 'string' || typeof effort !== 'string' || typeof service_tier !== 'string') throw new Error(t('MOSS 群窗口设置无效。'));
   return { habit: window_text(value.habit ?? ''), about: window_text(value.about ?? ''), work_policy, daily_limit, daily_tasks,
-    adapter, preset, model, effort, service_tier, read_directories, read_directory: read_directories[0] || '', skills: [...new Set(skills.filter(id => id.toLowerCase() !== RETIRED_STEWARD_SKILL))] };
+    adapter, preset, model, effort, service_tier, project_access, read_directories, read_directory: read_directories[0] || '', skills: [...new Set(skills.filter(id => id.toLowerCase() !== RETIRED_STEWARD_SKILL))] };
 }
 
 /** Resolve preferences at task time. An empty override uses the group default. */
@@ -95,6 +98,13 @@ export function moss_window_habits(settings, key, { configured_only = false } = 
   const preferences = moss_window_preferences(windows[key]);
   return { ...preferences, habit: preferences.habit || window_text(habits.group || '') ||
     (configured_only ? '' : t('简短、口语，不用 Markdown，只回答问题和查资料。')) };
+}
+
+/** Use only levels this window's current software can enforce. */
+export function moss_group_access(adapter, access, owner = true) {
+  const levels = adapter_profile(adapter)?.access_levels || [];
+  const configured = access && levels.includes(access) ? access : levels.includes('write') ? 'write' : 'read';
+  return owner || configured === 'read' ? configured : levels.includes('write') ? 'write' : 'read';
 }
 
 /** Apply only the two editable defaults, preserving fields not included in this update. */
@@ -538,8 +548,8 @@ async function deliver_group_interjection(home, key, ops, pack, fresh) {
     settle_group_pack(home, key, ops, pack, { accepted: sent ? item.message_ids : [], sent, interjection: item.id });
     return true;
   } catch (error) {
-    if (['group_sources_unavailable', 'group_guest_execution_limit'].includes(error.code)
-      && await repack_group_delivery(home, key, ops, pack, error.message_ids, error.code === 'group_guest_execution_limit'))
+    if (['group_sources_unavailable', 'group_guest_execution_limit', 'group_owner_context'].includes(error.code)
+      && await repack_group_delivery(home, key, ops, pack, error.message_ids, error.code !== 'group_sources_unavailable'))
       return !moss_windows(home)[key]?.delivery_pack;
     if (['group_execution_ended', 'group_execution_blocked', 'group_sources_claimed', 'group_execution_limit'].includes(error.code)) {
       settle_group_pack(home, key, ops, pack);

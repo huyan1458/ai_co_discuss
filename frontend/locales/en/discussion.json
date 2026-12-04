@@ -538,5 +538,18 @@
   "管理 API 生图。订阅生图由主持人安排，不受此开关限制。": "Manage API image generation. The host can arrange subscription image generation regardless of this setting.",
   "未添加。此房间不能调用 API 生图。": "Not added. This room cannot use the image API.",
   "此房间未开启 API 生图。要开启，请选择“API 生图”或“两者都开”。": "The image API is off for this room. Select “API image generation” or “Enable both” to turn it on.",
-  "订阅生图": "Subscription images"
+  "订阅生图": "Subscription images",
+  "未采用": "Not applied",
+  "读取智能调度记录失败：{value1}": "Couldn't load smart scheduling records: {value1}",
+  "消息 #{value1}": "Message #{value1}",
+  "{value1}：（已撤回）": "{value1}: (withdrawn)",
+  "筛选智能调度记录": "Filter smart scheduling records",
+  "智能调度对每条消息回答几道固定的选择题，列出各选项的概率，程序按门槛决定是否采用；它不写理由。展开一条可看每题的概率与模型看到的输入。": "For each message, smart scheduling answers a few fixed multiple-choice questions and gives each option a probability; the program applies the result only above a threshold. It writes no reasoning. Expand a record to see each question's odds and the input the model saw.",
+  "正在读取智能调度记录": "Loading smart scheduling records",
+  "没有符合筛选的记录": "No records match this filter",
+  "这个房间还没有智能调度记录": "This room has no smart scheduling records yet",
+  "在消息中查看 #{value1}": "Show #{value1} in messages",
+  "加载更早的记录": "Load earlier records",
+  "智能调度记录": "Smart scheduling records",
+  "在自己的房间里，这里按时间列出智能调度对每条消息的判断：选了什么、各选项的概率、模型看到的输入。分享页不包含这些记录。": "In your own room, this lists smart scheduling's decision on each message over time: what it chose, each option's probability, and the input the model saw. Share pages don't include these records."
 }

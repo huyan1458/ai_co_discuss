@@ -2,6 +2,12 @@
 
 This changelog records major changes by npm package version. Entries before 0.5.0 cover selected milestones. The Chinese edition is available in `CHANGELOG.zh-CN.md`. The version number at the top left of the website links to the changelog.
 
+## 0.6.8 (2026-12-03 21:05)
+
+- New: Expand "Room performance" under "Details" in the analytics report to see each room's model usage and delivery times, and jump into a room.
+- New: A "Scheduling" tab at the top of a room lists every scheduling decision, its choice and confidence, linking back to the message.
+- Changed: Pick a "Category" when editing a workflow; workflow pickers group by category.
+
 ## 0.6.7 (2026-12-03 13:38)
 
 - New: MOSS can work in linked QQ groups, merging group messages live, escalating to private chat, and looking up group history and files.

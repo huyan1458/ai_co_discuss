@@ -144,6 +144,9 @@ def save_interjection_pack(connection, room_id, execution, ids, submission):
     initiator = group_task_initiator(connection, room_id, execution["id"])
     rows = packed_messages(connection, room_id, ids)
     guest_ids = [row["id"] for row in rows if not row["owner"]]
+    if guest_ids and group_owner_context(connection, execution["id"]):
+        raise group_interjection_conflict("group_owner_context",
+            Text("群友消息留待独立执行"), message_ids=guest_ids)
     if guest_ids and execution_guest_packs(connection, execution["id"]) >= MAX_GUEST_PACKS_PER_EXECUTION:
         raise group_interjection_conflict("group_guest_execution_limit",
             Text("本次执行已达到群友插话上限 {limit}，余下消息留待下一轮", limit=MAX_GUEST_PACKS_PER_EXECUTION),
@@ -159,6 +162,12 @@ def save_interjection_pack(connection, room_id, execution, ids, submission):
     connection.executemany("INSERT INTO interjection_messages VALUES (?,?,?)",
                            [(item["id"], message, message in accepted) for message in ids])
     return {**item, "message_ids": selected}
+
+
+def group_owner_context(connection, execution_id):
+    """Whether a started group process has the owner's workspace and session."""
+    return connection.execute("""SELECT 1 FROM execution_capabilities
+        WHERE execution_id=? AND group_owner_context=1""", (execution_id,)).fetchone() is not None
 
 
 def execution_guest_packs(connection, execution_id):

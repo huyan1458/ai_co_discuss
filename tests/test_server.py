@@ -288,6 +288,26 @@ class DiscussionTests(unittest.TestCase):
         self.assertEqual(self.request(f"{url}/{result['id']}")[1]["detail"], detail)
         self.assertEqual(self.request(url, {**decision, "detail": detail + detail[:4]})[0], 400)
 
+    def test_scheduler_decision_list_pages_newest_first_with_judged_message(self):
+        """The record page reads every decision of the room a page at a time, each with the message it judged."""
+        base = f"/api/rooms/{self.room['id']}"
+        status, message = self.request(base + "/messages", {"author": "用户", "text": "看一下这个 pdf",
+                                                            "submission_id": "decision-list"})
+        self.assertEqual(status, 201, message)
+        message_id = message["message"]["id"]
+        decision = {"kind": "interjection", "label": "note", "provider": "jev", "applied": False, "confidence": 0.86,
+                    "after_message_id": message_id, "detail": [{"question": "Q", "choices": ["a", "b"], "choice": "a"}]}
+        ids = [self.request(base + "/scheduler-decisions", decision)[1]["id"] for _ in range(55)]
+        status, page = self.request(base + "/scheduler-decisions")
+        self.assertEqual(status, 200, page)
+        self.assertEqual([item["id"] for item in page["decisions"]], ids[::-1][:50])
+        self.assertTrue(page["has_more"])
+        self.assertEqual(page["decisions"][0]["detail"], decision["detail"])
+        self.assertEqual(page["decisions"][0]["message"]["excerpt"], "看一下这个 pdf")
+        rest = self.request(base + f"/scheduler-decisions?before={page['decisions'][-1]['id']}")[1]
+        self.assertEqual([item["id"] for item in rest["decisions"]], ids[4::-1])
+        self.assertFalse(rest["has_more"])
+
     def test_runner_text_metadata_http_storage_and_rejection_are_atomic(self):
         """Runner templates persist on their records, and invalid templates leave no partial writes."""
         base = f"/api/rooms/{self.room['id']}"

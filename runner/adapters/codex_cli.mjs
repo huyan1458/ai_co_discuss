@@ -100,7 +100,8 @@ export function codex_permissions(config, task, platform = process.platform) {
   // is added (必 10, review M3).
   // The expert's own knowledge is writable like its drafts, whatever its project access.
   const knowledge = task.knowledge_directory ? { [resolve(task.knowledge_directory).replaceAll('\\', '/')]: 'write' } : {};
-  const filesystem = { ':root': 'read', ...extras, [drafts]: 'write', ...knowledge };
+  const protected_paths = Object.fromEntries((task.protected_workspace_paths || []).map(path => [path.replaceAll('\\', '/'), 'read']));
+  const filesystem = { ':root': 'read', ...extras, [drafts]: 'write', ...knowledge, ...protected_paths };
   const rules = Object.entries(filesystem).map(([path, access]) => `${JSON.stringify(path)}=${JSON.stringify(access)}`).join(',');
   const profile = `{extends=${JSON.stringify(base)},filesystem={${rules}},network={enabled=true}}`;
   // The Windows sandbox account cannot write the user's TEMP, so PowerShell starts in ConstrainedLanguage and Codex's
@@ -112,7 +113,8 @@ export function codex_permissions(config, task, platform = process.platform) {
   // and Codex's automatic review answers instead of a person (tested 0.163).
   const approval = config.project_access === 'auto' ? ['-c', 'approval_policy="on-request"', '-c', 'approvals_reviewer="auto_review"']
     : ['-c', 'approval_policy="never"'];
-  return { name, args: ['-c', `default_permissions=${JSON.stringify(name)}`, '-c', `permissions.${name}=${profile}`, ...approval, ...temp] };
+  const defaults = task.protected_workspace_paths ? ['-c', 'project_doc_fallback_filenames=[]'] : [];
+  return { name, args: ['-c', `default_permissions=${JSON.stringify(name)}`, '-c', `permissions.${name}=${profile}`, ...approval, ...temp, ...defaults] };
 }
 
 /** Read effective Codex config through its local CLI; no thread or model is started. */
@@ -252,9 +254,21 @@ function lifecycle(state, event, task, bind) {
       }
     }, CLI_EXIT_GRACE_MS);
   }
+  if (event.type === 'item.completed' && event.item?.type === 'command_execution') sandbox_start_failure(state, event.item);
   if (event.type === 'turn.failed') { state.error = event.error?.message || 'Codex CLI 执行失败'; state.failure_info = event.error; }
   if (event.type === 'error') { state.diagnostic = event.message || 'Codex CLI 返回错误'; if (!state.error) state.failure_info = event; }
   remember_writer_conflict(state, state.error || state.diagnostic);
+}
+
+/**
+ * The Windows sandbox could not start any command (§3.13-8/9 of the communication notes): the turn then ends without
+ * reading its task, so the room is told why instead of "ended without an answer". A command that ran clears it.
+ */
+function sandbox_start_failure(state, item) {
+  if (item.exit_code === 0) state.command_ran = true;
+  const reason = String(item.aggregated_output || '').match(/Failed to create unified exec process:\s*([^\r\n]+)/)?.[1];
+  if (reason && !state.denial) state.denial = state.sandbox_denial = `的 Codex 沙箱无法启动命令（${reason.trim().slice(0, 120)}），读不到任务；可把项目权限改为“全放开”，或修复本机 Codex 沙箱`;
+  if (state.command_ran && state.denial && state.denial === state.sandbox_denial) state.denial = '';
 }
 
 /** Classify only software-provided codes; text, unknown codes and conflicting fields stay unclassified. */
@@ -634,6 +648,21 @@ async function chat(config, binding, task, spawn_process, user_home) {
   return daemon_chat(link, binding.session_id, task);
 }
 
+/** Use the standalone Windows sandbox for the native npm CLI, even when launched from the desktop app. */
+function deliver(config, binding, task, spawn_process, user_home) {
+  if (process.platform === 'win32' && /[\\/]@openai[\\/]codex-win32-(?:x64|arm64)[\\/]vendor[\\/][^\\/]+[\\/]bin[\\/]codex\.exe$/i.test(config.executable)) {
+    const spawn_cli = spawn_process;
+    spawn_process = (command, args, options) => {
+      const env = { ...(options.env ?? process.env) };
+      for (const name of Object.keys(env)) {
+        if (name.toUpperCase() === 'CODEX_WINDOWS_REGISTERED_CORE') delete env[name];
+      }
+      return spawn_cli(command, args, { ...options, env });
+    };
+  }
+  return cli_delivery(codex_cli, config, binding, task, spawn_process, user_home);
+}
+
 /** Recover only the recorded root turn in its thread. */
 async function recover_turn(record) {
   const unknown = { status: 'unknown', exact: false };
@@ -672,7 +701,8 @@ export const codex_cli = {
   readonly_artifact_directories,
   recover_turn, failure_class,
   id: 'codex_cli', catalog_source: 'codex-app-server',
-  deliver: (config, binding, task, spawn_process, user_home) => cli_delivery(codex_cli, config, binding, task, spawn_process, user_home),
+  workspace_metadata: { files: ['AGENTS.md', 'AGENTS.override.md'], directories: ['.codex', '.agents'] },
+  deliver,
   chat,
   invocation, lifecycle, exit_error, events,
   on_stderr: remember_writer_conflict,

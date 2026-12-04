@@ -686,6 +686,8 @@ let debug_log = null;
 /** Follow growing status cards until scrolling farther would hide the sent message's heading. */
 function follow_destination(element) {
   const bottom = element.scrollHeight - element.clientHeight;
+  // An empty room reads from the top (#25166): the topic card first, then the welcome and its workflow choice.
+  if (!sent_position && element.querySelector(".channel-empty")) return 0;
   if (!sent_position) return bottom;
   const latest = view.value.messages.at(-1);
   const sending = view.value.sending_previews?.some(card => card.id === sent_position.id) ?? view.value.sending_preview?.id === sent_position.id;

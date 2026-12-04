@@ -6564,6 +6564,37 @@ def scheduler_decision_view(connection, room_id, decision_id, token):
     return result
 
 
+DECISION_PAGE_SIZE = 50
+DECISION_EXCERPT_CHARS = 120
+
+
+def scheduler_decision_page(connection, room_id, token, before=None, limit=DECISION_PAGE_SIZE):
+    """List the room's smart-scheduling decisions newest first, a page at a time, each with the message it judged.
+
+    `before` is the smallest decision id already shown; `has_more` says whether older ones remain.
+    """
+    if session_read_boundary(connection, room_id, token) is not None:
+        raise PermissionError(Text('独立观点阶段不能读取智能调度判断'))
+    limit = max(1, min(int(limit), DECISION_PAGE_SIZE))
+    rows = connection.execute(f"{DECISION_SELECT} WHERE d.room_id=? AND d.id<? ORDER BY d.id DESC LIMIT ?",
+                              (room_id, before or MAX_MESSAGE_ID, limit + 1)).fetchall()
+    decisions = [dict(row) for row in rows[:limit]]
+    ids = json.dumps([item["id"] for item in decisions])
+    details = {row[0]: json.loads(row[1]) for row in connection.execute(
+        "SELECT decision_id,detail FROM scheduler_decision_details WHERE decision_id IN (SELECT value FROM json_each(?))", (ids,))}
+    messages = {row[0]: row for row in connection.execute(
+        """SELECT m.id,m.author,m.text,EXISTS(SELECT 1 FROM message_withdrawals w WHERE w.message_id=m.id) FROM messages m
+           WHERE m.room_id=? AND m.id IN (SELECT value FROM json_each(?))""",
+        (room_id, json.dumps(sorted({item["after_message_id"] for item in decisions}))))}
+    for decision in decisions:
+        decision["detail"] = details.get(decision["id"])
+        decision["texts"] = load_texts(connection, "decision", decision["id"])
+        message = messages.get(decision["after_message_id"])
+        decision["message"] = {"author": message[1], "withdrawn": bool(message[3]),
+                               "excerpt": "" if message[3] else message[2][:DECISION_EXCERPT_CHARS]} if message else None
+    return {"decisions": decisions, "has_more": len(rows) > limit}
+
+
 def search_scope(connection, room_id, token, cutoff):
     """Share the transcript and execution reading boundary between both search entry points."""
     reader = None
@@ -10603,6 +10634,10 @@ class DiscussionHandler(BaseHTTPRequestHandler):
         token = self.headers.get("X-Discussion-Token", "")
         if parts[3:] == ["scheduler-decisions"] and method == "POST":
             result = record_scheduler_decision(connection, room_id, token, self.read_payload())
+        elif parts[3:] == ["scheduler-decisions"] and method == "GET":
+            query = parse_qs(urlsplit(self.path).query)
+            before = query.get("before", [""])[0]
+            result = scheduler_decision_page(connection, room_id, token, int(before) if before.isdigit() else None)
         elif len(parts) == 5 and parts[3] == "scheduler-decisions" and method == "GET":
             result = scheduler_decision_view(connection, room_id, int(parts[4]), token)
         elif parts[3:] == ["scheduler-routing"] and method == "POST":

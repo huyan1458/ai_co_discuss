@@ -11,6 +11,7 @@ from time import monotonic
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .analytics_dispatch import dispatch_quality
+from .analytics_rooms import TOKEN_WEIGHTS, room_performance
 from .analytics_live import live_snapshot
 from .analytics_scheduler import scheduler_quality
 from .moss_results import DELEGATED_SENDS
@@ -157,7 +158,9 @@ SELECT r.id,r.room_id,r.message_id,r.chain_id,r.created_at,r.status,mbr.name,mbr
        (m.author='用户' AND NOT EXISTS(SELECT 1 FROM message_relays l WHERE l.message_id=m.id)
          AND NOT EXISTS(SELECT 1 FROM internal_task_messages i WHERE i.message_id=m.id)) AS initiated,
        CAST(strftime('%s',m.created_at) AS INTEGER) AS sent,CAST(strftime('%s',a.created_at) AS INTEGER) AS answered,
-       coalesce(w.kind,aw.kind) AS withdrawal,e.result,c.reason,coalesce(prior.dispatched,e.created_at) AS dispatched
+       r.execution_id, prior.request_id IS NOT NULL AS had_retry,
+       coalesce(e.model,(SELECT old.model FROM retried_requests rr JOIN member_executions old ON old.id=rr.execution_id
+           WHERE rr.request_id=r.id ORDER BY rr.execution_id LIMIT 1),'') AS delivery_model, coalesce(w.kind,aw.kind) AS withdrawal,e.result,c.reason,coalesce(prior.dispatched,e.created_at) AS dispatched
 FROM member_requests r LEFT JOIN prior ON prior.request_id=r.id JOIN messages m ON m.id=r.message_id
 JOIN room_directory d ON d.room_id=r.room_id AND d.system_kind=''
 JOIN room_members mbr ON mbr.id=r.member_id LEFT JOIN member_labels l ON l.room_id=r.room_id AND l.name=mbr.name
@@ -717,12 +720,14 @@ def snapshot(connection, params, cache, now):
     if params.get("range") == "all" and "from" not in params and "to" not in params:
         first = connection.execute("""SELECT MIN(r.created_at) FROM member_requests r
             JOIN room_directory d ON d.room_id=r.room_id AND d.system_kind=''""").fetchone()[0]
+        first_run = connection.execute("""SELECT min(e.created_at) FROM member_executions e
+            JOIN room_directory d ON d.room_id=e.room_id AND d.system_kind=''""").fetchone()[0]
         first_wait = connection.execute("""SELECT MIN(w.created_at) FROM room_waits w
             JOIN room_directory d ON d.room_id=w.room_id AND d.system_kind=''""").fetchone()[0]
         sealed_first = connection.execute("SELECT MIN(day) FROM analytics_sealed_days").fetchone()[0]
         first_decision = connection.execute("""SELECT MIN(unixepoch(s.created_at)) FROM scheduler_decisions s
             JOIN room_directory d ON d.room_id=s.room_id AND d.system_kind=''""").fetchone()[0]
-        candidates = [int(stamp) for stamp in (first, first_wait, first_decision, first_share_activity(connection)) if stamp]
+        candidates = [int(stamp) for stamp in (first, first_run, first_wait, first_decision, first_share_activity(connection)) if stamp]
         if sealed_first:
             candidates.append(int(datetime.combine(date.fromisoformat(sealed_first), time.min, timezone.utc).timestamp()))
         earliest = min(candidates) if candidates else None
@@ -762,13 +767,15 @@ def snapshot(connection, params, cache, now):
     scope = {"mode": mode, "rooms": len(rooms), "sealed_rooms": retained, "included_rooms": len(rooms) + retained,
              "includes_archived": True, "sealed_day_tz": "UTC", "sealed_counts": SEALED_COUNTS,
              "sealed_distributions": SEALED_DISTRIBUTIONS,
-             "current_only": ["active_seconds", "folders", "rooms", "peak", "concurrency", "issues", "queue", "affected_requests", "members", "models", "workflows", "insights", "scheduler", "share_totals"]}
+             "current_only": ["active_seconds", "folders", "rooms", "room_performance", "peak", "concurrency", "issues", "queue", "affected_requests", "members", "models", "workflows", "insights", "scheduler", "share_totals"]}
     scheduler = scheduler_quality(connection, start, end, distribution)
     result = dict(range=dates, scope=scope,
                   share_totals=share_totals(connection, attempts, start, end),
                   overview=overview(facts, start, end, sealed), previous=overview(facts, previous, start, prior),
                   time={**time_stats(connection, requests, executions, (start, end), now, sealed), **activity},
                   members=members, models=models, workflows=workflow_stats(connection, attempts),
+                  token_weights=TOKEN_WEIGHTS,
+                  room_performance=room_performance(connection, requests, (earlier_attempts, attempts), (previous, start, end)),
                   scheduler=scheduler,
                   issues=attention_issues(connection, attempts, earlier_attempts, revived, (previous, start, end, now), scheduler["summary"]),
                   insights=[] if compact else insights(connection, members, start, end))

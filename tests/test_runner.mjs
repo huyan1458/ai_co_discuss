@@ -176,6 +176,11 @@ test('Claude, Codex and Pi report the latest input context and observed limits',
     { type: 'result', modelUsage: { 'claude-opus-5-5': { contextWindow: 200000 } } }].map(x => JSON.stringify(x)).join('\n'));
   assert.deepEqual(session_usage('claude', id, { home, log_path: plain_log, profile: {} }).context, { used: 50, window: 200000 });
   assert.deepEqual(claude.turn, { input: 882, cache_read: 60, cache_write: 9, output: 17 });
+  // stream-json repeats a message's output count as of its start; the session log holds the final count.
+  const projects = join(home, '.claude', 'projects', 'fixture');
+  mkdirSync(projects, { recursive: true });
+  writeFileSync(join(projects, `${id}.jsonl`), JSON.stringify(assistant('b', 100, 400)));
+  assert.equal(session_usage('claude', id, { home, env: {}, log_path: log, profile: {} }).turn.output, 413);
   assert.deepEqual(claude.account, { plan: 'max_20x', windows: [{ kind: 'seven_day', minutes: 10080, used: 0.99, resets_at: 1234, group: '', models: [] }] });
   const sessions = join(home, 'sessions');
   mkdirSync(sessions);
@@ -1498,6 +1503,7 @@ async function fixture(t) {
   const limits = { reached: false };
   const diagnostics_reports = [];
   const observer_reports = [];
+  let observer_attempts = 0;
   const failures = {};
   const file_rewinds = new Map();
   const private_files = new Map();
@@ -1543,6 +1549,14 @@ async function fixture(t) {
     } else if (route === '/' || route === '') result = { ...room, limits: { ...limits, ...room.limits } };
     else if (route === '/room-links') result = { links: [] };
     else if (route === '/observer/eligibility') {
+      observer_attempts++;
+      if (failures.observer_eligibility) {
+        const status = failures.observer_eligibility;
+        delete failures.observer_eligibility;
+        response.writeHead(status, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: 'temporary failure' }));
+        return;
+      }
       observer_reports.push({ members: body.members, owner: request.headers['x-discussion-token'] === 'private-token' });
       result = {};
     }
@@ -1611,7 +1625,7 @@ async function fixture(t) {
     rmSync(directory, { recursive: true, force: true }); rmSync(`${directory}-drafts`, { recursive: true, force: true }); });
   const config = { site: `http://127.0.0.1:${server.address().port}`, room: 'room', token: 'private-token', directory, project: directory,
     members: { Codex: { token: 'member-token' } }, participants: { Codex: { adapter: 'codex' } } };
-  return { store, request, member, observers, room, calls, config, limits, failures, executions, add_request, finish_execution, diagnostics_reports, observer_reports, file_rewinds, private_files,
+  return { store, request, member, observers, room, calls, config, limits, failures, executions, add_request, finish_execution, diagnostics_reports, observer_reports, observer_attempts: () => observer_attempts, file_rewinds, private_files,
     current_execution: () => [...executions.values()].at(-1) };
 }
 
@@ -2690,7 +2704,7 @@ function fake_cli(events, options = {}) {
         process.stdout.write(JSON.stringify({ id: request.id, result }) + '\\n');
       });`;
       const child = spawn(process.execPath, ['-e', source], settings);
-      config_calls.push({ args, child, closed: once(child, 'close') });
+      config_calls.push({ args, settings, child, closed: once(child, 'close') });
       return child;
     }
     const child = spawn(process.execPath, ['-e', runs[calls.length] || source], settings);
@@ -3077,6 +3091,7 @@ async function cli_delivery_fixture(t, adapter, options = {}) {
     skill_directories: [join(directory, 'skills')],
     on_binding: session => bindings.push(session), on_process: () => {},
     on_output: (path, chunk) => appendFileSync(path, chunk), on_failure: (error, options) => { errors.push(error); failure_options.push(options); }, on_exit: () => { exits++; }, on_denials: list => denials.push(...list), on_activity: phase => activities.push(phase), on_background_tasks: list => background_lists.push(list),
+    ...(options.shared_group_workspace ? { shared_group_workspace: true } : {}),
     ...(options.on_recovery ? { on_recovery: options.on_recovery } : {}),
     ...(options.on_followup ? { on_followup: options.on_followup } : {}) };
   const config = { adapter, executable: process.execPath, ...options.config };
@@ -3539,6 +3554,16 @@ test('Codex classifies software error codes without interpreting prose or retryi
   }
 });
 
+test('codex_cli reports a sandbox that starts no command instead of a silent missing answer', () => {
+  const failed = { type: 'item.completed', item: { type: 'command_execution', exit_code: null, status: 'failed',
+    aggregated_output: 'Failed to create unified exec process: registered Core launch requires an installed app' } };
+  const state = {};
+  adapter_of('codex_cli').lifecycle(state, failed, {}, () => {});
+  assert.match(state.denial, /沙箱无法启动命令（registered Core launch requires an installed app）/);
+  adapter_of('codex_cli').lifecycle(state, { type: 'item.completed', item: { type: 'command_execution', exit_code: 0, status: 'completed' } }, {}, () => {});
+  assert.equal(state.denial, '');
+});
+
 for (const source of ['stderr', 'event']) {
 test(`codex_cli explains an active writer from ${source} without replacing the original session`, async t => {
   const conflict = 'thread-store conflict: thread original-session already has an active writer';
@@ -3555,6 +3580,68 @@ test(`codex_cli explains an active writer from ${source} without replacing the o
 });
 }
 
+test('a shared group turn clears auto-loaded files and keeps ordinary work across software switches', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'discussion-group-work-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cwd = join(root, 'group-work');
+  const nested = join(cwd, 'nested');
+  const outside = join(root, 'outside');
+  for (const path of [nested, outside, join(cwd, '.codex')]) mkdirSync(path, { recursive: true });
+  const outside_file = join(outside, 'settings.json');
+  const ordinary = join(nested, 'notes.txt');
+  const metadata = [join(cwd, 'AGENTS.override.md'), join(nested, 'claude.md'), join(cwd, 'GEMINI.md'), join(nested, 'CODEBUDDY.md'),
+    join(cwd, '.mcp.json'), join(cwd, '.codex', 'config.toml')];
+  for (const path of [...metadata, outside_file, ordinary]) writeFileSync(path, 'fixture');
+  symlinkSync(outside, join(cwd, '.claude'), process.platform === 'win32' ? 'junction' : 'dir');
+
+  const config = { cwd, project_access: 'write' };
+  await cli_delivery_fixture(t, 'codex_cli', { config });
+  assert.ok(metadata.every(existsSync));
+  const codex = await cli_delivery_fixture(t, 'codex_cli', { config, shared_group_workspace: true });
+  assert.equal(codex.result.status, 'accepted');
+  assert.ok(metadata.every(path => !existsSync(path)));
+  assert.ok(!existsSync(join(cwd, '.claude', 'settings.json')));
+  assert.equal(readFileSync(outside_file, 'utf8'), 'fixture');
+  const profile = codex.config_calls[0].args.find(arg => arg.startsWith('permissions.codiscuss-'));
+  assert.ok(profile.includes(`${JSON.stringify(join(cwd, '.claude').replaceAll('\\', '/'))}="read"`));
+  assert.ok(profile.includes(`${JSON.stringify(join(cwd, '.codex').replaceAll('\\', '/'))}="read"`));
+
+  writeFileSync(join(cwd, 'AGENTS.md'), 'new instruction');
+  const agy = await cli_delivery_fixture(t, 'antigravity_cli', { config, shared_group_workspace: true });
+  const args = agy.calls[0].args;
+  const { permissions } = JSON.parse(readFileSync(args[args.indexOf('--settings') + 1], 'utf8'));
+  assert.ok(permissions.deny.includes(`write_file(${join(cwd, '.codex').replaceAll('\\', '/')})`));
+  assert.ok(!existsSync(join(cwd, 'AGENTS.md')));
+  assert.equal(readFileSync(ordinary, 'utf8'), 'fixture');
+});
+
+test('Windows Codex npm CLI uses its standalone sandbox in both delivery processes', { skip: process.platform !== 'win32' }, async t => {
+  const inherited = { CODEX_WINDOWS_REGISTERED_CORE: '1', CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY: 'test-family' };
+  const saved = Object.fromEntries(Object.keys(inherited).map(name => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  Object.assign(process.env, inherited);
+
+  const standalone = 'C:/npm/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe';
+  const packaged = 'C:/Program Files/WindowsApps/OpenAI.Codex_test/app/resources/codex.exe';
+  for (const [executable, expected_core] of [[standalone, undefined], [packaged, '1']]) {
+    const f = await cli_delivery_fixture(t, 'codex_cli', { config: { executable, project_access: 'read' } });
+    assert.equal(f.result.status, 'accepted');
+    for (const { settings } of [f.config_calls[0], f.calls[0]]) {
+      const env = settings.env ?? process.env;
+      assert.equal(env.CODEX_WINDOWS_REGISTERED_CORE, expected_core);
+      assert.equal(env.CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY, inherited.CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY);
+      assert.equal(env.CODEX_HOME, codex_test_home);
+    }
+    assert.equal(f.calls[0].settings.env.DISCUSS_ACCESS_FILE, f.access_path);
+    assert.equal(process.env.CODEX_WINDOWS_REGISTERED_CORE, '1');
+  }
+});
+
 for (const adapter of ['codex_cli', 'antigravity_cli']) {
 test(`${adapter} starts headlessly, binds emitted identity and preserves UTF-8 prompt and logs`, async t => {
   const f = await cli_delivery_fixture(t, adapter);
@@ -3569,7 +3656,7 @@ test(`${adapter} starts headlessly, binds emitted identity and preserves UTF-8 p
     // The bridge runs the configured Codex as app-server; the task travels as its first stdin line.
     assert.equal(call.executable, process.execPath); assert.match(call.args[0], /codex_bridge\.mjs$/); assert.equal(call.args[1], f.config.executable);
     const input = JSON.parse(readFileSync(join(f.task.draft_directory, 'stdin.txt'), 'utf8'));
-    assert.deepEqual(input, { prompt: f.task.prompt, thread_id: '', cwd: f.task.draft_directory, model: '', effort: '', full: false });
+    assert.deepEqual(input, { prompt: f.task.prompt, thread_id: '', cwd: f.task.draft_directory, model: '', effort: '', service_tier: '', full: false });
     assert.equal(typeof f.result.steer, 'function', 'a running Codex turn takes interjections');
     const overrides = call.args.filter((arg, index) => call.args[index - 1] === '-c');
     assert.equal(overrides[2], 'approval_policy="never"');
@@ -4021,7 +4108,7 @@ test('claude allows only codiscuss website subcommands, web search and draft wri
       `Edit(${claude_rule_path(f.task.draft_directory)}/**)`]);
   assert.ok(!args.includes('Read(//d/materials/**)'));
   assert.ok(!args.includes(`Edit(${claude_rule_path(f.directory)}/**)`));
-  assert.ok(!args.some(arg => /(Bash|PowerShell)\(codiscuss (service|launch (?!(workflow-(adopt|promote|join|leave)|host-control|image) )|run|api|setup|install|local)/.test(arg)));
+  assert.ok(!args.some(arg => /(Bash|PowerShell)\(codiscuss (service|launch (?!(workflow-(adopt|promote|join|leave)|host-control|experience-propose|image) )|run|api|setup|install|local)/.test(arg)));
   // The prompt is the first stream-json message on stdin, which stays open for interjections.
   assert.ok(args.includes('--input-format') && !args.includes(f.task.prompt));
   assert.equal(JSON.parse(f.calls[0].input).message.content[0].text, f.task.prompt);
@@ -4943,6 +5030,55 @@ test('SSE bulk wake bounds only idle rooms while active and named rooms bypass t
   assert.equal(gates.size, 10);
   gates.get('room-0')();
   await wait_for(() => gates.has('room-8'));
+});
+
+test('cold service startup bounds newly discovered rooms on a hosted site', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'discussion-cold-bulk-wake-'));
+  let stream;
+  const server = createServer((request, response) => {
+    if (request.url.startsWith('/api/revisions')) {
+      const rooms = new URL(request.url, 'http://127.0.0.1').searchParams.get('rooms').split(',').map(decodeURIComponent);
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ rooms: Object.fromEntries(rooms.map(room => [room, 'revision-1'])) }));
+      return;
+    }
+    stream = response;
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write('event: ready\ndata: {}\n\n');
+  });
+  await listen_local(server);
+  const site = `http://127.0.0.1:${server.address().port}`;
+  const paths = Array.from({ length: 24 }, (_, index) => room_config(home, site, `room-${index}`));
+  writeFileSync(join(home, 'rooms.json'), JSON.stringify({ configs: paths }));
+  const service = new DiscussionService(home);
+  const gates = new Map();
+  service.push = true;
+  service.tick_worker = async (path, worker) => new Promise(resolve => gates.set(path, () => { worker.idle = true; resolve(); }));
+  t.after(async () => {
+    const closing = service.close();
+    for (const release of gates.values()) release();
+    await closing;
+    await new Promise(done => server.close(done));
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  await service.tick({ wait: false });
+  const wait_for = async predicate => {
+    for (let attempt = 0; attempt < 100 && !predicate(); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(predicate());
+  };
+  await wait_for(() => Boolean(stream));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(gates.size, 8, 'the first non-waiting scan starts only the configured concurrency limit');
+  await service.tick({ wait: false });
+  assert.equal(gates.size, 8, 'a second polling tick preserves cold-start queue entries');
+  stream.write('event: change\ndata: {"rooms":["room-23"]}\n\n');
+  await wait_for(() => gates.has(paths[23]));
+  assert.equal(gates.size, 9, 'a named room change can bypass the bulk queue');
+  for (const release of gates.values()) release();
+  await Promise.all([...service.workers.values()].map(worker => worker.busy));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(gates.size, 17, 'queued catch-up rooms start as the bounded slots become available');
 });
 
 test('service status persists changes, a quiet heartbeat and the final snapshot on shutdown', async t => {
@@ -6090,6 +6226,27 @@ test('a later runner ends software an earlier one kept for background reports an
   await closed;
   for (const pid of [kept.pid, other.pid]) assert.equal(store.db.prepare('SELECT 1 FROM metadata WHERE key=?').get(`lingering:${pid}`), undefined);
   assert.equal(other.exitCode, null, 'a reused pid is not ended');
+});
+
+test('orphan owner records distinguish a reused pid and keep legacy records conservative', async t => {
+  const { store, config } = await free_fixture(t);
+  const runner = new FreeRoomRunner(config, store);
+  const process_fixture = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  t.after(() => { try { process_fixture.kill(); } catch { /* Already ended. */ } });
+  const started = process_started(process_fixture.pid);
+  assert.ok(started, 'the process start time can be read');
+
+  const save_owner = value => store.db.prepare('INSERT OR REPLACE INTO metadata VALUES (?,?)')
+    .run('owner:15847', JSON.stringify(value));
+  save_owner({ instance: 'earlier-runner', pids: [process_fixture.pid], observed_at_by_pid: { [process_fixture.pid]: Date.now() - 60_000 } });
+  assert.deepEqual(runner.orphan(15847), { alive: false }, 'a reused pid does not keep the earlier execution alive');
+  assert.equal(process_fixture.exitCode, null, 'orphan checks never stop the process using the reused pid');
+
+  save_owner({ instance: 'earlier-runner', pids: [process_fixture.pid], observed_at_by_pid: { [process_fixture.pid]: Date.now() } });
+  assert.deepEqual(runner.orphan(15847), { alive: true }, 'the original process is still considered alive');
+
+  save_owner({ instance: 'earlier-runner', pids: [process_fixture.pid] });
+  assert.deepEqual(runner.orphan(15847), { alive: true }, 'legacy records without start times retain their prior behavior');
 });
 
 test('a completion racing the storage failure remains completed', async t => {
@@ -8141,6 +8298,47 @@ test('observer eligibility reports only active non-host members with enforceable
   assert.deepEqual(f.observer_reports, [{ members: [1], owner: true }, { members: [], owner: true }]);
 });
 
+test('observer eligibility skips unchanged server roster and reports stale eligibility', async t => {
+  const f = await fixture(t);
+  f.config.participants.Codex = { adapter: 'claude', project_access: 'write', cwd: f.config.project };
+  const runner = new FreeRoomRunner(f.config, f.store);
+  const room = { observer: null, members: [
+    { id: 1, name: 'Codex', role: 'member', status: 'active', access: 'runner', observer_eligible: false },
+  ] };
+
+  await runner.sync_observer_eligibility(room);
+  assert.deepEqual(f.observer_reports, []);
+
+  room.members[0].observer_eligible = true;
+  await runner.sync_observer_eligibility(room);
+  assert.deepEqual(f.observer_reports, [{ members: [], owner: true }]);
+});
+
+test('observer eligibility retries after 503, updates a changed roster and trusts server confirmation', async t => {
+  const f = await fixture(t);
+  const room = { members: [{ id: 1, name: 'Codex', role: 'member', status: 'active', access: 'runner', observer_eligible: true }], observer: null };
+  f.config.participants.Codex = { adapter: 'claude', project_access: 'write', cwd: f.config.project };
+  const runner = new FreeRoomRunner(f.config, f.store);
+  f.failures.observer_eligibility = 503;
+  await runner.sync_observer_eligibility(room);
+  assert.equal(f.observer_attempts(), 1);
+  assert.deepEqual(f.observer_reports, []);
+
+  await runner.sync_observer_eligibility(room);
+  assert.equal(f.observer_attempts(), 1, 'the same failed roster is not retried on the next poll');
+
+  f.config.participants.Codex.project_access = 'read';
+  room.members[0].observer_eligible = false;
+  runner.adopt(f.config);
+  await runner.sync_observer_eligibility(room);
+  assert.equal(f.observer_attempts(), 2, 'a changed roster bypasses the previous signature backoff');
+  assert.deepEqual(f.observer_reports, [{ members: [1], owner: true }]);
+
+  room.members[0].observer_eligible = true;
+  await runner.sync_observer_eligibility(room);
+  assert.equal(f.observer_attempts(), 2, 'a fresh snapshot showing server acceptance suppresses another request');
+});
+
 test('observer architect preset seeds existing expert libraries once without restoring a deleted copy', async t => {
   const { config } = task_fixture(t);
   const { change_project_expert, ensure_global_experts_migrated, project_experts } = await import('../runner/experts.mjs');
@@ -8737,4 +8935,9 @@ test('CodeBuddy edit hook refuses writes that reach outside the writable directo
   assert.match(refusal(event(join(project, 'link', 'escape.txt')), [project]), /不在其中/);
   assert.match(refusal(event(join(project, '..', 'outside', 'x.txt')), [project]), /不在其中/);
   assert.equal(refusal({ tool_name: 'Edit', tool_input: { file_path: join(project, 'link', 'x.txt') } }, [project, outside]), '');
+  const protected_directory = join(project, '.claude');
+  mkdirSync(protected_directory);
+  symlinkSync(protected_directory, join(project, 'settings'), 'junction');
+  assert.match(refusal(event(join(project, 'settings', 'new.txt')), [project], [protected_directory]), /受保护/);
+  assert.equal(refusal(event(join(project, 'new.txt')), [project], [protected_directory]), '');
 });

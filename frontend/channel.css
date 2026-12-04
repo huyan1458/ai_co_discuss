@@ -2324,6 +2324,19 @@ html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="
 /* 执行 channel: switch between the execution waterfall and the room event log. */
 .timeline-switch { display: flex; gap: 4px; margin-bottom: 8px; }
 html[data-theme^="channel"] .content-page > .timeline-switch { max-width: 1280px; }
+/* Smart-scheduling record page: each row is the judged message, then the transcript's own decision card. */
+.scheduler-log { max-width: 960px; }
+.scheduler-log-note { margin: 0 0 12px; color: var(--ui-text-dimmed); font-size: 12px; line-height: 1.6; }
+.scheduler-log-empty { padding: 24px 0; color: var(--ui-text-dimmed); }
+.scheduler-log-list { display: flex; flex-direction: column; gap: 14px; margin: 0; padding: 0; list-style: none; }
+.scheduler-log-item { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.scheduler-log-item .channel-schedule-card { margin: 0; }
+.scheduler-log-message { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding: 2px 4px; border: 0; border-radius: 6px; background: none; color: var(--ui-text-muted); font: inherit; font-size: 13px; text-align: start; cursor: pointer; }
+.scheduler-log-message:hover { background: var(--ui-bg-elevated); color: var(--ui-text); }
+.scheduler-log-id { flex: none; color: var(--ui-text-dimmed); font-variant-numeric: tabular-nums; }
+.scheduler-log-excerpt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scheduler-log-time { flex: none; color: var(--ui-text-dimmed); font-size: 12px; font-variant-numeric: tabular-nums; }
+.scheduler-log-more { margin-top: 12px; }
 
 /* `[图片 #n]` in a message links to its n-th attachment, as a pasted screenshot is named in Claude Code's prompt. */
 .attachment-placeholder { display: inline; padding: 0 4px; border: 0; border-radius: 4px; font: inherit; color: var(--ui-primary);

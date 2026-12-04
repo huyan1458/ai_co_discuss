@@ -15,6 +15,8 @@ const props = defineProps({
   /** Free collaboration: every decision is advisory, and the correction can also pick everyone or no one. */
   free: Boolean,
 });
+/** `rated` carries the saved verdict, for a list that keeps its own copy of the decision (the room view holds only recent ones). */
+const emit = defineEmits(["rated"]);
 const { view, bridge, act } = inject("discussion");
 const DECISION_OPTIONS = { __host__: t('交给主持人'), __note__: t('仅补充信息'), continue: t('继续下一轮'), __all__: t('全体各自回应'), __all_seq__: t('全体依次回应'), __none__: t('无需回应') };
 // "Only these few" choices carry the names after a prefix, as the scheduler writes them.
@@ -119,14 +121,16 @@ async function rate(rating) {
   correcting.value = !withdraw && rating === "bad" ? { should_be: decision.should_be || "", note: decision.note || "" } : null;
   pending_feedback.value = withdraw ? null : rating;
   try {
-    await act("rate_decision", { decision_id: decision.id, rating: withdraw ? null : rating,
-      ...(rating === "bad" && !withdraw ? { should_be: decision.should_be, note: decision.note } : {}) });
+    const saved = { rating: withdraw ? null : rating,
+      ...(rating === "bad" && !withdraw ? { should_be: decision.should_be, note: decision.note } : {}) };
+    if (await act("rate_decision", { decision_id: decision.id, ...saved })) emit("rated", saved);
   } finally { pending_feedback.value = undefined; }
 }
 function save_correction() {
   const { should_be, note } = correcting.value;
   correcting.value = null;
-  act("rate_decision", { decision_id: props.decision.id, rating: "bad", should_be, note });
+  act("rate_decision", { decision_id: props.decision.id, rating: "bad", should_be, note })
+    .then((done) => { if (done) emit("rated", { rating: "bad", should_be, note }); });
 }
 // What the developers get of a decision: its question, options, choice and the room state the model saw.
 const REPORTED_FIELDS = ["id", "kind", "after_message_id", "label", "confidence", "applied", "provider", "created_at", "context", "detail", "input"];
@@ -141,7 +145,9 @@ async function save_and_send() {
   const answer = { ...correcting.value };
   reporting.value = true;
   try {
-    await act("rate_decision", { decision_id: props.decision.id, rating: "bad", should_be: answer.should_be, note: answer.note });
+    if (await act("rate_decision", { decision_id: props.decision.id, rating: "bad", should_be: answer.should_be, note: answer.note })) {
+      emit("rated", { rating: "bad", should_be: answer.should_be, note: answer.note });
+    }
     const base = await bridge.load_decision_input(props.decision.id).catch((failure) => {
       bridge.notify("error", t("发给开发者失败：{value1}", { value1: failure.message }));
       return null;

@@ -322,7 +322,7 @@ function agy_project_grants(config, task, folders, user_home) {
   const read_only_project = config.project_access === 'read';
   const project_skills = project_skill_directories(unique_paths([...projects, ...writable_extras]), config.project_access);
   const protected_paths = [task.directory, ...task.skill_directories, ...agy_skill_directories(user_home), join(user_home, '.gemini'),
-    ...project_skills, ...(read_only_project ? projects : []), ...read_only];
+    ...project_skills, ...(task.protected_workspace_paths || []), ...(read_only_project ? projects : []), ...read_only];
   if ([...protected_paths, ...attachments].some(directory => within_directory(directory, task.draft_directory))) {
     throw new Error('agy 草稿目录不能位于只读项目、运行目录、技能或 .gemini 配置目录中，未交付讨论任务');
   }
@@ -1131,6 +1131,7 @@ function local_time(date) {
 /** agy's behaviour; its static facts are in profiles.mjs. */
 export const antigravity_cli = {
   id: 'antigravity_cli', catalog_source: 'antigravity-cli',
+  workspace_metadata: { files: ['GEMINI.md'], directories: ['.agents', '.agent', '.gemini'] },
   // A deleted room's session records and any legacy private agy projects are removed with it.
   cleanup: remove_agy_projects, sweep: sweep_legacy_agy_projects,
   deliver,

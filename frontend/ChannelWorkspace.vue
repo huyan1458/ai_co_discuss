@@ -12,6 +12,7 @@ import SiteDeployDialog from "./SiteDeployDialog.vue";
 import ChannelSidebar from "./ChannelSidebar.vue";
 import FreeBoard from "./FreeBoard.vue";
 import TopicCard from "./TopicCard.vue";
+import WorkflowQuickStart from "./WorkflowQuickStart.vue";
 import ComposerModeSwitch from "./ComposerModeSwitch.vue";
 import DiscussionHistory from "./DiscussionHistory.vue";
 import RoomOverview from "./RoomOverview.vue";
@@ -36,6 +37,7 @@ import { room_operations, INVITE_AFTER_CREATION_MS, invite_after_creation, seat_
 import ConfirmDialog from "./ConfirmDialog.vue";
 import { use_workflow_library } from "./workflow-library.js";
 import PrivateChat from "./PrivateChat.vue";
+import SchedulerLog from "./SchedulerLog.vue";
 import FilePreview from "./FilePreview.vue";
 import { file_preview } from "./file-preview.js";
 import RoomWelcome from "./RoomWelcome.vue";
@@ -49,6 +51,7 @@ const share = computed(() => view.value.share);
 // On a share page these tabs stay in place, greyed out over sample rows, saying what they hold in a room of one's own.
 const SHARE_LOCKED = {
   private: { icon: "i-lucide-message-square", title: t("私聊"), text: t("在自己的房间里，可以单独和某个 AI 私聊，看它这次执行的每一步，不打扰其他成员。分享页不包含私聊。") },
+  scheduler: { icon: "i-lucide-zap", title: t("智能调度记录"), text: t("在自己的房间里，这里按时间列出智能调度对每条消息的判断：选了什么、各选项的概率、模型看到的输入。分享页不包含这些记录。") },
   overview: { icon: "i-lucide-sliders-horizontal", title: t("房间设置"), text: t("在自己的房间里，这里管理成员、模型、强度、项目权限和主持人权限。分享页只能阅读。") },
   files: { icon: "i-lucide-files", title: t("项目文件"), text: t("在自己的房间里，这里浏览项目目录、预览成员改动过的文件。分享页不包含项目文件。") },
 };
@@ -325,6 +328,7 @@ const project_directories = computed((previous) => {
 const tabs = computed(() => [
   { value: "discussion", label: t("消息"), icon: "i-lucide-messages-square" },
   { value: "private", label: t("私聊"), icon: "i-lucide-message-square", ui: { linkLeadingIcon: "is-private-icon" } },
+  { value: "scheduler", label: t("调度"), icon: "i-lucide-zap" },
   { value: "timeline", label: t("执行"), icon: "i-lucide-chart-gantt" },
   { value: "overview", label: t("房间"), icon: "i-lucide-sliders-horizontal" },
   // The file page's transfers still going show as a count on its tab, so they are seen from the other tabs too.
@@ -628,6 +632,9 @@ const creating_preview = computed(() => {
   const detail = host ? t('消息默认交给 {value1}；@ 其他成员让它们发言', { value1: host_name }) : t('没有主持人：消息只作留言');
   return { ...creating, members, host_name, recipient, detail, can_start: host?.access === "runner" && view.value.launch.available };
 });
+// The workflows the finished room will offer: the form's project workflows, then the global ones.
+const creating_workflows = computed(() => [...(view.value.launch.project_workflows || []).map((item) => ({ scope: "project", ...item })),
+  ...(view.value.launch.workflows || []).map((item) => ({ scope: "global", ...item }))]);
 // The composer's broadcast switch is there once speech is set up; the placeholder keeps the same row of buttons.
 const stored_flag = (key) => { try { return localStorage.getItem(key) === "1"; } catch { return false; } };
 const creating_speech_ready = stored_flag("ai-codiscuss-speech-ready");
@@ -925,6 +932,9 @@ function resize_nav_by_key(event) {
           <p v-else-if="view.launch.room_models?.error" class="channel-files-unset" role="status">{{ view.launch.room_models.error }}<UButton :label="t('重试')" color="neutral" variant="link" size="xs" @click="bridge.reload_room_models()" /></p>
           <p v-else class="channel-files-unset" role="status">{{ t("当前未设置项目目录") }}</p>
         </div>
+        <div v-if="view.tab === 'scheduler' && !share" v-keep-reading class="content-page merged-page">
+          <SchedulerLog :key="room.id" @detail="open_detail" />
+        </div>
         <div v-if="view.tab === 'private' && !share" v-keep-reading class="content-page private-page">
           <PrivateChat :key="room.id" @click="open_message_ref($event, open_detail)" />
         </div>
@@ -935,8 +945,11 @@ function resize_nav_by_key(event) {
           <LoadingOrb state="working" :size="64" class="channel-empty-orb" aria-hidden="true" />
           <h2>{{ creating_preview.title }}</h2>
           <p>{{ t("正在创建房间…") }}</p>
+          <WorkflowQuickStart v-if="creating_preview.quick_start" :items="creating_workflows" disabled />
         </div></div>
         <div class="channel-composer-dock"><div class="channel-composer-column has-composer-rail">
+          <!-- The rail hangs off the box itself, as in the room (ChannelDiscussion.vue), not off the column with the note below (#25274). -->
+          <div class="composer-card-anchor">
           <ComposerModeSwitch variant="rail" class="composer-media-rail" model-value="text" disabled />
           <UChatPrompt model-value="" disabled :autofocus="false" :rows="1" :placeholder="t('发消息到 # {value1}', { value1: creating_preview.title })" :aria-label="t('留言正文')" variant="outline" color="neutral" class="channel-composer" :ui="{ header: 'channel-composer-header', base: 'channel-editor', footer: 'channel-composer-footer' }">
             <template #footer>
@@ -946,6 +959,7 @@ function resize_nav_by_key(event) {
               <UButton type="button" icon="i-lucide-arrow-up" color="neutral" size="sm" class="channel-primary-button channel-round-button channel-send" :aria-label="t('发送')" disabled />
             </template>
           </UChatPrompt>
+          </div>
           <div class="channel-composer-note"><span>{{ creating_preview.recipient }}</span></div>
         </div></div></section></div></div>
       <div v-else-if="view.rooms_loading && !middle_page" class="grid flex-1 place-content-center text-muted"><LoadingOrb state="working" :size="64" :label="t('正在读取房间…')" /></div>
@@ -1010,6 +1024,7 @@ function resize_nav_by_key(event) {
 </template>
 
 <style scoped>
+.composer-card-anchor { position: relative; z-index: 1; min-width: 0; }
 .steward-setup-page { display: grid; justify-items: center; gap: 10px; width: min(100%, 720px); margin-inline: auto; padding: clamp(20px, 6vh, 64px) 18px 24px; text-align: center; }
 .steward-setup-page > h2 { margin: 0; color: var(--ui-text-highlighted); font-size: 22px; font-weight: 650; }
 .steward-setup-page > p { max-width: 30em; margin: 0 0 6px; color: var(--ui-text-muted); font-size: 14px; line-height: 1.6; }

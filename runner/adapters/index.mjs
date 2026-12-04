@@ -64,11 +64,12 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { extname, isAbsolute, join } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { t } from '../i18n.mjs';
 import { antigravity } from './antigravity_app.mjs';
 import { antigravity_cli } from './antigravity_cli.mjs';
 import { api } from './api.mjs';
@@ -161,10 +162,47 @@ export function sweep_adapters(service_home, user_home) {
 export async function deliver_task(config, binding, task, spawn_process = spawn, user_home = homedir()) {
   const adapter = adapter_of(config.adapter);
   if (!adapter) throw new Error('不支持的软件适配器');
+  if (task.shared_group_workspace) {
+    try { task = { ...task, protected_workspace_paths: prepare_group_workspace(config.cwd) }; }
+    catch (error) { throw not_sent(error); }
+  }
   const spawn_child = task.child_environment ? with_child_environment(spawn_process, task.child_environment) : spawn_process;
   // A private chat turn (`task.chat`) goes through the adapter's own `chat` when it has one, else as a usual delivery.
   if (task.chat && adapter.chat) return adapter.chat(config, binding, task, spawn_child, user_home);
   return adapter.deliver(config, binding, task, spawn_child, user_home);
+}
+
+/** Discard only adapter metadata before it can be loaded in a later group turn, including after a software switch. */
+function prepare_group_workspace(directory) {
+  const metadata = Object.values(ADAPTERS).map(adapter => adapter.workspace_metadata).filter(Boolean);
+  const directories = new Set(metadata.flatMap(item => item.directories));
+  const names = new Set([...metadata.flatMap(item => item.files), ...directories].map(name => name.toLowerCase()));
+  const root = realpathSync(directory);
+  if (root !== join(realpathSync(dirname(directory)), basename(directory))) {
+    throw new Error(t('群工作目录不能指向其他位置。'));
+  }
+  const pending = [root];
+  while (pending.length) {
+    const parent = pending.pop();
+    for (const entry of readdirSync(parent, { withFileTypes: true })) {
+      const path = join(parent, entry.name);
+      const folder = entry.isDirectory();
+      const reserved = names.has(entry.name.toLowerCase());
+      if (folder && realpathSync(path) !== path) {
+        if (reserved) throw new Error(t('群工作目录不能指向其他位置。'));
+        continue;
+      }
+      if (reserved && folder && parent === root && directories.has(entry.name) && readdirSync(path).length === 0) continue;
+      if (reserved) rmSync(path, { recursive: folder, force: true });
+      else if (folder) pending.push(path);
+    }
+  }
+  // Existing empty directories let the native Windows sandbox attach its read-only ACLs.
+  return [...directories].map(name => {
+    const path = join(root, name);
+    mkdirSync(path, { recursive: true });
+    return path;
+  });
 }
 
 /**

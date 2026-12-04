@@ -44,6 +44,39 @@ class AnalyticsTests(HostRoomTests):
         self.server.local_site = True
         self.assertEqual(self.request("/api/analytics", token=self.tokens["Codex"])[0], 403)
 
+    def test_room_performance_weights_and_outcomes(self):
+        self.say("请汇报")
+        self.host_reply()
+        with closing(connect_db(self.database)) as db, db:
+            room = self.room["id"]
+            run, member = db.execute("SELECT id,member_id FROM member_executions WHERE room_id=?", (room,)).fetchone()
+            db.execute("UPDATE member_executions SET model='A' WHERE id=?", (run,))
+            db.execute("INSERT INTO execution_usage VALUES (?,?,?,?,?,?,?)", (run, room, member, 10, 10, 4, 2))
+            db.execute("""INSERT INTO member_executions(room_id,member_id,client_id,status,result,created_at,finished_at,model)
+                SELECT room_id,member_id,'interruption','cancelled','用户打断',created_at,created_at+5,'B'
+                FROM member_executions WHERE id=?""", (run,))
+            stopped = db.execute("SELECT id FROM member_executions WHERE client_id='interruption'").fetchone()[0]
+            db.execute("INSERT INTO execution_usage VALUES (?,?,?,?,?,?,?)", (stopped, room, member, 26, 0, 0, 0))
+            db.execute("""INSERT INTO member_executions(room_id,member_id,client_id,status,created_at,finished_at,model)
+                SELECT room_id,member_id,'no-usage','completed',created_at,created_at+2,'A'
+                FROM member_executions WHERE id=?""", (run,))
+            db.execute("""INSERT INTO member_requests(room_id,member_id,message_id,status,created_at)
+                SELECT r.room_id,m.id,r.message_id,'cancelled',r.created_at FROM member_requests r
+                JOIN room_members m ON m.room_id=r.room_id AND m.id<>r.member_id
+                WHERE r.execution_id=? LIMIT 1""", (run,))
+            db.execute("""INSERT INTO member_executions(room_id,member_id,client_id,status,created_at,finished_at,model)
+                SELECT room_id,member_id,'system-cancel','cancelled',created_at,created_at+1,'C'
+                FROM member_executions WHERE id=?""", (run,))
+            cancelled = db.execute("SELECT id FROM member_executions WHERE client_id='system-cancel'").fetchone()[0]
+            db.execute("INSERT INTO execution_usage VALUES (?,?,?,?,?,?,?)", (cancelled, room, member, 52, 0, 0, 0))
+        row, = self.report("&compact=1")["room_performance"]
+        self.assertEqual((row["tokens"], row["coverage"], row["intervention"]), (104, .75, .25))
+        self.assertEqual((row["first_rate"], row["waste_rate"], row["host"]["token_share"]), (1, .75, 1))
+        models = {item["model"]: item for item in row["models"]}
+        self.assertEqual(set(models), {"A", "B", "C"})
+        self.assertEqual((models["B"]["token_share"], models["B"]["waste_skew"]), (.25, 4 / 3))
+        self.assertEqual(models["C"]["waste_skew"], 4 / 3)
+
     def test_compact_report_keeps_full_report_cache_separate(self):
         """Compact reports omit member-only fields without changing the other fields."""
         self.say("请汇报")

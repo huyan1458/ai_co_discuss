@@ -120,6 +120,11 @@ export function analytics_csv_zip(data) {
     const rows = report.time[group] || report[group];
     if (rows?.length) tables[group + ".csv"] = csv(rows.map((row) => flatten(row)));
   }
+  const rooms = report.room_performance || [];
+  if (rooms.length) {
+    tables["room-performance.csv"] = csv(rooms.map((row) => flatten(row)));
+    tables["room-models.csv"] = csv(rooms.flatMap((room) => room.models.map((row) => ({ room_id: room.room_id, ...flatten(row) }))));
+  }
   const scenes = Object.entries(report.scheduler?.scenes || {});
   if (scenes.length) tables["scheduler-scenes.csv"] = csv(scenes.map(([scene, row]) => ({ scene, ...flatten(row) })));
   const groups = report.scheduler?.groups;

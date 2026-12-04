@@ -205,6 +205,8 @@
   "群里的 MOSS 只能读这一个目录，不能改；不选就不能读你的任何项目。": "MOSS in the group can read only this folder, without changing it; with none chosen it reads none of your projects.",
   "不选：不读任何项目": "None: no project is read",
   "这个软件在群里固定只读，读不到本机其他文件。": "This software is read-only in groups and can't read other files on this computer.",
+  "纯房主请求用所选档位。含群友消息时最多可写群工作区，不挂项目目录。": "Owner-only requests use the selected level. Requests with group-member messages can write only in the group workspace and have no attached project folders.",
+  "这个软件在群里仍可能读到本机其他文件。": "This software can still read other local files in group windows.",
   "这个软件在群里固定只读，但仍能读到本机其他文件，程序拦不住；介意的话换一个软件。": "This software is read-only in groups but can still read other files on this computer, which the program can't stop; switch software if that matters.",
   "这个群可用的技能": "Skills for this group",
   "只列出勾选的技能；安装、部署、配置类只在主理人里可用。未勾选的全局技能，软件仍可能自行使用。": "Only checked skills are listed; install, deploy and configure skills work only in the main window. Global skills you leave unchecked may still be used by the software itself.",

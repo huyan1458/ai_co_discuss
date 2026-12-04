@@ -27,6 +27,7 @@ import { analytics_csv_zip, analytics_export, has_analytics_data } from "./analy
 import { live_series, use_live_analytics, waited_text, waiting_title, WAITING_ICONS } from "./analytics-live.js";
 import { entrance, use_spring, wave } from "./analytics-motion.js";
 import { use_workflow_library } from "./workflow-library.js";
+import AnalyticsRooms from "./AnalyticsRooms.vue";
 import MossAnalytics from "./MossAnalytics.vue";
 import SubscriptionUsage from "./SubscriptionUsage.vue";
 import { locale, t } from "./i18n.js";
@@ -60,6 +61,8 @@ const FOLDER_SLOTS = 6;
 const MEMBER_PREVIEW = 8;
 
 const tab = ref("range");
+const room_basis = ref("token_share");
+const room_metrics_open = ref(false);
 // A preset name, or "custom" with the inclusive whole-day range in `custom_range` (no hours or minutes, #18335).
 const preset = ref("7d");
 const custom_range = ref(null);
@@ -1359,7 +1362,7 @@ async function copy_share_card() {
 
       <div id="analytics-panel-range" class="analytics-tabpanel" role="tabpanel" aria-labelledby="analytics-tab-range" :hidden="is_live">
       <template v-if="!is_live">
-      <section v-if="loading && !report" class="analytics-overview" role="status" :aria-label="t('正在加载统计…')">
+      <template v-if="loading && !report"><section class="analytics-overview" role="status" :aria-label="t('正在加载统计…')">
         <p class="analytics-caption"><USkeleton class="analytics-skeleton-line w-1/2" /></p>
         <div class="analytics-figures">
           <article v-for="slot in 4" :key="slot" class="analytics-figure">
@@ -1374,6 +1377,7 @@ async function copy_share_card() {
         </div>
       </section>
 
+      </template>
       <section v-else-if="error && !report" class="analytics-error" role="alert">
         <UIcon name="i-lucide-circle-alert" />
         <p>{{ error }}</p>
@@ -1546,6 +1550,16 @@ async function copy_share_card() {
 
         <div class="analytics-details-head" :style="block_style(2)">{{ t("明细") }}</div>
 
+        <details class="analytics-detail analytics-room-detail" :open="room_metrics_open" @toggle="room_metrics_open = $event.currentTarget.open">
+          <summary><h2><UIcon name="i-lucide-chevron-right" class="analytics-detail-chevron" />{{ t("每个房间跑得怎样") }}</h2></summary>
+          <template v-if="room_metrics_open">
+            <div class="analytics-segmented" role="group" :aria-label="t('模型构成')">
+              <button type="button" :aria-pressed="room_basis === 'token_share'" @click="room_basis = 'token_share'">{{ t("折算 token") }}</button>
+              <button type="button" :aria-pressed="room_basis === 'time_share'" @click="room_basis = 'time_share'">{{ t("运行时长") }}</button>
+            </div>
+            <AnalyticsRooms :report="report" :basis="room_basis" @open-room="open_room" />
+          </template>
+        </details>
         <details class="analytics-detail" open :style="block_style(3)">
           <summary>
             <h2><UIcon name="i-lucide-chevron-right" class="analytics-detail-chevron" />{{ t("哪些项目在吃时间") }}</h2>
@@ -2168,6 +2182,7 @@ async function copy_share_card() {
 
 /* Details: everything else, folded under a title phrased as the owner's question. */
 .analytics-details-head { margin-top: -6px; font-size: 12px; font-weight: 600; letter-spacing: .04em; color: var(--ui-text-dimmed); }
+.analytics-room-detail { min-width: 0; }
 .analytics-detail { border-top: 1px solid var(--ui-border-muted); }
 /* Detail sections stack as one list: the page grid gap would leave a band between collapsed titles (#16168). */
 .analytics-detail + .analytics-detail { margin-top: -28px; }
